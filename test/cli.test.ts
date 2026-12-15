@@ -331,7 +331,7 @@ for (const [legacyToken, label] of [[undefined, "enabled"], [false, "retired"], 
       return { status: 0, stdout: cmd === "tailscale" ? "Funnel on" : "state = running\npid = 42\n" };
     };
     expect(await cli("status")).toBe(0);
-    expect(out).toContain(`Shared Funnel token: legacy, ${label}. Use one token per agent (docs/funnel-per-agent-tokens.md).`);
+    expect(out).toContain(`Shared Funnel token: legacy, ${label}. Use one token per agent (see "Public access through Funnel" in docs/reference.md).`);
     expect(calls).toContain("tailscale funnel status");
     expect(calls.every(call => call.startsWith("tailscale ") || call.startsWith("launchctl print "))).toBe(true);
     expect([...out, ...err].join("\n")).not.toContain(shared);

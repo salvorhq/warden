@@ -14,6 +14,8 @@ afterAll(() => rmSync(testHome, { recursive: true, force: true }));
 // No test may open the live database. The guard refuses it under VITEST; check that here.
 // This checks the path only. It does not open or read the file.
 delete process.env.WARDEN_ALLOW_LIVE_DB;
+// a second install beside this one must not change the service labels that the tests expect.
+delete process.env.WARDEN_SERVICE_PREFIX;
 if (!liveDbRefusal(join(userInfo().homedir, ".config", "warden", "warden.db"))) throw new Error("The live database guard is off in tests.");
 
 // Tests also open SQLite files with "new Database(path)" (fixtures, old schemas). Every such open goes through

@@ -9,7 +9,7 @@ import { homedir, hostname } from "node:os";
 import { parseArgs } from "node:util";
 import { parseDocument, stringify } from "yaml";
 import { buildApp, type App } from "./app.js";
-import { dbPath, googleHome, granolaHome, notionHome, loadConfig, loadEnv, parseConfig, readerPath, wardenHome, whatsappSocketPath, type Config } from "./config.js";
+import { dbPath, googleHome, granolaHome, notionHome, loadConfig, loadEnv, parseConfig, readerPath, serviceLabel, wardenHome, whatsappSocketPath, type Config } from "./config.js";
 import { openDb } from "./db.js";
 import { SESSION_MS, type EmailAccountRow } from "./messages/email/accounts.js";
 import { checkAccount } from "./messages/email/check.js";
@@ -143,7 +143,7 @@ const HELP_GROUPS: [heading: string, entries: HelpEntry[]][] = [
     ["--version", "Show the Warden version"],
     ["check-reboot <arm|verify|status>", "Verify recovery after a full reboot"],
     ["help", "Show this text"],
-    ["init --name <name> [--alias <alias>]... [--no-tailscale]", "Create the config and the database"],
+    ["init --name <name> [--alias <alias>]... [--no-tailscale] [--port 7410]", "Create the config and the database"],
     ["restart [--reader]", "Restart the services. --reader restarts the reader too"],
     ["serve", "Run in the foreground"],
     ["setup [--name <name>] [--funnel-port 10000] [--help]", "Build and install the launchd services"],
@@ -213,9 +213,12 @@ const offline: Resolver = {
   },
 };
 
+/** The Tailscale CLI can take several seconds to answer under launchd, for example right after login. */
+const TAILSCALE_TIMEOUT_MS = 15_000;
+
 function tailscaleIp(): string | null {
   try {
-    const ip = execFileSync("tailscale", ["ip", "-4"], { encoding: "utf8", timeout: 3000 }).trim().split("\n")[0];
+    const ip = execFileSync("tailscale", ["ip", "-4"], { encoding: "utf8", timeout: TAILSCALE_TIMEOUT_MS, stdio: ["ignore", "pipe", "pipe"] }).trim().split("\n")[0];
     return ip && isTailnetIPv4(ip) ? ip : null;
   } catch {
     return null;
@@ -313,12 +316,12 @@ async function googleSignIn(io: IO, config: Config, accounts: App["emailAccounts
 
 function tailscaleDnsName(): string | null {
   try {
-    const status = JSON.parse(execFileSync("tailscale", ["status", "--json"], { encoding: "utf8", timeout: 3000 })) as { Self?: { DNSName?: string } };
+    const status = JSON.parse(execFileSync("tailscale", ["status", "--json"], { encoding: "utf8", timeout: TAILSCALE_TIMEOUT_MS, stdio: ["ignore", "pipe", "pipe"] })) as { Self?: { DNSName?: string } };
     return status.Self?.DNSName?.replace(/\.$/, "") || null;
   } catch { return null; }
 }
 function tailscaleServeStatus(): unknown {
-  try { return JSON.parse(execFileSync("tailscale", ["serve", "status", "--json"], { encoding: "utf8", timeout: 3000 })); }
+  try { return JSON.parse(execFileSync("tailscale", ["serve", "status", "--json"], { encoding: "utf8", timeout: TAILSCALE_TIMEOUT_MS, stdio: ["ignore", "pipe", "pipe"] })); }
   catch { return null; }
 }
 /** Spec §4.1: the callback route must exist on port 8443, with Funnel off. */
@@ -376,12 +379,14 @@ export async function runCli(argv: string[], io: IO = { out: console.log, err: c
         const domain = `gui/${process.getuid!()}`;
         // A reader launch is a privacy check by macOS. Restart leaves the running reader alone unless --reader is given.
         const withReader = argv.includes("--reader") || cmd !== "restart";
-        const labels = ["dev.warden.whatsapp", "dev.warden.server", "dev.warden.proxy", "dev.warden.funnel"]
-          .filter((l) => withReader || l !== "dev.warden.whatsapp");
+        const readerLabel = serviceLabel("whatsapp");
+        const serverLabel = serviceLabel("server");
+        const labels = [readerLabel, serverLabel, serviceLabel("proxy"), serviceLabel("funnel")]
+          .filter((l) => withReader || l !== readerLabel);
         let failed = false;
         for (const label of cmd === "stop" ? labels.toReversed() : labels) {
           const path = join(homedir(), "Library", "LaunchAgents", `${label}.plist`);
-          if (!existsSync(path)) { if (label === "dev.warden.server") { io.err("Run warden setup first."); failed = true; } continue; }
+          if (!existsSync(path)) { if (label === serverLabel) { io.err("Run warden setup first."); failed = true; } continue; }
           const current = spawnSync("launchctl", ["print", `${domain}/${label}`], { encoding: "utf8" });
           if (cmd === "status") {
             const state = current.stdout?.match(/state = ([^\n]+)/)?.[1] ?? "not loaded";
@@ -414,7 +419,7 @@ export async function runCli(argv: string[], io: IO = { out: console.log, err: c
           // the shared Funnel token is legacy. Never print a token.
           try {
             const retired = (JSON.parse(readFileSync(join(wardenHome(), "funnel.json"), "utf8")) as { legacyToken?: unknown }).legacyToken === false;
-            io.out(`Shared Funnel token: legacy, ${retired ? "retired" : "enabled"}. Use one token per agent (docs/funnel-per-agent-tokens.md).`);
+            io.out(`Shared Funnel token: legacy, ${retired ? "retired" : "enabled"}. Use one token per agent (see "Public access through Funnel" in docs/reference.md).`);
           } catch { /* funnel.json is unreadable: skip the line */ }
         }
         return failed ? 1 : 0;
@@ -422,16 +427,18 @@ export async function runCli(argv: string[], io: IO = { out: console.log, err: c
       case "init": {
         const { values } = parseArgs({
           args: argv.slice(1),
-          options: { name: { type: "string" }, alias: { type: "string", multiple: true }, "no-tailscale": { type: "boolean" } },
+          options: { name: { type: "string" }, alias: { type: "string", multiple: true }, "no-tailscale": { type: "boolean" }, port: { type: "string" } },
         });
         if (!values.name) throw new Error("init needs --name <subject name>");
+        const port = values.port === undefined ? 7410 : Number(values.port);
+        if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new Error("init --port needs a port from 1024 to 65535.");
         const home = wardenHome();
         mkdirSync(home, { recursive: true, mode: 0o700 });
         const cfgPath = join(home, "config.yaml");
         if (!existsSync(cfgPath)) {
           const ts = values["no-tailscale"] ? null : tailscaleIp();
           if (!ts) io.err("Tailscale address not found: Warden binds 127.0.0.1 only.");
-          const cfg = { bind: ts ? ["127.0.0.1", ts] : ["127.0.0.1"], port: 7410, subject: { name: values.name, aliases: values.alias ?? [] } };
+          const cfg = { bind: ts ? ["127.0.0.1", ts] : ["127.0.0.1"], port, subject: { name: values.name, aliases: values.alias ?? [] } };
           parseConfig(stringify(cfg));
           writeFileSync(cfgPath, stringify(cfg), { mode: 0o600, flag: "wx" });
           chmodSync(cfgPath, 0o600);
@@ -900,7 +907,7 @@ export async function runCli(argv: string[], io: IO = { out: console.log, err: c
         const path = join(wardenHome(), "funnel-token");
         const old = readFileSync(path, "utf8");
         privateWrite(path, randomBytes(32).toString("hex") + "\n");
-        const restarted = spawnSync("launchctl", ["kickstart", "-k", `gui/${process.getuid!()}/dev.warden.proxy`], { stdio: "ignore" });
+        const restarted = spawnSync("launchctl", ["kickstart", "-k", `gui/${process.getuid!()}/${serviceLabel("proxy")}`], { stdio: "ignore" });
         if (restarted.status !== 0) {
           privateWrite(path, old);
           throw new Error("The proxy did not restart. The token file was restored.");

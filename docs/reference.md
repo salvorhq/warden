@@ -7,7 +7,7 @@ This page is the full reference for self-hosted Warden. Start with the [README](
 Use Node.js 24 or later. On macOS, run:
 
 ```sh
-npm run setup -- --client-rules
+npm run setup
 ```
 
 The script asks for the owner name and the OpenRouter key.
@@ -19,8 +19,9 @@ The default agent is `claude-code`. When setup creates it, setup saves its token
 Runtime files use mode `0600`. The runtime directory uses mode `0700`.
 
 `--client-rules` adds Warden source priority to the local Claude Code and Codex instructions.
-It preserves the rest of each file.
-For another client machine, copy [the client rule](examples/client-instructions.txt) into that client's instructions.
+It edits the global files `~/.claude/CLAUDE.md` and `~/.codex/AGENTS.md` (or `AGENTS.override.md`), so it applies to every project on this Mac.
+It preserves the rest of each file and replaces only the block between `<!-- warden:start -->` and `<!-- warden:end -->`.
+For another client machine, copy [the client rule](../examples/client-instructions.txt) into that client's instructions.
 
 After the first install, use:
 
@@ -42,6 +43,50 @@ Set `WARDEN_HOME` before setup to choose a different runtime directory.
 
 If another program owns `warden`, setup stops.
 Use `--replace-command` to preserve that program as `warden-map` and install this command.
+If the `warden` command already runs another Warden checkout, setup also stops. Use `--bin-dir` for a second install, or `--replace-command` to point the command at this checkout.
+
+Setup writes the full path of the current Node.js binary into the command and the launchd services. After you upgrade or switch Node.js, run `npm run setup` again.
+
+### Run a second install
+
+One Mac can run two installs, for example a test copy beside your main Warden.
+Each install needs its own runtime folder, MCP port, launchd labels and command.
+Setup refuses to replace a launchd service or a `warden` command that belongs to another install.
+
+From the second checkout:
+
+```sh
+export WARDEN_HOME="$HOME/.config/warden-test"
+export WARDEN_SERVICE_PREFIX=dev.warden-test
+npm run setup -- --port 7510 --bin-dir "$HOME/.local/warden-test/bin"
+```
+
+- `WARDEN_SERVICE_PREFIX` changes the launchd labels, for example `dev.warden-test.server` instead of `dev.warden.server`. Use letters, digits, dots and hyphens.
+- `--port` sets the MCP port in a new `config.yaml`. For an existing config, change `port` in `config.yaml`.
+- `--bin-dir` keeps the default `warden` command. Setup pins `WARDEN_HOME` and `WARDEN_SERVICE_PREFIX` in the second command, so `warden status`, `restart` and `stop` act only on the second install.
+- Start the web app on another port: `warden web --port 7520`.
+- Leave out `--client-rules` and `--funnel-port` unless the second install should own them. Funnel uses one proxy port (7411) per install.
+- The Google and Notion sign-in uses `paste_port` (default 7412). Set another `paste_port` in `config.yaml` if both installs sign in at the same time.
+
+### Uninstall
+
+Stop and remove the launchd services, then remove the command and, if you want, the data.
+For a second install, use its `WARDEN_SERVICE_PREFIX`, `WARDEN_HOME` and command folder instead of the defaults.
+
+```sh
+warden stop
+for label in server proxy funnel whatsapp memory reboot-check; do
+  launchctl bootout "gui/$(id -u)/dev.warden.$label" 2>/dev/null
+  rm -f "$HOME/Library/LaunchAgents/dev.warden.$label.plist"
+done
+rm -f "$HOME/.local/bin/warden"
+```
+
+Stop `warden web` if it runs (Ctrl-C).
+If you used `--funnel-port`, remove the Funnel entry with `tailscale funnel --https=<port> off`.
+If you used `--client-rules`, delete the block between `<!-- warden:start -->` and `<!-- warden:end -->` in `~/.claude/CLAUDE.md` and `~/.codex/AGENTS.md`.
+Revoke the connector access at each provider (Google account permissions, Notion connections, Granola).
+Your vault, tokens and audit log stay in `~/.config/warden/` until you delete that folder. Delete it only when you no longer need the audit log.
 
 The seed has 22 resources with no values. Set values with the CLI:
 
@@ -286,7 +331,6 @@ The local account holds owner authority. An agent with unrestricted shell access
 | `check_request` | `request_id` | Resume a request that needs approval. |
 | `approve_request` | `request_id`, `decision` | Pass a chat answer: `allow_once` or `deny`. |
 | `submit_feedback` | `message` | Save the user's feedback about Warden, with optional attachments. |
-
 | `search_messages` | `query`, `purpose` | Search WhatsApp text by keyword or phrase. |
 | `get_messages` | `chat` or `around`, `purpose` | Read text from one chat. |
 | `message_digest` | `window`, `purpose` | Read recent text, grouped by chat. |
@@ -560,7 +604,7 @@ Run `warden` with no command to see the same list. The groups and the commands i
 | `memory forget ... --reason <text>` | Redact or delete captured memory that holds a secret. See [Forget a secret](#forget-a-secret). |
 | `memory install [--print]` / `uninstall` | Load or remove the `dev.warden.memory` launchd service. |
 | `memory status [--recent n]` | Show memory counts, the service state and recent versions without content. |
-| `memory watch` / `scan` | Copy Claude Code and Codex memory into Warden. See [Memory watcher](#memory-watcher). |
+| `memory watch` / `scan` | Copy Claude Code and Codex memory into Warden. See [Memory watcher](#memory-watcher-gaia). |
 
 **Rules**
 
@@ -575,10 +619,10 @@ Run `warden` with no command to see the same list. The groups and the commands i
 | `--version` | Show the Warden version. |
 | `check-reboot arm` / `verify` / `status` | Verify service recovery after a new boot. |
 | `help` | Show the command list. |
-| `init --name <name> [--alias <alias>]... [--no-tailscale]` | Create the config and the database. |
+| `init --name <name> [--alias <alias>]... [--no-tailscale] [--port 7410]` | Create the config and the database. |
 | `restart [--reader]` | Restart the services. `--reader` restarts the WhatsApp reader too. |
 | `serve` | Run in the foreground. |
-| `setup [--name <name>] [--funnel-port 10000]` | Build Warden and install the launchd services. `setup --help` shows all options. |
+| `setup [--name <name>] [--port 7410] [--funnel-port 10000]` | Build Warden and install the launchd services. `setup --help` shows all options. |
 | `start` / `stop` / `status` | Start, stop, or show the launchd services. |
 
 **Trust**
@@ -681,7 +725,7 @@ No test and no development copy may open the live home `~/.config/warden/`. `ope
 
 ### CI
 
-GitHub Actions runs [the CI workflow](.github/workflows/ci.yml) on each push and each pull request.
+GitHub Actions runs [the CI workflow](../.github/workflows/ci.yml) on each push and each pull request.
 The workflow runs on macOS, because Warden runs only on macOS and the attachment tests use `sandbox-exec`.
 It runs `npm ci`, the type check, the build, `npm test`, and the Rust checks.
 It uses no secrets and does not run the live eval.
@@ -704,6 +748,7 @@ This evaluation cannot prove accuracy for every request.
 For client tests without owner data, run `npm run test:client`.
 It creates a separate temporary vault and private tokens. It prints the test URL and directory.
 Use `-- --slow-ms 15000` to add a 15-second resolver delay.
+The fixture listens on port 7420 by default, the same port as the web app. If `warden web` runs, pick another port: `npm run test:client -- --port 7530`.
 
 ## Email (Gmail)
 

@@ -189,6 +189,16 @@ export function wardenHome(): string {
   return process.env.WARDEN_HOME ?? join(homedir(), ".config", "warden");
 }
 
+/**
+ * The launchd label of a Warden service, such as dev.warden.server. Set WARDEN_SERVICE_PREFIX to run a second
+ * install beside the first one, with its own WARDEN_HOME and port.
+ */
+export function serviceLabel(name: string, env: NodeJS.ProcessEnv = process.env): string {
+  const prefix = env.WARDEN_SERVICE_PREFIX?.trim() || "dev.warden";
+  if (!/^[A-Za-z0-9][A-Za-z0-9.-]*$/.test(prefix)) throw new Error("WARDEN_SERVICE_PREFIX may use only letters, digits, dots and hyphens.");
+  return `${prefix}.${name}`;
+}
+
 export function parseConfig(yamlText: string): Config {
   const result = ConfigSchema.safeParse(parse(yamlText) ?? {});
   if (!result.success) {

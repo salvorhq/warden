@@ -2,6 +2,7 @@ import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, renameSyn
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { privateWrite } from "../token-files.js";
+import { sameNode } from "../node-path.js";
 
 /** the launchd service of the memory watcher. Only the owner runs install, after the merge. */
 
@@ -94,7 +95,7 @@ export function installedNode(home: string): string | null {
 /** A warning when the installed service runs another node than this Warden (such as after a Homebrew update). */
 export function nodeDrift(home: string, node: string): string | null {
   const installed = installedNode(home);
-  if (installed === null || installed === node) return null;
+  if (installed === null || sameNode(installed, node)) return null;
   const gone = existsSync(installed) ? "" : " That file is gone.";
   return `The service uses node ${installed}, but this Warden runs on ${node}.${gone} Run warden memory install to update it.`;
 }

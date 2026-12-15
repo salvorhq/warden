@@ -36,7 +36,9 @@ Add `--client-rules` (`npm run setup -- --client-rules`) to also add Warden's so
 
 Runtime files live in `~/.config/warden/` (mode 0700, files 0600). Set `WARDEN_HOME` before setup to use another folder. Nothing in that folder belongs in git.
 
-Setup writes the full path of the current Node.js binary into the `warden` command and the launchd services. After you upgrade or switch Node.js, run `npm run setup` again.
+Setup writes the path of the current Node.js binary into the `warden` command and the launchd services. For Homebrew it uses the stable `opt` link, so `brew upgrade` keeps them working. After you switch to another Node.js, run `npm run setup` again.
+
+Moving from an older install? Run `warden migrate --from <old folder>` before setup. It copies connections, agent tokens, rules, approvals, the audit log and memory, so agents keep working. See "Move from an older install" in the [reference](docs/reference.md#move-from-an-older-install).
 
 Already running Warden on this Mac? A second install needs its own folder, port, service names and command. See "Run a second install" in the [reference](docs/reference.md#run-a-second-install).
 
@@ -68,7 +70,9 @@ Give every client its own agent token. Create another agent and its token with `
 
 `warden help` lists every command. The [reference](docs/reference.md) covers each source: Gmail, Google Calendar and Google Drive (you create your own Google Cloud OAuth client), Granola, Notion, WhatsApp and voice notes.
 
-Open the owner web app with `warden web`. It listens on `127.0.0.1` and your Tailscale address, port 7420. It runs in the foreground; setup does not install it as a service. Log in with the token that `warden web token` shows.
+Open the owner web app with `warden web`. It listens on `127.0.0.1` and your Tailscale address, port 7420. It runs in the foreground. To run it as a service, set `web.service: true` in `config.yaml` and run setup again (see the [reference](docs/reference.md)). Log in with the token that `warden web token` shows.
+
+Tool changes are strict by default: when Granola, Notion or Gmail changes a tool, Warden blocks it until you accept the change. You can turn on auto-accept for all connectors or one, on the Connections page or with `warden trust set`. See "Tool changes" in the [reference](docs/reference.md).
 
 ## Uninstall
 

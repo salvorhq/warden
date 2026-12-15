@@ -41,23 +41,26 @@ const HOUR = 3_600_000;
 const autoEntries = (audit: SqliteAuditLog) => audit.tail(100).map((t) => t.entry).filter((e) => e.status === "tool_change_auto_accepted");
 
 const STRICT = "granola: { trusted: false }\nnotion: { trusted: false }\nemail: { google: { trusted: false } }\n";
+const AUTO = "tool_changes: { auto_accept: true }\n";
 
 describe("trust config", () => {
-  it("trusts every upstream when the key is not set", () => {
+  it("is strict for every upstream when no key is set", () => {
     const config = testConfig();
-    expect(config.granola.trusted).toBe(true);
-    expect(config.notion.trusted).toBe(true);
-    expect(config.email.google.trusted).toBe(true);
-    expect(trustOf(config)).toEqual({ granola: true, notion: true, gmail: true });
-    expect(makeApp().trust.state()).toEqual({ granola: true, notion: true, gmail: true });
+    expect(config.granola.trusted).toBeUndefined();
+    expect(config.tool_changes.auto_accept).toBe(false);
+    expect(trustOf(config)).toEqual({ granola: false, notion: false, gmail: false });
+  });
+
+  it("tool_changes.auto_accept trusts every upstream without its own key", () => {
+    expect(trustOf(testConfig(AUTO))).toEqual({ granola: true, notion: true, gmail: true });
   });
 
   it("an explicit false keeps strict pinning, key by key", () => {
     expect(trustOf(testConfig(STRICT))).toEqual({ granola: false, notion: false, gmail: false });
-    expect(trustOf(testConfig("notion: { trusted: false }\n"))).toEqual({ granola: true, notion: false, gmail: true });
-    expect(trustOf(testConfig("email: { google: { trusted: false } }\n"))).toEqual({ granola: true, notion: true, gmail: false });
+    expect(trustOf(testConfig(AUTO + "notion: { trusted: false }\n"))).toEqual({ granola: true, notion: false, gmail: true });
+    expect(trustOf(testConfig(AUTO + "email: { google: { trusted: false } }\n"))).toEqual({ granola: true, notion: true, gmail: false });
     // An empty section is the same as no section.
-    expect(trustOf(testConfig("granola: {}\nnotion: {}\nemail: { google: {} }\n"))).toEqual({ granola: true, notion: true, gmail: true });
+    expect(trustOf(testConfig(AUTO + "granola: {}\nnotion: {}\nemail: { google: {} }\n"))).toEqual({ granola: true, notion: true, gmail: true });
     const app = buildApp(testConfig(STRICT), tempDb(), new StubResolver({}), undefined, { whatsappEnabled: () => false });
     try { expect(app.trust.state()).toEqual({ granola: false, notion: false, gmail: false }); } finally { app.close(); }
   });
@@ -465,15 +468,15 @@ describe("warden trust", () => {
   beforeEach(() => { process.env.WARDEN_HOME = home; out = []; err = []; });
 
   it("lists the trust state from the config file", async () => {
-    // notion has no key, so it is trusted. The other two are set to false.
-    writeFileSync(join(home, "config.yaml"), `bind: ["127.0.0.1"]\nsubject: { name: "Alex" }\ngranola: { trusted: false }\nemail: { google: { trusted: false } }\n`, { mode: 0o600 });
+    // notion has no key, so it follows tool_changes.auto_accept. The other two are set to false.
+    writeFileSync(join(home, "config.yaml"), `bind: ["127.0.0.1"]\nsubject: { name: "Alex" }\ntool_changes: { auto_accept: true }\ngranola: { trusted: false }\nemail: { google: { trusted: false } }\n`, { mode: 0o600 });
     expect(await cli("trust")).toBe(0);
     expect(out).toEqual([
       "granola: strict pinning: a changed tool blocks until warden granola check --accept",
       "notion: trusted: changes auto-accepted (a missing tool still blocks)",
       "gmail (MCP path): strict pinning: a changed tool blocks until warden gmail check --accept",
-      "Trust is on by default. To require check --accept, set granola.trusted, notion.trusted or email.google.trusted to false in config.yaml. " +
-        "To revoke trust at once, run warden trust revoke <upstream>. To grant it again, remove the false key or set it to true, then restart Warden.",
+      "Tool changes are strict by default: a changed tool blocks until check --accept. Use warden trust set <granola|notion|gmail|all> <auto|strict|default>, " +
+        "the Connections page of the web app, or tool_changes.auto_accept and <connector>.trusted in config.yaml. Strict works at once. Auto-accept works after warden restart.",
     ]);
   });
 
@@ -511,7 +514,7 @@ describe("warden trust", () => {
   it("trust revoke turns trust off in config.yaml at once and writes the audit log", async () => {
     await cli("init", "--name", "Alex", "--no-tailscale");
     const file = join(home, "config.yaml");
-    writeFileSync(file, `${readFileSync(file, "utf8")}# owner note\ngranola:\n  trusted: true\nemail: { google: { trusted: true } }\n`, { mode: 0o600 });
+    writeFileSync(file, `${readFileSync(file, "utf8")}# owner note\ntool_changes: { auto_accept: true }\ngranola:\n  trusted: true\nemail: { google: { trusted: true } }\n`, { mode: 0o600 });
     // The grant in config.yaml shows in the audit log the first time Warden reads it.
     expect(await cli("trust", "log")).toBe(0);
     out = [];
@@ -571,11 +574,20 @@ describe("owner surfaces", () => {
 
   it("shows how to revoke, and says that trust needs the publisher's own address", () => {
     const page = connectionsPage({ ...base, trust: { granola: true, notion: false, gmail: false, accepted: [] } }, now).html;
-    expect(page).toContain("warden trust revoke &lt;upstream&gt;");
     expect(page).toContain("publisher's own server address");
-    // the page states the default and how to turn it off.
-    expect(page).toContain("Trust is on by default.");
-    expect(page).toContain("<code>false</code> in config.yaml");
+    // the page states the default and where to change it.
+    expect(page).toContain("Tool changes are strict by default");
+    expect(page).toContain("<code>tool_changes.auto_accept</code>");
+  });
+
+  it("offers the settings form only with a CSRF token, and marks the current choice", () => {
+    const trust = { granola: true, notion: false, gmail: false, accepted: [], modes: { auto: false, granola: true, notion: undefined, gmail: undefined } };
+    expect(connectionsPage({ ...base, trust }, now).html).not.toContain("<form");
+    const page = connectionsPage({ ...base, trust }, now, "csrf-example").html;
+    expect(page).toContain('action="/tool-changes"');
+    expect(page).toContain('name="csrf" value="csrf-example"');
+    expect(page).toContain('<input type="hidden" name="target" value="all">');
+    expect(page).toMatch(/name="target" value="granola">[\s\S]*?<option value="auto" selected>Auto-accept<\/option>/);
   });
 
   it("gives the audit entry a plain sentence", () => {
@@ -697,7 +709,7 @@ describe("trust on by default", () => {
   /** A config file with no trust key, read again at each decision, as warden serve does. */
   function app(fakeUrl: string, granolaKeys = "", publisher: string | null = new URL(fakeUrl).origin) {
     const file = join(home, "config.yaml");
-    writeFileSync(file, `bind: ["127.0.0.1"]\nsubject: { name: "Alex" }\ngranola: { mcp_url: "${fakeUrl}", cache_seconds: 0${granolaKeys} }\n`, { mode: 0o600 });
+    writeFileSync(file, `bind: ["127.0.0.1"]\nsubject: { name: "Alex" }\ntool_changes: { auto_accept: true }\ngranola: { mcp_url: "${fakeUrl}", cache_seconds: 0${granolaKeys} }\n`, { mode: 0o600 });
     let clock = Date.parse("2026-11-09T10:00:00Z");
     const built = buildApp(loadConfig(file), tempDb(), new StubResolver({}), () => new Date(clock),
       { granolaHome: join(home, "granola"), whatsappEnabled: () => false, readTrust: () => trustOf(loadConfig(file)),

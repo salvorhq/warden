@@ -24,9 +24,35 @@ export const TRUST_KEYS: Readonly<Record<TrustedUpstream, string[]>> = Object.fr
   gmail: ["email", "google", "trusted"],
 });
 
+/** A connector's own `trusted` key wins. Unset, it follows tool_changes.auto_accept, which is false (strict) by default. */
 export function trustOf(config: Config): TrustState {
-  return { granola: config.granola.trusted === true, notion: config.notion.trusted === true, gmail: config.email.google.trusted === true };
+  const fallback = config.tool_changes.auto_accept;
+  return {
+    granola: (config.granola.trusted ?? fallback) === true,
+    notion: (config.notion.trusted ?? fallback) === true,
+    gmail: (config.email.google.trusted ?? fallback) === true,
+  };
 }
+
+export type ToolChangeMode = "auto" | "strict" | "default";
+
+/**
+ * The tool change setting in config.yaml. target "all" sets tool_changes.auto_accept (auto or strict).
+ * A connector gets its own `trusted` key (auto or strict), or loses it (default) to follow tool_changes.auto_accept.
+ * Returns the new config text. The caller validates and writes it.
+ */
+export function setToolChangeMode(doc: { setIn(path: unknown[], value: unknown): void; deleteIn(path: unknown[]): boolean; toString(): string },
+  target: TrustedUpstream | "all", mode: ToolChangeMode): string {
+  if (target === "all") {
+    if (mode === "default") throw new Error("Choose auto or strict for all connectors.");
+    doc.setIn(["tool_changes", "auto_accept"], mode === "auto");
+  } else if (mode === "default") doc.deleteIn(TRUST_KEYS[target]);
+  else doc.setIn(TRUST_KEYS[target], mode === "auto");
+  return doc.toString();
+}
+
+export const isToolChangeTarget = (value: string): value is TrustedUpstream | "all" => value === "all" || (TRUSTED_UPSTREAMS as readonly string[]).includes(value);
+export const isToolChangeMode = (value: string): value is ToolChangeMode => value === "auto" || value === "strict" || value === "default";
 
 /** the URL parser normalizes case, default ports and IDN host names. Anything that does not parse is not the publisher. */
 export function samePublisher(url: string, publisher: string): boolean {

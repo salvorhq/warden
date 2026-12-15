@@ -77,7 +77,7 @@ const ConfigSchema = z
         drive_api: z.url().default("https://www.googleapis.com/drive/v3"),
         drive_upload: z.url().default("https://www.googleapis.com/upload/drive/v3"),
         /** true accepts a changed Gmail MCP tool on its own and writes it to the audit log. A missing tool still blocks. unset is true; false keeps strict pinning. */
-        trusted: z.boolean().default(true),
+        trusted: z.boolean().optional(),
       }).strict().prefault({}),
     }).strict().prefault({}),
     calendar: z.object({
@@ -124,7 +124,7 @@ const ConfigSchema = z
       cache_seconds: z.number().int().min(0).max(3600).default(180),
       calls_per_minute: z.number().int().min(1).max(600).default(60),
       /** true accepts a changed Granola tool on its own and writes it to the audit log. A missing tool still blocks. unset is true; false keeps strict pinning. */
-      trusted: z.boolean().default(true),
+      trusted: z.boolean().optional(),
     }).strict().prefault({}),
     notion: z.object({
       mcp_url: z.url().default("https://mcp.notion.com/mcp"),
@@ -133,7 +133,24 @@ const ConfigSchema = z
       /** the most text that one write may carry. */
       max_write_chars: z.number().int().min(100).max(2_000_000).default(200_000),
       /** true accepts a changed Notion tool on its own and writes it to the audit log. A missing tool still blocks. unset is true; false keeps strict pinning. */
-      trusted: z.boolean().default(true),
+      trusted: z.boolean().optional(),
+    }).strict().prefault({}),
+    /**
+     * Tool changes from Granola, Notion and the Gmail MCP path. auto_accept is the default for every connector:
+     * false (strict pinning) blocks a changed tool until `check --accept`. A connector's own `trusted` key overrides it.
+     */
+    tool_changes: z.object({ auto_accept: z.boolean().default(false) }).strict().prefault({}),
+    /** The owner web app. `warden web` reads these defaults. Command line flags override them. */
+    web: z.object({
+      /** true: setup installs the web app as a launchd service (dev.warden.web), so it starts at login. */
+      service: z.boolean().default(false),
+      /** The listen addresses. Unset: 127.0.0.1 and the current Tailscale address. */
+      hosts: z.array(z.string()).optional(),
+      /** Extra Host header names, such as the Tailscale DNS name. Unset: the Tailscale DNS name when a non-loopback address is bound. */
+      names: z.array(z.string()).optional(),
+      /** HTTPS origins served by a local TLS proxy (tailscale serve), for example https://box.example.ts.net:7443. */
+      public_origins: z.array(z.string().url()).default([]),
+      port: z.number().int().min(1024).max(65535).default(7420),
     }).strict().prefault({}),
     /** GAIA (the memory watcher, recall and duplicate proposals). */
     memory: z.object({

@@ -20,6 +20,7 @@ const home = resolve(process.env.WARDEN_HOME ?? join(homedir(), ".config", "ward
 const bin = join(values["bin-dir"] ? resolve(values["bin-dir"]) : join(homedir(), ".local", "bin"), "warden");
 const defaultHome = resolve(join(homedir(), ".config", "warden"));
 const prefix = process.env.WARDEN_SERVICE_PREFIX?.trim() || "";
+let node = process.execPath;
 const quote = s => "'" + s.replaceAll("'", "'\\''") + "'";
 const xml = s => s.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
 const privateWrite = (path, content) => { writeFileSync(path, content, { mode: 0o600 }); chmodSync(path, 0o600); };
@@ -55,7 +56,7 @@ function installCommand() {
   }
   // pin a custom WARDEN_HOME and service prefix, so the command never falls back to the default install.
   const pins = [home !== defaultHome ? `export WARDEN_HOME=${quote(home)}\n` : "", prefix ? `export WARDEN_SERVICE_PREFIX=${quote(prefix)}\n` : ""].join("");
-  writeFileSync(bin, `#!/bin/sh\n# Warden MCP command\n${pins}exec ${quote(process.execPath)} ${quote(join(repo, "dist", "cli.js"))} "$@"\n`, { mode: 0o755 });
+  writeFileSync(bin, `#!/bin/sh\n# Warden MCP command\n${pins}exec ${quote(node)} ${quote(join(repo, "dist", "cli.js"))} "$@"\n`, { mode: 0o755 });
   chmodSync(bin, 0o755);
   console.log(`Installed ${bin}`);
   if (!(process.env.PATH ?? "").split(":").includes(dirname(bin))) console.log(`Add ${dirname(bin)} to PATH: export PATH=${quote(dirname(bin))}:"$PATH"`);
@@ -126,6 +127,8 @@ async function main() {
   mkdirSync(home, { recursive: true, mode: 0o700 });
   chmodSync(home, 0o700);
   const { runCli } = await import("../dist/cli.js");
+  // a stable Homebrew path (opt/node) survives brew upgrade. A versioned Cellar path does not.
+  node = (await import("../dist/node-path.js")).stableNodePath();
   const { loadConfig, loadEnv, dbPath, serviceLabel } = await import("../dist/config.js");
   if (!existsSync(join(home, "config.yaml"))) {
     const name = values.name ?? await prompt("Owner name: ");
@@ -198,10 +201,12 @@ async function main() {
     } else {
       console.log("The WhatsApp reader is not built. Run npm run build:reader, then npm run setup again.");
     }
-    await installService(serviceLabel("server"), [process.execPath, join(repo, "dist", "cli.js"), "serve"], true);
+    await installService(serviceLabel("server"), [node, join(repo, "dist", "cli.js"), "serve"], true);
+    // web.service: true in config.yaml runs the owner web app as a service. The web: keys give its addresses and port.
+    if (config.web.service) await installService(serviceLabel("web"), [node, join(repo, "dist", "cli.js"), "web"], true);
     if (funnel) {
-      await installService(serviceLabel("proxy"), [process.execPath, join(repo, "dist", "funnel-proxy.js")], true);
-      await installService(serviceLabel("funnel"), [process.execPath, join(repo, "scripts", "ensure-funnel.mjs")], false, 60);
+      await installService(serviceLabel("proxy"), [node, join(repo, "dist", "funnel-proxy.js")], true);
+      await installService(serviceLabel("funnel"), [node, join(repo, "scripts", "ensure-funnel.mjs")], false, 60);
     }
     console.log("launchd starts Warden at login and restarts it after a failure.");
   }

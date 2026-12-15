@@ -32,3 +32,16 @@ export function verifyRecovery(baseline: RecoveryBaseline, db: Database.Database
   const audit = (!baseline.audit || anchor?.hash === baseline.audit.hash) && new SqliteAuditLog(db).verify().ok;
   return { reboot: true, tokens, audit };
 }
+
+/**
+ * The arguments for check-funnel.mjs in the reboot check. After the shared Funnel token is retired
+ * (funnel.json "legacyToken": false), the check uses the saved token of the agent named in funnel.json "checkAgent".
+ */
+export function publicCheckArgs(funnel: { legacyToken?: unknown; checkAgent?: unknown }): string[] {
+  if (funnel.legacyToken !== false) return [];
+  const agent = funnel.checkAgent;
+  if (typeof agent !== "string" || !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(agent)) {
+    throw new Error('The shared Funnel token is retired. Set "checkAgent" in funnel.json to an agent with a saved token.');
+  }
+  return ["--agent", agent];
+}

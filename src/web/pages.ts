@@ -48,7 +48,9 @@ export interface ConnectionsView {
   drive: DriveAccess[];
   agents: AgentRow[];
   /** trust from config.yaml, and the newest automatic accepts from the audit log. Read-only. */
-  trust?: { granola: boolean; notion: boolean; gmail: boolean; accepted: Array<{ seq: number; ts: string; change: ToolChange }> };
+  trust?: { granola: boolean; notion: boolean; gmail: boolean; accepted: Array<{ seq: number; ts: string; change: ToolChange }>;
+    /** The settings in config.yaml: the default (auto) and each connector's own key. undefined: follows the default. */
+    modes?: { auto: boolean; granola?: boolean | undefined; notion?: boolean | undefined; gmail?: boolean | undefined } | undefined };
 }
 
 /** the connectors that Warden supports, in a fixed order. The ids are also the /rules?connector= values. */
@@ -287,17 +289,23 @@ const AGENT_APPROVAL: Record<string, string> = {
 
 const UPSTREAM_NAME: Record<ToolChange["upstream"], string> = { granola: "Granola", notion: "Notion", gmail: "Gmail (MCP)" };
 
-/** trust is set in config.yaml. unset is trusted. The page only shows it. no web route changes trust. */
-function trustCard(t: NonNullable<ConnectionsView["trust"]>, now: number): Raw {
+/** the tool change settings. A form writes config.yaml (POST /tool-changes, CSRF-checked). Strict by default. */
+function trustCard(t: NonNullable<ConnectionsView["trust"]>, now: number, csrf?: string): Raw {
+  const choice = (target: string, options: Array<[string, string]>, current: string) => csrf ? html`<form method="post" action="/tool-changes" class="inline">
+<input type="hidden" name="csrf" value="${csrf}"><input type="hidden" name="target" value="${target}">
+<select name="mode" aria-label="Tool changes">${options.map(([v, label]) => v === current ? html`<option value="${v}" selected>${label}</option>` : html`<option value="${v}">${label}</option>`)}</select>
+<button>Save</button></form>` : html``;
+  const own = (value: boolean | undefined) => value === undefined ? "default" : value ? "auto" : "strict";
   const row = (upstream: ToolChange["upstream"], trusted: boolean) => html`<dt>${UPSTREAM_NAME[upstream]}</dt><dd>${trusted
-    ? status("allow", "Trusted: changes auto-accepted") : status("ask", "Strict pinning")}</dd>`;
+    ? status("allow", "Trusted: changes auto-accepted") : status("ask", "Strict pinning")}${t.modes ? choice(upstream, [["default", "Use the default"], ["auto", "Auto-accept"], ["strict", "Strict"]], own(t.modes[upstream])) : ""}</dd>`;
   return html`<section class="trust">
 <p class="hint">When a trusted service changes one of its tools, Warden accepts the change and writes it to the audit log. A missing tool pauses the service, except for Granola, where only the tools that need it pause. New tools stay hidden.</p>
+${t.modes ? html`<dl class="facts"><dt>Default for all connectors</dt><dd>${choice("all", [["strict", "Strict"], ["auto", "Auto-accept"]], t.modes.auto ? "auto" : "strict")}</dd></dl>` : ""}
 <dl class="facts">${row("granola", t.granola)}${row("notion", t.notion)}${row("gmail", t.gmail)}</dl>
 <h3>Tool changes accepted automatically</h3>
 ${t.accepted.length ? html`<ul class="tool-changes">${t.accepted.map(({ seq, ts, change }) => html`<li><a href="/audit/${seq}">${when(ts, now)}</a>: ${UPSTREAM_NAME[change.upstream]}${change.account ? ` (${change.account})` : ""} changed ${change.changed.join(", ")}${change.hidden_new.length ? `. New hidden tools: ${change.hidden_new.join(", ")}` : ""}</li>`)}</ul>`
     : html`<p class="muted">None yet.</p>`}
-<p class="hint">Trust is on by default. To require a manual accept, set <code>granola.trusted</code>, <code>notion.trusted</code> or <code>email.google.trusted</code> to <code>false</code> in config.yaml on the server. To revoke it at once, run <code>warden trust revoke &lt;upstream&gt;</code>. To grant it again, remove the <code>false</code> key, then restart Warden. Trust applies only to the publisher's own server address.</p>
+<p class="hint">Tool changes are strict by default: a changed tool blocks until you accept it with <code>warden &lt;connector&gt; check --accept</code>. Choose auto-accept for all connectors or for one. The same settings are <code>tool_changes.auto_accept</code> and <code>&lt;connector&gt;.trusted</code> in config.yaml, or <code>warden trust set</code>. Strict works at once. Auto-accept works after <code>warden restart</code>. Auto-accept applies only to the publisher's own server address.</p>
 </section>`;
 }
 
@@ -322,7 +330,7 @@ export function attentionNoun(google: number, other: number): string {
 }
 
 /** a summary, the Google group, the other connectors, then the agents. */
-export function connectionsPage(view: ConnectionsView, now: number): Raw {
+export function connectionsPage(view: ConnectionsView, now: number, csrf?: string): Raw {
   const google = googleAccounts(view);
   const others = [notionService(view.notion, now), granolaService(view.granola ?? { state: "not_connected" }), whatsappService(view.whatsapp, now)];
   const all = [...googleServices(google), ...others];
@@ -348,7 +356,7 @@ ${facts([["Agent ID", a.id], ["Approval mode", a.approval_mode], ["Chat approval
 </details></li>`)}</ul>` : html`<p class="muted">No agent has connected yet.</p>`}
 </section>
 ${view.trust ? html`<section class="group" aria-labelledby="trust-title"><h2 class="section" id="trust-title">Tool changes</h2>
-${trustCard(view.trust, now)}</section>` : ""}`;
+${trustCard(view.trust, now, csrf)}</section>` : ""}`;
 }
 
 /* ---------- Activity ---------- */

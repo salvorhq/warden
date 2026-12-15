@@ -25,7 +25,7 @@ import { connectNotion, review } from "./notion/connect.js";
 import { NOTION_ALLOWLIST, NOTION_TOOLS, upstreamFor } from "./notion/mapping.js";
 import type { NotionTool } from "./notion/types.js";
 import { compareFingerprint, fingerprintTools, UpstreamMcp } from "./upstream/mcp.js";
-import { manualChange, recentAutoAccepts, toolChangeEntry, TRUST_KEYS, TRUSTED_UPSTREAMS, trustOf, type TrustedUpstream } from "./upstream/trust.js";
+import { manualChange, recentAutoAccepts, toolChangeEntry, TRUST_KEYS, TRUSTED_UPSTREAMS, trustOf, type TrustedUpstream, setToolChangeMode, isToolChangeMode, isToolChangeTarget } from "./upstream/trust.js";
 import { isTailnetIPv4, startHttp } from "./http.js";
 import { CALENDAR_REQUEST_ITEM, CHAT_URI, LABEL_NAME } from "./messages/types.js";
 import { WhatsAppSource, socketTransport } from "./messages/whatsapp.js";
@@ -33,6 +33,8 @@ import { identityNote, lastGoodCdhash, readerCdhash, saveGoodCdhash } from "./re
 import { JevResolver } from "./resolver/jev.js";
 import { ResolverUnavailableError, type Resolver } from "./types.js";
 import { privateWrite, savedToken, tokenPath } from "./token-files.js";
+import { stableNodePath } from "./node-path.js";
+import { migrateHome } from "./migrate.js";
 import { ensureWebToken, rotateWebToken, webTokenPath } from "./web/auth.js";
 import { startWeb, validateWebHosts, WEB_PORT } from "./web/server.js";
 import { parseCliValue } from "./vault.js";
@@ -144,6 +146,7 @@ const HELP_GROUPS: [heading: string, entries: HelpEntry[]][] = [
     ["check-reboot <arm|verify|status>", "Verify recovery after a full reboot"],
     ["help", "Show this text"],
     ["init --name <name> [--alias <alias>]... [--no-tailscale] [--port 7410]", "Create the config and the database"],
+    ["migrate --from <old WARDEN_HOME>", "Copy the data of an older install into this one"],
     ["restart [--reader]", "Restart the services. --reader restarts the reader too"],
     ["serve", "Run in the foreground"],
     ["setup [--name <name>] [--funnel-port 10000] [--help]", "Build and install the launchd services"],
@@ -155,6 +158,7 @@ const HELP_GROUPS: [heading: string, entries: HelpEntry[]][] = [
     ["trust", "Show which upstreams accept tool changes automatically"],
     ["trust log [n]", "Show the tool changes accepted automatically"],
     ["trust revoke <granola|notion|gmail>", "Stop the automatic accepts for an upstream"],
+    ["trust set <granola|notion|gmail|all> <auto|strict|default>", "Choose how tool changes are handled"],
   ]],
   ["Vault", [
     ["vault clear <key>", "Remove a value"],
@@ -193,10 +197,11 @@ export function trustLines(config: Config): string[] {
   const line = (name: string, trusted: boolean, check: string) => trusted
     ? `${name}: trusted: changes auto-accepted (a missing tool still blocks)`
     : `${name}: strict pinning: a changed tool blocks until ${check} --accept`;
+  const t = trustOf(config);
   return [
-    line("granola", config.granola.trusted, "warden granola check"),
-    line("notion", config.notion.trusted, "warden notion check"),
-    line("gmail (MCP path)", config.email.google.trusted, "warden gmail check"),
+    line("granola", t.granola, "warden granola check"),
+    line("notion", t.notion, "warden notion check"),
+    line("gmail (MCP path)", t.gmail, "warden gmail check"),
   ];
 }
 
@@ -959,9 +964,11 @@ export async function runCli(argv: string[], io: IO = { out: console.log, err: c
         const { values, positionals } = parseArgs({ args: sub === undefined ? [] : [sub, ...rest], allowPositionals: true,
           options: { host: { type: "string", multiple: true }, name: { type: "string", multiple: true }, "public-origin": { type: "string", multiple: true }, port: { type: "string" } } });
         if (positionals.length) break;
-        const port = Number(values.port ?? WEB_PORT);
+        // config.yaml (web:) gives the defaults, so the launchd service and a manual start match.
+        const webConfig = loadConfig().web;
+        const port = Number(values.port ?? webConfig.port ?? WEB_PORT);
         if (!Number.isSafeInteger(port) || port < 1 || port > 65535) throw new Error("The port must be an integer from 1 to 65535.");
-        const requested = values.host?.flatMap((h) => h.split(",")).map((h) => h.trim());
+        const requested = values.host?.flatMap((h) => h.split(",")).map((h) => h.trim()) ?? webConfig.hosts;
         let hosts: string[];
         if (requested) hosts = requested;
         else {
@@ -974,10 +981,11 @@ export async function runCli(argv: string[], io: IO = { out: console.log, err: c
         if (created) io.err(`A new web access token is saved in ${webTokenPath()}.`);
         const { app } = openManaged();
         // The Tailscale MagicDNS name is accepted in the Host header when Warden binds a non-loopback address.
-        const names = values.name?.flatMap((h) => h.split(",")).map((h) => h.trim()).filter(Boolean)
+        const names = values.name?.flatMap((h) => h.split(",")).map((h) => h.trim()).filter(Boolean) ?? webConfig.names
           ?? (hosts.some((h) => h !== "127.0.0.1") ? [tailscaleDnsName()].filter((n): n is string => Boolean(n)) : []);
-        const web = await startWeb(app, { hosts, hostNames: names, publicOrigins: values["public-origin"] ?? [], port });
-        for (const o of values["public-origin"] ?? []) io.out(`The Warden web app is served at ${o}/ through the local HTTPS proxy`);
+        const origins = values["public-origin"] ?? webConfig.public_origins;
+        const web = await startWeb(app, { hosts, hostNames: names, publicOrigins: origins, port });
+        for (const o of origins) io.out(`The Warden web app is served at ${o}/ through the local HTTPS proxy`);
         for (const u of web.urls) io.out(`The Warden web app listens on ${u}`);
         io.out("Run warden web token to show the access token.");
         await new Promise<void>((resolve) => {
@@ -1082,7 +1090,7 @@ export async function runCli(argv: string[], io: IO = { out: console.log, err: c
         // the watcher opens only the database. It starts no MCP server and no connector.
         const repo = fileURLToPath(new URL("..", import.meta.url)).replace(/\/$/, "");
         const service: ServicePaths = {
-          node: process.execPath, repo, wardenHome: wardenHome(), home: homedir(),
+          node: stableNodePath(), repo, wardenHome: wardenHome(), home: homedir(),
           pathEnv: process.env.PATH ?? "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
         };
         const runner = (command: string, args: string[]) => spawnSync(command, args, { stdio: "ignore" });
@@ -1158,7 +1166,7 @@ export async function runCli(argv: string[], io: IO = { out: console.log, err: c
             if (!Number.isSafeInteger(recent) || recent < 0 || recent > 1000) throw new Error("--recent must be an integer from 0 to 1000.");
             const s = store.status();
             const state = memoryServiceState(homedir(), process.getuid!(), (c, a) => spawnSync(c, a, { encoding: "utf8" }));
-            const drift = nodeDrift(homedir(), process.execPath);
+            const drift = nodeDrift(homedir(), stableNodePath());
             io.out([`service: ${MEMORY_LABEL} ${state}`, ...(drift ? [`warning: ${drift}`] : []), `machine: ${machine.label} (${machine.id})`, `files: ${s.files} (deleted: ${s.deleted})`,
               `versions: ${s.versions} (tombstones: ${s.tombstones})`, `redactions: ${s.redactions}`, `last capture: ${s.last_capture ?? "-"}`,
               ...s.by_source.map((b) => `  ${b.tool}/${b.kind}: ${b.files}`)].join("\n"));
@@ -1378,11 +1386,11 @@ export async function runCli(argv: string[], io: IO = { out: console.log, err: c
         }
       }
       case "trust": {
-        // the owner sets trust in config.yaml only. unset is trusted. warden trust revoke turns it off at once.
+        // the owner sets trust in config.yaml, the web app or warden trust set. Strict by default. A revoke works at once; auto-accept needs a restart.
         if (sub === undefined) {
           const config = loadConfig();
           for (const line of trustLines(config)) io.out(line);
-          io.out("Trust is on by default. To require check --accept, set granola.trusted, notion.trusted or email.google.trusted to false in config.yaml. To revoke trust at once, run warden trust revoke <upstream>. To grant it again, remove the false key or set it to true, then restart Warden.");
+          io.out("Tool changes are strict by default: a changed tool blocks until check --accept. Use warden trust set <granola|notion|gmail|all> <auto|strict|default>, the Connections page of the web app, or tool_changes.auto_accept and <connector>.trusted in config.yaml. Strict works at once. Auto-accept works after warden restart.");
           return 0;
         }
         if (sub === "log") {
@@ -1400,6 +1408,22 @@ export async function runCli(argv: string[], io: IO = { out: console.log, err: c
           }
           return 0;
         }
+        if (sub === "set") {
+          const [target, mode] = rest;
+          if (rest.length !== 2 || !target || !mode || !isToolChangeTarget(target) || !isToolChangeMode(mode)) {
+            throw new Error("Usage: warden trust set <granola|notion|gmail|all> <auto|strict|default>");
+          }
+          const { app } = openManaged();
+          app.trust.state();
+          const file = join(wardenHome(), "config.yaml");
+          const next = setToolChangeMode(parseDocument(readFileSync(file, "utf8")), target, mode);
+          parseConfig(next);
+          privateWrite(file, next);
+          app.trust.state("cli");
+          for (const line of trustLines(loadConfig())) io.out(line);
+          io.out("Strict works at once. Auto-accept works after warden restart.");
+          return 0;
+        }
         if (sub === "revoke") {
           // revoke only. A grant stays a deliberate edit of config.yaml.
           const upstream = rest[0] as TrustedUpstream | undefined;
@@ -1413,6 +1437,18 @@ export async function runCli(argv: string[], io: IO = { out: console.log, err: c
           return 0;
         }
         break;
+      }
+      case "migrate": {
+        const { values, positionals } = parseArgs({ args: argv.slice(1), allowPositionals: true, options: { from: { type: "string" } } });
+        if (!values.from || positionals.length) throw new Error("Use warden migrate --from <old WARDEN_HOME>.");
+        const result = await migrateHome(values.from, wardenHome());
+        if (result.moved) io.out(`The files of the new install moved to ${result.moved}.`);
+        io.out(`Copied ${result.copied.length} item(s) and the database from ${values.from} to ${wardenHome()}.`);
+        io.out(`Agents: ${result.agents}. Rules: ${result.rules}. Audit entries: ${result.auditEntries}.`);
+        if (result.keptAutoAccept.length) io.out(`Kept auto-accept of tool changes for ${result.keptAutoAccept.join(", ")}, as in the old install (config.yaml).`);
+        io.out(result.chainOk ? "ok: the audit chain is intact" : `BROKEN at entry ${result.brokenAt}`);
+        io.out("Next: run npm run setup (or warden setup) to install the services for this folder.");
+        return result.chainOk ? 0 : 2;
       }
       case "audit": {
         const { app } = openManaged();

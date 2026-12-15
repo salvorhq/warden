@@ -69,7 +69,7 @@ export interface TrustChange {
   upstream: ToolChange["upstream"];
   trusted: boolean;
   /** config: Warden saw the change in config.yaml. cli: warden trust revoke. */
-  by: "config" | "cli";
+  by: "config" | "cli" | "web";
 }
 
 export interface ToolChange {

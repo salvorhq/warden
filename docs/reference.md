@@ -45,7 +45,22 @@ If another program owns `warden`, setup stops.
 Use `--replace-command` to preserve that program as `warden-map` and install this command.
 If the `warden` command already runs another Warden checkout, setup also stops. Use `--bin-dir` for a second install, or `--replace-command` to point the command at this checkout.
 
-Setup writes the full path of the current Node.js binary into the command and the launchd services. After you upgrade or switch Node.js, run `npm run setup` again.
+Setup writes the path of the current Node.js binary into the command and the launchd services. For Homebrew it writes the stable link (for example `/opt/homebrew/opt/node/bin/node`), not the versioned Cellar folder, so `brew upgrade` does not break the services. After you switch to another Node.js, run `npm run setup` again.
+
+### Move from an older install
+
+`warden migrate` copies the data of an older install into the current `WARDEN_HOME`: the config, connections and their credentials, agent tokens, rules, pending approvals, the audit log (with its hash chain), memory, the WhatsApp reader and its identity.
+Agents keep their tokens, and the web app keeps its token and sessions.
+
+1. Stop the old services: `warden stop` and, if you run them, the web app and the memory watcher.
+2. Move the old folder aside, for example `mv ~/.config/warden ~/.config/warden-old`, or keep it where it is and use a new `WARDEN_HOME`.
+3. In the new checkout, run `npm ci && npm run build`, then `node dist/cli.js migrate --from ~/.config/warden-old`.
+4. Run `npm run setup`. It finds the copied config and tokens and installs the services.
+
+Migrate reads the old folder and never changes it. It copies the database with the SQLite backup API and checks the audit chain afterwards.
+Files that a fresh install already made in the target move to `pre-migrate-<time>/` inside it, so nothing is lost.
+It does not copy logs, sockets or temporary files. An absolute path into the old folder in `config.yaml`, `funnel.json` or `whatsapp-reader.json` is rewritten to the new folder.
+Re-run `warden memory install` and `warden check-reboot arm` afterwards if you use them.
 
 ### Run a second install
 
@@ -159,6 +174,7 @@ The token is secret. Do not paste it into chat or logs. Clear the terminal scrol
 
 For a reboot check, run `warden check-reboot arm` before the reboot.
 After login, run `warden check-reboot status`.
+With a public endpoint and `"legacyToken": false` in `funnel.json`, the check calls the endpoint as one of your agents. Name it in `funnel.json`, for example `"checkAgent": "my-agent"`; the check reads that agent's token from `tokens/` and never prints it.
 The check requires a changed boot ID, unchanged tokens, an intact audit, active services, and successful public authentication.
 Re-arm the check after any intentional token change.
 
@@ -620,6 +636,7 @@ Run `warden` with no command to see the same list. The groups and the commands i
 | `check-reboot arm` / `verify` / `status` | Verify service recovery after a new boot. |
 | `help` | Show the command list. |
 | `init --name <name> [--alias <alias>]... [--no-tailscale] [--port 7410]` | Create the config and the database. |
+| `migrate --from <old WARDEN_HOME>` | Copy the data of an older install into this one. |
 | `restart [--reader]` | Restart the services. `--reader` restarts the WhatsApp reader too. |
 | `serve` | Run in the foreground. |
 | `setup [--name <name>] [--port 7410] [--funnel-port 10000]` | Build Warden and install the launchd services. `setup --help` shows all options. |
@@ -632,6 +649,7 @@ Run `warden` with no command to see the same list. The groups and the commands i
 | `trust` | Show which upstreams accept tool changes automatically. |
 | `trust log [n]` | Show the tool changes that Warden accepted automatically. |
 | `trust revoke <granola\|notion\|gmail>` | Stop the automatic accepts for an upstream at once. |
+| `trust set <granola\|notion\|gmail\|all> <auto\|strict\|default>` | Choose how a connector, or all of them, handles tool changes. |
 
 **Vault**
 
@@ -695,6 +713,18 @@ The app binds `127.0.0.1` and the Tailscale IPv4 address on port 7420.
 If Tailscale is down, it binds `127.0.0.1` only.
 Use `--host` to give the addresses. Use `--port` for another port.
 The app refuses `0.0.0.0`, `::`, and every address that is not `127.0.0.1` or a Tailscale IPv4 address.
+
+To start the web app at login, set `web.service: true` in `config.yaml` and run `npm run setup`. Setup installs the `dev.warden.web` service. The `web:` keys are also the defaults of `warden web`:
+
+```yaml
+web:
+  service: true
+  hosts: ["127.0.0.1"]                                   # unset: 127.0.0.1 and the Tailscale address
+  public_origins: ["https://<your-mac>.<tailnet>.ts.net:7443"]   # served by tailscale serve
+  port: 7420
+```
+
+For HTTPS on the tailnet, run `tailscale serve --bg --https=7443 http://127.0.0.1:7420` and list that origin in `public_origins`.
 
 The first start saves an access token in `~/.config/warden/web-token` with mode 0600.
 Show the token with `warden web token`. Paste it on the login page.
@@ -929,27 +959,33 @@ The approval prompt shows the title, the parent page, the workspace and the size
 Warden caches page facts for 3 minutes and limits each agent to 60 Notion calls a minute.
 Change the limits under `notion:` in `config.yaml`.
 
-## Trusted upstreams
+## Tool changes (trusted upstreams)
 
 Granola, Notion and Gmail can change the schema of a tool.
-By default, Warden trusts these upstreams and accepts the change itself.
+Warden pins each connector's tools. By default a changed tool blocks that connector until you accept it with `warden <connector> check --accept` (strict pinning).
 
-To require a manual accept for an upstream, set its key to `false` in `config.yaml` (strict pinning):
+You can let Warden accept changes on its own, for all connectors or for one:
+
+- In the web app: the Connections page has a setting for all connectors and one for each connector (Use the default, Auto-accept, Strict).
+- On the command line: `warden trust set <granola|notion|gmail|all> <auto|strict|default>`.
+- In `config.yaml`:
 
 ```yaml
-granola: { trusted: false }
-notion: { trusted: false }
-email: { google: { trusted: false } }   # the Gmail MCP path
+tool_changes: { auto_accept: false }   # the default for every connector
+granola: { trusted: true }             # this connector auto-accepts
+notion: { trusted: false }             # this connector stays strict
+email: { google: { trusted: true } }   # the Gmail MCP path
 ```
 
-With `false`, a changed tool blocks that upstream until you run `check --accept`.
-A key that is not set is `true`.
+A connector's own `trusted` key wins. Without it, the connector follows `tool_changes.auto_accept`, which is `false` unless you set it.
+Strict works at once, also in a running Warden. Auto-accept works after `warden restart`: a running Warden can lower trust but never raise it.
+`warden trust revoke <upstream>` is the same as `warden trust set <upstream> strict`.
 
-Trust applies only to the publisher's own server:
+Auto-accept applies only to the publisher's own server:
 `https://mcp.granola.ai`, `https://mcp.notion.com` and `https://gmailmcp.googleapis.com`.
 If you point `mcp_url` or `gmail_mcp` to another server, strict pinning applies.
 
-When a trusted upstream changes an allowlisted tool, Warden does these steps:
+When a connector that auto-accepts changes an allowlisted tool, Warden does these steps:
 
 1. It writes one audit entry with status `tool_change_auto_accepted`. The entry holds the tool names and schema hashes. It holds no descriptions and no data.
 2. It pins the new tools, as `check --accept` does.
@@ -957,22 +993,17 @@ When a trusted upstream changes an allowlisted tool, Warden does these steps:
 
 If Warden cannot write the audit entry, it does not accept the change. The old pin stays, and the call blocks.
 
-These rules do not change on a trusted upstream:
+These rules do not change with auto-accept:
 
-- A missing allowlisted tool blocks the upstream.
+- A missing allowlisted tool blocks the connector (for Granola, only the Warden tools that need it).
 - A new tool outside the allowlist stays hidden. Warden does not offer it and does not call it.
 
 A manual accept (`warden granola check --accept`, `warden notion check --accept`, `warden gmail check <id> --accept`) also writes one audit entry, with status `tool_change_manual_accepted`.
-It holds the same tool names and schema hashes. If Warden cannot write it, the old pin stays.
 
-Run `warden trust` to see the trust state.
-Run `warden trust log` to see the changes that Warden accepted.
-The Connections page of the web app shows the same facts.
-You set trust only in `config.yaml`.
-Run `warden trust revoke <upstream>` to revoke trust. The command writes `trusted: false` to `config.yaml`. A running Warden stops the automatic accepts at its next check. No restart is necessary.
-To grant trust again, remove the `false` key or set it to `true`. Then restart Warden.
-The audit log records each grant and each revoke. The first start with the default trust writes one `trust_granted` entry for each upstream.
-If a Gmail account was blocked before trust was on, run `warden gmail check <id> --accept` once.
+Run `warden trust` to see the state and `warden trust log` to see the changes that Warden accepted.
+The audit log records each change of the setting, with who made it (config, cli or web).
+
+Installs from before this setting auto-accepted every connector without a key. `warden migrate` keeps that behaviour: it writes `trusted: true` for each connector that auto-accepted in the old install.
 
 ## Google Calendar
 

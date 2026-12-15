@@ -4,9 +4,10 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { dbPath, loadConfig, wardenHome } from "../dist/config.js";
+import { dbPath, loadConfig, serviceLabel, wardenHome } from "../dist/config.js";
+import { stableNodePath } from "../dist/node-path.js";
 import { openDb } from "../dist/db.js";
-import { recoveryBaseline, verifyRecovery } from "../dist/recovery.js";
+import { publicCheckArgs, recoveryBaseline, verifyRecovery } from "../dist/recovery.js";
 import { privateWrite } from "../dist/token-files.js";
 
 const home = wardenHome();
@@ -29,7 +30,7 @@ try {
       if (command === "arm") {
         const baseline = recoveryBaseline(db, home, currentBoot);
         write(statePath, baseline);
-        const label = "dev.warden.reboot-check";
+        const label = serviceLabel("reboot-check");
         const path = join(homedir(), "Library", "LaunchAgents", `${label}.plist`);
         const xml = value => value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
         // Do not chmod the shared LaunchAgents directory through privateWrite.
@@ -39,7 +40,7 @@ try {
         if (!existsSync(log)) privateWrite(log, "");
         writeFileSync(path, `<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>
 <key>Label</key><string>${label}</string>
-<key>ProgramArguments</key><array><string>${xml(process.execPath)}</string><string>${xml(script)}</string><string>verify</string></array>
+<key>ProgramArguments</key><array><string>${xml(stableNodePath())}</string><string>${xml(script)}</string><string>verify</string></array>
 <key>EnvironmentVariables</key><dict><key>WARDEN_HOME</key><string>${xml(home)}</string></dict>
 <key>RunAtLoad</key><true/><key>StartInterval</key><integer>60</integer><key>Umask</key><integer>63</integer>
 <key>StandardOutPath</key><string>${xml(log)}</string><key>StandardErrorPath</key><string>${xml(log)}</string>
@@ -61,11 +62,13 @@ try {
         if (old?.status === "passed" && old.boot === currentBoot) process.exit(0);
         const verified = verifyRecovery(baseline, db, home, currentBoot);
         if (!verified.reboot) process.exit(0);
-        const services = ["dev.warden.server", "dev.warden.proxy"].every(label => {
+        const services = [serviceLabel("server"), serviceLabel("proxy")].every(label => {
           const state = spawnSync("launchctl", ["print", `gui/${process.getuid()}/${label}`], { encoding: "utf8" });
           return state.status === 0 && /state = running/.test(state.stdout);
         });
-        const check = spawnSync(process.execPath, [join(repo, "scripts", "check-funnel.mjs")], {
+        // after the shared token is retired, check the public path with the token of funnel.json "checkAgent".
+        const funnel = JSON.parse(readFileSync(join(home, "funnel.json"), "utf8"));
+        const check = spawnSync(process.execPath, [join(repo, "scripts", "check-funnel.mjs"), ...publicCheckArgs(funnel)], {
           encoding: "utf8", timeout: 120000, env: { ...process.env, WARDEN_HOME: home },
         });
         report({ status: verified.tokens && verified.audit && services && check.status === 0 ? "passed" : "failed",

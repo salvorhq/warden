@@ -1,0 +1,128 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { request as httpRequest } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { DRIVE, DRIVE_READONLY, GMAIL_READONLY } from "../src/google/oauth.js";
+import { ensureWebToken } from "../src/web/auth.js";
+import { startWeb } from "../src/web/server.js";
+import { FakeApprover, makeApp } from "./helpers.js";
+import { FakeDriveApi } from "./helpers/fake-drive.js";
+
+/** the owner allows Drive folders and the Full Drive access option in the web app. Fictional data only. */
+const ALL = `${GMAIL_READONLY} ${DRIVE_READONLY} ${DRIVE}`;
+const P = { purpose: "Prepare the owner's budget review" };
+
+let dir: string; let tokenPath: string; let token: string;
+let web: Awaited<ReturnType<typeof startWeb>> | undefined;
+beforeEach(() => { dir = mkdtempSync(join(tmpdir(), "warden-web-access-")); tokenPath = join(dir, "web-token"); token = ensureWebToken(tokenPath).token; });
+afterEach(async () => { await web?.close(); web = undefined; rmSync(dir, { recursive: true, force: true }); });
+
+function send(method: string, path: string, opts: { cookie?: string; form?: Record<string, string> } = {}) {
+  const body = opts.form ? new URLSearchParams(opts.form).toString() : undefined;
+  return new Promise<{ status: number; headers: Record<string, unknown>; body: string }>((resolve, reject) => {
+    const req = httpRequest({ host: "127.0.0.1", port: web!.port, method, path, headers: { Host: `127.0.0.1:${web!.port}`,
+      ...(opts.cookie ? { Cookie: opts.cookie } : {}),
+      ...(body !== undefined ? { "Content-Type": "application/x-www-form-urlencoded", "Content-Length": String(Buffer.byteLength(body)), Origin: `http://127.0.0.1:${web!.port}` } : {}) } }, (res) => {
+      const chunks: Buffer[] = [];
+      res.on("data", (c: Buffer) => chunks.push(c));
+      res.on("end", () => resolve({ status: res.statusCode!, headers: res.headers, body: Buffer.concat(chunks).toString("utf8") }));
+    });
+    req.on("error", reject);
+    if (body !== undefined) req.write(body);
+    req.end();
+  });
+}
+const cookieOf = (r: { headers: Record<string, unknown> }, name: string) => ((r.headers["set-cookie"] as string[] | undefined) ?? []).find((c) => c.startsWith(`${name}=`))?.split(";")[0];
+const csrfOf = (html: string) => /name="csrf" value="([^"]+)"/.exec(html)![1]!;
+
+async function start() {
+  const api = new FakeDriveApi();
+  const app = makeApp({}, undefined, { driveApiFor: () => api });
+  app.emailAccounts.add("work", "alex@work.example", "api");
+  app.emailAccounts.setStatus("work", "ok");
+  app.googleTokens.save("work", { access_token: "at-fictional", refresh_token: "rt-fictional", expires_at: Date.now() + 86_400_000, scope: ALL });
+  const agent = app.agents.add("claude-code").agent;
+  web = await startWeb(app, { hosts: ["127.0.0.1"], port: 0, tokenPath });
+  const form = await send("GET", "/login");
+  const done = await send("POST", "/login", { cookie: cookieOf(form, "warden_login")!, form: { csrf: csrfOf(form.body), token } });
+  const cookie = cookieOf(done, "warden_session")!;
+  const csrf = csrfOf((await send("GET", "/rules", { cookie })).body);
+  const post = (path: string, fields: Record<string, string>) => send("POST", path, { cookie, form: { csrf, ...fields } });
+  const read = (file: string) => app.drive.readFile({ agent: app.agents.get(agent.id)!, approver: new FakeApprover("elicitation") }, { file, ...P });
+  return { app, api, cookie, csrf, post, read, page: () => send("GET", "/rules", { cookie }) };
+}
+
+describe("Google Drive access on the Rules page", () => {
+  it("starts closed: no folder is allowed and Full Drive access is off", async () => {
+    const s = await start();
+    const page = (await s.page()).body;
+    expect(page).toContain("Google Drive access");
+    expect(page).toContain("Agents have no access to your Google Drive until you allow a folder here.");
+    expect(page).toContain("No folder is allowed. No agent can use your Google Drive.");
+    expect(page).toContain("Full Drive access");
+    expect(page).toMatch(/Full Drive access <span class="tag ok">Off<\/span>/);
+    expect(page).toContain("It is off by default.");
+    expect(page).toContain("Turn on full Drive access");
+    expect(s.app.rules.list()).toEqual([]);
+    expect((await s.read("docBudget")).content).toBeNull();
+  });
+
+  it("allows a folder by name: the rule is an allow for any kind of request, and the agent then reads inside it", async () => {
+    const s = await start();
+    const done = await s.post("/drive/access/folder", { agent: "claude-code", folder: "Finance" });
+    expect(done.status).toBe(303);
+    expect(s.app.rules.list().map((r) => [r.agent, r.resource, r.operation, r.decision, r.source])).toEqual([["claude-code", "gdrive:folder:fldFinance", "*", "allow", "owner"]]);
+    const page = (await s.page()).body;
+    expect(page).toContain("Claude Code can use the Drive folder “Finance”, and the folders inside it.");
+    expect(page).not.toContain("No folder is allowed.");
+    expect((await s.read("docBudget")).content?.text).toContain("Budget 2026");
+    expect((await s.read("txtNotes")).content).toBeNull();
+    expect(s.app.audit.tail(5).some((t) => t.entry.tool === "rule_change")).toBe(true);
+  });
+
+  it("refuses an unknown folder, a file link and a missing agent name without saving a rule", async () => {
+    const s = await start();
+    const unknown = await s.post("/drive/access/folder", { agent: "claude-code", folder: "Nothing here" });
+    expect(unknown.status).toBe(400);
+    expect(unknown.body).toContain("No Drive folder has this name.");
+    expect((await s.post("/drive/access/folder", { agent: "claude-code", folder: "https://docs.google.com/document/d/docBudget/edit" })).status).toBe(400);
+    expect((await s.post("/drive/access/folder", { agent: "bad agent!", folder: "Finance" })).status).toBe(400);
+    expect(s.app.rules.list()).toEqual([]);
+  });
+
+  it("removes an allowed folder with the delete button, and the agent loses access at once", async () => {
+    const s = await start();
+    await s.post("/drive/access/folder", { agent: "*", folder: "Finance" });
+    expect((await s.read("docBudget")).content).not.toBeNull();
+    const id = s.app.rules.list()[0]!.id;
+    expect((await s.post(`/rules/${id}/delete`, {})).status).toBe(303);
+    expect((await s.read("docBudget")).content).toBeNull();
+  });
+
+  it("Full Drive access is an opt-in: on makes one allow rule for all of Drive, off removes it", async () => {
+    const s = await start();
+    expect((await s.read("txtNotes")).content).toBeNull();
+    expect((await s.post("/drive/access/full", { agent: "claude-code" })).status).toBe(303);
+    expect(s.app.rules.list().map((r) => [r.agent, r.resource, r.operation, r.decision])).toEqual([["claude-code", "gdrive:*", "*", "allow"]]);
+    const page = (await s.page()).body;
+    expect(page).toMatch(/Full Drive access <span class="tag deny">On<\/span>/);
+    expect(page).toContain("Full Drive access is on for claude code.");
+    expect((await s.read("txtNotes")).content).not.toBeNull();
+    // A second click is not a second rule.
+    expect((await s.post("/drive/access/full", { agent: "claude-code" })).status).toBe(400);
+    const id = s.app.rules.list()[0]!.id;
+    await s.post(`/rules/${id}/delete`, {});
+    expect(s.app.rules.list()).toEqual([]);
+    expect((await s.read("txtNotes")).content).toBeNull();
+  });
+
+  it("needs the login and the form token", async () => {
+    const s = await start();
+    const anonymous = await send("POST", "/drive/access/full", { form: { agent: "*" } });
+    expect(anonymous.headers.location).toMatch(/\/login/);
+    const noToken = await send("POST", "/drive/access/full", { cookie: s.cookie, form: { agent: "*" } });
+    expect(noToken.headers.location ?? "").not.toMatch(/ok=drive-full/);
+    expect(s.app.rules.list()).toEqual([]);
+  });
+});

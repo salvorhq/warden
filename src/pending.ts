@@ -1,0 +1,203 @@
+import type Database from "better-sqlite3";
+import { randomBytes } from "node:crypto";
+import { isV2Operation, requestItemOf, type StoredOperation } from "./messages/types.js";
+import { isGranolaOperation, type GranolaOperation } from "./granola/types.js";
+import { isNotionOperation, type NotionOperation } from "./notion/types.js";
+import type { ApprovalMode } from "./agents.js";
+import type { AuditLog } from "./audit.js";
+import type { ApprovalItem, ItemAnswer } from "./types.js";
+
+/** "approved_always" stays valid for old rows. No code writes it. */
+export type ItemState = "pending" | "approved_once" | "approved_always" | "denied" | "expired" | "delivered";
+
+export interface PendingItemRow {
+  resource: string;
+  description: string;
+  reason: string;
+  state: ItemState;
+  /** Legacy message requests retain the request-time count. V2 query and vault items use null. */
+  count: number | null;
+}
+
+export interface PendingRequest {
+  id: string;
+  agent: string;
+  approval_mode: ApprovalMode;
+  question: string | null;
+  purpose: string;
+  task_id: string | null;
+  created_at: string;
+  expires_at: string;
+  /** A message request stores its operation (spec §9.1). Vault requests store null. */
+  operation: StoredOperation | null;
+  /** a Granola request stores its operation here. Message flows never see it. */
+  granola: GranolaOperation | null;
+  /** a Notion request stores its operation here, with the exact call. */
+  notion: NotionOperation | null;
+  items: PendingItemRow[];
+}
+
+function splitOperation(json: string | null): { operation: StoredOperation | null; granola: GranolaOperation | null; notion: NotionOperation | null } {
+  if (!json) return { operation: null, granola: null, notion: null };
+  const value = JSON.parse(json) as StoredOperation | GranolaOperation | NotionOperation;
+  if (isGranolaOperation(value)) return { operation: null, granola: value, notion: null };
+  if (isNotionOperation(value)) return { operation: null, granola: null, notion: value };
+  return { operation: value, granola: null, notion: null };
+}
+
+/** what a request is now, for the web pages. Read only: it never applies expiry. */
+export type RequestWaitState = "waiting" | "expired" | "settled";
+
+const OPEN_STATES = ["pending", "approved_once", "approved_always"] as const;
+
+const STATE_FOR: Record<ItemAnswer, ItemState> = {
+  allow_once: "approved_once",
+  deny: "denied",
+};
+
+export class PendingStore {
+  constructor(
+    private readonly db: Database.Database,
+    private readonly now: () => Date = () => new Date(),
+    /** when set, each expiry that this store applies writes one audit entry in the same transaction. */
+    private readonly audit: Pick<AuditLog, "append"> | null = null,
+  ) {}
+
+  create(
+    input: {
+      approvalMode?: ApprovalMode; agent: string; question: string | null; purpose: string; taskId: string | null;
+      items: ApprovalItem[]; operation?: StoredOperation | null; granola?: GranolaOperation | null; notion?: NotionOperation | null;
+    },
+    ttlHours: number,
+  ): PendingRequest {
+    if (!Number.isFinite(ttlHours) || ttlHours <= 0) throw new Error("The approval TTL must be positive");
+    if (input.approvalMode && !["client", "owner", "native"].includes(input.approvalMode)) throw new Error("Invalid approval mode");
+    if (input.operation && isV2Operation(input.operation) &&
+      (input.items.length !== 1 || input.items[0]?.uri !== requestItemOf(input.operation) || input.items[0].count !== undefined)) {
+      throw new Error("A query approval needs one generic item without a count.");
+    }
+    const id = `req_${randomBytes(9).toString("base64url")}`;
+    const created = this.now();
+    const expires = new Date(created.getTime() + ttlHours * 3_600_000);
+    this.db.transaction(() => {
+      this.db
+        .prepare("INSERT INTO pending_requests (id, agent, approval_mode, native_approval, question, purpose, task_id, created_at, expires_at, operation) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+        .run(id, input.agent, input.approvalMode === "owner" ? "owner" : "client", input.approvalMode === "native" ? 1 : 0,
+          input.question, input.purpose, input.taskId, created.toISOString(), expires.toISOString(),
+          input.operation || input.granola || input.notion ? JSON.stringify(input.operation ?? input.granola ?? input.notion) : null);
+      const stmt = this.db.prepare(
+        "INSERT INTO pending_items (request_id, resource, description, reason, state, count) VALUES (?, ?, ?, ?, 'pending', ?)",
+      );
+      for (const item of input.items) stmt.run(id, item.uri, item.description, item.reason, item.count ?? null);
+    })();
+    return this.get(id)!;
+  }
+
+  listOwner(): PendingRequest[] {
+    const rows = this.db.prepare("SELECT id FROM pending_requests WHERE approval_mode = 'owner' ORDER BY created_at, id").all() as Array<{ id: string }>;
+    return rows.map(({ id }) => this.get(id)!).filter((r) => r.items.some((i) => i.state === "pending"));
+  }
+
+  /** Applies expiry before it returns the request. */
+  get(id: string): PendingRequest | undefined {
+    const req = this.db.prepare("SELECT * FROM pending_requests WHERE id = ?").get(id) as
+      | (Omit<PendingRequest, "items" | "operation" | "granola" | "notion" | "approval_mode"> & { approval_mode: "client" | "owner"; native_approval: number; operation: string | null })
+      | undefined;
+    if (!req) return undefined;
+    if (this.now().toISOString() >= req.expires_at) this.expire(req);
+    const items = this.db
+      .prepare("SELECT resource, description, reason, state, count FROM pending_items WHERE request_id = ? ORDER BY rowid")
+      .all(id) as PendingItemRow[];
+    const { native_approval, ...stored } = req;
+    return { ...stored, approval_mode: stored.approval_mode === "client" && native_approval === 1 ? "native" : stored.approval_mode,
+      ...splitOperation(stored.operation), items };
+  }
+
+  /**
+   * expire the open items, and write one "request_expired" audit entry for them. The update and the entry share one
+   * transaction: when the audit append fails, the expiry rolls back and the error goes up (fail closed). Only the call that
+   * changes the items writes the entry, so an expiry is written once.
+   * ts is the write time. expired_at holds the time the request expired.
+   */
+  private expire(req: { id: string; agent: string; purpose: string; task_id: string | null; expires_at: string }): void {
+    this.db.transaction(() => {
+      const open = this.db
+        .prepare(`SELECT resource FROM pending_items WHERE request_id = ? AND state IN (${OPEN_STATES.map(() => "?").join(",")}) ORDER BY rowid`)
+        .all(req.id, ...OPEN_STATES) as Array<{ resource: string }>;
+      if (!open.length) return;
+      this.db.prepare("UPDATE pending_items SET state = 'expired' WHERE request_id = ? AND state IN ('pending','approved_once','approved_always')").run(req.id);
+      this.audit?.append({
+        ts: this.now().toISOString(), agent: req.agent, tool: "request_expired", question: null, purpose: req.purpose, task_id: req.task_id,
+        jev: null, approval_path: "none", weak: false, status: "expired", request_id: req.id, expired_at: req.expires_at,
+        note: `Expired at ${req.expires_at}`,
+        items: open.map(({ resource }) => ({ resource, rule: "approval expiry", decision: "ask" as const, outcome: "expired" })),
+      });
+    }).immediate();
+  }
+
+  /**
+   * the state of a request, read only. "waiting": an item still waits and the request has not expired.
+   * "expired": the request expired with an item open, or an item expired. "settled": every item has an answer.
+   * undefined: no such request. It never changes a row and never writes to the audit log.
+   */
+  waitState(id: string, at: Date = this.now()): RequestWaitState | undefined {
+    const req = this.db.prepare("SELECT expires_at FROM pending_requests WHERE id = ?").get(id) as { expires_at: string } | undefined;
+    if (!req) return undefined;
+    const states = (this.db.prepare("SELECT state FROM pending_items WHERE request_id = ?").all(id) as Array<{ state: ItemState }>).map((r) => r.state);
+    const due = at.toISOString() >= req.expires_at;
+    if (states.includes("pending") && !due) return "waiting";
+    if (states.includes("expired") || (due && states.some((s) => (OPEN_STATES as readonly string[]).includes(s)))) return "expired";
+    return "settled";
+  }
+
+  /** First answer wins: only items still 'pending' change. Returns the URIs that changed. */
+  answer(id: string, answers: Record<string, ItemAnswer>): string[] {
+    const stmt = this.db.prepare(
+      "UPDATE pending_items SET state = ? WHERE request_id = ? AND resource = ? AND state = 'pending'",
+    );
+    return this.db.transaction(() => {
+      const request = this.get(id);
+      if (!request) return [];
+      const changed: string[] = [];
+      for (const [uri, answer] of Object.entries(answers)) {
+        if (!Object.hasOwn(STATE_FOR, answer)) throw new Error("Invalid approval answer");
+        if (stmt.run(STATE_FOR[answer], id, uri).changes > 0) changed.push(uri);
+      }
+      return changed;
+    }).immediate();
+  }
+
+  claimDelivery(id: string, uris: string[]): string[] {
+    const stmt = this.db.prepare(
+      "UPDATE pending_items SET state = 'delivered' WHERE request_id = ? AND resource = ? AND state IN ('approved_once','approved_always')",
+    );
+    return this.db.transaction(() => {
+      if (!this.get(id)) return [];
+      const claimed: string[] = [];
+      for (const uri of uris) if (stmt.run(id, uri).changes === 1) claimed.push(uri);
+      return claimed;
+    }).immediate();
+  }
+
+  /** give back a claim when the call never reached the upstream server (a 429, or a blocked tool). */
+  unclaim(id: string, uris: string[]): string[] {
+    const stmt = this.db.prepare("UPDATE pending_items SET state = 'approved_once' WHERE request_id = ? AND resource = ? AND state = 'delivered'");
+    return this.db.transaction(() => {
+      if (!this.get(id)) return [];
+      return uris.filter((uri) => stmt.run(id, uri).changes === 1);
+    }).immediate();
+  }
+
+  /** A current deny rule defeats pending and approved items. */
+  deny(id: string, uris: string[]): string[] {
+    const stmt = this.db.prepare(
+      "UPDATE pending_items SET state = 'denied' WHERE request_id = ? AND resource = ? AND state IN ('pending','approved_once','approved_always')",
+    );
+    return this.db.transaction(() => {
+      if (!this.get(id)) return [];
+      const denied: string[] = [];
+      for (const uri of uris) if (stmt.run(id, uri).changes === 1) denied.push(uri);
+      return denied;
+    }).immediate();
+  }
+}

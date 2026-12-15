@@ -1,0 +1,116 @@
+import { appendFileSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import type Database from "better-sqlite3";
+import { afterEach } from "vitest";
+import { buildApp, type App, type AppOptions } from "../src/app.js";
+import { buildCatalog } from "../src/catalog.js";
+import { parseConfig, type Config } from "../src/config.js";
+import { openDb } from "../src/db.js";
+import { VaultSource } from "../src/vault.js";
+import { WhatsAppSource, socketTransport } from "../src/messages/whatsapp.js";
+import { buildWhatsAppFixture } from "./fixtures/whatsapp.js";
+import { startTestReader } from "./helpers/reader.js";
+import {
+  ResolverUnavailableError, type ApprovalPrompt, type ApprovalResult, type Approver,
+  type Resolver, type ResourceMeta, type ResourceScore,
+} from "../src/types.js";
+
+export const FICTIONAL: Record<string, unknown> = {
+  person_full_name: "Alex Example",
+  person_dob: "1980-02-29",
+  person_passport_number: "X1234567, expires 2030-01-01",
+  home_address: "1 Sample Street, Testville",
+  family_children_names: ["Sam Example", "Kim Example"],
+  health_allergies: ["peanuts"],
+  health_dietary_needs: "No pork",
+  finance_iban: "XX00 0000 0000 0000 0000 00",
+  pref_wines: ["Example Red 2015", "Example White 2020"],
+  pref_cuisines: ["Japanese", "Portuguese"],
+};
+
+const databases: Database.Database[] = [];
+afterEach(() => {
+  for (const db of databases.splice(0)) if (db.open) db.close();
+});
+
+export function tempDb(): Database.Database {
+  const db = openDb(":memory:");
+  databases.push(db);
+  return db;
+}
+
+export function seededVault(db: Database.Database): VaultSource {
+  const vault = new VaultSource(db);
+  vault.seed(buildCatalog("Alex"));
+  for (const [key, value] of Object.entries(FICTIONAL)) vault.set(key, value);
+  return vault;
+}
+
+export function testConfig(extra = ""): Config {
+  // GAIA memory is off by default. Most tests cover it, so the test config turns it on. test/memory-off.test.ts covers the default.
+  const config = parseConfig(`bind: ["127.0.0.1"]\nsubject: { name: "Alex", aliases: ["Alexander Example"] }\n${extra}`);
+  config.memory.enabled = true;
+  return config;
+}
+
+/** turns GAIA memory on in the config.yaml that "warden init" wrote in the temp WARDEN_HOME. */
+export function enableMemoryInConfig(): void {
+  const path = join(process.env.WARDEN_HOME!, "config.yaml");
+  if (!/^memory:/m.test(readFileSync(path, "utf8"))) appendFileSync(path, "\nmemory:\n  enabled: true\n");
+}
+
+export class StubResolver implements Resolver {
+  calls = 0;
+  fail = false;
+  lastInput: { question: string; purpose: string } | null = null;
+  lastCatalog: ResourceMeta[] = [];
+  purposeFit: number | null = 0.9;
+  purposeCalls: Array<{ need: string; purpose: string }> = [];
+  constructor(public table: Record<string, { relevance: number | null; purposeFit: number | null }> = {}) {}
+  async score(input: { question: string; purpose: string }, catalog: ResourceMeta[]): Promise<ResourceScore[]> {
+    this.calls++;
+    this.lastInput = input;
+    this.lastCatalog = catalog;
+    if (this.fail) throw new ResolverUnavailableError("stub down");
+    return catalog.map((m) => ({
+      resource: m.uri,
+      relevance: this.table[m.uri] ? this.table[m.uri]!.relevance : 0,
+      purposeFit: this.table[m.uri] ? this.table[m.uri]!.purposeFit : 0,
+      model: "stub-model",
+    }));
+  }
+  async checkPurpose(input: { need: string; purpose: string }): Promise<{ fit: number | null; model: string }> {
+    this.purposeCalls.push(input);
+    if (this.fail) throw new ResolverUnavailableError("stub down");
+    return { fit: this.purposeFit, model: "stub-model" };
+  }
+
+}
+
+export class FakeApprover implements Approver {
+  prompts: ApprovalPrompt[] = [];
+  constructor(
+    public readonly path: Approver["path"],
+    private readonly reply: (p: ApprovalPrompt) => ApprovalResult | Promise<ApprovalResult> = () => ({ kind: "pending" }),
+  ) {}
+  async request(prompt: ApprovalPrompt): Promise<ApprovalResult> {
+    this.prompts.push(prompt);
+    return this.reply(prompt);
+  }
+}
+
+export function makeApp(table: StubResolver["table"] = {}, now?: () => Date, options: AppOptions = {}): App & { resolver: StubResolver } {
+  const resolver = new StubResolver(table);
+  const messageSource = options.messageSource ?? new WhatsAppSource(socketTransport("/nonexistent/warden-test/whatsapp.sock"));
+  const app = buildApp(testConfig(), tempDb(), resolver, now, { ...options, messageSource, whatsappEnabled: options.whatsappEnabled ?? (() => options.messageSource !== undefined) });
+  for (const [key, value] of Object.entries(FICTIONAL)) app.vault.set(key, value);
+  return { ...app, resolver };
+}
+
+/** Tests use a fictional database through the real Rust reader socket. */
+export async function makeMessagesApp(now?: () => Date) {
+  const fixture = buildWhatsAppFixture();
+  const reader = await startTestReader(fixture.path);
+  const app = makeApp({}, now, { messageSource: reader.source });
+  return { app, fixture };
+}

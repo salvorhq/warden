@@ -1,0 +1,8 @@
+# Fictional example. Import with: warden vault import examples/vault.example.yaml
+person_full_name: Alex Example
+person_dob: "1980-02-29"
+home_address: 1 Sample Street, Testville
+family_children_names: [Sam Example, Kim Example]
+health_allergies: [peanuts]
+pref_wines: [Example Red 2015, Example White 2020]
+pref_cuisines: [Japanese, Portuguese]

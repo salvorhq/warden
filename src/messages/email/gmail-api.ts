@@ -1,0 +1,140 @@
+import { retryAfterMillis } from "../../upstream/mcp.js";
+import { z } from "zod";
+import { SourceUnavailableError } from "../types.js";
+import { documentType } from "../../attachments.js";
+import { participantFields, type AttachmentBytes, type AttachmentRef, type GmailAdapter, type MessageBody, type MessageMeta, type ThreadMeta } from "./adapter.js";
+import { decodeBase64Url } from "./body.js";
+
+interface Part { mimeType?: string; filename?: string; headers?: Array<{ name: string; value: string }>; body?: { size?: number; data?: string; attachmentId?: string }; parts?: Part[] }
+interface ApiMessage { id: string; threadId: string; labelIds?: string[]; internalDate?: string; payload?: Part }
+
+const partSchema: z.ZodType<Part> = z.lazy(() => z.object({
+  mimeType: z.string().optional(), filename: z.string().optional(),
+  headers: z.array(z.object({ name: z.string(), value: z.string() })).optional(),
+  body: z.object({ size: z.number().nonnegative().optional(), data: z.string().optional(), attachmentId: z.string().optional() }).optional(),
+  parts: z.array(partSchema).optional(),
+}));
+const messageSchema = z.object({ id: z.string().min(1), threadId: z.string().min(1), labelIds: z.array(z.string()).optional(),
+  internalDate: z.string().regex(/^\d+$/).optional(), payload: partSchema.optional() });
+const threadSchema = z.object({ id: z.string().min(1), messages: z.array(messageSchema).optional() });
+function parse<T>(schema: z.ZodType<T>, data: unknown): T {
+  const result = schema.safeParse(data);
+  if (!result.success) throw new SourceUnavailableError("Gmail API returned an invalid response.");
+  return result.data;
+}
+const headersOf = (p: Part | undefined, name: string) => p?.headers?.filter((h) => h.name.toLowerCase() === name.toLowerCase()).map((h) => h.value) ?? [];
+const headerOf = (p: Part | undefined, name: string) => p?.headers?.find((h) => h.name.toLowerCase() === name.toLowerCase())?.value ?? "";
+
+export function toMeta(m: ApiMessage): MessageMeta {
+  return {
+    id: m.id, threadId: m.threadId, labelIds: m.labelIds ?? [],
+    ...participantFields(headersOf(m.payload, "From").join(", "), headersOf(m.payload, "To"), headersOf(m.payload, "Cc")),
+    at: new Date(Number(m.internalDate ?? 0)).toISOString(),
+  };
+}
+
+function walk(part: Part | undefined, out: { text: string[]; html: string[]; attachments: MessageBody["attachments"] }): void {
+  if (!part) return;
+  if (part.filename) {
+    out.attachments.push({ name: part.filename, type: part.mimeType ?? "application/octet-stream", size: part.body?.size ?? null });
+    return;
+  } else if (part.mimeType === "text/plain" && part.body?.data) out.text.push(decodeBase64Url(part.body.data));
+  else if (part.mimeType === "text/html" && part.body?.data) out.html.push(decodeBase64Url(part.body.data));
+  for (const child of part.parts ?? []) walk(child, out);
+}
+
+interface FilePart { name: string; type: string; size: number | null; attachmentId?: string; data?: string }
+function fileParts(part: Part | undefined, out: FilePart[] = []): FilePart[] {
+  if (!part) return out;
+  if (part.filename) out.push({ name: part.filename, type: part.mimeType ?? "application/octet-stream", size: part.body?.size ?? null,
+    ...(part.body?.attachmentId ? { attachmentId: part.body.attachmentId } : {}), ...(part.body?.data ? { data: part.body.data } : {}) });
+  else for (const child of part.parts ?? []) fileParts(child, out);
+  return out;
+}
+
+/** The `api` path: the Gmail REST API with Warden's bearer token. */
+export class GmailApiAdapter implements GmailAdapter {
+  readonly path = "api" as const;
+  readonly marksSpam = true;
+  constructor(private readonly o: { base: string; bearer: () => Promise<string>; refresh: () => Promise<void>; fetchImpl?: typeof fetch }) {}
+
+  private async get<T>(path: string, params: Record<string, string | string[]> = {}, allowMissing = true): Promise<T | null> {
+    const url = new URL(`${this.o.base}${path}`);
+    for (const [k, v] of Object.entries(params)) for (const value of [v].flat()) url.searchParams.append(k, value);
+    for (let attempt = 1; ; attempt++) {
+      const res = await (this.o.fetchImpl ?? fetch)(url, { headers: { Authorization: `Bearer ${await this.o.bearer()}` }, signal: AbortSignal.timeout(30_000) })
+        .catch((error: unknown) => { throw new SourceUnavailableError("Gmail API unreachable", { cause: error }); });
+      if (res.status === 404 && allowMissing) return null;
+      if (res.status === 401 && attempt === 1) { await this.o.refresh(); continue; }
+      if (res.status === 429 && attempt === 1) {
+        await new Promise((r) => setTimeout(r, retryAfterMillis(res.headers.get("retry-after"))));
+        continue;
+      }
+      if (!res.ok) throw new SourceUnavailableError(`Gmail API HTTP ${res.status}`);
+      try { return (await res.json()) as T; }
+      catch (error) { throw new SourceUnavailableError("Gmail API returned invalid JSON.", { cause: error }); }
+    }
+  }
+
+  async search(q: string, opts: { pageToken?: string; pageSize: number }): Promise<{ threads: ThreadMeta[]; next: string | null }> {
+    const list = parse(z.object({ threads: z.array(z.object({ id: z.string().min(1) })).optional(), nextPageToken: z.string().optional() }),
+      await this.get("/threads", { q, maxResults: String(opts.pageSize), includeSpamTrash: "true", fields: "threads/id,nextPageToken",
+        ...(opts.pageToken ? { pageToken: opts.pageToken } : {}) }, false));
+    const threads: ThreadMeta[] = [];
+    const ids = (list.threads ?? []).map((t) => t.id);
+    if (ids.length > opts.pageSize) throw new SourceUnavailableError("Gmail exceeded the requested page size.");
+    for (let i = 0; i < ids.length; i += 8) {
+      for (const t of await Promise.all(ids.slice(i, i + 8).map((id) => this.thread(id)))) if (t) threads.push(t);
+    }
+    return { threads, next: list.nextPageToken ?? null };
+  }
+
+  async thread(id: string): Promise<ThreadMeta | null> {
+    const t = await this.get<{ id: string; messages?: ApiMessage[] }>(`/threads/${encodeURIComponent(id)}`,
+      { format: "metadata", metadataHeaders: ["From", "To", "Cc", "Date"],
+        fields: "id,messages(id,threadId,labelIds,internalDate,payload/headers)" });
+    if (t === null) return null;
+    const checked = parse(threadSchema, t);
+    try { return { id: checked.id, messages: (checked.messages ?? []).map(toMeta) }; }
+    catch (error) { throw new SourceUnavailableError("Gmail API returned invalid metadata.", { cause: error }); }
+  }
+
+  async threadOf(messageId: string): Promise<string | null> {
+    const response = await this.get(`/messages/${encodeURIComponent(messageId)}`, { format: "metadata", fields: "id,threadId", metadataHeaders: ["From", "To", "Cc"] });
+    if (response === null) return null;
+    const message = parse(z.object({ id: z.string().min(1), threadId: z.string().min(1) }), response);
+    if (message.id !== messageId) throw new SourceUnavailableError("Gmail API returned another message.");
+    return message.threadId;
+  }
+
+  async body(messageId: string): Promise<MessageBody | null> {
+    const response = await this.get(`/messages/${encodeURIComponent(messageId)}`, { format: "full" });
+    if (response === null) return null;
+    const m = parse(messageSchema, response);
+    if (m.id !== messageId) throw new SourceUnavailableError("Gmail API returned another message.");
+    const out = { text: [] as string[], html: [] as string[], attachments: [] as MessageBody["attachments"] };
+    walk(m.payload, out);
+    return { id: m.id, subject: headerOf(m.payload, "Subject"), text: out.text.join("\n"), html: out.html.length ? out.html.join("\n") : null, attachments: out.attachments };
+  }
+
+  /** The attachment ID changes between reads, so the file is found again by its name and position. */
+  async attachment(messageId: string, ref: AttachmentRef, maxBytes: number): Promise<AttachmentBytes | null> {
+    const response = await this.get(`/messages/${encodeURIComponent(messageId)}`, { format: "full" });
+    if (response === null) return null;
+    const m = parse(messageSchema, response);
+    if (m.id !== messageId) throw new SourceUnavailableError("Gmail API returned another message.");
+    const file = fileParts(m.payload).filter((f) => f.name === ref.name)[ref.nth];
+    const type = file && documentType(file.name, file.type);
+    if (!file || !type) return null;
+    if (file.size !== null && file.size > maxBytes) return { tooLarge: file.size };
+    let data: Buffer;
+    if (file.attachmentId) {
+      const body = parse(z.object({ size: z.number().nonnegative().optional(), data: z.string() }),
+        await this.get(`/messages/${encodeURIComponent(messageId)}/attachments/${encodeURIComponent(file.attachmentId)}`));
+      data = Buffer.from(body.data, "base64url");
+    } else if (file.data !== undefined) data = Buffer.from(file.data, "base64url");
+    else return null;
+    if (data.length > maxBytes) return { tooLarge: data.length };
+    return { name: file.name, type, size: data.length, data };
+  }
+}

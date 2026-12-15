@@ -1,0 +1,8 @@
+# Gitleaks config for this repo. It keeps the default rules.
+# test/memory.test.ts holds fake secrets on purpose: they test the memory redactor. They are built from parts at run time.
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Fake secrets for the redactor tests"
+paths = ['''^test/memory\.test\.ts$''']

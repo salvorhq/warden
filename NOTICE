@@ -1,0 +1,10 @@
+Warden
+Copyright 2026 Salvor
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Third-party material:
+- Fonts in web/assets (Unica One, Chakra Petch, Asimovian) are licensed under the SIL Open Font License 1.1. The license texts are next to the font files.
+- Gmail and WhatsApp icons in web/assets come from Simple Icons, licensed under CC0 1.0 (web/assets/simple-icons-LICENSE.txt).
+- The Claude, OpenAI, Grok and Granola marks in web/assets are trademarks of their owners. They are not licensed under the Apache License 2.0. They are used only to name the clients and services that Warden connects to.
+- npm dependencies are licensed under their own terms. See package-lock.json and each package.

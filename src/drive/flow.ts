@@ -1,0 +1,892 @@
+import { createHash } from "node:crypto";
+import type { AuditEntry, AuditItem, AuditLog } from "../audit.js";
+import type { Config } from "../config.js";
+import { approvalPath, assertAuthorized, type CallContext } from "../core.js";
+import { FinalizationQueues } from "../finalization.js";
+import type { TokenStore } from "../google/tokens.js";
+import type { EmailAccountRow, EmailAccountStore } from "../messages/email/accounts.js";
+import { ACCOUNT_ID } from "../messages/email/uri.js";
+import { DRIVE_REQUEST_ITEM, isDriveOperation, SourceUnavailableError, type DriveCall, type DriveMedia, type DriveOperation,
+  type DriveOperationName, type DriveTool } from "../messages/types.js";
+import type { PendingRequest, PendingStore } from "../pending.js";
+import { ResolverUnavailableError, type ItemAnswer, type PendingInfo, type ResourceDecision, type Resolver, type Status, type ToolName } from "../types.js";
+import { driveAccess, reconsentCommand, type DriveAccess } from "./accounts.js";
+import { NeedsReconnectError } from "../google/oauth.js";
+import { Ancestry } from "./ancestry.js";
+import { DriveForbiddenError, DriveScopeError, sharedWithOwner, type ApiFile, type DriveApi, type NewMedia } from "./api.js";
+import { isWrite, type DrivePolicy, type DriveTarget } from "./policy.js";
+import { fileWords, foldersWords, GOOGLE_DOC, GOOGLE_DRAWING, GOOGLE_SHEET, GOOGLE_SLIDES, quoted, sizeWords, typeWords } from "./summary.js";
+import { oneLine } from "../text.js";
+import { ALL_DRIVE, DRIVE_ID, driveIdOf, fileUri, FOLDER_MIME, folderUri, SHORTCUT_MIME } from "./uri.js";
+import { chatApprovalText, nativeApprovalText } from "../approvals/wording.js";
+
+export interface FileOut {
+  uri: string; id: string; name: string; type: string; mime_type: string | null; size: number | null;
+  /** The direct parent folders, as Warden URIs. Empty for a file with no folder that the owner can see. */
+  folders: string[];
+  owner: string | null; modified_at: string | null; created_at: string | null; web_link: string | null;
+  is_folder: boolean; trashed: boolean; shortcut_to: string | null; can_edit: boolean | null; account: string;
+}
+export interface ContentOut {
+  format: string; mime_type: string; size: number; encoding: "text" | "base64";
+  text: string | null; data_base64: string | null; truncated: boolean; sha256: string;
+}
+export interface DriveResponse {
+  status: Status; source: "gdrive"; untrusted: true; account: string | null;
+  files: FileOut[]; next_page_token: string | null; content: ContentOut | null; written: boolean;
+  pending: PendingInfo | null; message: string | null;
+  /**
+   * On every search and list when the agent has no Full Drive access: the rules can always leave files out.
+   * With Full Drive access, when the rules left out a file (a deny, or a file that asks, such as one shared with the owner),
+   * or when any Drive deny rule exists for the agent or for all agents.
+   * It never says which files or how many.
+   */
+  notice?: typeof FILTERED_NOTICE;
+}
+export const FILTERED_NOTICE = "Results filtered by the access rules. The list may be incomplete.";
+
+interface Common { account?: string; purpose: string; task_id?: string | null }
+export type DriveKind = "document" | "spreadsheet" | "presentation" | "pdf" | "folder" | "image";
+export interface SearchInput extends Common { query?: string; type?: DriveKind; limit?: number; page_token?: string }
+export interface ListFolderInput extends Common { folder?: string; limit?: number; page_token?: string }
+export interface GetFileInput extends Common { file: string }
+export interface ReadFileInput extends Common { file: string; format?: string }
+export interface CreateFileInput extends Common {
+  name: string; folder?: string; type: "document" | "spreadsheet" | "presentation" | "folder" | "file"; content?: string; content_type?: string;
+}
+export interface UploadFileInput extends Common { name: string; folder?: string; mime_type: string; data_base64: string }
+export interface UpdateFileInput extends Common {
+  file: string; name?: string; description?: string; content?: string; content_type?: string; data_base64?: string; mime_type?: string;
+}
+export interface MoveFileInput extends Common { file: string; folder: string }
+
+interface Dependencies {
+  accounts: EmailAccountStore;
+  tokens: Pick<TokenStore, "load">;
+  apiFor: (account: EmailAccountRow) => DriveApi;
+  policy: DrivePolicy; resolver: Resolver; pending: PendingStore; audit: AuditLog; config: Config;
+  now?: () => Date; transaction: <T>(work: () => T) => T;
+}
+interface Frame {
+  ctx: CallContext; entry: AuditEntry; op?: DriveOperation; requestId?: string;
+  answer?: ItemAnswer; answerChanged?: boolean; finalizationTurn?: Promise<() => void>;
+  /** One audit entry for each call. */
+  audited?: boolean;
+  /** the place of the call, read fresh from Drive. The audit uses it. */
+  target?: DriveTarget;
+}
+interface Result { files: FileOut[]; nextPageToken: string | null; content: ContentOut | null; written: boolean; filtered?: boolean }
+class Refusal extends Error {
+  constructor(readonly status: Status, readonly note: string, readonly agentMessage: string | null) { super(note); }
+}
+
+const CHAT_WRITE = "A change to Google Drive needs the owner's own answer. The chat approval path cannot approve it. " +
+  "Ask the owner to use a client with approval forms, or a rule for this folder.";
+const SELF_WRITE = "A change to Google Drive needs the owner's own answer. approve_request cannot approve it. " +
+  "The request stays open: call check_request so the owner can answer in the approval form, or ask the owner for a rule for this folder.";
+const KIND_QUERY: Record<DriveKind, string> = {
+  document: `mimeType = '${GOOGLE_DOC}'`, spreadsheet: `mimeType = '${GOOGLE_SHEET}'`, presentation: `mimeType = '${GOOGLE_SLIDES}'`,
+  pdf: "mimeType = 'application/pdf'", folder: `mimeType = '${FOLDER_MIME}'`, image: "mimeType contains 'image/'",
+};
+const KIND_WORDS: Record<DriveKind, string> = {
+  document: "Google Docs", spreadsheet: "Google Sheets", presentation: "Google Slides", pdf: "PDFs", folder: "folders", image: "images",
+};
+const DOCX = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+const XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+const PPTX = "application/vnd.openxmlformats-officedocument.presentationml.presentation";
+/** the export formats of Google files. The first one is the default. */
+export const EXPORTS: Record<string, Record<string, string>> = {
+  [GOOGLE_DOC]: { markdown: "text/markdown", text: "text/plain", html: "text/html", pdf: "application/pdf", docx: DOCX },
+  [GOOGLE_SHEET]: { csv: "text/csv", pdf: "application/pdf", xlsx: XLSX },
+  [GOOGLE_SLIDES]: { text: "text/plain", pdf: "application/pdf", pptx: PPTX },
+  [GOOGLE_DRAWING]: { pdf: "application/pdf", png: "image/png", svg: "image/svg+xml" },
+};
+const FORMAT_WORDS: Record<string, string> = { markdown: "Markdown", text: "plain text", html: "HTML", pdf: "PDF", docx: "Word", csv: "CSV",
+  xlsx: "Excel", pptx: "PowerPoint", png: "PNG image", svg: "SVG image", original: "the original file" };
+/** New Google files and the text types that Google can convert into them. */
+const CREATE_TYPES: Record<CreateFileInput["type"], { mime: string | null; content: string[] }> = {
+  document: { mime: GOOGLE_DOC, content: ["text/markdown", "text/plain", "text/html"] },
+  spreadsheet: { mime: GOOGLE_SHEET, content: ["text/csv"] },
+  presentation: { mime: GOOGLE_SLIDES, content: [] },
+  folder: { mime: FOLDER_MIME, content: [] },
+  file: { mime: null, content: ["text/plain", "text/markdown", "text/csv", "text/html", "application/json"] },
+};
+const MIME = /^[a-z]+\/[a-z0-9][a-z0-9.+-]{0,100}$/;
+const TEXT_MIMES = new Set(["application/json", "application/xml", "image/svg+xml", "application/javascript"]);
+const isText = (mime: string) => mime.startsWith("text/") || TEXT_MIMES.has(mime);
+const BASE64 = /^[A-Za-z0-9+/]*={0,2}$/;
+const PAGE_TOKEN = /^[\x21-\x7e]{1,1000}$/;
+
+const textWithin = (v: unknown, max: number) => typeof v === "string" && v.trim().length > 0 && v.length <= max;
+const intWithin = (v: unknown, max: number) => typeof v === "number" && Number.isSafeInteger(v) && v >= 1 && v <= max;
+const approved = (state: string) => state === "approved_once" || state === "approved_always";
+const sha256 = (data: Buffer | string) => createHash("sha256").update(data).digest("hex");
+const sameSet = (a: string[], b: string[]) => a.length === b.length && [...a].sort().join(",") === [...b].sort().join(",");
+/** Drive query strings quote with '. Warden builds every query; agent words only enter as an escaped literal. */
+const literal = (text: string) => `'${text.replace(/\\/g, "\\\\").replace(/'/g, "\\'")}'`;
+const parentsOf = (f: ApiFile) => (f.parents ?? []).filter((p) => DRIVE_ID.test(p));
+const nameOf = (f: ApiFile) => oneLine(f.name ?? "Untitled", 200);
+/** Google calls the root of My Drive "My Drive". It has no parent and the owner owns it. A shared folder without a visible parent is not the root. */
+const isRoot = (f: ApiFile) => !f.parents?.length && !f.driveId && f.owners?.[0]?.me === true && f.name === "My Drive" && f.mimeType === FOLDER_MIME;
+const cleanName = (v: unknown): string | null => textWithin(v, 255) && !/[\u0000-\u001f\u007f]/.test(v as string) ? (v as string).trim() : null;
+
+/** one folder for the owner's rule form. */
+export interface OwnerFolder { resource: string; name: string; detail: string | null }
+/** the owner's folders, and the addresses whose list failed or stopped at the page limit. */
+export interface OwnerFolders { folders: OwnerFolder[]; failed: string[]; truncated: string[] }
+
+/**
+ * Google Drive for agents. Same approval model as Calendar and email: Warden authorizes the exact call before
+ * it returns any file data or writes anything. Before the approval, Warden reads only the metadata that the prompt shows
+ * (file name, type, size, owner and folder names). That metadata goes to the owner, never to the agent.
+ * A call on one file has the file as its approval item. Its content goes only with that file's approval.
+ * Every write asks, unless an exact write rule on the folder allows it.
+ */
+export class DriveFlow {
+  private readonly now: () => Date;
+  private readonly queues = new FinalizationQueues();
+  constructor(private readonly deps: Dependencies) { this.now = deps.now ?? (() => new Date()); }
+
+  get limits(): { maxReadBytes: number; maxUploadBytes: number } {
+    return { maxReadBytes: this.deps.config.drive.max_read_bytes, maxUploadBytes: this.deps.config.drive.max_upload_bytes };
+  }
+
+  /** True when at least one Google account has a token with a Drive scope. */
+  available(): boolean { return this.access().some((a) => a.read); }
+  access(): DriveAccess[] { return driveAccess(this.deps.accounts, this.deps.tokens); }
+
+  /* ---------- Read tools ---------- */
+
+  search(ctx: CallContext, input: SearchInput): Promise<DriveResponse> {
+    const frame = this.frame(ctx, "gdrive_search", input.purpose, input.task_id ?? null);
+    return this.safe(frame, async () => {
+      this.common(input);
+      const limit = input.limit ?? 20;
+      const query = input.query === undefined ? null : input.query.trim();
+      if (!intWithin(limit, 100) || (input.query !== undefined && !textWithin(input.query, 200)) ||
+        (input.type !== undefined && !Object.hasOwn(KIND_QUERY, input.type)) || !this.pageToken(input.page_token)) throw this.bad();
+      const account = this.pickAccount(input.account, "search");
+      const type = input.type ?? null;
+      const what = type ? ` (${KIND_WORDS[type]} only)` : "";
+      return this.start(frame, { target: { levels: [], search: true }, tool: "gdrive_search", op: "search", account, item: DRIVE_REQUEST_ITEM,
+        call: { kind: "search", query, type, limit, pageToken: input.page_token ?? null },
+        publicArgs: { account: account.id, query, type, limit, next_page: input.page_token !== undefined },
+        summary: (query ? `Search your Google Drive for ${quoted(query)}${what}.` : `List your most recently changed Google Drive files${what}.`) +
+          ` Warden shows the names and details of up to ${limit} files. No file content.`,
+        need: query ? `names and details of the owner's Drive files that match "${query}"` : "names and details of the owner's recent Drive files" });
+    });
+  }
+
+  listFolder(ctx: CallContext, input: ListFolderInput): Promise<DriveResponse> {
+    const frame = this.frame(ctx, "gdrive_list_folder", input.purpose, input.task_id ?? null);
+    return this.safe(frame, async () => {
+      this.common(input);
+      const limit = input.limit ?? 50;
+      if (!intWithin(limit, 100) || !this.pageToken(input.page_token)) throw this.bad();
+      const { account, folder, target } = await this.findFolder(input.folder ?? "root", input.account, "search", frame.ctx.agent.id);
+      return this.start(frame, { target, tool: "gdrive_list_folder", op: "search", account, item: DRIVE_REQUEST_ITEM,
+        call: { kind: "list", folder: folder.id, limit, pageToken: input.page_token ?? null },
+        publicArgs: { account: account.id, folder: folderUri(folder.id), limit, next_page: input.page_token !== undefined },
+        summary: `List the files in ${this.folderWords(folder)} (up to ${limit}). Names and details only. No file content.`,
+        need: "names and details of the files in one folder of the owner's Drive" });
+    });
+  }
+
+  getFile(ctx: CallContext, input: GetFileInput): Promise<DriveResponse> {
+    const frame = this.frame(ctx, "gdrive_get_file", input.purpose, input.task_id ?? null);
+    return this.safe(frame, async () => {
+      this.common(input);
+      const { account, file, target } = await this.findFile(input.file, input.account, "read", frame);
+      return this.start(frame, { target, tool: "gdrive_get_file", op: "read", account, item: fileUri(file.id),
+        call: { kind: "get", file: file.id, parents: parentsOf(file) }, publicArgs: { account: account.id, file: fileUri(file.id) },
+        summary: `See the details of the file ${fileWords(file)} in ${await this.parentWords(account, file)}. No file content.`,
+        need: "the details of one file in the owner's Drive" });
+    });
+  }
+
+  readFile(ctx: CallContext, input: ReadFileInput): Promise<DriveResponse> {
+    const frame = this.frame(ctx, "gdrive_read_file", input.purpose, input.task_id ?? null);
+    return this.safe(frame, async () => {
+      this.common(input);
+      if (input.format !== undefined && !(typeof input.format === "string" && /^[a-z]{2,10}$/.test(input.format))) throw this.bad();
+      const { account, file, target } = await this.findFile(input.file, input.account, "read", frame);
+      const mime = file.mimeType ?? "application/octet-stream";
+      const exports = EXPORTS[mime];
+      let format: string; let exportMime: string | null = null;
+      if (mime === FOLDER_MIME) throw new Refusal("not_available", "is_folder", "This is a folder. Use gdrive_list_folder.");
+      if (mime === SHORTCUT_MIME) {
+        throw new Refusal("not_available", "is_shortcut", file.shortcutDetails?.targetId && DRIVE_ID.test(file.shortcutDetails.targetId)
+          ? "This is a shortcut. Its details (gdrive_get_file) name the file that it points to." : "This is a shortcut to a file that Warden cannot see.");
+      }
+      if (exports) {
+        format = input.format ?? Object.keys(exports)[0]!;
+        exportMime = exports[format] ?? null;
+        if (!exportMime) throw this.bad(`This ${typeWords(mime)} can be read as: ${Object.keys(exports).join(", ")}.`);
+      } else if (mime.startsWith("application/vnd.google-apps.")) {
+        throw new Refusal("not_available", "no_content", `Warden cannot read the content of a ${typeWords(mime)}.`);
+      } else {
+        if (input.format !== undefined && input.format !== "original") throw this.bad("Only Google Docs, Sheets, Slides and Drawings have other formats. Leave out format.");
+        format = "original";
+        const size = file.size !== undefined ? Number(file.size) : null;
+        if (size !== null && size > this.deps.config.drive.max_read_bytes) {
+          throw new Refusal("not_available", "too_large", `The file is larger than the ${sizeWords(this.deps.config.drive.max_read_bytes)} limit.`);
+        }
+      }
+      return this.start(frame, { target, tool: "gdrive_read_file", op: "read", account, item: fileUri(file.id),
+        call: { kind: "read", file: file.id, parents: parentsOf(file), format, exportMime },
+        publicArgs: { account: account.id, file: fileUri(file.id), format },
+        summary: `Read the content of the file ${fileWords(file)} in ${await this.parentWords(account, file)}` +
+          (format === "original" ? "." : `, as ${FORMAT_WORDS[format] ?? format}.`),
+        need: "the content of one file in the owner's Drive" });
+    });
+  }
+
+  /* ---------- Write tools ---------- */
+
+  createFile(ctx: CallContext, input: CreateFileInput): Promise<DriveResponse> {
+    const frame = this.frame(ctx, "gdrive_create_file", input.purpose, input.task_id ?? null);
+    return this.safe(frame, async () => {
+      this.common(input);
+      const name = cleanName(input.name);
+      const spec = typeof input.type === "string" && Object.hasOwn(CREATE_TYPES, input.type) ? CREATE_TYPES[input.type] : null;
+      if (!name || !spec) throw this.bad();
+      let media: DriveMedia | null = null;
+      if (input.content !== undefined) {
+        const contentType = input.content_type ?? spec.content[0];
+        if (typeof input.content !== "string" || !contentType || !spec.content.includes(contentType)) {
+          throw this.bad(spec.content.length ? `For this type, content_type must be one of: ${spec.content.join(", ")}.` : "This type takes no content.");
+        }
+        media = this.media(contentType, Buffer.from(input.content, "utf8"));
+      } else if (input.content_type !== undefined) throw this.bad("Give content with content_type.");
+      const mimeType = spec.mime ?? media?.mimeType ?? "text/plain";
+      return this.newFile(frame, { tool: "gdrive_create_file", name, folder: input.folder, account: input.account, mimeType, media,
+        words: (folder) => input.type === "folder" ? `Add a new folder ${quoted(name)} to ${folder}.`
+          : `Add a new ${typeWords(mimeType)} ${quoted(name)} to ${folder}.` +
+            (media ? ` Content: ${sizeWords(media.size)} of ${typeWords(media.mimeType)} text.` : " It starts empty.") });
+    });
+  }
+
+  uploadFile(ctx: CallContext, input: UploadFileInput): Promise<DriveResponse> {
+    const frame = this.frame(ctx, "gdrive_upload_file", input.purpose, input.task_id ?? null);
+    return this.safe(frame, async () => {
+      this.common(input);
+      const name = cleanName(input.name);
+      if (!name || typeof input.mime_type !== "string" || !MIME.test(input.mime_type) || input.mime_type.startsWith("application/vnd.google-apps.")) {
+        throw this.bad("Give a name and a media type, such as application/pdf.");
+      }
+      const media = this.media(input.mime_type, this.decode(input.data_base64));
+      return this.newFile(frame, { tool: "gdrive_upload_file", name, folder: input.folder, account: input.account, mimeType: media.mimeType, media,
+        words: (folder) => `Upload a new ${typeWords(media.mimeType)} ${quoted(name)} (${sizeWords(media.size)}) to ${folder}.` });
+    });
+  }
+
+  updateFile(ctx: CallContext, input: UpdateFileInput): Promise<DriveResponse> {
+    const frame = this.frame(ctx, "gdrive_update_file", input.purpose, input.task_id ?? null);
+    return this.safe(frame, async () => {
+      this.common(input);
+      const name = input.name === undefined ? null : cleanName(input.name);
+      if (input.name !== undefined && !name) throw this.bad("Give a name of 1 to 255 characters on one line.");
+      if (input.description !== undefined && !(typeof input.description === "string" && input.description.length <= 4000)) throw this.bad();
+      if (input.content !== undefined && input.data_base64 !== undefined) throw this.bad("Give content or data_base64, not both.");
+      const { account, file, target } = await this.findFile(input.file, input.account, "update", frame);
+      const mime = file.mimeType ?? "application/octet-stream";
+      let media: DriveMedia | null = null;
+      if (input.content !== undefined || input.data_base64 !== undefined) {
+        if (mime === FOLDER_MIME || mime === SHORTCUT_MIME) throw this.bad("A folder or a shortcut has no content.");
+        const convert = Object.values(CREATE_TYPES).find((t) => t.mime === mime);
+        if (input.content !== undefined) {
+          const allowed = convert ? convert.content : CREATE_TYPES.file.content;
+          const contentType = input.content_type ?? allowed[0];
+          if (typeof input.content !== "string" || !contentType || !allowed.includes(contentType)) {
+            throw this.bad(allowed.length ? `For this file, content_type must be one of: ${allowed.join(", ")}.` : "Warden cannot replace the content of this file type.");
+          }
+          media = this.media(contentType, Buffer.from(input.content, "utf8"));
+        } else {
+          if (mime.startsWith("application/vnd.google-apps.")) throw this.bad("To change a Google file, give text content.");
+          if (typeof input.mime_type !== "string" || !MIME.test(input.mime_type)) throw this.bad("Give the media type of data_base64.");
+          media = this.media(input.mime_type, this.decode(input.data_base64));
+        }
+      } else if (input.content_type !== undefined || input.mime_type !== undefined) throw this.bad("Give the content with its type.");
+      if (name === null && input.description === undefined && !media) throw this.bad("Give a new name, a description or new content.");
+      const description = input.description ?? null;
+      return this.start(frame, { target, tool: "gdrive_update_file", op: "update", account, item: fileUri(file.id),
+        call: { kind: "update", file: file.id, parents: parentsOf(file), version: file.version ?? null, name, description, media },
+        // The audit holds hashes and sizes, never the new name, text or bytes.
+        publicArgs: { account: account.id, file: fileUri(file.id), rename: name !== null, description: description !== null,
+          size: media?.size ?? null, mime_type: media?.mimeType ?? null, content_sha256: sha256(JSON.stringify({ name, description, media: media?.sha256 ?? null })) },
+        summary: [`Change the file ${fileWords(file)} in ${await this.parentWords(account, file)}.`,
+          name !== null ? `New name: ${quoted(name)}` : null,
+          description !== null ? (description ? `New description: ${quoted(description)}` : "Remove the description.") : null,
+          media ? `New content: ${sizeWords(media.size)} of ${typeWords(media.mimeType)}. It replaces the current content.` : null,
+        ].filter((l): l is string => l !== null).join("\n"),
+        need: "change one file in the owner's Drive" });
+    });
+  }
+
+  moveFile(ctx: CallContext, input: MoveFileInput): Promise<DriveResponse> {
+    const frame = this.frame(ctx, "gdrive_move_file", input.purpose, input.task_id ?? null);
+    return this.safe(frame, async () => {
+      this.common(input);
+      const { account, file } = await this.findFile(input.file, input.account, "move", frame);
+      const { folder } = await this.findFolder(input.folder, account.id, "move", frame.ctx.agent.id);
+      if (folder.id === file.id) throw this.bad("A folder cannot go into itself.");
+      // every folder that the file leaves and the folder that it enters need access, each on its own.
+      const target = await this.moveTarget(this.ancestry(account), file, folder.id);
+      return this.start(frame, { target, tool: "gdrive_move_file", op: "move", account, item: fileUri(file.id),
+        call: { kind: "move", file: file.id, parents: parentsOf(file), to: folder.id },
+        publicArgs: { account: account.id, file: fileUri(file.id), to: folderUri(folder.id), from_count: parentsOf(file).length },
+        summary: `Move the file ${fileWords(file)} from ${await this.parentWords(account, file)} to ${this.folderWords(folder)}.`,
+        need: "move one file to another folder in the owner's Drive" });
+    });
+  }
+
+  async resume(ctx: CallContext, requestId: string, answer?: "allow_once" | "deny"): Promise<DriveResponse> {
+    const frame = this.frame(ctx, answer === undefined ? "check_request" : "approve_request", null, null);
+    return this.safe(frame, async () => {
+      if (!textWithin(requestId, 100) || answer !== undefined && (!ctx.agent.chat_approval || !["allow_once", "deny"].includes(answer))) throw this.bad();
+      const request = this.deps.pending.get(requestId);
+      if (!request?.operation || !isDriveOperation(request.operation) || request.agent !== ctx.agent.id ||
+        request.approval_mode !== ctx.agent.approval_mode || answer !== undefined && request.approval_mode === "owner") throw new Refusal("not_available", "unknown_request", null);
+      frame.op = request.operation; frame.requestId = request.id;
+      Object.assign(frame.entry, { request_id: request.id, purpose: request.purpose, task_id: request.task_id, args: request.operation.publicArgs });
+      // An approve_request answer in client mode is the agent's word, not the owner's. It cannot approve a change on any path,
+      // also when the client can show forms (the Notion guard). A deny stays possible. Native mode is the owner's choice and stays.
+      if (answer === "allow_once" && isWrite(request.operation.op) && request.approval_mode === "client") {
+        throw new Refusal("not_available", "chat_approval_not_for_writes", SELF_WRITE);
+      }
+      if (answer !== undefined) {
+        frame.entry.approval_path = "chat"; frame.entry.weak = true;
+        this.answer(frame, answer);
+      } else await this.prompt(frame, request);
+      return this.complete(frame);
+    });
+  }
+
+  /**
+   * Owner only: the web app lists folders to name rule targets, and a later "always allowed" picker can use the same list.
+   * No agent path calls this. Each folder has a rule resource URI, a name and a detail line.
+   * the result also names the accounts whose list failed or stopped at the page limit, so a name never binds a rule
+   * to a folder of the wrong account.
+   */
+  async ownerFolders(): Promise<OwnerFolders> {
+    const failed: string[] = [];
+    const truncated: string[] = [];
+    // Accounts list in parallel, so the 2-second wait of the web page covers all of them.
+    const lists = await Promise.all(this.access().filter((a) => a.read).map(async (access) => {
+      const out: OwnerFolder[] = [];
+      try {
+        const api = this.deps.apiFor(access.account);
+        const root = await api.get("root");
+        if (root && DRIVE_ID.test(root.id)) out.push({ resource: folderUri(root.id), name: "My Drive", detail: access.account.address });
+        let pageToken: string | null = null;
+        for (let page = 0; page < 5; page++) {
+          const found: { files: ApiFile[]; nextPageToken: string | null } = await api.list(`mimeType = '${FOLDER_MIME}' and trashed = false`, { limit: 100, pageToken, orderBy: "name" });
+          // Only the owner's own folders and shared drives. A folder that someone else shared needs a link, so a name cannot bind a rule to it.
+          for (const f of found.files) if (DRIVE_ID.test(f.id) && (f.owners?.[0]?.me === true || f.driveId)) out.push({ resource: folderUri(f.id), name: nameOf(f), detail: access.account.address });
+          pageToken = found.nextPageToken;
+          if (!pageToken) break;
+        }
+        if (pageToken) truncated.push(access.account.address);
+      } catch { failed.push(access.account.address); /* One account fails alone. The others still list. */ }
+      return out;
+    }));
+    return { folders: lists.flat(), failed, truncated };
+  }
+
+  /* ---------- Input ---------- */
+
+  private bad(message: string | null = null): Refusal { return new Refusal("not_available", "invalid_input", message); }
+  private common(input: { purpose: unknown; task_id?: unknown; account?: unknown }): void {
+    if (!textWithin(input.purpose, 2000) || !(input.task_id === undefined || input.task_id === null || typeof input.task_id === "string" && input.task_id.length <= 200) ||
+      !(input.account === undefined || typeof input.account === "string" && ACCOUNT_ID.test(input.account))) throw this.bad();
+  }
+  private pageToken(value: unknown): boolean { return value === undefined || typeof value === "string" && PAGE_TOKEN.test(value); }
+  private decode(value: unknown): Buffer {
+    const text = typeof value === "string" ? value.replace(/\s+/g, "") : "";
+    if (!text || text.length % 4 !== 0 || !BASE64.test(text)) throw this.bad("data_base64 must be standard base64.");
+    return Buffer.from(text, "base64");
+  }
+  private media(mimeType: string, data: Buffer): DriveMedia {
+    const max = this.deps.config.drive.max_upload_bytes;
+    if (data.length > max) throw this.bad(`New content can be at most ${sizeWords(max)}.`);
+    return { mimeType, base64: data.toString("base64"), size: data.length, sha256: sha256(data) };
+  }
+
+  /* ---------- Accounts, files and folders (Warden only; nothing reaches the agent before authorization) ---------- */
+
+  private usable(a: DriveAccess, op: DriveOperationName): boolean { return isWrite(op) ? a.write : a.read; }
+  private refuseAccess(a: DriveAccess, op: DriveOperationName): Refusal {
+    const what = a.problem === "missing_scopes" && isWrite(op) && a.read ? "Changing Google Drive files is" : "Google Drive is";
+    return new Refusal("not_available", a.problem === "missing_scopes" ? "missing_drive_scope" : "needs_reconnect",
+      `${what} not enabled for the Google account "${a.account.id}". Ask the owner to run: ${reconsentCommand(a.account.id)}`);
+  }
+  private candidates(account: string | undefined, op: DriveOperationName): EmailAccountRow[] {
+    const all = this.access();
+    if (account !== undefined) {
+      const found = all.find((a) => a.account.id === account);
+      if (!found) throw new Refusal("not_available", "unknown_account", "No Google account has this name.");
+      if (!this.usable(found, op)) throw this.refuseAccess(found, op);
+      return [found.account];
+    }
+    const usable = all.filter((a) => this.usable(a, op));
+    if (!usable.length) {
+      if (all.length) throw this.refuseAccess(all[0]!, op);
+      throw new Refusal("not_available", "no_account", "No Google account is connected. Ask the owner to run: warden gmail connect");
+    }
+    return usable.map((a) => a.account);
+  }
+  private pickAccount(account: string | undefined, op: DriveOperationName): EmailAccountRow {
+    const list = this.candidates(account, op);
+    if (list.length > 1) throw new Refusal("clarify", "several_accounts", `Several Google accounts are connected. Give account: ${list.map((a) => a.id).join(", ")}.`);
+    return list[0]!;
+  }
+  private sourceRefusal(error: unknown): Refusal {
+    if (error instanceof DriveScopeError) return new Refusal("not_available", "missing_drive_scope", error.message);
+    if (error instanceof NeedsReconnectError) return new Refusal("not_available", "needs_reconnect", "The Google sign-in needs to be renewed. Ask the owner to run: warden gmail check");
+    if (error instanceof DriveForbiddenError) return new Refusal("not_available", "drive_refused", "Google Drive refused this change. The owner may only have view access.");
+    if (error instanceof Refusal) return error;
+    if (error instanceof SourceUnavailableError) return new Refusal("not_available", "source_unavailable", "Google Drive is not available now. Try again later.");
+    throw error;
+  }
+  private async get(account: EmailAccountRow, id: string): Promise<ApiFile | null> {
+    try { return await this.deps.apiFor(account).get(id); }
+    catch (error) { throw this.sourceRefusal(error); }
+  }
+  /**
+   * A file ID, URI or link. The first account that can see the file serves it.
+   * A deny rule ends the call here, before any message that could show that the file exists.
+   */
+  private async findFile(value: unknown, account: string | undefined, op: DriveOperationName, frame: Frame): Promise<{ account: EmailAccountRow; file: ApiFile; target: DriveTarget }> {
+    const id = typeof value === "string" ? driveIdOf(value) : null;
+    if (!id || id === "root") throw this.bad("Give a file uri from an earlier result, such as gdrive:file:<id>, or a Drive link.");
+    for (const row of this.candidates(account, op)) {
+      const file = await this.get(row, id);
+      if (!file) continue;
+      const target = await this.fileTarget(this.ancestry(row), file);
+      if (this.deps.policy.decide({ agent: frame.ctx.agent.id, operation: op, target, purposeFit: 1 }).kind === "deny") {
+        throw new Refusal("not_available", "denied", null);
+      }
+      return { account: row, file, target };
+    }
+    throw new Refusal("not_available", "unknown_file", null);
+  }
+  /** "root" (My Drive) needs one account. Another folder uses the first account that can see it. */
+  private async findFolder(value: unknown, account: string | undefined, op: DriveOperationName, agent: string): Promise<{ account: EmailAccountRow; folder: ApiFile; target: DriveTarget }> {
+    const id = typeof value === "string" ? (value.trim() === "root" ? "root" : driveIdOf(value)) : null;
+    if (!id) throw this.bad("Give a folder uri from an earlier result, such as gdrive:folder:<id>, a Drive folder link, or root.");
+    const list = this.candidates(account, op);
+    if (id === "root" && list.length > 1) throw new Refusal("clarify", "several_accounts", `Several Google accounts are connected. Give account: ${list.map((a) => a.id).join(", ")}.`);
+    for (const row of list) {
+      const folder = await this.get(row, id);
+      if (!folder) continue;
+      // A deny on the folder ends the call before any message that could show what the ID is.
+      const target = await this.folderTarget(this.ancestry(row), folder.id, folder);
+      if (this.deps.policy.decide({ agent, operation: op, target, purposeFit: 1 }).kind === "deny") {
+        throw new Refusal("not_available", "denied", null);
+      }
+      if (folder.mimeType !== FOLDER_MIME || !DRIVE_ID.test(folder.id)) throw this.bad("This is not a folder.");
+      return { account: row, folder, target };
+    }
+    throw new Refusal("not_available", "unknown_folder", null);
+  }
+  /** the folders above a file or a folder come from Drive for this call only. Nothing is kept for the next call. */
+  private ancestry(account: EmailAccountRow): Ancestry {
+    const api = this.deps.apiFor(account);
+    return new Ancestry((id) => api.parents(id));
+  }
+  /**
+   * A file's place: its direct parents and the folders above them. A folder's place starts with the folder itself. A failure fails closed.
+   * Every parent ID counts: an invalid one fails closed too, so it cannot hide a deny rule. `shared` marks a folder above that someone else shared.
+   */
+  private async fileTarget(ancestry: Ancestry, f: ApiFile): Promise<DriveTarget> {
+    const parents = f.parents ?? [];
+    const folder = f.mimeType === FOLDER_MIME;
+    const base = { ...(folder ? {} : { file: f.id }), orphan: parents.length === 0 };
+    try {
+      ancestry.seed(f.id, { parents, shared: sharedWithOwner(f) });
+      const levels = await ancestry.levels(folder ? [f.id] : parents);
+      return { ...base, levels, ...(ancestry.sharedIn(levels) ? { shared: true } : {}) };
+    } catch { return { ...base, levels: [], unresolved: true }; }
+  }
+  /** `known` is the folder as Warden has just read it, so its parents need no second lookup. */
+  private async folderTarget(ancestry: Ancestry, id: string, known?: ApiFile): Promise<DriveTarget> {
+    try {
+      if (known) ancestry.seed(id, { parents: known.parents ?? [], shared: sharedWithOwner(known) });
+      const levels = await ancestry.levels([id]);
+      return { levels, ...(ancestry.sharedIn(levels) ? { shared: true } : {}) };
+    } catch { return { levels: [], unresolved: true }; }
+  }
+  /**
+   * a move takes the file out of every current parent. Each parent's chain must have access on its own, not only one of them.
+   * The target folder must have access too. A chain that Warden cannot read fails closed.
+   */
+  private async moveTarget(ancestry: Ancestry, file: ApiFile, to: string): Promise<DriveTarget> {
+    const from = await this.fileTarget(ancestry, file);
+    const into = await this.folderTarget(ancestry, to);
+    const each: string[][][] = [];
+    try { for (const parent of parentsOf(file)) each.push(await ancestry.levels([parent])); }
+    catch { return { ...from, levels: [], dest: into.levels, unresolved: true }; }
+    return { ...from, each, dest: into.levels, unresolved: from.unresolved || into.unresolved, ...(from.shared || into.shared ? { shared: true } : {}) };
+  }
+  private folderWords(folder: ApiFile): string {
+    return isRoot(folder) ? "your My Drive" : `the folder ${quoted(folder.name ?? "Untitled")}`;
+  }
+  /** Folder names for the prompt, at most five lookups. A folder that the owner cannot open has no name. */
+  private async parentWords(account: EmailAccountRow, file: ApiFile): Promise<string> {
+    const names: string[] = [];
+    for (const id of parentsOf(file).slice(0, 5)) {
+      const folder = await this.get(account, id);
+      names.push(folder ? (isRoot(folder) ? "My Drive" : folder.name ?? "Untitled") : "a folder that you cannot open");
+    }
+    return foldersWords(names);
+  }
+
+  /** gdrive_create_file and gdrive_upload_file. Warden gets the new file ID before the approval, so a retry never makes a second file. */
+  private async newFile(frame: Frame, o: { tool: DriveTool; name: string; folder: string | undefined; account: string | undefined; mimeType: string;
+    media: DriveMedia | null; words: (folder: string) => string }): Promise<DriveResponse> {
+    const { account, folder, target } = await this.findFolder(o.folder ?? "root", o.account, "create", frame.ctx.agent.id);
+    const agent = frame.ctx.agent.id;
+    let id: string;
+    try { id = await this.deps.apiFor(account).generateId(); }
+    catch (error) { throw this.sourceRefusal(error); }
+    const contentSha = sha256(JSON.stringify({ name: o.name, mimeType: o.mimeType, media: o.media?.sha256 ?? null }));
+    // The same agent, account, folder, name and content give the same key. A repeat finds the first file by this key.
+    const key = sha256(JSON.stringify({ agent, account: account.id, folder: folder.id, content: contentSha })).slice(0, 40);
+    return this.start(frame, { target, tool: o.tool, op: "create", account, item: DRIVE_REQUEST_ITEM,
+      call: { kind: "create", id, key, name: o.name, folder: folder.id, mimeType: o.mimeType, media: o.media },
+      publicArgs: { account: account.id, folder: folderUri(folder.id), file: fileUri(id), mime_type: o.mimeType, size: o.media?.size ?? null, content_sha256: contentSha },
+      summary: o.words(this.folderWords(folder)), need: "create one file in the owner's Drive" });
+  }
+
+  /* ---------- Authorization ---------- */
+
+  private frame(ctx: CallContext, tool: ToolName, purpose: string | null, taskId: string | null): Frame {
+    return { ctx, entry: { ts: this.now().toISOString(), agent: ctx.agent.id, tool, question: null, purpose, task_id: taskId, jev: null,
+      items: [], approval_path: "none", weak: false, status: "not_available", request_id: null, source: "gdrive" } };
+  }
+  /** A rough place from the stored call, for an audit line when the flow has no fresh place. Decisions never use it. */
+  private target(op: DriveOperation): DriveTarget {
+    const call = op.call;
+    switch (call.kind) {
+      case "search": return { levels: [], search: true };
+      case "list": case "create": return { levels: [[call.folder]] };
+      case "get": case "read": case "update": return { file: call.file, levels: call.parents.length ? [call.parents] : [], orphan: call.parents.length === 0 };
+      case "move": return { file: call.file, levels: call.parents.length ? [call.parents] : [], each: call.parents.map((p) => [[p]]), dest: [[call.to]], orphan: call.parents.length === 0 };
+    }
+  }
+  private async start(frame: Frame, input: Omit<DriveOperation, "version" | "source" | "purposeFit"> & { target: DriveTarget }): Promise<DriveResponse> {
+    const { target, ...base } = input;
+    frame.target = target;
+    const op: DriveOperation = { version: 2, source: "gdrive", ...base, purposeFit: null,
+      account: { id: base.account.id, address: base.account.address, created_at: base.account.created_at } };
+    frame.op = op; frame.entry.args = op.publicArgs;
+    frame.entry.question = op.call.kind === "search" ? op.call.query : null;
+    const agent = frame.ctx.agent.id;
+    // A current deny ends the call before Jev sees anything.
+    if (this.deps.policy.decide({ agent, operation: op.op, target, purposeFit: 1 }).kind === "deny") return this.finish(frame, "denied");
+    try {
+      const fit = await this.deps.resolver.checkPurpose({ need: op.need, purpose: frame.entry.purpose! });
+      op.purposeFit = typeof fit.fit === "number" && Number.isFinite(fit.fit) && fit.fit >= 0 && fit.fit <= 1 ? fit.fit : null;
+      frame.entry.jev = { model: fit.model ?? null, need: op.need, purpose_fit: op.purposeFit };
+    } catch (error) {
+      if (!(error instanceof ResolverUnavailableError)) throw error;
+      frame.entry.jev = { model: null, need: op.need, purpose_fit: null, error: "resolver_unavailable" };
+    }
+    assertAuthorized(frame.ctx);
+    if (!this.deps.policy.requiresApproval({ agent, operation: op.op, target, purposeFit: op.purposeFit })) return this.execute(frame, false);
+    if (approvalPath(frame.ctx) === "none") return this.finish(frame, "no_approval_path");
+    if (isWrite(op.op) && this.selfApproved(frame.ctx)) return this.finish(frame, "chat_approval_not_for_writes", CHAT_WRITE);
+    const request = this.deps.pending.create({ agent, question: op.summary, purpose: frame.entry.purpose!, taskId: frame.entry.task_id,
+      items: [this.itemOf(op)], operation: op, approvalMode: frame.ctx.agent.approval_mode }, this.deps.config.approval_ttl_hours);
+    frame.requestId = request.id; frame.entry.request_id = request.id;
+    await this.prompt(frame, request);
+    return this.complete(frame);
+  }
+  /**
+   * in client mode, chat approval lets the agent pass the answer itself. For a read that is the accepted weak path.
+   * A change is not allowed on it: a prompt-injected agent could approve its own write. Native mode is the owner's explicit choice and stays.
+   */
+  private selfApproved(ctx: CallContext): boolean {
+    return ctx.agent.approval_mode === "client" && approvalPath(ctx) === "chat";
+  }
+  private itemOf(op: DriveOperation): { uri: string; description: string; reason: string } {
+    const write = isWrite(op.op);
+    return { uri: op.item, description: op.item === DRIVE_REQUEST_ITEM ? (write ? "Google Drive change" : "Google Drive request") : write ? "Change to a Google Drive file" : "Google Drive file",
+      reason: "Approval required." };
+  }
+
+  private request(frame: Frame): PendingRequest | undefined {
+    assertAuthorized(frame.ctx);
+    if (!frame.requestId) return undefined;
+    const request = this.deps.pending.get(frame.requestId);
+    if (!request || request.agent !== frame.ctx.agent.id || !request.operation || JSON.stringify(request.operation) !== JSON.stringify(frame.op)) {
+      throw new Error("The approval authority changed.");
+    }
+    return request;
+  }
+  private async prompt(frame: Frame, request: PendingRequest): Promise<void> {
+    const path = approvalPath(frame.ctx);
+    if (path === "none") return;
+    frame.entry.approval_path = path; frame.entry.weak = path === "chat";
+    if (request.approval_mode !== "client" || request.items[0]?.state !== "pending") return;
+    const op = frame.op!;
+    const result = await frame.ctx.approver.request({ requestId: request.id, agent: request.agent, question: op.summary,
+      purpose: request.purpose, items: [this.itemOf(op)], drive: { write: isWrite(op.op) } });
+    if (result.kind === "answered" && result.answers[op.item] !== undefined) {
+      this.answer(frame, result.answers[op.item] === "allow_once" ? "allow_once" : "deny");
+    }
+  }
+  private answer(frame: Frame, answer: ItemAnswer): void {
+    frame.answer = answer;
+    frame.answerChanged = this.deps.pending.answer(frame.requestId!, { [frame.op!.item]: answer }).length > 0;
+    if (!frame.finalizationTurn) frame.finalizationTurn = this.queues.reserve(frame.requestId!);
+  }
+  private async complete(frame: Frame): Promise<DriveResponse> {
+    if (!frame.finalizationTurn && frame.requestId) frame.finalizationTurn = this.queues.reserve(frame.requestId);
+    const release = frame.finalizationTurn ? await frame.finalizationTurn : undefined;
+    try {
+      const state = this.request(frame)?.items[0]?.state ?? "expired";
+      if (approved(state)) return await this.execute(frame, true);
+      return this.finish(frame, state === "pending" ? "pending" : state === "delivered" ? "already_delivered" : state);
+    } finally { release?.(); }
+  }
+
+  /** Current rules, the bound account identity and the file's current folders decide again right before the Google call. */
+  private async execute(frame: Frame, viaApproval: boolean): Promise<DriveResponse> {
+    const op = frame.op!; const agent = frame.ctx.agent.id;
+    const denied = () => {
+      if (frame.requestId) this.deps.pending.deny(frame.requestId, [op.item]);
+      return this.finish(frame, "denied");
+    };
+    const row = this.deps.accounts.get(op.account.id);
+    const access = this.access().find((a) => a.account.id === op.account.id);
+    if (!row || row.address !== op.account.address || row.created_at !== op.account.created_at) {
+      return this.finish(frame, "stale_drive_request", "The Google account changed. Submit a new request.");
+    }
+    if (!access || !this.usable(access, op.op)) {
+      const r = this.refuseAccess(access ?? { account: row, read: false, write: false, missing: [], problem: "no_token" }, op.op);
+      return this.finish(frame, r.note, r.agentMessage);
+    }
+    const api = this.deps.apiFor(row);
+    // the place is read again from Drive now. A file that moved since the request is judged by where it is now.
+    const ancestry = this.ancestry(row);
+    let target: DriveTarget;
+    let file: ApiFile | null = null;
+    try {
+      if (op.call.kind === "search") target = { levels: [], search: true };
+      else if (op.call.kind === "list" || op.call.kind === "create") target = await this.folderTarget(ancestry, op.call.folder);
+      else {
+        file = await api.get(op.call.file);
+        if (!file || file.trashed) return this.finish(frame, "unknown_file");
+        // A file that moved since the request: a read follows the current folders; a write needs a new request.
+        if ((op.call.kind === "update" || op.call.kind === "move") && !sameSet(parentsOf(file), op.call.parents)) {
+          return this.finish(frame, "stale_drive_request", "The file moved to another folder since the request. Submit a new request.");
+        }
+        // Someone changed the file since the request. A retry of Warden's own lost change can add one version, no more.
+        if (op.call.kind === "update" && op.call.version != null && file.version !== undefined &&
+          ![op.call.version, String(Number(op.call.version) + 1)].includes(file.version)) {
+          return this.finish(frame, "stale_drive_request", "The file changed since the request. Submit a new request.");
+        }
+        target = op.call.kind === "move" ? await this.moveTarget(ancestry, file, op.call.to) : await this.fileTarget(ancestry, file);
+      }
+    } catch (error) {
+      const refusal = this.sourceRefusal(error);
+      return this.finish(frame, refusal.note, refusal.agentMessage);
+    }
+    frame.target = target;
+    const decision = this.deps.policy.decide({ agent, operation: op.op, target, purposeFit: op.purposeFit });
+    if (decision.kind === "deny") return denied();
+    if (!viaApproval && decision.kind !== "allow") return this.finish(frame, "rules_changed");
+    let result: Result;
+    try {
+      result = await this.call(frame, api, row, file, viaApproval, ancestry);
+    } catch (error) {
+      const refusal = this.sourceRefusal(error);
+      // A source failure leaves the approval unused, so check_request can retry it.
+      return this.finish(frame, refusal.note, refusal.agentMessage);
+    }
+    if (frame.ctx.signal?.aborted || frame.ctx.isAuthorized?.() === false) {
+      // The write happened. The audit must say so, but no data goes to a caller that is gone or no longer authorized.
+      if (result.written) this.finish(frame, "returned", null, result, viaApproval, decision, "caller_gone");
+      throw new Error("The call is no longer authorized");
+    }
+    return this.finish(frame, "returned", null, result, viaApproval, decision);
+  }
+
+  private async call(frame: Frame, api: DriveApi, account: EmailAccountRow, file: ApiFile | null, viaApproval: boolean, ancestry: Ancestry): Promise<Result> {
+    const op = frame.op!; const agent = frame.ctx.agent.id; const call = op.call;
+    const empty: Result = { files: [], nextPageToken: null, content: null, written: false };
+    // A list approval covers each file that no rule denies. Without an approval, only files that a rule allows go out.
+    // every file is judged by the folders above it, also in a search result. A file outside the allowed folders never goes out.
+    const decideFor = async (f: ApiFile, operation: DriveOperationName = "search") =>
+      this.deps.policy.decide({ agent, operation, target: await this.fileTarget(ancestry, f), purposeFit: op.purposeFit });
+    const delivered = async (files: ApiFile[]): Promise<ApiFile[]> => {
+      const kept: ApiFile[] = [];
+      for (const f of files) {
+        if (!DRIVE_ID.test(f.id)) continue;
+        const d = await decideFor(f);
+        if (d.kind !== "deny" && (viaApproval || d.kind === "allow")) kept.push(f);
+      }
+      return kept;
+    };
+    const out = (f: ApiFile) => fileOut(f, account.id);
+    switch (call.kind) {
+      case "search": case "list": {
+        const found = call.kind === "search"
+          ? await api.list(["trashed = false", ...(call.query ? [`fullText contains ${literal(call.query)}`] : []), ...(call.type ? [KIND_QUERY[call.type as DriveKind]] : [])].join(" and "),
+            { limit: call.limit, pageToken: call.pageToken, ...(call.query ? {} : { orderBy: "modifiedTime desc" }) })
+          : await api.list(`${literal(call.folder)} in parents and trashed = false`, { limit: call.limit, pageToken: call.pageToken, orderBy: "folder,name" });
+        const kept = await delivered(found.files);
+        // A page token after a filtered page would show that more matching files exist outside the allowed folders.
+        const dropped = kept.length < found.files.length;
+        // With Full Drive access, a deny rule can leave out files of a later page too, so the notice shows whenever one exists.
+        const filtered = dropped || !this.deps.policy.fullDrive(agent, op.op) || this.deps.policy.hasDeny(agent);
+        return { ...empty, files: kept.map(out), nextPageToken: dropped ? null : found.nextPageToken, filtered };
+      }
+      case "get": return { ...empty, files: [out(file!)] };
+      case "read": return { ...empty, files: [out(file!)], content: await this.content(api, file!, call) };
+      case "create": {
+        // Only an approved or allowed request reaches this point. The fixed ID and the key make a repeat call find the first file.
+        const media: NewMedia | null = call.media ? { mimeType: call.media.mimeType, data: Buffer.from(call.media.base64, "base64") } : null;
+        // The approved call retries with its own ID. Only the rule path, which has no stored call, looks for the key.
+        // A key match counts only in the same folder and when no rule denies the file.
+        const keyed: ApiFile[] = [];
+        if (!viaApproval) {
+          const found = await api.list(`${literal(call.folder)} in parents and appProperties has { key='warden_key' and value=${literal(call.key)} } and trashed = false`, { limit: 5, pageToken: null });
+          // The earlier file is judged as this create call is: a create-only folder rule does not cover a search.
+          for (const f of found.files) if (parentsOf(f).includes(call.folder) && (await decideFor(f, "create")).kind !== "deny") keyed.push(f);
+        }
+        const earlier = await api.get(call.id) ?? keyed[0];
+        if (earlier) return { ...empty, files: [out(earlier)], written: true };
+        const created = await api.create({ id: call.id, name: call.name, parents: [call.folder], mimeType: call.mimeType, appProperties: { warden_key: call.key } }, media);
+        const made = created === "exists" ? await api.get(call.id) : created;
+        if (!made) throw new SourceUnavailableError("Google Drive did not return the new file.");
+        return { ...empty, files: [out(made)], written: true };
+      }
+      case "update": {
+        const media: NewMedia | null = call.media ? { mimeType: call.media.mimeType, data: Buffer.from(call.media.base64, "base64") } : null;
+        const patch = { ...(call.name !== null ? { name: call.name } : {}), ...(call.description !== null ? { description: call.description } : {}) };
+        const changed = await api.update(call.file, patch, { media });
+        if (!changed) throw new SourceUnavailableError("Google Drive did not return the changed file.");
+        return { ...empty, files: [out(changed)], written: true };
+      }
+      case "move": {
+        const current = parentsOf(file!);
+        // A repeat of a move that already happened changes nothing.
+        if (current.length === 1 && current[0] === call.to) return { ...empty, files: [out(file!)], written: true };
+        const moved = await api.update(call.file, {}, { addParents: current.includes(call.to) ? [] : [call.to], removeParents: current.filter((p) => p !== call.to) });
+        if (!moved) throw new SourceUnavailableError("Google Drive did not return the moved file.");
+        return { ...empty, files: [out(moved)], written: true };
+      }
+    }
+  }
+
+  /** The file content, capped. Text stays text; other types travel as base64. */
+  private async content(api: DriveApi, file: ApiFile, call: Extract<DriveCall, { kind: "read" }>): Promise<ContentOut> {
+    const max = this.deps.config.drive.max_read_bytes;
+    const data = call.exportMime ? await api.export(file.id, call.exportMime, max) : await api.download(file.id, max);
+    if (!Buffer.isBuffer(data)) throw new Refusal("not_available", "too_large", `The file is larger than the ${sizeWords(max)} limit.`);
+    const mime = call.exportMime ?? file.mimeType ?? "application/octet-stream";
+    if (isText(mime)) {
+      const all = data.toString("utf8");
+      const maxChars = this.deps.config.drive.max_text_chars;
+      const text = all.length > maxChars ? all.slice(0, maxChars) : all;
+      return { format: call.format, mime_type: mime, size: data.length, encoding: "text", text, data_base64: null, truncated: text.length < all.length, sha256: sha256(text) };
+    }
+    return { format: call.format, mime_type: mime, size: data.length, encoding: "base64", text: null, data_base64: data.toString("base64"), truncated: false, sha256: sha256(data) };
+  }
+
+  /* ---------- Delivery and audit ---------- */
+
+  private finish(frame: Frame, outcome: string, message: string | null = null, result?: Result, viaApproval = false, decision?: ResourceDecision, note?: string): DriveResponse {
+    return this.deps.transaction(() => {
+      const op = frame.op;
+      let request = frame.requestId ? this.deps.pending.get(frame.requestId) : undefined;
+      // One approval allows one delivery, also an empty one. A source failure leaves the approval unused.
+      const claimed = result && viaApproval && request && op ? this.deps.pending.claimDelivery(request.id, [op.item]).length > 0 : false;
+      // A write that Google made is reported and audited as written, also when the approval expired during the call.
+      const delivered = !!result && (!viaApproval || claimed || result.written);
+      request = frame.requestId ? this.deps.pending.get(frame.requestId) : undefined;
+      const count = delivered ? result!.files.length : 0;
+      const hash = delivered ? result!.content?.sha256 ?? (result!.written ? op?.publicArgs.content_sha256 as string | undefined : undefined) : undefined;
+      if (op) {
+        const current = decision ?? this.deps.policy.decide({ agent: frame.ctx.agent.id, operation: op.op, target: frame.target ?? this.target(op), purposeFit: op.purposeFit });
+        const call = op.call;
+        const resource = call.kind === "search" ? ALL_DRIVE : call.kind === "list" ? folderUri(call.folder) : call.kind === "create" ? fileUri(call.id) : fileUri(call.file);
+        const item: AuditItem = { resource, rule: current.reason, rule_source: current.ruleSource, decision: current.kind, account: op.account.id,
+          outcome: delivered ? (result!.written ? "written" : "returned") : outcome === "already_delivered" ? outcome : outcome === "denied" ? "denied" : "not_returned",
+          delivered_count: count, ...(hash ? { content_sha256: hash } : {}) };
+        frame.entry.items.push(item);
+      }
+      if (request && op) {
+        const state = request.items[0]!.state;
+        const item: AuditItem = { resource: op.item, rule: "query approval", decision: "ask",
+          outcome: claimed ? (result!.written ? "written" : "returned") : state === "delivered" ? "already_delivered" : state, delivered_count: count };
+        if (frame.answer) { if (frame.answerChanged) item.approval = frame.answer; else item.ignored_answer = frame.answer; }
+        frame.entry.items.push(item);
+      }
+      const pending = request && op ? this.pendingInfo(frame, request) : null;
+      const status: Status = delivered || request?.items[0]?.state === "pending" ? "ok" : "not_available";
+      if (!delivered && !["pending", "returned"].includes(outcome)) frame.entry.note = outcome;
+      if (op && result?.written && delivered) frame.entry.args = { ...op.publicArgs, written: true };
+      if (op && delivered && result!.content) frame.entry.args = { ...op.publicArgs, size: result!.content.size, truncated: result!.content.truncated };
+      if (note) frame.entry.note = note;
+      frame.entry.status = status; frame.entry.ts = this.now().toISOString();
+      this.deps.audit.append(frame.entry);
+      frame.audited = true;
+      return { status, source: "gdrive", untrusted: true, account: op?.account.id ?? null,
+        files: delivered ? result!.files : [], next_page_token: delivered ? result!.nextPageToken : null, content: delivered ? result!.content : null,
+        written: delivered && result!.written, pending, ...(delivered && result!.filtered ? { notice: FILTERED_NOTICE } : {}),
+        message: message ?? (outcome === "already_delivered" ? "This request was already used. Submit a new request." : null) };
+    });
+  }
+
+  private pendingInfo(frame: Frame, request: PendingRequest): PendingInfo | null {
+    const state = request.items[0]?.state;
+    if (state !== "pending" && !(state && approved(state))) return null;
+    // An approved request that failed at the source waits only for a retry, in every approval mode.
+    const action = approved(state!) ? "Call check_request to retry this approved request." :
+      request.approval_mode === "owner" ? `Ask the owner to run warden approvals show ${request.id}. Then call check_request.` :
+      request.approval_mode === "native" ? nativeApprovalText(request.id) : approvalPath(frame.ctx) === "chat" ?
+        chatApprovalText() :
+        "Call check_request to request approval again.";
+    // The summary holds Drive metadata (file, owner and folder names). The agent gets it only when it must show the request itself.
+    const relay = request.approval_mode === "native" || (request.approval_mode === "client" && approvalPath(frame.ctx) === "chat");
+    return { request_id: request.id, expires_at: request.expires_at, items: [this.itemOf(frame.op!).description],
+      message: ["Warden needs the owner's approval for this Google Drive request.", `Request: ${request.id}`,
+        ...(relay ? [frame.op!.summary, `Purpose: ${oneLine(request.purpose, 2000)}`] : []), action].join("\n") };
+  }
+
+  private async safe(frame: Frame, work: () => Promise<DriveResponse>): Promise<DriveResponse> {
+    const empty = (): DriveResponse => ({ status: "not_available", source: "gdrive", untrusted: true, account: null, files: [], next_page_token: null,
+      content: null, written: false, pending: null, message: null });
+    try { assertAuthorized(frame.ctx); return await work(); }
+    catch (error) {
+      if (error instanceof Refusal && !(frame.ctx.signal?.aborted || frame.ctx.isAuthorized?.() === false)) {
+        try {
+          const response = this.finish(frame, error.note, error.agentMessage);
+          return { ...response, status: error.status === "clarify" ? "clarify" : response.status };
+        } catch { /* fall through to the failure entry */ }
+      }
+      if (frame.audited) return empty();
+      frame.entry.status = "not_available"; frame.entry.note = "operation_failed"; frame.entry.items = [];
+      try { this.deps.transaction(() => this.deps.audit.append(frame.entry)); } catch { /* Never return private data without an audit. */ }
+      return empty();
+    }
+  }
+}
+
+/** Names and owners come from Drive and from third parties. They stay as given; the agent must treat them as untrusted. */
+export function fileOut(f: ApiFile, account: string): FileOut {
+  const owner = f.owners?.[0];
+  const target = f.shortcutDetails?.targetId;
+  return {
+    // A folder has a folder URI, so the agent can pass it to gdrive_list_folder.
+    uri: f.mimeType === FOLDER_MIME ? folderUri(f.id) : fileUri(f.id), id: f.id, name: f.name ?? "", type: typeWords(f.mimeType), mime_type: f.mimeType ?? null,
+    size: f.size !== undefined && /^\d+$/.test(f.size) ? Number(f.size) : null, folders: parentsOf(f).map(folderUri),
+    owner: owner ? (owner.me ? "me" : owner.emailAddress ?? owner.displayName ?? null) : null,
+    modified_at: f.modifiedTime ?? null, created_at: f.createdTime ?? null, web_link: f.webViewLink ?? null,
+    is_folder: f.mimeType === FOLDER_MIME, trashed: f.trashed === true, shortcut_to: target && DRIVE_ID.test(target) ? fileUri(target) : null,
+    can_edit: f.capabilities?.canEdit ?? null, account,
+  };
+}

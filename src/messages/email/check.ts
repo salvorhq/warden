@@ -1,0 +1,184 @@
+import type { AuditLog, ToolChange } from "../../audit.js";
+import { checkScopes, NeedsReconnectError, ScopeError, TokenRefusalError } from "../../google/oauth.js";
+import type { TokenStore } from "../../google/tokens.js";
+import { compareFingerprint, UpstreamError, type Fingerprint, type UpstreamMcp } from "../../upstream/mcp.js";
+import { autoAcceptable, manualChange, toolChangeEntry } from "../../upstream/trust.js";
+import { SourceUnavailableError } from "../types.js";
+import type { AccountStatus, EmailAccountRow, EmailAccountStore } from "./accounts.js";
+import { GMAIL_ALLOWLIST } from "./gmail-mcp.js";
+
+export interface AccountCheckDependencies {
+  accounts: EmailAccountStore;
+  tokens: Pick<TokenStore, "fresh" | "load">;
+  upstreamFor: (account: EmailAccountRow) => UpstreamMcp;
+  labelsCount: (account: EmailAccountRow, token: string) => Promise<number>;
+  /** email.google.trusted. A changed Gmail MCP tool is pinned after the reachability check and audited. read at each check. unset is true. */
+  trusted?: () => boolean;
+  audit?: Pick<AuditLog, "append">;
+  /** the publisher origin. Default: PUBLISHER_ORIGINS.gmail. */
+  publisher?: string;
+}
+export interface AccountCheckResult { id: string; status: AccountStatus; lines: string[] }
+
+export function errorChain(error: unknown): unknown[] {
+  const out: unknown[] = [];
+  for (let next = error; next && !out.includes(next); next = typeof next === "object" ? (next as Error).cause : undefined) out.push(next);
+  return out;
+}
+
+const signature = (a: EmailAccountRow): string => JSON.stringify([
+  a.address, a.created_at, a.path, a.status, a.checked_at, a.tool_fingerprint, a.tool_blocked,
+]);
+
+function parseFingerprint(value: string | null): Fingerprint | null {
+  if (value === null) return null;
+  const fp: unknown = JSON.parse(value);
+  if (!fp || typeof fp !== "object" || typeof (fp as Fingerprint).all !== "string"
+    || !(fp as Fingerprint).tools || typeof (fp as Fingerprint).tools !== "object"
+    || Array.isArray((fp as Fingerprint).tools) || !Object.values((fp as Fingerprint).tools).every((v) => typeof v === "string")) {
+    throw new Error("Invalid tool fingerprint.");
+  }
+  return fp as Fingerprint;
+}
+
+async function runCheck(o: AccountCheckDependencies & { account: EmailAccountRow; accept: boolean }): Promise<AccountCheckResult> {
+  const id = o.account.id;
+  let account = o.accounts.get(id);
+  const lines: string[] = [];
+  const result = (status: AccountStatus, detail: string): AccountCheckResult => ({ id, status, lines: [...lines, `${id}: ${status}: ${detail}`] });
+  if (!account) return result("unavailable", "The account does not exist.");
+  let expected = signature(account);
+  const current = (): EmailAccountRow => {
+    const row = o.accounts.get(id);
+    if (!row || signature(row) !== expected) throw new SourceUnavailableError("The account changed during its check.");
+    return row;
+  };
+  const changed = (): void => { account = o.accounts.get(id)!; expected = signature(account); };
+  let tokenPhase = true;
+  try {
+    const token = await o.tokens.fresh(id);
+    current();
+    const saved = o.tokens.load(id);
+    if (!saved) throw new NeedsReconnectError("The account has no token.");
+    checkScopes(saved.scope);
+    tokenPhase = false;
+    let labels: number;
+    if (account.path === "mcp") {
+      const upstream = o.upstreamFor(account);
+      const fingerprint = await upstream.fingerprint();
+      current();
+      const missing = GMAIL_ALLOWLIST.filter((name) => !Object.hasOwn(fingerprint.tools, name));
+      let stored: Fingerprint | null = null;
+      let invalidPin = false;
+      try { stored = parseFingerprint(account.tool_fingerprint); } catch { invalidPin = true; }
+      const difference = compareFingerprint(stored, fingerprint, GMAIL_ALLOWLIST);
+      const trusted: ToolChange | null = !invalidPin && !missing.length && difference.blocked.length && o.audit && o.trusted?.()
+        ? autoAcceptable("gmail", stored, fingerprint, GMAIL_ALLOWLIST, upstream.url, o.publisher) : null;
+      if (trusted) {
+        trusted.account = id;
+        lines.push(`${id}: Changed tools accepted automatically (trusted): ${trusted.changed.join(", ")}.`);
+      } else if (invalidPin || difference.blocked.length) {
+        const detail = invalidPin ? "The stored tool fingerprint is invalid." : `Changed tools: ${difference.blocked.join(", ")}.`;
+        o.accounts.blockFingerprint(id, detail);
+        changed();
+        lines.push(`${id}: ${detail}`);
+      } else if (difference.changed) lines.push(`${id}: Tools outside the allowlist changed.`);
+      if (missing.length) {
+        current();
+        o.accounts.setStatus(id, "unavailable", `Missing tools: ${missing.join(", ")}.`);
+        return result("unavailable", `Missing tools: ${missing.join(", ")}.`);
+      }
+      if (account.tool_blocked && !o.accept && !trusted) {
+        return result("unavailable", "Run warden gmail check --accept to accept the tool change.");
+      }
+      // The check uses the raw client. Adapter calls wait for this check and never call it recursively.
+      const response = await upstream.call("list_labels", {});
+      current();
+      if (!Array.isArray(response.labels)) throw new SourceUnavailableError("Gmail returned an invalid label list.");
+      labels = response.labels.length;
+      if (trusted && !o.accept) {
+        // Audit first: if the entry cannot be written, the old pin stays.
+        o.audit!.append(toolChangeEntry(trusted, new Date().toISOString()));
+        o.accounts.acceptFingerprint(id, JSON.stringify(fingerprint));
+      } else if (o.accept) {
+        // audit a manual accept of a change first. If the entry cannot be written, the old pin stays.
+        if (invalidPin || difference.blocked.length || account.tool_blocked) {
+          if (!o.audit) throw new SourceUnavailableError("The audit log is not available.");
+          o.audit.append(toolChangeEntry({ ...manualChange("gmail", stored, fingerprint, GMAIL_ALLOWLIST, upstream.url), account: id }, new Date().toISOString()));
+        }
+        o.accounts.acceptFingerprint(id, JSON.stringify(fingerprint));
+      }
+      else if (!stored) o.accounts.setFingerprint(id, JSON.stringify(fingerprint));
+      changed();
+    } else {
+      labels = await o.labelsCount(account, token);
+      current();
+      if (!Number.isSafeInteger(labels) || labels < 0) throw new SourceUnavailableError("Gmail returned an invalid label count.");
+    }
+    current();
+    o.accounts.setStatus(id, "ok");
+    return result("ok", `${labels} labels.`);
+  } catch (error) {
+    const row = o.accounts.get(id);
+    if (!row || signature(row) !== expected) return result("unavailable", "The account changed during its check.");
+    const causes = errorChain(error);
+    const reconnect = tokenPhase || causes.some((e) => e instanceof NeedsReconnectError || e instanceof ScopeError || e instanceof TokenRefusalError);
+    const status = reconnect ? "needs_reconnect" : "unavailable";
+    const refused = account.path === "mcp" && causes.some((e) => e instanceof UpstreamError && e.status === 403);
+    const detail = reconnect ? "The token check failed. Run warden gmail connect."
+      : refused ? `Gmail MCP refused the account. Run warden gmail path ${id} api.` : "The upstream check failed.";
+    o.accounts.setStatus(id, status, detail);
+    const refusal = causes.find((e): e is TokenRefusalError => e instanceof TokenRefusalError);
+    if (refusal) lines.push(`${id}: ${refusal.revocationError.message}`);
+    return result(status, detail);
+  }
+}
+
+// Manual checks and read checks share one order for each store and account.
+const checks = new WeakMap<EmailAccountStore, Map<string, Promise<AccountCheckResult>>>();
+export async function checkAccount(o: AccountCheckDependencies & { account: EmailAccountRow; accept: boolean }): Promise<AccountCheckResult> {
+  let active = checks.get(o.accounts);
+  if (!active) { active = new Map(); checks.set(o.accounts, active); }
+  const previous = active.get(o.account.id);
+  const work = (async () => { await previous?.catch(() => undefined); return runCheck(o); })();
+  active.set(o.account.id, work);
+  try { return await work; }
+  finally { if (active.get(o.account.id) === work) active.delete(o.account.id); }
+}
+
+/** every process checks before its first read and at least once each hour after that. */
+export function createReadGate(o: AccountCheckDependencies, onResult?: (result: AccountCheckResult) => void): (account: EmailAccountRow) => Promise<void> {
+  const completed = new Map<string, { signature: string; at: number }>();
+  const active = new Map<string, Promise<void>>();
+  return async (requested) => {
+    const key = `${requested.id}:${requested.path}`;
+    const load = (): EmailAccountRow => {
+      const account = o.accounts.get(requested.id);
+      if (!account || account.path !== requested.path || account.address !== requested.address || account.created_at !== requested.created_at
+        || (account.path === "mcp" && account.tool_blocked)) {
+        throw new SourceUnavailableError("The email account is not ready.");
+      }
+      return account;
+    };
+    const account = load();
+    const cached = completed.get(key);
+    if (cached && cached.signature === signature(account) && account.status === "ok" && Date.now() - cached.at < 3_600_000) return;
+    let work = active.get(key);
+    if (!work) {
+      work = (async () => {
+        const checked = await checkAccount({ ...o, account, accept: false });
+        onResult?.(checked);
+        const row = load();
+        if (checked.status !== "ok" || row.status !== "ok") throw new SourceUnavailableError("The email account check failed.");
+        completed.set(key, { signature: signature(row), at: Date.now() });
+      })();
+      active.set(key, work);
+    }
+    try { await work; }
+    finally { if (active.get(key) === work) active.delete(key); }
+    const row = load();
+    if (row.status !== "ok" || completed.get(key)?.signature !== signature(row)) {
+      throw new SourceUnavailableError("The email account changed after its check.");
+    }
+  };
+}

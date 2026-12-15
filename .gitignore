@@ -1,0 +1,7 @@
+node_modules/
+reader/target/
+dist/
+.env
+*.db
+coverage/
+.DS_Store

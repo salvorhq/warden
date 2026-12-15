@@ -1,0 +1,153 @@
+import type Database from "better-sqlite3";
+import type { AuditLog, RuleSnapshot } from "../audit.js";
+import type { RuleOperation, WriteRuleOperation } from "../messages/types.js";
+import type { RuleRow, RuleStore } from "../rules.js";
+import type { RuleDecision } from "../types.js";
+import { takesOperation } from "./targets.js";
+import { RULE_OPERATIONS } from "../rules.js";
+
+export const AGENT_PATTERN = /^(?:\*|[a-z0-9][a-z0-9_-]{0,63})$/;
+const DECISIONS = new Set<string>(["allow", "ask", "deny"]);
+const OPERATIONS = new Set<string>(RULE_OPERATIONS);
+const MAX_NOTE = 200;
+
+/** The write operations of one source, and where an allow for a write may sit. */
+export interface SourceWrites {
+  /** The name in error text, such as "Notion". */
+  label: string;
+  writes: ReadonlySet<WriteRuleOperation>;
+  /** A write allow skips the owner's question, so it must name one exact target. */
+  writeAllowOn: (resource: string) => boolean;
+  /** The error when an allow for a write names a wider target. */
+  writeAllowError: string;
+  /** false: the source has no digest, so a digest rule means nothing. */
+  digest: boolean;
+}
+
+/**
+ * Shared connector prep: one map from source to its write operations. A source is the part of the resource before the
+ * first ':' (notion:page:<id> is "notion"). A source that is not in the map has no write operations.
+ * Notion, Google Calendar and Google Drive each keep their own limits here, never a text union.
+ */
+export const SOURCE_WRITES: Readonly<Record<string, SourceWrites>> = Object.freeze({
+  notion: {
+    label: "Notion", writes: new Set<WriteRuleOperation>(["create", "update", "move", "comment", "delete"]),
+    writeAllowOn: (resource: string) => /^notion:(?:page|database):/.test(resource),
+    writeAllowError: "A change can be allowed only for one Notion page or database. Choose the page.", digest: true,
+  },
+  gcal: {
+    label: "Google Calendar", writes: new Set<WriteRuleOperation>(["create"]),
+    writeAllowOn: (resource: string) => /^gcal:calendar:[A-Za-z0-9._%+#@-]{1,254}$/.test(resource),
+    writeAllowError: "To let an agent add events without asking you, choose one calendar.", digest: false,
+  },
+  gdrive: {
+    label: "Google Drive", writes: new Set<WriteRuleOperation>(["create", "update", "move"]),
+    writeAllowOn: (resource: string) => /^gdrive:folder:[A-Za-z0-9_-]{1,200}$/.test(resource),
+    writeAllowError: "To let an agent change files without asking you, choose one Drive folder.", digest: false,
+  },
+});
+
+/** Every write operation that some source has. */
+const WRITES = new Set<string>(Object.values(SOURCE_WRITES).flatMap((s) => [...s.writes]));
+
+/** The map entry for a resource, or null. Own keys only, so "constructor:" or "__proto__:" finds nothing. */
+export function sourceWritesOf(resource: string): SourceWrites | null {
+  const source = /^([a-z][a-z0-9_-]{0,31}):/.exec(resource)?.[1];
+  return source && Object.hasOwn(SOURCE_WRITES, source) ? SOURCE_WRITES[source]! : null;
+}
+
+/** The write operations that rules on this resource may name. None for an unknown source. */
+export function writeOperationsOf(resource: string): ReadonlySet<WriteRuleOperation> {
+  return sourceWritesOf(resource)?.writes ?? new Set();
+}
+
+export function checkWriteRule(resource: string, operation: string, decision: string): void {
+  const entry = sourceWritesOf(resource);
+  if (operation === "digest" && entry && !entry.digest) throw new RuleInputError(`${entry.label} has no digest. Choose another kind of request.`);
+  if (!WRITES.has(operation)) return;
+  if (!entry?.writes.has(operation as WriteRuleOperation)) {
+    const owners = Object.values(SOURCE_WRITES).filter((s) => s.writes.has(operation as WriteRuleOperation)).map((s) => s.label);
+    const names = owners.length > 1 ? `${owners.slice(0, -1).join(", ")} and ${owners.at(-1)}` : owners[0];
+    throw new RuleInputError(`Only ${names} rules can limit changes of this kind.`);
+  }
+  if (decision === "allow" && !entry.writeAllowOn(resource)) throw new RuleInputError(entry.writeAllowError);
+}
+
+export interface RuleInput {
+  agent: string;
+  decision: string;
+  operation: string;
+  note: string;
+}
+
+export class RuleInputError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "RuleInputError";
+  }
+}
+
+function snapshot(row: RuleRow): RuleSnapshot {
+  return { agent: row.agent, resource: row.resource, operation: row.operation, decision: row.decision, source: row.source, note: row.note };
+}
+
+function check(resource: string, input: RuleInput): { agent: string; decision: RuleDecision; operation: RuleOperation; note: string | null } {
+  const agent = input.agent.trim() || "*";
+  if (!AGENT_PATTERN.test(agent)) throw new RuleInputError("Choose an agent from the list.");
+  if (!DECISIONS.has(input.decision)) throw new RuleInputError("Choose what Warden does: allow, deny or ask.");
+  const operation = input.operation || "*";
+  if (!OPERATIONS.has(operation)) throw new RuleInputError("Choose one kind of request, or any.");
+  if (operation !== "*" && !takesOperation(resource)) throw new RuleInputError("Only email, WhatsApp, Granola, Notion, calendar and Google Drive rules can limit the kind of request.");
+  // Warden never stores 'primary' as a calendar ID. Agent calls use the real ID, so such a rule would never match.
+  if (/^gcal:(?:calendar|event):primary(?::|$)/i.test(resource)) throw new RuleInputError("Choose the calendar by its name or ID, not 'primary'.");
+  checkWriteRule(resource, operation, input.decision);
+  const note = input.note.replace(/[\u0000-\u001f\u007f]/g, " ").trim();
+  if (note.length > MAX_NOTE) throw new RuleInputError(`Keep the note to ${MAX_NOTE} characters or less.`);
+  return { agent, decision: input.decision as RuleDecision, operation: operation as RuleOperation, note: note || null };
+}
+
+/**
+ * the web app is the only place that changes rules.
+ * Each change and its audit entry commit in one transaction.
+ */
+export class RuleChanges {
+  constructor(private readonly db: Database.Database, private readonly rules: RuleStore, private readonly audit: AuditLog,
+    private readonly now: () => Date = () => new Date()) {}
+
+  create(resource: string, input: RuleInput): RuleRow {
+    const value = check(resource, input);
+    return this.db.transaction(() => {
+      const row = this.rules.createOwnerRule(value.agent, resource, value.decision, value.operation, value.note);
+      this.log("create", row.id, undefined, row);
+      return row;
+    }).immediate();
+  }
+
+  update(id: number, input: RuleInput): RuleRow | undefined {
+    return this.db.transaction(() => {
+      const before = this.rules.get(id);
+      if (!before || before.source !== "owner") return undefined;
+      const row = this.rules.updateOwnerRule(id, check(before.resource, input));
+      if (row) this.log("update", id, before, row);
+      return row;
+    }).immediate();
+  }
+
+  /** Owner rules and old grants can both go. */
+  remove(id: number): boolean {
+    return this.db.transaction(() => {
+      const before = this.rules.get(id);
+      if (!before || !this.rules.remove(id)) return false;
+      this.log("delete", id, before, undefined);
+      return true;
+    }).immediate();
+  }
+
+  private log(action: "create" | "update" | "delete", id: number, before: RuleRow | undefined, after: RuleRow | undefined): void {
+    this.audit.append({
+      ts: this.now().toISOString(), agent: "owner", tool: "rule_change", question: null, purpose: null, task_id: null, jev: null,
+      items: [], approval_path: "owner", weak: false, status: `rule_${action}d`, request_id: null,
+      rule: { action, id, ...(before ? { before: snapshot(before) } : {}), ...(after ? { after: snapshot(after) } : {}) },
+    });
+  }
+}

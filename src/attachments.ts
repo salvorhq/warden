@@ -1,0 +1,208 @@
+import type Database from "better-sqlite3";
+import { randomBytes } from "node:crypto";
+import type { AuditLog } from "./audit.js";
+import { assertAuthorized, type CallContext } from "./core.js";
+import { extractText, TEXT_DEFAULTS, type TextLimits, type TextResult } from "./extract/run.js";
+import { transcribe, TRANSCRIBE_DEFAULTS, type TranscribeConfig } from "./extract/transcribe.js";
+import type { Operation, SourceName } from "./messages/types.js";
+
+/** one approval covers a message and its attachments. A handle exists only for a delivered message. */
+export interface AttachmentOut { id?: string; name: string; type: string; size: number | null }
+
+const DOCUMENT_EXTENSIONS: Record<string, string> = {
+  pdf: "application/pdf",
+  doc: "application/msword",
+  docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  xls: "application/vnd.ms-excel",
+  xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  ppt: "application/vnd.ms-powerpoint",
+  pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+  odt: "application/vnd.oasis.opendocument.text",
+  txt: "text/plain",
+  csv: "text/csv",
+  rtf: "application/rtf",
+};
+const IMAGE_EXTENSIONS: Record<string, string> = {
+  jpg: "image/jpeg", jpeg: "image/jpeg", png: "image/png", gif: "image/gif", webp: "image/webp", heic: "image/heic",
+};
+const VIDEO_EXTENSIONS: Record<string, string> = {
+  mp4: "video/mp4", mov: "video/quicktime", m4v: "video/x-m4v", "3gp": "video/3gpp", webm: "video/webm",
+};
+/** WhatsApp voice notes and audio files. Email does not list audio. */
+const AUDIO_EXTENSIONS: Record<string, string> = {
+  opus: "audio/ogg", ogg: "audio/ogg", m4a: "audio/mp4", mp3: "audio/mpeg", aac: "audio/aac", wav: "audio/wav",
+};
+const AUDIO_TYPES = new Set(Object.values(AUDIO_EXTENSIONS));
+const DOCUMENT_MIMES = new Set(Object.values(DOCUMENT_EXTENSIONS).concat("text/rtf"));
+
+function extensionOf(name: string): string {
+  const dot = name.lastIndexOf(".");
+  return dot < 0 ? "" : name.slice(dot + 1).toLowerCase();
+}
+
+/** The canonical media type of a document, or null when the file is not a supported document. The extension wins over the sender's label. */
+export function documentType(name: string, mime: string): string | null {
+  const byName = DOCUMENT_EXTENSIONS[extensionOf(name)];
+  if (byName) return byName;
+  const label = mime.split(";")[0]!.trim().toLowerCase();
+  return DOCUMENT_MIMES.has(label) ? label : null;
+}
+
+/** WhatsApp also delivers images, videos and audio. */
+export function mediaType(name: string, mime: string): string | null {
+  const extension = extensionOf(name);
+  return DOCUMENT_EXTENSIONS[extension] ?? IMAGE_EXTENSIONS[extension] ?? VIDEO_EXTENSIONS[extension] ?? AUDIO_EXTENSIONS[extension] ?? documentType(name, mime);
+}
+
+/** format "text" on an audio file gives a transcript. */
+export function isAudioType(type: string): boolean {
+  return AUDIO_TYPES.has(type);
+}
+
+/** Names come from third parties. Strip path parts and control characters. */
+export function safeName(name: string): string {
+  const base = name.replace(/\\/g, "/").split("/").pop() ?? "";
+  const clean = base.replace(/[\x00-\x1f\x7f]/g, " ").trim().slice(0, 200);
+  return clean || "attachment";
+}
+
+export interface HandleInput {
+  agent: string;
+  requestId: string | null;
+  source: SourceName;
+  operation: Operation;
+  /** "approval": the owner approved the query. "rule": a standing rule allowed the messages. */
+  via: "approval" | "rule";
+  type: string;
+  size: number | null;
+  /** Source facts that the fetch needs. Never returned to the agent. */
+  locator: Record<string, unknown>;
+}
+export interface HandleRow extends Omit<HandleInput, "locator"> { id: string; locator: Record<string, unknown>; createdAt: string; expiresAt: string }
+
+/** Unguessable, agent-bound, short-lived references to attachments of delivered messages. */
+export class AttachmentStore {
+  constructor(private readonly db: Database.Database, private readonly now: () => Date, readonly ttlMinutes: number) {}
+
+  mint(input: HandleInput): string {
+    const id = `att_${randomBytes(18).toString("base64url")}`;
+    const now = this.now();
+    this.db.prepare("DELETE FROM attachment_handles WHERE expires_at <= ?").run(now.toISOString());
+    this.db.prepare(`INSERT INTO attachment_handles (id, agent, request_id, source, operation, via, type, size, locator, created_at, expires_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(id, input.agent, input.requestId, input.source, input.operation, input.via, input.type,
+      input.size, JSON.stringify(input.locator), now.toISOString(), new Date(now.getTime() + this.ttlMinutes * 60_000).toISOString());
+    return id;
+  }
+
+  /** Another agent's handle and an expired handle look the same as an unknown handle. */
+  get(id: string, agent: string): HandleRow | undefined {
+    const row = this.db.prepare("SELECT * FROM attachment_handles WHERE id = ?").get(id) as
+      (Record<string, unknown> & { agent: string; expires_at: string }) | undefined;
+    if (!row || row.agent !== agent || row.expires_at <= this.now().toISOString()) return undefined;
+    return { id, agent, requestId: (row.request_id as string | null) ?? null, source: row.source as SourceName, operation: row.operation as Operation,
+      via: row.via as "approval" | "rule", type: row.type as string, size: (row.size as number | null) ?? null,
+      locator: JSON.parse(row.locator as string) as Record<string, unknown>, createdAt: row.created_at as string, expiresAt: row.expires_at as string };
+  }
+}
+
+export interface FetchedAttachment { name: string; type: string; size: number; data: Buffer }
+/** A source answers with the bytes, `{ tooLarge }` before it reads a file over the cap, or null when the file is gone. */
+export type BackendFetch = FetchedAttachment | { tooLarge: number } | null;
+export interface AttachmentBackend {
+  /** Current rules and account identity. A deny, a changed account or a hidden chat gives false. */
+  permitted(agent: string, row: HandleRow): boolean;
+  fetch(row: HandleRow, maxBytes: number): Promise<BackendFetch>;
+}
+
+export type AttachmentResult =
+  /** `text` is set only when the caller asked for format "text". */
+  | { status: "ok"; attachment: { name: string; type: string; size: number }; data: Buffer; text?: TextResult }
+  | { status: "too_large"; size: number | null }
+  | { status: "not_available" };
+
+/** Fetches one approved attachment. It never asks the owner again. */
+export class AttachmentService {
+  constructor(private readonly d: {
+    store: AttachmentStore;
+    backends: Record<SourceName, AttachmentBackend | undefined>;
+    audit: AuditLog;
+    maxBytes: number;
+    now: () => Date;
+    transaction: <T>(work: () => T) => T;
+    /** limits for format "text". Default: the config defaults. */
+    text?: TextLimits;
+    /** local transcription for audio. Default: not installed. */
+    transcribe?: TranscribeConfig;
+    /** Tests only. */
+    extract?: typeof extractText;
+    transcriber?: typeof transcribe;
+  }) {}
+
+  get limits(): { maxBytes: number; ttlMinutes: number; text: TextLimits; transcribe: TranscribeConfig } {
+    return { maxBytes: this.d.maxBytes, ttlMinutes: this.d.store.ttlMinutes, text: this.d.text ?? TEXT_DEFAULTS, transcribe: this.d.transcribe ?? TRANSCRIBE_DEFAULTS };
+  }
+
+  /** Warden extracts the text of a document and transcribes audio on this Mac. */
+  private text(type: string, data: Buffer, signal: AbortSignal | undefined): Promise<TextResult> {
+    const { text, transcribe: config } = this.limits;
+    return isAudioType(type)
+      ? (this.d.transcriber ?? transcribe)(type, data, config, text.maxChars, { signal })
+      : (this.d.extract ?? extractText)(type, data, text, { signal });
+  }
+
+  /** With format "text", Warden extracts the text only after every check passed. The checks do not change. */
+  async get(ctx: CallContext, id: string, options: { format?: "text" } = {}): Promise<AttachmentResult> {
+    assertAuthorized(ctx);
+    const row = typeof id === "string" && id.length <= 100 ? this.d.store.get(id, ctx.agent.id) : undefined;
+    const backend = row ? this.d.backends[row.source] : undefined;
+    let result: AttachmentResult = { status: "not_available" };
+    let note: string = row ? "denied" : "unknown_attachment";
+    if (row && backend && backend.permitted(ctx.agent.id, row)) {
+      if (row.size !== null && row.size > this.d.maxBytes) { result = { status: "too_large", size: row.size }; note = "too_large"; }
+      else {
+        try {
+          const fetched = await backend.fetch(row, this.d.maxBytes);
+          assertAuthorized(ctx);
+          // The rules can change during the download. Check again before the bytes leave Warden.
+          if (!fetched) note = "source_failed";
+          else if ("tooLarge" in fetched) { result = { status: "too_large", size: fetched.tooLarge }; note = "too_large"; }
+          else if (fetched.data.length > this.d.maxBytes) { result = { status: "too_large", size: fetched.data.length }; note = "too_large"; }
+          else if (!backend.permitted(ctx.agent.id, row)) note = "denied";
+          // The type is the one that Warden checked when it issued the handle.
+          else {
+            const ok: AttachmentResult = { status: "ok", attachment: { name: fetched.name, type: row.type, size: fetched.data.length }, data: fetched.data };
+            if (options.format === "text") {
+              ok.text = await this.text(row.type, fetched.data, ctx.signal);
+              assertAuthorized(ctx);
+            }
+            // Extraction and transcription take time. Check the rules again before the text leaves Warden.
+            if (options.format === "text" && !backend.permitted(ctx.agent.id, row)) note = "denied";
+            else { result = ok; note = "returned"; }
+          }
+        } catch (error) {
+          if (ctx.signal?.aborted || ctx.isAuthorized?.() === false) throw error;
+          note = "source_failed";
+        }
+      }
+    }
+    this.audit(ctx, row, result, note, options.format);
+    return result;
+  }
+
+  /** The entry holds counts and types only. Never a name, a message URI, bytes, text or a transcript. */
+  private audit(ctx: CallContext, row: HandleRow | undefined, result: AttachmentResult, note: string, format: "text" | undefined): void {
+    const text = result.status === "ok" ? result.text : undefined;
+    const delivered = result.status === "ok";
+    this.d.transaction(() => this.d.audit.append({
+      ts: this.d.now().toISOString(), agent: ctx.agent.id, tool: "get_attachment", question: null, purpose: null, task_id: null,
+      jev: null, approval_path: "none", weak: false, status: result.status, request_id: row?.requestId ?? null,
+      ...(row ? { source: row.source } : {}), note,
+      items: [{ resource: "warden://attachment", rule: row?.via === "approval" ? "parent message approved" : row ? "parent message allowed by rule" : "no handle",
+        decision: delivered ? "allow" : "deny", outcome: note, delivered_count: delivered ? 1 : 0 }],
+      args: { type: row?.type ?? null, size: result.status === "ok" ? result.attachment.size : null,
+        ...(format === "text" ? { format, text_status: text?.status ?? null, text_chars: text?.chars ?? null } : {}),
+        // a transcript, not the text of a document. Never the transcript itself.
+        ...(format === "text" && row && isAudioType(row.type) ? { text_kind: "transcript" } : {}) },
+    }));
+  }
+}

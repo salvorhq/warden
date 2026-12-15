@@ -1,0 +1,145 @@
+import type { AuditLog } from "../audit.js";
+import { compareFingerprint, UpstreamError, type UpstreamMcp } from "../upstream/mcp.js";
+import { autoAcceptable, toolChangeEntry } from "../upstream/trust.js";
+import { review } from "./connect.js";
+import type { NotionVault } from "./credentials.js";
+import { NOTION_ALLOWLIST, upstreamArgs, upstreamFor } from "./mapping.js";
+import { NotionFormatError, parseComments, parseFetch, parsePeople, parseSearch, parseWrite } from "./parse.js";
+import type { NotionCall, NotionMeta, NotionTool, Person, SearchHit } from "./types.js";
+
+export class NotionBlockedError extends Error { constructor(m: string) { super(m); this.name = "NotionBlockedError"; } }
+
+/** The calls that the flow needs. A test can replace this whole interface. */
+export interface NotionSource {
+  /** The Warden tools that work now: each needs one of its upstream names in the pinned tool list. */
+  tools(): ReadonlySet<NotionTool>;
+  search(query: string): Promise<SearchHit[]>;
+  /**
+   * Title, type and parent chain. The text is dropped at once. `fresh` skips any cache: every policy decision passes it,
+   * so a page that moved below a denied page is denied at once. Names for the web page can come from the cache.
+   */
+  metadata(id: string, fresh?: boolean): Promise<NotionMeta>;
+  fetch(id: string): Promise<{ meta: NotionMeta; content: string }>;
+  comments(id: string): Promise<string>;
+  people(teams: boolean, query: string | null): Promise<Person[]>;
+  /** Check the tool pin and the tool, without a call that changes anything. A write runs this before it uses up its approval. */
+  prepare(tool: NotionTool): Promise<void>;
+  /** Run one write. Returns the IDs that Notion names in its answer. */
+  write(call: NotionCall): Promise<string[]>;
+}
+
+/**
+ * the hosted Notion MCP server. Caches metadata and people for a few minutes, for names only.
+ * Search and every lookup for a policy decision go to Notion each time (review of PR #14): a cached parent chain could be old.
+ */
+export class NotionMcpSource implements NotionSource {
+  private readonly cache = new Map<string, { at: number; value: unknown }>();
+  private checkedAt: number | null = null;
+  private checking: Promise<void> | null = null;
+  /** True after the hourly check found a changed tool. The Connections page shows it. */
+  blocked = false;
+
+  constructor(private readonly o: {
+    upstream: UpstreamMcp; vault: NotionVault; cacheMs: number; now?: () => number;
+    /** notion.trusted. A changed allowlisted tool is pinned at once and audited. read at each check. unset is true. */
+    trusted?: () => boolean; audit?: Pick<AuditLog, "append">;
+    /** the publisher origin. Default: PUBLISHER_ORIGINS.notion. */
+    publisher?: string;
+  }) {}
+
+  private now(): number { return (this.o.now ?? Date.now)(); }
+
+  private offered(): Set<string> {
+    try {
+      const pinned = this.o.vault.load()?.fingerprint;
+      return new Set(Object.keys(pinned?.tools ?? {}).filter((name) => NOTION_ALLOWLIST.includes(name)));
+    } catch { return new Set(); }
+  }
+
+  tools(): ReadonlySet<NotionTool> {
+    const offered = this.offered();
+    return new Set((["notion_search", "notion_fetch", "notion_get_comments", "notion_get_users", "notion_get_teams", "notion_create_pages",
+      "notion_update_page", "notion_move_page", "notion_duplicate_page", "notion_create_comment", "notion_create_database",
+      "notion_update_database", "notion_delete_page"] as NotionTool[]).filter((tool) => upstreamFor(tool, offered) !== null));
+  }
+
+  private async cached<T>(key: string, load: () => Promise<T>): Promise<T> {
+    const hit = this.cache.get(key);
+    if (hit && this.now() - hit.at < this.o.cacheMs) return hit.value as T;
+    const value = await load();
+    if (this.o.cacheMs > 0) this.cache.set(key, { at: this.now(), value });
+    return value;
+  }
+
+  /**
+   * a changed allowlisted tool blocks every call until the owner accepts it. Unknown new tools stay hidden. Checked hourly.
+   * on a trusted upstream Warden accepts the change itself, unless an allowlisted tool is missing.
+   */
+  private async ready(): Promise<void> {
+    const credentials = this.o.vault.load();
+    if (!credentials) throw new NotionBlockedError("Notion is not connected.");
+    if (!credentials.fingerprint) throw new NotionBlockedError("Notion tools are not checked yet. Run warden notion check --accept.");
+    if (this.checkedAt !== null && this.now() - this.checkedAt < 3_600_000) return;
+    this.checking ??= (async () => {
+      const current = await this.o.upstream.fingerprint();
+      const { blocked } = compareFingerprint(credentials.fingerprint, current, NOTION_ALLOWLIST);
+      const change = blocked.length && this.o.audit && this.o.trusted?.()
+        ? autoAcceptable("notion", credentials.fingerprint, current, NOTION_ALLOWLIST, this.o.upstream.url, this.o.publisher) : null;
+      this.blocked = blocked.length > 0 && !change;
+      if (this.blocked) throw new NotionBlockedError("A Notion tool changed. Run warden notion check, then --accept.");
+      if (change) {
+        // Audit first: if the entry cannot be written, the pin stays and the call blocks.
+        try { this.o.audit!.append(toolChangeEntry(change, new Date(this.now()).toISOString())); }
+        catch (error) { this.blocked = true; throw error; }
+        // The same write as warden notion check --accept. The review lists new tools as hidden; offered() never shows them.
+        this.o.vault.update({ fingerprint: current, review: review(current, current, this.now()) });
+      }
+      this.checkedAt = this.now();
+    })().finally(() => { this.checking = null; });
+    return this.checking;
+  }
+
+  async prepare(tool: NotionTool): Promise<void> {
+    await this.ready();
+    if (!upstreamFor(tool, this.offered())) throw new NotionBlockedError("Notion does not offer this tool.");
+  }
+
+  private async call(call: NotionCall): Promise<Record<string, unknown>> {
+    await this.ready();
+    const name = upstreamFor(call.tool, this.offered());
+    if (!name) throw new NotionBlockedError("Notion does not offer this tool.");
+    return this.o.upstream.call(name, upstreamArgs(call, name));
+  }
+
+  async search(query: string): Promise<SearchHit[]> {
+    return parseSearch(await this.call({ tool: "notion_search", query, limit: 0 }));
+  }
+
+  async fetch(id: string): Promise<{ meta: NotionMeta; content: string }> {
+    const result = parseFetch(await this.call({ tool: "notion_fetch", id }), id);
+    if (this.o.cacheMs > 0) this.cache.set(`meta:${id}`, { at: this.now(), value: result.meta });
+    return result;
+  }
+
+  async metadata(id: string, fresh = false): Promise<NotionMeta> {
+    if (fresh) return (await this.fetch(id)).meta;
+    return this.cached(`meta:${id}`, async () => (await this.fetch(id)).meta);
+  }
+
+  async comments(id: string): Promise<string> {
+    return parseComments(await this.call({ tool: "notion_get_comments", id }));
+  }
+
+  async people(teams: boolean, query: string | null): Promise<Person[]> {
+    return this.cached(`people:${teams}:${query}`, async () =>
+      parsePeople(await this.call(teams ? { tool: "notion_get_teams", query } : { tool: "notion_get_users", query }), teams));
+  }
+
+  async write(call: NotionCall): Promise<string[]> {
+    try { return parseWrite(await this.call(call)); }
+    // A write can move a page or change a title. The next decision must read the new facts.
+    finally { this.cache.clear(); }
+  }
+}
+
+export { NotionFormatError, UpstreamError };

@@ -1,0 +1,321 @@
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { request as httpRequest } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { CALENDAR_WRITE_TOOLS, calendarAccess } from "../src/calendar/accounts.js";
+import { driveAccess } from "../src/drive/accounts.js";
+import { CALENDAR_EVENTS, CALENDAR_READONLY, DRIVE, DRIVE_READONLY, GMAIL_READONLY } from "../src/google/oauth.js";
+import { GranolaVault, type GranolaCredentials } from "../src/granola/credentials.js";
+import type { AppOptions } from "../src/app.js";
+import { ensureWebToken } from "../src/web/auth.js";
+import { CONNECTOR_IDS, connectionsPage, connectorOf, connectors, rulesPage, type ConnectionsView } from "../src/web/pages.js";
+import { startWeb } from "../src/web/server.js";
+import { makeApp } from "./helpers.js";
+
+const NOW = Date.parse("2026-10-27T12:00:00Z");
+const NO_NOTION = { state: "not_connected" as const, workspace: null, tools: 0, hidden: [], changed: [], reviewedAt: null };
+const EMPTY: ConnectionsView = { whatsapp: { ok: false, cause: "not_configured", detail: "x" }, accounts: [], calendar: [], drive: [], notion: NO_NOTION, agents: [] };
+const ALL = [GMAIL_READONLY, CALENDAR_READONLY, CALENDAR_EVENTS, DRIVE_READONLY, DRIVE].join(" ");
+const READ = [GMAIL_READONLY, CALENDAR_READONLY, DRIVE_READONLY].join(" ");
+
+/** Fictional Google accounts with stored scopes. Tokens are placeholders. */
+function googleApp(accounts: Array<{ id: string; scope: string; status?: "ok" | "needs_reconnect" }>) {
+  const app = makeApp();
+  for (const a of accounts) {
+    app.emailAccounts.add(a.id, `sam@${a.id}.example`, "api");
+    app.emailAccounts.setStatus(a.id, a.status ?? "ok", a.status === "needs_reconnect" ? "token revoked" : null);
+    app.googleTokens.save(a.id, { access_token: "at-secret-fictional", refresh_token: "rt-secret-fictional", expires_at: Date.now() + 86_400_000, scope: a.scope });
+  }
+  return app;
+}
+const viewOf = (app: ReturnType<typeof makeApp>, over: Partial<ConnectionsView> = {}): ConnectionsView => ({
+  ...EMPTY, accounts: app.emailAccounts.list(), calendar: calendarAccess(app.emailAccounts, app.googleTokens), drive: driveAccess(app.emailAccounts, app.googleTokens), ...over,
+});
+/** The markup of one connector row, from its <li id> to the next row. */
+const rowOf = (page: string, id: string) => {
+  const start = page.indexOf(`<li class="svc" id="${id}">`);
+  expect(start, id).toBeGreaterThan(-1);
+  return page.slice(start).split("</li>\n<li class=\"svc\"")[0]!.split("</ul>")[0]!;
+};
+const stateOf = (page: string, id: string) => /<p class="svc-state"><span class="status[^"]*"><span class="dot [a-z]*" aria-hidden="true"><\/span>([^<]+)<\/span>/.exec(rowOf(page, id))?.[1];
+const countOf = (page: string, id: string) => /<p class="svc-state">.*?(?:class="count">|aria-controls="[^"]+">)([^<]+)</.exec(rowOf(page, id))?.[1] ?? null;
+const occurrences = (page: string, text: string) => page.split(text).length - 1;
+
+describe("Connections page connectors", () => {
+  it("lists only the services that Warden supports, in a fixed order", () => {
+    expect(connectors(EMPTY, NOW).map((c) => c.id)).toEqual(["gmail", "google-calendar", "google-drive", "notion", "granola", "whatsapp"]);
+    const page = connectionsPage(EMPTY, NOW).html;
+    const order = CONNECTOR_IDS.map((id) => page.indexOf(`id="${id}"`));
+    expect(order.every((n) => n > 0)).toBe(true);
+    expect([...order].sort((a, b) => a - b)).toEqual(order);
+    expect(page).toContain("<h1>Connections</h1>");
+  });
+
+  it("shows a fresh install as not set up, with Connect, and never as needing attention", () => {
+    const page = connectionsPage(EMPTY, NOW).html;
+    for (const id of CONNECTOR_IDS) expect(stateOf(page, id), id).toBe("Not set up");
+    expect(rowOf(page, "whatsapp")).toContain('aria-label="Connect WhatsApp">Connect</summary>');
+    expect(rowOf(page, "whatsapp")).toContain("npm run setup");
+    expect(rowOf(page, "notion")).toContain("warden connect notion");
+    expect(rowOf(page, "granola")).toContain("warden connect granola");
+    // One Connect for Google, on the group: Gmail, Calendar and Drive share the sign-in.
+    expect(page).toContain('aria-label="Connect Google">Connect</summary>');
+    expect(page).toContain("warden gmail connect &#60;address&#62; --id &#60;name&#62;");
+    expect(page).not.toContain("Needs attention");
+    expect(page).not.toContain("need attention");
+    expect(page).toContain("<strong>0</strong> of 6 connected");
+    // No new sign-in route: every connect step runs on the server.
+    expect(page).not.toMatch(/href="\/(connect|oauth)/);
+  });
+
+  it("shows WhatsApp as needing attention only when the reader was set up and now fails", () => {
+    const page = connectionsPage({ ...EMPTY, whatsapp: { ok: false, cause: "reader_unavailable", detail: "no answer" } }, NOW).html;
+    expect(stateOf(page, "whatsapp")).toBe("Needs attention");
+    expect(rowOf(page, "whatsapp")).toContain("Warden’s WhatsApp reader is not running.");
+    expect(rowOf(page, "whatsapp")).not.toContain(">Connect</summary>");
+    expect(page).toContain("<strong>1</strong> account needs attention");
+  });
+
+  it("uses one read-only rule for Calendar and Drive, and for the counts", () => {
+    const app = googleApp([{ id: "full", scope: ALL }, { id: "read", scope: READ }, { id: "mail", scope: GMAIL_READONLY }]);
+    const page = connectionsPage(viewOf(app), NOW).html;
+    for (const id of ["google-calendar", "google-drive"]) {
+      // Read access counts as connected. The account without read access is not counted, and it is not a problem.
+      expect(stateOf(page, id), id).toBe("Connected");
+      expect(countOf(page, id), id).toBe("2 accounts");
+    }
+    expect(countOf(page, "gmail")).toBe("3 accounts");
+    expect(page).toContain('<li>Calendar <span class="note">read only</span></li><li>Drive <span class="note">read only</span></li>');
+    expect(page).not.toMatch(/Partly on|Needs attention|need attention/);
+    expect(page).toContain("<strong>3</strong> of 6 connected");
+    // Without read access, both services say the same thing.
+    const off = connectionsPage(viewOf(googleApp([{ id: "mail", scope: GMAIL_READONLY }])), NOW).html;
+    expect([stateOf(off, "google-calendar"), stateOf(off, "google-drive")]).toEqual(["Not turned on", "Not turned on"]);
+    expect(off).toContain("<strong>1</strong> of 6 connected");
+    // Read only alone still counts.
+    const read = connectionsPage(viewOf(googleApp([{ id: "read", scope: READ }])), NOW).html;
+    expect([stateOf(read, "google-calendar"), stateOf(read, "google-drive")]).toEqual(["Connected", "Connected"]);
+  });
+
+  it("agrees with the MCP Calendar tools for each scope set", () => {
+    const cases = [
+      { scope: `${GMAIL_READONLY} ${CALENDAR_READONLY} ${CALENDAR_EVENTS}`, state: "Connected", readOnly: false, read: true, write: true },
+      { scope: `${GMAIL_READONLY} ${CALENDAR_READONLY}`, state: "Connected", readOnly: true, read: true, write: false },
+      { scope: `${GMAIL_READONLY} ${CALENDAR_EVENTS}`, state: "Not turned on", readOnly: false, read: false, write: false },
+      { scope: GMAIL_READONLY, state: "Not turned on", readOnly: false, read: false, write: false },
+    ];
+    for (const c of cases) {
+      const app = googleApp([{ id: "home", scope: c.scope }]);
+      const page = connectionsPage(viewOf(app), NOW).html;
+      expect(stateOf(page, "google-calendar"), c.scope).toBe(c.state);
+      expect(page.includes('<li>Calendar <span class="note">read only</span></li>'), c.scope).toBe(c.readOnly);
+      // The session instructions name Calendar exactly when the page counts it as connected; gcal_create_event needs write.
+      expect(app.enabledSources().includes("calendar"), c.scope).toBe(c.read);
+      expect(app.toolSet.available(CALENDAR_WRITE_TOOLS), c.scope).toBe(c.write);
+      app.close();
+    }
+  });
+
+  it("lists each Google account once, with the services that are on for it", () => {
+    const app = googleApp([{ id: "home", scope: ALL }, { id: "studio", scope: READ }, { id: "mail", scope: GMAIL_READONLY }]);
+    const page = connectionsPage(viewOf(app), NOW).html;
+    for (const address of ["sam@home.example", "sam@studio.example", "sam@mail.example"]) expect(occurrences(page, address), address).toBe(1);
+    for (const id of ["gmail", "google-calendar", "google-drive"]) expect(rowOf(page, id)).not.toContain(".example");
+    expect(page).toContain('<p class="account-name">sam@home.example</p>\n<ul class="chips" aria-label="On for this account"><li>Gmail</li><li>Calendar</li><li>Drive</li></ul>');
+    expect(page).toContain('<p class="account-name">sam@mail.example</p>\n<ul class="chips" aria-label="On for this account"><li>Gmail</li></ul>');
+    expect(page).toContain('<summary class="button small quiet" aria-label="Add a Google account">Add account</summary>');
+    expect(page).not.toContain("secret-fictional");
+  });
+
+  it("gives healthy rows no status sentence", () => {
+    const app = googleApp([{ id: "home", scope: ALL }]);
+    const page = connectionsPage(viewOf(app, {
+      notion: { state: "ok", workspace: "Example Co", tools: 12, hidden: [], changed: [], reviewedAt: null },
+      granola: { state: "ok" },
+      whatsapp: { ok: true, chats: 7, textMessages: 0, lastMessageAt: null },
+    }), NOW).html;
+    expect(page).toContain("<strong>6</strong> of 6 connected");
+    expect(page).not.toMatch(/Checked (just|\d)|is connected\.|Warden can read 7 chats|tools for agents/);
+    expect(page).not.toContain('<ul class="problems">');
+    for (const id of CONNECTOR_IDS) expect(rowOf(page, id), id).not.toContain('class="problem');
+    expect(countOf(page, "notion")).toBe("12 tools");
+    expect(countOf(page, "whatsapp")).toBe("7 chats");
+  });
+
+  it("collapses the accounts behind a button with aria-expanded", () => {
+    const app = googleApp([{ id: "home", scope: ALL }, { id: "studio", scope: READ }]);
+    const page = connectionsPage(viewOf(app, { notion: { state: "ok", workspace: "Example Co", tools: 12, hidden: [], changed: [], reviewedAt: null } }), NOW).html;
+    expect(page).toContain('<button type="button" class="toggle" aria-expanded="false" aria-controls="google-accounts">2 accounts</button>');
+    expect(page).toContain('<ul class="accounts" id="google-accounts" hidden>');
+    expect(rowOf(page, "notion")).toContain('<button type="button" class="toggle" aria-expanded="false" aria-controls="notion-details">12 tools</button>');
+    expect(rowOf(page, "notion")).toContain('<div class="svc-panel" id="notion-details" hidden>');
+    // The page script opens and closes the panel that the button names.
+    const script = readFileSync(join(import.meta.dirname, "../web/assets/app.js"), "utf8");
+    expect(script).toContain('button.toggle[aria-controls]');
+    expect(script).toContain('setAttribute("aria-expanded"');
+  });
+
+  it("shows a broken account once under Google, with Reconnect, and keeps the services connected", () => {
+    const app = googleApp([{ id: "home", scope: ALL }, { id: "old", scope: ALL, status: "needs_reconnect" }]);
+    const page = connectionsPage(viewOf(app), NOW).html;
+    expect(stateOf(page, "gmail")).toBe("Connected");
+    expect(countOf(page, "gmail")).toBe("1 account");
+    const problems = page.slice(page.indexOf('<ul class="problems">'), page.indexOf('<ul class="accounts"'));
+    expect(problems).toContain('<span class="problem-name">sam@old.example</span>');
+    expect(problems).toContain('<summary class="button small quiet">Reconnect</summary>');
+    expect(problems).toContain("warden google reconsent old");
+    expect(page).toContain("<strong>1</strong> Google account needs attention");
+  });
+
+  it("gives each connector a quiet link to its rules", () => {
+    const page = connectionsPage(EMPTY, NOW).html;
+    for (const id of CONNECTOR_IDS) expect(rowOf(page, id), id).toContain(`<a class="rules-link" href="/rules?connector=${id}"`);
+  });
+
+  it("shows raw IDs and commands with IDs only inside a toggle", () => {
+    const app = googleApp([{ id: "studio", scope: GMAIL_READONLY }]);
+    app.agents.add("busy-bee");
+    const page = connectionsPage(viewOf(app, { agents: app.agents.list() }), NOW).html;
+    expect(page).toContain("warden google reconsent studio");
+    expect(page).toContain("<dt>Agent ID</dt><dd>busy-bee</dd>");
+    const outside = page.replace(/<details[\s\S]*?<\/details>/g, "");
+    for (const raw of ["studio<", "reconsent studio", "busy-bee"]) expect(outside, raw).not.toContain(raw);
+  });
+});
+
+describe("Rules page connector filter", () => {
+  const rule = (id: number, resource: string) => ({ id, agent: "*", resource, operation: "*", decision: "allow" as const, source: "owner" as const, note: null, created_at: "2026-10-27T10:00:00Z" });
+  const rules = [rule(1, "email://addr/bank@bank.example"), rule(2, "gcal:*"), rule(3, "notion:*"), rule(4, "whatsapp:*"), rule(5, "gdrive:*"), rule(6, "granola:*")];
+
+  it("maps each rule target to its connector", () => {
+    expect(rules.map((r) => connectorOf(r.resource))).toEqual(["gmail", "google-calendar", "notion", "whatsapp", "google-drive", "granola"]);
+    expect(connectorOf("label:legal")).toBeNull();
+  });
+
+  it("shows only the rules of one connector, with a way back to all rules", () => {
+    const page = rulesPage(rules as never, [], "csrf", NOW, undefined, undefined, undefined, "gmail").html;
+    expect(page).toContain("Only the rules for <strong>Gmail</strong>.");
+    expect(page).toContain('<a href="/rules">Show all rules</a>');
+    expect(page).toContain("bank@bank.example");
+    expect(page).not.toMatch(/(read|let any agent) all your (Google calendars|Notion pages|WhatsApp chats)\./);
+    expect(page).toContain("Always allow any agent to read emails from");
+    expect(page).not.toContain("Google Drive access");
+    expect(page).toContain('<option value="email-address" data-ask');
+    const calendar = rulesPage(rules as never, [], "csrf", NOW, undefined, undefined, undefined, "google-calendar").html;
+    expect(calendar).toContain('<option value="gcal-calendar" data-ask="Calendar name" data-placeholder="Family" selected>');
+    const empty = rulesPage([], [], "csrf", NOW, undefined, undefined, undefined, "notion").html;
+    expect(empty).toContain("No rules for Notion yet.");
+  });
+});
+
+describe("granolaStatus", () => {
+  let dir: string;
+  beforeEach(() => { dir = mkdtempSync(join(tmpdir(), "warden-granola-status-")); });
+  afterEach(() => rmSync(dir, { recursive: true, force: true }));
+  const creds = (fingerprint: GranolaCredentials["fingerprint"]): GranolaCredentials => ({
+    resource: "https://mcp.example/mcp",
+    server: { issuer: "https://a.example", authorization_endpoint: "https://a.example/auth", token_endpoint: "https://a.example/token", registration_endpoint: "https://a.example/reg", scopes_supported: [] },
+    client: { client_id: "cid", client_secret: null, redirect_uri: "http://127.0.0.1:1/callback" },
+    tokens: { access_token: "fictional-access", refresh_token: "fictional-refresh", expires_at: Date.now() + 3_600_000 },
+    fingerprint,
+  });
+
+  it("reads the local vault only", () => {
+    const app = makeApp({}, undefined, { granolaHome: dir });
+    expect(app.granolaStatus()).toEqual({ state: "not_connected" });
+    new GranolaVault(dir).save(creds(null));
+    expect(app.granolaStatus()).toEqual({ state: "not_checked" });
+    new GranolaVault(dir).save(creds({ all: "x", tools: { search_meetings: "x" } }));
+    expect(app.granolaStatus()).toEqual({ state: "ok" });
+    writeFileSync(join(dir, "credentials.enc"), "not json");
+    expect(app.granolaStatus()).toEqual({ state: "unreadable" });
+  });
+});
+
+describe("GET /connections", () => {
+  let dir: string; let tokenPath: string; let token: string;
+  let web: Awaited<ReturnType<typeof startWeb>> | undefined;
+  beforeEach(() => { dir = mkdtempSync(join(tmpdir(), "warden-web-connections-")); tokenPath = join(dir, "web-token"); token = ensureWebToken(tokenPath).token; });
+  afterEach(async () => { await web?.close(); web = undefined; rmSync(dir, { recursive: true, force: true }); });
+
+  function send(method: string, path: string, opts: { cookie?: string; form?: Record<string, string> } = {}) {
+    const body = opts.form ? new URLSearchParams(opts.form).toString() : undefined;
+    return new Promise<{ status: number; headers: Record<string, unknown>; body: string }>((resolve, reject) => {
+      const req = httpRequest({ host: "127.0.0.1", port: web!.port, method, path, headers: { Host: `127.0.0.1:${web!.port}`,
+        ...(opts.cookie ? { Cookie: opts.cookie } : {}), ...(body ? { "Content-Type": "application/x-www-form-urlencoded", Origin: `http://127.0.0.1:${web!.port}` } : {}) } }, (res) => {
+        let text = "";
+        res.on("data", (c) => { text += c; });
+        res.on("end", () => resolve({ status: res.statusCode!, headers: res.headers as Record<string, unknown>, body: text }));
+      });
+      req.on("error", reject);
+      if (body) req.write(body);
+      req.end();
+    });
+  }
+  const cookieOf = (r: { headers: Record<string, unknown> }, name: string) =>
+    ((r.headers["set-cookie"] as string[] | undefined) ?? []).find((c) => c.startsWith(`${name}=`))?.split(";")[0];
+  async function login(options: AppOptions = {}) {
+    const app = makeApp({}, undefined, options);
+    web = await startWeb(app, { hosts: ["127.0.0.1"], port: 0, tokenPath });
+    const form = await send("GET", "/login");
+    const csrf = /name="csrf" value="([^"]+)"/.exec(form.body)![1]!;
+    const done = await send("POST", "/login", { cookie: cookieOf(form, "warden_login"), form: { csrf, token } });
+    expect(done.headers.location).toBe("/");
+    return { app, cookie: cookieOf(done, "warden_session")! };
+  }
+
+  it("renders the connector list with the app's Granola state", async () => {
+    const granolaHome = join(dir, "granola");
+    new GranolaVault(granolaHome).save({
+      resource: "https://mcp.example/mcp",
+      server: { issuer: "https://a.example", authorization_endpoint: "https://a.example/auth", token_endpoint: "https://a.example/token", registration_endpoint: "https://a.example/reg", scopes_supported: [] },
+      client: { client_id: "cid", client_secret: null, redirect_uri: "http://127.0.0.1:1/callback" },
+      tokens: { access_token: "fictional-access", refresh_token: "fictional-refresh", expires_at: Date.now() + 3_600_000 },
+      fingerprint: { all: "x", tools: {} },
+    });
+    const { app, cookie } = await login({ granolaHome });
+    const page = await send("GET", "/connections", { cookie });
+    expect(page.status).toBe(200);
+    expect(page.body).toContain("<title>Connections · Salvor</title>");
+    expect(page.body).toContain('<a href="/connections" aria-current="page">Connections</a>');
+    expect(stateOf(page.body, "granola")).toBe("Connected");
+    expect(rowOf(page.body, "notion")).toContain(">Connect</summary>");
+    expect(page.body).not.toContain("fictional-access");
+    app.close();
+  });
+
+  it("shows WhatsApp on a fresh install as not set up, and a set-up reader that fails as needing attention", async () => {
+    const fresh = await login();
+    const page = (await send("GET", "/connections", { cookie: fresh.cookie })).body;
+    expect(stateOf(page, "whatsapp")).toBe("Not set up");
+    expect(rowOf(page, "whatsapp")).toContain(">Connect</summary>");
+    fresh.app.close();
+    await web!.close(); web = undefined;
+
+    const broken = await login({ whatsappSetUp: () => true });
+    const after = (await send("GET", "/connections", { cookie: broken.cookie })).body;
+    expect(stateOf(after, "whatsapp")).toBe("Needs attention");
+    expect(rowOf(after, "whatsapp")).toContain("Warden’s WhatsApp reader is not running.");
+    broken.app.close();
+  });
+
+  it("redirects /services to /connections, and filters the Rules page by connector", async () => {
+    const { app, cookie } = await login();
+    const old = await send("GET", "/services", { cookie });
+    expect(old.status).toBe(302);
+    expect(old.headers.location).toBe("/connections");
+    // / is the Salvor overview now, not a redirect.
+    expect((await send("GET", "/", { cookie })).status).toBe(200);
+    app.rules.createOwnerRule("*", "whatsapp:*", "allow", "*", null);
+    app.rules.createOwnerRule("*", "notion:*", "deny", "*", null);
+    const filtered = (await send("GET", "/rules?connector=whatsapp", { cookie })).body;
+    expect(filtered).toContain("Only the rules for <strong>WhatsApp</strong>.");
+    expect(filtered).toContain("Always allow any agent to read all your WhatsApp chats.");
+    expect(filtered).not.toContain("all your Notion pages.");
+    const unknown = (await send("GET", "/rules?connector=nope", { cookie })).body;
+    expect(unknown).not.toContain("Only the rules for");
+    expect(unknown).toContain("all your Notion pages.");
+    app.close();
+  });
+});

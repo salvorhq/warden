@@ -1,0 +1,11 @@
+import { execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+
+/** Build project code before test HOME isolation. Never install or run the production reader. */
+export default function setup(): void {
+  execFileSync("cargo", ["build", "--locked", "--manifest-path", fileURLToPath(new URL("../reader/Cargo.toml", import.meta.url))], {
+    stdio: "pipe",
+    env: { ...process.env, CARGO_TARGET_DIR: fileURLToPath(new URL("../reader/target", import.meta.url)) },
+    timeout: 180_000,
+  });
+}

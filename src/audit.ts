@@ -1,0 +1,241 @@
+import type Database from "better-sqlite3";
+import { createHash } from "node:crypto";
+import type { AuditArgs } from "./messages/types.js";
+import type { ItemAnswer, RuleSource, ToolName } from "./types.js";
+
+export interface AuditItem {
+  resource: string;
+  rule: string;
+  decision: "allow" | "ask" | "deny";
+  /** What happened to the item: returned, pending, denied, expired, borderline, not_relevant... */
+  outcome: string;
+  rule_source?: RuleSource;
+  account?: string;
+  approval?: ItemAnswer;
+  ignored_answer?: ItemAnswer;
+  count?: number;
+  delivered_count?: number;
+  approved_count?: number | null;
+  new_since_request?: number;
+  /** SHA-256 of the content that Warden returned or wrote. The content itself is never stored. */
+  content_sha256?: string;
+}
+
+/** Spec §10. Never put a value in an entry. */
+export interface AuditEntry {
+  ts: string;
+  agent: string;
+  tool: ToolName;
+  question: string | null;
+  purpose: string | null;
+  task_id: string | null;
+  /** Relevance and purpose fit per scored resource, plus the model id. null when Jev was not called. */
+  jev: unknown;
+  items: AuditItem[];
+  approval_path: "none" | "elicitation" | "chat" | "owner";
+  weak: boolean;
+  status: string;
+  request_id: string | null;
+  note?: string;
+  /**
+   * the time the request expired (its expires_at). ts stays the write time, because the hash chain binds it.
+   * Set on "request_expired" entries only.
+   */
+  expired_at?: string;
+  feedback?: { id: string; attachment_count: number; total_bytes: number };
+
+  source?: string;
+  /** Message text and chat names are excluded. The explicit from filter is kept. */
+  args?: AuditArgs;
+  /** a rule change from the web app. `before` is absent for a new rule. */
+  rule?: { action: "create" | "update" | "delete"; id: number; before?: RuleSnapshot; after?: RuleSnapshot };
+  /** one memory capture. Never the content, never a redacted secret. */
+  memory?: MemoryCapture;
+  /** one "warden memory forget" run. Never the content, never the match text, not even its hash. */
+  forget?: MemoryForget;
+  /** an owner correction note. The ids and the length only, never the note. */
+  memory_note?: { file_id: number; version_id: number | null; chars: number };
+  /** one memory_recall call. The filters and the ids that Warden returned, never the content. */
+  memory_recall?: MemoryRecallAudit;
+  /** one duplicate proposal run. Counts and the model, never the text. */
+  memory_dedup?: { model: string | null; items: number; pairs: number; same: number; conflict: number; unrelated: number; failed: number };
+  /** a trusted upstream changed an allowlisted tool, and Warden accepted it. or the owner accepted it with check --accept. Names and schema hashes only. */
+  tool_change?: ToolChange;
+  /** the owner granted or revoked trust for an upstream. */
+  trust?: TrustChange;
+}
+
+export interface TrustChange {
+  upstream: ToolChange["upstream"];
+  trusted: boolean;
+  /** config: Warden saw the change in config.yaml. cli: warden trust revoke. */
+  by: "config" | "cli";
+}
+
+export interface ToolChange {
+  upstream: "granola" | "notion" | "gmail";
+  /** the publisher origin that Warden called. Trust applies only to this origin. a manual accept holds the origin of the configured URL. */
+  origin: string;
+  /** The Gmail account name. Gmail pins each account on its own. */
+  account?: string;
+  /** Allowlisted tools whose schema changed. */
+  changed: string[];
+  /** SHA-256 of the name and schemas, before and after. null: the tool was not there. */
+  hashes: Record<string, { before: string | null; after: string | null }>;
+  /** New tools outside the allowlist. They stay hidden. */
+  hidden_new: string[];
+  /** Set when there were more than 50 new hidden tools. hidden_new then holds the first 50. */
+  hidden_new_total?: number;
+  /** Empty on an automatic accept, except for Granola: a missing tool then fails closed for the Warden tools that need it. a manual accept lists them. */
+  missing: string[];
+  /** false for a manual accept (`check --accept`). */
+  auto_accepted: boolean;
+}
+
+export interface MemoryRecallAudit {
+  project: string | null;
+  source: string | null;
+  /** The length of the query text. The text can hold a private fact, so the entry does not keep it. */
+  query_chars: number;
+  include_history: boolean;
+  include_deleted: boolean;
+  limit: number;
+  /** How many items Warden returned, and their item and version ids. */
+  returned: number;
+  item_ids: number[];
+  version_ids: number[];
+  /** Other items whose claim a duplicate or conflict proposal showed. */
+  linked_item_ids?: number[];
+  /** Set when the permission hook refused the call. */
+  denied?: string;
+}
+
+export interface MemoryForget {
+  /** resume: the owner lifted a path rule. */
+  action: "redact" | "delete" | "resume";
+  /** The owner's reason. Required. */
+  reason: string;
+  by: Array<"id" | "path" | "literal" | "regex">;
+  path: string | null;
+  version_ids: number[];
+  file_ids: number[];
+  versions: number;
+  matches: number;
+  /** the kinds of the suppression rules that the run added. */
+  suppressions?: Array<"path" | "content" | "match">;
+  /** B2: the owner notes that the run redacted or deleted. Ids only, never the note text. */
+  note_ids?: number[];
+}
+
+export interface MemoryCapture {
+  event: "add" | "edit" | "delete";
+  /** everything that a tool wrote about the owner is "memory". */
+  category: "memory";
+  /** The agent that owns the memory. Always present. */
+  tool: "claude-code" | "codex" | "grok-build";
+  kind: "rules" | "notes" | "session";
+  index: boolean;
+  root: string;
+  /** Home-relative. */
+  path: string;
+  project: string | null;
+  /** the stable machine id. Entries from before this fix hold the host name. */
+  machine: string;
+  /** the host name at capture time. */
+  machine_label?: string;
+  version: number;
+  capture_method: "file" | "sqlite" | "session";
+  /** HMAC-SHA256 of the stored content under the local memory key. No size: see MemoryStore.append. */
+  content_hmac: string | null;
+  file_mtime: string | null;
+  redactions: Array<{ type: string; count: number }>;
+}
+
+export interface RuleSnapshot {
+  agent: string;
+  resource: string;
+  operation: string;
+  decision: "allow" | "ask" | "deny";
+  source: "owner" | "grant";
+  note: string | null;
+}
+
+export interface AuditLog {
+  append(entry: AuditEntry): { seq: number; hash: string };
+  verify(): { ok: boolean; brokenAt?: number };
+  tail(n: number): Array<{ seq: number; hash: string; entry: AuditEntry }>;
+}
+
+const GENESIS = "0".repeat(64);
+
+export function canonicalJson(value: unknown): string {
+  const norm = (v: unknown): unknown => {
+    if (Array.isArray(v)) return v.map(norm);
+    if (v && typeof v === "object") {
+      const out: Record<string, unknown> = Object.create(null);
+      for (const k of Object.keys(v as object).sort()) {
+        const x = (v as Record<string, unknown>)[k];
+        if (x !== undefined) out[k] = norm(x);
+      }
+      return out;
+    }
+    return v;
+  };
+  const json = JSON.stringify(norm(value));
+  if (json === undefined) throw new Error("The audit entry must be JSON data");
+  return json;
+}
+
+const hashOf = (prevHash: string, entryJson: string) =>
+  createHash("sha256").update(prevHash).update(entryJson).digest("hex");
+
+export class SqliteAuditLog implements AuditLog {
+  constructor(private readonly db: Database.Database) {}
+
+  append(entry: AuditEntry): { seq: number; hash: string } {
+    return this.db.transaction(() => {
+      const last = this.db.prepare("SELECT seq, hash FROM audit ORDER BY seq DESC LIMIT 1").get() as
+        | { seq: number; hash: string }
+        | undefined;
+      const prev = last?.hash ?? GENESIS;
+      const json = canonicalJson(entry);
+      const hash = hashOf(prev, json);
+      const seq = (last?.seq ?? 0) + 1;
+      this.db.prepare("INSERT INTO audit (seq, ts, entry, prev_hash, hash) VALUES (?, ?, ?, ?, ?)").run(seq, entry.ts, json, prev, hash);
+      return { seq, hash };
+    }).immediate();
+  }
+
+  verify(): { ok: boolean; brokenAt?: number } {
+    const rows = this.db.prepare("SELECT seq, ts, entry, prev_hash, hash FROM audit ORDER BY seq").all() as Array<{
+      seq: number;
+      ts: string;
+      entry: string;
+      prev_hash: string;
+      hash: string;
+    }>;
+    let prev = GENESIS;
+    let expectedSeq = 1;
+    for (const r of rows) {
+      if (r.seq !== expectedSeq || r.prev_hash !== prev || hashOf(prev, r.entry) !== r.hash) return { ok: false, brokenAt: r.seq };
+      try {
+        if ((JSON.parse(r.entry) as AuditEntry).ts !== r.ts) return { ok: false, brokenAt: r.seq };
+      } catch {
+        return { ok: false, brokenAt: r.seq };
+      }
+      prev = r.hash;
+      expectedSeq++;
+    }
+    return { ok: true };
+  }
+
+  tail(n: number): Array<{ seq: number; hash: string; entry: AuditEntry }> {
+    if (!Number.isSafeInteger(n) || n < 0) throw new Error("The audit count must be a non-negative integer");
+    const rows = this.db.prepare("SELECT seq, hash, entry FROM audit ORDER BY seq DESC LIMIT ?").all(n) as Array<{
+      seq: number;
+      hash: string;
+      entry: string;
+    }>;
+    return rows.reverse().map((r) => ({ seq: r.seq, hash: r.hash, entry: JSON.parse(r.entry) as AuditEntry }));
+  }
+}

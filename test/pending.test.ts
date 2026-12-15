@@ -1,0 +1,231 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, expect, it } from "vitest";
+import { openDb } from "../src/db.js";
+import { MESSAGE_QUERY_ITEM, type QueryOperation } from "../src/messages/types.js";
+import type { ApprovalItem, ItemAnswer } from "../src/types.js";
+import { PendingStore } from "../src/pending.js";
+import { RuleStore } from "../src/rules.js";
+import { SqliteAuditLog, type AuditEntry } from "../src/audit.js";
+import { tempDb } from "./helpers.js";
+import { legacyGrant } from "./legacy-grant.js";
+
+const items = [
+  { uri: "vault://person/dob", description: "Alex's date of birth", reason: "rule: ask (default)" },
+  { uri: "vault://home/address", description: "Alex's home street address", reason: "rule: ask (default)" },
+];
+const input = { agent: "codex", question: "q", purpose: "p", taskId: null, items };
+
+describe("PendingStore", () => {
+  it("creates a request with all items pending and a TTL", () => {
+    const now = new Date("2026-10-12T20:00:00Z");
+    const store = new PendingStore(tempDb(), () => now);
+    const req = store.create(input, 24);
+    expect(req.id).toMatch(/^req_/);
+    expect(req.expires_at).toBe("2026-10-13T20:00:00.000Z");
+    expect(req.items.map((i) => i.state)).toEqual(["pending", "pending"]);
+  });
+
+  it("first answer wins", () => {
+    const store = new PendingStore(tempDb());
+    const req = store.create(input, 24);
+    expect(store.answer(req.id, { "vault://person/dob": "allow_once" })).toEqual(["vault://person/dob"]);
+    expect(store.answer(req.id, { "vault://person/dob": "deny", "vault://home/address": "deny" })).toEqual(["vault://home/address"]);
+    const states = Object.fromEntries(store.get(req.id)!.items.map((i) => [i.resource, i.state]));
+    expect(states).toEqual({ "vault://person/dob": "approved_once", "vault://home/address": "denied" });
+  });
+
+  it("expires pending items after the TTL", () => {
+    let now = new Date("2026-10-12T20:00:00Z");
+    const store = new PendingStore(tempDb(), () => now);
+    const req = store.create(input, 24);
+    now = new Date("2026-10-13T20:00:01Z");
+    expect(store.get(req.id)!.items.every((i) => i.state === "expired")).toBe(true);
+    expect(store.answer(req.id, { "vault://person/dob": "allow_once" })).toEqual([]);
+  });
+
+  it("claimDelivery returns only newly claimed items", () => {
+    const store = new PendingStore(tempDb());
+    const req = store.create(input, 24);
+    store.answer(req.id, { "vault://person/dob": "allow_once" });
+    expect(store.claimDelivery(req.id, ["vault://person/dob"])).toEqual(["vault://person/dob"]);
+    expect(store.claimDelivery(req.id, ["vault://person/dob"])).toEqual([]);
+    expect(store.get(req.id)!.items.find((i) => i.resource === "vault://person/dob")!.state).toBe("delivered");
+  });
+
+  it("pending request survives reopen", () => {
+    const dir = mkdtempSync(join(tmpdir(), "warden-"));
+    try {
+      const path = join(dir, "warden.db");
+      const first = openDb(path);
+      const req = new PendingStore(first).create(input, 24);
+      first.close();
+      const second = openDb(path);
+      expect(new PendingStore(second).get(req.id)?.items).toHaveLength(2);
+      second.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("returns undefined for an unknown id", () => {
+    expect(new PendingStore(tempDb()).get("req_nope")).toBeUndefined();
+  });
+
+  it.each(["allow_once"] as const)("expires %s at the exact deadline before a delivery claim", (answer) => {
+    let now = new Date("2026-10-12T20:00:00.000Z");
+    const store = new PendingStore(tempDb(), () => now);
+    const req = store.create(input, 24);
+    store.answer(req.id, { "vault://person/dob": answer });
+    now = new Date(req.expires_at);
+    expect(store.claimDelivery(req.id, ["vault://person/dob"])).toEqual([]);
+    expect(store.get(req.id)?.items.map((item) => item.state)).toEqual(["expired", "expired"]);
+  });
+
+  it("a current deny defeats an approval and leaves delivered items unchanged", () => {
+    const store = new PendingStore(tempDb());
+    const req = store.create(input, 24);
+    store.answer(req.id, { "vault://person/dob": "allow_once", "vault://home/address": "allow_once" });
+    store.claimDelivery(req.id, ["vault://person/dob"]);
+    expect(store.deny(req.id, items.map((item) => item.uri))).toEqual(["vault://home/address"]);
+    expect(store.claimDelivery(req.id, ["vault://home/address"])).toEqual([]);
+    expect(store.get(req.id)?.items.map((item) => item.state)).toEqual(["delivered", "denied"]);
+  });
+
+  it("claims one delivery across two database connections", () => {
+    const dir = mkdtempSync(join(tmpdir(), "warden-claim-"));
+    const first = openDb(join(dir, "warden.db"));
+    const second = openDb(join(dir, "warden.db"));
+    try {
+      const a = new PendingStore(first);
+      const b = new PendingStore(second);
+      const req = a.create(input, 24);
+      a.answer(req.id, { "vault://person/dob": "allow_once" });
+      expect(a.claimDelivery(req.id, ["vault://person/dob", "vault://person/dob"])).toEqual(["vault://person/dob"]);
+      expect(b.claimDelivery(req.id, ["vault://person/dob"])).toEqual([]);
+    } finally {
+      first.close();
+      second.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("rolls back the answer, grant, and delivery when the audit write fails", () => {
+    const db = tempDb();
+    const store = new PendingStore(db);
+    const rules = new RuleStore(db);
+    const audit = new SqliteAuditLog(db);
+    const req = store.create(input, 24);
+    const entry: AuditEntry = { ts: new Date().toISOString(), agent: "codex", tool: "check_request",
+      question: "q", purpose: "p", task_id: null, jev: null, items: [], approval_path: "elicitation",
+      weak: false, status: "ok", request_id: req.id };
+    db.exec("CREATE TRIGGER reject_audit BEFORE INSERT ON audit BEGIN SELECT RAISE(FAIL, 'audit failed'); END;");
+    expect(() => db.transaction(() => {
+      store.answer(req.id, { "vault://person/dob": "allow_once" });
+      legacyGrant(rules, "codex", "vault://person/dob", req.id);
+      expect(store.claimDelivery(req.id, ["vault://person/dob"])).toEqual(["vault://person/dob"]);
+      audit.append(entry);
+    }).immediate()).toThrow(/audit failed/);
+    expect(store.get(req.id)?.items.every((item) => item.state === "pending")).toBe(true);
+    expect(rules.list()).toEqual([]);
+    expect(audit.tail(10)).toEqual([]);
+    db.exec("DROP TRIGGER reject_audit");
+    db.transaction(() => {
+      store.answer(req.id, { "vault://person/dob": "allow_once" });
+      legacyGrant(rules, "codex", "vault://person/dob", req.id);
+      store.claimDelivery(req.id, ["vault://person/dob"]);
+      audit.append(entry);
+    }).immediate();
+    expect(rules.list()).toHaveLength(1);
+    expect(audit.verify()).toEqual({ ok: true });
+    expect(store.get(req.id)?.items[0]?.state).toBe("delivered");
+  });
+});
+
+describe("PendingStore for query approvals", () => {
+  const chat = "whatsapp://chat/447700900001@s.whatsapp.net";
+  const generic = { uri: MESSAGE_QUERY_ITEM, description: "WhatsApp query", reason: "Approval required." };
+  const operation: QueryOperation = { version: 2, op: "search",
+    query: { op: "search", query: "house", chat: null, from: null, since: null, until: null, limit: 20 },
+    publicArgs: { query: "house", limit: 20 }, scope: [chat], output: "messages",
+  };
+  const queryInput = { ...input, items: [generic], operation };
+
+  it.each([
+    { name: "empty scope", scope: [], output: "messages" as const },
+    { name: "nonempty scope", scope: [chat], output: "messages" as const },
+    { name: "clarification", scope: [chat], output: "clarify" as const },
+  ])("stores one item for $name", ({ scope, output }) => {
+    const store = new PendingStore(tempDb());
+    const op = { ...operation, scope, output };
+    const request = store.create({ ...queryInput, operation: op, approvalMode: "native" }, 24);
+    expect(request).toMatchObject({ approval_mode: "native", operation: op,
+      items: [{ resource: MESSAGE_QUERY_ITEM, description: "WhatsApp query", count: null, state: "pending" }],
+    });
+    expect(request.items).toHaveLength(1);
+    expect(store.answer(request.id, { [MESSAGE_QUERY_ITEM]: "allow_once" })).toEqual([MESSAGE_QUERY_ITEM]);
+    expect(store.answer(request.id, { [MESSAGE_QUERY_ITEM]: "deny" })).toEqual([]);
+    expect(store.claimDelivery(request.id, [MESSAGE_QUERY_ITEM])).toEqual([MESSAGE_QUERY_ITEM]);
+    expect(store.claimDelivery(request.id, [MESSAGE_QUERY_ITEM])).toEqual([]);
+  });
+
+  it.each([
+    ["no item", []],
+    ["two items", [generic, { ...generic, uri: chat }]],
+    ["a chat item", [{ ...generic, uri: chat }]],
+    ["a source wildcard", [{ ...generic, uri: "whatsapp:*" }]],
+    ["a zero count", [{ ...generic, count: 0 }]],
+    ["a positive count", [{ ...generic, count: 9 }]],
+  ] satisfies Array<[string, ApprovalItem[]]>)("rejects %s before it creates a request", (_name, invalidItems) => {
+    const db = tempDb();
+    const store = new PendingStore(db);
+    expect(() => store.create({ ...queryInput, items: invalidItems }, 24)).toThrow(/one generic item without a count/);
+    expect(db.prepare("SELECT id FROM pending_requests").all()).toEqual([]);
+    expect(db.prepare("SELECT resource FROM pending_items").all()).toEqual([]);
+  });
+
+  const permanentAnswers = [
+    { [MESSAGE_QUERY_ITEM]: "always_allow" },
+    { [MESSAGE_QUERY_ITEM]: "allow_once", "whatsapp:*": "always_allow" },
+  ] as unknown as Array<Record<string, ItemAnswer>>;
+  it.each(permanentAnswers)("rejects permanent answers without a partial state change: %j", (answers) => {
+    const store = new PendingStore(tempDb());
+    const request = store.create(queryInput, 24);
+    expect(() => store.answer(request.id, answers)).toThrow(/Invalid approval answer/);
+    expect(store.get(request.id)!.items[0]!.state).toBe("pending");
+    expect(store.claimDelivery(request.id, [MESSAGE_QUERY_ITEM])).toEqual([]);
+  });
+
+  it("rolls back a valid answer when another answer has an invalid value", () => {
+    const store = new PendingStore(tempDb());
+    const request = store.create(queryInput, 24);
+    expect(() => store.answer(request.id, { [MESSAGE_QUERY_ITEM]: "allow_once", unknown: "invalid" as ItemAnswer })).toThrow(/Invalid approval answer/);
+    expect(store.get(request.id)!.items[0]!.state).toBe("pending");
+  });
+
+  it("cannot claim an approved query at its exact expiry", () => {
+    let now = new Date("2026-10-12T20:00:00.000Z");
+    const store = new PendingStore(tempDb(), () => now);
+    const request = store.create(queryInput, 1);
+    store.answer(request.id, { [MESSAGE_QUERY_ITEM]: "allow_once" });
+    now = new Date(request.expires_at);
+    expect(store.claimDelivery(request.id, [MESSAGE_QUERY_ITEM])).toEqual([]);
+    expect(store.get(request.id)!.items[0]!.state).toBe("expired");
+  });
+
+  it("preserves legacy chat counts and approval states", () => {
+    const store = new PendingStore(tempDb());
+    const request = store.create({ ...input, operation: operation.query,
+      items: [{ uri: chat, description: "Fictional chat (9 messages)", reason: "ask", count: 9 }],
+    }, 24);
+    store.answer(request.id, { [chat]: "allow_once" });
+    // Old databases hold approved_always rows. No code writes that state now.
+    store["db"].prepare("UPDATE pending_items SET state = 'approved_always' WHERE request_id = ?").run(request.id);
+    expect(store.get(request.id)).toMatchObject({ operation: operation.query,
+      items: [{ resource: chat, count: 9, state: "approved_always" }],
+    });
+    expect(store.claimDelivery(request.id, [chat])).toEqual([chat]);
+    expect(store.claimDelivery(request.id, [chat])).toEqual([]);
+  });
+});

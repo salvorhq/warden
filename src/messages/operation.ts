@@ -1,0 +1,38 @@
+import { CHAT_URI, isCalendarOperation, isDriveOperation, isQueryOperation, isEmailOperation, isV2Operation, SOURCE_LABEL, sourceOf, type AuditArgs, type StoredOperation } from "./types.js";
+
+/** Jev gets the need and purpose, never chat metadata. */
+export function describeNeed(operation: StoredOperation): string {
+  if (isCalendarOperation(operation) || isDriveOperation(operation)) return operation.need;
+  const op = isV2Operation(operation) ? operation.query : operation;
+  if (op.op === "search") return op.query;
+  if (op.op === "digest") return isEmailOperation(operation)
+    ? `email threads active since ${op.since}, with older permitted context` : `all new messages since ${op.since}`;
+  if (op.around) return isEmailOperation(operation) ? "the messages in one email thread" : "the messages before and after one message in one conversation";
+  if (op.since || op.until) return `the messages in one conversation from ${op.since ?? "the start"} to ${op.until ?? "now"}`;
+  return "the most recent messages in one conversation";
+}
+
+/** the query approval also covers the attachments of the returned messages. The prompt cannot list them, because Warden reads no message before approval. */
+export const ATTACHMENT_NOTE = "Includes the attachments of returned messages";
+
+/** Only caller arguments may enter a public approval summary. Legacy rows have no proven public arguments. */
+export function describeOperation(op: StoredOperation): string {
+  if (isCalendarOperation(op) || isDriveOperation(op)) return op.summary;
+  const head = `${op.op} ${SOURCE_LABEL[sourceOf(op)]} messages`;
+  if (!isV2Operation(op)) return head;
+  const args = Object.entries(op.publicArgs).map(([key, value]) => `${key}=${JSON.stringify(value)}`);
+  const context = isEmailOperation(op) && !(op.query.op === "read" && op.query.around)
+    ? ["Includes older permitted context from selected email threads"] : [];
+  return [head, ...args, ...context, ATTACHMENT_NOTE].join("; ");
+}
+
+/** Audit arguments exclude chat names and withhold message URIs until authorized delivery. */
+export function auditArgsOf(operation: StoredOperation): AuditArgs {
+  if (isCalendarOperation(operation) || isDriveOperation(operation)) return operation.publicArgs;
+  if (isEmailOperation(operation)) return { ...operation.publicArgs, around: operation.query.op === "read" && operation.query.around ? "withheld" : null };
+  const op = isQueryOperation(operation) ? operation.query : operation;
+  const chat = op.op !== "digest" && op.chat && CHAT_URI.test(op.chat) ? op.chat : null;
+  if (op.op === "search") return { query: op.query, chat, from: op.from, since: op.since, until: op.until, limit: op.limit };
+  if (op.op === "read") return { chat, around: op.around ? "withheld" : null, since: op.since, until: op.until, limit: op.limit };
+  return { since: op.since, include_archived: op.include_archived, per_chat: op.per_chat };
+}

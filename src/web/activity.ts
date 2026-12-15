@@ -1,0 +1,501 @@
+import type { AuditEntry, AuditItem } from "../audit.js";
+import type { PendingStore, RequestWaitState } from "../pending.js";
+import { agentName, ruleSentence, targetPhrase, type ChatNames } from "./words.js";
+
+/** turn an audit entry into plain sentences. The raw entry stays in the "Details" part of the entry page. */
+
+export type EntryKind = "requests" | "approvals" | "denials" | "rules";
+
+export function auditKind(entry: AuditEntry): EntryKind {
+  if (entry.tool === "rule_change") return "rules";
+  if (entry.items.some((i) => i.approval === "deny" || i.outcome === "denied" || i.decision === "deny")) return "denials";
+  if (entry.items.some((i) => i.approval === "allow_once" || (i.approval as string) === "always_allow" || i.outcome === "approved")) return "approvals";
+  return "requests";
+}
+
+const waiting = (entry: AuditEntry) => entry.items.some((i) => i.outcome === "pending");
+
+/**
+ * what a "pending" entry's request is now. An audit entry is written once and keeps "pending" after the request
+ * expires or gets an answer, so the pages ask this before they say "Waiting for you".
+ */
+export type WaitLookup = (entry: AuditEntry) => RequestWaitState;
+
+/** item outcomes that show the request got an answer. */
+const ANSWERED = new Set(["approved", "returned", "denied", "delivered", "already_delivered", "not_returned", "written", "created"]);
+
+/**
+ * what the later audit entries say about a request, or undefined when they do not say. Expired anywhere wins:
+ * expiry is final. Otherwise the newest entry that tells: a "pending" entry means it can still wait (the TTL decides),
+ * and an answer means it is settled. Entries that tell nothing (an error, no items) are skipped.
+ */
+function historyState(entries: AuditEntry[]): RequestWaitState | undefined {
+  if (entries.some((e) => e.tool === "request_expired" || e.items.some((i) => i.outcome === "expired"))) return "expired";
+  for (let n = entries.length - 1; n >= 0; n--) {
+    const e = entries[n]!;
+    if (waiting(e)) return undefined;
+    if (e.tool === "owner_decision" || e.items.some((i) => i.approval !== undefined || ANSWERED.has(i.outcome))) return "settled";
+  }
+  return undefined;
+}
+
+/**
+ * the pending store decides, by request_id. An entry with no request on file (no request_id, or an unknown one)
+ * expires by the configured TTL from the time of the entry. Read only: it never applies expiry.
+ * between the two, the audit history. When the pending row is gone, later entries for the same request_id that
+ * show an answer or an expiry decide, so an old "pending" entry in a decided request is never a TTL guess "waiting".
+ */
+export function waitLookup(pending: Pick<PendingStore, "waitState">, ttlHours: number, now: number,
+  history: ReadonlyArray<{ seq: number; entry: AuditEntry }> = []): WaitLookup {
+  const at = new Date(now);
+  const cache = new Map<string, RequestWaitState | undefined>();
+  let byRequest: Map<string, AuditEntry[]> | undefined;
+  const fromHistory = (id: string) => {
+    if (!byRequest) {
+      byRequest = new Map();
+      for (const { entry } of [...history].sort((a, b) => a.seq - b.seq)) {
+        if (!entry.request_id) continue;
+        const list = byRequest.get(entry.request_id);
+        if (list) list.push(entry);
+        else byRequest.set(entry.request_id, [entry]);
+      }
+    }
+    return historyState(byRequest.get(id) ?? []);
+  };
+  return (entry) => {
+    if (entry.request_id) {
+      if (!cache.has(entry.request_id)) cache.set(entry.request_id, pending.waitState(entry.request_id, at) ?? fromHistory(entry.request_id));
+      const state = cache.get(entry.request_id);
+      if (state) return state;
+    }
+    return Date.parse(entry.ts) + ttlHours * 3_600_000 <= now ? "expired" : "waiting";
+  };
+}
+
+/**
+ * the time the event happened. Usually the write time (ts). An expiry entry is written when Warden next reads the
+ * request, so it keeps the real expiry time in expired_at. The order of the log stays the write order.
+ */
+export const eventTime = (entry: AuditEntry): string =>
+  entry.tool === "request_expired" && entry.expired_at ? entry.expired_at : entry.ts;
+
+export type ResultTag = { text: string; tone: "allow" | "ask" | "deny" | "" };
+
+const EXPIRED: ResultTag = { text: "Expired", tone: "" };
+
+/**
+ * A short label for the result of the entry. null means nothing special.
+ * with a lookup, a "pending" entry whose request expired says "Expired", and one whose request has an answer
+ * says nothing (the later entries tell the answer). Without a lookup, the entry speaks for itself, as before.
+ */
+export function resultTag(entry: AuditEntry, lookup?: WaitLookup): ResultTag | null {
+  if (entry.tool === "rule_change") return null;
+  const kind = auditKind(entry);
+  if (kind === "denials") return { text: "Blocked", tone: "deny" };
+  if (waiting(entry)) {
+    const state = lookup ? lookup(entry) : "waiting";
+    if (state === "waiting") return { text: "Waiting for you", tone: "ask" };
+    if (state === "expired") return EXPIRED;
+  }
+  if (kind === "approvals") return { text: "Approved", tone: "allow" };
+  if (entry.items.some((i) => i.outcome === "expired")) return EXPIRED;
+  return null;
+}
+
+const SOURCE_NOUN: Record<string, [string, string, string]> = {
+  email: ["email", "email", "emails"],
+  whatsapp: ["WhatsApp", "WhatsApp message", "WhatsApp messages"],
+  granola: ["Granola meetings", "Granola meeting", "Granola meetings"],
+  notion: ["Notion pages", "Notion page", "Notion pages"],
+  gcal: ["calendar", "event", "events"],
+  gdrive: ["Google Drive", "file", "files"],
+};
+
+/** [what the agent asks to do, what it did]. */
+const NOTION_SENTENCE: Record<string, [string, string]> = {
+  notion_search: ["search your Notion pages", "searched your Notion pages"],
+  notion_fetch: ["read a Notion page", "read a Notion page"],
+  notion_get_comments: ["read the comments on a Notion page", "read the comments on a Notion page"],
+  notion_get_users: ["list the people in your Notion workspace", "listed the people in your Notion workspace"],
+  notion_get_teams: ["list the teams in your Notion workspace", "listed the teams in your Notion workspace"],
+  notion_create_pages: ["add pages to your Notion workspace", "added pages to your Notion workspace"],
+  notion_update_page: ["change a Notion page", "changed a Notion page"],
+  notion_move_page: ["move a Notion page", "moved a Notion page"],
+  notion_duplicate_page: ["copy a Notion page", "copied a Notion page"],
+  notion_create_comment: ["comment on a Notion page", "commented on a Notion page"],
+  notion_create_database: ["add a Notion database", "added a Notion database"],
+  notion_update_database: ["change a Notion database", "changed a Notion database"],
+  notion_delete_page: ["delete a Notion page", "deleted a Notion page"],
+};
+const source = (entry: AuditEntry) => SOURCE_NOUN[entry.source ?? ""] ?? ["your messages", "message", "messages"];
+/** a Drive entry repeats the count on its approval item. Count it once. */
+const delivered = (entry: AuditEntry) => entry.items.filter((i) => !(entry.source === "gdrive" && i.rule === "query approval"))
+  .reduce((sum, i) => sum + (i.delivered_count ?? 0), 0);
+const many = (n: number, [, one, more]: [string, string, string]) => `${n} ${n === 1 ? one : more}`;
+/** the calendar of a calendar entry, as a rule resource for targetPhrase. */
+const calendarOf = (entry: AuditEntry) => typeof entry.args?.calendar === "string" ? `gcal:calendar:${entry.args.calendar}` : "warden://request/calendar";
+/** a folder URI from a Drive entry, as a rule resource for targetPhrase. */
+const driveFolder = (entry: AuditEntry, key: "folder" | "to") => typeof entry.args?.[key] === "string" ? entry.args[key] as string : "gdrive:*";
+const written = (entry: AuditEntry) => entry.args?.written === true;
+const fromWho = (entry: AuditEntry) => (typeof entry.args?.from === "string" && entry.args.from ? ` from ${entry.args.from}` : "");
+
+/** One sentence: who did what. "Claude Code read 3 emails from x@y.example". */
+export function headline(entry: AuditEntry, names?: ChatNames): string {
+  const who = agentName(entry.agent);
+  const r = entry.rule;
+  if (r) {
+    if (r.action === "create") return `Rule added: ${ruleSentence(r.after!, names)}`;
+    if (r.action === "update") return `Rule changed: ${ruleSentence(r.after!, names)}`;
+    return `Rule removed: ${ruleSentence(r.before!, names)}`;
+  }
+  if (entry.trust) {
+    const name = { granola: "Granola", notion: "Notion", gmail: "Gmail" }[entry.trust.upstream];
+    return entry.trust.trusted ? `Trust granted: Warden accepts ${name} tool changes automatically` : `Trust revoked: a ${name} tool change blocks again`;
+  }
+  const change = entry.tool_change;
+  if (change) {
+    const name = { granola: "Granola", notion: "Notion", gmail: "Gmail" }[change.upstream];
+    const what = `${change.changed.length === 1 ? "a" : change.changed.length} ${name} ${change.changed.length === 1 ? "tool" : "tools"}`;
+    // a manual accept (check --accept).
+    if (!change.auto_accepted) return `You accepted a change to ${what} (check --accept)`;
+    return `Warden accepted a change to ${what} automatically (trusted)`;
+  }
+  const noun = source(entry);
+  const denied = auditKind(entry) === "denials";
+  const n = delivered(entry);
+  const notion = NOTION_SENTENCE[entry.tool];
+  if (notion) {
+    if (denied) return `${who} tried to ${notion[0]} and was blocked`;
+    if (waiting(entry)) return `${who} wants to ${notion[0]}`;
+    const done = entry.items.some((i) => i.outcome === "returned" || i.outcome === "written");
+    return done ? `${who} ${notion[1]}` : `${who} tried to ${notion[0]}`;
+  }
+  switch (entry.tool) {
+    case "search_messages":
+      if (denied) return `${who} tried to search your ${noun[0]} and was blocked`;
+      if (waiting(entry)) return `${who} wants to search your ${noun[0]}`;
+      return n ? `${who} searched your ${noun[0]} and found ${many(n, noun)}` : entry.status === "ok" ? `${who} searched your ${noun[0]}` : `${who} tried to search your ${noun[0]}`;
+    case "get_messages":
+      if (denied) return `${who} tried to read your ${noun[0]} and was blocked`;
+      if (waiting(entry)) return `${who} wants to read your ${noun[0]}`;
+      return n ? `${who} read ${many(n, noun)}${fromWho(entry)}` : `${who} tried to read your ${noun[0]}`;
+    case "message_digest":
+      if (denied) return `${who} tried to get a digest of your ${noun[0]} and was blocked`;
+      if (waiting(entry)) return `${who} wants a digest of your ${noun[0]}`;
+      return n ? `${who} got a digest of ${many(n, noun)}` : `${who} asked for a digest of your ${noun[0]}`;
+    case "gcal_list_calendars":
+      if (denied) return `${who} tried to list your calendars and was blocked`;
+      if (waiting(entry)) return `${who} wants to list your calendars`;
+      return entry.status === "ok" ? `${who} listed your calendars` : `${who} tried to list your calendars`;
+    case "gcal_list_events":
+      if (denied) return `${who} tried to read your calendar and was blocked`;
+      if (waiting(entry)) return `${who} wants to read your calendar`;
+      if (entry.status !== "ok") return `${who} tried to read your calendar`;
+      return n ? `${who} read ${many(n, noun)} in ${targetPhrase(calendarOf(entry), names)}` : `${who} looked at ${targetPhrase(calendarOf(entry), names)} and found no events`;
+    case "gcal_get_event":
+      if (denied) return `${who} tried to open an event in your calendar and was blocked`;
+      if (waiting(entry)) return `${who} wants to open an event in your calendar`;
+      return n ? `${who} opened an event in ${targetPhrase(calendarOf(entry), names)}` : `${who} tried to open an event in your calendar`;
+    case "gcal_create_event":
+      if (denied) return `${who} tried to add an event to your calendar and was blocked`;
+      if (waiting(entry)) return `${who} wants to add an event to your calendar`;
+      return entry.args?.created === true ? `${who} added an event to ${targetPhrase(calendarOf(entry), names)}` : `${who} tried to add an event to your calendar`;
+    case "gdrive_search":
+      if (denied) return `${who} tried to search your Google Drive and was blocked`;
+      if (waiting(entry)) return `${who} wants to search your Google Drive`;
+      if (entry.status !== "ok") return `${who} tried to search your Google Drive`;
+      return n ? `${who} searched your Google Drive and found ${many(n, noun)}` : `${who} searched your Google Drive and found no files`;
+    case "gdrive_list_folder":
+      if (denied) return `${who} tried to look in ${targetPhrase(driveFolder(entry, "folder"), names)} and was blocked`;
+      if (waiting(entry)) return `${who} wants to look in ${targetPhrase(driveFolder(entry, "folder"), names)}`;
+      if (entry.status !== "ok") return `${who} tried to look in ${targetPhrase(driveFolder(entry, "folder"), names)}`;
+      return `${who} looked in ${targetPhrase(driveFolder(entry, "folder"), names)} and found ${many(n, noun)}`;
+    case "gdrive_get_file":
+      if (denied) return `${who} tried to see a file in your Google Drive and was blocked`;
+      if (waiting(entry)) return `${who} wants to see a file in your Google Drive`;
+      return n ? `${who} saw the details of a file in your Google Drive` : `${who} tried to see a file in your Google Drive`;
+    case "gdrive_read_file":
+      if (denied) return `${who} tried to read a file in your Google Drive and was blocked`;
+      if (waiting(entry)) return `${who} wants to read a file in your Google Drive`;
+      return n ? `${who} read a file in your Google Drive` : `${who} tried to read a file in your Google Drive`;
+    case "gdrive_create_file":
+    case "gdrive_upload_file": {
+      const verb = entry.tool === "gdrive_upload_file" ? "upload a file to" : "add a file to";
+      const done = entry.tool === "gdrive_upload_file" ? "uploaded a file to" : "added a file to";
+      const where = targetPhrase(driveFolder(entry, "folder"), names);
+      if (denied) return `${who} tried to ${verb} ${where} and was blocked`;
+      if (waiting(entry)) return `${who} wants to ${verb} ${where}`;
+      return written(entry) ? `${who} ${done} ${where}` : `${who} tried to ${verb} ${where}`;
+    }
+    case "gdrive_update_file":
+      if (denied) return `${who} tried to change a file in your Google Drive and was blocked`;
+      if (waiting(entry)) return `${who} wants to change a file in your Google Drive`;
+      return written(entry) ? `${who} changed a file in your Google Drive` : `${who} tried to change a file in your Google Drive`;
+    case "gdrive_move_file": {
+      const where = targetPhrase(driveFolder(entry, "to"), names);
+      if (denied) return `${who} tried to move a file to ${where} and was blocked`;
+      if (waiting(entry)) return `${who} wants to move a file to ${where}`;
+      return written(entry) ? `${who} moved a file to ${where}` : `${who} tried to move a file to ${where}`;
+    }
+    case "ask":
+    case "request_data": {
+      const targets = [...new Set(entry.items.map((i) => i.resource))];
+      const what = targets.length === 1 ? targetPhrase(targets[0]!, names) : targets.length ? `${targets.length} private details` : "private information";
+      if (denied) return `${who} asked for ${what} and was blocked`;
+      if (waiting(entry)) return `${who} wants ${what}`;
+      return `${who} asked for ${what}`;
+    }
+    case "granola_list_meetings":
+      if (denied) return `${who} tried to list your Granola meetings and was blocked`;
+      if (waiting(entry)) return `${who} wants to list your Granola meetings`;
+      return `${who} listed your Granola meetings`;
+    case "granola_get_meeting":
+      if (denied) return `${who} tried to read a Granola meeting and was blocked`;
+      if (waiting(entry)) return `${who} wants to read a Granola meeting`;
+      return `${who} read your Granola meeting notes`;
+    case "granola_get_transcript":
+      if (denied) return `${who} tried to read a Granola transcript and was blocked`;
+      if (waiting(entry)) return `${who} wants to read a Granola transcript`;
+      return `${who} read a Granola transcript`;
+    case "granola_list_folders":
+      if (denied) return `${who} tried to list your Granola folders and was blocked`;
+      if (waiting(entry)) return `${who} wants to list your Granola folders`;
+      return `${who} listed your Granola folders`;
+    case "granola_ask":
+      if (denied) return `${who} tried to ask Granola about your meetings and was blocked`;
+      if (waiting(entry)) return `${who} wants to ask Granola about your meetings`;
+      return `${who} asked Granola about your meetings`;
+    case "check_request": return `${who} checked on an earlier request`;
+    case "request_expired": return `A request from ${who} expired with no answer`;
+    case "approve_request": return `${who} confirmed an approval`;
+    case "owner_decision": {
+      const lead = entry.items.some((i) => i.approval === "deny") && !entry.items.some((i) => i.approval === "allow_once") ? "You denied" : "You approved";
+      return `${lead} a request from ${who}${entry.source === "gcal" ? " about your calendar" : entry.source === "gdrive" ? " about your Google Drive" : entry.source ? ` about ${noun[0]}` : ""}`;
+    }
+    case "get_attachment": return `${who} opened an attachment`;
+    case "submit_feedback": return `${who} sent feedback`;
+    // one recall from GAIA. The entry holds the filters and the ids, never the text.
+    case "memory_recall": {
+      const r = entry.memory_recall;
+      if (r?.denied) return `${who} tried to recall captured memory and was blocked`;
+      const scope = r?.project ? ` for project ${r.project}` : "";
+      return `${who} recalled ${r?.returned ?? 0} captured memory ${r?.returned === 1 ? "item" : "items"}${scope}`;
+    }
+    case "memory_capture": return "GAIA captured a change to a memory file";
+    case "memory_forget": return entry.forget?.action === "resume" ? "You let GAIA capture a forgotten path again" : "You made GAIA forget captured memory";
+    case "memory_correct": return "You added a note to captured memory";
+    case "memory_dedup": return "Jev proposed duplicate and conflicting memory";
+    default: return `${who} made a request`;
+  }
+}
+
+const humanize = (value: string) => {
+  const text = value.replace(/_/g, " ");
+  return text[0]!.toUpperCase() + text.slice(1);
+};
+
+const STATUS: Record<string, string> = {
+  ok: "Done",
+  received: "Received",
+  decision_recorded: "Your decision is saved",
+  not_available: "The source was not available",
+  rejected: "Rejected",
+  operation_failed: "It did not work",
+  too_large: "Too large to send",
+  rule_created: "The rule is saved",
+  rule_updated: "The rule is changed",
+  rule_deleted: "The rule is removed",
+};
+export const statusText = (status: string) => STATUS[status] ?? humanize(status);
+
+const OUTCOME: Record<string, string> = {
+  returned: "Shared with the agent",
+  created: "Added to your calendar",
+  written: "Saved in your Google Drive",
+  not_returned: "Nothing was shared",
+  approved: "You approved it",
+  denied: "Not shared",
+  pending: "Waiting for your answer",
+  expired: "The request expired",
+  borderline: "Close call, so Warden asked you",
+  not_relevant: "Not needed for the request",
+  operation_failed: "It did not work",
+};
+export const outcomeText = (outcome: string) => OUTCOME[outcome] ?? humanize(outcome);
+
+const DECISION = { allow: "Your rules allow it", ask: "Your rules say to ask you", deny: "Your rules block it" } as const;
+export const itemDecisionText = (item: AuditItem) => DECISION[item.decision];
+
+export const APPROVAL_PATH: Record<AuditEntry["approval_path"], string> = {
+  none: "No approval was needed.",
+  elicitation: "The agent asked you in its own app.",
+  chat: "The agent asked you in the chat.",
+  owner: "You answered in this app.",
+};
+
+/**
+ * the key that ties related Activity entries together. The same agent and the same request_id (the pending
+ * request that a call opened, its checks and the owner's answer) come first. Then the same agent and the same task_id,
+ * which the agent gives. An entry with neither key stays on its own. Time alone never groups entries.
+ * activityGroups folds bursts of entries with neither key. groupKey and groupActivity stay id only.
+ */
+export function groupKey(entry: AuditEntry): string | null {
+  if (entry.request_id) return JSON.stringify([entry.agent, "request", entry.request_id]);
+  if (entry.task_id) return JSON.stringify([entry.agent, "task", entry.task_id]);
+  return null;
+}
+
+/** rows newest first in, groups out. A group sits at its newest entry and keeps the newest-first order inside. */
+export function groupActivity<T extends { entry: AuditEntry }>(rows: T[]): T[][] {
+  const groups: T[][] = [];
+  const byKey = new Map<string, T[]>();
+  for (const row of rows) {
+    const key = groupKey(row.entry);
+    const group = key === null ? undefined : byKey.get(key);
+    if (group) group.push(row);
+    else {
+      groups.push([row]);
+      if (key !== null) byKey.set(key, groups[groups.length - 1]!);
+    }
+  }
+  return groups;
+}
+
+/**
+ * entries with no request_id and no task_id fold into a burst when they are next to each other in the list and
+ * do the same thing: the same agent, the same action and the same target. Each entry must be at most BURST_GAP_MS
+ * from the entry next to it. A gap of exactly BURST_GAP_MS still joins.
+ */
+export const BURST_GAP_MS = 5 * 60 * 1000;
+/** a burst of one entry is a normal row. */
+export const BURST_MIN_SIZE = 2;
+
+/**
+ * what must match for two entries to share a burst. The agent, the tool, the kind (so a blocked call never joins
+ * an allowed one), waiting or not, the status and the source. Then the target, where the entry has one: the memory
+ * tool of a capture, the action of a rule change, the upstream of a trust or tool change. Never a per-entry detail.
+ */
+export function burstKey(entry: AuditEntry): string {
+  const target = entry.memory ? entry.memory.tool
+    : entry.rule ? entry.rule.action
+    : entry.trust ? [entry.trust.upstream, entry.trust.trusted]
+    : entry.tool_change ? [entry.tool_change.upstream, entry.tool_change.auto_accepted]
+    : null;
+  return JSON.stringify([entry.agent, entry.tool, auditKind(entry), waiting(entry), entry.status, entry.source ?? null, target]);
+}
+
+export type ActivityGroup<T> = { kind: "id" | "burst" | "single"; rows: T[] };
+
+/**
+ * rows newest first in, groups out. Id groups come first and keep their place and order. An entry with an
+ * id never joins a burst, and it breaks a burst that it sits in. The gap uses eventTime, the time the row shows. For
+ * every entry that can join a burst it is ts, because only request_expired entries differ and they carry a request_id.
+ * Pure: no I/O, no writes.
+ */
+export function activityGroups<T extends { entry: AuditEntry }>(rows: T[]): ActivityGroup<T>[] {
+  const idGroups = new Map<T, T[]>();
+  for (const group of groupActivity(rows)) idGroups.set(group[0]!, group);
+  const out: ActivityGroup<T>[] = [];
+  let burst: ActivityGroup<T> | null = null;
+  let last: T | null = null;
+  for (const row of rows) {
+    if (groupKey(row.entry) !== null) {
+      burst = null;
+      const group = idGroups.get(row);
+      // The older entries of an id group are already in the group at its newest entry.
+      if (group) out.push({ kind: group.length > 1 ? "id" : "single", rows: group });
+    } else if (burst && last && burstKey(last.entry) === burstKey(row.entry)
+      && Math.abs(Date.parse(eventTime(last.entry)) - Date.parse(eventTime(row.entry))) <= BURST_GAP_MS) {
+      burst.rows.push(row);
+    } else {
+      burst = { kind: "burst", rows: [row] };
+      out.push(burst);
+    }
+    last = row;
+  }
+  for (const group of out) if (group.kind === "burst" && group.rows.length < BURST_MIN_SIZE) group.kind = "single";
+  return out;
+}
+
+/** [the verb, one thing, many things, the past verb]. A "times" entry counts the calls, not the things. */
+type Plural = { verb: string; one: string; many: string; past: string; times?: boolean };
+const PLURAL: Partial<Record<AuditEntry["tool"], Plural>> = {
+  granola_get_transcript: { verb: "read", one: "a Granola transcript", many: "Granola transcripts", past: "read" },
+  granola_get_meeting: { verb: "read", one: "a Granola meeting", many: "Granola meetings", past: "read" },
+  granola_list_meetings: { verb: "list", one: "your Granola meetings", many: "", past: "listed", times: true },
+  granola_list_folders: { verb: "list", one: "your Granola folders", many: "", past: "listed", times: true },
+  granola_ask: { verb: "ask", one: "Granola about your meetings", many: "", past: "asked", times: true },
+  memory_capture: { verb: "capture", one: "a change to a memory file", many: "changes to memory files", past: "captured" },
+  memory_recall: { verb: "recall", one: "captured memory", many: "", past: "recalled", times: true },
+  gcal_list_calendars: { verb: "list", one: "your calendars", many: "", past: "listed", times: true },
+  gcal_list_events: { verb: "read", one: "your calendar", many: "", past: "read", times: true },
+  gcal_get_event: { verb: "open", one: "an event in your calendar", many: "events in your calendar", past: "opened" },
+  gcal_create_event: { verb: "add", one: "an event to your calendar", many: "events to your calendar", past: "added" },
+  gdrive_search: { verb: "search", one: "your Google Drive", many: "", past: "searched", times: true },
+  gdrive_list_folder: { verb: "look in", one: "a Google Drive folder", many: "Google Drive folders", past: "looked in" },
+  gdrive_get_file: { verb: "see", one: "a file in your Google Drive", many: "files in your Google Drive", past: "saw" },
+  gdrive_read_file: { verb: "read", one: "a file in your Google Drive", many: "files in your Google Drive", past: "read" },
+  gdrive_create_file: { verb: "add", one: "a file to your Google Drive", many: "files to your Google Drive", past: "added" },
+  gdrive_upload_file: { verb: "upload", one: "a file to your Google Drive", many: "files to your Google Drive", past: "uploaded" },
+  gdrive_update_file: { verb: "change", one: "a file in your Google Drive", many: "files in your Google Drive", past: "changed" },
+  gdrive_move_file: { verb: "move", one: "a file in your Google Drive", many: "files in your Google Drive", past: "moved" },
+  notion_search: { verb: "search", one: "your Notion pages", many: "", past: "searched", times: true },
+  notion_fetch: { verb: "read", one: "a Notion page", many: "Notion pages", past: "read" },
+  notion_get_comments: { verb: "read", one: "the comments on a Notion page", many: "the comments on Notion pages", past: "read" },
+  notion_update_page: { verb: "change", one: "a Notion page", many: "Notion pages", past: "changed" },
+  notion_move_page: { verb: "move", one: "a Notion page", many: "Notion pages", past: "moved" },
+  notion_duplicate_page: { verb: "copy", one: "a Notion page", many: "Notion pages", past: "copied" },
+  notion_create_comment: { verb: "comment on", one: "a Notion page", many: "Notion pages", past: "commented on" },
+  notion_delete_page: { verb: "delete", one: "a Notion page", many: "Notion pages", past: "deleted" },
+  ask: { verb: "ask for", one: "private information", many: "", past: "asked for", times: true },
+  request_data: { verb: "ask for", one: "private information", many: "", past: "asked for", times: true },
+};
+
+/** the messages tools name the source, never the sender. */
+function pluralOf(entry: AuditEntry): Plural | undefined {
+  // The fallback noun for an unknown source already starts with "your".
+  const noun = source(entry)[0];
+  const where = noun.startsWith("your ") ? noun : `your ${noun}`;
+  if (entry.tool === "search_messages") return { verb: "search", one: where, many: "", past: "searched", times: true };
+  if (entry.tool === "get_messages") return { verb: "read", one: where, many: "", past: "read", times: true };
+  if (entry.tool === "message_digest") return { verb: "get a digest of", one: where, many: "", past: "got a digest of", times: true };
+  if (entry.rule) {
+    const [verb, past] = { create: ["add", "added"], update: ["change", "changed"], delete: ["remove", "removed"] }[entry.rule.action] as [string, string];
+    return { verb, one: "a rule", many: "rules", past };
+  }
+  return PLURAL[entry.tool];
+}
+
+/**
+ * one plain line for a burst, built only from the agent, the action and the source type. Never a per-entry
+ * detail: no sender, title, path, calendar name or text. All entries of a burst share burstKey, so the newest speaks
+ * for them all. "Grokbot read 24 Granola transcripts".
+ */
+export function burstSummary(entries: AuditEntry[]): string {
+  const entry = entries[0]!;
+  const n = entries.length;
+  const who = entry.tool === "memory_capture" ? "GAIA" : agentName(entry.agent);
+  const p = pluralOf(entry);
+  if (!p) return `${who}: ${n} ${toolName(entry.tool)} calls`;
+  if (auditKind(entry) === "denials") return `${who} was blocked ${n} times trying to ${p.verb} ${p.one}`;
+  if (waiting(entry)) return `${who} asked ${n} times to ${p.verb} ${p.one}`;
+  if (entry.status !== "ok" && !entry.rule) return `${who} tried ${n} times to ${p.verb} ${p.one}`;
+  return p.times ? `${who} ${p.past} ${p.one} ${n} times` : `${who} ${p.past} ${n} ${p.many}`;
+}
+
+/**
+ * the tag of a group, entries newest first. Blocked anywhere wins. Otherwise the newest tag, so a later answer replaces "Waiting for you".
+ * with a lookup, a group whose request expired says "Expired", never "Waiting for you".
+ */
+export function groupTag(entries: AuditEntry[], lookup?: WaitLookup): ReturnType<typeof resultTag> {
+  const tags = entries.map((e) => resultTag(e, lookup));
+  return tags.find((t) => t?.tone === "deny") ?? tags.find((t) => t !== null) ?? null;
+}
+
+const TOOL_PREFIX: Record<string, string> = { gcal: "Calendar", gdrive: "Drive", granola: "Granola", notion: "Notion", memory: "Memory" };
+/** a short tool name for a group summary. "gdrive_list_folder" becomes "Drive list folder". */
+export function toolName(tool: string): string {
+  const [head, ...rest] = tool.split("_");
+  const prefix = TOOL_PREFIX[head!];
+  return prefix ? [prefix, ...rest].join(" ") : humanize(tool);
+}

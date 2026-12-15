@@ -1,0 +1,172 @@
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import type { ChatRef } from "../src/messages/types.js";
+import { chatNameCache, lookupChatNames } from "../src/web/chat-names.js";
+import { fullTime, homeTimeZone, ruleSentence, targetPhrase, verbPhrase, when, type ChatNames } from "../src/web/words.js";
+
+/** Every name, number and address here is fictional. */
+const MUM = "whatsapp://chat/447700900001@s.whatsapp.net";
+const FAMILY = "whatsapp://chat/120363000000000001@g.us";
+const NAMES: ChatNames = new Map([
+  [MUM, { name: "Mum", kind: "person" as const }],
+  [FAMILY, { name: "Family", kind: "group" as const }],
+]);
+type Decision = "allow" | "ask" | "deny";
+const s = (resource: string, decision: Decision, agent = "*", operation = "*", names: ChatNames = NAMES) =>
+  ruleSentence({ agent, resource, operation, decision }, names);
+
+describe("rule sentences", () => {
+  it("reads naturally for the examples", () => {
+    expect(s("email:personal:*", "ask", "grok-bot")).toBe("Always ask before Grok Bot reads email in your personal account");
+    expect(s("email://addr/x@y.example", "allow")).toBe("Always allow any agent to read emails from x@y.example");
+    expect(s(MUM, "deny", "claude")).toBe("Never let Claude read the WhatsApp chat with Mum");
+  });
+
+  // Each target kind with each decision, for any agent and for one agent.
+  const TARGETS: Array<[string, string, string]> = [
+    ["email:*", "all your email", "email-all"],
+    ["email:work:*", "email in your work account", "email-account"],
+    ["email://addr/x@y.example", "emails from x@y.example", "email-address"],
+    ["email://domain/bank.example", "emails from anyone at bank.example", "email-domain"],
+    ["whatsapp:*", "all your WhatsApp chats", "whatsapp-all"],
+    [MUM, "the WhatsApp chat with Mum", "whatsapp-chat person"],
+    [FAMILY, "the WhatsApp group “Family”", "whatsapp-chat group"],
+    ["label:legal", "anything labelled legal", "label"],
+  ];
+  const LEAD: Record<Decision, (who: string) => string> = {
+    allow: (who) => `Always allow ${who} to read`,
+    deny: (who) => `Never let ${who} read`,
+    ask: (who) => `Always ask before ${who} reads`,
+  };
+  for (const [resource, phrase, kind] of TARGETS) {
+    for (const decision of ["allow", "deny", "ask"] as const) {
+      it(`${kind}, ${decision}`, () => {
+        expect(s(resource, decision)).toBe(`${LEAD[decision]("any agent")} ${phrase}`);
+        expect(s(resource, decision, "claude-code")).toBe(`${LEAD[decision]("Claude Code")} ${phrase}`);
+      });
+    }
+  }
+
+  it.each([
+    ["allow", "Always allow Claude Code to get your private detail “person dob”"],
+    ["deny", "Never let Claude Code get your private detail “person dob”"],
+    ["ask", "Always ask before Claude Code gets your private detail “person dob”"],
+  ] as const)("vault, %s", (decision, sentence) => {
+    expect(s("vault://person/dob", decision, "claude-code")).toBe(sentence);
+  });
+
+  it.each([
+    ["search", "allow", "Always allow any agent to search emails from x@y.example"],
+    ["search", "deny", "Never let any agent search emails from x@y.example"],
+    ["search", "ask", "Always ask before any agent searches emails from x@y.example"],
+    ["read", "allow", "Always allow any agent to open and read emails from x@y.example"],
+    ["read", "deny", "Never let any agent open and read emails from x@y.example"],
+    ["read", "ask", "Always ask before any agent opens and reads emails from x@y.example"],
+    ["digest", "allow", "Always allow any agent to get a digest of emails from x@y.example"],
+    ["digest", "deny", "Never let any agent get a digest of emails from x@y.example"],
+    ["digest", "ask", "Always ask before any agent gets a digest of emails from x@y.example"],
+  ] as const)("operation %s, %s", (operation, decision, sentence) => {
+    expect(s("email://addr/x@y.example", decision, "*", operation)).toBe(sentence);
+  });
+
+  it("names operations on WhatsApp and label rules too", () => {
+    expect(s(MUM, "allow", "claude-code", "read")).toBe("Always allow Claude Code to open and read the WhatsApp chat with Mum");
+    expect(s("label:legal", "deny", "*", "digest")).toBe("Never let any agent get a digest of anything labelled legal");
+    expect(s("whatsapp:*", "ask", "*", "search")).toBe("Always ask before any agent searches all your WhatsApp chats");
+  });
+
+  it("gives the form script one verb for each decision and operation", () => {
+    expect(verbPhrase("allow", "*", false)).toBe("to read");
+    expect(verbPhrase("ask", "digest", false)).toBe("gets a digest of");
+    expect(verbPhrase("deny", "search", true)).toBe("get");
+  });
+});
+
+describe("WhatsApp chat names", () => {
+  it("falls back to the number, then to a plain phrase, when no name is known", () => {
+    expect(s(MUM, "deny", "claude", "*", new Map())).toBe("Never let Claude read the WhatsApp chat with +447700900001");
+    expect(targetPhrase(FAMILY)).toBe("a WhatsApp group");
+    expect(targetPhrase("whatsapp://chat/abc123@lid")).toBe("a WhatsApp chat");
+  });
+
+  it("names the chat of a message and the account of an email in audit items", () => {
+    expect(targetPhrase(`${MUM}/msg/ABC123`, NAMES)).toBe("a message in the WhatsApp chat with Mum");
+    expect(targetPhrase(`${MUM}/msg/ABC123`)).toBe("a message in the WhatsApp chat with +447700900001");
+    expect(targetPhrase("email://work/msg/18c0ffee")).toBe("an email in your work account");
+    expect(targetPhrase("email://work/thread/18c0ffee")).toBe("an email thread in your work account");
+  });
+
+  const chat = (uri: string, name: string, kind: ChatRef["kind"] = "person"): ChatRef => ({ uri, name, kind, archived: false, lastMessageAt: null });
+
+  it("reads names from the reader's chat list, archived chats included", async () => {
+    const calls: unknown[] = [];
+    const names = await lookupChatNames({
+      listChats: async (opts) => {
+        calls.push(opts);
+        return [chat(MUM, " Mum "), chat(FAMILY, "Family", "group"),
+          chat("whatsapp://chat/447700900006@s.whatsapp.net", "447700900006@s.whatsapp.net"),
+          chat("whatsapp://chat/447700900007@s.whatsapp.net", "+44 7700 900007"),
+          chat("not a chat", "Bad"), { uri: MUM.replace("01@", "09@") } as unknown as ChatRef];
+      },
+    });
+    expect(calls).toEqual([{ includeArchived: true }]);
+    expect([...names]).toEqual([[MUM, { name: "Mum", kind: "person" }], [FAMILY, { name: "Family", kind: "group" }]]);
+  });
+
+  it("gives no names when the reader fails, sends nonsense or is slow", async () => {
+    expect((await lookupChatNames({ listChats: async () => { throw new Error("The WhatsApp reader is not running."); } })).size).toBe(0);
+    expect((await lookupChatNames({ listChats: async () => "nonsense" as unknown as ChatRef[] })).size).toBe(0);
+    const slow = lookupChatNames({ listChats: () => new Promise(() => {}) }, 20);
+    expect((await slow).size).toBe(0);
+  });
+
+  it("asks the reader at most once a minute", async () => {
+    let t = 0;
+    let calls = 0;
+    const cached = chatNameCache({ listChats: async () => { calls++; return [chat(MUM, "Mum")]; } }, () => t);
+    await Promise.all([cached(), cached()]);
+    t = 59_000;
+    expect((await cached()).get(MUM)?.name).toBe("Mum");
+    expect(calls).toBe(1);
+    t = 60_000;
+    await cached();
+    expect(calls).toBe(2);
+  });
+});
+
+describe("times", () => {
+  // 23:30 UTC on 30 June is 00:30 on 1 July in Lisbon (summer time, UTC+1).
+  const ISO = "2026-06-30T23:30:00.000Z";
+  let saved: string | undefined;
+  beforeEach(() => { saved = process.env.WARDEN_TIME_ZONE; process.env.WARDEN_TIME_ZONE = "Europe/Lisbon"; });
+  afterEach(() => { if (saved === undefined) delete process.env.WARDEN_TIME_ZONE; else process.env.WARDEN_TIME_ZONE = saved; });
+
+  it("puts the ISO time in datetime and a Lisbon time in the fallback title", () => {
+    const html = (when(ISO, Date.parse("2026-07-01T00:00:00.000Z")) as { html: string }).html;
+    expect(html).toBe('<time datetime="2026-06-30T23:30:00.000Z" title="Wed, 1 Jul 2026, 00:30">30 min ago</time>');
+  });
+
+  it("shows the full time in Lisbon time, marked for the script", () => {
+    expect((fullTime(ISO) as { html: string }).html).toBe('<time datetime="2026-06-30T23:30:00.000Z" data-full>Wed, 1 Jul 2026, 00:30</time>');
+    expect(fullTime("not a time")).toBe("unknown");
+  });
+
+  it("follows WARDEN_TIME_ZONE when it changes", () => {
+    process.env.WARDEN_TIME_ZONE = "Asia/Tokyo";
+    expect((fullTime(ISO) as { html: string }).html).toBe('<time datetime="2026-06-30T23:30:00.000Z" data-full>Wed, 1 Jul 2026, 08:30</time>');
+  });
+});
+
+describe("home time zone", () => {
+  const system = new Intl.DateTimeFormat().resolvedOptions().timeZone;
+
+  it("uses WARDEN_TIME_ZONE when it names a known IANA time zone", () => {
+    expect(homeTimeZone({ WARDEN_TIME_ZONE: "America/New_York" })).toBe("America/New_York");
+    expect(homeTimeZone({ WARDEN_TIME_ZONE: " Asia/Tokyo " })).toBe("Asia/Tokyo");
+  });
+
+  it("falls back to the system time zone when WARDEN_TIME_ZONE is missing, empty or unknown", () => {
+    expect(homeTimeZone({})).toBe(system);
+    expect(homeTimeZone({ WARDEN_TIME_ZONE: "" })).toBe(system);
+    expect(homeTimeZone({ WARDEN_TIME_ZONE: "Mars/Olympus_Mons" })).toBe(system);
+  });
+});

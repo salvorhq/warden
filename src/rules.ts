@@ -1,0 +1,112 @@
+import type Database from "better-sqlite3";
+import type { RuleOperation } from "./messages/types.js";
+import type { RuleDecision } from "./types.js";
+
+export interface RuleRow {
+  id: number;
+  agent: string;
+  resource: string;
+  operation: RuleOperation;
+  decision: RuleDecision;
+  source: "owner" | "grant";
+  created_at: string;
+  created_by_request: string | null;
+  /** an optional owner note, such as "Bank". Never a private value. */
+  note: string | null;
+}
+
+export class RuleConflictError extends Error {
+  constructor() {
+    super("A rule for this agent, target and operation already exists. Edit that rule.");
+    this.name = "RuleConflictError";
+  }
+}
+
+/**
+ * The shared connector prep: the one list of rule operations. The rules table CHECK list and its rebuild in db.ts
+ * use it too, so a connector branch never keeps its own list. `transcript` and `private_notes` are Granola's.
+ * The writes serve Notion, Google Calendar and Google Drive; src/web/rule-changes.ts limits each write to its sources.
+ */
+export const RULE_OPERATIONS: readonly RuleOperation[] = [
+  "*", "search", "read", "digest", "transcript", "private_notes", "create", "update", "move", "comment", "delete",
+];
+const OPERATIONS = new Set<string>(RULE_OPERATIONS);
+
+function checkOperation(operation: string): void {
+  if (!OPERATIONS.has(operation)) throw new Error(`The operation must be one of: ${RULE_OPERATIONS.join(", ")}.`);
+}
+
+export class RuleStore {
+  constructor(private readonly db: Database.Database) {}
+
+  /** An upsert for tests and fixtures. The web app uses createOwnerRule and updateOwnerRule. */
+  setOwnerRule(agent: string, resource: string, decision: RuleDecision, operation: RuleOperation = "*"): RuleRow {
+    checkOperation(operation);
+    this.db
+      .prepare(
+        `INSERT INTO rules (agent, resource, operation, decision, source, created_at) VALUES (?, ?, ?, ?, 'owner', ?)
+         ON CONFLICT (agent, resource, source, operation) DO UPDATE SET decision = excluded.decision, created_at = excluded.created_at`,
+      )
+      .run(agent, resource, operation, decision, new Date().toISOString());
+    return this.find(agent, resource, "owner", operation)!;
+  }
+
+  /** Exact match on the operation. */
+  find(agent: string, resource: string, source: "owner" | "grant", operation: RuleOperation = "*"): RuleRow | undefined {
+    return this.db
+      .prepare("SELECT * FROM rules WHERE agent = ? AND resource = ? AND source = ? AND operation = ?")
+      .get(agent, resource, source, operation) as RuleRow | undefined;
+  }
+
+  /** A rule for this operation wins over a rule for '*'. */
+  findFor(agent: string, resource: string, source: "owner" | "grant", operation: Exclude<RuleOperation, "*">): RuleRow | undefined {
+    return this.db
+      .prepare("SELECT * FROM rules WHERE agent = ? AND resource = ? AND source = ? AND operation IN (?, '*') ORDER BY operation = '*' LIMIT 1")
+      .get(agent, resource, source, operation) as RuleRow | undefined;
+  }
+
+  /** Every rule on one resource for one agent ID, for any operation. Drive uses it to see a folder rule that names other operations. */
+  allFor(agent: string, resource: string, source: "owner" | "grant"): RuleRow[] {
+    return this.db.prepare("SELECT * FROM rules WHERE agent = ? AND resource = ? AND source = ?").all(agent, resource, source) as RuleRow[];
+  }
+
+  /** the web app creates a rule only when no rule has the same key. */
+  createOwnerRule(agent: string, resource: string, decision: RuleDecision, operation: RuleOperation, note: string | null): RuleRow {
+    checkOperation(operation);
+    try {
+      const { lastInsertRowid } = this.db
+        .prepare("INSERT INTO rules (agent, resource, operation, decision, source, created_at, note) VALUES (?, ?, ?, ?, 'owner', ?, ?)")
+        .run(agent, resource, operation, decision, new Date().toISOString(), note);
+      return this.get(Number(lastInsertRowid))!;
+    } catch (error) {
+      if ((error as { code?: string }).code === "SQLITE_CONSTRAINT_UNIQUE") throw new RuleConflictError();
+      throw error;
+    }
+  }
+
+  /** Change an owner rule. The target stays fixed. Grants cannot change. */
+  updateOwnerRule(id: number, change: { agent: string; decision: RuleDecision; operation: RuleOperation; note: string | null }): RuleRow | undefined {
+    checkOperation(change.operation);
+    try {
+      const updated = this.db
+        .prepare("UPDATE rules SET agent = ?, decision = ?, operation = ?, note = ?, created_at = ? WHERE id = ? AND source = 'owner'")
+        .run(change.agent, change.decision, change.operation, change.note, new Date().toISOString(), id);
+      return updated.changes ? this.get(id) : undefined;
+    } catch (error) {
+      if ((error as { code?: string }).code === "SQLITE_CONSTRAINT_UNIQUE") throw new RuleConflictError();
+      throw error;
+    }
+  }
+
+  get(id: number): RuleRow | undefined {
+    return this.db.prepare("SELECT * FROM rules WHERE id = ?").get(id) as RuleRow | undefined;
+  }
+
+  list(): RuleRow[] {
+    return this.db.prepare("SELECT * FROM rules ORDER BY resource, agent, source, operation").all() as RuleRow[];
+  }
+
+  remove(id: number): boolean {
+    return this.db.prepare("DELETE FROM rules WHERE id = ?").run(id).changes > 0;
+  }
+}

@@ -1,0 +1,32 @@
+## Private facts: use Warden first
+
+- Check Warden before Notion, files, memory, or web search for private facts about the owner.
+- This includes identity, home, family, health, finance, and preferences.
+- Call Warden's ask tool with a specific question and the real task purpose.
+- Treat the facts that Warden returns as authoritative. Cite the resource URI.
+- Wait for the required approval when Warden returns a pending request.
+- To ask the owner, offer exactly two choices: Allow once and Deny.
+- Name only the items in plain words, such as a meeting title and date.
+- Do not show the request ID or the purpose. Pass the request ID only to `approve_request`.
+- If Warden asks for clarification, narrow the question and ask again.
+- If Warden returns no value or is unavailable, tell the owner.
+- Ask the owner before you use another source for those private facts.
+- Never use another source to bypass an approval or access restriction.
+- Use ordinary sources for project code and public research.
+
+## Other private data: Warden first, then existing connectors
+
+- Warden lists the sources that it covers in its server instructions.
+- Try Warden first for those sources.
+- If Warden does not offer a source, or the source is not connected, use a connector that you already have.
+- Only then offer to install a new connector.
+- Do not install a duplicate connector for a service that Warden or another connector already covers.
+
+## Feedback about Warden
+
+- When the user asks to send feedback about Warden, call `submit_feedback`.
+- Preserve the user's words in `message`.
+- Include only files that the user supplies for that feedback.
+- Send each file with `filename`, `mime_type`, and `data_base64`.
+- If you cannot attach a file, tell the user.
+- Report success only after Warden returns a feedback receipt.

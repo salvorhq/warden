@@ -1,0 +1,40 @@
+{
+  "name": "warden",
+  "version": "0.1.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "bin": {
+    "warden": "dist/cli.js"
+  },
+  "scripts": {
+    "setup": "node scripts/setup.mjs",
+    "build": "tsc -p tsconfig.json",
+    "build:reader": "node scripts/build-reader.mjs",
+    "dev": "tsx src/cli.ts",
+    "test": "vitest run",
+    "typecheck": "tsc -p tsconfig.check.json",
+    "eval": "tsx eval/run.ts",
+    "test:client": "node scripts/client-fixture.mjs",
+    "test:forms": "node scripts/check-forms.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "better-sqlite3": "^13.0.3",
+    "email-addresses": "5.0.0",
+    "fflate": "0.8.3",
+    "pdfjs-dist": "6.4.299",
+    "yaml": "^2.9.1",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "^9.6.0",
+    "@types/node": "^24.19.2",
+    "tsx": "^4.23.15",
+    "typescript": "^5.9.3",
+    "vitest": "^5.0.4"
+  }
+}

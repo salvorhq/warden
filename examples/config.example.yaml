@@ -1,0 +1,27 @@
+# Copy to ~/.config/warden/config.yaml (mode 0600). "warden init" writes this for you.
+bind: ["127.0.0.1", "100.64.0.1"]   # 127.0.0.1 + the Tailscale IPv4 of this Mac. Never 0.0.0.0.
+port: 7410
+subject:
+  name: Alex                         # fictional
+  aliases: ["Alexander Example"]
+thresholds:
+  relevance_min: 0.6
+  borderline_min: 0.4
+  purpose_fit_min: 0.7
+defaults: { low: allow, medium: ask, high: ask }
+approval_ttl_hours: 24
+prompt_wait_seconds: 45
+jev:
+  model: typesafe/jev-1.13
+  base_url: https://openrouter.ai/api/v1
+  timeout_ms: 10000
+attachments:
+  # the largest file that get_attachment returns. Default 10 MiB. Maximum 25 MiB.
+  max_bytes: 10485760
+  # An attachment id works for this many minutes. Default 60.
+  handle_ttl_minutes: 60
+whatsapp:
+  # Optional. Only the Rust reader opens this database.
+  db_path: ~/Library/Group Containers/group.net.whatsapp.WhatsApp.shared/ChatStorage.sqlite
+  # Optional. Default: <runtime home>/run/whatsapp.sock. Maximum: 100 UTF-8 bytes.
+  socket_path: ~/.config/warden/run/whatsapp.sock

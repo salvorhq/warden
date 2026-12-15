@@ -1,0 +1,48 @@
+import type { Folder } from "../types.js";
+import { parseAddressList } from "./uri.js";
+
+export interface Addr { address: string; name: string | null }
+export interface MessageMeta { id: string; threadId: string; from: Addr | null; to: Addr[]; cc: Addr[]; participantsValid: boolean; at: string; labelIds: string[] }
+export interface ThreadMeta { id: string; messages: MessageMeta[] }
+export interface MessageBody { id: string; subject: string; text: string; html: string | null; attachments: Array<{ name: string; type: string; size: number | null }> }
+
+/** The nth attachment with this file name in the message listing. Names alone are not unique. */
+export interface AttachmentRef { name: string; nth: number }
+export type AttachmentBytes = { name: string; type: string; size: number; data: Buffer } | { tooLarge: number };
+
+/** One account's read path. Both paths return the same shapes. */
+export interface GmailAdapter {
+  readonly path: "mcp" | "api";
+  /** false: labelIds can miss SPAM, so the source tags spam with spamThreadIds(). */
+  readonly marksSpam: boolean;
+  search(q: string, opts: { pageToken?: string; pageSize: number }): Promise<{ threads: ThreadMeta[]; next: string | null }>;
+  threadOf(messageId: string): Promise<string | null>;
+  thread(id: string): Promise<ThreadMeta | null>;
+  body(messageId: string): Promise<MessageBody | null>;
+  spamThreadIds?(q: string, maxPages: number): Promise<Set<string>>;
+  /** only the Gmail API reads attachment bytes. null: the message or file is gone. */
+  attachment?(messageId: string, ref: AttachmentRef, maxBytes: number): Promise<AttachmentBytes | null>;
+}
+
+export const splitAddressList = parseAddressList;
+
+export function participantFields(fromRaw: string, toRaw: string[], ccRaw: string[]) {
+  const from = parseAddressList(fromRaw);
+  const to = toRaw.map(parseAddressList);
+  const cc = ccRaw.map(parseAddressList);
+  const valid = from !== null && from.length <= 1 && (!fromRaw.trim() || from.length === 1)
+    && to.every((v) => v !== null) && cc.every((v) => v !== null);
+  if (!valid) return { from: null, to: [], cc: [], participantsValid: false };
+  return { from: from![0] ?? null, to: to.flat() as Addr[], cc: cc.flat() as Addr[], participantsValid: true };
+}
+
+/** Spec §4.4: system labels decide the folder. */
+export function folderOf(labelIds: string[], spam: boolean): Folder {
+  const has = (l: string) => labelIds.includes(l);
+  if (has("TRASH")) return "trash";
+  if (spam || has("SPAM")) return "spam";
+  if (has("DRAFT")) return "drafts";
+  if (has("SENT")) return "sent";
+  if (has("INBOX")) return "inbox";
+  return "archived";
+}

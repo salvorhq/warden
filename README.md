@@ -1,0 +1,93 @@
+# Warden
+
+Warden is a data-access firewall for AI agents. It sits between your agents and your private data as an MCP server. An agent asks Warden for context. Warden applies your rules and a purpose check, asks you when a rule needs your approval, and writes every answer to a hash-chained audit log.
+
+Warden runs on your own Mac. Your data, tokens and audit log stay on your machine.
+
+Status: early preview. Expect breaking changes. macOS only for now. Linux support is planned.
+
+## What it does
+
+- Per-agent bearer tokens. Each agent gets its own token and its own rules.
+- Rules and approvals: allow, deny or ask, per source and per target. You approve in the client, in the owner queue, or in the local web app.
+- Sources: a local vault of facts, Gmail, Google Calendar, Google Drive, Granola, Notion, WhatsApp (macOS desktop app) and voice notes.
+- An append-only, hash-chained audit log. `warden audit verify` checks it.
+- Binds only to `127.0.0.1` and your Tailscale address. Never to `0.0.0.0`.
+
+## Requirements
+
+- macOS on Apple silicon or Intel.
+- Node.js 24 or later.
+- Tailscale, signed in, if you want to reach Warden from other devices.
+- An OpenRouter API key for the purpose check (the resolver).
+- Rust (cargo) only if you want the WhatsApp reader.
+
+## Install (self-hosted)
+
+```sh
+git clone https://github.com/salvorhq/warden.git
+cd warden
+npm run setup -- --client-rules
+```
+
+Setup asks for your name and your OpenRouter key. It installs dependencies, builds Warden, installs the `warden` command in `~/.local/bin`, creates the vault and a first agent (`claude-code`), and starts Warden with launchd.
+
+Runtime files live in `~/.config/warden/` (mode 0700, files 0600). Set `WARDEN_HOME` before setup to use another folder. Nothing in that folder belongs in git.
+
+Check that it runs:
+
+```sh
+warden status
+```
+
+## Connect a client
+
+Warden serves MCP over Streamable HTTP at `http://<tailscale-ip>:7410/mcp`. Each client sends its own token as `Authorization: Bearer <token>`. Setup saves the first token in `~/.config/warden/tokens/claude-code`.
+
+Claude Code:
+
+```sh
+claude mcp add --transport http warden http://<tailscale-ip>:7410/mcp --header "Authorization: Bearer <token>"
+```
+
+Codex:
+
+```sh
+codex mcp add warden --url http://<tailscale-ip>:7410/mcp --bearer-token-env-var WARDEN_TOKEN
+```
+
+Give every client its own agent token. Create another agent and its token with `warden agents add <id>` or `warden setup --agent <id>`. The old shared Funnel token is legacy and retired: do not use it for new clients, and turn it off on older installs (see "Public access through Funnel" in the [reference](docs/reference.md)). For a public HTTPS URL (for example for Claude.ai or ChatGPT), see "Public access through Funnel" in the [reference](docs/reference.md). Clients that need OAuth on the MCP endpoint are not supported yet.
+
+## Connect your data
+
+`warden help` lists every command. The [reference](docs/reference.md) covers each source: Gmail, Google Calendar and Google Drive (you create your own Google Cloud OAuth client), Granola, Notion, WhatsApp and voice notes.
+
+Open the owner web app with `warden web`. It listens on `127.0.0.1` and your Tailscale address, port 7420.
+
+## Hosted Warden
+
+A hosted version is coming soon. See [docs/hosted.md](docs/hosted.md).
+
+## Not in this release
+
+GAIA, the shared memory for AI coding tools, is not part of the first public release. The code is in the tree but it is off by default. See "Memory watcher (GAIA)" in the [reference](docs/reference.md).
+
+## Development
+
+```sh
+npm ci
+npm run typecheck
+npm run build
+npm test
+cargo test --locked --manifest-path reader/Cargo.toml
+```
+
+Tests run on a temp home folder and a temp `WARDEN_HOME`. They never open a live database. See [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## Security
+
+Report vulnerabilities privately. See [SECURITY.md](SECURITY.md).
+
+## License
+
+Apache License 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE). Third-party logos in `web/assets` stay the marks of their owners and are not covered by the license.

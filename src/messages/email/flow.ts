@@ -1,0 +1,593 @@
+import { documentType, safeName, type AttachmentBackend, type AttachmentStore, type HandleRow } from "../../attachments.js";
+import type { AuditEntry, AuditItem, AuditLog } from "../../audit.js";
+import type { Config } from "../../config.js";
+import { approvalPath, assertAuthorized, type CallContext } from "../../core.js";
+import { FinalizationQueues } from "../../finalization.js";
+import type { PendingRequest, PendingStore } from "../../pending.js";
+import { ResolverUnavailableError, type ItemAnswer, type PendingInfo, type ResourceDecision, type Resolver, type ToolName } from "../../types.js";
+import { auditArgsOf, describeNeed, describeOperation } from "../operation.js";
+import { normalize, parseQuery, QueryValidationError } from "../query.js";
+import { parseTimeArg, parseWindow } from "../time.js";
+import { CATEGORIES, isEmailOperation, MESSAGE_QUERY_ITEM, type AuditArgs, type Category, type ChatCandidate, type ChatResult,
+  type EmailOperation, type EmailQuery, type MessageOut, type MessageResponse } from "../types.js";
+import type { EmailAccountRow } from "./accounts.js";
+import { folderOf, type Addr, type MessageBody, type MessageMeta } from "./adapter.js";
+import { bodyText } from "./body.js";
+import type { EmailPolicy } from "./policy.js";
+import { buildGmailQuery } from "./query.js";
+import { AccountFailure, type EmailSource } from "./source.js";
+import { ACCOUNT_ID, addrUri, domainOf, normalizeAddress, parseMessageUri, parseSelector, messageUri, threadUri } from "./uri.js";
+import { chatApprovalText, nativeApprovalText } from "../../approvals/wording.js";
+
+const GENERIC_ITEM = { uri: MESSAGE_QUERY_ITEM, description: "Email query", reason: "Approval required." };
+const BODY_BATCH = 5;
+const ACCOUNT_CONCURRENCY = 4;
+
+/** Account stages share no body results. Preserve input order and drain every worker before finalization. */
+async function accountStages<T>(accounts: EmailAccountRow[], work: (account: EmailAccountRow) => Promise<T>): Promise<T[]> {
+  const results: T[] = new Array(accounts.length);
+  let next = 0; let stopped = false;
+  const workers = await Promise.allSettled(Array.from({ length: Math.min(ACCOUNT_CONCURRENCY, accounts.length) }, async () => {
+    while (!stopped && next < accounts.length) {
+      const index = next++;
+      try { results[index] = await work(accounts[index]!); }
+      catch (error) { stopped = true; throw error; }
+    }
+  }));
+  const failed = workers.find((r) => r.status === "rejected");
+  if (failed?.status === "rejected") throw failed.reason;
+  return results;
+}
+export interface EmailSearchInput {
+  query: string; chat?: string; from?: string; since?: string; until?: string; limit?: number; account?: string;
+  categories?: Category[]; purpose: string; task_id?: string | null;
+}
+export interface EmailReadInput {
+  chat?: string; around?: string; since?: string; until?: string; limit?: number; account?: string;
+  categories?: Category[]; purpose: string; task_id?: string | null;
+}
+export interface EmailDigestInput {
+  window: string; include_archived?: boolean; per_chat?: number; account?: string;
+  categories?: Category[]; purpose: string; task_id?: string | null;
+}
+interface Dependencies {
+  source: Pick<EmailSource, "name" | "attachment" | "accountsInScope" | "owners" | "participants" | "main" | "collect" | "thread" | "threadOf" | "body" | "spamThreadIds">;
+  policy: EmailPolicy; resolver: Resolver; pending: PendingStore; audit: AuditLog; config: Config;
+  /** without a store the flow lists attachments but issues no handles. */
+  attachments?: AttachmentStore;
+  now?: () => Date; transaction: <T>(work: () => T) => T;
+}
+interface PreparedEmail {
+  accountId: string; meta: MessageMeta; spam: boolean; body: MessageOut | null;
+  state: "unselected" | "selected" | "returned" | "missing" | "failed";
+}
+interface CandidateEvidence { candidate: ChatCandidate; accountId: string; meta: MessageMeta; address: string }
+interface Frame {
+  ctx: CallContext; entry: AuditEntry; op?: EmailOperation; purposeFit: number | null; direct: boolean;
+  requestId?: string; finalizationTurn?: Promise<() => void>; answers: Record<string, ItemAnswer>;
+  preparedApproval: boolean; started: boolean; checkedAccounts: string[]; accounts: Map<string, EmailAccountRow>;
+  metadataSuccess: Set<string>; lookupSuccess: Set<string>; unreadFailures: Set<string>; failed: Map<string, Set<string>>;
+  prepared: PreparedEmail[]; candidates: CandidateEvidence[]; nameResult: "none" | "empty" | "clarify" | "resolved";
+  aroundTarget?: { accountId: string; meta: MessageMeta };
+  resolvedAddress?: string; queries: Record<string, string[]>;
+}
+const textWithin = (v: unknown, max: number) => typeof v === "string" && v.trim().length > 0 && v.length <= max;
+const intWithin = (v: unknown, max: number) => typeof v === "number" && Number.isSafeInteger(v) && v >= 1 && v <= max;
+const approved = (state: string) => state === "approved_once" || state === "approved_always";
+const publicArgs = (input: object, keys: string[]): AuditArgs => Object.fromEntries(keys.filter((k) =>
+  Object.hasOwn(input, k) && (input as Record<string, unknown>)[k] !== undefined).map((k) => {
+  const value = (input as Record<string, unknown>)[k];
+  return [k, Array.isArray(value) ? JSON.stringify(value) : value as string | number | boolean | null];
+}));
+const categoryOf = (meta: MessageMeta): Category => {
+  for (const [label, category] of [["CATEGORY_PROMOTIONS", "promotions"], ["CATEGORY_SOCIAL", "social"],
+    ["CATEGORY_UPDATES", "updates"], ["CATEGORY_FORUMS", "forums"]] as const) if (meta.labelIds.includes(label)) return category;
+  return "primary";
+};
+
+/** authorize the exact query before any Google call. */
+export class EmailFlow {
+  private readonly now: () => Date;
+  private readonly queues = new FinalizationQueues();
+  constructor(private readonly deps: Dependencies) { this.now = deps.now ?? (() => new Date()); }
+
+  async search(ctx: CallContext, input: EmailSearchInput): Promise<MessageResponse> {
+    const frame = this.frame(ctx, "search_messages", input.purpose, input.task_id ?? null);
+    return this.safe(frame, async () => {
+      const times = this.times(input); const limit = input.limit ?? 20;
+      if (!this.validCommon(input) || !times || !textWithin(input.query, 500) || !intWithin(limit, 50) ||
+        (input.chat !== undefined && !textWithin(input.chat, 200)) || (input.from !== undefined && !textWithin(input.from, 200))) return this.invalid(frame);
+      try { if (!parseQuery(input.query).length) return this.invalid(frame); }
+      catch (e) { if (e instanceof QueryValidationError) return this.invalid(frame, e.message); throw e; }
+      return this.initial(frame, { op: "search", query: input.query, chat: input.chat ?? null, from: input.from ?? null,
+        ...times, limit, accounts: input.account ? [input.account] : null, categories: input.categories ?? null },
+      publicArgs(input, ["query", "chat", "from", "since", "until", "limit", "account", "categories"]));
+    });
+  }
+  async read(ctx: CallContext, input: EmailReadInput): Promise<MessageResponse> {
+    const frame = this.frame(ctx, "get_messages", input.purpose, input.task_id ?? null);
+    return this.safe(frame, async () => {
+      const times = this.times(input); const limit = input.limit ?? 30;
+      const around = input.around === undefined ? null : parseMessageUri(input.around);
+      if (!this.validCommon(input) || !times || !intWithin(limit, 100) || (!input.chat && !input.around) ||
+        (input.chat !== undefined && !textWithin(input.chat, 200)) || (input.around !== undefined && !around) ||
+        (around && input.account !== undefined && input.account !== around.account)) return this.invalid(frame);
+      return this.initial(frame, { op: "read", chat: input.chat ?? null, around: input.around ?? null, ...times, limit,
+        accounts: around ? [around.account] : input.account ? [input.account] : null, categories: input.categories ?? null },
+      publicArgs(input, ["chat", "around", "since", "until", "limit", "account", "categories"]));
+    });
+  }
+  async digest(ctx: CallContext, input: EmailDigestInput): Promise<MessageResponse> {
+    const frame = this.frame(ctx, "message_digest", input.purpose, input.task_id ?? null);
+    return this.safe(frame, async () => {
+      const start = typeof input.window === "string" ? parseWindow(input.window, this.now()) : null;
+      const perChat = input.per_chat ?? 50; const includeArchived = input.include_archived ?? true;
+      if (!this.validCommon(input) || !start || !intWithin(perChat, 200) || typeof includeArchived !== "boolean") return this.invalid(frame);
+      return this.initial(frame, { op: "digest", since: start.toISOString(), include_archived: includeArchived, per_chat: perChat,
+        accounts: input.account ? [input.account] : null, categories: input.categories ?? null },
+      publicArgs(input, ["window", "include_archived", "per_chat", "account", "categories"]));
+    });
+  }
+  private times(input: { since?: string; until?: string }): { since: string | null; until: string | null } | null {
+    const now = this.now(); const since = input.since === undefined ? null : parseTimeArg(input.since, now);
+    const until = input.until === undefined ? null : parseTimeArg(input.until, now);
+    if ((input.since !== undefined && !since) || (input.until !== undefined && !until) || (since && until && since > until)) return null;
+    return { since: since?.toISOString() ?? null, until: until?.toISOString() ?? null };
+  }
+  private validCommon(input: { purpose: unknown; task_id?: unknown; account?: unknown; categories?: unknown }): boolean {
+    return textWithin(input.purpose, 2000) && (input.task_id === undefined || input.task_id === null ||
+      typeof input.task_id === "string" && input.task_id.length <= 200) &&
+      (input.account === undefined || typeof input.account === "string" && ACCOUNT_ID.test(input.account)) &&
+      (input.categories === undefined || Array.isArray(input.categories) && input.categories.length > 0 && input.categories.length <= 5 &&
+        input.categories.every((c) => CATEGORIES.includes(c)) && new Set(input.categories).size === input.categories.length);
+  }
+  private async initial(frame: Frame, query: EmailQuery, args: AuditArgs): Promise<MessageResponse> {
+    const selector = query.op !== "digest" && query.chat ? parseSelector(query.chat) : null;
+    const op: EmailOperation = { version: 2, source: "email", op: query.op, query, publicArgs: args, scope: [],
+      selector: selector && selector.kind !== "name" ? selector.uri : null, output: "messages" };
+    frame.op = op; frame.entry.args = auditArgsOf(op); frame.entry.question = query.op === "search" ? query.query : null;
+    const accounts = this.deps.source.accountsInScope(query.accounts);
+    frame.checkedAccounts = accounts.map((a) => a.id); frame.accounts = new Map(accounts.map((a) => [a.id, a]));
+    op.accountIdentities = Object.fromEntries(accounts.map((a) => [a.id, { address: a.address, created_at: a.created_at }]));
+    op.scope = accounts.filter((a) => this.scopeDecision(frame, a.id).kind !== "deny").map((a) => a.id);
+    if (!op.scope.length) return this.finish(frame);
+    try {
+      const fit = await this.deps.resolver.checkPurpose({ need: describeNeed(op), purpose: frame.entry.purpose! });
+      frame.purposeFit = typeof fit.fit === "number" && Number.isFinite(fit.fit) && fit.fit >= 0 && fit.fit <= 1 ? fit.fit : null;
+      frame.entry.jev = { model: fit.model ?? null, need: describeNeed(op), purpose_fit: frame.purposeFit };
+    } catch (error) {
+      if (!(error instanceof ResolverUnavailableError)) throw error;
+      frame.entry.jev = { model: null, need: describeNeed(op), purpose_fit: null, error: "resolver_unavailable" };
+    }
+    assertAuthorized(frame.ctx);
+    const needsApproval = op.selector ? op.scope.some((id) => this.scopeDecision(frame, id).kind !== "allow") : this.requiresApproval(frame, op.scope);
+    frame.direct = !needsApproval;
+    if (needsApproval && approvalPath(frame.ctx) !== "none") {
+      const request = this.deps.pending.create({ agent: frame.ctx.agent.id, question: describeOperation(op), purpose: frame.entry.purpose!,
+        taskId: frame.entry.task_id, items: [GENERIC_ITEM], operation: op, approvalMode: frame.ctx.agent.approval_mode }, this.deps.config.approval_ttl_hours);
+      frame.requestId = request.id; frame.entry.request_id = request.id;
+      await this.prompt(frame);
+    }
+    return this.complete(frame);
+  }
+  async resume(ctx: CallContext, requestId: string, answer?: "allow_once" | "deny"): Promise<MessageResponse> {
+    const frame = this.frame(ctx, answer === undefined ? "check_request" : "approve_request", null, null);
+    return this.safe(frame, async () => {
+      if (!textWithin(requestId, 100) || answer !== undefined && (!ctx.agent.chat_approval || !["allow_once", "deny"].includes(answer))) return this.invalid(frame);
+      const request = this.deps.pending.get(requestId);
+      if (!request?.operation || !isEmailOperation(request.operation) || request.agent !== ctx.agent.id ||
+        request.approval_mode !== ctx.agent.approval_mode || answer !== undefined && request.approval_mode === "owner") return this.finish(frame);
+      frame.op = request.operation; frame.requestId = request.id; frame.checkedAccounts = frame.op.scope;
+      Object.assign(frame.entry, { request_id: request.id, purpose: request.purpose, task_id: request.task_id,
+        question: frame.op.query.op === "search" ? frame.op.query.query : null, args: auditArgsOf(frame.op) });
+      if (!frame.op.accountIdentities || frame.op.scope.some((id) => !frame.op!.accountIdentities?.[id])) {
+        frame.entry.note = "stale_email_request";
+        return { ...this.finish(frame), pending: null, message: "This email request has no account identity. Submit a new request." };
+      }
+      if (answer !== undefined) {
+        frame.entry.approval_path = "chat"; frame.entry.weak = true;
+        frame.answers = { [MESSAGE_QUERY_ITEM]: answer }; this.reserve(frame);
+      } else await this.prompt(frame);
+      return this.complete(frame);
+    });
+  }
+  private frame(ctx: CallContext, tool: ToolName, purpose: string | null, taskId: string | null): Frame {
+    return { ctx, purposeFit: null, direct: false, preparedApproval: false, started: false, checkedAccounts: [], answers: Object.create(null), accounts: new Map(),
+      metadataSuccess: new Set(), lookupSuccess: new Set(), unreadFailures: new Set(), failed: new Map(), prepared: [], candidates: [], nameResult: "none", queries: {},
+      entry: { ts: this.now().toISOString(), agent: ctx.agent.id, tool, question: null, purpose, task_id: taskId, jev: null,
+        items: [], approval_path: "none", weak: false, status: "not_available", request_id: null, source: "email" } };
+  }
+  private input(frame: Frame, account: string) {
+    return { agent: frame.ctx.agent.id, operation: frame.op!.op, account, purposeFit: frame.purposeFit };
+  }
+  private scopeDecision(frame: Frame, account: string): ResourceDecision {
+    const i = this.input(frame, account); const s = frame.op!.selector ? parseSelector(frame.op!.selector) : null;
+    return s?.kind === "addr" ? this.deps.policy.correspondent({ ...i, address: s.address }) :
+      s?.kind === "domain" ? this.deps.policy.domain({ ...i, domain: s.domain }) : this.deps.policy.account(i);
+  }
+  private requiresApproval(frame: Frame, accounts: string[]): boolean {
+    return this.deps.policy.requiresQueryApproval({ agent: frame.ctx.agent.id, operation: frame.op!.op, purposeFit: frame.purposeFit, accounts });
+  }
+  private request(frame: Frame): PendingRequest | undefined {
+    assertAuthorized(frame.ctx);
+    if (!frame.requestId) return undefined;
+    const request = this.deps.pending.get(frame.requestId);
+    if (!request || request.agent !== frame.ctx.agent.id || request.approval_mode !== frame.ctx.agent.approval_mode ||
+      !request.operation || !isEmailOperation(request.operation) || JSON.stringify(request.operation) !== JSON.stringify(frame.op)) {
+      throw new Error("The approval authority changed.");
+    }
+    return request;
+  }
+  private eligible(frame: Frame, request = this.request(frame)): boolean {
+    const item = request?.items.find((i) => i.resource === MESSAGE_QUERY_ITEM);
+    return !!item && (approved(item.state) || item.state === "pending" && frame.answers[MESSAGE_QUERY_ITEM] === "allow_once");
+  }
+  /** Permission and identity evidence survives operational source failures. */
+  private authorizedAccounts(frame: Frame): EmailAccountRow[] {
+    const request = this.request(frame);
+    if (!frame.op || (!frame.direct && !(frame.preparedApproval && this.eligible(frame, request)))) return [];
+    const accounts = this.deps.source.accountsInScope(frame.op.scope, { includeUnavailable: true }).filter((a) => {
+      const identity = frame.op!.accountIdentities?.[a.id];
+      if (!identity || identity.address !== a.address || identity.created_at !== a.created_at) return false;
+      const original = frame.accounts.get(a.id);
+      if (original && (a.address !== original.address || a.created_at !== original.created_at || a.path !== original.path)) return false;
+      const decision = this.scopeDecision(frame, a.id);
+      return decision.kind !== "deny";
+    });
+    if (frame.direct && !frame.op.selector && this.requiresApproval(frame, accounts.map((a) => a.id))) return [];
+    return accounts.filter((a) => !frame.direct || this.scopeDecision(frame, a.id).kind === "allow");
+  }
+  private currentAccounts(frame: Frame): EmailAccountRow[] {
+    const authorized = this.authorizedAccounts(frame);
+    const ready = new Set(this.deps.source.accountsInScope(authorized.map((a) => a.id)).map((a) => a.id));
+    return authorized.filter((a) => ready.has(a.id));
+  }
+  private async prompt(frame: Frame): Promise<void> {
+    const request = this.request(frame); const path = approvalPath(frame.ctx);
+    if (!request || path === "none") return;
+    frame.entry.approval_path = path; frame.entry.weak = path === "chat";
+    if (request.approval_mode !== "client" || !request.items.some((i) => i.state === "pending")) return;
+    const result = await frame.ctx.approver.request({ requestId: request.id, agent: request.agent, question: describeOperation(frame.op!),
+      purpose: request.purpose, items: [GENERIC_ITEM], messages: { operation: frame.op!.op, fieldLimit: 1, query: true, label: "Email" } });
+    if (result.kind === "answered" && result.answers[MESSAGE_QUERY_ITEM] !== undefined) {
+      frame.answers = { [MESSAGE_QUERY_ITEM]: result.answers[MESSAGE_QUERY_ITEM] === "allow_once" ? "allow_once" : "deny" };
+      this.reserve(frame);
+    }
+  }
+  private reserve(frame: Frame): void {
+    if (frame.requestId && !frame.finalizationTurn) frame.finalizationTurn = this.queues.reserve(frame.requestId);
+  }
+  private async complete(frame: Frame): Promise<MessageResponse> {
+    this.reserve(frame); const release = frame.finalizationTurn ? await frame.finalizationTurn : undefined;
+    try { await this.prepare(frame); return this.finish(frame); } finally { release?.(); }
+  }
+  private fail(frame: Frame, account: string, error: unknown): void {
+    if (!(error instanceof AccountFailure)) throw error;
+    const failures = frame.failed.get(account) ?? new Set<string>(); failures.add(error.kind); frame.failed.set(account, failures);
+  }
+  private query(frame: Frame, account: string, name?: string): string {
+    const op = frame.op!; const q = op.query;
+    const selector = name ? { kind: "name" as const, name } : frame.resolvedAddress ? { kind: "addr" as const, address: frame.resolvedAddress } :
+      op.selector ? parseSelector(op.selector) : null;
+    const wrapped = buildGmailQuery({ query: !name && q.op === "search" ? q.query : null, selector,
+      from: !name && q.op === "search" ? q.from : null, since: name ? null : q.since,
+      until: !name && q.op !== "digest" ? q.until : null, categories: name ? null : q.categories,
+      inboxOnly: !name && q.op === "digest" && !q.include_archived,
+      excludes: this.deps.policy.deniedTargets(frame.ctx.agent.id, op.op, account).filter((target) =>
+        ![...this.deps.source.owners()].some((owner) => target.includes("@") ? owner === target : domainOf(owner) === target)), maxExcludes: this.deps.config.email.max_query_excludes });
+    (frame.queries[account] ??= []).push(wrapped.q); return wrapped.q;
+  }
+  private messageDecision(frame: Frame, account: string, meta: MessageMeta) {
+    return this.deps.policy.message({ ...this.input(frame, account), participants: this.deps.source.participants(meta), approved: frame.preparedApproval });
+  }
+  /** The requested target stays outside date/category/result filters. */
+  private aroundPermitted(frame: Frame, accounts: Set<string>): boolean {
+    if (frame.op?.query.op !== "read" || !frame.op.query.around) return true;
+    const target = frame.aroundTarget;
+    return !!target && accounts.has(target.accountId) && this.messageDecision(frame, target.accountId, target.meta).verdict === "deliver";
+  }
+  private aroundDenied(frame: Frame): boolean {
+    const target = frame.aroundTarget;
+    return !!target && this.messageDecision(frame, target.accountId, target.meta).verdict === "deny";
+  }
+  private matches(frame: Frame, meta: MessageMeta): boolean {
+    if (!meta.participantsValid) return false;
+    const q = frame.op!.query;
+    if (q.categories && !q.categories.includes(categoryOf(meta))) return false;
+    if (q.op === "digest" && !q.include_archived && !meta.labelIds.includes("INBOX")) return false;
+    const selector = frame.resolvedAddress ? { kind: "addr" as const, address: frame.resolvedAddress } :
+      frame.op!.selector ? parseSelector(frame.op!.selector) : null;
+    const addresses = [meta.from, ...meta.to, ...meta.cc].filter((a): a is Addr => a !== null);
+    if (selector?.kind === "addr" && !addresses.some((a) => a.address === selector.address)) return false;
+    if (selector?.kind === "domain" && !addresses.some((a) => domainOf(a.address) === selector.domain)) return false;
+    if (q.op === "search" && q.from) {
+      const from = normalize(q.from.trim()); const address = normalizeAddress(from);
+      if (from === "me" ? !meta.from || !this.deps.source.owners().has(meta.from.address) :
+        address ? meta.from?.address !== address : !meta.from || !normalize(`${meta.from.name ?? ""} ${meta.from.address}`).includes(from)) return false;
+    }
+    return !(q.op === "read" && q.around && (q.since && Date.parse(meta.at) < Date.parse(q.since) || q.until && Date.parse(meta.at) > Date.parse(q.until)));
+  }
+  private candidateEvidence(frame: Frame, accounts: Set<string>): CandidateEvidence[] {
+    return frame.candidates.filter((e) => accounts.has(e.accountId) && e.meta.participantsValid &&
+      this.messageDecision(frame, e.accountId, e.meta).verdict === "deliver" &&
+      this.deps.policy.correspondent({ ...this.input(frame, e.accountId), address: e.address }).kind !== "deny");
+  }
+  private async prepare(frame: Frame): Promise<void> {
+    if (!frame.op) return;
+    frame.preparedApproval = this.eligible(frame);
+    const authorized = this.authorizedAccounts(frame);
+    let accounts = this.currentAccounts(frame);
+    if (!authorized.length) return;
+    frame.started = true;
+    for (const account of authorized) {
+      frame.accounts.set(account.id, account);
+      if (!accounts.some((a) => a.id === account.id)) {
+        frame.unreadFailures.add(account.id);
+        this.fail(frame, account.id, new AccountFailure(account.id,
+          account.status === "needs_reconnect" ? "needs_reconnect" : "unavailable", "The account is not ready."));
+      }
+    }
+    if (!accounts.length) return;
+    const q = frame.op.query; const selector = q.op !== "digest" && q.chat ? parseSelector(q.chat) : null;
+    if (selector?.kind === "name") {
+      const candidates = await accountStages(accounts, async (original) => {
+        const account = this.currentAccounts(frame).find((a) => a.id === original.id); if (!account) return [];
+        const foundCandidates: CandidateEvidence[] = [];
+        try {
+          const found = await this.deps.source.collect(account, this.query(frame, account.id, selector.name), { withSpam: false });
+          frame.lookupSuccess.add(account.id);
+          for (const meta of found.messages) {
+            if (!meta.participantsValid || this.messageDecision(frame, account.id, meta).verdict !== "deliver") continue;
+            for (const addr of [meta.from, ...meta.to, ...meta.cc].filter((a): a is Addr => a !== null)) {
+              if (this.deps.source.owners().has(addr.address) || !normalize(`${addr.name ?? ""} ${addr.address}`).includes(normalize(selector.name.trim()))) continue;
+              foundCandidates.push({ accountId: account.id, meta, address: addr.address,
+                candidate: { chat: addrUri(addr.address), name: addr.name ?? addr.address, kind: "email", source: "email" } });
+            }
+          }
+        } catch (error) { this.fail(frame, account.id, error); }
+        return foundCandidates;
+      });
+      frame.candidates.push(...candidates.flat());
+      accounts = this.currentAccounts(frame).filter((a) => frame.lookupSuccess.has(a.id));
+      const evidence = this.candidateEvidence(frame, new Set(accounts.map((a) => a.id)));
+      const addresses = [...new Set(evidence.map((e) => e.address))];
+      if (addresses.length !== 1) { frame.nameResult = addresses.length ? "clarify" : "empty"; return; }
+      frame.nameResult = "resolved"; frame.resolvedAddress = addresses[0];
+    }
+    const metadata = await accountStages(accounts, async (original) => {
+      let account = this.currentAccounts(frame).find((a) => a.id === original.id); if (!account) return [];
+      try {
+        let messages: MessageMeta[]; let spam = new Set<string>();
+        if (q.op === "read" && q.around) {
+          const around = parseMessageUri(q.around)!;
+          const thread = await this.deps.source.threadOf(account, around.id);
+          account = this.currentAccounts(frame).find((a) => a.id === original.id); if (!account) return [];
+          messages = thread ? await this.deps.source.thread(account, thread) : [];
+          account = this.currentAccounts(frame).find((a) => a.id === original.id); if (!account) return [];
+          const target = messages.find((m) => m.id === around.id);
+          if (target) frame.aroundTarget = { accountId: account.id, meta: target };
+          // A resolved but denied target is a valid one-use denial, never a source failure.
+          if (!this.aroundPermitted(frame, new Set([account.id]))) {
+            frame.metadataSuccess.add(account.id);
+            return [];
+          }
+          if (thread) spam = await this.deps.source.spamThreadIds(account, this.query(frame, account.id));
+        } else {
+          const found = await this.deps.source.collect(account, this.query(frame, account.id), { withSpam: true });
+          messages = found.messages; spam = found.spam;
+        }
+        frame.metadataSuccess.add(account.id);
+        return messages.filter((meta) => this.matches(frame, meta)).map((meta): PreparedEmail => ({ accountId: account!.id, meta,
+          spam: spam.has(meta.threadId), body: null, state: "unselected" }));
+      } catch (error) { this.fail(frame, original.id, error); return []; }
+    });
+    frame.prepared.push(...metadata.flat());
+    frame.prepared = [...new Map(frame.prepared.map((e) => [`${e.accountId}:${e.meta.id}`, e])).values()]
+      .sort((a, b) => b.meta.at.localeCompare(a.meta.at));
+    const scope = new Set(this.currentAccounts(frame).map((a) => a.id));
+    const eligible = (this.aroundPermitted(frame, scope) ? frame.prepared : []).filter((e) => scope.has(e.accountId) && this.messageDecision(frame, e.accountId, e.meta).verdict === "deliver");
+    const counts = new Map<string, number>();
+    const selected = eligible.filter((e, index) => {
+      if (q.op !== "digest") return index < q.limit;
+      const key = this.main(frame, e).address; const count = counts.get(key) ?? 0; counts.set(key, count + 1); return count < q.per_chat;
+    });
+    for (const e of selected) e.state = "selected";
+    for (let offset = 0; offset < selected.length; offset += BODY_BATCH) {
+      const current = new Map(this.currentAccounts(frame).map((a) => [a.id, a]));
+      if (!this.aroundPermitted(frame, new Set(current.keys()))) break;
+      const batch = selected.slice(offset, offset + BODY_BATCH).filter((e) => current.has(e.accountId) && this.messageDecision(frame, e.accountId, e.meta).verdict === "deliver");
+      await Promise.all(batch.map(async (e) => {
+        try {
+          const body = await this.deps.source.body(current.get(e.accountId)!, e.meta.id);
+          e.state = body ? "returned" : "missing"; e.body = body ? this.output(frame, e, body) : null;
+        } catch (error) { this.fail(frame, e.accountId, error); e.state = "failed"; }
+      }));
+    }
+  }
+  private main(frame: Frame, entry: PreparedEmail): Addr {
+    return this.deps.source.main(entry.meta) ?? { address: frame.accounts.get(entry.accountId)!.address, name: "me" };
+  }
+  private output(frame: Frame, e: PreparedEmail, body: MessageBody): MessageOut {
+    const owners = this.deps.source.owners();
+    const display = (a: Addr) => owners.has(a.address) ? "me" : a.name ? `${a.name} <${a.address}>` : a.address;
+    return { uri: messageUri(e.accountId, e.meta.id), from: e.meta.from ? display(e.meta.from) : "", at: e.meta.at,
+      ...bodyText(body, this.deps.config.email.max_body_chars), subject: body.subject, to: e.meta.to.map(display), cc: e.meta.cc.map(display),
+      folder: folderOf(e.meta.labelIds, e.spam), account: e.accountId, thread: threadUri(e.accountId, e.meta.threadId), attachments: body.attachments };
+  }
+  /** a delivered message gets a handle for each supported attachment. A denied message never reaches this method. */
+  private withHandles(frame: Frame, e: PreparedEmail, approved: boolean): MessageOut {
+    const body = e.body!; const store = this.deps.attachments; const account = frame.accounts.get(e.accountId);
+    if (!body.attachments?.length) return body;
+    const seen = new Map<string, number>();
+    const attachments = body.attachments.map((a) => {
+      const nth = seen.get(a.name) ?? 0; seen.set(a.name, nth + 1);
+      const type = documentType(a.name, a.type);
+      const listed = { name: safeName(a.name), type: type ?? a.type, size: a.size };
+      // A draft has no stable message ID for the Gmail API.
+      if (!store || !account || !type || e.meta.id.startsWith("d-")) return listed;
+      const id = store.mint({ agent: frame.ctx.agent.id, requestId: approved ? frame.requestId ?? null : null, source: "email", operation: frame.op!.op,
+        via: approved ? "approval" : "rule", type, size: a.size, locator: { account: e.accountId, address: account.address, created_at: account.created_at,
+          message: e.meta.id, name: a.name, nth, participants: this.deps.source.participants(e.meta), purposeFit: frame.purposeFit ?? null } });
+      return { id, ...listed };
+    });
+    return { ...body, attachments };
+  }
+  /** the fetch uses the current rules. A deny or a changed account blocks the file. */
+  readonly attachmentBackend: AttachmentBackend = {
+    permitted: (agent, row) => {
+      const loc = row.locator as { account: string; address: string; created_at: string; participants: string[]; purposeFit: number | null };
+      const account = this.deps.source.accountsInScope([loc.account])[0];
+      if (!account || account.address !== loc.address || account.created_at !== loc.created_at) return false;
+      // The purpose fit of the delivery still applies. The rules are read again.
+      const input = { agent, operation: row.operation, account: loc.account, purposeFit: loc.purposeFit ?? null };
+      // An approved handle survives a later "ask". A rule handle needs the rules to allow the message now.
+      return this.deps.policy.account(input).kind !== "deny" &&
+        this.deps.policy.message({ ...input, participants: loc.participants, approved: row.via === "approval" }).verdict === "deliver";
+    },
+    fetch: async (row: HandleRow, maxBytes) => {
+      const loc = row.locator as { account: string; message: string; name: string; nth: number };
+      const account = this.deps.source.accountsInScope([loc.account])[0];
+      if (!account) return null;
+      const bytes = await this.deps.source.attachment(account, loc.message, { name: loc.name, nth: loc.nth }, maxBytes);
+      return bytes && !("tooLarge" in bytes) ? { ...bytes, name: safeName(bytes.name) } : bytes;
+    },
+  };
+  private pendingInfo(frame: Frame, request?: PendingRequest): PendingInfo | null {
+    if (!request || !request.items.some((i) => i.state === "pending" || approved(i.state))) return null;
+    const action = request.approval_mode === "owner" ? `Ask the owner to run warden approvals show ${request.id}. Then call check_request.` :
+      request.approval_mode === "native" ? nativeApprovalText(request.id) : approvalPath(frame.ctx) === "chat" ?
+        chatApprovalText() :
+        approved(request.items[0]!.state) ? "Call check_request to retry this approved query." : "Call check_request to request approval again.";
+    return { request_id: request.id, expires_at: request.expires_at, items: ["Email query"],
+      message: ["Warden needs the owner's approval for this query.", `Request: ${request.id}`, `Operation: ${describeOperation(frame.op!)}`,
+        `Purpose: ${request.purpose}`, action].join("\n") };
+  }
+  private auditItem(frame: Frame, decision: ResourceDecision, account: string | null, outcome: string): AuditItem {
+    let item = frame.entry.items.find((i) => i.resource === decision.resource && i.decision === decision.kind && i.rule === decision.reason && i.outcome === outcome);
+    if (!item) { item = { resource: decision.resource, rule: decision.reason, rule_source: decision.ruleSource,
+      decision: decision.kind, outcome, count: 0, delivered_count: 0 }; frame.entry.items.push(item); }
+    if (account) item.account = [...new Set([...(item.account?.split(",") ?? []), account])].sort().join(",");
+    return item;
+  }
+  private reliable(frame: Frame, current: Set<string>, authorized: Set<string>, evidence: PreparedEmail[]): boolean {
+    if (!frame.started || !current.size) return false;
+    if (frame.nameResult === "empty" && [...frame.unreadFailures].some((id) => authorized.has(id))) return false;
+    if (frame.nameResult === "empty" || frame.nameResult === "clarify") return [...frame.lookupSuccess].some((id) => current.has(id));
+    const selected = evidence.filter((e) => e.state !== "unselected");
+    if (selected.length) {
+      const ids = new Set(selected.map((e) => e.accountId));
+      return [...ids].some((id) => {
+        if (!current.has(id)) return false;
+        const entries = selected.filter((e) => e.accountId === id);
+        return entries.some((e) => e.state === "returned") || entries.every((e) => e.state === "missing");
+      });
+    }
+    // A retry cannot turn a disabled account in its fixed scope into an empty result.
+    if ([...frame.unreadFailures].some((id) => authorized.has(id))) return false;
+    return [...frame.metadataSuccess].some((id) => current.has(id));
+  }
+  private finish(frame: Frame): MessageResponse {
+    return this.deps.transaction(() => {
+      let request = this.request(frame); const op = frame.op;
+      const changed = request ? new Set(this.deps.pending.answer(request.id, frame.answers)) : new Set<string>();
+      request = this.request(frame);
+      const accounts = op ? this.currentAccounts(frame) : []; const current = new Set(accounts.map((a) => a.id));
+      const authorized = new Set(op ? this.authorizedAccounts(frame).map((a) => a.id) : []);
+      const targetPermitted = this.aroundPermitted(frame, current);
+      const targetDenied = this.aroundDenied(frame);
+      const evidence = (targetPermitted ? frame.prepared : []).filter((e) => authorized.has(e.accountId) && this.matches(frame, e.meta) &&
+        this.messageDecision(frame, e.accountId, e.meta).verdict === "deliver");
+      const permitted = evidence.filter((e) => current.has(e.accountId));
+      const reliable = this.reliable(frame, current, authorized, evidence);
+      const claimed = reliable && frame.preparedApproval && request ?
+        this.deps.pending.claimDelivery(request.id, [MESSAGE_QUERY_ITEM]).length > 0 : false;
+      request = frame.requestId ? this.deps.pending.get(frame.requestId) : undefined;
+      const canReturn = reliable && !targetDenied && (frame.direct || claimed);
+      const chats: ChatResult[] = []; let candidates: ChatCandidate[] = [];
+      if (canReturn && frame.nameResult === "clarify") {
+        const evidence = this.candidateEvidence(frame, current);
+        candidates = [...new Map(evidence.map((e) => [e.candidate.chat, e.candidate])).values()].slice(0, 10);
+        for (const e of evidence) this.auditItem(frame, this.deps.policy.correspondent({ ...this.input(frame, e.accountId), address: e.address }), e.accountId, "candidate");
+      } else if (canReturn) {
+        const groups = new Map<string, PreparedEmail[]>();
+        const bodyAccounts = new Set(permitted.filter((e) => e.state !== "unselected").map((e) => e.accountId));
+        const completedAccounts = new Set([...bodyAccounts].filter((id) => {
+          const selected = permitted.filter((e) => e.accountId === id && e.state !== "unselected");
+          return selected.some((e) => e.state === "returned") || selected.every((e) => e.state === "missing");
+        }));
+        for (const e of permitted.filter((e) => !["failed", "missing", "selected"].includes(e.state) &&
+          (!bodyAccounts.has(e.accountId) || completedAccounts.has(e.accountId)))) {
+          const uri = addrUri(this.main(frame, e).address); const group = groups.get(uri) ?? []; group.push(e); groups.set(uri, group);
+        }
+        for (const [chat, entries] of groups) {
+          const bodies = entries.filter((e) => e.body !== null); if (!bodies.length) continue;
+          const messages = bodies.map((e) => this.withHandles(frame, e, claimed)); const first = entries[0]!;
+          const fresh = claimed && request ? messages.filter((m) => Date.parse(m.at) > Date.parse(request.created_at)).length : null;
+          chats.push({ chat, name: this.main(frame, first).name ?? this.main(frame, first).address, kind: "email", source: "email",
+            count: entries.length, delivered_count: messages.length, first_at: entries.at(-1)!.meta.at, last_at: first.meta.at,
+            more: entries.length > messages.length, approved_count: null, new_since_request: fresh, messages });
+          for (const e of entries) {
+            const main = this.main(frame, e); const decision = this.deps.source.participants(e.meta).length ?
+              this.deps.policy.correspondent({ ...this.input(frame, e.accountId), address: main.address }) : this.deps.policy.account(this.input(frame, e.accountId));
+            const item = this.auditItem(frame, { ...decision, resource: chat }, e.accountId, "returned");
+            item.count = (item.count ?? 0) + 1; item.delivered_count = (item.delivered_count ?? 0) + Number(e.body !== null);
+            if (claimed) { item.approved_count = null; item.new_since_request = (item.new_since_request ?? 0) +
+              Number(e.body !== null && Date.parse(e.meta.at) > Date.parse(request!.created_at)); }
+          }
+        }
+      }
+      for (const id of frame.checkedAccounts) {
+        const decision = this.scopeDecision(frame, id);
+        if (decision.kind === "deny") this.auditItem(frame, decision, id, "denied");
+      }
+      const target = frame.aroundTarget;
+      const auditEvidence = target && !frame.prepared.some((e) => e.accountId === target.accountId && e.meta.id === target.meta.id)
+        ? [...frame.prepared, target] : frame.prepared;
+      for (const e of auditEvidence) {
+        if (!e.meta.participantsValid) continue;
+        const scope = this.scopeDecision(frame, e.accountId);
+        const denied = scope.kind === "deny" ? [scope] : this.messageDecision(frame, e.accountId, e.meta).decisions.filter((d) => d.kind === "deny");
+        for (const decision of denied) {
+          const item = this.auditItem(frame, decision, e.accountId, "denied"); item.count = (item.count ?? 0) + 1;
+        }
+      }
+      if (request) {
+        const state = request.items[0]!.state;
+        const item = this.auditItem(frame, { resource: MESSAGE_QUERY_ITEM, kind: "ask", reason: "query approval", ruleSource: "default" },
+          null, claimed ? "returned" : state === "delivered" ? "already_delivered" : state);
+        item.approved_count = null; item.delivered_count = chats.reduce((n, c) => n + c.messages.length, 0);
+        const answer = frame.answers[MESSAGE_QUERY_ITEM]; if (answer) {
+          if (changed.has(MESSAGE_QUERY_ITEM)) item.approval = answer; else item.ignored_answer = answer;
+        }
+      }
+      const pending = this.pendingInfo(frame, request);
+      const sourceFailure = frame.started && !reliable && [...frame.failed.keys()].some((id) => {
+        const decision = this.scopeDecision(frame, id);
+        return decision.kind !== "deny" && (!frame.direct || decision.kind === "allow");
+      });
+      if (sourceFailure) frame.entry.note = "source_unavailable";
+      const awaitingAnswer = request?.items.some((i) => i.state === "pending") && !frame.started &&
+        frame.entry.note !== "stale_email_request";
+      const status = candidates.length ? "clarify" : canReturn || awaitingAnswer ? "ok" : "not_available";
+      chats.sort((a, b) => (b.last_at ?? "").localeCompare(a.last_at ?? ""));
+      if (op) frame.entry.args = { ...auditArgsOf(op), paths: JSON.stringify(Object.fromEntries([...frame.accounts].map(([id, a]) => [id, a.path]))),
+        queries: JSON.stringify(frame.queries), failed_accounts: JSON.stringify(Object.fromEntries([...frame.failed].map(([id, kinds]) => [id, [...kinds]]))) };
+      const around = op?.query.op === "read" ? op.query.around : null;
+      if (around && chats.some((c) => c.messages.some((m) => m.uri === around))) frame.entry.args!.around = around;
+      frame.entry.status = status; frame.entry.ts = this.now().toISOString(); this.deps.audit.append(frame.entry);
+      return { status, source: "email", untrusted: true, chats, ...(candidates.length ? { candidates } : {}), pending,
+        message: candidates.length ? "Choose one correspondent URI and submit a new request." : null };
+    });
+  }
+  private empty(): MessageResponse { return { status: "not_available", source: "email", untrusted: true, chats: [], pending: null, message: null }; }
+  private invalid(frame: Frame, message: string | null = null): MessageResponse { frame.entry.note = "invalid_input"; return { ...this.finish(frame), message }; }
+  private async safe(frame: Frame, work: () => Promise<MessageResponse>): Promise<MessageResponse> {
+    try { assertAuthorized(frame.ctx); return await work(); }
+    catch {
+      frame.entry.status = "not_available"; frame.entry.note = "operation_failed";
+      frame.entry.items = []; if (frame.op) frame.entry.args = auditArgsOf(frame.op);
+      try { this.deps.transaction(() => this.deps.audit.append(frame.entry)); } catch { /* Never return private data without an audit. */ }
+      return this.empty();
+    }
+  }
+}

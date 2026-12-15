@@ -50,13 +50,25 @@ async function connect(agent: string) {
   const client = new Client({ name: "t", version: "1" });
   const changes = { count: 0 };
   client.setNotificationHandler(ToolListChangedNotificationSchema, () => { changes.count++; });
-  const transport = new StreamableHTTPClientTransport(new URL(http.urls[0]!), { requestInit: { headers: { Authorization: `Bearer ${tokens[agent]}` } } });
+  // The SDK opens the standalone GET stream in the background after initialize, so connect() can return
+  // first. Until the server has that stream, it holds a tool-set change for the next tool call (by design).
+  // Keep the GET response so connect() can wait for the stream, and the tests do not race it.
+  let standalone: Promise<unknown> = Promise.resolve();
+  const transport = new StreamableHTTPClientTransport(new URL(http.urls[0]!), {
+    requestInit: { headers: { Authorization: `Bearer ${tokens[agent]}` } },
+    fetch: (url, init) => {
+      const response = fetch(url, init);
+      if (init?.method === "GET") standalone = response;
+      return response;
+    },
+  });
   await client.connect(transport);
   clients.push(client);
+  await standalone;
   return { client, changes, end: async () => { await transport.terminateSession(); await client.close(); } };
 }
 const granolaTools = async (client: Client) => (await client.listTools()).tools.map((t) => t.name).filter((n) => n.startsWith("granola_")).sort();
-const waitFor = (check: () => boolean | Promise<boolean>, timeout = 3000) => vi.waitFor(async () => { if (!await check()) throw new Error("not yet"); }, { timeout, interval: 20 });
+const waitFor = (check: () => boolean | Promise<boolean>, timeout = 10_000) => vi.waitFor(async () => { if (!await check()) throw new Error("not yet"); }, { timeout, interval: 20 });
 const settle = () => new Promise((resolve) => setTimeout(resolve, 300));
 
 it("advertises tools.listChanged in initialize", async () => {

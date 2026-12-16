@@ -53,7 +53,9 @@
     "typecheck": "tsc -p tsconfig.check.json",
     "eval": "tsx eval/run.ts",
     "test:client": "node scripts/client-fixture.mjs",
-    "test:forms": "node scripts/check-forms.mjs"
+    "test:forms": "node scripts/check-forms.mjs",
+    "bench": "npm run build && node scripts/bench/run.mjs",
+    "check:imports": "node scripts/check-imports.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.32.2",

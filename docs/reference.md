@@ -376,6 +376,45 @@ Client approval and delivery share an audit transaction.
 Local owner decisions have a separate audit transaction; delivery has another.
 Each audit failure rolls back its transaction.
 
+### Changes to Drive, Calendar and Notion (the write protocol)
+
+A change to a provider has three steps.
+
+1. One transaction reads the rules and the approval again, claims the approval, and writes a write-intent audit entry.
+2. Warden calls the provider.
+3. A second transaction writes the result entry.
+
+If step 1 fails, Warden does not call the provider.
+If step 3 fails, Warden does not report the change as done.
+
+The result is one of three values.
+
+| Result | Meaning | Approval |
+|---|---|---|
+| `succeeded` | The provider confirmed the change. | Used. |
+| `failed_before_send` | Proof that the provider made no change. Warden did not send the request, or the provider refused it (HTTP 429, 401, 403, a blocked tool). | Given back. `check_request` can try again. |
+| `outcome_unknown` | A time-out, a lost connection, a provider error, or an answer that Warden could not read. The change may be done. | Used. Warden refuses a retry. |
+
+Warden does not promise that a provider change happens exactly one time.
+It promises one execution claim for each approval and an honest result.
+
+Each change has a command ID (`cmd_...`). It is internal: no tool takes it and no tool returns it.
+A retry of `check_request` reads the first result. It does not claim again and it does not call the provider.
+
+Audit entries of a change have a `write` field: `command_id`, `phase` (`intent`, `result`, `receipt` or `reconcile`), `outcome` and `intent_seq`.
+Entries from before this protocol have no `write` field. Warden never rewrites them.
+
+**Reconcile an unknown result.** The table `write_executions` holds one row for each change that started.
+A row in the state `outcome_unknown`, or in the state `intent` with no result, needs the owner.
+An `intent` row is a call in progress or a call that a crash cut off. Warden cannot tell which.
+There is no command and no page for this yet. The store has two methods:
+
+- `app.executions.unreconciled()` lists the open rows.
+- `app.executions.reconcile(commandId, "applied" | "not_applied")` closes one row and writes one `write_reconcile` audit entry.
+
+Look at the provider before you reconcile.
+A reconcile never gives the approval back. If the change did not happen, the agent submits a new request.
+
 ## User feedback
 
 When the user asks to send feedback about Warden, call `submit_feedback` with the user's words.
@@ -1158,7 +1197,8 @@ How access works:
 For example: "Always allow Claude Code to add to the Drive folder “Finance”".
 
 Each approval covers one call. A read of one file asks about that file. A search approval never gives file content.
-A retry or a repeat of the same new file finds the first file. Warden never makes it twice.
+A repeat of the same new file finds the first file. Warden never makes it twice.
+After a time-out, Warden does not retry the change. See "Changes to Drive, Calendar and Notion".
 The audit stores hashes and sizes, not file names or content.
 
 ## Memory watcher (GAIA)

@@ -191,9 +191,9 @@ describe("resume routing: one place", () => {
     expect(() => router.register(route)).toThrow(/exists already/);
   });
 
-  it("is the place where the app registers the Granola route", async () => {
+  it("has the Granola connector in the lifecycle, and refuses a second connector with the same id", async () => {
     const app = makeApp();
-    expect(() => app.messages.register({ id: "granola", owns: () => false, resume: async () => asResumeResponse({ status: "ok" }) }))
-      .toThrow(/exists already/);
+    expect(app.lifecycle.connector("granola")).toBe(app.granola.connector);
+    expect(() => app.lifecycle.register(app.granola.connector)).toThrow(/exists already/);
   });
 });

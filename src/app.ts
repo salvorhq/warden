@@ -30,7 +30,7 @@ import { GmailApiAdapter } from "./messages/email/gmail-api.js";
 import { GMAIL_ALLOWLIST, GmailMcpAdapter } from "./messages/email/gmail-mcp.js";
 import { EmailPolicy } from "./messages/email/policy.js";
 import { EmailSource } from "./messages/email/source.js";
-import { asResumeResponse, MessageRouter } from "./messages/router.js";
+import { MessageRouter } from "./messages/router.js";
 import { UpstreamMcp } from "./upstream/mcp.js";
 import { TrustGate, trustOf, type TrustedUpstream, type TrustState } from "./upstream/trust.js";
 import { MessageFlow } from "./messages/flow.js";
@@ -267,7 +267,7 @@ export function createTenantContext(ports: TenantPorts, options: AppOptions = {}
     vault: granolaVault, cacheMs: config.granola.cache_seconds * 1000, now: ms,
     trusted: () => trust.trusted("granola"), publisher: trust.publisher("granola"), audit,
   });
-  const granola = new GranolaFlow({ source: granolaSource, policy: granolaPolicy, pending, audit, config, now, transaction });
+  const granola = new GranolaFlow({ source: granolaSource, policy: granolaPolicy, config, now, lifecycle });
   const notionDir = options.notionHome ?? paths.upstreamDir("notion");
   const notionVault = new NotionVault(notionDir, ms, options.notionFetch).useLogger(logger);
   const credentials = new LocalCredentialStore({ google: tokens, notion: notionVault, granola: granolaVault, pollMs: options.toolSetPollMs });
@@ -280,7 +280,7 @@ export function createTenantContext(ports: TenantPorts, options: AppOptions = {}
   });
   const notionSource: NotionSource = options.notionSource ?? notionMcp!;
   const notionWorkspace = () => { try { return notionVault.load()?.workspace?.name ?? null; } catch { return null; } };
-  const notion = new NotionFlow({ source: notionSource, policy: notionPolicy, pending, executions, audit, config, now, transaction, workspace: notionWorkspace });
+  const notion = new NotionFlow({ source: notionSource, policy: notionPolicy, config, now, lifecycle, workspace: notionWorkspace });
   const notionStatus = (): NotionStatus => {
     let credentials;
     try { credentials = notionVault.load(); } catch { return { state: "unreadable", workspace: null, tools: 0, hidden: [], changed: [], reviewedAt: null }; }
@@ -297,9 +297,6 @@ export function createTenantContext(ports: TenantPorts, options: AppOptions = {}
   const drive = new DriveFlow({ accounts: emailAccounts, tokens, policy: drivePolicy, config, now, lifecycle,
     apiFor: options.driveApiFor ?? ((a) => new GoogleDriveApi({ base: config.email.google.drive_api, upload: config.email.google.drive_upload, account: a.id,
       bearer: () => tokens.fresh(a.id), refresh: () => tokens.invalidate(a.id) })) });
-  // Shared connector prep: each connector registers its resume route here, in one place.
-  messages.register({ id: "granola", owns: (r) => r.granola !== null, resume: async (ctx, id, answer) => asResumeResponse(await granola.resume(ctx, id, answer)) });
-  messages.register({ id: "notion", owns: (r) => r.notion !== null, resume: async (ctx, id, answer) => asResumeResponse(await notion.resume(ctx, id, answer)) });
   // A fixture source without a test folder is always on, as before this fix.
   const fixtureOnly = options.granolaSource !== undefined && options.granolaHome === undefined;
   const granolaStatus = (): GranolaStatus => {

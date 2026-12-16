@@ -70,6 +70,13 @@ export interface OwnerReview {
   };
 }
 
+/**
+ * A connector result in the check_request shape, for a connector whose own status words are not those of check_request:
+ * the status stays "ok" or becomes "not_available", and the connector's fields ride along.
+ */
+export const checkShape = <R extends { status: string }>(result: R): Omit<R, "status"> & { status: "ok" | "not_available"; chats: [] } =>
+  ({ ...result, status: result.status === "ok" ? "ok" : "not_available", chats: [] });
+
 /** One request in the owner's queue. The key order of the value is the printed order. */
 export interface OwnerSummary extends Pick<PendingRequest, "id" | "agent" | "approval_mode" | "question" | "purpose" | "task_id" | "created_at" | "expires_at"> {
   /** The call in public words: its name and its audit arguments. Null for a vault request. */

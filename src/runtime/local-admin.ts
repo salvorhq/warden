@@ -1,0 +1,115 @@
+/**
+ * The local AdminApi: the owner's commands, in the process that owns the customer file (refactor plan, section 3.2).
+ * Each command calls the stores of one context. A write command is one synchronous transaction inside the store.
+ */
+import type { App } from "../app.js";
+import { AuditChainMonitor, type ChainOptions } from "../application/audit-chain.js";
+import { calendarAccess } from "../calendar/accounts.js";
+import { driveAccess } from "../drive/accounts.js";
+import { WhatsAppSource } from "../messages/whatsapp.js";
+import type { AdminApi, ConnectionsStatus } from "../ports/admin.js";
+import type { ConfigProvider } from "../ports/config.js";
+import { recentAutoAccepts, toolChangePatch } from "../upstream/trust.js";
+import { ensureWebToken, rotateWebToken } from "../web/auth.js";
+import { RuleChanges } from "../web/rule-changes.js";
+
+export interface LocalAdminOptions {
+  /** The settings reader and writer of this context. */
+  settings: ConfigProvider;
+  /** Default: the web token of the context. */
+  webTokenPath?: string;
+  now?: () => number;
+  chain?: ChainOptions;
+}
+
+export interface LocalAdmin {
+  admin: AdminApi;
+  /** Stops the background chain check. It does not close the context. */
+  close(): void;
+}
+
+export function localAdmin(app: App, options: LocalAdminOptions): LocalAdmin {
+  const now = options.now ?? Date.now;
+  const changes = new RuleChanges(app.db, app.rules, app.audit, () => new Date(now()));
+  const chain = new AuditChainMonitor(app.audit, { now, ...options.chain });
+  const tokenPath = options.webTokenPath ?? app.paths.web.token;
+
+  async function whatsapp(): Promise<ConnectionsStatus["whatsapp"]> {
+    const source = app.messageSource;
+    // A reader that was never set up is "not set up", not broken.
+    if (!app.whatsappSetUp()) return { ok: false, cause: "not_configured", detail: "The WhatsApp reader is not set up." };
+    if (source instanceof WhatsAppSource) return source.check();
+    if (await source.available()) return { ok: true, chats: (await source.listChats({ includeArchived: true })).length, textMessages: 0, lastMessageAt: null };
+    return { ok: false, cause: "not_configured", detail: "No WhatsApp source." };
+  }
+
+  const admin: AdminApi = {
+    agents: {
+      list: async () => app.agents.list(),
+      get: async (id) => app.agents.get(id),
+      add: async (id, opts) => app.agents.add(id, opts),
+      setApprovalMode: async (id, mode) => app.agents.setApprovalMode(id, mode),
+      rename: async (id, nextId) => app.agents.rename(id, nextId),
+      rotate: async (id) => app.agents.rotate(id),
+      remove: async (id) => app.agents.remove(id),
+    },
+    rules: {
+      list: async () => app.rules.list(),
+      get: async (id) => app.rules.get(id),
+      create: async (resource, input) => changes.create(resource, input),
+      update: async (id, input) => changes.update(id, input),
+      remove: async (id) => changes.remove(id),
+    },
+    approvals: {
+      list: async () => app.owner.list(),
+      show: async (id) => app.owner.show(id),
+      decide: async (id, answer, opts) => app.owner.decide(id, answer, opts?.resource, opts?.by),
+      waitState: async (id, at) => app.pending.waitState(id, at),
+    },
+    connections: {
+      enabled: async () => app.enabledSources(),
+      status: async () => ({
+        whatsapp: await whatsapp(), accounts: app.emailAccounts.list(), notion: app.notionStatus(), granola: app.granolaStatus(),
+        calendar: calendarAccess(app.emailAccounts, app.googleTokens), drive: driveAccess(app.emailAccounts, app.googleTokens),
+      }),
+    },
+    audit: {
+      head: async () => app.audit.head(),
+      get: async (seq) => app.audit.get(seq),
+      page: async (opts) => app.audit.page(opts),
+      tail: async (count) => app.audit.tail(count),
+      agents: async (window) => app.audit.agents(window),
+      verify: async (opts) => app.audit.verify(opts ?? {}),
+      chain: async () => chain.status(),
+    },
+    trust: {
+      state: async () => app.trust.state(),
+      modes: async () => {
+        try {
+          const c = (await options.settings.load()).config;
+          return { auto: c.tool_changes.auto_accept, granola: c.granola.trusted, notion: c.notion.trusted, gmail: c.email.google.trusted };
+        } catch { return undefined; }
+      },
+      setMode: async (target, mode, by) => {
+        // Audit the current state first, so the log shows the state that this change ends.
+        app.trust.state();
+        // The one settings writer. It validates the result before it replaces the file.
+        await options.settings.update(null, toolChangePatch(target, mode), by);
+        return app.trust.state(by);
+      },
+      recentAutoAccepts: async (limit) => recentAutoAccepts(app.audit, limit),
+    },
+    vault: {
+      list: async () => app.vault.all(),
+      set: async (key, value) => app.vault.set(key, value),
+      clear: async (key) => app.vault.clear(key),
+      importYaml: async (text) => app.vault.importYaml(text),
+    },
+    webToken: {
+      path: tokenPath,
+      ensure: async () => ensureWebToken(tokenPath),
+      rotate: async () => rotateWebToken(tokenPath),
+    },
+  };
+  return { admin, close: () => chain.close() };
+}

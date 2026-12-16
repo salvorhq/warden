@@ -433,6 +433,12 @@ A connector is a value (`src/application/connector.ts`). It supplies these parts
 A connector holds no approval store, no audit log and no resolver.
 Each tool call gets one `Call` object from the lifecycle. The connector reaches the stores only through it.
 
+The lifecycle does not run one fixed sequence of steps for every connector. This differs from the first design, and the owner accepted it.
+Each connector drives its own steps through its `Call`, because the order of the steps differs for each connector.
+For example, WhatsApp reads its chat list two times and checks the rules between the reads.
+The audit entries record that order, and the golden snapshots pin their bytes.
+Stable audit bytes matter more than one generic driver. The lifecycle still enforces the rules below for every connector.
+
 - `Lifecycle.run` returns no data from a call that has no committed audit entry.
 - `Call.commit` reads the rules, claims the approval and appends the audit entry in one transaction.
 - Each read of each connector decides again in that transaction, also a Notion read and a Granola read.

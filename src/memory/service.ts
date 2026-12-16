@@ -1,13 +1,13 @@
 import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, truncateSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { packagePaths } from "../ports/paths.js";
 import { privateWrite } from "../token-files.js";
 import { sameNode } from "../node-path.js";
 
 /** the launchd service of the memory watcher. Only the owner runs install, after the merge. */
 
 export const MEMORY_LABEL = "dev.warden.memory";
-export const TEMPLATE_PATH = fileURLToPath(new URL("../../scripts/launchd/dev.warden.memory.plist", import.meta.url));
+export const TEMPLATE_PATH = join(packagePaths().launchdTemplatesDir, "dev.warden.memory.plist");
 
 export interface ServicePaths {
   /** The node binary. */

@@ -412,6 +412,7 @@ There is no command and no page for this yet. The store has two methods:
 - `app.executions.unreconciled()` lists the open rows.
 - `app.executions.reconcile(commandId, "applied" | "not_applied")` closes one row and writes one `write_reconcile` audit entry.
 
+`reconcile` refuses an `intent` row that is younger than 10 minutes, because that call can still be in progress.
 Look at the provider before you reconcile.
 A reconcile never gives the approval back. If the change did not happen, the agent submits a new request.
 

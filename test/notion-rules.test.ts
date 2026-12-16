@@ -93,7 +93,7 @@ describe("rules table migration", () => {
       openDb(path).close();
       // A database from PR #11: its CHECK list has transcript but no write operations. One rule uses an operation from a branch that this build does not know.
       const old = new Database(path);
-      old.exec(`DROP TABLE rules;
+      old.exec(`DROP TABLE schema_version; DROP TABLE rules;
         CREATE TABLE rules (id INTEGER PRIMARY KEY AUTOINCREMENT, agent TEXT NOT NULL, resource TEXT NOT NULL,
           operation TEXT NOT NULL DEFAULT '*' CHECK (operation IN ('*','search','read','digest','transcript','private_notes','export')),
           decision TEXT NOT NULL CHECK (decision IN ('allow','ask','deny')), source TEXT NOT NULL CHECK (source IN ('owner','grant')),

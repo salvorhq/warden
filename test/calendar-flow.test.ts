@@ -521,7 +521,7 @@ describe("scopes at runtime", () => {
     const approver = new FakeApprover("elicitation");
     const r = await s.app.calendar.listEvents(s.ctx(approver), P);
     expect(r.status).toBe("not_available");
-    expect(r.message).toContain("warden google reconsent <account>");
+    expect(r.message).toContain("warden connect google <account> --reconsent");
     // no error message names the Google account ID.
     expect(r.message).not.toContain("work");
     expect(approver.prompts).toEqual([]);
@@ -533,7 +533,7 @@ describe("scopes at runtime", () => {
     const s = setup({ scope: `${GMAIL_READONLY} ${CALENDAR_READONLY}` });
     expect((await s.app.calendar.listCalendars(s.ctx(s.allow()), P)).calendars).toHaveLength(3);
     const create = await s.app.calendar.createEvent(s.ctx(s.allow()), dinner);
-    expect(create.message).toContain("warden google reconsent <account>");
+    expect(create.message).toContain("warden connect google <account> --reconsent");
     // a clear read-only refusal, before any Google call for the new event.
     expect(create.message).toContain("Google Calendar is read only for this Google account");
     expect(isCalendarNotConnected(create)).toBe(true);
@@ -545,7 +545,7 @@ describe("scopes at runtime", () => {
     const s = setup();
     s.api.failNext = new CalendarScopeError("work");
     const r = await s.app.calendar.listCalendars(s.ctx(s.allow()), P);
-    expect(r.message).toContain("warden google reconsent <account>");
+    expect(r.message).toContain("warden connect google <account> --reconsent");
   });
 
   it("no Google account gives a connect message", async () => {

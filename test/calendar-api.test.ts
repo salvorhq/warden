@@ -70,7 +70,7 @@ describe("Google Calendar REST client", () => {
     const scope = api([{ status: 403, body: { error: { status: "PERMISSION_DENIED", errors: [{ reason: "insufficientPermissions" }] } } }]);
     const error = await scope.client.calendars().catch((e: unknown) => e);
     expect(error).toBeInstanceOf(CalendarScopeError);
-    expect((error as Error).message).toContain("warden google reconsent work");
+    expect((error as Error).message).toContain("warden connect google work --reconsent");
     const other = api([{ status: 403, body: { error: { errors: [{ reason: "forbidden" }] } } }]);
     await expect(other.client.calendars()).rejects.toBeInstanceOf(SourceUnavailableError);
   });

@@ -133,8 +133,8 @@ describe("connections page", () => {
     expect(page).toMatch(/id="google-drive">[\s\S]*?Connected<\/span><span class="count">2 accounts<\/span>/);
     expect(page).toContain('<li>Drive <span class="note">read only</span></li>');
     expect(page).toContain("file changes");
-    expect(page).toContain("warden google reconsent beta");
-    expect(page).toContain("warden google reconsent gamma");
+    expect(page).toContain("warden connect google beta --reconsent");
+    expect(page).toContain("warden connect google gamma --reconsent");
     expect(page).toContain("<dt>Drive</dt><dd>Read files only</dd>");
     expect(page).toContain("<dt>Drive</dt><dd>Off</dd>");
     expect(page).not.toContain("Needs attention");

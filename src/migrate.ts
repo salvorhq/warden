@@ -4,6 +4,7 @@ import { SqliteAuditLog } from "./audit.js";
 import { openDb } from "./db.js";
 import { assertLiveDbAllowed } from "./live-db-guard.js";
 import { parseDocument } from "yaml";
+import { staleCallbackUrl } from "./google/redirect.js";
 import { parseConfig } from "./config.js";
 import { privateWrite } from "./token-files.js";
 import { auditedTrust, TRUST_KEYS, TRUSTED_UPSTREAMS, type TrustedUpstream } from "./upstream/trust.js";
@@ -25,6 +26,8 @@ export interface MigrateResult {
   brokenAt?: number;
   /** Connectors that auto-accepted tool changes in the old install without a key in config.yaml. Migrate writes the key. */
   keptAutoAccept: TrustedUpstream[];
+  /** The old default callback on port 8443, which migrate removed from config.yaml. Sign-in then uses the loopback address. */
+  droppedCallback: string | null;
 }
 
 /** The real path, also for a folder that does not exist yet (its nearest existing parent is resolved). */
@@ -124,12 +127,16 @@ export async function migrateHome(fromInput: string, toInput: string, now: Date 
         keptAutoAccept.push(upstream);
       }
     }
-    if (keptAutoAccept.length) {
+    // the old default callback (port 8443 on the ts.net host) is often taken by other software. Drop it; warden gmail setup sets the new one.
+    const callback = doc.getIn(["email", "callback_url"]);
+    const droppedCallback = typeof callback === "string" && staleCallbackUrl(callback) ? callback : null;
+    if (droppedCallback) doc.deleteIn(["email", "callback_url"]);
+    if (keptAutoAccept.length || droppedCallback) {
       parseConfig(doc.toString());
       privateWrite(configPath, doc.toString());
     }
     return {
-      moved, copied, agents: count("agents"), rules: count("rules"), auditEntries: count("audit"), keptAutoAccept,
+      moved, copied, agents: count("agents"), rules: count("rules"), auditEntries: count("audit"), keptAutoAccept, droppedCallback,
       chainOk: verified.ok, ...(verified.brokenAt === undefined ? {} : { brokenAt: verified.brokenAt }),
     };
   } finally {

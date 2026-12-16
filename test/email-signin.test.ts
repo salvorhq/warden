@@ -132,9 +132,9 @@ describe("serveRoute", () => {
   it("finds the tailnet-only callback route and flags Funnel", async () => {
     const { serveRoute } = await import("../src/cli.js");
     const host = "mac.example.ts.net";
-    const web = { Web: { [`${host}:8443`]: { Handlers: { "/oauth/google/callback": { Proxy: "http://127.0.0.1:7410/oauth/google/callback" } } } } };
+    const web = { Web: { [`${host}:7444`]: { Handlers: { "/oauth/google/callback": { Proxy: "http://127.0.0.1:7410/oauth/google/callback" } } } } };
     expect(serveRoute(web, host)).toEqual({ found: true, funnel: false });
-    expect(serveRoute({ ...web, AllowFunnel: { [`${host}:8443`]: true } }, host)).toEqual({ found: true, funnel: true });
+    expect(serveRoute({ ...web, AllowFunnel: { [`${host}:7444`]: true } }, host)).toEqual({ found: true, funnel: true });
     expect(serveRoute(null, host)).toEqual({ found: false, funnel: false });
   });
 });
@@ -227,7 +227,7 @@ describe("Gmail setup route checks", () => {
     } } } }));
     expect(await cli("gmail", "setup", "--host", "mac.example.ts.net", "--write-config")).toBe(1);
     expect(err.join("\n")).toContain("GOOGLE_CLIENT_ID");
-    expect(loadConfig().email.callback_url).toBe("https://mac.example.ts.net:8443/oauth/google/callback");
+    expect(loadConfig().email.callback_url).toBe("https://mac.example.ts.net:7444/oauth/google/callback");
   });
   it.each(["https://mac.example.ts.net", "mac.example.ts.net/path", "example.com", "mac.example.ts.net:8443"])("refuses host %s", async (host) => {
     await initWithFake();
@@ -241,6 +241,6 @@ describe("Gmail setup route checks", () => {
       kind === "port" ? "http://127.0.0.1:7411/oauth/google/callback" :
       kind === "path" ? "http://127.0.0.1:7410/mcp" : "http://127.0.0.1:7410/oauth/google/callback";
     expect(serveRoute({ Web: { [`${host}:8443`]: { Handlers: { "/oauth/google/callback": { Proxy: proxy } } } },
-      ...(kind === "tls" ? { TCP: { "8443": { HTTPS: false } } } : {}) }, host).found).toBe(false);
+      ...(kind === "tls" ? { TCP: { "7444": { HTTPS: false } } } : {}) }, host).found).toBe(false);
   });
 });

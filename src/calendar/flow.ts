@@ -77,7 +77,7 @@ export function calendarNotConnectedMessage(account = false): string {
     "on the Connections page of the Warden web app, or to run: warden gmail connect. Then try again.";
   return "Google Calendar access is not connected for a Google account. " +
     "Tell the owner to connect Google Calendar again (sign in and allow the calendar permissions) on the Connections page of the Warden web app, " +
-    "or to run: warden google reconsent <account>. Then try again.";
+    "or to run: warden connect google <account> --reconsent. Then try again.";
 }
 
 /**
@@ -87,7 +87,7 @@ export function calendarNotConnectedMessage(account = false): string {
 export function calendarReadOnlyMessage(): string {
   return "Google Calendar is read only for this Google account. Warden can read its events but cannot add an event. " +
     "Tell the owner to allow the calendar events permission (sign in again and tick the calendar boxes) on the Connections page of the Warden web app, " +
-    "or to run: warden google reconsent <account>. Then try again.";
+    "or to run: warden connect google <account> --reconsent. Then try again.";
 }
 
 /**

@@ -34,6 +34,8 @@ import { JevResolver } from "./resolver/jev.js";
 import { ResolverUnavailableError, type Resolver } from "./types.js";
 import { privateWrite, savedToken, tokenPath } from "./token-files.js";
 import { stableNodePath } from "./node-path.js";
+import { formatHealth, readFdaGrant, servicePid, waitsInOpen, whatsappHealth, type Health } from "./doctor.js";
+import { CALLBACK_PATH, TAILNET_CALLBACK_PORT, listenLoopback, loopbackCallbackUrl, redirectRegistered, staleCallbackUrl, tailnetCallbackUrl } from "./google/redirect.js";
 import { migrateHome } from "./migrate.js";
 import { ensureWebToken, rotateWebToken, webTokenPath } from "./web/auth.js";
 import { startWeb, validateWebHosts, WEB_PORT } from "./web/server.js";
@@ -86,15 +88,18 @@ const HELP_GROUPS: [heading: string, entries: HelpEntry[]][] = [
     ["labels list", "Show labels and their chat counts"],
   ]],
   ["Connectors (Gmail, Google, Granola, Notion, WhatsApp)", [
-    ["connect granola [--paste]", "Sign in to Granola in the browser (read-only meeting notes)"],
-    ["connect notion [--paste]", "Sign in to Notion in the browser (every change asks you)"],
+    ["connect google <address> --id <id> [--path mcp|api]", "Add a Google account (Gmail, Calendar, Drive)"],
+    ["connect google [<id>] [--reconsent | --reconnect] [--paste]", "Sign in to Google again. --reconsent adds scopes"],
+    ["connect granola [--reconnect] [--paste]", "Sign in to Granola in the browser (read-only meeting notes)"],
+    ["connect notion [--reconnect] [--paste]", "Sign in to Notion in the browser (every change asks you)"],
+    ["connect whatsapp", "Check the WhatsApp reader and its macOS access"],
     ["gmail accounts", "Show the Gmail accounts and their state"],
     ["gmail check [<id>] [--accept]", "Compare Gmail's tools with the pinned list"],
-    ["gmail connect <address> --id <id> [--path mcp|api] [--paste]", "Sign in to a Gmail account"],
+    ["gmail connect <address> --id <id> [--path mcp|api] [--paste]", "Old form of connect google <address>"],
     ["gmail disconnect <id>", "Revoke and remove a Gmail account"],
     ["gmail path <id> mcp|api", "Select the access path of a Gmail account"],
     ["gmail setup [--host <dns-name>] [--write-config]", "Check the Google sign-in setup"],
-    ["google reconsent <id> [--paste]", "Sign in again to add Google Calendar and Drive (keeps Gmail)"],
+    ["google reconsent <id> [--paste]", "Old form of connect google --reconsent"],
     ["granola check [--accept]", "Compare Granola's tools with the pinned list"],
     ["granola disconnect", "Delete the stored Granola credentials"],
     ["notion check [--accept]", "Compare Notion's tools with the pinned list"],
@@ -144,10 +149,11 @@ const HELP_GROUPS: [heading: string, entries: HelpEntry[]][] = [
   ["Service", [
     ["--version", "Show the Warden version"],
     ["check-reboot <arm|verify|status>", "Verify recovery after a full reboot"],
+    ["doctor [service|google|granola|notion|whatsapp]", "Show each source's health and the command that fixes it"],
     ["help", "Show this text"],
     ["init --name <name> [--alias <alias>]... [--no-tailscale] [--port 7410]", "Create the config and the database"],
     ["migrate --from <old WARDEN_HOME>", "Copy the data of an older install into this one"],
-    ["restart [--reader]", "Restart the services. --reader restarts the reader too"],
+    ["restart [--reader | --no-reader]", "Restart the services and the WhatsApp reader"],
     ["serve", "Run in the foreground"],
     ["setup [--name <name>] [--funnel-port 10000] [--help]", "Build and install the launchd services"],
     ["start", "Start the launchd services"],
@@ -279,17 +285,23 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 async function googleSignIn(io: IO, config: Config, accounts: App["emailAccounts"],
   o: { accountId: string; address: string; path: "mcp" | "api"; paste: boolean; reconsent: boolean }): Promise<{ client: GoogleClient; set: TokenSet }> {
   const client = googleClient(config);
-  const redirectUri = o.paste ? `http://127.0.0.1:${config.email.paste_port}/oauth/google/callback` : config.email.callback_url;
-  if (!redirectUri) throw new Error("email.callback_url is not set. Run warden gmail setup --write-config, or use --paste.");
+  const loopback = loopbackCallbackUrl(config.email.paste_port);
+  // The tailnet route is the default when it is set up and Google lists it. Otherwise the loopback address with its own listener.
+  let redirectUri = loopback;
+  let tailnet = false;
+  if (!o.paste && config.email.callback_url) {
+    const problem = await tailnetCallbackProblem(config, client, io.fetch);
+    if (problem) io.out(`${problem} Using the loopback address instead: ${loopback}`);
+    else { redirectUri = config.email.callback_url; tailnet = true; }
+  }
   const { verifier, challenge } = pkcePair();
   const state = newState();
   accounts.createSession({ state, account_id: o.accountId, address: o.address.toLowerCase(), path: o.path, redirect_uri: redirectUri, code_verifier: verifier });
-  io.out(`Open this link on your own computer and sign in as ${o.address}:`);
+  io.out(`Open this link and sign in as ${o.address}:`);
   io.out(authorizationUrl(client, { redirectUri, state, challenge, loginHint: o.address, reconsent: o.reconsent }));
   let code: string | null = null;
-  if (o.paste) {
-    io.out("After the sign-in, the browser shows an error page. Copy the full address from the address bar.");
-    const pasted = new URL((await (io.prompt ?? stdinPrompt)("Paste the address: ")).trim());
+  if (!tailnet) {
+    const pasted = await loopbackCallback(io, config.email.paste_port, state, o.paste);
     const selected = new URL(redirectUri);
     if (pasted.origin !== selected.origin || pasted.pathname !== selected.pathname || pasted.username || pasted.password || pasted.hash)
       throw new Error("The pasted address does not match the callback address.");
@@ -310,13 +322,146 @@ async function googleSignIn(io: IO, config: Config, accounts: App["emailAccounts
       code = row?.code ?? null;
       if (!code) await sleep(1000);
     }
-    if (!code) throw new Error("No sign-in arrived. Check the Tailscale Serve route, or use --paste.");
+    if (!code) throw new Error("No sign-in arrived. Run warden doctor, or add --paste.");
   }
   if (!code) throw new Error("The address has no sign-in code.");
   const session = accounts.session(state)!;
   accounts.consumeSession(state);
   const set = await exchangeCode(client, { code, verifier: session.code_verifier, redirectUri });
   return { client, set };
+}
+
+/** Why the tailnet callback cannot be used now, or null when it can. A check that cannot run does not block it. */
+async function tailnetCallbackProblem(config: Config, client: GoogleClient, fetchImpl?: typeof fetch): Promise<string | null> {
+  const callback = new URL(config.email.callback_url!);
+  const status = tailscaleServeStatus();
+  if (status !== null) {
+    const route = serveRoute(status, callback.hostname, config.port, Number(callback.port || 443));
+    if (route.funnel) return "The callback port has Funnel on, so Warden does not use it.";
+    if (!route.found) return `The Tailscale route for ${callback.origin} is missing (see warden gmail setup).`;
+  }
+  if (await redirectRegistered(client.authUrl, client.clientId, callback.href, fetchImpl) === false) {
+    return `The Google client does not list ${callback.href} as a redirect URI yet (see warden gmail setup).`;
+  }
+  return null;
+}
+
+/**
+ * The loopback sign-in: a listener on 127.0.0.1 gets the browser's redirect when the sign-in runs on this Mac.
+ * From another computer, the browser shows an error page, and the owner pastes its address. Both wait at once.
+ */
+async function loopbackCallback(io: IO, port: number, state: string, pasteOnly: boolean): Promise<URL> {
+  const prompt = io.prompt ?? stdinPrompt;
+  const pasteQuestion = "Paste the address: ";
+  if (pasteOnly) {
+    io.out("After the sign-in, the browser shows an error page. Copy the full address from the address bar.");
+    return new URL((await prompt(pasteQuestion)).trim());
+  }
+  const stop = new AbortController();
+  const timer = setTimeout(() => stop.abort(), SESSION_MS);
+  try {
+    io.out("Signing in on this Mac? The browser comes back to Warden by itself.");
+    io.out("Signing in on another computer? The browser shows an error page. Copy its full address and paste it here.");
+    const listener = listenLoopback(port, state, stop.signal).catch((error: Error) => {
+      if (!stop.signal.aborted) io.err(`The loopback listener could not start on port ${port} (${error.message}). Paste the address instead.`);
+      return new Promise<URL>(() => {});
+    });
+    const pasted = prompt(pasteQuestion, stop.signal).then((line) => new URL(line.trim()));
+    const timeout = new Promise<URL>((_, reject) => stop.signal.addEventListener("abort", () => reject(new Error("No sign-in arrived in 10 minutes."))));
+    return await Promise.race([listener, pasted, timeout]);
+  } finally { clearTimeout(timer); stop.abort(); }
+}
+
+
+/**
+ * warden connect google: one command for a new account, a new sign-in (--reconnect) and more scopes (--reconsent).
+ * The account is optional when there is only one. It runs the older commands, so their checks stay the same.
+ */
+async function connectGoogle(args: string[], io: IO): Promise<number> {
+  const { values, positionals } = parseArgs({ args, allowPositionals: true,
+    options: { id: { type: "string" }, path: { type: "string" }, paste: { type: "boolean" }, reconsent: { type: "boolean" }, reconnect: { type: "boolean" } } });
+  const paste = values.paste ? ["--paste"] : [];
+  if (values.id) {
+    if (positionals.length !== 1) throw new Error("Usage: warden connect google <address> --id <id> [--path mcp|api] [--paste]");
+    return runAs(["gmail", "connect", positionals[0]!, "--id", values.id, ...(values.path ? ["--path", values.path] : []), ...paste], io);
+  }
+  if (positionals.length > 1) throw new Error("Usage: warden connect google [<id>] [--reconsent | --reconnect] [--paste]");
+  loadEnv();
+  const { app } = open();
+  let list: EmailAccountRow[];
+  try { list = app.emailAccounts.list(); } finally { app.close(); }
+  const wanted = positionals[0];
+  const matches = wanted ? list.filter((a) => a.id === wanted || a.address === wanted.toLowerCase()) : list;
+  if (!list.length) throw new Error("No Google account yet. Run warden connect google <address> --id <id>.");
+  if (!matches.length) throw new Error(`No Google account "${wanted}". Accounts: ${list.map((a) => a.id).join(", ")}.`);
+  if (matches.length > 1) throw new Error(`Several Google accounts. Give one: ${list.map((a) => a.id).join(", ")}.`);
+  // A new sign-in asks for every Warden scope and keeps the ones granted before, so --reconnect and --reconsent run the same flow.
+  return runAs(["google", "reconsent", matches[0]!.id, ...paste], io);
+}
+
+async function doctorRows(only: string | undefined, config: Config, openApp: () => { app: App }): Promise<Health[]> {
+  const rows: Health[] = [];
+  const want = (s: string) => !only || only === s;
+  if (want("service")) {
+    const pid = servicePid(serviceLabel("server"));
+    rows.push(pid ? { source: "warden", status: "ok", detail: `the server runs (pid ${pid})` }
+      : { source: "warden", status: "fail", detail: "the server does not run", fix: "warden start" });
+  }
+  if (want("google") || want("granola") || want("notion")) {
+    const { app } = openApp();
+    if (want("google")) {
+      const accounts = app.emailAccounts.list();
+      const tokens = new TokenStore(googleHome(), () => googleClient(config));
+      if (!accounts.length) rows.push({ source: "google", status: "warn", detail: "no Google account", fix: "warden connect google <address> --id <id>" });
+      const one = accounts.length === 1;
+      for (const a of accounts) {
+        const cmd = (flag: string) => `warden connect google${one ? "" : " " + a.id} ${flag}`;
+        let set: TokenSet | null = null;
+        try { set = tokens.load(a.id); } catch { set = null; }
+        if (!set) { rows.push({ source: `google ${a.id}`, status: "fail", detail: "no stored sign-in", fix: cmd("--reconnect") }); continue; }
+        if (a.status === "ok") rows.push({ source: `gmail ${a.id}`, status: "ok", detail: `${a.address}, path ${a.path}` });
+        else if (a.status === "needs_reconnect") rows.push({ source: `gmail ${a.id}`, status: "fail", detail: "Google ended the sign-in", fix: cmd("--reconnect") });
+        else rows.push({ source: `gmail ${a.id}`, status: "warn", detail: `not checked or not available (${a.status_detail ?? "unknown"})`, fix: `warden gmail check ${a.id}` });
+        const calendar = calendarAccessOf(set.scope);
+        const drive = driveAccessOf(set.scope);
+        rows.push(calendar.write ? { source: `calendar ${a.id}`, status: "ok", detail: "read and new events" }
+          : { source: `calendar ${a.id}`, status: "warn", detail: calendar.read ? "read only, new events are off" : "off", fix: cmd("--reconsent") });
+        rows.push(drive.write ? { source: `drive ${a.id}`, status: "ok", detail: "read and write" }
+          : { source: `drive ${a.id}`, status: "warn", detail: drive.read ? "read only" : "off", fix: cmd("--reconsent") });
+      }
+      if (staleCallbackUrl(config.email.callback_url)) {
+        rows.push({ source: "google sign-in", status: "warn", detail: "email.callback_url uses the old port 8443. Sign-in falls back to the loopback address", fix: "warden gmail setup --write-config" });
+      }
+    }
+    if (want("granola")) {
+      const g = app.granolaStatus().state;
+      rows.push(g === "ok" ? { source: "granola", status: "ok", detail: "connected" }
+        : g === "not_checked" ? { source: "granola", status: "warn", detail: "connected, tools not checked", fix: "warden granola check" }
+        : g === "not_connected" ? { source: "granola", status: "warn", detail: "not connected", fix: "warden connect granola" }
+        : { source: "granola", status: "fail", detail: "the stored sign-in cannot be read", fix: "warden connect granola --reconnect" });
+    }
+    if (want("notion")) {
+      const n = app.notionStatus().state;
+      rows.push(n === "ok" ? { source: "notion", status: "ok", detail: "connected" }
+        : n === "blocked" ? { source: "notion", status: "fail", detail: "a Notion tool changed", fix: "warden notion check" }
+        : n === "not_checked" ? { source: "notion", status: "warn", detail: "connected, tools not checked", fix: "warden notion check" }
+        : n === "not_connected" ? { source: "notion", status: "warn", detail: "not connected", fix: "warden connect notion" }
+        : { source: "notion", status: "fail", detail: "the stored sign-in cannot be read", fix: "warden connect notion --reconnect" });
+    }
+  }
+  if (want("whatsapp")) {
+    const reader = readerPath();
+    const socket = whatsappSocketPath(config);
+    if (!existsSync(reader) && !existsSync(socket)) {
+      rows.push({ source: "whatsapp", status: "warn", detail: "not set up", fix: "npm run build:reader, then npm run setup" });
+    } else {
+      const check = await new WhatsAppSource(socketTransport(socket, 5000)).check();
+      const pid = servicePid(serviceLabel("whatsapp"));
+      rows.push(...whatsappHealth({ path: reader, exists: existsSync(reader), fda: readFdaGrant(reader), check, pid,
+        blockedInOpen: !check.ok && pid !== null && waitsInOpen(pid) }));
+    }
+  }
+  return rows;
 }
 
 function tailscaleDnsName(): string | null {
@@ -329,14 +474,14 @@ function tailscaleServeStatus(): unknown {
   try { return JSON.parse(execFileSync("tailscale", ["serve", "status", "--json"], { encoding: "utf8", timeout: TAILSCALE_TIMEOUT_MS, stdio: ["ignore", "pipe", "pipe"] })); }
   catch { return null; }
 }
-/** Spec §4.1: the callback route must exist on port 8443, with Funnel off. */
-export function serveRoute(status: unknown, host: string, port = 7410): { found: boolean; funnel: boolean } {
+/** The callback route must exist on the tailnet HTTPS port, with Funnel off. */
+export function serveRoute(status: unknown, host: string, port = 7410, httpsPort = TAILNET_CALLBACK_PORT): { found: boolean; funnel: boolean } {
   const s = status as { Web?: Record<string, { Handlers?: Record<string, { Proxy?: string }> }>;
     AllowFunnel?: Record<string, unknown>; TCP?: Record<string, { HTTPS?: boolean }> } | null;
-  const key = `${host}:8443`;
+  const key = `${host}:${httpsPort}`;
   return {
     found: validCallbackHost(host) && s?.Web?.[key]?.Handlers?.["/oauth/google/callback"]?.Proxy === `http://127.0.0.1:${port}/oauth/google/callback`
-      && (s.TCP?.["8443"] === undefined || s.TCP["8443"].HTTPS === true),
+      && (s.TCP?.[String(httpsPort)] === undefined || s.TCP[String(httpsPort)]!.HTTPS === true),
     funnel: Boolean(s?.AllowFunnel?.[key]),
   };
 }
@@ -349,6 +494,13 @@ function writeConfigValue(path: string[], value: string | boolean): void {
   doc.setIn(path, value);
   parseConfig(doc.toString());
   privateWrite(file, doc.toString());
+}
+/** true while warden connect runs an older command for the owner. The older command then prints no deprecation hint. */
+let viaConnect = false;
+async function runAs(argv: string[], io: IO): Promise<number> {
+  const before = viaConnect;
+  viaConnect = true;
+  try { return await runCli(argv, io); } finally { viaConnect = before; }
 }
 export async function runCli(argv: string[], io: IO = { out: console.log, err: console.error }): Promise<number> {
   const [cmd, sub, ...rest] = argv;
@@ -382,8 +534,8 @@ export async function runCli(argv: string[], io: IO = { out: console.log, err: c
       case "restart":
       case "status": {
         const domain = `gui/${process.getuid!()}`;
-        // A reader launch is a privacy check by macOS. Restart leaves the running reader alone unless --reader is given.
-        const withReader = argv.includes("--reader") || cmd !== "restart";
+        // the reader restarts too, unless --no-reader. Without valid Full Disk Access, macOS asks again at each reader start.
+        const withReader = !(cmd === "restart" && argv.includes("--no-reader"));
         const readerLabel = serviceLabel("whatsapp");
         const serverLabel = serviceLabel("server");
         const labels = [readerLabel, serverLabel, serviceLabel("proxy"), serviceLabel("funnel")]
@@ -414,6 +566,9 @@ export async function runCli(argv: string[], io: IO = { out: console.log, err: c
             }
             if (!loaded) throw new Error(`launchd could not load ${label}.`);
           }
+        }
+        if ((cmd === "restart" || cmd === "start") && withReader && existsSync(join(homedir(), "Library", "LaunchAgents", `${readerLabel}.plist`))) {
+          io.out("If macOS asks \"warden-whatsapp-reader would like to access data from other apps\", its Full Disk Access is missing or stale. Run warden doctor.");
         }
         // the memory watcher is a separate job. Status shows it. start, stop and restart leave it alone.
         if (cmd === "status") io.out(`${MEMORY_LABEL}: ${memoryServiceState(homedir(), process.getuid!(), (c, a) => spawnSync(c, a, { encoding: "utf8" }))}`);
@@ -523,32 +678,36 @@ export async function runCli(argv: string[], io: IO = { out: console.log, err: c
             ...(drive.write ? ["Google Drive read and write"] : drive.read ? ["Google Drive read"] : [])];
           io.out(`Scopes: ${have.join(", ")}.`);
           // the same read-only rule as the MCP tools and the Connections page.
-          if (calendar.read && !calendar.write) io.err(`New Google Calendar events are off. To turn them on, run warden google reconsent ${id} and tick the calendar boxes.`);
-          else if (!calendar.read) io.err(`Google Calendar is off (missing ${calendar.missing.map((m) => m.replace(/^.*\//, "")).join(", ")}). To turn it on, run warden google reconsent ${id} and tick the calendar boxes.`);
-          if (drive.read && !drive.write) io.err(`Changes to Drive files are off. To turn them on, run warden google reconsent ${id} and tick the Drive boxes.`);
-          else if (!drive.read) io.err(`Google Drive is off. To turn it on, run warden google reconsent ${id} and tick the Drive boxes.`);
+          if (calendar.read && !calendar.write) io.err(`New Google Calendar events are off. To turn them on, run warden connect google ${id} --reconsent and tick the calendar boxes.`);
+          else if (!calendar.read) io.err(`Google Calendar is off (missing ${calendar.missing.map((m) => m.replace(/^.*\//, "")).join(", ")}). To turn it on, run warden connect google ${id} --reconsent and tick the calendar boxes.`);
+          if (drive.read && !drive.write) io.err(`Changes to Drive files are off. To turn them on, run warden connect google ${id} --reconsent and tick the Drive boxes.`);
+          else if (!drive.read) io.err(`Google Drive is off. To turn it on, run warden connect google ${id} --reconsent and tick the Drive boxes.`);
         };
         if (sub === "setup") {
           const { values } = parseArgs({ args: rest, options: { host: { type: "string" }, "write-config": { type: "boolean" } } });
           const host = values.host ?? tailscaleDnsName();
           if (host && !validCallbackHost(host)) throw new Error("Use a Tailscale DNS host, such as mac.example.ts.net.");
           if (!host) throw new Error("No Tailscale MagicDNS name. Start Tailscale, or pass --host <name>.ts.net.");
-          const callback = `https://${host}:8443/oauth/google/callback`;
-          const paste = `http://127.0.0.1:${config.email.paste_port}/oauth/google/callback`;
+          const callback = tailnetCallbackUrl(host);
+          const paste = loopbackCallbackUrl(config.email.paste_port);
           let credentials = true;
           try { googleClient(config); io.out("Google client: found in .env."); } catch (e) { credentials = false; io.err((e as Error).message); }
           io.out(`Register these two redirect URIs on the Google "Web application" client:\n  ${callback}\n  ${paste}`);
+          io.out("In Google Cloud Console: APIs & Services, then Credentials, then your OAuth client, then Authorized redirect URIs.");
+          io.out("Until the first one is registered, sign-in uses the second one, with a listener on this Mac.");
           const route = serveRoute(tailscaleServeStatus(), host, config.port);
-          if (route.found && !route.funnel) io.out("Tailscale route: found on port 8443, tailnet only.");
+          if (route.found && !route.funnel) io.out(`Tailscale route: found on port ${TAILNET_CALLBACK_PORT}, tailnet only.`);
           else {
-            io.err(route.funnel ? "Tailscale route: Funnel is ON for port 8443. Turn it off: the callback must stay inside the tailnet."
-              : "Tailscale route: missing. Run this command (tailnet only; port 443 is in use, never use the Funnel port):");
-            io.err(`  tailscale serve --bg --https=8443 --set-path=/oauth/google/callback http://127.0.0.1:${config.port}/oauth/google/callback`);
+            io.err(route.funnel ? `Tailscale route: Funnel is ON for port ${TAILNET_CALLBACK_PORT}. Turn it off: the callback must stay inside the tailnet.`
+              : "Tailscale route: missing. Run this command (tailnet only, never Funnel):");
+            io.err(`  tailscale serve --bg --https=${TAILNET_CALLBACK_PORT} --set-path=${CALLBACK_PATH} http://127.0.0.1:${config.port}${CALLBACK_PATH}`);
           }
+          if (staleCallbackUrl(config.email.callback_url) && !values["write-config"]) io.err(`email.callback_url uses the old port 8443. Run warden gmail setup --write-config to move it to ${callback}.`);
           if (values["write-config"]) { writeConfigValue(["email", "callback_url"], callback); io.out(`Saved email.callback_url = ${callback}`); }
           return credentials && route.found && !route.funnel ? 0 : 1;
         }
         if (sub === "connect") {
+          if (!viaConnect) io.err("Note: this is now warden connect google <address> --id <id>.");
           const { values, positionals } = parseArgs({ args: rest, allowPositionals: true,
             options: { id: { type: "string" }, path: { type: "string" }, paste: { type: "boolean" } } });
           const address = normalizeAddress(positionals[0] ?? "");
@@ -576,6 +735,7 @@ export async function runCli(argv: string[], io: IO = { out: console.log, err: c
           return await checkSelected(accounts.get(values.id)!);
         }
         if (sub === "reconsent") {
+          if (!viaConnect) io.err("Note: this is now warden connect google --reconsent.");
           // sign in again for the union of scopes (Gmail read, Calendar read, Calendar events, Drive read, Drive). Gmail keeps working meanwhile.
           const { values, positionals } = parseArgs({ args: rest, allowPositionals: true, options: { paste: { type: "boolean" } } });
           const id = positionals[0];
@@ -649,6 +809,10 @@ export async function runCli(argv: string[], io: IO = { out: console.log, err: c
         break;
       }
       case "connect": {
+        if (sub === "google" || sub === "gmail") return await connectGoogle(rest, io);
+        if (sub === "whatsapp") return rest.length ? 2 : await runAs(["doctor", "whatsapp"], io);
+        // --reconnect signs in again. For Granola and Notion that is the same browser sign-in.
+        if ((sub === "notion" || sub === "granola") && rest.includes("--reconnect")) return await runAs(["connect", sub, ...rest.filter((a) => a !== "--reconnect")], io);
         if ((sub === "notion" || sub === "granola") && rest.some((a) => a !== "--paste")) break;
         const paste = rest.includes("--paste");
         const pasteDeps = (config: Config) => paste
@@ -680,6 +844,7 @@ export async function runCli(argv: string[], io: IO = { out: console.log, err: c
         return 0;
       }
       case "granola": {
+        if (sub === undefined) return await runAs(["connect", "granola"], io);
         const config = loadConfig();
         const vault = new GranolaVault(granolaHome(), Date.now, io.fetch);
         if (sub === "disconnect" && !rest.length) {
@@ -714,6 +879,7 @@ export async function runCli(argv: string[], io: IO = { out: console.log, err: c
         break;
       }
       case "notion": {
+        if (sub === undefined) return await runAs(["connect", "notion"], io);
         const config = loadConfig();
         const vault = new NotionVault(notionHome(), Date.now, io.fetch);
         if (sub === "disconnect" && !rest.length) {
@@ -1067,6 +1233,13 @@ export async function runCli(argv: string[], io: IO = { out: console.log, err: c
         }
         break;
       }
+      case "doctor": {
+        if (sub && !["service", "google", "granola", "notion", "whatsapp"].includes(sub) || rest.length) break;
+        loadEnv();
+        const rows = await doctorRows(sub, loadConfig(), openManaged);
+        for (const line of formatHealth(rows)) io.out(line);
+        return rows.some((r) => r.status === "fail") ? 1 : 0;
+      }
       case "whatsapp": {
         if (sub !== "check" || rest.length) break;
         // the check runs inside warden-whatsapp-reader, so it tests that program's Full Disk Access.
@@ -1080,7 +1253,8 @@ export async function runCli(argv: string[], io: IO = { out: console.log, err: c
           io.out(`ok: the WhatsApp schema matches.\nchats: ${result.chats}\ntext messages: ${result.textMessages}\nlast message: ${result.lastMessageAt ?? "-"}`);
           return 0;
         }
-        io.err([`not available (${result.cause}): ${result.detail}`, `socket: ${socket}`, ...identityNote(cdhash, lastGoodCdhash(statePath), reader)].join("\n"));
+        io.err([`not available (${result.cause}): ${result.detail}`, `socket: ${socket}`, ...identityNote(cdhash, lastGoodCdhash(statePath), reader),
+          "Run warden doctor whatsapp for the exact fix."].join("\n"));
         return 1;
       }
       case "memory": {
@@ -1445,6 +1619,7 @@ export async function runCli(argv: string[], io: IO = { out: console.log, err: c
         if (result.moved) io.out(`The files of the new install moved to ${result.moved}.`);
         io.out(`Copied ${result.copied.length} item(s) and the database from ${values.from} to ${wardenHome()}.`);
         io.out(`Agents: ${result.agents}. Rules: ${result.rules}. Audit entries: ${result.auditEntries}.`);
+        if (result.droppedCallback) io.out(`Removed the old email.callback_url (${result.droppedCallback}). Google sign-in uses the loopback address until you run warden gmail setup --write-config.`);
         if (result.keptAutoAccept.length) io.out(`Kept auto-accept of tool changes for ${result.keptAutoAccept.join(", ")}, as in the old install (config.yaml).`);
         io.out(result.chainOk ? "ok: the audit chain is intact" : `BROKEN at entry ${result.brokenAt}`);
         io.out("Next: run npm run setup (or warden setup) to install the services for this folder.");

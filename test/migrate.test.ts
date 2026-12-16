@@ -88,3 +88,30 @@ describe("migrateHome", () => {
     expect(statSync(join(to, "config.yaml")).mode & 0o777).toBe(0o600);
   });
 });
+
+
+describe("migrateHome and the old callback", () => {
+  it("drops the old default callback on port 8443 and keeps other email settings", async () => {
+    const { home: from } = oldInstall();
+    writeFileSync(join(from, "config.yaml"), readFileSync(join(from, "config.yaml"), "utf8")
+      + "email:\n  callback_url: https://mac.example.ts.net:8443/oauth/google/callback\n  paste_port: 7412\n", { mode: 0o600 });
+    const to = join(mkdtempSync(join(tmpdir(), "warden-migrate-new-")), "home");
+    const result = await migrateHome(from, to, new Date("2026-12-16T00:00:00Z"));
+    expect(result.droppedCallback).toBe("https://mac.example.ts.net:8443/oauth/google/callback");
+    const config = parseConfig(readFileSync(join(to, "config.yaml"), "utf8"));
+    expect(config.email.callback_url).toBeUndefined();
+    expect(config.email.paste_port).toBe(7412);
+    // the old folder keeps its file as it was.
+    expect(readFileSync(join(from, "config.yaml"), "utf8")).toContain(":8443/");
+  });
+
+  it("keeps a callback on the new port", async () => {
+    const { home: from } = oldInstall();
+    writeFileSync(join(from, "config.yaml"), readFileSync(join(from, "config.yaml"), "utf8")
+      + "email:\n  callback_url: https://mac.example.ts.net:7444/oauth/google/callback\n", { mode: 0o600 });
+    const to = join(mkdtempSync(join(tmpdir(), "warden-migrate-new-")), "home");
+    const result = await migrateHome(from, to, new Date("2026-12-16T00:00:00Z"));
+    expect(result.droppedCallback).toBeNull();
+    expect(parseConfig(readFileSync(join(to, "config.yaml"), "utf8")).email.callback_url).toBe("https://mac.example.ts.net:7444/oauth/google/callback");
+  });
+});

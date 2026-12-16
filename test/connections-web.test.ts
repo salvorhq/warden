@@ -164,7 +164,7 @@ describe("Connections page connectors", () => {
     const problems = page.slice(page.indexOf('<ul class="problems">'), page.indexOf('<ul class="accounts"'));
     expect(problems).toContain('<span class="problem-name">sam@old.example</span>');
     expect(problems).toContain('<summary class="button small quiet">Reconnect</summary>');
-    expect(problems).toContain("warden google reconsent old");
+    expect(problems).toContain("warden connect google old --reconsent");
     expect(page).toContain("<strong>1</strong> Google account needs attention");
   });
 
@@ -177,7 +177,7 @@ describe("Connections page connectors", () => {
     const app = googleApp([{ id: "studio", scope: GMAIL_READONLY }]);
     app.agents.add("busy-bee");
     const page = connectionsPage(viewOf(app, { agents: app.agents.list() }), NOW).html;
-    expect(page).toContain("warden google reconsent studio");
+    expect(page).toContain("warden connect google studio --reconsent");
     expect(page).toContain("<dt>Agent ID</dt><dd>busy-bee</dd>");
     const outside = page.replace(/<details[\s\S]*?<\/details>/g, "");
     for (const raw of ["studio<", "reconsent studio", "busy-bee"]) expect(outside, raw).not.toContain(raw);

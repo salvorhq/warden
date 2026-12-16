@@ -68,7 +68,7 @@ Give every client its own agent token. Create another agent and its token with `
 
 ## Connect your data
 
-`warden help` lists every command. The [reference](docs/reference.md) covers each source: Gmail, Google Calendar and Google Drive (you create your own Google Cloud OAuth client), Granola, Notion, WhatsApp and voice notes.
+`warden help` lists every command. Connect a source with `warden connect <google|granola|notion|whatsapp>`, and run `warden doctor` to see the health of each source and the one command that fixes it. The [reference](docs/reference.md) covers each source: Gmail, Google Calendar and Google Drive (you create your own Google Cloud OAuth client), Granola, Notion, WhatsApp and voice notes.
 
 Open the owner web app with `warden web`. It listens on `127.0.0.1` and your Tailscale address, port 7420. It runs in the foreground. To run it as a service, set `web.service: true` in `config.yaml` and run setup again (see the [reference](docs/reference.md)). Log in with the token that `warden web token` shows.
 

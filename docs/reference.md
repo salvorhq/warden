@@ -28,12 +28,15 @@ After the first install, use:
 ```sh
 warden setup --help
 warden status
+warden doctor
 warden restart
 warden stop
 warden start
 ```
 
 Use `warden serve` for a foreground process after `warden stop`.
+`warden doctor` checks every source and prints one exact fix command for each problem. `warden doctor google` (or `granola`, `notion`, `whatsapp`, `service`) checks one. It exits with 1 when a check fails.
+`warden restart` restarts the server, proxy and funnel, and the WhatsApp reader. Add `--no-reader` to leave the reader running.
 Use `warden setup` to update the build and services after a code change.
 Use `--no-service` to omit launchd.
 Use `--agent <id>` to create another agent during setup.
@@ -57,6 +60,7 @@ Agents keep their tokens, and the web app keeps its token and sessions.
 3. In the new checkout, run `npm ci && npm run build`, then `node dist/cli.js migrate --from ~/.config/warden-old`.
 4. Run `npm run setup`. It finds the copied config and tokens and installs the services.
 
+Migrate drops an old `email.callback_url` on port 8443 and prints it. Run `warden gmail setup --write-config` for the new callback on port 7444.
 Migrate reads the old folder and never changes it. It copies the database with the SQLite backup API and checks the audit chain afterwards.
 Files that a fresh install already made in the target move to `pre-migrate-<time>/` inside it, so nothing is lost.
 It does not copy logs, sockets or temporary files. An absolute path into the old folder in `config.yaml`, `funnel.json` or `whatsapp-reader.json` is rewritten to the new folder.
@@ -429,8 +433,8 @@ The build installs `~/.config/warden/bin/warden-whatsapp-reader`.
 Set `WARDEN_HOME` to choose another runtime directory.
 Setup starts the reader through a separate launchd job, `dev.warden.whatsapp`.
 Give only this reader Full Disk Access in System Settings.
-Then run `warden restart` and `warden whatsapp check`.
-Every install changes its code signature. Give it Full Disk Access again after each install.
+Then run `warden restart` and `warden doctor whatsapp` (or `warden connect whatsapp`).
+With a signing identity (see [Stable reader signing](#stable-reader-signing-no-full-disk-access-prompts-on-rebuild)) the grant survives rebuilds. With an ad-hoc signature every install changes the code signature, so give it Full Disk Access again after each install.
 The check compares the current signature with the last successful check when access fails.
 
 Message rules apply to a chat, a label, or `whatsapp:*`.
@@ -475,7 +479,7 @@ Call `get_attachment` with an `id` to get the file as an embedded resource (base
 - The audit stores the type and size only.
 
 After you update, run `npm run build:reader` and `npm run setup` again, so the reader can read media.
-Then give the reader Full Disk Access again.
+Then run `warden doctor whatsapp`. It says when the reader needs Full Disk Access again.
 
 ## Voice note transcription
 
@@ -529,7 +533,7 @@ Install (Warden does not do these steps for you):
 The reader must also list voice notes. Deploy the new reader:
 
 1. Run `npm run build:reader`. It signs the reader with your Developer ID identity (see "Stable reader signing" below). The designated requirement of the certificate keeps the Full Disk Access grant.
-2. Run `warden restart --reader`.
+2. Run `warden restart`.
 
 ## CLI commands
 
@@ -576,15 +580,19 @@ Run `warden` with no command to see the same list. The groups and the commands i
 
 | Command | Result |
 |---|---|
-| `connect granola [--paste]` | Sign in to Granola in the browser. Warden stores the tokens encrypted. `--paste` signs in from another computer. |
-| `connect notion [--paste]` | Sign in to Notion in the browser. Warden stores the tokens encrypted. `--paste` signs in from another computer. |
+| `connect google <address> --id <id> [--path mcp\|api] [--paste]` | Sign in to a new Google account (Gmail, and the Calendar and Drive scopes). |
+| `connect google [<id>] [--reconsent \| --reconnect] [--paste]` | Sign in again to an account. The id is optional when there is one account. `--reconsent` adds the [Google Calendar](#google-calendar) and [Google Drive](#google-drive) scopes. |
+| `connect granola [--reconnect] [--paste]` | Sign in to Granola in the browser. Warden stores the tokens encrypted. `--paste` signs in from another computer. |
+| `connect notion [--reconnect] [--paste]` | Sign in to Notion in the browser. Warden stores the tokens encrypted. `--paste` signs in from another computer. |
+| `connect whatsapp` | Check the WhatsApp reader and its macOS access, with the exact fix. |
+| `doctor [service\|google\|granola\|notion\|whatsapp]` | Check each source and print one exact fix command per problem. |
 | `gmail accounts` | Show the Gmail accounts and their state. See [Email (Gmail)](#email-gmail). |
 | `gmail check [<id>] [--accept]` | Compare Gmail's tools with the pinned list. `--accept` pins the current tools. |
-| `gmail connect <address> --id <id> [--path mcp\|api] [--paste]` | Sign in to a Gmail account. |
+| `gmail connect <address> --id <id> [--path mcp\|api] [--paste]` | Old form of `connect google <address> --id <id>`. Prints a hint. |
 | `gmail disconnect <id>` | Revoke the Google access and remove the account. |
 | `gmail path <id> mcp\|api` | Select the access path of an account, then check it. |
 | `gmail setup [--host <dns-name>] [--write-config]` | Check the Google client and the callback route. |
-| `google reconsent <id> [--paste]` | Sign in again to add the [Google Calendar](#google-calendar) and [Google Drive](#google-drive) scopes. Gmail keeps working. |
+| `google reconsent <id> [--paste]` | Old form of `connect google <id> --reconsent`. Prints a hint. |
 | `granola check [--accept]` | Compare Granola's tools with the pinned list. `--accept` pins the current tools. |
 | `granola disconnect` | Delete the stored Granola credentials. |
 | `notion check [--accept]` | Compare Notion's tools with the pinned list. `--accept` pins the current tools. |
@@ -637,7 +645,7 @@ Run `warden` with no command to see the same list. The groups and the commands i
 | `help` | Show the command list. |
 | `init --name <name> [--alias <alias>]... [--no-tailscale] [--port 7410]` | Create the config and the database. |
 | `migrate --from <old WARDEN_HOME>` | Copy the data of an older install into this one. |
-| `restart [--reader]` | Restart the services. `--reader` restarts the WhatsApp reader too. |
+| `restart [--reader \| --no-reader]` | Restart the services and the WhatsApp reader. `--no-reader` leaves the reader running. |
 | `serve` | Run in the foreground. |
 | `setup [--name <name>] [--port 7410] [--funnel-port 10000]` | Build Warden and install the launchd services. `setup --help` shows all options. |
 | `start` / `stop` / `status` | Start, stop, or show the launchd services. |
@@ -798,12 +806,13 @@ The same sign-in also asks for the two [Google Calendar](#google-calendar) scope
 
 6. Run `warden gmail setup --write-config` on the server.
 7. Register both redirect URIs that the command prints.
-8. Run the printed `tailscale serve` command.
-9. Keep the callback on HTTPS port 8443 inside the tailnet.
-10. Connect an account with `warden gmail connect you@example.com --id work`.
-11. Open the printed link on your computer.
-12. If the callback fails, run the same command with `--paste`.
-13. Run `warden gmail check` to check all accounts.
+   In Google Cloud Console: APIs & Services, then Credentials, then your OAuth client, then Authorized redirect URIs.
+8. Run the printed `tailscale serve` command. It serves the callback on HTTPS port 7444 inside the tailnet only, never through Funnel. `warden migrate` and `warden gmail setup --write-config` replace an old port 8443 callback.
+9. Connect an account with `warden connect google you@example.com --id work`.
+10. Open the printed link. When the tailnet callback is not ready (no route, or Google does not list the address yet), sign-in uses `http://127.0.0.1:7412/oauth/google/callback` instead, with a one-time listener on the server. Open that link in a browser on the server and nothing needs pasting. From another computer, paste the address of the failed page.
+11. `--paste` skips the listener and asks for the address straight away.
+12. To sign in again later, run `warden connect google --reconsent` (new scopes) or `--reconnect` (a revoked or expired token).
+13. Run `warden gmail check` to check all accounts, and `warden doctor google` to see what each account can do.
 14. If the MCP path refuses an account, run `warden gmail path <id> api`.
 15. Set access in the [web app](#web-app). For example, add a rule for the email account `work`.
 
@@ -1017,20 +1026,20 @@ To connect:
 
 1. In Google Cloud, enable the Google Calendar API (`calendar-json.googleapis.com`) on the same project.
 2. On the OAuth consent screen, add the scopes `calendar.readonly` and `calendar.events`.
-3. For an account that you connected before, run `warden google reconsent <id>` on the server.
+3. For an account that you connected before, run `warden connect google <id> --reconsent` on the server.
 4. Open the printed link on your computer. Sign in as the same address.
 5. Tick both calendar boxes on the Google page.
 6. If the callback fails, run the same command with `--paste`.
 7. Check the Connections page of the [web app](#web-app). The Google Calendar row shows "Connected".
 
-A new `warden gmail connect` asks for the calendar scopes and the Drive scopes at the same time. One `warden google reconsent <id>` turns on Calendar and Drive together.
+A new `warden gmail connect` asks for the calendar scopes and the Drive scopes at the same time. One `warden connect google <id> --reconsent` turns on Calendar and Drive together.
 `warden gmail accounts` shows `calendar:on`, `calendar:read` or `calendar:off` for each account.
 The `gcal_*` read tools are always in the tool list.
 `gcal_create_event` shows only while one account has the `calendar.events` scope.
 A `gcal_*` call without calendar access returns a tool error.
 If a token has the read scope only, reads work, but a new event on that account returns a read-only tool error.
 The error says that Google Calendar access is not connected.
-It tells the agent to ask the owner to connect Google Calendar on the Connections page, or to run `warden google reconsent <account>`.
+It tells the agent to ask the owner to connect Google Calendar on the Connections page, or to run `warden connect google <account> --reconsent`.
 The error never names the Google account ID.
 Gmail keeps working with the old token.
 
@@ -1080,7 +1089,7 @@ To connect:
 
 1. In Google Cloud, enable the Google Drive API (`drive.googleapis.com`) on the same project.
 2. On the OAuth consent screen, add the scopes `drive.readonly` and `drive`.
-3. For an account that you connected before, run `warden google reconsent <id>` on the server.
+3. For an account that you connected before, run `warden connect google <id> --reconsent` on the server.
 4. Open the printed link on your computer. Sign in as the same address.
 5. Tick the Drive boxes on the Google page. Tick only the read box if agents must not change files.
 6. If the callback fails, run the same command with `--paste`.
@@ -1088,7 +1097,7 @@ To connect:
 
 A new `warden gmail connect` asks for the Drive scopes and the calendar scopes at the same time.
 `warden gmail accounts` shows `drive:on`, `drive:read` or `drive:off` for each account.
-If a token has no Drive scope, the Drive tools return "Ask the owner to run: warden google reconsent <id>".
+If a token has no Drive scope, the Drive tools return "Ask the owner to run: warden connect google <id> --reconsent".
 Gmail keeps working with the old token.
 The `gdrive_*` tools show in connected agent sessions while an account holds a Drive scope. Warden sends `notifications/tools/list_changed` when they appear or go. A client that ignores the notification must reconnect.
 
@@ -1190,6 +1199,13 @@ Sign the reader with a certificate instead. The requirement becomes the identifi
 
 1. Put the identity name in `~/.config/warden/signing-identity` (or set `WARDEN_SIGNING_IDENTITY`), for example `Apple Development: Jane Example (ABCDE12345)`. List identities with `security find-identity -v -p codesigning`.
 2. Run `npm run build:reader`. It rebuilds and replaces the reader only when the reader source or the identity changed (`--force` rebuilds anyway).
-3. Give the reader Full Disk Access once, then run `warden restart --reader`.
+3. Give the reader Full Disk Access once, then run `warden restart`.
 
-`warden restart` restarts the server, proxy and funnel in place and leaves the reader running. Use `--reader` to restart the reader too.
+`warden restart` restarts the server, proxy and funnel in place, and the reader. Use `--no-reader` to leave the reader running.
+
+### A grant from an older build
+
+macOS stores the code requirement that the reader had when you granted Full Disk Access. A grant made while the reader was ad-hoc signed holds that build's cdhash. After a certificate build, the list still shows the reader as on, but macOS ignores the grant.
+The reader then falls back to the "access data from other apps" check. That Allow lasts only for the life of one process, so macOS asks again at every reader start, and the reader waits in `open()` until someone clicks.
+
+`warden doctor whatsapp` finds both cases: a grant for another signature, and a reader that waits for the dialog. The fix: in System Settings > Privacy & Security > Full Disk Access, select `warden-whatsapp-reader`, click "-", then click "+", press Cmd+Shift+G, enter the reader path and turn it on. macOS then stores the certificate requirement, and the grant survives restarts and rebuilds. A separate app bundle is not needed.

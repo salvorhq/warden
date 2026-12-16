@@ -276,7 +276,7 @@ describe("A read-only Calendar account gets the read tools only", () => {
     expect(r.isError).toBe(true);
     expect(errorText(r)).toContain("Google Calendar is read only for this Google account");
     expect(errorText(r)).toContain(SERVICES);
-    expect(errorText(r)).toContain("warden google reconsent <account>");
+    expect(errorText(r)).toContain("warden connect google <account> --reconsent");
     expect(api.calls.filter((c) => c.startsWith("insert:"))).toEqual([]);
     expect(api.inserted).toEqual([]);
   });

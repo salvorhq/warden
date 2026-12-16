@@ -15,7 +15,7 @@ export interface DriveAccess {
 }
 
 export function reconsentCommand(id: string): string {
-  return `warden google reconsent ${id}`;
+  return `warden connect google ${id} --reconsent`;
 }
 
 /** Local facts only: the account row and the stored token scope. No Google call. */

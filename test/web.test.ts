@@ -565,7 +565,8 @@ describe("plain-language pages", () => {
   it("shows a feed of sentences that open an entry page", async () => {
     const { cookie } = await login();
     const first = app.audit.append(entry({ args: { from: "ana@mail.example" }, items: [{ resource: "email:*", rule: "r", decision: "allow", outcome: "returned", delivered_count: 3 }], source: "email" }));
-    app.audit.append(entry({ ts: ago(26 * 3_600_000), agent: "claude-code", tool: "search_messages", source: "whatsapp",
+    // more than 24h ago and still on yesterday's date, also just after midnight.
+    app.audit.append(entry({ ts: ago(24 * 3_600_000 + Math.min(2 * 3_600_000, (Date.now() - new Date().setHours(0, 0, 0, 0)) / 2)), agent: "claude-code", tool: "search_messages", source: "whatsapp",
       items: [{ resource: "whatsapp:*", rule: "r", decision: "deny", outcome: "denied", delivered_count: 0 }] }));
     app.audit.append(entry({ tool: "owner_decision", status: "decision_recorded", approval_path: "owner",
       items: [{ resource: "warden://request/messages", rule: "r", decision: "ask", approval: "allow_once", outcome: "approved" }] }));

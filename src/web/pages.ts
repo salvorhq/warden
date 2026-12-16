@@ -153,7 +153,7 @@ interface GoogleAccount { row: EmailAccountRow; problem: Problem | null; gmail: 
 
 function accountProblem(a: EmailAccountRow, tokenMissing: boolean): Problem | null {
   const fix = (cmd: string, words: string) => html`<p>Run this on the server:</p><p>${command(cmd)}</p><p class="hint">${words}</p>`;
-  const reconnect = fix(`warden google reconsent ${a.id}`, "Sign in to Google again with this account. Then Warden checks it.");
+  const reconnect = fix(`warden connect google ${a.id} --reconsent`, "Sign in to Google again with this account. Then Warden checks it.");
   if (a.status === "needs_reconnect") return { name: a.address, text: "Google signed this account out.", action: "Reconnect", fix: reconnect };
   if (tokenMissing) return { name: a.address, text: "Warden has no sign-in for this account.", action: "Reconnect", fix: reconnect };
   if (a.status === "unavailable") return { name: a.address, text: "Warden cannot reach this account.", action: "Check", fix: fix(`warden gmail check ${a.id}`, "Warden tries the account again.") };
@@ -189,7 +189,7 @@ function accountLine(a: GoogleAccount, now: number): Raw {
     : access === "read" ? html`<li>${name} <span class="note">read only</span></li>` : "";
   const off = [a.calendar === "none" ? "Calendar" : a.calendar === "read" ? "new events" : "", a.drive === "none" ? "Drive" : a.drive === "read" ? "file changes" : ""].filter(Boolean);
   const more = a.problem === null && off.length
-    ? html`<p class="hint">To turn on ${off.join(" and ")}, run ${command(`warden google reconsent ${a.row.id}`)} on the server. Tick the boxes on the Google page. Gmail keeps working.</p>` : "";
+    ? html`<p class="hint">To turn on ${off.join(" and ")}, run ${command(`warden connect google ${a.row.id} --reconsent`)} on the server. Tick the boxes on the Google page. Gmail keeps working.</p>` : "";
   return html`<li class="account">
 <p class="account-name">${a.row.address}</p>
 ${a.problem ? html`<p class="account-problem">${stateStatus("error")}<span class="problem-text">${a.problem.text}</span></p>${popover(a.problem.action, true, a.problem.fix)}` : html`<ul class="chips" aria-label="On for this account">${chip("Gmail", a.gmail)}${chip("Calendar", a.calendar)}${chip("Drive", a.drive)}</ul>`}

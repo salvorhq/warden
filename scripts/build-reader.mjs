@@ -94,8 +94,8 @@ function main() {
     renameSync(output, target);
     writeFileSync(stampPath, stamp + "\n", { mode: 0o600 });
     console.log(`Installed ${target}\nCDHash: ${cdhash}\nSigned by: ${identity ?? "ad-hoc"}`);
-    if (identity) console.log("If this reader already has Full Disk Access under this identity, it keeps it. Run warden restart --reader.");
-    else console.log("Ad-hoc signature: the Full Disk Access grant is tied to this one build. Give it Full Disk Access, then run warden restart --reader. Set a signing identity to stop this (see README).");
+    if (identity) console.log("If this reader already has Full Disk Access under this identity, it keeps it. A grant made for an older ad-hoc build does not count: run warden doctor whatsapp, which shows the fix. Then run warden restart.");
+    else console.log("Ad-hoc signature: the Full Disk Access grant is tied to this one build. Give it Full Disk Access, then run warden restart. Set a signing identity to stop this (see README).");
   } finally {
     rmSync(staging, { recursive: true, force: true });
   }

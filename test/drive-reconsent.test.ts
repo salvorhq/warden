@@ -120,7 +120,7 @@ describe("warden google reconsent for Google Drive", () => {
     const { run } = await reconsent();
     expect(await run).toBe(0);
     expect(err.join("\n")).toContain("Google Drive is off");
-    expect(err.join("\n")).toContain("warden google reconsent salvor");
+    expect(err.join("\n")).toContain("warden connect google salvor --reconsent");
     expect(tokenFile().scope).toBe(GMAIL_READONLY);
   });
 

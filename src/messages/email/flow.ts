@@ -469,13 +469,13 @@ export class EmailFlow {
   };
   private pendingInfo(frame: Frame, request?: PendingRequest): PendingInfo | null {
     if (!request || !request.items.some((i) => i.state === "pending" || approved(i.state))) return null;
-    const action = request.approval_mode === "owner" ? `Ask the owner to run warden approval show ${request.id}. Then call check_request.` :
+    const action = request.approval_mode === "owner" ? this.deps.lifecycle.wording.ownerRun(request.id) :
       request.approval_mode === "native" ? nativeApprovalText(request.id) : approvalPath(frame.ctx) === "chat" ?
         chatApprovalText() :
         approved(request.items[0]!.state) ? "Call check_request to retry this approved query." : "Call check_request to request approval again.";
     return { request_id: request.id, expires_at: request.expires_at, items: ["Email query"],
       message: ["Warden needs the owner's approval for this query.", `Request: ${request.id}`, `Operation: ${describeOperation(frame.op!)}`,
-        `Purpose: ${request.purpose}`, action].join("\n") };
+        `Purpose: ${request.purpose}`, action].join("\n"), ...this.deps.lifecycle.pendingFields(request) };
   }
   private auditItem(frame: Frame, decision: ResourceDecision, account: string | null, outcome: string): AuditItem {
     let item = frame.entry.items.find((i) => i.resource === decision.resource && i.decision === decision.kind && i.rule === decision.reason && i.outcome === outcome);

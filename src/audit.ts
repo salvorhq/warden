@@ -72,6 +72,16 @@ export interface AuditEntry {
    * a receipt on a retry, or the owner's reconcile answer. Absent on reads and on every entry from before the write protocol.
    */
   write?: WriteAudit;
+  /**
+   * Who gave an owner answer on the web approval page. Only on an "owner_decision" entry from the web app.
+   * Absent on an answer of the local command and on every entry from before the web approval page.
+   */
+  approved_by?: { surface: "web"; user: string };
+  /**
+   * The owner withdrew an approval before the delivery. Only on an "owner_decision" entry with the status
+   * "approval_withdrawn". `items`: how many approved items changed to denied. Absent on every other entry and on old rows.
+   */
+  withdrawal?: { items: number };
 }
 
 export interface TrustChange {
@@ -179,8 +189,19 @@ export interface AuditFilter {
   fromTs?: string;
   toTs?: string;
 }
-export interface AuditPageOptions { beforeSeq?: number; limit: number; filter?: AuditFilter }
-export interface AuditVerifyOptions { fromSeq?: number; batch?: number }
+export interface AuditPageOptions {
+  beforeSeq?: number;
+  /** A lower bound: only entries with a sequence above it. With beforeSeq, it bounds the rows that a filtered page reads. */
+  afterSeq?: number;
+  limit: number;
+  filter?: AuditFilter;
+}
+export interface AuditVerifyOptions {
+  fromSeq?: number;
+  batch?: number;
+  /** The last sequence to verify. Default: the head. A caller verifies a long chain in slices with it. */
+  toSeq?: number;
+}
 export interface AuditVerification { ok: boolean; brokenAt?: number; lastVerifiedSeq: number }
 
 export interface AuditLog {
@@ -190,6 +211,8 @@ export interface AuditLog {
   head(): { seq: number; hash: string };
   get(seq: number): AuditRow | undefined;
   page(options: AuditPageOptions): AuditRow[];
+  /** The agent names of the entries in a bounded sequence window, sorted. It reads no entry outside the window. */
+  agents(window: { afterSeq: number; beforeSeq?: number }): string[];
   tail(n: number): Array<{ seq: number; hash: string; entry: AuditEntry }>;
 }
 
@@ -246,12 +269,14 @@ export class SqliteAuditLog implements AuditLog {
   }
 
   /** Newest first. Pass the last sequence as beforeSeq for the next page. Time bounds are inclusive. */
-  page({ beforeSeq, limit, filter = {} }: AuditPageOptions): AuditRow[] {
+  page({ beforeSeq, afterSeq, limit, filter = {} }: AuditPageOptions): AuditRow[] {
     positiveInteger(limit, "page limit", 10_000);
     if (beforeSeq !== undefined) positiveInteger(beforeSeq, "cursor");
+    if (afterSeq !== undefined) nonNegativeInteger(afterSeq, "lower bound");
     const where: string[] = [];
     const params: Array<string | number> = [];
     if (beforeSeq !== undefined) { where.push("seq < ?"); params.push(beforeSeq); }
+    if (afterSeq !== undefined) { where.push("seq > ?"); params.push(afterSeq); }
     for (const [key, path] of [["agent", "agent"], ["tool", "tool"], ["status", "status"],
       ["source", "source"], ["requestId", "request_id"]] as const) {
       if (filter[key] !== undefined) {
@@ -266,6 +291,14 @@ export class SqliteAuditLog implements AuditLog {
     return rows.map(decodeRow);
   }
 
+  agents({ afterSeq, beforeSeq }: { afterSeq: number; beforeSeq?: number }): string[] {
+    nonNegativeInteger(afterSeq, "lower bound");
+    if (beforeSeq !== undefined) positiveInteger(beforeSeq, "cursor");
+    const rows = statement(this.db, `SELECT DISTINCT json_extract(entry, '$.agent') AS agent FROM audit
+      WHERE seq > ? AND seq < ? ORDER BY agent`).all(afterSeq, beforeSeq ?? Number.MAX_SAFE_INTEGER) as Array<{ agent: unknown }>;
+    return rows.map((row) => row.agent).filter((agent): agent is string => typeof agent === "string");
+  }
+
   verify(): { ok: boolean; brokenAt?: number };
   verify(options: AuditVerifyOptions): AuditVerification;
   verify(options?: AuditVerifyOptions): { ok: boolean; brokenAt?: number } | AuditVerification {
@@ -273,6 +306,7 @@ export class SqliteAuditLog implements AuditLog {
     const batch = options?.batch ?? 1000;
     positiveInteger(from, "start sequence");
     positiveInteger(batch, "verification batch", 10_000);
+    if (options?.toSeq !== undefined) positiveInteger(options.toSeq, "end sequence");
     // One read snapshot keeps the head and all batches consistent across connections.
     const result = this.db.transaction((): AuditVerification => {
       let prev = GENESIS;
@@ -283,10 +317,12 @@ export class SqliteAuditLog implements AuditLog {
         if (!anchor) return { ok: false, brokenAt: from - 1, lastVerifiedSeq: 0 };
         prev = anchor.hash;
       }
-      const head = this.head().seq;
+      const head = Math.min(this.head().seq, options?.toSeq ?? Number.MAX_SAFE_INTEGER);
       while (lastVerifiedSeq < head) {
         const rows = statement(this.db, `SELECT seq, ts, entry, prev_hash, hash FROM audit
           WHERE seq > ? AND seq <= ? ORDER BY seq LIMIT ?`).all(lastVerifiedSeq, head, batch) as VerifyRow[];
+        // No row in the range: the entries up to the end are gone. That is a break, and the loop must stop.
+        if (!rows.length) return { ok: false, brokenAt: lastVerifiedSeq + 1, lastVerifiedSeq };
         for (const r of rows) {
           const broken = (): AuditVerification => ({ ok: false, brokenAt: r.seq, lastVerifiedSeq });
           if (r.seq !== lastVerifiedSeq + 1 || r.prev_hash !== prev || hashOf(prev, r.entry) !== r.hash) return broken();
@@ -316,6 +352,10 @@ export class SqliteAuditLog implements AuditLog {
 interface StoredAuditRow { seq: number; hash: string; entry: string }
 interface VerifyRow extends StoredAuditRow { ts: string; prev_hash: string }
 const decodeRow = (r: StoredAuditRow): AuditRow => ({ seq: r.seq, hash: r.hash, entry: JSON.parse(r.entry) as AuditEntry });
+
+function nonNegativeInteger(value: number, name: string): void {
+  if (!Number.isSafeInteger(value) || value < 0) throw new Error(`The audit ${name} must be a non-negative integer`);
+}
 
 function positiveInteger(value: number, name: string, max = Number.MAX_SAFE_INTEGER): void {
   if (!Number.isSafeInteger(value) || value < 1 || value > max) throw new Error(`The audit ${name} must be an integer from 1 to ${max}`);

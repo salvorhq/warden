@@ -112,6 +112,20 @@ export class PendingStore {
     return rows.map((r) => this.readRequest(r)).filter((r) => r.items.some((i) => i.state === "pending"));
   }
 
+  /**
+   * The owner requests with an approved item that was not delivered yet, and no item that still waits.
+   * The owner can withdraw such an approval. It applies a due expiry, as listOwner does.
+   */
+  listOwnerApproved(): PendingRequest[] {
+    const rows = statement(this.db, `SELECT r.* FROM pending_requests r
+      WHERE r.approval_mode = 'owner' AND EXISTS (
+        SELECT 1 FROM pending_items i WHERE i.request_id = r.id
+          AND i.state IN ('approved_once','approved_always'))
+      ORDER BY r.created_at, r.id`).all() as StoredRequest[];
+    return rows.map((r) => this.readRequest(r))
+      .filter((r) => r.items.some((i) => i.state === "approved_once" || i.state === "approved_always") && !r.items.some((i) => i.state === "pending"));
+  }
+
   /** Applies expiry before it returns the request. */
   get(id: string): PendingRequest | undefined {
     const req = statement(this.db, "SELECT * FROM pending_requests WHERE id = ?").get(id) as StoredRequest | undefined;
@@ -199,6 +213,21 @@ export class PendingStore {
    */
   cancelIfUnsent(id: string, uris: string[]): string[] {
     const stmt = statement(this.db, "UPDATE pending_items SET state = 'approved_once' WHERE request_id = ? AND resource = ? AND state = 'delivered'");
+    return this.db.transaction(() => {
+      if (!this.get(id)) return [];
+      return uris.filter((uri) => stmt.run(id, uri).changes === 1);
+    }).immediate();
+  }
+
+  /**
+   * The owner withdraws an approval: only an item that is approved and not claimed changes to 'denied'.
+   * The update has the same guard as claimDelivery, on the same rows. So a withdrawal and a delivery cannot both win:
+   * the first write changes the row, and the second one changes nothing. Returns the URIs that changed.
+   */
+  withdraw(id: string, uris: string[]): string[] {
+    const stmt = statement(this.db,
+      "UPDATE pending_items SET state = 'denied' WHERE request_id = ? AND resource = ? AND state IN ('approved_once','approved_always')",
+    );
     return this.db.transaction(() => {
       if (!this.get(id)) return [];
       return uris.filter((uri) => stmt.run(id, uri).changes === 1);

@@ -142,6 +142,20 @@ const ConfigSchema = z
      * false (strict pinning) blocks a changed tool until `check --accept`. A connector's own `trusted` key overrides it.
      */
     tool_changes: z.object({ auto_accept: z.boolean().default(false) }).strict().prefault({}),
+    /** The MCP listener: session limits and the optional Unix socket. */
+    mcp: z.object({
+      /** The most sessions of all agents. A new session over the limit closes the session that was idle the longest. No client gets an error. */
+      max_sessions: z.number().int().min(1).max(100_000).default(1024),
+      /** The most sessions of one agent. A new session over the limit closes that agent's session that was idle the longest. */
+      max_sessions_per_agent: z.number().int().min(1).max(100_000).default(256),
+      /** A session with no request for this long is closed. */
+      session_idle_minutes: z.number().int().min(1).max(24 * 60).default(60),
+      /** Off unless set. Warden then listens on this Unix socket (mode 0600) and on no TCP address. `bind` and `port` are not used. */
+      socket_path: z.string().trim().min(1).refine((path) => path.startsWith("/") || path.startsWith("~/"), { message: "Use an absolute path or a path that starts with ~/." })
+        .refine((path) => Buffer.byteLength(path) <= 100, { message: "socket_path is too long" }).optional(),
+      /** The Host header values that the socket listener accepts. The local proxy in front of the socket sends one of them. */
+      socket_hosts: z.array(z.string().trim().min(1).max(253).regex(/^[A-Za-z0-9.-]+(:[0-9]{1,5})?$/, { message: "Use a host name, with an optional port." })).min(1).max(8).default(["localhost"]),
+    }).strict().refine((mcp) => mcp.max_sessions_per_agent <= mcp.max_sessions, { message: "mcp.max_sessions_per_agent cannot be above mcp.max_sessions" }).prefault({}),
     /** The owner web app. `warden web serve` reads these defaults. Command line flags override them. */
     web: z.object({
       /** true: setup installs the web app as a launchd service (dev.warden.web), so it starts at login. */
@@ -153,6 +167,17 @@ const ConfigSchema = z
       /** HTTPS origins served by a local TLS proxy (tailscale serve), for example https://box.example.ts.net:7443. */
       public_origins: z.array(z.string().url()).default([]),
       port: z.number().int().min(1024).max(65535).default(7420),
+      /**
+       * The address of the web app as the owner's browser reaches it, such as https://box.example.ts.net:7443. Off unless set.
+       * When set, a pending request that waits for the owner carries the optional field approval_url, a link to its approval page.
+       * The link shows the request only to a signed-in owner. It does not approve by itself.
+       */
+      approval_origin: z.string().url().refine((value) => {
+        try {
+          const u = new URL(value);
+          return (u.protocol === "https:" || u.protocol === "http:") && !u.username && !u.password && (u.pathname === "/" || u.pathname === "") && !u.search && !u.hash;
+        } catch { return false; }
+      }, { message: "Use http(s)://<host>[:port] with no path." }).optional(),
     }).strict().prefault({}),
     /** GAIA (the memory watcher, recall and duplicate proposals). */
     memory: z.object({

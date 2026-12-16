@@ -28,7 +28,7 @@ function render(value: unknown): string {
 
 export interface Page {
   title: string;
-  nav?: "overview" | "connections" | "audit" | "rules" | "memory";
+  nav?: "overview" | "connections" | "audit" | "approvals" | "rules" | "memory";
   csrf?: string;
   body: Raw;
   flash?: { kind: "ok" | "error"; text: string } | null;
@@ -40,7 +40,7 @@ export const salvorMark = (large = false) =>
 
 /** the product of a page. Warden pages use the gold hue, GAIA pages the platinum hue. */
 const PRODUCT: Record<NonNullable<Page["nav"]>, "warden" | "vault" | null> = {
-  overview: null, connections: "warden", audit: "warden", rules: "warden", memory: "vault",
+  overview: null, connections: "warden", audit: "warden", approvals: "warden", rules: "warden", memory: "vault",
 };
 
 /**
@@ -53,7 +53,7 @@ function sideNav(page: Page, id: string): Raw {
     html`<li><a href="${href}"${page.nav === key ? raw(' aria-current="page"') : ""}>${label}</a></li>`;
   return html`<nav class="side-nav" aria-label="Main">
 <ul class="nav-list">${link("overview", "/", "Overview")}</ul>
-<div class="nav-group warden" role="group" aria-labelledby="${id}-warden"><p class="nav-label" id="${id}-warden">Warden</p><ul class="nav-list">${link("audit", "/audit", "Activity")}${link("connections", "/connections", "Connections")}${link("rules", "/rules", "Rules")}</ul></div>
+<div class="nav-group warden" role="group" aria-labelledby="${id}-warden"><p class="nav-label" id="${id}-warden">Warden</p><ul class="nav-list">${link("audit", "/audit", "Activity")}${link("approvals", "/approvals", "Approvals")}${link("connections", "/connections", "Connections")}${link("rules", "/rules", "Rules")}</ul></div>
 <div class="nav-group vault" role="group" aria-labelledby="${id}-vault"><p class="nav-label" id="${id}-vault">GAIA</p><ul class="nav-list">${link("memory", "/memory", "Memory")}</ul></div>
 </nav>
 <form method="post" action="/logout" class="logout"><input type="hidden" name="csrf" value="${page.csrf}"><button class="page-control"><span>Log out</span><svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true" focusable="false"><path d="M7 2.5H3.5v11H7M6.5 8h7M11 5.5 13.5 8 11 10.5"/></svg></button></form>`;

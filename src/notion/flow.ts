@@ -606,7 +606,7 @@ export class NotionFlow {
 
         const open = after?.items.filter((i) => i.state === "pending" || approved(i.state)) ?? [];
         const shown = (i: { resource: string; description: string }) => (relay(ctx, after!, op) ? i.description : genericItem(op, i.resource));
-        const pending = after && open.length ? { request_id: after.id, expires_at: after.expires_at, items: open.map(shown), message: this.pendingText(ctx, after, op, open) } : null;
+        const pending = after && open.length ? { request_id: after.id, expires_at: after.expires_at, items: open.map(shown), message: this.pendingText(ctx, after, op, open), ...this.d.lifecycle.pendingFields(after) } : null;
 
         const results = (body.results ?? []).filter((r) => outKeys.has(uriOf({ id: r.id, kind: r.type })));
         const page = body.page && outKeys.has(uriOf({ id: body.page.id, kind: body.page.type })) ? body.page : null;
@@ -646,7 +646,7 @@ export class NotionFlow {
   private pendingText(ctx: CallContext, request: PendingRequest, op: NotionOperation, items: Array<{ resource: string; description: string; reason: string; state: string }>): string {
     if (items.every((i) => approved(i.state))) return "Approval is saved. Call check_request again to complete delivery.";
     const action = request.approval_mode === "owner"
-      ? `Ask the owner to review this request with warden approval show ${request.id}. Only the owner can approve it on the Warden Mac. Wait for the owner, then call check_request. Do not approve it yourself.`
+      ? this.d.lifecycle.wording.ownerReview(request.id)
       : request.approval_mode === "native"
       ? nativeApprovalText(request.id)
       : approvalPath(ctx) === "chat" && op.write

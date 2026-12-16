@@ -1,5 +1,6 @@
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
+import type { RedirectPolicy } from "../ports/oauth-flow.js";
 
 /** Google sends the sign-in back to this path, on the tailnet route or on the loopback address. */
 export const CALLBACK_PATH = "/oauth/google/callback";
@@ -57,3 +58,6 @@ export function listenLoopback(port: number, state: string, signal: AbortSignal)
     });
   });
 }
+
+/** The local RedirectPolicy: the two callback addresses of a self-hosted Warden. */
+export const localRedirects: RedirectPolicy = { loopback: loopbackCallbackUrl, tailnet: tailnetCallbackUrl };

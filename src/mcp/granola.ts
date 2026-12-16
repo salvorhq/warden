@@ -1,4 +1,6 @@
 import type { McpServer, RegisteredTool } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { pendingObject } from "./pending.js";
+import { shared } from "./tools.js";
 import { z } from "zod";
 import type { App } from "../app.js";
 import type { CallContext } from "../core.js";
@@ -10,7 +12,6 @@ const PENDING = "Warden can ask the owner first. If the result has 'pending', fo
 
 const person = z.object({ name: z.string(), email: z.string().nullable() });
 const folderRef = z.object({ id: z.string(), name: z.string() });
-const pendingObject = z.object({ request_id: z.string(), expires_at: z.string(), items: z.array(z.string()), message: z.string() });
 
 export const granolaOutput = {
   status: z.enum(["ok", "not_available", "rate_limited", "upstream_error"]),
@@ -52,39 +53,39 @@ const reply = (r: GranolaResponse) => ({
 export function registerGranolaTools(server: McpServer, app: App, context: (extra: { signal: AbortSignal; requestId: string | number }) => CallContext | Promise<CallContext>): RegisteredTool[] {
   return [server.registerTool("granola_list_meetings", {
     description: `List the owner's Granola meetings: title, date, attendees and folders. No notes. Narrow by words, dates or a folder id. Newest first. ${PENDING} ${UNTRUSTED}`,
-    inputSchema: {
+    inputSchema: shared("granola_list_meetings.in", () => ({
       query: z.string().trim().min(1).max(200).optional().describe("Words in the title or an attendee name."),
       since: time.optional(), until: time.optional(),
       folder: meetingId.optional().describe("A folder id from granola_list_folders."),
       limit: z.number().int().min(1).max(50).default(20),
       purpose, task_id: taskId,
-    },
-    outputSchema: granolaOutput,
+    })),
+    outputSchema: shared("granolaOutput", () => granolaOutput),
   }, async ({ since, until, ...args }, extra) => reply(await app.granola.listMeetings(await context(extra), {
     ...args, since: since ? parseTimeArg(since, new Date())!.toISOString() : null, until: until ? parseTimeArg(until, new Date())!.toISOString() : null,
   }))),
 
   server.registerTool("granola_get_meeting", {
     description: `Get the notes of one or more meetings (up to 10), by meeting id. Private notes stay hidden unless the owner allows them. ${PENDING} ${UNTRUSTED}`,
-    inputSchema: { ids: z.array(meetingId).min(1).max(10), purpose, task_id: taskId },
-    outputSchema: granolaOutput,
+    inputSchema: shared("granola_get_meeting.in", () => ({ ids: z.array(meetingId).min(1).max(10), purpose, task_id: taskId })),
+    outputSchema: shared("granolaOutput", () => granolaOutput),
   }, async (args, extra) => reply(await app.granola.getMeeting(await context(extra), args))),
 
   server.registerTool("granola_get_transcript", {
     description: `Get the full transcript of one meeting. This is stricter than notes: the owner is asked for each meeting unless a rule allows transcripts. ${PENDING} ${UNTRUSTED}`,
-    inputSchema: { id: meetingId, purpose, task_id: taskId },
-    outputSchema: granolaOutput,
+    inputSchema: shared("granola_get_transcript.in", () => ({ id: meetingId, purpose, task_id: taskId })),
+    outputSchema: shared("granolaOutput", () => granolaOutput),
   }, async (args, extra) => reply(await app.granola.getTranscript(await context(extra), args))),
 
   server.registerTool("granola_list_folders", {
     description: `List the owner's Granola folders: name and number of notes. ${PENDING} ${UNTRUSTED}`,
-    inputSchema: { purpose, task_id: taskId },
-    outputSchema: granolaOutput,
+    inputSchema: shared("granola_list_folders.in", () => ({ purpose, task_id: taskId })),
+    outputSchema: shared("granolaOutput", () => granolaOutput),
   }, async (args, extra) => reply(await app.granola.listFolders(await context(extra), args))),
 
   server.registerTool("granola_ask", {
     description: `Ask Granola a question about all of the owner's meetings. This is OFF unless the owner turns it on with a rule. ${PENDING} ${UNTRUSTED}`,
-    inputSchema: { question: z.string().trim().min(1).max(2000), purpose, task_id: taskId },
-    outputSchema: granolaOutput,
+    inputSchema: shared("granola_ask.in", () => ({ question: z.string().trim().min(1).max(2000), purpose, task_id: taskId })),
+    outputSchema: shared("granolaOutput", () => granolaOutput),
   }, async (args, extra) => reply(await app.granola.ask(await context(extra), args)))];
 }

@@ -158,6 +158,8 @@ export interface PendingInfo {
   expires_at: string;
   items: string[];
   message: string;
+  /** Optional and new. A link to the approval page of the request in the owner web app. Present only when the owner must answer there and the address is configured. */
+  approval_url?: string;
 }
 
 export type Status = "ok" | "not_available" | "clarify" | "resolver_unavailable";

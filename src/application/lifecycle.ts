@@ -1,3 +1,5 @@
+import { selfHostedWording, type Wording } from "../approvals/wording.js";
+import { noApprovalNotifier, type ApprovalNotifier } from "../ports/approval-notify.js";
 import type { AgentStore } from "../agents.js";
 import type { AuditArgs, AuditEntry, AuditItem, AuditLog } from "../audit.js";
 import { commandIdFor, isUnsettled, newCommandId, type WriteExecution, type WriteExecutionStore, type WriteOutcome, type WriteResolution } from "../executions.js";
@@ -29,6 +31,18 @@ export interface LifecycleDeps {
   now?: () => Date;
   /** The caller must use the same database connection as all stores and the audit log. */
   transaction: <T>(work: () => T) => T;
+  /** The sentences that depend on where Warden runs. Default: the self-hosted text. */
+  wording?: Wording;
+  /** Where the owner answers a request on the web. Default: no link. */
+  notifier?: ApprovalNotifier;
+}
+
+/** Who gave an owner answer, when it did not come from the local command. Absent on every entry of the local command and on old rows. */
+export interface ApprovedBy {
+  /** The surface that took the answer. */
+  surface: "web";
+  /** The owner session's user. Local: "owner". */
+  user: string;
 }
 
 /** How one tool call starts: the fields of its audit entry that are known before any work. */
@@ -393,13 +407,47 @@ export class Call {
   abandon(): void { if (this.state === "open") this.state = "dropped"; }
 }
 
+/**
+ * A refusal of an owner command that the owner can read: the request is unknown, it has no item that waits, or the answer
+ * does not fit the request. The message is the text that the local command printed before. Nothing changed when it is thrown.
+ */
+export class OwnerDecisionError extends Error {
+  constructor(readonly reason: "not_found" | "answered" | "refused", message: string) {
+    super(message);
+  }
+}
+
+/** The refusal of a withdrawal that came after the delivery, or that lost the race with it. */
+const WITHDRAW_TOO_LATE = "The delivery already happened or started. The approval cannot be withdrawn.";
+
+/** A connector refuses an answer with a plain Error (such as a `resource` that the request cannot answer alone). */
+function ownerRefusal<T>(review: () => T): T {
+  try { return review(); } catch (error) {
+    if (error instanceof OwnerDecisionError || !(error instanceof Error)) throw error;
+    throw new OwnerDecisionError("refused", error.message);
+  }
+}
+
 export class Lifecycle {
   readonly queues = new FinalizationQueues();
   private readonly registry = new Map<string, Connector>();
   private readonly now: () => Date;
 
-  constructor(deps: LifecycleDeps) { DEPS.set(this, deps); this.now = deps.now ?? (() => new Date()); }
+  /** The sentences that depend on where Warden runs. A connector builds its pending message with them. */
+  readonly wording: Wording;
+
+  constructor(deps: LifecycleDeps) { DEPS.set(this, deps); this.now = deps.now ?? (() => new Date()); this.wording = deps.wording ?? selfHostedWording; }
   private get deps(): LifecycleDeps { return depsOf(this); }
+
+  /**
+   * The optional fields of a `pending` answer. Empty unless the owner must answer this request and the address of the
+   * web app is known. Then it holds approval_url: a link to the approval page. The link does not approve by itself.
+   */
+  pendingFields(request: Pick<PendingRequest, "id" | "approval_mode">): { approval_url?: string } {
+    if (request.approval_mode !== "owner") return {};
+    const url = (this.deps.notifier ?? noApprovalNotifier).approvalUrl(request.id);
+    return url ? { approval_url: url } : {};
+  }
 
   /* ---------- Connectors ---------- */
 
@@ -502,7 +550,7 @@ export class Lifecycle {
 
   private ownerRequest(id: string): PendingRequest {
     const request = this.deps.pending.get(id);
-    if (!request || request.approval_mode !== "owner") throw new Error("No owner request has this ID.");
+    if (!request || request.approval_mode !== "owner") throw new OwnerDecisionError("not_found", "No owner request has this ID.");
     return request;
   }
 
@@ -513,6 +561,11 @@ export class Lifecycle {
 
   ownerShow(id: string): OwnerSummary {
     return this.ownerSummary(this.ownerRequest(id));
+  }
+
+  /** The owner requests with an approval that the owner can still withdraw: approved, not delivered, and no item waits. */
+  ownerApproved(): OwnerSummary[] {
+    return this.deps.pending.listOwnerApproved().filter((request) => this.deps.agents.get(request.agent)).map((request) => this.ownerSummary(request));
   }
 
   /**
@@ -527,7 +580,7 @@ export class Lifecycle {
 
   /** The owner's answer to a request that no connector can read: only "deny". It needs no rules, because a deny gives nothing. */
   private unreadableReview(request: PendingRequest, answer: ItemAnswer, resource: string | undefined): OwnerReview {
-    if (answer !== "deny") throw new Error("No connector can read this request. The owner can only deny it.");
+    if (answer !== "deny") throw new OwnerDecisionError("refused", "No connector can read this request. The owner can only deny it.");
     const selected = pendingItems(request, resource);
     return {
       selected,
@@ -546,24 +599,65 @@ export class Lifecycle {
    * The owner's answer, from the local queue only. One transaction: the connector reads the current rules (a deny rule defeats
    * "allow_once"), the answers are recorded (first answer wins), and one "owner_decision" entry is appended.
    */
-  ownerDecide(id: string, answer: ItemAnswer, resource?: string): { changed: number; denied: number } {
-    if (!["allow_once", "deny"].includes(answer)) throw new Error("Invalid owner decision.");
+  ownerDecide(id: string, answer: ItemAnswer, resource?: string, by?: ApprovedBy): { changed: number; denied: number } {
+    if (!["allow_once", "deny"].includes(answer)) throw new OwnerDecisionError("refused", "Invalid owner decision.");
     // Apply a due expiry first, outside the decision transaction, so its audit entry stays when the decision is refused.
     this.deps.pending.get(id);
     return this.deps.transaction(() => {
       const request = this.ownerRequest(id);
       const found = this.resolve(request);
-      const review = found ? found.connector.owner.review(request, found.op, answer, resource) : this.unreadableReview(request, answer, resource);
-      if (!this.deps.agents.get(request.agent)) throw new Error("The request's agent no longer exists.");
-      if (!review.selected.length) throw new Error("No item awaits a decision. The request can be expired or already answered.");
+      const review = found ? ownerRefusal(() => found.connector.owner.review(request, found.op, answer, resource)) : this.unreadableReview(request, answer, resource);
+      if (!this.deps.agents.get(request.agent)) throw new OwnerDecisionError("refused", "The request's agent no longer exists.");
+      if (!review.selected.length) throw new OwnerDecisionError("answered", "No item awaits a decision. The request can be expired or already answered.");
       const answers = review.answers();
       const changed = this.deps.pending.answer(id, answers);
       const { entry, result } = review.record(changed, answers);
       this.deps.audit.append({
         ts: this.now().toISOString(), agent: request.agent, tool: "owner_decision", purpose: request.purpose, task_id: request.task_id, jev: null,
         approval_path: "owner", weak: false, status: "decision_recorded", request_id: id, ...entry,
+        // Only an answer from the web page names its surface. An answer of the local command has no such field, as before.
+        ...(by ? { approved_by: { surface: by.surface, user: by.user } } : {}),
       });
       return result;
+    });
+  }
+
+  /**
+   * The owner withdraws an approval before the delivery. It can only tighten: an approved item becomes denied, as for a deny.
+   * One transaction: a guarded change of the approved items (PendingStore.withdraw) and one "owner_decision" entry with
+   * the status "approval_withdrawn". The delivery claims the same rows with the same guard, so exactly one of the two wins.
+   * It refuses, and changes nothing, when:
+   *  - the delivery already happened or started (an item is delivered, or a write claimed it);
+   *  - the request still waits for its first answer (the owner denies it instead);
+   *  - no approval remains (denied, expired, or withdrawn before).
+   * It needs no rules and no connector: a denial gives nothing. So it also works for a request that no connector can read.
+   */
+  ownerWithdraw(id: string, resource?: string, by?: ApprovedBy): { changed: number } {
+    // Apply a due expiry first, outside the transaction, so its audit entry stays when the withdrawal is refused.
+    this.deps.pending.get(id);
+    return this.deps.transaction(() => {
+      const request = this.ownerRequest(id);
+      const items = request.items.filter((item) => !resource || item.resource === resource);
+      if (!items.length) throw new OwnerDecisionError("refused", "The request has no such item.");
+      const approved = items.filter((item) => item.state === "approved_once" || item.state === "approved_always");
+      if (!approved.length) {
+        if (items.some((item) => item.state === "delivered")) throw new OwnerDecisionError("refused", WITHDRAW_TOO_LATE);
+        if (items.some((item) => item.state === "pending")) throw new OwnerDecisionError("refused", "The request is not approved. Deny it instead.");
+        throw new OwnerDecisionError("answered", "No approval remains to withdraw. The request is denied or expired already.");
+      }
+      const changed = this.deps.pending.withdraw(id, approved.map((item) => item.resource));
+      // The rows were read in this transaction, so each one changes. A row that did not change means a delivery won.
+      if (changed.length !== approved.length) throw new OwnerDecisionError("refused", WITHDRAW_TOO_LATE);
+      const source = this.resolve(request)?.connector.source;
+      this.deps.audit.append({
+        ts: this.now().toISOString(), agent: request.agent, tool: "owner_decision", question: request.question, purpose: request.purpose, task_id: request.task_id, jev: null,
+        items: changed.map((uri) => ({ resource: uri, rule: "approval withdrawn", decision: "deny" as const, approval: "deny" as const, outcome: "denied", delivered_count: 0 })),
+        approval_path: "owner", weak: false, status: "approval_withdrawn", request_id: id,
+        ...(source !== undefined ? { source } : {}),
+        ...(by ? { approved_by: { surface: by.surface, user: by.user } } : {}),
+        withdrawal: { items: changed.length },
+      });
+      return { changed: changed.length };
     });
   }
 }

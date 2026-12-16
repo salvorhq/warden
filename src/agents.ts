@@ -27,6 +27,11 @@ const toRow = ({ native_approval, ...r }: DbRow): AgentRow => ({
 });
 const ID = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 
+/** The one parser for the local token shape: "wdn_" and 43 base64url characters. */
+export function isAgentToken(token: string): boolean {
+  return /^wdn_[A-Za-z0-9_-]{43}$/.test(token);
+}
+
 export function hashToken(token: string): string {
   return createHash("sha256").update(token).digest("hex");
 }
@@ -51,9 +56,14 @@ export class AgentStore {
   }
 
   verify(token: string): AgentRow | undefined {
-    if (!/^wdn_[A-Za-z0-9_-]{43}$/.test(token)) return undefined;
+    if (!isAgentToken(token)) return undefined;
+    return this.byTokenHash(hashToken(token));
+  }
+
+  /** The agent that holds the token with this SHA-256 hash now. A rotated or removed token finds nothing. */
+  byTokenHash(hash: string): AgentRow | undefined {
     const r = statement(this.db, "SELECT id, approval_mode, native_approval, chat_approval, prompt_wait_s, created_at FROM agents WHERE token_hash = ?").get(
-      hashToken(token),
+      hash,
     ) as DbRow | undefined;
     return r ? toRow(r) : undefined;
   }

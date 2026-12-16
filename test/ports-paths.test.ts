@@ -83,7 +83,7 @@ describe("Paths port, version 1", () => {
   });
 });
 
-describe("openContext, version 1", () => {
+describe("openContext, version 2", () => {
   it("opens the local Warden the way the CLI does and closes it", async () => {
     const home = temp();
     process.env.WARDEN_HOME = home;
@@ -93,10 +93,11 @@ describe("openContext, version 1", () => {
       expect(context.paths.home).toBe(home);
       expect(context.paths.db).toBe(dbPath(loadConfig()));
       expect(context.paths.readerSocket).toBe(whatsappSocketPath(loadConfig()));
-      expect(context.admin.agents.list()).toEqual([]);
-      expect(context.admin.audit.verify().ok).toBe(true);
-      expect(context.admin.connections.enabled()).toContain("vault");
+      expect(await context.admin.agents.list()).toEqual([]);
+      expect((await context.admin.audit.verify()).ok).toBe(true);
+      expect(await context.admin.connections.enabled()).toContain("vault");
       expect(context.admin.webToken.path).toBe(join(home, "web-token"));
+      expect(Object.keys(context.admin).sort()).toEqual(["agents", "approvals", "audit", "connections", "rules", "trust", "vault", "webToken"]);
     } finally {
       context.close();
       context.close();

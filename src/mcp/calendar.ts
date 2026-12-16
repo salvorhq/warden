@@ -1,4 +1,6 @@
 import type { McpServer, RegisteredTool } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { pendingObject } from "./pending.js";
+import { shared } from "./tools.js";
 import { z } from "zod";
 import type { App } from "../app.js";
 import { calendarNotConnectedMessage, isCalendarNotConnected, type CalendarResponse } from "../calendar/flow.js";
@@ -23,7 +25,6 @@ export const eventSchema = z.object({
   meeting_link: z.string().nullable(), html_link: z.string().nullable(), recurring: z.boolean(),
   attachments: z.array(z.object({ title: z.string(), type: z.string().nullable(), url: z.string().nullable() })),
 });
-const pendingObject = z.object({ request_id: z.string(), expires_at: z.string(), items: z.array(z.string()), message: z.string() });
 
 export const calendarOutput = {
   status: z.enum(["ok", "not_available", "clarify", "resolver_unavailable"]),
@@ -70,32 +71,32 @@ export function registerCalendarTools(server: McpServer, app: App, context: (ext
   const write: RegisteredTool[] = [];
   tools.push(server.registerTool("gcal_list_calendars", {
     description: `List the owner's Google calendars: id, name, and whether the owner can add events. ${PENDING}`,
-    inputSchema: { account, purpose, task_id: taskId },
-    outputSchema: calendarOutput,
+    inputSchema: shared("gcal_list_calendars.in", () => ({ account, purpose, task_id: taskId })),
+    outputSchema: shared("calendarOutput", () => calendarOutput),
   }, async (args, extra) => reply(await app.calendar.listCalendars(await context(extra), args))));
 
   tools.push(server.registerTool("gcal_list_events", {
     description: "List the events in one Google calendar in a time range, earliest first. Recurring events show each instance. " +
       "Default range: the next 7 days. The longest range is 92 days by default. " +
       `Each event has a uri for gcal_get_event. Files on an event are Google Drive links; the same approval covers them. ${PENDING} ${UNTRUSTED}`,
-    inputSchema: {
+    inputSchema: shared("gcal_list_events.in", () => ({
       calendar, account,
       time_min: isoTime.optional().describe("Start of the range, ISO 8601 with a time zone. Default: now."),
       time_max: isoTime.optional().describe("End of the range, ISO 8601 with a time zone. Default: 7 days after time_min."),
       query: z.string().trim().min(1).max(200).optional().describe("Free text that Google matches against the event fields."),
       limit: z.number().int().min(1).max(250).default(50),
       purpose, task_id: taskId,
-    },
-    outputSchema: calendarOutput,
+    })),
+    outputSchema: shared("calendarOutput", () => calendarOutput),
   }, async (args, extra) => reply(await app.calendar.listEvents(await context(extra), args))));
 
   tools.push(server.registerTool("gcal_get_event", {
     description: `Read one Google Calendar event, with its guests and files. Use the event uri from gcal_list_events. ${PENDING} ${UNTRUSTED}`,
-    inputSchema: {
+    inputSchema: shared("gcal_get_event.in", () => ({
       event: z.string().regex(EVENT_URI, { message: "Use an event uri, such as gcal:event:<calendar>:<event>." }).describe("The event uri."),
       account, purpose, task_id: taskId,
-    },
-    outputSchema: calendarOutput,
+    })),
+    outputSchema: shared("calendarOutput", () => calendarOutput),
   }, async (args, extra) => reply(await app.calendar.getEvent(await context(extra), args))));
 
   write.push(server.registerTool("gcal_create_event", {
@@ -105,7 +106,7 @@ export function registerCalendarTools(server: McpServer, app: App, context: (ext
       "Guests get an email invitation only with send_invitations: true. An event with a guest always needs the owner's approval, also without invitations, because guests see it in their calendars. Files must be Google Drive links. " +
       "If a call fails after the approval, call check_request with the same request id. A repeat of the same event in the same calendar finds the first event; Warden never adds it twice. " +
       `${PENDING}`,
-    inputSchema: {
+    inputSchema: shared("gcal_create_event.in", () => ({
       calendar, account,
       title: z.string().trim().min(1).max(300),
       start: z.string().trim().min(1).max(40).describe("ISO 8601 with a time zone, or YYYY-MM-DD for an all-day event."),
@@ -121,8 +122,8 @@ export function registerCalendarTools(server: McpServer, app: App, context: (ext
         mime_type: z.string().trim().min(1).max(100).optional(),
       })).max(10).optional(),
       purpose, task_id: taskId,
-    },
-    outputSchema: calendarOutput,
+    })),
+    outputSchema: shared("calendarOutput", () => calendarOutput),
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
   }, async (args, extra) => reply(await app.calendar.createEvent(await context(extra), args))));
   return { read: tools, write };

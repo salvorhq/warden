@@ -60,6 +60,9 @@ import { LocalCredentialStore, type CredentialStore } from "./ports/credentials.
 import { localPorts } from "./ports/local.js";
 import type { Logger } from "./ports/logger.js";
 import type { Paths } from "./ports/paths.js";
+import { capabilitiesOf, SELF_HOSTED, type RuntimeProfile } from "./ports/profile.js";
+import { noApprovalNotifier, webApprovalNotifier } from "./ports/approval-notify.js";
+import { hostedWording, selfHostedWording } from "./approvals/wording.js";
 import type { SecretStore } from "./ports/secrets.js";
 import { RuleStore } from "./rules.js";
 import type { Resolver } from "./types.js";
@@ -134,6 +137,8 @@ export interface App {
   credentials: CredentialStore;
   /** The extractor and transcription slots of this context. Another context has its own. */
   extract: { text: ExtractSlots; voice: TranscribeSlots };
+  /** Self-hosted (the default) or hosted. The transports and the tool list read it. */
+  profile: RuntimeProfile;
   close(): void;
 }
 
@@ -170,7 +175,7 @@ export interface AppOptions {
   /** Tests point the start-up cleanup of old transcription folders at a temporary folder. Default: os.tmpdir(). */
   transcribeTmpRoot?: string;
   /** The ports that the caller already has. buildApp makes a local port for each one that is absent. */
-  ports?: Partial<Pick<TenantPorts, "paths" | "secrets" | "logger">>;
+  ports?: Partial<Pick<TenantPorts, "paths" | "secrets" | "logger" | "profile">>;
 }
 
 /**
@@ -187,6 +192,8 @@ export interface TenantPorts {
   secrets: SecretStore;
   clock: Clock;
   logger: Logger;
+  /** Default: self-hosted. */
+  profile?: RuntimeProfile;
 }
 
 /**
@@ -195,13 +202,16 @@ export interface TenantPorts {
  */
 export function buildApp(config: Config, db: Database.Database, resolver: Resolver, now?: () => Date, options: AppOptions = {}): App {
   const local = localPorts({ paths: options.ports?.paths ?? pathsFor(config), logger: options.ports?.logger });
-  return createTenantContext({ config, db, resolver, paths: local.paths, secrets: options.ports?.secrets ?? local.secrets, clock: clockFrom(now), logger: local.logger }, options);
+  return createTenantContext({ config, db, resolver, paths: local.paths, secrets: options.ports?.secrets ?? local.secrets, clock: clockFrom(now), logger: local.logger,
+    profile: options.ports?.profile ?? local.profile }, options);
 }
 
 export function createTenantContext(ports: TenantPorts, options: AppOptions = {}): App {
   const { config, db, resolver, paths, clock, logger } = ports;
   // One clock for every store. `now` is a Date clock and `ms` is the same instant in milliseconds.
   const { now, ms } = clock;
+  const profile = ports.profile ?? SELF_HOSTED;
+  const can = capabilitiesOf(profile);
   const vault = new VaultSource(db);
   vault.seed(buildCatalog(config.subject.name));
   const agents = new AgentStore(db);
@@ -213,7 +223,10 @@ export function createTenantContext(ports: TenantPorts, options: AppOptions = {}
   const executions = new WriteExecutionStore(db, now, audit);
   const transaction = <T>(run: () => T): T => db.transaction(run).immediate();
   // One lifecycle for every connector: approvals, the purpose check, the audit log and the write protocol.
-  const lifecycle = new Lifecycle({ pending, executions, audit, resolver, agents, approvalTtlHours: config.approval_ttl_hours, now, transaction });
+  const lifecycle = new Lifecycle({ pending, executions, audit, resolver, agents, approvalTtlHours: config.approval_ttl_hours, now, transaction,
+    // The self-hosted text names the local command. The link to the approval page is off unless web.approval_origin is set.
+    wording: can.localCommands ? selfHostedWording : hostedWording,
+    notifier: config.web.approval_origin ? webApprovalNotifier(config.web.approval_origin) : noApprovalNotifier });
   const labels = new LabelStore(db);
   const messageSource = options.messageSource ?? new WhatsAppSource(socketTransport(paths.readerSocket));
   const messagePolicy = new MessagePolicy(rules, labels, config.thresholds.purpose_fit_min);
@@ -290,7 +303,8 @@ export function createTenantContext(ports: TenantPorts, options: AppOptions = {}
     const state = !options.notionSource && !credentials?.fingerprint ? "not_checked" : notionMcp?.blocked || review?.changed.length ? "blocked" : "ok";
     return { state, workspace: credentials?.workspace?.name ?? null, tools: notionSource.tools().size, hidden: review?.hidden ?? [], changed: review?.changed ?? [], reviewedAt: review?.at ?? null };
   };
-  const whatsappEnabled = options.whatsappEnabled ?? (() => options.messageSource !== undefined || existsSync(paths.readerSocket));
+  // The WhatsApp reader runs on the owner's Mac. The hosted profile has none.
+  const whatsappEnabled = !can.whatsapp ? () => false : options.whatsappEnabled ?? (() => options.messageSource !== undefined || existsSync(paths.readerSocket));
   const whatsappSetUp = options.whatsappSetUp ?? (() => whatsappEnabled() || existsSync(paths.readerBinary));
   const messages = new MessageRouter({ whatsapp: whatsappMessages, email: emailMessages,
     whatsappEnabled, emailEnabled: () => emailSource.available() });
@@ -371,7 +385,7 @@ export function createTenantContext(ports: TenantPorts, options: AppOptions = {}
     notionTools: () => notionSource.tools(),
     notionTargets: () => notionTargets(rules, notionSource),
     googleTokens: tokens, calendarPolicy, calendar, drivePolicy, drive,
-    trust, paths, credentials, extract,
+    trust, paths, credentials, extract, profile,
     close: () => { toolSet.close(); credentials.close(); if (db.open) db.close(); },
   };
 }

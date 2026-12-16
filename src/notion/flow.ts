@@ -151,7 +151,7 @@ export class NotionFlow {
       return this.commit(handle, await this.settle(handle, op, undefined, {}, input.purpose));
     }, failure: (handle, error) => {
       // A caller that is gone gets the error. No answer goes to it.
-      if (ctx.signal?.aborted) throw error;
+      if (ctx.signal?.aborted) throw this.gone(handle, error);
       return this.commit(handle, this.failure(handle, error));
     }, unavailable: () => this.reply({}) });
   }
@@ -189,7 +189,7 @@ export class NotionFlow {
       const response = await this.settle(handle, op, request, answers, request.purpose, !isChat);
       return { ...this.commit(handle, response), items: [] as [] };
     }, failure: (handle, error) => {
-      if (ctx.signal?.aborted) throw error;
+      if (ctx.signal?.aborted) throw this.gone(handle, error);
       return done(handle, this.failure(handle, error));
     }, unavailable: () => ({ ...this.reply({}), items: [] as [] }) });
   }
@@ -246,6 +246,16 @@ export class NotionFlow {
     // The lifecycle gives the approval back only for failed_before_send: a 429 or a blocked tool never reached Notion's write.
     return handle.result(() => handle.commit(() => undefined, () => { entry.status = response.status; return response; }),
       () => this.reply({ message: WRITE_UNRECORDED_MESSAGE }));
+  }
+
+  /**
+   * The caller is gone. It gets the error and no answer. A write that failed after its intent still gets its result entry first:
+   * the lifecycle set the outcome, and an aborted call is outcome_unknown (the claim stays, and a retry is refused until the
+   * owner reconciles it). When that entry cannot be written, the claim and the open command stay: still no success, and no retry.
+   */
+  private gone(handle: Call, error: unknown): unknown {
+    if (error instanceof WriteFailure && !handle.settled) this.writeFailure(handle, error);
+    return error;
   }
 
   /** counts and hashes only. Never a query, a title or text. */

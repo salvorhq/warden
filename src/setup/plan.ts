@@ -52,6 +52,11 @@ export function nodeSuitable(version: string): boolean {
   return nodeMajor(version) >= MIN_NODE_MAJOR;
 }
 
+/**
+ * The step names for --skip. The redesigned setup shows five numbered steps ([1/5] to [5/5]) across install.sh and
+ * setup. The names stay as before, so scripts that pass --skip keep working. "connect" skips the optional sources at the
+ * end. "dashboard" keeps the dashboard service as it is.
+ */
 export const STEPS = [
   { id: "node", title: "Node.js" },
   { id: "home", title: "Data location" },
@@ -74,18 +79,6 @@ export function parseSkip(values: readonly string[]): Set<StepId> {
   return out;
 }
 
-export type Choice = "do" | "skip" | "quit";
-
-/** The answer to "do, skip or quit". An empty answer takes the default. Anything else unknown gives null. */
-export function parseChoice(answer: string, fallback: Choice): Choice | null {
-  const a = answer.trim().toLowerCase();
-  if (!a) return fallback;
-  if (["d", "do", "y", "yes"].includes(a)) return "do";
-  if (["s", "skip", "n", "no"].includes(a)) return "skip";
-  if (["q", "quit", "exit"].includes(a)) return "quit";
-  return null;
-}
-
 /** A yes or no answer. An empty answer takes the default. Anything else unknown gives null. */
 export function parseYesNo(answer: string, fallback: boolean): boolean | null {
   const a = answer.trim().toLowerCase();
@@ -95,15 +88,15 @@ export function parseYesNo(answer: string, fallback: boolean): boolean | null {
   return null;
 }
 
-/** A step that is already complete defaults to skip. A step with work left defaults to do. */
-export function defaultChoice(complete: boolean): Choice {
-  return complete ? "skip" : "do";
-}
-
 /** The options that select the older scripted setup. Each of them existed before the interactive flow. */
 export const SCRIPTED_FLAGS = [
   "name", "agent", "api-key-file", "funnel-port", "no-install", "no-service", "no-prompt", "replace-command",
   "owner-approval", "bin-dir", "client-rules", "port", "alias", "no-tailscale",
+] as const;
+
+/** The options of the redesigned setup. Each of them selects the interactive flow, as --skip does. */
+export const INTERACTIVE_FLAGS = [
+  "use-shell-key", "connect", "google-address", "linger", "no-linger", "dashboard", "no-dashboard", "after-install",
 ] as const;
 
 export interface ModeInput {
@@ -113,12 +106,13 @@ export interface ModeInput {
 }
 
 /**
- * Choose the setup mode. --interactive, --defaults or --skip always selects the interactive flow. --no-interactive and any
+ * Choose the setup mode. --interactive, --defaults, --skip or a flag of the redesigned setup selects the interactive flow. --no-interactive and any
  * scripted flag keep the older flow, so scripts that call setup today behave as before. With no flags, a terminal
  * gets the interactive flow and anything else gets the older flow.
  */
 export function setupMode({ flags, stdinTty, stdoutTty }: ModeInput): "interactive" | "scripted" {
   if (flags.interactive || flags.defaults || (Array.isArray(flags.skip) && flags.skip.length)) return "interactive";
+  if (INTERACTIVE_FLAGS.some((f) => flags[f] !== undefined)) return "interactive";
   if (flags["no-interactive"]) return "scripted";
   if (SCRIPTED_FLAGS.some((f) => flags[f] !== undefined)) return "scripted";
   return stdinTty && stdoutTty ? "interactive" : "scripted";
@@ -185,3 +179,113 @@ export function judgeHome(f: HomeFacts): HomeVerdict {
 export function shellExportLine(home: string): string {
   return `export WARDEN_HOME="${home.replace(/(["\\$`])/g, "\\$1")}"`;
 }
+
+/** The number of progress steps across install.sh and setup: Node.js, the package, the data folder, the service, the token. */
+export const PROGRESS_TOTAL = 5;
+
+/** "[3/5] Setting up your data folder..." */
+export function progress(step: number, text: string): string {
+  return `[${step}/${PROGRESS_TOTAL}] ${text}...`;
+}
+
+/**
+ * The OpenRouter API key for the screen: never more than the last 4 characters. A key shorter than 5 characters
+ * shows no characters at all.
+ */
+export function maskKey(key: string): string {
+  const k = key.trim();
+  return k.length < 5 ? "****" : `****${k.slice(-4)}`;
+}
+
+/** The full name from a passwd line (name:pw:uid:gid:gecos:home:shell). The gecos field can hold more parts after commas. */
+export function gecosName(passwdLine: string): string {
+  const gecos = passwdLine.split(":")[4] ?? "";
+  return gecos.split(",")[0]!.trim();
+}
+
+/**
+ * The default owner name: the full name of the account (macOS: "id -F", Linux: the gecos field), or else the user name.
+ * The caller reads the system facts. An empty fact counts as missing.
+ */
+export function ownerNameDefault(facts: { fullName?: string | null; username: string }): string {
+  const full = facts.fullName?.trim();
+  return full ? full : facts.username.trim();
+}
+
+/** Where the OpenRouter API key comes from, or why there is none. */
+export type KeyPlan =
+  | { kind: "saved" }
+  | { kind: "file"; path: string }
+  /** The shell has OPENROUTER_API_KEY. Setup shows it masked and asks before it saves it. */
+  | { kind: "shell"; masked: string }
+  | { kind: "ask" };
+
+export function keyPlan(facts: { saved: boolean; file?: string; shellKey?: string }): KeyPlan {
+  if (facts.saved) return { kind: "saved" };
+  if (facts.file) return { kind: "file", path: facts.file };
+  if (facts.shellKey?.trim()) return { kind: "shell", masked: maskKey(facts.shellKey) };
+  return { kind: "ask" };
+}
+
+export type ServiceAction =
+  /** Write the service file and start it. */
+  | "install-and-start"
+  /** Write the service file. Do not start it (launchd: no bootstrap; systemd: no enable, no start). */
+  | "install-only"
+  /** Nothing to do: it runs, or it waits for the API key. */
+  | "none"
+  /** Another install owns the label. */
+  | "refuse";
+
+/**
+ * The decision for one background service. The server needs the OpenRouter API key, so without a key it is installed
+ * but not started. A service that is already ours and running stays as it is.
+ */
+export function serviceAction(s: { owner: "free" | "ours" | "other"; running: boolean; needsKey: boolean; hasKey: boolean }): ServiceAction {
+  if (s.owner === "other") return "refuse";
+  const mayStart = !s.needsKey || s.hasKey;
+  if (s.owner === "ours") {
+    if (s.running) return "none";
+    return mayStart ? "install-and-start" : "none";
+  }
+  return mayStart ? "install-and-start" : "install-only";
+}
+
+/** The optional sources at the end of setup. WhatsApp is macOS only. */
+export interface Source { id: "google" | "granola" | "notion" | "whatsapp"; label: string }
+
+export function sourceList(os: OsKind, readerBuilt: boolean): Source[] {
+  const list: Source[] = [{ id: "google", label: "Google" }, { id: "granola", label: "Granola" }, { id: "notion", label: "Notion" }];
+  if (os === "macos") list.push({ id: "whatsapp", label: readerBuilt ? "WhatsApp" : "WhatsApp (builds a reader, needs Rust, takes a few minutes)" });
+  return list;
+}
+
+/**
+ * The answer to "Which ones?": numbers or names, split on spaces or commas. Empty means none. An unknown entry gives null,
+ * so setup can ask again. Duplicates count once, in list order.
+ */
+export function parseSourcePicks(answer: string, list: readonly Source[]): Source[] | null {
+  const words = answer.toLowerCase().split(/[\s,]+/).filter(Boolean);
+  const picked = new Set<Source["id"]>();
+  for (const word of words) {
+    const byNumber = /^\d+$/.test(word) ? list[Number(word) - 1] : undefined;
+    const source = byNumber ?? list.find((s) => s.id === word);
+    if (!source) return null;
+    picked.add(source.id);
+  }
+  return list.filter((s) => picked.has(s.id));
+}
+
+/** The header above the grouped questions. */
+export function questionsHeader(count: number): string {
+  const words = ["One quick question:", "Two quick questions:", "Three quick questions:", "Four quick questions:"];
+  return words[count - 1] ?? "A few quick questions:";
+}
+
+/** The Account ID for a Google address, as the old prompt suggested it. */
+export function googleAccountId(address: string): string {
+  return (address.split("@")[0] ?? "").toLowerCase().replace(/[^a-z0-9-]/g, "-").slice(0, 32);
+}
+
+/** The note about Linux in the installer output and the docs. */
+export const LINUX_NOTE = "Warden on Linux is new. Please report problems at https://github.com/salvorhq/warden/issues.";

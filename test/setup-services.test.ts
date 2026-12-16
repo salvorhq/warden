@@ -1,8 +1,15 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
-import { launchdOwnership, launchdPlist, systemdOwnership, systemdQuote, systemdUnit, systemdUnitPath, type ServiceSpec } from "../src/setup/services.js";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+// Record each command that services.ts runs. The commands still run (plutil), except that launchctl must not.
+const calls = vi.hoisted(() => [] as string[]);
+vi.mock("node:child_process", async (importOriginal) => {
+  const real = await importOriginal<typeof import("node:child_process")>();
+  return { ...real, spawnSync: ((cmd: string, ...rest: unknown[]) => { calls.push(cmd); return (real.spawnSync as (...a: unknown[]) => unknown)(cmd, ...rest); }) as typeof real.spawnSync };
+});
+import { installLaunchdService, launchdOwnership, launchdPlistPath, launchdPlist, systemdOwnership, systemdQuote, systemdUnit, systemdUnitPath, type ServiceSpec } from "../src/setup/services.js";
 
 const spec: ServiceSpec = {
   label: "test.warden-a.server", args: ["/opt/homebrew/opt/node@24/bin/node", "/pkg dir/dist/cli.js", "serve"],
@@ -55,5 +62,22 @@ describe("launchd agents", () => {
     writeFileSync(join(home, "Library", "LaunchAgents", spec.label + ".plist"), launchdPlist(spec, "/l"));
     expect(launchdOwnership(spec.label, spec.home, home)).toBe("ours");
     expect(launchdOwnership(spec.label, "/other/home", home)).toBe("other");
+  });
+});
+
+describe("a server that waits for the API key", () => {
+  it.runIf(process.platform === "darwin")("writes the launchd plist and does not load it", async () => {
+    calls.length = 0;
+    const home = temp();
+    const label = "test.warden-wait.server";
+    try {
+      await installLaunchdService({ ...spec, label, home }, { start: false, quiet: true });
+      const path = launchdPlistPath(label);
+      expect(path.startsWith(homedir())).toBe(true);
+      expect(existsSync(path)).toBe(true);
+      expect(readFileSync(path, "utf8")).toContain(`<key>Label</key><string>${label}</string>`);
+      expect(calls).not.toContain("launchctl");
+      expect(calls).toContain("plutil");
+    } finally { rmSync(launchdPlistPath(label), { force: true }); }
   });
 });

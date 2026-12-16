@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { defaultChoice, detectOs, isPackagedInstall, nodeMajor, nodeSuitable, parseChoice, parseOsRelease, parseSkip, parseYesNo, setupMode } from "../src/setup/plan.js";
+import { detectOs, gecosName, googleAccountId, isPackagedInstall, keyPlan, LINUX_NOTE, maskKey, nodeMajor, nodeSuitable, ownerNameDefault, parseOsRelease, parseSkip,
+  parseSourcePicks, parseYesNo, progress, questionsHeader, serviceAction, setupMode, sourceList } from "../src/setup/plan.js";
 
 describe("OS and distro detection", () => {
   it("reads macOS from the platform", () => {
@@ -48,17 +49,6 @@ describe("setup steps", () => {
     expect(() => parseSkip(["webapp"])).toThrow(/Unknown setup step "webapp"/);
     expect(() => parseSkip(["7"])).toThrow(/Unknown setup step/);
   });
-  it("defaults to skip for a complete step and to do for an open step", () => {
-    expect(defaultChoice(true)).toBe("skip");
-    expect(defaultChoice(false)).toBe("do");
-  });
-  it("parses do, skip and quit answers", () => {
-    expect(parseChoice("", "skip")).toBe("skip");
-    expect(parseChoice("D", "skip")).toBe("do");
-    expect(parseChoice(" skip ", "do")).toBe("skip");
-    expect(parseChoice("q", "do")).toBe("quit");
-    expect(parseChoice("maybe", "do")).toBeNull();
-  });
   it("parses yes and no answers", () => {
     expect(parseYesNo("", false)).toBe(false);
     expect(parseYesNo("Y", false)).toBe(true);
@@ -81,6 +71,12 @@ describe("setup mode", () => {
     }
     expect(setupMode({ flags: { "no-interactive": true }, ...tty })).toBe("scripted");
   });
+  it("is interactive with a flag of the redesigned setup, also without a terminal", () => {
+    const pipe = { stdinTty: false, stdoutTty: false };
+    for (const flag of ["use-shell-key", "connect", "google-address", "linger", "no-linger", "dashboard", "no-dashboard", "after-install"]) {
+      expect(setupMode({ flags: { [flag]: true }, ...pipe })).toBe("interactive");
+    }
+  });
   it("is interactive with --interactive, --defaults or --skip, also without a terminal", () => {
     const pipe = { stdinTty: false, stdoutTty: false };
     expect(setupMode({ flags: { interactive: true, name: "Ann" }, ...pipe })).toBe("interactive");
@@ -92,5 +88,116 @@ describe("setup mode", () => {
     expect(isPackagedInstall({ src: false, distCli: true })).toBe(true);
     expect(isPackagedInstall({ src: true, distCli: true })).toBe(false);
     expect(isPackagedInstall({ src: false, distCli: false })).toBe(false);
+  });
+});
+
+describe("progress lines", () => {
+  it("numbers the steps out of 5", () => {
+    expect(progress(3, "Setting up your data folder")).toBe("[3/5] Setting up your data folder...");
+  });
+  it("names the number of grouped questions", () => {
+    expect(questionsHeader(1)).toBe("One quick question:");
+    expect(questionsHeader(2)).toBe("Two quick questions:");
+    expect(questionsHeader(3)).toBe("Three quick questions:");
+    expect(questionsHeader(9)).toBe("A few quick questions:");
+  });
+  it("has the Linux note with the issues address", () => {
+    expect(LINUX_NOTE).toBe("Warden on Linux is new. Please report problems at https://github.com/salvorhq/warden/issues.");
+  });
+});
+
+describe("maskKey", () => {
+  it("shows at most the last 4 characters", () => {
+    expect(maskKey("sk-or-v1-0123456789abcd")).toBe("****abcd");
+    expect(maskKey("12345")).toBe("****2345");
+  });
+  it("shows no characters for a key shorter than 5 characters", () => {
+    expect(maskKey("1234")).toBe("****");
+    expect(maskKey("a")).toBe("****");
+    expect(maskKey("")).toBe("****");
+  });
+  it("trims spaces before it masks", () => {
+    expect(maskKey("  sk-abcdef  ")).toBe("****cdef");
+  });
+});
+
+describe("owner name default", () => {
+  it("reads the full name from the gecos field", () => {
+    expect(gecosName("ann:x:1000:1000:Ann Example,Room 1,555:/home/ann:/bin/bash")).toBe("Ann Example");
+    expect(gecosName("ann:x:1000:1000::/home/ann:/bin/bash")).toBe("");
+    expect(gecosName("")).toBe("");
+  });
+  it("uses the full name of the account", () => {
+    expect(ownerNameDefault({ fullName: "Ann Example", username: "ann" })).toBe("Ann Example");
+  });
+  it("falls back to the user name", () => {
+    expect(ownerNameDefault({ fullName: null, username: "ann" })).toBe("ann");
+    expect(ownerNameDefault({ fullName: "  ", username: "ann" })).toBe("ann");
+    expect(ownerNameDefault({ username: "ann" })).toBe("ann");
+  });
+});
+
+describe("the API key plan", () => {
+  it("keeps a saved key and asks nothing", () => {
+    expect(keyPlan({ saved: true, file: "/k", shellKey: "sk-abcdef" })).toEqual({ kind: "saved" });
+  });
+  it("prefers --api-key-file over the shell", () => {
+    expect(keyPlan({ saved: false, file: "/k", shellKey: "sk-abcdef" })).toEqual({ kind: "file", path: "/k" });
+  });
+  it("offers the shell key masked, and never the whole key", () => {
+    const plan = keyPlan({ saved: false, shellKey: "sk-or-secret-wxyz" });
+    expect(plan).toEqual({ kind: "shell", masked: "****wxyz" });
+    expect(JSON.stringify(plan)).not.toContain("secret");
+  });
+  it("asks when there is no key", () => {
+    expect(keyPlan({ saved: false })).toEqual({ kind: "ask" });
+    expect(keyPlan({ saved: false, shellKey: "  " })).toEqual({ kind: "ask" });
+  });
+});
+
+describe("the service start decision", () => {
+  const base = { owner: "free" as const, running: false, needsKey: true, hasKey: false };
+  it("installs the server without a start when the API key is missing", () => {
+    expect(serviceAction(base)).toBe("install-only");
+  });
+  it("installs and starts the server when the key exists", () => {
+    expect(serviceAction({ ...base, hasKey: true })).toBe("install-and-start");
+  });
+  it("starts the dashboard without a key", () => {
+    expect(serviceAction({ ...base, needsKey: false })).toBe("install-and-start");
+  });
+  it("leaves a running service of this install alone", () => {
+    expect(serviceAction({ ...base, owner: "ours", running: true, hasKey: true })).toBe("none");
+  });
+  it("starts an installed server once the key exists, and waits without it", () => {
+    expect(serviceAction({ ...base, owner: "ours", hasKey: true })).toBe("install-and-start");
+    expect(serviceAction({ ...base, owner: "ours" })).toBe("none");
+  });
+  it("refuses a service of another install", () => {
+    expect(serviceAction({ ...base, owner: "other", hasKey: true })).toBe("refuse");
+  });
+});
+
+describe("the optional sources", () => {
+  const mac = sourceList("macos", false);
+  it("lists WhatsApp on macOS only", () => {
+    expect(mac.map((s) => s.id)).toEqual(["google", "granola", "notion", "whatsapp"]);
+    expect(mac[3]!.label).toContain("needs Rust");
+    expect(sourceList("macos", true)[3]!.label).toBe("WhatsApp");
+    expect(sourceList("linux", false).map((s) => s.id)).toEqual(["google", "granola", "notion"]);
+  });
+  it("reads numbers and names, with spaces or commas", () => {
+    expect(parseSourcePicks("1 3", mac)!.map((s) => s.id)).toEqual(["google", "notion"]);
+    expect(parseSourcePicks("notion,google", mac)!.map((s) => s.id)).toEqual(["google", "notion"]);
+    expect(parseSourcePicks("2 2", mac)!.map((s) => s.id)).toEqual(["granola"]);
+    expect(parseSourcePicks("", mac)).toEqual([]);
+  });
+  it("refuses an unknown pick", () => {
+    expect(parseSourcePicks("5", mac)).toBeNull();
+    expect(parseSourcePicks("4", sourceList("linux", false))).toBeNull();
+    expect(parseSourcePicks("slack", mac)).toBeNull();
+  });
+  it("derives the Google account ID from the address", () => {
+    expect(googleAccountId("Ann.Example@example.com")).toBe("ann-example");
   });
 });

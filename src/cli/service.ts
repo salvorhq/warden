@@ -1,6 +1,6 @@
 /** warden service: the background services (launchd on macOS), the foreground server and the reboot check. */
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { buildApp } from "../app.js";
 import { loadConfig, loadEnv, type Config } from "../config.js";
@@ -52,6 +52,10 @@ async function launchd(cmd: "start" | "stop" | "restart" | "status", rest: strin
   for (const label of cmd === "stop" ? labels.toReversed() : labels) {
     const path = launchdPlistPath(label);
     if (!existsSync(path)) { if (label === serverLabel) { io.err("Run warden setup first."); failed = true; } continue; }
+    // setup writes the server plist with RunAtLoad false while it waits for the API key. Starting it turns that back on.
+    if (cmd !== "status" && cmd !== "stop" && readFileSync(path, "utf8").includes("<key>RunAtLoad</key><false/>")) {
+      writeFileSync(path, readFileSync(path, "utf8").replace("<key>RunAtLoad</key><false/>", "<key>RunAtLoad</key><true/>"), { mode: 0o600 });
+    }
     const current = spawnSync("launchctl", ["print", `${domain}/${label}`], { encoding: "utf8" });
     if (cmd === "status") {
       const state = current.stdout?.match(/state = ([^\n]+)/)?.[1] ?? "not loaded";
@@ -65,6 +69,10 @@ async function launchd(cmd: "start" | "stop" | "restart" | "status", rest: strin
     }
     if (cmd === "stop" || cmd === "restart") {
       if (current.status === 0) execFileSync("launchctl", ["bootout", `${domain}/${label}`]);
+    }
+    // A job that login loaded with RunAtLoad false is loaded but not running. Start it in place.
+    if (cmd === "start" && current.status === 0 && !/state = running/.test(current.stdout ?? "")) {
+      if (spawnSync("launchctl", ["kickstart", `${domain}/${label}`], { stdio: "ignore" }).status === 0) continue;
     }
     if (cmd !== "stop" && (cmd === "restart" || current.status !== 0)) {
       let loaded = false;

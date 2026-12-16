@@ -1,31 +1,37 @@
 #!/usr/bin/env bash
-# Warden installer (prototype).
+# Warden installer.
 #
 #   curl -fsSL https://salvorsecurity.com/install.sh | bash
 #   curl -fsSL https://salvorsecurity.com/install.sh | bash -s -- --yes --no-setup
 #
 # What it does:
-#   1. Checks the OS (macOS or Linux).
-#   2. Finds a Node.js 24 or later, or offers to install one.
-#   3. Runs "npm install -g @salvorhq/warden".
-#   4. Starts "warden setup", which asks for each step.
+#   1. Checks the OS (macOS or Linux) and shows what will happen. It asks one question: Start?
+#   2. [1/5] Finds a Node.js 24 or later, or offers to install one.
+#   3. [2/5] Runs "npm install -g @salvorhq/warden". The npm output goes to a log file.
+#   4. Starts "warden setup", which does steps 3 to 5: the data folder, the background service and the agent token.
 #
 # It never uses sudo on macOS. On Linux it asks before it runs sudo.
 # It never installs Homebrew. Run with --help for the options.
 #
-# The Linux path is UNTESTED. It is a prototype for Arch (and Arch based distros such as Omarchy) and a
-# set of instructions for other distros.
+# Warden on Linux is new. Please report problems at https://github.com/salvorhq/warden/issues.
+# The Linux path is for Arch (and Arch based distros such as Omarchy), with instructions for other distros.
 
 set -euo pipefail
 
 WARDEN_PACKAGE="${WARDEN_INSTALL_PACKAGE:-@salvorhq/warden}"
 MIN_NODE=24
 
-NODE_CHOICE=""     # 24 | latest | current, empty: ask
+NODE_CHOICE=""     # 24 | latest | current, empty: keep a suitable Node, else 24
 ASSUME_YES=0
 RUN_SETUP=1
 DRY_RUN=0
 PREFIX="${npm_config_prefix:-}"
+SETUP_ARGS=()      # flags for "warden setup"
+HOME_ARG=""        # --home DIR
+AGENT_ARG=""       # --agent ID
+SKIP_SERVICES=0
+NO_DASHBOARD=0
+LINUX_NOTE="Warden on Linux is new. Please report problems at https://github.com/salvorhq/warden/issues."
 
 say() { printf '%s\n' "$*"; }
 warn() { printf 'warning: %s\n' "$*" >&2; }
@@ -35,18 +41,37 @@ usage() {
   cat <<'EOF'
 Usage: install.sh [options]
 
-  --node 24|latest|current  Node.js to use (macOS). 24 is the recommended version.
-                            latest is the newest Homebrew "node". current keeps the
-                            Node that is already installed when it is 24 or later.
-  --yes                     Do not ask. Take the default for every question.
+The installer shows what it will do and asks one question: Start? Press Enter to accept
+the answer in [brackets]. Each step below can also come from a flag.
+
+Install:
+  --node 24|latest|current  Node.js to use (macOS). Default: keep a Node 24 or later that is
+                            already installed, else Node 24 from Homebrew. latest is the newest
+                            Homebrew "node". current keeps the installed Node (24 or later).
+  --prefix DIR              Install into this npm prefix (DIR/bin/warden).
+  --yes                     Do not ask. Take the default for every question (also in setup).
   --no-setup                Stop after the install. Run "warden setup" later.
   --dry-run                 Show what the installer would do. Change nothing.
-  --prefix DIR              Install into this npm prefix (DIR/bin/warden).
   -h, --help                Show this text.
+
+Setup (passed to "warden setup"):
+  --home DIR                Data folder (default: WARDEN_HOME or ~/.config/warden).
+  --name NAME               Owner name (default: the full name of your account).
+  --api-key-file FILE       Read the OpenRouter API key from FILE.
+  --use-shell-key           Save OPENROUTER_API_KEY from the shell without the question.
+  --agent ID                First agent (default: claude-code).
+  --connect LIST            Connect sources at the end without the question: google, granola,
+                            notion, whatsapp (macOS). Separate them with commas.
+  --google-address ADDRESS  The Google address for --connect google.
+  --linger, --no-linger     Linux: keep Warden running after you log out (default: ask, yes).
+  --dashboard               Run the dashboard as a service, also in an existing config.
+  --no-dashboard            A new config without the dashboard service.
+  --skip STEP               Skip a part of setup: services, agent, connect, dashboard (commas or repeat).
 
 Environment:
   WARDEN_INSTALL_PACKAGE    Install this package or tarball instead of @salvorhq/warden.
   npm_config_prefix         The npm prefix, the same as --prefix.
+  WARDEN_HOME               The data folder, the same as --home.
 EOF
 }
 
@@ -151,15 +176,28 @@ fi
 
 # --- the install ---
 
+# value FLAG ARGC: dies when a flag that needs a value has none.
+need_value() { [ "$2" -ge 2 ] || die "$1 needs a value."; }
+
 while [ $# -gt 0 ]; do
   case "$1" in
-    --node) [ $# -ge 2 ] || die "--node needs a value: 24, latest or current."; NODE_CHOICE="$2"; shift 2 ;;
+    --node) need_value "$1" $#; NODE_CHOICE="$2"; shift 2 ;;
     --node=*) NODE_CHOICE="${1#--node=}"; shift ;;
     --yes|-y) ASSUME_YES=1; shift ;;
     --no-setup) RUN_SETUP=0; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
-    --prefix) [ $# -ge 2 ] || die "--prefix needs a folder."; PREFIX="$2"; shift 2 ;;
+    --prefix) need_value "$1" $#; PREFIX="$2"; shift 2 ;;
     --prefix=*) PREFIX="${1#--prefix=}"; shift ;;
+    --home) need_value "$1" $#; HOME_ARG="$2"; SETUP_ARGS+=(--home "$2"); shift 2 ;;
+    --agent) need_value "$1" $#; AGENT_ARG="$2"; SETUP_ARGS+=(--agent "$2"); shift 2 ;;
+    --skip)
+      need_value "$1" $#
+      case ",$2," in *,services,*|*,3,*) SKIP_SERVICES=1 ;; esac
+      SETUP_ARGS+=(--skip "$2"); shift 2 ;;
+    --name|--api-key-file|--connect|--google-address)
+      need_value "$1" $#; SETUP_ARGS+=("$1" "$2"); shift 2 ;;
+    --use-shell-key|--linger|--no-linger|--dashboard) SETUP_ARGS+=("$1"); shift ;;
+    --no-dashboard) NO_DASHBOARD=1; SETUP_ARGS+=("$1"); shift ;;
     -h|--help) usage; exit 0 ;;
     *) die "Unknown option: $1. Run with --help." ;;
   esac
@@ -205,7 +243,7 @@ confirm() {
 # run COMMAND...: runs it, or only prints it with --dry-run.
 run() {
   if [ "$DRY_RUN" = 1 ]; then
-    say "[dry-run] $*"
+    say "      [dry-run] $*"
   else
     "$@"
   fi
@@ -230,37 +268,36 @@ find_node() {
   return 0
 }
 
+# "~/x" for a path in the home folder.
+tilde() {
+  case "$1" in
+    "$HOME") printf '~' ;;
+    "$HOME"/*) printf '~%s' "${1#"$HOME"}" ;;
+    *) printf '%s' "$1" ;;
+  esac
+}
+
 OS="$(detect_os "$(uname -s)")"
 say "Warden installer"
-[ "$DRY_RUN" = 1 ] && say "Dry run: nothing is installed or changed."
+say ""
+[ "$DRY_RUN" = 1 ] && say "Dry run: nothing is installed or changed." && say ""
 
-NODE_BIN=""
+# --- look before asking: find Node and decide what step 1 does. Nothing changes here. ---
+
+NODE_BIN=""        # the folder of the Node that Warden uses
+NODE_PLAN=""       # keep | brew | pacman
+NODE_FORMULA=""
+FOUND="$(find_node)"
+FOUND_VERSION=""
+[ -n "$FOUND" ] && FOUND_VERSION="$(version_of "$FOUND")"
+MACHINE="this computer"
 case "$OS" in
   macos)
-    FOUND="$(find_node)"
-    FOUND_VERSION=""
-    [ -n "$FOUND" ] && FOUND_VERSION="$(version_of "$FOUND")"
-    PATH_NODE="$(command -v node 2>/dev/null || true)"
-    if [ -n "$FOUND" ]; then
-      say "Found Node $FOUND_VERSION at $FOUND"
-    elif [ -n "$PATH_NODE" ]; then
-      say "Found Node $(version_of "$PATH_NODE") at $PATH_NODE. Warden needs Node $MIN_NODE or later."
-    else
-      say "No Node.js found."
-    fi
-
-    if [ -z "$NODE_CHOICE" ] && [ "$ASSUME_YES" = 0 ] && [ "$HAVE_TTY" != 0 ]; then
-      DEFAULT="$(resolve_node_choice "" "$FOUND_VERSION")"
-      say "Choose the Node.js for Warden:"
-      say "  24       Node 24, the recommended version"
-      say "  latest   The newest Node from Homebrew (formula \"node\")"
-      [ -n "$FOUND" ] && say "  current  Keep $FOUND ($FOUND_VERSION)"
-      NODE_CHOICE="$(ask "Node [$DEFAULT]:" "$DEFAULT")"
-    fi
+    MACHINE="this Mac"
     CHOICE="$(resolve_node_choice "$NODE_CHOICE" "$FOUND_VERSION")" || exit 1
-
     if [ "$CHOICE" = current ]; then
       NODE_BIN="$(dirname "$FOUND")"
+      NODE_PLAN=keep
     else
       BREW="$(command -v brew 2>/dev/null || true)"
       [ -z "$BREW" ] && [ -x /opt/homebrew/bin/brew ] && BREW=/opt/homebrew/bin/brew
@@ -269,8 +306,9 @@ case "$OS" in
         # a Node 24 found earlier may still match the choice "24".
         if [ "$CHOICE" = 24 ] && [ "$(node_major "$FOUND_VERSION")" = 24 ]; then
           NODE_BIN="$(dirname "$FOUND")"
+          NODE_PLAN=keep
         else
-          say "Homebrew is not installed, and this installer does not install it."
+          say "Warden needs Node.js $MIN_NODE or later. Homebrew is not installed, and this installer does not install it."
           say "Install Node $MIN_NODE in one of these ways, then run the installer again:"
           say "  - Homebrew (https://brew.sh): brew install node@24"
           say "  - The official installer: https://nodejs.org/en/download"
@@ -278,52 +316,105 @@ case "$OS" in
           exit 1
         fi
       else
-        BREW_PREFIX="$("$BREW" --prefix)"
-        NODE_BIN="$(brew_node_dir "$BREW_PREFIX" "$CHOICE")"
-        FORMULA=node@24
-        [ "$CHOICE" = latest ] && FORMULA=node
-        if node_suitable "$(version_of "$NODE_BIN/node")"; then
-          say "Using $NODE_BIN/node ($(version_of "$NODE_BIN/node"))"
-        elif confirm "Install Node with \"brew install $FORMULA\"?" y; then
-          run "$BREW" install "$FORMULA"
-        else
-          die "Warden needs Node $MIN_NODE or later. Install it, then run the installer again."
-        fi
+        NODE_BIN="$(brew_node_dir "$("$BREW" --prefix)" "$CHOICE")"
+        NODE_FORMULA=node@24
+        [ "$CHOICE" = latest ] && NODE_FORMULA=node
+        if node_suitable "$(version_of "$NODE_BIN/node")"; then NODE_PLAN=keep; else NODE_PLAN=brew; fi
       fi
     fi
     ;;
-
   linux)
-    # UNTESTED: the Linux path has not run on a real Linux system yet.
-    say "Linux support is UNTESTED. Please report problems."
-    FOUND="$(find_node)"
     if [ -n "$FOUND" ]; then
-      say "Found Node $(version_of "$FOUND") at $FOUND"
       NODE_BIN="$(dirname "$FOUND")"
+      NODE_PLAN=keep
     elif is_arch_like /etc/os-release; then
-      say "Arch Linux (or an Arch based distro) found. Node $MIN_NODE or later is missing."
-      if confirm "Install nodejs and npm with \"sudo pacman -S --needed nodejs npm\"?" n; then
-        run sudo pacman -S --needed nodejs npm
-        FOUND="$(find_node)"
-        [ -n "$FOUND" ] || [ "$DRY_RUN" = 1 ] || die "Node is still missing after pacman. Check the pacman output."
-        NODE_BIN="$(dirname "${FOUND:-/usr/bin/node}")"
-      else
-        die "Install Node $MIN_NODE or later (sudo pacman -S nodejs npm), then run the installer again."
-      fi
+      NODE_PLAN=pacman
     else
-      say "Node $MIN_NODE or later is missing. Install it in one of these ways, then run the installer again:"
+      say "Note: $LINUX_NOTE"
+      say ""
+      say "Warden needs Node.js $MIN_NODE or later. Install it in one of these ways, then run the installer again:"
       say "  - Your distro packages, when they have Node $MIN_NODE or later"
       say "  - NodeSource packages: https://github.com/nodesource/distributions"
       say "  - A version manager such as nvm or fnm: nvm install 24"
       exit 1
     fi
-    [ -n "$NODE_CHOICE" ] && [ "$NODE_CHOICE" != current ] && say "Note: --node $NODE_CHOICE applies to macOS only. Using $NODE_BIN/node."
     ;;
-
   *)
     die "Warden supports macOS and Linux. This system is $(uname -s)."
     ;;
 esac
+
+DATA_DIR="${HOME_ARG:-${WARDEN_HOME:-$HOME/.config/warden}}"
+AGENT_ID="${AGENT_ARG:-claude-code}"
+AGENT_NAME="agent \"$AGENT_ID\""
+[ "$AGENT_ID" = claude-code ] && AGENT_NAME="Claude Code"
+
+# --- the overview and the one question ---
+
+[ "$OS" = linux ] && say "Note: $LINUX_NOTE" && say ""
+if [ "$RUN_SETUP" = 1 ]; then
+  say "This installs Warden and sets it up on $MACHINE:"
+else
+  say "This installs Warden on $MACHINE:"
+fi
+case "$NODE_PLAN" in
+  keep) say "  - Warden, with the Node.js $(version_of "$NODE_BIN/node") that you already have" ;;
+  brew) say "  - Node.js from Homebrew (\"brew install $NODE_FORMULA\", asks first), then Warden" ;;
+  pacman) say "  - Node.js 24 or later, from pacman (asks before it uses sudo), then Warden" ;;
+esac
+if [ "$RUN_SETUP" = 1 ]; then
+  say "  - Your data in $(tilde "$DATA_DIR") (private to your user)"
+  if [ "$SKIP_SERVICES" = 0 ]; then
+    SERVICE_LINE="  - A background service"
+    [ "$OS" = linux ] && SERVICE_LINE="$SERVICE_LINE (systemd user service)"
+    SERVICE_LINE="$SERVICE_LINE that keeps Warden running"
+    # a new config runs the dashboard as a service. An existing config keeps its own setting.
+    [ "$NO_DASHBOARD" = 0 ] && [ ! -e "$DATA_DIR/config.yaml" ] && SERVICE_LINE="$SERVICE_LINE, and the dashboard"
+    say "$SERVICE_LINE"
+  fi
+  say "  - An access token for $AGENT_NAME"
+fi
+say ""
+say "Press Enter to accept the answer in [brackets]. Press Ctrl-C to stop at any time."
+[ "$RUN_SETUP" = 1 ] && say "You can run \"warden setup\" again later. It keeps your data."
+say ""
+if ! confirm "Start?" y; then
+  say "Nothing was changed."
+  exit 0
+fi
+say ""
+
+# --- [1/5] Node.js ---
+
+case "$NODE_PLAN" in
+  keep)
+    say "[1/5] Checking Node.js... found $(version_of "$NODE_BIN/node")"
+    ;;
+  brew)
+    say "[1/5] Checking Node.js... not found"
+    if confirm "      Warden needs Node.js $MIN_NODE or later. Install it with Homebrew (\"brew install $NODE_FORMULA\")?" y; then
+      run "$BREW" install "$NODE_FORMULA"
+      [ "$DRY_RUN" = 1 ] || node_suitable "$(version_of "$NODE_BIN/node")" || die "Node is still missing after brew. Check the brew output."
+      [ "$DRY_RUN" = 1 ] || say "      found $(version_of "$NODE_BIN/node")"
+    else
+      die "Warden needs Node $MIN_NODE or later. Install it, then run the installer again."
+    fi
+    ;;
+  pacman)
+    say "[1/5] Checking Node.js... not found"
+    say "      Warden needs Node.js $MIN_NODE or later. Install it with pacman?"
+    if confirm "      This runs \"sudo pacman -S --needed --noconfirm nodejs npm\" and asks for your password." y; then
+      run sudo pacman -S --needed --noconfirm nodejs npm
+      FOUND="$(find_node)"
+      [ -n "$FOUND" ] || [ "$DRY_RUN" = 1 ] || die "Node is still missing after pacman. Check the pacman output."
+      NODE_BIN="$(dirname "${FOUND:-/usr/bin/node}")"
+      [ "$DRY_RUN" = 1 ] || say "      found $(version_of "$FOUND")"
+    else
+      die "Install Node $MIN_NODE or later (sudo pacman -S nodejs npm), then run the installer again."
+    fi
+    ;;
+esac
+[ "$OS" = linux ] && [ -n "$NODE_CHOICE" ] && [ "$NODE_CHOICE" != current ] && say "      Note: --node $NODE_CHOICE applies to macOS only. Using $NODE_BIN/node."
 
 NODE="$NODE_BIN/node"
 NPM="$NODE_BIN/npm"
@@ -334,24 +425,44 @@ fi
 ORIGINAL_PATH="$PATH"
 export PATH="$NODE_BIN:$PATH"
 
+# --- [2/5] the package ---
+
 # A global prefix that this user cannot write (for example /usr) would need sudo. Offer ~/.local instead.
+STEP2="[2/5] Installing Warden..."
+STEP2_OPEN=0
 if [ -z "$PREFIX" ] && [ -x "$NPM" ]; then
   GLOBAL="$("$NPM" prefix -g 2>/dev/null || true)"
   if [ -n "$GLOBAL" ] && [ ! -w "$GLOBAL/lib" ] && [ ! -w "$GLOBAL" ]; then
-    say "The npm folder $GLOBAL is not writable for $(id -un)."
-    if confirm "Install into $HOME/.local instead (no sudo)?" y; then
+    say "$STEP2"
+    STEP2_OPEN=1
+    say "      npm cannot write to $GLOBAL without sudo."
+    if confirm "      Install Warden in ~/.local instead? No sudo needed." y; then
       PREFIX="$HOME/.local"
     else
-      die "Choose a writable folder with --prefix DIR."
+      die "Choose a folder that you can write with --prefix DIR."
     fi
   fi
 fi
 
-INSTALL=("$NPM" install -g)
+INSTALL=("$NPM" install -g --no-fund --no-audit)
 [ -n "$PREFIX" ] && INSTALL+=(--prefix "$PREFIX")
 INSTALL+=("$WARDEN_PACKAGE")
-say "Installing $WARDEN_PACKAGE"
-run "${INSTALL[@]}"
+if [ "$STEP2_OPEN" = 0 ]; then printf '%s ' "$STEP2"; fi
+if [ "$DRY_RUN" = 1 ]; then
+  say ""
+  say "      [dry-run] ${INSTALL[*]}"
+else
+  # npm notices and progress go to a log. The log path shows only when npm fails.
+  LOG="$(mktemp "${TMPDIR:-/tmp}/warden-install-XXXXXX")"
+  if npm_config_update_notifier=false "${INSTALL[@]}" >"$LOG" 2>&1; then
+    rm -f "$LOG"
+    if [ "$STEP2_OPEN" = 1 ]; then say "      done"; else say "done"; fi
+  else
+    [ "$STEP2_OPEN" = 1 ] || say "failed"
+    [ "$STEP2_OPEN" = 0 ] || say "      failed"
+    die "npm could not install $WARDEN_PACKAGE. The npm output is in $LOG"
+  fi
+fi
 
 if [ -n "$PREFIX" ]; then
   BIN_DIR="$PREFIX/bin"
@@ -363,34 +474,49 @@ fi
 WARDEN="$BIN_DIR/warden"
 if [ "$DRY_RUN" = 0 ]; then
   [ -e "$WARDEN" ] || die "The install finished, but $WARDEN is missing."
-  say "Installed $("$NODE" "$WARDEN" --version) at $WARDEN"
 fi
 
+# Lines for the shell profile. Setup shows them in its summary.
+PROFILE=""
 case ":$PATH:" in
   *":$BIN_DIR:"*) ;;
-  *) warn "$BIN_DIR is not on PATH. Add this line to your shell profile: export PATH=\"$BIN_DIR:\$PATH\"" ;;
+  *) PROFILE="export PATH=\"$BIN_DIR:\$PATH\"" ;;
 esac
 # the warden command starts with "#!/usr/bin/env node", so the shell must find Node 24 or later first.
 SHELL_NODE="$(env PATH="$ORIGINAL_PATH" sh -c 'command -v node' 2>/dev/null || true)"
 if [ -z "$SHELL_NODE" ] || ! node_suitable "$(version_of "$SHELL_NODE")"; then
-  warn "The warden command needs $NODE first on PATH. Add this line to your shell profile: export PATH=\"$NODE_BIN:\$PATH\""
+  PROFILE="${PROFILE:+$PROFILE
+}export PATH=\"$NODE_BIN:\$PATH\""
 fi
 
+print_profile() {
+  [ -n "$PROFILE" ] || return 0
+  while IFS= read -r line; do say "Add this to your shell profile: $line"; done <<<"$PROFILE"
+}
+
+SETUP=("$NODE" "$WARDEN" setup --interactive --after-install)
+[ "$ASSUME_YES" = 1 ] && SETUP+=(--defaults)
+[ "${#SETUP_ARGS[@]}" -gt 0 ] && SETUP+=("${SETUP_ARGS[@]}")
+
 if [ "$RUN_SETUP" = 0 ]; then
-  say "Done. Run \"warden setup\" to configure Warden."
+  say ""
+  say "Warden is installed. Run \"warden setup\" to set it up."
+  print_profile
   exit 0
 fi
 if [ "$DRY_RUN" = 1 ]; then
-  say "[dry-run] $NODE $WARDEN setup --interactive"
+  say "[dry-run] ${SETUP[*]}"
   exit 0
 fi
 if [ "$HAVE_TTY" = 0 ]; then
-  say "Done. No terminal is available for questions. Run \"warden setup\" in a terminal to configure Warden."
+  say ""
+  say "Warden is installed. No terminal is available for questions. Run \"warden setup\" in a terminal to set it up."
+  print_profile
   exit 0
 fi
-say "Starting warden setup"
+export WARDEN_INSTALL_PROFILE="$PROFILE"
 if [ "$HAVE_TTY" = 1 ]; then
-  exec "$NODE" "$WARDEN" setup --interactive
+  exec "${SETUP[@]}"
 else
-  exec "$NODE" "$WARDEN" setup --interactive </dev/tty
+  exec "${SETUP[@]}" </dev/tty
 fi

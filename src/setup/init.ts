@@ -13,6 +13,8 @@ export interface InitOptions {
   noTailscale?: boolean;
   /** The MCP port for a new config (default 7410). */
   port?: string | number;
+  /** A new config runs the dashboard as a service (web.service: true). An existing config stays as it is. */
+  webService?: boolean;
 }
 
 /**
@@ -29,7 +31,8 @@ export function initHome(opts: InitOptions, io: { out(s: string): void; err(s: s
   if (!existsSync(cfgPath)) {
     const ts = opts.noTailscale ? null : tailscaleIp();
     if (!ts) io.err("Tailscale address not found: Warden binds 127.0.0.1 only.");
-    const cfg = { bind: ts ? ["127.0.0.1", ts] : ["127.0.0.1"], port, subject: { name: opts.name, aliases: opts.aliases ?? [] } };
+    const cfg = { bind: ts ? ["127.0.0.1", ts] : ["127.0.0.1"], port, subject: { name: opts.name, aliases: opts.aliases ?? [] },
+      ...(opts.webService ? { web: { service: true } } : {}) };
     parseConfig(stringify(cfg));
     writeFileSync(cfgPath, stringify(cfg), { mode: 0o600, flag: "wx" });
     chmodSync(cfgPath, 0o600);

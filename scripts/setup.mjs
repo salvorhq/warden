@@ -19,6 +19,9 @@ const { values } = parseArgs({ options: {
   "bin-dir": { type: "string" }, "client-rules": { type: "boolean" }, port: { type: "string" },
   interactive: { type: "boolean" }, "no-interactive": { type: "boolean" }, skip: { type: "string", multiple: true },
   defaults: { type: "boolean" },
+  "use-shell-key": { type: "boolean" }, connect: { type: "string", multiple: true }, "google-address": { type: "string" },
+  linger: { type: "boolean" }, "no-linger": { type: "boolean" }, dashboard: { type: "boolean" }, "no-dashboard": { type: "boolean" },
+  "after-install": { type: "boolean" },
 } });
 // an npm install ships dist/ and no src/. It needs no npm ci and no build. (Bootstrap: this runs before dist/ exists.)
 const packaged = existsSync(join(repo, "dist", "cli.js")) && !existsSync(join(repo, "src"));
@@ -106,7 +109,50 @@ async function importBuilt(path) {
 
 async function main() {
   if (values.help) {
-    console.log("Usage: warden setup [flags] (in a checkout: npm run setup -- [flags])\n  --name NAME        Owner name for a new config\n  --alias ALIAS      Another name of the owner (repeat for more)\n  --no-tailscale     Bind 127.0.0.1 only in a new config\n  --home DIR         Data folder (default: WARDEN_HOME or ~/.config/warden)\n  --agent ID         First agent (default claude-code)\n  --api-key-file FILE  Read the OpenRouter API key from FILE\n  --funnel-port PORT Public Funnel port (default 10000)\n  --owner-approval   Require approval through the local owner command\n  --client-rules     Add source priority to local Claude Code and Codex instructions\n  --no-install       Skip npm ci; build still runs\n  --no-service       Do not install launchd services\n  --no-prompt        Require flags or existing config\n  --replace-command Preserve an existing warden command as warden-map\n  --bin-dir DIR      Choose the command directory\n  --port PORT        MCP port for a new config (default 7410)\n  --interactive      Step through setup (the default in a terminal without other flags)\n  --no-interactive   Use the scripted setup\n  --skip STEP        Skip an interactive step: node, home, services, connect, agent, dashboard (or 1 to 6)\n  --defaults         Take the default answer for every interactive question\nRuntime home: WARDEN_HOME or ~/.config/warden. Service labels: WARDEN_SERVICE_PREFIX or dev.warden. Existing values and tokens remain unchanged.");
+    console.log(`Usage: warden setup [flags] (in a checkout: npm run setup -- [flags])
+
+In a terminal, setup shows what it will do and asks one question: Start? Then it asks only what it needs
+(your name, the OpenRouter API key) and does the rest. Press Enter to accept the answer in [brackets].
+Run it again at any time. Existing config, tokens and data stay as they are.
+
+Flags for the questions that setup no longer asks:
+  --home DIR           Data folder (default: WARDEN_HOME or ~/.config/warden)
+  --name NAME          Owner name for a new config (default: the full name of your account)
+  --api-key-file FILE  Read the OpenRouter API key from FILE
+  --use-shell-key      Save OPENROUTER_API_KEY from the shell without the question
+  --agent ID           First agent (default claude-code)
+  --connect LIST       Connect these sources at the end, without the question: google, granola, notion,
+                       whatsapp (macOS). Separate them with commas. Repeat for more.
+  --google-address A   The Google address for --connect google
+  --linger, --no-linger  Linux: keep Warden running after you log out, or not (default: ask, yes)
+  --dashboard          Run the dashboard as a service, also in an existing config (new configs do by default)
+  --no-dashboard       A new config without the dashboard service
+  --skip STEP          Skip a part: home, services, agent, connect, dashboard (repeat, or use commas)
+  --defaults           Take the default answer for every question and read nothing
+  --interactive        Use the interactive setup, also without a terminal
+  --no-interactive     Use the scripted setup
+  --after-install      Used by install.sh: skip the overview and steps 1 and 2
+  --name, --agent and --api-key-file alone select the scripted setup, as before. Add --interactive to use
+  them with the interactive setup. install.sh does this for you.
+
+Scripted setup (any of these selects it, as before):
+  --name NAME        Owner name for a new config
+  --alias ALIAS      Another name of the owner (repeat for more)
+  --no-tailscale     Bind 127.0.0.1 only in a new config
+  --agent ID         First agent (default claude-code)
+  --api-key-file FILE  Read the OpenRouter API key from FILE
+  --funnel-port PORT Public Funnel port (default 10000)
+  --owner-approval   Require approval through the local owner command
+  --client-rules     Add source priority to local Claude Code and Codex instructions
+  --no-install       Skip npm ci; build still runs
+  --no-service       Do not install launchd services
+  --no-prompt        Require flags or existing config
+  --replace-command  Preserve an existing warden command as warden-map
+  --bin-dir DIR      Choose the command directory
+  --port PORT        MCP port for a new config (default 7410)
+
+Runtime home: WARDEN_HOME or ~/.config/warden. Service labels: WARDEN_SERVICE_PREFIX or dev.warden.
+The services bind 127.0.0.1, and the Tailscale address when Tailscale runs. Setup never prints a token.`);
     return;
   }
   if (Number(process.versions.node.split(".")[0]) < 24) throw new Error("Use Node.js 24 or later.");
@@ -121,7 +167,12 @@ async function main() {
     node = (await import("../dist/node-path.js")).stableNodePath();
     process.exitCode = await runInteractiveSetup({ repo, home, homeFromFlag: values.home !== undefined, packaged, skip, defaults: Boolean(values.defaults),
       ...(!packaged || values["bin-dir"] ? { installCommand } : {}),
-      name: values.name, aliases: values.alias, noTailscale: values["no-tailscale"], agent: values.agent, apiKeyFile: values["api-key-file"] && resolve(values["api-key-file"]), port: values.port });
+      name: values.name, aliases: values.alias, noTailscale: values["no-tailscale"], agent: values.agent, apiKeyFile: values["api-key-file"] && resolve(values["api-key-file"]), port: values.port,
+      useShellKey: Boolean(values["use-shell-key"]), googleAddress: values["google-address"], afterInstall: Boolean(values["after-install"]),
+      ...(values.connect ? { connect: values.connect.flatMap(v => v.split(",")).map(v => v.trim()).filter(Boolean) } : {}),
+      ...(values.linger || values["no-linger"] ? { linger: Boolean(values.linger) && !values["no-linger"] } : {}),
+      ...(values.dashboard || values["no-dashboard"] ? { dashboard: Boolean(values.dashboard) && !values["no-dashboard"] } : {}),
+      profileLines: (process.env.WARDEN_INSTALL_PROFILE ?? "").split("\n").filter(Boolean) });
     return;
   }
   if (process.platform !== "darwin" && !values["no-service"]) throw new Error("launchd requires macOS. Use --no-service on another system.");
@@ -142,7 +193,8 @@ async function main() {
   const { loadConfig, loadEnv } = await import("../dist/config.js");
   if (!existsSync(paths.config(home))) {
     const name = values.name ?? await prompt("Owner name: ");
-    initHome({ name, aliases: values.alias, noTailscale: values["no-tailscale"], port: values.port }, { out: console.log, err: console.error });
+    // a new config runs the dashboard as a service, as in the interactive setup. --no-dashboard keeps it off.
+    initHome({ name, aliases: values.alias, noTailscale: values["no-tailscale"], port: values.port, webService: !values["no-dashboard"] }, { out: console.log, err: console.error });
   }
   // loadEnv does not write process.env. The key comes from the environment of this process, or from .env.
   const savedKey = loadEnv(home).peek("OPENROUTER_API_KEY");

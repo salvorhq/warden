@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -52,5 +52,25 @@ describe("install.sh helpers", () => {
   it("uses the stable Homebrew opt path, never a Cellar path", () => {
     expect(call("brew_node_dir", "/opt/homebrew", "24").out).toBe("/opt/homebrew/opt/node@24/bin");
     expect(call("brew_node_dir", "/opt/homebrew", "latest").out).toBe("/opt/homebrew/opt/node/bin");
+  });
+});
+
+describe("install.sh options", () => {
+  const runScript = (...args: string[]) => spawnSync("bash", [script, ...args], { encoding: "utf8", env: { PATH: "/usr/bin:/bin", HOME: dir } });
+  it("documents every flag that replaces a removed question", () => {
+    const help = runScript("--help").stdout;
+    for (const flag of ["--node", "--home", "--name", "--api-key-file", "--use-shell-key", "--agent", "--connect", "--google-address",
+      "--linger", "--no-linger", "--dashboard", "--no-dashboard", "--skip", "--yes", "--no-setup", "--prefix"]) {
+      expect(help).toContain(flag);
+    }
+  });
+  it("refuses an unknown option and a flag without its value", () => {
+    expect(runScript("--bogus").stderr).toContain("Unknown option: --bogus");
+    expect(runScript("--agent").stderr).toContain("--agent needs a value.");
+  });
+  it("never says UNTESTED and uses no em dash", () => {
+    const text = readFileSync(script, "utf8");
+    expect(text).not.toContain("UNTESTED");
+    expect(text).not.toContain("\u2014");
   });
 });

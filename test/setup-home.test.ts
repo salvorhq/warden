@@ -1,11 +1,9 @@
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
-import { Readable } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { probeHome } from "../src/setup/home.js";
-import { judgeHome, resolveHomeInput, shellExportLine, type HomeFacts, type StepId } from "../src/setup/plan.js";
-import { runInteractiveSetup } from "../src/setup/interactive.js";
+import { judgeHome, resolveHomeInput, shellExportLine, type HomeFacts } from "../src/setup/plan.js";
 
 describe("resolveHomeInput", () => {
   const ctx = { cwd: "/work/dir", userHome: "/Users/ann", fallback: "/Users/ann/.config/warden" };
@@ -89,82 +87,5 @@ describe("probeHome", () => {
   it("sees a parent that is not writable", () => {
     chmodSync(root, 0o500);
     expect(judgeHome(probeHome(join(root, "new")))).toMatchObject({ kind: "error" });
-  });
-});
-
-describe("setup step 2: the data folder", () => {
-  let start: string;
-  let keyFile: string;
-  let lines: string[];
-  const ALL_BUT_HOME = new Set<StepId>(["node", "services", "connect", "agent", "dashboard"]);
-  const setup = (answers: string[], more: Partial<Parameters<typeof runInteractiveSetup>[0]> = {}) => {
-    lines = [];
-    return runInteractiveSetup({
-      repo: process.cwd(), home: start, packaged: false, skip: ALL_BUT_HOME, defaults: false, name: "Ann", noTailscale: true, apiKeyFile: keyFile,
-      input: Readable.from(answers.map((a) => `${a}\n`)), out: (line) => lines.push(line), ...more,
-    });
-  };
-
-  beforeEach(() => {
-    // test/setup.ts points HOME at an empty temp folder, so ~ is safe here.
-    start = join(homedir(), ".config", "warden");
-    process.env.WARDEN_HOME = start;
-    keyFile = join(mkdtempSync(join(tmpdir(), "warden-key-")), "key");
-    writeFileSync(keyFile, "sk-test-not-real\n");
-    vi.spyOn(process.stdout, "write").mockImplementation(() => true);
-  });
-  afterEach(() => {
-    vi.restoreAllMocks();
-    rmSync(join(homedir(), "picked"), { recursive: true, force: true });
-    rmSync(join(homedir(), "full"), { recursive: true, force: true });
-    rmSync(start, { recursive: true, force: true });
-  });
-
-  it("uses a folder from the answer for the rest of setup and prints the profile line", async () => {
-    expect(await setup(["~/picked", "d"])).toBe(0);
-    const picked = join(homedir(), "picked");
-    expect(process.env.WARDEN_HOME).toBe(picked);
-    expect(statSync(join(picked, "config.yaml")).mode & 0o777).toBe(0o600);
-    expect(existsSync(join(picked, "warden.db"))).toBe(true);
-    expect(readFileSync(join(picked, ".env"), "utf8")).toContain("OPENROUTER_API_KEY=");
-    expect(existsSync(start)).toBe(false);
-    expect(lines).toContain(`    export WARDEN_HOME="${picked}"`);
-    expect(lines).toContain("  The services already carry WARDEN_HOME.");
-    expect(lines.at(-2)).toBe(`  Data folder: ${picked}`);
-  });
-
-  it("keeps the default for an empty answer and prints no profile line", async () => {
-    expect(await setup(["", "d"])).toBe(0);
-    expect(process.env.WARDEN_HOME).toBe(start);
-    expect(existsSync(join(start, "config.yaml"))).toBe(true);
-    expect(lines.join("\n")).not.toContain("export WARDEN_HOME");
-  });
-
-  it("warns about a folder with other files, and asks again after a no", async () => {
-    mkdirSync(join(homedir(), "full"), { recursive: true });
-    writeFileSync(join(homedir(), "full", "notes.txt"), "mine");
-    expect(await setup(["~/full", "n", "~/picked", "d"])).toBe(0);
-    expect(lines.join("\n")).toContain("is not empty (1 item) and holds no Warden config.");
-    expect(existsSync(join(homedir(), "full", "config.yaml"))).toBe(false);
-    expect(process.env.WARDEN_HOME).toBe(join(homedir(), "picked"));
-  });
-
-  it("reuses an existing install without changing its config", async () => {
-    expect(await setup(["~/picked", "d"])).toBe(0);
-    const config = join(homedir(), "picked", "config.yaml");
-    const before = readFileSync(config, "utf8");
-    expect(await setup(["~/picked", "d"])).toBe(0);
-    expect(lines.join("\n")).toContain("already holds a Warden install. Setup uses it and does not change its config.");
-    expect(readFileSync(config, "utf8")).toBe(before);
-  });
-
-  it("with --home, checks the folder and stops on a file without a question", async () => {
-    const file = join(homedir(), "picked");
-    writeFileSync(file, "not a folder");
-    start = file;
-    expect(await setup([], { homeFromFlag: true })).toBe(1);
-    expect(lines.join("\n")).toContain(`${file} is a file, not a folder.`);
-    expect(lines.join("\n")).toContain("Setup stopped. Choose another data folder and run warden setup again.");
-    start = join(homedir(), ".config", "warden");
   });
 });

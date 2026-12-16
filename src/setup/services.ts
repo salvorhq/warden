@@ -14,6 +14,8 @@ export interface ServiceSpec {
   /** The working directory: the repo or the package folder. */
   cwd: string;
   keepAlive: boolean;
+  /** launchd only: false writes RunAtLoad false, so a login does not start the job. Default true. */
+  runAtLoad?: boolean;
   /** launchd only: run every N seconds. */
   interval?: number;
   pathEnv?: string;
@@ -39,7 +41,7 @@ export function launchdPlist(spec: ServiceSpec, log: string): string {
 <key>ProgramArguments</key><array>${spec.args.map((a) => `<string>${xml(a)}</string>`).join("")}</array>
 <key>WorkingDirectory</key><string>${xml(spec.cwd)}</string>
 <key>EnvironmentVariables</key><dict>${Object.entries(serviceEnv(spec)).map(([k, v]) => `<key>${k}</key><string>${xml(v)}</string>`).join("")}</dict>
-<key>RunAtLoad</key><true/><key>Umask</key><integer>63</integer>
+<key>RunAtLoad</key>${spec.runAtLoad === false ? "<false/>" : "<true/>"}<key>Umask</key><integer>63</integer>
 ${spec.keepAlive ? "<key>KeepAlive</key><true/><key>ThrottleInterval</key><integer>10</integer>" : ""}
 ${spec.interval ? `<key>StartInterval</key><integer>${spec.interval}</integer>` : ""}
 <key>StandardOutPath</key><string>${xml(log)}</string><key>StandardErrorPath</key><string>${xml(log)}</string>
@@ -66,8 +68,12 @@ function prepareLog(spec: ServiceSpec): string {
   return log;
 }
 
-/** Write and load a launchd agent. This is the same code that setup used before the interactive flow. */
-export async function installLaunchdService(spec: ServiceSpec): Promise<void> {
+/**
+ * Write and load a launchd agent. This is the same code that setup used before the interactive flow.
+ * start: false writes the plist with RunAtLoad false and does not load it (no bootstrap), so nothing runs now and the
+ * next login does not start it either. "warden service start" sets RunAtLoad back to true and loads it.
+ */
+export async function installLaunchdService(spec: ServiceSpec, opts: { start?: boolean; quiet?: boolean } = {}): Promise<void> {
   const folder = join(homedir(), "Library", "LaunchAgents");
   mkdirSync(folder, { recursive: true });
   const log = prepareLog(spec);
@@ -76,9 +82,10 @@ export async function installLaunchdService(spec: ServiceSpec): Promise<void> {
   if (launchdOwnership(spec.label, spec.home) === "other") {
     throw new Error(`${spec.label} belongs to another Warden install. Set WARDEN_SERVICE_PREFIX for a second install.`);
   }
-  privateWrite(path, launchdPlist(spec, log));
-  const lint = spawnSync("plutil", ["-lint", path], { stdio: "inherit" });
+  privateWrite(path, launchdPlist(opts.start === false ? { ...spec, runAtLoad: false } : spec, log));
+  const lint = spawnSync("plutil", ["-lint", path], { stdio: opts.quiet ? "ignore" : "inherit" });
   if (lint.status !== 0) throw new Error("plutil failed.");
+  if (opts.start === false) return;
   const domain = `gui/${process.getuid!()}`;
   spawnSync("launchctl", ["bootout", `${domain}/${spec.label}`], { stdio: "ignore" });
   // launchd can return from bootout before the old job has finished removal.
@@ -90,7 +97,18 @@ export async function installLaunchdService(spec: ServiceSpec): Promise<void> {
   throw new Error(`launchd could not load ${spec.label}. Use launchctl print ${domain}/${spec.label} to inspect it.`);
 }
 
-// Linux: systemd user units. UNTESTED on a real Linux system. The unit text has unit tests only.
+/** True when launchd has the job loaded. Only the given label is asked. */
+export function launchdLoaded(label: string): boolean {
+  return spawnSync("launchctl", ["print", `gui/${process.getuid!()}/${label}`], { stdio: "ignore" }).status === 0;
+}
+
+/** True when the launchd job has a running process. A job that fails at start shows another state. */
+export function launchdRunning(label: string): boolean {
+  const result = spawnSync("launchctl", ["print", `gui/${process.getuid!()}/${label}`], { encoding: "utf8" });
+  return result.status === 0 && /^\s*state = running$/m.test(result.stdout);
+}
+
+// Linux: systemd user units. Warden on Linux is new. The unit text has unit tests.
 
 export function systemdUnitPath(label: string, env: NodeJS.ProcessEnv = process.env, home = homedir()): string {
   const config = env.XDG_CONFIG_HOME?.trim() || join(home, ".config");
@@ -133,8 +151,11 @@ export function systemdOwnership(label: string, home: string, env: NodeJS.Proces
   return readFileSync(path, "utf8").split("\n").includes(systemdOwner(home)) ? "ours" : "other";
 }
 
-/** Write a systemd user unit, then enable and start it. UNTESTED on Linux. */
-export function installSystemdService(spec: ServiceSpec): void {
+/**
+ * Write a systemd user unit, then enable and start it. start: false writes the unit and reloads systemd, but does not
+ * enable or start it.
+ */
+export function installSystemdService(spec: ServiceSpec, opts: { start?: boolean; quiet?: boolean } = {}): void {
   const path = systemdUnitPath(spec.label);
   if (systemdOwnership(spec.label, spec.home) === "other") {
     throw new Error(`${spec.label} belongs to another Warden install. Set WARDEN_SERVICE_PREFIX for a second install.`);
@@ -143,11 +164,32 @@ export function installSystemdService(spec: ServiceSpec): void {
   mkdirSync(join(path, ".."), { recursive: true });
   privateWrite(path, systemdUnit(spec, log));
   const run = (args: string[]) => {
-    const result = spawnSync("systemctl", ["--user", ...args], { stdio: "inherit" });
+    const result = spawnSync("systemctl", ["--user", ...args], { stdio: opts.quiet ? "ignore" : "inherit" });
     if (result.error || result.status !== 0) throw new Error(`systemctl --user ${args.join(" ")} failed.`);
   };
   run(["daemon-reload"]);
+  if (opts.start === false) return;
   run(["enable", spec.label + ".service"]);
   // restart also starts a unit that is not running yet, and picks up a changed unit file.
   run(["restart", spec.label + ".service"]);
+}
+
+/** True when the systemd user unit is active. */
+export function systemdActive(label: string): boolean {
+  return spawnSync("systemctl", ["--user", "is-active", "--quiet", label + ".service"], { stdio: "ignore" }).status === 0;
+}
+
+/** Linux: true when systemd keeps the user services running after logout (loginctl linger). */
+export function lingerEnabled(user: string): boolean {
+  const result = spawnSync("loginctl", ["show-user", user, "--property=Linger", "--value"], { encoding: "utf8" });
+  return result.status === 0 && result.stdout.trim() === "yes";
+}
+
+/**
+ * Turn on linger for the user. polkit often allows it without sudo. When that fails, try sudo, which can ask for the
+ * password. The owner agreed to this first. Returns false when both fail.
+ */
+export function enableLinger(user: string): boolean {
+  if (spawnSync("loginctl", ["enable-linger", user], { stdio: "ignore" }).status === 0) return true;
+  return spawnSync("sudo", ["loginctl", "enable-linger", user], { stdio: "ignore" }).status === 0;
 }

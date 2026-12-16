@@ -407,6 +407,24 @@ export class Call {
   abandon(): void { if (this.state === "open") this.state = "dropped"; }
 }
 
+/**
+ * A refusal of an owner command that the owner can read: the request is unknown, it has no item that waits, or the answer
+ * does not fit the request. The message is the text that the local command printed before. Nothing changed when it is thrown.
+ */
+export class OwnerDecisionError extends Error {
+  constructor(readonly reason: "not_found" | "answered" | "refused", message: string) {
+    super(message);
+  }
+}
+
+/** A connector refuses an answer with a plain Error (such as a `resource` that the request cannot answer alone). */
+function ownerRefusal<T>(review: () => T): T {
+  try { return review(); } catch (error) {
+    if (error instanceof OwnerDecisionError || !(error instanceof Error)) throw error;
+    throw new OwnerDecisionError("refused", error.message);
+  }
+}
+
 export class Lifecycle {
   readonly queues = new FinalizationQueues();
   private readonly registry = new Map<string, Connector>();
@@ -529,7 +547,7 @@ export class Lifecycle {
 
   private ownerRequest(id: string): PendingRequest {
     const request = this.deps.pending.get(id);
-    if (!request || request.approval_mode !== "owner") throw new Error("No owner request has this ID.");
+    if (!request || request.approval_mode !== "owner") throw new OwnerDecisionError("not_found", "No owner request has this ID.");
     return request;
   }
 
@@ -554,7 +572,7 @@ export class Lifecycle {
 
   /** The owner's answer to a request that no connector can read: only "deny". It needs no rules, because a deny gives nothing. */
   private unreadableReview(request: PendingRequest, answer: ItemAnswer, resource: string | undefined): OwnerReview {
-    if (answer !== "deny") throw new Error("No connector can read this request. The owner can only deny it.");
+    if (answer !== "deny") throw new OwnerDecisionError("refused", "No connector can read this request. The owner can only deny it.");
     const selected = pendingItems(request, resource);
     return {
       selected,
@@ -574,15 +592,15 @@ export class Lifecycle {
    * "allow_once"), the answers are recorded (first answer wins), and one "owner_decision" entry is appended.
    */
   ownerDecide(id: string, answer: ItemAnswer, resource?: string, by?: ApprovedBy): { changed: number; denied: number } {
-    if (!["allow_once", "deny"].includes(answer)) throw new Error("Invalid owner decision.");
+    if (!["allow_once", "deny"].includes(answer)) throw new OwnerDecisionError("refused", "Invalid owner decision.");
     // Apply a due expiry first, outside the decision transaction, so its audit entry stays when the decision is refused.
     this.deps.pending.get(id);
     return this.deps.transaction(() => {
       const request = this.ownerRequest(id);
       const found = this.resolve(request);
-      const review = found ? found.connector.owner.review(request, found.op, answer, resource) : this.unreadableReview(request, answer, resource);
-      if (!this.deps.agents.get(request.agent)) throw new Error("The request's agent no longer exists.");
-      if (!review.selected.length) throw new Error("No item awaits a decision. The request can be expired or already answered.");
+      const review = found ? ownerRefusal(() => found.connector.owner.review(request, found.op, answer, resource)) : this.unreadableReview(request, answer, resource);
+      if (!this.deps.agents.get(request.agent)) throw new OwnerDecisionError("refused", "The request's agent no longer exists.");
+      if (!review.selected.length) throw new OwnerDecisionError("answered", "No item awaits a decision. The request can be expired or already answered.");
       const answers = review.answers();
       const changed = this.deps.pending.answer(id, answers);
       const { entry, result } = review.record(changed, answers);

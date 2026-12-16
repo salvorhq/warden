@@ -7,7 +7,7 @@ import { AuditChainMonitor, type ChainOptions } from "../application/audit-chain
 import { calendarAccess } from "../calendar/accounts.js";
 import { driveAccess } from "../drive/accounts.js";
 import { WhatsAppSource } from "../messages/whatsapp.js";
-import type { AdminApi, ConnectionsStatus } from "../ports/admin.js";
+import { SettingRefusedError, type AdminApi, type ConnectionsStatus } from "../ports/admin.js";
 import type { ConfigProvider } from "../ports/config.js";
 import { recentAutoAccepts, toolChangePatch } from "../upstream/trust.js";
 import { ensureWebToken, rotateWebToken } from "../web/auth.js";
@@ -94,7 +94,11 @@ export function localAdmin(app: App, options: LocalAdminOptions): LocalAdmin {
         // Audit the current state first, so the log shows the state that this change ends.
         app.trust.state();
         // The one settings writer. It validates the result before it replaces the file.
-        await options.settings.update(null, toolChangePatch(target, mode), by);
+        try {
+          await options.settings.update(null, toolChangePatch(target, mode), by);
+        } catch (error) {
+          throw new SettingRefusedError((error as Error).message);
+        }
         return app.trust.state(by);
       },
       recentAutoAccepts: async (limit) => recentAutoAccepts(app.audit, limit),

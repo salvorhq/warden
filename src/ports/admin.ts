@@ -93,12 +93,15 @@ export interface AuditAdmin {
   chain(): Promise<ChainStatus>;
 }
 
+/** The config refused a setting, or the file cannot be written. Nothing changed. */
+export class SettingRefusedError extends Error {}
+
 export interface TrustAdmin {
   /** Which upstreams accept a changed tool on their own, now. A change since the last read is written to the audit log. */
   state(): Promise<TrustState>;
   /** The settings as written in the config: the default, and each connector's own key when it has one. undefined: the config cannot be read. */
   modes(): Promise<{ auto: boolean; granola?: boolean; notion?: boolean; gmail?: boolean } | undefined>;
-  /** Write the setting and record the change in the audit log. Throws when the config refuses the value. */
+  /** Write the setting and record the change in the audit log. Throws SettingRefusedError when the config refuses the value. */
   setMode(target: TrustedUpstream | "all", mode: ToolChangeMode, by: TrustChange["by"]): Promise<TrustState>;
   recentAutoAccepts(limit: number): Promise<Array<{ seq: number; ts: string; change: ToolChange }>>;
 }

@@ -1,0 +1,640 @@
+import { existsSync, mkdtempSync, rmSync, statSync } from "node:fs";
+import { request as httpRequest } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { hostedOwnerAuth } from "../src/adapters/auth/hosted.js";
+import type { App } from "../src/app.js";
+import type { AuditEntry } from "../src/audit.js";
+import type { OwnerAuth } from "../src/ports/auth.js";
+import { HOSTED, HostedOnlyError } from "../src/ports/profile.js";
+import { ensureWebToken } from "../src/web/auth.js";
+import { LocalOwnerAuth } from "../src/web/owner-auth.js";
+import { pathPattern, type RouteInfo } from "../src/web/routes.js";
+import { RuleChanges } from "../src/web/rule-changes.js";
+import { startWeb, type WebOptions, type WebServer } from "../src/web/server.js";
+import { WebOriginPolicy } from "../src/transports/origin.js";
+import { approvedRequest, contextFor, itemStates, openWorld, type World } from "./golden/worlds.js";
+import { FakeApprover, makeApp, testConfig } from "./helpers.js";
+import type { CallContext } from "../src/core.js";
+
+type Reply = { status: number; headers: Record<string, string | string[] | undefined>; body: string };
+type Send = { cookie?: string; form?: Record<string, string>; headers?: Record<string, string> };
+
+let dir: string;
+let tokenPath: string;
+let token: string;
+let web: WebServer | undefined;
+let target: { host: string; port: number } | { socketPath: string };
+let hostHeader: string;
+
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), "warden-web-routes-"));
+  tokenPath = join(dir, "web-token");
+  token = ensureWebToken(tokenPath).token;
+});
+afterEach(async () => {
+  await web?.close();
+  web = undefined;
+  rmSync(dir, { recursive: true, force: true });
+});
+
+async function serve(app: App, extra: Partial<WebOptions> = {}): Promise<WebServer> {
+  web = await startWeb(app, { hosts: ["127.0.0.1"], port: 0, tokenPath, ...extra });
+  if (extra.socketPath) {
+    target = { socketPath: extra.socketPath };
+    hostHeader = "localhost";
+  } else {
+    target = { host: "127.0.0.1", port: web.port };
+    hostHeader = `127.0.0.1:${web.port}`;
+  }
+  return web;
+}
+
+function send(method: string, path: string, opts: Send = {}): Promise<Reply> {
+  const body = opts.form ? new URLSearchParams(opts.form).toString() : undefined;
+  return new Promise((resolve, reject) => {
+    const req = httpRequest({ ...target, method, path, headers: {
+      Host: hostHeader,
+      ...(opts.cookie ? { Cookie: opts.cookie } : {}),
+      ...(body !== undefined ? { "Content-Type": "application/x-www-form-urlencoded", "Content-Length": String(Buffer.byteLength(body)) } : {}),
+      ...opts.headers,
+    } }, (res) => {
+      const chunks: Buffer[] = [];
+      res.on("data", (c: Buffer) => chunks.push(c));
+      res.on("end", () => resolve({ status: res.statusCode!, headers: res.headers, body: Buffer.concat(chunks).toString("utf8") }));
+    });
+    req.on("error", reject);
+    if (body !== undefined) req.write(body);
+    req.end();
+  });
+}
+
+const setCookies = (r: Reply) => (r.headers["set-cookie"] as string[] | undefined) ?? [];
+const cookieValue = (r: Reply, name: string) => setCookies(r).find((c) => c.startsWith(`${name}=`))?.split(";")[0];
+const csrfOf = (html: string) => /name="csrf" value="([^"]+)"/.exec(html)![1]!;
+
+async function login(): Promise<{ cookie: string; csrf: string }> {
+  const form = await send("GET", "/login");
+  const done = await send("POST", "/login", { cookie: cookieValue(form, "warden_login")!, form: { csrf: csrfOf(form.body), token } });
+  expect(done.status).toBe(303);
+  const cookie = cookieValue(done, "warden_session")!;
+  return { cookie, csrf: csrfOf((await send("GET", "/rules", { cookie })).body) };
+}
+
+const entriesOf = (app: App): AuditEntry[] => app.audit.tail(1000).map((row) => row.entry);
+const samplePath = (route: RouteInfo) => route.path.replace(":id", "1").replace(":request", "req_AAAAAAAAAAAA").replace("*", "app.css");
+
+/** The route table of the local web app. A new route must come here, with its access. */
+const TABLE: Array<[name: string, method: string, path: string, access: string]> = [
+  ["static", "GET", "/static/*", "public"],
+  ["favicon", "GET", "/favicon.ico", "public"],
+  ["login.form", "GET", "/login", "public"],
+  ["login.submit", "POST", "/login", "public"],
+  ["services.redirect", "GET", "/services", "public"],
+  ["logout", "POST", "/logout", "owner"],
+  ["overview", "GET", "/", "owner"],
+  ["connections", "GET", "/connections", "owner"],
+  ["tool-changes", "POST", "/tool-changes", "owner"],
+  ["audit", "GET", "/audit", "owner"],
+  ["audit.entry", "GET", "/audit/:id", "owner"],
+  ["approvals", "GET", "/approvals", "owner"],
+  ["approvals.show", "GET", "/approvals/:request", "owner"],
+  ["approvals.decide", "POST", "/approvals/:request", "owner"],
+  ["memory", "GET", "/memory", "owner"],
+  ["memory.item", "GET", "/memory/:id", "owner"],
+  ["api.rules", "GET", "/api/rules", "owner"],
+  ["api.audit", "GET", "/api/audit", "owner"],
+  ["rules", "GET", "/rules", "owner"],
+  ["rules.create", "POST", "/rules", "owner"],
+  ["drive.access.folder", "POST", "/drive/access/folder", "owner"],
+  ["drive.access.full", "POST", "/drive/access/full", "owner"],
+  ["rules.delete", "POST", "/rules/:id/delete", "owner"],
+  ["rules.edit", "GET", "/rules/:id/edit", "owner"],
+  ["rules.update", "POST", "/rules/:id", "owner"],
+  ["rules.other", "ANY", "/rules/:id", "owner"],
+  ["rules.other.edit", "ANY", "/rules/:id/edit", "owner"],
+  ["rules.other.delete", "ANY", "/rules/:id/delete", "owner"],
+];
+
+describe("the route table", () => {
+  it("lists every route with its method, path and access", async () => {
+    const server = await serve(makeApp());
+    expect(server.routes.map((r) => [r.name, r.method, r.path, r.access])).toEqual(TABLE);
+    // Only the static files, the sign-in form and one redirect need no owner session.
+    expect(server.routes.filter((r) => r.access === "public").map((r) => r.name)).toEqual(["static", "favicon", "login.form", "login.submit", "services.redirect"]);
+  });
+
+  it("a path parameter accepts only its own shape", () => {
+    expect(pathPattern("/rules/:id").test("/rules/12")).toBe(true);
+    for (const bad of ["/rules/0", "/rules/01", "/rules/1/", "/rules/1x", "/rules/-1", "/rules/12345678901234567", "/rules//", "/x/rules/1"]) expect(pathPattern("/rules/:id").test(bad)).toBe(false);
+    expect(pathPattern("/approvals/:request").test("/approvals/req_abc-DEF_123")).toBe(true);
+    for (const bad of ["/approvals/abc", "/approvals/req_", "/approvals/req_a/b", "/approvals/req_a%2Fb", "/approvals/req_a.b"]) expect(pathPattern("/approvals/:request").test(bad)).toBe(false);
+    // A dot in a path is a dot, not "any character".
+    expect(pathPattern("/favicon.ico").test("/faviconXico")).toBe(false);
+  });
+
+  it("every owner route refuses a request with no session, with an agent token and with a forged cookie", async () => {
+    const app = makeApp();
+    const agentToken = app.agents.add("claude-code").token;
+    const server = await serve(app);
+    const owner = server.routes.filter((r) => r.access === "owner");
+    expect(owner.length).toBe(TABLE.filter((row) => row[3] === "owner").length);
+    const before = entriesOf(app).length;
+    const attempts: Send[] = [
+      {},
+      { headers: { Authorization: `Bearer ${agentToken}` } },
+      { cookie: `warden_session=${agentToken}` },
+      { cookie: `warden_session=${token}` },
+      { cookie: "warden_session=abc.def" },
+    ];
+    for (const route of owner) {
+      for (const method of route.method === "ANY" ? ["GET", "POST"] : [route.method]) {
+        for (const attempt of attempts) {
+          const reply = await send(method, samplePath(route), { ...attempt, ...(method === "POST" ? { form: { csrf: "x", decision: "allow_once", agent: "*", kind: "email-all" } } : {}) });
+          if (route.path.startsWith("/api/")) expect([route.name, reply.status, reply.body]).toEqual([route.name, 401, '{"error":"Log in first."}']);
+          else expect([route.name, reply.status, reply.headers.location]).toEqual([route.name, 303, "/login"]);
+        }
+      }
+    }
+    // No refused request changed a rule or wrote an audit entry.
+    expect(app.rules.list()).toEqual([]);
+    expect(entriesOf(app).length).toBe(before);
+  });
+
+  it("every owner POST route refuses a form with no CSRF token or a wrong one, before the handler runs", async () => {
+    const app = makeApp();
+    const server = await serve(app);
+    const s = await login();
+    for (const route of server.routes.filter((r) => r.access === "owner" && r.method !== "GET")) {
+      for (const form of [{}, { csrf: "wrong" }, { csrf: `${s.csrf}x` }] as Array<Record<string, string>>) {
+        const reply = await send("POST", samplePath(route), { cookie: s.cookie, form: { ...form, decision: "deny", agent: "*", kind: "email-all" } });
+        expect([route.name, reply.status, reply.body]).toEqual([route.name, 403, "The form expired. Reload the page and try again."]);
+      }
+    }
+    expect(app.rules.list()).toEqual([]);
+    // The session still works: a refused form does not end it.
+    expect((await send("GET", "/rules", { cookie: s.cookie })).status).toBe(200);
+  });
+
+  it("every route answers the owner", async () => {
+    const app = makeApp();
+    const server = await serve(app);
+    const s = await login();
+    const get = (path: string) => send("GET", path, { cookie: s.cookie });
+    const post = (path: string, form: Record<string, string> = {}) => send("POST", path, { cookie: s.cookie, form: { csrf: s.csrf, ...form } });
+    const rule = { agent: "*", decision: "deny", operation: "*", note: "" };
+    const hits: Record<string, () => Promise<void>> = {
+      "static": async () => { expect((await send("GET", "/static/app.css")).status).toBe(200); },
+      "favicon": async () => { expect((await send("GET", "/favicon.ico")).status).toBe(204); },
+      "login.form": async () => { expect((await send("GET", "/login")).status).toBe(200); },
+      "login.submit": async () => {
+        const form = await send("GET", "/login");
+        expect((await send("POST", "/login", { cookie: cookieValue(form, "warden_login")!, form: { csrf: csrfOf(form.body), token: "wrong" } })).status).toBe(401);
+      },
+      "services.redirect": async () => { expect((await send("GET", "/services")).headers.location).toBe("/connections"); },
+      "overview": async () => { expect((await get("/")).status).toBe(200); },
+      "connections": async () => { expect((await get("/connections")).status).toBe(200); },
+      "tool-changes": async () => { expect((await post("/tool-changes", { target: "nothing", mode: "strict" })).status).toBe(400); },
+      "rules.create": async () => {
+        expect((await post("/rules", { kind: "email-domain", target: "bank.example", ...rule })).headers.location).toBe("/rules?ok=created");
+        expect(app.rules.list().map((r) => r.id)).toEqual([1]);
+      },
+      "rules": async () => { expect((await get("/rules")).body).toContain("bank.example"); },
+      "api.rules": async () => { expect(JSON.parse((await get("/api/rules")).body).rules).toHaveLength(1); },
+      "rules.edit": async () => { expect((await get("/rules/1/edit")).status).toBe(200); },
+      "rules.update": async () => {
+        expect((await post("/rules/1", { ...rule, note: "Bank" })).headers.location).toBe("/rules?ok=updated");
+        expect(app.rules.get(1)?.note).toBe("Bank");
+      },
+      "rules.other": async () => {
+        const exists = await get("/rules/1");
+        expect([exists.status, exists.body.includes("This page does not exist.")]).toEqual([404, true]);
+        const missing = await get("/rules/99");
+        expect([missing.status, missing.body.includes("This rule does not exist.")]).toEqual([404, true]);
+      },
+      "rules.other.edit": async () => {
+        expect((await post("/rules/1/edit", rule)).body).toContain("This page does not exist.");
+        expect((await post("/rules/99/edit", rule)).body).toContain("This rule does not exist.");
+        expect(app.rules.get(1)?.note).toBe("Bank");
+      },
+      "rules.other.delete": async () => {
+        // A GET never deletes.
+        expect((await get("/rules/1/delete")).status).toBe(404);
+        expect(app.rules.get(1)).toBeDefined();
+      },
+      "audit": async () => { expect((await get("/audit")).status).toBe(200); },
+      "audit.entry": async () => {
+        expect((await get("/audit/1")).status).toBe(200);
+        expect((await get("/audit/9999")).status).toBe(404);
+      },
+      "api.audit": async () => {
+        const body = JSON.parse((await get("/api/audit")).body) as { entries: unknown[]; next?: number };
+        expect(body.entries.length).toBeGreaterThan(0);
+        expect(body).not.toHaveProperty("next");
+      },
+      "approvals": async () => { expect((await get("/approvals")).body).toContain("No request waits for you."); },
+      "approvals.show": async () => { expect((await get("/approvals/req_AAAAAAAAAAAA")).status).toBe(404); },
+      "approvals.decide": async () => {
+        expect((await post("/approvals/req_AAAAAAAAAAAA", { decision: "deny" })).status).toBe(404);
+        expect((await post("/approvals/req_AAAAAAAAAAAA", { decision: "allow_always" })).status).toBe(400);
+      },
+      "memory": async () => { expect((await get("/memory")).status).toBe(200); },
+      "memory.item": async () => { expect((await get("/memory/1")).status).toBe(404); },
+      "drive.access.folder": async () => { expect((await post("/drive/access/folder", { agent: "*", folder: "" })).status).toBe(400); },
+      "drive.access.full": async () => { expect((await post("/drive/access/full", { agent: "*" })).headers.location).toBe("/rules?ok=drive-full"); },
+      "rules.delete": async () => {
+        expect((await post("/rules/1/delete")).headers.location).toBe("/rules?ok=deleted");
+        expect(app.rules.get(1)).toBeUndefined();
+      },
+      "logout": async () => {
+        expect((await post("/logout")).headers.location).toBe("/login");
+        expect((await get("/rules")).headers.location).toBe("/login");
+      },
+    };
+    // Each route of the table has a check here, and no check names a route that is gone.
+    expect(Object.keys(hits).sort()).toEqual(server.routes.map((r) => r.name).sort());
+    for (const [name, hit] of Object.entries(hits)) await hit().catch((error: Error) => { throw new Error(`${name}: ${error.message}`); });
+    // Each change of a rule is in the audit log.
+    expect(entriesOf(app).filter((e) => e.tool === "rule_change").length).toBeGreaterThanOrEqual(4);
+    expect(app.audit.verify().ok).toBe(true);
+  });
+
+  it("an unknown address is a 404 page for the owner and a redirect for all others; other methods are refused", async () => {
+    await serve(makeApp());
+    const s = await login();
+    expect((await send("GET", "/nothing")).headers.location).toBe("/login");
+    expect((await send("GET", "/nothing", { cookie: s.cookie })).status).toBe(404);
+    expect((await send("GET", "/api/nothing", { cookie: s.cookie })).body).toBe('{"error":"Not found."}');
+    expect((await send("GET", "/static/no-such-file", { cookie: s.cookie })).status).toBe(404);
+    expect((await send("GET", "/static/no-such-file")).headers.location).toBe("/login");
+    for (const method of ["PUT", "DELETE", "PATCH", "OPTIONS"]) expect((await send(method, "/rules/1", { cookie: s.cookie })).status).toBe(405);
+  });
+});
+
+describe("the owner sign-in seam", () => {
+  it("the local adapter gives a session only for its own signed cookie", async () => {
+    const auth = new LocalOwnerAuth(tokenPath);
+    expect(await auth.authenticate({ headers: {}, secure: false })).toBeNull();
+    expect(auth.signIn({ headers: {}, secure: false }, "127.0.0.1", "wrong")).toBeNull();
+    const signedIn = auth.signIn({ headers: {}, secure: false }, "127.0.0.1", token)!;
+    const cookie = signedIn.setCookie[0]!.split(";")[0]!;
+    expect(await auth.authenticate({ headers: { cookie }, secure: false })).toMatchObject({ tenant: "local", user: "owner" });
+    // The cookie of the plain origin is not the cookie of the HTTPS origin.
+    expect(await auth.authenticate({ headers: { cookie }, secure: true })).toBeNull();
+    expect(await auth.authenticate({ headers: { cookie: `${cookie}x` }, secure: false })).toBeNull();
+    expect(auth.signOut({ headers: { cookie }, secure: false })).toContain("Max-Age=0");
+    expect(await auth.authenticate({ headers: { cookie }, secure: false })).toBeNull();
+  });
+
+  it("the local adapter refuses to start without a valid token file", () => {
+    expect(() => new LocalOwnerAuth(join(dir, "missing-token"))).toThrow();
+  });
+
+  it("an adapter from outside replaces the sign-in form: the server has no /login and no /logout", async () => {
+    const app = makeApp();
+    const ownerAuth: OwnerAuth = {
+      authenticate: async (request) => request.headers["x-test-owner"] === "yes" ? { tenant: "local", user: "sam", csrf: "c".repeat(43) } : null,
+    };
+    const server = await serve(app, { ownerAuth });
+    expect(server.routes.map((r) => r.name)).not.toContain("login.form");
+    expect(server.routes.map((r) => r.name)).not.toContain("login.submit");
+    expect(server.routes.map((r) => r.name)).not.toContain("logout");
+    // No session: a plain refusal. The local token gives nothing here.
+    expect((await send("GET", "/rules")).status).toBe(401);
+    expect((await send("GET", "/login")).status).toBe(401);
+    const form = await send("GET", "/login");
+    expect(setCookies(form)).toEqual([]);
+    expect((await send("POST", "/login", { form: { csrf: "x", token } })).status).toBe(401);
+    expect((await send("GET", "/api/rules")).status).toBe(401);
+    // The adapter's session reaches the owner routes, and its CSRF token guards each POST.
+    const owner = { headers: { "x-test-owner": "yes" } };
+    expect((await send("GET", "/rules", owner)).status).toBe(200);
+    expect((await send("POST", "/drive/access/full", { ...owner, form: { agent: "*" } })).status).toBe(403);
+    expect((await send("POST", "/drive/access/full", { ...owner, form: { agent: "*", csrf: "c".repeat(43) } })).status).toBe(303);
+  });
+
+  it("the hosted profile refuses to start the web app without a hosted sign-in adapter", async () => {
+    const app = makeApp({}, undefined, { ports: { profile: HOSTED } });
+    await expect(startWeb(app, { hosts: ["127.0.0.1"], port: 0, tokenPath })).rejects.toThrow(HostedOnlyError);
+    await expect(startWeb(app, { hosts: ["127.0.0.1"], port: 0, tokenPath })).rejects.toThrow("not available in self-hosted Warden");
+    // The stub of this build refuses each request: it never gives a session.
+    await expect(hostedOwnerAuth.authenticate({ headers: {}, secure: true })).rejects.toThrow(HostedOnlyError);
+    await serve(app, { ownerAuth: hostedOwnerAuth });
+    expect((await send("GET", "/rules")).status).toBe(500);
+    expect((await send("GET", "/api/rules")).status).toBe(500);
+  });
+});
+
+describe("the web origin policy", () => {
+  it("is the check that the server runs: host first, then the origin of each POST", async () => {
+    const app = makeApp();
+    await serve(app);
+    const s = await login();
+    const port = web!.port;
+    const post = (headers: Record<string, string>) => send("POST", "/drive/access/full", { cookie: s.cookie, form: { csrf: s.csrf, agent: "*" }, headers });
+    expect((await send("GET", "/login", { headers: { Host: "evil.example" } })).status).toBe(421);
+    expect((await send("GET", "/login", { headers: { Host: `127.0.0.1:${port + 1}` } })).status).toBe(421);
+    expect((await post({ Origin: "http://evil.example" })).status).toBe(403);
+    expect((await post({ Origin: `https://127.0.0.1:${port}` })).status).toBe(403);
+    expect((await post({ Origin: `http://localhost:${port}` })).status).toBe(403);
+    expect((await post({ Origin: "null" })).status).toBe(403);
+    expect((await post({ "Sec-Fetch-Site": "cross-site" })).status).toBe(403);
+    expect((await post({ "Sec-Fetch-Site": "same-site" })).status).toBe(403);
+    expect(app.rules.list()).toEqual([]);
+    expect((await post({ Origin: `http://127.0.0.1:${port}`, "Sec-Fetch-Site": "same-origin" })).status).toBe(303);
+    expect(app.rules.list()).toHaveLength(1);
+  });
+
+  it("allows only the listed hosts, and an origin that names the host of the request", () => {
+    const policy = new WebOriginPolicy(new Set(["127.0.0.1:7000", "localhost:7000", "box.ts.net"]));
+    expect(policy.checkHost({ host: "LOCALHOST:7000", origin: undefined })).toEqual({ ok: true });
+    expect(policy.checkHost({ host: undefined, origin: undefined })).toMatchObject({ ok: false, status: 421 });
+    expect(policy.checkOrigin({ host: "localhost:7000", origin: "http://127.0.0.1:7000" })).toMatchObject({ ok: false, status: 403 });
+    expect(policy.checkOrigin({ host: "box.ts.net", origin: "https://box.ts.net", secure: true })).toEqual({ ok: true });
+    expect(policy.checkOrigin({ host: "box.ts.net", origin: "http://box.ts.net", secure: true })).toMatchObject({ ok: false });
+    expect(policy.checkOrigin({ host: "box.ts.net", origin: "https://box.ts.net", secure: false })).toMatchObject({ ok: false });
+    expect(policy.checkOrigin({ host: "evil.example", origin: "http://evil.example" })).toMatchObject({ ok: false });
+  });
+});
+
+describe("the web app on a Unix socket", () => {
+  it("listens on a private socket file and on no TCP port, with the same checks", async () => {
+    const socketPath = join(process.env.WARDEN_HOME!, `web-${Math.random().toString(36).slice(2, 8)}.sock`);
+    expect(socketPath.startsWith("/tmp/") || socketPath.includes("warden")).toBe(true);
+    const app = makeApp();
+    const server = await serve(app, { hosts: [], socketPath });
+    expect(server.urls).toEqual([`unix:${socketPath}`]);
+    expect(server.port).toBe(0);
+    expect(statSync(socketPath).isSocket()).toBe(true);
+    expect(statSync(socketPath).mode & 0o777).toBe(0o600);
+    expect((await send("GET", "/rules")).headers.location).toBe("/login");
+    expect((await send("GET", "/login", { headers: { Host: "127.0.0.1:7420" } })).status).toBe(421);
+    const s = await login();
+    expect((await send("GET", "/rules", { cookie: s.cookie })).status).toBe(200);
+    expect((await send("POST", "/drive/access/full", { cookie: s.cookie, form: { csrf: s.csrf, agent: "*" }, headers: { Origin: "http://evil.example" } })).status).toBe(403);
+    await server.close();
+    web = undefined;
+    expect(existsSync(socketPath)).toBe(false);
+  });
+
+  it("without a socket path, an empty address list is refused", async () => {
+    await expect(startWeb(makeApp(), { hosts: [], port: 0, tokenPath })).rejects.toThrow("Give at least one address to bind.");
+    await expect(startWeb(makeApp(), { hosts: [], socketPath: "relative.sock", tokenPath })).rejects.toThrow();
+  });
+});
+
+describe("the approval page", () => {
+  const check = (world: World, ctx: CallContext, requestId: string) => world.app.warden.checkRequest(ctx, requestId) as unknown as Promise<Record<string, unknown>>;
+  const decisions = (world: World) => entriesOf(world.app).filter((e) => e.tool === "owner_decision");
+
+  /** A request of an agent that uses owner approval. It waits: no data was delivered. */
+  async function waiting(world: World): Promise<{ ctx: CallContext; requestId: string }> {
+    const ctx = contextFor(world, new FakeApprover("none"), "owner");
+    const first = await world.read(ctx);
+    expect(world.hasData(first)).toBe(false);
+    return { ctx, requestId: (first as { pending: { request_id: string } }).pending.request_id };
+  }
+
+  it("shows the request that waits, and the owner approves it one time", async () => {
+    const world = await openWorld("vault");
+    const { ctx, requestId } = await waiting(world);
+    await serve(world.app);
+    const s = await login();
+    const list = await send("GET", "/approvals", { cookie: s.cookie });
+    expect(list.body).toContain(`/approvals/${requestId}`);
+    const detail = await send("GET", `/approvals/${requestId}`, { cookie: s.cookie });
+    expect(detail.status).toBe(200);
+    expect(detail.body).toContain("Approve one time");
+    expect(detail.body).toContain('name="decision" value="deny"');
+    // The page shows the request. It shows no private value.
+    expect(world.hasData(await check(world, ctx, requestId))).toBe(false);
+
+    const done = await send("POST", `/approvals/${requestId}`, { cookie: s.cookie, form: { csrf: s.csrf, decision: "allow_once" } });
+    expect([done.status, done.headers.location]).toEqual([303, "/approvals?ok=approved"]);
+    expect(itemStates(world, requestId)).toEqual(["approved_once"]);
+    // One audit entry for the answer. Only an answer from the web page names its surface.
+    expect(decisions(world)).toHaveLength(1);
+    expect(decisions(world)[0]).toMatchObject({ status: "decision_recorded", request_id: requestId, approval_path: "owner", approved_by: { surface: "web", user: "owner" } });
+
+    // The approval works one time.
+    expect(world.hasData(await check(world, ctx, requestId))).toBe(true);
+    expect(world.hasData(await check(world, ctx, requestId))).toBe(false);
+    expect((await send("GET", "/approvals", { cookie: s.cookie })).body).toContain("No request waits for you.");
+    expect(world.app.audit.verify().ok).toBe(true);
+  });
+
+  it("refuses a second answer: an approval after an approval, and a deny after an approval", async () => {
+    const world = await openWorld("vault");
+    const { ctx, requestId } = await waiting(world);
+    await serve(world.app);
+    const s = await login();
+    const answer = (decision: string) => send("POST", `/approvals/${requestId}`, { cookie: s.cookie, form: { csrf: s.csrf, decision } });
+    expect((await answer("allow_once")).status).toBe(303);
+    const before = entriesOf(world.app).length;
+    for (const decision of ["allow_once", "deny"]) {
+      const again = await answer(decision);
+      expect(again.status).toBe(409);
+      expect(again.body).toContain("No item awaits a decision.");
+    }
+    // The refused answers changed nothing and wrote nothing.
+    expect(itemStates(world, requestId)).toEqual(["approved_once"]);
+    expect(entriesOf(world.app).length).toBe(before);
+    expect(decisions(world)).toHaveLength(1);
+    // The one approval still delivers one time only.
+    expect(world.hasData(await check(world, ctx, requestId))).toBe(true);
+    expect(world.hasData(await check(world, ctx, requestId))).toBe(false);
+    expect((await answer("allow_once")).status).toBe(409);
+  });
+
+  it("the owner denies one time: the agent gets nothing, and a later approval is refused", async () => {
+    const world = await openWorld("vault");
+    const { ctx, requestId } = await waiting(world);
+    await serve(world.app);
+    const s = await login();
+    const answer = (decision: string) => send("POST", `/approvals/${requestId}`, { cookie: s.cookie, form: { csrf: s.csrf, decision } });
+    const denied = await answer("deny");
+    expect([denied.status, denied.headers.location]).toEqual([303, "/approvals?ok=denied"]);
+    expect(itemStates(world, requestId)).toEqual(["denied"]);
+    expect(decisions(world)[0]).toMatchObject({ approved_by: { surface: "web", user: "owner" } });
+    expect(decisions(world)[0]!.items[0]).toMatchObject({ approval: "deny", outcome: "denied" });
+    // A deny is final. An approval after it is refused and changes nothing.
+    expect((await answer("allow_once")).status).toBe(409);
+    expect((await answer("deny")).status).toBe(409);
+    expect(itemStates(world, requestId)).toEqual(["denied"]);
+    expect(decisions(world)).toHaveLength(1);
+    expect(world.hasData(await check(world, ctx, requestId))).toBe(false);
+  });
+
+  it("two answers at the same time: one wins, and the other is refused", async () => {
+    const world = await openWorld("vault");
+    const { requestId } = await waiting(world);
+    await serve(world.app);
+    const s = await login();
+    const answer = (decision: string) => send("POST", `/approvals/${requestId}`, { cookie: s.cookie, form: { csrf: s.csrf, decision } });
+    const replies = await Promise.all([answer("allow_once"), answer("deny"), answer("allow_once"), answer("deny")]);
+    expect(replies.map((r) => r.status).sort()).toEqual([303, 409, 409, 409]);
+    expect(decisions(world)).toHaveLength(1);
+    expect(itemStates(world, requestId)).toHaveLength(1);
+  });
+
+  it("a current deny rule defeats an approval on the page", async () => {
+    const world = await openWorld("vault");
+    const { ctx, requestId } = await waiting(world);
+    world.ruleForRead("deny");
+    await serve(world.app);
+    const s = await login();
+    const done = await send("POST", `/approvals/${requestId}`, { cookie: s.cookie, form: { csrf: s.csrf, decision: "allow_once" } });
+    expect(done.headers.location).toBe("/approvals?ok=deny-rule");
+    expect(itemStates(world, requestId)).toEqual(["denied"]);
+    expect(world.hasData(await check(world, ctx, requestId))).toBe(false);
+  });
+
+  it("a deny during the delivery sends nothing: the owner's deny on the web app arrives while the provider read runs", async () => {
+    const world = await openWorld("drive");
+    const { ctx, requestId } = await waiting(world);
+    await serve(world.app);
+    const s = await login();
+    // The owner approves the request on the page.
+    expect((await send("POST", `/approvals/${requestId}`, { cookie: s.cookie, form: { csrf: s.csrf, decision: "allow_once" } })).status).toBe(303);
+    expect(itemStates(world, requestId)).toEqual(["approved_once"]);
+    // The download is slow. While it runs, the owner uses the web app: first the Deny button of the request, then a deny rule.
+    const api = (world.app.drive as unknown as { deps: { apiFor(account: unknown): Record<string, unknown> } }).deps.apiFor(null);
+    const real = (api.export as (...args: unknown[]) => Promise<unknown>).bind(api);
+    const rule = world.app.rules.list().find((r) => r.resource === "gdrive:*")!;
+    const during: Reply[] = [];
+    api.export = async (...args: unknown[]) => {
+      const value = await real(...args);
+      during.push(await send("POST", `/approvals/${requestId}`, { cookie: s.cookie, form: { csrf: s.csrf, decision: "deny" } }));
+      during.push(await send("POST", `/rules/${rule.id}`, { cookie: s.cookie, form: { csrf: s.csrf, agent: "*", decision: "deny", operation: "*", note: "" } }));
+      return value;
+    };
+    const reply = await check(world, ctx, requestId);
+    expect(world.providerCalls().some((call) => call.startsWith("export:"))).toBe(true);
+    // The Deny button is a second answer: the request has its one answer already. The deny rule is the owner's stop.
+    expect(during.map((r) => r.status)).toEqual([409, 303]);
+    expect(world.hasData(reply)).toBe(false);
+    expect(reply).toMatchObject({ status: "not_available", content: null, files: [] });
+    expect(itemStates(world, requestId)).toEqual(["denied"]);
+    const last = entriesOf(world.app).at(-1)!;
+    expect(last).toMatchObject({ status: "not_available", note: "denied" });
+    expect(last.items[0]).toMatchObject({ decision: "deny", outcome: "denied", delivered_count: 0 });
+    expect(last.items[0]).not.toHaveProperty("content_sha256");
+    // The deny is final: a later call gets nothing.
+    expect(world.hasData(await check(world, ctx, requestId))).toBe(false);
+    expect(world.app.audit.verify().ok).toBe(true);
+  });
+
+  it("a deny on the page before the agent asks again sends nothing, also when the provider read is slow", async () => {
+    const world = await openWorld("drive");
+    const { ctx, requestId } = await waiting(world);
+    await serve(world.app);
+    const s = await login();
+    expect((await send("POST", `/approvals/${requestId}`, { cookie: s.cookie, form: { csrf: s.csrf, decision: "deny" } })).status).toBe(303);
+    const calls = world.providerCalls().length;
+    const reply = await check(world, ctx, requestId);
+    expect(world.hasData(reply)).toBe(false);
+    // A denied request makes no provider read.
+    expect(world.providerCalls().filter((call) => call.startsWith("export:")).length).toBe(0);
+    expect(world.providerCalls().length).toBeGreaterThanOrEqual(calls);
+  });
+
+  it("an agent cannot answer: its token is no owner session, and its own request is not on its page", async () => {
+    const world = await openWorld("vault");
+    const { requestId } = await waiting(world);
+    const agentToken = world.app.agents.rotate(world.app.agents.list()[0]!.id);
+    await serve(world.app);
+    for (const attempt of [{ headers: { Authorization: `Bearer ${agentToken}` } }, { cookie: `warden_session=${agentToken}` }] as Send[]) {
+      const reply = await send("POST", `/approvals/${requestId}`, { ...attempt, form: { csrf: agentToken, decision: "allow_once" } });
+      expect([reply.status, reply.headers.location]).toEqual([303, "/login"]);
+      expect((await send("GET", `/approvals/${requestId}`, attempt)).headers.location).toBe("/login");
+    }
+    expect(itemStates(world, requestId)).toEqual(["pending"]);
+    expect(decisions(world)).toHaveLength(0);
+  });
+
+  it("shows only owner requests: a request of the chat approval mode is not on the page and takes no answer", async () => {
+    const world = await openWorld("vault");
+    const ctx = contextFor(world, new FakeApprover("none"), "client");
+    const first = await world.read(ctx) as { pending?: { request_id: string } };
+    await serve(world.app);
+    const s = await login();
+    expect((await send("GET", "/approvals", { cookie: s.cookie })).body).toContain("No request waits for you.");
+    if (first.pending) {
+      const id = first.pending.request_id;
+      expect((await send("GET", `/approvals/${id}`, { cookie: s.cookie })).status).toBe(404);
+      expect((await send("POST", `/approvals/${id}`, { cookie: s.cookie, form: { csrf: s.csrf, decision: "allow_once" } })).status).toBe(404);
+      expect(itemStates(world, id)).toEqual(["pending"]);
+    }
+  });
+
+  it("escapes the text of a request", async () => {
+    const world = await openWorld("vault");
+    const ctx = contextFor(world, new FakeApprover("none"), "owner");
+    const first = await world.app.warden.ask(ctx, { question: "<script>alert(1)</script> date of birth?", purpose: "<img src=x onerror=alert(2)> review" }) as unknown as { pending?: { request_id: string } };
+    await serve(world.app);
+    const s = await login();
+    const id = first.pending?.request_id;
+    const html = (await send("GET", "/approvals", { cookie: s.cookie })).body + (id ? (await send("GET", `/approvals/${id}`, { cookie: s.cookie })).body : "");
+    expect(html).not.toContain("<script>alert(1)");
+    expect(html).not.toContain("<img src=x");
+  });
+});
+
+describe("the approval link in a pending answer", () => {
+  it("is absent by default, and present for an owner request when web.approval_origin is set", async () => {
+    const plain = await openWorld("vault");
+    const first = await plain.read(contextFor(plain, new FakeApprover("none"), "owner")) as { pending: Record<string, unknown> };
+    expect(first.pending).not.toHaveProperty("approval_url");
+    expect(testConfig().web).not.toHaveProperty("approval_origin");
+    expect(() => testConfig('web: { approval_origin: "https://box.ts.net:7443/path" }')).toThrow();
+    expect(() => testConfig('web: { approval_origin: "ftp://box.ts.net" }')).toThrow();
+    expect(testConfig('web: { approval_origin: "https://box.ts.net:7443" }').web.approval_origin).toBe("https://box.ts.net:7443");
+  });
+});
+
+describe("audit paging", () => {
+  /** One rule change with its audit entry, as the web app writes it. */
+  const fill = (app: App, n: number) => new RuleChanges(app.db, app.rules, app.audit, () => new Date())
+    .create(`email://domain/site${n}.example`, { agent: "*", decision: "deny", operation: "*", note: "" });
+
+  it("the Activity page and /api/audit read older entries with a cursor", async () => {
+    const app = makeApp();
+    for (let n = 0; n < 130; n++) fill(app, n);
+    const total = app.audit.head().seq;
+    await serve(app);
+    const s = await login();
+    const api = async (query: string) => JSON.parse((await send("GET", `/api/audit${query}`, { cookie: s.cookie })).body) as { entries: Array<{ seq: number }>; next?: number };
+    const first = await api("?limit=50");
+    expect(first.entries.map((e) => e.seq)).toEqual(Array.from({ length: 50 }, (_, i) => total - i));
+    expect(first.next).toBe(total - 49);
+    const seen = [...first.entries.map((e) => e.seq)];
+    let cursor = first.next;
+    while (cursor !== undefined) {
+      const next = await api(`?limit=50&before=${cursor}`);
+      seen.push(...next.entries.map((e) => e.seq));
+      cursor = next.next;
+    }
+    // Each entry one time, newest first, down to the first entry.
+    expect(seen).toEqual(Array.from({ length: total }, (_, i) => total - i));
+    const page = await send("GET", "/audit?limit=50", { cookie: s.cookie });
+    expect(page.body).toContain(`before=${total - 49}`);
+    expect(page.body).toContain("Older entries");
+    const lastPage = await send("GET", `/audit?limit=50&before=${50}`, { cookie: s.cookie });
+    expect(lastPage.body).not.toContain("Older entries");
+    // A bad cursor is the first page.
+    expect((await api("?limit=50&before=abc")).entries[0]!.seq).toBe(total);
+    expect((await api("?limit=50&before=0")).entries[0]!.seq).toBe(total);
+    expect((await send("GET", "/audit/1", { cookie: s.cookie })).status).toBe(200);
+  });
+
+  it("the Activity page reports a changed log", async () => {
+    const app = makeApp();
+    for (let n = 0; n < 5; n++) fill(app, n);
+    await serve(app);
+    const s = await login();
+    expect((await send("GET", "/audit", { cookie: s.cookie })).body).toContain("Nobody has changed the log.");
+    app.db.prepare("UPDATE audit SET entry = replace(entry, 'site2', 'site9') WHERE seq = 3").run();
+    expect((await send("GET", "/audit", { cookie: s.cookie })).body).toContain("Warning: the log was changed near entry 3.");
+  });
+});

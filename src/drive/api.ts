@@ -114,7 +114,7 @@ export class GoogleDriveApi implements DriveApi {
   private async json(call: Call, accept: number[] = []): Promise<{ status: number; json: unknown }> {
     const res = await this.send(call);
     if (accept.includes(res.status)) { await res.body?.cancel(); return { status: res.status, json: null }; }
-    if (!res.ok) { await res.body?.cancel(); throw new SourceUnavailableError(`Google Drive HTTP ${res.status}`); }
+    if (!res.ok) { await res.body?.cancel(); throw new SourceUnavailableError(`Google Drive HTTP ${res.status}`, { status: res.status }); }
     try { return { status: res.status, json: await res.json() }; }
     catch (error) { throw new SourceUnavailableError("Google Drive returned invalid JSON.", { cause: error }); }
   }

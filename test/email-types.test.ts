@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { auditArgsOf, describeOperation } from "../src/messages/operation.js";
 import { PendingStore } from "../src/pending.js";
 import { chatPromptText, ElicitationApprover } from "../src/approvals/elicitation.js";
-import { makeApp, tempDb } from "./helpers.js";
+import { makeApp, tempDb, oldShapeRequest } from "./helpers.js";
 import {
   isEmailOperation, isQueryOperation, isV2Operation, sourceOf, SOURCE_LABEL, MESSAGE_QUERY_ITEM,
   type EmailOperation, type QueryOperation,
@@ -44,8 +44,12 @@ describe("operation types", () => {
 
   it("requires one generic email approval item and rejects an always_allow answer", () => {
     const store = new PendingStore(tempDb());
-    const input = { agent: "test", question: null, purpose: "Review mail", taskId: null, operation: mail };
-    expect(() => store.create({ ...input, items: [{ uri: "email://addr/a@example.com", description: "A", reason: "ask" }] }, 1)).toThrow(/generic item/);
+    const input = { agent: "test", question: null, purpose: "Review mail", taskId: null, payload: { connector: "email", version: 2, payload: mail } };
+    // The email connector checks the items before the lifecycle stores a request.
+    const check = makeApp().emailMessages.connector.payload.check!;
+    expect(() => check(mail, [{ uri: "email://addr/a@example.com", description: "A", reason: "ask" }])).toThrow(/generic item/);
+    expect(() => check(mail, [{ uri: MESSAGE_QUERY_ITEM, description: "Email query", reason: "ask", count: 2 }])).toThrow(/generic item/);
+    expect(() => check(mail, [{ uri: MESSAGE_QUERY_ITEM, description: "Email query", reason: "ask" }])).not.toThrow();
     const request = store.create({ ...input, items: [{ uri: MESSAGE_QUERY_ITEM, description: "Email query", reason: "ask" }] }, 1);
     expect(() => store.answer(request.id, { [MESSAGE_QUERY_ITEM]: "always_allow" as never })).toThrow(/Invalid approval answer/);
     store.answer(request.id, { [MESSAGE_QUERY_ITEM]: "allow_once" });
@@ -70,7 +74,7 @@ describe("operation types", () => {
   it("keeps email owner approval generic and records the correct source", () => {
     const app = makeApp();
     const agent = app.agents.add("email-owner", { approvalMode: "owner" }).agent;
-    const request = app.pending.create({ agent: agent.id, approvalMode: "owner", question: null, purpose: "Review mail",
+    const request = oldShapeRequest(app.db, app.pending, { agent: agent.id, approvalMode: "owner", question: null, purpose: "Review mail",
       taskId: null, operation: { ...mail, scope: ["private-account"], selector: "email://addr/private@example.com" },
       items: [{ uri: MESSAGE_QUERY_ITEM, description: "Email query", reason: "ask" }],
     }, 1);

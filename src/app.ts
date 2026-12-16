@@ -64,6 +64,7 @@ import type { SecretStore } from "./ports/secrets.js";
 import { RuleStore } from "./rules.js";
 import type { Resolver } from "./types.js";
 import { VaultSource } from "./vault.js";
+import { VaultFlow } from "./vault-flow.js";
 
 export interface App {
   db: Database.Database;
@@ -357,8 +358,9 @@ export function createTenantContext(ports: TenantPorts, options: AppOptions = {}
     apiFor: options.calendarApiFor ?? ((a) => new GoogleCalendarApi({ base: config.email.google.calendar_api, account: a.id,
       bearer: () => tokens.fresh(a.id), refresh: () => tokens.invalidate(a.id) })) });
   // Calendar and Drive requests resume through the lifecycle. Their status words (such as clarify) and fields pass through unchanged.
-  const warden = new Warden({ source: vault, resolver, policy, pending, audit, config, now, transaction, lifecycle });
-  const owner = new OwnerQueue(db, pending, agents, vault, policy, audit, now, messagePolicy, granolaPolicy, notionPolicy, lifecycle);
+  const vaultFlow = new VaultFlow({ source: vault, policy, config, now, lifecycle });
+  const warden = new Warden({ vault: vaultFlow, lifecycle });
+  const owner = new OwnerQueue(lifecycle);
   const feedback = new FeedbackStore(db, audit, now);
   const memoryRecall = new MemoryRecall(db, audit, config.memory.recall, now);
   return {

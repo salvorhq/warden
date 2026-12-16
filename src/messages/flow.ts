@@ -3,7 +3,7 @@ import type { AuditEntry, AuditItem } from "../audit.js";
 import type { Connector } from "../application/connector.js";
 import { approvalPath, approved, intWithin, textWithin, type CallContext } from "../application/context.js";
 import type { Call, CallOpening, Lifecycle } from "../application/lifecycle.js";
-import { ownerBase, wholeRequestReview } from "../application/owner.js";
+import { assertWholeRequestItem, ownerBase, wholeRequestReview } from "../application/owner.js";
 import type { Config } from "../config.js";
 import type { PendingRequest } from "../pending.js";
 import type { ItemAnswer, PendingInfo, ResourceDecision } from "../types.js";
@@ -107,6 +107,11 @@ function toResult(c: Candidate, approval: { count: number | null; fresh: number 
   };
 }
 
+declare module "../application/connector.js" {
+  /** The fields that this connector adds to a check_request answer. */
+  interface CheckFields extends Pick<MessageResponse, "source" | "untrusted" | "chats" | "candidates"> {}
+}
+
 /** permission covers query facts, including absence and private metadata. */
 export class MessageFlow {
   private readonly now: () => Date;
@@ -123,8 +128,9 @@ export class MessageFlow {
         { name: "message_digest", handler: (ctx, input: DigestInput) => this.digest(ctx, input) },
       ],
       available: () => deps.available?.() ?? true,
-      payload: { version: 2, adopt: (stored) => isStored(stored) ? stored : null, read: (version, payload) => version === 2 && isStored(payload) ? payload : null },
-      resume: (ctx, requestId, answer) => this.resume(ctx, requestId, answer),
+      payload: { version: 2, check: (_op, items) => assertWholeRequestItem(items, MESSAGE_QUERY_ITEM), adopt: (stored) => isStored(stored) ? stored : null, read: (version, payload) => version === 2 && isStored(payload) ? payload : null },
+      // check_request has an `items` key. This connector returns its data in its own fields, so the key is empty.
+      resume: async (ctx, requestId, answer) => ({ ...(await this.resume(ctx, requestId, answer)), items: [] }),
       owner: {
         // The owner list shows the public summary of the query and one generic item. The two null keys are part of the printed shape.
         summary: (request, op) => ({ ...ownerBase(request), question: describeOperation(op), operation: { op: op.op, args: isV2Operation(op) ? op.publicArgs : {} }, granola: null, notion: null,

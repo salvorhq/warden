@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { LabelStore } from "../src/messages/labels.js";
 import { PendingStore } from "../src/pending.js";
 import { RuleStore } from "../src/rules.js";
-import { tempDb } from "./helpers.js";
+import { tempDb, oldShapeRequest } from "./helpers.js";
 import { legacyGrant } from "./legacy-grant.js";
 
 const MARTA = "whatsapp://chat/447700900001@s.whatsapp.net";
@@ -60,17 +60,18 @@ describe("rules with operations", () => {
 
 describe("pending message operation", () => {
   it("stores and returns the operation arguments", () => {
-    const pending = new PendingStore(tempDb());
+    const db = tempDb();
+    const pending = new PendingStore(db);
     const operation = { op: "digest" as const, since: "2026-10-12T21:00:00Z", include_archived: true, per_chat: 50 };
-    const request = pending.create({
+    const request = oldShapeRequest(db, pending, {
       agent: "codex", question: "digest since 2026-10-12T21:00:00Z", purpose: "Fictional digest", taskId: null,
       items: [{ uri: FAMILY, description: "Family group (5 messages)", reason: "rule: ask (default)", count: 5 }], operation,
     }, 24);
-    expect(pending.get(request.id)!.operation).toEqual(operation);
+    expect(pending.get(request.id)!.payload).toEqual({ connector: null, version: null, payload: operation });
     expect(pending.get(request.id)!.items[0]!.count).toBe(5);
     const vault = pending.create({ agent: "codex", question: "DOB?", purpose: "Fictional", taskId: null,
       items: [{ uri: "vault://person/dob", description: "DOB", reason: "ask" }] }, 24);
-    expect(pending.get(vault.id)!.operation).toBeNull();
+    expect(pending.get(vault.id)!.payload).toBeNull();
     expect(pending.get(vault.id)!.items[0]!.count).toBeNull();
   });
 });

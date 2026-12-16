@@ -1,6 +1,6 @@
 import type { AuditArgs } from "../audit.js";
 import type { PendingItemRow, PendingRequest } from "../pending.js";
-import type { ItemAnswer } from "../types.js";
+import type { ApprovalItem, ItemAnswer } from "../types.js";
 import type { OwnerReview } from "./connector.js";
 
 /**
@@ -15,6 +15,11 @@ export function ownerBase(request: PendingRequest): Pick<PendingRequest, "id" | 
 /** The pending items that an owner answer covers when the request has one item for each thing: all of them, or the one that `resource` names. */
 export const pendingItems = (request: PendingRequest, resource?: string): PendingItemRow[] =>
   request.items.filter((item) => item.state === "pending" && (!resource || item.resource === resource));
+
+/** A request with ONE approval item for the whole call has exactly that item, with no count. A connector checks it before the request is stored. */
+export function assertWholeRequestItem(items: ApprovalItem[], uri: string): void {
+  if (items.length !== 1 || items[0]?.uri !== uri || items[0].count !== undefined) throw new Error("A query approval needs one generic item without a count.");
+}
 
 /**
  * The owner's answer to a request that has ONE approval item for the whole call (a query, a calendar call, a Drive call).

@@ -1,6 +1,6 @@
 import type { AuditEntry } from "../audit.js";
 import type { PendingItemRow, PendingRequest } from "../pending.js";
-import type { ItemAnswer } from "../types.js";
+import type { ApprovalItem, ItemAnswer, WardenResponse } from "../types.js";
 import type { CallContext } from "./context.js";
 
 /**
@@ -44,6 +44,11 @@ export interface PayloadCodec<Op> {
    * Returns the payload when this connector wrote that row, else null. It must not claim a row of another connector.
    */
   adopt(stored: unknown): Op | null;
+  /**
+   * Checks a new request before the lifecycle stores it. It throws when the approval items do not fit the payload,
+   * such as a query approval that does not have its one generic item. Nothing is stored then.
+   */
+  check?(payload: Op, items: ApprovalItem[]): void;
   /** Reads a payload that this connector wrote in the envelope. Returns null when it cannot read that version: the request then fails closed. */
   read(version: number, payload: unknown): Op | null;
 }
@@ -69,6 +74,15 @@ export interface OwnerReview {
     result: { changed: number; denied: number };
   };
 }
+
+/**
+ * The fields that connectors add to a check_request answer. It is empty here. Each connector module adds its own fields
+ * by declaration merging, so a new connector needs no edit in this file.
+ */
+// eslint-disable-next-line @typescript-eslint/no-empty-object-type
+export interface CheckFields {}
+/** The answer of check_request and approve_request: the base answer, and the fields of the connector that owns the request. */
+export type CheckResponse = WardenResponse & Partial<CheckFields>;
 
 /**
  * A connector result in the check_request shape, for a connector whose own status words are not those of check_request:

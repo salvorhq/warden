@@ -4,7 +4,7 @@ import { ChatApprover } from "../src/approvals/chat.js";
 import { MESSAGE_QUERY_ITEM, type QueryOperation } from "../src/messages/types.js";
 import type { ApprovalPrompt, ItemAnswer } from "../src/types.js";
 import { CHATS } from "./fixtures/whatsapp.js";
-import { FakeApprover, makeMessagesApp } from "./helpers.js";
+import { FakeApprover, makeMessagesApp, oldShapeRequest } from "./helpers.js";
 import { legacyGrant } from "./legacy-grant.js";
 
 const purpose = "Plan a fictional house visit";
@@ -245,7 +245,7 @@ describe("message delivery guards", () => {
 describe("legacy and approval modes", () => {
   it("preserves legacy authority and delivery while it hides old summaries", async () => {
     const { app, agent } = await setup();
-    const request = app.pending.create({ agent: agent.id, question: `PRIVATE SUMMARY ${CHATS.family}`, purpose, taskId: null,
+    const request = oldShapeRequest(app.db, app.pending, { agent: agent.id, question: `PRIVATE SUMMARY ${CHATS.family}`, purpose, taskId: null,
       operation: { op: "digest", since: new Date(Date.now() - 3_600_000).toISOString(), include_archived: true, per_chat: 2 },
       items: [{ uri: CHATS.family, description: "Private Family name (999 messages)", reason: "private reason", count: 999 },
         { uri: CHATS.marta, description: "Private Marta name", reason: "private reason", count: 123 }] }, 24);
@@ -263,7 +263,7 @@ describe("legacy and approval modes", () => {
 
   it("uses one safe form for a legacy request and consumes an empty response", async () => {
     const { app, agent } = await setup();
-    const request = app.pending.create({ agent: agent.id, question: "PRIVATE QUESTION", purpose, taskId: null,
+    const request = oldShapeRequest(app.db, app.pending, { agent: agent.id, question: "PRIVATE QUESTION", purpose, taskId: null,
       operation: { op: "read", chat: CHATS.family, around: null, since: "2099-01-01T00:00:00Z", until: null, limit: 30 },
       items: [{ uri: CHATS.family, description: "PRIVATE DESCRIPTION 999", reason: "PRIVATE REASON", count: 999 }] }, 24);
     const approver = new FakeApprover("elicitation");

@@ -1,9 +1,6 @@
 import { statement } from "./store/sqlite/statements.js";
 import type Database from "better-sqlite3";
 import { randomBytes } from "node:crypto";
-import { isV2Operation, requestItemOf, type StoredOperation } from "./messages/types.js";
-import { isGranolaOperation, type GranolaOperation } from "./granola/types.js";
-import { isNotionOperation, type NotionOperation } from "./notion/types.js";
 import type { ApprovalMode } from "./agents.js";
 import type { AuditLog } from "./audit.js";
 import type { ApprovalItem, ItemAnswer } from "./types.js";
@@ -34,12 +31,6 @@ export interface PendingRequest {
    * and the old JSON as its payload. A vault request has no payload.
    */
   payload: PendingPayload | null;
-  /** A message request stores its operation (spec §9.1). Vault requests store null. */
-  operation: StoredOperation | null;
-  /** a Granola request stores its operation here. Message flows never see it. */
-  granola: GranolaOperation | null;
-  /** a Notion request stores its operation here, with the exact call. */
-  notion: NotionOperation | null;
   items: PendingItemRow[];
 }
 
@@ -62,17 +53,9 @@ function readPayload(json: string | null): PendingPayload | null {
   return { connector: null, version: null, payload: value };
 }
 
-type StoredRequest = Omit<PendingRequest, "items" | "operation" | "granola" | "notion" | "approval_mode" | "payload"> & {
+type StoredRequest = Omit<PendingRequest, "items" | "approval_mode" | "payload"> & {
   approval_mode: "client" | "owner"; native_approval: number; operation: string | null;
 };
-
-function splitOperation(payload: PendingPayload | null): { operation: StoredOperation | null; granola: GranolaOperation | null; notion: NotionOperation | null } {
-  if (!payload || payload.connector !== null || !payload.payload) return { operation: null, granola: null, notion: null };
-  const value = payload.payload as StoredOperation | GranolaOperation | NotionOperation;
-  if (isGranolaOperation(value)) return { operation: null, granola: value, notion: null };
-  if (isNotionOperation(value)) return { operation: null, granola: null, notion: value };
-  return { operation: value, granola: null, notion: null };
-}
 
 /** what a request is now, for the web pages. Read only: it never applies expiry. */
 export type RequestWaitState = "waiting" | "expired" | "settled";
@@ -95,18 +78,14 @@ export class PendingStore {
   create(
     input: {
       approvalMode?: ApprovalMode; agent: string; question: string | null; purpose: string; taskId: string | null;
-      items: ApprovalItem[]; operation?: StoredOperation | null; granola?: GranolaOperation | null; notion?: NotionOperation | null;
-      /** The connector's payload. The store keeps it as JSON and never reads it. */
+      items: ApprovalItem[];
+      /** The connector's payload. The store keeps it as JSON and never reads it. A vault request has none. */
       payload?: { connector: string; version: number; payload: unknown } | null;
     },
     ttlHours: number,
   ): PendingRequest {
     if (!Number.isFinite(ttlHours) || ttlHours <= 0) throw new Error("The approval TTL must be positive");
     if (input.approvalMode && !["client", "owner", "native"].includes(input.approvalMode)) throw new Error("Invalid approval mode");
-    if (input.operation && isV2Operation(input.operation) &&
-      (input.items.length !== 1 || input.items[0]?.uri !== requestItemOf(input.operation) || input.items[0].count !== undefined)) {
-      throw new Error("A query approval needs one generic item without a count.");
-    }
     const id = `req_${randomBytes(9).toString("base64url")}`;
     const created = this.now();
     const expires = new Date(created.getTime() + ttlHours * 3_600_000);
@@ -114,8 +93,7 @@ export class PendingStore {
       statement(this.db, "INSERT INTO pending_requests (id, agent, approval_mode, native_approval, question, purpose, task_id, created_at, expires_at, operation) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
         .run(id, input.agent, input.approvalMode === "owner" ? "owner" : "client", input.approvalMode === "native" ? 1 : 0,
           input.question, input.purpose, input.taskId, created.toISOString(), expires.toISOString(),
-          input.payload ? JSON.stringify({ [ENVELOPE]: 1, connector: input.payload.connector, version: input.payload.version, payload: input.payload.payload })
-            : input.operation || input.granola || input.notion ? JSON.stringify(input.operation ?? input.granola ?? input.notion) : null);
+          input.payload ? JSON.stringify({ [ENVELOPE]: 1, connector: input.payload.connector, version: input.payload.version, payload: input.payload.payload }) : null);
       const stmt = statement(this.db,
         "INSERT INTO pending_items (request_id, resource, description, reason, state, count) VALUES (?, ?, ?, ?, 'pending', ?)",
       );
@@ -145,9 +123,8 @@ export class PendingStore {
     const items = statement(this.db, "SELECT resource, description, reason, state, count FROM pending_items WHERE request_id = ? ORDER BY rowid")
       .all(req.id) as PendingItemRow[];
     const { native_approval, operation, ...stored } = req;
-    const payload = readPayload(operation);
     return { ...stored, approval_mode: stored.approval_mode === "client" && native_approval === 1 ? "native" : stored.approval_mode,
-      payload, ...splitOperation(payload), items };
+      payload: readPayload(operation), items };
   }
 
   /**

@@ -4,7 +4,7 @@ import type { AuditEntry, AuditItem } from "../audit.js";
 import type { Connector } from "../application/connector.js";
 import { approvalPath, approved, intWithin, textWithin, type CallContext } from "../application/context.js";
 import type { Call, CallOpening, Lifecycle } from "../application/lifecycle.js";
-import { ownerBase, wholeRequestReview } from "../application/owner.js";
+import { assertWholeRequestItem, ownerBase, wholeRequestReview } from "../application/owner.js";
 import type { Config } from "../config.js";
 import { WRITE_DONE_MESSAGE, WRITE_UNKNOWN_NOTE, WRITE_UNRECORDED_MESSAGE, writeUnknownMessage, type WriteExecution } from "../executions.js";
 import { canonicalJson } from "../audit.js";
@@ -143,6 +143,11 @@ export interface OwnerCalendars { calendars: OwnerCalendar[]; accounts: string[]
  * or writes any event. A calendar request has one generic approval item. Creating an event always asks, unless an owner
  * rule allows 'create' on that one calendar. Warden picks the event ID before the approval, so a retry never adds a second event.
  */
+declare module "../application/connector.js" {
+  /** The fields that this connector adds to a check_request answer. */
+  interface CheckFields extends Pick<CalendarResponse, "account" | "calendars" | "events" | "more" | "created"> {}
+}
+
 export class CalendarFlow {
   private readonly now: () => Date;
   /** The connector value that the lifecycle knows (plan 3.7). The methods of this class are its tool handlers. */
@@ -158,8 +163,9 @@ export class CalendarFlow {
         { name: "gcal_create_event", handler: (ctx, input: CreateEventInput) => this.createEvent(ctx, input) },
       ],
       available: () => this.available(),
-      payload: { version: 2, adopt: (stored) => isStored(stored) ? stored : null, read: (version, payload) => version === 2 && isStored(payload) ? payload : null },
-      resume: (ctx, requestId, answer) => this.resume(ctx, requestId, answer),
+      payload: { version: 2, check: (_op, items) => assertWholeRequestItem(items, CALENDAR_REQUEST_ITEM), adopt: (stored) => isStored(stored) ? stored : null, read: (version, payload) => version === 2 && isStored(payload) ? payload : null },
+      // check_request has an `items` key. This connector returns its data in its own fields, so the key is empty.
+      resume: async (ctx, requestId, answer) => ({ ...(await this.resume(ctx, requestId, answer)), items: [] }),
       owner: {
         // The owner list shows the summary of the call and one generic item. The two null keys are part of the printed shape.
         summary: (request, op) => ({ ...ownerBase(request), question: op.summary, operation: { op: op.op, args: op.publicArgs }, granola: null, notion: null,

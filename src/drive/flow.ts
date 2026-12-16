@@ -3,7 +3,7 @@ import type { AuditEntry, AuditItem } from "../audit.js";
 import type { Connector } from "../application/connector.js";
 import { approvalPath, approved, intWithin, textWithin, type CallContext } from "../application/context.js";
 import type { Call, CallOpening, Lifecycle } from "../application/lifecycle.js";
-import { ownerBase, wholeRequestReview } from "../application/owner.js";
+import { assertWholeRequestItem, ownerBase, wholeRequestReview } from "../application/owner.js";
 import type { Config } from "../config.js";
 import { WRITE_DONE_MESSAGE, WRITE_UNKNOWN_NOTE, WRITE_UNRECORDED_MESSAGE, writeUnknownMessage, type WriteExecution } from "../executions.js";
 import type { TokenStore } from "../google/tokens.js";
@@ -158,6 +158,11 @@ export interface OwnerFolders { folders: OwnerFolder[]; failed: string[]; trunca
  * A call on one file has the file as its approval item. Its content goes only with that file's approval.
  * Every write asks, unless an exact write rule on the folder allows it.
  */
+declare module "../application/connector.js" {
+  /** The fields that this connector adds to a check_request answer. */
+  interface CheckFields extends Pick<DriveResponse, "account" | "files" | "next_page_token" | "content" | "written" | "notice"> {}
+}
+
 export class DriveFlow {
   private readonly now: () => Date;
   /** The connector value that the lifecycle knows (plan 3.7). The methods of this class are its tool handlers. */
@@ -177,8 +182,9 @@ export class DriveFlow {
         { name: "gdrive_move_file", handler: (ctx, input: MoveFileInput) => this.moveFile(ctx, input) },
       ],
       available: () => this.available(),
-      payload: { version: 2, adopt: (stored) => isStored(stored) ? stored : null, read: (version, payload) => version === 2 && isStored(payload) ? payload : null },
-      resume: (ctx, requestId, answer) => this.resume(ctx, requestId, answer),
+      payload: { version: 2, check: (op, items) => assertWholeRequestItem(items, op.item), adopt: (stored) => isStored(stored) ? stored : null, read: (version, payload) => version === 2 && isStored(payload) ? payload : null },
+      // check_request has an `items` key. This connector returns its data in its own fields, so the key is empty.
+      resume: async (ctx, requestId, answer) => ({ ...(await this.resume(ctx, requestId, answer)), items: [] }),
       owner: {
         // The owner list shows the summary of the call and one generic item. The two null keys are part of the printed shape.
         summary: (request, op) => ({ ...ownerBase(request), question: op.summary, operation: { op: op.op, args: op.publicArgs }, granola: null, notion: null,

@@ -33,6 +33,8 @@ export interface LifecycleDeps {
 /** How one tool call starts: the fields of its audit entry that are known before any work. */
 export interface CallOpening {
   tool: ToolName;
+  /** The question of the call, when it has one. */
+  question?: string | null;
   purpose: string | null;
   taskId: string | null;
   args?: AuditArgs;
@@ -179,6 +181,7 @@ export class Call {
 
   /** Creates the pending request with the connector's payload. The purpose and the task come from the audit entry of this call. */
   ask(input: { question: string | null; items: ApprovalItem[]; payload: unknown }): PendingRequest {
+    if (input.payload !== undefined) this.connector.payload.check?.(input.payload, input.items);
     const request = this.deps.pending.create({
       agent: this.agent, question: input.question, purpose: this.entry.purpose!, taskId: this.entry.task_id, items: input.items,
       approvalMode: this.ctx.agent.approval_mode,
@@ -416,7 +419,7 @@ export class Lifecycle {
    */
   async run<R>(ctx: CallContext, connector: AnyConnector, opening: CallOpening, stages: CallStages<R>): Promise<R> {
     const call = new Call(this, connector as Connector, ctx, {
-      ts: this.now().toISOString(), agent: ctx.agent.id, tool: opening.tool, question: null, purpose: opening.purpose, task_id: opening.taskId, jev: null,
+      ts: this.now().toISOString(), agent: ctx.agent.id, tool: opening.tool, question: opening.question ?? null, purpose: opening.purpose, task_id: opening.taskId, jev: null,
       items: [], approval_path: opening.chat ? "chat" : "none", weak: opening.chat === true, status: "not_available", request_id: null,
       ...(connector.source !== undefined ? { source: connector.source } : {}), ...(opening.args !== undefined ? { args: opening.args } : {}),
     });

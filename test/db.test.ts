@@ -90,7 +90,7 @@ it("rebuilds the rules table with an operation column and keeps rule IDs", () =>
       try {
         const rules = new RuleStore(db);
         expect(rules.list().filter((r) => r.resource.startsWith("vault:")).map((r) => [r.id, r.operation, r.source])).toEqual([[7, "*", "owner"], [9, "*", "grant"]]);
-        expect(new PendingStore(db).create({ agent: "codex", question: null, purpose: "Test", taskId: null, items: [] }, 1).operation).toBeNull();
+        expect(new PendingStore(db).create({ agent: "codex", question: null, purpose: "Test", taskId: null, items: [] }, 1).payload).toBeNull();
         if (pass === 0) {
           expect(rules.setOwnerRule("codex", "whatsapp:*", "ask", "digest").id).toBeGreaterThan(50);
           expect(rules.setOwnerRule("codex", "whatsapp:*", "deny").id).toBeGreaterThan(50);

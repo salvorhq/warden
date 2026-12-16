@@ -1,6 +1,12 @@
 export type Sensitivity = "low" | "medium" | "high";
 export type RuleDecision = "allow" | "ask" | "deny";
-export type ToolName =
+/**
+ * The tool names of connectors that this file does not list. It is empty here. A connector module adds its tool names
+ * by declaration merging, so a new connector needs no edit in this file.
+ */
+// eslint-disable-next-line @typescript-eslint/no-empty-object-type
+export interface ConnectorToolNames {}
+export type ToolName = keyof ConnectorToolNames
   | "ask" | "request_data" | "check_request" | "approve_request" | "owner_decision"
   | "search_messages" | "get_messages" | "message_digest" | "get_attachment" | "submit_feedback"
   | "granola_list_meetings" | "granola_get_meeting" | "granola_get_transcript" | "granola_list_folders" | "granola_ask"

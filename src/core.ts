@@ -1,4 +1,4 @@
-import type { AgentRow } from "./agents.js";
+import { approvalPath, assertAuthorized, type CallContext } from "./application/context.js";
 import type { AuditEntry, AuditItem, AuditLog } from "./audit.js";
 import type { Config } from "./config.js";
 import { FinalizationQueues } from "./finalization.js";
@@ -15,12 +15,7 @@ import {
 } from "./types.js";
 import { chatApprovalText, nativeApprovalText } from "./approvals/wording.js";
 
-export interface CallContext {
-  agent: AgentRow;
-  approver: Approver;
-  signal?: AbortSignal;
-  isAuthorized?: () => boolean;
-}
+export { approvalPath, assertAuthorized, type CallContext };
 
 interface Dependencies {
   source: Source;
@@ -36,6 +31,11 @@ interface Dependencies {
   messages?: {
     owns(request: PendingRequest): boolean;
     resume(ctx: CallContext, requestId: string, answer?: "allow_once" | "deny"): Promise<ResumeResponse>;
+  };
+  /** The shared lifecycle. A request that one of its connectors can read resumes there. */
+  lifecycle?: {
+    resolve(request: PendingRequest): unknown;
+    resume(ctx: CallContext, requestId: string, answer?: "allow_once" | "deny"): Promise<unknown>;
   };
 }
 
@@ -61,15 +61,6 @@ const textWithin = (value: unknown, max: number) => typeof value === "string" &&
 const probability = (value: number | null | undefined): number | null =>
   typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 1 ? value : null;
 
-export function assertAuthorized(ctx: CallContext): void {
-  if (ctx.signal?.aborted || ctx.isAuthorized?.() === false) throw new Error("The call is no longer authorized");
-}
-
-export function approvalPath(ctx: CallContext): Approver["path"] {
-  if (ctx.agent.approval_mode === "owner") return "owner";
-  if (ctx.agent.approval_mode === "native") return ctx.agent.chat_approval ? "chat" : "none";
-  return ctx.approver.path === "chat" && !ctx.agent.chat_approval ? "none" : ctx.approver.path;
-}
 
 /** No transaction spans an asynchronous operation. Delivery is claimed only in finish(). */
 export class Warden {
@@ -96,9 +87,11 @@ export class Warden {
   }
 
   private async messageResume(ctx: CallContext, requestId: string, answer?: "allow_once" | "deny"): Promise<CheckResponse | null> {
-    if (!this.deps.messages || !textWithin(requestId, 100)) return null;
+    if (!textWithin(requestId, 100)) return null;
     const request = this.deps.pending.get(requestId);
-    if (!request || !this.deps.messages.owns(request)) return null;
+    if (!request) return null;
+    if (this.deps.lifecycle?.resolve(request)) return { ...(await this.deps.lifecycle.resume(ctx, requestId, answer) as CheckResponse), items: [] };
+    if (!this.deps.messages || !this.deps.messages.owns(request)) return null;
     return { ...(await this.deps.messages.resume(ctx, requestId, answer)), items: [] };
   }
 

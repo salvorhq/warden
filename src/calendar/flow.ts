@@ -1,20 +1,21 @@
 import { createHash } from "node:crypto";
 import { safeName } from "../attachments.js";
-import type { AuditEntry, AuditItem, AuditLog } from "../audit.js";
+import type { AuditEntry, AuditItem } from "../audit.js";
+import type { Connector } from "../application/connector.js";
+import { approvalPath, approved, intWithin, textWithin, type CallContext } from "../application/context.js";
+import type { Call, CallOpening, Lifecycle } from "../application/lifecycle.js";
+import { ownerBase, wholeRequestReview } from "../application/owner.js";
 import type { Config } from "../config.js";
-import { approvalPath, assertAuthorized, type CallContext } from "../core.js";
-import { commandIdFor, isUnsettled, newCommandId, WRITE_DONE_MESSAGE, WRITE_UNKNOWN_NOTE, WRITE_UNRECORDED_MESSAGE, writeUnknownMessage,
-  type WriteExecution, type WriteExecutionStore, type WriteOutcome } from "../executions.js";
-import { FinalizationQueues } from "../finalization.js";
+import { WRITE_DONE_MESSAGE, WRITE_UNKNOWN_NOTE, WRITE_UNRECORDED_MESSAGE, writeUnknownMessage, type WriteExecution } from "../executions.js";
 import { canonicalJson } from "../audit.js";
 import { NeedsReconnectError } from "../google/oauth.js";
 import type { TokenStore } from "../google/tokens.js";
 import type { EmailAccountRow, EmailAccountStore } from "../messages/email/accounts.js";
 import { ACCOUNT_ID, normalizeAddress } from "../messages/email/uri.js";
 import { CALENDAR_REQUEST_ITEM, isCalendarOperation, SourceUnavailableError, type CalendarCall, type CalendarOperation,
-  type CalendarOperationName, type NewEvent } from "../messages/types.js";
-import type { PendingRequest, PendingStore } from "../pending.js";
-import { ResolverUnavailableError, type ItemAnswer, type PendingInfo, type ResourceDecision, type Resolver, type Status, type ToolName } from "../types.js";
+  type CalendarOperationName, type NewEvent, type StoredOperation } from "../messages/types.js";
+import type { PendingRequest } from "../pending.js";
+import type { ItemAnswer, PendingInfo, ResourceDecision, Status } from "../types.js";
 import { calendarAccess, type CalendarAccess } from "./accounts.js";
 import { CalendarScopeError, type ApiCalendar, type ApiEvent, type CalendarApi } from "./api.js";
 import type { CalendarPolicy } from "./policy.js";
@@ -51,28 +52,19 @@ interface Dependencies {
   accounts: EmailAccountStore;
   tokens: Pick<TokenStore, "load">;
   apiFor: (account: EmailAccountRow) => CalendarApi;
-  policy: CalendarPolicy; resolver: Resolver; pending: PendingStore; executions: WriteExecutionStore; audit: AuditLog; config: Config;
-  now?: () => Date; transaction: <T>(work: () => T) => T;
-}
-/** One provider write, from the intent transaction to the result transaction. */
-interface WriteStep {
-  commandId: string;
-  /** The approval was claimed in the intent transaction. False on the rule path, which has no approval. */
-  claimed: boolean;
-  intentSeq: number;
-  /** True from the moment before the request that adds the event. An error before it proves that Google made no change. */
-  sent: boolean;
-  outcome?: WriteOutcome;
+  policy: CalendarPolicy; config: Config;
+  now?: () => Date;
+  /** The shared request lifecycle: the approval store, the audit log, the purpose check and the write protocol. */
+  lifecycle: Lifecycle;
 }
 type CallResult = { calendars: CalendarOut[]; events: EventOut[]; more: boolean; created: boolean };
+/** One tool call. `call` is the lifecycle's handle; `ctx` and `entry` are its context and its audit entry. */
 interface Frame {
-  ctx: CallContext; entry: AuditEntry; op?: CalendarOperation; requestId?: string;
-  answer?: ItemAnswer; answerChanged?: boolean; finalizationTurn?: Promise<() => void>;
-  /** One audit entry for each call. */
-  audited?: boolean;
-  /** Set by the intent transaction of a write. */
-  write?: WriteStep;
+  call: Call; ctx: CallContext; entry: AuditEntry; op?: CalendarOperation;
+  answer?: ItemAnswer; answerChanged?: boolean;
 }
+const isStored = (value: unknown): value is CalendarOperation => !!value && typeof value === "object" && isCalendarOperation(value as StoredOperation);
+const EMPTY = (): CalendarResponse => ({ status: "not_available", source: "gcal", untrusted: true, account: null, calendars: [], events: [], more: false, created: false, pending: null, message: null });
 class Refusal extends Error {
   constructor(readonly status: Status, readonly note: string, readonly agentMessage: string | null) { super(note); }
 }
@@ -118,8 +110,6 @@ const ISO_WITH_ZONE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
 const DRIVE_HOSTS = new Set(["drive.google.com", "docs.google.com"]);
 const DAY = 86_400_000;
-const textWithin = (v: unknown, max: number) => typeof v === "string" && v.trim().length > 0 && v.length <= max;
-const intWithin = (v: unknown, max: number) => typeof v === "number" && Number.isSafeInteger(v) && v >= 1 && v <= max;
 const CHAT_WRITE = "A new Google Calendar event needs the owner's own answer. The chat approval path and approve_request cannot approve it. " +
   "Ask the owner to answer in an approval form, or to make a rule for this calendar.";
 const EVENT_DELETED = "An event with these exact details was added before and then deleted in Google Calendar. " +
@@ -133,7 +123,6 @@ const PROVIDER = "Google Calendar";
 const refusedByCalendar = (error: unknown): boolean =>
   error instanceof CalendarScopeError || error instanceof NeedsReconnectError || (error instanceof Refusal && error.note === "event_deleted") ||
   (error instanceof SourceUnavailableError && (error.status === 429 || error.status === 401 || error.status === 403));
-const approved = (state: string) => state === "approved_once" || state === "approved_always";
 const sha256 = (value: unknown) => createHash("sha256").update(canonicalJson(value)).digest("hex");
 const validDate = (d: string) => DATE.test(d) && new Date(`${d}T00:00:00Z`).toISOString().slice(0, 10) === d;
 /**
@@ -156,16 +145,45 @@ export interface OwnerCalendars { calendars: OwnerCalendar[]; accounts: string[]
  */
 export class CalendarFlow {
   private readonly now: () => Date;
-  private readonly queues = new FinalizationQueues();
-  constructor(private readonly deps: Dependencies) { this.now = deps.now ?? (() => new Date()); }
+  /** The connector value that the lifecycle knows (plan 3.7). The methods of this class are its tool handlers. */
+  readonly connector: Connector<CalendarOperation>;
+  constructor(private readonly deps: Dependencies) {
+    this.now = deps.now ?? (() => new Date());
+    this.connector = deps.lifecycle.register<Connector<CalendarOperation>>({
+      id: "gcal", source: "gcal", needsPurpose: true,
+      tools: [
+        { name: "gcal_list_calendars", handler: (ctx, input: ListCalendarsInput) => this.listCalendars(ctx, input) },
+        { name: "gcal_list_events", handler: (ctx, input: ListEventsInput) => this.listEvents(ctx, input) },
+        { name: "gcal_get_event", handler: (ctx, input: GetEventInput) => this.getEvent(ctx, input) },
+        { name: "gcal_create_event", handler: (ctx, input: CreateEventInput) => this.createEvent(ctx, input) },
+      ],
+      available: () => this.available(),
+      payload: { version: 2, adopt: (stored) => isStored(stored) ? stored : null, read: (version, payload) => version === 2 && isStored(payload) ? payload : null },
+      resume: (ctx, requestId, answer) => this.resume(ctx, requestId, answer),
+      owner: {
+        // The owner list shows the summary of the call and one generic item. The two null keys are part of the printed shape.
+        summary: (request, op) => ({ ...ownerBase(request), question: op.summary, operation: { op: op.op, args: op.publicArgs }, granola: null, notion: null,
+          items: [{ resource: CALENDAR_REQUEST_ITEM, description: "Google Calendar request", reason: "Allow this one calendar request.",
+            state: request.items.find((item) => item.state === "pending")?.state ?? request.items[0]?.state ?? "expired", count: null }] }),
+        review: (request, op, answer, resource) => wholeRequestReview({ request, answer, resource, item: CALENDAR_REQUEST_ITEM,
+          what: "Google Calendar request", question: `${op.op} Google Calendar`, source: "gcal", args: op.publicArgs }),
+      },
+    });
+  }
+
+  /** One tool call through the lifecycle: it ends with a committed audit entry, or with the empty answer. */
+  private run(ctx: CallContext, opening: CallOpening, work: (frame: Frame) => Promise<CalendarResponse>): Promise<CalendarResponse> {
+    let frame: Frame | undefined;
+    const of = (call: Call): Frame => frame ??= { call, ctx: call.ctx, entry: call.entry };
+    return this.deps.lifecycle.run(ctx, this.connector, opening, { work: (call) => work(of(call)), failure: (call, error) => this.failed(of(call), error), unavailable: EMPTY });
+  }
 
   /** True when at least one Google account has a token with calendar scopes. */
   available(): boolean { return this.access().some((a) => this.usable(a, "search")); }
   access(): CalendarAccess[] { return calendarAccess(this.deps.accounts, this.deps.tokens); }
 
   listCalendars(ctx: CallContext, input: ListCalendarsInput): Promise<CalendarResponse> {
-    const frame = this.frame(ctx, "gcal_list_calendars", input.purpose, input.task_id ?? null);
-    return this.safe(frame, async () => {
+    return this.run(ctx, { tool: "gcal_list_calendars", purpose: input.purpose, taskId: input.task_id ?? null }, async (frame) => {
       this.common(input);
       const account = this.pickAccount(input.account, "search", true);
       return this.start(frame, { tool: "gcal_list_calendars", op: "search", account, calendar: null, call: { kind: "calendars" },
@@ -174,8 +192,7 @@ export class CalendarFlow {
   }
 
   listEvents(ctx: CallContext, input: ListEventsInput): Promise<CalendarResponse> {
-    const frame = this.frame(ctx, "gcal_list_events", input.purpose, input.task_id ?? null);
-    return this.safe(frame, async () => {
+    return this.run(ctx, { tool: "gcal_list_events", purpose: input.purpose, taskId: input.task_id ?? null }, async (frame) => {
       this.common(input);
       const now = this.now();
       const min = input.time_min === undefined ? now : this.time(input.time_min);
@@ -195,8 +212,7 @@ export class CalendarFlow {
   }
 
   getEvent(ctx: CallContext, input: GetEventInput): Promise<CalendarResponse> {
-    const frame = this.frame(ctx, "gcal_get_event", input.purpose, input.task_id ?? null);
-    return this.safe(frame, async () => {
+    return this.run(ctx, { tool: "gcal_get_event", purpose: input.purpose, taskId: input.task_id ?? null }, async (frame) => {
       this.common(input);
       const target = typeof input.event === "string" ? parseEventUri(input.event) : null;
       if (!target) throw this.bad("Give an event URI from an earlier result, such as gcal:event:<calendar>:<event>.");
@@ -208,8 +224,7 @@ export class CalendarFlow {
   }
 
   createEvent(ctx: CallContext, input: CreateEventInput): Promise<CalendarResponse> {
-    const frame = this.frame(ctx, "gcal_create_event", input.purpose, input.task_id ?? null);
-    return this.safe(frame, async () => {
+    return this.run(ctx, { tool: "gcal_create_event", purpose: input.purpose, taskId: input.task_id ?? null }, async (frame) => {
       this.common(input);
       const draft = this.newEvent(input);
       const { account, calendar } = await this.pickCalendar(input.calendar, input.account, "create");
@@ -233,16 +248,16 @@ export class CalendarFlow {
   }
 
   async resume(ctx: CallContext, requestId: string, answer?: "allow_once" | "deny"): Promise<CalendarResponse> {
-    const frame = this.frame(ctx, answer === undefined ? "check_request" : "approve_request", null, null);
-    return this.safe(frame, async () => {
+    return this.run(ctx, { tool: answer === undefined ? "check_request" : "approve_request", purpose: null, taskId: null }, async (frame) => {
       if (!textWithin(requestId, 100) || answer !== undefined && (!ctx.agent.chat_approval || !["allow_once", "deny"].includes(answer))) throw this.bad();
-      const request = this.deps.pending.get(requestId);
-      if (!request?.operation || !isCalendarOperation(request.operation) || request.agent !== ctx.agent.id ||
+      const request = frame.call.stored(requestId);
+      const stored = frame.call.payloadOf<CalendarOperation>(request);
+      if (!request || !stored || request.agent !== ctx.agent.id ||
         request.approval_mode !== ctx.agent.approval_mode || answer !== undefined && request.approval_mode === "owner") throw new Refusal("not_available", "unknown_request", null);
-      frame.op = request.operation; frame.requestId = request.id;
-      Object.assign(frame.entry, { request_id: request.id, purpose: request.purpose, task_id: request.task_id, args: request.operation.publicArgs });
+      frame.op = stored; frame.call.adopt(request);
+      Object.assign(frame.entry, { purpose: request.purpose, task_id: request.task_id, args: stored.publicArgs });
       // In client mode, approve_request carries the agent's word, not the owner's, on every route (form or chat). It cannot approve a new event.
-      if (request.operation.op === "create" && (answer === "allow_once" && request.approval_mode === "client" || answer !== undefined && this.selfApproved(ctx))) {
+      if (stored.op === "create" && (answer === "allow_once" && request.approval_mode === "client" || answer !== undefined && this.selfApproved(ctx))) {
         throw new Refusal("not_available", "chat_approval_not_for_writes", CHAT_WRITE);
       }
       if (answer !== undefined) {
@@ -392,10 +407,6 @@ export class CalendarFlow {
 
   /* ---------- Authorization ---------- */
 
-  private frame(ctx: CallContext, tool: ToolName, purpose: string | null, taskId: string | null): Frame {
-    return { ctx, entry: { ts: this.now().toISOString(), agent: ctx.agent.id, tool, question: null, purpose, task_id: taskId, jev: null,
-      items: [], approval_path: "none", weak: false, status: "not_available", request_id: null, source: "gcal" } };
-  }
   private async start(frame: Frame, base: Omit<CalendarOperation, "version" | "source" | "purposeFit" | "calendarName"> & { calendarName?: string | null }): Promise<CalendarResponse> {
     const op: CalendarOperation = { version: 2, source: "gcal", calendarName: null, ...base, purposeFit: null,
       account: { id: base.account.id, address: base.account.address, created_at: base.account.created_at } };
@@ -406,21 +417,12 @@ export class CalendarFlow {
     if (this.deps.policy.calendar({ agent, operation: op.op, calendar: op.calendar, purposeFit: 1 }).kind === "deny") {
       return this.finish(frame, "denied", op.calendar === null ? null : CALENDAR_UNAVAILABLE);
     }
-    try {
-      const fit = await this.deps.resolver.checkPurpose({ need: op.need, purpose: frame.entry.purpose! });
-      op.purposeFit = typeof fit.fit === "number" && Number.isFinite(fit.fit) && fit.fit >= 0 && fit.fit <= 1 ? fit.fit : null;
-      frame.entry.jev = { model: fit.model ?? null, need: op.need, purpose_fit: op.purposeFit };
-    } catch (error) {
-      if (!(error instanceof ResolverUnavailableError)) throw error;
-      frame.entry.jev = { model: null, need: op.need, purpose_fit: null, error: "resolver_unavailable" };
-    }
-    assertAuthorized(frame.ctx);
+    // The lifecycle runs the purpose check. The fit goes to the policy, which can only keep a rule result or make it stricter.
+    op.purposeFit = await frame.call.purpose(op.need);
     if (!this.needsApproval(agent, op)) return this.execute(frame, false);
     if (approvalPath(frame.ctx) === "none") return this.finish(frame, "no_approval_path");
     if (op.op === "create" && this.selfApproved(frame.ctx)) return this.finish(frame, "chat_approval_not_for_writes", CHAT_WRITE);
-    const request = this.deps.pending.create({ agent, question: op.summary, purpose: frame.entry.purpose!, taskId: frame.entry.task_id,
-      items: [ITEM], operation: op, approvalMode: frame.ctx.agent.approval_mode }, this.deps.config.approval_ttl_hours);
-    frame.requestId = request.id; frame.entry.request_id = request.id;
+    const request = frame.call.ask({ question: op.summary, items: [ITEM], payload: op });
     await this.prompt(frame, request);
     return this.complete(frame);
   }
@@ -444,10 +446,11 @@ export class CalendarFlow {
   }
 
   private request(frame: Frame): PendingRequest | undefined {
-    assertAuthorized(frame.ctx);
-    if (!frame.requestId) return undefined;
-    const request = this.deps.pending.get(frame.requestId);
-    if (!request || request.agent !== frame.ctx.agent.id || !request.operation || JSON.stringify(request.operation) !== JSON.stringify(frame.op)) {
+    frame.call.assertAuthorized();
+    if (!frame.call.requestId) return undefined;
+    const request = frame.call.request();
+    const stored = frame.call.payloadOf<CalendarOperation>(request);
+    if (!request || request.agent !== frame.ctx.agent.id || !stored || JSON.stringify(stored) !== JSON.stringify(frame.op)) {
       throw new Error("The approval authority changed.");
     }
     return request;
@@ -457,7 +460,7 @@ export class CalendarFlow {
     if (path === "none") return;
     frame.entry.approval_path = path; frame.entry.weak = path === "chat";
     if (request.approval_mode !== "client" || request.items[0]?.state !== "pending") return;
-    const result = await frame.ctx.approver.request({ requestId: request.id, agent: request.agent, question: frame.op!.summary,
+    const result = await frame.call.prompt({ question: frame.op!.summary,
       purpose: request.purpose, items: [ITEM], calendar: { create: frame.op!.op === "create" } });
     if (result.kind === "answered" && result.answers[CALENDAR_REQUEST_ITEM] !== undefined) {
       this.answer(frame, result.answers[CALENDAR_REQUEST_ITEM] === "allow_once" ? "allow_once" : "deny");
@@ -465,29 +468,25 @@ export class CalendarFlow {
   }
   private answer(frame: Frame, answer: ItemAnswer): void {
     frame.answer = answer;
-    frame.answerChanged = this.deps.pending.answer(frame.requestId!, { [CALENDAR_REQUEST_ITEM]: answer }).length > 0;
-    if (!frame.finalizationTurn) frame.finalizationTurn = this.queues.reserve(frame.requestId!);
+    // The answer is recorded at once, and the call takes its place in the request's queue.
+    frame.answerChanged = frame.call.answer({ [CALENDAR_REQUEST_ITEM]: answer }).length > 0;
   }
-  private async complete(frame: Frame): Promise<CalendarResponse> {
-    if (!frame.finalizationTurn && frame.requestId) frame.finalizationTurn = this.queues.reserve(frame.requestId);
-    const release = frame.finalizationTurn ? await frame.finalizationTurn : undefined;
-    try {
+  private complete(frame: Frame): Promise<CalendarResponse> {
+    return frame.call.exclusive(async () => {
       const state = this.request(frame)?.items[0]?.state ?? "expired";
       if (approved(state)) return await this.execute(frame, true);
       // A retry of a write reads the first result. It does not claim again and it does not call Google.
-      const earlier = state === "delivered" && frame.op?.op === "create" ? this.deps.executions.get(commandIdFor(frame.requestId!, CALENDAR_REQUEST_ITEM)) : undefined;
+      const earlier = state === "delivered" && frame.op?.op === "create" ? frame.call.started(CALENDAR_REQUEST_ITEM) : undefined;
       if (earlier) return this.receipt(frame, earlier);
       return this.finish(frame, state === "pending" ? "pending" : state === "delivered" ? "already_delivered" : state);
-    } finally { release?.(); }
+    });
   }
 
   /** The answer to a retry of a write that already started. An unknown result is refused until the owner reconciles it. */
   private receipt(frame: Frame, execution: WriteExecution): CalendarResponse {
-    const unknown = isUnsettled(execution);
-    const outcome = unknown ? "outcome_unknown" : execution.state === "reconciled" ? execution.resolution ?? "applied" : execution.state as WriteOutcome;
-    frame.entry.write = { command_id: execution.command_id, phase: "receipt", outcome, intent_seq: execution.intent_seq };
-    if (unknown) return this.finish(frame, WRITE_UNKNOWN_NOTE, writeUnknownMessage(PROVIDER));
-    return this.finish(frame, "already_delivered", outcome === "succeeded" || outcome === "applied" ? WRITE_DONE_MESSAGE : null);
+    const receipt = frame.call.receipt(execution);
+    if (receipt.unknown) return this.finish(frame, WRITE_UNKNOWN_NOTE, writeUnknownMessage(PROVIDER));
+    return this.finish(frame, "already_delivered", receipt.done ? WRITE_DONE_MESSAGE : null);
   }
 
   /**
@@ -497,15 +496,14 @@ export class CalendarFlow {
    */
   private begin(frame: Frame, viaApproval: boolean): { decision: ResourceDecision } | { response: CalendarResponse } {
     const op = frame.op!; const agent = frame.ctx.agent.id;
-    return this.deps.transaction(() => {
+    return frame.call.intent((ledger) => {
       const request = this.request(frame);
-      const commandId = request ? commandIdFor(request.id, CALENDAR_REQUEST_ITEM) : newCommandId();
-      const earlier = this.deps.executions.get(commandId);
       // Another call or another process started this command. Only a call that Google provably did not make can start again.
-      if (earlier && earlier.state !== "failed_before_send") return { response: this.receipt(frame, earlier) };
+      const earlier = request ? ledger.started(CALENDAR_REQUEST_ITEM) : undefined;
+      if (earlier) return { response: this.receipt(frame, earlier) };
       const decision = this.deps.policy.calendar({ agent, operation: op.op, calendar: op.calendar, purposeFit: op.purposeFit });
       if (decision.kind === "deny") {
-        if (frame.requestId) this.deps.pending.deny(frame.requestId, [CALENDAR_REQUEST_ITEM]);
+        ledger.deny([CALENDAR_REQUEST_ITEM]);
         return { response: this.finish(frame, "denied") };
       }
       if (!viaApproval && this.needsApproval(agent, op)) return { response: this.finish(frame, "rules_changed") };
@@ -516,18 +514,17 @@ export class CalendarFlow {
       let claimed = false;
       if (viaApproval) {
         // Single use: a guarded update. The second caller changes no row.
-        claimed = !!request && this.deps.pending.claimDelivery(request.id, [CALENDAR_REQUEST_ITEM]).length > 0;
+        claimed = !!request && ledger.claim([CALENDAR_REQUEST_ITEM]).length > 0;
         if (!claimed) {
-          const state = (frame.requestId ? this.deps.pending.get(frame.requestId) : undefined)?.items[0]?.state ?? "expired";
+          const state = ledger.request()?.items[0]?.state ?? "expired";
           return { response: this.finish(frame, state === "pending" ? "pending" : state === "delivered" ? "already_delivered" : state) };
         }
       }
       const resource = this.resourceOf(op);
       const items: AuditItem[] = [{ resource, rule: decision.reason, rule_source: decision.ruleSource, decision: decision.kind, account: op.account.id, outcome: "intent" }];
       if (claimed) items.push({ resource: CALENDAR_REQUEST_ITEM, rule: "query approval", decision: "ask", outcome: "claimed" });
-      const { seq } = this.deps.audit.append({ ...frame.entry, items, args: op.publicArgs, status: "intent", ts: this.now().toISOString(), write: { command_id: commandId, phase: "intent" } });
-      this.deps.executions.begin({ commandId, requestId: request?.id ?? null, agent, source: "gcal", tool: op.tool, resource, intentSeq: seq });
-      frame.write = { commandId, claimed, intentSeq: seq, sent: false };
+      // The lifecycle appends the intent entry and stores the command. With a request, the command id comes from the request and its item.
+      ledger.begin({ item: request ? CALENDAR_REQUEST_ITEM : null, claimed: claimed ? [CALENDAR_REQUEST_ITEM] : [], items, resource, tool: op.tool });
       return { decision };
     });
   }
@@ -537,12 +534,7 @@ export class CalendarFlow {
    * stays in the intent state, and a retry is refused as unknown.
    */
   private result(frame: Frame, record: () => CalendarResponse): CalendarResponse {
-    try { return record(); }
-    catch {
-      frame.audited = true;
-      return { status: "not_available", source: "gcal", untrusted: true, account: null, calendars: [], events: [], more: false, created: false,
-        pending: null, message: WRITE_UNRECORDED_MESSAGE };
-    }
+    return frame.call.result(record, () => ({ ...EMPTY(), message: WRITE_UNRECORDED_MESSAGE }));
   }
 
   private resourceOf(op: CalendarOperation): string {
@@ -558,7 +550,7 @@ export class CalendarFlow {
     // a write decides again in its intent transaction, and a read decides again in its delivery transaction (plan 2.7).
     const early = this.deps.policy.calendar({ agent, operation: op.op, calendar: op.calendar, purposeFit: op.purposeFit });
     if (early.kind === "deny") {
-      if (frame.requestId) this.deps.pending.deny(frame.requestId, [CALENDAR_REQUEST_ITEM]);
+      frame.call.deny([CALENDAR_REQUEST_ITEM]);
       return this.finish(frame, "denied");
     }
     if (!viaApproval && this.needsApproval(agent, op)) return this.finish(frame, "rules_changed");
@@ -576,17 +568,22 @@ export class CalendarFlow {
       decision = begun.decision;
     }
     let result: CallResult;
-    try {
-      result = await this.call(frame, api, row, viaApproval);
-    } catch (error) {
-      if (write) return this.writeFailed(frame, error, row);
-      const refusal = this.sourceRefusal(error, row);
-      // A current deny on the event uses up the approval: a retry cannot work. A source failure of a read leaves the approval for a retry.
-      if (refusal.note === "denied" && frame.requestId) this.deps.pending.deny(frame.requestId, [CALENDAR_REQUEST_ITEM]);
-      return this.refused(frame, refusal);
+    if (write) {
+      // Step 2 of the write: the lifecycle sets the outcome. Only proof that Google added no event is "failed_before_send".
+      const sent = await frame.call.send((sending) => this.call(frame, api, row, viaApproval, sending), refusedByCalendar);
+      if ("error" in sent) return this.writeFailed(frame, sent.error, row);
+      result = sent.value;
+    } else {
+      try {
+        result = await this.call(frame, api, row, viaApproval);
+      } catch (error) {
+        const refusal = this.sourceRefusal(error, row);
+        // A current deny on the event uses up the approval: a retry cannot work. A source failure of a read leaves the approval for a retry.
+        if (refusal.note === "denied") frame.call.deny([CALENDAR_REQUEST_ITEM]);
+        return this.refused(frame, refusal);
+      }
     }
-    if (write) frame.write!.outcome = "succeeded";
-    if (frame.ctx.signal?.aborted || frame.ctx.isAuthorized?.() === false) {
+    if (!frame.call.authorized) {
       // The event exists now. The audit must say so, but no data goes to a caller that is gone or no longer authorized.
       if (result.created) this.result(frame, () => this.finish(frame, "returned", null, result, viaApproval, decision, "caller_gone"));
       throw new Error("The call is no longer authorized");
@@ -597,16 +594,14 @@ export class CalendarFlow {
 
   /** The provider call of a write failed. Only proof that Google added no event gives the approval back (plan decision 6). */
   private writeFailed(frame: Frame, error: unknown, account: EmailAccountRow): CalendarResponse {
-    const step = frame.write!;
-    const unsent = !step.sent || refusedByCalendar(error);
-    step.outcome = unsent ? "failed_before_send" : "outcome_unknown";
+    const unsent = frame.call.write!.outcome === "failed_before_send";
     let refusal: Refusal;
     try { refusal = this.sourceRefusal(error, account); } catch { refusal = new Refusal("not_available", "operation_failed", null); }
     if (!unsent) return this.result(frame, () => this.finish(frame, WRITE_UNKNOWN_NOTE, writeUnknownMessage(PROVIDER)));
     return this.result(frame, () => this.mark(this.finish(frame, refusal.note, refusal.agentMessage), refusal));
   }
 
-  private async call(frame: Frame, api: CalendarApi, account: EmailAccountRow, viaApproval: boolean) {
+  private async call(frame: Frame, api: CalendarApi, account: EmailAccountRow, viaApproval: boolean, sending?: () => void) {
     const op = frame.op!; const agent = frame.ctx.agent.id; const call = op.call;
     const delivers = (d: ResourceDecision) => d.kind !== "deny" && (viaApproval || d.kind === "allow");
     const max = this.deps.config.calendar.max_description_chars;
@@ -631,7 +626,7 @@ export class CalendarFlow {
       case "create": {
         // Only an approved or allowed request reaches this point. The fixed ID makes a repeat call find the first event.
         // From here an error does not prove that Google added no event.
-        if (frame.write) frame.write.sent = true;
+        sending?.();
         const created = await api.insert(op.calendar!, call.event);
         const event = created === "exists" ? await api.event(op.calendar!, call.event.id) : created;
         if (!event) throw new SourceUnavailableError("Google Calendar did not return the new event.");
@@ -651,30 +646,27 @@ export class CalendarFlow {
    */
   private finish(frame: Frame, outcome: string, message: string | null = null,
     result?: CallResult, viaApproval = false, decision?: ResourceDecision, note?: string): CalendarResponse {
-    const response = this.deps.transaction((): CalendarResponse => {
-      const op = frame.op;
-      const step = frame.write?.outcome ? frame.write : undefined;
-      if (step?.outcome === "failed_before_send" && step.claimed && frame.requestId) {
-        // The only give-back: proof that Google added no event. An unknown result keeps the claim.
-        this.deps.pending.cancelIfUnsent(frame.requestId, [CALENDAR_REQUEST_ITEM]);
-        // An event that the owner deleted uses up the approval, as before: a retry cannot work.
-        if (outcome === "event_deleted") this.deps.pending.deny(frame.requestId, [CALENDAR_REQUEST_ITEM]);
-      }
-      const fresh = op && !decision ? this.deps.policy.calendar({ agent: frame.ctx.agent.id, operation: op.op, calendar: op.calendar, purposeFit: op.purposeFit }) : undefined;
+    const op = frame.op;
+    const step = frame.call.write?.outcome ? frame.call.write : undefined;
+    // The lifecycle opens the transaction, gives a failed_before_send approval back, runs the decision, and appends the entry.
+    return frame.call.commit(() => op && !decision ? this.deps.policy.calendar({ agent: frame.ctx.agent.id, operation: op.op, calendar: op.calendar, purposeFit: op.purposeFit }) : undefined,
+    (ledger, fresh): CalendarResponse => {
+      // An event that the owner deleted uses up the approval, as before: a retry cannot work. The give-back came first.
+      if (step?.outcome === "failed_before_send" && step.claimed.length && frame.call.requestId && outcome === "event_deleted") ledger.deny([CALENDAR_REQUEST_ITEM]);
       if (result && op && fresh && !step) {
         if (fresh.kind === "deny") {
-          if (frame.requestId) this.deps.pending.deny(frame.requestId, [CALENDAR_REQUEST_ITEM]);
+          ledger.deny([CALENDAR_REQUEST_ITEM]);
           result = undefined; outcome = "denied";
         } else if (!viaApproval && this.needsApproval(frame.ctx.agent.id, op)) {
           result = undefined; outcome = "rules_changed";
         }
       }
-      let request = frame.requestId ? this.deps.pending.get(frame.requestId) : undefined;
+      let request = ledger.request();
       // One approval allows one delivery, also an empty one. A source failure of a read leaves the approval unused.
       // A write claimed its approval in the intent transaction, before the Google call.
-      const claimed = result && viaApproval && request ? (step ? step.claimed : this.deps.pending.claimDelivery(request.id, [CALENDAR_REQUEST_ITEM]).length > 0) : false;
+      const claimed = result && viaApproval && request ? (step ? step.claimed.length > 0 : ledger.claim([CALENDAR_REQUEST_ITEM]).length > 0) : false;
       const delivered = !!result && (!viaApproval || claimed);
-      request = frame.requestId ? this.deps.pending.get(frame.requestId) : undefined;
+      request = ledger.request();
       const count = delivered ? result!.events.length + result!.calendars.length : 0;
       if (op) {
         const current = decision ?? fresh!;
@@ -686,7 +678,7 @@ export class CalendarFlow {
       if (request) {
         const state = request.items[0]!.state;
         const item: AuditItem = { resource: CALENDAR_REQUEST_ITEM, rule: "query approval", decision: "ask",
-          outcome: claimed ? (result!.created ? "created" : "returned") : step?.claimed && step.outcome === "outcome_unknown" ? "outcome_unknown"
+          outcome: claimed ? (result!.created ? "created" : "returned") : step?.claimed.length && step.outcome === "outcome_unknown" ? "outcome_unknown"
             : state === "delivered" ? "already_delivered" : state, delivered_count: count };
         if (frame.answer) { if (frame.answerChanged) item.approval = frame.answer; else item.ignored_answer = frame.answer; }
         frame.entry.items.push(item);
@@ -696,21 +688,13 @@ export class CalendarFlow {
       if (!delivered && !["pending", "returned"].includes(outcome)) frame.entry.note = outcome;
       if (op && result?.created && delivered) frame.entry.args = { ...op.publicArgs, created: true };
       if (note) frame.entry.note = note;
-      frame.entry.status = status; frame.entry.ts = this.now().toISOString();
-      if (step) frame.entry.write = { command_id: step.commandId, phase: "result", outcome: step.outcome, intent_seq: step.intentSeq };
-      const { seq } = this.deps.audit.append(frame.entry);
-      // The result entry and the stored result commit together. When the command is no longer in the intent state
-      // (the owner reconciled it during the call), everything rolls back, also a give-back.
-      if (step && !this.deps.executions.finish(step.commandId, step.outcome!, seq)) throw new Error("The write command is not open.");
+      frame.entry.status = status;
       // a denial names no account, like a refusal for an unknown calendar.
       return { status, source: "gcal", untrusted: true, account: delivered || outcome !== "denied" ? op?.account.id ?? null : null,
         calendars: delivered ? result!.calendars : [], events: delivered ? result!.events : [], more: delivered ? result!.more : false,
         created: delivered && result!.created, pending,
         message: message ?? (outcome === "already_delivered" ? "This request was already used. Submit a new request." : null) };
     });
-    // Set only after the transaction returned: a rollback leaves the call without an entry, and safe() then writes one.
-    frame.audited = true;
-    return response;
   }
 
   private refused(frame: Frame, refusal: Refusal): CalendarResponse {
@@ -735,20 +719,17 @@ export class CalendarFlow {
         `Purpose: ${oneLine(request.purpose, 2000)}`, action].join("\n") };
   }
 
-  private async safe(frame: Frame, work: () => Promise<CalendarResponse>): Promise<CalendarResponse> {
-    try { assertAuthorized(frame.ctx); return await work(); }
-    catch (error) {
-      if (error instanceof Refusal && !(frame.ctx.signal?.aborted || frame.ctx.isAuthorized?.() === false)) {
-        try {
-          const response = this.refused(frame, error);
-          return error.status === "clarify" ? { ...response, status: "clarify" } : response;
-        } catch { /* fall through to the failure entry */ }
-      }
-      if (frame.audited) return { status: "not_available", source: "gcal", untrusted: true, account: null, calendars: [], events: [], more: false, created: false, pending: null, message: null };
-      frame.entry.status = "not_available"; frame.entry.note = "operation_failed"; frame.entry.items = [];
-      try { this.deps.transaction(() => this.deps.audit.append(frame.entry)); } catch { /* Never return private data without an audit. */ }
-      return { status: "not_available", source: "gcal", untrusted: true, account: null, calendars: [], events: [], more: false, created: false, pending: null, message: null };
+  /** An error of a tool call. A refusal gets its own entry. Every other error gets one failure entry and the empty answer. */
+  private failed(frame: Frame, error: unknown): CalendarResponse {
+    if (error instanceof Refusal && frame.call.authorized) {
+      try {
+        const response = this.refused(frame, error);
+        return error.status === "clarify" ? { ...response, status: "clarify" } : response;
+      } catch { /* fall through to the failure entry */ }
     }
+    if (frame.call.audited) return EMPTY();
+    frame.entry.status = "not_available"; frame.entry.note = "operation_failed"; frame.entry.items = [];
+    return frame.call.fail(EMPTY());
   }
 }
 

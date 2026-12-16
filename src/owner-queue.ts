@@ -1,5 +1,6 @@
 import type Database from "better-sqlite3";
 import type { AgentStore } from "./agents.js";
+import type { Lifecycle } from "./application/lifecycle.js";
 import type { AuditLog } from "./audit.js";
 import { auditArgsOf, describeNeed, describeOperation } from "./messages/operation.js";
 import { isCalendarOperation, isDriveOperation, isV2Operation, requestItemOf, SOURCE_LABEL, sourceOf } from "./messages/types.js";
@@ -22,6 +23,8 @@ export class OwnerQueue {
     private readonly messagePolicy: Pick<MessagePolicy, "decide"> | null = null,
     private readonly granolaPolicy: Pick<GranolaPolicy, "meeting"> | null = null,
     private readonly notionPolicy: Pick<NotionPolicy, "denies"> | null = null,
+    /** The shared lifecycle. A request that one of its connectors can read goes there. */
+    private readonly lifecycle: Pick<Lifecycle, "resolve" | "ownerDecide"> | null = null,
   ) {}
 
   list() {
@@ -41,7 +44,8 @@ export class OwnerQueue {
   decide(id: string, answer: ItemAnswer, resource?: string): { changed: number; denied: number } {
     if (!["allow_once", "deny"].includes(answer)) throw new Error("Invalid owner decision.");
     // apply a due expiry first, outside the decision transaction, so its audit entry stays when the decision is refused.
-    this.pending.get(id);
+    const stored = this.pending.get(id);
+    if (stored && this.lifecycle?.resolve(stored)) return this.lifecycle.ownerDecide(id, answer, resource);
     return this.db.transaction(() => {
       const request = this.get(id);
       if (request.granola) return this.decideGranola(request, id, answer, resource);
@@ -128,7 +132,11 @@ export class OwnerQueue {
   }
 
   /** The local owner interface also omits the private snapshot and all legacy chat metadata. */
-  private summary(request: PendingRequest) {
+  private summary(full: PendingRequest) {
+    const found = this.lifecycle?.resolve(full);
+    if (found) return found.connector.owner.summary(full, found.op);
+    // The payload envelope is not part of the owner's view.
+    const { payload: _payload, ...request } = full;
     if (request.notion) {
       // The stored call can hold new page text. The owner list shows the item descriptions, not the call.
       const { notion, granola: _g, ...rest } = request;

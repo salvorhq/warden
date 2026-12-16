@@ -9,6 +9,7 @@ import { RateLimit } from "../application/rate-limit.js";
 import type { Config } from "../config.js";
 import type { PendingRequest } from "../pending.js";
 import type { ApprovalItem, Decision, ItemAnswer } from "../types.js";
+import { tightenOnly } from "../policy.js";
 import { UpstreamError } from "../upstream/mcp.js";
 import { GranolaNeedsReconnectError } from "./oauth.js";
 import { GranolaFormatError } from "./parse.js";
@@ -34,6 +35,10 @@ interface Row {
   item: string;
   describe: string;
   decision: Decision;
+  /** The decision by the rules now. The delivery transaction calls it, and the result can only tighten `decision`. */
+  current: () => Decision;
+  /** Set by the delivery transaction: an allow became a question during the read. The row leaves only under an approval. */
+  raised?: boolean;
   meeting?: MeetingMeta;
   folder?: FolderInfo;
 }
@@ -230,31 +235,36 @@ export class GranolaFlow {
           .filter((m) => !folder || (m.folders ?? []).some((f) => f.id === folder))
           .filter((m) => !needle || m.title.toLowerCase().includes(needle) || m.attendees.some((a) => a.name.toLowerCase().includes(needle)))
           .sort((a, b) => (b.at ?? "").localeCompare(a.at ?? ""))
-          .map((m) => ({ meeting: m, decision: policy.meeting(agent, "search", m.id, folderIds(m)) }));
+          .map((m) => ({ meeting: m, current: () => policy.meeting(agent, "search", m.id, folderIds(m)) }))
+          .map((r) => ({ ...r, decision: r.current() }));
         // The limit counts the meetings that may be shown. A denied meeting never uses up a place.
         const shown = sorted.filter((r) => r.decision.kind !== "deny").slice(0, limit);
         const span = `from ${dateWords(shown.at(-1)?.meeting.at ?? null)} to ${dateWords(shown[0]?.meeting.at ?? null)}`;
-        return [...shown, ...sorted.filter((r) => r.decision.kind === "deny")].map(({ meeting: m, decision }) => ({
-          key: meetingUri(m.id), item: BULK_MEETINGS, meeting: m, decision,
+        return [...shown, ...sorted.filter((r) => r.decision.kind === "deny")].map(({ meeting: m, decision, current }) => ({
+          key: meetingUri(m.id), item: BULK_MEETINGS, meeting: m, decision, current,
           describe: `A list of ${shown.length} meeting${shown.length === 1 ? "" : "s"} ${span}: titles, dates, attendees and folders` }));
       }
       case "granola_get_meeting":
       case "granola_get_transcript": {
         const what = op.tool === "granola_get_transcript" ? "The full transcript of" : "The notes of";
-        return (await this.metas(op.ids)).map((m) => ({ key: meetingUri(m.id), item: meetingUri(m.id), meeting: m,
-          decision: policy.meeting(agent, op.op as GranolaOp, m.id, folderIds(m)), describe: describeMeeting(m, what) }));
+        return (await this.metas(op.ids)).map((m) => {
+          const current = () => policy.meeting(agent, op.op as GranolaOp, m.id, folderIds(m));
+          return { key: meetingUri(m.id), item: meetingUri(m.id), meeting: m, decision: current(), current, describe: describeMeeting(m, what) };
+        });
       }
       case "granola_list_folders": {
         const folders = await this.d.source.folders();
-        return folders.map((f) => ({ key: folderUri(f.id), item: BULK_FOLDERS, folder: f, decision: policy.folder(agent, f.id),
+        return folders.map((f) => ({ key: folderUri(f.id), item: BULK_FOLDERS, folder: f, decision: policy.folder(agent, f.id), current: () => policy.folder(agent, f.id),
           describe: `A list of your ${folders.length} meeting folder${folders.length === 1 ? "" : "s"}: names and note counts` }));
       }
       case "granola_ask": {
-        const base = policy.digest(agent);
-        const decision: Decision = base.kind !== "deny" && policy.hasDenyRule(agent)
-          ? { kind: "deny", ruleSource: base.ruleSource, reason: "rule: deny (a deny rule on a folder or meeting cannot limit an answer)" } : base;
+        const current = (): Decision => {
+          const base = policy.digest(agent);
+          return base.kind !== "deny" && policy.hasDenyRule(agent)
+            ? { kind: "deny", ruleSource: base.ruleSource, reason: "rule: deny (a deny rule on a folder or meeting cannot limit an answer)" } : base;
+        };
         const q = op.query ?? "";
-        return [{ key: ASK_ITEM, item: ASK_ITEM, decision, describe: `Ask Granola, which searches all your meetings: “${q.length > 200 ? `${q.slice(0, 200)}…` : q}”` }];
+        return [{ key: ASK_ITEM, item: ASK_ITEM, decision: current(), current, describe: `Ask Granola, which searches all your meetings: “${q.length > 200 ? `${q.slice(0, 200)}…` : q}”` }];
       }
     }
   }
@@ -354,7 +364,14 @@ export class GranolaFlow {
       // The delivery claim and its audit entry commit in ONE transaction. When the append throws, the claim rolls back:
       // no data goes out, the approval stays usable, and no claim exists without an audit entry.
       const itemsBefore = entry.items.length;
-      const deliverTransaction = (): GranolaResponse => call.commit(() => undefined, (ledger: Ledger) => {
+      // The delivery transaction decides again by the rules of now. They can only tighten: a deny, or a question that has no
+      // approval, stops the row. An allow that arrives during the read changes nothing.
+      const deliverTransaction = (): GranolaResponse => call.commit(() => rows.map((row) => row.current()), (ledger: Ledger, fresh) => {
+        rows.forEach((row, n) => {
+          const { decision, raised } = tightenOnly(row.decision, fresh[n]!);
+          row.decision = decision;
+          if (raised && decision.kind === "ask") row.raised = true;
+        });
         const items = new Map<string, AuditItem>();
         let claimed = new Set<string>();
         if (request) {
@@ -369,7 +386,9 @@ export class GranolaFlow {
         const outKeys = new Set<string>();
         for (const row of rows) {
           const delivered = row.decision.kind === "allow" || (row.decision.kind === "ask" && claimed.has(row.item));
-          const outcome = delivered ? "returned" : row.decision.kind === "deny" ? "denied"
+          // The words of Drive and Calendar for a rule that changed during the read: the item is "not_returned", the note is "rules_changed".
+          if (!delivered && row.raised) entry.note = "rules_changed";
+          const outcome = delivered ? "returned" : row.decision.kind === "deny" ? "denied" : row.raised ? "not_returned"
             : request ? (state(row.item) === "delivered" ? "already_delivered" : "pending") : "no_approval_path";
           const audit: AuditItem = { resource: row.key, rule: row.decision.reason, decision: row.decision.kind, rule_source: row.decision.ruleSource, outcome };
           if (delivered && body.hashes.get(row.key)) audit.content_sha256 = body.hashes.get(row.key)!;

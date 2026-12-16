@@ -10,6 +10,7 @@ import type { Config } from "../config.js";
 import { WRITE_DONE_MESSAGE, WRITE_UNKNOWN_NOTE, WRITE_UNRECORDED_MESSAGE, writeUnknownMessage } from "../executions.js";
 import type { PendingRequest } from "../pending.js";
 import type { ApprovalItem, Decision, ItemAnswer } from "../types.js";
+import { tightenOnly } from "../policy.js";
 import { UpstreamError } from "../upstream/mcp.js";
 import { NotionNeedsReconnectError } from "./credentials.js";
 import { NOTION_TOOLS } from "./mapping.js";
@@ -36,6 +37,10 @@ interface Row {
   chains: Chain[];
   /** A write row: the places that need an exact rule. The intent transaction decides again with them. */
   targets?: Chain[];
+  /** A read row: the decision by the rules now. The delivery transaction calls it, and the result can only tighten `decision`. */
+  current?: () => Decision;
+  /** Set by the delivery transaction: an allow became a question during the read. The row leaves only under an approval that covers it. */
+  raised?: boolean;
   hit?: SearchHit & { parent: string | null };
   meta?: NotionMeta;
   /** A fetched page's text. It stays in memory for this call only, and leaves only when the row is delivered. */
@@ -318,7 +323,7 @@ export class NotionFlow {
     const { policy, source } = this.d;
     const need = policy.needsChain(agent);
     const hits = await source.search(query);
-    const rows: Array<{ hit: SearchHit & { parent: string | null }; decision: Decision; chain: Chain }> = [];
+    const rows: Array<{ hit: SearchHit & { parent: string | null }; decision: Decision; chain: Chain; current: () => Decision }> = [];
     let shown = 0;
     // A lookup costs one Notion call. Stop when the list is full.
     for (const hit of hits.slice(0, 100)) {
@@ -328,16 +333,17 @@ export class NotionFlow {
       if (ancestors === null && need) ancestors = await source.metadata(hit.id, true).then((m) => m.ancestors, () => null);
       const chain: Chain = { id: hit.id, ancestors: ancestors?.map((a) => a.id) ?? (need ? null : []) };
       // A hit whose parents Warden cannot see could sit below a denied page. It stays hidden.
-      const decision: Decision = chain.ancestors === null
+      const current = (): Decision => chain.ancestors === null
         ? { kind: "deny", ruleSource: "default", reason: "rule: hidden (the parent pages are unknown)" }
         : policy.read(agent, "search", chain);
+      const decision = current();
       if (decision.kind !== "deny") shown++;
-      rows.push({ hit: { ...hit, ancestors, parent: ancestors?.[0]?.title ?? null }, decision, chain });
+      rows.push({ hit: { ...hit, ancestors, parent: ancestors?.[0]?.title ?? null }, decision, chain, current });
     }
     const visible = rows.filter((r) => r.decision.kind !== "deny");
     const describe = `A list of ${visible.length} Notion search result${visible.length === 1 ? "" : "s"} for ${quoted(query)}: titles and types only, no page text`;
     return [...visible, ...rows.filter((r) => r.decision.kind === "deny")].map((r) => ({
-      key: uriOf(r.hit), item: SEARCH_ITEM, describe, decision: r.decision, chains: [r.chain], hit: r.hit }));
+      key: uriOf(r.hit), item: SEARCH_ITEM, describe, decision: r.decision, chains: [r.chain], hit: r.hit, current: r.current }));
   }
 
   private async rows(agent: string, op: NotionOperation): Promise<Row[]> {
@@ -351,12 +357,13 @@ export class NotionFlow {
         // Always a fresh fetch: the parent chain must be current. The text stays in memory and leaves only after the decision.
         const { meta, content } = await source.fetch(call.id);
         const uri = uriOf(meta);
+        const current = () => policy.read(agent, "read", chainOf(meta));
         return [{ key: uri, item: uri, meta, chains: [chainOf(meta)], describe: readWords(call, meta, workspace),
-          decision: policy.read(agent, "read", chainOf(meta)), ...(call.tool === "notion_fetch" ? { content } : {}) }];
+          decision: current(), current, ...(call.tool === "notion_fetch" ? { content } : {}) }];
       }
       case "notion_get_users":
       case "notion_get_teams":
-        return [{ key: PEOPLE_ITEM, item: PEOPLE_ITEM, chains: [], decision: policy.people(agent),
+        return [{ key: PEOPLE_ITEM, item: PEOPLE_ITEM, chains: [], decision: policy.people(agent), current: () => policy.people(agent),
           describe: call.tool === "notion_get_teams" ? "A list of the teams in your Notion workspace: names only" : "A list of the people in your Notion workspace: names and email addresses" }];
       default: return [await this.writeRow(agent, op)];
     }
@@ -558,13 +565,27 @@ export class NotionFlow {
       if (gone && !step) handle.assertAuthorized();
 
       const itemsBefore = entry.items.length;
-      const deliverTransaction = (): NotionResponse => handle.commit(() => undefined, (ledger: Ledger) => {
+      // A read decides again inside the delivery transaction (the write did it in its intent transaction). The rules of now can
+      // only tighten: a deny, or a question that has no approval, stops the row. An allow that arrives during the read changes nothing.
+      const recheck = () => op.write ? [] : rows.map((row) => row.current?.());
+      const deliverTransaction = (): NotionResponse => handle.commit(recheck, (ledger: Ledger, fresh) => {
+        rows.forEach((row, n) => {
+          const now = fresh[n];
+          if (!now) return;
+          const { decision, raised } = tightenOnly(row.decision, now);
+          row.decision = decision;
+          if (raised && decision.kind === "ask") row.raised = true;
+        });
+        // An approval of a search covers the hits that the owner saw. A hit that needs a question only now is not one of them.
+        const covered = (row: Row) => !row.raised || !op.shown || op.shown.includes(row.key);
         if (!op.write) claimed = record(ledger);
         const after = ledger.request();
         const outKeys = new Set<string>();
         for (const row of rows) {
-          const delivered = op.write ? deliver.includes(row) : row.decision.kind === "allow" || (row.decision.kind === "ask" && claimed.has(row.item));
-          const outcome = delivered ? (op.write ? "written" : "returned") : row.decision.kind === "deny" ? "denied"
+          const delivered = op.write ? deliver.includes(row) : row.decision.kind === "allow" || (row.decision.kind === "ask" && claimed.has(row.item) && covered(row));
+          // The words of Drive and Calendar for a rule that changed during the read: the item is "not_returned", the note is "rules_changed".
+          if (!delivered && row.raised) entry.note = "rules_changed";
+          const outcome = delivered ? (op.write ? "written" : "returned") : row.decision.kind === "deny" ? "denied" : row.raised ? "not_returned"
             : request ? (after?.items.find((i) => i.resource === row.item)?.state === "delivered" ? "already_delivered" : "pending") : "no_approval_path";
           const audit: AuditItem = { resource: row.key, rule: row.decision.reason, decision: row.decision.kind, rule_source: row.decision.ruleSource, outcome };
           if (delivered && body.hashes.get(row.key)) audit.content_sha256 = body.hashes.get(row.key)!;

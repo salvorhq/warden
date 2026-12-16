@@ -433,6 +433,10 @@ Each tool call gets one `Call` object from the lifecycle. The connector reaches 
 
 - `Lifecycle.run` returns no data from a call that has no committed audit entry.
 - `Call.commit` reads the rules, claims the approval and appends the audit entry in one transaction.
+- Each read of each connector decides again in that transaction, also a Notion read and a Granola read.
+  The rules of that moment can only make the decision stricter (`tightenOnly` in `src/policy.ts`).
+  A new deny rule stops the delivery and denies the approval. A removed allow rule stops the delivery with the note `rules_changed`.
+  A new allow rule changes nothing in that call: it never opens a deny or a question that waits.
 - `Call.intent`, `Call.send` and `Call.result` are the three steps of the write protocol.
 - `Call.purpose` runs the purpose check. It throws for Notion and Granola, which have none.
 - `Call.adopt` binds a call to a stored request. It throws when the request belongs to another agent or another connector.

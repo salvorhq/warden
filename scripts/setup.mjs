@@ -15,14 +15,17 @@ const { values } = parseArgs({ options: {
   "no-prompt": { type: "boolean" }, "replace-command": { type: "boolean" },
   "owner-approval": { type: "boolean" },
   "bin-dir": { type: "string" }, "client-rules": { type: "boolean" }, port: { type: "string" },
+  interactive: { type: "boolean" }, "no-interactive": { type: "boolean" }, skip: { type: "string", multiple: true },
+  defaults: { type: "boolean" },
 } });
+// an npm install ships dist/ and no src/. It needs no npm ci and no build.
+const packaged = existsSync(join(repo, "dist", "cli.js")) && !existsSync(join(repo, "src"));
 const home = resolve(process.env.WARDEN_HOME ?? join(homedir(), ".config", "warden"));
 const bin = join(values["bin-dir"] ? resolve(values["bin-dir"]) : join(homedir(), ".local", "bin"), "warden");
 const defaultHome = resolve(join(homedir(), ".config", "warden"));
 const prefix = process.env.WARDEN_SERVICE_PREFIX?.trim() || "";
 let node = process.execPath;
 const quote = s => "'" + s.replaceAll("'", "'\\''") + "'";
-const xml = s => s.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
 const privateWrite = (path, content) => { writeFileSync(path, content, { mode: 0o600 }); chmodSync(path, 0o600); };
 const run = (command, args) => {
   const result = spawnSync(command, args, { cwd: repo, env: process.env, stdio: "inherit" });
@@ -77,52 +80,45 @@ function installClientRules() {
 }
 
 async function installService(label, args, keepAlive, interval) {
-  const folder = join(homedir(), "Library", "LaunchAgents");
-  const logs = join(home, "logs");
-  mkdirSync(folder, { recursive: true });
-  mkdirSync(logs, { recursive: true, mode: 0o700 });
-  const log = join(logs, label + ".log");
-  if (!existsSync(log)) privateWrite(log, "");
-  const env = { WARDEN_HOME: home, ...(prefix ? { WARDEN_SERVICE_PREFIX: prefix } : {}), PATH: process.env.PATH ?? "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin" };
-  const plist = `<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-<key>Label</key><string>${label}</string>
-<key>ProgramArguments</key><array>${args.map(a => `<string>${xml(a)}</string>`).join("")}</array>
-<key>WorkingDirectory</key><string>${xml(repo)}</string>
-<key>EnvironmentVariables</key><dict>${Object.entries(env).map(([k,v]) => `<key>${k}</key><string>${xml(v)}</string>`).join("")}</dict>
-<key>RunAtLoad</key><true/><key>Umask</key><integer>63</integer>
-${keepAlive ? "<key>KeepAlive</key><true/><key>ThrottleInterval</key><integer>10</integer>" : ""}
-${interval ? `<key>StartInterval</key><integer>${interval}</integer>` : ""}
-<key>StandardOutPath</key><string>${xml(log)}</string><key>StandardErrorPath</key><string>${xml(log)}</string>
-</dict></plist>\n`;
-  const path = join(folder, label + ".plist");
-  // never replace a service that another install owns, for example a second checkout beside the live one.
-  if (existsSync(path) && !readFileSync(path, "utf8").includes(`<key>WARDEN_HOME</key><string>${xml(home)}</string>`)) {
-    throw new Error(`${label} belongs to another Warden install. Set WARDEN_SERVICE_PREFIX for a second install.`);
-  }
-  privateWrite(path, plist);
-  run("plutil", ["-lint", path]);
-  const domain = `gui/${process.getuid()}`;
-  spawnSync("launchctl", ["bootout", `${domain}/${label}`], { stdio: "ignore" });
-  // launchd can return from bootout before the old job has finished removal.
-  for (let attempt = 0; attempt < 20; attempt++) {
-    const started = spawnSync("launchctl", ["bootstrap", domain, path], { encoding: "utf8" });
-    if (started.status === 0) return;
-    await new Promise(resolve => setTimeout(resolve, 250));
-  }
-  throw new Error(`launchd could not load ${label}. Use launchctl print ${domain}/${label} to inspect it.`);
+  const { installLaunchdService } = await import("../dist/setup/services.js");
+  await installLaunchdService({ label, args, keepAlive, interval, home, prefix, cwd: repo });
+}
+
+let built = false;
+/** A checkout builds dist/ first. A package install ships dist/ and skips this. */
+function build() {
+  if (built || packaged) return;
+  if (!values["no-install"]) run("npm", ["ci"]);
+  run("npm", ["run", "build"]);
+  built = true;
+}
+
+/** Import a compiled module. In a checkout without dist/ yet, build first. */
+async function importBuilt(path) {
+  if (!existsSync(fileURLToPath(new URL(path, import.meta.url)))) build();
+  return import(path);
 }
 
 async function main() {
   if (values.help) {
-    console.log("Usage: npm run setup -- [--name NAME] [--agent ID] [--api-key-file FILE] [--funnel-port 10000]\n  --owner-approval   Require approval through the local owner command\n  --client-rules     Add source priority to local Claude Code and Codex instructions\n  --no-install       Skip npm ci; build still runs\n  --no-service       Do not install launchd services\n  --no-prompt        Require flags or existing config\n  --replace-command Preserve an existing warden command as warden-map\n  --bin-dir DIR      Choose the command directory\n  --port PORT        MCP port for a new config (default 7410)\nRuntime home: WARDEN_HOME or ~/.config/warden. Service labels: WARDEN_SERVICE_PREFIX or dev.warden. Existing values and tokens remain unchanged.");
+    console.log("Usage: npm run setup -- [--name NAME] [--agent ID] [--api-key-file FILE] [--funnel-port 10000]\n  --owner-approval   Require approval through the local owner command\n  --client-rules     Add source priority to local Claude Code and Codex instructions\n  --no-install       Skip npm ci; build still runs\n  --no-service       Do not install launchd services\n  --no-prompt        Require flags or existing config\n  --replace-command Preserve an existing warden command as warden-map\n  --bin-dir DIR      Choose the command directory\n  --port PORT        MCP port for a new config (default 7410)\n  --interactive      Step through setup (the default in a terminal without other flags)\n  --no-interactive   Use the scripted setup\n  --skip STEP        Skip an interactive step: node, home, services, connect, agent, dashboard (or 1 to 6)\n  --defaults         Take the default answer for every interactive question\nRuntime home: WARDEN_HOME or ~/.config/warden. Service labels: WARDEN_SERVICE_PREFIX or dev.warden. Existing values and tokens remain unchanged.");
     return;
   }
   if (Number(process.versions.node.split(".")[0]) < 24) throw new Error("Use Node.js 24 or later.");
+  const { setupMode, parseSkip } = await importBuilt("../dist/setup/plan.js");
+  if (setupMode({ flags: values, stdinTty: Boolean(process.stdin.isTTY), stdoutTty: Boolean(process.stdout.isTTY) }) === "interactive") {
+    const skip = parseSkip(values.skip ?? []);
+    build();
+    process.env.WARDEN_HOME = home;
+    const { runInteractiveSetup } = await import("../dist/setup/interactive.js");
+    node = (await import("../dist/node-path.js")).stableNodePath();
+    process.exitCode = await runInteractiveSetup({ repo, home, packaged, skip, defaults: Boolean(values.defaults),
+      ...(!packaged || values["bin-dir"] ? { installCommand } : {}),
+      name: values.name, agent: values.agent, apiKeyFile: values["api-key-file"] && resolve(values["api-key-file"]), port: values.port });
+    return;
+  }
   if (process.platform !== "darwin" && !values["no-service"]) throw new Error("launchd requires macOS. Use --no-service on another system.");
-  if (!values["no-install"]) run("npm", ["ci"]);
-  run("npm", ["run", "build"]);
+  build();
   process.env.WARDEN_HOME = home;
   mkdirSync(home, { recursive: true, mode: 0o700 });
   chmodSync(home, 0o700);
@@ -148,7 +144,8 @@ async function main() {
     }
   }
   chmodSync(join(home, ".env"), 0o600);
-  installCommand();
+  // an npm install puts warden in the npm bin folder. Write the command file only when asked.
+  if (!packaged || values["bin-dir"] || values["replace-command"]) installCommand();
   if (values["client-rules"]) installClientRules();
   // keep the memory HMAC key out of Time Machine. A key that does not exist yet gets it on creation.
   const { protectMemoryKey, memoryHmacKeyPath } = await import("../dist/memory/hmac-key.js");

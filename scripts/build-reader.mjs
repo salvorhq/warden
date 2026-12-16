@@ -9,6 +9,9 @@ import { fileURLToPath } from "node:url";
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const runtimeHome = resolve(process.env.WARDEN_HOME ?? join(homedir(), ".config", "warden"));
+// a checkout builds into reader/target. An npm install folder can be shared or read-only, so it builds under WARDEN_HOME.
+const packaged = !existsSync(join(repo, "src"));
+const targetDir = packaged ? join(runtimeHome, "build", "reader-target") : join(repo, "reader", "target");
 
 function run(command, args, options = {}) {
   const result = spawnSync(command, args, { cwd: repo, encoding: "utf8", ...options });
@@ -53,6 +56,13 @@ function signingIdentity() {
 
 function main() {
   if (process.platform !== "darwin") throw new Error("The reader install needs macOS.");
+  const cargo = spawnSync("cargo", ["--version"], { stdio: "ignore" });
+  if (cargo.error || cargo.status !== 0) {
+    // Rust is needed only for the optional WhatsApp reader. Stop with a clear message and no error.
+    console.log("Rust (cargo) is not installed, so the WhatsApp reader is not built. The rest of Warden works without it.\n" +
+      "To add the reader: install Rust from https://rustup.rs, then run warden setup again (or npm run build:reader in a checkout).");
+    return;
+  }
   const force = process.argv.includes("--force");
   privateDirectory(runtimeHome);
   const binDirectory = join(runtimeHome, "bin");
@@ -69,13 +79,13 @@ function main() {
   }
   // The build ID is the source hash, so the same source gives the same binary.
   run("cargo", ["build", "--release", "--locked", "--manifest-path", join(repo, "reader", "Cargo.toml")], {
-    env: { ...process.env, WARDEN_READER_BUILD_ID: hash.slice(0, 16), CARGO_TARGET_DIR: join(repo, "reader", "target") },
+    env: { ...process.env, WARDEN_READER_BUILD_ID: hash.slice(0, 16), CARGO_TARGET_DIR: targetDir },
     stdio: "inherit",
   });
   const staging = mkdtempSync(join(binDirectory, ".reader-"));
   try {
     const output = join(staging, "warden-whatsapp-reader");
-    copyFileSync(join(repo, "reader", "target", "release", "warden-whatsapp-reader"), output);
+    copyFileSync(join(targetDir, "release", "warden-whatsapp-reader"), output);
     chmodSync(output, 0o700);
     const libraries = run("otool", ["-L", output]).split("\n").slice(1).map(line => line.trim()).filter(Boolean);
     if (libraries.some(line => !line.startsWith("/usr/lib/") && !line.startsWith("/System/Library/"))) {

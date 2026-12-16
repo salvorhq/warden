@@ -24,6 +24,10 @@ Status: early preview. Expect breaking changes. macOS only for now. Linux suppor
 
 ## Install (self-hosted)
 
+Beta: install without a checkout with `curl -fsSL https://salvorsecurity.com/install.sh | bash` or `npm install -g @salvorhq/warden`, then run `warden setup`. See [docs/install.md](docs/install.md).
+
+From a checkout:
+
 ```sh
 git clone https://github.com/salvorhq/warden.git
 cd warden

@@ -1,18 +1,52 @@
 {
-  "name": "warden",
+  "name": "@salvorhq/warden",
   "version": "0.1.0",
-  "private": true,
+  "description": "Self-hosted MCP gateway that asks the owner before an AI agent reads private data",
   "license": "Apache-2.0",
+  "homepage": "https://salvorsecurity.com",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/salvorhq/warden.git"
+  },
+  "bugs": {
+    "url": "https://github.com/salvorhq/warden/issues"
+  },
   "type": "module",
   "engines": {
     "node": ">=24"
   },
+  "os": [
+    "darwin",
+    "linux"
+  ],
   "bin": {
     "warden": "dist/cli.js"
+  },
+  "files": [
+    "dist/**/*.js",
+    "!dist/**/*.test.js",
+    "scripts/setup.mjs",
+    "scripts/build-reader.mjs",
+    "scripts/check-reboot.mjs",
+    "scripts/check-funnel.mjs",
+    "scripts/ensure-funnel.mjs",
+    "scripts/launchd/",
+    "web/assets/",
+    "examples/",
+    "reader/Cargo.toml",
+    "reader/Cargo.lock",
+    "reader/build.rs",
+    "reader/src/",
+    "NOTICE",
+    "docs/install.md"
+  ],
+  "publishConfig": {
+    "access": "public"
   },
   "scripts": {
     "setup": "node scripts/setup.mjs",
     "build": "tsc -p tsconfig.json",
+    "prepack": "node scripts/prepack.mjs",
     "build:reader": "node scripts/build-reader.mjs",
     "dev": "tsx src/cli.ts",
     "test": "vitest run",

@@ -60,12 +60,12 @@ describe("connectGranola", () => {
   });
 });
 
-describe("warden connect granola", () => {
+describe("warden granola connect", () => {
   const io = () => ({ out: (s: string) => out.push(s), err: (s: string) => err.push(s), openUrl: async (url: string) => { await sign(url); } });
 
   it("connects, checks and disconnects through the CLI", async () => {
     writeFileSync(join(home, "config.yaml"), `bind: ["127.0.0.1"]\nsubject: { name: "Alex" }\ngranola: { mcp_url: "${fake.mcpUrl}" }\n`, { mode: 0o600 });
-    expect(await runCli(["connect", "granola"], io())).toBe(0);
+    expect(await runCli(["granola", "connect"], io())).toBe(0);
     expect(out.join("\n")).toContain("Connected Granola");
     expect(out.join("\n")).toContain("Connected MCP clients get the new tool list automatically");
     expect(out.join("\n")).toContain("must reconnect");

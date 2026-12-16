@@ -4,7 +4,7 @@ import { UpstreamVault, type UpstreamCredentials } from "../upstream/vault.js";
 export class NotionNeedsReconnectError extends Error { constructor(m: string) { super(m); this.name = "NotionNeedsReconnectError"; } }
 
 export const NOTION_PROVIDER: UpstreamProvider = {
-  label: "Notion", connectCommand: "warden connect notion",
+  label: "Notion", connectCommand: "warden notion connect",
   needsReconnect: (m) => new NotionNeedsReconnectError(m), isReconnectError: (e) => e instanceof NotionNeedsReconnectError,
 };
 

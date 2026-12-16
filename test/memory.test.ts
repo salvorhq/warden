@@ -18,7 +18,7 @@ import {
   installedNode, installMemoryService, memoryPlist, memoryServiceState, nodeDrift, plistPath, rotateLog, uninstallMemoryService,
 } from "../src/memory/service.js";
 import { FORGOTTEN } from "../src/memory/store.js";
-import { runCli } from "../src/cli.js";
+import { initHome, runCli } from "../src/cli.js";
 
 // Every test uses a temp home folder and an in-memory database. Fake secrets are built at run time.
 
@@ -691,7 +691,7 @@ describe("memory CLI and launchd service", () => {
     const out: string[] = [];
     const err: string[] = [];
     const io = { out: (s: string) => out.push(s), err: (s: string) => err.push(s) };
-    expect(await runCli(["init", "--name", "Alex", "--no-tailscale"], io)).toBe(0);
+    initHome({ name: "Alex", noTailscale: true }, io);
     enableMemoryInConfig();
     out.length = 0;
     expect(await runCli(["memory", "install", "--print"], io)).toBe(0);
@@ -910,7 +910,7 @@ describe("memory forget", () => {
     const out: string[] = [];
     const err: string[] = [];
     const io = { out: (s: string) => out.push(s), err: (s: string) => err.push(s) };
-    expect(await runCli(["init", "--name", "Alex", "--no-tailscale"], io)).toBe(0);
+    initHome({ name: "Alex", noTailscale: true }, io);
     enableMemoryInConfig();
     const fakeHome = process.env.HOME!;
     mkdirSync(join(fakeHome, ".claude/rules"), { recursive: true });
@@ -946,10 +946,10 @@ describe("memory service: status, node path and log rotation", () => {
     expect(calls).toEqual(["launchctl print gui/501/dev.warden.memory", "launchctl print gui/501/dev.warden.memory"]);
   });
 
-  it("warden status lists the memory job", async () => {
+  it("warden service status lists the memory job", async () => {
     const out: string[] = [];
     const io = { out: (s: string) => out.push(s), err: () => {} };
-    await runCli(["status"], io);
+    await runCli(["service", "status"], io);
     expect(out).toContain("dev.warden.memory: not installed");
   });
 
@@ -1129,8 +1129,8 @@ describe("memory HMAC key: Time Machine exclusion", () => {
   it("setup.mjs and the memory install command call the exclusion with the key path", () => {
     const root = fileURLToPath(new URL("..", import.meta.url));
     const setup = readFileSync(join(root, "scripts", "setup.mjs"), "utf8");
-    expect(setup).toMatch(/protectMemoryKey\(memoryHmacKeyPath\(home\)\)/);
-    const cli = readFileSync(join(root, "src", "cli.ts"), "utf8");
+    expect(setup).toMatch(/protectMemoryKey\(paths\.memoryKey\(home\)\)/);
+    const cli = readFileSync(join(root, "src", "cli", "memory.ts"), "utf8");
     const install = cli.slice(cli.indexOf('if (sub === "install")'), cli.indexOf('if (sub === "uninstall")'));
     expect(install).toMatch(/protectMemoryKey\(keyPath, \{ warn: io\.err \}\)/);
     expect(install).toMatch(/const keyPath = memoryHmacKeyPath\(service\.wardenHome\)/);

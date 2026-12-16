@@ -246,7 +246,7 @@ describe("approval paths", () => {
     const ctx = ctxFor("grok", "owner", approver);
     const first = await app.granola.getMeeting(ctx, { ids: ["m-team-1"], purpose: PURPOSE });
     expect(first).toMatchObject({ status: "ok", meetings: [], pending: { request_id: expect.stringMatching(/^req_/) } });
-    expect(first.pending!.message).toContain("warden approvals show");
+    expect(first.pending!.message).toContain("warden approval show");
     expect(approver.prompts).toHaveLength(0);
     const id = first.pending!.request_id;
     const queued = app.owner.list();

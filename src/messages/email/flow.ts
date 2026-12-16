@@ -454,7 +454,7 @@ export class EmailFlow {
   };
   private pendingInfo(frame: Frame, request?: PendingRequest): PendingInfo | null {
     if (!request || !request.items.some((i) => i.state === "pending" || approved(i.state))) return null;
-    const action = request.approval_mode === "owner" ? `Ask the owner to run warden approvals show ${request.id}. Then call check_request.` :
+    const action = request.approval_mode === "owner" ? `Ask the owner to run warden approval show ${request.id}. Then call check_request.` :
       request.approval_mode === "native" ? nativeApprovalText(request.id) : approvalPath(frame.ctx) === "chat" ?
         chatApprovalText() :
         approved(request.items[0]!.state) ? "Call check_request to retry this approved query." : "Call check_request to request approval again.";

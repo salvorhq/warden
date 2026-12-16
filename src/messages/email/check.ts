@@ -89,7 +89,7 @@ async function runCheck(o: AccountCheckDependencies & { account: EmailAccountRow
         return result("unavailable", `Missing tools: ${missing.join(", ")}.`);
       }
       if (account.tool_blocked && !o.accept && !trusted) {
-        return result("unavailable", "Run warden gmail check --accept to accept the tool change.");
+        return result("unavailable", "Run warden google check --accept to accept the tool change.");
       }
       // The check uses the raw client. Adapter calls wait for this check and never call it recursively.
       const response = await upstream.call("list_labels", {});
@@ -125,8 +125,8 @@ async function runCheck(o: AccountCheckDependencies & { account: EmailAccountRow
     const reconnect = tokenPhase || causes.some((e) => e instanceof NeedsReconnectError || e instanceof ScopeError || e instanceof TokenRefusalError);
     const status = reconnect ? "needs_reconnect" : "unavailable";
     const refused = account.path === "mcp" && causes.some((e) => e instanceof UpstreamError && e.status === 403);
-    const detail = reconnect ? "The token check failed. Run warden gmail connect."
-      : refused ? `Gmail MCP refused the account. Run warden gmail path ${id} api.` : "The upstream check failed.";
+    const detail = reconnect ? "The token check failed. Run warden google reconsent."
+      : refused ? `Gmail MCP refused the account. Run warden google path ${id} api.` : "The upstream check failed.";
     o.accounts.setStatus(id, status, detail);
     const refusal = causes.find((e): e is TokenRefusalError => e instanceof TokenRefusalError);
     if (refusal) lines.push(`${id}: ${refusal.revocationError.message}`);

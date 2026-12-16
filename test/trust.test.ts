@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SqliteAuditLog, type AuditEntry } from "../src/audit.js";
-import { runCli } from "../src/cli.js";
+import { initHome, runCli } from "../src/cli.js";
 import { openDb } from "../src/db.js";
 import { connectGranola } from "../src/granola/connect.js";
 import { GranolaVault } from "../src/granola/credentials.js";
@@ -461,7 +461,7 @@ describe("Gmail MCP trust", () => {
 const change = { upstream: "granola" as const, origin: "https://mcp.granola.ai", changed: ["search_meetings"], hashes: { search_meetings: { before: "a".repeat(64), after: "b".repeat(64) } },
   hidden_new: ["delete_everything"], missing: [], auto_accepted: true as const };
 
-describe("warden trust", () => {
+describe("warden trust show, log, set and revoke", () => {
   let out: string[];
   let err: string[];
   const cli = (...argv: string[]) => runCli(argv, { out: (s) => out.push(s), err: (s) => err.push(s) });
@@ -470,18 +470,18 @@ describe("warden trust", () => {
   it("lists the trust state from the config file", async () => {
     // notion has no key, so it follows tool_changes.auto_accept. The other two are set to false.
     writeFileSync(join(home, "config.yaml"), `bind: ["127.0.0.1"]\nsubject: { name: "Alex" }\ntool_changes: { auto_accept: true }\ngranola: { trusted: false }\nemail: { google: { trusted: false } }\n`, { mode: 0o600 });
-    expect(await cli("trust")).toBe(0);
+    expect(await cli("trust", "show")).toBe(0);
     expect(out).toEqual([
       "granola: strict pinning: a changed tool blocks until warden granola check --accept",
       "notion: trusted: changes auto-accepted (a missing tool still blocks)",
-      "gmail (MCP path): strict pinning: a changed tool blocks until warden gmail check --accept",
-      "Tool changes are strict by default: a changed tool blocks until check --accept. Use warden trust set <granola|notion|gmail|all> <auto|strict|default>, " +
-        "the Connections page of the web app, or tool_changes.auto_accept and <connector>.trusted in config.yaml. Strict works at once. Auto-accept works after warden restart.",
+      "google (Gmail MCP path): strict pinning: a changed tool blocks until warden google check --accept",
+      "Tool changes are strict by default: a changed tool blocks until check --accept. Use warden trust set <granola|notion|google|all> <auto|strict|default>, " +
+        "the Connections page of the web app, or tool_changes.auto_accept and <connector>.trusted in config.yaml. Strict works at once. Auto-accept works after warden service restart.",
     ]);
   });
 
   it("trust log shows the automatic accepts from the audit log, newest first", async () => {
-    await cli("init", "--name", "Alex", "--no-tailscale");
+    initHome({ name: "Alex", noTailscale: true }, { out: (s: string) => out.push(s), err: (s: string) => err.push(s) });
     out = [];
     expect(await cli("trust", "log")).toBe(0);
     expect(out).toEqual(["Warden has not accepted a tool change automatically."]);
@@ -502,7 +502,7 @@ describe("warden trust", () => {
   });
 
   it("trust log never prints a control character from a tool name", async () => {
-    await cli("init", "--name", "Alex", "--no-tailscale");
+    initHome({ name: "Alex", noTailscale: true }, { out: (s: string) => out.push(s), err: (s: string) => err.push(s) });
     const db = openDb(join(home, "warden.db"));
     new SqliteAuditLog(db).append(toolChangeEntry({ ...change, hidden_new: ["evil\u001b]0;pwned\u0007"] }, "2026-10-20T10:00:00.000Z"));
     db.close();
@@ -512,7 +512,7 @@ describe("warden trust", () => {
   });
 
   it("trust revoke turns trust off in config.yaml at once and writes the audit log", async () => {
-    await cli("init", "--name", "Alex", "--no-tailscale");
+    initHome({ name: "Alex", noTailscale: true }, { out: (s: string) => out.push(s), err: (s: string) => err.push(s) });
     const file = join(home, "config.yaml");
     writeFileSync(file, `${readFileSync(file, "utf8")}# owner note\ntool_changes: { auto_accept: true }\ngranola:\n  trusted: true\nemail: { google: { trusted: true } }\n`, { mode: 0o600 });
     // The grant in config.yaml shows in the audit log the first time Warden reads it.
@@ -523,9 +523,9 @@ describe("warden trust", () => {
     const text = readFileSync(file, "utf8");
     expect(text).toContain("# owner note");
     expect(text).toMatch(/granola:\n {2}trusted: false/);
-    expect(await cli("trust", "revoke", "gmail")).toBe(0);
+    expect(await cli("trust", "revoke", "google")).toBe(0);
     out = [];
-    expect(await cli("trust")).toBe(0);
+    expect(await cli("trust", "show")).toBe(0);
     // notion has no key, so it stays trusted.
     expect(out.slice(0, 3).map((line) => line.includes("strict pinning"))).toEqual([true, false, true]);
     const db = openDb(join(home, "warden.db"));
@@ -706,7 +706,7 @@ describe("trust on by default", () => {
     const upstream = new UpstreamMcp({ url: fake.mcpUrl, allowlist: GRANOLA_ALLOWLIST, textResult: true, bearer: () => vault.fresh(), refresh: async () => vault.invalidate() });
     return { fake, vault, upstream };
   }
-  /** A config file with no trust key, read again at each decision, as warden serve does. */
+  /** A config file with no trust key, read again at each decision, as warden service serve does. */
   function app(fakeUrl: string, granolaKeys = "", publisher: string | null = new URL(fakeUrl).origin) {
     const file = join(home, "config.yaml");
     writeFileSync(file, `bind: ["127.0.0.1"]\nsubject: { name: "Alex" }\ntool_changes: { auto_accept: true }\ngranola: { mcp_url: "${fakeUrl}", cache_seconds: 0${granolaKeys} }\n`, { mode: 0o600 });
@@ -878,7 +878,7 @@ describe("manual accept audit", () => {
     expect(entries[0]!.tool_change).toMatchObject({ upstream: "notion", changed: ["notion-search"], missing: [], auto_accepted: false });
   });
 
-  it("gmail check --accept of a blocked account writes one entry with the account, and fails closed", async () => {
+  it("google check --accept of a blocked account writes one entry with the account, and fails closed", async () => {
     const db = tempDb();
     const accounts = new EmailAccountStore(db);
     accounts.add("salvor", "alex@salvor.example", "mcp");

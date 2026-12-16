@@ -5,7 +5,7 @@ import { request } from "node:http";
 import { execFileSync } from "node:child_process";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TokenStore } from "../src/google/tokens.js";
-import { runCli } from "../src/cli.js";
+import { initHome, runCli } from "../src/cli.js";
 import { dbPath, googleHome, loadConfig, wardenHome } from "../src/config.js";
 import { openDb } from "../src/db.js";
 import { EmailAccountStore } from "../src/messages/email/accounts.js";
@@ -41,7 +41,7 @@ const get = (url: string) => new Promise<number>((resolve, reject) => {
 async function init(extraEmail = "", scope = UNION) {
   gmail = await startFakeGmail({ profileAddress: "alex@salvor.example" });
   fake = await startFakeOAuth({ email: "alex@salvor.example", accessToken: gmail.tokenFor("salvor"), scope });
-  await cli("init", "--name", "Alex", "--no-tailscale");
+  initHome({ name: "Alex", noTailscale: true }, io);
   const cfg = join(wardenHome(), "config.yaml");
   writeFileSync(cfg, readFileSync(cfg, "utf8") + ["email:", `  paste_port: ${port}`, extraEmail, "  google:",
     `    auth_url: "${fake.url}/auth"`, `    token_url: "${fake.url}/token"`, `    revoke_url: "${fake.url}/revoke"`,
@@ -76,11 +76,11 @@ beforeEach(() => {
 });
 afterEach(async () => { vi.restoreAllMocks(); await fake?.close(); await gmail?.close(); delete process.env.WARDEN_HOME; rmSync(home, { recursive: true, force: true }); });
 
-describe("warden connect google", () => {
+describe("warden google reconsent", () => {
   it("finds the only account and finishes through the loopback listener, without a paste", async () => {
     await init();
     account("salvor");
-    const run = cli("connect", "google", "--reconsent");
+    const run = cli("google", "reconsent");
     const url = await signInLink();
     expect(url.searchParams.get("redirect_uri")).toBe(`http://127.0.0.1:${port}/oauth/google/callback`);
     const state = url.searchParams.get("state")!;
@@ -96,7 +96,7 @@ describe("warden connect google", () => {
     await init("  callback_url: https://mac.example.ts.net:7444/oauth/google/callback");
     account("salvor");
     mismatch = true;
-    const run = cli("connect", "google", "salvor", "--reconnect");
+    const run = cli("google", "reconsent", "salvor");
     const url = await signInLink();
     expect(out.join("\n")).toContain("does not list https://mac.example.ts.net:7444/oauth/google/callback");
     expect(url.searchParams.get("redirect_uri")).toBe(`http://127.0.0.1:${port}/oauth/google/callback`);
@@ -109,7 +109,7 @@ describe("warden connect google", () => {
   it("uses the tailnet callback when Google lists it", async () => {
     await init("  callback_url: https://mac.example.ts.net:7444/oauth/google/callback");
     account("salvor");
-    const run = cli("connect", "google", "--reconsent");
+    const run = cli("google", "reconsent");
     const url = await signInLink();
     expect(url.searchParams.get("redirect_uri")).toBe("https://mac.example.ts.net:7444/oauth/google/callback");
     expect(out.join("\n")).toContain("Waiting for the sign-in");
@@ -122,28 +122,23 @@ describe("warden connect google", () => {
 
   it("asks which account when there are several, and says when there is none", async () => {
     await init();
-    expect(await cli("connect", "google", "--reconsent")).toBe(1);
-    expect(err.join("\n")).toContain("No Google account yet. Run warden connect google <address> --id <id>.");
+    expect(await cli("google", "reconsent")).toBe(1);
+    expect(err.join("\n")).toContain("No Google account yet. Run warden google connect <address> --id <id>.");
     account("salvor");
     account("work");
     err = [];
-    expect(await cli("connect", "google")).toBe(1);
+    expect(await cli("google", "reconsent")).toBe(1);
     expect(err.join("\n")).toContain("Several Google accounts. Give one: salvor, work.");
     err = [];
-    expect(await cli("connect", "google", "nobody")).toBe(1);
+    expect(await cli("google", "reconsent", "nobody")).toBe(1);
     expect(err.join("\n")).toContain('No Google account "nobody"');
   });
 
-  it("keeps the old command as an alias with a hint", async () => {
+  it("google connect needs --id and prints no deprecation note", async () => {
     await init();
-    account("salvor");
-    const run = cli("google", "reconsent", "salvor");
-    await signInLink();
-    expect(err.join("\n")).toContain("Note: this is now warden connect google --reconsent.");
-    const state = (await signInLink()).searchParams.get("state")!;
-    forceVerifier(state);
-    await get(`http://127.0.0.1:${port}/oauth/google/callback?state=${state}&code=good-code`);
-    expect(await run).toBe(0);
+    expect(await cli("google", "connect", "alex@salvor.example")).toBe(1);
+    expect(err.join("\n")).toContain("Usage: warden google connect <address> --id <id> [--path mcp|api] [--paste]");
+    expect(err.join("\n")).not.toContain("Note:");
   });
 });
 
@@ -154,18 +149,18 @@ describe("warden doctor", () => {
     await cli("doctor", "google");
     const text = out.join("\n");
     expect(text).toMatch(/ok\s+gmail salvor\s+alex@salvor\.example, path mcp/);
-    expect(text).toMatch(/warn\s+calendar salvor\s+off\n\s+fix: warden connect google --reconsent/);
+    expect(text).toMatch(/warn\s+calendar salvor\s+off\n\s+fix: warden google reconsent/);
     expect(text).toMatch(/warn\s+drive salvor\s+off/);
     expect(text).toMatch(/google sign-in\s+email.callback_url uses the old port 8443/);
-    expect(text).toContain("fix: warden gmail setup --write-config");
+    expect(text).toContain("fix: warden google setup --write-config");
   });
 
-  it("sends a bare connector command to connect, and checks WhatsApp", async () => {
+  it("names the new commands in the WhatsApp and Granola fixes", async () => {
     await init();
-    await cli("connect", "whatsapp");
+    await cli("doctor", "whatsapp");
     expect(out.join("\n")).toMatch(/warn\s+whatsapp\s+not set up\n\s+fix: npm run build:reader, then npm run setup/);
     out = [];
     await cli("doctor", "granola");
-    expect(out.join("\n")).toMatch(/warn\s+granola\s+not connected\n\s+fix: warden connect granola/);
+    expect(out.join("\n")).toMatch(/warn\s+granola\s+not connected\n\s+fix: warden granola connect/);
   });
 });

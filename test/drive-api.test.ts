@@ -85,7 +85,7 @@ describe("GoogleDriveApi", () => {
   it("tells a missing scope from a file permission", async () => {
     await expect(fake([error403("insufficientPermissions")]).api.get("abc")).rejects.toBeInstanceOf(DriveScopeError);
     await expect(fake([{ status: 403, body: { error: { status: "PERMISSION_DENIED", details: [{ reason: "ACCESS_TOKEN_SCOPE_INSUFFICIENT" }] } } }]).api.get("abc"))
-      .rejects.toThrow('Ask the owner to run: warden connect google work --reconsent');
+      .rejects.toThrow('Ask the owner to run: warden google reconsent work');
     await expect(fake([error403("insufficientFilePermissions")]).api.update("abc", { name: "x" }, {})).rejects.toBeInstanceOf(DriveForbiddenError);
   });
 

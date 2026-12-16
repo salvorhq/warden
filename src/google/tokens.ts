@@ -46,7 +46,7 @@ export class TokenStore {
   /** An access token with at least 60 s left. One refresh at a time per account. */
   async fresh(id: string): Promise<string> {
     const tokens = this.load(id);
-    if (!tokens) throw new NeedsReconnectError("No token for this account. Run warden gmail connect.");
+    if (!tokens) throw new NeedsReconnectError("No token for this account. Run warden google reconsent.");
     if (tokens.expires_at - this.now() > 60_000) return tokens.access_token;
     const running = this.refreshing.get(id);
     if (running) return running;

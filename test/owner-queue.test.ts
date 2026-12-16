@@ -19,7 +19,7 @@ async function setup(now?: () => Date) {
 it("queues without a form, waits for the owner, and delivers only once", async () => {
   const { app, ctx, approver, id, reply } = await setup();
   expect(reply).toMatchObject({ status: "ok", items: [], pending: { request_id: id } });
-  expect(reply.pending!.message).toContain(`warden approvals show ${id}`);
+  expect(reply.pending!.message).toContain(`warden approval show ${id}`);
   expect(approver.prompts).toHaveLength(0);
   expect(app.owner.list().map(r => r.id)).toEqual([id]);
   expect((await app.warden.checkRequest(ctx, id)).pending).not.toBeNull();
@@ -161,7 +161,7 @@ describe("owner mode for message requests", () => {
   it("shows one query with caller inputs and no private snapshot", async () => {
     const { app, ctx, id, reply } = await messageSetup();
     expect(ctx.approver.prompts).toHaveLength(0);
-    expect(reply.pending!.message).toContain(`warden approvals show ${id}`);
+    expect(reply.pending!.message).toContain(`warden approval show ${id}`);
     const request = app.owner.show(id);
     expect(request.items).toEqual([{ resource: MESSAGE_QUERY_ITEM, description: "WhatsApp query", reason: expect.any(String), state: "pending", count: null }]);
     expect(request).toMatchObject({ question: expect.stringContaining("house"), purpose, operation: { op: "search", args: { query: "house" } } });

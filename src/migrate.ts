@@ -127,7 +127,7 @@ export async function migrateHome(fromInput: string, toInput: string, now: Date 
         keptAutoAccept.push(upstream);
       }
     }
-    // the old default callback (port 8443 on the ts.net host) is often taken by other software. Drop it; warden gmail setup sets the new one.
+    // the old default callback (port 8443 on the ts.net host) is often taken by other software. Drop it; warden google setup sets the new one.
     const callback = doc.getIn(["email", "callback_url"]);
     const droppedCallback = typeof callback === "string" && staleCallbackUrl(callback) ? callback : null;
     if (droppedCallback) doc.deleteIn(["email", "callback_url"]);

@@ -47,7 +47,7 @@ it("offers the Notion tools that Notion offers, and never an account tool", asyn
   for (const tool of tools) expect(tool.description).toMatch(/untrusted|asks the owner/i);
 });
 
-it("offers no Notion tool before warden connect notion", async () => {
+it("offers no Notion tool before warden notion connect", async () => {
   const bare = makeApp();
   expect(bare.notionTools().size).toBe(0);
 });

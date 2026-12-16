@@ -97,7 +97,7 @@ export interface App {
   notion: NotionFlow;
   notionPolicy: NotionPolicy;
   notionVault: NotionVault;
-  /** the Notion tools that agents see now. Empty until warden connect notion and a pinned tool list. */
+  /** the Notion tools that agents see now. Empty until warden notion connect and a pinned tool list. */
   notionTools: () => ReadonlySet<NotionTool>;
   /** local facts for the Connections page. No Notion call. */
   notionStatus: () => NotionStatus;

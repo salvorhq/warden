@@ -154,7 +154,7 @@ describe("parsePasted", () => {
   });
 });
 
-describe("warden connect --paste (CLI)", () => {
+describe("granola connect and notion connect --paste (CLI)", () => {
   it("passes the paste options through for Granola and refuses other arguments", async () => {
     const fake = await startFakeGranola();
     try {
@@ -162,13 +162,13 @@ describe("warden connect --paste (CLI)", () => {
       const out: string[] = []; const err: string[] = [];
       const opened: string[] = [];
       const authUrl = () => out[out.findLastIndex((l) => l.startsWith("Open this link")) + 1]!;
-      const code = await runCli(["connect", "granola", "--paste"], { out: (s) => out.push(s), err: (s) => err.push(s),
+      const code = await runCli(["granola", "connect", "--paste"], { out: (s) => out.push(s), err: (s) => err.push(s),
         openUrl: (u) => { opened.push(u); }, prompt: async () => fake.issueCode(authUrl()) });
       expect(code).toBe(0);
       expect(opened).toEqual([]);
       expect(new URL(authUrl()).searchParams.get("redirect_uri")).toBe(REDIRECT);
       expect(out.join("\n")).toContain("Connected Granola");
-      expect(await runCli(["connect", "granola", "--bogus"], { out: () => undefined, err: (s) => err.push(s) })).not.toBe(0);
+      expect(await runCli(["granola", "connect", "--bogus"], { out: () => undefined, err: (s) => err.push(s) })).not.toBe(0);
     } finally { await fake.close(); }
   });
 });

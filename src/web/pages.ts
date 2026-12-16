@@ -24,7 +24,7 @@ export function loginPage(loginCsrf: string, error: string | null): { title: str
 <p class="login-brand">${salvorMark(true)}</p>
 <form method="post" action="/login" class="card login">
 <h1>Log in</h1>
-<p class="hint">Run <code>warden web token</code> on the server to show the access token. Paste it here.</p>
+<p class="hint">Run <code>warden token show web</code> on the server to show the access token. Paste it here.</p>
 <input type="hidden" name="csrf" value="${loginCsrf}">
 <label>Access token <input type="password" name="token" autocomplete="current-password" required autofocus></label>
 <button>Log in</button>
@@ -153,12 +153,12 @@ interface GoogleAccount { row: EmailAccountRow; problem: Problem | null; gmail: 
 
 function accountProblem(a: EmailAccountRow, tokenMissing: boolean): Problem | null {
   const fix = (cmd: string, words: string) => html`<p>Run this on the server:</p><p>${command(cmd)}</p><p class="hint">${words}</p>`;
-  const reconnect = fix(`warden connect google ${a.id} --reconsent`, "Sign in to Google again with this account. Then Warden checks it.");
+  const reconnect = fix(`warden google reconsent ${a.id}`, "Sign in to Google again with this account. Then Warden checks it.");
   if (a.status === "needs_reconnect") return { name: a.address, text: "Google signed this account out.", action: "Reconnect", fix: reconnect };
   if (tokenMissing) return { name: a.address, text: "Warden has no sign-in for this account.", action: "Reconnect", fix: reconnect };
-  if (a.status === "unavailable") return { name: a.address, text: "Warden cannot reach this account.", action: "Check", fix: fix(`warden gmail check ${a.id}`, "Warden tries the account again.") };
+  if (a.status === "unavailable") return { name: a.address, text: "Warden cannot reach this account.", action: "Check", fix: fix(`warden google check ${a.id}`, "Warden tries the account again.") };
   if (a.tool_blocked) return { name: a.address, text: "Warden paused this account because Gmail changed.", action: "Review",
-    fix: fix(`warden gmail check ${a.id}`, "Look at the changed tools. To accept them, run the same command with --accept.") };
+    fix: fix(`warden google check ${a.id}`, "Look at the changed tools. To accept them, run the same command with --accept.") };
   return null;
 }
 
@@ -189,7 +189,7 @@ function accountLine(a: GoogleAccount, now: number): Raw {
     : access === "read" ? html`<li>${name} <span class="note">read only</span></li>` : "";
   const off = [a.calendar === "none" ? "Calendar" : a.calendar === "read" ? "new events" : "", a.drive === "none" ? "Drive" : a.drive === "read" ? "file changes" : ""].filter(Boolean);
   const more = a.problem === null && off.length
-    ? html`<p class="hint">To turn on ${off.join(" and ")}, run ${command(`warden connect google ${a.row.id} --reconsent`)} on the server. Tick the boxes on the Google page. Gmail keeps working.</p>` : "";
+    ? html`<p class="hint">To turn on ${off.join(" and ")}, run ${command(`warden google reconsent ${a.row.id}`)} on the server. Tick the boxes on the Google page. Gmail keeps working.</p>` : "";
   return html`<li class="account">
 <p class="account-name">${a.row.address}</p>
 ${a.problem ? html`<p class="account-problem">${stateStatus("error")}<span class="problem-text">${a.problem.text}</span></p>${popover(a.problem.action, true, a.problem.fix)}` : html`<ul class="chips" aria-label="On for this account">${chip("Gmail", a.gmail)}${chip("Calendar", a.calendar)}${chip("Drive", a.drive)}</ul>`}
@@ -202,9 +202,9 @@ ${more}
 </li>`;
 }
 
-const GMAIL_CONNECT = html`<p>Run this on the server:</p><p>${command("warden gmail connect <address> --id <name>")}</p>
+const GMAIL_CONNECT = html`<p>Run this on the server:</p><p>${command("warden google connect <address> --id <name>")}</p>
 <p class="hint">Give the Gmail address and a short name for the account. Over SSH, add ${command("--paste")}. One Google sign-in also asks for Google Calendar and Google Drive.</p>`;
-const upstreamConnect = (id: string) => html`<p>Run this on the server:</p><p>${command(`warden connect ${id}`)}</p>
+const upstreamConnect = (id: string) => html`<p>Run this on the server:</p><p>${command(`warden ${id} connect`)}</p>
 <p class="hint">Warden opens the sign-in page in the browser. Over SSH, add ${command("--paste")}.</p>`;
 
 function googleServices(list: GoogleAccount[]): Service[] {
@@ -240,7 +240,7 @@ function notionService(n: NotionStatus, now: number): Service {
   const details = facts([["Workspace", n.workspace ?? "not named"], ["Tools that agents can use", n.tools], ["Tool review", review],
     ["Changed tools", n.changed.length ? n.changed.join(", ") : null], ["Hidden tools", n.hidden.length ? n.hidden.join(", ") : null], ["Last review", n.reviewedAt ? when(n.reviewedAt, now) : null]]);
   if (n.state === "ok") return { ...base, state: "ok", count: plural(n.tools, "tool", "tools"), problems: [], details };
-  const fix = n.state === "unreadable" ? html`<p>Run this on the server:</p><p>${command("warden connect notion")}</p>`
+  const fix = n.state === "unreadable" ? html`<p>Run this on the server:</p><p>${command("warden notion connect")}</p>`
     : html`<p>Run this on the server:</p><p>${command("warden notion check")}</p><p class="hint">To accept the tools, run ${command("warden notion check --accept")}.</p>`;
   return { ...base, state: "error", count: null, problems: [{ name: n.workspace ?? "Notion", text: NOTION_PROBLEM[n.state], action: n.state === "unreadable" ? "Reconnect" : "Review", fix }] };
 }
@@ -250,7 +250,7 @@ function granolaService(g: GranolaStatus): Service {
   if (g.state === "not_connected") return { ...base, state: "new", count: null, problems: [] };
   if (g.state === "ok") return { ...base, state: "ok", count: "1 account", problems: [], details: facts([["Tools", "Checked and pinned"]]) };
   const problem: Problem = g.state === "unreadable"
-    ? { name: "Granola", text: "Warden cannot read its Granola sign-in.", action: "Reconnect", fix: html`<p>Run this on the server:</p><p>${command("warden connect granola")}</p>` }
+    ? { name: "Granola", text: "Warden cannot read its Granola sign-in.", action: "Reconnect", fix: html`<p>Run this on the server:</p><p>${command("warden granola connect")}</p>` }
     : { name: "Granola", text: "Warden has not checked Granola's tools yet.", action: "Review",
       fix: html`<p>Run this on the server:</p><p>${command("warden granola check")}</p><p class="hint">To accept the tools, run ${command("warden granola check --accept")}.</p>` };
   return { ...base, state: "error", count: null, problems: [problem] };
@@ -266,8 +266,8 @@ const WHATSAPP_PROBLEM: Record<string, string> = {
 
 function whatsappService(wa: ConnectionsView["whatsapp"], now: number): Service {
   const base = { id: "whatsapp" as const, icon: icon("whatsapp-simple.svg"), about: "Search and read chats on this Mac. Read only.",
-    connect: html`<p>WhatsApp uses the WhatsApp desktop app on the server. Run this on the server:</p><p>${command("npm run setup")}</p>
-<p class="hint">Give the WhatsApp reader Full Disk Access in System Settings. Then run ${command("warden restart")} and ${command("warden whatsapp check")}.</p>` };
+    connect: html`<p>WhatsApp uses the WhatsApp desktop app on the server. Run this on the server:</p><p>${command("warden setup")}</p>
+<p class="hint">Give the WhatsApp reader Full Disk Access in System Settings. Then run ${command("warden service restart")} and ${command("warden whatsapp check")}.</p>` };
   // never set up is "Not set up" with Connect. Only a reader that was set up and now fails needs attention.
   if (!wa.ok && wa.cause === "not_configured") return { ...base, state: "new", count: null, problems: [] };
   if (wa.ok) return { ...base, state: "ok", count: plural(wa.chats, "chat", "chats"), problems: [],
@@ -305,7 +305,7 @@ ${t.modes ? html`<dl class="facts"><dt>Default for all connectors</dt><dd>${choi
 <h3>Tool changes accepted automatically</h3>
 ${t.accepted.length ? html`<ul class="tool-changes">${t.accepted.map(({ seq, ts, change }) => html`<li><a href="/audit/${seq}">${when(ts, now)}</a>: ${UPSTREAM_NAME[change.upstream]}${change.account ? ` (${change.account})` : ""} changed ${change.changed.join(", ")}${change.hidden_new.length ? `. New hidden tools: ${change.hidden_new.join(", ")}` : ""}</li>`)}</ul>`
     : html`<p class="muted">None yet.</p>`}
-<p class="hint">Tool changes are strict by default: a changed tool blocks until you accept it with <code>warden &lt;connector&gt; check --accept</code>. Choose auto-accept for all connectors or for one. The same settings are <code>tool_changes.auto_accept</code> and <code>&lt;connector&gt;.trusted</code> in config.yaml, or <code>warden trust set</code>. Strict works at once. Auto-accept works after <code>warden restart</code>. Auto-accept applies only to the publisher's own server address.</p>
+<p class="hint">Tool changes are strict by default: a changed tool blocks until you accept it with <code>warden &lt;connector&gt; check --accept</code>. Choose auto-accept for all connectors or for one. The same settings are <code>tool_changes.auto_accept</code> and <code>&lt;connector&gt;.trusted</code> in config.yaml, or <code>warden trust set</code>. Strict works at once. Auto-accept works after <code>warden service restart</code>. Auto-accept applies only to the publisher's own server address.</p>
 </section>`;
 }
 

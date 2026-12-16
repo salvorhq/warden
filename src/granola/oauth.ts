@@ -10,7 +10,7 @@ export type GranolaTokens = UpstreamTokens;
 export class GranolaNeedsReconnectError extends Error { constructor(m: string) { super(m); this.name = "GranolaNeedsReconnectError"; } }
 
 export const GRANOLA_PROVIDER: UpstreamProvider = {
-  label: "Granola", connectCommand: "warden connect granola", needsReconnect: (m) => new GranolaNeedsReconnectError(m),
+  label: "Granola", connectCommand: "warden granola connect", needsReconnect: (m) => new GranolaNeedsReconnectError(m),
   isReconnectError: (e) => e instanceof GranolaNeedsReconnectError,
 };
 

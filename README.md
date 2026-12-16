@@ -38,18 +38,18 @@ Setup asks for your name and your OpenRouter key. It installs dependencies, buil
 
 Add `--client-rules` (`npm run setup -- --client-rules`) to also add Warden's source priority to your global Claude Code and Codex instructions. This edits `~/.claude/CLAUDE.md` and `~/.codex/AGENTS.md` (or `AGENTS.override.md`) for every project on this Mac. It keeps the rest of each file and replaces only its own marked block.
 
-Runtime files live in `~/.config/warden/` (mode 0700, files 0600). Set `WARDEN_HOME` before setup to use another folder. Nothing in that folder belongs in git.
+Runtime files live in `~/.config/warden/` (mode 0700, files 0600). To use another folder, give setup `--home <dir>`, or set `WARDEN_HOME` before setup. Nothing in that folder belongs in git.
 
 Setup writes the path of the current Node.js binary into the `warden` command and the launchd services. For Homebrew it uses the stable `opt` link, so `brew upgrade` keeps them working. After you switch to another Node.js, run `npm run setup` again.
 
-Moving from an older install? Run `warden migrate --from <old folder>` before setup. It copies connections, agent tokens, rules, approvals, the audit log and memory, so agents keep working. See "Move from an older install" in the [reference](docs/reference.md#move-from-an-older-install).
+Moving from an older install? Run `warden data migrate --from <old folder>` before setup. It copies connections, agent tokens, rules, approvals, the audit log and memory, so agents keep working. See "Move from an older install" in the [reference](docs/reference.md#move-from-an-older-install).
 
 Already running Warden on this Mac? A second install needs its own folder, port, service names and command. See "Run a second install" in the [reference](docs/reference.md#run-a-second-install).
 
 Check that it runs:
 
 ```sh
-warden status
+warden service status
 ```
 
 ## Connect a client
@@ -68,13 +68,13 @@ Codex:
 codex mcp add warden --url http://<tailscale-ip>:7410/mcp --bearer-token-env-var WARDEN_TOKEN
 ```
 
-Give every client its own agent token. Create another agent and its token with `warden agents add <id>` or `warden setup --agent <id>`. The old shared Funnel token is legacy and retired: do not use it for new clients, and turn it off on older installs (see "Public access through Funnel" in the [reference](docs/reference.md)). For a public HTTPS URL (for example for Claude.ai or ChatGPT), see "Public access through Funnel" in the [reference](docs/reference.md). Clients that need OAuth on the MCP endpoint are not supported yet.
+Give every client its own agent token. Create another agent and its token with `warden agent add <id>` or `warden setup --agent <id>`. The old shared Funnel token is legacy and retired: do not use it for new clients, and turn it off on older installs (see "Public access through Funnel" in the [reference](docs/reference.md)). For a public HTTPS URL (for example for Claude.ai or ChatGPT), see "Public access through Funnel" in the [reference](docs/reference.md). Clients that need OAuth on the MCP endpoint are not supported yet.
 
 ## Connect your data
 
-`warden help` lists every command. Connect a source with `warden connect <google|granola|notion|whatsapp>`, and run `warden doctor` to see the health of each source and the one command that fixes it. The [reference](docs/reference.md) covers each source: Gmail, Google Calendar and Google Drive (you create your own Google Cloud OAuth client), Granola, Notion, WhatsApp and voice notes.
+`warden help` lists every command. Connect a source with `warden google connect`, `warden granola connect` or `warden notion connect`. Check WhatsApp with `warden whatsapp check`. Run `warden doctor` to see the health of each source and the one command that fixes it. The [reference](docs/reference.md) covers each source: Gmail, Google Calendar and Google Drive (you create your own Google Cloud OAuth client), Granola, Notion, WhatsApp and voice notes.
 
-Open the owner web app with `warden web`. It listens on `127.0.0.1` and your Tailscale address, port 7420. It runs in the foreground. To run it as a service, set `web.service: true` in `config.yaml` and run setup again (see the [reference](docs/reference.md)). Log in with the token that `warden web token` shows.
+Open the owner web app with `warden web serve`. It listens on `127.0.0.1` and your Tailscale address, port 7420. It runs in the foreground. To run it as a service, set `web.service: true` in `config.yaml` and run setup again (see the [reference](docs/reference.md)). Log in with the token that `warden token show web` shows.
 
 Tool changes are strict by default: when Granola, Notion or Gmail changes a tool, Warden blocks it until you accept the change. You can turn on auto-accept for all connectors or one, on the Connections page or with `warden trust set`. See "Tool changes" in the [reference](docs/reference.md).
 

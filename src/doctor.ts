@@ -33,11 +33,11 @@ export interface ReaderFacts {
 }
 
 export const FDA_STEPS = (path: string) =>
-  `System Settings > Privacy & Security > Full Disk Access: select warden-whatsapp-reader and click "-", then click "+", press Cmd+Shift+G, enter ${path} and turn it on. Then run warden restart.`;
+  `System Settings > Privacy & Security > Full Disk Access: select warden-whatsapp-reader and click "-", then click "+", press Cmd+Shift+G, enter ${path} and turn it on. Then run warden service restart.`;
 
 /** The WhatsApp rows of warden doctor. */
 export function whatsappHealth(r: ReaderFacts): Health[] {
-  if (!r.exists) return [{ source: "whatsapp", status: "fail", detail: `the reader program is missing: ${r.path}`, fix: "npm run build:reader, then warden restart" }];
+  if (!r.exists) return [{ source: "whatsapp", status: "fail", detail: `the reader program is missing: ${r.path}`, fix: "npm run build:reader, then warden service restart" }];
   const rows: Health[] = [];
   const fdaOk = r.fda.state === "allowed" && r.fda.matchesBinary !== false;
   if (r.fda.state === "unknown") rows.push({ source: "whatsapp access", status: "warn", detail: "this terminal cannot read the macOS privacy database, so the Full Disk Access grant is not checked" });
@@ -54,11 +54,11 @@ export function whatsappHealth(r: ReaderFacts): Health[] {
       detail: `macOS shows "warden-whatsapp-reader would like to access data from other apps" and the reader waits for it${fdaOk ? "" : ". It asks again at every reader start until Full Disk Access is fixed"}`,
       fix: "click Allow in that dialog on this Mac's screen. Then run warden doctor" });
   } else if (r.pid === null) {
-    rows.push({ source: "whatsapp", status: "fail", detail: "the reader service does not run", fix: "warden restart" });
+    rows.push({ source: "whatsapp", status: "fail", detail: "the reader service does not run", fix: "warden service restart" });
   } else if (r.check.cause === "reader_unavailable") {
-    rows.push({ source: "whatsapp", status: "fail", detail: "the reader runs but does not answer", fix: fdaOk ? "warden restart" : FDA_STEPS(r.path) });
+    rows.push({ source: "whatsapp", status: "fail", detail: "the reader runs but does not answer", fix: fdaOk ? "warden service restart" : FDA_STEPS(r.path) });
   } else {
-    rows.push({ source: "whatsapp", status: "fail", detail: `${r.check.cause}: ${r.check.detail}`, fix: fdaOk ? "warden restart" : FDA_STEPS(r.path) });
+    rows.push({ source: "whatsapp", status: "fail", detail: `${r.check.cause}: ${r.check.detail}`, fix: fdaOk ? "warden service restart" : FDA_STEPS(r.path) });
   }
   return rows;
 }

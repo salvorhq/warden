@@ -7,7 +7,7 @@ import { execFileSync } from "node:child_process";
 import { UpstreamMcp } from "../src/upstream/mcp.js";
 import { TokenStore } from "../src/google/tokens.js";
 import { googleHome } from "../src/config.js";
-import { runCli } from "../src/cli.js";
+import { initHome, runCli } from "../src/cli.js";
 import { dbPath, loadConfig, wardenHome } from "../src/config.js";
 import { openDb } from "../src/db.js";
 import { EmailAccountStore } from "../src/messages/email/accounts.js";
@@ -37,7 +37,7 @@ const cli = (...argv: string[]) => runCli(argv, io);
 async function initWithFake(email = "alex@salvor.example", revokeStatus = 200, scope = UNION) {
   gmail = await startFakeGmail({ profileAddress: email });
   fake = await startFakeOAuth({ email, accessToken: gmail.tokenFor("salvor"), revokeStatus, scope });
-  await cli("init", "--name", "Alex", "--no-tailscale");
+  initHome({ name: "Alex", noTailscale: true }, io);
   const cfg = join(wardenHome(), "config.yaml");
   const yaml = readFileSync(cfg, "utf8") + [
     "email:",
@@ -72,7 +72,7 @@ const statusWithHost = (url: string, host: string) => new Promise<number>((resol
 });
 const stateOf = (line: string) => new URL(line.trim()).searchParams.get("state")!;
 
-/** An account that `warden gmail connect` made before a Gmail-only token. */
+/** An account that `warden google connect` made before a Gmail-only token. */
 function oldAccount() {
   const db = openDb(dbPath(loadConfig()));
   const accounts = new EmailAccountStore(db);
@@ -110,7 +110,7 @@ describe("warden google reconsent for Google Drive", () => {
     expect(out.join("\n")).toContain("Scopes: Gmail read, Google Drive read and write.");
     expect(fake.revoked).toEqual([]);
     out = [];
-    await cli("gmail", "accounts");
+    await cli("google", "list");
     expect(out.join("\n")).toMatch(/salvor\s+alex@salvor\.example\s+mcp\s+ok.*drive:on/);
   });
 
@@ -120,7 +120,7 @@ describe("warden google reconsent for Google Drive", () => {
     const { run } = await reconsent();
     expect(await run).toBe(0);
     expect(err.join("\n")).toContain("Google Drive is off");
-    expect(err.join("\n")).toContain("warden connect google salvor --reconsent");
+    expect(err.join("\n")).toContain("warden google reconsent salvor");
     expect(tokenFile().scope).toBe(GMAIL_READONLY);
   });
 
@@ -132,7 +132,7 @@ describe("warden google reconsent for Google Drive", () => {
     expect(out.join("\n")).toContain("Scopes: Gmail read, Google Drive read.");
     expect(err.join("\n")).toContain("Changes to Drive files are off.");
     out = [];
-    await cli("gmail", "accounts");
+    await cli("google", "list");
     expect(out.join("\n")).toMatch(/drive:read/);
   });
 
@@ -149,6 +149,6 @@ describe("warden google reconsent for Google Drive", () => {
   it("needs a known account ID", async () => {
     await initWithFake();
     expect(await cli("google", "reconsent", "nope")).toBe(1);
-    expect(err.join("\n")).toContain("Usage: warden google reconsent");
+    expect(err.join("\n")).toContain("No Google account");
   });
 });

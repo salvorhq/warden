@@ -1,7 +1,9 @@
 /**
  * Pure logic for the interactive "warden setup": OS detection, Node checks, step selection and answers.
- * No function here reads the disk or runs a command, so tests can call each one directly.
+ * No function here reads the disk or runs a command, so tests can call each one directly. (node:path only joins strings.)
  */
+
+import { resolve as pathResolve } from "node:path";
 
 export const MIN_NODE_MAJOR = 24;
 
@@ -101,7 +103,7 @@ export function defaultChoice(complete: boolean): Choice {
 /** The options that select the older scripted setup. Each of them existed before the interactive flow. */
 export const SCRIPTED_FLAGS = [
   "name", "agent", "api-key-file", "funnel-port", "no-install", "no-service", "no-prompt", "replace-command",
-  "owner-approval", "bin-dir", "client-rules", "port",
+  "owner-approval", "bin-dir", "client-rules", "port", "alias", "no-tailscale",
 ] as const;
 
 export interface ModeInput {
@@ -125,4 +127,61 @@ export function setupMode({ flags, stdinTty, stdoutTty }: ModeInput): "interacti
 /** True for a package install (npm install -g): compiled code is present and the TypeScript source is not. */
 export function isPackagedInstall(has: { src: boolean; distCli: boolean }): boolean {
   return has.distCli && !has.src;
+}
+
+/**
+ * The data folder from an answer to the step 2 question. An empty answer keeps the default. "~" and "~/" expand to the
+ * user's home folder. A relative path resolves against the current folder. The result is absolute, without a trailing slash.
+ */
+export function resolveHomeInput(answer: string, ctx: { cwd: string; userHome: string; fallback: string }): string {
+  const a = answer.trim();
+  if (!a) return pathResolve(ctx.fallback);
+  if (a === "~") return pathResolve(ctx.userHome);
+  if (a.startsWith("~/")) return pathResolve(ctx.userHome, a.slice(2));
+  return pathResolve(ctx.cwd, a);
+}
+
+/** What the disk says about a candidate data folder. src/setup/home.ts collects it. */
+export interface HomeFacts {
+  path: string;
+  kind: "missing" | "dir" | "file";
+  /** The names in the folder, when it is a folder. */
+  entries: string[];
+  hasConfig: boolean;
+  writable: boolean;
+  /** For a missing folder: the nearest part of the path that exists. */
+  ancestor?: { path: string; kind: "dir" | "file"; writable: boolean };
+}
+
+export type HomeVerdict =
+  | { kind: "error"; message: string }
+  /** The folder holds a Warden install. Setup reuses it and does not change its config. */
+  | { kind: "reuse" }
+  /** The folder holds other files. The owner must confirm. */
+  | { kind: "confirm"; message: string }
+  /** A new or empty folder. */
+  | { kind: "new" };
+
+/** Files that do not make a folder "non-empty". */
+const IGNORED_ENTRIES = new Set([".DS_Store"]);
+
+export function judgeHome(f: HomeFacts): HomeVerdict {
+  if (f.kind === "file") return { kind: "error", message: `${f.path} is a file, not a folder.` };
+  if (f.kind === "dir") {
+    if (f.hasConfig) return { kind: "reuse" };
+    if (!f.writable) return { kind: "error", message: `${f.path} is not writable.` };
+    const other = f.entries.filter((e) => !IGNORED_ENTRIES.has(e));
+    if (other.length) return { kind: "confirm", message: `${f.path} is not empty (${other.length} item${other.length === 1 ? "" : "s"}) and holds no Warden config.` };
+    return { kind: "new" };
+  }
+  const up = f.ancestor;
+  if (!up) return { kind: "error", message: `Setup cannot create ${f.path}.` };
+  if (up.kind === "file") return { kind: "error", message: `Setup cannot create ${f.path}: ${up.path} is a file.` };
+  if (!up.writable) return { kind: "error", message: `Setup cannot create ${f.path}: ${up.path} is not writable.` };
+  return { kind: "new" };
+}
+
+/** The line for a shell profile that selects this data folder. Double quotes, with ", \, $ and ` escaped. */
+export function shellExportLine(home: string): string {
+  return `export WARDEN_HOME="${home.replace(/(["\\$`])/g, "\\$1")}"`;
 }

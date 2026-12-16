@@ -149,7 +149,7 @@ describe("message tools over MCP", () => {
   it("re-runs after owner approval for a public client and delivers once", async () => {
     const client = await connect("grok-bot");
     const first = await call(client, "get_messages", { chat: CHATS.family, since: "1h", purpose });
-    expect(first.pending!.message).toContain("warden approvals show");
+    expect(first.pending!.message).toContain("warden approval show");
     fixture.addMessage({ chat: "family", id: "LATE", minutesAgo: 1, text: "A fictional late message." });
     app.owner.decide(first.pending!.request_id, "allow_once");
     const second = await call(client, "check_request", { request_id: first.pending!.request_id });

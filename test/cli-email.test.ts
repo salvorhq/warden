@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { runCli } from "../src/cli.js";
+import { initHome, runCli } from "../src/cli.js";
 import { dbPath, googleHome, loadConfig, wardenHome } from "../src/config.js";
 import { openDb } from "../src/db.js";
 import { TokenStore } from "../src/google/tokens.js";
@@ -21,7 +21,7 @@ beforeEach(async () => {
   process.env.WARDEN_HOME = home;
   out = []; err = [];
   fake = await startFakeGmail();
-  await cli("init", "--name", "Alex", "--no-tailscale");
+  initHome({ name: "Alex", noTailscale: true }, { out: (s: string) => out.push(s), err: (s: string) => err.push(s) });
   const cfg = join(wardenHome(), "config.yaml");
   writeFileSync(cfg, readFileSync(cfg, "utf8") + `email:\n  google:\n    gmail_api: "${fake.restBase}"\n    gmail_mcp: "${fake.mcpUrl}"\n`, { mode: 0o600 });
   process.env.GOOGLE_CLIENT_ID = "cid";
@@ -38,9 +38,9 @@ beforeEach(async () => {
 });
 afterEach(async () => { vi.restoreAllMocks(); await fake.close(); delete process.env.WARDEN_HOME; rmSync(home, { recursive: true, force: true }); });
 
-describe("warden gmail check", () => {
+describe("warden google check", () => {
   it("pins the tool list, then blocks a changed allowlisted tool until --accept", async () => {
-    expect(await cli("gmail", "check")).toBe(0);
+    expect(await cli("google", "check")).toBe(0);
     expect(out.join("\n")).toMatch(/salvor.*ok/);
     const db = openDb(dbPath(loadConfig()));
     const store = new EmailAccountStore(db);
@@ -49,9 +49,9 @@ describe("warden gmail check", () => {
     store.setFingerprint("salvor", JSON.stringify(fp));
     db.close();
     out = [];
-    expect(await cli("gmail", "check", "salvor")).toBe(1);
+    expect(await cli("google", "check", "salvor")).toBe(1);
     expect(out.join("\n") + err.join("\n")).toContain("search_threads");
-    expect(await cli("gmail", "check", "salvor", "--accept")).toBe(0);
+    expect(await cli("google", "check", "salvor", "--accept")).toBe(0);
     const afterDb = openDb(dbPath(loadConfig()));
     const after = new EmailAccountStore(afterDb).get("salvor")!;
     afterDb.close();
@@ -59,7 +59,7 @@ describe("warden gmail check", () => {
   });
 });
 
-describe("warden email", () => {
+describe("warden email recent, label and unlabel", () => {
   it("recent lists correspondents without subjects or text", async () => {
     expect(await cli("email", "recent", "--days", "30")).toBe(0);
     const text = out.join("\n");

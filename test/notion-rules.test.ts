@@ -182,7 +182,7 @@ describe("Connections page Notion row", () => {
     expect(html).toContain(">12 tools</button>");
   });
   it("tells the owner how to connect or review", () => {
-    expect(render({ state: "not_connected", workspace: null, tools: 0, hidden: [], changed: [], reviewedAt: null })).toContain("warden connect notion");
+    expect(render({ state: "not_connected", workspace: null, tools: 0, hidden: [], changed: [], reviewedAt: null })).toContain("warden notion connect");
     const blocked = render({ state: "blocked", workspace: "Example Co", tools: 12, hidden: [], changed: ["notion-search"], reviewedAt: null });
     expect(blocked).toContain("Needs attention");
     expect(blocked).toContain("warden notion check");

@@ -25,6 +25,6 @@ export function handleOAuthCallback(store: EmailAccountStore, req: IncomingMessa
     return text(res, 400, "Invalid sign-in callback.");
   }
   const result = store.completeSession(state, { code, error });
-  if (result !== "ok") return text(res, 400, result === "expired" ? "This sign-in link expired. Run warden gmail connect again." : "Unknown or used sign-in.");
+  if (result !== "ok") return text(res, 400, result === "expired" ? "This sign-in link expired. Start the Google sign-in again." : "Unknown or used sign-in.");
   text(res, 200, error ? "Warden: Google reported an error. Return to the terminal." : "Warden: sign-in received. You can close this page and return to the terminal.");
 }

@@ -431,7 +431,7 @@ export class DriveFlow {
     const usable = all.filter((a) => this.usable(a, op));
     if (!usable.length) {
       if (all.length) throw this.refuseAccess(all[0]!, op);
-      throw new Refusal("not_available", "no_account", "No Google account is connected. Ask the owner to run: warden gmail connect");
+      throw new Refusal("not_available", "no_account", "No Google account is connected. Ask the owner to run: warden google connect");
     }
     return usable.map((a) => a.account);
   }
@@ -442,7 +442,7 @@ export class DriveFlow {
   }
   private sourceRefusal(error: unknown): Refusal {
     if (error instanceof DriveScopeError) return new Refusal("not_available", "missing_drive_scope", error.message);
-    if (error instanceof NeedsReconnectError) return new Refusal("not_available", "needs_reconnect", "The Google sign-in needs to be renewed. Ask the owner to run: warden gmail check");
+    if (error instanceof NeedsReconnectError) return new Refusal("not_available", "needs_reconnect", "The Google sign-in needs to be renewed. Ask the owner to run: warden google check");
     if (error instanceof DriveForbiddenError) return new Refusal("not_available", "drive_refused", "Google Drive refused this change. The owner may only have view access.");
     if (error instanceof Refusal) return error;
     if (error instanceof SourceUnavailableError) return new Refusal("not_available", "source_unavailable", "Google Drive is not available now. Try again later.");
@@ -846,7 +846,7 @@ export class DriveFlow {
     if (state !== "pending" && !(state && approved(state))) return null;
     // An approved request that failed at the source waits only for a retry, in every approval mode.
     const action = approved(state!) ? "Call check_request to retry this approved request." :
-      request.approval_mode === "owner" ? `Ask the owner to run warden approvals show ${request.id}. Then call check_request.` :
+      request.approval_mode === "owner" ? `Ask the owner to run warden approval show ${request.id}. Then call check_request.` :
       request.approval_mode === "native" ? nativeApprovalText(request.id) : approvalPath(frame.ctx) === "chat" ?
         chatApprovalText() :
         "Call check_request to request approval again.";

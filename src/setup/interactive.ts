@@ -1,36 +1,43 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { homedir } from "node:os";
 import { createInterface } from "node:readline";
 import { parseEnv } from "node:util";
 import { AgentStore } from "../agents.js";
 import { runCli } from "../cli.js";
-import { dbPath, granolaHome, loadConfig, loadEnv, notionHome, readerPath, serviceLabel, whatsappDbPath, whatsappSocketPath, type Config } from "../config.js";
+import { loadConfig, loadEnv, type Config } from "../config.js";
 import { openDb } from "../db.js";
-import { memoryHmacKeyPath, protectMemoryKey } from "../memory/hmac-key.js";
+import { protectMemoryKey } from "../memory/hmac-key.js";
 import { EmailAccountStore } from "../messages/email/accounts.js";
 import { stableNodePath } from "../node-path.js";
-import { privateWrite, tokenPath } from "../token-files.js";
-import { webTokenPath } from "../web/auth.js";
-import { defaultChoice, detectOs, MIN_NODE_MAJOR, nodeMajor, parseChoice, parseYesNo, STEPS, type Choice, type OsInfo, type StepId } from "./plan.js";
+import { privateWrite } from "../token-files.js";
+import { probeHome } from "./home.js";
+import { initHome } from "./init.js";
+import { paths } from "./paths.js";
+import { defaultChoice, detectOs, judgeHome, MIN_NODE_MAJOR, nodeMajor, parseChoice, parseYesNo, resolveHomeInput, shellExportLine, STEPS,
+  type Choice, type OsInfo, type StepId } from "./plan.js";
 import { installLaunchdService, installSystemdService, launchdOwnership, systemdOwnership, type Ownership, type ServiceSpec } from "./services.js";
 
 export interface InteractiveOptions {
   /** The package or checkout folder that holds dist/ and scripts/. */
   repo: string;
-  /** The Warden runtime home (WARDEN_HOME). */
+  /** The Warden runtime home (WARDEN_HOME). Step 2 can change it; the later steps use the new one. */
   home: string;
+  /** True when --home gave the folder. Step 2 then checks it and asks nothing. */
+  homeFromFlag?: boolean;
   /** True for an npm install: no checkout, no build step. */
   packaged: boolean;
   skip: Set<StepId>;
   /** Take the default answer for every question and read nothing. */
   defaults: boolean;
   name?: string;
+  aliases?: string[];
+  noTailscale?: boolean;
   agent?: string;
   apiKeyFile?: string;
   port?: string;
-  /** A checkout has no npm bin folder, so step 2 also writes the warden command. Unset for an npm install. */
-  installCommand?: () => void;
+  /** A checkout has no npm bin folder, so step 2 also writes the warden command, which pins this data folder. Unset for an npm install. */
+  installCommand?: (home: string) => void;
   input?: NodeJS.ReadableStream & { isTTY?: boolean };
   out?: (line: string) => void;
 }
@@ -46,6 +53,8 @@ interface StepState { lines: string[]; complete: boolean }
 class Answers {
   private lines?: AsyncIterator<string>;
   private ended = false;
+  /** True when no more answers can come: --defaults, or the end of the input. */
+  get finished(): boolean { return this.defaults || this.ended; }
   constructor(private readonly input: NodeJS.ReadableStream & { isTTY?: boolean }, private readonly defaults: boolean, private readonly out: (s: string) => void) {}
 
   async ask(question: string, fallback = "", secret = false): Promise<string> {
@@ -93,18 +102,18 @@ function hasCommand(command: string, args = ["--version"]): boolean {
 }
 
 function configOrNull(home: string): Config | null {
-  return existsSync(join(home, "config.yaml")) ? loadConfig(join(home, "config.yaml")) : null;
+  return existsSync(paths.config(home)) ? loadConfig(paths.config(home)) : null;
 }
 
 function envHasKey(home: string): boolean {
-  const path = join(home, ".env");
+  const path = paths.env(home);
   return existsSync(path) && Boolean(parseEnv(readFileSync(path, "utf8")).OPENROUTER_API_KEY);
 }
 
 /** Add OPENROUTER_API_KEY to .env, the same way the scripted setup does. Other lines stay. */
 function saveApiKey(home: string, key: string): void {
   if (!key || /[\r\n]/.test(key)) throw new Error("The API key must be one non-empty line.");
-  const path = join(home, ".env");
+  const path = paths.env(home);
   const existing = existsSync(path) ? readFileSync(path, "utf8") : "";
   const rest = existing.split("\n").filter((line) => !/^\s*(export\s+)?OPENROUTER_API_KEY\s*=/.test(line)).join("\n");
   privateWrite(path, rest + `\nOPENROUTER_API_KEY=${JSON.stringify(key)}\n`);
@@ -115,15 +124,15 @@ interface PlannedService { spec: ServiceSpec; owner: Ownership }
 
 function plannedServices(opts: InteractiveOptions, os: OsInfo, config: Config): PlannedService[] {
   const node = stableNodePath();
-  const cli = join(opts.repo, "dist", "cli.js");
-  const base = { home: opts.home, prefix: process.env.WARDEN_SERVICE_PREFIX?.trim() || "", cwd: opts.repo, keepAlive: true };
+  const cli = paths.cli();
+  const base = { home: opts.home, prefix: process.env.WARDEN_SERVICE_PREFIX?.trim() || "", cwd: paths.packageRoot(), keepAlive: true };
   const specs: ServiceSpec[] = [];
-  const reader = readerPath();
+  const reader = paths.reader();
   if (os.kind === "macos" && existsSync(reader)) {
-    specs.push({ ...base, label: serviceLabel("whatsapp"), args: [reader, "--db", whatsappDbPath(config), "--socket", whatsappSocketPath(config)] });
+    specs.push({ ...base, label: paths.serviceLabel("whatsapp"), args: [reader, "--db", paths.whatsappDb(config), "--socket", paths.whatsappSocket(config)] });
   }
-  specs.push({ ...base, label: serviceLabel("server"), args: [node, cli, "serve"] });
-  if (config.web.service) specs.push({ ...base, label: serviceLabel("web"), args: [node, cli, "web"] });
+  specs.push({ ...base, label: paths.serviceLabel("server"), args: [node, cli, "service", "serve"] });
+  if (config.web.service) specs.push({ ...base, label: paths.serviceLabel("web"), args: [node, cli, "web", "serve"] });
   const owner = (label: string) => os.kind === "macos" ? launchdOwnership(label, opts.home) : systemdOwnership(label, opts.home);
   return specs.map((spec) => ({ spec, owner: owner(spec.label) }));
 }
@@ -159,8 +168,8 @@ export async function runInteractiveSetup(opts: InteractiveOptions): Promise<num
       };
     },
     home: () => {
-      const config = existsSync(join(opts.home, "config.yaml"));
-      const db = config ? existsSync(dbPath(configOrNull(opts.home)!)) : existsSync(join(opts.home, "warden.db"));
+      const config = existsSync(paths.config(opts.home));
+      const db = config ? existsSync(paths.db(configOrNull(opts.home)!)) : existsSync(paths.defaultDb(opts.home));
       const key = envHasKey(opts.home);
       return {
         complete: existsSync(opts.home) && config && db && key,
@@ -179,32 +188,32 @@ export async function runInteractiveSetup(opts: InteractiveOptions): Promise<num
       const planned = plannedServices(opts, os, config);
       const lines = [os.kind === "macos" ? "Service manager: launchd (macOS)" : "Service manager: systemd user units (Linux, UNTESTED)"];
       for (const { spec, owner } of planned) lines.push(`${spec.label}: ${{ free: "not installed", ours: "installed for this data folder", other: "owned by another install" }[owner]}`);
-      if (os.kind === "macos" && !existsSync(readerPath())) lines.push("WhatsApp reader: not built (optional)");
+      if (os.kind === "macos" && !existsSync(paths.reader())) lines.push("WhatsApp reader: not built (optional)");
       return { complete: planned.every((p) => p.owner !== "free"), lines };
     },
     connect: () => {
       const config = configOrNull(opts.home);
       if (!config) return { complete: false, lines: ["Create the config first (step 2)."] };
       let google = 0;
-      if (existsSync(dbPath(config))) {
-        const db = openDb(dbPath(config));
+      if (existsSync(paths.db(config))) {
+        const db = openDb(paths.db(config));
         try { google = new EmailAccountStore(db).list().length; } finally { db.close(); }
       }
-      const granola = existsSync(join(granolaHome(), "credentials.enc"));
-      const notion = existsSync(join(notionHome(), "credentials.enc"));
+      const granola = existsSync(paths.granolaCredentials());
+      const notion = existsSync(paths.notionCredentials());
       const lines = [`Google accounts: ${google}`, `Granola: ${granola ? "connected" : "not connected"}`, `Notion: ${notion ? "connected" : "not connected"}`];
-      if (os.kind === "macos") lines.push(`WhatsApp reader: ${existsSync(readerPath()) ? "built" : "not built"}`);
+      if (os.kind === "macos") lines.push(`WhatsApp reader: ${existsSync(paths.reader()) ? "built" : "not built"}`);
       return { complete: google > 0 || granola || notion, lines };
     },
     agent: () => {
       const config = configOrNull(opts.home);
-      if (!config || !existsSync(dbPath(config))) return { complete: false, lines: ["Create the config and database first (step 2)."] };
+      if (!config || !existsSync(paths.db(config))) return { complete: false, lines: ["Create the config and database first (step 2)."] };
       const id = opts.agent ?? "claude-code";
-      const db = openDb(dbPath(config));
+      const db = openDb(paths.db(config));
       let exists = false;
       try { exists = Boolean(new AgentStore(db).get(id)); } finally { db.close(); }
-      const file = existsSync(tokenPath(id));
-      return { complete: exists, lines: [`Agent ${id}: ${exists ? "exists" : "missing"}`, `Token file ${tokenPath(id)}: ${file ? "present" : "missing"}`] };
+      const file = existsSync(paths.agentToken(id));
+      return { complete: exists, lines: [`Agent ${id}: ${exists ? "exists" : "missing"}`, `Token file ${paths.agentToken(id)}: ${file ? "present" : "missing"}`] };
     },
     dashboard: () => {
       const config = configOrNull(opts.home);
@@ -213,8 +222,8 @@ export async function runInteractiveSetup(opts: InteractiveOptions): Promise<num
         complete: false,
         lines: [
           `Address: ${dashboardUrls(config).join("  ")}`,
-          `Runs as a service: ${config.web.service ? "yes" : "no (start it with warden web)"}`,
-          `Web token: ${existsSync(webTokenPath()) ? "created" : "created on first start"}. Show it with warden web token.`,
+          `Runs as a service: ${config.web.service ? "yes" : "no (start it with warden web serve)"}`,
+          `Web token: ${existsSync(paths.webToken()) ? "created" : "created on first start"}. Show it with warden token show web.`,
         ],
       };
     },
@@ -234,12 +243,12 @@ export async function runInteractiveSetup(opts: InteractiveOptions): Promise<num
       if (!config) {
         const name = opts.name ?? await answers.ask("  Owner name (the person Warden protects): ");
         if (!name) return { status: "skipped", note: "no owner name given" };
-        if (await runCli(["init", "--name", name, ...(opts.port ? ["--port", opts.port] : [])], io) !== 0) return { status: "failed", note: "warden init failed" };
+        initHome({ name, aliases: opts.aliases, noTailscale: opts.noTailscale, port: opts.port }, io);
         changed = true;
         config = configOrNull(opts.home)!;
-      } else if (!existsSync(dbPath(config))) {
-        // init keeps an existing config and creates the database.
-        if (await runCli(["init", "--name", config.subject.name], io) !== 0) return { status: "failed", note: "warden init failed" };
+      } else if (!existsSync(paths.db(config))) {
+        // initHome keeps an existing config and creates the database.
+        initHome({ name: config.subject.name }, io);
         changed = true;
       }
       if (!envHasKey(opts.home)) {
@@ -252,14 +261,14 @@ export async function runInteractiveSetup(opts: InteractiveOptions): Promise<num
         } else {
           const key = await answers.ask("  OpenRouter API key (hidden, empty to skip): ", "", true);
           if (key) { saveApiKey(opts.home, key); changed = true; }
-          else out(`  No API key saved. The server needs one. Run warden setup again, or add OPENROUTER_API_KEY to ${join(opts.home, ".env")}.`);
+          else out(`  No API key saved. The server needs one. Run warden setup again, or add OPENROUTER_API_KEY to ${paths.env(opts.home)}.`);
         }
       }
       if (opts.installCommand) {
-        try { opts.installCommand(); } catch (error) { out(`  ${(error as Error).message}`); }
+        try { opts.installCommand(opts.home); } catch (error) { out(`  ${(error as Error).message}`); }
       }
       // keep the memory HMAC key out of Time Machine. A key that does not exist yet gets it on creation.
-      if (protectMemoryKey(memoryHmacKeyPath(opts.home))) out(`  Excluded ${memoryHmacKeyPath(opts.home)} from Time Machine.`);
+      if (protectMemoryKey(paths.memoryKey(opts.home))) out(`  Excluded ${paths.memoryKey(opts.home)} from Time Machine.`);
       return { status: changed ? "done" : "unchanged" };
     },
     services: async () => {
@@ -267,12 +276,12 @@ export async function runInteractiveSetup(opts: InteractiveOptions): Promise<num
       const config = configOrNull(opts.home);
       if (!config) return { status: "skipped", note: "no config yet" };
       if (!envHasKey(opts.home)) out("  Warning: the API key is missing. The server service starts, then stops until you add the key.");
-      if (os.kind === "macos" && !existsSync(readerPath())) {
+      if (os.kind === "macos" && !existsSync(paths.reader())) {
         if (!hasCommand("cargo")) {
           out("  The WhatsApp reader is optional and needs Rust (cargo) to build. Rust is not installed, so setup skips it.");
           out("  To add it later: install Rust from https://rustup.rs, then run warden setup again.");
         } else if (await answers.yesNo("  Build the WhatsApp reader now? It takes a few minutes.", false)) {
-          const built = spawnSync(process.execPath, [join(opts.repo, "scripts", "build-reader.mjs")], { stdio: "inherit", env: process.env });
+          const built = spawnSync(process.execPath, [paths.script("build-reader.mjs")], { stdio: "inherit", env: process.env });
           if (built.status !== 0) out("  The reader build failed. The other services continue.");
         }
       }
@@ -287,7 +296,7 @@ export async function runInteractiveSetup(opts: InteractiveOptions): Promise<num
           changed++;
         } catch (error) { out(`  ${(error as Error).message}`); failed++; }
       }
-      if (os.kind === "macos" && existsSync(readerPath())) out(`  Give Full Disk Access to ${readerPath()}, then run warden whatsapp check.`);
+      if (os.kind === "macos" && existsSync(paths.reader())) out(`  Give Full Disk Access to ${paths.reader()}, then run warden whatsapp check.`);
       return failed ? { status: "failed", note: `${failed} service(s) not installed` } : { status: changed ? "done" : "unchanged" };
     },
     connect: async () => {
@@ -299,13 +308,13 @@ export async function runInteractiveSetup(opts: InteractiveOptions): Promise<num
         const pick = (await answers.ask(`  Connect which source? ${sources.join(", ")}, or done [done]: `, "done")).toLowerCase();
         if (pick === "done" || pick === "") break;
         if (!sources.includes(pick)) { out(`  Choose one of: ${sources.join(", ")}, done.`); continue; }
-        let argv: string[] = ["connect", pick];
+        let argv: string[] = pick === "whatsapp" ? ["whatsapp", "check"] : [pick, "connect"];
         if (pick === "google") {
           const address = await answers.ask("  Google address: ");
           if (!address) continue;
           const id = await answers.ask(`  Account ID [${address.split("@")[0]!.toLowerCase().replace(/[^a-z0-9-]/g, "-").slice(0, 32)}]: `,
             address.split("@")[0]!.toLowerCase().replace(/[^a-z0-9-]/g, "-").slice(0, 32));
-          argv = ["connect", "google", address, "--id", id];
+          argv = ["google", "connect", address, "--id", id];
         }
         try {
           const code = await runCli(argv, io);
@@ -316,16 +325,16 @@ export async function runInteractiveSetup(opts: InteractiveOptions): Promise<num
     },
     agent: async () => {
       const config = configOrNull(opts.home);
-      if (!config || !existsSync(dbPath(config))) return { status: "skipped", note: "no database yet" };
+      if (!config || !existsSync(paths.db(config))) return { status: "skipped", note: "no database yet" };
       const id = opts.agent ?? await answers.ask("  Agent ID [claude-code]: ", "claude-code");
-      const db = openDb(dbPath(config));
+      const db = openDb(paths.db(config));
       let created = false;
       try {
         const agents = new AgentStore(db);
         if (agents.get(id)) out(`  Agent ${id} exists. Its token stays as it is.`);
         else {
           db.transaction(() => {
-            const path = tokenPath(id);
+            const path = paths.agentToken(id);
             if (existsSync(path)) throw new Error("A saved token file already exists for this ID.");
             privateWrite(path, agents.add(id, { approvalMode: "client" }).token + "\n");
             out(`  Agent token saved to ${path}`);
@@ -333,7 +342,7 @@ export async function runInteractiveSetup(opts: InteractiveOptions): Promise<num
           created = true;
         }
       } finally { db.close(); }
-      if (existsSync(tokenPath(id)) && await answers.yesNo("  Show the token now?", false)) out(readFileSync(tokenPath(id), "utf8").trim());
+      if (existsSync(paths.agentToken(id)) && await answers.yesNo("  Show the token now?", false)) out(readFileSync(paths.agentToken(id), "utf8").trim());
       return { status: created ? "done" : "unchanged", note: id };
     },
     dashboard: async () => {
@@ -341,8 +350,8 @@ export async function runInteractiveSetup(opts: InteractiveOptions): Promise<num
       if (!config) return { status: "skipped", note: "no config yet" };
       const [url] = dashboardUrls(config);
       out(`  Dashboard: ${url}`);
-      out("  Sign in with the web token. Show it with: warden web token");
-      if (!config.web.service) out("  The dashboard does not run as a service. Start it with: warden web");
+      out("  Sign in with the web token. Show it with: warden token show web");
+      if (!config.web.service) out("  The dashboard does not run as a service. Start it with: warden web serve");
       if (await answers.yesNo("  Open the dashboard in the browser?", false)) {
         spawnSync(process.platform === "darwin" ? "open" : "xdg-open", [url!], { stdio: "ignore" });
       }
@@ -350,9 +359,52 @@ export async function runInteractiveSetup(opts: InteractiveOptions): Promise<num
     },
   };
 
+  /**
+   * Step 2 starts with the data folder. The answer (or --home) becomes WARDEN_HOME for the rest of setup: the services,
+   * the token files and the summary. null means stop: the folder cannot be used and no other answer can come.
+   */
+  const pickHome = async (): Promise<string | null> => {
+    const fallback = opts.home;
+    for (;;) {
+      const answer = opts.homeFromFlag ? fallback : await answers.ask(`  Data folder [${fallback}]: `, "");
+      const home = resolveHomeInput(answer, { cwd: process.cwd(), userHome: homedir(), fallback });
+      const verdict = judgeHome(probeHome(home));
+      const final = opts.homeFromFlag || answers.finished;
+      if (verdict.kind === "error") {
+        out(`  ${verdict.message}`);
+        if (final) return null;
+        continue;
+      }
+      if (verdict.kind === "confirm") {
+        out(`  Warning: ${verdict.message} Warden adds its files beside them.`);
+        if (await answers.yesNo("  Use this folder anyway?", false)) return home;
+        if (final) return null;
+        continue;
+      }
+      if (verdict.kind === "reuse") out(`  ${home} already holds a Warden install. Setup uses it and does not change its config.`);
+      return home;
+    }
+  };
+
   for (const [index, step] of STEPS.entries()) {
     out("");
     out(`Step ${index + 1} of ${STEPS.length}: ${step.title}`);
+    if (step.id === "home" && (!opts.skip.has("home") || opts.homeFromFlag)) {
+      const home = await pickHome();
+      if (home === null) {
+        out("  Setup stopped. Choose another data folder and run warden setup again.");
+        results.set(step.id, { status: "failed", note: "no usable data folder" });
+        break;
+      }
+      opts.home = home;
+      process.env.WARDEN_HOME = home;
+      out(`  Data folder: ${home}`);
+      if (home !== paths.defaultHome()) {
+        out("  This is not the default folder. Add this line to your shell profile (such as ~/.zshrc), so warden finds it:");
+        out(`    ${shellExportLine(home)}`);
+        out(`  The services already carry WARDEN_HOME${opts.installCommand ? ", and so does the warden command that setup writes" : ""}.`);
+      }
+    }
     let state: StepState;
     try { state = states[step.id](); } catch (error) { state = { complete: false, lines: [`State unknown: ${(error as Error).message}`] }; }
     for (const line of state.lines) out(`  ${line}`);
@@ -370,6 +422,7 @@ export async function runInteractiveSetup(opts: InteractiveOptions): Promise<num
     const result = results.get(step.id);
     out(`  ${step.title}: ${result ? result.status + (result.note ? ` (${result.note})` : "") : "not reached"}`);
   }
+  out(`  Data folder: ${opts.home}`);
   out("Next: run warden doctor to check each source.");
   return [...results.values()].some((r) => r.status === "failed") ? 1 : 0;
 }

@@ -22,7 +22,7 @@ export function savedToken(id: string): { path: string; token: string } {
   const canonical = tokenPath(id);
   const legacy = join(wardenHome(), `${id}-token`);
   const path = existsSync(canonical) ? canonical : !["funnel", "funnel-upstream"].includes(id) ? legacy : canonical;
-  if (!existsSync(path)) throw new Error("No saved token exists for this agent. Use agents rotate to save a new token.");
+  if (!existsSync(path)) throw new Error("No saved token exists for this agent. Use warden token rotate <agent-id> to save a new token.");
   if ((statSync(path).mode & 0o777) !== 0o600) throw new Error("The token file must use mode 0600.");
   return { path, token: readFileSync(path, "utf8").trim() };
 }

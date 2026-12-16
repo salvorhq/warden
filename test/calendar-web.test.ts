@@ -195,8 +195,8 @@ describe("connections page", () => {
     expect(page).toContain('<li>Calendar <span class="note">read only</span></li>');
     expect(page).not.toContain("Partly on");
     expect(page).toContain("To turn on new events");
-    expect(page).toContain("warden connect google beta --reconsent");
-    expect(page).toContain("warden connect google gamma --reconsent");
+    expect(page).toContain("warden google reconsent beta");
+    expect(page).toContain("warden google reconsent gamma");
     expect(page).toContain("<dt>Calendar</dt><dd>See events only</dd>");
     expect(page).toContain("<dt>Calendar</dt><dd>Off</dd>");
     expect(page).not.toContain("secret-fictional");

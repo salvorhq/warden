@@ -72,7 +72,7 @@ export function uninstallMemoryService(home: string, run: Runner, uid: number): 
 }
 
 /**
- * One line for "warden status" and "warden memory status": the launchd state of dev.warden.memory. It only reads
+ * One line for "warden service status" and "warden memory status": the launchd state of dev.warden.memory. It only reads
  * (launchctl print). It never loads, starts or stops the job.
  */
 export function memoryServiceState(home: string, uid: number, read: Reader): string {

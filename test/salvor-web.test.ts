@@ -88,7 +88,7 @@ describe("Salvor dashboard", () => {
     const page = (await send("GET", "/login")).body;
     expect(page).toContain("<title>Log in · Salvor</title>");
     expect(page).toContain('<span class="salvor-name">Salvor</span>');
-    expect(page).toContain("<code>warden web token</code>");
+    expect(page).toContain("<code>warden token show web</code>");
     expect(page).not.toContain("· Warden</title>");
   });
 
@@ -249,7 +249,7 @@ describe("Salvor dashboard", () => {
     new MemoryStore(app.db, app.audit, "m_0000000000000003", Buffer.alloc(32, 7)).recordHealth({ source: "codex-sessions", state: "off", last_scan_at: new Date().toISOString(),
       last_success_at: null, counts: {}, skips: [], errors: [], detail: "Off. Set memory.codex_sessions: true in config.yaml to capture Codex sessions." });
     const cookie = await serve(app);
-    expect((await send("GET", "/login")).body).toContain('<p class="hint">Run <code>warden web token</code> on the server');
+    expect((await send("GET", "/login")).body).toContain('<p class="hint">Run <code>warden token show web</code> on the server');
     expect((await send("GET", "/memory", { cookie })).body).toContain('<p class="meta">Off. Set <code>memory.codex_sessions: true</code> in config.yaml to capture Codex sessions.</p>');
     expect((await send("GET", "/static/app.css")).body).toContain(".hint code, .source-text .meta code { padding-left: .35em; }");
   });

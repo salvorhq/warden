@@ -9,7 +9,7 @@ export { newState, pkcePair } from "../google/oauth.js";
 export interface UpstreamProvider {
   /** The name in errors: "Granola", "Notion". */
   label: string;
-  /** The command that signs in again: "warden connect granola". */
+  /** The command that signs in again: "warden granola connect". */
   connectCommand: string;
   /** The error class that tells the owner to sign in again. */
   needsReconnect: (message: string) => Error;

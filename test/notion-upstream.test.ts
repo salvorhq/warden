@@ -28,7 +28,7 @@ async function connected(opts: Parameters<typeof startFakeNotion>[0] = {}) {
 }
 const calls = (tool: string) => fake.mcpCalls.filter((c) => c.tool === tool);
 
-describe("warden connect notion (OAuth)", () => {
+describe("warden notion connect (OAuth)", () => {
   it("discovers, registers a public client, signs in with PKCE, stores encrypted tokens and pins the tools", async () => {
     const { vault, authUrl } = await connected();
     const url = new URL(authUrl);
@@ -162,7 +162,7 @@ describe("NotionMcpSource", () => {
   });
 });
 
-describe("warden notion CLI", () => {
+describe("warden notion check and disconnect", () => {
   let out: string[];
   let err: string[];
   const io = () => ({ out: (s: string) => out.push(s), err: (s: string) => err.push(s), openUrl: async (url: string) => { await fake.approve(url); } });
@@ -171,7 +171,7 @@ describe("warden notion CLI", () => {
     fake = await startFakeNotion();
     out = []; err = [];
     writeFileSync(join(home, "config.yaml"), `bind: ["127.0.0.1"]\nsubject: { name: "Alex" }\nnotion: { mcp_url: "${fake.mcpUrl}" }\n`, { mode: 0o600 });
-    expect(await runCli(["connect", "notion"], io())).toBe(0);
+    expect(await runCli(["notion", "connect"], io())).toBe(0);
     expect(out.join("\n")).toContain("Connected Notion (workspace Example Co)");
     expect(out.join("\n")).toContain("notion-get-self");
 

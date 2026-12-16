@@ -56,12 +56,12 @@ describe("Connections page connectors", () => {
     const page = connectionsPage(EMPTY, NOW).html;
     for (const id of CONNECTOR_IDS) expect(stateOf(page, id), id).toBe("Not set up");
     expect(rowOf(page, "whatsapp")).toContain('aria-label="Connect WhatsApp">Connect</summary>');
-    expect(rowOf(page, "whatsapp")).toContain("npm run setup");
-    expect(rowOf(page, "notion")).toContain("warden connect notion");
-    expect(rowOf(page, "granola")).toContain("warden connect granola");
+    expect(rowOf(page, "whatsapp")).toContain("warden setup");
+    expect(rowOf(page, "notion")).toContain("warden notion connect");
+    expect(rowOf(page, "granola")).toContain("warden granola connect");
     // One Connect for Google, on the group: Gmail, Calendar and Drive share the sign-in.
     expect(page).toContain('aria-label="Connect Google">Connect</summary>');
-    expect(page).toContain("warden gmail connect &#60;address&#62; --id &#60;name&#62;");
+    expect(page).toContain("warden google connect &#60;address&#62; --id &#60;name&#62;");
     expect(page).not.toContain("Needs attention");
     expect(page).not.toContain("need attention");
     expect(page).toContain("<strong>0</strong> of 6 connected");
@@ -164,7 +164,7 @@ describe("Connections page connectors", () => {
     const problems = page.slice(page.indexOf('<ul class="problems">'), page.indexOf('<ul class="accounts"'));
     expect(problems).toContain('<span class="problem-name">sam@old.example</span>');
     expect(problems).toContain('<summary class="button small quiet">Reconnect</summary>');
-    expect(problems).toContain("warden connect google old --reconsent");
+    expect(problems).toContain("warden google reconsent old");
     expect(page).toContain("<strong>1</strong> Google account needs attention");
   });
 
@@ -177,7 +177,7 @@ describe("Connections page connectors", () => {
     const app = googleApp([{ id: "studio", scope: GMAIL_READONLY }]);
     app.agents.add("busy-bee");
     const page = connectionsPage(viewOf(app, { agents: app.agents.list() }), NOW).html;
-    expect(page).toContain("warden connect google studio --reconsent");
+    expect(page).toContain("warden google reconsent studio");
     expect(page).toContain("<dt>Agent ID</dt><dd>busy-bee</dd>");
     const outside = page.replace(/<details[\s\S]*?<\/details>/g, "");
     for (const raw of ["studio<", "reconsent studio", "busy-bee"]) expect(outside, raw).not.toContain(raw);

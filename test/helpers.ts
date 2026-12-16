@@ -53,7 +53,7 @@ export function testConfig(extra = ""): Config {
   return config;
 }
 
-/** turns GAIA memory on in the config.yaml that "warden init" wrote in the temp WARDEN_HOME. */
+/** turns GAIA memory on in the config.yaml that initHome (warden setup) wrote in the temp WARDEN_HOME. */
 export function enableMemoryInConfig(): void {
   const path = join(process.env.WARDEN_HOME!, "config.yaml");
   if (!/^memory:/m.test(readFileSync(path, "utf8"))) appendFileSync(path, "\nmemory:\n  enabled: true\n");

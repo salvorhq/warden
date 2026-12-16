@@ -75,7 +75,7 @@ try {
           boot: currentBoot, checkedAt: new Date().toISOString(), ...verified, services, publicAuth: check.status === 0 });
       }
     } finally { db.close(); }
-  } else throw new Error("Use warden check-reboot arm, verify, or status.");
+  } else throw new Error("Use warden service reboot arm, verify, or status.");
 } catch {
   // Never include subprocess output or credentials in the report.
   console.error("The reboot check failed. Check the services and private runtime files.");

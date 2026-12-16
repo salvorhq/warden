@@ -87,7 +87,7 @@ This path has not run on a real Linux system yet.
 - When the npm global folder is not writable (for example `/usr`), the script offers to install into `~/.local`. It does not use `sudo` for npm.
 - The background services are systemd user units (see below).
 - The WhatsApp reader is macOS only.
-- `warden start`, `stop`, `restart` and `status` use launchd and do not work on Linux yet. Use `systemctl --user` for the units.
+- `warden service start`, `stop`, `restart` and `status` use launchd and do not work on Linux yet. Use `systemctl --user` for the units.
 
 ## warden setup
 
@@ -96,11 +96,11 @@ This path has not run on a real Linux system yet.
 Each step shows its number, its current state, and a question: do it, skip it, or quit. A step that is complete has skip as its default. You can skip any step and run setup again later. A second run does not change existing config, tokens or data.
 
 1. Node.js. Shows the Node in use and its path. Tells you when it is older than 24.
-2. Data location. Creates `WARDEN_HOME` (default `~/.config/warden`, mode 0700). Creates the config (it asks for the owner name) and the database when they are missing. Asks for the OpenRouter API key when `.env` has none. You can leave the key empty and add it later.
+2. Data location. Asks for the data folder (`WARDEN_HOME`). The default is the current folder (`~/.config/warden` on a new install). An empty answer keeps the default, `~` expands, and a relative path starts from the current folder. Setup checks the folder: it must not be a file, and its parent must be writable. A folder that already holds a Warden install (`config.yaml`) is used as it is. A folder with other files and no `config.yaml` gets a warning, and setup asks before it uses it. Creates the folder with mode 0700. When the folder is not `~/.config/warden`, setup prints the `export WARDEN_HOME="..."` line for your shell profile. The services already carry `WARDEN_HOME`. Creates the config (it asks for the owner name) and the database when they are missing. Asks for the OpenRouter API key when `.env` has none. You can leave the key empty and add it later.
 3. Background services. On macOS: launchd agents for the server, the web app (when `web.service: true`) and the WhatsApp reader (when it is built). When the reader is not built and Rust is installed, setup offers to build it. On Linux (UNTESTED): systemd user units in `~/.config/systemd/user/`, enabled with `systemctl --user`. `WARDEN_SERVICE_PREFIX` sets the service names. Setup never replaces a service that another install owns.
-4. Connect sources. Google, Granola, Notion, and WhatsApp (macOS only). Each one runs the same `warden connect` command that you can run by hand.
+4. Connect sources. Google, Granola, Notion, and WhatsApp (macOS only). Each one runs the same command that you can run by hand: `warden google connect`, `warden granola connect`, `warden notion connect` or `warden whatsapp check`.
 5. First agent token. Creates an agent (default `claude-code`) when it is missing and saves its token in the `tokens` folder. Setup shows the token only when you ask.
-6. Dashboard. Shows the dashboard address and how to get the web token (`warden web token`). Offers to open the dashboard in the browser.
+6. Dashboard. Shows the dashboard address and how to get the web token (`warden token show web`). Offers to open the dashboard in the browser.
 
 At the end, setup shows a summary. Then run `warden doctor`.
 
@@ -111,6 +111,7 @@ Options for the interactive setup:
 | `--interactive` | Start the interactive setup, also without a terminal. |
 | `--skip STEP` | Skip a step. Use a name (`node`, `home`, `services`, `connect`, `agent`, `dashboard`) or a number. Repeat it, or give a list with commas. |
 | `--defaults` | Take the default answer for each question. Read nothing. |
+| `--home DIR` | The data folder (`WARDEN_HOME`) for step 2. |
 | `--name NAME` | The owner name for a new config. |
 | `--agent ID` | The agent ID for step 5. |
 | `--api-key-file FILE` | Read the OpenRouter key from this file. |

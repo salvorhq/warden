@@ -88,7 +88,7 @@ describe("Calendar read tools are always visible", () => {
       expect(r.isError).toBe(true);
       expect(errorText(r)).toContain("Google Calendar access is not connected");
       expect(errorText(r)).toContain(SERVICES);
-      expect(errorText(r)).toContain("warden gmail connect");
+      expect(errorText(r)).toContain("warden google connect");
       expect(errorText(r)).not.toMatch(/disabled|not found/);
     }
     // the hidden write tool is refused by the SDK, before the flow and Google.
@@ -276,7 +276,7 @@ describe("A read-only Calendar account gets the read tools only", () => {
     expect(r.isError).toBe(true);
     expect(errorText(r)).toContain("Google Calendar is read only for this Google account");
     expect(errorText(r)).toContain(SERVICES);
-    expect(errorText(r)).toContain("warden connect google <account> --reconsent");
+    expect(errorText(r)).toContain("warden google reconsent <account>");
     expect(api.calls.filter((c) => c.startsWith("insert:"))).toEqual([]);
     expect(api.inserted).toEqual([]);
   });

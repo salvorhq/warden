@@ -30,8 +30,8 @@ export function identityNote(current: string | null, lastGood: string | null, re
   if (lastGood !== null && lastGood !== current) {
     return [
       "The reader program changed since the last good check. Its code signature is new.",
-      `Give Full Disk Access again to ${readerPath}, then run warden restart.`,
+      `Give Full Disk Access again to ${readerPath}, then run warden service restart.`,
     ];
   }
-  return [`Give Full Disk Access to ${readerPath}, then run warden restart.`];
+  return [`Give Full Disk Access to ${readerPath}, then run warden service restart.`];
 }

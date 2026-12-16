@@ -1,0 +1,263 @@
+/** The google noun (connect, reconsent, setup, list, check, path, disconnect): one Google sign-in for Gmail, Google Calendar and Google Drive. */
+import { parseArgs } from "node:util";
+import type { App } from "../app.js";
+import { loadEnv, type Config } from "../config.js";
+import { SESSION_MS, type EmailAccountRow } from "../messages/email/accounts.js";
+import { checkAccount } from "../messages/email/check.js";
+import { normalizeAddress } from "../messages/email/uri.js";
+import { authorizationUrl, exchangeCode, fetchProfileAddress, calendarAccessOf, driveAccessOf, googleClient, newState, pkcePair, revokeToken, TokenRefusalError,
+  type GoogleClient, type TokenSet } from "../google/oauth.js";
+import { TokenStore } from "../google/tokens.js";
+import { CALLBACK_PATH, TAILNET_CALLBACK_PORT, listenLoopback, loopbackCallbackUrl, redirectRegistered, staleCallbackUrl, tailnetCallbackUrl } from "../google/redirect.js";
+import { serveRoute, sleep, stdinPrompt, tailscaleDnsName, tailscaleServeStatus, UNKNOWN, validCallbackHost, writeConfigValue, type Command, type IO } from "./shared.js";
+import { paths } from "../setup/paths.js";
+
+/**
+ * one Google sign-in through the callback route or a pasted address. Gmail, Google Calendar and Google Drive share it.
+ * `reconsent` asks again for every Warden scope and keeps the scopes that the account granted before.
+ */
+async function googleSignIn(io: IO, config: Config, accounts: App["emailAccounts"],
+  o: { accountId: string; address: string; path: "mcp" | "api"; paste: boolean; reconsent: boolean }): Promise<{ client: GoogleClient; set: TokenSet }> {
+  const client = googleClient(config);
+  const loopback = loopbackCallbackUrl(config.email.paste_port);
+  // The tailnet route is the default when it is set up and Google lists it. Otherwise the loopback address with its own listener.
+  let redirectUri = loopback;
+  let tailnet = false;
+  if (!o.paste && config.email.callback_url) {
+    const problem = await tailnetCallbackProblem(config, client, io.fetch);
+    if (problem) io.out(`${problem} Using the loopback address instead: ${loopback}`);
+    else { redirectUri = config.email.callback_url; tailnet = true; }
+  }
+  const { verifier, challenge } = pkcePair();
+  const state = newState();
+  accounts.createSession({ state, account_id: o.accountId, address: o.address.toLowerCase(), path: o.path, redirect_uri: redirectUri, code_verifier: verifier });
+  io.out(`Open this link and sign in as ${o.address}:`);
+  io.out(authorizationUrl(client, { redirectUri, state, challenge, loginHint: o.address, reconsent: o.reconsent }));
+  let code: string | null = null;
+  if (!tailnet) {
+    const pasted = await loopbackCallback(io, config.email.paste_port, state, o.paste);
+    const selected = new URL(redirectUri);
+    if (pasted.origin !== selected.origin || pasted.pathname !== selected.pathname || pasted.username || pasted.password || pasted.hash)
+      throw new Error("The pasted address does not match the callback address.");
+    if (pasted.searchParams.get("state") !== state) throw new Error("The pasted address belongs to another sign-in.");
+    const error = pasted.searchParams.get("error") ?? undefined;
+    code = pasted.searchParams.get("code");
+    if ((!code && !error) || (code && error) || (code && code.length > 2048) || (error && error.length > 256)
+      || ["state", "code", "error"].some((key) => pasted.searchParams.getAll(key).length > 1))
+      throw new Error("Invalid sign-in callback.");
+    const completed = accounts.completeSession(state, { code: code ?? undefined, error });
+    if (completed !== "ok") throw new Error("This sign-in expired or was used.");
+    if (error) { accounts.consumeSession(state); throw new Error("Google refused the sign-in."); }
+  } else {
+    io.out("Waiting for the sign-in (10 minutes)...");
+    for (let waited = 0; waited < SESSION_MS && !code; waited += 1000) {
+      const row = accounts.session(state);
+      if (row?.error) { accounts.consumeSession(state); throw new Error("Google refused the sign-in."); }
+      code = row?.code ?? null;
+      if (!code) await sleep(1000);
+    }
+    if (!code) throw new Error("No sign-in arrived. Run warden doctor, or add --paste.");
+  }
+  if (!code) throw new Error("The address has no sign-in code.");
+  const session = accounts.session(state)!;
+  accounts.consumeSession(state);
+  const set = await exchangeCode(client, { code, verifier: session.code_verifier, redirectUri });
+  return { client, set };
+}
+
+/** Why the tailnet callback cannot be used now, or null when it can. A check that cannot run does not block it. */
+async function tailnetCallbackProblem(config: Config, client: GoogleClient, fetchImpl?: typeof fetch): Promise<string | null> {
+  const callback = new URL(config.email.callback_url!);
+  const status = tailscaleServeStatus();
+  if (status !== null) {
+    const route = serveRoute(status, callback.hostname, config.port, Number(callback.port || 443));
+    if (route.funnel) return "The callback port has Funnel on, so Warden does not use it.";
+    if (!route.found) return `The Tailscale route for ${callback.origin} is missing (see warden google setup).`;
+  }
+  if (await redirectRegistered(client.authUrl, client.clientId, callback.href, fetchImpl) === false) {
+    return `The Google client does not list ${callback.href} as a redirect URI yet (see warden google setup).`;
+  }
+  return null;
+}
+
+/**
+ * The loopback sign-in: a listener on 127.0.0.1 gets the browser's redirect when the sign-in runs on this Mac.
+ * From another computer, the browser shows an error page, and the owner pastes its address. Both wait at once.
+ */
+async function loopbackCallback(io: IO, port: number, state: string, pasteOnly: boolean): Promise<URL> {
+  const prompt = io.prompt ?? stdinPrompt;
+  const pasteQuestion = "Paste the address: ";
+  if (pasteOnly) {
+    io.out("After the sign-in, the browser shows an error page. Copy the full address from the address bar.");
+    return new URL((await prompt(pasteQuestion)).trim());
+  }
+  const stop = new AbortController();
+  const timer = setTimeout(() => stop.abort(), SESSION_MS);
+  try {
+    io.out("Signing in on this Mac? The browser comes back to Warden by itself.");
+    io.out("Signing in on another computer? The browser shows an error page. Copy its full address and paste it here.");
+    const listener = listenLoopback(port, state, stop.signal).catch((error: Error) => {
+      if (!stop.signal.aborted) io.err(`The loopback listener could not start on port ${port} (${error.message}). Paste the address instead.`);
+      return new Promise<URL>(() => {});
+    });
+    const pasted = prompt(pasteQuestion, stop.signal).then((line) => new URL(line.trim()));
+    const timeout = new Promise<URL>((_, reject) => stop.signal.addEventListener("abort", () => reject(new Error("No sign-in arrived in 10 minutes."))));
+    return await Promise.race([listener, pasted, timeout]);
+  } finally { clearTimeout(timer); stop.abort(); }
+}
+
+const ACTIONS = ["check", "connect", "disconnect", "list", "path", "reconsent", "setup"];
+
+export const google: Command = async (sub, rest, { io, openManaged }) => {
+  if (!ACTIONS.includes(sub ?? "")) return UNKNOWN;
+  loadEnv();
+  const { config, app } = openManaged();
+  const accounts = app.emailAccounts;
+  const checkSelected = async (account: EmailAccountRow, accept = false) => {
+    const r = await checkAccount({ ...app.emailCheckDependencies, account, accept });
+    for (const line of r.lines) (r.status === "ok" ? io.out : io.err)(line);
+    return r.status === "ok" ? 0 : 1;
+  };
+  const tokens = new TokenStore(paths.googleDir(), () => googleClient(config));
+  const scopeReport = (id: string, scope: string) => {
+    // One line of the scopes that the account has, then one line for each connector that is off or partly off.
+    const calendar = calendarAccessOf(scope);
+    const drive = driveAccessOf(scope);
+    const have = ["Gmail read", ...(calendar.write ? ["Google Calendar read", "Google Calendar events"] : calendar.read ? ["Google Calendar read"] : []),
+      ...(drive.write ? ["Google Drive read and write"] : drive.read ? ["Google Drive read"] : [])];
+    io.out(`Scopes: ${have.join(", ")}.`);
+    // the same read-only rule as the MCP tools and the Connections page.
+    if (calendar.read && !calendar.write) io.err(`New Google Calendar events are off. To turn them on, run warden google reconsent ${id} and tick the calendar boxes.`);
+    else if (!calendar.read) io.err(`Google Calendar is off (missing ${calendar.missing.map((m) => m.replace(/^.*\//, "")).join(", ")}). To turn it on, run warden google reconsent ${id} and tick the calendar boxes.`);
+    if (drive.read && !drive.write) io.err(`Changes to Drive files are off. To turn them on, run warden google reconsent ${id} and tick the Drive boxes.`);
+    else if (!drive.read) io.err(`Google Drive is off. To turn it on, run warden google reconsent ${id} and tick the Drive boxes.`);
+  };
+  if (sub === "setup") {
+    const { values } = parseArgs({ args: rest, options: { host: { type: "string" }, "write-config": { type: "boolean" } } });
+    const host = values.host ?? tailscaleDnsName();
+    if (host && !validCallbackHost(host)) throw new Error("Use a Tailscale DNS host, such as mac.example.ts.net.");
+    if (!host) throw new Error("No Tailscale MagicDNS name. Start Tailscale, or pass --host <name>.ts.net.");
+    const callback = tailnetCallbackUrl(host);
+    const paste = loopbackCallbackUrl(config.email.paste_port);
+    let credentials = true;
+    try { googleClient(config); io.out("Google client: found in .env."); } catch (e) { credentials = false; io.err((e as Error).message); }
+    io.out(`Register these two redirect URIs on the Google "Web application" client:\n  ${callback}\n  ${paste}`);
+    io.out("In Google Cloud Console: APIs & Services, then Credentials, then your OAuth client, then Authorized redirect URIs.");
+    io.out("Until the first one is registered, sign-in uses the second one, with a listener on this Mac.");
+    const route = serveRoute(tailscaleServeStatus(), host, config.port);
+    if (route.found && !route.funnel) io.out(`Tailscale route: found on port ${TAILNET_CALLBACK_PORT}, tailnet only.`);
+    else {
+      io.err(route.funnel ? `Tailscale route: Funnel is ON for port ${TAILNET_CALLBACK_PORT}. Turn it off: the callback must stay inside the tailnet.`
+        : "Tailscale route: missing. Run this command (tailnet only, never Funnel):");
+      io.err(`  tailscale serve --bg --https=${TAILNET_CALLBACK_PORT} --set-path=${CALLBACK_PATH} http://127.0.0.1:${config.port}${CALLBACK_PATH}`);
+    }
+    if (staleCallbackUrl(config.email.callback_url) && !values["write-config"]) io.err(`email.callback_url uses the old port 8443. Run warden google setup --write-config to move it to ${callback}.`);
+    if (values["write-config"]) { writeConfigValue(["email", "callback_url"], callback); io.out(`Saved email.callback_url = ${callback}`); }
+    return credentials && route.found && !route.funnel ? 0 : 1;
+  }
+  if (sub === "connect") {
+    const { values, positionals } = parseArgs({ args: rest, allowPositionals: true,
+      options: { id: { type: "string" }, path: { type: "string" }, paste: { type: "boolean" } } });
+    const address = normalizeAddress(positionals[0] ?? "");
+    const path = (values.path ?? "mcp") as "mcp" | "api";
+    if (!address || !values.id || positionals.length !== 1) throw new Error("Usage: warden google connect <address> --id <id> [--path mcp|api] [--paste]");
+    if (!["mcp", "api"].includes(path)) throw new Error("--path must be mcp or api.");
+    if (accounts.get(values.id)) throw new Error(`Account "${values.id}" exists. Run warden google disconnect ${values.id} first.`);
+    const { client, set } = await googleSignIn(io, config, accounts, { accountId: values.id, address, path, paste: values.paste ?? false, reconsent: false });
+    let signedIn: string;
+    try {
+      signedIn = await fetchProfileAddress(config.email.google.gmail_api, set.access_token);
+      if (signedIn !== address) throw new Error(`You signed in as ${signedIn}, not ${address}. Nothing was stored.`);
+      app.db.transaction(() => {
+        accounts.add(values.id!, signedIn, path);
+        accounts.setStatus(values.id!, "unavailable", "check_required");
+        tokens.save(values.id!, set);
+      }).immediate();
+    } catch (refusal) {
+      try { await revokeToken(client, set.refresh_token); }
+      catch (revocation) { throw new TokenRefusalError(refusal, revocation as import("../google/oauth.js").RevocationError); }
+      throw refusal;
+    }
+    io.out(`Connected ${signedIn} as "${values.id}" (path ${path}).`);
+    scopeReport(values.id, set.scope);
+    return await checkSelected(accounts.get(values.id)!);
+  }
+  if (sub === "reconsent") {
+    // sign in again for the union of scopes (Gmail read, Calendar read, Calendar events, Drive read, Drive). Gmail keeps working meanwhile.
+    // It also renews a sign-in that Google ended. The account is optional when there is only one.
+    const { values, positionals } = parseArgs({ args: rest, allowPositionals: true, options: { paste: { type: "boolean" } } });
+    if (positionals.length > 1) throw new Error("Usage: warden google reconsent [<id>] [--paste]");
+    const list = accounts.list();
+    const wanted = positionals[0];
+    const matches = wanted ? list.filter((a) => a.id === wanted || a.address === wanted.toLowerCase()) : list;
+    if (!list.length) throw new Error("No Google account yet. Run warden google connect <address> --id <id>.");
+    if (!matches.length) throw new Error(`No Google account "${wanted}". Accounts: ${list.map((a) => a.id).join(", ")}.`);
+    if (matches.length > 1) throw new Error(`Several Google accounts. Give one: ${list.map((a) => a.id).join(", ")}.`);
+    const account = matches[0]!;
+    const { client, set } = await googleSignIn(io, config, accounts, { accountId: account.id, address: account.address, path: account.path,
+      paste: values.paste ?? false, reconsent: true });
+    let signedIn: string;
+    try { signedIn = await fetchProfileAddress(config.email.google.gmail_api, set.access_token); }
+    catch (error) {
+      // Revocation would also end the grant that Gmail uses now. Keep the old token and drop the new one.
+      throw new Error(`Warden could not check the signed-in address. Nothing was changed. Try again. (${(error as Error).message})`);
+    }
+    if (signedIn !== account.address) {
+      // Another Google user signed in. Its new grant is not this account's grant, so revoke it.
+      try { await revokeToken(client, set.refresh_token); }
+      catch (revocation) { throw new TokenRefusalError(new Error(`You signed in as ${signedIn}, not ${account.address}. Nothing was changed.`), revocation as import("../google/oauth.js").RevocationError); }
+      throw new Error(`You signed in as ${signedIn}, not ${account.address}. Nothing was changed.`);
+    }
+    app.db.transaction(() => {
+      tokens.save(account.id, set);
+      accounts.setStatus(account.id, "unavailable", "check_required");
+    }).immediate();
+    io.out(`Signed in again as ${signedIn} for "${account.id}".`);
+    scopeReport(account.id, set.scope);
+    return await checkSelected(accounts.get(account.id)!);
+  }
+  if (sub === "list" && !rest.length) {
+    for (const a of accounts.list()) {
+      let calendar = "calendar:off";
+      let drive = "drive:off";
+      try {
+        const saved = tokens.load(a.id);
+        const calendarScopes = saved ? calendarAccessOf(saved.scope) : null;
+        if (calendarScopes?.read) calendar = calendarScopes.write ? "calendar:on" : "calendar:read";
+        const access = saved ? driveAccessOf(saved.scope) : null;
+        if (access?.read) drive = access.write ? "drive:on" : "drive:read";
+      } catch { /* the status shows it */ }
+      io.out(`${a.id}\t${a.address}\t${a.path}\t${a.status}${a.status_detail ? ` (${a.status_detail})` : ""}\t${a.checked_at ?? "-"}\t${calendar}\t${drive}`);
+    }
+    return 0;
+  }
+  if (sub === "path") {
+    const [id, path] = rest;
+    if (rest.length !== 2 || !id || !path || !["mcp", "api"].includes(path)) throw new Error("Usage: warden google path <id> <mcp|api>");
+    accounts.setPath(id, path as "mcp" | "api");
+    accounts.setStatus(id, "unavailable", "check_required");
+    // Keep the pinned fingerprint and tool_blocked flag across both path changes.
+    io.out(`Account "${id}" now uses the ${path} path.`);
+    return await checkSelected(accounts.get(id)!);
+  }
+  if (sub === "disconnect") {
+    const id = rest[0];
+    if (rest.length !== 1 || !id || !accounts.get(id)) throw new Error("Usage: warden google disconnect <id>");
+    const set = tokens.load(id);
+    if (set) await revokeToken(googleClient(config), set.refresh_token);
+    tokens.remove(id);
+    accounts.remove(id);
+    io.out(`Disconnected "${id}". Google access is revoked.`);
+    return 0;
+  }
+  if (sub === "check") {
+    const { values, positionals } = parseArgs({ args: rest, allowPositionals: true, options: { accept: { type: "boolean" } } });
+    if (positionals.length > 1) throw new Error("Give at most one account ID.");
+    const targets = positionals[0] ? [accounts.get(positionals[0])].filter((a): a is EmailAccountRow => !!a) : accounts.list();
+    if (!targets.length) throw new Error("No such account. Run warden google list.");
+    let failed = 0;
+    for (const account of targets) failed += await checkSelected(account, values.accept ?? false);
+    return failed ? 1 : 0;
+  }
+  return UNKNOWN;
+};

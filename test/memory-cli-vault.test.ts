@@ -2,7 +2,7 @@ import { enableMemoryInConfig } from "./helpers.js";
 import { mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
-import { runCli } from "../src/cli.js";
+import { initHome, runCli } from "../src/cli.js";
 import { MACHINE_ID_FILE } from "../src/memory/machine.js";
 
 // the owner CLI on a temp HOME and a temp WARDEN_HOME (test/setup.ts). Fictional data only.
@@ -26,14 +26,14 @@ const write = (rel: string, text: string) => {
 const MEM = ".claude/projects/-Users-alex-code-demo/memory/MEMORY.md";
 
 beforeAll(async () => {
-  expect((await run("init", "--name", "Alex", "--no-tailscale")).code).toBe(0);
+  initHome({ name: "Alex", noTailscale: true }, { out: () => {}, err: () => {} });
   enableMemoryInConfig();
 });
 afterEach(() => {
   for (const dir of [".claude", ".codex", ".grok"]) rmSync(join(home(), dir), { recursive: true, force: true });
 });
 
-describe("warden memory owner commands", () => {
+describe("memory owner commands (correct, forget, resume)", () => {
   it("status shows the stable machine and the health of each source", async () => {
     write(MEM, "- demo deploys with make ship\n");
     write(".grok/rules/00-style.md", "- short answers\n");

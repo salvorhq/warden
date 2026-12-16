@@ -5,7 +5,7 @@ import { SourceUnavailableError, type NewEvent } from "../messages/types.js";
 /** Google refused the call because the token lacks a calendar scope. The owner must sign in again. */
 export class CalendarScopeError extends Error {
   constructor(readonly account: string) {
-    super(`Google Calendar is not enabled for the Google account "${account}". Ask the owner to run: warden connect google ${account} --reconsent`);
+    super(`Google Calendar is not enabled for the Google account "${account}". Ask the owner to run: warden google reconsent ${account}`);
     this.name = "CalendarScopeError";
   }
 }

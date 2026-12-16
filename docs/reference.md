@@ -27,22 +27,22 @@ After the first install, use:
 
 ```sh
 warden setup --help
-warden status
+warden service status
 warden doctor
-warden restart
-warden stop
-warden start
+warden service restart
+warden service stop
+warden service start
 ```
 
-Use `warden serve` for a foreground process after `warden stop`.
+Use `warden service serve` for a foreground process after `warden service stop`.
 `warden doctor` checks every source and prints one exact fix command for each problem. `warden doctor google` (or `granola`, `notion`, `whatsapp`, `service`) checks one. It exits with 1 when a check fails.
-`warden restart` restarts the server, proxy and funnel, and the WhatsApp reader. Add `--no-reader` to leave the reader running.
+`warden service restart` restarts the server, proxy and funnel, and the WhatsApp reader. Add `--no-reader` to leave the reader running.
 Use `warden setup` to update the build and services after a code change.
 Use `--no-service` to omit launchd.
 Use `--agent <id>` to create another agent during setup.
 Add `--owner-approval` to select the local owner command for that agent.
 Use `--api-key-file <file> --name <name> --no-prompt` for setup without prompts.
-Set `WARDEN_HOME` before setup to choose a different runtime directory.
+Use `--home <dir>`, or set `WARDEN_HOME` before setup, to choose a different runtime directory.
 
 If another program owns `warden`, setup stops.
 Use `--replace-command` to preserve that program as `warden-map` and install this command.
@@ -52,19 +52,19 @@ Setup writes the path of the current Node.js binary into the command and the lau
 
 ### Move from an older install
 
-`warden migrate` copies the data of an older install into the current `WARDEN_HOME`: the config, connections and their credentials, agent tokens, rules, pending approvals, the audit log (with its hash chain), memory, the WhatsApp reader and its identity.
+`warden data migrate` copies the data of an older install into the current `WARDEN_HOME`: the config, connections and their credentials, agent tokens, rules, pending approvals, the audit log (with its hash chain), memory, the WhatsApp reader and its identity.
 Agents keep their tokens, and the web app keeps its token and sessions.
 
-1. Stop the old services: `warden stop` and, if you run them, the web app and the memory watcher.
+1. Stop the old services: `warden service stop` and, if you run them, the web app and the memory watcher.
 2. Move the old folder aside, for example `mv ~/.config/warden ~/.config/warden-old`, or keep it where it is and use a new `WARDEN_HOME`.
-3. In the new checkout, run `npm ci && npm run build`, then `node dist/cli.js migrate --from ~/.config/warden-old`.
+3. In the new checkout, run `npm ci && npm run build`, then `node dist/cli.js data migrate --from ~/.config/warden-old`.
 4. Run `npm run setup`. It finds the copied config and tokens and installs the services.
 
-Migrate drops an old `email.callback_url` on port 8443 and prints it. Run `warden gmail setup --write-config` for the new callback on port 7444.
+Migrate drops an old `email.callback_url` on port 8443 and prints it. Run `warden google setup --write-config` for the new callback on port 7444.
 Migrate reads the old folder and never changes it. It copies the database with the SQLite backup API and checks the audit chain afterwards.
 Files that a fresh install already made in the target move to `pre-migrate-<time>/` inside it, so nothing is lost.
 It does not copy logs, sockets or temporary files. An absolute path into the old folder in `config.yaml`, `funnel.json` or `whatsapp-reader.json` is rewritten to the new folder.
-Re-run `warden memory install` and `warden check-reboot arm` afterwards if you use them.
+Re-run `warden memory install` and `warden service reboot arm` afterwards if you use them.
 
 ### Run a second install
 
@@ -82,8 +82,8 @@ npm run setup -- --port 7510 --bin-dir "$HOME/.local/warden-test/bin"
 
 - `WARDEN_SERVICE_PREFIX` changes the launchd labels, for example `dev.warden-test.server` instead of `dev.warden.server`. Use letters, digits, dots and hyphens.
 - `--port` sets the MCP port in a new `config.yaml`. For an existing config, change `port` in `config.yaml`.
-- `--bin-dir` keeps the default `warden` command. Setup pins `WARDEN_HOME` and `WARDEN_SERVICE_PREFIX` in the second command, so `warden status`, `restart` and `stop` act only on the second install.
-- Start the web app on another port: `warden web --port 7520`.
+- `--bin-dir` keeps the default `warden` command. Setup pins `WARDEN_HOME` and `WARDEN_SERVICE_PREFIX` in the second command, so `warden service status`, `restart` and `stop` act only on the second install.
+- Start the web app on another port: `warden web serve --port 7520`.
 - Leave out `--client-rules` and `--funnel-port` unless the second install should own them. Funnel uses one proxy port (7411) per install.
 - The Google and Notion sign-in uses `paste_port` (default 7412). Set another `paste_port` in `config.yaml` if both installs sign in at the same time.
 
@@ -93,7 +93,7 @@ Stop and remove the launchd services, then remove the command and, if you want, 
 For a second install, use its `WARDEN_SERVICE_PREFIX`, `WARDEN_HOME` and command folder instead of the defaults.
 
 ```sh
-warden stop
+warden service stop
 for label in server proxy funnel whatsapp memory reboot-check; do
   launchctl bootout "gui/$(id -u)/dev.warden.$label" 2>/dev/null
   rm -f "$HOME/Library/LaunchAgents/dev.warden.$label.plist"
@@ -101,7 +101,7 @@ done
 rm -f "$HOME/.local/bin/warden"
 ```
 
-Stop `warden web` if it runs (Ctrl-C).
+Stop `warden web serve` if it runs (Ctrl-C).
 If you used `--funnel-port`, remove the Funnel entry with `tailscale funnel --https=<port> off`.
 If you used `--client-rules`, delete the block between `<!-- warden:start -->` and `<!-- warden:end -->` in `~/.claude/CLAUDE.md` and `~/.codex/AGENTS.md`.
 Revoke the connector access at each provider (Google account permissions, Notion connections, Granola).
@@ -128,10 +128,10 @@ warden setup --funnel-port 10000
 The proxy binds only `127.0.0.1:7411`.
 Each client can use its own Warden token through this proxy.
 The proxy preserves the client identity. Warden verifies the token on every request.
-Use a per-agent token for every client. Create one with `warden agents add <id>` or `warden setup --agent <id>`.
+Use a per-agent token for every client. Create one with `warden agent add <id>` or `warden setup --agent <id>`.
 
 The shared Funnel token (`~/.config/warden/funnel-token`) is legacy and retired. It gave every public client the same identity, so the audit log could not tell the clients apart. Do not use it for new clients.
-Older installs may still accept it. To turn it off, set `"legacyToken": false` in `~/.config/warden/funnel.json` and run `warden restart`. Setup keeps that setting and refuses to turn the shared token back on.
+Older installs may still accept it. To turn it off, set `"legacyToken": false` in `~/.config/warden/funnel.json` and run `warden service restart`. Setup keeps that setting and refuses to turn the shared token back on.
 The public endpoint uses HTTPS and the `/mcp` path.
 `/warden` is an exact alias of `/mcp`.
 
@@ -143,8 +143,8 @@ There is no OAuth flow.
 If Funnel needs activation, open the Tailscale link from the service log.
 Enable Funnel and HTTPS for the device.
 The service retries once per minute and preserves other Tailscale routes.
-Use `warden status` to check the result.
-Use `warden check-public` to test the public route with curl.
+Use `warden service status` to check the result.
+Use `warden funnel check` to test the public route with curl.
 It uses public DNS. Missing and incorrect tokens must return 401. A valid token must permit MCP initialization.
 A client must send `Authorization: Bearer <token>` on every request.
 The public token must not appear in a URL.
@@ -155,29 +155,29 @@ Tailscale also preserves a route created with `--bg` across restarts.
 See the [Tailscale documentation](https://tailscale.com/docs/features/tailscale-funnel).
 A Mac with FileVault needs an unlock after a reboot before user services start.
 Logs are in `~/.config/warden/logs/`. Tokens never appear in those logs.
-To revoke one client, run `warden agents remove <id>`.
-To replace one client's token, run `warden agents rotate <id>`.
+To revoke one client, run `warden agent remove <id>`.
+To replace one client's token, run `warden token rotate <id>`.
 This command saves the token privately and invalidates the old token.
 Other clients remain connected. Reconnect the changed client.
-`warden funnel rotate-token` replaces the legacy shared token and restarts the proxy. Per-agent tokens stay valid.
+`warden token rotate funnel` replaces the legacy shared token and restarts the proxy. Per-agent tokens stay valid.
 Move any client that still uses the shared token to its own token before you turn the shared token off.
 
 For a new public client:
 
 ```sh
-warden agents add example-public --owner-approval --save-token
-warden agents copy-token example-public
-warden check-public --agent example-public
+warden agent add example-public --owner-approval --save-token
+warden token show example-public
+warden funnel check --agent example-public
 ```
 
 Paste the token into the connector's authentication field. Do not paste it into chat.
-`copy-token` uses the macOS clipboard. Clear the clipboard after use.
-In an SSH session, the clipboard of the Mac does not reach your computer, so `copy-token` stops.
-Run `warden agents copy-token <id> --show` to print the token instead.
+`token show` uses the macOS clipboard. Clear the clipboard after use.
+In an SSH session, the clipboard of the Mac does not reach your computer, so `token show` stops.
+Run `warden token show <id> --print` to print the token instead.
 The token is secret. Do not paste it into chat or logs. Clear the terminal scrollback after use.
 
-For a reboot check, run `warden check-reboot arm` before the reboot.
-After login, run `warden check-reboot status`.
+For a reboot check, run `warden service reboot arm` before the reboot.
+After login, run `warden service reboot status`.
 With a public endpoint and `"legacyToken": false` in `funnel.json`, the check calls the endpoint as one of your agents. Name it in `funnel.json`, for example `"checkAgent": "my-agent"`; the check reads that agent's token from `tokens/` and never prints it.
 The check requires a changed boot ID, unchanged tokens, an intact audit, active services, and successful public authentication.
 Re-arm the check after any intentional token change.
@@ -206,13 +206,13 @@ Codex reads its global `AGENTS.md` or `AGENTS.override.md`; see [OpenAI Docs](ht
 
 ## Network access
 
-`serve` reads `tailscale ip -4` before it opens a listener.
+`warden service serve` reads `tailscale ip -4` before it opens a listener.
 It binds `127.0.0.1` and the current Tailscale IPv4 address.
 If Tailscale is down, it binds only `127.0.0.1` and reports this condition.
 If the configured Tailscale address is stale, update `config.yaml` before you start the server.
 The server never binds `0.0.0.0` or a home network address.
 
-Use the Tailscale URL that `serve` prints.
+Use the Tailscale URL that `warden service serve` prints.
 The endpoint is `/mcp`. `/warden` is an alias with the same handler.
 Each client must send this header with every request:
 
@@ -225,7 +225,7 @@ A token from another agent cannot use the session.
 Remove an agent to revoke its token:
 
 ```sh
-warden agents remove example-client
+warden agent remove example-client
 ```
 
 If a listener fails, Warden closes all listeners that it opened.
@@ -286,7 +286,7 @@ See the [MCP elicitation specification](https://modelcontextprotocol.io/specific
 For a client without form support, create an agent with explicit chat approval:
 
 ```sh
-warden agents add example-chat --chat-approval
+warden agent add example-chat --chat-approval
 ```
 
 Without form support, chat approval, or owner mode, Warden denies items that need approval.
@@ -300,7 +300,7 @@ Cloud clients that require OAuth on the MCP endpoint are not supported yet.
 Select this mode when the agent has its own form tool:
 
 ```sh
-warden agents approval <agent-id> native
+warden agent approval <agent-id> native
 ```
 
 Reconnect the client. Warden returns a pending request instead of an MCP form.
@@ -316,22 +316,22 @@ The audit records `approval_path: chat` and `weak: true`.
 Use this path when a connector does not show forms:
 
 ```sh
-warden agents approval <agent-id> owner
+warden agent approval <agent-id> owner
 ```
 
 Reconnect the client. New requests that need approval return a request ID immediately.
 The connector does not show a form. On the Warden Mac, review the request:
 
 ```sh
-warden approvals list
-warden approvals show <request-id>
+warden approval list
+warden approval show <request-id>
 ```
 
 Choose one decision:
 
 ```sh
-warden approvals allow <request-id>
-warden approvals deny <request-id>
+warden approval allow <request-id>
+warden approval deny <request-id>
 ```
 
 For vault requests, add `--resource <uri>` to decide one item.
@@ -433,7 +433,7 @@ The build installs `~/.config/warden/bin/warden-whatsapp-reader`.
 Set `WARDEN_HOME` to choose another runtime directory.
 Setup starts the reader through a separate launchd job, `dev.warden.whatsapp`.
 Give only this reader Full Disk Access in System Settings.
-Then run `warden restart` and `warden doctor whatsapp` (or `warden connect whatsapp`).
+Then run `warden service restart` and `warden doctor whatsapp`.
 With a signing identity (see [Stable reader signing](#stable-reader-signing-no-full-disk-access-prompts-on-rebuild)) the grant survives rebuilds. With an ad-hoc signature every install changes the code signature, so give it Full Disk Access again after each install.
 The check compares the current signature with the last successful check when access fails.
 
@@ -528,38 +528,35 @@ Install (Warden does not do these steps for you):
 
    At start, Warden removes old `warden-voice-*` temp folders that a crash left behind.
 
-5. Restart the server with `warden restart`.
+5. Restart the server with `warden service restart`.
 
 The reader must also list voice notes. Deploy the new reader:
 
 1. Run `npm run build:reader`. It signs the reader with your Developer ID identity (see "Stable reader signing" below). The designated requirement of the certificate keeps the Full Disk Access grant.
-2. Run `warden restart`.
+2. Run `warden service restart`.
 
 ## CLI commands
 
-Run `warden` with no command to see the same list. The groups and the commands in each group are in alphabetical order.
+Run `warden help` to see the same list. The groups and the commands in each group are in alphabetical order.
 
-**Agents**
-
-| Command | Result |
-|---|---|
-| `agents add <id> [--chat-approval] [--prompt-wait <seconds>]` | Create an agent and show its token once. |
-| `agents add <id> --native-approval --save-token` | Create an agent that uses its own form tool. |
-| `agents add <id> --owner-approval --save-token` | Create an agent with a private token file. |
-| `agents approval <id> <owner\|client\|native>` | Select the approval path. Reconnect the client. |
-| `agents copy-token <id>` | Copy the saved token without terminal output. Stops in an SSH session. |
-| `agents copy-token <id> --show` | Print the saved token. Use it over SSH. Clear the scrollback after use. |
-| `agents list` | Show agents without tokens. |
-| `agents remove <id>` | Revoke the agent token. |
-| `agents rename <old-id> <new-id>` | Keep the token, rules, and pending requests under a new name. Reconnect the client. |
-| `agents rotate <id>` | Replace the client token without a change to its identity or rules. |
-
-**Approvals**
+**Agent**
 
 | Command | Result |
 |---|---|
-| `approvals allow <id>` / `deny <id>` `[--resource <uri>]` | Record the owner's decision. |
-| `approvals list` / `show <id>` | Review requests without private values. |
+| `agent add <id> [--chat-approval] [--prompt-wait <seconds>]` | Create an agent and show its token once. |
+| `agent add <id> --native-approval --save-token` | Create an agent that uses its own form tool. |
+| `agent add <id> --owner-approval --save-token` | Create an agent with a private token file. |
+| `agent approval <id> <owner\|client\|native>` | Select the approval path. Reconnect the client. |
+| `agent list` | Show agents without tokens. |
+| `agent remove <id>` | Revoke the agent token. |
+| `agent rename <old-id> <new-id>` | Keep the token, rules, and pending requests under a new name. Reconnect the client. |
+
+**Approval**
+
+| Command | Result |
+|---|---|
+| `approval allow <id>` / `deny <id>` `[--resource <uri>]` | Record the owner's decision. |
+| `approval list` / `show <id>` | Review requests without private values. |
 
 **Audit**
 
@@ -568,36 +565,19 @@ Run `warden` with no command to see the same list. The groups and the commands i
 | `audit tail [n]` | Show recent entries without values. |
 | `audit verify` | Check the hash chain. |
 
-**Chats and labels**
+**Chat and label**
 
 | Command | Result |
 |---|---|
-| `chats label <chat> <label>` / `unlabel <chat> <label>` | Add or remove a chat label. |
-| `chats list [--recent] [--label <name>] [--archived]` | Show chats without message text. |
-| `labels list` | Show labels and their chat counts. |
+| `chat label <chat> <label>` / `unlabel <chat> <label>` | Add or remove a chat label. |
+| `chat list [--recent] [--label <name>] [--archived]` | Show chats without message text. |
+| `label list` | Show labels and their chat counts. |
 
-**Connectors (Gmail, Google, Granola, Notion, WhatsApp)**
+**Data**
 
 | Command | Result |
 |---|---|
-| `connect google <address> --id <id> [--path mcp\|api] [--paste]` | Sign in to a new Google account (Gmail, and the Calendar and Drive scopes). |
-| `connect google [<id>] [--reconsent \| --reconnect] [--paste]` | Sign in again to an account. The id is optional when there is one account. `--reconsent` adds the [Google Calendar](#google-calendar) and [Google Drive](#google-drive) scopes. |
-| `connect granola [--reconnect] [--paste]` | Sign in to Granola in the browser. Warden stores the tokens encrypted. `--paste` signs in from another computer. |
-| `connect notion [--reconnect] [--paste]` | Sign in to Notion in the browser. Warden stores the tokens encrypted. `--paste` signs in from another computer. |
-| `connect whatsapp` | Check the WhatsApp reader and its macOS access, with the exact fix. |
-| `doctor [service\|google\|granola\|notion\|whatsapp]` | Check each source and print one exact fix command per problem. |
-| `gmail accounts` | Show the Gmail accounts and their state. See [Email (Gmail)](#email-gmail). |
-| `gmail check [<id>] [--accept]` | Compare Gmail's tools with the pinned list. `--accept` pins the current tools. |
-| `gmail connect <address> --id <id> [--path mcp\|api] [--paste]` | Old form of `connect google <address> --id <id>`. Prints a hint. |
-| `gmail disconnect <id>` | Revoke the Google access and remove the account. |
-| `gmail path <id> mcp\|api` | Select the access path of an account, then check it. |
-| `gmail setup [--host <dns-name>] [--write-config]` | Check the Google client and the callback route. |
-| `google reconsent <id> [--paste]` | Old form of `connect google <id> --reconsent`. Prints a hint. |
-| `granola check [--accept]` | Compare Granola's tools with the pinned list. `--accept` pins the current tools. |
-| `granola disconnect` | Delete the stored Granola credentials. |
-| `notion check [--accept]` | Compare Notion's tools with the pinned list. `--accept` pins the current tools. |
-| `notion disconnect` | Delete the stored Notion credentials. |
-| `whatsapp check` | Check the reader and schema. Show counts without text. |
+| `data migrate --from <dir>` | Copy the data of an older install into this one. |
 
 **Email**
 
@@ -618,8 +598,27 @@ Run `warden` with no command to see the same list. The groups and the commands i
 
 | Command | Result |
 |---|---|
-| `check-public [--agent <id>]` | Verify public authentication and MCP initialization. |
-| `funnel rotate-token` | Replace the legacy shared token and restart the proxy. Prefer per-agent tokens. |
+| `funnel check [--agent <id>]` | Verify public authentication and MCP initialization. |
+
+**Google (Gmail, Google Calendar, Google Drive)**
+
+| Command | Result |
+|---|---|
+| `google check [<id>] [--accept]` | Compare Gmail's tools with the pinned list. `--accept` pins the current tools. |
+| `google connect <address> --id <id> [--path mcp\|api] [--paste]` | Sign in to a new Google account (Gmail, and the Calendar and Drive scopes). |
+| `google disconnect <id>` | Revoke the Google access and remove the account. |
+| `google list` | Show the Google accounts and their state. See [Email (Gmail)](#email-gmail). |
+| `google path <id> <mcp\|api>` | Select the access path of an account, then check it. |
+| `google reconsent [<id>] [--paste]` | Sign in again to an account. The id is optional when there is one account. It adds the [Google Calendar](#google-calendar) and [Google Drive](#google-drive) scopes. |
+| `google setup [--host <dns-name>] [--write-config]` | Check the Google client and the callback route. |
+
+**Granola**
+
+| Command | Result |
+|---|---|
+| `granola check [--accept]` | Compare Granola's tools with the pinned list. `--accept` pins the current tools. |
+| `granola connect [--paste]` | Sign in to Granola in the browser. Warden stores the tokens encrypted. `--paste` signs in from another computer. |
+| `granola disconnect` | Delete the stored Granola credentials. |
 
 **Memory**
 
@@ -630,34 +629,59 @@ Run `warden` with no command to see the same list. The groups and the commands i
 | `memory status [--recent n]` | Show memory counts, the service state and recent versions without content. |
 | `memory watch` / `scan` | Copy Claude Code and Codex memory into Warden. See [Memory watcher](#memory-watcher-gaia). |
 
-**Rules**
+
+**Notion**
 
 | Command | Result |
 |---|---|
-| `rules list` | Show owner rules and grants. Change rules in the [web app](#web-app). |
+| `notion check [--accept]` | Compare Notion's tools with the pinned list. `--accept` pins the current tools. |
+| `notion connect [--paste]` | Sign in to Notion in the browser. Warden stores the tokens encrypted. `--paste` signs in from another computer. |
+| `notion disconnect` | Delete the stored Notion credentials. |
+
+**Rule**
+
+| Command | Result |
+|---|---|
+| `rule list` | Show owner rules and grants. Change rules in the [web app](#web-app). |
 
 **Service**
 
 | Command | Result |
 |---|---|
+| `service reboot <arm\|verify\|status>` | Verify service recovery after a new boot. |
+| `service restart [--no-reader]` | Restart the services and the WhatsApp reader. `--no-reader` leaves the reader running. |
+| `service serve` | Run in the foreground. |
+| `service start` / `stop` / `status` | Start, stop, or show the launchd services. |
+
+**Setup and help**
+
+| Command | Result |
+|---|---|
 | `--version` | Show the Warden version. |
-| `check-reboot arm` / `verify` / `status` | Verify service recovery after a new boot. |
+| `doctor [service\|google\|granola\|notion\|whatsapp]` | Check each source and print one exact fix command per problem. |
 | `help` | Show the command list. |
-| `init --name <name> [--alias <alias>]... [--no-tailscale] [--port 7410]` | Create the config and the database. |
-| `migrate --from <old WARDEN_HOME>` | Copy the data of an older install into this one. |
-| `restart [--reader \| --no-reader]` | Restart the services and the WhatsApp reader. `--no-reader` leaves the reader running. |
-| `serve` | Run in the foreground. |
-| `setup [--name <name>] [--port 7410] [--funnel-port 10000]` | Build Warden and install the launchd services. `setup --help` shows all options. |
-| `start` / `stop` / `status` | Start, stop, or show the launchd services. |
+| `setup --name <name> [--alias <alias>]... [--no-tailscale] [--port 7410] [--home <dir>] [--funnel-port 10000]` | Scripted setup: create the config and the database, then build Warden and install the launchd services. `setup --help` shows all options. |
+| `setup [--interactive] [--defaults] [--home <dir>] [--skip <step>]...` | Set up Warden step by step. `--home` picks the data folder. |
+
+**Token**
+
+| Command | Result |
+|---|---|
+| `token rotate <agent-id>` | Replace the client token without a change to its identity or rules. |
+| `token rotate funnel` | Replace the legacy shared token and restart the proxy. Prefer per-agent tokens. |
+| `token rotate web` | Replace the web access token. This ends every web session. |
+| `token show <agent-id>` | Copy the saved token without terminal output. Stops in an SSH session. |
+| `token show <agent-id> --print` | Print the saved token. Use it over SSH. Clear the scrollback after use. |
+| `token show web` | Show the web access token. |
 
 **Trust**
 
 | Command | Result |
 |---|---|
-| `trust` | Show which upstreams accept tool changes automatically. |
 | `trust log [n]` | Show the tool changes that Warden accepted automatically. |
-| `trust revoke <granola\|notion\|gmail>` | Stop the automatic accepts for an upstream at once. |
-| `trust set <granola\|notion\|gmail\|all> <auto\|strict\|default>` | Choose how a connector, or all of them, handles tool changes. |
+| `trust revoke <granola\|notion\|google>` | Stop the automatic accepts for an upstream at once. |
+| `trust set <granola\|notion\|google\|all> <auto\|strict\|default>` | Choose how a connector, or all of them, handles tool changes. |
+| `trust show` | Show which upstreams accept tool changes automatically. |
 
 **Vault**
 
@@ -672,8 +696,13 @@ Run `warden` with no command to see the same list. The groups and the commands i
 
 | Command | Result |
 |---|---|
-| `web [--host <ip>]... [--name <dns-name>]... [--public-origin https://<name>:<port>]... [--port 7420]` | Serve the owner web app. |
-| `web token [--rotate]` | Show or replace the web access token. |
+| `web serve [--host <ip>]... [--name <dns-name>]... [--public-origin https://<name>:<port>]... [--port 7420]` | Serve the owner web app. |
+
+**WhatsApp**
+
+| Command | Result |
+|---|---|
+| `whatsapp check` | Check the reader and schema. Show counts without text. |
 
 Create, change, and delete rules on the Rules page of the [web app](#web-app).
 Use the agent `*` for a rule for all agents.
@@ -714,7 +743,7 @@ Each rule change writes an audit entry with the old and new rule.
 Start the app:
 
 ```sh
-warden web
+warden web serve
 ```
 
 The app binds `127.0.0.1` and the Tailscale IPv4 address on port 7420.
@@ -722,7 +751,7 @@ If Tailscale is down, it binds `127.0.0.1` only.
 Use `--host` to give the addresses. Use `--port` for another port.
 The app refuses `0.0.0.0`, `::`, and every address that is not `127.0.0.1` or a Tailscale IPv4 address.
 
-To start the web app at login, set `web.service: true` in `config.yaml` and run `npm run setup`. Setup installs the `dev.warden.web` service. The `web:` keys are also the defaults of `warden web`:
+To start the web app at login, set `web.service: true` in `config.yaml` and run `npm run setup`. Setup installs the `dev.warden.web` service. The `web:` keys are also the defaults of `warden web serve`:
 
 ```yaml
 web:
@@ -735,8 +764,8 @@ web:
 For HTTPS on the tailnet, run `tailscale serve --bg --https=7443 http://127.0.0.1:7420` and list that origin in `public_origins`.
 
 The first start saves an access token in `~/.config/warden/web-token` with mode 0600.
-Show the token with `warden web token`. Paste it on the login page.
-Run `warden web token --rotate` to replace the token. This ends every web session.
+Show the token with `warden token show web`. Paste it on the login page.
+Run `warden token rotate web` to replace the token. This ends every web session.
 
 Security:
 
@@ -786,7 +815,7 @@ This evaluation cannot prove accuracy for every request.
 For client tests without owner data, run `npm run test:client`.
 It creates a separate temporary vault and private tokens. It prints the test URL and directory.
 Use `-- --slow-ms 15000` to add a 15-second resolver delay.
-The fixture listens on port 7420 by default, the same port as the web app. If `warden web` runs, pick another port: `npm run test:client -- --port 7530`.
+The fixture listens on port 7420 by default, the same port as the web app. If `warden web serve` runs, pick another port: `npm run test:client -- --port 7530`.
 
 ## Email (Gmail)
 
@@ -804,16 +833,16 @@ The same sign-in also asks for the two [Google Calendar](#google-calendar) scope
    GOOGLE_CLIENT_SECRET=...
    ```
 
-6. Run `warden gmail setup --write-config` on the server.
+6. Run `warden google setup --write-config` on the server.
 7. Register both redirect URIs that the command prints.
    In Google Cloud Console: APIs & Services, then Credentials, then your OAuth client, then Authorized redirect URIs.
-8. Run the printed `tailscale serve` command. It serves the callback on HTTPS port 7444 inside the tailnet only, never through Funnel. `warden migrate` and `warden gmail setup --write-config` replace an old port 8443 callback.
-9. Connect an account with `warden connect google you@example.com --id work`.
+8. Run the printed `tailscale serve` command. It serves the callback on HTTPS port 7444 inside the tailnet only, never through Funnel. `warden data migrate` and `warden google setup --write-config` replace an old port 8443 callback.
+9. Connect an account with `warden google connect you@example.com --id work`.
 10. Open the printed link. When the tailnet callback is not ready (no route, or Google does not list the address yet), sign-in uses `http://127.0.0.1:7412/oauth/google/callback` instead, with a one-time listener on the server. Open that link in a browser on the server and nothing needs pasting. From another computer, paste the address of the failed page.
 11. `--paste` skips the listener and asks for the address straight away.
-12. To sign in again later, run `warden connect google --reconsent` (new scopes) or `--reconnect` (a revoked or expired token).
-13. Run `warden gmail check` to check all accounts, and `warden doctor google` to see what each account can do.
-14. If the MCP path refuses an account, run `warden gmail path <id> api`.
+12. To sign in again later, run `warden google reconsent`. It asks for new scopes and replaces a revoked or expired token.
+13. Run `warden google check` to check all accounts, and `warden doctor google` to see what each account can do.
+14. If the MCP path refuses an account, run `warden google path <id> api`.
 15. Set access in the [web app](#web-app). For example, add a rule for the email account `work`.
 
 Use `warden email recent` to list correspondents without subjects or text.
@@ -827,7 +856,7 @@ Use `account` or `categories` to narrow the scope.
 An omitted source uses each available source and shows at most one prompt.
 Other approvals appear in `more_pending`.
 
-Run `warden gmail check <id> --accept` only after you review a changed tool schema.
+Run `warden google check <id> --accept` only after you review a changed tool schema.
 A path change preserves a schema block.
 If disconnect revocation fails, Warden keeps the token and account for retry.
 
@@ -842,13 +871,13 @@ The access is read-only. Warden keeps no copy of a meeting.
 
 ### Connect
 
-1. Run `warden connect granola` on the Warden Mac.
+1. Run `warden granola connect` on the Warden Mac.
 2. The command opens your browser. Sign in to Granola and allow Warden.
 3. The browser goes to `http://127.0.0.1:<port>/callback`. The command then ends.
 4. Warden stores the tokens encrypted in `~/.config/warden/granola/`.
 5. The `granola_*` tools appear in connected agent sessions within a few seconds.
 
-To sign in from another computer, run `warden connect granola --paste`. You need no SSH tunnel.
+To sign in from another computer, run `warden granola connect --paste`. You need no SSH tunnel.
 
 1. Warden prints the sign-in link. It does not open a browser. Open the link in any browser.
 2. Sign in to Granola and allow Warden.
@@ -862,11 +891,11 @@ The code works only once. The prompt stops after 10 minutes. Then run the comman
 The port comes from `email.paste_port` (default 7412). Nothing listens on it.
 
 Warden tells connected MCP clients when its tool list changes (`notifications/tools/list_changed`).
-This happens after `warden connect granola`, `warden granola check --accept` and `warden granola disconnect`.
+This happens after `warden granola connect`, `warden granola check --accept` and `warden granola disconnect`.
 If a client ignores the notification, reconnect it to see the change.
 
 Warden refreshes the access token on its own.
-Run `warden connect granola` again if Granola refuses the refresh token.
+Run `warden granola connect` again if Granola refuses the refresh token.
 Run `warden granola check` to see if Granola changed a tool.
 Run `warden granola check --accept` after you review the change.
 Warden does not call a new Granola tool until you review it. A Granola tool that Granola removes stops only the Warden tool that needs it.
@@ -905,7 +934,7 @@ Warden keeps no copy of a page.
 
 ### Connect
 
-1. Run `warden connect notion` on the Warden Mac.
+1. Run `warden notion connect` on the Warden Mac.
 2. The command opens your browser. Sign in to Notion and allow Warden.
 3. The browser goes to `http://127.0.0.1:<port>/callback`. The command then ends.
 4. Warden stores the tokens encrypted in `~/.config/warden/notion/`.
@@ -913,7 +942,7 @@ Warden keeps no copy of a page.
    Warden sends `notifications/tools/list_changed` when they appear or disappear.
    If a client ignores the notification, reconnect it.
 
-To sign in from another computer, run `warden connect notion --paste`. You need no SSH tunnel.
+To sign in from another computer, run `warden notion connect --paste`. You need no SSH tunnel.
 
 1. Warden prints the sign-in link. It does not open a browser. Open the link in any browser.
 2. Sign in to Notion and allow Warden.
@@ -976,7 +1005,7 @@ Warden pins each connector's tools. By default a changed tool blocks that connec
 You can let Warden accept changes on its own, for all connectors or for one:
 
 - In the web app: the Connections page has a setting for all connectors and one for each connector (Use the default, Auto-accept, Strict).
-- On the command line: `warden trust set <granola|notion|gmail|all> <auto|strict|default>`.
+- On the command line: `warden trust set <granola|notion|google|all> <auto|strict|default>`.
 - In `config.yaml`:
 
 ```yaml
@@ -987,7 +1016,7 @@ email: { google: { trusted: true } }   # the Gmail MCP path
 ```
 
 A connector's own `trusted` key wins. Without it, the connector follows `tool_changes.auto_accept`, which is `false` unless you set it.
-Strict works at once, also in a running Warden. Auto-accept works after `warden restart`: a running Warden can lower trust but never raise it.
+Strict works at once, also in a running Warden. Auto-accept works after `warden service restart`: a running Warden can lower trust but never raise it.
 `warden trust revoke <upstream>` is the same as `warden trust set <upstream> strict`.
 
 Auto-accept applies only to the publisher's own server:
@@ -1007,12 +1036,12 @@ These rules do not change with auto-accept:
 - A missing allowlisted tool blocks the connector (for Granola, only the Warden tools that need it).
 - A new tool outside the allowlist stays hidden. Warden does not offer it and does not call it.
 
-A manual accept (`warden granola check --accept`, `warden notion check --accept`, `warden gmail check <id> --accept`) also writes one audit entry, with status `tool_change_manual_accepted`.
+A manual accept (`warden granola check --accept`, `warden notion check --accept`, `warden google check <id> --accept`) also writes one audit entry, with status `tool_change_manual_accepted`.
 
-Run `warden trust` to see the state and `warden trust log` to see the changes that Warden accepted.
+Run `warden trust show` to see the state and `warden trust log` to see the changes that Warden accepted.
 The audit log records each change of the setting, with who made it (config, cli or web).
 
-Installs from before this setting auto-accepted every connector without a key. `warden migrate` keeps that behaviour: it writes `trusted: true` for each connector that auto-accepted in the old install.
+Installs from before this setting auto-accepted every connector without a key. `warden data migrate` keeps that behaviour: it writes `trusted: true` for each connector that auto-accepted in the old install.
 
 ## Google Calendar
 
@@ -1026,20 +1055,20 @@ To connect:
 
 1. In Google Cloud, enable the Google Calendar API (`calendar-json.googleapis.com`) on the same project.
 2. On the OAuth consent screen, add the scopes `calendar.readonly` and `calendar.events`.
-3. For an account that you connected before, run `warden connect google <id> --reconsent` on the server.
+3. For an account that you connected before, run `warden google reconsent <id>` on the server.
 4. Open the printed link on your computer. Sign in as the same address.
 5. Tick both calendar boxes on the Google page.
 6. If the callback fails, run the same command with `--paste`.
 7. Check the Connections page of the [web app](#web-app). The Google Calendar row shows "Connected".
 
-A new `warden gmail connect` asks for the calendar scopes and the Drive scopes at the same time. One `warden connect google <id> --reconsent` turns on Calendar and Drive together.
-`warden gmail accounts` shows `calendar:on`, `calendar:read` or `calendar:off` for each account.
+A new `warden google connect` asks for the calendar scopes and the Drive scopes at the same time. One `warden google reconsent <id>` turns on Calendar and Drive together.
+`warden google list` shows `calendar:on`, `calendar:read` or `calendar:off` for each account.
 The `gcal_*` read tools are always in the tool list.
 `gcal_create_event` shows only while one account has the `calendar.events` scope.
 A `gcal_*` call without calendar access returns a tool error.
 If a token has the read scope only, reads work, but a new event on that account returns a read-only tool error.
 The error says that Google Calendar access is not connected.
-It tells the agent to ask the owner to connect Google Calendar on the Connections page, or to run `warden connect google <account> --reconsent`.
+It tells the agent to ask the owner to connect Google Calendar on the Connections page, or to run `warden google reconsent <account>`.
 The error never names the Google account ID.
 Gmail keeps working with the old token.
 
@@ -1068,7 +1097,7 @@ If you delete an event that an agent added, Warden does not add the same event a
 Who can approve a new event (the same paths as Drive changes):
 
 - The agent's own app: an approval form (client mode) or the native question tool (native mode).
-- The owner queue (`warden approvals`, or the web app).
+- The owner queue (`warden approval list`, or the web app).
 - Not the agent itself. In client mode, `approve_request` cannot approve a new event, on the chat path or with a form-capable client. The agent needs your answer in a form, the owner queue, or a rule for the calendar.
 
 The audit stores a hash of each new event, not its title, text, place or guests.
@@ -1089,15 +1118,15 @@ To connect:
 
 1. In Google Cloud, enable the Google Drive API (`drive.googleapis.com`) on the same project.
 2. On the OAuth consent screen, add the scopes `drive.readonly` and `drive`.
-3. For an account that you connected before, run `warden connect google <id> --reconsent` on the server.
+3. For an account that you connected before, run `warden google reconsent <id>` on the server.
 4. Open the printed link on your computer. Sign in as the same address.
 5. Tick the Drive boxes on the Google page. Tick only the read box if agents must not change files.
 6. If the callback fails, run the same command with `--paste`.
 7. Check the Connections page of the [web app](#web-app). The Google Drive row shows "Connected". An account without the write scope shows "read only".
 
-A new `warden gmail connect` asks for the Drive scopes and the calendar scopes at the same time.
-`warden gmail accounts` shows `drive:on`, `drive:read` or `drive:off` for each account.
-If a token has no Drive scope, the Drive tools return "Ask the owner to run: warden connect google <id> --reconsent".
+A new `warden google connect` asks for the Drive scopes and the calendar scopes at the same time.
+`warden google list` shows `drive:on`, `drive:read` or `drive:off` for each account.
+If a token has no Drive scope, the Drive tools return "Ask the owner to run: warden google reconsent <id>".
 Gmail keeps working with the old token.
 The `gdrive_*` tools show in connected agent sessions while an account holds a Drive scope. Warden sends `notifications/tools/list_changed` when they appear or go. A client that ignores the notification must reconnect.
 
@@ -1158,7 +1187,7 @@ It reads only `.md`, `.txt`, `.json` and `.jsonl` files up to 1 MiB. It never re
 4. Remove the service: `warden memory uninstall`. The captured memory stays in `warden.db`.
 
 The service is `dev.warden.memory`. Its log is `~/.config/warden/logs/dev.warden.memory.log`. The watcher rotates the log at 10 MB and keeps 3 old files.
-`warden status` shows the service state. `warden start`, `stop` and `restart` do not touch it.
+`warden service status` shows the service state. `warden service start`, `stop` and `restart` do not touch it.
 If you update node, `warden memory status` shows a warning. Run `warden memory install` again.
 
 ### Privacy
@@ -1199,9 +1228,9 @@ Sign the reader with a certificate instead. The requirement becomes the identifi
 
 1. Put the identity name in `~/.config/warden/signing-identity` (or set `WARDEN_SIGNING_IDENTITY`), for example `Apple Development: Jane Example (ABCDE12345)`. List identities with `security find-identity -v -p codesigning`.
 2. Run `npm run build:reader`. It rebuilds and replaces the reader only when the reader source or the identity changed (`--force` rebuilds anyway).
-3. Give the reader Full Disk Access once, then run `warden restart`.
+3. Give the reader Full Disk Access once, then run `warden service restart`.
 
-`warden restart` restarts the server, proxy and funnel in place, and the reader. Use `--no-reader` to leave the reader running.
+`warden service restart` restarts the server, proxy and funnel in place, and the reader. Use `--no-reader` to leave the reader running.
 
 ### A grant from an older build
 

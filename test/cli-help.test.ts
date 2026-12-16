@@ -1,58 +1,100 @@
-import { describe, expect, it } from "vitest";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { runCli } from "../src/cli.js";
 
-// The command part of every line of the usage text before the regroup. Each command and flag must stay.
-const OLD_SYNTAX = `
-  setup [--name <name>] [--funnel-port 10000] [--help]
-  init --name <name> [--alias <alias>]... [--no-tailscale]
-  serve
-  start | stop | restart [--reader]
-  status
-  check-reboot <arm|verify|status>
-  check-public [--agent <id>]
-  agents add <id> [--owner-approval | --native-approval | --chat-approval] [--save-token] [--prompt-wait <seconds>]
-  agents list | remove <id> | rotate <id> | copy-token <id> [--show]
-  agents approval <id> <owner|client|native>
-  approvals list | show <request-id>
-  approvals <allow|deny> <request-id> [--resource <uri>]
-  feedback list [n] | show <feedback-id>
-  feedback export <attachment-id> <file>
-  funnel rotate-token
-  agents rename <old-id> <new-id>
-  vault set <key> <value> | import <file.yaml> | list | clear <key>
-  rules list
-  web [--host <ip>]... [--name <dns-name>]... [--public-origin https://<name>:<port>]... [--port 7420]
-  web token [--rotate]
-  chats list [--recent] [--label <name>] [--archived]
-  chats label <chat> <label> | unlabel <chat> <label>
-  labels list
-  whatsapp check
-  connect granola [--paste]
-  granola check [--accept]
-  granola disconnect
-  connect notion [--paste]
-  notion check [--accept]
-  notion disconnect
-  gmail setup [--host <dns-name>] [--write-config]
-  gmail connect <address> --id <id> [--path mcp|api] [--paste]
-  gmail accounts | path <id> mcp|api | disconnect <id>
-  gmail check [<id>] [--accept]
-  google reconsent <id> [--paste]
-  email recent [--account <id>] [--days <n>]
+// Every command of the new grammar: warden <noun> <action>. Each command, flag and argument must be in the usage text,
+// and the usage text must name no other command.
+const NEW_SYNTAX = `
+  agent add <id> [--owner-approval | --native-approval | --chat-approval] [--save-token] [--prompt-wait <seconds>]
+  agent approval <id> <owner|client|native>
+  agent list | remove <id> | rename <old-id> <new-id>
+  approval <allow|deny> <request-id> [--resource <uri>]
+  approval list | show <request-id>
+  audit tail [n] | verify
+  chat label <chat> <label> | unlabel <chat> <label>
+  chat list [--recent] [--label <name>] [--archived]
+  label list
+  data migrate --from <old WARDEN_HOME>
   email label <address|@domain> <label> | unlabel <address|@domain> <label>
-  audit verify | tail [n]
-  memory watch [--debounce-ms 1000] [--rescan-minutes 10]
-  memory scan
-  memory status [--recent <n>]
+  email recent [--account <id>] [--days <n>]
+  feedback export <attachment-id> <file>
+  feedback list [n] | show <feedback-id>
+  funnel check [--agent <id>]
+  google check [<id>] [--accept]
+  google connect <address> --id <id> [--path mcp|api] [--paste]
+  google disconnect <id> | list | path <id> <mcp|api>
+  google reconsent [<id>] [--paste]
+  google setup [--host <dns-name>] [--write-config]
+  granola check [--accept] | connect [--paste] | disconnect
+  notion check [--accept] | connect [--paste] | disconnect
+  memory correct <id> --note <text> [--version <n>]
+  memory dedup <dismiss|confirm|reopen> <id>
+  memory dedup list [--status <s>] [--json]
+  memory dedup propose [--dry-run]
+  memory export [--project <p>] [--source <s>] [--include-history] [--include-deleted] [--include-forgotten] [--out <file>]
+  memory forget (--id <n>... | --path <p> | --match <text> | --regex <re>) [--ignore-case] [--delete] [--dry-run] [--vacuum] --reason <text>
+  memory history <id> [--diff] [--json]
   memory install [--print] | uninstall
-  memory forget (--id <n>... | --path <p> | --match <text> | --regex <re>) [--ignore-case] [--delete] [--dry-run] --reason <text>
-  --match -`;
+  memory list [--project <p>] [--source <s>] [--query <words>] [--include-history] [--include-deleted] [--include-forgotten] [--json]
+  memory resume --path <p> --reason <text>
+  memory scan
+  memory show <id> [--json]
+  memory status [--recent <n>]
+  memory watch [--debounce-ms 1000] [--rescan-minutes 10]
+  rule list
+  service reboot <arm|verify|status>
+  service restart [--no-reader]
+  service serve | start | status | stop
+  --version
+  doctor [service|google|granola|notion|whatsapp]
+  help
+  setup --name <name> [--alias <alias>]... [--no-tailscale] [--port 7410] [--home <dir>] [--agent <id>] [--funnel-port 10000] [--no-service]
+  setup [--interactive] [--defaults] [--home <dir>] [--skip <step>]...
+  token rotate <agent-id|web|funnel>
+  token show <agent-id> [--print]
+  token show web
+  trust log [n] | revoke <granola|notion|google> | show
+  trust set <granola|notion|google|all> <auto|strict|default>
+  vault clear <key> | import <file.yaml> | list | set <key> <value>
+  web serve [--host <ip>]... [--name <dns-name>]... [--public-origin https://<name>:<port>]... [--port 7420]
+  whatsapp check`;
 
-async function usage(...argv: string[]): Promise<string> {
+/** Split on " | " outside brackets and parentheses: "[--a | --b]" is one option, not two commands. */
+function splitTop(line: string): string[] {
+  const parts: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < line.length; i++) {
+    if ("[(<".includes(line[i]!)) depth++;
+    else if ("])>".includes(line[i]!)) depth--;
+    else if (depth === 0 && line.startsWith(" | ", i)) { parts.push(line.slice(start, i)); start = i + 3; }
+  }
+  return [...parts, line.slice(start)];
+}
+
+/** "agent list | remove <id>" means "agent list" and "agent remove <id>". Each result is the command words without arguments. */
+function commandsOf(syntax: string): string[] {
+  const out: string[] = [];
+  for (const line of syntax.trim().split("\n")) {
+    const [first, ...more] = splitTop(line.trim()).map((part) => part.match(/^(?:-?-?[a-z][\w-]* ?)+/)?.[0].trim());
+    const prefix = first?.includes(" ") ? `${first.split(" ")[0]} ` : "";
+    for (const command of [first, ...more.map((c) => c && prefix + c)]) if (command) out.push(command);
+  }
+  return out;
+}
+
+async function run(...argv: string[]): Promise<{ code: number; out: string[]; err: string[] }> {
   const out: string[] = [];
   const err: string[] = [];
-  await runCli(argv, { out: (s) => out.push(s), err: (s) => err.push(s) });
-  return [...out, ...err].join("\n");
+  const code = await runCli(argv, { out: (s) => out.push(s), err: (s) => err.push(s) });
+  return { code, out, err };
+}
+
+async function usage(...argv: string[]): Promise<string> {
+  const r = await run(...argv);
+  return [...r.out, ...r.err].join("\n");
 }
 
 /** Groups of command lines. A command line starts with two spaces and the description starts in one column. */
@@ -77,18 +119,33 @@ describe("usage text", () => {
     for (const line of (await usage()).split("\n")) expect(line.length, line).toBeLessThanOrEqual(100);
   });
 
-  it("keeps every command, flag and argument of the old text", async () => {
+  it("names every command, flag and argument of the new grammar", async () => {
     const text = await usage();
-    const words = new Set(OLD_SYNTAX.match(/--?[a-z][\w-]*(?: -(?=$|\s))?|<[^>]+>|\[n\]|\b[a-z][a-z-]+\b/gm)!);
+    const words = new Set(NEW_SYNTAX.match(/--?[a-z][\w-]*(?: -(?=$|\s))?|<[^>]+>|\[n\]|\b[a-z][a-z-]+\b/gm)!);
     expect(words.size).toBeGreaterThan(80);
     for (const word of words) expect(text, word).toContain(word);
-    for (const line of OLD_SYNTAX.trim().split("\n")) {
-      // "agents list | remove <id>" means "agents list" and "agents remove <id>".
-      const [first, ...more] = line.trim().split(" | ").map((part) => part.match(/^(?:[a-z][\w-]* ?)+/)?.[0].trim());
-      const prefix = first?.includes(" ") ? `${first.split(" ")[0]} ` : "";
-      for (const command of [first, ...more.map((c) => c && prefix + c)]) {
-        if (command) expect(text, command).toMatch(new RegExp(`^  ${command}\\b`, "m"));
+    for (const command of commandsOf(NEW_SYNTAX)) expect(text, command).toMatch(new RegExp(`^  ${command.replace(/[-[\]]/g, "\\$&")}\\b`, "m"));
+  });
+
+  it("names no command outside the new grammar", async () => {
+    const known = commandsOf(NEW_SYNTAX);
+    for (const { commands } of groups(await usage())) {
+      for (const line of commands) {
+        const head = line.split(/ {2,}/)[0]!;
+        expect(known.some((k) => head === k || head.startsWith(`${k} `)), head).toBe(true);
       }
+    }
+  });
+
+  it("puts every command under a noun, except setup, doctor, help and --version", async () => {
+    const nouns = new Set(["agent", "approval", "audit", "chat", "label", "data", "email", "feedback", "funnel", "google", "granola", "memory",
+      "notion", "rule", "service", "token", "trust", "vault", "web", "whatsapp"]);
+    for (const line of NEW_SYNTAX.trim().split("\n")) {
+      const [first, second] = line.trim().split(" ");
+      if (["setup", "doctor", "help", "--version"].includes(first!)) continue;
+      expect(nouns.has(first!), line).toBe(true);
+      // The second word is the action, or a choice of actions such as <allow|deny>.
+      expect(second ?? "", line).toMatch(/^(?:[a-z][\w-]*|<[a-z|]+>)$/);
     }
   });
 
@@ -115,5 +172,49 @@ describe("usage text", () => {
       const own = new RegExp(`^ {${column}}\\S`).test(lines[next] ?? "") && !/ {2}\S/.test(line.slice(2));
       expect(inline || own, line).toBe(true);
     }
+  });
+});
+
+describe("removed and unknown commands", () => {
+  // An empty data folder: a removed command must fail before it reads a config or opens a database.
+  let home: string;
+  beforeEach(() => {
+    home = mkdtempSync(join(tmpdir(), "warden-help-"));
+    process.env.WARDEN_HOME = home;
+  });
+  afterEach(() => {
+    delete process.env.WARDEN_HOME;
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  const REMOVED = [
+    ["init", "--name", "Alex"], ["serve"], ["start"], ["stop"], ["status"], ["restart"], ["restart", "--reader"], ["service", "restart", "--reader"],
+    ["check-reboot", "verify"], ["check-public"], ["migrate", "--from", "/tmp/old"],
+    ["agents", "list"], ["agents", "rotate", "claude-code"], ["agents", "copy-token", "claude-code", "--show"],
+    ["approvals", "list"], ["chats", "list"], ["labels", "list"], ["rules", "list"], ["rule", "set", "*"],
+    ["gmail", "accounts"], ["gmail", "connect", "alex@example.com", "--id", "alex"], ["gmail", "check"], ["google", "accounts"],
+    ["connect", "google"], ["connect", "google", "alex", "--reconsent"], ["connect", "gmail"], ["connect", "granola"],
+    ["connect", "notion"], ["connect", "whatsapp"], ["granola"], ["notion"], ["funnel", "rotate-token"],
+    ["web"], ["web", "token"], ["web", "token", "--rotate"], ["trust"], ["token"], ["token", "show"], ["token", "show", "funnel"],
+    ["agent"], ["service"], ["service", "reboot", "now"], ["data"], ["whatsapp"], ["doctor", "gmail"], ["bogus"],
+  ];
+
+  it.each(REMOVED.map((argv) => [argv.join(" "), argv]))("warden %s prints one Unknown command line and the usage, exit 1", async (_name, argv) => {
+    const r = await run(...(argv as string[]));
+    expect(r.code).toBe(1);
+    expect(r.out).toEqual([]);
+    expect(r.err[0]).toBe(`Unknown command: warden ${(argv as string[]).join(" ")}`);
+    expect(r.err.slice(1)).toEqual([await usage()]);
+  });
+
+  it("never echoes a vault value", async () => {
+    const r = await run("vault", "sett", "person_dob", "1980-02-29");
+    expect(r.err[0]).toBe(["Unknown command:", "warden", "vault", "sett"].join(" "));
+    expect(r.err.join("\n")).not.toContain("1980");
+  });
+
+  it("shows no control character from the words given", async () => {
+    const r = await run("bogus\u001b]0;x\u0007");
+    expect(r.err[0]).toBe("Unknown command: warden bogus?]0;x?");
   });
 });

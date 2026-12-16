@@ -186,8 +186,8 @@ describe("EmailFlow approval paths, expiry and the log (spec §10, §13)", () =>
     const agent = s.agents.add("grok-bot", { approvalMode: "owner" }).agent;
     const ctx = { agent, approver: new NoApprover() };
     const first = await s.flow.search(ctx, { query: "Dinner", ...P });
-    expect(first.pending?.message).toContain("warden approvals show");
-    s.pending.answer(first.pending!.request_id, { [MESSAGE_QUERY_ITEM]: "allow_once" });  // what `warden approvals` records
+    expect(first.pending?.message).toContain("warden approval show");
+    s.pending.answer(first.pending!.request_id, { [MESSAGE_QUERY_ITEM]: "allow_once" });  // what `warden approval allow` records
     const r = await s.flow.resume(ctx, first.pending!.request_id);
     expect(r.chats.flatMap((c) => c.messages.map((m) => m.uri))).toEqual(["email://personal/msg/p1"]);
   });

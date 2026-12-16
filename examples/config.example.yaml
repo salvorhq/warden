@@ -1,4 +1,4 @@
-# Copy to ~/.config/warden/config.yaml (mode 0600). "warden init" writes this for you.
+# Copy to ~/.config/warden/config.yaml (mode 0600). "warden setup" writes this for you.
 bind: ["127.0.0.1", "100.64.0.1"]   # 127.0.0.1 + the Tailscale IPv4 of this Mac. Never 0.0.0.0.
 port: 7410
 subject:

@@ -176,7 +176,7 @@ export async function refreshAccess(c: GoogleClient, refreshToken: string, now: 
 export function googleClient(config: Config): GoogleClient {
   const clientId = process.env.GOOGLE_CLIENT_ID;
   const clientSecret = process.env.GOOGLE_CLIENT_SECRET;
-  if (!clientId || !clientSecret) throw new Error("GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET are missing from ~/.config/warden/.env. Run warden gmail setup.");
+  if (!clientId || !clientSecret) throw new Error("GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET are missing from ~/.config/warden/.env. Run warden google setup.");
   return { clientId, clientSecret, authUrl: config.email.google.auth_url, tokenUrl: config.email.google.token_url, revokeUrl: config.email.google.revoke_url };
 }
 

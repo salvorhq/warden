@@ -398,7 +398,7 @@ export class MessageFlow {
   private pendingInfo(frame: Frame, request: PendingRequest | undefined): PendingInfo | null {
     if (!request?.operation || !request.items.some((item) => item.state === "pending" || approved(item.state))) return null;
     const action = request.approval_mode === "owner"
-      ? `Ask the owner to run warden approvals show ${request.id}. Then call check_request.`
+      ? `Ask the owner to run warden approval show ${request.id}. Then call check_request.`
       : request.approval_mode === "native"
       ? nativeApprovalText(request.id)
       : approvalPath(frame.ctx) === "chat"

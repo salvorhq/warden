@@ -9,7 +9,7 @@ import { startHttp } from "../../src/http.js";
 import { NotionVault, type NotionCredentials } from "../../src/notion/credentials.js";
 import { makeApp, testConfig } from "../helpers.js";
 
-/** Notion tools appear and disappear with the files that `warden connect notion` writes. */
+/** Notion tools appear and disappear with the files that `warden notion connect` writes. */
 const pin = (...names: string[]) => ({ all: "fictional-all", tools: Object.fromEntries(names.map((n) => [n, "fictional-hash"])) });
 /** Fictional credentials only. */
 const creds = (fingerprint: NotionCredentials["fingerprint"]): NotionCredentials => ({

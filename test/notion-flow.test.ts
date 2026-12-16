@@ -330,7 +330,7 @@ describe("writes", () => {
     const { app, source, ctxFor, run } = setup();
     const ctx = ctxFor("bot", "owner");
     const r = await run(ctx, update(ROADMAP));
-    expect(r.pending?.message).toContain("warden approvals show");
+    expect(r.pending?.message).toContain("warden approval show");
     const shown = app.owner.show(r.pending!.request_id) as { items: Array<{ description: string }> };
     expect(shown.items[0]!.description).toContain("Replace all the text of the page “Roadmap”");
     expect(JSON.stringify(shown)).not.toContain("New fictional text.");

@@ -84,7 +84,7 @@ export class EmailSource {
       if (sameAccount && now?.status === "needs_reconnect") throw new AccountFailure(account.id, "needs_reconnect", "The token check failed.");
       const status = statusOf(error);
       if (account.path === "mcp" && status === 403) {
-        if (sameAccount) this.d.accounts.setStatus(account.id, "unavailable", "mcp_refused: run warden gmail path <id> api");
+        if (sameAccount) this.d.accounts.setStatus(account.id, "unavailable", "mcp_refused: run warden google path <id> api");
         throw new AccountFailure(account.id, "unavailable", "Gmail MCP refused the account");
       }
       if (error instanceof SourceUnavailableError || error instanceof UpstreamError) {

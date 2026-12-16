@@ -337,7 +337,7 @@ export async function startWeb(app: App, opts: WebOptions): Promise<{ urls: stri
     }
     if (path === "/connections" && !form) {
       const notice = url.searchParams.get("ok") === "tool-changes"
-        ? { kind: "ok" as const, text: "Saved. Strict works at once. Auto-accept works after warden restart." } : null;
+        ? { kind: "ok" as const, text: "Saved. Strict works at once. Auto-accept works after warden service restart." } : null;
       return show(200, "Connections", "connections", connectionsPage(await connections(), now(), csrf), notice);
     }
     if (path === "/tool-changes" && form) {

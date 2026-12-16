@@ -1,0 +1,72 @@
+/** warden agent: the MCP clients and their approval paths. Tokens are under warden token. */
+import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { parseArgs } from "node:util";
+import { privateWrite } from "../token-files.js";
+import { UNKNOWN, type Command } from "./shared.js";
+import { paths } from "../setup/paths.js";
+
+export const agent: Command = async (sub, rest, { io, openManaged }) => {
+  if (!["add", "approval", "list", "remove", "rename"].includes(sub ?? "")) return UNKNOWN;
+  const { app } = openManaged();
+  if (sub === "add") {
+    const { values, positionals } = parseArgs({
+      args: rest,
+      allowPositionals: true,
+      options: { "chat-approval": { type: "boolean" }, "owner-approval": { type: "boolean" }, "native-approval": { type: "boolean" }, "save-token": { type: "boolean" }, "prompt-wait": { type: "string" } },
+    });
+    const id = positionals[0];
+    if (!id || positionals.length !== 1) throw new Error("agent add needs one <id>");
+    if ([values["owner-approval"], values["native-approval"], values["chat-approval"]].filter(Boolean).length > 1) {
+      throw new Error("Select one approval mode.");
+    }
+    const wait = values["prompt-wait"] ? Number(values["prompt-wait"]) : undefined;
+    if (wait !== undefined && (!Number.isFinite(wait) || wait <= 0)) throw new Error("--prompt-wait must be a positive number");
+    const { token } = app.db.transaction(() => {
+      if (values["save-token"] && existsSync(paths.agentToken(id))) throw new Error("The saved token file already exists.");
+      const created = app.agents.add(id, {
+        chatApproval: values["chat-approval"] ?? false, promptWaitS: wait,
+        approvalMode: values["owner-approval"] ? "owner" : values["native-approval"] ? "native" : "client",
+      });
+      if (values["save-token"]) privateWrite(paths.agentToken(id), created.token + "\n");
+      return created;
+    }).immediate();
+    io.out(values["save-token"] ? `Agent "${id}" created. Token saved to ${paths.agentToken(id)}` :
+      `Agent "${id}" created. Token (shown once, store it now):\n${token}`);
+    return 0;
+  }
+  if (sub === "list") {
+    for (const a of app.agents.list())
+      io.out(`${a.id}\tapproval=${a.approval_mode}\tchat_approval=${a.chat_approval}\tprompt_wait=${a.prompt_wait_s ?? "default"}\t${a.created_at}`);
+    return 0;
+  }
+  if (sub === "approval" && rest.length === 2) {
+    const [id, mode] = rest as [string, string];
+    if (mode !== "owner" && mode !== "client" && mode !== "native") throw new Error("Use owner, client, or native for the approval mode.");
+    app.agents.setApprovalMode(id, mode);
+    io.out(`Agent "${id}" uses ${mode} approval. Reconnect the client.`);
+    return 0;
+  }
+  if (sub === "rename" && rest.length === 2) {
+    const [id, nextId] = rest as [string, string];
+    if (!/^[a-z0-9][a-z0-9_-]{0,63}$/.test(id) || !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(nextId)) throw new Error("Invalid agent ID.");
+    const canonical = existsSync(paths.agentToken(id));
+    const oldToken = canonical ? paths.agentToken(id) : paths.legacyToken(id);
+    const nextToken = canonical ? paths.agentToken(nextId) : paths.legacyToken(nextId);
+    const moveToken = id !== nextId && (canonical || !["funnel", "funnel-upstream"].includes(id)) && existsSync(oldToken) &&
+      app.agents.verify(readFileSync(oldToken, "utf8").trim())?.id === id;
+    if (moveToken && existsSync(nextToken)) throw new Error("The destination token file already exists.");
+    const funnelPath = paths.funnelFile();
+    const backendPath = paths.funnelUpstreamToken();
+    const funnel = existsSync(funnelPath) && existsSync(backendPath) && app.agents.verify(readFileSync(backendPath, "utf8").trim())?.id === id
+      ? JSON.parse(readFileSync(funnelPath, "utf8")) as Record<string, unknown> : undefined;
+    app.agents.rename(id, nextId);
+    if (moveToken) renameSync(oldToken, nextToken);
+    if (funnel) {
+      writeFileSync(funnelPath, JSON.stringify({ ...funnel, upstreamAgent: nextId }, null, 2) + "\n", { mode: 0o600 });
+    }
+    io.out(`Renamed "${id}" to "${nextId}". The token is unchanged. Reconnect the client.`);
+    return 0;
+  }
+  if (sub === "remove" && rest[0]) return app.agents.remove(rest[0]) ? 0 : (io.err(`No agent "${rest[0]}"`), 1);
+  return UNKNOWN;
+};

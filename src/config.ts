@@ -140,7 +140,7 @@ const ConfigSchema = z
      * false (strict pinning) blocks a changed tool until `check --accept`. A connector's own `trusted` key overrides it.
      */
     tool_changes: z.object({ auto_accept: z.boolean().default(false) }).strict().prefault({}),
-    /** The owner web app. `warden web` reads these defaults. Command line flags override them. */
+    /** The owner web app. `warden web serve` reads these defaults. Command line flags override them. */
     web: z.object({
       /** true: setup installs the web app as a launchd service (dev.warden.web), so it starts at login. */
       service: z.boolean().default(false),
@@ -226,7 +226,7 @@ export function parseConfig(yamlText: string): Config {
 }
 
 export function loadConfig(path = join(wardenHome(), "config.yaml")): Config {
-  if (!existsSync(path)) throw new Error(`Config not found: ${path}. Run "warden init" first.`);
+  if (!existsSync(path)) throw new Error(`Config not found: ${path}. Run "warden setup" first.`);
   return parseConfig(readFileSync(path, "utf8"));
 }
 

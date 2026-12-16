@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { runCli } from "../src/cli.js";
+import { initHome, runCli } from "../src/cli.js";
 import { parseConfig } from "../src/config.js";
 import { buildInstructions } from "../src/mcp/instructions.js";
 
@@ -18,7 +18,7 @@ describe("GAIA memory off by default", () => {
   it("refuses the capture commands", async () => {
     const err: string[] = [];
     const io = { out: () => {}, err: (s: string) => err.push(s) };
-    expect(await runCli(["init", "--name", "Alex", "--no-tailscale"], io)).toBe(0);
+    initHome({ name: "Alex", noTailscale: true }, io);
     for (const sub of ["scan", "install", "watch"]) {
       err.length = 0;
       expect(await runCli(["memory", sub], io)).not.toBe(0);

@@ -439,7 +439,7 @@ describe("scopes and re-consent", () => {
   it("an old Gmail-only token: Drive tools ask for re-consent and call nothing", async () => {
     const s = setup({ scope: GMAIL_READONLY });
     const r = await s.app.drive.search(s.ctx(), { query: "x", ...P });
-    expect(r).toMatchObject({ status: "not_available", message: 'Google Drive is not enabled for the Google account "work". Ask the owner to run: warden connect google work --reconsent' });
+    expect(r).toMatchObject({ status: "not_available", message: 'Google Drive is not enabled for the Google account "work". Ask the owner to run: warden google reconsent work' });
     expect(s.api.calls).toEqual([]);
     expect(s.app.drive.available()).toBe(false);
     expect(s.audits().at(-1)).toMatchObject({ tool: "gdrive_search", note: "missing_drive_scope" });
@@ -449,7 +449,7 @@ describe("scopes and re-consent", () => {
     const s = setup({ scope: `${GMAIL_READONLY} ${DRIVE_READONLY}` });
     expect((await s.app.drive.readFile(s.ctx(s.allow()), { file: "docBudget", ...P })).content).not.toBeNull();
     const w = await s.app.drive.updateFile(s.ctx(s.allow()), { file: "docBudget", name: "x", ...P });
-    expect(w.message).toBe('Changing Google Drive files is not enabled for the Google account "work". Ask the owner to run: warden connect google work --reconsent');
+    expect(w.message).toBe('Changing Google Drive files is not enabled for the Google account "work". Ask the owner to run: warden google reconsent work');
     expect(s.writes()).toEqual([]);
   });
 
@@ -457,7 +457,7 @@ describe("scopes and re-consent", () => {
     const s = setup();
     s.api.failNext = new DriveScopeError("work");
     const r = await s.app.drive.getFile(s.ctx(), { file: "docBudget", ...P });
-    expect(r.message).toContain("warden connect google work --reconsent");
+    expect(r.message).toContain("warden google reconsent work");
   });
 
   it("several accounts need account for search; an unknown account is refused", async () => {
@@ -483,7 +483,7 @@ describe("approval paths", () => {
     const s = setup({ approvalMode: "owner" });
     const first = await s.app.drive.moveFile(s.ctx(), { file: "docBudget", folder: "gdrive:folder:fldArchive", ...P });
     expect(first.pending!.message).not.toMatch(/Budget 2026|Finance|Archive/);
-    expect(first.pending!.message).toContain("warden approvals show");
+    expect(first.pending!.message).toContain("warden approval show");
     const shown = s.app.owner.show(first.pending!.request_id) as { question: string; items: Array<{ resource: string; description: string }> };
     expect(shown.question).toContain("Move the file “Budget 2026”");
     expect(shown.items[0]).toMatchObject({ resource: "gdrive:file:docBudget", description: "Google Drive change" });

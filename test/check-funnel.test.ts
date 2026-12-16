@@ -11,7 +11,7 @@ let home: string;
 beforeEach(() => { home = mkdtempSync(join(tmpdir(), "warden-check-funnel-")); });
 afterEach(() => { rmSync(home, { recursive: true, force: true }); });
 
-it("check-public refuses the retired shared token before DNS or curl", () => {
+it("funnel check refuses the retired shared token before DNS or curl", () => {
   // The hostname is reserved (.invalid): a DNS lookup would fail with a different error.
   writeFileSync(join(home, "funnel.json"), JSON.stringify({ publicOrigin: "https://warden.invalid", legacyToken: false }));
   const result = spawnSync(process.execPath, [script], { env: { ...process.env, WARDEN_HOME: home }, encoding: "utf8", timeout: 10_000 });

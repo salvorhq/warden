@@ -74,10 +74,10 @@ export const isCalendarNotConnected = (r: CalendarResponse): boolean => notConne
  */
 export function calendarNotConnectedMessage(account = false): string {
   if (!account) return "Google Calendar access is not connected. Tell the owner to connect a Google account and Google Calendar " +
-    "on the Connections page of the Warden web app, or to run: warden gmail connect. Then try again.";
+    "on the Connections page of the Warden web app, or to run: warden google connect. Then try again.";
   return "Google Calendar access is not connected for a Google account. " +
     "Tell the owner to connect Google Calendar again (sign in and allow the calendar permissions) on the Connections page of the Warden web app, " +
-    "or to run: warden connect google <account> --reconsent. Then try again.";
+    "or to run: warden google reconsent <account>. Then try again.";
 }
 
 /**
@@ -87,7 +87,7 @@ export function calendarNotConnectedMessage(account = false): string {
 export function calendarReadOnlyMessage(): string {
   return "Google Calendar is read only for this Google account. Warden can read its events but cannot add an event. " +
     "Tell the owner to allow the calendar events permission (sign in again and tick the calendar boxes) on the Connections page of the Warden web app, " +
-    "or to run: warden connect google <account> --reconsent. Then try again.";
+    "or to run: warden google reconsent <account>. Then try again.";
 }
 
 /**
@@ -579,7 +579,7 @@ export class CalendarFlow {
     if (state !== "pending" && !(state && approved(state))) return null;
     // The chat path cannot approve a new event, so it gets no instruction to call approve_request.
     if (frame.op!.op === "create" && this.selfApproved(frame.ctx)) return null;
-    const action = request.approval_mode === "owner" ? `Ask the owner to run warden approvals show ${request.id}. Then call check_request.` :
+    const action = request.approval_mode === "owner" ? `Ask the owner to run warden approval show ${request.id}. Then call check_request.` :
       request.approval_mode === "native" ? nativeApprovalText(request.id) : approvalPath(frame.ctx) === "chat" ?
         chatApprovalText() :
         approved(state!) ? "Call check_request to retry this approved request." : "Call check_request to request approval again.";

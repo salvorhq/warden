@@ -347,7 +347,7 @@ export class Warden {
       message: "Approval is saved. Call check_request again to complete delivery.",
     };
     const action = request.approval_mode === "owner"
-      ? `Ask the owner to review this request with warden approvals show ${request.id}. ` +
+      ? `Ask the owner to review this request with warden approval show ${request.id}. ` +
         "Only the owner can approve it on the Warden Mac. Wait for the owner, then call check_request. Do not approve it yourself."
       : request.approval_mode === "native"
       ? nativeApprovalText(request.id)

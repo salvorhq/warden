@@ -35,14 +35,14 @@ describe("warden doctor: WhatsApp", () => {
     expect(whatsappHealth({ ...base, fda: { state: "none" } })[0]!.fix).toContain("Full Disk Access");
     expect(whatsappHealth({ ...base, fda: { state: "denied" } })[0]!.status).toBe("fail");
     expect(whatsappHealth({ ...base, fda: { state: "unknown" } })[0]!.status).toBe("warn");
-    expect(whatsappHealth({ ...base, check: down, pid: null })[1]).toMatchObject({ status: "fail", fix: "warden restart" });
+    expect(whatsappHealth({ ...base, check: down, pid: null })[1]).toMatchObject({ status: "fail", fix: "warden service restart" });
     expect(whatsappHealth({ ...base, check: down })[1]!.detail).toContain("does not answer");
   });
 
   it("prints aligned lines with the fix under the problem", () => {
     const lines = formatHealth([{ source: "granola", status: "ok", detail: "connected" },
-      { source: "whatsapp", status: "fail", detail: "not running", fix: "warden restart" }]);
-    expect(lines).toEqual(["ok    granola   connected", "FAIL  whatsapp  not running", "                fix: warden restart"]);
+      { source: "whatsapp", status: "fail", detail: "not running", fix: "warden service restart" }]);
+    expect(lines).toEqual(["ok    granola   connected", "FAIL  whatsapp  not running", "                fix: warden service restart"]);
   });
 });
 

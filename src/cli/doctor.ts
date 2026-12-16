@@ -30,7 +30,7 @@ async function doctorRows(only: string | undefined, config: Config, openApp: () 
     const { app } = openApp();
     if (want("google")) {
       const accounts = app.emailAccounts.list();
-      const tokens = new TokenStore(paths.googleDir(), () => googleClient(config));
+      const tokens = new TokenStore(paths.googleDir(), () => googleClient(config, loadEnv()));
       if (!accounts.length) rows.push({ source: "google", status: "warn", detail: "no Google account", fix: "warden google connect <address> --id <id>" });
       const one = accounts.length === 1;
       for (const a of accounts) {

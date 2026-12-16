@@ -1,6 +1,8 @@
 import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
 import { chmodSync, existsSync, readFileSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
+import { silentLogger, type Logger } from "../ports/logger.js";
+import { checkSecretFile, statStamp } from "../ports/secret-files.js";
 import { privateWrite } from "../token-files.js";
 import type { Fingerprint } from "./mcp.js";
 import { refreshUpstreamAccess, type AuthServer, type RegisteredClient, type UpstreamProvider, type UpstreamTokens } from "./oauth.js";
@@ -24,12 +26,39 @@ export interface UpstreamCredentials {
  */
 export class UpstreamVault<C extends UpstreamCredentials = UpstreamCredentials> {
   private refreshing: Promise<string> | null = null;
+  /** The decrypted text, keyed by the stat stamps of the credentials file and the key file. A changed file is read again. */
+  private cache: { stamp: string; text: string } | null = null;
+  private readonly listeners = new Set<() => void>();
+  private logger: Logger = silentLogger;
   constructor(
     private readonly dir: string,
     private readonly p: UpstreamProvider & { aad: string },
     private readonly now: () => number = Date.now,
     private readonly fetchImpl: typeof fetch = fetch,
   ) {}
+
+  /** The folder that holds credentials.enc and key. */
+  get folder(): string { return this.dir; }
+
+  /** The context gives its Logger. The file-mode rule warns through it. */
+  useLogger(logger: Logger): this { this.logger = logger; return this; }
+
+  /** Called after each save and remove in this process. Returns the function that stops it. */
+  onChange(listener: () => void): () => void {
+    this.listeners.add(listener);
+    return () => { this.listeners.delete(listener); };
+  }
+  private changed(): void {
+    for (const listener of [...this.listeners]) {
+      try { listener(); } catch { /* A listener cannot fail a save. */ }
+    }
+  }
+
+  /** The stamp of the two files, or null when no credentials file exists. It reads no content. */
+  version(): string | null {
+    const file = statStamp(this.file);
+    return file === null ? null : `${file}|${statStamp(this.keyFile) ?? "-"}`;
+  }
 
   private get file(): string { return join(this.dir, "credentials.enc"); }
   private get keyFile(): string { return join(this.dir, "key"); }
@@ -42,7 +71,11 @@ export class UpstreamVault<C extends UpstreamCredentials = UpstreamCredentials> 
       if (!create) return null;
       privateWrite(this.keyFile, randomBytes(32).toString("hex") + "\n");
     }
-    if ((statSync(this.keyFile).mode & 0o777) !== 0o600) chmodSync(this.keyFile, 0o600);
+    // This repair was on main before the one file-mode rule. It stays, so the control is not weaker. It now also logs.
+    if ((statSync(this.keyFile).mode & 0o777) !== 0o600) {
+      this.logger.event("secret_file_mode", { kind: "upstream_key", file: "key", mode: `0${(statSync(this.keyFile).mode & 0o777).toString(8).padStart(3, "0")}`, wanted: "0600", action: "chmod" });
+      chmodSync(this.keyFile, 0o600);
+    }
     const key = Buffer.from(readFileSync(this.keyFile, "utf8").trim(), "hex");
     if (key.length !== 32) throw this.p.needsReconnect(`The ${this.p.label} key file is invalid. Run ${this.p.connectCommand}.`);
     return key;
@@ -55,31 +88,45 @@ export class UpstreamVault<C extends UpstreamCredentials = UpstreamCredentials> 
     cipher.setAAD(Buffer.from(this.p.aad));
     const data = Buffer.concat([cipher.update(JSON.stringify(credentials), "utf8"), cipher.final()]);
     privateWrite(this.file, JSON.stringify({ v: 1, iv: iv.toString("base64"), tag: cipher.getAuthTag().toString("base64"), data: data.toString("base64") }));
+    this.changed();
   }
 
   load(): C | null {
-    if (!existsSync(this.file)) return null;
+    if (!existsSync(this.file)) { this.cache = null; return null; }
     const fail = () => this.p.needsReconnect(`Cannot read the ${this.p.label} credentials. Run ${this.p.connectCommand}.`);
     try {
-      const key = this.key(false);
-      if (!key) throw fail();
-      const box = JSON.parse(readFileSync(this.file, "utf8")) as { v: number; iv: string; tag: string; data: string };
-      if (box.v !== 1) throw fail();
-      const decipher = createDecipheriv("aes-256-gcm", key, Buffer.from(box.iv, "base64"));
-      decipher.setAAD(Buffer.from(this.p.aad));
-      decipher.setAuthTag(Buffer.from(box.tag, "base64"));
-      const text = Buffer.concat([decipher.update(Buffer.from(box.data, "base64")), decipher.final()]).toString("utf8");
+      // The stamp is taken before the read, so a write between the two only causes one more read later.
+      // A chmod changes the stamp, so a key file with a loose mode is seen and repaired on the next load.
+      const stamp = this.version();
+      const text = stamp !== null && this.cache?.stamp === stamp ? this.cache.text : this.decrypt(fail);
       const value = JSON.parse(text) as C;
       if (typeof value?.tokens?.access_token !== "string" || typeof value.tokens.refresh_token !== "string" || !value.client?.client_id) throw fail();
+      // Only a file that passed every check stays in memory, and only when no file changed during the read (the key repair changes one).
+      if (stamp !== null && this.cache?.stamp !== stamp && this.version() === stamp) this.cache = { stamp, text };
       return value;
     } catch (error) {
       throw this.p.isReconnectError(error) ? error : fail();
     }
   }
 
+  private decrypt(fail: () => Error): string {
+    const key = this.key(false);
+    if (!key) throw fail();
+    // The one file-mode rule: a credentials file that others can read gives a warning. It is still used.
+    checkSecretFile(this.file, { kind: "upstream_credentials", onBad: "warn", logger: this.logger });
+    const box = JSON.parse(readFileSync(this.file, "utf8")) as { v: number; iv: string; tag: string; data: string };
+    if (box.v !== 1) throw fail();
+    const decipher = createDecipheriv("aes-256-gcm", key, Buffer.from(box.iv, "base64"));
+    decipher.setAAD(Buffer.from(this.p.aad));
+    decipher.setAuthTag(Buffer.from(box.tag, "base64"));
+    return Buffer.concat([decipher.update(Buffer.from(box.data, "base64")), decipher.final()]).toString("utf8");
+  }
+
   remove(): void {
     rmSync(this.file, { force: true });
     rmSync(this.keyFile, { force: true });
+    this.cache = null;
+    this.changed();
   }
 
   /** An access token with at least 60 s left. One refresh at a time. */

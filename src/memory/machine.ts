@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { closeSync, constants, fstatSync, linkSync, mkdirSync, openSync, readSync, unlinkSync, writeSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type Database from "better-sqlite3";
-import { wardenHome } from "../config.js";
+import { localPaths } from "../ports/paths.js";
 import { assertLiveDbAllowed, type LiveDbGuard } from "../live-db-guard.js";
 
 /**
@@ -12,7 +12,8 @@ import { assertLiveDbAllowed, type LiveDbGuard } from "../live-db-guard.js";
 export const MACHINE_ID_FILE = "memory-machine-id";
 const ID = /^m_[0-9a-f]{16}$/;
 
-export const machineIdPath = (home = wardenHome()) => join(home, MACHINE_ID_FILE);
+/** The default home is for the process edge only (the CLI). Library code passes `paths.memory.machineId`. */
+export const machineIdPath = (home = localPaths().home) => join(home, MACHINE_ID_FILE);
 
 /** The machine name without a DNS suffix: os.hostname() can give a network name (such as a Tailscale name) that changes. */
 export const machineName = (host: string) => host.split(".")[0] || host;

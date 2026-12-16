@@ -4,6 +4,8 @@ import { join } from "node:path";
 import { parse } from "yaml";
 import { z } from "zod";
 import type { TranscribeConfig } from "./extract/transcribe.js";
+import { localPaths, type Paths } from "./ports/paths.js";
+import { LocalSecretStore } from "./ports/secrets.js";
 
 /** a program or model file. No search in PATH, so only an absolute path or a path in the home folder. */
 const localPath = z.string().trim().min(1).max(1024).refine((path) => path.startsWith("/") || path.startsWith("~/"), { message: "Use an absolute path or a path that starts with ~/." });
@@ -202,8 +204,21 @@ export function transcribeConfig(config: Config): TranscribeConfig {
     language: t.language, threads: t.threads, timeoutMs: t.timeout_ms, maxSeconds: t.max_seconds, maxQueue: t.max_queue, sandbox: t.sandbox };
 }
 
+/**
+ * The functions below that take no Paths value are for the process edge only (src/cli.ts and the installer code).
+ * Each one resolves WARDEN_HOME through localPaths() at the call. Library code takes a Paths value from its context
+ * and does not call them.
+ */
+
+/** Edge only. Library code uses `paths.home`. */
 export function wardenHome(): string {
-  return process.env.WARDEN_HOME ?? join(homedir(), ".config", "warden");
+  return localPaths().home;
+}
+
+/** Edge only: the Paths of this process, with the database and socket paths that the config can move. */
+export function pathsFor(config: Config, env?: { WARDEN_HOME?: string | undefined }): Paths {
+  const socket = config.whatsapp.socket_path;
+  return localPaths({ env, db: config.db_path, readerSocket: socket ? expandHome(socket) : undefined });
 }
 
 /**
@@ -225,13 +240,15 @@ export function parseConfig(yamlText: string): Config {
   return result.data;
 }
 
-export function loadConfig(path = join(wardenHome(), "config.yaml")): Config {
+/** The default path is for the edge only. */
+export function loadConfig(path = localPaths().configFile): Config {
   if (!existsSync(path)) throw new Error(`Config not found: ${path}. Run "warden setup" first.`);
   return parseConfig(readFileSync(path, "utf8"));
 }
 
+/** Edge only. Library code uses `paths.db`. */
 export function dbPath(config: Config): string {
-  return config.db_path ?? join(wardenHome(), "warden.db");
+  return pathsFor(config).db;
 }
 
 /** Spec §4.1: the WhatsApp desktop database. Never copied, never written. */
@@ -244,32 +261,36 @@ export function whatsappDbPath(config: Config): string {
 }
 
 /** the reader program and its socket live under the Warden runtime home. */
+/** Edge only. Library code uses `paths.readerSocket`. */
 export function whatsappSocketPath(config: Config): string {
-  const configured = config.whatsapp.socket_path;
-  if (!configured) return join(wardenHome(), "run", "whatsapp.sock");
-  return configured.startsWith("~/") ? join(homedir(), configured.slice(2)) : configured;
+  return pathsFor(config).readerSocket;
 }
 
+/** Edge only. Library code uses `paths.readerBinary`. */
 export function readerPath(): string {
-  return join(wardenHome(), "bin", "warden-whatsapp-reader");
+  return localPaths().readerBinary;
 }
 
-
-export function loadEnv(home = wardenHome()): void {
-  const envPath = join(home, ".env");
-  if (existsSync(envPath)) process.loadEnvFile(envPath);
+/**
+ * Edge only. The secrets of <home>/.env as a SecretStore. It does not write process.env: one home's secrets stay
+ * out of the process globals. A value in the environment of the process still wins over the file, as before.
+ * The file is read at the first use of the returned store, not here.
+ */
+export function loadEnv(home = localPaths().home): LocalSecretStore {
+  return new LocalSecretStore({ envFile: join(home, ".env"), env: process.env });
 }
 
+/** Edge only. Library code uses `paths.googleDir`. */
 export function googleHome(): string {
-  return join(wardenHome(), "google");
+  return localPaths().googleDir;
 }
 
-/** the encrypted Notion credentials live here. */
+/** Edge only. The encrypted Notion credentials live here. Library code uses `paths.upstreamDir("notion")`. */
 export function notionHome(): string {
-  return join(wardenHome(), "notion");
+  return localPaths().upstreamDir("notion");
 }
 
-/** the encrypted Granola credentials live here, next to the Google tokens. */
+/** Edge only. The encrypted Granola credentials live here, next to the Google tokens. */
 export function granolaHome(): string {
-  return join(wardenHome(), "granola");
+  return localPaths().upstreamDir("granola");
 }

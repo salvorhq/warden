@@ -8,18 +8,18 @@ import { buildCatalog } from "./catalog.js";
 import { GoogleCalendarApi, type CalendarApi } from "./calendar/api.js";
 import { CalendarFlow } from "./calendar/flow.js";
 import { CalendarPolicy } from "./calendar/policy.js";
-import { googleHome, granolaHome, notionHome, readerPath, transcribeConfig, whatsappSocketPath, type Config } from "./config.js";
+import { pathsFor, transcribeConfig, type Config } from "./config.js";
 import { Warden } from "./core.js";
 import { GoogleDriveApi, type DriveApi } from "./drive/api.js";
 import { CALENDAR_WRITE_TOOLS, calendarAccess } from "./calendar/accounts.js";
 import { driveAccess } from "./drive/accounts.js";
 import { DriveFlow } from "./drive/flow.js";
 import { DrivePolicy } from "./drive/policy.js";
-import { textLimits } from "./extract/run.js";
-import { removeStaleJobs } from "./extract/transcribe.js";
+import { ExtractSlots, extractText, textLimits } from "./extract/run.js";
+import { removeStaleJobs, transcribe, TranscribeSlots } from "./extract/transcribe.js";
 import { FeedbackStore } from "./feedback.js";
 import { MemoryRecall } from "./memory/recall.js";
-import { googleClient } from "./google/oauth.js";
+import { googleClientFrom } from "./google/oauth.js";
 import { TokenStore } from "./google/tokens.js";
 import { EmailAccountStore, type EmailAccountRow } from "./messages/email/accounts.js";
 import type { GmailAdapter } from "./messages/email/adapter.js";
@@ -43,7 +43,7 @@ import { GranolaPolicy } from "./granola/policy.js";
 import { GranolaMcpSource, type GranolaSource } from "./granola/source.js";
 import { GRANOLA_ALLOWLIST } from "./granola/types.js";
 import type { SourceId } from "./mcp/instructions.js";
-import { fileStamp, ToolSet, type ToolSource } from "./mcp/tool-set.js";
+import { FileStamps, ToolSet, type ToolSource } from "./mcp/tool-set.js";
 import { NotionVault } from "./notion/credentials.js";
 import { NotionFlow } from "./notion/flow.js";
 import { NOTION_ALLOWLIST, NOTION_TOOLS } from "./notion/mapping.js";
@@ -53,6 +53,12 @@ import { notionIdOf, type NotionTool } from "./notion/types.js";
 import { OwnerQueue } from "./owner-queue.js";
 import { PendingStore } from "./pending.js";
 import { SqlitePolicy } from "./policy.js";
+import { clockFrom, type Clock } from "./ports/clock.js";
+import { LocalCredentialStore, type CredentialStore } from "./ports/credentials.js";
+import { localPorts } from "./ports/local.js";
+import type { Logger } from "./ports/logger.js";
+import type { Paths } from "./ports/paths.js";
+import type { SecretStore } from "./ports/secrets.js";
 import { RuleStore } from "./rules.js";
 import type { Resolver } from "./types.js";
 import { VaultSource } from "./vault.js";
@@ -115,6 +121,12 @@ export interface App {
   drive: DriveFlow;
   /** which upstreams accept a changed tool on their own. Read from config.yaml at each decision; never written here. */
   trust: TrustGate;
+  /** The paths of this context. They are fixed when the context opens. */
+  paths: Paths;
+  /** The connector credentials of this context: access tokens and a change event. No refresh token leaves it. */
+  credentials: CredentialStore;
+  /** The extractor and transcription slots of this context. Another context has its own. */
+  extract: { text: ExtractSlots; voice: TranscribeSlots };
   close(): void;
 }
 
@@ -150,9 +162,39 @@ export interface AppOptions {
   trustPublishers?: Partial<Record<TrustedUpstream, string>>;
   /** Tests point the start-up cleanup of old transcription folders at a temporary folder. Default: os.tmpdir(). */
   transcribeTmpRoot?: string;
+  /** The ports that the caller already has. buildApp makes a local port for each one that is absent. */
+  ports?: Partial<Pick<TenantPorts, "paths" | "secrets" | "logger">>;
 }
 
+/**
+ * What one Warden context needs from outside (refactor plan, section 3.5). The composition root passes these values.
+ * Nothing below this point reads WARDEN_HOME or process.env.
+ */
+export interface TenantPorts {
+  /** A loaded settings snapshot. A check of it is synchronous. */
+  config: Config;
+  /** The SQLite file of this owner. The ledger stays next to the core. */
+  db: Database.Database;
+  resolver: Resolver;
+  paths: Paths;
+  secrets: SecretStore;
+  clock: Clock;
+  logger: Logger;
+}
+
+/**
+ * The call that every test and the CLI use. It is a thin wrapper: it makes the local ports of this process and
+ * calls createTenantContext. The paths are resolved one time, here, so they stay fixed for the life of the context.
+ */
 export function buildApp(config: Config, db: Database.Database, resolver: Resolver, now?: () => Date, options: AppOptions = {}): App {
+  const local = localPorts({ paths: options.ports?.paths ?? pathsFor(config), logger: options.ports?.logger });
+  return createTenantContext({ config, db, resolver, paths: local.paths, secrets: options.ports?.secrets ?? local.secrets, clock: clockFrom(now), logger: local.logger }, options);
+}
+
+export function createTenantContext(ports: TenantPorts, options: AppOptions = {}): App {
+  const { config, db, resolver, paths, clock, logger } = ports;
+  // One clock for every store. `now` is a Date clock and `ms` is the same instant in milliseconds.
+  const { now, ms } = clock;
   const vault = new VaultSource(db);
   vault.seed(buildCatalog(config.subject.name));
   const agents = new AgentStore(db);
@@ -163,14 +205,14 @@ export function buildApp(config: Config, db: Database.Database, resolver: Resolv
   const pending = new PendingStore(db, now, audit);
   const transaction = <T>(run: () => T): T => db.transaction(run).immediate();
   const labels = new LabelStore(db);
-  const messageSource = options.messageSource ?? new WhatsAppSource(socketTransport(whatsappSocketPath(config)));
+  const messageSource = options.messageSource ?? new WhatsAppSource(socketTransport(paths.readerSocket));
   const messagePolicy = new MessagePolicy(rules, labels, config.thresholds.purpose_fit_min);
-  const clock = now ?? (() => new Date());
-  const attachmentStore = new AttachmentStore(db, clock, config.attachments.handle_ttl_minutes);
+  const attachmentStore = new AttachmentStore(db, now, config.attachments.handle_ttl_minutes);
   const whatsappMessages = new MessageFlow({ source: messageSource, resolver, policy: messagePolicy, pending, audit, config, now, transaction, attachments: attachmentStore });
-  const emailAccounts = new EmailAccountStore(db, now ? () => now().getTime() : Date.now);
-  const googleDir = options.googleHome ?? googleHome();
-  const tokens = new TokenStore(googleDir, () => googleClient(config));
+  const emailAccounts = new EmailAccountStore(db, ms);
+  const googleDir = options.googleHome ?? paths.googleDir;
+  // The token store keeps the system clock, as before this phase: a test clock must not change when a token counts as expired.
+  const tokens = new TokenStore(googleDir, () => googleClientFrom(config, ports.secrets)).useLogger(logger);
   const upstreamFor = (a: EmailAccountRow) => new UpstreamMcp({ url: config.email.google.gmail_mcp,
     allowlist: GMAIL_ALLOWLIST, bearer: () => tokens.fresh(a.id), refresh: () => tokens.invalidate(a.id) });
   const defaultChecks = { tokens, upstreamFor, labelsCount: async (_a: EmailAccountRow, token: string) => {
@@ -197,29 +239,34 @@ export function buildApp(config: Config, db: Database.Database, resolver: Resolv
     ownerAliases: () => config.email.owner_aliases, config: config.email });
   const emailPolicy = new EmailPolicy(rules, labels, config.thresholds.purpose_fit_min);
   const emailMessages = new EmailFlow({ source: emailSource, policy: emailPolicy, resolver, pending, audit, config, now, transaction, attachments: attachmentStore });
-  const attachments = new AttachmentService({ store: attachmentStore, audit, maxBytes: config.attachments.max_bytes, now: clock, transaction,
+  const extract = { text: new ExtractSlots(), voice: new TranscribeSlots() };
+  const attachments = new AttachmentService({ store: attachmentStore, audit, maxBytes: config.attachments.max_bytes, now, transaction,
     text: textLimits(config.attachments.text),
     transcribe: transcribeConfig(config),
+    // The slots belong to this context. They were module counters before.
+    extract: (type, bytes, limits, run) => extractText(type, bytes, limits, { ...run, slots: extract.text }),
+    transcriber: (type, bytes, settings, maxChars, run) => transcribe(type, bytes, settings, maxChars, { ...run, slots: extract.voice }),
     backends: { whatsapp: whatsappMessages.attachmentBackend, email: emailMessages.attachmentBackend } });
   // a crash or a kill can leave a job folder with audio behind. A running job is never older than the timeout.
   removeStaleJobs(options.transcribeTmpRoot ?? tmpdir(), config.attachments.transcribe.timeout_ms);
-  const granolaDir = options.granolaHome ?? granolaHome();
-  const granolaVault = new GranolaVault(granolaDir, now ? () => now().getTime() : Date.now, options.granolaFetch);
+  const granolaDir = options.granolaHome ?? paths.upstreamDir("granola");
+  const granolaVault = new GranolaVault(granolaDir, ms, options.granolaFetch).useLogger(logger);
   const granolaPolicy = new GranolaPolicy(rules);
   const granolaSource = options.granolaSource ?? new GranolaMcpSource({
     upstream: new UpstreamMcp({ url: config.granola.mcp_url, allowlist: GRANOLA_ALLOWLIST, textResult: true,
       bearer: () => granolaVault.fresh(), refresh: async () => granolaVault.invalidate() }),
-    vault: granolaVault, cacheMs: config.granola.cache_seconds * 1000, now: now ? () => now().getTime() : Date.now,
+    vault: granolaVault, cacheMs: config.granola.cache_seconds * 1000, now: ms,
     trusted: () => trust.trusted("granola"), publisher: trust.publisher("granola"), audit,
   });
   const granola = new GranolaFlow({ source: granolaSource, policy: granolaPolicy, pending, audit, config, now, transaction });
-  const notionDir = options.notionHome ?? notionHome();
-  const notionVault = new NotionVault(notionDir, now ? () => now().getTime() : Date.now, options.notionFetch);
+  const notionDir = options.notionHome ?? paths.upstreamDir("notion");
+  const notionVault = new NotionVault(notionDir, ms, options.notionFetch).useLogger(logger);
+  const credentials = new LocalCredentialStore({ google: tokens, notion: notionVault, granola: granolaVault, pollMs: options.toolSetPollMs });
   const notionPolicy = new NotionPolicy(rules);
   const notionMcp = options.notionSource ? null : new NotionMcpSource({
     upstream: new UpstreamMcp({ url: config.notion.mcp_url, allowlist: NOTION_ALLOWLIST, textResult: true, fetchImpl: options.notionFetch,
       bearer: () => notionVault.fresh(), refresh: async () => notionVault.invalidate() }),
-    vault: notionVault, cacheMs: config.notion.cache_seconds * 1000, now: now ? () => now().getTime() : Date.now,
+    vault: notionVault, cacheMs: config.notion.cache_seconds * 1000, now: ms,
     trusted: () => trust.trusted("notion"), publisher: trust.publisher("notion"), audit,
   });
   const notionSource: NotionSource = options.notionSource ?? notionMcp!;
@@ -233,8 +280,8 @@ export function buildApp(config: Config, db: Database.Database, resolver: Resolv
     const state = !options.notionSource && !credentials?.fingerprint ? "not_checked" : notionMcp?.blocked || review?.changed.length ? "blocked" : "ok";
     return { state, workspace: credentials?.workspace?.name ?? null, tools: notionSource.tools().size, hidden: review?.hidden ?? [], changed: review?.changed ?? [], reviewedAt: review?.at ?? null };
   };
-  const whatsappEnabled = options.whatsappEnabled ?? (() => options.messageSource !== undefined || existsSync(whatsappSocketPath(config)));
-  const whatsappSetUp = options.whatsappSetUp ?? (() => whatsappEnabled() || existsSync(readerPath()));
+  const whatsappEnabled = options.whatsappEnabled ?? (() => options.messageSource !== undefined || existsSync(paths.readerSocket));
+  const whatsappSetUp = options.whatsappSetUp ?? (() => whatsappEnabled() || existsSync(paths.readerBinary));
   const messages = new MessageRouter({ whatsapp: whatsappMessages, email: emailMessages,
     whatsappEnabled, emailEnabled: () => emailSource.available(), pending });
   const drivePolicy = new DrivePolicy(rules, config.thresholds.purpose_fit_min);
@@ -257,10 +304,12 @@ export function buildApp(config: Config, db: Database.Database, resolver: Resolv
   };
   // The 13 Notion tools share one folder. One read of the files serves all of them in one check.
   const notionFixtureOnly = options.notionSource !== undefined && options.notionHome === undefined;
+  // A file is read and hashed again only when its stat changed.
+  const stamps = new FileStamps();
   let notionMark: { at: number; stamp: string } | null = null;
   const notionStamp = () => {
     if (notionFixtureOnly) return `fixture:${[...notionSource.tools()].sort().join(",")}`;
-    if (!notionMark || Date.now() - notionMark.at > 20) notionMark = { at: Date.now(), stamp: fileStamp(notionDir, ["credentials.enc", "key"]) };
+    if (!notionMark || Date.now() - notionMark.at > 20) notionMark = { at: Date.now(), stamp: stamps.of(notionDir, ["credentials.enc", "key"]) };
     return notionMark.stamp;
   };
   // the Drive tools show while a Google account holds a Drive scope. The CLI changes the token files in another process.
@@ -268,11 +317,11 @@ export function buildApp(config: Config, db: Database.Database, resolver: Resolv
   const googleStamp = () => {
     let names: string[] = [];
     try { names = readdirSync(tokens.dir).filter((n) => n.endsWith(".json")).sort(); } catch { /* No folder yet. */ }
-    return `${fileStamp(tokens.dir, names)}#${JSON.stringify(emailAccounts.list().map((a) => [a.id, a.status]))}`;
+    return `${stamps.of(tokens.dir, names)}#${JSON.stringify(emailAccounts.list().map((a) => [a.id, a.status]))}`;
   };
   const toolSet = new ToolSet([{
     id: "granola", dir: granolaDir,
-    stamp: () => fixtureOnly ? "fixture" : fileStamp(granolaDir, ["credentials.enc", "key"]),
+    stamp: () => fixtureOnly ? "fixture" : stamps.of(granolaDir, ["credentials.enc", "key"]),
     available: () => fixtureOnly || granolaVault.load()?.fingerprint != null,
   }, ...(Object.keys(NOTION_TOOLS) as NotionTool[]).map((tool): ToolSource => ({
     id: `notion:${tool}`, dir: notionDir,
@@ -318,8 +367,8 @@ export function buildApp(config: Config, db: Database.Database, resolver: Resolv
     notionTools: () => notionSource.tools(),
     notionTargets: () => notionTargets(rules, notionSource),
     googleTokens: tokens, calendarPolicy, calendar, drivePolicy, drive,
-    trust,
-    close: () => { toolSet.close(); if (db.open) db.close(); },
+    trust, paths, credentials, extract,
+    close: () => { toolSet.close(); credentials.close(); if (db.open) db.close(); },
   };
 }
 

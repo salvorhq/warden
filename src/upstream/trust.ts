@@ -1,5 +1,6 @@
 import type { AuditEntry, AuditLog, ToolChange, TrustChange } from "../audit.js";
 import type { Config } from "../config.js";
+import { applyConfigPatch, type ConfigPatch } from "../ports/config.js";
 import { compareFingerprint, type Fingerprint } from "./mcp.js";
 
 export type TrustedUpstream = ToolChange["upstream"];
@@ -41,13 +42,19 @@ export type ToolChangeMode = "auto" | "strict" | "default";
  * A connector gets its own `trusted` key (auto or strict), or loses it (default) to follow tool_changes.auto_accept.
  * Returns the new config text. The caller validates and writes it.
  */
-export function setToolChangeMode(doc: { setIn(path: unknown[], value: unknown): void; deleteIn(path: unknown[]): boolean; toString(): string },
-  target: TrustedUpstream | "all", mode: ToolChangeMode): string {
+/** The settings change for one tool-change choice, as a patch for the ConfigProvider. "default" removes the connector's own key. */
+export function toolChangePatch(target: TrustedUpstream | "all", mode: ToolChangeMode): ConfigPatch {
   if (target === "all") {
     if (mode === "default") throw new Error("Choose auto or strict for all connectors.");
-    doc.setIn(["tool_changes", "auto_accept"], mode === "auto");
-  } else if (mode === "default") doc.deleteIn(TRUST_KEYS[target]);
-  else doc.setIn(TRUST_KEYS[target], mode === "auto");
+    return [{ op: "set", path: ["tool_changes", "auto_accept"], value: mode === "auto" }];
+  }
+  return mode === "default" ? [{ op: "delete", path: TRUST_KEYS[target] }] : [{ op: "set", path: TRUST_KEYS[target], value: mode === "auto" }];
+}
+
+/** The same change on a YAML document. The ConfigProvider is the writer. This form stays for callers that hold a document. */
+export function setToolChangeMode(doc: { setIn(path: unknown[], value: unknown): void; deleteIn(path: unknown[]): boolean; toString(): string },
+  target: TrustedUpstream | "all", mode: ToolChangeMode): string {
+  applyConfigPatch(doc, toolChangePatch(target, mode));
   return doc.toString();
 }
 

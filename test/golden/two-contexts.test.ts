@@ -15,8 +15,8 @@ import { FakeApprover, StubResolver, testConfig } from "../helpers.js";
  * temp home, must not share state. The hosted runtime is still one process per tenant. This test proves the ports,
  * not the hosted threat model.
  *
- * The tests marked it.fails fail today. Each names the process global that breaks it. Phase 2 removes these globals.
- * When one starts to pass, vitest reports it: change it.fails to it.
+ * Phase 2 removed the three process globals that this file named: wardenHome() at call time, loadEnv() that wrote
+ * process.env, and the module counters of the extractor. Each test below was an expected failure before Phase 2.
  */
 const saved = process.env.WARDEN_HOME;
 const cleanup: Array<() => void> = [];
@@ -76,11 +76,9 @@ describe("two contexts in one process", () => {
     expect(b.app.granolaStatus().state).toBe("not_connected");
   });
 
-  // Global: wardenHome() in src/config.ts reads process.env.WARDEN_HOME at each call (34 call sites).
-  // readerPath() uses it at call time, so context A looks in the home that was set last (the home of B).
-  // The same global breaks tokenPath() (src/token-files.ts), webTokenPath() and webSessionPaths() (src/web/auth.ts),
-  // dbPath() and whatsappSocketPath() (src/config.ts), and the memory key and machine id paths (src/memory/).
-  it.fails("a path that is read at call time stays in its own context (global: wardenHome() and process.env.WARDEN_HOME)", () => {
+  // Before Phase 2: wardenHome() in src/config.ts read process.env.WARDEN_HOME at each call, so context A looked in
+  // the home that was set last (the home of B). Now each context holds a Paths value from the time it opened.
+  it("a path that is read at call time stays in its own context", () => {
     const { a, b } = twoContexts();
     mkdirSync(join(a.home, "bin"), { recursive: true });
     writeFileSync(join(a.home, "bin", "warden-whatsapp-reader"), "fictional reader\n");
@@ -88,28 +86,35 @@ describe("two contexts in one process", () => {
     expect(a.app.whatsappSetUp()).toBe(true);
   });
 
-  // Global: loadEnv() in src/config.ts copies the .env file of one home into process.env. Every context in the
-  // process then reads the same values (the resolver key, the Google client id and secret in src/google/oauth.ts).
-  it.fails("the secrets of one home are not visible to the other context (global: loadEnv() writes process.env)", () => {
-    const { a } = twoContexts();
+  // Before Phase 2: loadEnv() in src/config.ts copied the .env file of one home into process.env. Now it returns a
+  // SecretStore for that home and writes no process global.
+  it("the secrets of one home are not visible to the other context", async () => {
+    const { a, b } = twoContexts();
     const name = "WARDEN_TWO_CONTEXT_FICTIONAL_VALUE";
     cleanup.push(() => { delete process.env[name]; });
-    writeFileSync(join(a.home, ".env"), `${name}=only-for-context-a\n`, { mode: 0o600 });
-    loadEnv(a.home);
+    writeFileSync(join(a.home, ".env"), `${name}=only-for-context-a\nGOOGLE_CLIENT_ID=fictional-id-of-a\n`, { mode: 0o600 });
+    const secretsOfA = loadEnv(a.home);
     // Context B has no .env file. A value that context B can read came from context A.
     expect(process.env[name]).toBeUndefined();
+    expect(process.env.GOOGLE_CLIENT_ID).toBeUndefined();
+    expect(await secretsOfA.get("GOOGLE_CLIENT_ID")).toBe("fictional-id-of-a");
+    expect(await loadEnv(b.home).get("GOOGLE_CLIENT_ID")).toBeUndefined();
   });
 
-  // Global: the module counters "running" and "waiting" in src/extract/run.ts (line 157). extractText takes no
-  // context, so two long jobs of one context fill the two extractor slots of the whole process.
-  // The same shape: "running" in src/extract/transcribe.ts (line 122).
-  it.fails("a busy extractor in one context does not make the other context busy (global: module counters in src/extract/run.ts)", async () => {
+  // Before Phase 2: the module counters "running" and "waiting" in src/extract/run.ts, and "running" in
+  // src/extract/transcribe.ts. Two long jobs of one context filled the two extractor slots of the whole process.
+  // Now each context has its own slots (app.extract), and its attachment service uses them.
+  it("a busy extractor in one context does not make the other context busy", async () => {
+    const { a, b } = twoContexts();
+    expect(a.app.extract.text).not.toBe(b.app.extract.text);
+    expect(a.app.extract.voice).not.toBe(b.app.extract.voice);
     const children: EventEmitter[] = [];
-    /** A worker that never ends until the test stops it. */
-    const hang = (() => {
+    const worker = (finish: boolean) => (() => {
+      const stdout = new EventEmitter();
       const child = Object.assign(new EventEmitter(), {
-        pid: undefined, exitCode: null as number | null, signalCode: null, stdout: new EventEmitter(),
-        stdin: { on: () => {}, end: () => {} },
+        pid: undefined, exitCode: null as number | null, signalCode: null, stdout,
+        // A worker that ends at once with a fictional text, or one that never ends until the test stops it.
+        stdin: { on: () => {}, end: () => { if (finish) setImmediate(() => { stdout.emit("data", Buffer.from(JSON.stringify({ ok: true, text: "fictional b", truncated: false }))); child.exitCode = 0; child.emit("close", 0); }); } },
         kill: () => { child.exitCode = 1; child.emit("close", 1); return true; },
       });
       children.push(child);
@@ -118,16 +123,22 @@ describe("two contexts in one process", () => {
     const limits = { ...TEXT_DEFAULTS, sandbox: false, maxQueue: 0, timeoutMs: 60_000 };
     const before = queueState();
     // Context A starts two long jobs.
-    const jobs = [extractText("text/plain", Buffer.from("fictional a1"), limits, { spawn: hang }), extractText("text/plain", Buffer.from("fictional a2"), limits, { spawn: hang })];
+    const jobs = [0, 1].map((n) => extractText("text/plain", Buffer.from(`fictional a${n}`), limits, { spawn: worker(false), slots: a.app.extract.text }));
     await new Promise((resolve) => setImmediate(resolve));
     try {
-      expect(queueState().running).toBe(before.running + 2);
+      expect(a.app.extract.text.state).toEqual({ running: 2, waiting: 0 });
+      // The jobs of a context do not count against the callers that have no context.
+      expect(queueState()).toEqual(before);
+      // Context A is full: its own third job is busy.
+      expect((await extractText("text/plain", Buffer.from("fictional a3"), limits, { spawn: worker(true), slots: a.app.extract.text })).status).toBe("busy");
       // Context B asks for one small file. It must not see "busy" because of context A.
-      const other = await extractText("text/plain", Buffer.from("fictional b"), limits, { spawn: hang });
-      expect(other.status).not.toBe("busy");
+      const other = await extractText("text/plain", Buffer.from("fictional b"), limits, { spawn: worker(true), slots: b.app.extract.text });
+      expect(other).toMatchObject({ status: "ok", text: "fictional b" });
+      expect(b.app.extract.text.state).toEqual({ running: 0, waiting: 0 });
     } finally {
       for (const child of children) (child as unknown as { kill(): boolean }).kill();
       await Promise.all(jobs);
     }
+    expect(a.app.extract.text.state).toEqual({ running: 0, waiting: 0 });
   });
 });

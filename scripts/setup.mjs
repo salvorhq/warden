@@ -144,8 +144,9 @@ async function main() {
     const name = values.name ?? await prompt("Owner name: ");
     initHome({ name, aliases: values.alias, noTailscale: values["no-tailscale"], port: values.port }, { out: console.log, err: console.error });
   }
-  loadEnv(home);
-  if (!process.env.OPENROUTER_API_KEY) {
+  // loadEnv does not write process.env. The key comes from the environment of this process, or from .env.
+  const savedKey = loadEnv(home).peek("OPENROUTER_API_KEY");
+  if (!savedKey) {
     const key = values["api-key-file"] ? readFileSync(resolve(values["api-key-file"]), "utf8").trim() : await prompt("OpenRouter API key (hidden): ", true);
     if (!key || /[\r\n]/.test(key)) throw new Error("The API key must be one non-empty line.");
     const existing = existsSync(paths.env(home)) ? readFileSync(paths.env(home), "utf8") : "";
@@ -154,7 +155,7 @@ async function main() {
     const existing = existsSync(paths.env(home)) ? readFileSync(paths.env(home), "utf8") : "";
     if (!parseEnv(existing).OPENROUTER_API_KEY) {
       const rest = existing.split("\n").filter(line => !/^\s*(export\s+)?OPENROUTER_API_KEY\s*=/.test(line)).join("\n");
-      privateWrite(paths.env(home), rest + `\nOPENROUTER_API_KEY=${JSON.stringify(process.env.OPENROUTER_API_KEY)}\n`);
+      privateWrite(paths.env(home), rest + `\nOPENROUTER_API_KEY=${JSON.stringify(savedKey)}\n`);
     }
   }
   chmodSync(paths.env(home), 0o600);

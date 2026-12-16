@@ -1,11 +1,8 @@
 import { randomBytes } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
-import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { parseDocument } from "yaml";
-import { parseConfig } from "../config.js";
-import { privateWrite } from "../token-files.js";
+import { LocalConfigProvider, type ConfigProvider } from "../ports/config.js";
 import type { TLSSocket } from "node:tls";
 import type { App } from "../app.js";
 import type { AuditEntry } from "../audit.js";
@@ -13,7 +10,7 @@ import { isTailnetIPv4 } from "../http.js";
 import { WhatsAppSource } from "../messages/whatsapp.js";
 import { RuleConflictError } from "../rules.js";
 import {
-  cookie, LOGIN_COOKIE, LoginLimiter, parseCookies, readWebToken, sameSecret, SESSION_COOKIE, SESSION_MS, SessionStore, webSessionPaths, webTokenPath,
+  cookie, LOGIN_COOKIE, LoginLimiter, parseCookies, readWebToken, sameSecret, SESSION_COOKIE, SESSION_MS, SessionStore, webSessionPaths,
   type Session,
 } from "./auth.js";
 import { staticFiles } from "./assets.js";
@@ -26,7 +23,7 @@ import { MemoryDedup } from "../memory/dedup.js";
 import { MemoryStore } from "../memory/store.js";
 import { memoryItemPage, memoryPage } from "./memory-pages.js";
 import { overviewPage } from "./overview.js";
-import { isToolChangeMode, isToolChangeTarget, recentAutoAccepts, setToolChangeMode } from "../upstream/trust.js";
+import { isToolChangeMode, isToolChangeTarget, recentAutoAccepts, toolChangePatch } from "../upstream/trust.js";
 import { AUDIT_KINDS, auditEntryPage, auditKind, auditPage, editRulePage, loginPage, rulesPage, connectionsPage, connectors, isConnectorId, attentionFacts, type AuditKind, type AuditView, type ConnectionsView } from "./pages.js";
 import { waitLookup } from "./activity.js";
 import { RuleChanges, RuleInputError } from "./rule-changes.js";
@@ -112,6 +109,8 @@ export interface WebOptions {
   publicOrigins?: string[];
   port?: number;
   tokenPath?: string;
+  /** The settings reader and writer. Default: config.yaml next to the web token. */
+  config?: ConfigProvider;
   now?: () => number;
 }
 
@@ -119,7 +118,7 @@ export async function startWeb(app: App, opts: WebOptions): Promise<{ urls: stri
   validateWebHosts(opts.hosts);
   const hostNames = validateWebHostNames(opts.hostNames ?? []);
   const httpsHosts = new Set(validatePublicOrigins(opts.publicOrigins ?? []));
-  const tokenPath = opts.tokenPath ?? webTokenPath();
+  const tokenPath = opts.tokenPath ?? app.paths.web.token;
   readWebToken(tokenPath);
   const assets = staticFiles();
   const now = opts.now ?? Date.now;
@@ -213,11 +212,11 @@ export async function startWeb(app: App, opts: WebOptions): Promise<{ urls: stri
   }
 
   // config.yaml sits next to the web token in WARDEN_HOME.
-  const configFile = () => join(dirname(tokenPath), "config.yaml");
+  const settings: ConfigProvider = opts.config ?? new LocalConfigProvider(join(dirname(tokenPath), "config.yaml"));
   /** The tool change settings as written in config.yaml: the default and each connector's own key, if any. */
-  function toolChangeModes(): NonNullable<ConnectionsView["trust"]>["modes"] {
+  async function toolChangeModes(): Promise<NonNullable<ConnectionsView["trust"]>["modes"]> {
     try {
-      const c = parseConfig(readFileSync(configFile(), "utf8"));
+      const c = (await settings.load()).config;
       return { auto: c.tool_changes.auto_accept, granola: c.granola.trusted, notion: c.notion.trusted, gmail: c.email.google.trusted };
     } catch { return undefined; }
   }
@@ -230,7 +229,7 @@ export async function startWeb(app: App, opts: WebOptions): Promise<{ urls: stri
       : (await source.available()) ? { ok: true as const, chats: (await source.listChats({ includeArchived: true })).length, textMessages: 0, lastMessageAt: null }
         : { ok: false as const, cause: "not_configured" as const, detail: "No WhatsApp source." };
     return { whatsapp, accounts: app.emailAccounts.list(), notion: app.notionStatus(), granola: app.granolaStatus(), calendar: calendarAccess(app.emailAccounts, app.googleTokens), drive: driveAccess(app.emailAccounts, app.googleTokens), agents: app.agents.list(),
-      trust: { ...app.trust.state(), accepted: recentAutoAccepts(app.audit, 20), modes: toolChangeModes() } };
+      trust: { ...app.trust.state(), accepted: recentAutoAccepts(app.audit, 20), modes: await toolChangeModes() } };
   }
 
   // what each "pending" entry's request is now. Read only: the pages never apply expiry or write to the audit log.
@@ -347,9 +346,8 @@ export async function startWeb(app: App, opts: WebOptions): Promise<{ urls: stri
       if (!isToolChangeTarget(target) || !isToolChangeMode(mode)) return send(res, 400, "Choose a connector and a setting.", "text/plain; charset=utf-8");
       app.trust.state();
       try {
-        const next = setToolChangeMode(parseDocument(readFileSync(configFile(), "utf8")), target, mode);
-        parseConfig(next);
-        privateWrite(configFile(), next);
+        // The one settings writer. It validates the result before it replaces config.yaml.
+        await settings.update(null, toolChangePatch(target, mode), "web");
       } catch {
         return send(res, 400, "The setting could not be saved. Check config.yaml on the server.", "text/plain; charset=utf-8");
       }

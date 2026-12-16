@@ -1,12 +1,17 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
-import { existsSync, readFileSync, rmSync, statSync } from "node:fs";
+import { existsSync, readFileSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { wardenHome } from "../config.js";
+import { localPaths } from "../ports/paths.js";
+import { checkSecretFile } from "../ports/secret-files.js";
 import { privateWrite } from "../token-files.js";
 
-/** the owner access token for the web app. Mode 0600 in the Warden home. */
+/**
+ * the owner access token for the web app. Mode 0600 in the Warden home.
+ * Edge only (the CLI): it resolves WARDEN_HOME at the call. Library code uses `paths.web.token`.
+ * The same holds for each default path below.
+ */
 export function webTokenPath(): string {
-  return join(wardenHome(), "web-token");
+  return localPaths().web.token;
 }
 
 /** Read the token. Create it on first use. Refuse a file with loose permissions. */
@@ -19,7 +24,7 @@ export function ensureWebToken(path = webTokenPath()): { token: string; created:
 }
 
 export function readWebToken(path = webTokenPath()): string {
-  if ((statSync(path).mode & 0o777) !== 0o600) throw new Error(`The web token file must use mode 0600: ${path}`);
+  checkSecretFile(path, { kind: "web_token", onBad: "refuse", message: `The web token file must use mode 0600: ${path}` });
   const token = readFileSync(path, "utf8").trim();
   if (token.length < 32) throw new Error(`The web token file is invalid: ${path}`);
   return token;
@@ -52,14 +57,14 @@ export const SESSION_COOKIE = "warden_session";
 export const LOGIN_COOKIE = "warden_login";
 
 /** the session key and the session records live next to the web token, mode 0600. */
-export function webSessionPaths(dir = wardenHome()): { key: string; sessions: string } {
+export function webSessionPaths(dir = localPaths().home): { key: string; sessions: string } {
   return { key: join(dir, "web-session-key"), sessions: join(dir, "web-sessions.json") };
 }
 
 /** Read the session key. Create it on first use. Refuse a loose or invalid file: never replace it silently. */
 export function ensureSessionKey(path = webSessionPaths().key): Buffer {
   if (!existsSync(path)) privateWrite(path, randomBytes(32).toString("base64url") + "\n");
-  if ((statSync(path).mode & 0o777) !== 0o600) throw new Error(`The web session key file must use mode 0600: ${path}`);
+  checkSecretFile(path, { kind: "web_session_key", onBad: "refuse", message: `The web session key file must use mode 0600: ${path}` });
   const text = readFileSync(path, "utf8").trim();
   const key = Buffer.from(text, "base64url");
   if (key.length !== 32 || key.toString("base64url") !== text) throw new Error(`The web session key file is invalid: ${path}`);
@@ -159,7 +164,7 @@ export class SessionStore {
   private load(): void {
     const path = this.sessionsPath;
     if (!existsSync(path)) return;
-    if ((statSync(path).mode & 0o777) !== 0o600) throw new Error(`The web sessions file must use mode 0600: ${path}`);
+    checkSecretFile(path, { kind: "web_sessions", onBad: "refuse", message: `The web sessions file must use mode 0600: ${path}` });
     const loaded = this.parse(readFileSync(path, "utf8"));
     if (!loaded) {
       console.warn("[warden-web] The web sessions file failed its check. No session is kept; log in again.");

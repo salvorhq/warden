@@ -18,7 +18,7 @@ import { paths } from "../setup/paths.js";
  */
 async function googleSignIn(io: IO, config: Config, accounts: App["emailAccounts"],
   o: { accountId: string; address: string; path: "mcp" | "api"; paste: boolean; reconsent: boolean }): Promise<{ client: GoogleClient; set: TokenSet }> {
-  const client = googleClient(config);
+  const client = googleClient(config, loadEnv());
   const loopback = loopbackCallbackUrl(config.email.paste_port);
   // The tailnet route is the default when it is set up and Google lists it. Otherwise the loopback address with its own listener.
   let redirectUri = loopback;
@@ -118,7 +118,7 @@ export const google: Command = async (sub, rest, { io, openManaged }) => {
     for (const line of r.lines) (r.status === "ok" ? io.out : io.err)(line);
     return r.status === "ok" ? 0 : 1;
   };
-  const tokens = new TokenStore(paths.googleDir(), () => googleClient(config));
+  const tokens = new TokenStore(paths.googleDir(), () => googleClient(config, loadEnv()));
   const scopeReport = (id: string, scope: string) => {
     // One line of the scopes that the account has, then one line for each connector that is off or partly off.
     const calendar = calendarAccessOf(scope);
@@ -140,7 +140,7 @@ export const google: Command = async (sub, rest, { io, openManaged }) => {
     const callback = tailnetCallbackUrl(host);
     const paste = loopbackCallbackUrl(config.email.paste_port);
     let credentials = true;
-    try { googleClient(config); io.out("Google client: found in .env."); } catch (e) { credentials = false; io.err((e as Error).message); }
+    try { googleClient(config, loadEnv()); io.out("Google client: found in .env."); } catch (e) { credentials = false; io.err((e as Error).message); }
     io.out(`Register these two redirect URIs on the Google "Web application" client:\n  ${callback}\n  ${paste}`);
     io.out("In Google Cloud Console: APIs & Services, then Credentials, then your OAuth client, then Authorized redirect URIs.");
     io.out("Until the first one is registered, sign-in uses the second one, with a listener on this Mac.");
@@ -244,7 +244,7 @@ export const google: Command = async (sub, rest, { io, openManaged }) => {
     const id = rest[0];
     if (rest.length !== 1 || !id || !accounts.get(id)) throw new Error("Usage: warden google disconnect <id>");
     const set = tokens.load(id);
-    if (set) await revokeToken(googleClient(config), set.refresh_token);
+    if (set) await revokeToken(googleClient(config, loadEnv()), set.refresh_token);
     tokens.remove(id);
     accounts.remove(id);
     io.out(`Disconnected "${id}". Google access is revoked.`);

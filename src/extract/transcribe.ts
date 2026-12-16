@@ -118,44 +118,57 @@ export function removeStaleJobs(root: string, maxAgeMs: number, now = Date.now()
   return removed;
 }
 
-/** At most one transcription runs at a time. Others wait, up to config.maxQueue. */
-let running = false;
-const waiting: Array<() => void> = [];
-
 /**
- * A release function, "busy" when the queue is full, "aborted" when the signal fires first, or "timeout" when the
- * deadline passes first. An aborted or timed-out job leaves the queue.
+ * The transcription slot of one context. At most one transcription runs at a time. Others wait, up to config.maxQueue.
+ * Each Warden context has its own slot.
  */
-function slot(maxQueue: number, signal: AbortSignal | undefined, deadline: number): Promise<(() => void) | "busy" | "aborted" | "timeout"> {
-  if (signal?.aborted) return Promise.resolve("aborted");
-  const take = (): () => void => {
-    running = true;
-    let done = false;
-    return () => { if (done) return; done = true; running = false; waiting.shift()?.(); };
-  };
-  if (!running) return Promise.resolve(take());
-  if (waiting.length >= maxQueue) return Promise.resolve("busy");
-  return new Promise((resolve) => {
-    const leave = (outcome: "aborted" | "timeout"): void => {
-      const at = waiting.indexOf(start);
-      if (at >= 0) waiting.splice(at, 1);
-      clearTimeout(timer);
-      signal?.removeEventListener("abort", abort);
-      resolve(outcome);
+export class TranscribeSlots {
+  private running = false;
+  private readonly waiting: Array<() => void> = [];
+
+  /**
+   * A release function, "busy" when the queue is full, "aborted" when the signal fires first, or "timeout" when the
+   * deadline passes first. An aborted or timed-out job leaves the queue.
+   */
+  take(maxQueue: number, signal: AbortSignal | undefined, deadline: number): Promise<(() => void) | "busy" | "aborted" | "timeout"> {
+    if (signal?.aborted) return Promise.resolve("aborted");
+    const take = (): () => void => {
+      this.running = true;
+      let done = false;
+      return () => { if (done) return; done = true; this.running = false; this.waiting.shift()?.(); };
     };
-    const abort = (): void => leave("aborted");
-    const start = (): void => { clearTimeout(timer); signal?.removeEventListener("abort", abort); resolve(take()); };
-    const timer = setTimeout(() => leave("timeout"), Math.max(deadline - Date.now(), 0));
-    waiting.push(start);
-    signal?.addEventListener("abort", abort, { once: true });
-  });
+    if (!this.running) return Promise.resolve(take());
+    if (this.waiting.length >= maxQueue) return Promise.resolve("busy");
+    return new Promise((resolve) => {
+      const leave = (outcome: "aborted" | "timeout"): void => {
+        const at = this.waiting.indexOf(start);
+        if (at >= 0) this.waiting.splice(at, 1);
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", abort);
+        resolve(outcome);
+      };
+      const abort = (): void => leave("aborted");
+      const start = (): void => { clearTimeout(timer); signal?.removeEventListener("abort", abort); resolve(take()); };
+      const timer = setTimeout(() => leave("timeout"), Math.max(deadline - Date.now(), 0));
+      this.waiting.push(start);
+      signal?.addEventListener("abort", abort, { once: true });
+    });
+  }
+
+  /** Whether a transcription runs, and the number of waiting jobs. */
+  get state(): { running: boolean; waiting: number } { return { running: this.running, waiting: this.waiting.length }; }
 }
 
-/** Tests only: whether a transcription runs, and the number of waiting jobs. */
-export const transcribeQueue = (): { running: boolean; waiting: number } => ({ running, waiting: waiting.length });
+/** The slot of a caller that has no context: a test or a script that calls transcribe directly. A Warden context passes its own. */
+const standaloneSlots = new TranscribeSlots();
+
+/** Tests only: whether a transcription of the callers without a context runs, and the number of waiting jobs. */
+export const transcribeQueue = (): { running: boolean; waiting: number } => standaloneSlots.state;
 
 export interface TranscribeOptions {
   signal?: AbortSignal;
+  /** The slot of the context. Default: the slot of the callers without a context. */
+  slots?: TranscribeSlots;
   /** Tests only. */
   spawn?: (command: string, args: string[], options: SpawnOptions) => ChildProcess;
   sandboxExec?: string;
@@ -177,7 +190,7 @@ export async function transcribe(type: string, bytes: Buffer, config: Transcribe
   // Fail closed: without the sandbox, no program starts. The owner can turn the sandbox off on purpose.
   const sandboxExec = options.sandboxExec ?? SANDBOX_EXEC;
   if (config.sandbox && !existsSync(sandboxExec)) return result("failed");
-  const release = await slot(config.maxQueue, options.signal, deadline);
+  const release = await (options.slots ?? standaloneSlots).take(config.maxQueue, options.signal, deadline);
   if (release === "busy" || release === "timeout") return result(release);
   if (release === "aborted") return result("failed");
   try {

@@ -1,8 +1,7 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
-
-/** web/assets/ in the repo. The same path works from src/web/ (tsx) and dist/web/ (tsc). */
-const DIR = new URL("../../web/assets/", import.meta.url);
+import { join } from "node:path";
+import { packagePaths } from "../ports/paths.js";
 
 /** The only files under /static/. A name outside this list is a 404, so no path reaches the disk. */
 const TYPES: Record<string, string> = {
@@ -38,13 +37,15 @@ const hash = (body: Buffer) => createHash("sha256").update(body).digest("base64u
 /** Reads the files once, on first use. app.css names other files as /static/<name>; each gets its ?v= version. */
 export function staticFiles(): Map<string, StaticFile> {
   if (files) return files;
+  // web/assets/ in the package. The Paths port finds it from src/ (tsx) and from dist/ (tsc).
+  const dir = packagePaths().webAssetsDir;
   const loaded = new Map<string, StaticFile>();
   for (const [name, type] of Object.entries(TYPES)) {
     if (name === "app.css") continue;
-    const body = readFileSync(new URL(name, DIR));
+    const body = readFileSync(join(dir, name));
     loaded.set(name, { body, type, version: hash(body) });
   }
-  const css = Buffer.from(readFileSync(new URL("app.css", DIR), "utf8").replace(/\/static\/([a-z0-9.-]+)/g, (_, name: string) => {
+  const css = Buffer.from(readFileSync(join(dir, "app.css"), "utf8").replace(/\/static\/([a-z0-9.-]+)/g, (_, name: string) => {
     const file = loaded.get(name);
     if (!file) throw new Error(`app.css names an unknown static file: ${name}`);
     return `/static/${name}?v=${file.version}`;

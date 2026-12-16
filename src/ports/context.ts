@@ -3,7 +3,8 @@
  * This is the one door for a data command of the CLI: it opens the local Warden and returns the admin
  * commands. Until Phase 5, AdminApi is a thin facade over the stores that buildApp makes today.
  *
- * Phase 0 adds this file only. No call site uses it yet.
+ * Phase 0 added this file. Phase 2 makes it resolve WARDEN_HOME one time and pass the Paths value into the context.
+ * No call site uses it yet: the CLI moves in Phase 6.
  */
 import type { AgentStore } from "../agents.js";
 import type { App } from "../app.js";
@@ -61,16 +62,18 @@ export interface WardenContext {
  * The imports are dynamic, so a caller that only needs the types pays no load cost.
  */
 export async function openContext(): Promise<WardenContext> {
-  const [{ loadConfig, dbPath, whatsappSocketPath }, { openDb }, { buildApp }, { trustOf }, { ResolverUnavailableError }, webAuth] = await Promise.all([
+  const [{ loadConfig, pathsFor }, { openDb }, { buildApp }, { trustOf }, { ResolverUnavailableError }, webAuth] = await Promise.all([
     import("../config.js"), import("../db.js"), import("../app.js"), import("../upstream/trust.js"), import("../types.js"), import("../web/auth.js"),
   ]);
-  const config: Config = loadConfig();
-  const paths = localPaths({ db: dbPath(config), readerSocket: whatsappSocketPath(config) });
+  // The edge: WARDEN_HOME is read one time, here. Every later read uses this Paths value.
+  const home = localPaths();
+  const config: Config = loadConfig(home.configFile);
+  const paths = pathsFor(config, { WARDEN_HOME: home.home });
   const offline: Resolver = {
     async score() { throw new ResolverUnavailableError("offline"); },
     async checkPurpose() { throw new ResolverUnavailableError("offline"); },
   };
-  const app = buildApp(config, openDb(paths.db), offline, undefined, { readTrust: () => trustOf(loadConfig()) });
+  const app = buildApp(config, openDb(paths.db), offline, undefined, { readTrust: () => trustOf(loadConfig(paths.configFile)), ports: { paths } });
   let closed = false;
   return {
     paths,

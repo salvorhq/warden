@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { createCipheriv, createDecipheriv, createHmac, randomBytes } from "node:crypto";
 import { closeSync, constants, existsSync, fstatSync, fsyncSync, linkSync, mkdirSync, openSync, readSync, unlinkSync, writeSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { wardenHome } from "../config.js";
+import { localPaths } from "../ports/paths.js";
 import { assertLiveDbAllowed, type LiveDbGuard } from "../live-db-guard.js";
 
 /**
@@ -12,7 +12,8 @@ import { assertLiveDbAllowed, type LiveDbGuard } from "../live-db-guard.js";
 export const MEMORY_HMAC_KEY_FILE = "memory-hmac.key";
 const KEY_BYTES = 32;
 
-export const memoryHmacKeyPath = (home = wardenHome()) => join(home, MEMORY_HMAC_KEY_FILE);
+/** The default home is for the process edge only (the CLI). Library code passes `paths.memory.hmacKey`. */
+export const memoryHmacKeyPath = (home = localPaths().home) => join(home, MEMORY_HMAC_KEY_FILE);
 
 export const contentHmac = (key: Buffer, text: string) => createHmac("sha256", key).update(text, "utf8").digest("hex");
 

@@ -1,5 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import type { Config } from "../config.js";
+import type { SecretStore } from "../ports/secrets.js";
 
 export const GMAIL_READONLY = "https://www.googleapis.com/auth/gmail.readonly";
 /** Google Calendar. Optional, so an old Gmail-only token stays valid. */
@@ -173,11 +174,19 @@ export async function refreshAccess(c: GoogleClient, refreshToken: string, now: 
   }
 }
 
-export function googleClient(config: Config): GoogleClient {
-  const clientId = process.env.GOOGLE_CLIENT_ID;
-  const clientSecret = process.env.GOOGLE_CLIENT_SECRET;
+function clientOf(config: Config, clientId: string | undefined, clientSecret: string | undefined): GoogleClient {
   if (!clientId || !clientSecret) throw new Error("GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET are missing from ~/.config/warden/.env. Run warden google setup.");
   return { clientId, clientSecret, authUrl: config.email.google.auth_url, tokenUrl: config.email.google.token_url, revokeUrl: config.email.google.revoke_url };
+}
+
+/** The synchronous form, for the local process edge (the CLI): `secrets` is the store that loadEnv() returns. */
+export function googleClient(config: Config, secrets: { peek(name: "GOOGLE_CLIENT_ID" | "GOOGLE_CLIENT_SECRET"): string | undefined }): GoogleClient {
+  return clientOf(config, secrets.peek("GOOGLE_CLIENT_ID"), secrets.peek("GOOGLE_CLIENT_SECRET"));
+}
+
+/** The Google client id and secret come from the SecretStore of the context, not from process.env. */
+export async function googleClientFrom(config: Config, secrets: SecretStore): Promise<GoogleClient> {
+  return clientOf(config, await secrets.get("GOOGLE_CLIENT_ID"), await secrets.get("GOOGLE_CLIENT_SECRET"));
 }
 
 export async function fetchProfileAddress(gmailApi: string, accessToken: string, fetchImpl: typeof fetch = fetch): Promise<string> {

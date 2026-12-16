@@ -570,14 +570,17 @@ describe("the approval page", () => {
 
   it("escapes the text of a request", async () => {
     const world = await openWorld("vault");
-    const ctx = contextFor(world, new FakeApprover("none"), "owner");
-    const first = await world.app.warden.ask(ctx, { question: "<script>alert(1)</script> date of birth?", purpose: "<img src=x onerror=alert(2)> review" }) as unknown as { pending?: { request_id: string } };
+    const { requestId } = await waiting(world);
+    // The text of a request comes from the agent. A hostile agent can send markup.
+    world.app.db.prepare("UPDATE pending_requests SET question = ?, purpose = ? WHERE id = ?").run("<script>alert(1)</script> date of birth?", "<img src=x onerror=alert(2)> review", requestId);
+    world.app.db.prepare("UPDATE pending_items SET description = ?, reason = ? WHERE request_id = ?").run("<b>bold</b>", "<i>why</i>", requestId);
     await serve(world.app);
     const s = await login();
-    const id = first.pending?.request_id;
-    const html = (await send("GET", "/approvals", { cookie: s.cookie })).body + (id ? (await send("GET", `/approvals/${id}`, { cookie: s.cookie })).body : "");
-    expect(html).not.toContain("<script>alert(1)");
-    expect(html).not.toContain("<img src=x");
+    const detail = await send("GET", `/approvals/${requestId}`, { cookie: s.cookie });
+    expect(detail.status).toBe(200);
+    const html = (await send("GET", "/approvals", { cookie: s.cookie })).body + detail.body;
+    expect(html).toContain("&#60;script&#62;alert(1)");
+    for (const raw of ["<script>alert(1)", "<img src=x", "<b>bold</b>", "<i>why</i>"]) expect(html).not.toContain(raw);
   });
 });
 

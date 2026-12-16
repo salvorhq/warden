@@ -3,7 +3,7 @@
  * TCP: only 127.0.0.1 and Tailscale IPv4 addresses. Never a wildcard address.
  * Unix socket: off unless a path is configured. The socket file has mode 0600.
  */
-import { chmodSync, lstatSync, mkdirSync, rmSync } from "node:fs";
+import { chmodSync, lstatSync, mkdirSync, rmSync, statSync } from "node:fs";
 import type { Server } from "node:http";
 import { connect, isIPv4 } from "node:net";
 import { dirname, isAbsolute } from "node:path";
@@ -30,23 +30,41 @@ export function validateSocketPath(path: string): void {
   if (Buffer.byteLength(path) > MAX_SOCKET_PATH) throw new Error(`The socket path is too long (more than ${MAX_SOCKET_PATH} bytes).`);
 }
 
-/** true when a process accepts connections on the socket file. */
+/**
+ * true when the socket file can belong to a running process. Only "connection refused" proves that no process serves
+ * it. Every other answer (a connection, a timeout, a permission error) counts as in use, so the file is not removed.
+ */
 function socketInUse(path: string): Promise<boolean> {
   return new Promise((resolve) => {
     const probe = connect(path);
-    probe.once("connect", () => { probe.destroy(); resolve(true); });
-    probe.once("error", () => resolve(false));
+    const timer = setTimeout(() => { probe.destroy(); resolve(true); }, 2000);
+    probe.once("connect", () => { clearTimeout(timer); probe.destroy(); resolve(true); });
+    probe.once("error", (error: NodeJS.ErrnoException) => { clearTimeout(timer); resolve(error.code !== "ECONNREFUSED"); });
   });
 }
 
 /**
+ * The folder of the socket must belong to this user, and no other user can write in it. In a folder that another user
+ * can write, that user can put a socket of their own in place of this one, and then receive the tokens of the clients.
+ */
+function checkSocketFolder(folder: string): void {
+  const stat = statSync(folder);
+  if (!stat.isDirectory()) throw new Error(`The socket folder ${folder} is not a folder.`);
+  const uid = process.getuid?.();
+  if (uid !== undefined && stat.uid !== uid) throw new Error(`The socket folder ${folder} belongs to another user.`);
+  if ((stat.mode & 0o022) !== 0) throw new Error(`The socket folder ${folder} is open to other users. Use a folder with mode 0700.`);
+}
+
+/**
  * Listen on a Unix socket. A stale socket file of a stopped process is replaced. A file that is not a socket, or a
- * socket that another process serves, is refused. The folder is made with mode 0700 when it is absent.
+ * socket that another process serves, is refused. The folder is made with mode 0700 when it is absent. A folder that
+ * exists must belong to this user and must not be open for writes of other users.
  * The returned function removes the socket file. Call it after the server closes.
  */
 export async function listenUnix(server: Server, path: string): Promise<() => void> {
   validateSocketPath(path);
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  checkSocketFolder(dirname(path));
   let existing;
   try { existing = lstatSync(path); } catch { existing = undefined; }
   if (existing) {

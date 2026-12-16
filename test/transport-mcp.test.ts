@@ -1,5 +1,5 @@
 import { request, type IncomingHttpHeaders } from "node:http";
-import { existsSync, lstatSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -234,6 +234,27 @@ describe("session limits", () => {
     expect(r.closed).toEqual([["a1", "total_limit"], ["b1", "total_limit"]]);
   });
 
+  it("at the total limit, a busy agent closes its own sessions and never the session of another agent", () => {
+    const r = registry({ maxSessions: 5, maxPerAgent: 5, idleMs: 1000 });
+    // b1 is the session that was idle the longest. It can wait inside a long tool call.
+    r.add("b1", "b");
+    for (let n = 1; n <= 30; n++) r.add(`a${n}`, "a");
+    expect(r.sessions.size).toBe(5);
+    expect(r.sessions.get("b1")).toBeDefined();
+    expect(r.closed.every(([id, reason]) => id.startsWith("a") && reason === "total_limit")).toBe(true);
+    expect(r.closed).toHaveLength(26);
+    // A new agent still gets a session: the agent with the most sessions gives one up.
+    r.add("c1", "c");
+    expect(r.sessions.get("c1")).toBeDefined();
+    expect(r.sessions.get("b1")).toBeDefined();
+    expect(r.sessions.countFor("a")).toBe(3);
+  });
+
+  it("the config refuses a limit for one agent that is above the total limit", () => {
+    expect(() => testConfig("mcp: { max_sessions: 100 }")).toThrow("max_sessions_per_agent cannot be above");
+    expect(testConfig("mcp: { max_sessions: 100, max_sessions_per_agent: 100 }").mcp.max_sessions).toBe(100);
+  });
+
   it("the sweep closes only a session that was idle for longer than the limit", () => {
     const r = registry({ maxSessions: 10, maxPerAgent: 10, idleMs: 1000 });
     r.add("old", "a");
@@ -306,6 +327,17 @@ describe("tool schemas", () => {
 
 describe("the Unix socket mode", () => {
   const socketPath = () => join(process.env.WARDEN_HOME!, `mcp-${Math.random().toString(36).slice(2, 8)}.sock`);
+
+  it("refuses a socket in a folder that other users can write", async () => {
+    // A short name: a socket path has a limit of 100 bytes.
+    const folder = join(process.env.WARDEN_HOME!, `o-${Math.random().toString(36).slice(2, 5)}`);
+    mkdirSync(folder, { recursive: true });
+    chmodSync(folder, 0o777);
+    await expect(start(makeApp(), { socketPath: join(folder, "m.sock") })).rejects.toThrow("open to other users");
+    chmodSync(folder, 0o770);
+    await expect(start(makeApp(), { socketPath: join(folder, "m.sock") })).rejects.toThrow("open to other users");
+    expect(existsSync(join(folder, "m.sock"))).toBe(false);
+  });
 
   it("is off by default: the listener uses 127.0.0.1", async () => {
     const http = await start(makeApp());

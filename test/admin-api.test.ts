@@ -209,6 +209,73 @@ describe("the audit chain monitor", () => {
     monitor.close();
   });
 
+  it("a block of entries that is gone is a break: the check stops and reports it", () => {
+    const app = makeApp();
+    fill(app, 50);
+    app.db.prepare("DELETE FROM audit WHERE seq BETWEEN 17 AND 32").run();
+    // The slice 17 to 24 has no row. The check must not wait for one.
+    expect(app.audit.verify({ fromSeq: 17, toSeq: 24 })).toEqual({ ok: false, brokenAt: 17, lastVerifiedSeq: 16 });
+    expect(app.audit.verify({ fromSeq: 1 })).toMatchObject({ ok: false, brokenAt: 33 });
+    expect(app.audit.verify()).toEqual({ ok: false, brokenAt: 33 });
+    const queue: Array<() => void> = [];
+    const monitor = new AuditChainMonitor(app.audit, { inlineMax: 10, slice: 8, schedule: (run) => queue.push(run) });
+    monitor.status();
+    let steps = 0;
+    while (queue.length && steps++ < 100) queue.shift()!();
+    expect(steps).toBeLessThan(100);
+    expect(monitor.status()).toMatchObject({ ok: false, brokenAt: 17 });
+    monitor.close();
+  });
+
+  it("a break in a new entry stays reported after newer entries move it out of the newest slice", () => {
+    const app = makeApp();
+    fill(app, 50);
+    const monitor = new AuditChainMonitor(app.audit, { inlineMax: 10, slice: 8, schedule: () => undefined });
+    app.db.prepare("UPDATE audit SET entry = replace(entry, 'rule_change', 'rule_chanje') WHERE seq = 48").run();
+    expect(monitor.status()).toMatchObject({ ok: false, brokenAt: 48 });
+    // The chain after the changed entry is whole again from the view of the newest slice.
+    const tail = app.db.prepare("SELECT hash FROM audit WHERE seq = 50").get() as { hash: string };
+    expect(tail.hash).toHaveLength(64);
+    fill(app, 30);
+    expect(monitor.status()).toMatchObject({ ok: false, brokenAt: 48 });
+    monitor.close();
+  });
+
+  it("a full pass that is old proves nothing: the status says that the check runs", () => {
+    const app = makeApp();
+    fill(app, 50);
+    const queue: Array<() => void> = [];
+    let clock = 0;
+    const monitor = new AuditChainMonitor(app.audit, { inlineMax: 10, slice: 8, recheckMs: 1000, now: () => clock, schedule: (run) => queue.push(run) });
+    monitor.status();
+    while (queue.length) queue.shift()!();
+    expect(monitor.status()).toMatchObject({ ok: true, complete: true });
+    clock = 999;
+    expect(monitor.status()).toMatchObject({ ok: true, complete: true });
+    expect(queue).toHaveLength(0);
+    clock = 1000;
+    expect(monitor.status()).toMatchObject({ ok: true, complete: false });
+    expect(queue).toHaveLength(1);
+    while (queue.length) queue.shift()!();
+    expect(monitor.status()).toMatchObject({ ok: true, complete: true });
+    monitor.close();
+  });
+
+  it("the default: a full pass at least each minute", () => {
+    const app = makeApp();
+    fill(app, 30);
+    const queue: Array<() => void> = [];
+    let clock = 0;
+    const monitor = new AuditChainMonitor(app.audit, { inlineMax: 10, slice: 8, now: () => clock, schedule: (run) => queue.push(run) });
+    monitor.status();
+    while (queue.length) queue.shift()!();
+    clock = 59_999;
+    expect(monitor.status().complete).toBe(true);
+    clock = 60_000;
+    expect(monitor.status().complete).toBe(false);
+    monitor.close();
+  });
+
   it("close stops the pass", () => {
     const app = makeApp();
     fill(app, 50);

@@ -378,6 +378,12 @@ describe("the web app on a Unix socket", () => {
     expect(existsSync(socketPath)).toBe(false);
   });
 
+  it("refuses a socket host that is not a host name", async () => {
+    const socketPath = join(process.env.WARDEN_HOME!, `web-${Math.random().toString(36).slice(2, 8)}.sock`);
+    await expect(startWeb(makeApp(), { hosts: [], socketPath, socketHosts: ["bad host/"], tokenPath })).rejects.toThrow("Not a valid host for the socket");
+    expect(existsSync(socketPath)).toBe(false);
+  });
+
   it("without a socket path, an empty address list is refused", async () => {
     await expect(startWeb(makeApp(), { hosts: [], port: 0, tokenPath })).rejects.toThrow("Give at least one address to bind.");
     await expect(startWeb(makeApp(), { hosts: [], socketPath: "relative.sock", tokenPath })).rejects.toThrow();

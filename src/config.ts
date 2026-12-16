@@ -155,7 +155,7 @@ const ConfigSchema = z
         .refine((path) => Buffer.byteLength(path) <= 100, { message: "socket_path is too long" }).optional(),
       /** The Host header values that the socket listener accepts. The local proxy in front of the socket sends one of them. */
       socket_hosts: z.array(z.string().trim().min(1).max(253).regex(/^[A-Za-z0-9.-]+(:[0-9]{1,5})?$/, { message: "Use a host name, with an optional port." })).min(1).max(8).default(["localhost"]),
-    }).strict().prefault({}),
+    }).strict().refine((mcp) => mcp.max_sessions_per_agent <= mcp.max_sessions, { message: "mcp.max_sessions_per_agent cannot be above mcp.max_sessions" }).prefault({}),
     /** The owner web app. `warden web serve` reads these defaults. Command line flags override them. */
     web: z.object({
       /** true: setup installs the web app as a launchd service (dev.warden.web), so it starts at login. */

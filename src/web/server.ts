@@ -387,6 +387,7 @@ export async function startWeb(app: App, opts: WebOptions): Promise<WebServer> {
     return c.show(200, "Activity", "audit", auditEntryPage(seq, found.entry, now(), await chatNames(), waitFor(history)));
   });
   // the requests that wait for the owner. The answer goes through the lifecycle: the first answer wins.
+  // A GET makes no decision. The read applies an expiry that is due and writes its audit entry, as the local command does.
   add("approvals", "GET", "/approvals", "owner", (c) => {
     const flash = APPROVAL_FLASH[c.url.searchParams.get("ok") ?? ""];
     return approvalsList(c, 200, flash ? { kind: "ok", text: flash } : null);
@@ -577,7 +578,10 @@ export async function startWeb(app: App, opts: WebOptions): Promise<WebServer> {
     if (opts.socketPath !== undefined) {
       // Socket mode: no TCP listener. The Host header must be one of the socket names or an HTTPS origin of the local proxy.
       cleanups.push(await listenUnix(newServer(), opts.socketPath));
-      for (const host of opts.socketHosts ?? ["localhost"]) allowedHosts.add(host.toLowerCase());
+      for (const host of opts.socketHosts ?? ["localhost"]) {
+        if (!/^[A-Za-z0-9.-]{1,253}(:[0-9]{1,5})?$/.test(host)) throw new Error(`Not a valid host for the socket: ${host}`);
+        allowedHosts.add(host.toLowerCase());
+      }
       port = 0;
       urls = [`unix:${opts.socketPath}`];
     } else {

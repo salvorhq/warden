@@ -11,7 +11,11 @@ const ITEM_STATE: Record<string, string> = {
 const itemState = (state: string) => ITEM_STATE[state] ?? state;
 const waits = (request: OwnerSummary) => request.items.filter((item) => item.state === "pending").length;
 
-/** The requests that wait for the owner. The page changes nothing. */
+/**
+ * The requests that wait for the owner. The page makes no decision.
+ * The read behind it applies an expiry that is due, as `warden approval list` does: a request past its time becomes
+ * "expired" and gets its audit entry. That is the only change that a GET of this page can cause.
+ */
 export function approvalsPage(requests: OwnerSummary[], now: number): Raw {
   return html`<h1>Approvals</h1>
 <p class="hint">These requests wait for your answer. An answer works one time. Warden reads your rules again before it sends data.</p>

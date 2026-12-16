@@ -18,7 +18,7 @@ export interface ChainStatus {
   head: number;
   /** The entries 1 to this sequence passed a full check: the last complete pass, or the running pass when none is complete. */
   verifiedThrough: number;
-  /** false while no full pass has finished for a long chain. A short chain is always complete. */
+  /** false for a long chain while no full pass finished in the last `recheckMs`. A short chain is always complete. */
   complete: boolean;
 }
 
@@ -46,7 +46,7 @@ export class AuditChainMonitor {
   constructor(private readonly audit: Pick<AuditLog, "verify" | "head">, options: ChainOptions = {}) {
     this.inlineMax = options.inlineMax ?? 5000;
     this.slice = options.slice ?? 2000;
-    this.recheckMs = options.recheckMs ?? 10 * 60 * 1000;
+    this.recheckMs = options.recheckMs ?? 60 * 1000;
     this.now = options.now ?? Date.now;
     this.schedule = options.schedule ?? ((run) => {
       const timer = setTimeout(() => { this.timers.delete(timer); run(); }, 5);
@@ -67,9 +67,15 @@ export class AuditChainMonitor {
     }
     // The newest entries, now. The anchor is the stored hash of the entry before them; the full pass covers that entry.
     const recent = this.audit.verify({ fromSeq: Math.max(1, head - this.slice + 1) });
-    if (!recent.ok) return { ok: false, brokenAt: recent.brokenAt, head, verifiedThrough: this.lastPass?.through ?? this.cursor ?? 0, complete: this.lastPass !== null };
-    if (!this.lastPass || this.now() - this.lastPass.at >= this.recheckMs) this.start();
-    return { ok: true, head, verifiedThrough: this.lastPass?.through ?? this.cursor ?? 0, complete: this.lastPass !== null };
+    if (!recent.ok) {
+      // Keep the break: it stays reported after newer entries move it out of the newest slice.
+      this.lastPass = { ok: false, brokenAt: recent.brokenAt, through: recent.lastVerifiedSeq, at: this.now() };
+      return { ok: false, brokenAt: recent.brokenAt, head, verifiedThrough: recent.lastVerifiedSeq, complete: true };
+    }
+    // A full pass that is older than `recheckMs` proves nothing about now: start a new pass, and say that the check runs.
+    const fresh = this.lastPass !== null && this.now() - this.lastPass.at < this.recheckMs;
+    if (!fresh) this.start();
+    return { ok: true, head, verifiedThrough: this.lastPass?.through ?? this.cursor ?? 0, complete: fresh };
   }
 
   close(): void {

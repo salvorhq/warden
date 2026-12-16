@@ -316,6 +316,8 @@ export class SqliteAuditLog implements AuditLog {
       while (lastVerifiedSeq < head) {
         const rows = statement(this.db, `SELECT seq, ts, entry, prev_hash, hash FROM audit
           WHERE seq > ? AND seq <= ? ORDER BY seq LIMIT ?`).all(lastVerifiedSeq, head, batch) as VerifyRow[];
+        // No row in the range: the entries up to the end are gone. That is a break, and the loop must stop.
+        if (!rows.length) return { ok: false, brokenAt: lastVerifiedSeq + 1, lastVerifiedSeq };
         for (const r of rows) {
           const broken = (): AuditVerification => ({ ok: false, brokenAt: r.seq, lastVerifiedSeq });
           if (r.seq !== lastVerifiedSeq + 1 || r.prev_hash !== prev || hashOf(prev, r.entry) !== r.hash) return broken();

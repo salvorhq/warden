@@ -50,7 +50,8 @@ export class SessionRegistry<S extends TrackedSession> {
   /** Add a session. It first makes room, so the limits hold after the call. */
   add(id: string, session: S): void {
     while (this.countFor(session.agentId) >= this.limits.maxPerAgent) this.evict("agent_limit", session.agentId);
-    while (this.sessions.size >= this.limits.maxSessions) this.evict("total_limit");
+    // The total limit closes a session of the agent that holds the most. One busy agent cannot close the sessions of the others.
+    while (this.sessions.size >= this.limits.maxSessions) this.evict("total_limit", this.largestAgent());
     this.sessions.set(id, session);
   }
 
@@ -72,6 +73,21 @@ export class SessionRegistry<S extends TrackedSession> {
     const all = [...this.sessions.values()];
     this.sessions.clear();
     return all;
+  }
+
+  /** The agent with the most sessions. With a tie, the agent whose oldest session was idle the longest. */
+  private largestAgent(): string | undefined {
+    const groups = new Map<string, { count: number; oldest: number }>();
+    for (const session of this.sessions.values()) {
+      const group = groups.get(session.agentId);
+      if (group) { group.count += 1; group.oldest = Math.min(group.oldest, session.lastSeen); }
+      else groups.set(session.agentId, { count: 1, oldest: session.lastSeen });
+    }
+    let best: [string, { count: number; oldest: number }] | undefined;
+    for (const entry of groups) {
+      if (!best || entry[1].count > best[1].count || (entry[1].count === best[1].count && entry[1].oldest < best[1].oldest)) best = entry;
+    }
+    return best?.[0];
   }
 
   private evict(reason: CloseReason, agentId?: string): void {

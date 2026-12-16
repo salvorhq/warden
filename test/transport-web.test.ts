@@ -2,7 +2,7 @@ import { existsSync, mkdtempSync, rmSync, statSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { hostedOwnerAuth } from "../src/adapters/auth/hosted.js";
 import type { App } from "../src/app.js";
 import type { AuditEntry } from "../src/audit.js";
@@ -798,13 +798,64 @@ describe("audit paging", () => {
     expect((await send("GET", "/audit/1", { cookie: s.cookie })).status).toBe(200);
   });
 
+  /** A log that is longer than the limit of the full check at each view (5000 entries). */
+  const longLog = (app: App) => {
+    for (let n = 0; n < 5010; n++) app.audit.append({ ts: new Date(1_700_000_000_000 + n).toISOString(), agent: "agent-a", tool: "ask", question: null, purpose: "test", task_id: null, jev: null, items: [], approval_path: "none", weak: false, status: "not_available", request_id: null });
+  };
+
+  it("the web app verifies the full log one time at startup, and the Activity page shows when and the result", async () => {
+    const app = makeApp();
+    longLog(app);
+    const at = Date.parse("2026-10-14T08:00:00Z");
+    await serve(app, { now: () => at });
+    const s = await login();
+    // The first view already has the result of a full check. Without the check at startup it says "The check of the full log runs now."
+    const page = (await send("GET", "/audit", { cookie: s.cookie })).body;
+    expect(page).toContain("Nobody has changed the log.");
+    expect(page).not.toContain("runs now");
+    expect(page).toContain('Last verified at <time datetime="2026-10-14T08:00:00.000Z"');
+    expect(page).toContain("Result: no change found.");
+  });
+
+  it("a failed check at startup fails closed as each other check: the break is reported and stays reported", async () => {
+    const app = makeApp();
+    longLog(app);
+    // An old entry. The check of the newest entries at each view does not reach it.
+    app.db.prepare("UPDATE audit SET entry = replace(entry, 'agent-a', 'agent-b') WHERE seq = 5").run();
+    const logged = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      await serve(app);
+      expect(logged.mock.calls.map((call) => String(call[0]))).toContain("[warden-web] warning: the audit log was changed near entry 5.");
+    } finally { logged.mockRestore(); }
+    const s = await login();
+    for (let view = 0; view < 2; view++) {
+      const page = (await send("GET", "/audit", { cookie: s.cookie })).body;
+      expect(page).toContain("Warning: the log was changed near entry 5.");
+      expect(page).not.toContain("Nobody has changed the log.");
+      expect(page).toContain("Last verified at <time");
+      expect(page).toContain("Result: the log was changed.");
+    }
+  });
+
+  it("an error of the check at startup stops the start: the web app does not serve", async () => {
+    const app = makeApp();
+    const verify = app.audit.verify.bind(app.audit);
+    (app.audit as { verify: unknown }).verify = () => { throw new Error("disk I/O error"); };
+    await expect(startWeb(app, { hosts: ["127.0.0.1"], port: 0, tokenPath })).rejects.toThrow("disk I/O error");
+    (app.audit as { verify: unknown }).verify = verify;
+  });
+
   it("the Activity page reports a changed log", async () => {
     const app = makeApp();
     for (let n = 0; n < 5; n++) fill(app, n);
     await serve(app);
     const s = await login();
-    expect((await send("GET", "/audit", { cookie: s.cookie })).body).toContain("Nobody has changed the log.");
+    const whole = (await send("GET", "/audit", { cookie: s.cookie })).body;
+    expect(whole).toContain("Nobody has changed the log.");
+    expect(whole).toContain("Result: no change found.");
     app.db.prepare("UPDATE audit SET entry = replace(entry, 'site2', 'site9') WHERE seq = 3").run();
-    expect((await send("GET", "/audit", { cookie: s.cookie })).body).toContain("Warning: the log was changed near entry 3.");
+    const changed = (await send("GET", "/audit", { cookie: s.cookie })).body;
+    expect(changed).toContain("Warning: the log was changed near entry 3.");
+    expect(changed).toContain("Result: the log was changed.");
   });
 });

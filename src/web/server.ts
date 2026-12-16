@@ -586,6 +586,12 @@ export async function startWeb(app: App, opts: WebOptions): Promise<WebServer> {
     server.closeAllConnections();
   }))).then(() => { for (const cleanup of cleanups) cleanup(); ownAdmin?.close(); });
 
+  // One full check of the audit chain before the first request. A break does not stop the app: the Activity page reports it,
+  // and it stays reported, as for a break that a later check finds. An error of the read stops the start.
+  // An admin from outside runs its own check.
+  const startCheck = ownAdmin?.checkChain();
+  if (startCheck && !startCheck.ok) console.error(`[warden-web] warning: the audit log was changed near entry ${startCheck.brokenAt}.`);
+
   let port = opts.port ?? WEB_PORT;
   let urls: string[];
   try {

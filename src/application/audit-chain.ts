@@ -8,6 +8,7 @@
  *  - A long chain: each call verifies the newest `slice` entries, which is bounded work. The full chain is verified
  *    in slices between requests. A new full pass starts when the last one is older than `recheckMs`.
  * A break that any pass or any call finds stays reported until a later full pass finds the chain whole.
+ * At startup the web app runs one full check before it serves (checkNow). Its result is kept in the same way.
  */
 import type { AuditLog } from "../audit.js";
 
@@ -20,6 +21,12 @@ export interface ChainStatus {
   verifiedThrough: number;
   /** false for a long chain while no full pass finished in the last `recheckMs`. A short chain is always complete. */
   complete: boolean;
+  /**
+   * The last check that gave a result for the page: its time (ms) and its result. For a short chain that is this call.
+   * For a long chain it is the last full pass, the check at startup, or the check that found a break.
+   * Absent while a long chain has no such check yet.
+   */
+  lastCheck?: { at: number; ok: boolean };
 }
 
 export interface ChainOptions {
@@ -59,23 +66,41 @@ export class AuditChainMonitor {
     const head = this.audit.head().seq;
     if (head <= this.inlineMax) {
       const result = this.audit.verify({ fromSeq: 1 });
-      return { ok: result.ok, ...(result.ok ? {} : { brokenAt: result.brokenAt }), head, verifiedThrough: result.lastVerifiedSeq, complete: true };
+      return { ok: result.ok, ...(result.ok ? {} : { brokenAt: result.brokenAt }), head, verifiedThrough: result.lastVerifiedSeq, complete: true,
+        lastCheck: { at: this.now(), ok: result.ok } };
     }
     if (this.lastPass && !this.lastPass.ok) {
       this.start();
-      return { ok: false, brokenAt: this.lastPass.brokenAt, head, verifiedThrough: this.lastPass.through, complete: true };
+      return { ok: false, brokenAt: this.lastPass.brokenAt, head, verifiedThrough: this.lastPass.through, complete: true, ...this.last() };
     }
     // The newest entries, now. The anchor is the stored hash of the entry before them; the full pass covers that entry.
     const recent = this.audit.verify({ fromSeq: Math.max(1, head - this.slice + 1) });
     if (!recent.ok) {
       // Keep the break: it stays reported after newer entries move it out of the newest slice.
       this.lastPass = { ok: false, brokenAt: recent.brokenAt, through: recent.lastVerifiedSeq, at: this.now() };
-      return { ok: false, brokenAt: recent.brokenAt, head, verifiedThrough: recent.lastVerifiedSeq, complete: true };
+      return { ok: false, brokenAt: recent.brokenAt, head, verifiedThrough: recent.lastVerifiedSeq, complete: true, ...this.last() };
     }
     // A full pass that is older than `recheckMs` proves nothing about now: start a new pass, and say that the check runs.
     const fresh = this.lastPass !== null && this.now() - this.lastPass.at < this.recheckMs;
     if (!fresh) this.start();
-    return { ok: true, head, verifiedThrough: this.lastPass?.through ?? this.cursor ?? 0, complete: fresh };
+    return { ok: true, head, verifiedThrough: this.lastPass?.through ?? this.cursor ?? 0, complete: fresh, ...this.last() };
+  }
+
+  private last(): Pick<ChainStatus, "lastCheck"> {
+    return this.lastPass ? { lastCheck: { at: this.lastPass.at, ok: this.lastPass.ok } } : {};
+  }
+
+  /**
+   * One full check of the chain, now, in this call. The web app runs it one time at startup, before it serves.
+   * The result is kept as a full pass: a break stays reported until a later full pass finds the chain whole, as for
+   * every other check here. An error of the read goes up to the caller, and the caller does not start.
+   */
+  checkNow(): ChainStatus {
+    const result = this.audit.verify({ fromSeq: 1 });
+    this.lastPass = { ok: result.ok, ...(result.ok ? {} : { brokenAt: result.brokenAt }), through: result.lastVerifiedSeq, at: this.now() };
+    // A running background pass started before this check. This check replaces it.
+    this.cursor = null;
+    return this.status();
   }
 
   close(): void {

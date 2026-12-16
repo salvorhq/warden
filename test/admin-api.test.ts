@@ -156,11 +156,58 @@ describe("the audit chain monitor", () => {
   it("a short chain is verified in full at each call, as before", () => {
     const app = makeApp();
     fill(app, 8);
-    const monitor = new AuditChainMonitor(app.audit, { inlineMax: 10 });
-    expect(monitor.status()).toEqual({ ok: true, head: 8, verifiedThrough: 8, complete: true });
+    let clock = 5000;
+    const monitor = new AuditChainMonitor(app.audit, { inlineMax: 10, now: () => clock });
+    // Each call is a full check, so each call is the last check.
+    expect(monitor.status()).toEqual({ ok: true, head: 8, verifiedThrough: 8, complete: true, lastCheck: { at: 5000, ok: true } });
+    clock = 6000;
+    expect(monitor.status().lastCheck).toEqual({ at: 6000, ok: true });
     app.db.prepare("UPDATE audit SET entry = replace(entry, 'rule_change', 'rule_chanje') WHERE seq = 3").run();
-    expect(monitor.status()).toMatchObject({ ok: false, brokenAt: 3, complete: true });
+    expect(monitor.status()).toMatchObject({ ok: false, brokenAt: 3, complete: true, lastCheck: { at: 6000, ok: false } });
     monitor.close();
+  });
+
+  it("the check at startup: one full check in the call, and its time and result are kept", () => {
+    const app = makeApp();
+    fill(app, 50);
+    const queue: Array<() => void> = [];
+    let clock = 1000;
+    const { audit, spans } = counted(app);
+    const monitor = new AuditChainMonitor(audit, { inlineMax: 10, slice: 8, recheckMs: 60_000, now: () => clock, schedule: (run) => queue.push(run) });
+    // Before any check, a long chain has no last check.
+    expect(monitor.status()).not.toHaveProperty("lastCheck");
+    queue.length = 0;
+    expect(monitor.checkNow()).toEqual({ ok: true, head: 50, verifiedThrough: 50, complete: true, lastCheck: { at: 1000, ok: true } });
+    // The full chain in one call, and no background pass is needed after it.
+    expect(spans).toContain(50);
+    expect(queue).toHaveLength(0);
+    clock = 30_000;
+    expect(monitor.status()).toMatchObject({ complete: true, lastCheck: { at: 1000, ok: true } });
+    // The check at each 60 seconds stays: the next pass starts, and its end moves the time.
+    clock = 61_000;
+    expect(monitor.status()).toMatchObject({ complete: false, lastCheck: { at: 1000, ok: true } });
+    clock = 61_500;
+    while (queue.length) queue.shift()!();
+    expect(monitor.status()).toMatchObject({ complete: true, lastCheck: { at: 61_500, ok: true } });
+    monitor.close();
+  });
+
+  it("the check at startup finds a change in an old entry, and the break stays reported", () => {
+    const app = makeApp();
+    fill(app, 50);
+    app.db.prepare("UPDATE audit SET entry = replace(entry, 'rule_change', 'rule_chanje') WHERE seq = 5").run();
+    const queue: Array<() => void> = [];
+    let clock = 1000;
+    const monitor = new AuditChainMonitor(app.audit, { inlineMax: 10, slice: 8, now: () => clock, schedule: (run) => queue.push(run) });
+    expect(monitor.checkNow()).toMatchObject({ ok: false, brokenAt: 5, complete: true, lastCheck: { at: 1000, ok: false } });
+    clock = 2000;
+    while (queue.length) queue.shift()!();
+    expect(monitor.status()).toMatchObject({ ok: false, brokenAt: 5, lastCheck: { ok: false } });
+    // An error of the read goes up to the caller.
+    const failing = new AuditChainMonitor({ head: () => app.audit.head(), verify: () => { throw new Error("disk I/O error"); } } as unknown as Pick<typeof app.audit, "verify" | "head">);
+    expect(() => failing.checkNow()).toThrow("disk I/O error");
+    monitor.close();
+    failing.close();
   });
 
   it("a long chain: each call does bounded work, and the full pass runs in slices", () => {

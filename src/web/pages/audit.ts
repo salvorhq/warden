@@ -87,14 +87,20 @@ function viewLink(filter: AuditFilter, view: AuditView, label: string): Raw {
 }
 
 export function auditPage(rows: Array<{ seq: number; entry: AuditEntry }>, filter: AuditFilter,
-  agents: string[], chain: { ok: boolean; brokenAt?: number; complete?: boolean }, now: number, names?: ChatNames, wait?: WaitLookup, older?: string): Raw {
+  agents: string[], chain: { ok: boolean; brokenAt?: number; complete?: boolean; lastCheck?: { at: number; ok: boolean } }, now: number, names?: ChatNames, wait?: WaitLookup, older?: string): Raw {
   // A long log is checked in parts. Until the first full check ends, the page says so and claims no more.
   const chainText = !chain.ok ? `Warning: the log was changed near entry ${chain.brokenAt}.`
     : chain.complete === false ? "Everything your agents did is listed here. The newest entries passed the check. The check of the full log runs now."
       : "Everything your agents did is listed here. Nobody has changed the log.";
+  // When the log was last verified, and the result of that check.
+  const at = chain.lastCheck ? new Date(chain.lastCheck.at) : null;
+  const checked = chain.lastCheck
+    ? html`Last verified at ${at && !Number.isNaN(at.getTime()) ? fullTime(at.toISOString()) : "unknown"}. Result: ${chain.lastCheck.ok ? "no change found" : "the log was changed"}.`
+    : "Last verified at: no full check has ended yet.";
   const flat = filter.view === "flat";
   return html`<h1>Activity</h1>
 <p class="${chain.ok ? "hint" : "flash error"}">${chainText}</p>
+<p class="hint chain-check">${checked}</p>
 <form method="get" action="/audit" class="filters">
 <label>Show <select name="kind">${Object.entries(AUDIT_KINDS).map(([k, label]) => html`<option value="${k}"${selected(filter.kind === k)}>${label}</option>`)}</select></label>
 <label>Who <select name="agent"><option value="">Everyone</option>${agents.map((a) => html`<option value="${a}"${selected(filter.agent === a)}>${agentName(a)}</option>`)}</select></label>

@@ -3,7 +3,7 @@
  * Each command calls the stores of one context. A write command is one synchronous transaction inside the store.
  */
 import type { App } from "../app.js";
-import { AuditChainMonitor, type ChainOptions } from "../application/audit-chain.js";
+import { AuditChainMonitor, type ChainOptions, type ChainStatus } from "../application/audit-chain.js";
 import { calendarAccess } from "../calendar/accounts.js";
 import { driveAccess } from "../drive/accounts.js";
 import { WhatsAppSource } from "../messages/whatsapp.js";
@@ -24,6 +24,8 @@ export interface LocalAdminOptions {
 
 export interface LocalAdmin {
   admin: AdminApi;
+  /** One full check of the audit chain, now. The web app calls it one time at startup, before it serves. */
+  checkChain(): ChainStatus;
   /** Stops the background chain check. It does not close the context. */
   close(): void;
 }
@@ -117,5 +119,5 @@ export function localAdmin(app: App, options: LocalAdminOptions): LocalAdmin {
       rotate: async () => rotateWebToken(tokenPath),
     },
   };
-  return { admin, close: () => chain.close() };
+  return { admin, checkChain: () => chain.checkNow(), close: () => chain.close() };
 }

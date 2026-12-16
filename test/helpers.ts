@@ -2,7 +2,11 @@ import { appendFileSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type Database from "better-sqlite3";
 import { afterEach } from "vitest";
+import { AgentStore } from "../src/agents.js";
 import { buildApp, type App, type AppOptions } from "../src/app.js";
+import { Lifecycle, type LifecycleDeps } from "../src/application/lifecycle.js";
+import { WriteExecutionStore } from "../src/executions.js";
+import type { PendingRequest, PendingStore } from "../src/pending.js";
 import { buildCatalog } from "../src/catalog.js";
 import { parseConfig, type Config } from "../src/config.js";
 import { openDb } from "../src/db.js";
@@ -57,6 +61,26 @@ export function testConfig(extra = ""): Config {
 export function enableMemoryInConfig(): void {
   const path = join(process.env.WARDEN_HOME!, "config.yaml");
   if (!/^memory:/m.test(readFileSync(path, "utf8"))) appendFileSync(path, "\nmemory:\n  enabled: true\n");
+}
+
+/**
+ * A pending request in the shape that Warden wrote before the payload envelope: the connector's own JSON in the `operation` column.
+ * The store no longer writes that shape, so the helper writes the column itself.
+ */
+export function oldShapeRequest(db: Database.Database, store: PendingStore, input: Parameters<PendingStore["create"]>[0] & { operation: unknown }, ttlHours: number): PendingRequest {
+  const { operation, ...rest } = input;
+  const request = store.create(rest, ttlHours);
+  db.prepare("UPDATE pending_requests SET operation = ? WHERE id = ?").run(JSON.stringify(operation), request.id);
+  return store.get(request.id)!;
+}
+
+/** A lifecycle for a test that builds one flow by hand. It uses the stores of the test and makes the ones that are absent. */
+export function lifecycleFor(db: Database.Database, deps: Pick<LifecycleDeps, "pending" | "audit" | "resolver"> & Partial<LifecycleDeps>): Lifecycle {
+  const now = deps.now ?? (() => new Date());
+  return new Lifecycle({
+    executions: new WriteExecutionStore(db, now, deps.audit), agents: new AgentStore(db), approvalTtlHours: 24, now,
+    transaction: <T>(work: () => T): T => db.transaction(work).immediate(), ...deps,
+  });
 }
 
 export class StubResolver implements Resolver {

@@ -132,7 +132,7 @@ describe("WhatsApp attachments in the message flow", () => {
     const first = await s.app.messages.read(s.ctx("codex", new FakeApprover("elicitation")), { chat: CHATS.marta, purpose });
     const approver = s.allow();
     // A WhatsApp request resumes in the WhatsApp flow, so the result has the message shape.
-    const r = (await s.app.messages.resume(s.ctx("codex", approver), first.pending!.request_id)) as MessageResponse;
+    const r = (await s.app.lifecycle.resume(s.ctx("codex", approver), first.pending!.request_id)) as MessageResponse;
     expect(approver.prompts).toHaveLength(1);
     expect(await s.app.attachments.get(s.ctx(), handle(r, "Lease draft.pdf"))).toMatchObject({ status: "ok" });
     expect(approver.prompts).toHaveLength(1);

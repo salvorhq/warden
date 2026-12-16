@@ -1,14 +1,16 @@
 import { documentType, safeName, type AttachmentBackend, type AttachmentStore, type HandleRow } from "../../attachments.js";
-import type { AuditEntry, AuditItem, AuditLog } from "../../audit.js";
+import type { AuditEntry, AuditItem } from "../../audit.js";
+import type { Connector } from "../../application/connector.js";
+import { approvalPath, approved, intWithin, textWithin, type CallContext } from "../../application/context.js";
+import type { Call, CallOpening, Lifecycle } from "../../application/lifecycle.js";
+import { assertWholeRequestItem, ownerBase, wholeRequestReview } from "../../application/owner.js";
 import type { Config } from "../../config.js";
-import { approvalPath, assertAuthorized, type CallContext } from "../../core.js";
-import { FinalizationQueues } from "../../finalization.js";
-import type { PendingRequest, PendingStore } from "../../pending.js";
-import { ResolverUnavailableError, type ItemAnswer, type PendingInfo, type ResourceDecision, type Resolver, type ToolName } from "../../types.js";
+import type { PendingRequest } from "../../pending.js";
+import type { ItemAnswer, PendingInfo, ResourceDecision } from "../../types.js";
 import { auditArgsOf, describeNeed, describeOperation } from "../operation.js";
 import { normalize, parseQuery, QueryValidationError } from "../query.js";
 import { parseTimeArg, parseWindow } from "../time.js";
-import { CATEGORIES, isEmailOperation, MESSAGE_QUERY_ITEM, type AuditArgs, type Category, type ChatCandidate, type ChatResult,
+import { CATEGORIES, isEmailOperation, MESSAGE_QUERY_ITEM, type StoredOperation, type AuditArgs, type Category, type ChatCandidate, type ChatResult,
   type EmailOperation, type EmailQuery, type MessageOut, type MessageResponse } from "../types.js";
 import type { EmailAccountRow } from "./accounts.js";
 import { folderOf, type Addr, type MessageBody, type MessageMeta } from "./adapter.js";
@@ -52,28 +54,29 @@ export interface EmailDigestInput {
 }
 interface Dependencies {
   source: Pick<EmailSource, "name" | "attachment" | "accountsInScope" | "owners" | "participants" | "main" | "collect" | "thread" | "threadOf" | "body" | "spamThreadIds">;
-  policy: EmailPolicy; resolver: Resolver; pending: PendingStore; audit: AuditLog; config: Config;
+  policy: EmailPolicy; config: Config;
   /** without a store the flow lists attachments but issues no handles. */
   attachments?: AttachmentStore;
-  now?: () => Date; transaction: <T>(work: () => T) => T;
+  now?: () => Date;
+  /** The shared request lifecycle: the approval store, the purpose check, the audit log and the delivery transaction. */
+  lifecycle: Lifecycle;
 }
 interface PreparedEmail {
   accountId: string; meta: MessageMeta; spam: boolean; body: MessageOut | null;
   state: "unselected" | "selected" | "returned" | "missing" | "failed";
 }
 interface CandidateEvidence { candidate: ChatCandidate; accountId: string; meta: MessageMeta; address: string }
+/** One tool call. `call` is the lifecycle's handle; `ctx` and `entry` are its context and its audit entry. */
 interface Frame {
-  ctx: CallContext; entry: AuditEntry; op?: EmailOperation; purposeFit: number | null; direct: boolean;
-  requestId?: string; finalizationTurn?: Promise<() => void>; answers: Record<string, ItemAnswer>;
+  call: Call; ctx: CallContext; entry: AuditEntry; op?: EmailOperation; purposeFit: number | null; direct: boolean;
+  answers: Record<string, ItemAnswer>;
   preparedApproval: boolean; started: boolean; checkedAccounts: string[]; accounts: Map<string, EmailAccountRow>;
   metadataSuccess: Set<string>; lookupSuccess: Set<string>; unreadFailures: Set<string>; failed: Map<string, Set<string>>;
   prepared: PreparedEmail[]; candidates: CandidateEvidence[]; nameResult: "none" | "empty" | "clarify" | "resolved";
   aroundTarget?: { accountId: string; meta: MessageMeta };
   resolvedAddress?: string; queries: Record<string, string[]>;
 }
-const textWithin = (v: unknown, max: number) => typeof v === "string" && v.trim().length > 0 && v.length <= max;
-const intWithin = (v: unknown, max: number) => typeof v === "number" && Number.isSafeInteger(v) && v >= 1 && v <= max;
-const approved = (state: string) => state === "approved_once" || state === "approved_always";
+const isStored = (value: unknown): value is EmailOperation => !!value && typeof value === "object" && isEmailOperation(value as StoredOperation);
 const publicArgs = (input: object, keys: string[]): AuditArgs => Object.fromEntries(keys.filter((k) =>
   Object.hasOwn(input, k) && (input as Record<string, unknown>)[k] !== undefined).map((k) => {
   const value = (input as Record<string, unknown>)[k];
@@ -88,12 +91,43 @@ const categoryOf = (meta: MessageMeta): Category => {
 /** authorize the exact query before any Google call. */
 export class EmailFlow {
   private readonly now: () => Date;
-  private readonly queues = new FinalizationQueues();
-  constructor(private readonly deps: Dependencies) { this.now = deps.now ?? (() => new Date()); }
+  /** The connector value that the lifecycle knows (plan 3.7). The methods of this class are its tool handlers. */
+  readonly connector: Connector<EmailOperation>;
+  constructor(private readonly deps: Dependencies) {
+    this.now = deps.now ?? (() => new Date());
+    this.connector = deps.lifecycle.register<Connector<EmailOperation>>({
+      id: "email", source: "email", needsPurpose: true,
+      tools: [
+        { name: "search_messages", handler: (ctx, input: EmailSearchInput) => this.search(ctx, input) },
+        { name: "get_messages", handler: (ctx, input: EmailReadInput) => this.read(ctx, input) },
+        { name: "message_digest", handler: (ctx, input: EmailDigestInput) => this.digest(ctx, input) },
+      ],
+      available: () => deps.source.accountsInScope(null).length > 0,
+      payload: { version: 2, check: (_op, items) => assertWholeRequestItem(items, MESSAGE_QUERY_ITEM), adopt: (stored) => isStored(stored) ? stored : null, read: (version, payload) => version === 2 && isStored(payload) ? payload : null },
+      // check_request has an `items` key. This connector returns its data in its own fields, so the key is empty.
+      resume: async (ctx, requestId, answer) => ({ ...(await this.resume(ctx, requestId, answer)), items: [] }),
+      owner: {
+        // The owner list shows the public summary of the query and one generic item. The two null keys are part of the printed shape.
+        summary: (request, op) => ({ ...ownerBase(request), question: describeOperation(op), operation: { op: op.op, args: op.publicArgs }, granola: null, notion: null,
+          items: [{ resource: MESSAGE_QUERY_ITEM, description: "Email query", reason: "Allow one response to this query.",
+            state: request.items.find((item) => item.state === "pending")?.state ?? request.items[0]?.state ?? "expired", count: null }] }),
+        review: (request, op, answer, resource) => wholeRequestReview({ request, answer, resource, item: MESSAGE_QUERY_ITEM,
+          what: "Email query", question: `${op.op} Email messages`, source: "email", args: auditArgsOf(op) }),
+      },
+    });
+  }
+
+  /** One tool call through the lifecycle: it ends with a committed audit entry, or with the empty answer. */
+  private run(ctx: CallContext, opening: CallOpening, work: (frame: Frame) => Promise<MessageResponse>): Promise<MessageResponse> {
+    let frame: Frame | undefined;
+    const of = (call: Call): Frame => frame ??= { call, ctx: call.ctx, entry: call.entry, purposeFit: null, direct: false, preparedApproval: false, started: false,
+      checkedAccounts: [], answers: Object.create(null), accounts: new Map(), metadataSuccess: new Set(), lookupSuccess: new Set(), unreadFailures: new Set(),
+      failed: new Map(), prepared: [], candidates: [], nameResult: "none", queries: {} };
+    return this.deps.lifecycle.run(ctx, this.connector, opening, { work: (call) => work(of(call)), failure: (call) => this.failed(of(call)), unavailable: () => this.empty() });
+  }
 
   async search(ctx: CallContext, input: EmailSearchInput): Promise<MessageResponse> {
-    const frame = this.frame(ctx, "search_messages", input.purpose, input.task_id ?? null);
-    return this.safe(frame, async () => {
+    return this.run(ctx, { tool: "search_messages", purpose: input.purpose, taskId: input.task_id ?? null }, async (frame) => {
       const times = this.times(input); const limit = input.limit ?? 20;
       if (!this.validCommon(input) || !times || !textWithin(input.query, 500) || !intWithin(limit, 50) ||
         (input.chat !== undefined && !textWithin(input.chat, 200)) || (input.from !== undefined && !textWithin(input.from, 200))) return this.invalid(frame);
@@ -105,8 +139,7 @@ export class EmailFlow {
     });
   }
   async read(ctx: CallContext, input: EmailReadInput): Promise<MessageResponse> {
-    const frame = this.frame(ctx, "get_messages", input.purpose, input.task_id ?? null);
-    return this.safe(frame, async () => {
+    return this.run(ctx, { tool: "get_messages", purpose: input.purpose, taskId: input.task_id ?? null }, async (frame) => {
       const times = this.times(input); const limit = input.limit ?? 30;
       const around = input.around === undefined ? null : parseMessageUri(input.around);
       if (!this.validCommon(input) || !times || !intWithin(limit, 100) || (!input.chat && !input.around) ||
@@ -118,8 +151,7 @@ export class EmailFlow {
     });
   }
   async digest(ctx: CallContext, input: EmailDigestInput): Promise<MessageResponse> {
-    const frame = this.frame(ctx, "message_digest", input.purpose, input.task_id ?? null);
-    return this.safe(frame, async () => {
+    return this.run(ctx, { tool: "message_digest", purpose: input.purpose, taskId: input.task_id ?? null }, async (frame) => {
       const start = typeof input.window === "string" ? parseWindow(input.window, this.now()) : null;
       const perChat = input.per_chat ?? 50; const includeArchived = input.include_archived ?? true;
       if (!this.validCommon(input) || !start || !intWithin(perChat, 200) || typeof includeArchived !== "boolean") return this.invalid(frame);
@@ -151,34 +183,25 @@ export class EmailFlow {
     op.accountIdentities = Object.fromEntries(accounts.map((a) => [a.id, { address: a.address, created_at: a.created_at }]));
     op.scope = accounts.filter((a) => this.scopeDecision(frame, a.id).kind !== "deny").map((a) => a.id);
     if (!op.scope.length) return this.finish(frame);
-    try {
-      const fit = await this.deps.resolver.checkPurpose({ need: describeNeed(op), purpose: frame.entry.purpose! });
-      frame.purposeFit = typeof fit.fit === "number" && Number.isFinite(fit.fit) && fit.fit >= 0 && fit.fit <= 1 ? fit.fit : null;
-      frame.entry.jev = { model: fit.model ?? null, need: describeNeed(op), purpose_fit: frame.purposeFit };
-    } catch (error) {
-      if (!(error instanceof ResolverUnavailableError)) throw error;
-      frame.entry.jev = { model: null, need: describeNeed(op), purpose_fit: null, error: "resolver_unavailable" };
-    }
-    assertAuthorized(frame.ctx);
+    // The lifecycle runs the purpose check. The fit goes to the policy, which can only keep a rule result or make it stricter.
+    frame.purposeFit = await frame.call.purpose(describeNeed(op));
     const needsApproval = op.selector ? op.scope.some((id) => this.scopeDecision(frame, id).kind !== "allow") : this.requiresApproval(frame, op.scope);
     frame.direct = !needsApproval;
     if (needsApproval && approvalPath(frame.ctx) !== "none") {
-      const request = this.deps.pending.create({ agent: frame.ctx.agent.id, question: describeOperation(op), purpose: frame.entry.purpose!,
-        taskId: frame.entry.task_id, items: [GENERIC_ITEM], operation: op, approvalMode: frame.ctx.agent.approval_mode }, this.deps.config.approval_ttl_hours);
-      frame.requestId = request.id; frame.entry.request_id = request.id;
+      frame.call.ask({ question: describeOperation(op), items: [GENERIC_ITEM], payload: op });
       await this.prompt(frame);
     }
     return this.complete(frame);
   }
   async resume(ctx: CallContext, requestId: string, answer?: "allow_once" | "deny"): Promise<MessageResponse> {
-    const frame = this.frame(ctx, answer === undefined ? "check_request" : "approve_request", null, null);
-    return this.safe(frame, async () => {
+    return this.run(ctx, { tool: answer === undefined ? "check_request" : "approve_request", purpose: null, taskId: null }, async (frame) => {
       if (!textWithin(requestId, 100) || answer !== undefined && (!ctx.agent.chat_approval || !["allow_once", "deny"].includes(answer))) return this.invalid(frame);
-      const request = this.deps.pending.get(requestId);
-      if (!request?.operation || !isEmailOperation(request.operation) || request.agent !== ctx.agent.id ||
+      const request = frame.call.stored(requestId);
+      const stored = frame.call.payloadOf<EmailOperation>(request);
+      if (!request || !stored || request.agent !== ctx.agent.id ||
         request.approval_mode !== ctx.agent.approval_mode || answer !== undefined && request.approval_mode === "owner") return this.finish(frame);
-      frame.op = request.operation; frame.requestId = request.id; frame.checkedAccounts = frame.op.scope;
-      Object.assign(frame.entry, { request_id: request.id, purpose: request.purpose, task_id: request.task_id,
+      frame.op = stored; frame.call.adopt(request); frame.checkedAccounts = frame.op.scope;
+      Object.assign(frame.entry, { purpose: request.purpose, task_id: request.task_id,
         question: frame.op.query.op === "search" ? frame.op.query.query : null, args: auditArgsOf(frame.op) });
       if (!frame.op.accountIdentities || frame.op.scope.some((id) => !frame.op!.accountIdentities?.[id])) {
         frame.entry.note = "stale_email_request";
@@ -186,16 +209,10 @@ export class EmailFlow {
       }
       if (answer !== undefined) {
         frame.entry.approval_path = "chat"; frame.entry.weak = true;
-        frame.answers = { [MESSAGE_QUERY_ITEM]: answer }; this.reserve(frame);
+        frame.answers = { [MESSAGE_QUERY_ITEM]: answer }; frame.call.reserve();
       } else await this.prompt(frame);
       return this.complete(frame);
     });
-  }
-  private frame(ctx: CallContext, tool: ToolName, purpose: string | null, taskId: string | null): Frame {
-    return { ctx, purposeFit: null, direct: false, preparedApproval: false, started: false, checkedAccounts: [], answers: Object.create(null), accounts: new Map(),
-      metadataSuccess: new Set(), lookupSuccess: new Set(), unreadFailures: new Set(), failed: new Map(), prepared: [], candidates: [], nameResult: "none", queries: {},
-      entry: { ts: this.now().toISOString(), agent: ctx.agent.id, tool, question: null, purpose, task_id: taskId, jev: null,
-        items: [], approval_path: "none", weak: false, status: "not_available", request_id: null, source: "email" } };
   }
   private input(frame: Frame, account: string) {
     return { agent: frame.ctx.agent.id, operation: frame.op!.op, account, purposeFit: frame.purposeFit };
@@ -209,11 +226,12 @@ export class EmailFlow {
     return this.deps.policy.requiresQueryApproval({ agent: frame.ctx.agent.id, operation: frame.op!.op, purposeFit: frame.purposeFit, accounts });
   }
   private request(frame: Frame): PendingRequest | undefined {
-    assertAuthorized(frame.ctx);
-    if (!frame.requestId) return undefined;
-    const request = this.deps.pending.get(frame.requestId);
+    frame.call.assertAuthorized();
+    if (!frame.call.requestId) return undefined;
+    const request = frame.call.request();
+    const stored = frame.call.payloadOf<EmailOperation>(request);
     if (!request || request.agent !== frame.ctx.agent.id || request.approval_mode !== frame.ctx.agent.approval_mode ||
-      !request.operation || !isEmailOperation(request.operation) || JSON.stringify(request.operation) !== JSON.stringify(frame.op)) {
+      !stored || JSON.stringify(stored) !== JSON.stringify(frame.op)) {
       throw new Error("The approval authority changed.");
     }
     return request;
@@ -247,19 +265,16 @@ export class EmailFlow {
     if (!request || path === "none") return;
     frame.entry.approval_path = path; frame.entry.weak = path === "chat";
     if (request.approval_mode !== "client" || !request.items.some((i) => i.state === "pending")) return;
-    const result = await frame.ctx.approver.request({ requestId: request.id, agent: request.agent, question: describeOperation(frame.op!),
+    const result = await frame.call.prompt({ question: describeOperation(frame.op!),
       purpose: request.purpose, items: [GENERIC_ITEM], messages: { operation: frame.op!.op, fieldLimit: 1, query: true, label: "Email" } });
     if (result.kind === "answered" && result.answers[MESSAGE_QUERY_ITEM] !== undefined) {
       frame.answers = { [MESSAGE_QUERY_ITEM]: result.answers[MESSAGE_QUERY_ITEM] === "allow_once" ? "allow_once" : "deny" };
-      this.reserve(frame);
+      // The call takes its place in the request's queue in the continuation that received the answer.
+      frame.call.reserve();
     }
   }
-  private reserve(frame: Frame): void {
-    if (frame.requestId && !frame.finalizationTurn) frame.finalizationTurn = this.queues.reserve(frame.requestId);
-  }
-  private async complete(frame: Frame): Promise<MessageResponse> {
-    this.reserve(frame); const release = frame.finalizationTurn ? await frame.finalizationTurn : undefined;
-    try { await this.prepare(frame); return this.finish(frame); } finally { release?.(); }
+  private complete(frame: Frame): Promise<MessageResponse> {
+    return frame.call.exclusive(async () => { await this.prepare(frame); return this.finish(frame); });
   }
   private fail(frame: Frame, account: string, error: unknown): void {
     if (!(error instanceof AccountFailure)) throw error;
@@ -425,7 +440,7 @@ export class EmailFlow {
       const listed = { name: safeName(a.name), type: type ?? a.type, size: a.size };
       // A draft has no stable message ID for the Gmail API.
       if (!store || !account || !type || e.meta.id.startsWith("d-")) return listed;
-      const id = store.mint({ agent: frame.ctx.agent.id, requestId: approved ? frame.requestId ?? null : null, source: "email", operation: frame.op!.op,
+      const id = store.mint({ agent: frame.ctx.agent.id, requestId: approved ? frame.call.requestId ?? null : null, source: "email", operation: frame.op!.op,
         via: approved ? "approval" : "rule", type, size: a.size, locator: { account: e.accountId, address: account.address, created_at: account.created_at,
           message: e.meta.id, name: a.name, nth, participants: this.deps.source.participants(e.meta), purposeFit: frame.purposeFit ?? null } });
       return { id, ...listed };
@@ -487,9 +502,10 @@ export class EmailFlow {
     return [...frame.metadataSuccess].some((id) => current.has(id));
   }
   private finish(frame: Frame): MessageResponse {
-    return this.deps.transaction(() => {
+    // The lifecycle opens the transaction and appends the entry. The rules are read again inside it, and the claim commits with the entry.
+    return frame.call.commit(() => undefined, (ledger): MessageResponse => {
       let request = this.request(frame); const op = frame.op;
-      const changed = request ? new Set(this.deps.pending.answer(request.id, frame.answers)) : new Set<string>();
+      const changed = request ? new Set(ledger.answer(frame.answers)) : new Set<string>();
       request = this.request(frame);
       const accounts = op ? this.currentAccounts(frame) : []; const current = new Set(accounts.map((a) => a.id));
       const authorized = new Set(op ? this.authorizedAccounts(frame).map((a) => a.id) : []);
@@ -500,8 +516,8 @@ export class EmailFlow {
       const permitted = evidence.filter((e) => current.has(e.accountId));
       const reliable = this.reliable(frame, current, authorized, evidence);
       const claimed = reliable && frame.preparedApproval && request ?
-        this.deps.pending.claimDelivery(request.id, [MESSAGE_QUERY_ITEM]).length > 0 : false;
-      request = frame.requestId ? this.deps.pending.get(frame.requestId) : undefined;
+        ledger.claim([MESSAGE_QUERY_ITEM]).length > 0 : false;
+      request = ledger.request();
       const canReturn = reliable && !targetDenied && (frame.direct || claimed);
       const chats: ChatResult[] = []; let candidates: ChatCandidate[] = [];
       if (canReturn && frame.nameResult === "clarify") {
@@ -574,20 +590,17 @@ export class EmailFlow {
         queries: JSON.stringify(frame.queries), failed_accounts: JSON.stringify(Object.fromEntries([...frame.failed].map(([id, kinds]) => [id, [...kinds]]))) };
       const around = op?.query.op === "read" ? op.query.around : null;
       if (around && chats.some((c) => c.messages.some((m) => m.uri === around))) frame.entry.args!.around = around;
-      frame.entry.status = status; frame.entry.ts = this.now().toISOString(); this.deps.audit.append(frame.entry);
+      frame.entry.status = status;
       return { status, source: "email", untrusted: true, chats, ...(candidates.length ? { candidates } : {}), pending,
         message: candidates.length ? "Choose one correspondent URI and submit a new request." : null };
     });
   }
   private empty(): MessageResponse { return { status: "not_available", source: "email", untrusted: true, chats: [], pending: null, message: null }; }
   private invalid(frame: Frame, message: string | null = null): MessageResponse { frame.entry.note = "invalid_input"; return { ...this.finish(frame), message }; }
-  private async safe(frame: Frame, work: () => Promise<MessageResponse>): Promise<MessageResponse> {
-    try { assertAuthorized(frame.ctx); return await work(); }
-    catch {
-      frame.entry.status = "not_available"; frame.entry.note = "operation_failed";
-      frame.entry.items = []; if (frame.op) frame.entry.args = auditArgsOf(frame.op);
-      try { this.deps.transaction(() => this.deps.audit.append(frame.entry)); } catch { /* Never return private data without an audit. */ }
-      return this.empty();
-    }
+  /** An error of a tool call: one failure entry with no items, and the empty answer. No private data leaves without an audit entry. */
+  private failed(frame: Frame): MessageResponse {
+    frame.entry.status = "not_available"; frame.entry.note = "operation_failed";
+    frame.entry.items = []; if (frame.op) frame.entry.args = auditArgsOf(frame.op);
+    return frame.call.fail(this.empty());
   }
 }

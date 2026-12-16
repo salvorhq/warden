@@ -1,4 +1,5 @@
 import { appendFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { oldShapeRequest } from "./helpers.js";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -104,7 +105,7 @@ describe("warden approval show, allow and deny for messages", () => {
   it("redacts legacy descriptions, counts and stored selectors", async () => {
     await cli("agent", "add", "grok-bot", "--owner-approval", "--save-token");
     const db = openDb(join(home, "warden.db"));
-    const id = new PendingStore(db).create({
+    const id = oldShapeRequest(db, new PendingStore(db), {
       agent: "grok-bot", approvalMode: "owner", question: `search "house" in ${CHATS.family}`, purpose: "A fictional search", taskId: null,
       operation: { op: "search", query: "house", chat: CHATS.family, from: "Ana Example", since: null, until: null, limit: 20 },
       items: CHATS.friends.map((chat, i) => ({ uri: chat, description: `Friend ${i + 1} (1 message)`, reason: "rule: ask (default)", count: 1 })),
@@ -122,7 +123,7 @@ describe("warden approval show, allow and deny for messages", () => {
     await cli("agent", "add", "grok-bot", "--owner-approval", "--save-token");
     const db = openDb(join(home, "warden.db"));
     const pending = new PendingStore(db);
-    const id = pending.create({
+    const id = oldShapeRequest(db, pending, {
       agent: "grok-bot", approvalMode: "owner", question: 'search "house" from Ana Example', purpose: "A fictional search", taskId: null,
       operation: { version: 2, op: "search",
         query: { op: "search", query: "house", chat: null, from: "Ana Example", since: null, until: null, limit: 20 },

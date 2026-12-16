@@ -8,7 +8,7 @@ import type { ApprovalItem, ItemAnswer } from "../src/types.js";
 import { PendingStore } from "../src/pending.js";
 import { RuleStore } from "../src/rules.js";
 import { SqliteAuditLog, type AuditEntry } from "../src/audit.js";
-import { tempDb } from "./helpers.js";
+import { tempDb, oldShapeRequest } from "./helpers.js";
 import { legacyGrant } from "./legacy-grant.js";
 
 const items = [
@@ -150,7 +150,8 @@ describe("PendingStore for query approvals", () => {
     query: { op: "search", query: "house", chat: null, from: null, since: null, until: null, limit: 20 },
     publicArgs: { query: "house", limit: 20 }, scope: [chat], output: "messages",
   };
-  const queryInput = { ...input, items: [generic], operation };
+  const payloadOf = (payload: unknown) => ({ connector: "whatsapp", version: 2, payload });
+  const queryInput = { ...input, items: [generic], payload: payloadOf(operation) };
 
   it.each([
     { name: "empty scope", scope: [], output: "messages" as const },
@@ -159,8 +160,8 @@ describe("PendingStore for query approvals", () => {
   ])("stores one item for $name", ({ scope, output }) => {
     const store = new PendingStore(tempDb());
     const op = { ...operation, scope, output };
-    const request = store.create({ ...queryInput, operation: op, approvalMode: "native" }, 24);
-    expect(request).toMatchObject({ approval_mode: "native", operation: op,
+    const request = store.create({ ...queryInput, payload: payloadOf(op), approvalMode: "native" }, 24);
+    expect(request).toMatchObject({ approval_mode: "native", payload: payloadOf(op),
       items: [{ resource: MESSAGE_QUERY_ITEM, description: "WhatsApp query", count: null, state: "pending" }],
     });
     expect(request.items).toHaveLength(1);
@@ -168,21 +169,6 @@ describe("PendingStore for query approvals", () => {
     expect(store.answer(request.id, { [MESSAGE_QUERY_ITEM]: "deny" })).toEqual([]);
     expect(store.claimDelivery(request.id, [MESSAGE_QUERY_ITEM])).toEqual([MESSAGE_QUERY_ITEM]);
     expect(store.claimDelivery(request.id, [MESSAGE_QUERY_ITEM])).toEqual([]);
-  });
-
-  it.each([
-    ["no item", []],
-    ["two items", [generic, { ...generic, uri: chat }]],
-    ["a chat item", [{ ...generic, uri: chat }]],
-    ["a source wildcard", [{ ...generic, uri: "whatsapp:*" }]],
-    ["a zero count", [{ ...generic, count: 0 }]],
-    ["a positive count", [{ ...generic, count: 9 }]],
-  ] satisfies Array<[string, ApprovalItem[]]>)("rejects %s before it creates a request", (_name, invalidItems) => {
-    const db = tempDb();
-    const store = new PendingStore(db);
-    expect(() => store.create({ ...queryInput, items: invalidItems }, 24)).toThrow(/one generic item without a count/);
-    expect(db.prepare("SELECT id FROM pending_requests").all()).toEqual([]);
-    expect(db.prepare("SELECT resource FROM pending_items").all()).toEqual([]);
   });
 
   const permanentAnswers = [
@@ -215,14 +201,15 @@ describe("PendingStore for query approvals", () => {
   });
 
   it("preserves legacy chat counts and approval states", () => {
-    const store = new PendingStore(tempDb());
-    const request = store.create({ ...input, operation: operation.query,
+    const db = tempDb();
+    const store = new PendingStore(db);
+    const request = oldShapeRequest(db, store, { ...input, operation: operation.query,
       items: [{ uri: chat, description: "Fictional chat (9 messages)", reason: "ask", count: 9 }],
     }, 24);
     store.answer(request.id, { [chat]: "allow_once" });
     // Old databases hold approved_always rows. No code writes that state now.
     store["db"].prepare("UPDATE pending_items SET state = 'approved_always' WHERE request_id = ?").run(request.id);
-    expect(store.get(request.id)).toMatchObject({ operation: operation.query,
+    expect(store.get(request.id)).toMatchObject({ payload: { connector: null, version: null, payload: operation.query },
       items: [{ resource: chat, count: 9, state: "approved_always" }],
     });
     expect(store.claimDelivery(request.id, [chat])).toEqual([chat]);

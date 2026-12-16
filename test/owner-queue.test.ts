@@ -1,7 +1,7 @@
 import { MESSAGE_QUERY_ITEM } from "../src/messages/types.js";
 import { CHATS } from "./fixtures/whatsapp.js";
 import { describe, expect, it, vi } from "vitest";
-import { FakeApprover, makeApp, makeMessagesApp } from "./helpers.js";
+import { FakeApprover, makeApp, makeMessagesApp, oldShapeRequest } from "./helpers.js";
 
 const DOB = "vault://person/dob";
 const NAME = "vault://person/full_name";
@@ -198,7 +198,7 @@ describe("owner mode for message requests", () => {
   it("redacts legacy owner requests and creates no grant", async () => {
     const { app } = await makeMessagesApp();
     app.agents.add("grok-bot", { approvalMode: "owner" });
-    const legacy = app.pending.create({
+    const legacy = oldShapeRequest(app.db, app.pending, {
       agent: "grok-bot", approvalMode: "owner", question: `read ${CHATS.family}`, purpose, taskId: null,
       operation: { op: "read", chat: CHATS.family, around: null, since: null, until: null, limit: 30 },
       items: [{ uri: CHATS.family, description: "Family group (5 messages)", reason: "private reason", count: 5 }],
@@ -240,7 +240,7 @@ it("omits the caller chat name from an owner decision audit", async () => {
 it("audits an effective denial for a legacy query and keeps the public decision count fixed", async () => {
   const { app } = await makeMessagesApp();
   app.agents.add("owner-bot", { approvalMode: "owner" });
-  const legacy = app.pending.create({ agent: "owner-bot", approvalMode: "owner", question: 'search "house"',
+  const legacy = oldShapeRequest(app.db, app.pending, { agent: "owner-bot", approvalMode: "owner", question: 'search "house"',
     purpose: "Plan a fictional visit", taskId: null,
     operation: { op: "search", query: "house", chat: null, from: null, since: null, until: null, limit: 20 },
     items: CHATS.friends.map((uri) => ({ uri, description: "Private name (1 message)", reason: "ask", count: 1 })),

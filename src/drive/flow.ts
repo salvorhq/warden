@@ -1,17 +1,18 @@
 import { createHash } from "node:crypto";
-import type { AuditEntry, AuditItem, AuditLog } from "../audit.js";
+import type { AuditEntry, AuditItem } from "../audit.js";
+import type { Connector } from "../application/connector.js";
+import { approvalPath, approved, intWithin, textWithin, type CallContext } from "../application/context.js";
+import type { Call, CallOpening, Lifecycle } from "../application/lifecycle.js";
+import { assertWholeRequestItem, ownerBase, wholeRequestReview } from "../application/owner.js";
 import type { Config } from "../config.js";
-import { approvalPath, assertAuthorized, type CallContext } from "../core.js";
-import { commandIdFor, isUnsettled, newCommandId, WRITE_DONE_MESSAGE, WRITE_UNKNOWN_NOTE, WRITE_UNRECORDED_MESSAGE, writeUnknownMessage,
-  type WriteExecution, type WriteExecutionStore, type WriteOutcome } from "../executions.js";
-import { FinalizationQueues } from "../finalization.js";
+import { WRITE_DONE_MESSAGE, WRITE_UNKNOWN_NOTE, WRITE_UNRECORDED_MESSAGE, writeUnknownMessage, type WriteExecution } from "../executions.js";
 import type { TokenStore } from "../google/tokens.js";
 import type { EmailAccountRow, EmailAccountStore } from "../messages/email/accounts.js";
 import { ACCOUNT_ID } from "../messages/email/uri.js";
 import { DRIVE_REQUEST_ITEM, isDriveOperation, SourceUnavailableError, type DriveCall, type DriveMedia, type DriveOperation,
-  type DriveOperationName, type DriveTool } from "../messages/types.js";
-import type { PendingRequest, PendingStore } from "../pending.js";
-import { ResolverUnavailableError, type ItemAnswer, type PendingInfo, type ResourceDecision, type Resolver, type Status, type ToolName } from "../types.js";
+  type DriveOperationName, type DriveTool, type StoredOperation } from "../messages/types.js";
+import type { PendingRequest } from "../pending.js";
+import type { ItemAnswer, PendingInfo, ResourceDecision, Status } from "../types.js";
 import { driveAccess, reconsentCommand, type DriveAccess } from "./accounts.js";
 import { NeedsReconnectError } from "../google/oauth.js";
 import { Ancestry } from "./ancestry.js";
@@ -66,29 +67,21 @@ interface Dependencies {
   accounts: EmailAccountStore;
   tokens: Pick<TokenStore, "load">;
   apiFor: (account: EmailAccountRow) => DriveApi;
-  policy: DrivePolicy; resolver: Resolver; pending: PendingStore; executions: WriteExecutionStore; audit: AuditLog; config: Config;
-  now?: () => Date; transaction: <T>(work: () => T) => T;
+  policy: DrivePolicy; config: Config;
+  now?: () => Date;
+  /** The shared request lifecycle: the approval store, the audit log, the purpose check and the write protocol. */
+  lifecycle: Lifecycle;
 }
-/** One provider write, from the intent transaction to the result transaction. */
-interface WriteStep {
-  commandId: string;
-  /** The approval was claimed in the intent transaction. False on the rule path, which has no approval. */
-  claimed: boolean;
-  intentSeq: number;
-  /** True from the moment before the request that changes Drive. An error before it proves that Drive made no change. */
-  sent: boolean;
-  outcome?: WriteOutcome;
-}
+/** One tool call. `call` is the lifecycle's handle; `ctx` and `entry` are its context and its audit entry. */
 interface Frame {
-  ctx: CallContext; entry: AuditEntry; op?: DriveOperation; requestId?: string;
-  answer?: ItemAnswer; answerChanged?: boolean; finalizationTurn?: Promise<() => void>;
-  /** One audit entry for each call. */
-  audited?: boolean;
+  call: Call; ctx: CallContext; entry: AuditEntry; op?: DriveOperation;
+  answer?: ItemAnswer; answerChanged?: boolean;
   /** the place of the call, read fresh from Drive. The audit uses it. */
   target?: DriveTarget;
-  /** Set by the intent transaction of a write. */
-  write?: WriteStep;
 }
+const isStored = (value: unknown): value is DriveOperation => !!value && typeof value === "object" && isDriveOperation(value as StoredOperation);
+const EMPTY = (): DriveResponse => ({ status: "not_available", source: "gdrive", untrusted: true, account: null, files: [], next_page_token: null,
+  content: null, written: false, pending: null, message: null });
 interface Result {
   files: FileOut[]; nextPageToken: string | null; content: ContentOut | null; written: boolean; filtered?: boolean;
   /** search and list: the place of each file, so the delivery transaction can judge each file again by the current rules. */
@@ -135,9 +128,6 @@ const isText = (mime: string) => mime.startsWith("text/") || TEXT_MIMES.has(mime
 const BASE64 = /^[A-Za-z0-9+/]*={0,2}$/;
 const PAGE_TOKEN = /^[\x21-\x7e]{1,1000}$/;
 
-const textWithin = (v: unknown, max: number) => typeof v === "string" && v.trim().length > 0 && v.length <= max;
-const intWithin = (v: unknown, max: number) => typeof v === "number" && Number.isSafeInteger(v) && v >= 1 && v <= max;
-const approved = (state: string) => state === "approved_once" || state === "approved_always";
 const sha256 = (data: Buffer | string) => createHash("sha256").update(data).digest("hex");
 const PROVIDER = "Google Drive";
 /**
@@ -146,7 +136,10 @@ const PROVIDER = "Google Drive";
  */
 const refusedByDrive = (error: unknown): boolean =>
   error instanceof DriveScopeError || error instanceof DriveForbiddenError || error instanceof NeedsReconnectError ||
-  (error instanceof SourceUnavailableError && (error.status === 429 || error.status === 401));
+  (error instanceof SourceUnavailableError && (error.status === 429 || error.status === 401 || error.status === 403));
+/** The HTTP status of Drive's answer, for the result entry of a give-back. The two typed refusals come from an HTTP 403. */
+const statusOfDrive = (error: unknown): number | undefined =>
+  error instanceof SourceUnavailableError ? error.status : error instanceof DriveScopeError || error instanceof DriveForbiddenError ? 403 : undefined;
 const sameSet = (a: string[], b: string[]) => a.length === b.length && [...a].sort().join(",") === [...b].sort().join(",");
 /** Drive query strings quote with '. Warden builds every query; agent words only enter as an escaped literal. */
 const literal = (text: string) => `'${text.replace(/\\/g, "\\\\").replace(/'/g, "\\'")}'`;
@@ -168,10 +161,50 @@ export interface OwnerFolders { folders: OwnerFolder[]; failed: string[]; trunca
  * A call on one file has the file as its approval item. Its content goes only with that file's approval.
  * Every write asks, unless an exact write rule on the folder allows it.
  */
+declare module "../application/connector.js" {
+  /** The fields that this connector adds to a check_request answer. */
+  interface CheckFields extends Pick<DriveResponse, "account" | "files" | "next_page_token" | "content" | "written" | "notice"> {}
+}
+
 export class DriveFlow {
   private readonly now: () => Date;
-  private readonly queues = new FinalizationQueues();
-  constructor(private readonly deps: Dependencies) { this.now = deps.now ?? (() => new Date()); }
+  /** The connector value that the lifecycle knows (plan 3.7). The methods of this class are its tool handlers. */
+  readonly connector: Connector<DriveOperation>;
+  constructor(private readonly deps: Dependencies) {
+    this.now = deps.now ?? (() => new Date());
+    this.connector = deps.lifecycle.register<Connector<DriveOperation>>({
+      id: "gdrive", source: "gdrive", needsPurpose: true,
+      tools: [
+        { name: "gdrive_search", handler: (ctx, input: SearchInput) => this.search(ctx, input) },
+        { name: "gdrive_list_folder", handler: (ctx, input: ListFolderInput) => this.listFolder(ctx, input) },
+        { name: "gdrive_get_file", handler: (ctx, input: GetFileInput) => this.getFile(ctx, input) },
+        { name: "gdrive_read_file", handler: (ctx, input: ReadFileInput) => this.readFile(ctx, input) },
+        { name: "gdrive_create_file", handler: (ctx, input: CreateFileInput) => this.createFile(ctx, input) },
+        { name: "gdrive_upload_file", handler: (ctx, input: UploadFileInput) => this.uploadFile(ctx, input) },
+        { name: "gdrive_update_file", handler: (ctx, input: UpdateFileInput) => this.updateFile(ctx, input) },
+        { name: "gdrive_move_file", handler: (ctx, input: MoveFileInput) => this.moveFile(ctx, input) },
+      ],
+      available: () => this.available(),
+      payload: { version: 2, check: (op, items) => assertWholeRequestItem(items, op.item), adopt: (stored) => isStored(stored) ? stored : null, read: (version, payload) => version === 2 && isStored(payload) ? payload : null },
+      // check_request has an `items` key. This connector returns its data in its own fields, so the key is empty.
+      resume: async (ctx, requestId, answer) => ({ ...(await this.resume(ctx, requestId, answer)), items: [] }),
+      owner: {
+        // The owner list shows the summary of the call and one generic item. The two null keys are part of the printed shape.
+        summary: (request, op) => ({ ...ownerBase(request), question: op.summary, operation: { op: op.op, args: op.publicArgs }, granola: null, notion: null,
+          items: [{ resource: op.item, description: op.op === "search" || op.op === "read" ? "Google Drive request" : "Google Drive change", reason: "Allow this one Drive request.",
+            state: request.items.find((item) => item.state === "pending")?.state ?? request.items[0]?.state ?? "expired", count: null }] }),
+        review: (request, op, answer, resource) => wholeRequestReview({ request, answer, resource, item: op.item,
+          what: "Google Drive request", question: `${op.op} Google Drive`, source: "gdrive", args: op.publicArgs }),
+      },
+    });
+  }
+
+  /** One tool call through the lifecycle: it ends with a committed audit entry, or with the empty answer. */
+  private run(ctx: CallContext, opening: CallOpening, work: (frame: Frame) => Promise<DriveResponse>): Promise<DriveResponse> {
+    let frame: Frame | undefined;
+    const of = (call: Call): Frame => frame ??= { call, ctx: call.ctx, entry: call.entry };
+    return this.deps.lifecycle.run(ctx, this.connector, opening, { work: (call) => work(of(call)), failure: (call, error) => this.failed(of(call), error), unavailable: EMPTY });
+  }
 
   get limits(): { maxReadBytes: number; maxUploadBytes: number } {
     return { maxReadBytes: this.deps.config.drive.max_read_bytes, maxUploadBytes: this.deps.config.drive.max_upload_bytes };
@@ -184,8 +217,7 @@ export class DriveFlow {
   /* ---------- Read tools ---------- */
 
   search(ctx: CallContext, input: SearchInput): Promise<DriveResponse> {
-    const frame = this.frame(ctx, "gdrive_search", input.purpose, input.task_id ?? null);
-    return this.safe(frame, async () => {
+    return this.run(ctx, { tool: "gdrive_search", purpose: input.purpose, taskId: input.task_id ?? null }, async (frame) => {
       this.common(input);
       const limit = input.limit ?? 20;
       const query = input.query === undefined ? null : input.query.trim();
@@ -204,8 +236,7 @@ export class DriveFlow {
   }
 
   listFolder(ctx: CallContext, input: ListFolderInput): Promise<DriveResponse> {
-    const frame = this.frame(ctx, "gdrive_list_folder", input.purpose, input.task_id ?? null);
-    return this.safe(frame, async () => {
+    return this.run(ctx, { tool: "gdrive_list_folder", purpose: input.purpose, taskId: input.task_id ?? null }, async (frame) => {
       this.common(input);
       const limit = input.limit ?? 50;
       if (!intWithin(limit, 100) || !this.pageToken(input.page_token)) throw this.bad();
@@ -219,8 +250,7 @@ export class DriveFlow {
   }
 
   getFile(ctx: CallContext, input: GetFileInput): Promise<DriveResponse> {
-    const frame = this.frame(ctx, "gdrive_get_file", input.purpose, input.task_id ?? null);
-    return this.safe(frame, async () => {
+    return this.run(ctx, { tool: "gdrive_get_file", purpose: input.purpose, taskId: input.task_id ?? null }, async (frame) => {
       this.common(input);
       const { account, file, target } = await this.findFile(input.file, input.account, "read", frame);
       return this.start(frame, { target, tool: "gdrive_get_file", op: "read", account, item: fileUri(file.id),
@@ -231,8 +261,7 @@ export class DriveFlow {
   }
 
   readFile(ctx: CallContext, input: ReadFileInput): Promise<DriveResponse> {
-    const frame = this.frame(ctx, "gdrive_read_file", input.purpose, input.task_id ?? null);
-    return this.safe(frame, async () => {
+    return this.run(ctx, { tool: "gdrive_read_file", purpose: input.purpose, taskId: input.task_id ?? null }, async (frame) => {
       this.common(input);
       if (input.format !== undefined && !(typeof input.format === "string" && /^[a-z]{2,10}$/.test(input.format))) throw this.bad();
       const { account, file, target } = await this.findFile(input.file, input.account, "read", frame);
@@ -270,8 +299,7 @@ export class DriveFlow {
   /* ---------- Write tools ---------- */
 
   createFile(ctx: CallContext, input: CreateFileInput): Promise<DriveResponse> {
-    const frame = this.frame(ctx, "gdrive_create_file", input.purpose, input.task_id ?? null);
-    return this.safe(frame, async () => {
+    return this.run(ctx, { tool: "gdrive_create_file", purpose: input.purpose, taskId: input.task_id ?? null }, async (frame) => {
       this.common(input);
       const name = cleanName(input.name);
       const spec = typeof input.type === "string" && Object.hasOwn(CREATE_TYPES, input.type) ? CREATE_TYPES[input.type] : null;
@@ -293,8 +321,7 @@ export class DriveFlow {
   }
 
   uploadFile(ctx: CallContext, input: UploadFileInput): Promise<DriveResponse> {
-    const frame = this.frame(ctx, "gdrive_upload_file", input.purpose, input.task_id ?? null);
-    return this.safe(frame, async () => {
+    return this.run(ctx, { tool: "gdrive_upload_file", purpose: input.purpose, taskId: input.task_id ?? null }, async (frame) => {
       this.common(input);
       const name = cleanName(input.name);
       if (!name || typeof input.mime_type !== "string" || !MIME.test(input.mime_type) || input.mime_type.startsWith("application/vnd.google-apps.")) {
@@ -307,8 +334,7 @@ export class DriveFlow {
   }
 
   updateFile(ctx: CallContext, input: UpdateFileInput): Promise<DriveResponse> {
-    const frame = this.frame(ctx, "gdrive_update_file", input.purpose, input.task_id ?? null);
-    return this.safe(frame, async () => {
+    return this.run(ctx, { tool: "gdrive_update_file", purpose: input.purpose, taskId: input.task_id ?? null }, async (frame) => {
       this.common(input);
       const name = input.name === undefined ? null : cleanName(input.name);
       if (input.name !== undefined && !name) throw this.bad("Give a name of 1 to 255 characters on one line.");
@@ -350,8 +376,7 @@ export class DriveFlow {
   }
 
   moveFile(ctx: CallContext, input: MoveFileInput): Promise<DriveResponse> {
-    const frame = this.frame(ctx, "gdrive_move_file", input.purpose, input.task_id ?? null);
-    return this.safe(frame, async () => {
+    return this.run(ctx, { tool: "gdrive_move_file", purpose: input.purpose, taskId: input.task_id ?? null }, async (frame) => {
       this.common(input);
       const { account, file } = await this.findFile(input.file, input.account, "move", frame);
       const { folder } = await this.findFolder(input.folder, account.id, "move", frame.ctx.agent.id);
@@ -367,17 +392,17 @@ export class DriveFlow {
   }
 
   async resume(ctx: CallContext, requestId: string, answer?: "allow_once" | "deny"): Promise<DriveResponse> {
-    const frame = this.frame(ctx, answer === undefined ? "check_request" : "approve_request", null, null);
-    return this.safe(frame, async () => {
+    return this.run(ctx, { tool: answer === undefined ? "check_request" : "approve_request", purpose: null, taskId: null }, async (frame) => {
       if (!textWithin(requestId, 100) || answer !== undefined && (!ctx.agent.chat_approval || !["allow_once", "deny"].includes(answer))) throw this.bad();
-      const request = this.deps.pending.get(requestId);
-      if (!request?.operation || !isDriveOperation(request.operation) || request.agent !== ctx.agent.id ||
+      const request = frame.call.stored(requestId);
+      const stored = frame.call.payloadOf<DriveOperation>(request);
+      if (!request || !stored || request.agent !== ctx.agent.id ||
         request.approval_mode !== ctx.agent.approval_mode || answer !== undefined && request.approval_mode === "owner") throw new Refusal("not_available", "unknown_request", null);
-      frame.op = request.operation; frame.requestId = request.id;
-      Object.assign(frame.entry, { request_id: request.id, purpose: request.purpose, task_id: request.task_id, args: request.operation.publicArgs });
+      frame.op = stored; frame.call.adopt(request);
+      Object.assign(frame.entry, { purpose: request.purpose, task_id: request.task_id, args: stored.publicArgs });
       // An approve_request answer in client mode is the agent's word, not the owner's. It cannot approve a change on any path,
       // also when the client can show forms (the Notion guard). A deny stays possible. Native mode is the owner's choice and stays.
-      if (answer === "allow_once" && isWrite(request.operation.op) && request.approval_mode === "client") {
+      if (answer === "allow_once" && isWrite(stored.op) && request.approval_mode === "client") {
         throw new Refusal("not_available", "chat_approval_not_for_writes", SELF_WRITE);
       }
       if (answer !== undefined) {
@@ -586,10 +611,6 @@ export class DriveFlow {
 
   /* ---------- Authorization ---------- */
 
-  private frame(ctx: CallContext, tool: ToolName, purpose: string | null, taskId: string | null): Frame {
-    return { ctx, entry: { ts: this.now().toISOString(), agent: ctx.agent.id, tool, question: null, purpose, task_id: taskId, jev: null,
-      items: [], approval_path: "none", weak: false, status: "not_available", request_id: null, source: "gdrive" } };
-  }
   /** A rough place from the stored call, for an audit line when the flow has no fresh place. Decisions never use it. */
   private target(op: DriveOperation): DriveTarget {
     const call = op.call;
@@ -610,21 +631,12 @@ export class DriveFlow {
     const agent = frame.ctx.agent.id;
     // A current deny ends the call before Jev sees anything.
     if (this.deps.policy.decide({ agent, operation: op.op, target, purposeFit: 1 }).kind === "deny") return this.finish(frame, "denied");
-    try {
-      const fit = await this.deps.resolver.checkPurpose({ need: op.need, purpose: frame.entry.purpose! });
-      op.purposeFit = typeof fit.fit === "number" && Number.isFinite(fit.fit) && fit.fit >= 0 && fit.fit <= 1 ? fit.fit : null;
-      frame.entry.jev = { model: fit.model ?? null, need: op.need, purpose_fit: op.purposeFit };
-    } catch (error) {
-      if (!(error instanceof ResolverUnavailableError)) throw error;
-      frame.entry.jev = { model: null, need: op.need, purpose_fit: null, error: "resolver_unavailable" };
-    }
-    assertAuthorized(frame.ctx);
+    // The lifecycle runs the purpose check. The fit goes to the policy, which can only keep a rule result or make it stricter.
+    op.purposeFit = await frame.call.purpose(op.need);
     if (!this.deps.policy.requiresApproval({ agent, operation: op.op, target, purposeFit: op.purposeFit })) return this.execute(frame, false);
     if (approvalPath(frame.ctx) === "none") return this.finish(frame, "no_approval_path");
     if (isWrite(op.op) && this.selfApproved(frame.ctx)) return this.finish(frame, "chat_approval_not_for_writes", CHAT_WRITE);
-    const request = this.deps.pending.create({ agent, question: op.summary, purpose: frame.entry.purpose!, taskId: frame.entry.task_id,
-      items: [this.itemOf(op)], operation: op, approvalMode: frame.ctx.agent.approval_mode }, this.deps.config.approval_ttl_hours);
-    frame.requestId = request.id; frame.entry.request_id = request.id;
+    const request = frame.call.ask({ question: op.summary, items: [this.itemOf(op)], payload: op });
     await this.prompt(frame, request);
     return this.complete(frame);
   }
@@ -642,10 +654,11 @@ export class DriveFlow {
   }
 
   private request(frame: Frame): PendingRequest | undefined {
-    assertAuthorized(frame.ctx);
-    if (!frame.requestId) return undefined;
-    const request = this.deps.pending.get(frame.requestId);
-    if (!request || request.agent !== frame.ctx.agent.id || !request.operation || JSON.stringify(request.operation) !== JSON.stringify(frame.op)) {
+    frame.call.assertAuthorized();
+    if (!frame.call.requestId) return undefined;
+    const request = frame.call.request();
+    const stored = frame.call.payloadOf<DriveOperation>(request);
+    if (!request || request.agent !== frame.ctx.agent.id || !stored || JSON.stringify(stored) !== JSON.stringify(frame.op)) {
       throw new Error("The approval authority changed.");
     }
     return request;
@@ -656,7 +669,7 @@ export class DriveFlow {
     frame.entry.approval_path = path; frame.entry.weak = path === "chat";
     if (request.approval_mode !== "client" || request.items[0]?.state !== "pending") return;
     const op = frame.op!;
-    const result = await frame.ctx.approver.request({ requestId: request.id, agent: request.agent, question: op.summary,
+    const result = await frame.call.prompt({ question: op.summary,
       purpose: request.purpose, items: [this.itemOf(op)], drive: { write: isWrite(op.op) } });
     if (result.kind === "answered" && result.answers[op.item] !== undefined) {
       this.answer(frame, result.answers[op.item] === "allow_once" ? "allow_once" : "deny");
@@ -664,29 +677,25 @@ export class DriveFlow {
   }
   private answer(frame: Frame, answer: ItemAnswer): void {
     frame.answer = answer;
-    frame.answerChanged = this.deps.pending.answer(frame.requestId!, { [frame.op!.item]: answer }).length > 0;
-    if (!frame.finalizationTurn) frame.finalizationTurn = this.queues.reserve(frame.requestId!);
+    // The answer is recorded at once, and the call takes its place in the request's queue.
+    frame.answerChanged = frame.call.answer({ [frame.op!.item]: answer }).length > 0;
   }
-  private async complete(frame: Frame): Promise<DriveResponse> {
-    if (!frame.finalizationTurn && frame.requestId) frame.finalizationTurn = this.queues.reserve(frame.requestId);
-    const release = frame.finalizationTurn ? await frame.finalizationTurn : undefined;
-    try {
+  private complete(frame: Frame): Promise<DriveResponse> {
+    return frame.call.exclusive(async () => {
       const state = this.request(frame)?.items[0]?.state ?? "expired";
       if (approved(state)) return await this.execute(frame, true);
       // A retry of a write reads the first result. It does not claim again and it does not call Drive.
-      const earlier = state === "delivered" && frame.op && isWrite(frame.op.op) ? this.deps.executions.get(commandIdFor(frame.requestId!, frame.op.item)) : undefined;
+      const earlier = state === "delivered" && frame.op && isWrite(frame.op.op) ? frame.call.started(frame.op.item) : undefined;
       if (earlier) return this.receipt(frame, earlier);
       return this.finish(frame, state === "pending" ? "pending" : state === "delivered" ? "already_delivered" : state);
-    } finally { release?.(); }
+    });
   }
 
   /** The answer to a retry of a write that already started. An unknown result is refused until the owner reconciles it. */
   private receipt(frame: Frame, execution: WriteExecution): DriveResponse {
-    const unknown = isUnsettled(execution);
-    const outcome = unknown ? "outcome_unknown" : execution.state === "reconciled" ? execution.resolution ?? "applied" : execution.state as WriteOutcome;
-    frame.entry.write = { command_id: execution.command_id, phase: "receipt", outcome, intent_seq: execution.intent_seq };
-    if (unknown) return this.finish(frame, WRITE_UNKNOWN_NOTE, writeUnknownMessage(PROVIDER));
-    return this.finish(frame, "already_delivered", outcome === "succeeded" || outcome === "applied" ? WRITE_DONE_MESSAGE : null);
+    const receipt = frame.call.receipt(execution);
+    if (receipt.unknown) return this.finish(frame, WRITE_UNKNOWN_NOTE, writeUnknownMessage(PROVIDER));
+    return this.finish(frame, "already_delivered", receipt.done ? WRITE_DONE_MESSAGE : null);
   }
 
   /**
@@ -696,15 +705,14 @@ export class DriveFlow {
    */
   private begin(frame: Frame, viaApproval: boolean, target: DriveTarget): { decision: ResourceDecision } | { response: DriveResponse } {
     const op = frame.op!; const agent = frame.ctx.agent.id;
-    return this.deps.transaction(() => {
+    return frame.call.intent((ledger) => {
       const request = this.request(frame);
-      const commandId = request ? commandIdFor(request.id, op.item) : newCommandId();
-      const earlier = this.deps.executions.get(commandId);
       // Another call or another process started this command. Only a call that Drive provably did not make can start again.
-      if (earlier && earlier.state !== "failed_before_send") return { response: this.receipt(frame, earlier) };
+      const earlier = request ? ledger.started(op.item) : undefined;
+      if (earlier) return { response: this.receipt(frame, earlier) };
       const decision = this.deps.policy.decide({ agent, operation: op.op, target, purposeFit: op.purposeFit });
       if (decision.kind === "deny") {
-        if (frame.requestId) this.deps.pending.deny(frame.requestId, [op.item]);
+        ledger.deny([op.item]);
         return { response: this.finish(frame, "denied") };
       }
       if (!viaApproval && decision.kind !== "allow") return { response: this.finish(frame, "rules_changed") };
@@ -715,17 +723,16 @@ export class DriveFlow {
       let claimed = false;
       if (viaApproval) {
         // Single use: a guarded update. The second caller changes no row.
-        claimed = !!request && this.deps.pending.claimDelivery(request.id, [op.item]).length > 0;
+        claimed = !!request && ledger.claim([op.item]).length > 0;
         if (!claimed) {
-          const state = (frame.requestId ? this.deps.pending.get(frame.requestId) : undefined)?.items[0]?.state ?? "expired";
+          const state = ledger.request()?.items[0]?.state ?? "expired";
           return { response: this.finish(frame, state === "pending" ? "pending" : state === "delivered" ? "already_delivered" : state) };
         }
       }
       const items: AuditItem[] = [{ resource: this.resourceOf(op), rule: decision.reason, rule_source: decision.ruleSource, decision: decision.kind, account: op.account.id, outcome: "intent" }];
       if (claimed) items.push({ resource: op.item, rule: "query approval", decision: "ask", outcome: "claimed" });
-      const { seq } = this.deps.audit.append({ ...frame.entry, items, args: op.publicArgs, status: "intent", ts: this.now().toISOString(), write: { command_id: commandId, phase: "intent" } });
-      this.deps.executions.begin({ commandId, requestId: request?.id ?? null, agent, source: "gdrive", tool: op.tool, resource: this.resourceOf(op), intentSeq: seq });
-      frame.write = { commandId, claimed, intentSeq: seq, sent: false };
+      // The lifecycle appends the intent entry and stores the command. With a request, the command id comes from the request and its item.
+      ledger.begin({ item: request ? op.item : null, claimed: claimed ? [op.item] : [], items, resource: this.resourceOf(op), tool: op.tool });
       return { decision };
     });
   }
@@ -735,19 +742,12 @@ export class DriveFlow {
    * stays in the intent state, and a retry is refused as unknown.
    */
   private result(frame: Frame, record: () => DriveResponse): DriveResponse {
-    try { return record(); }
-    catch {
-      frame.audited = true;
-      return { status: "not_available", source: "gdrive", untrusted: true, account: null, files: [], next_page_token: null, content: null, written: false,
-        pending: null, message: WRITE_UNRECORDED_MESSAGE };
-    }
+    return frame.call.result(record, () => ({ ...EMPTY(), message: WRITE_UNRECORDED_MESSAGE }));
   }
 
   /** The provider call of a write failed. Only proof that Drive made no change gives the approval back (plan decision 6). */
   private writeFailed(frame: Frame, error: unknown): DriveResponse {
-    const step = frame.write!;
-    const unsent = !step.sent || refusedByDrive(error);
-    step.outcome = unsent ? "failed_before_send" : "outcome_unknown";
+    const unsent = frame.call.write!.outcome === "failed_before_send";
     let refusal: Refusal;
     try { refusal = this.sourceRefusal(error); } catch { refusal = new Refusal("not_available", "operation_failed", null); }
     return this.result(frame, () => unsent ? this.finish(frame, refusal.note, refusal.agentMessage) : this.finish(frame, WRITE_UNKNOWN_NOTE, writeUnknownMessage(PROVIDER)));
@@ -762,7 +762,7 @@ export class DriveFlow {
   private async execute(frame: Frame, viaApproval: boolean): Promise<DriveResponse> {
     const op = frame.op!; const agent = frame.ctx.agent.id;
     const denied = () => {
-      if (frame.requestId) this.deps.pending.deny(frame.requestId, [op.item]);
+      frame.call.deny([op.item]);
       return this.finish(frame, "denied");
     };
     const row = this.deps.accounts.get(op.account.id);
@@ -814,16 +814,21 @@ export class DriveFlow {
       if (!viaApproval && early.kind !== "allow") return this.finish(frame, "rules_changed");
     }
     let result: Result;
-    try {
-      result = await this.call(frame, api, row, file, viaApproval, ancestry);
-    } catch (error) {
-      if (write) return this.writeFailed(frame, error);
-      const refusal = this.sourceRefusal(error);
-      // A source failure of a read leaves the approval unused, so check_request can retry it.
-      return this.finish(frame, refusal.note, refusal.agentMessage);
+    if (write) {
+      // Step 2 of the write: the lifecycle sets the outcome. Only proof that Drive made no change is "failed_before_send".
+      const sent = await frame.call.send((sending) => this.call(frame, api, row, file, viaApproval, ancestry, sending), refusedByDrive, statusOfDrive);
+      if ("error" in sent) return this.writeFailed(frame, sent.error);
+      result = sent.value;
+    } else {
+      try {
+        result = await this.call(frame, api, row, file, viaApproval, ancestry);
+      } catch (error) {
+        const refusal = this.sourceRefusal(error);
+        // A source failure of a read leaves the approval unused, so check_request can retry it.
+        return this.finish(frame, refusal.note, refusal.agentMessage);
+      }
     }
-    if (write) frame.write!.outcome = "succeeded";
-    if (frame.ctx.signal?.aborted || frame.ctx.isAuthorized?.() === false) {
+    if (!frame.call.authorized) {
       // The write happened. The audit must say so, but no data goes to a caller that is gone or no longer authorized.
       if (result.written) this.result(frame, () => this.finish(frame, "returned", null, result, viaApproval, decision, "caller_gone"));
       throw new Error("The call is no longer authorized");
@@ -832,7 +837,7 @@ export class DriveFlow {
     return this.finish(frame, "returned", null, result, viaApproval);
   }
 
-  private async call(frame: Frame, api: DriveApi, account: EmailAccountRow, file: ApiFile | null, viaApproval: boolean, ancestry: Ancestry): Promise<Result> {
+  private async call(frame: Frame, api: DriveApi, account: EmailAccountRow, file: ApiFile | null, viaApproval: boolean, ancestry: Ancestry, markSent?: () => void): Promise<Result> {
     const op = frame.op!; const agent = frame.ctx.agent.id; const call = op.call;
     const empty: Result = { files: [], nextPageToken: null, content: null, written: false };
     // A list approval covers each file that no rule denies. Without an approval, only files that a rule allows go out.
@@ -853,7 +858,7 @@ export class DriveFlow {
       return kept;
     };
     // From here an error does not prove that Drive made no change.
-    const sending = () => { if (frame.write) frame.write.sent = true; };
+    const sending = () => markSent?.();
     const out = (f: ApiFile) => fileOut(f, account.id);
     switch (call.kind) {
       case "search": case "list": {
@@ -932,15 +937,14 @@ export class DriveFlow {
    * A read is judged again here by the current rules, so a deny that the owner added during the download stops the delivery.
    */
   private finish(frame: Frame, outcome: string, message: string | null = null, result?: Result, viaApproval = false, decision?: ResourceDecision, note?: string): DriveResponse {
-    const response = this.deps.transaction((): DriveResponse => {
-      const op = frame.op;
-      const step = frame.write?.outcome ? frame.write : undefined;
-      // The only give-back: proof that Drive made no change. An unknown result keeps the claim.
-      if (step?.outcome === "failed_before_send" && step.claimed && frame.requestId && op) this.deps.pending.cancelIfUnsent(frame.requestId, [op.item]);
-      const fresh = op && !decision ? this.deps.policy.decide({ agent: frame.ctx.agent.id, operation: op.op, target: frame.target ?? this.target(op), purposeFit: op.purposeFit }) : undefined;
+    const op = frame.op;
+    const step = frame.call.write?.outcome ? frame.call.write : undefined;
+    // The lifecycle opens the transaction, gives a failed_before_send approval back, runs the decision, and appends the entry.
+    return frame.call.commit(() => op && !decision ? this.deps.policy.decide({ agent: frame.ctx.agent.id, operation: op.op, target: frame.target ?? this.target(op), purposeFit: op.purposeFit }) : undefined,
+    (ledger, fresh): DriveResponse => {
       if (result && op && fresh && !step) {
         if (fresh.kind === "deny") {
-          if (frame.requestId) this.deps.pending.deny(frame.requestId, [op.item]);
+          ledger.deny([op.item]);
           result = undefined; outcome = "denied";
         } else if (!viaApproval && fresh.kind !== "allow") {
           result = undefined; outcome = "rules_changed";
@@ -955,13 +959,13 @@ export class DriveFlow {
           if (kept.length < result.files.length) result = { ...result, files: kept, nextPageToken: null, filtered: true };
         }
       }
-      let request = frame.requestId ? this.deps.pending.get(frame.requestId) : undefined;
+      let request = ledger.request();
       // One approval allows one delivery, also an empty one. A source failure of a read leaves the approval unused.
       // A write claimed its approval in the intent transaction, before the Drive call.
-      const claimed = result && viaApproval && request && op ? (step ? step.claimed : this.deps.pending.claimDelivery(request.id, [op.item]).length > 0) : false;
+      const claimed = result && viaApproval && request && op ? (step ? step.claimed.length > 0 : ledger.claim([op.item]).length > 0) : false;
       // A write that Google made is reported and audited as written, also when the approval expired during the call.
       const delivered = !!result && (!viaApproval || claimed || result.written);
-      request = frame.requestId ? this.deps.pending.get(frame.requestId) : undefined;
+      request = ledger.request();
       const count = delivered ? result!.files.length : 0;
       const hash = delivered ? result!.content?.sha256 ?? (result!.written ? op?.publicArgs.content_sha256 as string | undefined : undefined) : undefined;
       if (op) {
@@ -974,7 +978,7 @@ export class DriveFlow {
       if (request && op) {
         const state = request.items[0]!.state;
         const item: AuditItem = { resource: op.item, rule: "query approval", decision: "ask",
-          outcome: claimed ? (result!.written ? "written" : "returned") : step?.claimed && step.outcome === "outcome_unknown" ? "outcome_unknown"
+          outcome: claimed ? (result!.written ? "written" : "returned") : step?.claimed.length && step.outcome === "outcome_unknown" ? "outcome_unknown"
             : state === "delivered" ? "already_delivered" : state, delivered_count: count };
         if (frame.answer) { if (frame.answerChanged) item.approval = frame.answer; else item.ignored_answer = frame.answer; }
         frame.entry.items.push(item);
@@ -985,20 +989,12 @@ export class DriveFlow {
       if (op && result?.written && delivered) frame.entry.args = { ...op.publicArgs, written: true };
       if (op && delivered && result!.content) frame.entry.args = { ...op.publicArgs, size: result!.content.size, truncated: result!.content.truncated };
       if (note) frame.entry.note = note;
-      frame.entry.status = status; frame.entry.ts = this.now().toISOString();
-      if (step) frame.entry.write = { command_id: step.commandId, phase: "result", outcome: step.outcome, intent_seq: step.intentSeq };
-      const { seq } = this.deps.audit.append(frame.entry);
-      // The result entry and the stored result commit together. When the command is no longer in the intent state
-      // (the owner reconciled it during the call), everything rolls back, also a give-back.
-      if (step && !this.deps.executions.finish(step.commandId, step.outcome!, seq)) throw new Error("The write command is not open.");
+      frame.entry.status = status;
       return { status, source: "gdrive", untrusted: true, account: op?.account.id ?? null,
         files: delivered ? result!.files : [], next_page_token: delivered ? result!.nextPageToken : null, content: delivered ? result!.content : null,
         written: delivered && result!.written, pending, ...(delivered && result!.filtered ? { notice: FILTERED_NOTICE } : {}),
         message: message ?? (outcome === "already_delivered" ? "This request was already used. Submit a new request." : null) };
     });
-    // Set only after the transaction returned: a rollback leaves the call without an entry, and safe() then writes one.
-    frame.audited = true;
-    return response;
   }
 
   private pendingInfo(frame: Frame, request: PendingRequest): PendingInfo | null {
@@ -1017,22 +1013,17 @@ export class DriveFlow {
         ...(relay ? [frame.op!.summary, `Purpose: ${oneLine(request.purpose, 2000)}`] : []), action].join("\n") };
   }
 
-  private async safe(frame: Frame, work: () => Promise<DriveResponse>): Promise<DriveResponse> {
-    const empty = (): DriveResponse => ({ status: "not_available", source: "gdrive", untrusted: true, account: null, files: [], next_page_token: null,
-      content: null, written: false, pending: null, message: null });
-    try { assertAuthorized(frame.ctx); return await work(); }
-    catch (error) {
-      if (error instanceof Refusal && !(frame.ctx.signal?.aborted || frame.ctx.isAuthorized?.() === false)) {
-        try {
-          const response = this.finish(frame, error.note, error.agentMessage);
-          return { ...response, status: error.status === "clarify" ? "clarify" : response.status };
-        } catch { /* fall through to the failure entry */ }
-      }
-      if (frame.audited) return empty();
-      frame.entry.status = "not_available"; frame.entry.note = "operation_failed"; frame.entry.items = [];
-      try { this.deps.transaction(() => this.deps.audit.append(frame.entry)); } catch { /* Never return private data without an audit. */ }
-      return empty();
+  /** An error of a tool call. A refusal gets its own entry. Every other error gets one failure entry and the empty answer. */
+  private failed(frame: Frame, error: unknown): DriveResponse {
+    if (error instanceof Refusal && frame.call.authorized) {
+      try {
+        const response = this.finish(frame, error.note, error.agentMessage);
+        return { ...response, status: error.status === "clarify" ? "clarify" : response.status };
+      } catch { /* fall through to the failure entry */ }
     }
+    if (frame.call.audited) return EMPTY();
+    frame.entry.status = "not_available"; frame.entry.note = "operation_failed"; frame.entry.items = [];
+    return frame.call.fail(EMPTY());
   }
 }
 

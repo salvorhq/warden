@@ -32,6 +32,11 @@ export interface WriteAudit {
   outcome?: WriteOutcome | WriteResolution;
   /** The audit sequence of the intent entry of this attempt. */
   intent_seq?: number;
+  /**
+   * Only on a failed_before_send result: the HTTP status of the provider's refusal (for example 429, 401 or 403), when the
+   * refusal was an HTTP answer. Absent on every other entry and on every entry from before this field.
+   */
+  http_status?: number;
 }
 
 export interface WriteExecution {

@@ -1,0 +1,569 @@
+import type { AgentStore } from "../agents.js";
+import type { AuditArgs, AuditEntry, AuditItem, AuditLog } from "../audit.js";
+import { commandIdFor, isUnsettled, newCommandId, type WriteExecution, type WriteExecutionStore, type WriteOutcome, type WriteResolution } from "../executions.js";
+import { FinalizationQueues } from "../finalization.js";
+import type { PendingRequest, PendingStore } from "../pending.js";
+import { ResolverUnavailableError, type ApprovalItem, type ApprovalPrompt, type ApprovalResult, type Approver, type ItemAnswer,
+  type Resolver, type ResourceMeta, type ResourceScore, type ToolName, type WardenResponse } from "../types.js";
+import type { AnyConnector, Connector, OwnerReview, OwnerSummary } from "./connector.js";
+import { ownerBase, pendingItems } from "./owner.js";
+import { approvalPath, assertAuthorized, textWithin, type CallContext } from "./context.js";
+
+/**
+ * The shared request lifecycle (refactor plan 3.6 and 3.7). It owns everything that a connector must not skip:
+ *   - the pending request and its opaque payload, the owner prompt and the answers;
+ *   - the purpose check, for the connectors that have one;
+ *   - the delivery transaction: the decision by the current rules, the single-use claim and the audit entry commit together;
+ *   - the write protocol: command ids, the intent transaction, the result transaction, the give-back and outcome_unknown;
+ *   - the route from a stored request back to its connector, and the owner's answer.
+ * A connector holds none of these stores. Its tool handler gets one Call and can reach the ledger only through it.
+ * No SQLite transaction spans an await: every transaction here takes a synchronous function.
+ */
+export interface LifecycleDeps {
+  pending: PendingStore;
+  executions: WriteExecutionStore;
+  audit: AuditLog;
+  resolver: Resolver;
+  agents: Pick<AgentStore, "get">;
+  approvalTtlHours: number;
+  now?: () => Date;
+  /** The caller must use the same database connection as all stores and the audit log. */
+  transaction: <T>(work: () => T) => T;
+}
+
+/** How one tool call starts: the fields of its audit entry that are known before any work. */
+export interface CallOpening {
+  tool: ToolName;
+  /** The question of the call, when it has one. */
+  question?: string | null;
+  purpose: string | null;
+  taskId: string | null;
+  args?: AuditArgs;
+  /** approve_request: the answer comes from the agent's chat. The entry is marked weak from the start. */
+  chat?: boolean;
+}
+
+/** The three parts of a tool handler. `work` is the request. `failure` renders an error. `unavailable` is the empty answer. */
+export interface CallStages<R> {
+  work(call: Call): Promise<R>;
+  /** Turns an error into the connector's answer. It closes the call (Call.commit or Call.close). It can throw to pass the error on. */
+  failure(call: Call, error: unknown): R | Promise<R>;
+  /** The answer with no data. The lifecycle returns it when a handler ends without a committed audit entry. */
+  unavailable(): R;
+}
+
+/** One provider write, from the intent transaction to the result transaction. */
+export interface WriteStep {
+  commandId: string;
+  requestId: string | null;
+  /** The approval items that the intent transaction claimed. Empty on the rule path, which has no approval. */
+  claimed: string[];
+  intentSeq: number;
+  /** True from the moment before the request that changes the provider. An error before it proves that the provider made no change. */
+  sent: boolean;
+  outcome?: WriteOutcome;
+  /** The HTTP status of the provider's answer, when the call failed with one. Only a failed_before_send result entry records it. */
+  httpStatus?: number;
+}
+
+/** What a retry of a started write learns: the first result. An unknown result is refused until the owner reconciles it. */
+export interface WriteReceipt {
+  unknown: boolean;
+  outcome: WriteOutcome | WriteResolution;
+  /** True when the provider made the change. */
+  done: boolean;
+}
+
+/** The approval ledger inside one transaction. It is live only while that transaction runs. */
+export interface Ledger {
+  /** The stored request of this call, read now. It applies a due expiry. */
+  request(): PendingRequest | undefined;
+  /** A current deny rule defeats pending and approved items. Returns the items that changed. */
+  deny(items: string[]): string[];
+  /** First answer wins: only items that still wait change. Returns the items that changed. */
+  answer(answers: Record<string, ItemAnswer>): string[];
+  /** The single-use claim: a guarded update. A second caller changes no row. Returns the items that this call claimed. */
+  claim(items: string[]): string[];
+}
+
+/** The ledger of the intent transaction of a write (plan 3.6, step 2). */
+export interface IntentLedger extends Ledger {
+  /** The command of this request and item, when it started before and cannot start again. Undefined: the write can start. */
+  started(item: string): WriteExecution | undefined;
+  /**
+   * Appends the write-intent entry and stores the command, in this transaction. `item`: the claimed approval item that names
+   * the command, or null for a write that a rule allows (each call is then a new command). `items`: the audit items of the intent entry.
+   * A command starts one time. It starts again only after failed_before_send. Every other state throws, and the transaction rolls back.
+   */
+  begin(input: { item: string | null; claimed: string[]; items: AuditItem[]; resource: string; tool: string }): WriteStep;
+}
+
+/** The stores of each lifecycle. They are private to this module, so a connector cannot reach them through its Call or its Lifecycle. */
+const DEPS = new WeakMap<Lifecycle, LifecycleDeps>();
+const depsOf = (life: Lifecycle): LifecycleDeps => DEPS.get(life)!;
+
+const WARDEN_UNAVAILABLE = (): WardenResponse => ({ status: "not_available", items: [], pending: null, message: null });
+
+/**
+ * One tool call inside the lifecycle. The connector's handler drives its own steps through this object:
+ * it fills the audit entry, and the lifecycle appends it. Data leaves only as the return value of commit().
+ */
+export class Call {
+  /** The pending request of this call, when it has one. */
+  requestId?: string;
+  /** Set by the intent transaction of a write. */
+  write?: WriteStep;
+  private turn?: Promise<() => void>;
+  /**
+   * open: no entry yet. audited: the entry of this call is committed.
+   * closed: the entry could not be written, and the call ends with the fixed answer of result() or close() (it holds no data).
+   * dropped: the call has no entry and no answer of its own. The lifecycle returns the empty answer of the connector.
+   */
+  private state: "open" | "audited" | "closed" | "dropped" = "open";
+
+  constructor(private readonly life: Lifecycle, readonly connector: Connector, readonly ctx: CallContext, readonly entry: AuditEntry) {}
+
+  private get deps(): LifecycleDeps { return depsOf(this.life); }
+  get agent(): string { return this.ctx.agent.id; }
+  /** True when this call has an audit entry, or when the lifecycle closed it without one. */
+  get settled(): boolean { return this.state !== "open"; }
+  /** True when the audit entry of this call is committed, or the lifecycle closed the call. A failure handler then adds no second entry. */
+  get audited(): boolean { return this.state !== "open"; }
+  /** True when the call ended with no entry and no fixed answer. Lifecycle.run then ignores what the handler returns. */
+  get dropped(): boolean { return this.state === "dropped"; }
+
+  assertAuthorized(): void { assertAuthorized(this.ctx); }
+  /** False when the caller is gone or lost its authority. */
+  get authorized(): boolean { return !(this.ctx.signal?.aborted || this.ctx.isAuthorized?.() === false); }
+  path(): Approver["path"] { return approvalPath(this.ctx); }
+
+  /* ---------- Purpose ---------- */
+
+  /**
+   * The purpose check. Only the need and the purpose leave Warden. The result is a fit from 0 to 1, or null when the resolver gave none.
+   * The connector passes the fit to its policy, and a policy can only keep a rule result or make it stricter (applyPurpose).
+   * A resolver that is down gives null: the policy then asks more, it never allows more.
+   */
+  async purpose(need: string): Promise<number | null> {
+    if (!this.connector.needsPurpose) throw new Error(`The ${this.connector.id} connector has no purpose check.`);
+    let value: number | null = null;
+    try {
+      const fit = await this.deps.resolver.checkPurpose({ need, purpose: this.entry.purpose! });
+      value = typeof fit.fit === "number" && Number.isFinite(fit.fit) && fit.fit >= 0 && fit.fit <= 1 ? fit.fit : null;
+      this.entry.jev = { model: fit.model ?? null, need, purpose_fit: value };
+    } catch (error) {
+      if (!(error instanceof ResolverUnavailableError)) throw error;
+      this.entry.jev = { model: null, need, purpose_fit: null, error: "resolver_unavailable" };
+    }
+    assertAuthorized(this.ctx);
+    return value;
+  }
+
+  /** The vault's form of the purpose check: a relevance and a purpose fit for each catalog entry. Throws ResolverUnavailableError. */
+  async score(input: { question: string; purpose: string }, catalog: ResourceMeta[]): Promise<ResourceScore[]> {
+    if (!this.connector.needsPurpose) throw new Error(`The ${this.connector.id} connector has no purpose check.`);
+    return this.deps.resolver.score(input, catalog);
+  }
+
+  /* ---------- Pending request, prompt and answers ---------- */
+
+  /** The stored request of this call, read now. It applies a due expiry. Undefined when the call has no request. */
+  request(): PendingRequest | undefined {
+    return this.requestId ? this.deps.pending.get(this.requestId) : undefined;
+  }
+
+  /** A stored request by its ID, for check_request and approve_request. It applies a due expiry. The connector must check the agent. */
+  stored(requestId: string): PendingRequest | undefined {
+    return this.deps.pending.get(requestId);
+  }
+
+  /** The payload of a stored request, when this call's connector wrote it. Null for a request of another connector. */
+  payloadOf<Op>(request: PendingRequest | undefined): Op | null {
+    return request ? this.life.payloadFor(this.connector, request) as Op | null : null;
+  }
+
+  /**
+   * Binds this call to a stored request (check_request and approve_request). The connector checks the request first.
+   * This guard fails closed when it did not: the request must belong to the agent of this call and to this connector.
+   */
+  adopt(request: PendingRequest): void {
+    if (request.agent !== this.agent || this.life.payloadFor(this.connector, request) === null) throw new Error("This call cannot use the request.");
+    this.bind(request);
+  }
+
+  private bind(request: PendingRequest): void {
+    this.requestId = request.id;
+    this.entry.request_id = request.id;
+  }
+
+  /** Creates the pending request with the connector's payload. The purpose and the task come from the audit entry of this call. */
+  ask(input: { question: string | null; items: ApprovalItem[]; payload: unknown }): PendingRequest {
+    if (input.payload !== undefined) this.connector.payload.check?.(input.payload, input.items);
+    const request = this.deps.pending.create({
+      agent: this.agent, question: input.question, purpose: this.entry.purpose!, taskId: this.entry.task_id, items: input.items,
+      approvalMode: this.ctx.agent.approval_mode,
+      payload: input.payload === undefined ? null : { connector: this.connector.id, version: this.connector.payload.version, payload: input.payload },
+    }, this.deps.approvalTtlHours);
+    this.bind(request);
+    return request;
+  }
+
+  /** Shows the request to the owner through the client of this call. */
+  prompt(prompt: Omit<ApprovalPrompt, "requestId" | "agent">): Promise<ApprovalResult> {
+    return this.ctx.approver.request({ requestId: this.requestId!, agent: this.agent, ...prompt });
+  }
+
+  /** Records answers at once and takes a place in the request's queue. First answer wins. Returns the items that changed. */
+  answer(answers: Record<string, ItemAnswer>): string[] {
+    const changed = this.deps.pending.answer(this.requestId!, answers);
+    this.reserve();
+    return changed;
+  }
+
+  /** A current deny rule defeats pending and approved items. */
+  deny(items: string[]): string[] {
+    return this.requestId ? this.deps.pending.deny(this.requestId, items) : [];
+  }
+
+  /** Takes a place in the request's queue now, in the continuation that received an answer. */
+  reserve(): void {
+    if (this.requestId && !this.turn) this.turn = this.life.queues.reserve(this.requestId);
+  }
+
+  /** Runs the rest of the call in queue order for its request: one caller at a time reads the provider and commits. */
+  async exclusive<R>(work: () => Promise<R> | R): Promise<R> {
+    this.reserve();
+    const release = this.turn ? await this.turn : undefined;
+    try { return await work(); } finally { release?.(); }
+  }
+
+  /* ---------- Transactions ---------- */
+
+  private ledger(): { ledger: IntentLedger; end: () => void } {
+    let live = true;
+    const use = () => { if (!live) throw new Error("The ledger is used outside its transaction."); };
+    const { pending, executions, audit } = this.deps;
+    const now = () => (this.deps.now ?? (() => new Date()))();
+    const ledger: IntentLedger = {
+      request: () => { use(); return this.request(); },
+      deny: (items) => { use(); return this.requestId ? pending.deny(this.requestId, items) : []; },
+      answer: (answers) => { use(); return this.requestId ? pending.answer(this.requestId, answers) : []; },
+      claim: (items) => { use(); return this.requestId ? pending.claimDelivery(this.requestId, items) : []; },
+      started: (item) => {
+        use();
+        const earlier = this.requestId ? executions.get(commandIdFor(this.requestId, item)) : undefined;
+        return earlier && earlier.state !== "failed_before_send" ? earlier : undefined;
+      },
+      begin: (input) => {
+        use();
+        const requestId = this.requestId ?? null;
+        const commandId = requestId && input.item !== null ? commandIdFor(requestId, input.item) : newCommandId();
+        const { seq } = audit.append({ ...this.entry, items: input.items, status: "intent", ts: now().toISOString(), write: { command_id: commandId, phase: "intent" } });
+        executions.begin({ commandId, requestId, agent: this.agent, source: this.connector.source ?? this.connector.id, tool: input.tool, resource: input.resource, intentSeq: seq });
+        this.write = { commandId, requestId, claimed: [...input.claimed], intentSeq: seq, sent: false };
+        return this.write;
+      },
+    };
+    return { ledger, end: () => { live = false; } };
+  }
+
+  /**
+   * The closing transaction of a call. In ONE transaction: `decide` reads the current rules, `record` uses the ledger
+   * (deny, answer, claim) and builds the answer, and the lifecycle appends the audit entry of this call.
+   * For a write with a result, the same transaction gives the approval back (only for failed_before_send) and stores the result.
+   * When any part throws, everything rolls back: no claim without an audit entry, and no data leaves.
+   * `record` sets entry.status and entry.items. It returns the answer for the agent.
+   */
+  commit<D, R>(decide: () => D, record: (ledger: Ledger, decisions: D) => R): R {
+    const step = this.write?.outcome ? this.write : undefined;
+    const now = this.deps.now ?? (() => new Date());
+    const { ledger, end } = this.ledger();
+    let response: R;
+    try {
+      response = this.deps.transaction(() => {
+        // The only give-back (plan decision 6): proof that the provider made no change. An unknown result keeps the claim.
+        if (step?.outcome === "failed_before_send" && step.claimed.length && step.requestId) this.deps.pending.cancelIfUnsent(step.requestId, step.claimed);
+        const result = record(ledger, decide());
+        this.entry.ts = now().toISOString();
+        if (step) this.entry.write = { command_id: step.commandId, phase: "result", outcome: step.outcome, intent_seq: step.intentSeq,
+          ...(step.outcome === "failed_before_send" && step.httpStatus !== undefined ? { http_status: step.httpStatus } : {}) };
+        const { seq } = this.deps.audit.append(this.entry);
+        // The result entry and the stored result commit together. When the command is no longer in the intent state
+        // (the owner reconciled it during the call), everything rolls back, also a give-back.
+        if (step && !this.deps.executions.finish(step.commandId, step.outcome!, seq)) throw new Error("The write command is not open.");
+        return result;
+      });
+    } finally { end(); }
+    // Set only after the transaction returned: a rollback leaves the call without an entry, and the failure handler then writes one.
+    this.state = "audited";
+    return response;
+  }
+
+  /**
+   * Step 1 of a write (plan 3.6): ONE transaction reads the approval and the rules again, claims the execution, appends the
+   * write-intent entry and stores the command (IntentLedger.begin). When any part fails, it rolls back and the provider is not called.
+   * The work can end the call instead: it then calls commit() inside this transaction and returns that answer.
+   */
+  intent<R>(work: (ledger: IntentLedger) => R): R {
+    const { ledger, end } = this.ledger();
+    const before = { state: this.state, write: this.write };
+    try { return this.deps.transaction(() => work(ledger)); }
+    catch (error) {
+      // The rollback removed the entry of a nested commit() and the command of begin(). The call must not keep their marks:
+      // it has no entry again, and send() has no intent to run on.
+      this.state = before.state;
+      this.write = before.write;
+      throw error;
+    }
+    finally { end(); }
+  }
+
+  /** A command of this request that already started, for a retry outside a transaction. Read only. */
+  started(item: string): WriteExecution | undefined {
+    return this.requestId ? this.deps.executions.get(commandIdFor(this.requestId, item)) : undefined;
+  }
+
+  /** Marks this call's entry as the receipt of a write that already started, and says what the first call learned. */
+  receipt(execution: WriteExecution): WriteReceipt {
+    const unknown = isUnsettled(execution);
+    const outcome = unknown ? "outcome_unknown" : execution.state === "reconciled" ? execution.resolution ?? "applied" : execution.state as WriteOutcome;
+    this.entry.write = { command_id: execution.command_id, phase: "receipt", outcome, intent_seq: execution.intent_seq };
+    return { unknown, outcome, done: outcome === "succeeded" || outcome === "applied" };
+  }
+
+  /**
+   * Step 2 of a write: the provider call. The work calls `sending()` right before the request that changes the provider.
+   * The lifecycle sets the outcome: "succeeded", "failed_before_send" only with proof that the provider made no change
+   * (the error came before `sending()`, or `refused` says that the provider refused the request), else "outcome_unknown".
+   * `statusOf` gives the HTTP status of a provider answer. The result entry of a give-back records it, so the owner sees why.
+   */
+  async send<T>(work: (sending: () => void) => Promise<T>, refused: (error: unknown) => boolean, statusOf?: (error: unknown) => number | undefined): Promise<{ value: T } | { error: unknown }> {
+    const step = this.write;
+    if (!step) throw new Error("A provider write needs a committed intent.");
+    try {
+      const value = await work(() => { step.sent = true; });
+      step.outcome = "succeeded";
+      return { value };
+    } catch (error) {
+      step.outcome = !step.sent || refused(error) ? "failed_before_send" : "outcome_unknown";
+      const status = statusOf?.(error);
+      if (typeof status === "number" && Number.isInteger(status) && status >= 100 && status <= 599) step.httpStatus = status;
+      return { error };
+    }
+  }
+
+  /**
+   * Step 3 of a write: the result transaction. When it fails, the agent never hears that the write worked. The claim stays,
+   * the command stays in the intent state, and a retry is refused as unknown.
+   */
+  result<R>(record: () => R, unrecorded: () => R): R {
+    try { return record(); }
+    catch {
+      this.state = "closed";
+      return unrecorded();
+    }
+  }
+
+  /**
+   * Appends the entry as it stands, when the call has none yet. For the endings that deliver nothing: an invalid input, a failure.
+   * When the append fails, the call closes and `failed` gives the answer (fail closed).
+   */
+  close<R extends { status: string }>(response: R, failed: (response: R) => R): R {
+    if (this.state !== "open") return response;
+    this.entry.status = response.status;
+    this.entry.ts = (this.deps.now ?? (() => new Date()))().toISOString();
+    try { this.deps.transaction(() => this.deps.audit.append(this.entry)); }
+    catch { this.state = "closed"; return failed(response); }
+    this.state = "audited";
+    return response;
+  }
+
+  /**
+   * Appends the failure entry as the connector left it (status, note and items are set, the time stays the start of the call).
+   * When the append also fails, the call is dropped: the lifecycle returns the connector's empty answer, not `response`.
+   */
+  fail<R>(response: R): R {
+    if (this.state !== "open") return response;
+    try { this.deps.transaction(() => this.deps.audit.append(this.entry)); this.state = "audited"; }
+    catch { this.state = "dropped"; /* Never return private data without an audit. */ }
+    return response;
+  }
+
+  /** Ends the call with no entry. The lifecycle returns the connector's empty answer, whatever the handler returns. */
+  abandon(): void { if (this.state === "open") this.state = "dropped"; }
+}
+
+export class Lifecycle {
+  readonly queues = new FinalizationQueues();
+  private readonly registry = new Map<string, Connector>();
+  private readonly now: () => Date;
+
+  constructor(deps: LifecycleDeps) { DEPS.set(this, deps); this.now = deps.now ?? (() => new Date()); }
+  private get deps(): LifecycleDeps { return depsOf(this); }
+
+  /* ---------- Connectors ---------- */
+
+  register<C extends AnyConnector>(connector: C): C {
+    if (this.registry.has(connector.id)) throw new Error(`A connector with the id ${connector.id} exists already.`);
+    this.registry.set(connector.id, connector as Connector);
+    return connector;
+  }
+  connector(id: string): Connector | undefined { return this.registry.get(id); }
+  connectors(): Connector[] { return [...this.registry.values()]; }
+
+  /** The connector of a stored request with its payload, or undefined when no registered connector can read the row. */
+  resolve(request: PendingRequest): { connector: Connector; op: unknown } | undefined {
+    const stored = request.payload;
+    if (stored?.connector) {
+      const connector = this.registry.get(stored.connector);
+      const op = connector && stored.version !== null ? connector.payload.read(stored.version, stored.payload) : null;
+      return connector && op !== null ? { connector, op } : undefined;
+    }
+    // A row from before the envelope: the first connector that knows the old shape takes it.
+    for (const connector of this.registry.values()) {
+      const op = connector.payload.adopt(stored ? stored.payload : null);
+      if (op !== null) return { connector, op };
+    }
+    return undefined;
+  }
+
+  /** The payload of a request, when `connector` wrote it. */
+  payloadFor(connector: Connector, request: PendingRequest): unknown {
+    const found = this.resolve(request);
+    return found && found.connector === connector ? found.op : null;
+  }
+
+  /* ---------- Calls ---------- */
+
+  /** Runs one tool by its name. The transport checked the input shape. */
+  call(ctx: CallContext, connectorId: string, tool: string, input: unknown): Promise<unknown> {
+    const handler = this.registry.get(connectorId)?.tools.find((t) => t.name === tool)?.handler;
+    if (!handler) throw new Error(`No connector tool has the name ${tool}.`);
+    return handler(ctx, input as never);
+  }
+
+  /**
+   * One tool call from its first check to its audit entry. The handler works through the Call.
+   * A handler that returns without a committed audit entry gets no say: the lifecycle writes a failure entry and returns the empty answer.
+   */
+  async run<R>(ctx: CallContext, connector: AnyConnector, opening: CallOpening, stages: CallStages<R>): Promise<R> {
+    const call = new Call(this, connector as Connector, ctx, {
+      ts: this.now().toISOString(), agent: ctx.agent.id, tool: opening.tool, question: opening.question ?? null, purpose: opening.purpose, task_id: opening.taskId, jev: null,
+      items: [], approval_path: opening.chat ? "chat" : "none", weak: opening.chat === true, status: "not_available", request_id: null,
+      ...(connector.source !== undefined ? { source: connector.source } : {}), ...(opening.args !== undefined ? { args: opening.args } : {}),
+    });
+    let response: R;
+    try {
+      assertAuthorized(ctx);
+      response = await stages.work(call);
+    } catch (error) {
+      response = await stages.failure(call, error);
+    }
+    // A dropped call has no audit entry: the handler's answer does not leave.
+    if (call.dropped) return stages.unavailable();
+    if (call.settled) return response;
+    // Fail closed: no answer leaves a call that has no audit entry.
+    Object.assign(call.entry, { status: "not_available", note: "operation_failed", items: [], ts: this.now().toISOString() });
+    try { this.deps.transaction(() => this.deps.audit.append(call.entry)); } catch { /* Never return private data without an audit. */ }
+    call.abandon();
+    return stages.unavailable();
+  }
+
+  /**
+   * check_request and approve_request. The stored request names its connector, and that connector resumes it.
+   * An ID that names no request, or a request that no connector can read, ends here with an audit entry and no data.
+   */
+  async resume(ctx: CallContext, requestId: string, answer?: "allow_once" | "deny"): Promise<unknown> {
+    const valid = textWithin(requestId, 100);
+    const request = valid ? this.deps.pending.get(requestId) : undefined;
+    const found = request ? this.resolve(request) : undefined;
+    if (found) return found.connector.resume(ctx, requestId, answer);
+    return this.unknownRequest(ctx, valid, answer);
+  }
+
+  private async unknownRequest(ctx: CallContext, validId: boolean, answer?: "allow_once" | "deny"): Promise<WardenResponse> {
+    const chat = answer !== undefined;
+    const entry: AuditEntry = {
+      ts: this.now().toISOString(), agent: ctx.agent.id, tool: chat ? "approve_request" : "check_request", question: null, purpose: null, task_id: null, jev: null,
+      items: [], approval_path: chat ? "chat" : "none", weak: chat, status: "not_available", request_id: null,
+    };
+    try {
+      assertAuthorized(ctx);
+      if (!validId || (chat && (!ctx.agent.chat_approval || !["allow_once", "deny"].includes(answer)))) entry.note = "invalid_request";
+      this.deps.transaction(() => { assertAuthorized(ctx); entry.ts = this.now().toISOString(); this.deps.audit.append(entry); });
+    } catch {
+      Object.assign(entry, { status: "not_available", note: "operation_failed" });
+      try { this.deps.transaction(() => this.deps.audit.append(entry)); } catch { /* Fail closed if the log also fails. */ }
+    }
+    return WARDEN_UNAVAILABLE();
+  }
+
+  /* ---------- The owner ---------- */
+
+  private ownerRequest(id: string): PendingRequest {
+    const request = this.deps.pending.get(id);
+    if (!request || request.approval_mode !== "owner") throw new Error("No owner request has this ID.");
+    return request;
+  }
+
+  /** The owner's queue: every waiting owner request of an agent that still exists, in the words of its connector. */
+  ownerList(): OwnerSummary[] {
+    return this.deps.pending.listOwner().filter((request) => this.deps.agents.get(request.agent)).map((request) => this.ownerSummary(request));
+  }
+
+  ownerShow(id: string): OwnerSummary {
+    return this.ownerSummary(this.ownerRequest(id));
+  }
+
+  /**
+   * A request that no registered connector can read (a payload version of another build, or a connector that is gone) stays
+   * in the queue with the mark `unreadable`. It must not hide the other requests. The owner can only deny it.
+   */
+  private ownerSummary(request: PendingRequest): OwnerSummary {
+    const found = this.resolve(request);
+    if (!found) return { ...ownerBase(request), operation: null, items: request.items, unreadable: true };
+    return found.connector.owner.summary(request, found.op);
+  }
+
+  /** The owner's answer to a request that no connector can read: only "deny". It needs no rules, because a deny gives nothing. */
+  private unreadableReview(request: PendingRequest, answer: ItemAnswer, resource: string | undefined): OwnerReview {
+    if (answer !== "deny") throw new Error("No connector can read this request. The owner can only deny it.");
+    const selected = pendingItems(request, resource);
+    return {
+      selected,
+      answers: () => Object.fromEntries(selected.map((item) => [item.resource, "deny" as const])),
+      record: (changed) => ({
+        entry: {
+          question: request.question,
+          items: changed.map((uri) => ({ resource: uri, rule: "unreadable request", decision: "deny" as const, approval: "deny" as const, outcome: "denied", delivered_count: 0 })),
+        },
+        result: { changed: changed.length, denied: changed.length },
+      }),
+    };
+  }
+
+  /**
+   * The owner's answer, from the local queue only. One transaction: the connector reads the current rules (a deny rule defeats
+   * "allow_once"), the answers are recorded (first answer wins), and one "owner_decision" entry is appended.
+   */
+  ownerDecide(id: string, answer: ItemAnswer, resource?: string): { changed: number; denied: number } {
+    if (!["allow_once", "deny"].includes(answer)) throw new Error("Invalid owner decision.");
+    // Apply a due expiry first, outside the decision transaction, so its audit entry stays when the decision is refused.
+    this.deps.pending.get(id);
+    return this.deps.transaction(() => {
+      const request = this.ownerRequest(id);
+      const found = this.resolve(request);
+      const review = found ? found.connector.owner.review(request, found.op, answer, resource) : this.unreadableReview(request, answer, resource);
+      if (!this.deps.agents.get(request.agent)) throw new Error("The request's agent no longer exists.");
+      if (!review.selected.length) throw new Error("No item awaits a decision. The request can be expired or already answered.");
+      const answers = review.answers();
+      const changed = this.deps.pending.answer(id, answers);
+      const { entry, result } = review.record(changed, answers);
+      this.deps.audit.append({
+        ts: this.now().toISOString(), agent: request.agent, tool: "owner_decision", purpose: request.purpose, task_id: request.task_id, jev: null,
+        approval_path: "owner", weak: false, status: "decision_recorded", request_id: id, ...entry,
+      });
+      return result;
+    });
+  }
+}

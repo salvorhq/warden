@@ -1,4 +1,5 @@
 import type { PendingInfo, Status } from "../types.js";
+import type { AuditArgs } from "../audit.js";
 import type { AttachmentOut } from "../attachments.js";
 import { isEmailResource } from "./email/uri.js";
 
@@ -153,10 +154,6 @@ export function isDriveOperation(op: StoredOperation): op is DriveOperation {
 export function sourceOf(op: StoredOperation): RequestSource {
   return isCalendarOperation(op) ? "gcal" : isDriveOperation(op) ? "gdrive" : isEmailOperation(op) ? "email" : "whatsapp";
 }
-/** The one approval item of a V2 request: one approval for the whole call. A Drive call on one file uses the file URI. */
-export function requestItemOf(op: StoredOperation): string {
-  return isCalendarOperation(op) ? CALENDAR_REQUEST_ITEM : isDriveOperation(op) ? op.item : MESSAGE_QUERY_ITEM;
-}
 /** WhatsApp and email requests. Calendar and Drive requests resume in their own flows. */
 export type MessageOperation = Exclude<StoredOperation, CalendarOperation | DriveOperation>;
 
@@ -278,8 +275,7 @@ export type StoredQuery =
   | { op: "read"; chat: string; around: string | null; since: string | null; until: string | null; limit: number }
   | { op: "digest"; since: string; include_archived: boolean; per_chat: number };
 
-/** Tool arguments in the audit entry. Never message text or sender names (spec §10). */
-export type AuditArgs = Record<string, string | number | boolean | null>;
+export type { AuditArgs } from "../audit.js";
 
 export const CHAT_URI = /^whatsapp:\/\/chat\/([A-Za-z0-9._-]{1,100}@[a-z.]{1,40})$/;
 export const MESSAGE_URI = /^whatsapp:\/\/chat\/([A-Za-z0-9._-]{1,100}@[a-z.]{1,40})\/msg\/([A-Za-z0-9_.-]{1,128})$/;

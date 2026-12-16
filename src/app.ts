@@ -2,6 +2,7 @@ import { existsSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import type Database from "better-sqlite3";
 import { AgentStore } from "./agents.js";
+import { Lifecycle } from "./application/lifecycle.js";
 import { AttachmentService, AttachmentStore } from "./attachments.js";
 import { SqliteAuditLog } from "./audit.js";
 import { buildCatalog } from "./catalog.js";
@@ -29,13 +30,13 @@ import { GmailApiAdapter } from "./messages/email/gmail-api.js";
 import { GMAIL_ALLOWLIST, GmailMcpAdapter } from "./messages/email/gmail-mcp.js";
 import { EmailPolicy } from "./messages/email/policy.js";
 import { EmailSource } from "./messages/email/source.js";
-import { asResumeResponse, MessageRouter } from "./messages/router.js";
+import { MessageRouter } from "./messages/router.js";
 import { UpstreamMcp } from "./upstream/mcp.js";
 import { TrustGate, trustOf, type TrustedUpstream, type TrustState } from "./upstream/trust.js";
 import { MessageFlow } from "./messages/flow.js";
 import { LabelStore } from "./messages/labels.js";
 import { MessagePolicy } from "./messages/policy.js";
-import { isCalendarOperation, isDriveOperation, type MessageSource } from "./messages/types.js";
+import type { MessageSource } from "./messages/types.js";
 import { WhatsAppSource, socketTransport } from "./messages/whatsapp.js";
 import { GranolaVault } from "./granola/credentials.js";
 import { GranolaFlow } from "./granola/flow.js";
@@ -63,6 +64,7 @@ import type { SecretStore } from "./ports/secrets.js";
 import { RuleStore } from "./rules.js";
 import type { Resolver } from "./types.js";
 import { VaultSource } from "./vault.js";
+import { VaultFlow } from "./vault-flow.js";
 
 export interface App {
   db: Database.Database;
@@ -77,6 +79,8 @@ export interface App {
   /** the configured approval TTL. The web pages use it for an audit entry whose pending request is not on file. */
   approvalTtlHours: number;
   warden: Warden;
+  /** The shared request lifecycle. Each connector registers in it. */
+  lifecycle: Lifecycle;
   owner: OwnerQueue;
   feedback: FeedbackStore;
   /** memory recall for agents, through the memory_recall MCP tool only. */
@@ -208,11 +212,13 @@ export function createTenantContext(ports: TenantPorts, options: AppOptions = {}
   const pending = new PendingStore(db, now, audit);
   const executions = new WriteExecutionStore(db, now, audit);
   const transaction = <T>(run: () => T): T => db.transaction(run).immediate();
+  // One lifecycle for every connector: approvals, the purpose check, the audit log and the write protocol.
+  const lifecycle = new Lifecycle({ pending, executions, audit, resolver, agents, approvalTtlHours: config.approval_ttl_hours, now, transaction });
   const labels = new LabelStore(db);
   const messageSource = options.messageSource ?? new WhatsAppSource(socketTransport(paths.readerSocket));
   const messagePolicy = new MessagePolicy(rules, labels, config.thresholds.purpose_fit_min);
   const attachmentStore = new AttachmentStore(db, now, config.attachments.handle_ttl_minutes);
-  const whatsappMessages = new MessageFlow({ source: messageSource, resolver, policy: messagePolicy, pending, audit, config, now, transaction, attachments: attachmentStore });
+  const whatsappMessages = new MessageFlow({ source: messageSource, policy: messagePolicy, config, now, lifecycle, attachments: attachmentStore });
   const emailAccounts = new EmailAccountStore(db, ms);
   const googleDir = options.googleHome ?? paths.googleDir;
   // The token store keeps the system clock, as before this phase: a test clock must not change when a token counts as expired.
@@ -242,7 +248,7 @@ export function createTenantContext(ports: TenantPorts, options: AppOptions = {}
   const emailSource = new EmailSource({ accounts: emailAccounts, adapterFor, attachmentAdapterFor, ensureReady: emailEnsureReady,
     ownerAliases: () => config.email.owner_aliases, config: config.email });
   const emailPolicy = new EmailPolicy(rules, labels, config.thresholds.purpose_fit_min);
-  const emailMessages = new EmailFlow({ source: emailSource, policy: emailPolicy, resolver, pending, audit, config, now, transaction, attachments: attachmentStore });
+  const emailMessages = new EmailFlow({ source: emailSource, policy: emailPolicy, config, now, lifecycle, attachments: attachmentStore });
   const extract = { text: new ExtractSlots(), voice: new TranscribeSlots() };
   const attachments = new AttachmentService({ store: attachmentStore, audit, maxBytes: config.attachments.max_bytes, now, transaction,
     text: textLimits(config.attachments.text),
@@ -262,7 +268,7 @@ export function createTenantContext(ports: TenantPorts, options: AppOptions = {}
     vault: granolaVault, cacheMs: config.granola.cache_seconds * 1000, now: ms,
     trusted: () => trust.trusted("granola"), publisher: trust.publisher("granola"), audit,
   });
-  const granola = new GranolaFlow({ source: granolaSource, policy: granolaPolicy, pending, audit, config, now, transaction });
+  const granola = new GranolaFlow({ source: granolaSource, policy: granolaPolicy, config, now, lifecycle });
   const notionDir = options.notionHome ?? paths.upstreamDir("notion");
   const notionVault = new NotionVault(notionDir, ms, options.notionFetch).useLogger(logger);
   const credentials = new LocalCredentialStore({ google: tokens, notion: notionVault, granola: granolaVault, pollMs: options.toolSetPollMs });
@@ -275,7 +281,7 @@ export function createTenantContext(ports: TenantPorts, options: AppOptions = {}
   });
   const notionSource: NotionSource = options.notionSource ?? notionMcp!;
   const notionWorkspace = () => { try { return notionVault.load()?.workspace?.name ?? null; } catch { return null; } };
-  const notion = new NotionFlow({ source: notionSource, policy: notionPolicy, pending, executions, audit, config, now, transaction, workspace: notionWorkspace });
+  const notion = new NotionFlow({ source: notionSource, policy: notionPolicy, config, now, lifecycle, workspace: notionWorkspace });
   const notionStatus = (): NotionStatus => {
     let credentials;
     try { credentials = notionVault.load(); } catch { return { state: "unreadable", workspace: null, tools: 0, hidden: [], changed: [], reviewedAt: null }; }
@@ -287,16 +293,11 @@ export function createTenantContext(ports: TenantPorts, options: AppOptions = {}
   const whatsappEnabled = options.whatsappEnabled ?? (() => options.messageSource !== undefined || existsSync(paths.readerSocket));
   const whatsappSetUp = options.whatsappSetUp ?? (() => whatsappEnabled() || existsSync(paths.readerBinary));
   const messages = new MessageRouter({ whatsapp: whatsappMessages, email: emailMessages,
-    whatsappEnabled, emailEnabled: () => emailSource.available(), pending });
+    whatsappEnabled, emailEnabled: () => emailSource.available() });
   const drivePolicy = new DrivePolicy(rules, config.thresholds.purpose_fit_min);
-  const drive = new DriveFlow({ accounts: emailAccounts, tokens, policy: drivePolicy, resolver, pending, executions, audit, config, now, transaction,
+  const drive = new DriveFlow({ accounts: emailAccounts, tokens, policy: drivePolicy, config, now, lifecycle,
     apiFor: options.driveApiFor ?? ((a) => new GoogleDriveApi({ base: config.email.google.drive_api, upload: config.email.google.drive_upload, account: a.id,
       bearer: () => tokens.fresh(a.id), refresh: () => tokens.invalidate(a.id) })) });
-  // Shared connector prep: each connector registers its resume route here, in one place.
-  messages.register({ id: "granola", owns: (r) => r.granola !== null, resume: async (ctx, id, answer) => asResumeResponse(await granola.resume(ctx, id, answer)) });
-  messages.register({ id: "notion", owns: (r) => r.notion !== null, resume: async (ctx, id, answer) => asResumeResponse(await notion.resume(ctx, id, answer)) });
-  // a Drive request resumes in the Drive flow. As for Calendar, its status words (such as clarify) and fields pass through unchanged.
-  messages.register({ id: "gdrive", owns: (r) => r.operation !== null && isDriveOperation(r.operation), resume: async (ctx, id, answer) => drive.resume(ctx, id, answer) });
   // A fixture source without a test folder is always on, as before this fix.
   const fixtureOnly = options.granolaSource !== undefined && options.granolaHome === undefined;
   const granolaStatus = (): GranolaStatus => {
@@ -353,18 +354,17 @@ export function createTenantContext(ports: TenantPorts, options: AppOptions = {}
     return (Object.keys(signals) as SourceId[]).filter((source) => on(signals[source]));
   };
   const calendarPolicy = new CalendarPolicy(rules, config.thresholds.purpose_fit_min);
-  const calendar = new CalendarFlow({ accounts: emailAccounts, tokens, policy: calendarPolicy, resolver, pending, executions, audit, config, now, transaction,
+  const calendar = new CalendarFlow({ accounts: emailAccounts, tokens, policy: calendarPolicy, config, now, lifecycle,
     apiFor: options.calendarApiFor ?? ((a) => new GoogleCalendarApi({ base: config.email.google.calendar_api, account: a.id,
       bearer: () => tokens.fresh(a.id), refresh: () => tokens.invalidate(a.id) })) });
-  // calendar requests resume in the calendar flow. Its status words (such as clarify) and fields pass through unchanged.
-  messages.register({ id: "gcal", owns: (r) => r.operation !== null && isCalendarOperation(r.operation),
-    resume: async (ctx, id, answer) => calendar.resume(ctx, id, answer) });
-  const warden = new Warden({ source: vault, resolver, policy, pending, audit, config, now, transaction, messages });
-  const owner = new OwnerQueue(db, pending, agents, vault, policy, audit, now, messagePolicy, granolaPolicy, notionPolicy);
+  // Calendar and Drive requests resume through the lifecycle. Their status words (such as clarify) and fields pass through unchanged.
+  const vaultFlow = new VaultFlow({ source: vault, policy, config, now, lifecycle });
+  const warden = new Warden({ vault: vaultFlow, lifecycle });
+  const owner = new OwnerQueue(lifecycle);
   const feedback = new FeedbackStore(db, audit, now);
   const memoryRecall = new MemoryRecall(db, audit, config.memory.recall, now);
   return {
-    db, vault, agents, rules, policy, audit, pending, executions, approvalTtlHours: config.approval_ttl_hours, warden, owner, feedback, memoryRecall, labels, messageSource, messagePolicy,
+    db, vault, agents, rules, policy, audit, pending, executions, approvalTtlHours: config.approval_ttl_hours, warden, lifecycle, owner, feedback, memoryRecall, labels, messageSource, messagePolicy,
     messages, whatsappMessages, emailMessages, emailAccounts, emailSource, emailPolicy, emailCheckDependencies, emailEnsureReady, attachments,
     granola, granolaPolicy, granolaVault, granolaFolders: () => granolaSource.folders(), granolaEnabled: () => toolSet.available("granola"), granolaStatus, whatsappSetUp, toolSet, enabledSources,
     notion, notionPolicy, notionVault, notionStatus,

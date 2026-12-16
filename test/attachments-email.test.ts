@@ -14,7 +14,7 @@ import { PendingStore } from "../src/pending.js";
 import { RuleStore } from "../src/rules.js";
 import { UpstreamMcp } from "../src/upstream/mcp.js";
 import { MAILBOX, OWNER, type FixtureMessage } from "./fixtures/mailbox.js";
-import { FakeApprover, StubResolver, tempDb, testConfig } from "./helpers.js";
+import { FakeApprover, StubResolver, tempDb, testConfig, lifecycleFor } from "./helpers.js";
 import { fixtureBytes, startFakeGmail } from "./helpers/fake-gmail.js";
 
 /** Fictional mail with files. */
@@ -54,8 +54,8 @@ async function setup(opts: { maxBytes?: number } = {}) {
   const transaction = <T>(w: () => T): T => db.transaction(w).immediate();
   const audit = new SqliteAuditLog(db);
   const store = new AttachmentStore(db, now, config.attachments.handle_ttl_minutes);
-  const flow = new EmailFlow({ source, policy: new EmailPolicy(rules, new LabelStore(db), 0.7), resolver: new StubResolver({}),
-    pending: new PendingStore(db, now), audit, config, now, transaction, attachments: store });
+  const lifecycle = lifecycleFor(db, { pending: new PendingStore(db, now), audit, resolver: new StubResolver({}), now, transaction, approvalTtlHours: config.approval_ttl_hours });
+  const flow = new EmailFlow({ source, policy: new EmailPolicy(rules, new LabelStore(db), 0.7), config, now, lifecycle, attachments: store });
   const service = new AttachmentService({ store, audit, maxBytes: config.attachments.max_bytes, now, transaction,
     backends: { email: flow.attachmentBackend, whatsapp: undefined } });
   const agents = new AgentStore(db);

@@ -1,8 +1,8 @@
 import Database from "better-sqlite3";
 import { describe, expect, it, vi } from "vitest";
-import { isQueryOperation } from "../src/messages/types.js";
+import { isQueryOperation, type QueryOperation } from "../src/messages/types.js";
 import { buildWhatsAppFixture, CHATS } from "./fixtures/whatsapp.js";
-import { FakeApprover, makeApp } from "./helpers.js";
+import { FakeApprover, makeApp, oldShapeRequest } from "./helpers.js";
 import { startTestReader } from "./helpers/reader.js";
 import { legacyGrant } from "./legacy-grant.js";
 
@@ -93,7 +93,8 @@ describe("independent privacy boundary review", () => {
       }
       responses.push(normalizeRequestIds(reply));
       const stored = app.pending.get(reply.pending!.request_id)!;
-      expect(stored.operation && isQueryOperation(stored.operation)).toBe(true);
+      expect(stored.payload?.connector).toBe("whatsapp");
+      expect(isQueryOperation(stored.payload!.payload as QueryOperation)).toBe(true);
       const result = await app.warden.approveRequest(ctx, stored.id, "allow_once");
       expect(result.pending).toBeNull();
       expect(app.pending.get(stored.id)!.items[0]!.state).toBe("delivered");
@@ -156,7 +157,7 @@ describe("independent privacy boundary review", () => {
     const app = makeApp({}, () => now, { messageSource: reader.source });
     const agent = app.agents.add("legacy-review", { chatApproval: true }).agent;
     const ctx = { agent, approver: new FakeApprover("none") };
-    const request = app.pending.create({
+    const request = oldShapeRequest(app.db, app.pending, {
       agent: agent.id, approvalMode: agent.approval_mode, question: "A private legacy chat description", purpose, taskId: null,
       operation: { op: "search", query: "house", chat: null, from: null, since: null, until: null, limit: 50 },
       items: [{ uri: CHATS.marta, description: "Marta Example (2 messages)", reason: "Legacy permission", count: 2 }],

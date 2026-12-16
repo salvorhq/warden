@@ -1,9 +1,11 @@
 import { statement } from "./store/sqlite/statements.js";
 import type Database from "better-sqlite3";
 import { createHash } from "node:crypto";
-import type { AuditArgs } from "./messages/types.js";
 import type { WriteAudit } from "./executions.js";
 import type { ItemAnswer, RuleSource, ToolName } from "./types.js";
+
+/** Tool arguments in the audit entry. Never message text or sender names (spec §10). */
+export type AuditArgs = Record<string, string | number | boolean | null>;
 
 export interface AuditItem {
   resource: string;

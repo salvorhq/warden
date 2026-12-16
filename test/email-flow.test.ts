@@ -9,12 +9,12 @@ import { GMAIL_ALLOWLIST, GmailMcpAdapter } from "../src/messages/email/gmail-mc
 import { EmailPolicy } from "../src/messages/email/policy.js";
 import { AccountFailure, EmailSource } from "../src/messages/email/source.js";
 import { LabelStore } from "../src/messages/labels.js";
-import { MESSAGE_QUERY_ITEM } from "../src/messages/types.js";
+import { MESSAGE_QUERY_ITEM, type EmailOperation } from "../src/messages/types.js";
 import { PendingStore } from "../src/pending.js";
 import { RuleStore } from "../src/rules.js";
 import { UpstreamMcp } from "../src/upstream/mcp.js";
 import { FIXTURE_SUBJECTS, FIXTURE_TEXTS, MAILBOX, type FixtureMessage } from "./fixtures/mailbox.js";
-import { FakeApprover, StubResolver, tempDb, testConfig } from "./helpers.js";
+import { FakeApprover, StubResolver, tempDb, testConfig, lifecycleFor } from "./helpers.js";
 import { startFakeGmail } from "./helpers/fake-gmail.js";
 
 let fake: Awaited<ReturnType<typeof startFakeGmail>>;
@@ -40,8 +40,9 @@ async function setup(opts: { failAccount?: "salvor" | "personal"; config?: strin
   const now = opts.now ?? (() => new Date("2026-10-14T00:00:00Z"));
   const pending = new PendingStore(db, now);
   const audit = new SqliteAuditLog(db);
-  const flow = new EmailFlow({ source, policy: new EmailPolicy(rules, labels, 0.7), resolver, pending, audit, config,
-    now, transaction: (w) => { opts.beforeTransaction?.(rules, accounts); return db.transaction(w).immediate(); } });
+  const lifecycle = lifecycleFor(db, { pending, audit, resolver, now, approvalTtlHours: config.approval_ttl_hours,
+    transaction: (w) => { opts.beforeTransaction?.(rules, accounts); return db.transaction(w).immediate(); } });
+  const flow = new EmailFlow({ source, policy: new EmailPolicy(rules, labels, 0.7), config, now, lifecycle });
   const agents = new AgentStore(db);
   const agent = agents.add("claude-code").agent;
   const ctx = (approver = new FakeApprover("elicitation")) => ({ agent: agents.get(agent.id)!, approver });
@@ -571,7 +572,7 @@ describe("EmailFlow scope identity and boundaries", () => {
   });
   it("refuses a stored email approval without identity evidence", async () => {
     const s = await setup(); const first = await s.flow.digest(s.ctx(), { window: "7d", ...P });
-    const id = first.pending!.request_id; const op = s.pending.get(id)!.operation!;
+    const id = first.pending!.request_id; const op = s.pending.get(id)!.payload!.payload as EmailOperation;
     delete (op as { accountIdentities?: unknown }).accountIdentities;
     s.db.prepare("UPDATE pending_requests SET operation = ? WHERE id = ?").run(JSON.stringify(op), id);
     s.pending.answer(id, { [MESSAGE_QUERY_ITEM]: "allow_once" });

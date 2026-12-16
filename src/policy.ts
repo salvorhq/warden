@@ -1,5 +1,15 @@
 import type { RuleStore } from "./rules.js";
-import type { Policy, PolicyInput, ResourceDecision, RuleDecision, Sensitivity } from "./types.js";
+import type { Decision, Policy, PolicyInput, ResourceDecision, RuleDecision, Sensitivity } from "./types.js";
+
+const STRICTNESS = { allow: 0, ask: 1, deny: 2 } as const;
+/**
+ * The recheck at delivery can only make a decision stricter. `earlier` is the decision from before the provider call,
+ * `current` is the decision by the rules now. A current decision that is equal or looser changes nothing:
+ * an allow rule that arrives during a read never opens a deny or an open question.
+ */
+export function tightenOnly<D extends Pick<Decision, "kind">>(earlier: D, current: D): { decision: D; raised: boolean } {
+  return STRICTNESS[current.kind] > STRICTNESS[earlier.kind] ? { decision: current, raised: true } : { decision: earlier, raised: false };
+}
 
 /** the purpose check can only make a decision stricter. Shared by the vault and message policies. */
 export function applyPurpose(base: ResourceDecision, purposeFit: number | null, purposeFitMin: number): ResourceDecision {

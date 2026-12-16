@@ -8,13 +8,14 @@ import {
   authorizationUrl, CALENDAR_EVENTS, CALENDAR_READONLY, checkScopes, DRIVE, DRIVE_READONLY, GMAIL_READONLY, GOOGLE_KNOWN_SCOPES,
   refreshAccess, ScopeError,
 } from "../src/google/oauth.js";
-import { asResumeResponse, MessageRouter, type ResumeRoute } from "../src/messages/router.js";
-import type { MessageResponse } from "../src/messages/types.js";
-import type { PendingRequest } from "../src/pending.js";
+import { AgentStore } from "../src/agents.js";
+import type { Connector } from "../src/application/connector.js";
+import { SqliteAuditLog } from "../src/audit.js";
+import { PendingStore } from "../src/pending.js";
 import { RULE_OPERATIONS, RuleStore } from "../src/rules.js";
 import { fullLine, oneLine } from "../src/text.js";
 import { checkWriteRule, RuleChanges, RuleInputError, SOURCE_WRITES, sourceWritesOf, writeOperationsOf } from "../src/web/rule-changes.js";
-import { makeApp } from "./helpers.js";
+import { FakeApprover, lifecycleFor, makeApp, StubResolver, tempDb } from "./helpers.js";
 
 describe("rule operations: one list", () => {
   it("holds every operation that Granola, Notion, Calendar and Drive need", () => {
@@ -153,47 +154,68 @@ describe("oneLine: one helper", () => {
 });
 
 describe("resume routing: one place", () => {
-  const request = (fields: Partial<PendingRequest>) => ({ id: "req_1", operation: null, granola: null, ...fields }) as PendingRequest;
-  const flows = () => {
+  const setup = () => {
+    const db = tempDb();
+    const audit = new SqliteAuditLog(db);
+    const pending = new PendingStore(db, () => new Date(), audit);
+    const lifecycle = lifecycleFor(db, { pending, audit, resolver: new StubResolver({}) });
+    const agent = new AgentStore(db).add("claude-code").agent;
     const seen: string[] = [];
-    const flow = (name: string) => ({ search: async () => ({}), read: async () => ({}), digest: async () => ({}),
-      resume: async () => { seen.push(name); return { status: "ok", source: name } as unknown as MessageResponse; } });
-    return { seen, whatsapp: flow("whatsapp") as never, email: flow("email") as never };
+    const connector = (id: string, adopts: (stored: unknown) => boolean): Connector<{ kind: string }> => ({
+      id, needsPurpose: false, tools: [], available: () => true,
+      payload: { version: 1, adopt: (stored) => adopts(stored) ? stored as { kind: string } : null, read: (version, payload) => version === 1 ? payload as { kind: string } : null },
+      resume: async () => { seen.push(id); return { status: "ok", source: id }; },
+      owner: { summary: () => { throw new Error("not used"); }, review: () => { throw new Error("not used"); } },
+    });
+    const request = (payload?: { connector: string; version: number; payload: unknown }) => pending.create({ agent: agent.id, question: null, purpose: "p", taskId: null,
+      items: [{ uri: "x:item", description: "d", reason: "r" }], approvalMode: "client", ...(payload ? { payload } : {}) }, 24);
+    return { db, audit, pending, lifecycle, connector, request, seen, ctx: { agent, approver: new FakeApprover("none") } };
   };
 
-  it("sends a request to the first route that owns it, else to the message flows", async () => {
-    const f = flows();
-    let stored = request({});
-    const router = new MessageRouter({ whatsapp: f.whatsapp, email: f.email, emailEnabled: () => true, whatsappEnabled: () => true,
-      pending: { get: () => stored } });
-    const route = (id: string, owns: (r: PendingRequest) => boolean): ResumeRoute =>
-      ({ id, owns, resume: async () => { f.seen.push(id); return asResumeResponse({ status: "approved" }); } });
-    router.register(route("one", (r) => r.granola !== null)).register(route("two", (r) => r.granola !== null || r.question === "two"));
-    const ctx = { agent: { id: "a" } } as never;
-
-    expect(router.owns(stored)).toBe(false);
-    stored = request({ granola: {} as never });
-    expect(router.owns(stored)).toBe(true);
-    expect(await router.resume(ctx, "req_1")).toEqual({ status: "not_available", chats: [] });
-    stored = request({ question: "two" });
-    await router.resume(ctx, "req_1");
-    stored = request({ operation: { version: 2, source: "email" } as never });
-    expect(router.owns(stored)).toBe(true);
-    await router.resume(ctx, "req_1");
-    expect(f.seen).toEqual(["one", "two", "email"]);
+  it("sends a request to the connector that its stored payload names", async () => {
+    const s = setup();
+    s.lifecycle.register(s.connector("one", () => false));
+    s.lifecycle.register(s.connector("two", () => false));
+    const first = s.request({ connector: "two", version: 1, payload: { kind: "b" } });
+    const second = s.request({ connector: "one", version: 1, payload: { kind: "a" } });
+    expect(await s.lifecycle.resume(s.ctx, first.id)).toEqual({ status: "ok", source: "two" });
+    await s.lifecycle.resume(s.ctx, second.id);
+    expect(s.seen).toEqual(["two", "one"]);
   });
 
-  it("refuses a second route with the same name", () => {
-    const f = flows();
-    const router = new MessageRouter({ whatsapp: f.whatsapp, email: f.email, emailEnabled: () => true, whatsappEnabled: () => true, pending: { get: () => undefined } });
-    const route: ResumeRoute = { id: "x", owns: () => false, resume: async () => asResumeResponse({ status: "ok" }) };
-    router.register(route);
-    expect(() => router.register(route)).toThrow(/exists already/);
+  it("gives a row from before the envelope to the first connector that knows its shape", async () => {
+    const s = setup();
+    s.lifecycle.register(s.connector("one", (stored) => (stored as { kind?: string } | null)?.kind === "a"));
+    s.lifecycle.register(s.connector("two", (stored) => (stored as { kind?: string } | null)?.kind === "b"));
+    const row = s.request();
+    s.db.prepare("UPDATE pending_requests SET operation = ? WHERE id = ?").run(JSON.stringify({ kind: "b" }), row.id);
+    await s.lifecycle.resume(s.ctx, row.id);
+    expect(s.seen).toEqual(["two"]);
   });
 
-  it("is the place where the app registers the Granola route", async () => {
+  it("fails closed with an audit entry when no connector can read the request", async () => {
+    const s = setup();
+    s.lifecycle.register(s.connector("one", () => false));
+    const unknownConnector = s.request({ connector: "gone", version: 1, payload: {} });
+    const unknownVersion = s.request({ connector: "one", version: 9, payload: {} });
+    for (const id of [unknownConnector.id, unknownVersion.id, "req_missing"]) {
+      expect(await s.lifecycle.resume(s.ctx, id)).toEqual({ status: "not_available", items: [], pending: null, message: null });
+    }
+    expect(s.seen).toEqual([]);
+    const entries = s.audit.tail(10).map((row) => row.entry).filter((e) => e.tool === "check_request");
+    expect(entries).toHaveLength(3);
+    expect(entries.every((e) => e.status === "not_available" && e.items.length === 0)).toBe(true);
+  });
+
+  it("refuses a second connector with the same id", () => {
+    const s = setup();
+    s.lifecycle.register(s.connector("x", () => false));
+    expect(() => s.lifecycle.register(s.connector("x", () => false))).toThrow(/exists already/);
+  });
+
+  it("has the Granola connector in the lifecycle, and refuses a second connector with the same id", async () => {
     const app = makeApp();
-    expect(() => app.messages.register({ id: "granola", owns: () => false, resume: async () => asResumeResponse({ status: "ok" }) }))
-      .toThrow(/exists already/);
+    expect(app.lifecycle.connector("granola")).toBe(app.granola.connector);
+    expect(() => app.lifecycle.register(app.granola.connector)).toThrow(/exists already/);
   });
 });

@@ -402,6 +402,8 @@ Each change has a command ID (`cmd_...`). It is internal: no tool takes it and n
 A retry of `check_request` reads the first result. It does not claim again and it does not call the provider.
 
 Audit entries of a change have a `write` field: `command_id`, `phase` (`intent`, `result`, `receipt` or `reconcile`), `outcome` and `intent_seq`.
+A `failed_before_send` result also has `http_status` when the provider refused with an HTTP answer (for example 429, 401 or 403).
+The field is optional. Older entries do not have it.
 Entries from before this protocol have no `write` field. Warden never rewrites them.
 
 **Reconcile an unknown result.** The table `write_executions` holds one row for each change that started.
@@ -415,6 +417,51 @@ There is no command and no page for this yet. The store has two methods:
 `reconcile` refuses an `intent` row that is younger than 10 minutes, because that call can still be in progress.
 Look at the provider before you reconcile.
 A reconcile never gives the approval back. If the change did not happen, the agent submits a new request.
+
+### The request lifecycle and connectors (for developers)
+
+One module owns the steps that every source shares: `src/application/lifecycle.ts`.
+It owns the pending request, the purpose check, the delivery transaction, the write protocol and the owner's answer.
+
+A connector is a value (`src/application/connector.ts`). It supplies these parts:
+
+- its tools;
+- the mapping from a call to the things that its policy judges;
+- its provider calls;
+- its text for the owner queue.
+
+A connector holds no approval store, no audit log and no resolver.
+Each tool call gets one `Call` object from the lifecycle. The connector reaches the stores only through it.
+
+The lifecycle does not run one fixed sequence of steps for every connector. This differs from the first design, and the owner accepted it.
+Each connector drives its own steps through its `Call`, because the order of the steps differs for each connector.
+For example, WhatsApp reads its chat list two times and checks the rules between the reads.
+The audit entries record that order, and the golden snapshots pin their bytes.
+Stable audit bytes matter more than one generic driver. The lifecycle still enforces the rules below for every connector.
+
+- `Lifecycle.run` returns no data from a call that has no committed audit entry.
+- `Call.commit` reads the rules, claims the approval and appends the audit entry in one transaction.
+- Each read of each connector decides again in that transaction, also a Notion read and a Granola read.
+  The rules of that moment can only make the decision stricter (`tightenOnly` in `src/policy.ts`).
+  A new deny rule stops the delivery and denies the approval. A removed allow rule stops the delivery with the note `rules_changed`.
+  A new allow rule changes nothing in that call: it never opens a deny or a question that waits.
+- `Call.intent`, `Call.send` and `Call.result` are the three steps of the write protocol.
+- `Call.purpose` runs the purpose check. It throws for Notion and Granola, which have none.
+- `Call.adopt` binds a call to a stored request. It throws when the request belongs to another agent or another connector.
+- When `Call.intent` rolls back, the call has no audit entry and no write step again.
+- A call that ends through `Call.abandon`, or through `Call.fail` with a broken audit log, returns the connector's empty answer.
+
+Each pending request stores the payload of its connector in the `operation` column.
+New rows use an envelope: `{"warden_payload":1,"connector":"<id>","version":<n>,"payload":{...}}`.
+Rows from an older version have no envelope. Each connector still reads its own old rows.
+A vault request stores no payload (NULL), as before.
+
+`check_request`, `approve_request` and `warden approval` find the connector of a request by this payload.
+When no connector can read a stored request, `check_request` gives no data.
+The owner list shows that request with `"unreadable": true`, and the owner can only deny it.
+To add a connector, write one module that builds the value and registers it with `lifecycle.register`.
+Then construct it in `src/app.ts` and add its MCP tools. The lifecycle, `core.ts`, `OwnerQueue` and `PendingStore` need no change.
+`test/fixtures/fake-connector.ts` is a small working example.
 
 ## User feedback
 

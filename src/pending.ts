@@ -1,9 +1,6 @@
 import { statement } from "./store/sqlite/statements.js";
 import type Database from "better-sqlite3";
 import { randomBytes } from "node:crypto";
-import { isV2Operation, requestItemOf, type StoredOperation } from "./messages/types.js";
-import { isGranolaOperation, type GranolaOperation } from "./granola/types.js";
-import { isNotionOperation, type NotionOperation } from "./notion/types.js";
 import type { ApprovalMode } from "./agents.js";
 import type { AuditLog } from "./audit.js";
 import type { ApprovalItem, ItemAnswer } from "./types.js";
@@ -29,26 +26,36 @@ export interface PendingRequest {
   task_id: string | null;
   created_at: string;
   expires_at: string;
-  /** A message request stores its operation (spec §9.1). Vault requests store null. */
-  operation: StoredOperation | null;
-  /** a Granola request stores its operation here. Message flows never see it. */
-  granola: GranolaOperation | null;
-  /** a Notion request stores its operation here, with the exact call. */
-  notion: NotionOperation | null;
+  /**
+   * What the connector stored with the request. The store does not read it. A row from before the envelope has `connector: null`
+   * and the old JSON as its payload. A vault request has no payload.
+   */
+  payload: PendingPayload | null;
   items: PendingItemRow[];
 }
 
-type StoredRequest = Omit<PendingRequest, "items" | "operation" | "granola" | "notion" | "approval_mode"> & {
+/** The pending payload as the store keeps it. `connector` is null for a row from before the envelope. */
+export interface PendingPayload {
+  connector: string | null;
+  version: number | null;
+  payload: unknown;
+}
+
+/** New rows keep the payload in this envelope, in the `operation` column. Old rows hold the connector's JSON with no envelope. */
+const ENVELOPE = "warden_payload";
+
+function readPayload(json: string | null): PendingPayload | null {
+  if (!json) return null;
+  const value = JSON.parse(json) as Record<string, unknown> | null;
+  if (value && typeof value === "object" && value[ENVELOPE] === 1 && typeof value.connector === "string") {
+    return { connector: value.connector, version: typeof value.version === "number" ? value.version : null, payload: value.payload ?? null };
+  }
+  return { connector: null, version: null, payload: value };
+}
+
+type StoredRequest = Omit<PendingRequest, "items" | "approval_mode" | "payload"> & {
   approval_mode: "client" | "owner"; native_approval: number; operation: string | null;
 };
-
-function splitOperation(json: string | null): { operation: StoredOperation | null; granola: GranolaOperation | null; notion: NotionOperation | null } {
-  if (!json) return { operation: null, granola: null, notion: null };
-  const value = JSON.parse(json) as StoredOperation | GranolaOperation | NotionOperation;
-  if (isGranolaOperation(value)) return { operation: null, granola: value, notion: null };
-  if (isNotionOperation(value)) return { operation: null, granola: null, notion: value };
-  return { operation: value, granola: null, notion: null };
-}
 
 /** what a request is now, for the web pages. Read only: it never applies expiry. */
 export type RequestWaitState = "waiting" | "expired" | "settled";
@@ -71,16 +78,14 @@ export class PendingStore {
   create(
     input: {
       approvalMode?: ApprovalMode; agent: string; question: string | null; purpose: string; taskId: string | null;
-      items: ApprovalItem[]; operation?: StoredOperation | null; granola?: GranolaOperation | null; notion?: NotionOperation | null;
+      items: ApprovalItem[];
+      /** The connector's payload. The store keeps it as JSON and never reads it. A vault request has none. */
+      payload?: { connector: string; version: number; payload: unknown } | null;
     },
     ttlHours: number,
   ): PendingRequest {
     if (!Number.isFinite(ttlHours) || ttlHours <= 0) throw new Error("The approval TTL must be positive");
     if (input.approvalMode && !["client", "owner", "native"].includes(input.approvalMode)) throw new Error("Invalid approval mode");
-    if (input.operation && isV2Operation(input.operation) &&
-      (input.items.length !== 1 || input.items[0]?.uri !== requestItemOf(input.operation) || input.items[0].count !== undefined)) {
-      throw new Error("A query approval needs one generic item without a count.");
-    }
     const id = `req_${randomBytes(9).toString("base64url")}`;
     const created = this.now();
     const expires = new Date(created.getTime() + ttlHours * 3_600_000);
@@ -88,7 +93,7 @@ export class PendingStore {
       statement(this.db, "INSERT INTO pending_requests (id, agent, approval_mode, native_approval, question, purpose, task_id, created_at, expires_at, operation) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
         .run(id, input.agent, input.approvalMode === "owner" ? "owner" : "client", input.approvalMode === "native" ? 1 : 0,
           input.question, input.purpose, input.taskId, created.toISOString(), expires.toISOString(),
-          input.operation || input.granola || input.notion ? JSON.stringify(input.operation ?? input.granola ?? input.notion) : null);
+          input.payload ? JSON.stringify({ [ENVELOPE]: 1, connector: input.payload.connector, version: input.payload.version, payload: input.payload.payload }) : null);
       const stmt = statement(this.db,
         "INSERT INTO pending_items (request_id, resource, description, reason, state, count) VALUES (?, ?, ?, ?, 'pending', ?)",
       );
@@ -117,9 +122,9 @@ export class PendingStore {
     if (this.now().toISOString() >= req.expires_at) this.expire(req);
     const items = statement(this.db, "SELECT resource, description, reason, state, count FROM pending_items WHERE request_id = ? ORDER BY rowid")
       .all(req.id) as PendingItemRow[];
-    const { native_approval, ...stored } = req;
+    const { native_approval, operation, ...stored } = req;
     return { ...stored, approval_mode: stored.approval_mode === "client" && native_approval === 1 ? "native" : stored.approval_mode,
-      ...splitOperation(stored.operation), items };
+      payload: readPayload(operation), items };
   }
 
   /**

@@ -1,16 +1,18 @@
 import { mediaType, safeName, type AttachmentBackend, type AttachmentOut, type AttachmentStore, type HandleRow } from "../attachments.js";
-import type { AuditEntry, AuditItem, AuditLog } from "../audit.js";
+import type { AuditEntry, AuditItem } from "../audit.js";
+import type { Connector } from "../application/connector.js";
+import { approvalPath, approved, intWithin, textWithin, type CallContext } from "../application/context.js";
+import type { Call, CallOpening, Lifecycle } from "../application/lifecycle.js";
+import { assertWholeRequestItem, ownerBase, wholeRequestReview } from "../application/owner.js";
 import type { Config } from "../config.js";
-import { approvalPath, assertAuthorized, type CallContext } from "../core.js";
-import { FinalizationQueues } from "../finalization.js";
-import type { PendingRequest, PendingStore } from "../pending.js";
-import { ResolverUnavailableError, type ItemAnswer, type PendingInfo, type ResourceDecision, type Resolver, type ToolName } from "../types.js";
+import type { PendingRequest } from "../pending.js";
+import type { ItemAnswer, PendingInfo, ResourceDecision } from "../types.js";
 import { auditArgsOf, describeNeed, describeOperation } from "./operation.js";
 import type { MessagePolicy, MessagePolicyInput } from "./policy.js";
 import { normalize, parseQuery, QueryValidationError } from "./query.js";
 import { parseTimeArg, parseWindow } from "./time.js";
 import {
-  CHAT_URI, MESSAGE_URI, MESSAGE_QUERY_ITEM, SourceUnavailableError, chatOfMessage, isCalendarOperation, isDriveOperation, isEmailOperation, isQueryOperation,
+  CHAT_URI, MESSAGE_URI, MESSAGE_QUERY_ITEM, SourceUnavailableError, chatOfMessage, isEmailOperation, isQueryOperation, isV2Operation,
   type AuditArgs, type ChatCandidate, type ChatRef, type ChatResult, type Message, type MessageResponse,
   type MessageOperation, type MessageSource, type Operation, type QueryOperation, type StoredQuery,
 } from "./types.js";
@@ -31,20 +33,22 @@ export interface DigestInput {
 }
 interface Dependencies {
   source: MessageSource;
-  resolver: Resolver;
   policy: Pick<MessagePolicy, "decide" | "requiresQueryApproval">;
-  pending: PendingStore;
-  audit: AuditLog;
   config: Config;
   /** without a store the flow issues no attachment handles. */
   attachments?: AttachmentStore;
   now?: () => Date;
-  transaction: <T>(work: () => T) => T;
+  /** The shared request lifecycle: the approval store, the purpose check, the audit log and the delivery transaction. */
+  lifecycle: Lifecycle;
+  /** False while the WhatsApp reader is not set up. The default is true. */
+  available?: () => boolean;
 }
 interface Candidate {
   chat: ChatRef; count: number; firstAt: string | null; lastAt: string | null; more: boolean; messages: Message[];
 }
+/** One tool call. `call` is the lifecycle's handle; `ctx` and `entry` are its context and its audit entry. */
 interface Frame {
+  call: Call;
   ctx: CallContext;
   entry: AuditEntry;
   op?: MessageOperation;
@@ -56,14 +60,17 @@ interface Frame {
   refs: Map<string, ChatRef>;
   queryReady: boolean;
   preparedItems: string[];
-  requestId?: string;
-  finalizationTurn?: Promise<() => void>;
   answers: Record<string, ItemAnswer>;
 }
-const approved = (state: string) => state === "approved_once" || state === "approved_always";
-const textWithin = (value: unknown, max: number) => typeof value === "string" && value.trim().length > 0 && value.length <= max;
-const intWithin = (value: unknown, max: number) => typeof value === "number" && Number.isSafeInteger(value) && value >= 1 && value <= max;
-const probability = (value: number | null) => typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 1 ? value : null;
+/**
+ * A WhatsApp payload: a query request (version 2, no source), or a row from before the query approval (no version, one item for each chat).
+ * Every other connector marks its payload with a source, so this check claims no row of another connector.
+ */
+const isStored = (value: unknown): value is MessageOperation => {
+  if (!value || typeof value !== "object") return false;
+  const v = value as { op?: unknown; source?: unknown; version?: unknown };
+  return (v.op === "search" || v.op === "read" || v.op === "digest") && v.source === undefined && (v.version === undefined || v.version === 2);
+};
 const queryOf = (op: MessageOperation): StoredQuery => {
   if (isEmailOperation(op)) throw new Error("An email operation cannot use the WhatsApp source.");
   return isQueryOperation(op) ? op.query : op;
@@ -100,15 +107,60 @@ function toResult(c: Candidate, approval: { count: number | null; fresh: number 
   };
 }
 
+declare module "../application/connector.js" {
+  /** The fields that this connector adds to a check_request answer. */
+  interface CheckFields extends Pick<MessageResponse, "source" | "untrusted" | "chats" | "candidates"> {}
+}
+
 /** permission covers query facts, including absence and private metadata. */
 export class MessageFlow {
   private readonly now: () => Date;
-  private readonly queues = new FinalizationQueues();
-  constructor(private readonly deps: Dependencies) { this.now = deps.now ?? (() => new Date()); }
+  /** The connector value that the lifecycle knows (plan 3.7). The methods of this class are its tool handlers. */
+  readonly connector: Connector<MessageOperation>;
+  constructor(private readonly deps: Dependencies) {
+    this.now = deps.now ?? (() => new Date());
+    const policy = deps.policy;
+    this.connector = deps.lifecycle.register<Connector<MessageOperation>>({
+      id: "whatsapp", get source() { return deps.source.name; }, needsPurpose: true,
+      tools: [
+        { name: "search_messages", handler: (ctx, input: SearchInput) => this.search(ctx, input) },
+        { name: "get_messages", handler: (ctx, input: ReadInput) => this.read(ctx, input) },
+        { name: "message_digest", handler: (ctx, input: DigestInput) => this.digest(ctx, input) },
+      ],
+      available: () => deps.available?.() ?? true,
+      payload: { version: 2, check: (_op, items) => assertWholeRequestItem(items, MESSAGE_QUERY_ITEM), adopt: (stored) => isStored(stored) ? stored : null, read: (version, payload) => version === 2 && isStored(payload) ? payload : null },
+      // check_request has an `items` key. This connector returns its data in its own fields, so the key is empty.
+      resume: async (ctx, requestId, answer) => ({ ...(await this.resume(ctx, requestId, answer)), items: [] }),
+      owner: {
+        // The owner list shows the public summary of the query and one generic item. The two null keys are part of the printed shape.
+        summary: (request, op) => ({ ...ownerBase(request), question: describeOperation(op), operation: { op: op.op, args: isV2Operation(op) ? op.publicArgs : {} }, granola: null, notion: null,
+          items: [{ resource: MESSAGE_QUERY_ITEM, description: "WhatsApp query", reason: "Allow one response to this query.",
+            state: request.items.find((item) => item.state === "pending")?.state ?? request.items[0]?.state ?? "expired", count: null }] }),
+        review: (request, op, answer, resource) => wholeRequestReview({ request, answer, resource, item: MESSAGE_QUERY_ITEM,
+          what: "WhatsApp query", question: `${op.op} WhatsApp messages`, source: "whatsapp", args: auditArgsOf(op),
+          // A row from before the query approval has one item for each chat. A chat that a rule now denies is denied. The purpose fit is unknown here.
+          ...(isV2Operation(op) ? {} : { answers: (selected) => {
+            const decisions = policy.decide({ agent: request.agent, operation: op.op, purpose: request.purpose, taskId: request.task_id,
+              need: describeNeed(op), purposeFit: null, chats: selected.map((item) => item.resource) });
+            return Object.fromEntries(selected.map((item) => {
+              const matches = decisions.filter((decision) => decision.resource === item.resource);
+              return [item.resource, matches.length === 1 && matches[0]!.kind !== "deny" ? answer : "deny"];
+            }));
+          } }) }),
+      },
+    });
+  }
+
+  /** One tool call through the lifecycle: it ends with a committed audit entry, or with the empty answer. */
+  private run(ctx: CallContext, opening: CallOpening, work: (frame: Frame) => Promise<MessageResponse>): Promise<MessageResponse> {
+    let frame: Frame | undefined;
+    const of = (call: Call): Frame => frame ??= { call, ctx: call.ctx, entry: call.entry, purposeFit: null, direct: [], results: new Map(), refs: new Map(),
+      queryReady: false, preparedItems: [], answers: Object.create(null) };
+    return this.deps.lifecycle.run(ctx, this.connector, opening, { work: (call) => work(of(call)), failure: (call, error) => this.failed(of(call), error), unavailable: () => this.empty() });
+  }
 
   async search(ctx: CallContext, input: SearchInput): Promise<MessageResponse> {
-    const frame = this.frame(ctx, "search_messages", input.purpose, input.task_id ?? null);
-    return this.safe(frame, async () => {
+    return this.run(ctx, { tool: "search_messages", purpose: input.purpose, taskId: input.task_id ?? null }, async (frame) => {
       const now = this.now();
       const since = input.since !== undefined ? parseTimeArg(input.since, now) : null;
       const until = input.until !== undefined ? parseTimeArg(input.until, now) : null;
@@ -125,8 +177,7 @@ export class MessageFlow {
   }
 
   async read(ctx: CallContext, input: ReadInput): Promise<MessageResponse> {
-    const frame = this.frame(ctx, "get_messages", input.purpose, input.task_id ?? null);
-    return this.safe(frame, async () => {
+    return this.run(ctx, { tool: "get_messages", purpose: input.purpose, taskId: input.task_id ?? null }, async (frame) => {
       const now = this.now();
       const since = input.since !== undefined ? parseTimeArg(input.since, now) : null;
       const until = input.until !== undefined ? parseTimeArg(input.until, now) : null;
@@ -143,8 +194,7 @@ export class MessageFlow {
   }
 
   async digest(ctx: CallContext, input: DigestInput): Promise<MessageResponse> {
-    const frame = this.frame(ctx, "message_digest", input.purpose, input.task_id ?? null);
-    return this.safe(frame, async () => {
+    return this.run(ctx, { tool: "message_digest", purpose: input.purpose, taskId: input.task_id ?? null }, async (frame) => {
       const start = typeof input.window === "string" ? parseWindow(input.window, this.now()) : null;
       const includeArchived = input.include_archived ?? true;
       const perChat = input.per_chat ?? 50;
@@ -165,18 +215,11 @@ export class MessageFlow {
       this.item(frame, this.decide(frame, [exact], null).get(exact)!, "denied");
       return this.finish(frame);
     }
-    try {
-      const purpose = await this.deps.resolver.checkPurpose({ need: describeNeed(op), purpose: frame.entry.purpose! });
-      frame.purposeFit = probability(purpose.fit);
-      frame.entry.jev = { model: purpose.model ?? null, need: describeNeed(op), purpose_fit: frame.purposeFit };
-    } catch (error) {
-      if (!(error instanceof ResolverUnavailableError)) throw error;
-      frame.entry.jev = { model: null, need: describeNeed(op), purpose_fit: null, error: "resolver_unavailable" };
-    }
-    assertAuthorized(frame.ctx);
+    // The lifecycle runs the purpose check. The fit goes to the policy, which can only keep a rule result or make it stricter.
+    frame.purposeFit = await frame.call.purpose(describeNeed(op));
     // Inventory is private. No availability/count/message query runs before authorization.
     const inventory = await this.deps.source.listChats({ includeArchived: true });
-    assertAuthorized(frame.ctx);
+    frame.call.assertAuthorized();
     const decisions = this.decide(frame, inventory.map((chat) => chat.uri));
     let selected = inventory.filter((chat) => decisions.get(chat.uri)?.kind !== "deny");
     if (selector) {
@@ -197,29 +240,24 @@ export class MessageFlow {
     if (!needsApproval) frame.directAuthority = exact ?? "source";
     op.scope = needsApproval ? selected.filter((chat) => !frame.direct.includes(chat.uri)).map((chat) => chat.uri) : [];
     if (needsApproval && approvalPath(frame.ctx) !== "none") {
-      const request = this.deps.pending.create({
-        agent: frame.ctx.agent.id, question: describeOperation(op), purpose: frame.entry.purpose!, taskId: frame.entry.task_id,
-        items: [GENERIC_ITEM], operation: op, approvalMode: frame.ctx.agent.approval_mode,
-      }, this.deps.config.approval_ttl_hours);
-      frame.requestId = request.id;
-      frame.entry.request_id = request.id;
+      frame.call.ask({ question: describeOperation(op), items: [GENERIC_ITEM], payload: op });
       await this.prompt(frame);
     }
     return this.complete(frame);
   }
 
   async resume(ctx: CallContext, requestId: string, answer?: "allow_once" | "deny"): Promise<MessageResponse> {
-    const frame = this.frame(ctx, answer === undefined ? "check_request" : "approve_request", null, null);
-    return this.safe(frame, async () => {
+    return this.run(ctx, { tool: answer === undefined ? "check_request" : "approve_request", purpose: null, taskId: null }, async (frame) => {
       if (!textWithin(requestId, 100) || (answer !== undefined && (!ctx.agent.chat_approval || !["allow_once", "deny"].includes(answer)))) return this.invalid(frame);
-      const request = this.deps.pending.get(requestId);
-      if (!request || request.agent !== ctx.agent.id || !request.operation || isCalendarOperation(request.operation) || isDriveOperation(request.operation) ||
+      const request = frame.call.stored(requestId);
+      const stored = frame.call.payloadOf<MessageOperation>(request);
+      if (!request || request.agent !== ctx.agent.id || !stored ||
           request.approval_mode !== ctx.agent.approval_mode || (answer !== undefined && request.approval_mode === "owner")) return this.finish(frame);
-      frame.op = request.operation;
-      frame.requestId = request.id;
-      Object.assign(frame.entry, { request_id: request.id, purpose: request.purpose, task_id: request.task_id,
-        question: queryOf(request.operation).op === "search" ? (queryOf(request.operation) as Extract<StoredQuery, { op: "search" }>).query : null,
-        args: auditArgsOf(request.operation) });
+      frame.op = stored;
+      frame.call.adopt(request);
+      Object.assign(frame.entry, { purpose: request.purpose, task_id: request.task_id,
+        question: queryOf(stored).op === "search" ? (queryOf(stored) as Extract<StoredQuery, { op: "search" }>).query : null,
+        args: auditArgsOf(stored) });
       if (answer !== undefined) {
         frame.entry.approval_path = "chat";
         frame.entry.weak = true;
@@ -229,11 +267,6 @@ export class MessageFlow {
     });
   }
 
-  private frame(ctx: CallContext, tool: ToolName, purpose: string | null, taskId: string | null): Frame {
-    return { ctx, purposeFit: null, direct: [], results: new Map(), refs: new Map(), queryReady: false, preparedItems: [], answers: Object.create(null),
-      entry: { ts: this.now().toISOString(), agent: ctx.agent.id, tool, question: null, purpose, task_id: taskId,
-        jev: null, items: [], approval_path: "none", weak: false, status: "not_available", request_id: null, source: this.deps.source.name } };
-  }
   private validCommon(input: { purpose: unknown; task_id?: unknown }): boolean {
     return textWithin(input.purpose, 2000) && (input.task_id === undefined || input.task_id === null || (typeof input.task_id === "string" && input.task_id.length <= 200));
   }
@@ -265,57 +298,50 @@ export class MessageFlow {
   private genericAudit(frame: Frame, outcome: string): AuditItem {
     return this.item(frame, { resource: MESSAGE_QUERY_ITEM, kind: "ask", ruleSource: "default", reason: "query approval" }, outcome);
   }
-  private async safe(frame: Frame, work: () => Promise<MessageResponse>): Promise<MessageResponse> {
-    try { assertAuthorized(frame.ctx); return await work(); }
-    catch (error) {
-      frame.entry.status = "not_available";
-      frame.entry.note = error instanceof SourceUnavailableError ? "source_unavailable" : "operation_failed";
-      if (frame.entry.args && frame.op) frame.entry.args = auditArgsOf(frame.op);
-      frame.entry.items = frame.entry.items.map(({ approval, ...item }) => ({ ...item, delivered_count: 0,
-        outcome: item.decision === "deny" ? "denied" : "operation_failed",
-        ...(item.new_since_request !== undefined ? { new_since_request: 0 } : {}), ...(approval ? { ignored_answer: approval } : {}) }));
-      try { this.deps.transaction(() => this.deps.audit.append(frame.entry)); } catch { /* No result without an audit entry. */ }
-      return this.empty();
-    }
+  /** An error of a tool call: one failure entry that delivers nothing, and the empty answer. No result leaves without an audit entry. */
+  private failed(frame: Frame, error: unknown): MessageResponse {
+    frame.entry.status = "not_available";
+    frame.entry.note = error instanceof SourceUnavailableError ? "source_unavailable" : "operation_failed";
+    if (frame.entry.args && frame.op) frame.entry.args = auditArgsOf(frame.op);
+    frame.entry.items = frame.entry.items.map(({ approval, ...item }) => ({ ...item, delivered_count: 0,
+      outcome: item.decision === "deny" ? "denied" : "operation_failed",
+      ...(item.new_since_request !== undefined ? { new_since_request: 0 } : {}), ...(approval ? { ignored_answer: approval } : {}) }));
+    return frame.call.fail(this.empty());
   }
   private empty(): MessageResponse { return { status: "not_available", source: this.deps.source.name, untrusted: true, chats: [], pending: null, message: null }; }
 
   private async prompt(frame: Frame): Promise<void> {
-    assertAuthorized(frame.ctx);
-    if (!frame.requestId) return;
-    const request = this.deps.pending.get(frame.requestId);
+    frame.call.assertAuthorized();
+    if (!frame.call.requestId) return;
+    const request = frame.call.request();
+    const op = frame.call.payloadOf<MessageOperation>(request);
     const path = approvalPath(frame.ctx);
-    if (!request?.operation || request.agent !== frame.ctx.agent.id || path === "none") return;
+    if (!request || !op || request.agent !== frame.ctx.agent.id || path === "none") return;
     frame.entry.approval_path = path;
     frame.entry.weak = path === "chat";
     if (request.approval_mode === "owner" || request.approval_mode === "native" || !request.items.some((item) => item.state === "pending")) return;
-    const result = await frame.ctx.approver.request({ requestId: request.id, agent: request.agent,
-      question: describeOperation(request.operation), purpose: request.purpose, items: [GENERIC_ITEM],
-      messages: { operation: request.operation.op, fieldLimit: 1, query: true } });
+    const result = await frame.call.prompt({
+      question: describeOperation(op), purpose: request.purpose, items: [GENERIC_ITEM],
+      messages: { operation: op.op, fieldLimit: 1, query: true } });
     if (result.kind === "answered") {
       const answer = result.answers[MESSAGE_QUERY_ITEM];
       if (answer !== undefined) frame.answers = Object.fromEntries(request.items.filter((item) => item.state === "pending")
         .map((item) => [item.resource, answer === "allow_once" ? "allow_once" : "deny"]));
-      this.reserve(frame);
+      // The call takes its place in the request's queue in the continuation that received the answer.
+      frame.call.reserve();
     }
   }
-  private reserve(frame: Frame): void {
-    if (frame.requestId && !frame.finalizationTurn) frame.finalizationTurn = this.queues.reserve(frame.requestId);
-  }
-  private async complete(frame: Frame): Promise<MessageResponse> {
-    this.reserve(frame);
-    const release = frame.finalizationTurn ? await frame.finalizationTurn : undefined;
-    try { await this.prepare(frame); return this.finish(frame); }
-    finally { release?.(); }
+  private complete(frame: Frame): Promise<MessageResponse> {
+    return frame.call.exclusive(async () => { await this.prepare(frame); return this.finish(frame); });
   }
   private eligible(request: PendingRequest, frame: Frame): string[] {
     return request.items.filter((item) => approved(item.state) || (item.state === "pending" && frame.answers[item.resource] === "allow_once"))
       .map((item) => item.resource);
   }
   private authorizedScope(frame: Frame, preparedItems: string[]): { scope: string[]; eligible: string[] } {
-    assertAuthorized(frame.ctx);
+    frame.call.assertAuthorized();
     const op = frame.op!;
-    const request = frame.requestId ? this.deps.pending.get(frame.requestId) : undefined;
+    const request = frame.call.request();
     if (request && (request.agent !== frame.ctx.agent.id || request.approval_mode !== frame.ctx.agent.approval_mode)) {
       throw new Error("The approval authority changed.");
     }
@@ -330,9 +356,9 @@ export class MessageFlow {
       (!direct.includes(uri) || decisions.get(uri)?.kind === "allow")) };
   }
   private async prepare(frame: Frame): Promise<void> {
-    assertAuthorized(frame.ctx);
+    frame.call.assertAuthorized();
     if (!frame.op) return;
-    const request = frame.requestId ? this.deps.pending.get(frame.requestId) : undefined;
+    const request = frame.call.request();
     const eligible = request ? this.eligible(request, frame) : [];
     if (!eligible.length && !frame.direct.length && frame.directAuthority === undefined) return;
     frame.refs = new Map((await this.deps.source.listChats({ includeArchived: true })).map((chat) => [chat.uri, chat]));
@@ -374,7 +400,7 @@ export class MessageFlow {
       if (!type) return [];
       const listed = { name: safeName(a.name), type, size: a.size };
       if (!this.deps.attachments || !frame.op) return [listed];
-      const id = this.deps.attachments.mint({ agent: frame.ctx.agent.id, requestId: approved ? frame.requestId ?? null : null, source: "whatsapp",
+      const id = this.deps.attachments.mint({ agent: frame.ctx.agent.id, requestId: approved ? frame.call.requestId ?? null : null, source: "whatsapp",
         operation: frame.op.op, via: approved ? "approval" : "rule", type, size: a.size, locator: { chat, message: message.uri, item: a.item, purposeFit: frame.purposeFit ?? null } });
       return [{ id, ...listed }];
     });
@@ -396,7 +422,8 @@ export class MessageFlow {
   };
 
   private pendingInfo(frame: Frame, request: PendingRequest | undefined): PendingInfo | null {
-    if (!request?.operation || !request.items.some((item) => item.state === "pending" || approved(item.state))) return null;
+    const op = frame.op;
+    if (!request || !op || !request.items.some((item) => item.state === "pending" || approved(item.state))) return null;
     const action = request.approval_mode === "owner"
       ? `Ask the owner to run warden approval show ${request.id}. Then call check_request.`
       : request.approval_mode === "native"
@@ -406,13 +433,14 @@ export class MessageFlow {
       : "Call check_request to request approval again.";
     return { request_id: request.id, expires_at: request.expires_at, items: ["WhatsApp query"],
       message: ["Warden needs the owner's approval for this query.", `Request: ${request.id}`,
-        `Operation: ${describeOperation(request.operation)}`, `Purpose: ${request.purpose}`, action].join("\n") };
+        `Operation: ${describeOperation(op)}`, `Purpose: ${request.purpose}`, action].join("\n") };
   }
 
   private finish(frame: Frame): MessageResponse {
-    return this.deps.transaction(() => {
-      assertAuthorized(frame.ctx);
-      let request = frame.requestId ? this.deps.pending.get(frame.requestId) : undefined;
+    // The lifecycle opens the transaction and appends the entry. The rules are read again inside it, and the claim commits with the entry.
+    return frame.call.commit(() => undefined, (ledger): MessageResponse => {
+      frame.call.assertAuthorized();
+      let request = ledger.request();
       if (request && (request.agent !== frame.ctx.agent.id || request.approval_mode !== frame.ctx.agent.approval_mode)) throw new Error("The approval authority changed.");
       const op = frame.op;
       const scope = op && isQueryOperation(op) ? op.scope : request?.items.map((item) => item.resource) ?? [];
@@ -423,14 +451,14 @@ export class MessageFlow {
       let claimed = new Set<string>();
       if (request && op) {
         if (!isQueryOperation(op)) {
-          this.deps.pending.deny(request.id, request.items.filter((item) => decisions.get(item.resource)?.kind === "deny").map((item) => item.resource));
-          request = this.deps.pending.get(request.id)!;
+          ledger.deny(request.items.filter((item) => decisions.get(item.resource)?.kind === "deny").map((item) => item.resource));
+          request = ledger.request()!;
         }
         const answers = Object.fromEntries(Object.entries(frame.answers).filter(([uri]) => request!.items.some((item) => item.resource === uri && item.state === "pending"))
           .map(([uri, answer]) => [uri, answer === "allow_once" ? "allow_once" as const : "deny" as const]));
-        const changed = new Set(this.deps.pending.answer(request.id, answers));
-        if (frame.queryReady) claimed = new Set(this.deps.pending.claimDelivery(request.id, frame.preparedItems));
-        request = this.deps.pending.get(request.id)!;
+        const changed = new Set(ledger.answer(answers));
+        if (frame.queryReady) claimed = new Set(ledger.claim(frame.preparedItems));
+        request = ledger.request()!;
         requestDelivered = claimed.size > 0;
         if (isQueryOperation(op)) {
           const state = request.items[0]!.state;
@@ -483,8 +511,6 @@ export class MessageFlow {
       const status = candidates.length ? "clarify" : pending || requestDelivered || directAuthority || direct.length ? "ok" : "not_available";
       chats.sort((a, b) => (b.last_at ?? "").localeCompare(a.last_at ?? ""));
       frame.entry.status = status;
-      frame.entry.ts = this.now().toISOString();
-      this.deps.audit.append(frame.entry);
       return { status, source: this.deps.source.name, untrusted: true, chats, ...(candidates.length ? { candidates: candidates.slice(0, 10) } : {}),
         pending, message: candidates.length ? "Choose one chat URI and submit a new request." : null };
     });

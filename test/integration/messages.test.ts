@@ -6,7 +6,7 @@ import { startHttp } from "../../src/http.js";
 import { MESSAGE_QUERY_ITEM } from "../../src/messages/types.js";
 import { WhatsAppSource, socketTransport } from "../../src/messages/whatsapp.js";
 import { buildWhatsAppFixture, CHATS, INJECTION, type WhatsAppFixture } from "../fixtures/whatsapp.js";
-import { makeApp, testConfig } from "../helpers.js";
+import { makeApp, testConfig, oldShapeRequest } from "../helpers.js";
 import { startTestReader } from "../helpers/reader.js";
 import { legacyGrant } from "../legacy-grant.js";
 
@@ -198,7 +198,7 @@ describe("message tools over MCP", () => {
       forms.push(form);
       throw new Error("The fictional form waits.");
     });
-    const legacy = app.pending.create({ agent: "claude-code", question: `read ${CHATS.family}`, purpose, taskId: null,
+    const legacy = oldShapeRequest(app.db, app.pending, { agent: "claude-code", question: `read ${CHATS.family}`, purpose, taskId: null,
       operation: { op: "read", chat: CHATS.family, around: null, since: null, until: null, limit: 30 },
       items: [{ uri: CHATS.family, description: "Family group (5 messages)", reason: "private reason", count: 5 }],
     }, 24);
@@ -211,7 +211,7 @@ describe("message tools over MCP", () => {
 
   it.each(["codex", "grok-bot", "native"])("redacts legacy check_request metadata for %s", async (agent) => {
     if (agent === "native") tokens.native = app.agents.add("native", { approvalMode: "native" }).token;
-    const request = app.pending.create({ agent, approvalMode: app.agents.get(agent)!.approval_mode,
+    const request = oldShapeRequest(app.db, app.pending, { agent, approvalMode: app.agents.get(agent)!.approval_mode,
       question: `search "house" in ${CHATS.family}`, purpose, taskId: null,
       operation: { op: "search", query: "house", chat: CHATS.family, from: null, since: null, until: null, limit: 20 },
       items: CHATS.friends.map((uri) => ({ uri, description: "Private friend (9 messages)", reason: "private reason", count: 9 })),

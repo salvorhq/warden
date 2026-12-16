@@ -435,6 +435,9 @@ Each tool call gets one `Call` object from the lifecycle. The connector reaches 
 - `Call.commit` reads the rules, claims the approval and appends the audit entry in one transaction.
 - `Call.intent`, `Call.send` and `Call.result` are the three steps of the write protocol.
 - `Call.purpose` runs the purpose check. It throws for Notion and Granola, which have none.
+- `Call.adopt` binds a call to a stored request. It throws when the request belongs to another agent or another connector.
+- When `Call.intent` rolls back, the call has no audit entry and no write step again.
+- A call that ends through `Call.abandon`, or through `Call.fail` with a broken audit log, returns the connector's empty answer.
 
 Each pending request stores the payload of its connector in the `operation` column.
 New rows use an envelope: `{"warden_payload":1,"connector":"<id>","version":<n>,"payload":{...}}`.
@@ -442,6 +445,8 @@ Rows from an older version have no envelope. Each connector still reads its own 
 A vault request stores no payload (NULL), as before.
 
 `check_request`, `approve_request` and `warden approval` find the connector of a request by this payload.
+When no connector can read a stored request, `check_request` gives no data.
+The owner list shows that request with `"unreadable": true`, and the owner can only deny it.
 To add a connector, write one module that builds the value and registers it with `lifecycle.register`.
 Then construct it in `src/app.ts` and add its MCP tools. The lifecycle, `core.ts`, `OwnerQueue` and `PendingStore` need no change.
 `test/fixtures/fake-connector.ts` is a small working example.

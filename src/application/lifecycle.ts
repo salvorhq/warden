@@ -5,7 +5,8 @@ import { FinalizationQueues } from "../finalization.js";
 import type { PendingRequest, PendingStore } from "../pending.js";
 import { ResolverUnavailableError, type ApprovalItem, type ApprovalPrompt, type ApprovalResult, type Approver, type ItemAnswer,
   type Resolver, type ResourceMeta, type ResourceScore, type ToolName, type WardenResponse } from "../types.js";
-import type { AnyConnector, Connector, OwnerSummary } from "./connector.js";
+import type { AnyConnector, Connector, OwnerReview, OwnerSummary } from "./connector.js";
+import { ownerBase, pendingItems } from "./owner.js";
 import { approvalPath, assertAuthorized, textWithin, type CallContext } from "./context.js";
 
 /**
@@ -111,8 +112,12 @@ export class Call {
   /** Set by the intent transaction of a write. */
   write?: WriteStep;
   private turn?: Promise<() => void>;
-  /** open: no entry yet. audited: the entry of this call is committed. closed: the lifecycle gave up on the entry and no data may leave. */
-  private state: "open" | "audited" | "closed" = "open";
+  /**
+   * open: no entry yet. audited: the entry of this call is committed.
+   * closed: the entry could not be written, and the call ends with the fixed answer of result() or close() (it holds no data).
+   * dropped: the call has no entry and no answer of its own. The lifecycle returns the empty answer of the connector.
+   */
+  private state: "open" | "audited" | "closed" | "dropped" = "open";
 
   constructor(private readonly life: Lifecycle, readonly connector: Connector, readonly ctx: CallContext, readonly entry: AuditEntry) {}
 
@@ -122,6 +127,8 @@ export class Call {
   get settled(): boolean { return this.state !== "open"; }
   /** True when the audit entry of this call is committed, or the lifecycle closed the call. A failure handler then adds no second entry. */
   get audited(): boolean { return this.state !== "open"; }
+  /** True when the call ended with no entry and no fixed answer. Lifecycle.run then ignores what the handler returns. */
+  get dropped(): boolean { return this.state === "dropped"; }
 
   assertAuthorized(): void { assertAuthorized(this.ctx); }
   /** False when the caller is gone or lost its authority. */
@@ -173,8 +180,16 @@ export class Call {
     return request ? this.life.payloadFor(this.connector, request) as Op | null : null;
   }
 
-  /** Binds this call to a stored request (check_request and approve_request). */
+  /**
+   * Binds this call to a stored request (check_request and approve_request). The connector checks the request first.
+   * This guard fails closed when it did not: the request must belong to the agent of this call and to this connector.
+   */
   adopt(request: PendingRequest): void {
+    if (request.agent !== this.agent || this.life.payloadFor(this.connector, request) === null) throw new Error("This call cannot use the request.");
+    this.bind(request);
+  }
+
+  private bind(request: PendingRequest): void {
     this.requestId = request.id;
     this.entry.request_id = request.id;
   }
@@ -187,7 +202,7 @@ export class Call {
       approvalMode: this.ctx.agent.approval_mode,
       payload: input.payload === undefined ? null : { connector: this.connector.id, version: this.connector.payload.version, payload: input.payload },
     }, this.deps.approvalTtlHours);
-    this.adopt(request);
+    this.bind(request);
     return request;
   }
 
@@ -288,7 +303,15 @@ export class Call {
    */
   intent<R>(work: (ledger: IntentLedger) => R): R {
     const { ledger, end } = this.ledger();
+    const before = { state: this.state, write: this.write };
     try { return this.deps.transaction(() => work(ledger)); }
+    catch (error) {
+      // The rollback removed the entry of a nested commit() and the command of begin(). The call must not keep their marks:
+      // it has no entry again, and send() has no intent to run on.
+      this.state = before.state;
+      this.write = before.write;
+      throw error;
+    }
     finally { end(); }
   }
 
@@ -351,17 +374,17 @@ export class Call {
 
   /**
    * Appends the failure entry as the connector left it (status, note and items are set, the time stays the start of the call).
-   * When the append also fails, the call closes. The answer is the empty one in both cases.
+   * When the append also fails, the call is dropped: the lifecycle returns the connector's empty answer, not `response`.
    */
   fail<R>(response: R): R {
     if (this.state !== "open") return response;
     try { this.deps.transaction(() => this.deps.audit.append(this.entry)); this.state = "audited"; }
-    catch { this.state = "closed"; /* Never return private data without an audit. */ }
+    catch { this.state = "dropped"; /* Never return private data without an audit. */ }
     return response;
   }
 
-  /** Closes the call with no entry: the lifecycle could not record it, and no data may leave. */
-  abandon(): void { if (this.state === "open") this.state = "closed"; }
+  /** Ends the call with no entry. The lifecycle returns the connector's empty answer, whatever the handler returns. */
+  abandon(): void { if (this.state === "open") this.state = "dropped"; }
 }
 
 export class Lifecycle {
@@ -430,6 +453,8 @@ export class Lifecycle {
     } catch (error) {
       response = await stages.failure(call, error);
     }
+    // A dropped call has no audit entry: the handler's answer does not leave.
+    if (call.dropped) return stages.unavailable();
     if (call.settled) return response;
     // Fail closed: no answer leaves a call that has no audit entry.
     Object.assign(call.entry, { status: "not_available", note: "operation_failed", items: [], ts: this.now().toISOString() });
@@ -484,10 +509,31 @@ export class Lifecycle {
     return this.ownerSummary(this.ownerRequest(id));
   }
 
+  /**
+   * A request that no registered connector can read (a payload version of another build, or a connector that is gone) stays
+   * in the queue with the mark `unreadable`. It must not hide the other requests. The owner can only deny it.
+   */
   private ownerSummary(request: PendingRequest): OwnerSummary {
     const found = this.resolve(request);
-    if (!found) throw new Error("No connector can read this request.");
+    if (!found) return { ...ownerBase(request), operation: null, items: request.items, unreadable: true };
     return found.connector.owner.summary(request, found.op);
+  }
+
+  /** The owner's answer to a request that no connector can read: only "deny". It needs no rules, because a deny gives nothing. */
+  private unreadableReview(request: PendingRequest, answer: ItemAnswer, resource: string | undefined): OwnerReview {
+    if (answer !== "deny") throw new Error("No connector can read this request. The owner can only deny it.");
+    const selected = pendingItems(request, resource);
+    return {
+      selected,
+      answers: () => Object.fromEntries(selected.map((item) => [item.resource, "deny" as const])),
+      record: (changed) => ({
+        entry: {
+          question: request.question,
+          items: changed.map((uri) => ({ resource: uri, rule: "unreadable request", decision: "deny" as const, approval: "deny" as const, outcome: "denied", delivered_count: 0 })),
+        },
+        result: { changed: changed.length, denied: changed.length },
+      }),
+    };
   }
 
   /**
@@ -501,8 +547,7 @@ export class Lifecycle {
     return this.deps.transaction(() => {
       const request = this.ownerRequest(id);
       const found = this.resolve(request);
-      if (!found) throw new Error("No connector can read this request.");
-      const review = found.connector.owner.review(request, found.op, answer, resource);
+      const review = found ? found.connector.owner.review(request, found.op, answer, resource) : this.unreadableReview(request, answer, resource);
       if (!this.deps.agents.get(request.agent)) throw new Error("The request's agent no longer exists.");
       if (!review.selected.length) throw new Error("No item awaits a decision. The request can be expired or already answered.");
       const answers = review.answers();

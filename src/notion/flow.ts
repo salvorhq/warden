@@ -601,8 +601,7 @@ export class NotionFlow {
         entry.items.length = itemsBefore;
         if (step) {
           // The change is done and Warden could not record it. The claim stays, and a retry is refused as unknown.
-          handle.abandon();
-          return this.reply({ message: WRITE_UNRECORDED_MESSAGE });
+          return handle.result<NotionResponse>(() => { throw error; }, () => this.reply({ message: WRITE_UNRECORDED_MESSAGE }));
         }
         throw error;
       }

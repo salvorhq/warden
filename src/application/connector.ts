@@ -99,6 +99,8 @@ export interface OwnerSummary extends Pick<PendingRequest, "id" | "agent" | "app
   granola?: null;
   notion?: null;
   items: PendingItemRow[];
+  /** Set by the lifecycle when no registered connector can read the request. The owner can only deny it. */
+  unreadable?: true;
 }
 
 /** A connector of any payload type, for the registry. */

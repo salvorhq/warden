@@ -1002,7 +1002,7 @@ export class DriveFlow {
     if (state !== "pending" && !(state && approved(state))) return null;
     // An approved request that failed at the source waits only for a retry, in every approval mode.
     const action = approved(state!) ? "Call check_request to retry this approved request." :
-      request.approval_mode === "owner" ? `Ask the owner to run warden approval show ${request.id}. Then call check_request.` :
+      request.approval_mode === "owner" ? this.deps.lifecycle.wording.ownerRun(request.id) :
       request.approval_mode === "native" ? nativeApprovalText(request.id) : approvalPath(frame.ctx) === "chat" ?
         chatApprovalText() :
         "Call check_request to request approval again.";
@@ -1010,7 +1010,7 @@ export class DriveFlow {
     const relay = request.approval_mode === "native" || (request.approval_mode === "client" && approvalPath(frame.ctx) === "chat");
     return { request_id: request.id, expires_at: request.expires_at, items: [this.itemOf(frame.op!).description],
       message: ["Warden needs the owner's approval for this Google Drive request.", `Request: ${request.id}`,
-        ...(relay ? [frame.op!.summary, `Purpose: ${oneLine(request.purpose, 2000)}`] : []), action].join("\n") };
+        ...(relay ? [frame.op!.summary, `Purpose: ${oneLine(request.purpose, 2000)}`] : []), action].join("\n"), ...this.deps.lifecycle.pendingFields(request) };
   }
 
   /** An error of a tool call. A refusal gets its own entry. Every other error gets one failure entry and the empty answer. */

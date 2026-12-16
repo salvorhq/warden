@@ -312,10 +312,10 @@ export class VaultFlow {
     if (items.every((item) => approved(item.state))) return {
       request_id: request.id, expires_at: request.expires_at, items: items.map((item) => item.description),
       message: "Approval is saved. Call check_request again to complete delivery.",
+      ...this.deps.lifecycle.pendingFields(request),
     };
     const action = request.approval_mode === "owner"
-      ? `Ask the owner to review this request with warden approval show ${request.id}. ` +
-        "Only the owner can approve it on the Warden Mac. Wait for the owner, then call check_request. Do not approve it yourself."
+      ? this.deps.lifecycle.wording.ownerReview(request.id)
       : request.approval_mode === "native"
       ? nativeApprovalText(request.id)
       : frame.call.path() === "chat"
@@ -326,6 +326,7 @@ export class VaultFlow {
       message: [`Warden needs the owner's approval.`, `Request: ${request.id}`, `Agent: ${request.agent}`,
         ...(request.question ? [`Question: ${request.question}`] : []), `Purpose: ${request.purpose}`,
         ...items.map((i) => `- ${i.description} (${i.resource}): ${i.reason}`), action].join("\n"),
+      ...this.deps.lifecycle.pendingFields(request),
     };
   }
 

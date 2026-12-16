@@ -425,7 +425,7 @@ export class MessageFlow {
     const op = frame.op;
     if (!request || !op || !request.items.some((item) => item.state === "pending" || approved(item.state))) return null;
     const action = request.approval_mode === "owner"
-      ? `Ask the owner to run warden approval show ${request.id}. Then call check_request.`
+      ? this.deps.lifecycle.wording.ownerRun(request.id)
       : request.approval_mode === "native"
       ? nativeApprovalText(request.id)
       : approvalPath(frame.ctx) === "chat"
@@ -433,7 +433,7 @@ export class MessageFlow {
       : "Call check_request to request approval again.";
     return { request_id: request.id, expires_at: request.expires_at, items: ["WhatsApp query"],
       message: ["Warden needs the owner's approval for this query.", `Request: ${request.id}`,
-        `Operation: ${describeOperation(op)}`, `Purpose: ${request.purpose}`, action].join("\n") };
+        `Operation: ${describeOperation(op)}`, `Purpose: ${request.purpose}`, action].join("\n"), ...this.deps.lifecycle.pendingFields(request) };
   }
 
   private finish(frame: Frame): MessageResponse {

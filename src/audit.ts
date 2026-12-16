@@ -72,6 +72,11 @@ export interface AuditEntry {
    * a receipt on a retry, or the owner's reconcile answer. Absent on reads and on every entry from before the write protocol.
    */
   write?: WriteAudit;
+  /**
+   * Who gave an owner answer on the web approval page. Only on an "owner_decision" entry from the web app.
+   * Absent on an answer of the local command and on every entry from before the web approval page.
+   */
+  approved_by?: { surface: "web"; user: string };
 }
 
 export interface TrustChange {

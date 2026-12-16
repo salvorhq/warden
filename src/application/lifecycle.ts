@@ -1,3 +1,5 @@
+import { selfHostedWording, type Wording } from "../approvals/wording.js";
+import { noApprovalNotifier, type ApprovalNotifier } from "../ports/approval-notify.js";
 import type { AgentStore } from "../agents.js";
 import type { AuditArgs, AuditEntry, AuditItem, AuditLog } from "../audit.js";
 import { commandIdFor, isUnsettled, newCommandId, type WriteExecution, type WriteExecutionStore, type WriteOutcome, type WriteResolution } from "../executions.js";
@@ -29,6 +31,18 @@ export interface LifecycleDeps {
   now?: () => Date;
   /** The caller must use the same database connection as all stores and the audit log. */
   transaction: <T>(work: () => T) => T;
+  /** The sentences that depend on where Warden runs. Default: the self-hosted text. */
+  wording?: Wording;
+  /** Where the owner answers a request on the web. Default: no link. */
+  notifier?: ApprovalNotifier;
+}
+
+/** Who gave an owner answer, when it did not come from the local command. Absent on every entry of the local command and on old rows. */
+export interface ApprovedBy {
+  /** The surface that took the answer. */
+  surface: "web";
+  /** The owner session's user. Local: "owner". */
+  user: string;
 }
 
 /** How one tool call starts: the fields of its audit entry that are known before any work. */
@@ -398,8 +412,21 @@ export class Lifecycle {
   private readonly registry = new Map<string, Connector>();
   private readonly now: () => Date;
 
-  constructor(deps: LifecycleDeps) { DEPS.set(this, deps); this.now = deps.now ?? (() => new Date()); }
+  /** The sentences that depend on where Warden runs. A connector builds its pending message with them. */
+  readonly wording: Wording;
+
+  constructor(deps: LifecycleDeps) { DEPS.set(this, deps); this.now = deps.now ?? (() => new Date()); this.wording = deps.wording ?? selfHostedWording; }
   private get deps(): LifecycleDeps { return depsOf(this); }
+
+  /**
+   * The optional fields of a `pending` answer. Empty unless the owner must answer this request and the address of the
+   * web app is known. Then it holds approval_url: a link to the approval page. The link does not approve by itself.
+   */
+  pendingFields(request: Pick<PendingRequest, "id" | "approval_mode">): { approval_url?: string } {
+    if (request.approval_mode !== "owner") return {};
+    const url = (this.deps.notifier ?? noApprovalNotifier).approvalUrl(request.id);
+    return url ? { approval_url: url } : {};
+  }
 
   /* ---------- Connectors ---------- */
 
@@ -546,7 +573,7 @@ export class Lifecycle {
    * The owner's answer, from the local queue only. One transaction: the connector reads the current rules (a deny rule defeats
    * "allow_once"), the answers are recorded (first answer wins), and one "owner_decision" entry is appended.
    */
-  ownerDecide(id: string, answer: ItemAnswer, resource?: string): { changed: number; denied: number } {
+  ownerDecide(id: string, answer: ItemAnswer, resource?: string, by?: ApprovedBy): { changed: number; denied: number } {
     if (!["allow_once", "deny"].includes(answer)) throw new Error("Invalid owner decision.");
     // Apply a due expiry first, outside the decision transaction, so its audit entry stays when the decision is refused.
     this.deps.pending.get(id);
@@ -562,6 +589,8 @@ export class Lifecycle {
       this.deps.audit.append({
         ts: this.now().toISOString(), agent: request.agent, tool: "owner_decision", purpose: request.purpose, task_id: request.task_id, jev: null,
         approval_path: "owner", weak: false, status: "decision_recorded", request_id: id, ...entry,
+        // Only an answer from the web page names its surface. An answer of the local command has no such field, as before.
+        ...(by ? { approved_by: { surface: by.surface, user: by.user } } : {}),
       });
       return result;
     });

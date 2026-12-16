@@ -23,3 +23,27 @@ export function nativeApprovalText(requestId?: string): string {
 export function chatApprovalText(): string {
   return `Ask the owner in chat. ${CHOICES} After the owner's answer, ${call()}`;
 }
+
+/**
+ * The wording profile: the sentences that depend on where Warden runs (refactor plan, section 4, "Pending text").
+ * The self-hosted profile is the default. Its text names the local command and is the text of every release until now.
+ * The hosted profile names no command and no machine: the owner answers on the approval page.
+ */
+export interface Wording {
+  /** The owner must answer. The long form: the vault, Granola and Notion use it. */
+  ownerReview(requestId: string): string;
+  /** The owner must answer. The short form: messages, Gmail, Google Calendar and Google Drive use it. */
+  ownerRun(requestId: string): string;
+}
+
+export const selfHostedWording: Wording = {
+  ownerReview: (requestId) => `Ask the owner to review this request with warden approval show ${requestId}. ` +
+    "Only the owner can approve it on the Warden Mac. Wait for the owner, then call check_request. Do not approve it yourself.",
+  ownerRun: (requestId) => `Ask the owner to run warden approval show ${requestId}. Then call check_request.`,
+};
+
+export const hostedWording: Wording = {
+  ownerReview: () => "Ask the owner to open the Warden approval page and answer this request. " +
+    "Only the owner can approve it there. Wait for the owner, then call check_request. Do not approve it yourself.",
+  ownerRun: () => "Ask the owner to open the Warden approval page and answer this request. Then call check_request.",
+};

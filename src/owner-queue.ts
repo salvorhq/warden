@@ -1,9 +1,10 @@
 import type { OwnerSummary } from "./application/connector.js";
-import type { Lifecycle } from "./application/lifecycle.js";
+import type { ApprovedBy, Lifecycle } from "./application/lifecycle.js";
 import type { ItemAnswer } from "./types.js";
 
 /**
- * Local owner authority only. This class has no MCP or HTTP endpoint.
+ * Owner authority only: the local command, and the approval page of the owner web app (behind the owner session and the CSRF token).
+ * This class has no MCP endpoint. An agent token cannot reach it.
  * It knows no connector: the lifecycle finds the connector of each request by its stored payload.
  */
 export class OwnerQueue {
@@ -19,7 +20,7 @@ export class OwnerQueue {
   }
 
   /** The owner's answer. A current deny rule defeats "allow_once". One "owner_decision" audit entry records it. */
-  decide(id: string, answer: ItemAnswer, resource?: string): { changed: number; denied: number } {
-    return this.lifecycle.ownerDecide(id, answer, resource);
+  decide(id: string, answer: ItemAnswer, resource?: string, by?: ApprovedBy): { changed: number; denied: number } {
+    return this.lifecycle.ownerDecide(id, answer, resource, by);
   }
 }

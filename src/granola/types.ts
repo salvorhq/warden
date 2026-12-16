@@ -78,7 +78,7 @@ export interface GranolaResponse {
   meetings: GranolaMeetingOut[];
   folders: GranolaFolderOut[];
   answer: string | null;
-  pending: { request_id: string; expires_at: string; items: string[]; message: string } | null;
+  pending: { request_id: string; expires_at: string; items: string[]; message: string; approval_url?: string } | null;
   retry_after_s: number | null;
   message: string | null;
 }

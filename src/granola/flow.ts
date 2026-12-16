@@ -399,7 +399,7 @@ export class GranolaFlow {
 
         const after = ledger.request();
         const open = after?.items.filter((i) => i.state === "pending" || approved(i.state)) ?? [];
-        const pending = after && open.length ? { request_id: after.id, expires_at: after.expires_at, items: open.map((i) => i.description), message: this.pendingText(ctx, after, open) } : null;
+        const pending = after && open.length ? { request_id: after.id, expires_at: after.expires_at, items: open.map((i) => i.description), message: this.pendingText(ctx, after, open), ...this.d.lifecycle.pendingFields(after) } : null;
 
         // A bulk answer that the owner approved only for its bulk item: drop rows that were not delivered.
         const meetings = (body.meetings ?? []).filter((m) => outKeys.has(meetingUri(m.id)));
@@ -431,7 +431,7 @@ export class GranolaFlow {
   private pendingText(ctx: CallContext, request: PendingRequest, items: Array<{ description: string; reason: string; state: string }>): string {
     if (items.every((i) => approved(i.state))) return "Approval is saved. Call check_request again to complete delivery.";
     const action = request.approval_mode === "owner"
-      ? `Ask the owner to review this request with warden approval show ${request.id}. Only the owner can approve it on the Warden Mac. Wait for the owner, then call check_request. Do not approve it yourself.`
+      ? this.d.lifecycle.wording.ownerReview(request.id)
       : request.approval_mode === "native"
       ? nativeApprovalText(request.id)
       : approvalPath(ctx) === "chat"

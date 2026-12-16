@@ -1,3 +1,4 @@
+import { statement } from "./store/sqlite/statements.js";
 import type Database from "better-sqlite3";
 import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
@@ -61,9 +62,9 @@ export class FeedbackStore {
     const id = `fb_${randomUUID()}`;
     const created_at = this.now().toISOString();
     return this.db.transaction(() => {
-      this.db.prepare("INSERT INTO feedback (id, agent, message, created_at) VALUES (?, ?, ?, ?)")
+      statement(this.db, "INSERT INTO feedback (id, agent, message, created_at) VALUES (?, ?, ?, ?)")
         .run(id, agent, message, created_at);
-      const insert = this.db.prepare(`INSERT INTO feedback_attachments
+      const insert = statement(this.db, `INSERT INTO feedback_attachments
         (id, feedback_id, filename, mime_type, size_bytes, sha256, data) VALUES (?, ?, ?, ?, ?, ?, ?)`);
       for (const file of files) insert.run(file.id, id, file.filename, file.mime_type, file.data.length, file.sha256, file.data);
       this.audit.append({
@@ -78,21 +79,21 @@ export class FeedbackStore {
   // Owner-only access. No MCP read or list tool exposes feedback or attachment content.
   list(limit = 20): Array<Omit<FeedbackRow, "message"> & { attachment_count: number }> {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 1000) throw new Error("The count must be an integer from 1 to 1000.");
-    return this.db.prepare(`SELECT f.id, f.agent, f.created_at,
+    return statement(this.db, `SELECT f.id, f.agent, f.created_at,
       (SELECT COUNT(*) FROM feedback_attachments a WHERE a.feedback_id = f.id) AS attachment_count
       FROM feedback f ORDER BY f.rowid DESC LIMIT ?`).all(limit) as Array<Omit<FeedbackRow, "message"> & { attachment_count: number }>;
   }
 
   get(id: string): (FeedbackRow & { attachments: AttachmentMeta[] }) | undefined {
-    const row = this.db.prepare("SELECT id, agent, message, created_at FROM feedback WHERE id = ?").get(id) as FeedbackRow | undefined;
+    const row = statement(this.db, "SELECT id, agent, message, created_at FROM feedback WHERE id = ?").get(id) as FeedbackRow | undefined;
     if (!row) return undefined;
-    const attachments = this.db.prepare(`SELECT id, filename, mime_type, size_bytes, sha256
+    const attachments = statement(this.db, `SELECT id, filename, mime_type, size_bytes, sha256
       FROM feedback_attachments WHERE feedback_id = ? ORDER BY rowid`).all(id) as AttachmentMeta[];
     return { ...row, attachments };
   }
 
   attachment(id: string): (AttachmentMeta & { data: Buffer }) | undefined {
-    return this.db.prepare("SELECT id, filename, mime_type, size_bytes, sha256, data FROM feedback_attachments WHERE id = ?")
+    return statement(this.db, "SELECT id, filename, mime_type, size_bytes, sha256, data FROM feedback_attachments WHERE id = ?")
       .get(id) as (AttachmentMeta & { data: Buffer }) | undefined;
   }
 }

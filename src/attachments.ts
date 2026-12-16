@@ -1,3 +1,4 @@
+import { statement } from "./store/sqlite/statements.js";
 import type Database from "better-sqlite3";
 import { randomBytes } from "node:crypto";
 import type { AuditLog } from "./audit.js";
@@ -87,8 +88,8 @@ export class AttachmentStore {
   mint(input: HandleInput): string {
     const id = `att_${randomBytes(18).toString("base64url")}`;
     const now = this.now();
-    this.db.prepare("DELETE FROM attachment_handles WHERE expires_at <= ?").run(now.toISOString());
-    this.db.prepare(`INSERT INTO attachment_handles (id, agent, request_id, source, operation, via, type, size, locator, created_at, expires_at)
+    statement(this.db, "DELETE FROM attachment_handles WHERE expires_at <= ?").run(now.toISOString());
+    statement(this.db, `INSERT INTO attachment_handles (id, agent, request_id, source, operation, via, type, size, locator, created_at, expires_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(id, input.agent, input.requestId, input.source, input.operation, input.via, input.type,
       input.size, JSON.stringify(input.locator), now.toISOString(), new Date(now.getTime() + this.ttlMinutes * 60_000).toISOString());
     return id;
@@ -96,7 +97,7 @@ export class AttachmentStore {
 
   /** Another agent's handle and an expired handle look the same as an unknown handle. */
   get(id: string, agent: string): HandleRow | undefined {
-    const row = this.db.prepare("SELECT * FROM attachment_handles WHERE id = ?").get(id) as
+    const row = statement(this.db, "SELECT * FROM attachment_handles WHERE id = ?").get(id) as
       (Record<string, unknown> & { agent: string; expires_at: string }) | undefined;
     if (!row || row.agent !== agent || row.expires_at <= this.now().toISOString()) return undefined;
     return { id, agent, requestId: (row.request_id as string | null) ?? null, source: row.source as SourceName, operation: row.operation as Operation,

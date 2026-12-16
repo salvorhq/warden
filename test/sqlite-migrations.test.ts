@@ -1,0 +1,113 @@
+import Database from "better-sqlite3";
+import { createHash } from "node:crypto";
+import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { openDb } from "../src/db.js";
+import { SqliteAuditLog } from "../src/audit.js";
+import { SCHEMA_VERSION } from "../src/store/sqlite/migrations/index.js";
+
+const ddl = readFileSync(new URL("./fixtures/schema-2c5b855.sql", import.meta.url), "utf8");
+const dirs: string[] = [];
+afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
+function fixture() {
+  const dir = mkdtempSync("/tmp/warden-refactor-home."); dirs.push(dir);
+  return { dir, path: join(dir, "fixture.db") };
+}
+function snapshot(db: Database.Database) {
+  const tables = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name != 'schema_version' ORDER BY name").all() as { name: string }[];
+  return Object.fromEntries(tables.map(({ name }) => [name, db.prepare(`SELECT * FROM "${name}" ORDER BY rowid`).all()]));
+}
+
+describe("numbered SQLite migrations", () => {
+  it("adopts the 2c5b855 DDL without changing any stored row or audit byte", () => {
+    const { dir, path } = fixture();
+    const old = new Database(path);
+    old.exec(ddl);
+    old.exec(`
+      INSERT INTO resources VALUES ('test', 'vault://test', 'Fixture', 'low', '"fiction"');
+      INSERT INTO agents VALUES ('fixture', 'synthetic-hash', 'owner', 0, 0, NULL, '2026-01-01');
+      INSERT INTO rules VALUES (7, '*', 'vault://test', '*', 'ask', 'owner', '2026-01-01', NULL, 'Fixture');
+      INSERT INTO pending_requests VALUES ('req_fixture', 'fixture', 'owner', 0, NULL, 'Fixture', NULL, '2026-01-01', '2099-01-01', NULL);
+      INSERT INTO pending_items VALUES ('req_fixture', 'vault://test', 'Fixture', 'Fixture', 'approved_always', 3);
+      INSERT INTO labels VALUES ('fixture', '2026-01-01');
+      INSERT INTO chat_labels VALUES ('fixture', 'test-chat', '2026-01-01');
+      INSERT INTO email_accounts (id, address, path, created_at) VALUES ('fixture', 'fixture@example.test', 'api', '2026-01-01');
+      INSERT INTO feedback VALUES ('fixture', 'fixture', 'Fixture', '2026-01-01');
+      INSERT INTO memory_files (id, machine, path, tool, kind, root, first_seen_at, last_seen_at, last_version)
+        VALUES (10, 'fixture', 'fixture.txt', 'codex', 'notes', '.', '2026-01-01', '2026-01-01', 1);
+      INSERT INTO memory_versions (id, file_id, version, event, content, content_hmac, captured_at, capture_method, audit_seq)
+        VALUES (20, 10, 1, 'add', 'Fixture', 'synthetic-hmac', '2026-01-01', 'file', 1);
+      UPDATE sqlite_sequence SET seq = 100 WHERE name = 'rules';
+    `);
+    let prev = "0".repeat(64);
+    for (let seq = 1; seq <= 3; seq++) {
+      // Deliberately noncanonical bytes must remain intact.
+      const json = `{ "ts": "2026-01-01", "agent": "fixture", "items": [], "note": "row ${seq}" }`;
+      const hash = createHash("sha256").update(prev).update(json).digest("hex");
+      old.prepare("INSERT INTO audit VALUES (?, ?, ?, ?, ?)").run(seq, "2026-01-01", json, prev, hash);
+      prev = hash;
+    }
+    const before = snapshot(old); old.close();
+    for (let pass = 0; pass < 2; pass++) {
+      const db = openDb(path);
+      try {
+        expect(snapshot(db)).toEqual(before);
+        expect(db.prepare("SELECT version FROM schema_version").get()).toEqual({ version: SCHEMA_VERSION });
+        expect(new SqliteAuditLog(db).verify({ batch: 1 })).toEqual({ ok: true, lastVerifiedSeq: 3 });
+        expect(new SqliteAuditLog(db).head()).toEqual({ seq: 3, hash: prev });
+        expect(db.pragma("busy_timeout", { simple: true })).toBe(5000);
+        expect(db.pragma("foreign_keys", { simple: true })).toBe(1);
+      } finally { db.close(); }
+    }
+    expect(readdirSync(dir)).toEqual(["fixture.db"]);
+  });
+
+  it("refuses a newer version before changing the schema or journal mode", () => {
+    const { path } = fixture();
+    const old = new Database(path);
+    old.exec(`CREATE TABLE schema_version (version INTEGER); INSERT INTO schema_version VALUES (${SCHEMA_VERSION + 1});
+      CREATE TABLE fixture (value TEXT); INSERT INTO fixture VALUES ('keep');`);
+    old.close();
+    expect(() => openDb(path)).toThrow(/newer.*Upgrade Warden/);
+    const check = new Database(path);
+    try {
+      expect(check.pragma("journal_mode", { simple: true })).toBe("delete");
+      expect(check.prepare("SELECT * FROM fixture").all()).toEqual([{ value: "keep" }]);
+      expect(check.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all()).toHaveLength(2);
+    } finally { check.close(); }
+  });
+
+  it("upgrades version one and does not repeat the legacy repairs", () => {
+    const { path } = fixture();
+    const old = new Database(path);
+    old.exec(ddl + "CREATE TABLE schema_version (version INTEGER); INSERT INTO schema_version VALUES (1);");
+    old.close();
+    const db = openDb(path);
+    try {
+      expect(db.prepare("SELECT version FROM schema_version").get()).toEqual({ version: 2 });
+      expect(db.prepare("SELECT name FROM sqlite_master WHERE name = 'pending_expiry'").get()).toBeDefined();
+    } finally { db.close(); }
+  });
+
+  it("rolls back both migrations if an index cannot be created", () => {
+    const { path } = fixture();
+    const old = new Database(path);
+    old.exec(ddl + "CREATE TABLE pending_owner (value TEXT);");
+    const before = snapshot(old); old.close();
+    expect(() => openDb(path)).toThrow(/pending_owner/);
+    const check = new Database(path);
+    try {
+      expect(snapshot(check)).toEqual(before);
+      expect(check.prepare("SELECT 1 FROM sqlite_master WHERE name = 'schema_version'").get()).toBeUndefined();
+    } finally { check.close(); }
+  });
+
+  it.each([0, -1, 1.5, null])("refuses invalid version %s", (version) => {
+    const { path } = fixture();
+    const old = new Database(path);
+    old.exec("CREATE TABLE schema_version (version)");
+    old.prepare("INSERT INTO schema_version VALUES (?)").run(version); old.close();
+    expect(() => openDb(path)).toThrow(/version is invalid/);
+  });
+});

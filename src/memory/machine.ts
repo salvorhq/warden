@@ -1,3 +1,4 @@
+import { statement } from "../store/sqlite/statements.js";
 import { randomBytes } from "node:crypto";
 import { closeSync, constants, fstatSync, linkSync, mkdirSync, openSync, readSync, unlinkSync, writeSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -71,29 +72,29 @@ export function resolveMachine(db: Database.Database, host: string, opts: { path
   let id = readId(path);
   if (!id) {
     // A lost id file: reuse the one machine that the database knows, so the history stays in one piece.
-    const known = db.prepare("SELECT id FROM memory_machines").all() as Array<{ id: string }>;
+    const known = statement(db, "SELECT id FROM memory_machines").all() as Array<{ id: string }>;
     id = writeId(path, known.length === 1 ? known[0]!.id : `m_${randomBytes(8).toString("hex")}`);
   }
   const machine = id;
   db.transaction(() => {
-    const exists = db.prepare("SELECT 1 FROM memory_machines WHERE id = ?").get(machine);
-    if (!exists) db.prepare("INSERT INTO memory_machines (id, label, first_seen_at, last_seen_at) VALUES (?, ?, ?, ?)").run(machine, label, now, now);
-    else db.prepare("UPDATE memory_machines SET label = ?, last_seen_at = ? WHERE id = ?").run(label, now, machine);
-    const addLabel = db.prepare("INSERT OR IGNORE INTO memory_machine_labels (machine_id, label, first_seen_at) VALUES (?, ?, ?)");
+    const exists = statement(db, "SELECT 1 FROM memory_machines WHERE id = ?").get(machine);
+    if (!exists) statement(db, "INSERT INTO memory_machines (id, label, first_seen_at, last_seen_at) VALUES (?, ?, ?, ?)").run(machine, label, now, now);
+    else statement(db, "UPDATE memory_machines SET label = ?, last_seen_at = ? WHERE id = ?").run(label, now, machine);
+    const addLabel = statement(db, "INSERT OR IGNORE INTO memory_machine_labels (machine_id, label, first_seen_at) VALUES (?, ?, ?)");
     addLabel.run(machine, label, now);
     // Rows from before this fix hold a host name. They move to the stable id, and the old name stays as a label.
-    const legacy = db.prepare("SELECT DISTINCT machine FROM memory_files WHERE machine NOT IN (SELECT id FROM memory_machines)").all() as Array<{ machine: string }>;
+    const legacy = statement(db, "SELECT DISTINCT machine FROM memory_files WHERE machine NOT IN (SELECT id FROM memory_machines)").all() as Array<{ machine: string }>;
     for (const { machine: old } of legacy) {
-      const clash = db.prepare(`SELECT COUNT(*) AS n FROM memory_files a JOIN memory_files b ON a.path = b.path
+      const clash = statement(db, `SELECT COUNT(*) AS n FROM memory_files a JOIN memory_files b ON a.path = b.path
         WHERE a.machine = ? AND b.machine = ?`).get(old, machine) as { n: number };
       // The same path under the old name and the new id: keep both rows. The old row keeps its name, so nothing is lost.
       if (clash.n) {
-        db.prepare("UPDATE memory_files SET machine = ? WHERE machine = ? AND path NOT IN (SELECT path FROM memory_files WHERE machine = ?)").run(machine, old, machine);
+        statement(db, "UPDATE memory_files SET machine = ? WHERE machine = ? AND path NOT IN (SELECT path FROM memory_files WHERE machine = ?)").run(machine, old, machine);
         // The rows that stay under the old name are an older copy of a path that the id holds now. No scan sees them
         // again, so they show as deleted-source, not as a second current item.
-        db.prepare("UPDATE memory_files SET deleted = 1, stat_key = NULL WHERE machine = ?").run(old);
+        statement(db, "UPDATE memory_files SET deleted = 1, stat_key = NULL WHERE machine = ?").run(old);
       } else {
-        db.prepare("UPDATE memory_files SET machine = ? WHERE machine = ?").run(machine, old);
+        statement(db, "UPDATE memory_files SET machine = ? WHERE machine = ?").run(machine, old);
       }
       addLabel.run(machine, old, now);
     }
@@ -103,5 +104,5 @@ export function resolveMachine(db: Database.Database, host: string, opts: { path
 
 /** The readable label of each machine id, for owner views and recall. */
 export function machineLabels(db: Database.Database): Map<string, string> {
-  return new Map((db.prepare("SELECT id, label FROM memory_machines").all() as Array<{ id: string; label: string }>).map((r) => [r.id, r.label]));
+  return new Map((statement(db, "SELECT id, label FROM memory_machines").all() as Array<{ id: string; label: string }>).map((r) => [r.id, r.label]));
 }

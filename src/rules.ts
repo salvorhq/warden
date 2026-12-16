@@ -1,3 +1,4 @@
+import { statement } from "./store/sqlite/statements.js";
 import type Database from "better-sqlite3";
 import type { RuleOperation } from "./messages/types.js";
 import type { RuleDecision } from "./types.js";
@@ -36,14 +37,20 @@ function checkOperation(operation: string): void {
   if (!OPERATIONS.has(operation)) throw new Error(`The operation must be one of: ${RULE_OPERATIONS.join(", ")}.`);
 }
 
+export interface RuleFilter {
+  source?: "owner" | "grant";
+  decision?: RuleDecision;
+  /** Includes rules for this operation and for '*'. */
+  operation?: RuleOperation;
+}
+
 export class RuleStore {
   constructor(private readonly db: Database.Database) {}
 
   /** An upsert for tests and fixtures. The web app uses createOwnerRule and updateOwnerRule. */
   setOwnerRule(agent: string, resource: string, decision: RuleDecision, operation: RuleOperation = "*"): RuleRow {
     checkOperation(operation);
-    this.db
-      .prepare(
+    statement(this.db,
         `INSERT INTO rules (agent, resource, operation, decision, source, created_at) VALUES (?, ?, ?, ?, 'owner', ?)
          ON CONFLICT (agent, resource, source, operation) DO UPDATE SET decision = excluded.decision, created_at = excluded.created_at`,
       )
@@ -53,29 +60,26 @@ export class RuleStore {
 
   /** Exact match on the operation. */
   find(agent: string, resource: string, source: "owner" | "grant", operation: RuleOperation = "*"): RuleRow | undefined {
-    return this.db
-      .prepare("SELECT * FROM rules WHERE agent = ? AND resource = ? AND source = ? AND operation = ?")
+    return statement(this.db, "SELECT * FROM rules WHERE agent = ? AND resource = ? AND source = ? AND operation = ?")
       .get(agent, resource, source, operation) as RuleRow | undefined;
   }
 
   /** A rule for this operation wins over a rule for '*'. */
   findFor(agent: string, resource: string, source: "owner" | "grant", operation: Exclude<RuleOperation, "*">): RuleRow | undefined {
-    return this.db
-      .prepare("SELECT * FROM rules WHERE agent = ? AND resource = ? AND source = ? AND operation IN (?, '*') ORDER BY operation = '*' LIMIT 1")
+    return statement(this.db, "SELECT * FROM rules WHERE agent = ? AND resource = ? AND source = ? AND operation IN (?, '*') ORDER BY operation = '*' LIMIT 1")
       .get(agent, resource, source, operation) as RuleRow | undefined;
   }
 
   /** Every rule on one resource for one agent ID, for any operation. Drive uses it to see a folder rule that names other operations. */
   allFor(agent: string, resource: string, source: "owner" | "grant"): RuleRow[] {
-    return this.db.prepare("SELECT * FROM rules WHERE agent = ? AND resource = ? AND source = ?").all(agent, resource, source) as RuleRow[];
+    return statement(this.db, "SELECT * FROM rules WHERE agent = ? AND resource = ? AND source = ?").all(agent, resource, source) as RuleRow[];
   }
 
   /** the web app creates a rule only when no rule has the same key. */
   createOwnerRule(agent: string, resource: string, decision: RuleDecision, operation: RuleOperation, note: string | null): RuleRow {
     checkOperation(operation);
     try {
-      const { lastInsertRowid } = this.db
-        .prepare("INSERT INTO rules (agent, resource, operation, decision, source, created_at, note) VALUES (?, ?, ?, ?, 'owner', ?, ?)")
+      const { lastInsertRowid } = statement(this.db, "INSERT INTO rules (agent, resource, operation, decision, source, created_at, note) VALUES (?, ?, ?, ?, 'owner', ?, ?)")
         .run(agent, resource, operation, decision, new Date().toISOString(), note);
       return this.get(Number(lastInsertRowid))!;
     } catch (error) {
@@ -88,8 +92,7 @@ export class RuleStore {
   updateOwnerRule(id: number, change: { agent: string; decision: RuleDecision; operation: RuleOperation; note: string | null }): RuleRow | undefined {
     checkOperation(change.operation);
     try {
-      const updated = this.db
-        .prepare("UPDATE rules SET agent = ?, decision = ?, operation = ?, note = ?, created_at = ? WHERE id = ? AND source = 'owner'")
+      const updated = statement(this.db, "UPDATE rules SET agent = ?, decision = ?, operation = ?, note = ?, created_at = ? WHERE id = ? AND source = 'owner'")
         .run(change.agent, change.decision, change.operation, change.note, new Date().toISOString(), id);
       return updated.changes ? this.get(id) : undefined;
     } catch (error) {
@@ -99,14 +102,54 @@ export class RuleStore {
   }
 
   get(id: number): RuleRow | undefined {
-    return this.db.prepare("SELECT * FROM rules WHERE id = ?").get(id) as RuleRow | undefined;
+    return statement(this.db, "SELECT * FROM rules WHERE id = ?").get(id) as RuleRow | undefined;
   }
 
   list(): RuleRow[] {
-    return this.db.prepare("SELECT * FROM rules ORDER BY resource, agent, source, operation").all() as RuleRow[];
+    return statement(this.db, "SELECT * FROM rules ORDER BY resource, agent, source, operation").all() as RuleRow[];
+  }
+
+  /** Include the wildcard agent unless the caller requests only the exact agent. */
+  findByAgent(agent: string, filter: RuleFilter = {}, includeWildcard = true): RuleRow[] {
+    return this.findIndexed({ agent, includeWildcard, ...filter });
+  }
+
+  /** A literal, case-sensitive prefix. SQL wildcard characters have no special meaning. */
+  findByResourcePrefix(prefix: string, filter: RuleFilter & { agent?: string; includeWildcard?: boolean } = {}): RuleRow[] {
+    return this.findIndexed({ ...filter, prefix });
+  }
+
+  private findIndexed(filter: RuleFilter & { agent?: string; includeWildcard?: boolean; prefix?: string }): RuleRow[] {
+    const where: string[] = [];
+    const params: string[] = [];
+    if (filter.agent !== undefined) {
+      where.push(filter.includeWildcard === false ? "agent = ?" : "agent IN (?, '*')");
+      params.push(filter.agent);
+    }
+    if (filter.prefix !== undefined && filter.prefix !== "") {
+      where.push("resource >= ?"); params.push(filter.prefix);
+      const upper = prefixEnd(filter.prefix);
+      if (upper !== undefined) { where.push("resource < ?"); params.push(upper); }
+    }
+    for (const key of ["source", "decision"] as const) {
+      if (filter[key] !== undefined) { where.push(`${key} = ?`); params.push(filter[key]); }
+    }
+    if (filter.operation !== undefined) { where.push("operation IN (?, '*')"); params.push(filter.operation); }
+    return statement(this.db, `SELECT * FROM rules ${where.length ? `WHERE ${where.join(" AND ")}` : ""}
+      ORDER BY resource, agent, source, operation`).all(...params) as RuleRow[];
   }
 
   remove(id: number): boolean {
-    return this.db.prepare("DELETE FROM rules WHERE id = ?").run(id).changes > 0;
+    return statement(this.db, "DELETE FROM rules WHERE id = ?").run(id).changes > 0;
   }
+}
+
+/** The exclusive end of a UTF-8 prefix range under SQLite's BINARY collation. */
+function prefixEnd(prefix: string): string | undefined {
+  const chars = Array.from(prefix);
+  while (chars.length) {
+    const cp = chars.pop()!.codePointAt(0)!;
+    if (cp < 0x10ffff) return chars.join("") + String.fromCodePoint(cp === 0xd7ff ? 0xe000 : cp + 1);
+  }
+  return undefined;
 }

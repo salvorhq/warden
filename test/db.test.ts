@@ -108,7 +108,7 @@ describe("rules note migration", () => {
     try {
       const first = openDb(path);
       new RuleStore(first).setOwnerRule("*", "email:*", "deny");
-      first.exec("ALTER TABLE rules DROP COLUMN note");
+      first.exec("DROP TABLE schema_version; ALTER TABLE rules DROP COLUMN note");
       first.close();
       const db = openDb(path);
       const rules = new RuleStore(db);

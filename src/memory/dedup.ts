@@ -1,3 +1,4 @@
+import { statement } from "../store/sqlite/statements.js";
 import type Database from "better-sqlite3";
 import type { AuditLog } from "../audit.js";
 import type { JevResolver } from "../resolver/jev.js";
@@ -103,7 +104,7 @@ export class MemoryDedup {
 
   /** The current (not forgotten, not deleted) claims of every item. Session transcripts are not claims. */
   claims(maxChars: number): { items: number; claims: Claim[] } {
-    const rows = this.db.prepare(`SELECT f.id AS file_id, v.id AS version_id, v.content, f.tool, f.path, f.project FROM memory_files f
+    const rows = statement(this.db, `SELECT f.id AS file_id, v.id AS version_id, v.content, f.tool, f.path, f.project FROM memory_files f
       JOIN memory_versions v ON v.id = (SELECT id FROM memory_versions WHERE file_id = f.id AND event != 'delete' ORDER BY version DESC LIMIT 1)
       WHERE f.deleted = 0 AND f.kind != 'session' AND v.content IS NOT NULL AND v.content != ? ORDER BY f.id`).all(FORGOTTEN) as Array<{
       file_id: number; version_id: number; content: string; tool: string; path: string; project: string | null;
@@ -123,7 +124,7 @@ export class MemoryDedup {
     const { items, claims } = this.claims(opts.maxClaimChars);
     // A pair that was proposed before (also one that the owner dismissed) is not sent again.
     const byGroup = new Map<number, string[]>();
-    for (const m of this.db.prepare("SELECT group_id, version_id, claim FROM memory_dedup_members").all() as Array<{ group_id: number; version_id: number; claim: string }>) {
+    for (const m of statement(this.db, "SELECT group_id, version_id, claim FROM memory_dedup_members").all() as Array<{ group_id: number; version_id: number; claim: string }>) {
       byGroup.set(m.group_id, [...(byGroup.get(m.group_id) ?? []), `${m.version_id}:${m.claim}`]);
     }
     const known = new Set([...byGroup.values()].map((k) => k.sort().join("\u0001")));
@@ -150,8 +151,8 @@ export class MemoryDedup {
         approval_path: "owner", weak: false, status: "ok", request_id: null, source: "memory",
         memory_dedup: { model: result.model, items, pairs: pairs.length, same: result.same, conflict: result.conflict, unrelated: result.unrelated, failed: result.failed },
       });
-      const group = this.db.prepare("INSERT INTO memory_dedup_groups (relation, score, model, created_at, audit_seq) VALUES (?, ?, ?, ?, ?)");
-      const member = this.db.prepare("INSERT OR IGNORE INTO memory_dedup_members (group_id, file_id, version_id, claim) VALUES (?, ?, ?, ?)");
+      const group = statement(this.db, "INSERT INTO memory_dedup_groups (relation, score, model, created_at, audit_seq) VALUES (?, ?, ?, ?, ?)");
+      const member = statement(this.db, "INSERT OR IGNORE INTO memory_dedup_members (group_id, file_id, version_id, claim) VALUES (?, ?, ?, ?)");
       for (const g of groups) {
         const id = Number(group.run(g.relation, g.score, result.model, now, seq).lastInsertRowid);
         member.run(id, g.a.file_id, g.a.version_id, g.a.text);
@@ -167,16 +168,16 @@ export class MemoryDedup {
     const params: Array<string | number> = [];
     if (opts.fileId !== undefined) { where.push("g.id IN (SELECT group_id FROM memory_dedup_members WHERE file_id = ?)"); params.push(opts.fileId); }
     if (opts.status) { where.push("g.status = ?"); params.push(opts.status); }
-    const groups = this.db.prepare(`SELECT * FROM memory_dedup_groups g ${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY g.id DESC`)
+    const groups = statement(this.db, `SELECT * FROM memory_dedup_groups g ${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY g.id DESC`)
       .all(...params) as Array<Omit<DedupGroup, "members">>;
-    const members = this.db.prepare(`SELECT m.file_id, m.version_id, m.claim, f.tool AS source_tool, f.path, f.project, COALESCE(x.label, f.machine) AS machine_label
+    const members = statement(this.db, `SELECT m.file_id, m.version_id, m.claim, f.tool AS source_tool, f.path, f.project, COALESCE(x.label, f.machine) AS machine_label
       FROM memory_dedup_members m JOIN memory_files f ON f.id = m.file_id LEFT JOIN memory_machines x ON x.id = f.machine WHERE m.group_id = ? ORDER BY m.file_id`);
     return groups.map((g) => ({ ...g, members: members.all(g.id) as DedupGroup["members"] }));
   }
 
   /** The owner marks a proposal. Nothing else changes: no merge, no delete. */
   setStatus(groupId: number, status: "dismissed" | "confirmed" | "proposed"): void {
-    const r = this.db.prepare("UPDATE memory_dedup_groups SET status = ? WHERE id = ?").run(status, groupId);
+    const r = statement(this.db, "UPDATE memory_dedup_groups SET status = ? WHERE id = ?").run(status, groupId);
     if (!r.changes) throw new Error(`No proposal with id ${groupId}.`);
   }
 }

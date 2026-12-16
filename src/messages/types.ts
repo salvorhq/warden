@@ -154,10 +154,6 @@ export function isDriveOperation(op: StoredOperation): op is DriveOperation {
 export function sourceOf(op: StoredOperation): RequestSource {
   return isCalendarOperation(op) ? "gcal" : isDriveOperation(op) ? "gdrive" : isEmailOperation(op) ? "email" : "whatsapp";
 }
-/** The one approval item of a V2 request: one approval for the whole call. A Drive call on one file uses the file URI. */
-export function requestItemOf(op: StoredOperation): string {
-  return isCalendarOperation(op) ? CALENDAR_REQUEST_ITEM : isDriveOperation(op) ? op.item : MESSAGE_QUERY_ITEM;
-}
 /** WhatsApp and email requests. Calendar and Drive requests resume in their own flows. */
 export type MessageOperation = Exclude<StoredOperation, CalendarOperation | DriveOperation>;
 

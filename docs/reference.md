@@ -416,6 +416,36 @@ There is no command and no page for this yet. The store has two methods:
 Look at the provider before you reconcile.
 A reconcile never gives the approval back. If the change did not happen, the agent submits a new request.
 
+### The request lifecycle and connectors (for developers)
+
+One module owns the steps that every source shares: `src/application/lifecycle.ts`.
+It owns the pending request, the purpose check, the delivery transaction, the write protocol and the owner's answer.
+
+A connector is a value (`src/application/connector.ts`). It supplies these parts:
+
+- its tools;
+- the mapping from a call to the things that its policy judges;
+- its provider calls;
+- its text for the owner queue.
+
+A connector holds no approval store, no audit log and no resolver.
+Each tool call gets one `Call` object from the lifecycle. The connector reaches the stores only through it.
+
+- `Lifecycle.run` returns no data from a call that has no committed audit entry.
+- `Call.commit` reads the rules, claims the approval and appends the audit entry in one transaction.
+- `Call.intent`, `Call.send` and `Call.result` are the three steps of the write protocol.
+- `Call.purpose` runs the purpose check. It throws for Notion and Granola, which have none.
+
+Each pending request stores the payload of its connector in the `operation` column.
+New rows use an envelope: `{"warden_payload":1,"connector":"<id>","version":<n>,"payload":{...}}`.
+Rows from an older version have no envelope. Each connector still reads its own old rows.
+A vault request stores no payload (NULL), as before.
+
+`check_request`, `approve_request` and `warden approval` find the connector of a request by this payload.
+To add a connector, write one module that builds the value and registers it with `lifecycle.register`.
+Then construct it in `src/app.ts` and add its MCP tools. The lifecycle, `core.ts`, `OwnerQueue` and `PendingStore` need no change.
+`test/fixtures/fake-connector.ts` is a small working example.
+
 ## User feedback
 
 When the user asks to send feedback about Warden, call `submit_feedback` with the user's words.

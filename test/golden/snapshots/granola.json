@@ -1,0 +1,1018 @@
+{
+  "connector": "granola",
+  "agent": "golden-agent",
+  "steps": [
+    {
+      "step": "read: the owner has not answered",
+      "response": {
+        "status": "ok",
+        "source": "granola",
+        "untrusted": true,
+        "meetings": [],
+        "folders": [],
+        "answer": null,
+        "pending": {
+          "request_id": "<req-1>",
+          "expires_at": "2026-10-15T00:00:00.000Z",
+          "items": [
+            "The notes of: “Q3 planning”, 3 Oct 2026, with Ana Example, Bo Sample, folder Team"
+          ],
+          "message": "Warden needs the owner's approval.\nRequest: <req-1>\nAgent: golden-agent\nPurpose: Prepare a fictional weekly review\n- The notes of: “Q3 planning”, 3 Oct 2026, with Ana Example, Bo Sample, folder Team: rule: ask (default)\nCall check_request to request approval again."
+        },
+        "retry_after_s": null,
+        "message": null
+      },
+      "owner_prompts": [
+        [
+          {
+            "uri": "granola:meeting:m-team-1",
+            "description": "The notes of: “Q3 planning”, 3 Oct 2026, with Ana Example, Bo Sample, folder Team"
+          }
+        ]
+      ],
+      "provider_calls": [
+        "list"
+      ]
+    },
+    {
+      "step": "check_request: the owner allows once",
+      "response": {
+        "status": "ok",
+        "source": "granola",
+        "untrusted": true,
+        "meetings": [
+          {
+            "id": "m-team-1",
+            "title": "Q3 planning",
+            "at": "2026-10-03T09:00:00.000Z",
+            "attendees": [
+              {
+                "name": "Ana Example",
+                "email": "ana@team.example"
+              },
+              {
+                "name": "Bo Sample",
+                "email": null
+              }
+            ],
+            "folders": [
+              {
+                "id": "f-team",
+                "name": "Team"
+              }
+            ],
+            "notes": "Roadmap agreed for Q3."
+          }
+        ],
+        "folders": [],
+        "answer": null,
+        "pending": null,
+        "retry_after_s": null,
+        "message": null,
+        "items": [],
+        "chats": []
+      },
+      "owner_prompts": [
+        [
+          {
+            "uri": "granola:meeting:m-team-1",
+            "description": "The notes of: “Q3 planning”, 3 Oct 2026, with Ana Example, Bo Sample, folder Team"
+          }
+        ]
+      ],
+      "provider_calls": [
+        "list",
+        "get:m-team-1"
+      ]
+    },
+    {
+      "step": "check_request again: the approval is used",
+      "response": {
+        "status": "not_available",
+        "source": "granola",
+        "untrusted": true,
+        "meetings": [],
+        "folders": [],
+        "answer": null,
+        "pending": null,
+        "retry_after_s": null,
+        "message": "The owner's rules do not let Warden return this now.",
+        "items": [],
+        "chats": []
+      },
+      "owner_prompts": [],
+      "provider_calls": [
+        "list"
+      ]
+    },
+    {
+      "step": "read: the owner denies",
+      "response": {
+        "status": "not_available",
+        "source": "granola",
+        "untrusted": true,
+        "meetings": [],
+        "folders": [],
+        "answer": null,
+        "pending": null,
+        "retry_after_s": null,
+        "message": "The owner's rules do not let Warden return this now."
+      },
+      "owner_prompts": [
+        [
+          {
+            "uri": "granola:meeting:m-team-1",
+            "description": "The notes of: “Q3 planning”, 3 Oct 2026, with Ana Example, Bo Sample, folder Team"
+          }
+        ]
+      ],
+      "provider_calls": [
+        "list"
+      ]
+    },
+    {
+      "step": "read: an allow rule, no prompt",
+      "response": {
+        "status": "ok",
+        "source": "granola",
+        "untrusted": true,
+        "meetings": [
+          {
+            "id": "m-team-1",
+            "title": "Q3 planning",
+            "at": "2026-10-03T09:00:00.000Z",
+            "attendees": [
+              {
+                "name": "Ana Example",
+                "email": "ana@team.example"
+              },
+              {
+                "name": "Bo Sample",
+                "email": null
+              }
+            ],
+            "folders": [
+              {
+                "id": "f-team",
+                "name": "Team"
+              }
+            ],
+            "notes": "Roadmap agreed for Q3."
+          }
+        ],
+        "folders": [],
+        "answer": null,
+        "pending": null,
+        "retry_after_s": null,
+        "message": null
+      },
+      "owner_prompts": [],
+      "provider_calls": [
+        "list",
+        "get:m-team-1"
+      ]
+    },
+    {
+      "step": "read: a deny rule",
+      "response": {
+        "status": "not_available",
+        "source": "granola",
+        "untrusted": true,
+        "meetings": [],
+        "folders": [],
+        "answer": null,
+        "pending": null,
+        "retry_after_s": null,
+        "message": "The owner's rules do not let Warden return this now."
+      },
+      "owner_prompts": [],
+      "provider_calls": [
+        "list"
+      ]
+    },
+    {
+      "step": "read: back to ask",
+      "response": {
+        "status": "ok",
+        "source": "granola",
+        "untrusted": true,
+        "meetings": [
+          {
+            "id": "m-team-1",
+            "title": "Q3 planning",
+            "at": "2026-10-03T09:00:00.000Z",
+            "attendees": [
+              {
+                "name": "Ana Example",
+                "email": "ana@team.example"
+              },
+              {
+                "name": "Bo Sample",
+                "email": null
+              }
+            ],
+            "folders": [
+              {
+                "id": "f-team",
+                "name": "Team"
+              }
+            ],
+            "notes": "Roadmap agreed for Q3."
+          }
+        ],
+        "folders": [],
+        "answer": null,
+        "pending": null,
+        "retry_after_s": null,
+        "message": null
+      },
+      "owner_prompts": [
+        [
+          {
+            "uri": "granola:meeting:m-team-1",
+            "description": "The notes of: “Q3 planning”, 3 Oct 2026, with Ana Example, Bo Sample, folder Team"
+          }
+        ]
+      ],
+      "provider_calls": [
+        "list",
+        "get:m-team-1"
+      ]
+    },
+    {
+      "step": "list meetings",
+      "response": {
+        "status": "ok",
+        "source": "granola",
+        "untrusted": true,
+        "meetings": [
+          {
+            "id": "m-board-3",
+            "title": "Board prep",
+            "at": "2026-10-07T08:30:00.000Z",
+            "attendees": [
+              {
+                "name": "Cy Fictional",
+                "email": null
+              }
+            ],
+            "folders": [
+              {
+                "id": "f-board",
+                "name": "Board"
+              }
+            ]
+          },
+          {
+            "id": "m-none-2",
+            "title": "Dentist follow-up",
+            "at": "2026-10-05T14:00:00.000Z",
+            "attendees": [
+              {
+                "name": "Dr Example",
+                "email": null
+              }
+            ],
+            "folders": []
+          },
+          {
+            "id": "m-team-1",
+            "title": "Q3 planning",
+            "at": "2026-10-03T09:00:00.000Z",
+            "attendees": [
+              {
+                "name": "Ana Example",
+                "email": "ana@team.example"
+              },
+              {
+                "name": "Bo Sample",
+                "email": null
+              }
+            ],
+            "folders": [
+              {
+                "id": "f-team",
+                "name": "Team"
+              }
+            ]
+          }
+        ],
+        "folders": [],
+        "answer": null,
+        "pending": null,
+        "retry_after_s": null,
+        "message": null
+      },
+      "owner_prompts": [
+        [
+          {
+            "uri": "granola:meetings",
+            "description": "A list of 3 meetings from 3 Oct 2026 to 7 Oct 2026: titles, dates, attendees and folders"
+          }
+        ]
+      ],
+      "provider_calls": [
+        "list"
+      ]
+    },
+    {
+      "step": "get a transcript",
+      "response": {
+        "status": "ok",
+        "source": "granola",
+        "untrusted": true,
+        "meetings": [
+          {
+            "id": "m-team-1",
+            "title": "Q3 planning",
+            "at": "2026-10-03T09:00:00.000Z",
+            "attendees": [
+              {
+                "name": "Ana Example",
+                "email": "ana@team.example"
+              },
+              {
+                "name": "Bo Sample",
+                "email": null
+              }
+            ],
+            "folders": [
+              {
+                "id": "f-team",
+                "name": "Team"
+              }
+            ],
+            "transcript": "Ana: Let us plan Q3.\nBo: Agreed."
+          }
+        ],
+        "folders": [],
+        "answer": null,
+        "pending": null,
+        "retry_after_s": null,
+        "message": null
+      },
+      "owner_prompts": [
+        [
+          {
+            "uri": "granola:meeting:m-team-1",
+            "description": "The full transcript of: “Q3 planning”, 3 Oct 2026, with Ana Example, Bo Sample, folder Team"
+          }
+        ]
+      ],
+      "provider_calls": [
+        "list",
+        "transcript:m-team-1"
+      ]
+    },
+    {
+      "step": "list folders",
+      "response": {
+        "status": "ok",
+        "source": "granola",
+        "untrusted": true,
+        "meetings": [],
+        "folders": [
+          {
+            "id": "f-team",
+            "name": "Team",
+            "count": 1
+          },
+          {
+            "id": "f-board",
+            "name": "Board",
+            "count": 1
+          }
+        ],
+        "answer": null,
+        "pending": null,
+        "retry_after_s": null,
+        "message": null
+      },
+      "owner_prompts": [
+        [
+          {
+            "uri": "granola:folders",
+            "description": "A list of your 2 meeting folders: names and note counts"
+          }
+        ]
+      ],
+      "provider_calls": [
+        "folders"
+      ]
+    },
+    {
+      "step": "owner mode read: the request waits for the owner",
+      "response": {
+        "status": "ok",
+        "source": "granola",
+        "untrusted": true,
+        "meetings": [],
+        "folders": [],
+        "answer": null,
+        "pending": {
+          "request_id": "<req-2>",
+          "expires_at": "2026-10-15T00:00:00.000Z",
+          "items": [
+            "The notes of: “Q3 planning”, 3 Oct 2026, with Ana Example, Bo Sample, folder Team"
+          ],
+          "message": "Warden needs the owner's approval.\nRequest: <req-2>\nAgent: owner-mode-agent\nPurpose: Prepare a fictional weekly review\n- The notes of: “Q3 planning”, 3 Oct 2026, with Ana Example, Bo Sample, folder Team: rule: ask (default)\nAsk the owner to review this request with warden approval show <req-2>. Only the owner can approve it on the Warden Mac. Wait for the owner, then call check_request. Do not approve it yourself."
+        },
+        "retry_after_s": null,
+        "message": null
+      },
+      "owner_prompts": [],
+      "provider_calls": [
+        "list"
+      ]
+    },
+    {
+      "step": "owner mode: the owner list",
+      "response": [
+        {
+          "id": "<req-2>",
+          "agent": "owner-mode-agent",
+          "approval_mode": "owner",
+          "question": "read Granola meetings",
+          "purpose": "Prepare a fictional weekly review",
+          "task_id": null,
+          "created_at": "2026-10-14T00:00:00.000Z",
+          "expires_at": "2026-10-15T00:00:00.000Z",
+          "operation": {
+            "op": "read",
+            "args": {
+              "count": 1
+            }
+          },
+          "notion": null,
+          "items": [
+            {
+              "resource": "granola:meeting:m-team-1",
+              "description": "The notes of: “Q3 planning”, 3 Oct 2026, with Ana Example, Bo Sample, folder Team",
+              "reason": "rule: ask (default)",
+              "state": "pending",
+              "count": null
+            }
+          ]
+        }
+      ],
+      "owner_prompts": [],
+      "provider_calls": []
+    },
+    {
+      "step": "owner mode: the owner approves",
+      "response": {
+        "changed": 1,
+        "denied": 0
+      },
+      "owner_prompts": [],
+      "provider_calls": []
+    },
+    {
+      "step": "owner mode check_request: delivered",
+      "response": {
+        "status": "ok",
+        "source": "granola",
+        "untrusted": true,
+        "meetings": [
+          {
+            "id": "m-team-1",
+            "title": "Q3 planning",
+            "at": "2026-10-03T09:00:00.000Z",
+            "attendees": [
+              {
+                "name": "Ana Example",
+                "email": "ana@team.example"
+              },
+              {
+                "name": "Bo Sample",
+                "email": null
+              }
+            ],
+            "folders": [
+              {
+                "id": "f-team",
+                "name": "Team"
+              }
+            ],
+            "notes": "Roadmap agreed for Q3."
+          }
+        ],
+        "folders": [],
+        "answer": null,
+        "pending": null,
+        "retry_after_s": null,
+        "message": null,
+        "items": [],
+        "chats": []
+      },
+      "owner_prompts": [],
+      "provider_calls": [
+        "list",
+        "get:m-team-1"
+      ]
+    },
+    {
+      "step": "owner mode check_request again: the approval is used",
+      "response": {
+        "status": "not_available",
+        "source": "granola",
+        "untrusted": true,
+        "meetings": [],
+        "folders": [],
+        "answer": null,
+        "pending": null,
+        "retry_after_s": null,
+        "message": "The owner's rules do not let Warden return this now.",
+        "items": [],
+        "chats": []
+      },
+      "owner_prompts": [],
+      "provider_calls": [
+        "list"
+      ]
+    }
+  ],
+  "audit": [
+    {
+      "seq": 1,
+      "entry": {
+        "agent": "golden-agent",
+        "approval_path": "elicitation",
+        "args": {
+          "count": 1
+        },
+        "items": [
+          {
+            "decision": "ask",
+            "outcome": "pending",
+            "resource": "granola:meeting:m-team-1",
+            "rule": "rule: ask (default)",
+            "rule_source": "default"
+          }
+        ],
+        "jev": null,
+        "purpose": "Prepare a fictional weekly review",
+        "question": null,
+        "request_id": "<req-1>",
+        "source": "granola",
+        "status": "ok",
+        "task_id": null,
+        "tool": "granola_get_meeting",
+        "ts": "<ts>",
+        "weak": false
+      }
+    },
+    {
+      "seq": 2,
+      "entry": {
+        "agent": "golden-agent",
+        "approval_path": "elicitation",
+        "args": {
+          "count": 1
+        },
+        "items": [
+          {
+            "approval": "allow_once",
+            "decision": "ask",
+            "outcome": "approved",
+            "resource": "granola:meeting:m-team-1",
+            "rule": "approval"
+          },
+          {
+            "content_sha256": "a1ac6db22c475f166b42c9c02b461defa8cab5decc71ddc27e1a9d3756b0086f",
+            "decision": "ask",
+            "outcome": "returned",
+            "resource": "granola:meeting:m-team-1",
+            "rule": "rule: ask (default)",
+            "rule_source": "default"
+          }
+        ],
+        "jev": null,
+        "purpose": "Prepare a fictional weekly review",
+        "question": null,
+        "request_id": "<req-1>",
+        "source": "granola",
+        "status": "ok",
+        "task_id": null,
+        "tool": "check_request",
+        "ts": "<ts>",
+        "weak": false
+      }
+    },
+    {
+      "seq": 3,
+      "entry": {
+        "agent": "golden-agent",
+        "approval_path": "none",
+        "args": {
+          "count": 1
+        },
+        "items": [
+          {
+            "decision": "ask",
+            "outcome": "already_delivered",
+            "resource": "granola:meeting:m-team-1",
+            "rule": "rule: ask (default)",
+            "rule_source": "default"
+          }
+        ],
+        "jev": null,
+        "purpose": "Prepare a fictional weekly review",
+        "question": null,
+        "request_id": "<req-1>",
+        "source": "granola",
+        "status": "not_available",
+        "task_id": null,
+        "tool": "check_request",
+        "ts": "<ts>",
+        "weak": false
+      }
+    },
+    {
+      "seq": 4,
+      "entry": {
+        "agent": "golden-agent",
+        "approval_path": "elicitation",
+        "args": {
+          "count": 1
+        },
+        "items": [
+          {
+            "approval": "deny",
+            "decision": "ask",
+            "outcome": "denied",
+            "resource": "granola:meeting:m-team-1",
+            "rule": "approval"
+          },
+          {
+            "decision": "ask",
+            "outcome": "pending",
+            "resource": "granola:meeting:m-team-1",
+            "rule": "rule: ask (default)",
+            "rule_source": "default"
+          }
+        ],
+        "jev": null,
+        "purpose": "Prepare a fictional weekly review",
+        "question": null,
+        "request_id": "<req-3>",
+        "source": "granola",
+        "status": "not_available",
+        "task_id": null,
+        "tool": "granola_get_meeting",
+        "ts": "<ts>",
+        "weak": false
+      }
+    },
+    {
+      "seq": 5,
+      "entry": {
+        "agent": "golden-agent",
+        "approval_path": "none",
+        "args": {
+          "count": 1
+        },
+        "items": [
+          {
+            "content_sha256": "a1ac6db22c475f166b42c9c02b461defa8cab5decc71ddc27e1a9d3756b0086f",
+            "decision": "allow",
+            "outcome": "returned",
+            "resource": "granola:meeting:m-team-1",
+            "rule": "rule: allow (owner-agent, folder)",
+            "rule_source": "owner-agent"
+          }
+        ],
+        "jev": null,
+        "purpose": "Prepare a fictional weekly review",
+        "question": null,
+        "request_id": null,
+        "source": "granola",
+        "status": "ok",
+        "task_id": null,
+        "tool": "granola_get_meeting",
+        "ts": "<ts>",
+        "weak": false
+      }
+    },
+    {
+      "seq": 6,
+      "entry": {
+        "agent": "golden-agent",
+        "approval_path": "none",
+        "args": {
+          "count": 1
+        },
+        "items": [
+          {
+            "decision": "deny",
+            "outcome": "denied",
+            "resource": "granola:meeting:m-team-1",
+            "rule": "rule: deny (owner-agent, folder)",
+            "rule_source": "owner-agent"
+          }
+        ],
+        "jev": null,
+        "purpose": "Prepare a fictional weekly review",
+        "question": null,
+        "request_id": null,
+        "source": "granola",
+        "status": "not_available",
+        "task_id": null,
+        "tool": "granola_get_meeting",
+        "ts": "<ts>",
+        "weak": false
+      }
+    },
+    {
+      "seq": 7,
+      "entry": {
+        "agent": "golden-agent",
+        "approval_path": "elicitation",
+        "args": {
+          "count": 1
+        },
+        "items": [
+          {
+            "approval": "allow_once",
+            "decision": "ask",
+            "outcome": "approved",
+            "resource": "granola:meeting:m-team-1",
+            "rule": "approval"
+          },
+          {
+            "content_sha256": "a1ac6db22c475f166b42c9c02b461defa8cab5decc71ddc27e1a9d3756b0086f",
+            "decision": "ask",
+            "outcome": "returned",
+            "resource": "granola:meeting:m-team-1",
+            "rule": "rule: ask (owner-agent, folder)",
+            "rule_source": "owner-agent"
+          }
+        ],
+        "jev": null,
+        "purpose": "Prepare a fictional weekly review",
+        "question": null,
+        "request_id": "<req-4>",
+        "source": "granola",
+        "status": "ok",
+        "task_id": null,
+        "tool": "granola_get_meeting",
+        "ts": "<ts>",
+        "weak": false
+      }
+    },
+    {
+      "seq": 8,
+      "entry": {
+        "agent": "golden-agent",
+        "approval_path": "elicitation",
+        "args": {
+          "folder": null,
+          "limit": 20,
+          "query_sha256": null,
+          "since": null,
+          "until": null
+        },
+        "items": [
+          {
+            "approval": "allow_once",
+            "decision": "ask",
+            "outcome": "approved",
+            "resource": "granola:meetings",
+            "rule": "approval"
+          },
+          {
+            "content_sha256": "7dd216f5f4e985a5e41ae982b7734c38e7f9c705273162da105014dd97aa6622",
+            "decision": "ask",
+            "outcome": "returned",
+            "resource": "granola:meeting:m-board-3",
+            "rule": "rule: ask (default)",
+            "rule_source": "default"
+          },
+          {
+            "content_sha256": "93ea2902c37b87c23fd0efce186245f2339419beee2f7f5d28966ecc34f4c944",
+            "decision": "ask",
+            "outcome": "returned",
+            "resource": "granola:meeting:m-none-2",
+            "rule": "rule: ask (default)",
+            "rule_source": "default"
+          },
+          {
+            "content_sha256": "19b3262019a62ba83b93fce7848e7657471e2f921b822431f9f0186942a653b3",
+            "decision": "ask",
+            "outcome": "returned",
+            "resource": "granola:meeting:m-team-1",
+            "rule": "rule: ask (owner-agent, folder)",
+            "rule_source": "owner-agent"
+          }
+        ],
+        "jev": null,
+        "purpose": "Prepare a fictional weekly review",
+        "question": null,
+        "request_id": "<req-5>",
+        "source": "granola",
+        "status": "ok",
+        "task_id": null,
+        "tool": "granola_list_meetings",
+        "ts": "<ts>",
+        "weak": false
+      }
+    },
+    {
+      "seq": 9,
+      "entry": {
+        "agent": "golden-agent",
+        "approval_path": "elicitation",
+        "args": {},
+        "items": [
+          {
+            "approval": "allow_once",
+            "decision": "ask",
+            "outcome": "approved",
+            "resource": "granola:meeting:m-team-1",
+            "rule": "approval"
+          },
+          {
+            "content_sha256": "cecb5aaeeff1a17963d99025cf2b48fecdb0147ef169bdebede5761092e7fc42",
+            "decision": "ask",
+            "outcome": "returned",
+            "resource": "granola:meeting:m-team-1",
+            "rule": "rule: ask (owner-agent, folder)",
+            "rule_source": "owner-agent"
+          }
+        ],
+        "jev": null,
+        "purpose": "Prepare a fictional weekly review",
+        "question": null,
+        "request_id": "<req-6>",
+        "source": "granola",
+        "status": "ok",
+        "task_id": null,
+        "tool": "granola_get_transcript",
+        "ts": "<ts>",
+        "weak": false
+      }
+    },
+    {
+      "seq": 10,
+      "entry": {
+        "agent": "golden-agent",
+        "approval_path": "elicitation",
+        "args": {},
+        "items": [
+          {
+            "approval": "allow_once",
+            "decision": "ask",
+            "outcome": "approved",
+            "resource": "granola:folders",
+            "rule": "approval"
+          },
+          {
+            "content_sha256": "cc17839b345985dde3bfa9c6dc0cda5d15fd1b7d4b87fb675972f71594413fab",
+            "decision": "ask",
+            "outcome": "returned",
+            "resource": "granola:folder:f-team",
+            "rule": "rule: ask (owner-agent)",
+            "rule_source": "owner-agent"
+          },
+          {
+            "content_sha256": "fc0a6380ba3cacdc954a8ace577dd8d514382e589c8c9ddff30a3c74ceff312e",
+            "decision": "ask",
+            "outcome": "returned",
+            "resource": "granola:folder:f-board",
+            "rule": "rule: ask (default)",
+            "rule_source": "default"
+          }
+        ],
+        "jev": null,
+        "purpose": "Prepare a fictional weekly review",
+        "question": null,
+        "request_id": "<req-7>",
+        "source": "granola",
+        "status": "ok",
+        "task_id": null,
+        "tool": "granola_list_folders",
+        "ts": "<ts>",
+        "weak": false
+      }
+    },
+    {
+      "seq": 11,
+      "entry": {
+        "agent": "owner-mode-agent",
+        "approval_path": "owner",
+        "args": {
+          "count": 1
+        },
+        "items": [
+          {
+            "decision": "ask",
+            "outcome": "pending",
+            "resource": "granola:meeting:m-team-1",
+            "rule": "rule: ask (default)",
+            "rule_source": "default"
+          }
+        ],
+        "jev": null,
+        "purpose": "Prepare a fictional weekly review",
+        "question": null,
+        "request_id": "<req-2>",
+        "source": "granola",
+        "status": "ok",
+        "task_id": null,
+        "tool": "granola_get_meeting",
+        "ts": "<ts>",
+        "weak": false
+      }
+    },
+    {
+      "seq": 12,
+      "entry": {
+        "agent": "owner-mode-agent",
+        "approval_path": "owner",
+        "args": {
+          "count": 1
+        },
+        "items": [
+          {
+            "approval": "allow_once",
+            "decision": "ask",
+            "outcome": "approved",
+            "resource": "granola:meeting:m-team-1",
+            "rule": "rule: ask (default)",
+            "rule_source": "default"
+          }
+        ],
+        "jev": null,
+        "purpose": "Prepare a fictional weekly review",
+        "question": null,
+        "request_id": "<req-2>",
+        "source": "granola",
+        "status": "decision_recorded",
+        "task_id": null,
+        "tool": "owner_decision",
+        "ts": "<ts>",
+        "weak": false
+      }
+    },
+    {
+      "seq": 13,
+      "entry": {
+        "agent": "owner-mode-agent",
+        "approval_path": "owner",
+        "args": {
+          "count": 1
+        },
+        "items": [
+          {
+            "content_sha256": "a1ac6db22c475f166b42c9c02b461defa8cab5decc71ddc27e1a9d3756b0086f",
+            "decision": "ask",
+            "outcome": "returned",
+            "resource": "granola:meeting:m-team-1",
+            "rule": "rule: ask (default)",
+            "rule_source": "default"
+          }
+        ],
+        "jev": null,
+        "purpose": "Prepare a fictional weekly review",
+        "question": null,
+        "request_id": "<req-2>",
+        "source": "granola",
+        "status": "ok",
+        "task_id": null,
+        "tool": "check_request",
+        "ts": "<ts>",
+        "weak": false
+      }
+    },
+    {
+      "seq": 14,
+      "entry": {
+        "agent": "owner-mode-agent",
+        "approval_path": "owner",
+        "args": {
+          "count": 1
+        },
+        "items": [
+          {
+            "decision": "ask",
+            "outcome": "already_delivered",
+            "resource": "granola:meeting:m-team-1",
+            "rule": "rule: ask (default)",
+            "rule_source": "default"
+          }
+        ],
+        "jev": null,
+        "purpose": "Prepare a fictional weekly review",
+        "question": null,
+        "request_id": "<req-2>",
+        "source": "granola",
+        "status": "not_available",
+        "task_id": null,
+        "tool": "check_request",
+        "ts": "<ts>",
+        "weak": false
+      }
+    }
+  ],
+  "audit_chain_ok": true
+}

@@ -1,0 +1,1034 @@
+{
+  "connector": "notion",
+  "agent": "golden-agent",
+  "steps": [
+    {
+      "step": "read: the owner has not answered",
+      "response": {
+        "status": "ok",
+        "source": "notion",
+        "untrusted": true,
+        "results": [],
+        "page": null,
+        "people": [],
+        "write": null,
+        "pending": {
+          "request_id": "<req-1>",
+          "expires_at": "2026-10-15T00:00:00.000Z",
+          "items": [
+            "Notion page"
+          ],
+          "message": "Warden needs the owner's approval.\nRequest: <req-1>\nAgent: golden-agent\nPurpose: Prepare a fictional weekly review\n- Notion page: rule: ask (default)\nCall check_request to request approval again."
+        },
+        "retry_after_s": null,
+        "message": null
+      },
+      "owner_prompts": [
+        [
+          {
+            "uri": "notion:page:00000000000000000000000000000002",
+            "description": "Read the page “Roadmap” and its files, in the page “Team wiki”"
+          }
+        ]
+      ],
+      "provider_calls": [
+        "fetch:00000000000000000000000000000002"
+      ]
+    },
+    {
+      "step": "check_request: the owner allows once",
+      "response": {
+        "status": "ok",
+        "source": "notion",
+        "untrusted": true,
+        "results": [],
+        "page": {
+          "id": "00000000000000000000000000000002",
+          "type": "page",
+          "title": "Roadmap",
+          "parent": "Team wiki",
+          "content": "Ship the fictional widget."
+        },
+        "people": [],
+        "write": null,
+        "pending": null,
+        "retry_after_s": null,
+        "message": null,
+        "items": [],
+        "chats": []
+      },
+      "owner_prompts": [
+        [
+          {
+            "uri": "notion:page:00000000000000000000000000000002",
+            "description": "Read the page “Roadmap” and its files, in the page “Team wiki”"
+          }
+        ]
+      ],
+      "provider_calls": [
+        "fetch:00000000000000000000000000000002"
+      ]
+    },
+    {
+      "step": "check_request again: the approval is used",
+      "response": {
+        "status": "not_available",
+        "source": "notion",
+        "untrusted": true,
+        "results": [],
+        "page": null,
+        "people": [],
+        "write": null,
+        "pending": null,
+        "retry_after_s": null,
+        "message": "The owner's rules do not let Warden do this now.",
+        "items": [],
+        "chats": []
+      },
+      "owner_prompts": [],
+      "provider_calls": [
+        "fetch:00000000000000000000000000000002"
+      ]
+    },
+    {
+      "step": "read: the owner denies",
+      "response": {
+        "status": "not_available",
+        "source": "notion",
+        "untrusted": true,
+        "results": [],
+        "page": null,
+        "people": [],
+        "write": null,
+        "pending": null,
+        "retry_after_s": null,
+        "message": "The owner's rules do not let Warden do this now."
+      },
+      "owner_prompts": [
+        [
+          {
+            "uri": "notion:page:00000000000000000000000000000002",
+            "description": "Read the page “Roadmap” and its files, in the page “Team wiki”"
+          }
+        ]
+      ],
+      "provider_calls": [
+        "fetch:00000000000000000000000000000002"
+      ]
+    },
+    {
+      "step": "read: an allow rule, no prompt",
+      "response": {
+        "status": "ok",
+        "source": "notion",
+        "untrusted": true,
+        "results": [],
+        "page": {
+          "id": "00000000000000000000000000000002",
+          "type": "page",
+          "title": "Roadmap",
+          "parent": "Team wiki",
+          "content": "Ship the fictional widget."
+        },
+        "people": [],
+        "write": null,
+        "pending": null,
+        "retry_after_s": null,
+        "message": null
+      },
+      "owner_prompts": [],
+      "provider_calls": [
+        "fetch:00000000000000000000000000000002"
+      ]
+    },
+    {
+      "step": "read: a deny rule",
+      "response": {
+        "status": "not_available",
+        "source": "notion",
+        "untrusted": true,
+        "results": [],
+        "page": null,
+        "people": [],
+        "write": null,
+        "pending": null,
+        "retry_after_s": null,
+        "message": "The owner's rules do not let Warden do this now."
+      },
+      "owner_prompts": [],
+      "provider_calls": [
+        "fetch:00000000000000000000000000000002"
+      ]
+    },
+    {
+      "step": "read: back to ask",
+      "response": {
+        "status": "ok",
+        "source": "notion",
+        "untrusted": true,
+        "results": [],
+        "page": {
+          "id": "00000000000000000000000000000002",
+          "type": "page",
+          "title": "Roadmap",
+          "parent": "Team wiki",
+          "content": "Ship the fictional widget."
+        },
+        "people": [],
+        "write": null,
+        "pending": null,
+        "retry_after_s": null,
+        "message": null
+      },
+      "owner_prompts": [
+        [
+          {
+            "uri": "notion:page:00000000000000000000000000000002",
+            "description": "Read the page “Roadmap” and its files, in the page “Team wiki”"
+          }
+        ]
+      ],
+      "provider_calls": [
+        "fetch:00000000000000000000000000000002"
+      ]
+    },
+    {
+      "step": "write: the owner has not answered",
+      "response": {
+        "status": "ok",
+        "source": "notion",
+        "untrusted": true,
+        "results": [],
+        "page": null,
+        "people": [],
+        "write": null,
+        "pending": {
+          "request_id": "<req-2>",
+          "expires_at": "2026-10-15T00:00:00.000Z",
+          "items": [
+            "Notion change"
+          ],
+          "message": "Warden needs the owner's approval.\nRequest: <req-2>\nAgent: golden-agent\nPurpose: Prepare a fictional weekly review\n- Notion change: rule: ask (every change asks)\nCall check_request to request approval again."
+        },
+        "retry_after_s": null,
+        "message": null
+      },
+      "owner_prompts": [
+        [
+          {
+            "uri": "notion:page:00000000000000000000000000000002",
+            "description": "Replace all the text of the page “Roadmap”, in the page “Team wiki” with 19 characters of text"
+          }
+        ]
+      ],
+      "provider_calls": [
+        "fetch:00000000000000000000000000000002"
+      ]
+    },
+    {
+      "step": "write check_request: the owner allows once",
+      "response": {
+        "status": "ok",
+        "source": "notion",
+        "untrusted": true,
+        "results": [],
+        "page": null,
+        "people": [],
+        "write": {
+          "done": true,
+          "ids": [
+            "00000000000000000000000000000063"
+          ]
+        },
+        "pending": null,
+        "retry_after_s": null,
+        "message": null,
+        "items": [],
+        "chats": []
+      },
+      "owner_prompts": [
+        [
+          {
+            "uri": "notion:page:00000000000000000000000000000002",
+            "description": "Replace all the text of the page “Roadmap”, in the page “Team wiki” with 19 characters of text"
+          }
+        ]
+      ],
+      "provider_calls": [
+        "fetch:00000000000000000000000000000002",
+        "prepare:notion_update_page",
+        "write:notion_update_page"
+      ]
+    },
+    {
+      "step": "write check_request again: the approval is used",
+      "response": {
+        "status": "not_available",
+        "source": "notion",
+        "untrusted": true,
+        "results": [],
+        "page": null,
+        "people": [],
+        "write": null,
+        "pending": null,
+        "retry_after_s": null,
+        "message": "The owner's rules do not let Warden do this now.",
+        "items": [],
+        "chats": []
+      },
+      "owner_prompts": [],
+      "provider_calls": [
+        "fetch:00000000000000000000000000000002"
+      ]
+    },
+    {
+      "step": "write: the owner denies",
+      "response": {
+        "status": "not_available",
+        "source": "notion",
+        "untrusted": true,
+        "results": [],
+        "page": null,
+        "people": [],
+        "write": null,
+        "pending": null,
+        "retry_after_s": null,
+        "message": "The owner's rules do not let Warden do this now."
+      },
+      "owner_prompts": [
+        [
+          {
+            "uri": "notion:page:00000000000000000000000000000002",
+            "description": "Replace all the text of the page “Roadmap”, in the page “Team wiki” with 19 characters of text"
+          }
+        ]
+      ],
+      "provider_calls": [
+        "fetch:00000000000000000000000000000002"
+      ]
+    },
+    {
+      "step": "search",
+      "response": {
+        "status": "ok",
+        "source": "notion",
+        "untrusted": true,
+        "results": [
+          {
+            "id": "00000000000000000000000000000002",
+            "type": "page",
+            "title": "Roadmap",
+            "parent": "Team wiki",
+            "edited": "2026-10-01T10:00:00.000Z"
+          }
+        ],
+        "page": null,
+        "people": [],
+        "write": null,
+        "pending": null,
+        "retry_after_s": null,
+        "message": null
+      },
+      "owner_prompts": [
+        [
+          {
+            "uri": "notion:search",
+            "description": "A list of 1 Notion search result for “Roadmap”: titles and types only, no page text"
+          }
+        ]
+      ],
+      "provider_calls": [
+        "search:Roadmap",
+        "meta:00000000000000000000000000000002"
+      ]
+    },
+    {
+      "step": "create a page",
+      "response": {
+        "status": "ok",
+        "source": "notion",
+        "untrusted": true,
+        "results": [],
+        "page": null,
+        "people": [],
+        "write": {
+          "done": true,
+          "ids": [
+            "00000000000000000000000000000063"
+          ]
+        },
+        "pending": null,
+        "retry_after_s": null,
+        "message": null
+      },
+      "owner_prompts": [
+        [
+          {
+            "uri": "notion:page:00000000000000000000000000000001",
+            "description": "Add 1 new page (“Retro”) in the page “Team wiki” (at the top level), with 16 characters of text"
+          }
+        ]
+      ],
+      "provider_calls": [
+        "fetch:00000000000000000000000000000001",
+        "prepare:notion_create_pages",
+        "write:notion_create_pages"
+      ]
+    },
+    {
+      "step": "owner mode read: the request waits for the owner",
+      "response": {
+        "status": "ok",
+        "source": "notion",
+        "untrusted": true,
+        "results": [],
+        "page": null,
+        "people": [],
+        "write": null,
+        "pending": {
+          "request_id": "<req-3>",
+          "expires_at": "2026-10-15T00:00:00.000Z",
+          "items": [
+            "Notion page"
+          ],
+          "message": "Warden needs the owner's approval.\nRequest: <req-3>\nAgent: owner-mode-agent\nPurpose: Prepare a fictional weekly review\n- Notion page: rule: ask (default)\nAsk the owner to review this request with warden approval show <req-3>. Only the owner can approve it on the Warden Mac. Wait for the owner, then call check_request. Do not approve it yourself."
+        },
+        "retry_after_s": null,
+        "message": null
+      },
+      "owner_prompts": [],
+      "provider_calls": [
+        "fetch:00000000000000000000000000000002"
+      ]
+    },
+    {
+      "step": "owner mode: the owner list",
+      "response": [
+        {
+          "id": "<req-3>",
+          "agent": "owner-mode-agent",
+          "approval_mode": "owner",
+          "question": "read Notion pages",
+          "purpose": "Prepare a fictional weekly review",
+          "task_id": null,
+          "created_at": "2026-10-14T00:00:00.000Z",
+          "expires_at": "2026-10-15T00:00:00.000Z",
+          "operation": {
+            "op": "read",
+            "args": {}
+          },
+          "items": [
+            {
+              "resource": "notion:page:00000000000000000000000000000002",
+              "description": "Read the page “Roadmap” and its files, in the page “Team wiki”",
+              "reason": "rule: ask (default)",
+              "state": "pending",
+              "count": null
+            }
+          ]
+        }
+      ],
+      "owner_prompts": [],
+      "provider_calls": []
+    },
+    {
+      "step": "owner mode: the owner approves",
+      "response": {
+        "changed": 1,
+        "denied": 0
+      },
+      "owner_prompts": [],
+      "provider_calls": []
+    },
+    {
+      "step": "owner mode check_request: delivered",
+      "response": {
+        "status": "ok",
+        "source": "notion",
+        "untrusted": true,
+        "results": [],
+        "page": {
+          "id": "00000000000000000000000000000002",
+          "type": "page",
+          "title": "Roadmap",
+          "parent": "Team wiki",
+          "content": "Ship the fictional widget."
+        },
+        "people": [],
+        "write": null,
+        "pending": null,
+        "retry_after_s": null,
+        "message": null,
+        "items": [],
+        "chats": []
+      },
+      "owner_prompts": [],
+      "provider_calls": [
+        "fetch:00000000000000000000000000000002"
+      ]
+    },
+    {
+      "step": "owner mode check_request again: the approval is used",
+      "response": {
+        "status": "not_available",
+        "source": "notion",
+        "untrusted": true,
+        "results": [],
+        "page": null,
+        "people": [],
+        "write": null,
+        "pending": null,
+        "retry_after_s": null,
+        "message": "The owner's rules do not let Warden do this now.",
+        "items": [],
+        "chats": []
+      },
+      "owner_prompts": [],
+      "provider_calls": [
+        "fetch:00000000000000000000000000000002"
+      ]
+    }
+  ],
+  "audit": [
+    {
+      "seq": 1,
+      "entry": {
+        "agent": "golden-agent",
+        "approval_path": "elicitation",
+        "args": {},
+        "items": [
+          {
+            "decision": "ask",
+            "outcome": "pending",
+            "resource": "notion:page:00000000000000000000000000000002",
+            "rule": "rule: ask (default)",
+            "rule_source": "default"
+          }
+        ],
+        "jev": null,
+        "purpose": "Prepare a fictional weekly review",
+        "question": null,
+        "request_id": "<req-1>",
+        "source": "notion",
+        "status": "ok",
+        "task_id": null,
+        "tool": "notion_fetch",
+        "ts": "<ts>",
+        "weak": false
+      }
+    },
+    {
+      "seq": 2,
+      "entry": {
+        "agent": "golden-agent",
+        "approval_path": "elicitation",
+        "args": {},
+        "items": [
+          {
+            "approval": "allow_once",
+            "decision": "ask",
+            "outcome": "approved",
+            "resource": "notion:page:00000000000000000000000000000002",
+            "rule": "approval"
+          },
+          {
+            "content_sha256": "5e76b004ae425c426a6814edec08dfb8fc44e9ff0784ee9a7fcc11881287730c",
+            "decision": "ask",
+            "outcome": "returned",
+            "resource": "notion:page:00000000000000000000000000000002",
+            "rule": "rule: ask (default)",
+            "rule_source": "default"
+          }
+        ],
+        "jev": null,
+        "purpose": "Prepare a fictional weekly review",
+        "question": null,
+        "request_id": "<req-1>",
+        "source": "notion",
+        "status": "ok",
+        "task_id": null,
+        "tool": "check_request",
+        "ts": "<ts>",
+        "weak": false
+      }
+    },
+    {
+      "seq": 3,
+      "entry": {
+        "agent": "golden-agent",
+        "approval_path": "none",
+        "args": {},
+        "items": [
+          {
+            "decision": "ask",
+            "outcome": "already_delivered",
+            "resource": "notion:page:00000000000000000000000000000002",
+            "rule": "rule: ask (default)",
+            "rule_source": "default"
+          }
+        ],
+        "jev": null,
+        "purpose": "Prepare a fictional weekly review",
+        "question": null,
+        "request_id": "<req-1>",
+        "source": "notion",
+        "status": "not_available",
+        "task_id": null,
+        "tool": "check_request",
+        "ts": "<ts>",
+        "weak": false
+      }
+    },
+    {
+      "seq": 4,
+      "entry": {
+        "agent": "golden-agent",
+        "approval_path": "elicitation",
+        "args": {},
+        "items": [
+          {
+            "approval": "deny",
+            "decision": "ask",
+            "outcome": "denied",
+            "resource": "notion:page:00000000000000000000000000000002",
+            "rule": "approval"
+          },
+          {
+            "decision": "ask",
+            "outcome": "pending",
+            "resource": "notion:page:00000000000000000000000000000002",
+            "rule": "rule: ask (default)",
+            "rule_source": "default"
+          }
+        ],
+        "jev": null,
+        "purpose": "Prepare a fictional weekly review",
+        "question": null,
+        "request_id": "<req-4>",
+        "source": "notion",
+        "status": "not_available",
+        "task_id": null,
+        "tool": "notion_fetch",
+        "ts": "<ts>",
+        "weak": false
+      }
+    },
+    {
+      "seq": 5,
+      "entry": {
+        "agent": "golden-agent",
+        "approval_path": "none",
+        "args": {},
+        "items": [
+          {
+            "content_sha256": "5e76b004ae425c426a6814edec08dfb8fc44e9ff0784ee9a7fcc11881287730c",
+            "decision": "allow",
+            "outcome": "returned",
+            "resource": "notion:page:00000000000000000000000000000002",
+            "rule": "rule: allow (owner-agent, this page)",
+            "rule_source": "owner-agent"
+          }
+        ],
+        "jev": null,
+        "purpose": "Prepare a fictional weekly review",
+        "question": null,
+        "request_id": null,
+        "source": "notion",
+        "status": "ok",
+        "task_id": null,
+        "tool": "notion_fetch",
+        "ts": "<ts>",
+        "weak": false
+      }
+    },
+    {
+      "seq": 6,
+      "entry": {
+        "agent": "golden-agent",
+        "approval_path": "none",
+        "args": {},
+        "items": [
+          {
+            "decision": "deny",
+            "outcome": "denied",
+            "resource": "notion:page:00000000000000000000000000000002",
+            "rule": "rule: deny (owner-agent)",
+            "rule_source": "owner-agent"
+          }
+        ],
+        "jev": null,
+        "purpose": "Prepare a fictional weekly review",
+        "question": null,
+        "request_id": null,
+        "source": "notion",
+        "status": "not_available",
+        "task_id": null,
+        "tool": "notion_fetch",
+        "ts": "<ts>",
+        "weak": false
+      }
+    },
+    {
+      "seq": 7,
+      "entry": {
+        "agent": "golden-agent",
+        "approval_path": "elicitation",
+        "args": {},
+        "items": [
+          {
+            "approval": "allow_once",
+            "decision": "ask",
+            "outcome": "approved",
+            "resource": "notion:page:00000000000000000000000000000002",
+            "rule": "approval"
+          },
+          {
+            "content_sha256": "5e76b004ae425c426a6814edec08dfb8fc44e9ff0784ee9a7fcc11881287730c",
+            "decision": "ask",
+            "outcome": "returned",
+            "resource": "notion:page:00000000000000000000000000000002",
+            "rule": "rule: ask (owner-agent, this page)",
+            "rule_source": "owner-agent"
+          }
+        ],
+        "jev": null,
+        "purpose": "Prepare a fictional weekly review",
+        "question": null,
+        "request_id": "<req-5>",
+        "source": "notion",
+        "status": "ok",
+        "task_id": null,
+        "tool": "notion_fetch",
+        "ts": "<ts>",
+        "weak": false
+      }
+    },
+    {
+      "seq": 8,
+      "entry": {
+        "agent": "golden-agent",
+        "approval_path": "elicitation",
+        "args": {
+          "call_sha256": "693aab55c1fd03afadf47d5f1b811c173b01b7cf9275ef2a693a9e857a90f8c3",
+          "chars": 21,
+          "count": 1
+        },
+        "items": [
+          {
+            "decision": "ask",
+            "outcome": "pending",
+            "resource": "notion:page:00000000000000000000000000000002",
+            "rule": "rule: ask (every change asks)",
+            "rule_source": "default"
+          }
+        ],
+        "jev": null,
+        "purpose": "Prepare a fictional weekly review",
+        "question": null,
+        "request_id": "<req-2>",
+        "source": "notion",
+        "status": "ok",
+        "task_id": null,
+        "tool": "notion_update_page",
+        "ts": "<ts>",
+        "weak": false
+      }
+    },
+    {
+      "seq": 9,
+      "entry": {
+        "agent": "golden-agent",
+        "approval_path": "elicitation",
+        "args": {
+          "call_sha256": "693aab55c1fd03afadf47d5f1b811c173b01b7cf9275ef2a693a9e857a90f8c3",
+          "chars": 21,
+          "count": 1
+        },
+        "items": [
+          {
+            "approval": "allow_once",
+            "decision": "ask",
+            "outcome": "approved",
+            "resource": "notion:page:00000000000000000000000000000002",
+            "rule": "approval"
+          },
+          {
+            "content_sha256": "693aab55c1fd03afadf47d5f1b811c173b01b7cf9275ef2a693a9e857a90f8c3",
+            "decision": "ask",
+            "outcome": "written",
+            "resource": "notion:page:00000000000000000000000000000002",
+            "rule": "rule: ask (every change asks)",
+            "rule_source": "default"
+          }
+        ],
+        "jev": null,
+        "purpose": "Prepare a fictional weekly review",
+        "question": null,
+        "request_id": "<req-2>",
+        "source": "notion",
+        "status": "ok",
+        "task_id": null,
+        "tool": "check_request",
+        "ts": "<ts>",
+        "weak": false
+      }
+    },
+    {
+      "seq": 10,
+      "entry": {
+        "agent": "golden-agent",
+        "approval_path": "none",
+        "args": {
+          "call_sha256": "693aab55c1fd03afadf47d5f1b811c173b01b7cf9275ef2a693a9e857a90f8c3",
+          "chars": 21,
+          "count": 1
+        },
+        "items": [
+          {
+            "decision": "ask",
+            "outcome": "already_delivered",
+            "resource": "notion:page:00000000000000000000000000000002",
+            "rule": "rule: ask (every change asks)",
+            "rule_source": "default"
+          }
+        ],
+        "jev": null,
+        "purpose": "Prepare a fictional weekly review",
+        "question": null,
+        "request_id": "<req-2>",
+        "source": "notion",
+        "status": "not_available",
+        "task_id": null,
+        "tool": "check_request",
+        "ts": "<ts>",
+        "weak": false
+      }
+    },
+    {
+      "seq": 11,
+      "entry": {
+        "agent": "golden-agent",
+        "approval_path": "elicitation",
+        "args": {
+          "call_sha256": "693aab55c1fd03afadf47d5f1b811c173b01b7cf9275ef2a693a9e857a90f8c3",
+          "chars": 21,
+          "count": 1
+        },
+        "items": [
+          {
+            "approval": "deny",
+            "decision": "ask",
+            "outcome": "denied",
+            "resource": "notion:page:00000000000000000000000000000002",
+            "rule": "approval"
+          },
+          {
+            "decision": "ask",
+            "outcome": "pending",
+            "resource": "notion:page:00000000000000000000000000000002",
+            "rule": "rule: ask (every change asks)",
+            "rule_source": "default"
+          }
+        ],
+        "jev": null,
+        "purpose": "Prepare a fictional weekly review",
+        "question": null,
+        "request_id": "<req-6>",
+        "source": "notion",
+        "status": "not_available",
+        "task_id": null,
+        "tool": "notion_update_page",
+        "ts": "<ts>",
+        "weak": false
+      }
+    },
+    {
+      "seq": 12,
+      "entry": {
+        "agent": "golden-agent",
+        "approval_path": "elicitation",
+        "args": {
+          "limit": 10,
+          "query_sha256": "92375f997ffe65ab7f04eeda8cb2d7f69ebea949a06132afd53c83fff276ef54"
+        },
+        "items": [
+          {
+            "approval": "allow_once",
+            "decision": "ask",
+            "outcome": "approved",
+            "resource": "notion:search",
+            "rule": "approval"
+          },
+          {
+            "content_sha256": "9b413e5515ccb2588b9c212a563c662accdc3fb537cf9f37c1a80391e689e700",
+            "decision": "ask",
+            "outcome": "returned",
+            "resource": "notion:page:00000000000000000000000000000002",
+            "rule": "rule: ask (owner-agent, this page)",
+            "rule_source": "owner-agent"
+          }
+        ],
+        "jev": null,
+        "purpose": "Prepare a fictional weekly review",
+        "question": null,
+        "request_id": "<req-7>",
+        "source": "notion",
+        "status": "ok",
+        "task_id": null,
+        "tool": "notion_search",
+        "ts": "<ts>",
+        "weak": false
+      }
+    },
+    {
+      "seq": 13,
+      "entry": {
+        "agent": "golden-agent",
+        "approval_path": "elicitation",
+        "args": {
+          "call_sha256": "80c308990407495594134439f3b9e046da42731328f3093dce9329f969d167bc",
+          "chars": 23,
+          "count": 1
+        },
+        "items": [
+          {
+            "approval": "allow_once",
+            "decision": "ask",
+            "outcome": "approved",
+            "resource": "notion:page:00000000000000000000000000000001",
+            "rule": "approval"
+          },
+          {
+            "content_sha256": "80c308990407495594134439f3b9e046da42731328f3093dce9329f969d167bc",
+            "decision": "ask",
+            "outcome": "written",
+            "resource": "notion:page:00000000000000000000000000000001",
+            "rule": "rule: ask (every change asks)",
+            "rule_source": "default"
+          }
+        ],
+        "jev": null,
+        "purpose": "Prepare a fictional weekly review",
+        "question": null,
+        "request_id": "<req-8>",
+        "source": "notion",
+        "status": "ok",
+        "task_id": null,
+        "tool": "notion_create_pages",
+        "ts": "<ts>",
+        "weak": false
+      }
+    },
+    {
+      "seq": 14,
+      "entry": {
+        "agent": "owner-mode-agent",
+        "approval_path": "owner",
+        "args": {},
+        "items": [
+          {
+            "decision": "ask",
+            "outcome": "pending",
+            "resource": "notion:page:00000000000000000000000000000002",
+            "rule": "rule: ask (default)",
+            "rule_source": "default"
+          }
+        ],
+        "jev": null,
+        "purpose": "Prepare a fictional weekly review",
+        "question": null,
+        "request_id": "<req-3>",
+        "source": "notion",
+        "status": "ok",
+        "task_id": null,
+        "tool": "notion_fetch",
+        "ts": "<ts>",
+        "weak": false
+      }
+    },
+    {
+      "seq": 15,
+      "entry": {
+        "agent": "owner-mode-agent",
+        "approval_path": "owner",
+        "args": {},
+        "items": [
+          {
+            "approval": "allow_once",
+            "decision": "ask",
+            "outcome": "approved",
+            "resource": "notion:page:00000000000000000000000000000002",
+            "rule": "owner approval",
+            "rule_source": "default"
+          }
+        ],
+        "jev": null,
+        "purpose": "Prepare a fictional weekly review",
+        "question": null,
+        "request_id": "<req-3>",
+        "source": "notion",
+        "status": "decision_recorded",
+        "task_id": null,
+        "tool": "owner_decision",
+        "ts": "<ts>",
+        "weak": false
+      }
+    },
+    {
+      "seq": 16,
+      "entry": {
+        "agent": "owner-mode-agent",
+        "approval_path": "owner",
+        "args": {},
+        "items": [
+          {
+            "content_sha256": "5e76b004ae425c426a6814edec08dfb8fc44e9ff0784ee9a7fcc11881287730c",
+            "decision": "ask",
+            "outcome": "returned",
+            "resource": "notion:page:00000000000000000000000000000002",
+            "rule": "rule: ask (default)",
+            "rule_source": "default"
+          }
+        ],
+        "jev": null,
+        "purpose": "Prepare a fictional weekly review",
+        "question": null,
+        "request_id": "<req-3>",
+        "source": "notion",
+        "status": "ok",
+        "task_id": null,
+        "tool": "check_request",
+        "ts": "<ts>",
+        "weak": false
+      }
+    },
+    {
+      "seq": 17,
+      "entry": {
+        "agent": "owner-mode-agent",
+        "approval_path": "owner",
+        "args": {},
+        "items": [
+          {
+            "decision": "ask",
+            "outcome": "already_delivered",
+            "resource": "notion:page:00000000000000000000000000000002",
+            "rule": "rule: ask (default)",
+            "rule_source": "default"
+          }
+        ],
+        "jev": null,
+        "purpose": "Prepare a fictional weekly review",
+        "question": null,
+        "request_id": "<req-3>",
+        "source": "notion",
+        "status": "not_available",
+        "task_id": null,
+        "tool": "check_request",
+        "ts": "<ts>",
+        "weak": false
+      }
+    }
+  ],
+  "audit_chain_ok": true
+}

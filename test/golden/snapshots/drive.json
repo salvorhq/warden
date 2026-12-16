@@ -1,0 +1,1871 @@
+{
+  "connector": "drive",
+  "agent": "golden-agent",
+  "steps": [
+    {
+      "step": "read: the owner has not answered",
+      "response": {
+        "status": "ok",
+        "source": "gdrive",
+        "untrusted": true,
+        "account": "work",
+        "files": [],
+        "next_page_token": null,
+        "content": null,
+        "written": false,
+        "pending": {
+          "request_id": "<req-1>",
+          "expires_at": "2026-10-15T00:00:00.000Z",
+          "items": [
+            "Google Drive file"
+          ],
+          "message": "Warden needs the owner's approval for this Google Drive request.\nRequest: <req-1>\nCall check_request to request approval again."
+        },
+        "message": null
+      },
+      "owner_prompts": [
+        [
+          {
+            "uri": "gdrive:file:docBudget",
+            "description": "Google Drive file"
+          }
+        ]
+      ],
+      "provider_calls": [
+        "get:docBudget",
+        "get:fldFinance"
+      ]
+    },
+    {
+      "step": "check_request: the owner allows once",
+      "response": {
+        "status": "ok",
+        "source": "gdrive",
+        "untrusted": true,
+        "account": "work",
+        "files": [
+          {
+            "uri": "gdrive:file:docBudget",
+            "id": "docBudget",
+            "name": "Budget 2026",
+            "type": "Google Doc",
+            "mime_type": "application/vnd.google-apps.document",
+            "size": null,
+            "folders": [
+              "gdrive:folder:fldFinance"
+            ],
+            "owner": "me",
+            "modified_at": "2026-10-10T10:00:00Z",
+            "created_at": null,
+            "web_link": "https://docs.example/docBudget",
+            "is_folder": false,
+            "trashed": false,
+            "shortcut_to": null,
+            "can_edit": true,
+            "account": "work"
+          }
+        ],
+        "next_page_token": null,
+        "content": {
+          "format": "markdown",
+          "mime_type": "text/markdown",
+          "size": 36,
+          "encoding": "text",
+          "text": "# Budget 2026\n\nFictional line items.",
+          "data_base64": null,
+          "truncated": false,
+          "sha256": "03fbd89d32dfedbcb6e19236c703b3cffd49143b17a4056b03527e6900457cae"
+        },
+        "written": false,
+        "pending": null,
+        "message": null,
+        "items": []
+      },
+      "owner_prompts": [
+        [
+          {
+            "uri": "gdrive:file:docBudget",
+            "description": "Google Drive file"
+          }
+        ]
+      ],
+      "provider_calls": [
+        "get:docBudget",
+        "export:docBudget:text/markdown"
+      ]
+    },
+    {
+      "step": "check_request again: the approval is used",
+      "response": {
+        "status": "not_available",
+        "source": "gdrive",
+        "untrusted": true,
+        "account": "work",
+        "files": [],
+        "next_page_token": null,
+        "content": null,
+        "written": false,
+        "pending": null,
+        "message": "This request was already used. Submit a new request.",
+        "items": []
+      },
+      "owner_prompts": [],
+      "provider_calls": []
+    },
+    {
+      "step": "read: the owner denies",
+      "response": {
+        "status": "not_available",
+        "source": "gdrive",
+        "untrusted": true,
+        "account": "work",
+        "files": [],
+        "next_page_token": null,
+        "content": null,
+        "written": false,
+        "pending": null,
+        "message": null
+      },
+      "owner_prompts": [
+        [
+          {
+            "uri": "gdrive:file:docBudget",
+            "description": "Google Drive file"
+          }
+        ]
+      ],
+      "provider_calls": [
+        "get:docBudget",
+        "get:fldFinance"
+      ]
+    },
+    {
+      "step": "read: an allow rule, no prompt",
+      "response": {
+        "status": "ok",
+        "source": "gdrive",
+        "untrusted": true,
+        "account": "work",
+        "files": [
+          {
+            "uri": "gdrive:file:docBudget",
+            "id": "docBudget",
+            "name": "Budget 2026",
+            "type": "Google Doc",
+            "mime_type": "application/vnd.google-apps.document",
+            "size": null,
+            "folders": [
+              "gdrive:folder:fldFinance"
+            ],
+            "owner": "me",
+            "modified_at": "2026-10-10T10:00:00Z",
+            "created_at": null,
+            "web_link": "https://docs.example/docBudget",
+            "is_folder": false,
+            "trashed": false,
+            "shortcut_to": null,
+            "can_edit": true,
+            "account": "work"
+          }
+        ],
+        "next_page_token": null,
+        "content": {
+          "format": "markdown",
+          "mime_type": "text/markdown",
+          "size": 36,
+          "encoding": "text",
+          "text": "# Budget 2026\n\nFictional line items.",
+          "data_base64": null,
+          "truncated": false,
+          "sha256": "03fbd89d32dfedbcb6e19236c703b3cffd49143b17a4056b03527e6900457cae"
+        },
+        "written": false,
+        "pending": null,
+        "message": null
+      },
+      "owner_prompts": [],
+      "provider_calls": [
+        "get:docBudget",
+        "get:fldFinance",
+        "get:docBudget",
+        "export:docBudget:text/markdown"
+      ]
+    },
+    {
+      "step": "read: an allow rule, the resolver is down",
+      "response": {
+        "status": "ok",
+        "source": "gdrive",
+        "untrusted": true,
+        "account": "work",
+        "files": [],
+        "next_page_token": null,
+        "content": null,
+        "written": false,
+        "pending": {
+          "request_id": "<req-2>",
+          "expires_at": "2026-10-15T00:00:00.000Z",
+          "items": [
+            "Google Drive file"
+          ],
+          "message": "Warden needs the owner's approval for this Google Drive request.\nRequest: <req-2>\nCall check_request to request approval again."
+        },
+        "message": null
+      },
+      "owner_prompts": [
+        [
+          {
+            "uri": "gdrive:file:docBudget",
+            "description": "Google Drive file"
+          }
+        ]
+      ],
+      "provider_calls": [
+        "get:docBudget",
+        "get:fldFinance"
+      ]
+    },
+    {
+      "step": "read: an allow rule, the purpose does not fit",
+      "response": {
+        "status": "ok",
+        "source": "gdrive",
+        "untrusted": true,
+        "account": "work",
+        "files": [],
+        "next_page_token": null,
+        "content": null,
+        "written": false,
+        "pending": {
+          "request_id": "<req-3>",
+          "expires_at": "2026-10-15T00:00:00.000Z",
+          "items": [
+            "Google Drive file"
+          ],
+          "message": "Warden needs the owner's approval for this Google Drive request.\nRequest: <req-3>\nCall check_request to request approval again."
+        },
+        "message": null
+      },
+      "owner_prompts": [
+        [
+          {
+            "uri": "gdrive:file:docBudget",
+            "description": "Google Drive file"
+          }
+        ]
+      ],
+      "provider_calls": [
+        "get:docBudget",
+        "get:fldFinance"
+      ]
+    },
+    {
+      "step": "read: a deny rule",
+      "response": {
+        "status": "not_available",
+        "source": "gdrive",
+        "untrusted": true,
+        "account": null,
+        "files": [],
+        "next_page_token": null,
+        "content": null,
+        "written": false,
+        "pending": null,
+        "message": null
+      },
+      "owner_prompts": [],
+      "provider_calls": [
+        "get:docBudget"
+      ]
+    },
+    {
+      "step": "read: back to ask",
+      "response": {
+        "status": "ok",
+        "source": "gdrive",
+        "untrusted": true,
+        "account": "work",
+        "files": [
+          {
+            "uri": "gdrive:file:docBudget",
+            "id": "docBudget",
+            "name": "Budget 2026",
+            "type": "Google Doc",
+            "mime_type": "application/vnd.google-apps.document",
+            "size": null,
+            "folders": [
+              "gdrive:folder:fldFinance"
+            ],
+            "owner": "me",
+            "modified_at": "2026-10-10T10:00:00Z",
+            "created_at": null,
+            "web_link": "https://docs.example/docBudget",
+            "is_folder": false,
+            "trashed": false,
+            "shortcut_to": null,
+            "can_edit": true,
+            "account": "work"
+          }
+        ],
+        "next_page_token": null,
+        "content": {
+          "format": "markdown",
+          "mime_type": "text/markdown",
+          "size": 36,
+          "encoding": "text",
+          "text": "# Budget 2026\n\nFictional line items.",
+          "data_base64": null,
+          "truncated": false,
+          "sha256": "03fbd89d32dfedbcb6e19236c703b3cffd49143b17a4056b03527e6900457cae"
+        },
+        "written": false,
+        "pending": null,
+        "message": null
+      },
+      "owner_prompts": [
+        [
+          {
+            "uri": "gdrive:file:docBudget",
+            "description": "Google Drive file"
+          }
+        ]
+      ],
+      "provider_calls": [
+        "get:docBudget",
+        "get:fldFinance",
+        "get:docBudget",
+        "export:docBudget:text/markdown"
+      ]
+    },
+    {
+      "step": "write: the owner has not answered",
+      "response": {
+        "status": "ok",
+        "source": "gdrive",
+        "untrusted": true,
+        "account": "work",
+        "files": [],
+        "next_page_token": null,
+        "content": null,
+        "written": false,
+        "pending": {
+          "request_id": "<req-4>",
+          "expires_at": "2026-10-15T00:00:00.000Z",
+          "items": [
+            "Google Drive change"
+          ],
+          "message": "Warden needs the owner's approval for this Google Drive request.\nRequest: <req-4>\nCall check_request to request approval again."
+        },
+        "message": null
+      },
+      "owner_prompts": [
+        [
+          {
+            "uri": "warden://request/drive",
+            "description": "Google Drive change"
+          }
+        ]
+      ],
+      "provider_calls": [
+        "get:fldFinance",
+        "generateId"
+      ]
+    },
+    {
+      "step": "write check_request: the owner allows once",
+      "response": {
+        "status": "ok",
+        "source": "gdrive",
+        "untrusted": true,
+        "account": "work",
+        "files": [
+          {
+            "uri": "gdrive:file:newFile1",
+            "id": "newFile1",
+            "name": "Plan",
+            "type": "Google Doc",
+            "mime_type": "application/vnd.google-apps.document",
+            "size": 18,
+            "folders": [
+              "gdrive:folder:fldFinance"
+            ],
+            "owner": "me",
+            "modified_at": null,
+            "created_at": null,
+            "web_link": null,
+            "is_folder": false,
+            "trashed": false,
+            "shortcut_to": null,
+            "can_edit": null,
+            "account": "work"
+          }
+        ],
+        "next_page_token": null,
+        "content": null,
+        "written": true,
+        "pending": null,
+        "message": null,
+        "items": []
+      },
+      "owner_prompts": [
+        [
+          {
+            "uri": "warden://request/drive",
+            "description": "Google Drive change"
+          }
+        ]
+      ],
+      "provider_calls": [
+        "get:newFile1",
+        "create:fldFinance"
+      ]
+    },
+    {
+      "step": "write check_request again: the approval is used",
+      "response": {
+        "status": "not_available",
+        "source": "gdrive",
+        "untrusted": true,
+        "account": "work",
+        "files": [],
+        "next_page_token": null,
+        "content": null,
+        "written": false,
+        "pending": null,
+        "message": "This request was already used. Submit a new request.",
+        "items": []
+      },
+      "owner_prompts": [],
+      "provider_calls": []
+    },
+    {
+      "step": "write: the owner denies",
+      "response": {
+        "status": "not_available",
+        "source": "gdrive",
+        "untrusted": true,
+        "account": "work",
+        "files": [],
+        "next_page_token": null,
+        "content": null,
+        "written": false,
+        "pending": null,
+        "message": null
+      },
+      "owner_prompts": [
+        [
+          {
+            "uri": "warden://request/drive",
+            "description": "Google Drive change"
+          }
+        ]
+      ],
+      "provider_calls": [
+        "get:fldFinance",
+        "generateId"
+      ]
+    },
+    {
+      "step": "search",
+      "response": {
+        "status": "ok",
+        "source": "gdrive",
+        "untrusted": true,
+        "account": "work",
+        "files": [
+          {
+            "uri": "gdrive:file:docBudget",
+            "id": "docBudget",
+            "name": "Budget 2026",
+            "type": "Google Doc",
+            "mime_type": "application/vnd.google-apps.document",
+            "size": null,
+            "folders": [
+              "gdrive:folder:fldFinance"
+            ],
+            "owner": "me",
+            "modified_at": "2026-10-10T10:00:00Z",
+            "created_at": null,
+            "web_link": "https://docs.example/docBudget",
+            "is_folder": false,
+            "trashed": false,
+            "shortcut_to": null,
+            "can_edit": true,
+            "account": "work"
+          },
+          {
+            "uri": "gdrive:file:lnkBudget",
+            "id": "lnkBudget",
+            "name": "Budget shortcut",
+            "type": "shortcut",
+            "mime_type": "application/vnd.google-apps.shortcut",
+            "size": null,
+            "folders": [
+              "gdrive:folder:rootFictional0"
+            ],
+            "owner": "me",
+            "modified_at": null,
+            "created_at": null,
+            "web_link": null,
+            "is_folder": false,
+            "trashed": false,
+            "shortcut_to": "gdrive:file:docBudget",
+            "can_edit": null,
+            "account": "work"
+          }
+        ],
+        "next_page_token": null,
+        "content": null,
+        "written": false,
+        "pending": null,
+        "message": null
+      },
+      "owner_prompts": [
+        [
+          {
+            "uri": "warden://request/drive",
+            "description": "Google Drive request"
+          }
+        ]
+      ],
+      "provider_calls": [
+        "list:trashed = false and fullText contains 'budget'"
+      ]
+    },
+    {
+      "step": "list a folder",
+      "response": {
+        "status": "ok",
+        "source": "gdrive",
+        "untrusted": true,
+        "account": "work",
+        "files": [
+          {
+            "uri": "gdrive:file:docBudget",
+            "id": "docBudget",
+            "name": "Budget 2026",
+            "type": "Google Doc",
+            "mime_type": "application/vnd.google-apps.document",
+            "size": null,
+            "folders": [
+              "gdrive:folder:fldFinance"
+            ],
+            "owner": "me",
+            "modified_at": "2026-10-10T10:00:00Z",
+            "created_at": null,
+            "web_link": "https://docs.example/docBudget",
+            "is_folder": false,
+            "trashed": false,
+            "shortcut_to": null,
+            "can_edit": true,
+            "account": "work"
+          },
+          {
+            "uri": "gdrive:file:sheetTrips",
+            "id": "sheetTrips",
+            "name": "Trips",
+            "type": "Google Sheet",
+            "mime_type": "application/vnd.google-apps.spreadsheet",
+            "size": null,
+            "folders": [
+              "gdrive:folder:fldFinance",
+              "gdrive:folder:fldArchive"
+            ],
+            "owner": "me",
+            "modified_at": "2026-10-09T10:00:00Z",
+            "created_at": null,
+            "web_link": null,
+            "is_folder": false,
+            "trashed": false,
+            "shortcut_to": null,
+            "can_edit": null,
+            "account": "work"
+          },
+          {
+            "uri": "gdrive:file:newFile1",
+            "id": "newFile1",
+            "name": "Plan",
+            "type": "Google Doc",
+            "mime_type": "application/vnd.google-apps.document",
+            "size": 18,
+            "folders": [
+              "gdrive:folder:fldFinance"
+            ],
+            "owner": "me",
+            "modified_at": null,
+            "created_at": null,
+            "web_link": null,
+            "is_folder": false,
+            "trashed": false,
+            "shortcut_to": null,
+            "can_edit": null,
+            "account": "work"
+          }
+        ],
+        "next_page_token": null,
+        "content": null,
+        "written": false,
+        "pending": null,
+        "message": null
+      },
+      "owner_prompts": [
+        [
+          {
+            "uri": "warden://request/drive",
+            "description": "Google Drive request"
+          }
+        ]
+      ],
+      "provider_calls": [
+        "get:fldFinance",
+        "list:'fldFinance' in parents and trashed = false"
+      ]
+    },
+    {
+      "step": "get file details",
+      "response": {
+        "status": "ok",
+        "source": "gdrive",
+        "untrusted": true,
+        "account": "work",
+        "files": [
+          {
+            "uri": "gdrive:file:pdfScan",
+            "id": "pdfScan",
+            "name": "Scan.pdf",
+            "type": "PDF",
+            "mime_type": "application/pdf",
+            "size": 2048,
+            "folders": [
+              "gdrive:folder:fldArchive"
+            ],
+            "owner": "me",
+            "modified_at": "2026-10-08T10:00:00Z",
+            "created_at": null,
+            "web_link": null,
+            "is_folder": false,
+            "trashed": false,
+            "shortcut_to": null,
+            "can_edit": null,
+            "account": "work"
+          }
+        ],
+        "next_page_token": null,
+        "content": null,
+        "written": false,
+        "pending": null,
+        "message": null
+      },
+      "owner_prompts": [
+        [
+          {
+            "uri": "gdrive:file:pdfScan",
+            "description": "Google Drive file"
+          }
+        ]
+      ],
+      "provider_calls": [
+        "get:pdfScan",
+        "get:fldArchive",
+        "get:pdfScan"
+      ]
+    },
+    {
+      "step": "update a file name",
+      "response": {
+        "status": "ok",
+        "source": "gdrive",
+        "untrusted": true,
+        "account": "work",
+        "files": [
+          {
+            "uri": "gdrive:file:docBudget",
+            "id": "docBudget",
+            "name": "Budget v2",
+            "type": "Google Doc",
+            "mime_type": "application/vnd.google-apps.document",
+            "size": null,
+            "folders": [
+              "gdrive:folder:fldFinance"
+            ],
+            "owner": "me",
+            "modified_at": "2026-10-10T10:00:00Z",
+            "created_at": null,
+            "web_link": "https://docs.example/docBudget",
+            "is_folder": false,
+            "trashed": false,
+            "shortcut_to": null,
+            "can_edit": true,
+            "account": "work"
+          }
+        ],
+        "next_page_token": null,
+        "content": null,
+        "written": true,
+        "pending": null,
+        "message": null
+      },
+      "owner_prompts": [
+        [
+          {
+            "uri": "gdrive:file:docBudget",
+            "description": "Change to a Google Drive file"
+          }
+        ]
+      ],
+      "provider_calls": [
+        "get:docBudget",
+        "get:fldFinance",
+        "get:docBudget",
+        "update:docBudget"
+      ]
+    },
+    {
+      "step": "move a file",
+      "response": {
+        "status": "ok",
+        "source": "gdrive",
+        "untrusted": true,
+        "account": "work",
+        "files": [
+          {
+            "uri": "gdrive:file:pdfScan",
+            "id": "pdfScan",
+            "name": "Scan.pdf",
+            "type": "PDF",
+            "mime_type": "application/pdf",
+            "size": 2048,
+            "folders": [
+              "gdrive:folder:fldFinance"
+            ],
+            "owner": "me",
+            "modified_at": "2026-10-08T10:00:00Z",
+            "created_at": null,
+            "web_link": null,
+            "is_folder": false,
+            "trashed": false,
+            "shortcut_to": null,
+            "can_edit": null,
+            "account": "work"
+          }
+        ],
+        "next_page_token": null,
+        "content": null,
+        "written": true,
+        "pending": null,
+        "message": null
+      },
+      "owner_prompts": [
+        [
+          {
+            "uri": "gdrive:file:pdfScan",
+            "description": "Change to a Google Drive file"
+          }
+        ]
+      ],
+      "provider_calls": [
+        "get:pdfScan",
+        "get:fldFinance",
+        "get:fldArchive",
+        "get:pdfScan",
+        "update:pdfScan"
+      ]
+    },
+    {
+      "step": "owner mode read: the request waits for the owner",
+      "response": {
+        "status": "ok",
+        "source": "gdrive",
+        "untrusted": true,
+        "account": "work",
+        "files": [],
+        "next_page_token": null,
+        "content": null,
+        "written": false,
+        "pending": {
+          "request_id": "<req-5>",
+          "expires_at": "2026-10-15T00:00:00.000Z",
+          "items": [
+            "Google Drive file"
+          ],
+          "message": "Warden needs the owner's approval for this Google Drive request.\nRequest: <req-5>\nAsk the owner to run warden approval show <req-5>. Then call check_request."
+        },
+        "message": null
+      },
+      "owner_prompts": [],
+      "provider_calls": [
+        "get:docBudget",
+        "get:fldFinance"
+      ]
+    },
+    {
+      "step": "owner mode: the owner list",
+      "response": [
+        {
+          "id": "<req-5>",
+          "agent": "owner-mode-agent",
+          "approval_mode": "owner",
+          "question": "Read the content of the file “Budget v2” (Google Doc, owned by you) in the folder “Finance”, as Markdown.",
+          "purpose": "Prepare a fictional weekly review",
+          "task_id": null,
+          "created_at": "2026-10-14T00:00:00.000Z",
+          "expires_at": "2026-10-15T00:00:00.000Z",
+          "operation": {
+            "op": "read",
+            "args": {
+              "account": "work",
+              "file": "gdrive:file:docBudget",
+              "format": "markdown"
+            }
+          },
+          "granola": null,
+          "notion": null,
+          "items": [
+            {
+              "resource": "gdrive:file:docBudget",
+              "description": "Google Drive request",
+              "reason": "Allow this one Drive request.",
+              "state": "pending",
+              "count": null
+            }
+          ]
+        }
+      ],
+      "owner_prompts": [],
+      "provider_calls": []
+    },
+    {
+      "step": "owner mode: the owner approves",
+      "response": {
+        "changed": 1,
+        "denied": 0
+      },
+      "owner_prompts": [],
+      "provider_calls": []
+    },
+    {
+      "step": "owner mode check_request: delivered",
+      "response": {
+        "status": "ok",
+        "source": "gdrive",
+        "untrusted": true,
+        "account": "work",
+        "files": [
+          {
+            "uri": "gdrive:file:docBudget",
+            "id": "docBudget",
+            "name": "Budget v2",
+            "type": "Google Doc",
+            "mime_type": "application/vnd.google-apps.document",
+            "size": null,
+            "folders": [
+              "gdrive:folder:fldFinance"
+            ],
+            "owner": "me",
+            "modified_at": "2026-10-10T10:00:00Z",
+            "created_at": null,
+            "web_link": "https://docs.example/docBudget",
+            "is_folder": false,
+            "trashed": false,
+            "shortcut_to": null,
+            "can_edit": true,
+            "account": "work"
+          }
+        ],
+        "next_page_token": null,
+        "content": {
+          "format": "markdown",
+          "mime_type": "text/markdown",
+          "size": 36,
+          "encoding": "text",
+          "text": "# Budget 2026\n\nFictional line items.",
+          "data_base64": null,
+          "truncated": false,
+          "sha256": "03fbd89d32dfedbcb6e19236c703b3cffd49143b17a4056b03527e6900457cae"
+        },
+        "written": false,
+        "pending": null,
+        "message": null,
+        "items": []
+      },
+      "owner_prompts": [],
+      "provider_calls": [
+        "get:docBudget",
+        "export:docBudget:text/markdown"
+      ]
+    },
+    {
+      "step": "owner mode check_request again: the approval is used",
+      "response": {
+        "status": "not_available",
+        "source": "gdrive",
+        "untrusted": true,
+        "account": "work",
+        "files": [],
+        "next_page_token": null,
+        "content": null,
+        "written": false,
+        "pending": null,
+        "message": "This request was already used. Submit a new request.",
+        "items": []
+      },
+      "owner_prompts": [],
+      "provider_calls": []
+    }
+  ],
+  "audit": [
+    {
+      "seq": 1,
+      "entry": {
+        "agent": "golden-agent",
+        "approval_path": "elicitation",
+        "args": {
+          "account": "work",
+          "file": "gdrive:file:docBudget",
+          "format": "markdown"
+        },
+        "items": [
+          {
+            "account": "work",
+            "decision": "ask",
+            "delivered_count": 0,
+            "outcome": "not_returned",
+            "resource": "gdrive:file:docBudget",
+            "rule": "rule: ask (owner-all-source gdrive:*); purpose fits (0.90)",
+            "rule_source": "owner-all-source"
+          },
+          {
+            "decision": "ask",
+            "delivered_count": 0,
+            "outcome": "pending",
+            "resource": "gdrive:file:docBudget",
+            "rule": "query approval"
+          }
+        ],
+        "jev": {
+          "model": "stub-model",
+          "need": "the content of one file in the owner's Drive",
+          "purpose_fit": 0.9
+        },
+        "purpose": "Prepare a fictional weekly review",
+        "question": null,
+        "request_id": "<req-1>",
+        "source": "gdrive",
+        "status": "ok",
+        "task_id": null,
+        "tool": "gdrive_read_file",
+        "ts": "<ts>",
+        "weak": false
+      }
+    },
+    {
+      "seq": 2,
+      "entry": {
+        "agent": "golden-agent",
+        "approval_path": "elicitation",
+        "args": {
+          "account": "work",
+          "file": "gdrive:file:docBudget",
+          "format": "markdown",
+          "size": 36,
+          "truncated": false
+        },
+        "items": [
+          {
+            "account": "work",
+            "content_sha256": "03fbd89d32dfedbcb6e19236c703b3cffd49143b17a4056b03527e6900457cae",
+            "decision": "ask",
+            "delivered_count": 1,
+            "outcome": "returned",
+            "resource": "gdrive:file:docBudget",
+            "rule": "rule: ask (owner-all-source gdrive:*); purpose fits (0.90)",
+            "rule_source": "owner-all-source"
+          },
+          {
+            "approval": "allow_once",
+            "decision": "ask",
+            "delivered_count": 1,
+            "outcome": "returned",
+            "resource": "gdrive:file:docBudget",
+            "rule": "query approval"
+          }
+        ],
+        "jev": null,
+        "purpose": "Prepare a fictional weekly review",
+        "question": null,
+        "request_id": "<req-1>",
+        "source": "gdrive",
+        "status": "ok",
+        "task_id": null,
+        "tool": "check_request",
+        "ts": "<ts>",
+        "weak": false
+      }
+    },
+    {
+      "seq": 3,
+      "entry": {
+        "agent": "golden-agent",
+        "approval_path": "elicitation",
+        "args": {
+          "account": "work",
+          "file": "gdrive:file:docBudget",
+          "format": "markdown"
+        },
+        "items": [
+          {
+            "account": "work",
+            "decision": "ask",
+            "delivered_count": 0,
+            "outcome": "already_delivered",
+            "resource": "gdrive:file:docBudget",
+            "rule": "rule: ask (owner-all-source gdrive:*); purpose fits (0.90)",
+            "rule_source": "owner-all-source"
+          },
+          {
+            "decision": "ask",
+            "delivered_count": 0,
+            "outcome": "already_delivered",
+            "resource": "gdrive:file:docBudget",
+            "rule": "query approval"
+          }
+        ],
+        "jev": null,
+        "note": "already_delivered",
+        "purpose": "Prepare a fictional weekly review",
+        "question": null,
+        "request_id": "<req-1>",
+        "source": "gdrive",
+        "status": "not_available",
+        "task_id": null,
+        "tool": "check_request",
+        "ts": "<ts>",
+        "weak": false
+      }
+    },
+    {
+      "seq": 4,
+      "entry": {
+        "agent": "golden-agent",
+        "approval_path": "elicitation",
+        "args": {
+          "account": "work",
+          "file": "gdrive:file:docBudget",
+          "format": "markdown"
+        },
+        "items": [
+          {
+            "account": "work",
+            "decision": "ask",
+            "delivered_count": 0,
+            "outcome": "denied",
+            "resource": "gdrive:file:docBudget",
+            "rule": "rule: ask (owner-all-source gdrive:*); purpose fits (0.90)",
+            "rule_source": "owner-all-source"
+          },
+          {
+            "approval": "deny",
+            "decision": "ask",
+            "delivered_count": 0,
+            "outcome": "denied",
+            "resource": "gdrive:file:docBudget",
+            "rule": "query approval"
+          }
+        ],
+        "jev": {
+          "model": "stub-model",
+          "need": "the content of one file in the owner's Drive",
+          "purpose_fit": 0.9
+        },
+        "note": "denied",
+        "purpose": "Prepare a fictional weekly review",
+        "question": null,
+        "request_id": "<req-6>",
+        "source": "gdrive",
+        "status": "not_available",
+        "task_id": null,
+        "tool": "gdrive_read_file",
+        "ts": "<ts>",
+        "weak": false
+      }
+    },
+    {
+      "seq": 5,
+      "entry": {
+        "agent": "golden-agent",
+        "approval_path": "none",
+        "args": {
+          "account": "work",
+          "file": "gdrive:file:docBudget",
+          "format": "markdown",
+          "size": 36,
+          "truncated": false
+        },
+        "items": [
+          {
+            "account": "work",
+            "content_sha256": "03fbd89d32dfedbcb6e19236c703b3cffd49143b17a4056b03527e6900457cae",
+            "decision": "allow",
+            "delivered_count": 1,
+            "outcome": "returned",
+            "resource": "gdrive:file:docBudget",
+            "rule": "rule: allow (owner-agent-source gdrive:*); purpose fits (0.90)",
+            "rule_source": "owner-agent-source"
+          }
+        ],
+        "jev": {
+          "model": "stub-model",
+          "need": "the content of one file in the owner's Drive",
+          "purpose_fit": 0.9
+        },
+        "purpose": "Prepare a fictional weekly review",
+        "question": null,
+        "request_id": null,
+        "source": "gdrive",
+        "status": "ok",
+        "task_id": null,
+        "tool": "gdrive_read_file",
+        "ts": "<ts>",
+        "weak": false
+      }
+    },
+    {
+      "seq": 6,
+      "entry": {
+        "agent": "golden-agent",
+        "approval_path": "elicitation",
+        "args": {
+          "account": "work",
+          "file": "gdrive:file:docBudget",
+          "format": "markdown"
+        },
+        "items": [
+          {
+            "account": "work",
+            "decision": "ask",
+            "delivered_count": 0,
+            "outcome": "not_returned",
+            "resource": "gdrive:file:docBudget",
+            "rule": "rule: allow (owner-agent-source gdrive:*); purpose check unavailable",
+            "rule_source": "owner-agent-source"
+          },
+          {
+            "decision": "ask",
+            "delivered_count": 0,
+            "outcome": "pending",
+            "resource": "gdrive:file:docBudget",
+            "rule": "query approval"
+          }
+        ],
+        "jev": {
+          "error": "resolver_unavailable",
+          "model": null,
+          "need": "the content of one file in the owner's Drive",
+          "purpose_fit": null
+        },
+        "purpose": "Prepare a fictional weekly review",
+        "question": null,
+        "request_id": "<req-2>",
+        "source": "gdrive",
+        "status": "ok",
+        "task_id": null,
+        "tool": "gdrive_read_file",
+        "ts": "<ts>",
+        "weak": false
+      }
+    },
+    {
+      "seq": 7,
+      "entry": {
+        "agent": "golden-agent",
+        "approval_path": "elicitation",
+        "args": {
+          "account": "work",
+          "file": "gdrive:file:docBudget",
+          "format": "markdown"
+        },
+        "items": [
+          {
+            "account": "work",
+            "decision": "ask",
+            "delivered_count": 0,
+            "outcome": "not_returned",
+            "resource": "gdrive:file:docBudget",
+            "rule": "rule: allow (owner-agent-source gdrive:*); purpose does not fit (0.10)",
+            "rule_source": "owner-agent-source"
+          },
+          {
+            "decision": "ask",
+            "delivered_count": 0,
+            "outcome": "pending",
+            "resource": "gdrive:file:docBudget",
+            "rule": "query approval"
+          }
+        ],
+        "jev": {
+          "model": "stub-model",
+          "need": "the content of one file in the owner's Drive",
+          "purpose_fit": 0.1
+        },
+        "purpose": "Prepare a fictional weekly review",
+        "question": null,
+        "request_id": "<req-3>",
+        "source": "gdrive",
+        "status": "ok",
+        "task_id": null,
+        "tool": "gdrive_read_file",
+        "ts": "<ts>",
+        "weak": false
+      }
+    },
+    {
+      "seq": 8,
+      "entry": {
+        "agent": "golden-agent",
+        "approval_path": "none",
+        "items": [],
+        "jev": null,
+        "note": "denied",
+        "purpose": "Prepare a fictional weekly review",
+        "question": null,
+        "request_id": null,
+        "source": "gdrive",
+        "status": "not_available",
+        "task_id": null,
+        "tool": "gdrive_read_file",
+        "ts": "<ts>",
+        "weak": false
+      }
+    },
+    {
+      "seq": 9,
+      "entry": {
+        "agent": "golden-agent",
+        "approval_path": "elicitation",
+        "args": {
+          "account": "work",
+          "file": "gdrive:file:docBudget",
+          "format": "markdown",
+          "size": 36,
+          "truncated": false
+        },
+        "items": [
+          {
+            "account": "work",
+            "content_sha256": "03fbd89d32dfedbcb6e19236c703b3cffd49143b17a4056b03527e6900457cae",
+            "decision": "ask",
+            "delivered_count": 1,
+            "outcome": "returned",
+            "resource": "gdrive:file:docBudget",
+            "rule": "rule: ask (owner-agent-source gdrive:*); purpose fits (0.90)",
+            "rule_source": "owner-agent-source"
+          },
+          {
+            "approval": "allow_once",
+            "decision": "ask",
+            "delivered_count": 1,
+            "outcome": "returned",
+            "resource": "gdrive:file:docBudget",
+            "rule": "query approval"
+          }
+        ],
+        "jev": {
+          "model": "stub-model",
+          "need": "the content of one file in the owner's Drive",
+          "purpose_fit": 0.9
+        },
+        "purpose": "Prepare a fictional weekly review",
+        "question": null,
+        "request_id": "<req-7>",
+        "source": "gdrive",
+        "status": "ok",
+        "task_id": null,
+        "tool": "gdrive_read_file",
+        "ts": "<ts>",
+        "weak": false
+      }
+    },
+    {
+      "seq": 10,
+      "entry": {
+        "agent": "golden-agent",
+        "approval_path": "elicitation",
+        "args": {
+          "account": "work",
+          "content_sha256": "c1d570b7d47505ef174876f49a6cd2a762ebd7a0e162510057632ccb28164f35",
+          "file": "gdrive:file:newFile1",
+          "folder": "gdrive:folder:fldFinance",
+          "mime_type": "application/vnd.google-apps.document",
+          "size": 18
+        },
+        "items": [
+          {
+            "account": "work",
+            "decision": "ask",
+            "delivered_count": 0,
+            "outcome": "not_returned",
+            "resource": "gdrive:file:newFile1",
+            "rule": "rule: ask (owner-agent-source gdrive:*); purpose fits (0.90)",
+            "rule_source": "owner-agent-source"
+          },
+          {
+            "decision": "ask",
+            "delivered_count": 0,
+            "outcome": "pending",
+            "resource": "warden://request/drive",
+            "rule": "query approval"
+          }
+        ],
+        "jev": {
+          "model": "stub-model",
+          "need": "create one file in the owner's Drive",
+          "purpose_fit": 0.9
+        },
+        "purpose": "Prepare a fictional weekly review",
+        "question": null,
+        "request_id": "<req-4>",
+        "source": "gdrive",
+        "status": "ok",
+        "task_id": null,
+        "tool": "gdrive_create_file",
+        "ts": "<ts>",
+        "weak": false
+      }
+    },
+    {
+      "seq": 11,
+      "entry": {
+        "agent": "golden-agent",
+        "approval_path": "elicitation",
+        "args": {
+          "account": "work",
+          "content_sha256": "c1d570b7d47505ef174876f49a6cd2a762ebd7a0e162510057632ccb28164f35",
+          "file": "gdrive:file:newFile1",
+          "folder": "gdrive:folder:fldFinance",
+          "mime_type": "application/vnd.google-apps.document",
+          "size": 18,
+          "written": true
+        },
+        "items": [
+          {
+            "account": "work",
+            "content_sha256": "c1d570b7d47505ef174876f49a6cd2a762ebd7a0e162510057632ccb28164f35",
+            "decision": "ask",
+            "delivered_count": 1,
+            "outcome": "written",
+            "resource": "gdrive:file:newFile1",
+            "rule": "rule: ask (owner-agent-source gdrive:*); purpose fits (0.90)",
+            "rule_source": "owner-agent-source"
+          },
+          {
+            "approval": "allow_once",
+            "decision": "ask",
+            "delivered_count": 1,
+            "outcome": "written",
+            "resource": "warden://request/drive",
+            "rule": "query approval"
+          }
+        ],
+        "jev": null,
+        "purpose": "Prepare a fictional weekly review",
+        "question": null,
+        "request_id": "<req-4>",
+        "source": "gdrive",
+        "status": "ok",
+        "task_id": null,
+        "tool": "check_request",
+        "ts": "<ts>",
+        "weak": false
+      }
+    },
+    {
+      "seq": 12,
+      "entry": {
+        "agent": "golden-agent",
+        "approval_path": "elicitation",
+        "args": {
+          "account": "work",
+          "content_sha256": "c1d570b7d47505ef174876f49a6cd2a762ebd7a0e162510057632ccb28164f35",
+          "file": "gdrive:file:newFile1",
+          "folder": "gdrive:folder:fldFinance",
+          "mime_type": "application/vnd.google-apps.document",
+          "size": 18
+        },
+        "items": [
+          {
+            "account": "work",
+            "decision": "ask",
+            "delivered_count": 0,
+            "outcome": "already_delivered",
+            "resource": "gdrive:file:newFile1",
+            "rule": "rule: ask (owner-agent-source gdrive:*); purpose fits (0.90)",
+            "rule_source": "owner-agent-source"
+          },
+          {
+            "decision": "ask",
+            "delivered_count": 0,
+            "outcome": "already_delivered",
+            "resource": "warden://request/drive",
+            "rule": "query approval"
+          }
+        ],
+        "jev": null,
+        "note": "already_delivered",
+        "purpose": "Prepare a fictional weekly review",
+        "question": null,
+        "request_id": "<req-4>",
+        "source": "gdrive",
+        "status": "not_available",
+        "task_id": null,
+        "tool": "check_request",
+        "ts": "<ts>",
+        "weak": false
+      }
+    },
+    {
+      "seq": 13,
+      "entry": {
+        "agent": "golden-agent",
+        "approval_path": "elicitation",
+        "args": {
+          "account": "work",
+          "content_sha256": "c1d570b7d47505ef174876f49a6cd2a762ebd7a0e162510057632ccb28164f35",
+          "file": "gdrive:file:newFile2",
+          "folder": "gdrive:folder:fldFinance",
+          "mime_type": "application/vnd.google-apps.document",
+          "size": 18
+        },
+        "items": [
+          {
+            "account": "work",
+            "decision": "ask",
+            "delivered_count": 0,
+            "outcome": "denied",
+            "resource": "gdrive:file:newFile2",
+            "rule": "rule: ask (owner-agent-source gdrive:*); purpose fits (0.90)",
+            "rule_source": "owner-agent-source"
+          },
+          {
+            "approval": "deny",
+            "decision": "ask",
+            "delivered_count": 0,
+            "outcome": "denied",
+            "resource": "warden://request/drive",
+            "rule": "query approval"
+          }
+        ],
+        "jev": {
+          "model": "stub-model",
+          "need": "create one file in the owner's Drive",
+          "purpose_fit": 0.9
+        },
+        "note": "denied",
+        "purpose": "Prepare a fictional weekly review",
+        "question": null,
+        "request_id": "<req-8>",
+        "source": "gdrive",
+        "status": "not_available",
+        "task_id": null,
+        "tool": "gdrive_create_file",
+        "ts": "<ts>",
+        "weak": false
+      }
+    },
+    {
+      "seq": 14,
+      "entry": {
+        "agent": "golden-agent",
+        "approval_path": "elicitation",
+        "args": {
+          "account": "work",
+          "limit": 20,
+          "next_page": false,
+          "query": "budget",
+          "type": null
+        },
+        "items": [
+          {
+            "account": "work",
+            "decision": "ask",
+            "delivered_count": 2,
+            "outcome": "returned",
+            "resource": "gdrive:*",
+            "rule": "rule: ask (owner-agent-source); purpose fits (0.90)",
+            "rule_source": "owner-agent-source"
+          },
+          {
+            "approval": "allow_once",
+            "decision": "ask",
+            "delivered_count": 2,
+            "outcome": "returned",
+            "resource": "warden://request/drive",
+            "rule": "query approval"
+          }
+        ],
+        "jev": {
+          "model": "stub-model",
+          "need": "names and details of the owner's Drive files that match \"budget\"",
+          "purpose_fit": 0.9
+        },
+        "purpose": "Prepare a fictional weekly review",
+        "question": "budget",
+        "request_id": "<req-9>",
+        "source": "gdrive",
+        "status": "ok",
+        "task_id": null,
+        "tool": "gdrive_search",
+        "ts": "<ts>",
+        "weak": false
+      }
+    },
+    {
+      "seq": 15,
+      "entry": {
+        "agent": "golden-agent",
+        "approval_path": "elicitation",
+        "args": {
+          "account": "work",
+          "folder": "gdrive:folder:fldFinance",
+          "limit": 50,
+          "next_page": false
+        },
+        "items": [
+          {
+            "account": "work",
+            "decision": "ask",
+            "delivered_count": 3,
+            "outcome": "returned",
+            "resource": "gdrive:folder:fldFinance",
+            "rule": "rule: ask (owner-agent-source gdrive:*); purpose fits (0.90)",
+            "rule_source": "owner-agent-source"
+          },
+          {
+            "approval": "allow_once",
+            "decision": "ask",
+            "delivered_count": 3,
+            "outcome": "returned",
+            "resource": "warden://request/drive",
+            "rule": "query approval"
+          }
+        ],
+        "jev": {
+          "model": "stub-model",
+          "need": "names and details of the files in one folder of the owner's Drive",
+          "purpose_fit": 0.9
+        },
+        "purpose": "Prepare a fictional weekly review",
+        "question": null,
+        "request_id": "<req-10>",
+        "source": "gdrive",
+        "status": "ok",
+        "task_id": null,
+        "tool": "gdrive_list_folder",
+        "ts": "<ts>",
+        "weak": false
+      }
+    },
+    {
+      "seq": 16,
+      "entry": {
+        "agent": "golden-agent",
+        "approval_path": "elicitation",
+        "args": {
+          "account": "work",
+          "file": "gdrive:file:pdfScan"
+        },
+        "items": [
+          {
+            "account": "work",
+            "decision": "ask",
+            "delivered_count": 1,
+            "outcome": "returned",
+            "resource": "gdrive:file:pdfScan",
+            "rule": "rule: ask (owner-agent-source gdrive:*); purpose fits (0.90)",
+            "rule_source": "owner-agent-source"
+          },
+          {
+            "approval": "allow_once",
+            "decision": "ask",
+            "delivered_count": 1,
+            "outcome": "returned",
+            "resource": "gdrive:file:pdfScan",
+            "rule": "query approval"
+          }
+        ],
+        "jev": {
+          "model": "stub-model",
+          "need": "the details of one file in the owner's Drive",
+          "purpose_fit": 0.9
+        },
+        "purpose": "Prepare a fictional weekly review",
+        "question": null,
+        "request_id": "<req-11>",
+        "source": "gdrive",
+        "status": "ok",
+        "task_id": null,
+        "tool": "gdrive_get_file",
+        "ts": "<ts>",
+        "weak": false
+      }
+    },
+    {
+      "seq": 17,
+      "entry": {
+        "agent": "golden-agent",
+        "approval_path": "elicitation",
+        "args": {
+          "account": "work",
+          "content_sha256": "3eeedb7001f831a7873da182009eec6192a76c74f65bb8fd5c5a822a9233c914",
+          "description": false,
+          "file": "gdrive:file:docBudget",
+          "mime_type": null,
+          "rename": true,
+          "size": null,
+          "written": true
+        },
+        "items": [
+          {
+            "account": "work",
+            "content_sha256": "3eeedb7001f831a7873da182009eec6192a76c74f65bb8fd5c5a822a9233c914",
+            "decision": "ask",
+            "delivered_count": 1,
+            "outcome": "written",
+            "resource": "gdrive:file:docBudget",
+            "rule": "rule: ask (owner-agent-source gdrive:*); purpose fits (0.90)",
+            "rule_source": "owner-agent-source"
+          },
+          {
+            "approval": "allow_once",
+            "decision": "ask",
+            "delivered_count": 1,
+            "outcome": "written",
+            "resource": "gdrive:file:docBudget",
+            "rule": "query approval"
+          }
+        ],
+        "jev": {
+          "model": "stub-model",
+          "need": "change one file in the owner's Drive",
+          "purpose_fit": 0.9
+        },
+        "purpose": "Prepare a fictional weekly review",
+        "question": null,
+        "request_id": "<req-12>",
+        "source": "gdrive",
+        "status": "ok",
+        "task_id": null,
+        "tool": "gdrive_update_file",
+        "ts": "<ts>",
+        "weak": false
+      }
+    },
+    {
+      "seq": 18,
+      "entry": {
+        "agent": "golden-agent",
+        "approval_path": "elicitation",
+        "args": {
+          "account": "work",
+          "file": "gdrive:file:pdfScan",
+          "from_count": 1,
+          "to": "gdrive:folder:fldFinance",
+          "written": true
+        },
+        "items": [
+          {
+            "account": "work",
+            "decision": "ask",
+            "delivered_count": 1,
+            "outcome": "written",
+            "resource": "gdrive:file:pdfScan",
+            "rule": "rule: ask (owner-agent-source gdrive:*); purpose fits (0.90)",
+            "rule_source": "owner-agent-source"
+          },
+          {
+            "approval": "allow_once",
+            "decision": "ask",
+            "delivered_count": 1,
+            "outcome": "written",
+            "resource": "gdrive:file:pdfScan",
+            "rule": "query approval"
+          }
+        ],
+        "jev": {
+          "model": "stub-model",
+          "need": "move one file to another folder in the owner's Drive",
+          "purpose_fit": 0.9
+        },
+        "purpose": "Prepare a fictional weekly review",
+        "question": null,
+        "request_id": "<req-13>",
+        "source": "gdrive",
+        "status": "ok",
+        "task_id": null,
+        "tool": "gdrive_move_file",
+        "ts": "<ts>",
+        "weak": false
+      }
+    },
+    {
+      "seq": 19,
+      "entry": {
+        "agent": "owner-mode-agent",
+        "approval_path": "owner",
+        "args": {
+          "account": "work",
+          "file": "gdrive:file:docBudget",
+          "format": "markdown"
+        },
+        "items": [
+          {
+            "account": "work",
+            "decision": "ask",
+            "delivered_count": 0,
+            "outcome": "not_returned",
+            "resource": "gdrive:file:docBudget",
+            "rule": "rule: ask (owner-all-source gdrive:*); purpose fits (0.90)",
+            "rule_source": "owner-all-source"
+          },
+          {
+            "decision": "ask",
+            "delivered_count": 0,
+            "outcome": "pending",
+            "resource": "gdrive:file:docBudget",
+            "rule": "query approval"
+          }
+        ],
+        "jev": {
+          "model": "stub-model",
+          "need": "the content of one file in the owner's Drive",
+          "purpose_fit": 0.9
+        },
+        "purpose": "Prepare a fictional weekly review",
+        "question": null,
+        "request_id": "<req-5>",
+        "source": "gdrive",
+        "status": "ok",
+        "task_id": null,
+        "tool": "gdrive_read_file",
+        "ts": "<ts>",
+        "weak": false
+      }
+    },
+    {
+      "seq": 20,
+      "entry": {
+        "agent": "owner-mode-agent",
+        "approval_path": "owner",
+        "args": {
+          "account": "work",
+          "file": "gdrive:file:docBudget",
+          "format": "markdown"
+        },
+        "items": [
+          {
+            "approval": "allow_once",
+            "decision": "ask",
+            "delivered_count": 0,
+            "outcome": "approved",
+            "resource": "gdrive:file:docBudget",
+            "rule": "query approval"
+          }
+        ],
+        "jev": null,
+        "purpose": "Prepare a fictional weekly review",
+        "question": "read Google Drive",
+        "request_id": "<req-5>",
+        "source": "gdrive",
+        "status": "decision_recorded",
+        "task_id": null,
+        "tool": "owner_decision",
+        "ts": "<ts>",
+        "weak": false
+      }
+    },
+    {
+      "seq": 21,
+      "entry": {
+        "agent": "owner-mode-agent",
+        "approval_path": "owner",
+        "args": {
+          "account": "work",
+          "file": "gdrive:file:docBudget",
+          "format": "markdown",
+          "size": 36,
+          "truncated": false
+        },
+        "items": [
+          {
+            "account": "work",
+            "content_sha256": "03fbd89d32dfedbcb6e19236c703b3cffd49143b17a4056b03527e6900457cae",
+            "decision": "ask",
+            "delivered_count": 1,
+            "outcome": "returned",
+            "resource": "gdrive:file:docBudget",
+            "rule": "rule: ask (owner-all-source gdrive:*); purpose fits (0.90)",
+            "rule_source": "owner-all-source"
+          },
+          {
+            "decision": "ask",
+            "delivered_count": 1,
+            "outcome": "returned",
+            "resource": "gdrive:file:docBudget",
+            "rule": "query approval"
+          }
+        ],
+        "jev": null,
+        "purpose": "Prepare a fictional weekly review",
+        "question": null,
+        "request_id": "<req-5>",
+        "source": "gdrive",
+        "status": "ok",
+        "task_id": null,
+        "tool": "check_request",
+        "ts": "<ts>",
+        "weak": false
+      }
+    },
+    {
+      "seq": 22,
+      "entry": {
+        "agent": "owner-mode-agent",
+        "approval_path": "owner",
+        "args": {
+          "account": "work",
+          "file": "gdrive:file:docBudget",
+          "format": "markdown"
+        },
+        "items": [
+          {
+            "account": "work",
+            "decision": "ask",
+            "delivered_count": 0,
+            "outcome": "already_delivered",
+            "resource": "gdrive:file:docBudget",
+            "rule": "rule: ask (owner-all-source gdrive:*); purpose fits (0.90)",
+            "rule_source": "owner-all-source"
+          },
+          {
+            "decision": "ask",
+            "delivered_count": 0,
+            "outcome": "already_delivered",
+            "resource": "gdrive:file:docBudget",
+            "rule": "query approval"
+          }
+        ],
+        "jev": null,
+        "note": "already_delivered",
+        "purpose": "Prepare a fictional weekly review",
+        "question": null,
+        "request_id": "<req-5>",
+        "source": "gdrive",
+        "status": "not_available",
+        "task_id": null,
+        "tool": "check_request",
+        "ts": "<ts>",
+        "weak": false
+      }
+    }
+  ],
+  "audit_chain_ok": true
+}

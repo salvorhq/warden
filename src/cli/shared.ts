@@ -1,13 +1,11 @@
 /** What every command file shares: the IO shape, the one open() helper, Tailscale lookups and config writes. */
 import { execFileSync, spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
-import { parseDocument } from "yaml";
 import { buildApp, type App } from "../app.js";
-import { loadConfig, parseConfig, type Config } from "../config.js";
+import { loadConfig, type Config } from "../config.js";
 import { openDb } from "../db.js";
 import { TAILNET_CALLBACK_PORT } from "../google/redirect.js";
 import { isTailnetIPv4 } from "../http.js";
-import { privateWrite } from "../token-files.js";
+import { localPorts } from "../ports/local.js";
 import { ResolverUnavailableError, type Resolver } from "../types.js";
 import { trustOf } from "../upstream/trust.js";
 import { paths } from "../setup/paths.js";
@@ -99,11 +97,7 @@ export function validCallbackHost(host: string): boolean {
   return /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+ts\.net$/.test(host) && host.length <= 253;
 }
 export function writeConfigValue(path: string[], value: string | boolean): void {
-  const file = paths.config();
-  const doc = parseDocument(readFileSync(file, "utf8"));
-  doc.setIn(path, value);
-  parseConfig(doc.toString());
-  privateWrite(file, doc.toString());
+  localPorts().configProvider.updateSync(null, [{ op: "set", path, value }], "cli");
 }
 
 /** The --paste sign-in of Granola and Notion: the owner pastes the callback address instead of a browser redirect. */

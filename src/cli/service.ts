@@ -97,7 +97,7 @@ async function launchd(cmd: "start" | "stop" | "restart" | "status", rest: strin
 async function serve({ io, apps }: Ctx): Promise<number> {
   loadEnv();
   const config = serveConfig(loadConfig(), tailscaleIp(), io);
-  const apiKey = process.env.OPENROUTER_API_KEY;
+  const apiKey = loadEnv().peek("OPENROUTER_API_KEY");
   if (!apiKey) throw new Error(`OPENROUTER_API_KEY is missing. Put it in ${paths.env()}`);
   const resolver = new JevResolver({
     apiKey,

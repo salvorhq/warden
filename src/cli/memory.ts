@@ -233,7 +233,7 @@ export const memory: Command = async (sub, rest, { io, openManaged }) => {
         throw new Error("Duplicate proposals are off. They send redacted memory text to OpenRouter (Jev). To turn them on, set memory.dedup.enabled: true in config.yaml.");
       }
       loadEnv();
-      const apiKey = process.env.OPENROUTER_API_KEY;
+      const apiKey = loadEnv().peek("OPENROUTER_API_KEY");
       if (!apiKey) throw new Error(`OPENROUTER_API_KEY is missing. Put it in ${paths.env()}`);
       const jev = new JevResolver({ apiKey, baseUrl: config.jev.base_url, model: config.jev.model, timeoutMs: config.jev.timeout_ms, subject: config.subject });
       const r = await dedup.propose(new JevDuplicateJudge(jev, config.jev.model), opts);

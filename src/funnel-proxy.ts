@@ -1,11 +1,11 @@
 import { createHash, timingSafeEqual } from "node:crypto";
-import { readFileSync, realpathSync, statSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
 import { createServer, request, type IncomingHttpHeaders, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
-import { join } from "node:path";
 import { pipeline } from "node:stream";
 import { pathToFileURL } from "node:url";
-import { wardenHome } from "./config.js";
+import { localPaths } from "./ports/paths.js";
+import { checkSecretFile } from "./ports/secret-files.js";
 
 interface ProxyOptions {
   port: number;
@@ -105,7 +105,7 @@ export async function startFunnelProxy(opts: ProxyOptions) {
 }
 
 function readToken(path: string): string {
-  if ((statSync(path).mode & 0o777) !== 0o600) throw new Error("Token files must use mode 0600.");
+  checkSecretFile(path, { kind: "funnel_token", onBad: "refuse", message: "Token files must use mode 0600." });
   return readFileSync(path, "utf8").trim();
 }
 
@@ -115,15 +115,16 @@ export function legacyEnabled(config: { legacyToken?: unknown }): boolean {
 }
 
 async function main(): Promise<void> {
-  const home = wardenHome();
-  const config = JSON.parse(readFileSync(join(home, "funnel.json"), "utf8")) as {
+  // The service entry: it resolves WARDEN_HOME one time, here.
+  const paths = localPaths();
+  const config = JSON.parse(readFileSync(paths.funnel.config, "utf8")) as {
     port: number; upstreamPort: number; publicOrigin: string; publicOrigins?: string[]; legacyToken?: unknown;
   };
   // with "legacyToken": false the shared token file is not needed.
   const legacyToken = legacyEnabled(config);
-  const token = legacyToken ? readToken(join(home, "funnel-token")) : undefined;
+  const token = legacyToken ? readToken(paths.funnel.token) : undefined;
   const proxy = await startFunnelProxy({
-    ...config, legacyToken, token, upstreamToken: readToken(join(home, "funnel-upstream-token")),
+    ...config, legacyToken, token, upstreamToken: readToken(paths.funnel.upstreamToken),
   });
   console.log(`Warden proxy listens on http://127.0.0.1:${proxy.port}/mcp and /warden`);
   const stop = () => { void proxy.close().then(() => process.exit(0)); };

@@ -1,12 +1,8 @@
 /** warden trust show, log, set and revoke: how each upstream handles a changed tool. */
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
-import { parseDocument } from "yaml";
-import { loadConfig, parseConfig, type Config } from "../config.js";
-import { privateWrite } from "../token-files.js";
-import { isToolChangeMode, isToolChangeTarget, recentAutoAccepts, setToolChangeMode, TRUST_KEYS, TRUSTED_UPSTREAMS, trustOf, type TrustedUpstream } from "../upstream/trust.js";
+import { loadConfig, type Config } from "../config.js";
+import { localPorts } from "../ports/local.js";
+import { isToolChangeMode, isToolChangeTarget, recentAutoAccepts, toolChangePatch, TRUST_KEYS, TRUSTED_UPSTREAMS, trustOf, type TrustedUpstream } from "../upstream/trust.js";
 import { UNKNOWN, writeConfigValue, type Command } from "./shared.js";
-import { paths } from "../setup/paths.js";
 
 /** The CLI calls the Google connector "google". config.yaml and the audit log keep the key "gmail". */
 const upstreamOf = (word: string | undefined): string | undefined => word === "google" ? "gmail" : word === "gmail" ? undefined : word;
@@ -57,10 +53,7 @@ export const trust: Command = async (sub, rest, { io, openManaged }) => {
     }
     const { app } = openManaged();
     app.trust.state();
-    const file = paths.config();
-    const next = setToolChangeMode(parseDocument(readFileSync(file, "utf8")), target, mode);
-    parseConfig(next);
-    privateWrite(file, next);
+    localPorts().configProvider.updateSync(null, toolChangePatch(target, mode), "cli");
     app.trust.state("cli");
     for (const line of trustLines(loadConfig())) io.out(line);
     io.out("Strict works at once. Auto-accept works after warden service restart.");

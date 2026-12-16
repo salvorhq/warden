@@ -1,11 +1,14 @@
 import { randomBytes } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { wardenHome } from "./config.js";
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
+import { localPaths, type Paths } from "./ports/paths.js";
+import { checkSecretFile } from "./ports/secret-files.js";
 
-export function tokenPath(id: string): string {
-  if (!/^[a-z0-9][a-z0-9_-]{0,63}$/.test(id)) throw new Error("Invalid agent ID.");
-  return join(wardenHome(), "tokens", id);
+/** The paths that the agent token files need. The default is for the process edge only (the CLI). */
+type TokenPaths = Pick<Paths, "tokenFile" | "legacyTokenFile">;
+
+export function tokenPath(id: string, paths: TokenPaths = localPaths()): string {
+  return paths.tokenFile(id);
 }
 
 export function privateWrite(path: string, content: string): void {
@@ -18,11 +21,11 @@ export function privateWrite(path: string, content: string): void {
   } finally { rmSync(temporary, { force: true }); }
 }
 
-export function savedToken(id: string): { path: string; token: string } {
-  const canonical = tokenPath(id);
-  const legacy = join(wardenHome(), `${id}-token`);
+export function savedToken(id: string, paths: TokenPaths = localPaths()): { path: string; token: string } {
+  const canonical = paths.tokenFile(id);
+  const legacy = paths.legacyTokenFile(id);
   const path = existsSync(canonical) ? canonical : !["funnel", "funnel-upstream"].includes(id) ? legacy : canonical;
   if (!existsSync(path)) throw new Error("No saved token exists for this agent. Use warden token rotate <agent-id> to save a new token.");
-  if ((statSync(path).mode & 0o777) !== 0o600) throw new Error("The token file must use mode 0600.");
+  checkSecretFile(path, { kind: "agent_token", onBad: "refuse", message: "The token file must use mode 0600." });
   return { path, token: readFileSync(path, "utf8").trim() };
 }

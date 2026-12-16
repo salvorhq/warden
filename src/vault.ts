@@ -1,3 +1,4 @@
+import { statement } from "./store/sqlite/statements.js";
 import type Database from "better-sqlite3";
 import { parse } from "yaml";
 import type { ResourceMeta, Source } from "./types.js";
@@ -22,7 +23,7 @@ export class VaultSource implements Source {
 
   /** Insert catalog entries that do not exist yet. Never touches values. */
   seed(catalog: ResourceMeta[]): number {
-    const stmt = this.db.prepare(
+    const stmt = statement(this.db,
       "INSERT OR IGNORE INTO resources (key, uri, description, sensitivity, value) VALUES (?, ?, ?, ?, NULL)",
     );
     let added = 0;
@@ -33,25 +34,25 @@ export class VaultSource implements Source {
   }
 
   list(): ResourceMeta[] {
-    return (this.db.prepare("SELECT * FROM resources WHERE value IS NOT NULL ORDER BY key").all() as Row[]).map(toMeta);
+    return (statement(this.db, "SELECT * FROM resources WHERE value IS NOT NULL ORDER BY key").all() as Row[]).map(toMeta);
   }
 
   all(): Array<ResourceMeta & { hasValue: boolean }> {
-    return (this.db.prepare("SELECT * FROM resources ORDER BY key").all() as Row[]).map((r) => ({
+    return (statement(this.db, "SELECT * FROM resources ORDER BY key").all() as Row[]).map((r) => ({
       ...toMeta(r),
       hasValue: r.value !== null,
     }));
   }
 
   getMeta(uriOrKey: string): ResourceMeta | undefined {
-    const row = this.db.prepare("SELECT * FROM resources WHERE key = ? OR uri = ?").get(uriOrKey, uriOrKey) as
+    const row = statement(this.db, "SELECT * FROM resources WHERE key = ? OR uri = ?").get(uriOrKey, uriOrKey) as
       | Row
       | undefined;
     return row ? toMeta(row) : undefined;
   }
 
   async read(uri: string): Promise<unknown | undefined> {
-    const row = this.db.prepare("SELECT value FROM resources WHERE uri = ?").get(uri) as
+    const row = statement(this.db, "SELECT value FROM resources WHERE uri = ?").get(uri) as
       | { value: string | null }
       | undefined;
     return row?.value == null ? undefined : JSON.parse(row.value);
@@ -60,12 +61,12 @@ export class VaultSource implements Source {
   set(key: string, value: unknown): void {
     const json = JSON.stringify(value);
     if (json === undefined) throw new Error("The value must be JSON data");
-    const res = this.db.prepare("UPDATE resources SET value = ? WHERE key = ?").run(json, key);
+    const res = statement(this.db, "UPDATE resources SET value = ? WHERE key = ?").run(json, key);
     if (res.changes === 0) throw new Error(`Unknown resource key: ${key}`);
   }
 
   clear(key: string): void {
-    const res = this.db.prepare("UPDATE resources SET value = NULL WHERE key = ?").run(key);
+    const res = statement(this.db, "UPDATE resources SET value = NULL WHERE key = ?").run(key);
     if (res.changes === 0) throw new Error(`Unknown resource key: ${key}`);
   }
 

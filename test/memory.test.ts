@@ -422,6 +422,7 @@ describe("memory content HMAC and key", () => {
       const old = openDb(path);
       // Make the table look like the earlier build: content_sha256 and the old trigger name.
       old.exec(`DROP TRIGGER memory_versions_forget_columns; DROP TRIGGER memory_versions_append_only_update;
+        DROP TABLE schema_version;
         ALTER TABLE memory_versions RENAME COLUMN content_hmac TO content_sha256;
         INSERT INTO memory_files (machine, path, tool, kind, root, first_seen_at, last_seen_at) VALUES ('m', 'p', 'codex', 'rules', 'codex', 't', 't');
         INSERT INTO memory_versions (file_id, version, event, content, content_sha256, size_bytes, captured_at, capture_method, audit_seq)

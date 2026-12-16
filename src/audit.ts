@@ -1,3 +1,4 @@
+import { statement } from "./store/sqlite/statements.js";
 import type Database from "better-sqlite3";
 import { createHash } from "node:crypto";
 import type { AuditArgs } from "./messages/types.js";
@@ -160,9 +161,27 @@ export interface RuleSnapshot {
   note: string | null;
 }
 
+export interface AuditRow { seq: number; hash: string; entry: AuditEntry }
+export interface AuditFilter {
+  agent?: string;
+  tool?: string;
+  status?: string;
+  source?: string;
+  requestId?: string;
+  fromTs?: string;
+  toTs?: string;
+}
+export interface AuditPageOptions { beforeSeq?: number; limit: number; filter?: AuditFilter }
+export interface AuditVerifyOptions { fromSeq?: number; batch?: number }
+export interface AuditVerification { ok: boolean; brokenAt?: number; lastVerifiedSeq: number }
+
 export interface AuditLog {
   append(entry: AuditEntry): { seq: number; hash: string };
   verify(): { ok: boolean; brokenAt?: number };
+  verify(options: AuditVerifyOptions): AuditVerification;
+  head(): { seq: number; hash: string };
+  get(seq: number): AuditRow | undefined;
+  page(options: AuditPageOptions): AuditRow[];
   tail(n: number): Array<{ seq: number; hash: string; entry: AuditEntry }>;
 }
 
@@ -194,48 +213,102 @@ export class SqliteAuditLog implements AuditLog {
 
   append(entry: AuditEntry): { seq: number; hash: string } {
     return this.db.transaction(() => {
-      const last = this.db.prepare("SELECT seq, hash FROM audit ORDER BY seq DESC LIMIT 1").get() as
+      const last = statement(this.db, "SELECT seq, hash FROM audit ORDER BY seq DESC LIMIT 1").get() as
         | { seq: number; hash: string }
         | undefined;
       const prev = last?.hash ?? GENESIS;
       const json = canonicalJson(entry);
       const hash = hashOf(prev, json);
       const seq = (last?.seq ?? 0) + 1;
-      this.db.prepare("INSERT INTO audit (seq, ts, entry, prev_hash, hash) VALUES (?, ?, ?, ?, ?)").run(seq, entry.ts, json, prev, hash);
+      statement(this.db, "INSERT INTO audit (seq, ts, entry, prev_hash, hash) VALUES (?, ?, ?, ?, ?)").run(seq, entry.ts, json, prev, hash);
       return { seq, hash };
     }).immediate();
   }
 
-  verify(): { ok: boolean; brokenAt?: number } {
-    const rows = this.db.prepare("SELECT seq, ts, entry, prev_hash, hash FROM audit ORDER BY seq").all() as Array<{
-      seq: number;
-      ts: string;
-      entry: string;
-      prev_hash: string;
-      hash: string;
-    }>;
-    let prev = GENESIS;
-    let expectedSeq = 1;
-    for (const r of rows) {
-      if (r.seq !== expectedSeq || r.prev_hash !== prev || hashOf(prev, r.entry) !== r.hash) return { ok: false, brokenAt: r.seq };
-      try {
-        if ((JSON.parse(r.entry) as AuditEntry).ts !== r.ts) return { ok: false, brokenAt: r.seq };
-      } catch {
-        return { ok: false, brokenAt: r.seq };
+  /** The empty chain has sequence zero and the genesis hash. */
+  head(): { seq: number; hash: string } {
+    return statement(this.db, "SELECT seq, hash FROM audit ORDER BY seq DESC LIMIT 1").get() as
+      { seq: number; hash: string } | undefined ?? { seq: 0, hash: GENESIS };
+  }
+
+  get(seq: number): AuditRow | undefined {
+    positiveInteger(seq, "sequence");
+    const row = statement(this.db, "SELECT seq, hash, entry FROM audit WHERE seq = ?").get(seq) as StoredAuditRow | undefined;
+    return row && decodeRow(row);
+  }
+
+  /** Newest first. Pass the last sequence as beforeSeq for the next page. Time bounds are inclusive. */
+  page({ beforeSeq, limit, filter = {} }: AuditPageOptions): AuditRow[] {
+    positiveInteger(limit, "page limit", 10_000);
+    if (beforeSeq !== undefined) positiveInteger(beforeSeq, "cursor");
+    const where: string[] = [];
+    const params: Array<string | number> = [];
+    if (beforeSeq !== undefined) { where.push("seq < ?"); params.push(beforeSeq); }
+    for (const [key, path] of [["agent", "agent"], ["tool", "tool"], ["status", "status"],
+      ["source", "source"], ["requestId", "request_id"]] as const) {
+      if (filter[key] !== undefined) {
+        where.push(`json_extract(entry, '$.${path}') = ?`);
+        params.push(filter[key]);
       }
-      prev = r.hash;
-      expectedSeq++;
     }
-    return { ok: true };
+    if (filter.fromTs !== undefined) { where.push("ts >= ?"); params.push(filter.fromTs); }
+    if (filter.toTs !== undefined) { where.push("ts <= ?"); params.push(filter.toTs); }
+    const rows = statement(this.db, `SELECT seq, hash, entry FROM audit ${where.length ? `WHERE ${where.join(" AND ")}` : ""}
+      ORDER BY seq DESC LIMIT ?`).all(...params, limit) as StoredAuditRow[];
+    return rows.map(decodeRow);
+  }
+
+  verify(): { ok: boolean; brokenAt?: number };
+  verify(options: AuditVerifyOptions): AuditVerification;
+  verify(options?: AuditVerifyOptions): { ok: boolean; brokenAt?: number } | AuditVerification {
+    const from = options?.fromSeq ?? 1;
+    const batch = options?.batch ?? 1000;
+    positiveInteger(from, "start sequence");
+    positiveInteger(batch, "verification batch", 10_000);
+    // One read snapshot keeps the head and all batches consistent across connections.
+    const result = this.db.transaction((): AuditVerification => {
+      let prev = GENESIS;
+      let lastVerifiedSeq = from - 1;
+      if (from > 1) {
+        // Suffix verification trusts the prefix. It does not authenticate an external checkpoint.
+        const anchor = statement(this.db, "SELECT hash FROM audit WHERE seq = ?").get(from - 1) as { hash: string } | undefined;
+        if (!anchor) return { ok: false, brokenAt: from - 1, lastVerifiedSeq: 0 };
+        prev = anchor.hash;
+      }
+      const head = this.head().seq;
+      while (lastVerifiedSeq < head) {
+        const rows = statement(this.db, `SELECT seq, ts, entry, prev_hash, hash FROM audit
+          WHERE seq > ? AND seq <= ? ORDER BY seq LIMIT ?`).all(lastVerifiedSeq, head, batch) as VerifyRow[];
+        for (const r of rows) {
+          const broken = (): AuditVerification => ({ ok: false, brokenAt: r.seq, lastVerifiedSeq });
+          if (r.seq !== lastVerifiedSeq + 1 || r.prev_hash !== prev || hashOf(prev, r.entry) !== r.hash) return broken();
+          try { if ((JSON.parse(r.entry) as AuditEntry).ts !== r.ts) return broken(); }
+          catch { return broken(); }
+          prev = r.hash;
+          lastVerifiedSeq = r.seq;
+        }
+      }
+      return { ok: true, lastVerifiedSeq };
+    })();
+    if (options !== undefined) return result;
+    return result.ok ? { ok: true } : { ok: false, brokenAt: result.brokenAt };
   }
 
   tail(n: number): Array<{ seq: number; hash: string; entry: AuditEntry }> {
     if (!Number.isSafeInteger(n) || n < 0) throw new Error("The audit count must be a non-negative integer");
-    const rows = this.db.prepare("SELECT seq, hash, entry FROM audit ORDER BY seq DESC LIMIT ?").all(n) as Array<{
+    const rows = statement(this.db, "SELECT seq, hash, entry FROM audit ORDER BY seq DESC LIMIT ?").all(n) as Array<{
       seq: number;
       hash: string;
       entry: string;
     }>;
     return rows.reverse().map((r) => ({ seq: r.seq, hash: r.hash, entry: JSON.parse(r.entry) as AuditEntry }));
   }
+}
+
+interface StoredAuditRow { seq: number; hash: string; entry: string }
+interface VerifyRow extends StoredAuditRow { ts: string; prev_hash: string }
+const decodeRow = (r: StoredAuditRow): AuditRow => ({ seq: r.seq, hash: r.hash, entry: JSON.parse(r.entry) as AuditEntry });
+
+function positiveInteger(value: number, name: string, max = Number.MAX_SAFE_INTEGER): void {
+  if (!Number.isSafeInteger(value) || value < 1 || value > max) throw new Error(`The audit ${name} must be an integer from 1 to ${max}`);
 }

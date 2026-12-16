@@ -39,9 +39,11 @@ describe("query approvals", () => {
     const request = app.pending.get(reply.pending!.request_id)!;
     expect(request.items).toHaveLength(1);
     expect(request.items[0]).toMatchObject({ resource: MESSAGE_QUERY_ITEM, count: null, state: "pending" });
-    expect(request.operation).toMatchObject({ version: 2, op: "search", publicArgs: { query: "house", limit: 50 },
+    expect(request.payload).toMatchObject({ connector: "whatsapp", version: 2 });
+    const stored = request.payload!.payload as QueryOperation;
+    expect(stored).toMatchObject({ version: 2, op: "search", publicArgs: { query: "house", limit: 50 },
       query: { op: "search", query: "house", chat: null, from: null, since: null, until: null, limit: 50 } });
-    expect((request.operation as QueryOperation).scope).toContain(CHATS.family);
+    expect(stored.scope).toContain(CHATS.family);
     expect(reply.pending!.items).toEqual(["WhatsApp query"]);
   });
 

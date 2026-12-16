@@ -217,7 +217,7 @@ export function createTenantContext(ports: TenantPorts, options: AppOptions = {}
   const messageSource = options.messageSource ?? new WhatsAppSource(socketTransport(paths.readerSocket));
   const messagePolicy = new MessagePolicy(rules, labels, config.thresholds.purpose_fit_min);
   const attachmentStore = new AttachmentStore(db, now, config.attachments.handle_ttl_minutes);
-  const whatsappMessages = new MessageFlow({ source: messageSource, resolver, policy: messagePolicy, pending, audit, config, now, transaction, attachments: attachmentStore });
+  const whatsappMessages = new MessageFlow({ source: messageSource, policy: messagePolicy, config, now, lifecycle, attachments: attachmentStore });
   const emailAccounts = new EmailAccountStore(db, ms);
   const googleDir = options.googleHome ?? paths.googleDir;
   // The token store keeps the system clock, as before this phase: a test clock must not change when a token counts as expired.
@@ -247,7 +247,7 @@ export function createTenantContext(ports: TenantPorts, options: AppOptions = {}
   const emailSource = new EmailSource({ accounts: emailAccounts, adapterFor, attachmentAdapterFor, ensureReady: emailEnsureReady,
     ownerAliases: () => config.email.owner_aliases, config: config.email });
   const emailPolicy = new EmailPolicy(rules, labels, config.thresholds.purpose_fit_min);
-  const emailMessages = new EmailFlow({ source: emailSource, policy: emailPolicy, resolver, pending, audit, config, now, transaction, attachments: attachmentStore });
+  const emailMessages = new EmailFlow({ source: emailSource, policy: emailPolicy, config, now, lifecycle, attachments: attachmentStore });
   const extract = { text: new ExtractSlots(), voice: new TranscribeSlots() };
   const attachments = new AttachmentService({ store: attachmentStore, audit, maxBytes: config.attachments.max_bytes, now, transaction,
     text: textLimits(config.attachments.text),
@@ -292,7 +292,7 @@ export function createTenantContext(ports: TenantPorts, options: AppOptions = {}
   const whatsappEnabled = options.whatsappEnabled ?? (() => options.messageSource !== undefined || existsSync(paths.readerSocket));
   const whatsappSetUp = options.whatsappSetUp ?? (() => whatsappEnabled() || existsSync(paths.readerBinary));
   const messages = new MessageRouter({ whatsapp: whatsappMessages, email: emailMessages,
-    whatsappEnabled, emailEnabled: () => emailSource.available(), pending });
+    whatsappEnabled, emailEnabled: () => emailSource.available() });
   const drivePolicy = new DrivePolicy(rules, config.thresholds.purpose_fit_min);
   const drive = new DriveFlow({ accounts: emailAccounts, tokens, policy: drivePolicy, config, now, lifecycle,
     apiFor: options.driveApiFor ?? ((a) => new GoogleDriveApi({ base: config.email.google.drive_api, upload: config.email.google.drive_upload, account: a.id,
@@ -357,7 +357,7 @@ export function createTenantContext(ports: TenantPorts, options: AppOptions = {}
     apiFor: options.calendarApiFor ?? ((a) => new GoogleCalendarApi({ base: config.email.google.calendar_api, account: a.id,
       bearer: () => tokens.fresh(a.id), refresh: () => tokens.invalidate(a.id) })) });
   // Calendar and Drive requests resume through the lifecycle. Their status words (such as clarify) and fields pass through unchanged.
-  const warden = new Warden({ source: vault, resolver, policy, pending, audit, config, now, transaction, messages, lifecycle });
+  const warden = new Warden({ source: vault, resolver, policy, pending, audit, config, now, transaction, lifecycle });
   const owner = new OwnerQueue(db, pending, agents, vault, policy, audit, now, messagePolicy, granolaPolicy, notionPolicy, lifecycle);
   const feedback = new FeedbackStore(db, audit, now);
   const memoryRecall = new MemoryRecall(db, audit, config.memory.recall, now);

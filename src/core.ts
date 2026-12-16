@@ -4,7 +4,6 @@ import type { Config } from "./config.js";
 import { FinalizationQueues } from "./finalization.js";
 import type { CalendarResponse } from "./calendar/flow.js";
 import type { DriveResponse } from "./drive/flow.js";
-import type { ResumeResponse } from "./messages/router.js";
 import type { MessageResponse } from "./messages/types.js";
 import type { PendingRequest, PendingStore } from "./pending.js";
 import { classify } from "./resolver/classify.js";
@@ -27,11 +26,6 @@ interface Dependencies {
   now?: () => Date;
   /** The caller must use the same database connection as all stores and the audit log. */
   transaction: <T>(work: () => T) => T;
-  /** The message router. It routes every connector request (shared connector prep), so core.ts knows no connector. */
-  messages?: {
-    owns(request: PendingRequest): boolean;
-    resume(ctx: CallContext, requestId: string, answer?: "allow_once" | "deny"): Promise<ResumeResponse>;
-  };
   /** The shared lifecycle. A request that one of its connectors can read resumes there. */
   lifecycle?: {
     resolve(request: PendingRequest): unknown;
@@ -90,9 +84,8 @@ export class Warden {
     if (!textWithin(requestId, 100)) return null;
     const request = this.deps.pending.get(requestId);
     if (!request) return null;
-    if (this.deps.lifecycle?.resolve(request)) return { ...(await this.deps.lifecycle.resume(ctx, requestId, answer) as CheckResponse), items: [] };
-    if (!this.deps.messages || !this.deps.messages.owns(request)) return null;
-    return { ...(await this.deps.messages.resume(ctx, requestId, answer)), items: [] };
+    if (!this.deps.lifecycle?.resolve(request)) return null;
+    return { ...(await this.deps.lifecycle.resume(ctx, requestId, answer) as CheckResponse), items: [] };
   }
 
   private frame(ctx: CallContext, tool: ToolName, question: string | null, purpose: string | null, taskId: string | null): Frame {

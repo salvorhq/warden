@@ -1,6 +1,6 @@
 import Database from "better-sqlite3";
 import { describe, expect, it, vi } from "vitest";
-import { isQueryOperation } from "../src/messages/types.js";
+import { isQueryOperation, type QueryOperation } from "../src/messages/types.js";
 import { buildWhatsAppFixture, CHATS } from "./fixtures/whatsapp.js";
 import { FakeApprover, makeApp } from "./helpers.js";
 import { startTestReader } from "./helpers/reader.js";
@@ -93,7 +93,8 @@ describe("independent privacy boundary review", () => {
       }
       responses.push(normalizeRequestIds(reply));
       const stored = app.pending.get(reply.pending!.request_id)!;
-      expect(stored.operation && isQueryOperation(stored.operation)).toBe(true);
+      expect(stored.payload?.connector).toBe("whatsapp");
+      expect(isQueryOperation(stored.payload!.payload as QueryOperation)).toBe(true);
       const result = await app.warden.approveRequest(ctx, stored.id, "allow_once");
       expect(result.pending).toBeNull();
       expect(app.pending.get(stored.id)!.items[0]!.state).toBe("delivered");

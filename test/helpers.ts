@@ -2,7 +2,10 @@ import { appendFileSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type Database from "better-sqlite3";
 import { afterEach } from "vitest";
+import { AgentStore } from "../src/agents.js";
 import { buildApp, type App, type AppOptions } from "../src/app.js";
+import { Lifecycle, type LifecycleDeps } from "../src/application/lifecycle.js";
+import { WriteExecutionStore } from "../src/executions.js";
 import { buildCatalog } from "../src/catalog.js";
 import { parseConfig, type Config } from "../src/config.js";
 import { openDb } from "../src/db.js";
@@ -57,6 +60,15 @@ export function testConfig(extra = ""): Config {
 export function enableMemoryInConfig(): void {
   const path = join(process.env.WARDEN_HOME!, "config.yaml");
   if (!/^memory:/m.test(readFileSync(path, "utf8"))) appendFileSync(path, "\nmemory:\n  enabled: true\n");
+}
+
+/** A lifecycle for a test that builds one flow by hand. It uses the stores of the test and makes the ones that are absent. */
+export function lifecycleFor(db: Database.Database, deps: Pick<LifecycleDeps, "pending" | "audit" | "resolver"> & Partial<LifecycleDeps>): Lifecycle {
+  const now = deps.now ?? (() => new Date());
+  return new Lifecycle({
+    executions: new WriteExecutionStore(db, now, deps.audit), agents: new AgentStore(db), approvalTtlHours: 24, now,
+    transaction: <T>(work: () => T): T => db.transaction(work).immediate(), ...deps,
+  });
 }
 
 export class StubResolver implements Resolver {

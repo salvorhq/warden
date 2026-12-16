@@ -24,8 +24,7 @@ function fakeFlows() {
 describe("MessageRouter", () => {
   it("prompts at most once in a mixed request and returns both pending requests", async () => {
     const f = fakeFlows();
-    const router = new MessageRouter({ whatsapp: f.whatsapp as never, email: f.email as never, emailEnabled: () => true, whatsappEnabled: () => true,
-      pending: { get: () => undefined } as never });
+    const router = new MessageRouter({ whatsapp: f.whatsapp as never, email: f.email as never, emailEnabled: () => true, whatsappEnabled: () => true });
     const approver = new FakeApprover("elicitation");
     const r = await router.search({ agent: { id: "a" } as never, approver }, { query: "x", purpose: "p" });
     expect(f.calls).toEqual(["whatsapp", "email"]);
@@ -35,8 +34,7 @@ describe("MessageRouter", () => {
 
   it("picks the source from the arguments", async () => {
     const f = fakeFlows();
-    const router = new MessageRouter({ whatsapp: f.whatsapp as never, email: f.email as never, emailEnabled: () => true, whatsappEnabled: () => true,
-      pending: { get: () => undefined } as never });
+    const router = new MessageRouter({ whatsapp: f.whatsapp as never, email: f.email as never, emailEnabled: () => true, whatsappEnabled: () => true });
     await router.search({ agent: { id: "a" } as never, approver: new FakeApprover("none") }, { query: "x", chat: "marta@lawfirm.example", purpose: "p" });
     await router.search({ agent: { id: "a" } as never, approver: new FakeApprover("none") }, { query: "x", source: "whatsapp", purpose: "p" });
     expect(f.calls).toEqual(["email", "whatsapp"]);
@@ -45,8 +43,7 @@ describe("MessageRouter", () => {
   it("uses one source when email has no account", async () => {
     const f = fakeFlows();
     const available = vi.fn(() => { throw new Error("Must not read private source metadata"); });
-    const router = new MessageRouter({ whatsapp: f.whatsapp as never, email: f.email as never, emailEnabled: () => false, whatsappEnabled: available,
-      pending: { get: () => undefined } as never });
+    const router = new MessageRouter({ whatsapp: f.whatsapp as never, email: f.email as never, emailEnabled: () => false, whatsappEnabled: available });
     const r = await router.search({ agent: { id: "a" } as never, approver: new FakeApprover("none") }, { query: "x", purpose: "p" });
     expect(r.source).toBe("whatsapp");
     expect(available).not.toHaveBeenCalled();
@@ -55,7 +52,7 @@ describe("MessageRouter", () => {
   it("uses email alone when WhatsApp is unavailable", async () => {
     const f = fakeFlows();
     const router = new MessageRouter({ whatsapp: f.whatsapp as never, email: f.email as never,
-      emailEnabled: () => true, whatsappEnabled: async () => false, pending: { get: () => undefined } as never });
+      emailEnabled: () => true, whatsappEnabled: async () => false });
     const result = await router.search({ agent: { id: "a" } as never, approver: new FakeApprover("none") }, { query: "x", purpose: "p" });
     expect(f.calls).toEqual(["email"]);
     expect(result.source).toBe("email");

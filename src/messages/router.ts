@@ -1,15 +1,12 @@
-import type { CalendarResponse } from "../calendar/flow.js";
-import type { CallContext } from "../core.js";
-import type { DriveResponse } from "../drive/flow.js";
-import type { PendingRequest, PendingStore } from "../pending.js";
+import type { CallContext } from "../application/context.js";
 import type { ApprovalPrompt, ApprovalResult, Approver } from "../types.js";
 import type { EmailDigestInput, EmailFlow, EmailReadInput, EmailSearchInput } from "./email/flow.js";
 import type { DigestInput, MessageFlow, ReadInput, SearchInput } from "./flow.js";
-import { isEmailOperation, type Category, type MessageResponse, type SourceName } from "./types.js";
+import type { Category, MessageResponse, SourceName } from "./types.js";
 
 type Extra = { source?: SourceName; account?: string; categories?: Category[] };
 type Flow<S, R, D> = { search(ctx: CallContext, i: S): Promise<MessageResponse>; read(ctx: CallContext, i: R): Promise<MessageResponse>;
-  digest(ctx: CallContext, i: D): Promise<MessageResponse>; resume(ctx: CallContext, id: string, a?: "allow_once" | "deny"): Promise<MessageResponse> };
+  digest(ctx: CallContext, i: D): Promise<MessageResponse> };
 
 /** Client tool calls have a time limit, so one call shows at most one inline prompt. */
 class PromptOnce implements Approver {
@@ -41,25 +38,6 @@ export function mergeResponses(parts: MessageResponse[]): MessageResponse {
     pending: pendings[0] ?? null, ...(pendings.length > 1 ? { more_pending: pendings.slice(1) } : {}), message };
 }
 
-/** What a resume route returns: the check_request shape, or a Calendar or Drive result whose status words and fields pass through unchanged. */
-export type ResumeResponse = MessageResponse | CalendarResponse | DriveResponse;
-
-/**
- * Shared connector prep: one connector's part of check_request and approve_request.
- * `owns` looks at the stored request. `resume` runs the connector's own resume and returns the check_request shape.
- */
-export interface ResumeRoute {
-  /** A short name, such as "granola". One route for each name. */
-  id: string;
-  owns(request: PendingRequest): boolean;
-  resume(ctx: CallContext, requestId: string, answer?: "allow_once" | "deny"): Promise<ResumeResponse>;
-}
-
-/** A connector result in the check_request shape: the status words stay "ok" or "not_available", and the connector's fields ride along. */
-export function asResumeResponse(r: { status: string }): MessageResponse {
-  return { ...r, status: r.status === "ok" ? "ok" : "not_available", chats: [] } as unknown as MessageResponse;
-}
-
 /** the message tools serve several sources. Each source keeps its own approval. */
 export class MessageRouter {
   constructor(private readonly d: {
@@ -67,25 +45,7 @@ export class MessageRouter {
     email: Flow<EmailSearchInput, EmailReadInput, EmailDigestInput> | EmailFlow;
     whatsappEnabled: () => boolean | Promise<boolean>;
     emailEnabled: () => boolean;
-    pending: Pick<PendingStore, "get">;
   }) {}
-
-  /**
-   * Shared connector prep: resume routing lives here, in one place. Each connector registers one route (app.ts).
-   * Routes run in registration order, before the email and WhatsApp flows.
-   */
-  private readonly routes: ResumeRoute[] = [];
-
-  register(route: ResumeRoute): this {
-    if (this.routes.some((r) => r.id === route.id)) throw new Error(`A resume route for ${route.id} exists already.`);
-    this.routes.push(route);
-    return this;
-  }
-
-  /** True when a connector route or a message flow resumes this request. Other requests are vault requests (core.ts). */
-  owns(request: PendingRequest): boolean {
-    return request.operation !== null || this.routes.some((r) => r.owns(request));
-  }
 
   private async sources(extra: Extra, selector?: string): Promise<SourceName[]> {
     if (extra.source) return [extra.source];
@@ -118,12 +78,5 @@ export class MessageRouter {
   async digest(ctx: CallContext, input: DigestInput & Extra): Promise<MessageResponse> {
     return this.run(ctx, await this.sources(input), (c, s) =>
       s === "email" ? this.d.email.digest(c, input as EmailDigestInput) : this.d.whatsapp.digest(c, strip(input) as DigestInput));
-  }
-  async resume(ctx: CallContext, requestId: string, answer?: "allow_once" | "deny"): Promise<ResumeResponse> {
-    const request = this.d.pending.get(requestId);
-    const route = request && this.routes.find((r) => r.owns(request));
-    if (route) return route.resume(ctx, requestId, answer);
-    const op = request?.operation;
-    return op && isEmailOperation(op) ? this.d.email.resume(ctx, requestId, answer) : this.d.whatsapp.resume(ctx, requestId, answer);
   }
 }

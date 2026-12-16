@@ -28,13 +28,15 @@ export function wholeRequestReview(input: {
   /** For the refusal of `--resource`, such as "Google Calendar request". */
   what: string;
   question: string; source: string; args: AuditArgs;
+  /** The answer for each pending item, when the current rules can change it. The default records the owner's answer as given. */
+  answers?: (selected: PendingItemRow[]) => Record<string, ItemAnswer>;
 }): OwnerReview {
   const { request, answer, resource, item } = input;
   if (resource && resource !== item) throw new Error(`Answer the whole ${input.what}. Omit --resource.`);
   const selected = request.items.filter((i) => i.state === "pending");
   return {
     selected,
-    answers: () => Object.fromEntries(selected.map((i) => [i.resource, answer])),
+    answers: () => input.answers?.(selected) ?? Object.fromEntries(selected.map((i) => [i.resource, answer])),
     record: (changed, answers) => {
       const allDenied = changed.every((uri) => answers[uri] === "deny");
       return {

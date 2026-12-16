@@ -118,7 +118,7 @@ describe("Salvor dashboard", () => {
       expect(navs, path).toHaveLength(2);
       for (const nav of navs) {
         expect(nav).toMatch(/<ul class="nav-list"><li><a href="\/"[^>]*>Overview<\/a><\/li><\/ul>/);
-        expect(nav).toMatch(/Warden<\/p><ul class="nav-list"><li><a href="\/audit"[^>]*>Activity<\/a><\/li><li><a href="\/connections"[^>]*>Connections<\/a><\/li><li><a href="\/rules"[^>]*>Rules<\/a><\/li><\/ul>/);
+        expect(nav).toMatch(/Warden<\/p><ul class="nav-list"><li><a href="\/audit"[^>]*>Activity<\/a><\/li><li><a href="\/approvals"[^>]*>Approvals<\/a><\/li><li><a href="\/connections"[^>]*>Connections<\/a><\/li><li><a href="\/rules"[^>]*>Rules<\/a><\/li><\/ul>/);
         expect(nav).toMatch(/GAIA<\/p><ul class="nav-list"><li><a href="\/memory"[^>]*>Memory<\/a><\/li><\/ul>/);
         // Exactly one current item: the page itself.
         expect(nav.match(/aria-current="page"/g), path).toHaveLength(1);

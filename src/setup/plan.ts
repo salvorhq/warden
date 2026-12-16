@@ -79,6 +79,14 @@ export function parseSkip(values: readonly string[]): Set<StepId> {
   return out;
 }
 
+/** The old --skip numbers (1 to 6) keep their old meaning. Return a deprecation note when a --skip value uses one. */
+export function skipNumberNote(values: readonly string[]): string | undefined {
+  const numbers = values.flatMap((v) => v.split(",")).map((v) => v.trim()).filter((v) => /^\d+$/.test(v));
+  if (!numbers.length) return undefined;
+  const meaning = numbers.map((n) => `${n} means ${STEPS[Number(n) - 1]?.id ?? "?"}`);
+  return `Note: --skip with a number is deprecated. The numbers keep their old meaning (${meaning.join(", ")}). Use the step names instead: ${STEPS.map((s) => s.id).join(", ")}.`;
+}
+
 /** A yes or no answer. An empty answer takes the default. Anything else unknown gives null. */
 export function parseYesNo(answer: string, fallback: boolean): boolean | null {
   const a = answer.trim().toLowerCase();

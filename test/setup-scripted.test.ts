@@ -1,0 +1,50 @@
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { skipNumberNote } from "../src/setup/plan.js";
+
+// The scripted setup (scripts/setup.mjs) in a temp data folder. --no-service keeps launchd and systemd untouched.
+const SHELL_KEY = "sk-or-v1-not-real-0000-wxyz";
+let home: string;
+beforeEach(() => { home = mkdtempSync(join(tmpdir(), "warden-scripted-")); });
+afterEach(() => { rmSync(home, { recursive: true, force: true }); });
+
+function run(args: string[], env: Record<string, string> = {}) {
+  const base: NodeJS.ProcessEnv = { ...process.env, WARDEN_HOME: home, WARDEN_SERVICE_PREFIX: "test.warden-scripted" };
+  delete base.OPENROUTER_API_KEY;
+  const r = spawnSync(process.execPath, ["scripts/setup.mjs", "--no-interactive", "--no-service", "--no-install", "--name", "Ann Example", "--no-tailscale", ...args], {
+    cwd: process.cwd(), env: { ...base, ...env }, encoding: "utf8", input: "",
+  });
+  return { status: r.status, out: r.stdout + r.stderr };
+}
+const envFile = () => existsSync(join(home, ".env")) ? readFileSync(join(home, ".env"), "utf8") : "";
+
+describe("scripted setup and a shell OPENROUTER_API_KEY", () => {
+  it("does not save a shell key without --api-key-from-env, and says so", () => {
+    const r = run([], { OPENROUTER_API_KEY: SHELL_KEY });
+    expect(envFile()).not.toContain("OPENROUTER_API_KEY");
+    expect(r.out).toContain("Your shell has an OpenRouter API key (****wxyz). It was not saved.");
+    expect(r.out).toContain("--api-key-from-env");
+    expect(r.out).not.toContain(SHELL_KEY);
+  });
+  it("saves a shell key with --api-key-from-env and says so, masked", () => {
+    const r = run(["--api-key-from-env"], { OPENROUTER_API_KEY: SHELL_KEY });
+    expect(envFile()).toContain(`OPENROUTER_API_KEY=${JSON.stringify(SHELL_KEY)}`);
+    expect(r.out).toContain("Saved OPENROUTER_API_KEY from the shell (****wxyz).");
+    expect(r.out).not.toContain(SHELL_KEY);
+  });
+  it("saves a shell key with --use-shell-key too", () => {
+    run(["--use-shell-key"], { OPENROUTER_API_KEY: SHELL_KEY });
+    expect(envFile()).toContain("OPENROUTER_API_KEY=");
+  });
+});
+
+describe("--skip numbers", () => {
+  it("gives a deprecation note for numbers only", () => {
+    expect(skipNumberNote(["services"])).toBeUndefined();
+    expect(skipNumberNote(["3,agent"])).toContain("3 means services");
+    expect(skipNumberNote(["3"])).toContain("deprecated");
+  });
+});

@@ -19,7 +19,7 @@ const { values } = parseArgs({ options: {
   "bin-dir": { type: "string" }, "client-rules": { type: "boolean" }, port: { type: "string" },
   interactive: { type: "boolean" }, "no-interactive": { type: "boolean" }, skip: { type: "string", multiple: true },
   defaults: { type: "boolean" },
-  "use-shell-key": { type: "boolean" }, connect: { type: "string", multiple: true }, "google-address": { type: "string" },
+  "use-shell-key": { type: "boolean" }, "api-key-from-env": { type: "boolean" }, connect: { type: "string", multiple: true }, "google-address": { type: "string" },
   linger: { type: "boolean" }, "no-linger": { type: "boolean" }, dashboard: { type: "boolean" }, "no-dashboard": { type: "boolean" },
   "after-install": { type: "boolean" },
 } });
@@ -120,6 +120,7 @@ Flags for the questions that setup no longer asks:
   --name NAME          Owner name for a new config (default: the full name of your account)
   --api-key-file FILE  Read the OpenRouter API key from FILE
   --use-shell-key      Save OPENROUTER_API_KEY from the shell without the question
+  --api-key-from-env   The same as --use-shell-key
   --agent ID           First agent (default claude-code)
   --connect LIST       Connect these sources at the end, without the question: google, granola, notion,
                        whatsapp (macOS). Separate them with commas. Repeat for more.
@@ -156,11 +157,13 @@ The services bind 127.0.0.1, and the Tailscale address when Tailscale runs. Setu
     return;
   }
   if (Number(process.versions.node.split(".")[0]) < 24) throw new Error("Use Node.js 24 or later.");
-  const { setupMode, parseSkip, resolveHomeInput, judgeHome } = await importBuilt("../dist/setup/plan.js");
+  const { setupMode, parseSkip, skipNumberNote, resolveHomeInput, judgeHome } = await importBuilt("../dist/setup/plan.js");
   ({ paths } = await importBuilt("../dist/setup/paths.js"));
   home = values.home === undefined ? paths.home() : resolveHomeInput(values.home, { cwd: process.cwd(), userHome: homedir(), fallback: paths.home() });
   if (setupMode({ flags: values, stdinTty: Boolean(process.stdin.isTTY), stdoutTty: Boolean(process.stdout.isTTY) }) === "interactive") {
     const skip = parseSkip(values.skip ?? []);
+    const skipNote = skipNumberNote(values.skip ?? []);
+    if (skipNote) console.error(skipNote);
     build();
     process.env.WARDEN_HOME = home;
     const { runInteractiveSetup } = await import("../dist/setup/interactive.js");
@@ -168,7 +171,7 @@ The services bind 127.0.0.1, and the Tailscale address when Tailscale runs. Setu
     process.exitCode = await runInteractiveSetup({ repo, home, homeFromFlag: values.home !== undefined, packaged, skip, defaults: Boolean(values.defaults),
       ...(!packaged || values["bin-dir"] ? { installCommand } : {}),
       name: values.name, aliases: values.alias, noTailscale: values["no-tailscale"], agent: values.agent, apiKeyFile: values["api-key-file"] && resolve(values["api-key-file"]), port: values.port,
-      useShellKey: Boolean(values["use-shell-key"]), googleAddress: values["google-address"], afterInstall: Boolean(values["after-install"]),
+      useShellKey: Boolean(values["use-shell-key"] || values["api-key-from-env"]), googleAddress: values["google-address"], afterInstall: Boolean(values["after-install"]),
       ...(values.connect ? { connect: values.connect.flatMap(v => v.split(",")).map(v => v.trim()).filter(Boolean) } : {}),
       ...(values.linger || values["no-linger"] ? { linger: Boolean(values.linger) && !values["no-linger"] } : {}),
       ...(values.dashboard || values["no-dashboard"] ? { dashboard: Boolean(values.dashboard) && !values["no-dashboard"] } : {}),
@@ -196,21 +199,38 @@ The services bind 127.0.0.1, and the Tailscale address when Tailscale runs. Setu
     // a new config runs the dashboard as a service, as in the interactive setup. --no-dashboard keeps it off.
     initHome({ name, aliases: values.alias, noTailscale: values["no-tailscale"], port: values.port, webService: !values["no-dashboard"] }, { out: console.log, err: console.error });
   }
-  // loadEnv does not write process.env. The key comes from the environment of this process, or from .env.
-  const savedKey = loadEnv(home).peek("OPENROUTER_API_KEY");
-  if (!savedKey) {
-    const key = values["api-key-file"] ? readFileSync(resolve(values["api-key-file"]), "utf8").trim() : await prompt("OpenRouter API key (hidden): ", true);
+  const shellKey = process.env.OPENROUTER_API_KEY?.trim();
+  const saveKey = (key) => {
+    const existing = existsSync(paths.env(home)) ? readFileSync(paths.env(home), "utf8") : "";
+    const rest = existing.split("\n").filter(line => !/^\s*(export\s+)?OPENROUTER_API_KEY\s*=/.test(line)).join("\n");
+    privateWrite(paths.env(home), rest + `\nOPENROUTER_API_KEY=${JSON.stringify(key)}\n`);
+  };
+  const existingEnv = existsSync(paths.env(home)) ? readFileSync(paths.env(home), "utf8") : "";
+  const savedKey = Boolean(parseEnv(existingEnv).OPENROUTER_API_KEY);
+  // A shell OPENROUTER_API_KEY is never saved silently. The scripted setup needs --api-key-from-env (or --use-shell-key).
+  const fromEnv = Boolean(values["use-shell-key"] || values["api-key-from-env"]);
+  if (values["api-key-file"]) {
+    const key = readFileSync(resolve(values["api-key-file"]), "utf8").trim();
     if (!key || /[\r\n]/.test(key)) throw new Error("The API key must be one non-empty line.");
-    const existing = existsSync(paths.env(home)) ? readFileSync(paths.env(home), "utf8") : "";
-    privateWrite(paths.env(home), existing + `\nOPENROUTER_API_KEY=${JSON.stringify(key)}\n`);
+    saveKey(key);
+    console.log("Saved the OpenRouter API key from the file.");
+  } else if (savedKey) {
+    console.log("The OpenRouter API key is already saved.");
+  } else if (shellKey && fromEnv) {
+    if (/[\r\n]/.test(shellKey)) throw new Error("The API key must be one non-empty line.");
+    saveKey(shellKey);
+    const { maskKey } = await importBuilt("../dist/setup/plan.js");
+    console.log(`Saved OPENROUTER_API_KEY from the shell (${maskKey(shellKey)}).`);
+  } else if (shellKey) {
+    const { maskKey } = await importBuilt("../dist/setup/plan.js");
+    console.log(`Your shell has an OpenRouter API key (${maskKey(shellKey)}). It was not saved. To save it, run setup again with --api-key-from-env, or give --api-key-file FILE.`);
   } else {
-    const existing = existsSync(paths.env(home)) ? readFileSync(paths.env(home), "utf8") : "";
-    if (!parseEnv(existing).OPENROUTER_API_KEY) {
-      const rest = existing.split("\n").filter(line => !/^\s*(export\s+)?OPENROUTER_API_KEY\s*=/.test(line)).join("\n");
-      privateWrite(paths.env(home), rest + `\nOPENROUTER_API_KEY=${JSON.stringify(savedKey)}\n`);
-    }
+    const key = await prompt("OpenRouter API key (hidden): ", true);
+    if (!key || /[\r\n]/.test(key)) throw new Error("The API key must be one non-empty line.");
+    saveKey(key);
+    console.log("Saved the OpenRouter API key.");
   }
-  chmodSync(paths.env(home), 0o600);
+  if (existsSync(paths.env(home))) chmodSync(paths.env(home), 0o600);
   // an npm install puts warden in the npm bin folder. Write the command file only when asked.
   if (!packaged || values["bin-dir"] || values["replace-command"]) installCommand();
   if (values["client-rules"]) installClientRules();

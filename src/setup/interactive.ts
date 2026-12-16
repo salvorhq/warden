@@ -337,17 +337,19 @@ async function setupFlow(opts: InteractiveOptions, answers: Answers, out: (line:
       const extra: string[] = [];
       let changed = false;
       let waiting = false;
+      let serverInstalled = false;
       let stepFailed = false;
       for (const { name: kind, spec } of plannedServices(opts, os, config)) {
         const own = owner(spec.label);
         const action: ServiceAction = serviceAction({ owner: own, running: own === "ours" && running(spec.label), needsKey: kind === "server", hasKey });
         if (kind === "server" && !hasKey && action !== "refuse") waiting = true;
         if (action === "refuse") { extra.push(`${spec.label} belongs to another Warden install. Not changed. Set WARDEN_SERVICE_PREFIX for a second install.`); stepFailed = true; continue; }
-        if (action === "none") { if (kind === "web") webRunning = true; servicesInstalled = true; continue; }
+        if (action === "none") { if (kind === "web") webRunning = true; servicesInstalled = true; if (kind === "server") serverInstalled = true; continue; }
         try {
           const start = action === "install-and-start";
           if (os.kind === "macos") await installLaunchdService(spec, { start, quiet: true }); else installSystemdService(spec, { start, quiet: true });
           changed = servicesInstalled = true;
+          if (kind === "server") serverInstalled = true;
           if (kind === "web" && start) webRunning = true;
           if (kind === "whatsapp") extra.push(`Give Full Disk Access to ${paths.reader()}, then run warden whatsapp check.`);
         } catch (error) { extra.push((error as Error).message); stepFailed = true; }
@@ -360,7 +362,11 @@ async function setupFlow(opts: InteractiveOptions, answers: Answers, out: (line:
         webRunning = os.kind === "macos" ? launchdRunning(web.spec.label) : systemdActive(web.spec.label);
         if (!webRunning) extra.push(`The dashboard did not start. See the log in ${tilde(paths.logs(opts.home))}.`);
       }
-      if (waiting) {
+      if (stepFailed) {
+        // One clear failure line and the fix. The errors above say what failed.
+        extra.push(`The background service was not fully installed. Fix the problem above, then run "warden setup" again. See the logs in ${tilde(paths.logs(opts.home))}.`);
+      }
+      if (waiting && serverInstalled) {
         extra.push(os.kind === "linux"
           ? `The server waits for the API key. Add the key, then run "systemctl --user enable --now ${serverLabel}.service".`
           : 'The server waits for the API key. Add the key, then run "warden service start".');
@@ -447,7 +453,7 @@ async function setupFlow(opts: InteractiveOptions, answers: Answers, out: (line:
     more(`copy it with: warden token show ${agentId}`);
   }
   if (final) {
-    const [url] = dashboardUrls(final);
+    const [url, ...tailnet] = dashboardUrls(final);
     if (final.web.service && webRunning) row("Dashboard", `${url} (running)`);
     else if (final.web.service && servicesInstalled) row("Dashboard", `${url} (installed, not running)`);
     else row("Dashboard", url!);
@@ -456,6 +462,7 @@ async function setupFlow(opts: InteractiveOptions, answers: Answers, out: (line:
       more("run it as a service: warden setup --dashboard");
     } else if (!webRunning && servicesInstalled) more("check it with: warden doctor");
     else if (!webRunning) more("start it with: warden setup");
+    for (const other of tailnet) more(`also on your tailnet: ${other}`);
     more("sign in with:  warden token show web");
   }
   for (const line of profile) out(`  Add this to your shell profile: ${line}`);

@@ -40,7 +40,7 @@ Before step 3, setup asks only what it needs, in one group:
 
 - `Your name (the person Warden protects) [Ann Example]:` The default is the full name of your account (`id -F` on macOS, the gecos field of the passwd entry on Linux). With no full name, the default is your user name.
 - `OpenRouter API key (hidden, press Enter to add it later):`
-- When `OPENROUTER_API_KEY` is set in your shell, setup shows it masked (only the last 4 characters, such as `****abcd`) and asks `Use the key from your shell? [Y/n]`. It never saves the key without a yes.
+- When `OPENROUTER_API_KEY` is set in your shell, setup shows it masked (only the last 4 characters, such as `****abcd`) and asks `Use the key from your shell? [Y/n]`. It never saves the key without a yes. The scripted setup never saves it silently either: it saves the key from the shell only with `--api-key-from-env` (or `--use-shell-key`), and it prints what it did with the key.
 - On Linux: `Keep Warden running after you log out? [Y/n]` (see Linux below).
 
 At the end, setup asks `Connect sources now? [y/N]`. After a yes, it shows a numbered list (Google, Granola, Notion, and WhatsApp on macOS) and you type the numbers.
@@ -138,12 +138,13 @@ Each question that setup no longer asks has a flag:
 | `--name NAME` | The owner name for a new config. |
 | `--api-key-file FILE` | Read the OpenRouter key from this file. |
 | `--use-shell-key` | Save `OPENROUTER_API_KEY` from the shell without the question. |
+| `--api-key-from-env` | The same as `--use-shell-key`. The scripted setup needs it to save a key from the shell. |
 | `--agent ID` | The first agent (default `claude-code`). |
 | `--connect LIST` | Connect these sources without the question: `google`, `granola`, `notion`, `whatsapp` (macOS). Use commas, or repeat the flag. |
 | `--google-address ADDRESS` | The Google address for `--connect google`. |
 | `--linger`, `--no-linger` | Linux: keep Warden running after you log out, or not. |
 | `--dashboard`, `--no-dashboard` | Run the dashboard as a service, or not (see above). |
-| `--skip STEP` | Skip a part: `home`, `services`, `agent`, `connect` or `dashboard`. Repeat it, or give a list with commas. |
+| `--skip STEP` | Skip a part: `node`, `home`, `services`, `agent`, `connect` or `dashboard`. Repeat it, or give a list with commas. The old numbers 1 to 6 still work and keep their old meaning (1 `node`, 2 `home`, 3 `services`, 4 `connect`, 5 `agent`, 6 `dashboard`). They are deprecated, and setup prints a note when you use one. Prefer the names. |
 | `--defaults` | Take the default answer for each question. Read nothing. A key from the shell is saved only with `--use-shell-key`. |
 | `--interactive` | Start the interactive setup, also without a terminal. |
 | `--no-interactive` | Use the scripted setup. |
@@ -156,6 +157,8 @@ Without a terminal, answers can come on standard input, one line for each questi
 ### Scripted setup
 
 Each option that setup had before (`--name`, `--no-prompt`, `--no-service`, `--funnel-port` and the others) still selects the scripted setup, as before. Run `warden setup --help` for the list. A new config from the scripted setup also runs the dashboard as a service, unless you give `--no-dashboard`.
+
+The scripted setup prints what it did with the OpenRouter API key. When `OPENROUTER_API_KEY` is set in the shell and no key is saved yet, it does not save it. It prints the key masked and says to run setup again with `--api-key-from-env`. `--api-key-file FILE` saves the key from a file.
 
 After an npm install, the scripted setup does not run `npm ci` or a build, and it does not write `~/.local/bin/warden`. Give `--bin-dir DIR` to write a `warden` command file anyway.
 

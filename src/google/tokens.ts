@@ -1,5 +1,7 @@
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
+import { silentLogger, type Logger } from "../ports/logger.js";
+import { checkSecretFile, statStamp } from "../ports/secret-files.js";
 import { privateWrite } from "../token-files.js";
 import { checkScopes, NeedsReconnectError, refreshAccess, type GoogleClient, type TokenSet } from "./oauth.js";
 
@@ -16,10 +18,34 @@ function validateTokens(value: unknown): TokenSet {
   return tokens as TokenSet;
 }
 
-/** one token file per account, mode 0600, in a folder with mode 0700. */
+/**
+ * one token file per account, mode 0600, in a folder with mode 0700.
+ * This class is the file layer under the local CredentialStore (src/ports/credentials.ts). The file format is unchanged.
+ */
 export class TokenStore {
   private readonly refreshing = new Map<string, Promise<string>>();
-  constructor(readonly dir: string, private readonly client: () => GoogleClient, private readonly now: () => number = Date.now) {}
+  /** The file text of each account, keyed by the stat stamp of the file. A changed file is read again. */
+  private readonly cache = new Map<string, { stamp: string; text: string }>();
+  private readonly listeners = new Set<() => void>();
+  private logger: Logger = silentLogger;
+  constructor(readonly dir: string, private readonly client: () => GoogleClient | Promise<GoogleClient>, private readonly now: () => number = Date.now) {}
+
+  /** The context gives its Logger. The file-mode rule warns through it. */
+  useLogger(logger: Logger): this { this.logger = logger; return this; }
+
+  /** Called after each save and remove in this process. Returns the function that stops it. */
+  onChange(listener: () => void): () => void {
+    this.listeners.add(listener);
+    return () => { this.listeners.delete(listener); };
+  }
+  private changed(): void {
+    for (const listener of [...this.listeners]) {
+      try { listener(); } catch { /* A listener cannot fail a save. */ }
+    }
+  }
+
+  /** The stamp of the token file of one account, or null when it has none. It reads no content. */
+  version(id: string): string | null { return statStamp(this.path(id)); }
 
   private path(id: string): string {
     if (!SAFE_ID.test(id)) throw new Error("Invalid account ID.");
@@ -31,17 +57,31 @@ export class TokenStore {
     mkdirSync(this.dir, { recursive: true, mode: 0o700 });
     chmodSync(this.dir, 0o700);
     privateWrite(path, JSON.stringify(tokens));
+    this.changed();
   }
   load(id: string): TokenSet | null {
     const path = this.path(id);
-    if (!existsSync(path)) return null;
+    if (!existsSync(path)) { this.cache.delete(id); return null; }
     let value: unknown;
-    try { value = JSON.parse(readFileSync(path, "utf8")); }
+    try { value = JSON.parse(this.text(id, path)); }
     catch { throw new NeedsReconnectError("Cannot read the token file. Connect this account again."); }
     return validateTokens(value);
   }
+  /** The file text. The stamp is taken before the read, so a write between the two only causes one more read later. */
+  private text(id: string, path: string): string {
+    const stamp = statStamp(path);
+    const hit = this.cache.get(id);
+    if (stamp !== null && hit?.stamp === stamp) return hit.text;
+    // The one file-mode rule: a token file that others can read gives a warning. It is still used.
+    try { checkSecretFile(path, { kind: "google_token", onBad: "warn", logger: this.logger }); } catch { /* The read below reports a missing file. */ }
+    const text = readFileSync(path, "utf8");
+    if (stamp !== null) this.cache.set(id, { stamp, text });
+    return text;
+  }
   remove(id: string): void {
     rmSync(this.path(id), { force: true });
+    this.cache.delete(id);
+    this.changed();
   }
   /** An access token with at least 60 s left. One refresh at a time per account. */
   async fresh(id: string): Promise<string> {
@@ -51,7 +91,7 @@ export class TokenStore {
     const running = this.refreshing.get(id);
     if (running) return running;
     const work = (async () => {
-      const next = await refreshAccess(this.client(), tokens.refresh_token, this.now, tokens.scope);
+      const next = await refreshAccess(await this.client(), tokens.refresh_token, this.now, tokens.scope);
       // Disconnect or reconnect can replace the token while Google processes the refresh.
       if (this.load(id)?.refresh_token !== tokens.refresh_token) throw new NeedsReconnectError("The account token changed during refresh. Retry the request.");
       this.save(id, { ...tokens, ...next });

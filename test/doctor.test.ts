@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { formatHealth, whatsappHealth, type ReaderFacts } from "../src/doctor.js";
+import { READER_CHECK_TIMEOUT_MS, checkReader, formatHealth, waitsInOpen, whatsappHealth, type ReaderFacts } from "../src/doctor.js";
+import type { CheckResult } from "../src/messages/types.js";
 
 const path = "/Users/alex/.config/warden/bin/warden-whatsapp-reader";
 const base: ReaderFacts = { path, exists: true, fda: { state: "allowed", matchesBinary: true },
@@ -42,5 +43,56 @@ describe("warden doctor: WhatsApp", () => {
     const lines = formatHealth([{ source: "granola", status: "ok", detail: "connected" },
       { source: "whatsapp", status: "fail", detail: "not running", fix: "warden restart" }]);
     expect(lines).toEqual(["ok    granola   connected", "FAIL  whatsapp  not running", "                fix: warden restart"]);
+  });
+});
+
+const OPEN = "    + 861 __open  (in libsystem_kernel.dylib) + 8  [0x181775694]";
+const IDLE = "    + 861 __accept  (in libsystem_kernel.dylib) + 8  [0x18177d6cc]";
+const feed = (...outs: (string | null)[]) => { let i = 0; return () => outs[Math.min(i++, outs.length - 1)]!; };
+
+describe("warden doctor: pending privacy dialog", () => {
+  it("reports a dialog only when open() stays across all samples", () => {
+    expect(waitsInOpen(1, 3, feed(OPEN, OPEN, OPEN))).toBe(true);
+  });
+
+  it("does not report a dialog when only one sample sees open()", () => {
+    expect(waitsInOpen(1, 3, feed(OPEN, IDLE, IDLE))).toBe(false);
+    expect(waitsInOpen(1, 3, feed(IDLE, OPEN, IDLE))).toBe(false);
+    expect(waitsInOpen(1, 3, feed(OPEN, OPEN, IDLE))).toBe(false);
+  });
+
+  it("does not report a dialog when sample cannot read the process", () => {
+    expect(waitsInOpen(1, 3, feed(OPEN, null, OPEN))).toBe(false);
+  });
+});
+
+describe("warden doctor: reader check retry", () => {
+  const ok = { ok: true, chats: 3 } as unknown as CheckResult;
+  const down = { ok: false, cause: "reader_unavailable", detail: "no answer" } as unknown as CheckResult;
+  const schema = { ok: false, cause: "schema", detail: "changed" } as unknown as CheckResult;
+
+  it("uses a 30 s timeout", () => {
+    expect(READER_CHECK_TIMEOUT_MS).toBe(30_000);
+  });
+
+  it("retries once when the reader does not answer", async () => {
+    let calls = 0;
+    const r = await checkReader(async () => (++calls === 1 ? down : ok));
+    expect(r.ok).toBe(true);
+    expect(calls).toBe(2);
+  });
+
+  it("stops after one retry", async () => {
+    let calls = 0;
+    const r = await checkReader(async () => { calls++; return down; });
+    expect(r.ok).toBe(false);
+    expect(calls).toBe(2);
+  });
+
+  it("does not retry other failures or a good answer", async () => {
+    let calls = 0;
+    await checkReader(async () => { calls++; return schema; });
+    await checkReader(async () => { calls++; return ok; });
+    expect(calls).toBe(2);
   });
 });

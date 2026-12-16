@@ -34,7 +34,7 @@ import { JevResolver } from "./resolver/jev.js";
 import { ResolverUnavailableError, type Resolver } from "./types.js";
 import { privateWrite, savedToken, tokenPath } from "./token-files.js";
 import { stableNodePath } from "./node-path.js";
-import { formatHealth, readFdaGrant, servicePid, waitsInOpen, whatsappHealth, type Health } from "./doctor.js";
+import { READER_CHECK_TIMEOUT_MS, checkReader, formatHealth, readFdaGrant, servicePid, waitsInOpen, whatsappHealth, type Health } from "./doctor.js";
 import { CALLBACK_PATH, TAILNET_CALLBACK_PORT, listenLoopback, loopbackCallbackUrl, redirectRegistered, staleCallbackUrl, tailnetCallbackUrl } from "./google/redirect.js";
 import { migrateHome } from "./migrate.js";
 import { ensureWebToken, rotateWebToken, webTokenPath } from "./web/auth.js";
@@ -455,7 +455,7 @@ async function doctorRows(only: string | undefined, config: Config, openApp: () 
     if (!existsSync(reader) && !existsSync(socket)) {
       rows.push({ source: "whatsapp", status: "warn", detail: "not set up", fix: "npm run build:reader, then npm run setup" });
     } else {
-      const check = await new WhatsAppSource(socketTransport(socket, 5000)).check();
+      const check = await checkReader(() => new WhatsAppSource(socketTransport(socket, READER_CHECK_TIMEOUT_MS)).check());
       const pid = servicePid(serviceLabel("whatsapp"));
       rows.push(...whatsappHealth({ path: reader, exists: existsSync(reader), fda: readFdaGrant(reader), check, pid,
         blockedInOpen: !check.ok && pid !== null && waitsInOpen(pid) }));

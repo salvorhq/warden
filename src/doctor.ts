@@ -92,10 +92,32 @@ export function servicePid(label: string): number | null {
   return pid ? Number(pid) : null;
 }
 
-/** true when a thread of the process waits in open(). sample(1) reads only the stacks of a process that this user owns. */
-export function waitsInOpen(pid: number): boolean {
+const OPEN_RE = /\b__open(?:_nocancel)?\b|\bopen\s+\(in libsystem_kernel/;
+
+/** One sample(1) of the process: its stacks, or null when sample cannot read it. */
+function sampleOnce(pid: number): string | null {
   const r = spawnSync("sample", [String(pid), "1", "-mayDie"], { encoding: "utf8", timeout: 15000 });
-  return /\b__open(?:_nocancel)?\b|\bopen\s+\(in libsystem_kernel/.test(r.stdout ?? "");
+  return r.status === 0 && r.stdout ? r.stdout : null;
 }
 
-export const existsFile = existsSync;
+/**
+ * true when a thread of the process stays in open() across several samples in a row.
+ * macOS holds open() while a privacy dialog waits for a click. A normal open() of the database is short,
+ * so one sample that sees open() does not mean a dialog. sample(1) reads only the stacks of a process that this user owns.
+ */
+export function waitsInOpen(pid: number, samples = 3, take: (pid: number) => string | null = sampleOnce): boolean {
+  for (let i = 0; i < samples; i++) {
+    const out = take(pid);
+    if (out === null || !OPEN_RE.test(out)) return false;
+  }
+  return true;
+}
+
+/** The reader's schema check, and one retry when the reader does not answer. */
+export async function checkReader(check: () => Promise<CheckResult>, attempts = 2): Promise<CheckResult> {
+  let result = await check();
+  for (let i = 1; i < attempts && !result.ok && result.cause === "reader_unavailable"; i++) result = await check();
+  return result;
+}
+
+export const READER_CHECK_TIMEOUT_MS = 30_000;

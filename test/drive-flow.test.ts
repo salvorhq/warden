@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { WRITE_DONE_MESSAGE, writeUnknownMessage } from "../src/executions.js";
 import { ChatApprover } from "../src/approvals/chat.js";
 import { drivePromptText, ElicitationApprover } from "../src/approvals/elicitation.js";
 import { DriveScopeError } from "../src/drive/api.js";
@@ -382,20 +383,26 @@ describe("every write asks by default", () => {
 });
 
 describe("exactly one new file", () => {
-  it("a time-out after Google made the file leaves the approval; the retry finds the first file", async () => {
+  it("a time-out after Google made the file keeps the claim: the retry is refused as unknown until the owner reconciles it", async () => {
     const s = setup({ approvalMode: "owner" });
     const first = await s.app.drive.createFile(s.ctx(), { name: "Plan", type: "document", content: "# Plan", ...P });
     expect(s.api.calls).toContain("generateId");
     s.app.owner.decide(first.pending!.request_id, "allow_once");
     s.api.loseNextCreateResponse = true;
     const lost = await s.app.warden.checkRequest(s.ctx(), first.pending!.request_id);
-    expect(lost).toMatchObject({ status: "not_available", written: false, message: "Google Drive is not available now. Try again later." });
-    expect(lost.pending?.message).toContain("Call check_request to retry this approved request.");
+    // Plan decision 6: a time-out does not give the approval back, and the agent gets no instruction to retry.
+    expect(lost).toMatchObject({ status: "not_available", written: false, message: writeUnknownMessage("Google Drive"), pending: null });
+    expect(s.audits().at(-1)).toMatchObject({ note: "outcome_unknown", write: { phase: "result", outcome: "outcome_unknown" } });
     const again = await s.app.warden.checkRequest(s.ctx(), first.pending!.request_id);
-    expect(again).toMatchObject({ status: "ok", written: true, files: [{ id: "newFile1", name: "Plan" }] });
+    expect(again).toMatchObject({ status: "not_available", written: false, message: writeUnknownMessage("Google Drive") });
     expect(s.api.created).toHaveLength(1);
-    // One approval, one delivery.
-    expect((await s.app.warden.checkRequest(s.ctx(), first.pending!.request_id)).message).toBe("This request was already used. Submit a new request.");
+    expect(s.writes()).toHaveLength(1);
+    // The owner finds the file in Drive and closes the command. One approval, one execution.
+    const [open] = s.app.executions.unreconciled();
+    expect(open).toMatchObject({ request_id: first.pending!.request_id, state: "outcome_unknown", resource: "gdrive:file:newFile1" });
+    expect(s.app.executions.reconcile(open!.command_id, "applied")).toBe(true);
+    expect((await s.app.warden.checkRequest(s.ctx(), first.pending!.request_id)).message).toBe(WRITE_DONE_MESSAGE);
+    expect(s.writes()).toHaveLength(1);
   });
 
   it("on the rule path, a repeat of the same call finds the first file by its key", async () => {
@@ -427,7 +434,9 @@ describe("audit: hashes, not contents", () => {
     const read = entries.find((e) => e.tool === "gdrive_read_file")!;
     expect(read.items[0]).toMatchObject({ resource: "gdrive:file:docBudget", outcome: "returned", delivered_count: 1, content_sha256: expect.stringMatching(/^[0-9a-f]{64}$/) });
     expect(read.args).toMatchObject({ file: "gdrive:file:docBudget", format: "markdown", size: CONTENT["docBudget:text/markdown"]!.length });
-    const created = entries.find((e) => e.tool === "gdrive_create_file")!;
+    // A write has two entries: the intent before the Drive call and the result after it.
+    expect(entries.filter((e) => e.tool === "gdrive_create_file").map((e) => [e.status, e.write?.phase, e.write?.outcome])).toEqual([["intent", "intent", undefined], ["ok", "result", "succeeded"]]);
+    const created = entries.find((e) => e.tool === "gdrive_create_file" && e.write?.phase === "result")!;
     expect(created.args).toMatchObject({ folder: `gdrive:folder:${ROOT}`, file: "gdrive:file:newFile1", written: true, content_sha256: expect.stringMatching(/^[0-9a-f]{64}$/) });
     expect(created.items[0]).toMatchObject({ outcome: "written", content_sha256: created.args!.content_sha256 });
     expect(entries.find((e) => e.tool === "gdrive_search")!.question).toBe("budget");

@@ -1,14 +1,18 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { join } from "node:path";
 import { afterEach } from "vitest";
-import type { App } from "../../src/app.js";
+import { buildApp, type App, type AppOptions } from "../../src/app.js";
+import { openDb } from "../../src/db.js";
+import { SourceUnavailableError } from "../../src/messages/types.js";
 import type { CallContext } from "../../src/core.js";
 import { CALENDAR_EVENTS, CALENDAR_READONLY, DRIVE, DRIVE_READONLY, GMAIL_READONLY } from "../../src/google/oauth.js";
 import { GmailApiAdapter } from "../../src/messages/email/gmail-api.js";
 import { GMAIL_ALLOWLIST, GmailMcpAdapter } from "../../src/messages/email/gmail-mcp.js";
 import type { NotionCall } from "../../src/notion/types.js";
 import type { Approver, RuleDecision } from "../../src/types.js";
-import { UpstreamMcp } from "../../src/upstream/mcp.js";
+import { UpstreamError, UpstreamMcp } from "../../src/upstream/mcp.js";
 import { buildWhatsAppFixture, CHATS } from "../fixtures/whatsapp.js";
-import { FakeApprover, makeApp, type StubResolver } from "../helpers.js";
+import { FakeApprover, makeApp, StubResolver, testConfig } from "../helpers.js";
 import { FakeCalendarApi } from "../helpers/fake-calendar.js";
 import { FakeDriveApi } from "../helpers/fake-drive.js";
 import { startFakeGmail } from "../helpers/fake-gmail.js";
@@ -58,8 +62,45 @@ export interface World {
     providerWrites(): number;
     /** True when the response says that the write happened. */
     written(response: Response): boolean;
+    /**
+     * Takes over the next provider call that changes data. `apply` makes the real call. The hook can look at the database
+     * first, throw without the call (the provider refused), make the call and then throw (a lost answer), or never return (a crash).
+     */
+    onNextWrite(hook: WriteHook): void;
+    /** A lost answer, and a refusal that proves the provider made no change (HTTP 429). */
+    errors: { timeout(): Error; rateLimited(): Error };
+    /** Adds a rule that allows a write with no approval, and returns that write. */
+    allowedByRule(): (ctx: CallContext) => Promise<Response>;
+    /** The words that name the provider in a message to the agent. */
+    provider: string;
   };
 }
+export type WriteHook = (apply: () => Promise<unknown>) => Promise<unknown>;
+
+/** Wraps the methods of a fake provider that change data, so a test can take over the next one. */
+function intercept<T extends object>(target: T, methods: Array<keyof T & string>): (hook: WriteHook) => void {
+  const state = target as T & { nextWriteHook?: WriteHook | null; writeHooked?: boolean };
+  if (!state.writeHooked) {
+    state.writeHooked = true;
+    for (const method of methods) {
+      const real = (target[method] as (...args: unknown[]) => Promise<unknown>).bind(target);
+      (target as Record<string, unknown>)[method] = (...args: unknown[]) => {
+        const hook = state.nextWriteHook;
+        state.nextWriteHook = null;
+        return hook ? hook(() => real(...args)) : real(...args);
+      };
+    }
+  }
+  return (hook) => { state.nextWriteHook = hook; };
+}
+const GOOGLE_ERRORS = (name: string) => ({
+  timeout: () => new SourceUnavailableError(`${name} unreachable`),
+  rateLimited: () => new SourceUnavailableError(`${name} HTTP 429`, { status: 429 }),
+});
+
+/** How a world gets its app. The default is a new database in memory. A pair shares one database file. */
+type Make = (options: AppOptions) => TestApp;
+const inMemory: Make = (options) => makeApp({}, () => NOW, options);
 
 const closers: Array<() => Promise<void>> = [];
 afterEach(async () => { for (const close of closers.splice(0)) await close().catch(() => {}); });
@@ -144,57 +185,9 @@ const BUILDERS: Record<ConnectorId, () => Promise<World>> = {
     };
   },
 
-  async calendar() {
-    const api = new FakeCalendarApi();
-    const app = makeApp({}, () => NOW, { calendarApiFor: () => api });
-    googleAccount(app);
-    return {
-      id: "calendar", app, needsPurpose: true, providerCalls: () => [...api.calls],
-      read: (ctx) => app.calendar.listEvents(ctx, { time_min: "2026-10-15T00:00:00Z", time_max: "2026-10-22T00:00:00Z", purpose: PURPOSE }) as Promise<never>,
-      ruleForRead: (decision) => { app.rules.setOwnerRule(AGENT, "gcal:*", decision); },
-      hasData: (r) => list(r.events).length > 0 || list(r.calendars).length > 0,
-      write: {
-        request: (ctx) => app.calendar.createEvent(ctx, DINNER) as Promise<never>,
-        providerWrites: () => api.calls.filter((c) => c.startsWith("insert:")).length,
-        written: (r) => r.created === true,
-      },
-    };
-  },
-
-  async drive() {
-    const api = new FakeDriveApi();
-    const app = makeApp({}, () => NOW, { driveApiFor: () => api });
-    googleAccount(app);
-    // The default is no Drive access. The base of these tests is "Full Drive access, always ask".
-    app.rules.setOwnerRule("*", "gdrive:*", "ask", "*");
-    return {
-      id: "drive", app, needsPurpose: true, providerCalls: () => [...api.calls],
-      read: (ctx) => app.drive.readFile(ctx, { file: "docBudget", purpose: PURPOSE }) as Promise<never>,
-      ruleForRead: (decision) => { app.rules.setOwnerRule(AGENT, "gdrive:*", decision); },
-      hasData: (r) => list(r.files).length > 0 || (r.content !== null && r.content !== undefined),
-      write: {
-        request: (ctx) => app.drive.createFile(ctx, NEW_FILE) as Promise<never>,
-        providerWrites: () => api.calls.filter((c) => /^(create|update):/.test(c)).length,
-        written: (r) => r.written === true,
-      },
-    };
-  },
-
-  async notion() {
-    const source = new MemoryNotionSource();
-    const app = makeApp({}, () => NOW, { notionSource: source });
-    return {
-      id: "notion", app, needsPurpose: false, providerCalls: () => [...source.calls],
-      read: (ctx) => app.notion.run(ctx, { purpose: PURPOSE }, NOTION_FETCH) as Promise<never>,
-      ruleForRead: (decision) => { app.rules.setOwnerRule(AGENT, `notion:page:${ROADMAP}`, decision); },
-      hasData: (r) => (r.page !== null && r.page !== undefined) || list(r.results).length > 0,
-      write: {
-        request: (ctx) => app.notion.run(ctx, { purpose: PURPOSE }, NOTION_UPDATE) as Promise<never>,
-        providerWrites: () => source.calls.filter((c) => c.startsWith("write:")).length,
-        written: (r) => r.write !== null && r.write !== undefined,
-      },
-    };
-  },
+  calendar: () => calendarWorld(),
+  drive: () => driveWorld(),
+  notion: () => notionWorld(),
 
   async granola() {
     const source = new MemorySource();
@@ -207,6 +200,104 @@ const BUILDERS: Record<ConnectorId, () => Promise<World>> = {
     };
   },
 };
+
+/** `seed` is false for the second app on a database file: the first app already wrote the account and the rules. */
+async function calendarWorld(make: Make = inMemory, api = new FakeCalendarApi(), seed = true): Promise<World> {
+  {
+    const app = make({ calendarApiFor: () => api });
+    if (seed) googleAccount(app);
+    return {
+      id: "calendar", app, needsPurpose: true, providerCalls: () => [...api.calls],
+      read: (ctx) => app.calendar.listEvents(ctx, { time_min: "2026-10-15T00:00:00Z", time_max: "2026-10-22T00:00:00Z", purpose: PURPOSE }) as Promise<never>,
+      ruleForRead: (decision) => { app.rules.setOwnerRule(AGENT, "gcal:*", decision); },
+      hasData: (r) => list(r.events).length > 0 || list(r.calendars).length > 0,
+      write: {
+        request: (ctx) => app.calendar.createEvent(ctx, DINNER) as Promise<never>,
+        providerWrites: () => api.calls.filter((c) => c.startsWith("insert:")).length,
+        written: (r) => r.created === true,
+        onNextWrite: intercept(api, ["insert"]),
+        errors: GOOGLE_ERRORS("Google Calendar"),
+        allowedByRule: () => {
+          app.rules.setOwnerRule(AGENT, `gcal:calendar:${FAMILY_CALENDAR}`, "allow", "create");
+          // An event with a guest always asks. This one has no guest.
+          return (ctx) => app.calendar.createEvent(ctx, { calendar: FAMILY_CALENDAR, title: "Quiet hour", start: "2026-10-18T09:00:00+01:00", end: "2026-10-18T10:00:00+01:00", purpose: PURPOSE }) as Promise<never>;
+        },
+        provider: "Google Calendar",
+      },
+    };
+  }
+}
+
+async function driveWorld(make: Make = inMemory, api = new FakeDriveApi(), seed = true): Promise<World> {
+  {
+    const app = make({ driveApiFor: () => api });
+    if (seed) googleAccount(app);
+    // The default is no Drive access. The base of these tests is "Full Drive access, always ask".
+    if (seed) app.rules.setOwnerRule("*", "gdrive:*", "ask", "*");
+    return {
+      id: "drive", app, needsPurpose: true, providerCalls: () => [...api.calls],
+      read: (ctx) => app.drive.readFile(ctx, { file: "docBudget", purpose: PURPOSE }) as Promise<never>,
+      ruleForRead: (decision) => { app.rules.setOwnerRule(AGENT, "gdrive:*", decision); },
+      hasData: (r) => list(r.files).length > 0 || (r.content !== null && r.content !== undefined),
+      write: {
+        request: (ctx) => app.drive.createFile(ctx, NEW_FILE) as Promise<never>,
+        providerWrites: () => api.calls.filter((c) => /^(create|update):/.test(c)).length,
+        written: (r) => r.written === true,
+        onNextWrite: intercept(api, ["create", "update"]),
+        errors: GOOGLE_ERRORS("Google Drive"),
+        allowedByRule: () => {
+          app.rules.setOwnerRule(AGENT, "gdrive:folder:fldFinance", "allow", "create");
+          return (ctx) => app.drive.createFile(ctx, NEW_FILE) as Promise<never>;
+        },
+        provider: "Google Drive",
+      },
+    };
+  }
+}
+
+async function notionWorld(make: Make = inMemory, source = new MemoryNotionSource()): Promise<World> {
+  {
+    const app = make({ notionSource: source });
+    return {
+      id: "notion", app, needsPurpose: false, providerCalls: () => [...source.calls],
+      read: (ctx) => app.notion.run(ctx, { purpose: PURPOSE }, NOTION_FETCH) as Promise<never>,
+      ruleForRead: (decision) => { app.rules.setOwnerRule(AGENT, `notion:page:${ROADMAP}`, decision); },
+      hasData: (r) => (r.page !== null && r.page !== undefined) || list(r.results).length > 0,
+      write: {
+        request: (ctx) => app.notion.run(ctx, { purpose: PURPOSE }, NOTION_UPDATE) as Promise<never>,
+        providerWrites: () => source.calls.filter((c) => c.startsWith("write:")).length,
+        written: (r) => r.write !== null && r.write !== undefined,
+        onNextWrite: intercept(source, ["write"]),
+        errors: { timeout: () => new UpstreamError("timeout"), rateLimited: () => new UpstreamError("busy", 429, undefined, 1000) },
+        allowedByRule: () => {
+          app.rules.setOwnerRule(AGENT, `notion:page:${ROADMAP}`, "allow", "update");
+          return (ctx) => app.notion.run(ctx, { purpose: PURPOSE }, NOTION_UPDATE) as Promise<never>;
+        },
+        provider: "Notion",
+      },
+    };
+  }
+}
+
+/**
+ * Two apps on one database file, with one fake provider: two Warden processes. Each app has its own SQLite connection
+ * and its own finalization queue, so only the database can stop a second provider call.
+ */
+export async function openWorldPair(id: typeof WRITE_CONNECTORS[number]): Promise<[World, World]> {
+  const dir = mkdtempSync("/tmp/warden-refactor-home.");
+  const path = join(dir, "pair.db");
+  const make: Make = (options) => {
+    const db = openDb(path);
+    closers.push(async () => { if (db.open) db.close(); });
+    const resolver = new StubResolver({});
+    return { ...buildApp(testConfig(), db, resolver, () => NOW, { ...options, whatsappEnabled: () => false }), resolver };
+  };
+  closers.push(async () => rmSync(dir, { recursive: true, force: true }));
+  if (id === "calendar") { const api = new FakeCalendarApi(); return [await calendarWorld(make, api), await calendarWorld(make, api, false)]; }
+  if (id === "drive") { const api = new FakeDriveApi(); return [await driveWorld(make, api), await driveWorld(make, api, false)]; }
+  const source = new MemoryNotionSource();
+  return [await notionWorld(make, source), await notionWorld(make, source)];
+}
 
 export function openWorld(id: ConnectorId): Promise<World> {
   return BUILDERS[id]();

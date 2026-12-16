@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { writeUnknownMessage } from "../src/executions.js";
 import { ChatApprover } from "../src/approvals/chat.js";
 import { calendarPromptText, ElicitationApprover } from "../src/approvals/elicitation.js";
 import { CalendarScopeError } from "../src/calendar/api.js";
@@ -189,7 +190,7 @@ describe("create always asks by default", () => {
     expect(s.api.inserted).toHaveLength(1);
   });
 
-  it("a failure after the approval keeps the approval, and the retry uses the same event ID", async () => {
+  it("a lost answer after the approval keeps the claim: the retry is refused as unknown, and no second event is made", async () => {
     const s = setup();
     s.api.failNext = null;
     const insert = s.api.insert.bind(s.api);
@@ -201,36 +202,37 @@ describe("create always asks by default", () => {
     };
     const r = await s.app.calendar.createEvent(s.ctx(s.allow()), dinner);
     expect(r.created).toBe(false);
-    expect(r.pending?.message).toContain("check_request");
-    const retry = await s.app.warden.checkRequest(s.ctx(), r.pending!.request_id);
-    expect(retry.created).toBe(true);
+    // Plan decision 6: a lost answer does not give the approval back, so there is no instruction to retry.
+    expect(r.pending ?? null).toBeNull();
+    expect(r.message).toBe(writeUnknownMessage("Google Calendar"));
+    const result = s.audits().at(-1)!;
+    expect(result).toMatchObject({ note: "outcome_unknown", write: { phase: "result", outcome: "outcome_unknown" } });
+    const retry = await s.app.warden.checkRequest(s.ctx(), result.request_id!);
+    expect(retry.created).toBe(false);
+    expect(retry.message).toBe(writeUnknownMessage("Google Calendar"));
     expect(s.api.inserted).toHaveLength(1);
+    expect(s.api.calls.filter((c) => c.startsWith("insert:"))).toHaveLength(1);
   });
 
-  it("a retry after the owner deleted the new event reports a clear error, not a created event", async () => {
+  it("the same event again after the owner deleted it reports a clear error, not a created event", async () => {
     const s = setup();
-    const insert = s.api.insert.bind(s.api);
-    let first = true;
-    s.api.insert = async (calendar, event) => {
-      const created = await insert(calendar, event);
-      if (first) { first = false; throw unavailable(); }
-      return created;
-    };
-    const r = await s.app.calendar.createEvent(s.ctx(s.allow()), dinner);
-    expect(r.created).toBe(false);
+    expect((await s.app.calendar.createEvent(s.ctx(s.allow()), dinner)).created).toBe(true);
     // The owner deletes the event in Google Calendar. Google keeps it as cancelled, so the same ID gives HTTP 409.
     const id = s.api.inserted[0]!.event.id;
     (await s.api.event(FAMILY, id))!.status = "cancelled";
-    const retry = await s.app.warden.checkRequest(s.ctx(), r.pending!.request_id);
+    const retry = await s.app.calendar.createEvent(s.ctx(s.allow()), dinner);
     expect(retry.created).toBe(false);
     expect(retry.status).toBe("not_available");
     expect(retry.events ?? []).toEqual([]);
     expect(retry.message).toContain("deleted");
-    expect(s.audits().at(-1)).toMatchObject({ note: "event_deleted" });
+    // Google refused the event: proof that it made no change. The result says so, and the approval is used up as before.
+    expect(s.audits().at(-1)).toMatchObject({ note: "event_deleted", write: { phase: "result", outcome: "failed_before_send" } });
     expect(JSON.stringify(s.audits().at(-1))).not.toContain('"created"');
     // The approval is used up, so the agent gets no instruction to retry.
     expect(retry.pending ?? null).toBeNull();
-    expect((await s.app.warden.checkRequest(s.ctx(), r.pending!.request_id)).created).toBe(false);
+    const request = s.audits().at(-1)!.request_id!;
+    expect(s.app.pending.get(request)!.items[0]!.state).toBe("denied");
+    expect((await s.app.warden.checkRequest(s.ctx(), request)).created).toBe(false);
     expect(s.api.inserted).toHaveLength(1);
   });
 
@@ -623,7 +625,12 @@ describe("audit (hashes, not contents)", () => {
   it("records the create with a content hash and no title, place, text or guest", async () => {
     const s = setup();
     await s.app.calendar.createEvent(s.ctx(s.allow()), dinner);
-    const entry = s.audits().find((e) => e.tool === "gcal_create_event")!;
+    // A write has two entries: the intent before the Google call and the result after it. Neither holds content.
+    const [intent, entry] = s.audits().filter((e) => e.tool === "gcal_create_event");
+    if (!intent || !entry) throw new Error("The create wrote no intent and result entry.");
+    expect(intent).toMatchObject({ status: "intent", write: { phase: "intent" } });
+    expect(entry).toMatchObject({ status: "ok", write: { phase: "result", outcome: "succeeded", command_id: intent.write!.command_id } });
+    for (const secret of ["Dinner with Sam", "1 Sample Street", "sam@partner.example", "Bring the plan", "Menu"]) expect(JSON.stringify(intent)).not.toContain(secret);
     expect(entry.source).toBe("gcal");
     expect(entry.args).toMatchObject({ calendar: FAMILY, attendee_count: 2, attachment_count: 1, send_invitations: false, created: true });
     expect(entry.args!.content_sha256).toMatch(/^[0-9a-f]{64}$/);
@@ -814,7 +821,8 @@ describe("review fixes", () => {
     const r = await s.app.calendar.createEvent({ ...s.ctx(), signal: controller.signal }, solo);
     expect(r.events).toEqual([]);
     const entries = s.audits().filter((e) => e.tool === "gcal_create_event");
-    expect(entries).toHaveLength(1);
-    expect(entries[0]).toMatchObject({ note: "caller_gone", args: { created: true } });
+    expect(entries).toHaveLength(2);
+    expect(entries[0]).toMatchObject({ status: "intent", write: { phase: "intent" } });
+    expect(entries[1]).toMatchObject({ note: "caller_gone", args: { created: true }, write: { phase: "result", outcome: "succeeded" } });
   });
 });

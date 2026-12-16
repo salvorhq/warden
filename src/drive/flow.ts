@@ -2,6 +2,8 @@ import { createHash } from "node:crypto";
 import type { AuditEntry, AuditItem, AuditLog } from "../audit.js";
 import type { Config } from "../config.js";
 import { approvalPath, assertAuthorized, type CallContext } from "../core.js";
+import { commandIdFor, isUnsettled, newCommandId, WRITE_DONE_MESSAGE, WRITE_UNKNOWN_NOTE, WRITE_UNRECORDED_MESSAGE, writeUnknownMessage,
+  type WriteExecution, type WriteExecutionStore, type WriteOutcome } from "../executions.js";
 import { FinalizationQueues } from "../finalization.js";
 import type { TokenStore } from "../google/tokens.js";
 import type { EmailAccountRow, EmailAccountStore } from "../messages/email/accounts.js";
@@ -64,8 +66,18 @@ interface Dependencies {
   accounts: EmailAccountStore;
   tokens: Pick<TokenStore, "load">;
   apiFor: (account: EmailAccountRow) => DriveApi;
-  policy: DrivePolicy; resolver: Resolver; pending: PendingStore; audit: AuditLog; config: Config;
+  policy: DrivePolicy; resolver: Resolver; pending: PendingStore; executions: WriteExecutionStore; audit: AuditLog; config: Config;
   now?: () => Date; transaction: <T>(work: () => T) => T;
+}
+/** One provider write, from the intent transaction to the result transaction. */
+interface WriteStep {
+  commandId: string;
+  /** The approval was claimed in the intent transaction. False on the rule path, which has no approval. */
+  claimed: boolean;
+  intentSeq: number;
+  /** True from the moment before the request that changes Drive. An error before it proves that Drive made no change. */
+  sent: boolean;
+  outcome?: WriteOutcome;
 }
 interface Frame {
   ctx: CallContext; entry: AuditEntry; op?: DriveOperation; requestId?: string;
@@ -74,8 +86,14 @@ interface Frame {
   audited?: boolean;
   /** the place of the call, read fresh from Drive. The audit uses it. */
   target?: DriveTarget;
+  /** Set by the intent transaction of a write. */
+  write?: WriteStep;
 }
-interface Result { files: FileOut[]; nextPageToken: string | null; content: ContentOut | null; written: boolean; filtered?: boolean }
+interface Result {
+  files: FileOut[]; nextPageToken: string | null; content: ContentOut | null; written: boolean; filtered?: boolean;
+  /** search and list: the place of each file, so the delivery transaction can judge each file again by the current rules. */
+  places?: Map<string, DriveTarget>;
+}
 class Refusal extends Error {
   constructor(readonly status: Status, readonly note: string, readonly agentMessage: string | null) { super(note); }
 }
@@ -121,6 +139,14 @@ const textWithin = (v: unknown, max: number) => typeof v === "string" && v.trim(
 const intWithin = (v: unknown, max: number) => typeof v === "number" && Number.isSafeInteger(v) && v >= 1 && v <= max;
 const approved = (state: string) => state === "approved_once" || state === "approved_always";
 const sha256 = (data: Buffer | string) => createHash("sha256").update(data).digest("hex");
+const PROVIDER = "Google Drive";
+/**
+ * Proof that Drive made no change, also after Warden sent the request: Drive refused it (rate limit, sign-in, permission, scope).
+ * A time-out, a lost connection, a server error or an answer that Warden cannot read is NOT proof.
+ */
+const refusedByDrive = (error: unknown): boolean =>
+  error instanceof DriveScopeError || error instanceof DriveForbiddenError || error instanceof NeedsReconnectError ||
+  (error instanceof SourceUnavailableError && (error.status === 429 || error.status === 401));
 const sameSet = (a: string[], b: string[]) => a.length === b.length && [...a].sort().join(",") === [...b].sort().join(",");
 /** Drive query strings quote with '. Warden builds every query; agent words only enter as an escaped literal. */
 const literal = (text: string) => `'${text.replace(/\\/g, "\\\\").replace(/'/g, "\\'")}'`;
@@ -647,8 +673,89 @@ export class DriveFlow {
     try {
       const state = this.request(frame)?.items[0]?.state ?? "expired";
       if (approved(state)) return await this.execute(frame, true);
+      // A retry of a write reads the first result. It does not claim again and it does not call Drive.
+      const earlier = state === "delivered" && frame.op && isWrite(frame.op.op) ? this.deps.executions.get(commandIdFor(frame.requestId!, frame.op.item)) : undefined;
+      if (earlier) return this.receipt(frame, earlier);
       return this.finish(frame, state === "pending" ? "pending" : state === "delivered" ? "already_delivered" : state);
     } finally { release?.(); }
+  }
+
+  /** The answer to a retry of a write that already started. An unknown result is refused until the owner reconciles it. */
+  private receipt(frame: Frame, execution: WriteExecution): DriveResponse {
+    const unknown = isUnsettled(execution);
+    const outcome = unknown ? "outcome_unknown" : execution.state === "reconciled" ? execution.resolution ?? "applied" : execution.state as WriteOutcome;
+    frame.entry.write = { command_id: execution.command_id, phase: "receipt", outcome, intent_seq: execution.intent_seq };
+    if (unknown) return this.finish(frame, WRITE_UNKNOWN_NOTE, writeUnknownMessage(PROVIDER));
+    return this.finish(frame, "already_delivered", outcome === "succeeded" || outcome === "applied" ? WRITE_DONE_MESSAGE : null);
+  }
+
+  /**
+   * Step 1 of a write (plan 3.6): in ONE transaction, read the approval, the rules and the account again, claim the execution,
+   * append the write-intent entry and store the command. When any part fails, the transaction rolls back and Drive is not called.
+   * The rule decision is made here, inside the transaction. No decision from before an await is used.
+   */
+  private begin(frame: Frame, viaApproval: boolean, target: DriveTarget): { decision: ResourceDecision } | { response: DriveResponse } {
+    const op = frame.op!; const agent = frame.ctx.agent.id;
+    return this.deps.transaction(() => {
+      const request = this.request(frame);
+      const commandId = request ? commandIdFor(request.id, op.item) : newCommandId();
+      const earlier = this.deps.executions.get(commandId);
+      // Another call or another process started this command. Only a call that Drive provably did not make can start again.
+      if (earlier && earlier.state !== "failed_before_send") return { response: this.receipt(frame, earlier) };
+      const decision = this.deps.policy.decide({ agent, operation: op.op, target, purposeFit: op.purposeFit });
+      if (decision.kind === "deny") {
+        if (frame.requestId) this.deps.pending.deny(frame.requestId, [op.item]);
+        return { response: this.finish(frame, "denied") };
+      }
+      if (!viaApproval && decision.kind !== "allow") return { response: this.finish(frame, "rules_changed") };
+      const row = this.deps.accounts.get(op.account.id);
+      if (!row || row.address !== op.account.address || row.created_at !== op.account.created_at) {
+        return { response: this.finish(frame, "stale_drive_request", "The Google account changed. Submit a new request.") };
+      }
+      let claimed = false;
+      if (viaApproval) {
+        // Single use: a guarded update. The second caller changes no row.
+        claimed = !!request && this.deps.pending.claimDelivery(request.id, [op.item]).length > 0;
+        if (!claimed) {
+          const state = (frame.requestId ? this.deps.pending.get(frame.requestId) : undefined)?.items[0]?.state ?? "expired";
+          return { response: this.finish(frame, state === "pending" ? "pending" : state === "delivered" ? "already_delivered" : state) };
+        }
+      }
+      const items: AuditItem[] = [{ resource: this.resourceOf(op), rule: decision.reason, rule_source: decision.ruleSource, decision: decision.kind, account: op.account.id, outcome: "intent" }];
+      if (claimed) items.push({ resource: op.item, rule: "query approval", decision: "ask", outcome: "claimed" });
+      const { seq } = this.deps.audit.append({ ...frame.entry, items, args: op.publicArgs, status: "intent", ts: this.now().toISOString(), write: { command_id: commandId, phase: "intent" } });
+      this.deps.executions.begin({ commandId, requestId: request?.id ?? null, agent, source: "gdrive", tool: op.tool, resource: this.resourceOf(op), intentSeq: seq });
+      frame.write = { commandId, claimed, intentSeq: seq, sent: false };
+      return { decision };
+    });
+  }
+
+  /**
+   * Step 3 of a write: the result transaction. When it fails, the agent never hears "written". The claim stays, the command
+   * stays in the intent state, and a retry is refused as unknown.
+   */
+  private result(frame: Frame, record: () => DriveResponse): DriveResponse {
+    try { return record(); }
+    catch {
+      frame.audited = true;
+      return { status: "not_available", source: "gdrive", untrusted: true, account: null, files: [], next_page_token: null, content: null, written: false,
+        pending: null, message: WRITE_UNRECORDED_MESSAGE };
+    }
+  }
+
+  /** The provider call of a write failed. Only proof that Drive made no change gives the approval back (plan decision 6). */
+  private writeFailed(frame: Frame, error: unknown): DriveResponse {
+    const step = frame.write!;
+    const unsent = !step.sent || refusedByDrive(error);
+    step.outcome = unsent ? "failed_before_send" : "outcome_unknown";
+    let refusal: Refusal;
+    try { refusal = this.sourceRefusal(error); } catch { refusal = new Refusal("not_available", "operation_failed", null); }
+    return this.result(frame, () => unsent ? this.finish(frame, refusal.note, refusal.agentMessage) : this.finish(frame, WRITE_UNKNOWN_NOTE, writeUnknownMessage(PROVIDER)));
+  }
+
+  private resourceOf(op: DriveOperation): string {
+    const call = op.call;
+    return call.kind === "search" ? ALL_DRIVE : call.kind === "list" ? folderUri(call.folder) : call.kind === "create" ? fileUri(call.id) : fileUri(call.file);
   }
 
   /** Current rules, the bound account identity and the file's current folders decide again right before the Google call. */
@@ -694,23 +801,35 @@ export class DriveFlow {
       return this.finish(frame, refusal.note, refusal.agentMessage);
     }
     frame.target = target;
-    const decision = this.deps.policy.decide({ agent, operation: op.op, target, purposeFit: op.purposeFit });
-    if (decision.kind === "deny") return denied();
-    if (!viaApproval && decision.kind !== "allow") return this.finish(frame, "rules_changed");
+    const write = isWrite(op.op);
+    let decision: ResourceDecision | undefined;
+    if (write) {
+      const begun = this.begin(frame, viaApproval, target);
+      if ("response" in begun) return begun.response;
+      decision = begun.decision;
+    } else {
+      // A read: this decision only saves a Drive call. The delivery transaction decides again (plan 2.7).
+      const early = this.deps.policy.decide({ agent, operation: op.op, target, purposeFit: op.purposeFit });
+      if (early.kind === "deny") return denied();
+      if (!viaApproval && early.kind !== "allow") return this.finish(frame, "rules_changed");
+    }
     let result: Result;
     try {
       result = await this.call(frame, api, row, file, viaApproval, ancestry);
     } catch (error) {
+      if (write) return this.writeFailed(frame, error);
       const refusal = this.sourceRefusal(error);
-      // A source failure leaves the approval unused, so check_request can retry it.
+      // A source failure of a read leaves the approval unused, so check_request can retry it.
       return this.finish(frame, refusal.note, refusal.agentMessage);
     }
+    if (write) frame.write!.outcome = "succeeded";
     if (frame.ctx.signal?.aborted || frame.ctx.isAuthorized?.() === false) {
       // The write happened. The audit must say so, but no data goes to a caller that is gone or no longer authorized.
       if (result.written) this.finish(frame, "returned", null, result, viaApproval, decision, "caller_gone");
       throw new Error("The call is no longer authorized");
     }
-    return this.finish(frame, "returned", null, result, viaApproval, decision);
+    if (write) return this.result(frame, () => this.finish(frame, "returned", null, result, viaApproval, decision));
+    return this.finish(frame, "returned", null, result, viaApproval);
   }
 
   private async call(frame: Frame, api: DriveApi, account: EmailAccountRow, file: ApiFile | null, viaApproval: boolean, ancestry: Ancestry): Promise<Result> {
@@ -718,8 +837,12 @@ export class DriveFlow {
     const empty: Result = { files: [], nextPageToken: null, content: null, written: false };
     // A list approval covers each file that no rule denies. Without an approval, only files that a rule allows go out.
     // every file is judged by the folders above it, also in a search result. A file outside the allowed folders never goes out.
-    const decideFor = async (f: ApiFile, operation: DriveOperationName = "search") =>
-      this.deps.policy.decide({ agent, operation, target: await this.fileTarget(ancestry, f), purposeFit: op.purposeFit });
+    const places = new Map<string, DriveTarget>();
+    const decideFor = async (f: ApiFile, operation: DriveOperationName = "search") => {
+      const place = await this.fileTarget(ancestry, f);
+      places.set(f.id, place);
+      return this.deps.policy.decide({ agent, operation, target: place, purposeFit: op.purposeFit });
+    };
     const delivered = async (files: ApiFile[]): Promise<ApiFile[]> => {
       const kept: ApiFile[] = [];
       for (const f of files) {
@@ -729,6 +852,8 @@ export class DriveFlow {
       }
       return kept;
     };
+    // From here an error does not prove that Drive made no change.
+    const sending = () => { if (frame.write) frame.write.sent = true; };
     const out = (f: ApiFile) => fileOut(f, account.id);
     switch (call.kind) {
       case "search": case "list": {
@@ -741,7 +866,7 @@ export class DriveFlow {
         const dropped = kept.length < found.files.length;
         // With Full Drive access, a deny rule can leave out files of a later page too, so the notice shows whenever one exists.
         const filtered = dropped || !this.deps.policy.fullDrive(agent, op.op) || this.deps.policy.hasDeny(agent);
-        return { ...empty, files: kept.map(out), nextPageToken: dropped ? null : found.nextPageToken, filtered };
+        return { ...empty, files: kept.map(out), nextPageToken: dropped ? null : found.nextPageToken, filtered, places };
       }
       case "get": return { ...empty, files: [out(file!)] };
       case "read": return { ...empty, files: [out(file!)], content: await this.content(api, file!, call) };
@@ -758,6 +883,7 @@ export class DriveFlow {
         }
         const earlier = await api.get(call.id) ?? keyed[0];
         if (earlier) return { ...empty, files: [out(earlier)], written: true };
+        sending();
         const created = await api.create({ id: call.id, name: call.name, parents: [call.folder], mimeType: call.mimeType, appProperties: { warden_key: call.key } }, media);
         const made = created === "exists" ? await api.get(call.id) : created;
         if (!made) throw new SourceUnavailableError("Google Drive did not return the new file.");
@@ -766,6 +892,7 @@ export class DriveFlow {
       case "update": {
         const media: NewMedia | null = call.media ? { mimeType: call.media.mimeType, data: Buffer.from(call.media.base64, "base64") } : null;
         const patch = { ...(call.name !== null ? { name: call.name } : {}), ...(call.description !== null ? { description: call.description } : {}) };
+        sending();
         const changed = await api.update(call.file, patch, { media });
         if (!changed) throw new SourceUnavailableError("Google Drive did not return the changed file.");
         return { ...empty, files: [out(changed)], written: true };
@@ -774,6 +901,7 @@ export class DriveFlow {
         const current = parentsOf(file!);
         // A repeat of a move that already happened changes nothing.
         if (current.length === 1 && current[0] === call.to) return { ...empty, files: [out(file!)], written: true };
+        sending();
         const moved = await api.update(call.file, {}, { addParents: current.includes(call.to) ? [] : [call.to], removeParents: current.filter((p) => p !== call.to) });
         if (!moved) throw new SourceUnavailableError("Google Drive did not return the moved file.");
         return { ...empty, files: [out(moved)], written: true };
@@ -798,22 +926,47 @@ export class DriveFlow {
 
   /* ---------- Delivery and audit ---------- */
 
+  /**
+   * One transaction: the delivery claim of a read, or the result of a write, with its audit entry.
+   * `decision` is given only for a write: the decision of its intent transaction, under which Drive was called.
+   * A read is judged again here by the current rules, so a deny that the owner added during the download stops the delivery.
+   */
   private finish(frame: Frame, outcome: string, message: string | null = null, result?: Result, viaApproval = false, decision?: ResourceDecision, note?: string): DriveResponse {
     return this.deps.transaction(() => {
       const op = frame.op;
+      const step = frame.write?.outcome ? frame.write : undefined;
+      // The only give-back: proof that Drive made no change. An unknown result keeps the claim.
+      if (step?.outcome === "failed_before_send" && step.claimed && frame.requestId && op) this.deps.pending.cancelIfUnsent(frame.requestId, [op.item]);
+      const fresh = op && !decision ? this.deps.policy.decide({ agent: frame.ctx.agent.id, operation: op.op, target: frame.target ?? this.target(op), purposeFit: op.purposeFit }) : undefined;
+      if (result && op && fresh && !step) {
+        if (fresh.kind === "deny") {
+          if (frame.requestId) this.deps.pending.deny(frame.requestId, [op.item]);
+          result = undefined; outcome = "denied";
+        } else if (!viaApproval && fresh.kind !== "allow") {
+          result = undefined; outcome = "rules_changed";
+        } else if (result.places) {
+          // Each file of a list is judged again by its own place.
+          const places = result.places;
+          const kept = result.files.filter((f) => {
+            const place = places.get(f.id);
+            const d = place ? this.deps.policy.decide({ agent: frame.ctx.agent.id, operation: "search", target: place, purposeFit: op.purposeFit }) : undefined;
+            return !!d && d.kind !== "deny" && (viaApproval || d.kind === "allow");
+          });
+          if (kept.length < result.files.length) result = { ...result, files: kept, nextPageToken: null, filtered: true };
+        }
+      }
       let request = frame.requestId ? this.deps.pending.get(frame.requestId) : undefined;
-      // One approval allows one delivery, also an empty one. A source failure leaves the approval unused.
-      const claimed = result && viaApproval && request && op ? this.deps.pending.claimDelivery(request.id, [op.item]).length > 0 : false;
+      // One approval allows one delivery, also an empty one. A source failure of a read leaves the approval unused.
+      // A write claimed its approval in the intent transaction, before the Drive call.
+      const claimed = result && viaApproval && request && op ? (step ? step.claimed : this.deps.pending.claimDelivery(request.id, [op.item]).length > 0) : false;
       // A write that Google made is reported and audited as written, also when the approval expired during the call.
       const delivered = !!result && (!viaApproval || claimed || result.written);
       request = frame.requestId ? this.deps.pending.get(frame.requestId) : undefined;
       const count = delivered ? result!.files.length : 0;
       const hash = delivered ? result!.content?.sha256 ?? (result!.written ? op?.publicArgs.content_sha256 as string | undefined : undefined) : undefined;
       if (op) {
-        const current = decision ?? this.deps.policy.decide({ agent: frame.ctx.agent.id, operation: op.op, target: frame.target ?? this.target(op), purposeFit: op.purposeFit });
-        const call = op.call;
-        const resource = call.kind === "search" ? ALL_DRIVE : call.kind === "list" ? folderUri(call.folder) : call.kind === "create" ? fileUri(call.id) : fileUri(call.file);
-        const item: AuditItem = { resource, rule: current.reason, rule_source: current.ruleSource, decision: current.kind, account: op.account.id,
+        const current = decision ?? fresh!;
+        const item: AuditItem = { resource: this.resourceOf(op), rule: current.reason, rule_source: current.ruleSource, decision: current.kind, account: op.account.id,
           outcome: delivered ? (result!.written ? "written" : "returned") : outcome === "already_delivered" ? outcome : outcome === "denied" ? "denied" : "not_returned",
           delivered_count: count, ...(hash ? { content_sha256: hash } : {}) };
         frame.entry.items.push(item);
@@ -821,7 +974,8 @@ export class DriveFlow {
       if (request && op) {
         const state = request.items[0]!.state;
         const item: AuditItem = { resource: op.item, rule: "query approval", decision: "ask",
-          outcome: claimed ? (result!.written ? "written" : "returned") : state === "delivered" ? "already_delivered" : state, delivered_count: count };
+          outcome: claimed ? (result!.written ? "written" : "returned") : step?.claimed && step.outcome === "outcome_unknown" ? "outcome_unknown"
+            : state === "delivered" ? "already_delivered" : state, delivered_count: count };
         if (frame.answer) { if (frame.answerChanged) item.approval = frame.answer; else item.ignored_answer = frame.answer; }
         frame.entry.items.push(item);
       }
@@ -832,7 +986,9 @@ export class DriveFlow {
       if (op && delivered && result!.content) frame.entry.args = { ...op.publicArgs, size: result!.content.size, truncated: result!.content.truncated };
       if (note) frame.entry.note = note;
       frame.entry.status = status; frame.entry.ts = this.now().toISOString();
-      this.deps.audit.append(frame.entry);
+      if (step) frame.entry.write = { command_id: step.commandId, phase: "result", outcome: step.outcome, intent_seq: step.intentSeq };
+      const { seq } = this.deps.audit.append(frame.entry);
+      if (step) this.deps.executions.finish(step.commandId, step.outcome!, seq);
       frame.audited = true;
       return { status, source: "gdrive", untrusted: true, account: op?.account.id ?? null,
         files: delivered ? result!.files : [], next_page_token: delivered ? result!.nextPageToken : null, content: delivered ? result!.content : null,

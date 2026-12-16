@@ -187,8 +187,12 @@ export class PendingStore {
     }).immediate();
   }
 
-  /** give back a claim when the call never reached the upstream server (a 429, or a blocked tool). */
-  unclaim(id: string, uris: string[]): string[] {
+  /**
+   * The only way to give an approval back (plan decision 6). Call it only with proof that the provider did not make the change:
+   * Warden did not send the request, or the provider refused it (HTTP 429, a blocked tool).
+   * A time-out or an unknown result is NOT proof. Then the claim stays.
+   */
+  cancelIfUnsent(id: string, uris: string[]): string[] {
     const stmt = statement(this.db, "UPDATE pending_items SET state = 'approved_once' WHERE request_id = ? AND resource = ? AND state = 'delivered'");
     return this.db.transaction(() => {
       if (!this.get(id)) return [];

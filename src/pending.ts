@@ -29,6 +29,11 @@ export interface PendingRequest {
   task_id: string | null;
   created_at: string;
   expires_at: string;
+  /**
+   * What the connector stored with the request. The store does not read it. A row from before the envelope has `connector: null`
+   * and the old JSON as its payload. A vault request has no payload.
+   */
+  payload: PendingPayload | null;
   /** A message request stores its operation (spec §9.1). Vault requests store null. */
   operation: StoredOperation | null;
   /** a Granola request stores its operation here. Message flows never see it. */
@@ -38,13 +43,32 @@ export interface PendingRequest {
   items: PendingItemRow[];
 }
 
-type StoredRequest = Omit<PendingRequest, "items" | "operation" | "granola" | "notion" | "approval_mode"> & {
+/** The pending payload as the store keeps it. `connector` is null for a row from before the envelope. */
+export interface PendingPayload {
+  connector: string | null;
+  version: number | null;
+  payload: unknown;
+}
+
+/** New rows keep the payload in this envelope, in the `operation` column. Old rows hold the connector's JSON with no envelope. */
+const ENVELOPE = "warden_payload";
+
+function readPayload(json: string | null): PendingPayload | null {
+  if (!json) return null;
+  const value = JSON.parse(json) as Record<string, unknown> | null;
+  if (value && typeof value === "object" && value[ENVELOPE] === 1 && typeof value.connector === "string") {
+    return { connector: value.connector, version: typeof value.version === "number" ? value.version : null, payload: value.payload ?? null };
+  }
+  return { connector: null, version: null, payload: value };
+}
+
+type StoredRequest = Omit<PendingRequest, "items" | "operation" | "granola" | "notion" | "approval_mode" | "payload"> & {
   approval_mode: "client" | "owner"; native_approval: number; operation: string | null;
 };
 
-function splitOperation(json: string | null): { operation: StoredOperation | null; granola: GranolaOperation | null; notion: NotionOperation | null } {
-  if (!json) return { operation: null, granola: null, notion: null };
-  const value = JSON.parse(json) as StoredOperation | GranolaOperation | NotionOperation;
+function splitOperation(payload: PendingPayload | null): { operation: StoredOperation | null; granola: GranolaOperation | null; notion: NotionOperation | null } {
+  if (!payload || payload.connector !== null || !payload.payload) return { operation: null, granola: null, notion: null };
+  const value = payload.payload as StoredOperation | GranolaOperation | NotionOperation;
   if (isGranolaOperation(value)) return { operation: null, granola: value, notion: null };
   if (isNotionOperation(value)) return { operation: null, granola: null, notion: value };
   return { operation: value, granola: null, notion: null };
@@ -72,6 +96,8 @@ export class PendingStore {
     input: {
       approvalMode?: ApprovalMode; agent: string; question: string | null; purpose: string; taskId: string | null;
       items: ApprovalItem[]; operation?: StoredOperation | null; granola?: GranolaOperation | null; notion?: NotionOperation | null;
+      /** The connector's payload. The store keeps it as JSON and never reads it. */
+      payload?: { connector: string; version: number; payload: unknown } | null;
     },
     ttlHours: number,
   ): PendingRequest {
@@ -88,7 +114,8 @@ export class PendingStore {
       statement(this.db, "INSERT INTO pending_requests (id, agent, approval_mode, native_approval, question, purpose, task_id, created_at, expires_at, operation) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
         .run(id, input.agent, input.approvalMode === "owner" ? "owner" : "client", input.approvalMode === "native" ? 1 : 0,
           input.question, input.purpose, input.taskId, created.toISOString(), expires.toISOString(),
-          input.operation || input.granola || input.notion ? JSON.stringify(input.operation ?? input.granola ?? input.notion) : null);
+          input.payload ? JSON.stringify({ [ENVELOPE]: 1, connector: input.payload.connector, version: input.payload.version, payload: input.payload.payload })
+            : input.operation || input.granola || input.notion ? JSON.stringify(input.operation ?? input.granola ?? input.notion) : null);
       const stmt = statement(this.db,
         "INSERT INTO pending_items (request_id, resource, description, reason, state, count) VALUES (?, ?, ?, ?, 'pending', ?)",
       );
@@ -117,9 +144,10 @@ export class PendingStore {
     if (this.now().toISOString() >= req.expires_at) this.expire(req);
     const items = statement(this.db, "SELECT resource, description, reason, state, count FROM pending_items WHERE request_id = ? ORDER BY rowid")
       .all(req.id) as PendingItemRow[];
-    const { native_approval, ...stored } = req;
+    const { native_approval, operation, ...stored } = req;
+    const payload = readPayload(operation);
     return { ...stored, approval_mode: stored.approval_mode === "client" && native_approval === 1 ? "native" : stored.approval_mode,
-      ...splitOperation(stored.operation), items };
+      payload, ...splitOperation(payload), items };
   }
 
   /**

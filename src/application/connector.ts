@@ -1,0 +1,85 @@
+import type { AuditEntry } from "../audit.js";
+import type { PendingItemRow, PendingRequest } from "../pending.js";
+import type { ItemAnswer } from "../types.js";
+import type { CallContext } from "./context.js";
+
+/**
+ * A connector is a value (refactor plan 3.7). It supplies its tools, the mapping from a call to the things that its policy judges,
+ * its provider calls and its rendering. It holds no approval store, no audit log and no resolver. It reaches them only through
+ * the Call that the lifecycle gives to each tool handler, so it cannot skip a claim, an audit entry or the purpose check.
+ * There is no base class. A new connector is one module that builds this value and registers it.
+ */
+export interface Connector<Op = unknown> {
+  /** The route key: the lifecycle stores it with each pending payload and finds the connector again by it. */
+  readonly id: string;
+  /** The `source` field of this connector's audit entries and write commands. The vault has none. */
+  readonly source?: string;
+  /**
+   * True: this connector asks the lifecycle for the purpose check. False: Call.purpose() throws for this connector.
+   * False for Notion and Granola: they use rules and approvals only (plan decision 9). A change needs a new decision.
+   */
+  readonly needsPurpose: boolean;
+  /** The MCP tools of this connector. Each handler runs through Lifecycle.run, so it ends with a committed audit entry. */
+  readonly tools: readonly ConnectorTool[];
+  available(): boolean;
+  /** The pending payload of this connector. The approval store keeps it as opaque JSON. */
+  readonly payload: PayloadCodec<Op>;
+  /** check_request and approve_request for a request of this connector. The answer has the check_request shape. */
+  resume(ctx: CallContext, requestId: string, answer?: "allow_once" | "deny"): Promise<unknown>;
+  /** The owner's side: the text for the local queue, and the current rules for an owner answer. */
+  readonly owner: OwnerView<Op>;
+}
+
+export interface ConnectorTool {
+  name: string;
+  /** The transport checked the input shape (MCP input schema). The handler validates the values. */
+  handler(ctx: CallContext, input: never): Promise<unknown>;
+}
+
+export interface PayloadCodec<Op> {
+  /** The version of the payload that this connector writes now. */
+  readonly version: number;
+  /**
+   * Reads a row from before the opaque payload: the `operation` column then held the connector's own JSON, or NULL.
+   * Returns the payload when this connector wrote that row, else null. It must not claim a row of another connector.
+   */
+  adopt(stored: unknown): Op | null;
+  /** Reads a payload that this connector wrote in the envelope. Returns null when it cannot read that version: the request then fails closed. */
+  read(version: number, payload: unknown): Op | null;
+}
+
+export interface OwnerView<Op> {
+  /** What the owner list and `warden approval show` print. It must not hold private content that the prompt did not show. */
+  summary(request: PendingRequest, op: Op): OwnerSummary;
+  /**
+   * The first step of an owner answer. It throws when `resource` names an item that this request cannot answer alone.
+   * The lifecycle then checks the agent and the selection, records the answers and writes the audit entry, in one transaction.
+   */
+  review(request: PendingRequest, op: Op, answer: ItemAnswer, resource: string | undefined): OwnerReview;
+}
+
+export interface OwnerReview {
+  /** The pending items that the answer covers. */
+  selected: PendingItemRow[];
+  /** The answer for each selected item under the current rules. A current deny rule defeats "allow_once". */
+  answers(): Record<string, ItemAnswer>;
+  /** The connector's part of the "owner_decision" audit entry, and the counts for the caller. `changed`: the items that took the answer. */
+  record(changed: string[], answers: Record<string, ItemAnswer>): {
+    entry: Pick<AuditEntry, "question" | "items"> & Partial<Pick<AuditEntry, "source" | "args">>;
+    result: { changed: number; denied: number };
+  };
+}
+
+/** One request in the owner's queue. The key order of the value is the printed order. */
+export interface OwnerSummary extends Pick<PendingRequest, "id" | "agent" | "approval_mode" | "question" | "purpose" | "task_id" | "created_at" | "expires_at"> {
+  /** The call in public words: its name and its audit arguments. Null for a vault request. */
+  operation: { op: string; args: unknown } | null;
+  /** Two keys of the old printed shape. A connector that printed them before keeps them, always null. */
+  granola?: null;
+  notion?: null;
+  items: PendingItemRow[];
+}
+
+/** A connector of any payload type, for the registry. */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+export type AnyConnector = Connector<any>;

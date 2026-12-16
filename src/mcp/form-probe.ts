@@ -1,4 +1,5 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { shared } from "./tools.js";
 import { EmptyResultSchema, type ElicitRequestFormParams } from "@modelcontextprotocol/sdk/types.js";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
@@ -37,7 +38,7 @@ export function registerFormProbe(server: McpServer, options: {
     description: "Test an MCP form with fictional choices. Call only when the owner requests this test. " +
       "Use boolean first, then enum, then oneof, one call at a time. Wait for the owner to answer each form. " +
       "This tool grants no access and changes no permissions. Report its result; do not infer that a form was visible.",
-    inputSchema: { variant: z.enum(variants).default("boolean") },
+    inputSchema: shared("test_approval_form.in", () => ({ variant: z.enum(variants).default("boolean") })),
     annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
   }, async ({ variant }, extra) => {
     const started = Date.now();

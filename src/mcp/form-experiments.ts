@@ -1,4 +1,5 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { shared } from "./tools.js";
 import { EmptyResultSchema, ElicitResultSchema, type ElicitRequestFormParams } from "@modelcontextprotocol/sdk/types.js";
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
@@ -76,7 +77,7 @@ export function registerFormExperiments(server: McpServer, options: {
   });
   server.registerTool("list_form_experiments", {
     description: "List Warden's fictional form experiments. " + description,
-    inputSchema: {}, annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+    inputSchema: shared("list_form_experiments.in", () => ({})), annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
   }, async () => envelope(active() ? {
     status: "ready", expires_at: options.until, ...info(),
     instructions: "Run one case at a time. Start with no_ping after reconnection. " +
@@ -175,10 +176,10 @@ export function registerFormExperiments(server: McpServer, options: {
   };
   server.registerTool("test_form_experiment", {
     description: "Run one case from list_form_experiments. " + description,
-    inputSchema: { case_id: z.enum(caseIds.filter(id => id !== "unannotated") as [CaseId, ...CaseId[]]) },
+    inputSchema: shared("test_form_experiment.in", () => ({ case_id: z.enum(caseIds.filter(id => id !== "unannotated") as [CaseId, ...CaseId[]]) })),
     annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
   }, async ({ case_id }, extra) => run(case_id, extra));
   server.registerTool("test_form_unannotated", {
-    description: "Run the baseline text form with no tool annotations. " + description, inputSchema: {},
+    description: "Run the baseline text form with no tool annotations. " + description, inputSchema: shared("test_form_unannotated.in", () => ({})),
   }, async (_args, extra) => run("unannotated", extra));
 }

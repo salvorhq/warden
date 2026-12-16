@@ -180,6 +180,9 @@
                 },
                 "message": {
                   "type": "string"
+                },
+                "approval_url": {
+                  "type": "string"
                 }
               },
               "required": [
@@ -294,6 +297,9 @@
                 },
                 "message": {
                   "type": "string"
+                },
+                "approval_url": {
+                  "type": "string"
                 }
               },
               "required": [
@@ -398,6 +404,9 @@
                 },
                 "message": {
                   "type": "string"
+                },
+                "approval_url": {
+                  "type": "string"
                 }
               },
               "required": [
@@ -437,6 +446,9 @@
                 }
               },
               "message": {
+                "type": "string"
+              },
+              "approval_url": {
                 "type": "string"
               }
             },
@@ -1719,6 +1731,9 @@
                 },
                 "message": {
                   "type": "string"
+                },
+                "approval_url": {
+                  "type": "string"
                 }
               },
               "required": [
@@ -1752,6 +1767,9 @@
                 }
               },
               "message": {
+                "type": "string"
+              },
+              "approval_url": {
                 "type": "string"
               }
             },
@@ -2128,6 +2146,9 @@
                 },
                 "message": {
                   "type": "string"
+                },
+                "approval_url": {
+                  "type": "string"
                 }
               },
               "required": [
@@ -2161,6 +2182,9 @@
                 }
               },
               "message": {
+                "type": "string"
+              },
+              "approval_url": {
                 "type": "string"
               }
             },
@@ -2666,6 +2690,9 @@
                 },
                 "message": {
                   "type": "string"
+                },
+                "approval_url": {
+                  "type": "string"
                 }
               },
               "required": [
@@ -2699,6 +2726,9 @@
                 }
               },
               "message": {
+                "type": "string"
+              },
+              "approval_url": {
                 "type": "string"
               }
             },
@@ -3016,6 +3046,9 @@
                   }
                 },
                 "message": {
+                  "type": "string"
+                },
+                "approval_url": {
                   "type": "string"
                 }
               },
@@ -3372,6 +3405,9 @@
                 },
                 "message": {
                   "type": "string"
+                },
+                "approval_url": {
+                  "type": "string"
                 }
               },
               "required": [
@@ -3702,6 +3738,9 @@
                   }
                 },
                 "message": {
+                  "type": "string"
+                },
+                "approval_url": {
                   "type": "string"
                 }
               },
@@ -4111,6 +4150,9 @@
                 },
                 "message": {
                   "type": "string"
+                },
+                "approval_url": {
+                  "type": "string"
                 }
               },
               "required": [
@@ -4368,6 +4410,9 @@
                 },
                 "message": {
                   "type": "string"
+                },
+                "approval_url": {
+                  "type": "string"
                 }
               },
               "required": [
@@ -4612,6 +4657,9 @@
                 },
                 "message": {
                   "type": "string"
+                },
+                "approval_url": {
+                  "type": "string"
                 }
               },
               "required": [
@@ -4851,6 +4899,9 @@
                 },
                 "message": {
                   "type": "string"
+                },
+                "approval_url": {
+                  "type": "string"
                 }
               },
               "required": [
@@ -5083,6 +5134,9 @@
                   }
                 },
                 "message": {
+                  "type": "string"
+                },
+                "approval_url": {
                   "type": "string"
                 }
               },
@@ -5322,6 +5376,9 @@
                   }
                 },
                 "message": {
+                  "type": "string"
+                },
+                "approval_url": {
                   "type": "string"
                 }
               },
@@ -5654,6 +5711,9 @@
                 },
                 "message": {
                   "type": "string"
+                },
+                "approval_url": {
+                  "type": "string"
                 }
               },
               "required": [
@@ -5970,6 +6030,9 @@
                 },
                 "message": {
                   "type": "string"
+                },
+                "approval_url": {
+                  "type": "string"
                 }
               },
               "required": [
@@ -6274,6 +6337,9 @@
                   }
                 },
                 "message": {
+                  "type": "string"
+                },
+                "approval_url": {
                   "type": "string"
                 }
               },
@@ -6596,6 +6662,9 @@
                   }
                 },
                 "message": {
+                  "type": "string"
+                },
+                "approval_url": {
                   "type": "string"
                 }
               },
@@ -6933,6 +7002,9 @@
                 },
                 "message": {
                   "type": "string"
+                },
+                "approval_url": {
+                  "type": "string"
                 }
               },
               "required": [
@@ -7257,6 +7329,9 @@
                   }
                 },
                 "message": {
+                  "type": "string"
+                },
+                "approval_url": {
                   "type": "string"
                 }
               },
@@ -7601,6 +7676,9 @@
                 },
                 "message": {
                   "type": "string"
+                },
+                "approval_url": {
+                  "type": "string"
                 }
               },
               "required": [
@@ -7915,6 +7993,9 @@
                 },
                 "message": {
                   "type": "string"
+                },
+                "approval_url": {
+                  "type": "string"
                 }
               },
               "required": [
@@ -8187,6 +8268,9 @@
                 },
                 "message": {
                   "type": "string"
+                },
+                "approval_url": {
+                  "type": "string"
                 }
               },
               "required": [
@@ -8455,6 +8539,9 @@
                   }
                 },
                 "message": {
+                  "type": "string"
+                },
+                "approval_url": {
                   "type": "string"
                 }
               },
@@ -8725,6 +8812,9 @@
                 },
                 "message": {
                   "type": "string"
+                },
+                "approval_url": {
+                  "type": "string"
                 }
               },
               "required": [
@@ -8992,6 +9082,9 @@
                 },
                 "message": {
                   "type": "string"
+                },
+                "approval_url": {
+                  "type": "string"
                 }
               },
               "required": [
@@ -9258,6 +9351,9 @@
                   }
                 },
                 "message": {
+                  "type": "string"
+                },
+                "approval_url": {
                   "type": "string"
                 }
               },
@@ -9576,6 +9672,9 @@
                 },
                 "message": {
                   "type": "string"
+                },
+                "approval_url": {
+                  "type": "string"
                 }
               },
               "required": [
@@ -9874,6 +9973,9 @@
                 },
                 "message": {
                   "type": "string"
+                },
+                "approval_url": {
+                  "type": "string"
                 }
               },
               "required": [
@@ -10166,6 +10268,9 @@
                 },
                 "message": {
                   "type": "string"
+                },
+                "approval_url": {
+                  "type": "string"
                 }
               },
               "required": [
@@ -10434,6 +10539,9 @@
                   }
                 },
                 "message": {
+                  "type": "string"
+                },
+                "approval_url": {
                   "type": "string"
                 }
               },
@@ -10709,6 +10817,9 @@
                   }
                 },
                 "message": {
+                  "type": "string"
+                },
+                "approval_url": {
                   "type": "string"
                 }
               },
@@ -11007,6 +11118,9 @@
                 },
                 "message": {
                   "type": "string"
+                },
+                "approval_url": {
+                  "type": "string"
                 }
               },
               "required": [
@@ -11290,6 +11404,9 @@
                 },
                 "message": {
                   "type": "string"
+                },
+                "approval_url": {
+                  "type": "string"
                 }
               },
               "required": [
@@ -11559,6 +11676,9 @@
                 },
                 "message": {
                   "type": "string"
+                },
+                "approval_url": {
+                  "type": "string"
                 }
               },
               "required": [
@@ -11689,6 +11809,9 @@
                 },
                 "message": {
                   "type": "string"
+                },
+                "approval_url": {
+                  "type": "string"
                 }
               },
               "required": [
@@ -11728,6 +11851,9 @@
                 }
               },
               "message": {
+                "type": "string"
+              },
+              "approval_url": {
                 "type": "string"
               }
             },

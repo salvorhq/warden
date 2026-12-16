@@ -1,5 +1,7 @@
 import type { McpServer, RegisteredTool } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
+import { pendingObject } from "./pending.js";
+import { shared } from "./tools.js";
 import type { App } from "../app.js";
 import type { CallContext } from "../core.js";
 import type { NotionCall, NotionResponse, NotionTool } from "../notion/types.js";
@@ -9,7 +11,6 @@ const PENDING = "Warden can ask the owner first. If the result has 'pending', fo
 const WRITE = "Every change asks the owner, unless the owner has an exact rule for this change on this page. Show the owner what you will change in your purpose.";
 
 const kind = z.enum(["page", "database"]);
-const pendingObject = z.object({ request_id: z.string(), expires_at: z.string(), items: z.array(z.string()), message: z.string() });
 
 export const notionOutput = {
   status: z.enum(["ok", "not_available", "rate_limited", "upstream_error"]),
@@ -49,48 +50,49 @@ type Context = (extra: { signal: AbortSignal; requestId: string | number }) => C
  */
 export function registerNotionTools(server: McpServer, app: App, context: Context): Partial<Record<NotionTool, RegisteredTool>> {
   const registered: Partial<Record<NotionTool, RegisteredTool>> = {};
-  const add = <S extends z.ZodRawShape>(name: NotionTool, description: string, shape: S,
+  // `shape` is a function, so the fields of a tool are built one time for the process (see ./tools.ts).
+  const add = <S extends z.ZodRawShape>(name: NotionTool, description: string, shape: () => S,
     toCall: (args: z.infer<z.ZodObject<S>>) => NotionCall) => {
-    registered[name] = server.registerTool(name, { description, inputSchema: { ...shape, purpose, task_id: taskId }, outputSchema: notionOutput },
+    registered[name] = server.registerTool(name, { description, inputSchema: shared(`${name}.in`, () => ({ ...shape(), purpose, task_id: taskId })), outputSchema: shared("notionOutput", () => notionOutput) },
       (async (args: z.infer<z.ZodObject<S>> & { purpose: string; task_id?: string }, extra: { signal: AbortSignal; requestId: string | number }) =>
         reply(await app.notion.run(await context(extra), { purpose: args.purpose, task_id: args.task_id ?? null }, toCall(args)))) as never);
   };
 
   add("notion_search", `Search the owner's Notion pages and databases. Returns titles, types and parent titles only, never page text. Use notion_fetch for the text. ${PENDING} ${UNTRUSTED}`,
-    { query: z.string().trim().min(1).max(500), limit: z.number().int().min(1).max(25).default(10) },
+    () => ({ query: z.string().trim().min(1).max(500), limit: z.number().int().min(1).max(25).default(10) }),
     (a) => ({ tool: "notion_search", query: a.query, limit: a.limit }));
   add("notion_fetch", `Read one Notion page or database: its text, properties and file links. The owner's rules or approval apply to each page. ${PENDING} ${UNTRUSTED}`,
-    { id }, (a) => ({ tool: "notion_fetch", id: a.id }));
+    () => ({ id }), (a) => ({ tool: "notion_fetch", id: a.id }));
   add("notion_get_comments", `Read the comments on one Notion page. The page's rules or approval apply. ${PENDING} ${UNTRUSTED}`,
-    { id }, (a) => ({ tool: "notion_get_comments", id: a.id }));
+    () => ({ id }), (a) => ({ tool: "notion_get_comments", id: a.id }));
   add("notion_get_users", `List the people in the owner's Notion workspace: names and email addresses. ${PENDING} ${UNTRUSTED}`,
-    { query: z.string().trim().min(1).max(200).optional() }, (a) => ({ tool: "notion_get_users", query: a.query ?? null }));
+    () => ({ query: z.string().trim().min(1).max(200).optional() }), (a) => ({ tool: "notion_get_users", query: a.query ?? null }));
   add("notion_get_teams", `List the teams (teamspaces) in the owner's Notion workspace. ${PENDING} ${UNTRUSTED}`,
-    { query: z.string().trim().min(1).max(200).optional() }, (a) => ({ tool: "notion_get_teams", query: a.query ?? null }));
+    () => ({ query: z.string().trim().min(1).max(200).optional() }), (a) => ({ tool: "notion_get_teams", query: a.query ?? null }));
 
   add("notion_create_pages", `Add new pages (up to 10) under one page or database. Without a parent, the pages go to the top level. Content is Notion-flavored Markdown. ${WRITE} ${PENDING}`,
-    { parent: parent.optional(), pages: z.array(z.object({ title: z.string().trim().min(1).max(2000), properties: properties.optional(), content: z.string().max(2_000_000).optional() })).min(1).max(10) },
+    () => ({ parent: parent.optional(), pages: z.array(z.object({ title: z.string().trim().min(1).max(2000), properties: properties.optional(), content: z.string().max(2_000_000).optional() })).min(1).max(10) }),
     (a) => ({ tool: "notion_create_pages", parent: toParent(a.parent), pages: a.pages.map((p) => ({ title: p.title, properties: p.properties ?? null, content: p.content ?? null })) }));
   add("notion_update_page", `Change one Notion page: its properties, or its text (replace all, replace a part, or add after a part). ${WRITE} ${PENDING}`,
-    {
+    () => ({
       id, command: z.enum(["update_properties", "replace_content", "replace_content_range", "insert_content_after"]),
       properties: properties.optional(), new_str: z.string().max(2_000_000).optional().describe("The new text, for the text commands."),
       selection_with_ellipsis: z.string().max(2000).optional().describe("The start and end of the part to replace or to add after, as 'start...end'."),
-    },
+    }),
     (a) => ({ tool: "notion_update_page", id: a.id, command: a.command, properties: a.properties ?? null, new_str: a.new_str ?? null, selection: a.selection_with_ellipsis ?? null }));
   add("notion_move_page", `Move one Notion page or database to a new parent page or database. Without a parent, it goes to the top level. ${WRITE} ${PENDING}`,
-    { id, new_parent: parent.optional() }, (a) => ({ tool: "notion_move_page", id: a.id, to: toParent(a.new_parent) }));
+    () => ({ id, new_parent: parent.optional() }), (a) => ({ tool: "notion_move_page", id: a.id, to: toParent(a.new_parent) }));
   add("notion_duplicate_page", `Make a copy of one Notion page next to it. ${WRITE} ${PENDING}`,
-    { id }, (a) => ({ tool: "notion_duplicate_page", id: a.id }));
+    () => ({ id }), (a) => ({ tool: "notion_duplicate_page", id: a.id }));
   add("notion_create_comment", `Add a comment to one Notion page. ${WRITE} ${PENDING}`,
-    { id, text: z.string().trim().min(1).max(20_000) }, (a) => ({ tool: "notion_create_comment", id: a.id, text: a.text }));
+    () => ({ id, text: z.string().trim().min(1).max(20_000) }), (a) => ({ tool: "notion_create_comment", id: a.id, text: a.text }));
   add("notion_create_database", `Add a new database under one page. Without a parent, it goes to the top level. ${WRITE} ${PENDING}`,
-    { parent: z.object({ type: z.literal("page"), id }).optional(), title: z.string().trim().min(1).max(2000), properties },
+    () => ({ parent: z.object({ type: z.literal("page"), id }).optional(), title: z.string().trim().min(1).max(2000), properties }),
     (a) => ({ tool: "notion_create_database", parent: toParent(a.parent), title: a.title, properties: a.properties }));
   add("notion_update_database", `Change the name or the properties (columns) of one Notion database. ${WRITE} ${PENDING}`,
-    { id, title: z.string().trim().min(1).max(2000).optional(), properties: properties.optional() },
+    () => ({ id, title: z.string().trim().min(1).max(2000).optional(), properties: properties.optional() }),
     (a) => ({ tool: "notion_update_database", id: a.id, title: a.title ?? null, properties: a.properties ?? null }));
   add("notion_delete_page", `Delete one Notion page (Notion moves it to the trash). ${WRITE} ${PENDING}`,
-    { id }, (a) => ({ tool: "notion_delete_page", id: a.id }));
+    () => ({ id }), (a) => ({ tool: "notion_delete_page", id: a.id }));
   return registered;
 }

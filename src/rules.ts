@@ -37,6 +37,13 @@ function checkOperation(operation: string): void {
   if (!OPERATIONS.has(operation)) throw new Error(`The operation must be one of: ${RULE_OPERATIONS.join(", ")}.`);
 }
 
+export interface RuleFilter {
+  source?: "owner" | "grant";
+  decision?: RuleDecision;
+  /** Includes rules for this operation and for '*'. */
+  operation?: RuleOperation;
+}
+
 export class RuleStore {
   constructor(private readonly db: Database.Database) {}
 
@@ -102,7 +109,47 @@ export class RuleStore {
     return statement(this.db, "SELECT * FROM rules ORDER BY resource, agent, source, operation").all() as RuleRow[];
   }
 
+  /** Include the wildcard agent unless the caller requests only the exact agent. */
+  findByAgent(agent: string, filter: RuleFilter = {}, includeWildcard = true): RuleRow[] {
+    return this.findIndexed({ agent, includeWildcard, ...filter });
+  }
+
+  /** A literal, case-sensitive prefix. SQL wildcard characters have no special meaning. */
+  findByResourcePrefix(prefix: string, filter: RuleFilter & { agent?: string; includeWildcard?: boolean } = {}): RuleRow[] {
+    return this.findIndexed({ ...filter, prefix });
+  }
+
+  private findIndexed(filter: RuleFilter & { agent?: string; includeWildcard?: boolean; prefix?: string }): RuleRow[] {
+    const where: string[] = [];
+    const params: string[] = [];
+    if (filter.agent !== undefined) {
+      where.push(filter.includeWildcard === false ? "agent = ?" : "agent IN (?, '*')");
+      params.push(filter.agent);
+    }
+    if (filter.prefix !== undefined && filter.prefix !== "") {
+      where.push("resource >= ?"); params.push(filter.prefix);
+      const upper = prefixEnd(filter.prefix);
+      if (upper !== undefined) { where.push("resource < ?"); params.push(upper); }
+    }
+    for (const key of ["source", "decision"] as const) {
+      if (filter[key] !== undefined) { where.push(`${key} = ?`); params.push(filter[key]); }
+    }
+    if (filter.operation !== undefined) { where.push("operation IN (?, '*')"); params.push(filter.operation); }
+    return statement(this.db, `SELECT * FROM rules ${where.length ? `WHERE ${where.join(" AND ")}` : ""}
+      ORDER BY resource, agent, source, operation`).all(...params) as RuleRow[];
+  }
+
   remove(id: number): boolean {
     return statement(this.db, "DELETE FROM rules WHERE id = ?").run(id).changes > 0;
   }
+}
+
+/** The exclusive end of a UTF-8 prefix range under SQLite's BINARY collation. */
+function prefixEnd(prefix: string): string | undefined {
+  const chars = Array.from(prefix);
+  while (chars.length) {
+    const cp = chars.pop()!.codePointAt(0)!;
+    if (cp < 0x10ffff) return chars.join("") + String.fromCodePoint(cp === 0xd7ff ? 0xe000 : cp + 1);
+  }
+  return undefined;
 }

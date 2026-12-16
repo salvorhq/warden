@@ -38,6 +38,10 @@ export interface PendingRequest {
   items: PendingItemRow[];
 }
 
+type StoredRequest = Omit<PendingRequest, "items" | "operation" | "granola" | "notion" | "approval_mode"> & {
+  approval_mode: "client" | "owner"; native_approval: number; operation: string | null;
+};
+
 function splitOperation(json: string | null): { operation: StoredOperation | null; granola: GranolaOperation | null; notion: NotionOperation | null } {
   if (!json) return { operation: null, granola: null, notion: null };
   const value = JSON.parse(json) as StoredOperation | GranolaOperation | NotionOperation;
@@ -94,19 +98,25 @@ export class PendingStore {
   }
 
   listOwner(): PendingRequest[] {
-    const rows = statement(this.db, "SELECT id FROM pending_requests WHERE approval_mode = 'owner' ORDER BY created_at, id").all() as Array<{ id: string }>;
-    return rows.map(({ id }) => this.get(id)!).filter((r) => r.items.some((i) => i.state === "pending"));
+    // Include approved items too: this method has always applied their expiry.
+    const rows = statement(this.db, `SELECT r.* FROM pending_requests r
+      WHERE r.approval_mode = 'owner' AND EXISTS (
+        SELECT 1 FROM pending_items i WHERE i.request_id = r.id
+          AND i.state IN ('pending','approved_once','approved_always'))
+      ORDER BY r.created_at, r.id`).all() as StoredRequest[];
+    return rows.map((r) => this.readRequest(r)).filter((r) => r.items.some((i) => i.state === "pending"));
   }
 
   /** Applies expiry before it returns the request. */
   get(id: string): PendingRequest | undefined {
-    const req = statement(this.db, "SELECT * FROM pending_requests WHERE id = ?").get(id) as
-      | (Omit<PendingRequest, "items" | "operation" | "granola" | "notion" | "approval_mode"> & { approval_mode: "client" | "owner"; native_approval: number; operation: string | null })
-      | undefined;
-    if (!req) return undefined;
+    const req = statement(this.db, "SELECT * FROM pending_requests WHERE id = ?").get(id) as StoredRequest | undefined;
+    return req && this.readRequest(req);
+  }
+
+  private readRequest(req: StoredRequest): PendingRequest {
     if (this.now().toISOString() >= req.expires_at) this.expire(req);
     const items = statement(this.db, "SELECT resource, description, reason, state, count FROM pending_items WHERE request_id = ? ORDER BY rowid")
-      .all(id) as PendingItemRow[];
+      .all(req.id) as PendingItemRow[];
     const { native_approval, ...stored } = req;
     return { ...stored, approval_mode: stored.approval_mode === "client" && native_approval === 1 ? "native" : stored.approval_mode,
       ...splitOperation(stored.operation), items };

@@ -253,4 +253,3 @@ CREATE TABLE IF NOT EXISTS memory_dedup_members (
   claim TEXT NOT NULL,
   PRIMARY KEY (group_id, file_id, version_id, claim)
 );
-

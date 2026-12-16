@@ -136,7 +136,10 @@ const PROVIDER = "Google Drive";
  */
 const refusedByDrive = (error: unknown): boolean =>
   error instanceof DriveScopeError || error instanceof DriveForbiddenError || error instanceof NeedsReconnectError ||
-  (error instanceof SourceUnavailableError && (error.status === 429 || error.status === 401));
+  (error instanceof SourceUnavailableError && (error.status === 429 || error.status === 401 || error.status === 403));
+/** The HTTP status of Drive's answer, for the result entry of a give-back. The two typed refusals come from an HTTP 403. */
+const statusOfDrive = (error: unknown): number | undefined =>
+  error instanceof SourceUnavailableError ? error.status : error instanceof DriveScopeError || error instanceof DriveForbiddenError ? 403 : undefined;
 const sameSet = (a: string[], b: string[]) => a.length === b.length && [...a].sort().join(",") === [...b].sort().join(",");
 /** Drive query strings quote with '. Warden builds every query; agent words only enter as an escaped literal. */
 const literal = (text: string) => `'${text.replace(/\\/g, "\\\\").replace(/'/g, "\\'")}'`;
@@ -813,7 +816,7 @@ export class DriveFlow {
     let result: Result;
     if (write) {
       // Step 2 of the write: the lifecycle sets the outcome. Only proof that Drive made no change is "failed_before_send".
-      const sent = await frame.call.send((sending) => this.call(frame, api, row, file, viaApproval, ancestry, sending), refusedByDrive);
+      const sent = await frame.call.send((sending) => this.call(frame, api, row, file, viaApproval, ancestry, sending), refusedByDrive, statusOfDrive);
       if ("error" in sent) return this.writeFailed(frame, sent.error);
       result = sent.value;
     } else {

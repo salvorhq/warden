@@ -62,6 +62,8 @@ export interface WriteStep {
   /** True from the moment before the request that changes the provider. An error before it proves that the provider made no change. */
   sent: boolean;
   outcome?: WriteOutcome;
+  /** The HTTP status of the provider's answer, when the call failed with one. Only a failed_before_send result entry records it. */
+  httpStatus?: number;
 }
 
 /** What a retry of a started write learns: the first result. An unknown result is refused until the owner reconciles it. */
@@ -283,7 +285,8 @@ export class Call {
         if (step?.outcome === "failed_before_send" && step.claimed.length && step.requestId) this.deps.pending.cancelIfUnsent(step.requestId, step.claimed);
         const result = record(ledger, decide());
         this.entry.ts = now().toISOString();
-        if (step) this.entry.write = { command_id: step.commandId, phase: "result", outcome: step.outcome, intent_seq: step.intentSeq };
+        if (step) this.entry.write = { command_id: step.commandId, phase: "result", outcome: step.outcome, intent_seq: step.intentSeq,
+          ...(step.outcome === "failed_before_send" && step.httpStatus !== undefined ? { http_status: step.httpStatus } : {}) };
         const { seq } = this.deps.audit.append(this.entry);
         // The result entry and the stored result commit together. When the command is no longer in the intent state
         // (the owner reconciled it during the call), everything rolls back, also a give-back.
@@ -332,8 +335,9 @@ export class Call {
    * Step 2 of a write: the provider call. The work calls `sending()` right before the request that changes the provider.
    * The lifecycle sets the outcome: "succeeded", "failed_before_send" only with proof that the provider made no change
    * (the error came before `sending()`, or `refused` says that the provider refused the request), else "outcome_unknown".
+   * `statusOf` gives the HTTP status of a provider answer. The result entry of a give-back records it, so the owner sees why.
    */
-  async send<T>(work: (sending: () => void) => Promise<T>, refused: (error: unknown) => boolean): Promise<{ value: T } | { error: unknown }> {
+  async send<T>(work: (sending: () => void) => Promise<T>, refused: (error: unknown) => boolean, statusOf?: (error: unknown) => number | undefined): Promise<{ value: T } | { error: unknown }> {
     const step = this.write;
     if (!step) throw new Error("A provider write needs a committed intent.");
     try {
@@ -342,6 +346,8 @@ export class Call {
       return { value };
     } catch (error) {
       step.outcome = !step.sent || refused(error) ? "failed_before_send" : "outcome_unknown";
+      const status = statusOf?.(error);
+      if (typeof status === "number" && Number.isInteger(status) && status >= 100 && status <= 599) step.httpStatus = status;
       return { error };
     }
   }

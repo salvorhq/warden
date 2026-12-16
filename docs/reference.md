@@ -402,6 +402,8 @@ Each change has a command ID (`cmd_...`). It is internal: no tool takes it and n
 A retry of `check_request` reads the first result. It does not claim again and it does not call the provider.
 
 Audit entries of a change have a `write` field: `command_id`, `phase` (`intent`, `result`, `receipt` or `reconcile`), `outcome` and `intent_seq`.
+A `failed_before_send` result also has `http_status` when the provider refused with an HTTP answer (for example 429, 401 or 403).
+The field is optional. Older entries do not have it.
 Entries from before this protocol have no `write` field. Warden never rewrites them.
 
 **Reconcile an unknown result.** The table `write_executions` holds one row for each change that started.

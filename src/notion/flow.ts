@@ -563,7 +563,8 @@ export class NotionFlow {
       let body: Awaited<ReturnType<NotionFlow["content"]>>;
       if (step) {
         // Step 2 of the write: the lifecycle sets the outcome. Warden cannot see the moment of the send, so the call counts as sent from its start.
-        const sent = await handle.send((sending) => { sending(); return this.content(op, deliver); }, refusedByNotion);
+        const sent = await handle.send((sending) => { sending(); return this.content(op, deliver); }, refusedByNotion,
+          (error) => error instanceof UpstreamError ? error.status : undefined);
         if ("error" in sent) {
           for (const r of deliver) entry.items.push({ resource: r.key, rule: r.decision.reason, decision: r.decision.kind, rule_source: r.decision.ruleSource, outcome: "operation_failed" });
           throw new WriteFailure(sent.error);

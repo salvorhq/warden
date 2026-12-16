@@ -123,6 +123,9 @@ const PROVIDER = "Google Calendar";
 const refusedByCalendar = (error: unknown): boolean =>
   error instanceof CalendarScopeError || error instanceof NeedsReconnectError || (error instanceof Refusal && error.note === "event_deleted") ||
   (error instanceof SourceUnavailableError && (error.status === 429 || error.status === 401 || error.status === 403));
+/** The HTTP status of Google's answer, for the result entry of a give-back. The scope refusal comes from an HTTP 403. */
+const statusOfCalendar = (error: unknown): number | undefined =>
+  error instanceof SourceUnavailableError ? error.status : error instanceof CalendarScopeError ? 403 : undefined;
 const sha256 = (value: unknown) => createHash("sha256").update(canonicalJson(value)).digest("hex");
 const validDate = (d: string) => DATE.test(d) && new Date(`${d}T00:00:00Z`).toISOString().slice(0, 10) === d;
 /**
@@ -576,7 +579,7 @@ export class CalendarFlow {
     let result: CallResult;
     if (write) {
       // Step 2 of the write: the lifecycle sets the outcome. Only proof that Google added no event is "failed_before_send".
-      const sent = await frame.call.send((sending) => this.call(frame, api, row, viaApproval, sending), refusedByCalendar);
+      const sent = await frame.call.send((sending) => this.call(frame, api, row, viaApproval, sending), refusedByCalendar, statusOfCalendar);
       if ("error" in sent) return this.writeFailed(frame, sent.error, row);
       result = sent.value;
     } else {

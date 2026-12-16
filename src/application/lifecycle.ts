@@ -417,6 +417,9 @@ export class OwnerDecisionError extends Error {
   }
 }
 
+/** The refusal of a withdrawal that came after the delivery, or that lost the race with it. */
+const WITHDRAW_TOO_LATE = "The delivery already happened or started. The approval cannot be withdrawn.";
+
 /** A connector refuses an answer with a plain Error (such as a `resource` that the request cannot answer alone). */
 function ownerRefusal<T>(review: () => T): T {
   try { return review(); } catch (error) {
@@ -560,6 +563,11 @@ export class Lifecycle {
     return this.ownerSummary(this.ownerRequest(id));
   }
 
+  /** The owner requests with an approval that the owner can still withdraw: approved, not delivered, and no item waits. */
+  ownerApproved(): OwnerSummary[] {
+    return this.deps.pending.listOwnerApproved().filter((request) => this.deps.agents.get(request.agent)).map((request) => this.ownerSummary(request));
+  }
+
   /**
    * A request that no registered connector can read (a payload version of another build, or a connector that is gone) stays
    * in the queue with the mark `unreadable`. It must not hide the other requests. The owner can only deny it.
@@ -611,6 +619,45 @@ export class Lifecycle {
         ...(by ? { approved_by: { surface: by.surface, user: by.user } } : {}),
       });
       return result;
+    });
+  }
+
+  /**
+   * The owner withdraws an approval before the delivery. It can only tighten: an approved item becomes denied, as for a deny.
+   * One transaction: a guarded change of the approved items (PendingStore.withdraw) and one "owner_decision" entry with
+   * the status "approval_withdrawn". The delivery claims the same rows with the same guard, so exactly one of the two wins.
+   * It refuses, and changes nothing, when:
+   *  - the delivery already happened or started (an item is delivered, or a write claimed it);
+   *  - the request still waits for its first answer (the owner denies it instead);
+   *  - no approval remains (denied, expired, or withdrawn before).
+   * It needs no rules and no connector: a denial gives nothing. So it also works for a request that no connector can read.
+   */
+  ownerWithdraw(id: string, resource?: string, by?: ApprovedBy): { changed: number } {
+    // Apply a due expiry first, outside the transaction, so its audit entry stays when the withdrawal is refused.
+    this.deps.pending.get(id);
+    return this.deps.transaction(() => {
+      const request = this.ownerRequest(id);
+      const items = request.items.filter((item) => !resource || item.resource === resource);
+      if (!items.length) throw new OwnerDecisionError("refused", "The request has no such item.");
+      const approved = items.filter((item) => item.state === "approved_once" || item.state === "approved_always");
+      if (!approved.length) {
+        if (items.some((item) => item.state === "delivered")) throw new OwnerDecisionError("refused", WITHDRAW_TOO_LATE);
+        if (items.some((item) => item.state === "pending")) throw new OwnerDecisionError("refused", "The request is not approved. Deny it instead.");
+        throw new OwnerDecisionError("answered", "No approval remains to withdraw. The request is denied or expired already.");
+      }
+      const changed = this.deps.pending.withdraw(id, approved.map((item) => item.resource));
+      // The rows were read in this transaction, so each one changes. A row that did not change means a delivery won.
+      if (changed.length !== approved.length) throw new OwnerDecisionError("refused", WITHDRAW_TOO_LATE);
+      const source = this.resolve(request)?.connector.source;
+      this.deps.audit.append({
+        ts: this.now().toISOString(), agent: request.agent, tool: "owner_decision", question: request.question, purpose: request.purpose, task_id: request.task_id, jev: null,
+        items: changed.map((uri) => ({ resource: uri, rule: "approval withdrawn", decision: "deny" as const, approval: "deny" as const, outcome: "denied", delivered_count: 0 })),
+        approval_path: "owner", weak: false, status: "approval_withdrawn", request_id: id,
+        ...(source !== undefined ? { source } : {}),
+        ...(by ? { approved_by: { surface: by.surface, user: by.user } } : {}),
+        withdrawal: { items: changed.length },
+      });
+      return { changed: changed.length };
     });
   }
 }

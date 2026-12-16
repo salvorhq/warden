@@ -77,6 +77,11 @@ export interface AuditEntry {
    * Absent on an answer of the local command and on every entry from before the web approval page.
    */
   approved_by?: { surface: "web"; user: string };
+  /**
+   * The owner withdrew an approval before the delivery. Only on an "owner_decision" entry with the status
+   * "approval_withdrawn". `items`: how many approved items changed to denied. Absent on every other entry and on old rows.
+   */
+  withdrawal?: { items: number };
 }
 
 export interface TrustChange {

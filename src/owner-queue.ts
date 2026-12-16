@@ -8,7 +8,7 @@ import type { ItemAnswer } from "./types.js";
  * It knows no connector: the lifecycle finds the connector of each request by its stored payload.
  */
 export class OwnerQueue {
-  constructor(private readonly lifecycle: Pick<Lifecycle, "ownerList" | "ownerShow" | "ownerDecide">) {}
+  constructor(private readonly lifecycle: Pick<Lifecycle, "ownerList" | "ownerShow" | "ownerDecide" | "ownerApproved" | "ownerWithdraw">) {}
 
   /** The waiting owner requests. Each one is in the words of its connector, with no private snapshot. */
   list(): OwnerSummary[] {
@@ -22,5 +22,18 @@ export class OwnerQueue {
   /** The owner's answer. A current deny rule defeats "allow_once". One "owner_decision" audit entry records it. */
   decide(id: string, answer: ItemAnswer, resource?: string, by?: ApprovedBy): { changed: number; denied: number } {
     return this.lifecycle.ownerDecide(id, answer, resource, by);
+  }
+
+  /** The approved owner requests that were not delivered yet. The owner can withdraw each one. */
+  approved(): OwnerSummary[] {
+    return this.lifecycle.ownerApproved();
+  }
+
+  /**
+   * The owner withdraws an approval before the delivery. The approved items become denied. One "owner_decision" audit
+   * entry with the status "approval_withdrawn" records it. It refuses when the delivery already happened or started.
+   */
+  withdraw(id: string, resource?: string, by?: ApprovedBy): { changed: number } {
+    return this.lifecycle.ownerWithdraw(id, resource, by);
   }
 }

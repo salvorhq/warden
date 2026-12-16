@@ -64,6 +64,8 @@ export function localAdmin(app: App, options: LocalAdminOptions): LocalAdmin {
       list: async () => app.owner.list(),
       show: async (id) => app.owner.show(id),
       decide: async (id, answer, opts) => app.owner.decide(id, answer, opts?.resource, opts?.by),
+      approved: async () => app.owner.approved(),
+      withdraw: async (id, opts) => app.owner.withdraw(id, opts?.resource, opts?.by),
       waitState: async (id, at) => app.pending.waitState(id, at),
     },
     connections: {

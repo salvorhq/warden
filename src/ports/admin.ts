@@ -58,6 +58,15 @@ export interface ApprovalsAdmin {
    * A current deny rule defeats "allow_once". The answer and its audit entry commit together.
    */
   decide(id: string, answer: ItemAnswer, options?: { resource?: string; by?: ApprovedBy }): Promise<{ changed: number; denied: number }>;
+  /** The approved requests that were not delivered yet. The owner can withdraw each one. */
+  approved(): Promise<OwnerSummary[]>;
+  /**
+   * Withdraws an approval before the delivery: the approved items become denied, as for a deny. It only tightens.
+   * The withdrawal and the delivery race on one guarded change, so exactly one wins. It throws OwnerDecisionError and
+   * changes nothing when the delivery already happened or started, when the request is not approved, or when no approval remains.
+   * The change and its audit entry commit together.
+   */
+  withdraw(id: string, options?: { resource?: string; by?: ApprovedBy }): Promise<{ changed: number }>;
   /** Read only. It applies no expiry and writes no audit entry. */
   waitState(id: string, at: Date): Promise<RequestWaitState | undefined>;
 }

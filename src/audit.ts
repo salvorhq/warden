@@ -2,6 +2,7 @@ import { statement } from "./store/sqlite/statements.js";
 import type Database from "better-sqlite3";
 import { createHash } from "node:crypto";
 import type { AuditArgs } from "./messages/types.js";
+import type { WriteAudit } from "./executions.js";
 import type { ItemAnswer, RuleSource, ToolName } from "./types.js";
 
 export interface AuditItem {
@@ -64,6 +65,11 @@ export interface AuditEntry {
   tool_change?: ToolChange;
   /** the owner granted or revoked trust for an upstream. */
   trust?: TrustChange;
+  /**
+   * one external write (Drive, Calendar, Notion): the intent entry before the provider call, the result entry after it,
+   * a receipt on a retry, or the owner's reconcile answer. Absent on reads and on every entry from before the write protocol.
+   */
+  write?: WriteAudit;
 }
 
 export interface TrustChange {

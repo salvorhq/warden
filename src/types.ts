@@ -10,6 +10,8 @@ export type ToolName =
   | "notion_create_database" | "notion_update_database" | "notion_delete_page"
   /** the owner changed a rule in the web app. */
   | "rule_change"
+  /** the owner closed an external write whose result Warden did not know. */
+  | "write_reconcile"
   /** Google Calendar tools. */
   | "gcal_list_calendars" | "gcal_list_events" | "gcal_get_event" | "gcal_create_event"
   /** Google Drive tools. */

@@ -2,8 +2,9 @@ import type Database from "better-sqlite3";
 import { statement } from "../statements.js";
 import { adoptLegacy, memoryTablesOutdated } from "./001-adopt-legacy.js";
 import { addQueryIndexes } from "./002-query-indexes.js";
+import { addWriteExecutions } from "./003-write-executions.js";
 
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
 
 export function assertSchemaSupported(db: Database.Database): number {
   if (!statement(db, "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_version'").get()) return 0;
@@ -33,6 +34,11 @@ export function migrateSchema(db: Database.Database): void {
     if (current === 1) {
       addQueryIndexes(db);
       db.exec("UPDATE schema_version SET version = 2");
+      current = 2;
+    }
+    if (current === 2) {
+      addWriteExecutions(db);
+      db.exec("UPDATE schema_version SET version = 3");
     }
     // Keep the existing safety repair on every open, including versioned files.
     db.exec("UPDATE memory_forget_gate SET open = 0 WHERE open != 0");

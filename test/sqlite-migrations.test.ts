@@ -52,7 +52,10 @@ describe("numbered SQLite migrations", () => {
     for (let pass = 0; pass < 2; pass++) {
       const db = openDb(path);
       try {
-        expect(snapshot(db)).toEqual(before);
+        // Version 3 adds one new, empty table. Every table of the old file keeps its rows.
+        const { write_executions: added, ...kept } = snapshot(db);
+        expect(added).toEqual([]);
+        expect(kept).toEqual(before);
         expect(db.prepare("SELECT version FROM schema_version").get()).toEqual({ version: SCHEMA_VERSION });
         expect(new SqliteAuditLog(db).verify({ batch: 1 })).toEqual({ ok: true, lastVerifiedSeq: 3 });
         expect(new SqliteAuditLog(db).head()).toEqual({ seq: 3, hash: prev });
@@ -85,9 +88,32 @@ describe("numbered SQLite migrations", () => {
     old.close();
     const db = openDb(path);
     try {
-      expect(db.prepare("SELECT version FROM schema_version").get()).toEqual({ version: 2 });
+      expect(db.prepare("SELECT version FROM schema_version").get()).toEqual({ version: SCHEMA_VERSION });
       expect(db.prepare("SELECT name FROM sqlite_master WHERE name = 'pending_expiry'").get()).toBeDefined();
     } finally { db.close(); }
+  });
+
+  it("upgrades version two: adds the write_executions table and changes no stored row or audit byte", () => {
+    const { path } = fixture();
+    const old = new Database(path);
+    old.exec(ddl + "CREATE TABLE schema_version (version INTEGER NOT NULL CHECK (version >= 1)); INSERT INTO schema_version VALUES (2);");
+    old.exec(`INSERT INTO pending_requests VALUES ('req_fixture', 'fixture', 'owner', 0, NULL, 'Fixture', NULL, '2026-01-01', '2099-01-01', NULL);
+      INSERT INTO pending_items VALUES ('req_fixture', 'vault://test', 'Fixture', 'Fixture', 'delivered', NULL);`);
+    const json = `{ "ts": "2026-01-01", "agent": "fixture", "items": [], "note": "old row" }`;
+    const hash = createHash("sha256").update("0".repeat(64)).update(json).digest("hex");
+    old.prepare("INSERT INTO audit VALUES (?, ?, ?, ?, ?)").run(1, "2026-01-01", json, "0".repeat(64), hash);
+    const before = snapshot(old); old.close();
+    for (let pass = 0; pass < 2; pass++) {
+      const db = openDb(path);
+      try {
+        const { write_executions: added, ...kept } = snapshot(db);
+        expect(added).toEqual([]);
+        expect(kept).toEqual(before);
+        expect(db.prepare("SELECT version FROM schema_version").get()).toEqual({ version: 3 });
+        expect(new SqliteAuditLog(db).head()).toEqual({ seq: 1, hash });
+        expect(new SqliteAuditLog(db).verify().ok).toBe(true);
+      } finally { db.close(); }
+    }
   });
 
   it("rolls back both migrations if an index cannot be created", () => {

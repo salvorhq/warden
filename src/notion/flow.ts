@@ -3,6 +3,8 @@ import type { AuditEntry, AuditItem, AuditLog } from "../audit.js";
 import { canonicalJson } from "../audit.js";
 import type { Config } from "../config.js";
 import { approvalPath, assertAuthorized, type CallContext } from "../core.js";
+import { commandIdFor, isUnsettled, newCommandId, WRITE_DONE_MESSAGE, WRITE_UNKNOWN_NOTE, WRITE_UNRECORDED_MESSAGE, writeUnknownMessage,
+  type WriteExecutionStore, type WriteOutcome } from "../executions.js";
 import { FinalizationQueues } from "../finalization.js";
 import { RateLimit } from "../granola/flow.js";
 import type { AuditArgs } from "../messages/types.js";
@@ -32,12 +34,21 @@ interface Row {
   describe: string;
   decision: Decision;
   chains: Chain[];
+  /** A write row: the places that need an exact rule. The intent transaction decides again with them. */
+  targets?: Chain[];
   hit?: SearchHit & { parent: string | null };
   meta?: NotionMeta;
   /** A fetched page's text. It stays in memory for this call only, and leaves only when the row is delivered. */
   content?: string;
 }
 
+const PROVIDER = "Notion";
+/** One provider write, from the intent transaction to the result transaction. */
+interface WriteStep { commandId: string; requestId: string | null; claimed: string[]; intentSeq: number }
+/** Set when a call failed after its write intent. The result entry and the stored result commit together. */
+class WriteFailure extends Error {
+  constructor(readonly step: WriteStep, readonly outcome: Exclude<WriteOutcome, "succeeded">, readonly error: unknown) { super("The Notion write failed."); }
+}
 const sha = (value: unknown) => createHash("sha256").update(typeof value === "string" ? value : canonicalJson(value)).digest("hex");
 const approved = (state: string) => state === "approved_once" || state === "approved_always";
 const uriOf = (m: Pick<NotionMeta, "id" | "kind">) => (m.kind === "database" ? databaseUri(m.id) : pageUri(m.id));
@@ -76,7 +87,7 @@ export class NotionFlow {
   private readonly now: () => Date;
 
   constructor(private readonly d: {
-    source: NotionSource; policy: NotionPolicy; pending: PendingStore; audit: AuditLog; config: Config;
+    source: NotionSource; policy: NotionPolicy; pending: PendingStore; executions: WriteExecutionStore; audit: AuditLog; config: Config;
     now?: () => Date; transaction: <T>(work: () => T) => T;
     /** The workspace name for prompts, or null. */
     workspace: () => string | null;
@@ -136,6 +147,9 @@ export class NotionFlow {
       if (request.approval_mode === "owner") entry.approval_path = "owner";
       const limited = this.limited(ctx, entry);
       if (limited) return { ...limited, items: [] };
+      // A retry of a write reads the first result. It does not claim again and it does not call Notion.
+      const receipt = op.write ? this.receipt(entry, request) : null;
+      if (receipt) return done(receipt);
       const answers = isChat ? Object.fromEntries(request.items.map((i) => [i.resource, answer])) : {};
       // A check without an answer shows the prompt again, as the vault flow does.
       const response = await this.settle(ctx, entry, op, request, answers, request.purpose, request.task_id, !isChat);
@@ -184,6 +198,30 @@ export class NotionFlow {
     }
   }
 
+  /**
+   * Step 3 of a write that failed: the result entry, the stored result and (only with proof that Notion made no change)
+   * the give-back commit in ONE transaction. When that transaction fails, the claim stays and a retry is refused as unknown.
+   */
+  private writeFailure(entry: AuditEntry, failure: WriteFailure): NotionResponse {
+    const { step, outcome } = failure;
+    const response = outcome === "outcome_unknown"
+      ? this.reply({ status: "upstream_error", message: writeUnknownMessage(PROVIDER) })
+      : this.failure(entry, failure.error);
+    if (outcome === "outcome_unknown") entry.note = WRITE_UNKNOWN_NOTE;
+    try {
+      this.d.transaction(() => {
+        // The only give-back (plan decision 6): a 429 or a blocked tool never reached Notion's write.
+        if (outcome === "failed_before_send" && step.requestId) this.d.pending.cancelIfUnsent(step.requestId, step.claimed);
+        this.appendWith(entry, response.status, step, outcome);
+      });
+      this.appended.add(entry);
+    } catch {
+      this.appended.add(entry);
+      return this.reply({ message: WRITE_UNRECORDED_MESSAGE });
+    }
+    return response;
+  }
+
   /** counts and hashes only. Never a query, a title or text. */
   private auditArgs(call: NotionCall): AuditArgs {
     switch (call.tool) {
@@ -212,6 +250,7 @@ export class NotionFlow {
 
   /** Map a failure to a response. No upstream text or secret reaches the agent. */
   private failure(entry: AuditEntry, error: unknown): NotionResponse {
+    if (error instanceof WriteFailure) return this.writeFailure(entry, error);
     entry.items = entry.items.map((i) => (i.outcome === "pending" ? { ...i, outcome: "operation_failed" } : i));
     if (error instanceof UpstreamError && error.status === 429) {
       entry.note = "rate_limited_upstream";
@@ -225,7 +264,42 @@ export class NotionFlow {
     return this.reply({ status: "upstream_error", message: "Notion is not available now. Tell the owner." });
   }
 
+  /**
+   * The answer to a retry of a write that already started, or null when the write did not start.
+   * An unknown result is refused until the owner reconciles it.
+   */
+  private receipt(entry: AuditEntry, request: PendingRequest): NotionResponse | null {
+    const item = request.items[0];
+    if (!item || request.items.length !== 1 || item.state !== "delivered") return null;
+    const execution = this.d.executions.get(commandIdFor(request.id, item.resource));
+    if (!execution) return null;
+    const unknown = isUnsettled(execution);
+    const outcome = unknown ? "outcome_unknown" : execution.state === "reconciled" ? execution.resolution ?? "applied" : execution.state as WriteOutcome;
+    entry.write = { command_id: execution.command_id, phase: "receipt", outcome, intent_seq: execution.intent_seq };
+    entry.items.push({ resource: item.resource, rule: "approval", decision: "ask", outcome: unknown ? "outcome_unknown" : "already_delivered" });
+    entry.note = unknown ? WRITE_UNKNOWN_NOTE : "already_delivered";
+    if (unknown) return this.reply({ message: writeUnknownMessage(PROVIDER) });
+    return this.reply({ message: outcome === "succeeded" || outcome === "applied" ? WRITE_DONE_MESSAGE : "This request was already used. Submit a new request." });
+  }
+
+  /** Entries that their own delivery transaction already appended. commit() does not append them again. */
+  private readonly appended = new WeakSet<AuditEntry>();
+
+  /**
+   * Append the entry inside the caller's transaction, together with the delivery claim (a read) or the stored result (a write).
+   * When the append throws, the caller's transaction rolls back: no claim without an audit entry.
+   */
+  private appendWith(entry: AuditEntry, status: NotionResponse["status"], step?: WriteStep, outcome?: WriteOutcome): void {
+    entry.status = status;
+    entry.ts = this.now().toISOString();
+    if (step && outcome) entry.write = { command_id: step.commandId, phase: "result", outcome, intent_seq: step.intentSeq };
+    const { seq } = this.d.audit.append(entry);
+    // When the command is no longer in the intent state (the owner reconciled it during the call), everything rolls back.
+    if (step && outcome && !this.d.executions.finish(step.commandId, outcome, seq)) throw new Error("The write command is not open.");
+  }
+
   private commit(entry: AuditEntry, response: NotionResponse): NotionResponse {
+    if (this.appended.has(entry)) return response;
     entry.status = response.status;
     entry.ts = this.now().toISOString();
     try { this.d.transaction(() => this.d.audit.append(entry)); } catch {
@@ -340,7 +414,7 @@ export class NotionFlow {
         chains = targets;
       }
     }
-    return { key: item, item, chains, decision: policy.write(agent, op.op, targets, chains), describe: writeWords(call, metas, this.d.workspace()) };
+    return { key: item, item, chains, targets, decision: policy.write(agent, op.op, targets, chains), describe: writeWords(call, metas, this.d.workspace()) };
   }
 
   // ---- delivery -----------------------------------------------------------------------------------
@@ -444,34 +518,64 @@ export class NotionFlow {
         return new Set(this.d.pending.claimDelivery(request.id, [...new Set([...deliver.filter((r) => r.decision.kind === "ask").map((r) => r.item), ...byRule])]));
       };
       let claimed = new Set<string>();
+      let step: WriteStep | undefined;
       if (op.write) {
         // check the tool pin first, so a blocked tool does not use up the approval.
         if (deliver.length) await this.d.source.prepare(op.call.tool);
-        claimed = this.d.transaction(record);
-        // A write runs only with a claim, or under a rule on a call that has no pending item. It never runs twice.
-        const inRequest = new Set(request?.items.map((i) => i.resource) ?? []);
-        deliver = deliver.filter((r) => claimed.has(r.item) || (r.decision.kind === "allow" && !inRequest.has(r.item)));
+        // Step 1 of a write (plan 3.6): ONE transaction decides again by the current rules, claims the execution,
+        // appends the write-intent entry and stores the command. When any part fails, it rolls back and Notion is not called.
+        const itemsBefore = entry.items.length;
+        try {
+          step = this.d.transaction(() => {
+            assertAuthorized(ctx);
+            // No decision from before an await is used: the rules are read again here.
+            for (const row of rows) if (row.targets) row.decision = this.d.policy.write(agent, op.op, row.targets, row.chains);
+            const now = request ? this.d.pending.get(request.id) : undefined;
+            const stateNow = (item: string) => now?.items.find((i) => i.resource === item)?.state;
+            deliver = rows.filter((r) => r.decision.kind === "allow" || (r.decision.kind === "ask" && (approved(stateNow(r.item) ?? "") || (stateNow(r.item) === "pending" && answers[r.item] === "allow_once"))));
+            claimed = record();
+            // A write runs only with a claim, or under a rule on a call that has no pending item. It never runs twice.
+            const inRequest = new Set(request?.items.map((i) => i.resource) ?? []);
+            deliver = deliver.filter((r) => claimed.has(r.item) || (r.decision.kind === "allow" && !inRequest.has(r.item)));
+            const row = deliver[0];
+            if (!row) return undefined;
+            const commandId = request && claimed.has(row.item) ? commandIdFor(request.id, row.item) : newCommandId();
+            const { seq } = this.d.audit.append({ ...entry, status: "intent", ts: this.now().toISOString(), write: { command_id: commandId, phase: "intent" },
+              items: [{ resource: row.key, rule: row.decision.reason, decision: row.decision.kind, rule_source: row.decision.ruleSource, outcome: "intent" },
+                ...[...claimed].map((item): AuditItem => ({ resource: item, rule: "approval", decision: "ask", outcome: "claimed" }))] });
+            this.d.executions.begin({ commandId, requestId: request?.id ?? null, agent, source: "notion", tool: op.call.tool, resource: row.key, intentSeq: seq });
+            return { commandId, requestId: request?.id ?? null, claimed: [...claimed], intentSeq: seq };
+          });
+        } catch (error) {
+          // The transaction rolled back. The entry must not keep the answers and claims that it lost.
+          entry.items.length = itemsBefore;
+          throw error;
+        }
       }
       let body: Awaited<ReturnType<NotionFlow["content"]>>;
       try {
         body = await this.content(op, deliver);
       } catch (error) {
-        if (op.write) {
+        if (op.write && step) {
           for (const r of deliver) entry.items.push({ resource: r.key, rule: r.decision.reason, decision: r.decision.kind, rule_source: r.decision.ruleSource, outcome: "operation_failed" });
-          // A 429 or a blocked tool never reached Notion's write. Give the approval back.
-          const retryable = (error instanceof UpstreamError && error.status === 429) || error instanceof NotionBlockedError;
-          if (request && retryable) this.d.pending.unclaim(request.id, [...claimed]);
+          // A 429 or a blocked tool never reached Notion's write. Every other failure can come after the change: the result is unknown.
+          const unsent = (error instanceof UpstreamError && error.status === 429) || error instanceof NotionBlockedError;
+          throw new WriteFailure(step, unsent ? "failed_before_send" : "outcome_unknown", error);
         }
         throw error;
       }
-      assertAuthorized(ctx);
+      const reauthorized = () => { try { assertAuthorized(ctx); return true; } catch { return false; } };
+      // A write that Notion made is recorded as made, also when the caller is gone. No data goes to that caller.
+      const gone = !reauthorized();
+      if (gone && !step) assertAuthorized(ctx);
 
-      return this.d.transaction(() => {
+      const itemsBefore = entry.items.length;
+      const deliverTransaction = (): NotionResponse => this.d.transaction(() => {
         if (!op.write) claimed = record();
         const after = request ? this.d.pending.get(request.id) : undefined;
         const outKeys = new Set<string>();
         for (const row of rows) {
-          const delivered = row.decision.kind === "allow" || (row.decision.kind === "ask" && claimed.has(row.item));
+          const delivered = op.write ? deliver.includes(row) : row.decision.kind === "allow" || (row.decision.kind === "ask" && claimed.has(row.item));
           const outcome = delivered ? (op.write ? "written" : "returned") : row.decision.kind === "deny" ? "denied"
             : request ? (after?.items.find((i) => i.resource === row.item)?.state === "delivered" ? "already_delivered" : "pending") : "no_approval_path";
           const audit: AuditItem = { resource: row.key, rule: row.decision.reason, decision: row.decision.kind, rule_source: row.decision.ruleSource, outcome };
@@ -492,12 +596,30 @@ export class NotionFlow {
         const asked = rows.some((r) => r.decision.kind === "ask" && !outKeys.has(r.key));
         const hidden = rows.some((r) => r.decision.kind === "deny");
         const emptySearch = op.call.tool === "notion_search" && !rows.length;
-        return this.reply({
+        const response = this.reply({
           status: got || pending || emptySearch ? "ok" : "not_available",
           results, page, people, write, pending,
           message: !got && !pending && (asked || hidden) ? "The owner's rules do not let Warden do this now." : null,
         });
+        if (gone) entry.note = "caller_gone";
+        // The delivery claim (a read) or the result of the write commits with its audit entry, or not at all.
+        this.appendWith(entry, response.status, step, step ? "succeeded" : undefined);
+        return response;
       });
+      let response: NotionResponse;
+      // The marker is set only after the transaction returned, so a rollback still gets a failure entry.
+      try { response = deliverTransaction(); this.appended.add(entry); }
+      catch (error) {
+        entry.items.length = itemsBefore;
+        if (step) {
+          // The change is done and Warden could not record it. The claim stays, and a retry is refused as unknown.
+          this.appended.add(entry);
+          return this.reply({ message: WRITE_UNRECORDED_MESSAGE });
+        }
+        throw error;
+      }
+      if (gone) throw new Error("The call is no longer authorized");
+      return response;
     } finally { release?.(); }
   }
 

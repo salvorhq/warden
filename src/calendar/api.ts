@@ -68,11 +68,11 @@ export class GoogleCalendarApi implements CalendarApi {
         const reasons = await reasonsOf(res);
         if (reasons.some((r) => SCOPE_REASONS.has(r))) throw new CalendarScopeError(this.o.account);
         if (attempt === 1 && reasons.some((r) => RATE_REASONS.has(r))) { await this.wait(res); continue; }
-        throw new SourceUnavailableError("Google Calendar HTTP 403");
+        throw new SourceUnavailableError("Google Calendar HTTP 403", { status: 403 });
       }
       if (res.status === 429 && attempt === 1) { await this.wait(res); continue; }
       if (res.status === 404 || res.status === 410 || res.status === 409) return { status: res.status, json: null };
-      if (!res.ok) throw new SourceUnavailableError(`Google Calendar HTTP ${res.status}`);
+      if (!res.ok) throw new SourceUnavailableError(`Google Calendar HTTP ${res.status}`, { status: res.status });
       try { return { status: res.status, json: await res.json() }; }
       catch (error) { throw new SourceUnavailableError("Google Calendar returned invalid JSON.", { cause: error }); }
     }

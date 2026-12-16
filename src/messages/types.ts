@@ -263,9 +263,12 @@ export interface MessageSource {
 }
 
 export class SourceUnavailableError extends Error {
-  constructor(message: string, options?: { cause?: unknown }) {
-    super(message, options);
+  /** The HTTP status of the provider's answer, when the failure is an answer. Absent for a time-out or a lost connection. */
+  readonly status?: number;
+  constructor(message: string, options?: { cause?: unknown; status?: number }) {
+    super(message, options?.cause === undefined ? undefined : { cause: options.cause });
     this.name = "SourceUnavailableError";
+    if (options?.status !== undefined) this.status = options.status;
   }
 }
 

@@ -575,7 +575,7 @@
         "more": false,
         "created": false,
         "pending": null,
-        "message": "This request was already used. Submit a new request.",
+        "message": "This change is already done. Warden made it one time. Do not submit it again.",
         "items": []
       },
       "owner_prompts": [],
@@ -1510,6 +1510,55 @@
           "attendee_count": 1,
           "calendar": "family123@group.calendar.google.com",
           "content_sha256": "2e35a33f41f6fe81215da3a61aee237234897512d53c1c3134676ff9fccc0c0b",
+          "end": "2026-10-17T21:00:00+01:00",
+          "event": "gcal:event:family123@group.calendar.google.com:gljemv6k7gjclv7bkum75k2c4jp827po",
+          "send_invitations": false,
+          "start": "2026-10-17T19:00:00+01:00"
+        },
+        "items": [
+          {
+            "account": "work",
+            "decision": "ask",
+            "outcome": "intent",
+            "resource": "gcal:event:family123@group.calendar.google.com:gljemv6k7gjclv7bkum75k2c4jp827po",
+            "rule": "rule: ask (owner-agent-source gcal:*); purpose fits (0.90)",
+            "rule_source": "owner-agent-source"
+          },
+          {
+            "decision": "ask",
+            "outcome": "claimed",
+            "resource": "warden://request/calendar",
+            "rule": "query approval"
+          }
+        ],
+        "jev": null,
+        "purpose": "Prepare a fictional weekly review",
+        "question": null,
+        "request_id": "<req-4>",
+        "source": "gcal",
+        "status": "intent",
+        "task_id": null,
+        "tool": "check_request",
+        "ts": "<ts>",
+        "weak": false,
+        "write": {
+          "command_id": "<cmd-1>",
+          "phase": "intent"
+        }
+      }
+    },
+    {
+      "seq": 12,
+      "entry": {
+        "agent": "golden-agent",
+        "approval_path": "elicitation",
+        "args": {
+          "account": "work",
+          "all_day": false,
+          "attachment_count": 0,
+          "attendee_count": 1,
+          "calendar": "family123@group.calendar.google.com",
+          "content_sha256": "2e35a33f41f6fe81215da3a61aee237234897512d53c1c3134676ff9fccc0c0b",
           "created": true,
           "end": "2026-10-17T21:00:00+01:00",
           "event": "gcal:event:family123@group.calendar.google.com:gljemv6k7gjclv7bkum75k2c4jp827po",
@@ -1544,11 +1593,17 @@
         "task_id": null,
         "tool": "check_request",
         "ts": "<ts>",
-        "weak": false
+        "weak": false,
+        "write": {
+          "command_id": "<cmd-1>",
+          "intent_seq": 11,
+          "outcome": "succeeded",
+          "phase": "result"
+        }
       }
     },
     {
-      "seq": 12,
+      "seq": 13,
       "entry": {
         "agent": "golden-agent",
         "approval_path": "elicitation",
@@ -1592,11 +1647,17 @@
         "task_id": null,
         "tool": "check_request",
         "ts": "<ts>",
-        "weak": false
+        "weak": false,
+        "write": {
+          "command_id": "<cmd-1>",
+          "intent_seq": 11,
+          "outcome": "succeeded",
+          "phase": "receipt"
+        }
       }
     },
     {
-      "seq": 13,
+      "seq": 14,
       "entry": {
         "agent": "golden-agent",
         "approval_path": "elicitation",
@@ -1649,7 +1710,7 @@
       }
     },
     {
-      "seq": 14,
+      "seq": 15,
       "entry": {
         "agent": "golden-agent",
         "approval_path": "elicitation",
@@ -1692,7 +1753,7 @@
       }
     },
     {
-      "seq": 15,
+      "seq": 16,
       "entry": {
         "agent": "golden-agent",
         "approval_path": "elicitation",
@@ -1737,7 +1798,7 @@
       }
     },
     {
-      "seq": 16,
+      "seq": 17,
       "entry": {
         "agent": "golden-agent",
         "approval_path": "elicitation",
@@ -1785,7 +1846,60 @@
       }
     },
     {
-      "seq": 17,
+      "seq": 18,
+      "entry": {
+        "agent": "golden-agent",
+        "approval_path": "elicitation",
+        "args": {
+          "account": "work",
+          "all_day": false,
+          "attachment_count": 0,
+          "attendee_count": 0,
+          "calendar": "family123@group.calendar.google.com",
+          "content_sha256": "f556d1105ceeeb1098117e1343ddb5c39d9cf24c454f8c0c63069c5e481927f7",
+          "end": "2026-10-18T10:00:00+01:00",
+          "event": "gcal:event:family123@group.calendar.google.com:9c5bdu3qjhi3noplauu7va4hn5mh477k",
+          "send_invitations": false,
+          "start": "2026-10-18T09:00:00+01:00"
+        },
+        "items": [
+          {
+            "account": "work",
+            "decision": "ask",
+            "outcome": "intent",
+            "resource": "gcal:event:family123@group.calendar.google.com:9c5bdu3qjhi3noplauu7va4hn5mh477k",
+            "rule": "rule: ask (owner-agent-source gcal:*); purpose fits (0.90)",
+            "rule_source": "owner-agent-source"
+          },
+          {
+            "decision": "ask",
+            "outcome": "claimed",
+            "resource": "warden://request/calendar",
+            "rule": "query approval"
+          }
+        ],
+        "jev": {
+          "model": "stub-model",
+          "need": "create one event in the owner's calendar",
+          "purpose_fit": 0.9
+        },
+        "purpose": "Prepare a fictional weekly review",
+        "question": null,
+        "request_id": "<req-12>",
+        "source": "gcal",
+        "status": "intent",
+        "task_id": null,
+        "tool": "gcal_create_event",
+        "ts": "<ts>",
+        "weak": false,
+        "write": {
+          "command_id": "<cmd-2>",
+          "phase": "intent"
+        }
+      }
+    },
+    {
+      "seq": 19,
       "entry": {
         "agent": "golden-agent",
         "approval_path": "elicitation",
@@ -1834,11 +1948,17 @@
         "task_id": null,
         "tool": "gcal_create_event",
         "ts": "<ts>",
-        "weak": false
+        "weak": false,
+        "write": {
+          "command_id": "<cmd-2>",
+          "intent_seq": 18,
+          "outcome": "succeeded",
+          "phase": "result"
+        }
       }
     },
     {
-      "seq": 18,
+      "seq": 20,
       "entry": {
         "agent": "owner-mode-agent",
         "approval_path": "owner",
@@ -1885,7 +2005,7 @@
       }
     },
     {
-      "seq": 19,
+      "seq": 21,
       "entry": {
         "agent": "owner-mode-agent",
         "approval_path": "owner",
@@ -1920,7 +2040,7 @@
       }
     },
     {
-      "seq": 20,
+      "seq": 22,
       "entry": {
         "agent": "owner-mode-agent",
         "approval_path": "owner",
@@ -1963,7 +2083,7 @@
       }
     },
     {
-      "seq": 21,
+      "seq": 23,
       "entry": {
         "agent": "owner-mode-agent",
         "approval_path": "owner",

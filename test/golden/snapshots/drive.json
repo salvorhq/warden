@@ -432,7 +432,7 @@
         "content": null,
         "written": false,
         "pending": null,
-        "message": "This request was already used. Submit a new request.",
+        "message": "This change is already done. Warden made it one time. Do not submit it again.",
         "items": []
       },
       "owner_prompts": [],
@@ -1343,6 +1343,51 @@
           "file": "gdrive:file:newFile1",
           "folder": "gdrive:folder:fldFinance",
           "mime_type": "application/vnd.google-apps.document",
+          "size": 18
+        },
+        "items": [
+          {
+            "account": "work",
+            "decision": "ask",
+            "outcome": "intent",
+            "resource": "gdrive:file:newFile1",
+            "rule": "rule: ask (owner-agent-source gdrive:*); purpose fits (0.90)",
+            "rule_source": "owner-agent-source"
+          },
+          {
+            "decision": "ask",
+            "outcome": "claimed",
+            "resource": "warden://request/drive",
+            "rule": "query approval"
+          }
+        ],
+        "jev": null,
+        "purpose": "Prepare a fictional weekly review",
+        "question": null,
+        "request_id": "<req-4>",
+        "source": "gdrive",
+        "status": "intent",
+        "task_id": null,
+        "tool": "check_request",
+        "ts": "<ts>",
+        "weak": false,
+        "write": {
+          "command_id": "<cmd-1>",
+          "phase": "intent"
+        }
+      }
+    },
+    {
+      "seq": 12,
+      "entry": {
+        "agent": "golden-agent",
+        "approval_path": "elicitation",
+        "args": {
+          "account": "work",
+          "content_sha256": "c1d570b7d47505ef174876f49a6cd2a762ebd7a0e162510057632ccb28164f35",
+          "file": "gdrive:file:newFile1",
+          "folder": "gdrive:folder:fldFinance",
+          "mime_type": "application/vnd.google-apps.document",
           "size": 18,
           "written": true
         },
@@ -1375,11 +1420,17 @@
         "task_id": null,
         "tool": "check_request",
         "ts": "<ts>",
-        "weak": false
+        "weak": false,
+        "write": {
+          "command_id": "<cmd-1>",
+          "intent_seq": 11,
+          "outcome": "succeeded",
+          "phase": "result"
+        }
       }
     },
     {
-      "seq": 12,
+      "seq": 13,
       "entry": {
         "agent": "golden-agent",
         "approval_path": "elicitation",
@@ -1419,11 +1470,17 @@
         "task_id": null,
         "tool": "check_request",
         "ts": "<ts>",
-        "weak": false
+        "weak": false,
+        "write": {
+          "command_id": "<cmd-1>",
+          "intent_seq": 11,
+          "outcome": "succeeded",
+          "phase": "receipt"
+        }
       }
     },
     {
-      "seq": 13,
+      "seq": 14,
       "entry": {
         "agent": "golden-agent",
         "approval_path": "elicitation",
@@ -1472,7 +1529,7 @@
       }
     },
     {
-      "seq": 14,
+      "seq": 15,
       "entry": {
         "agent": "golden-agent",
         "approval_path": "elicitation",
@@ -1519,7 +1576,7 @@
       }
     },
     {
-      "seq": 15,
+      "seq": 16,
       "entry": {
         "agent": "golden-agent",
         "approval_path": "elicitation",
@@ -1565,7 +1622,7 @@
       }
     },
     {
-      "seq": 16,
+      "seq": 17,
       "entry": {
         "agent": "golden-agent",
         "approval_path": "elicitation",
@@ -1609,7 +1666,57 @@
       }
     },
     {
-      "seq": 17,
+      "seq": 18,
+      "entry": {
+        "agent": "golden-agent",
+        "approval_path": "elicitation",
+        "args": {
+          "account": "work",
+          "content_sha256": "3eeedb7001f831a7873da182009eec6192a76c74f65bb8fd5c5a822a9233c914",
+          "description": false,
+          "file": "gdrive:file:docBudget",
+          "mime_type": null,
+          "rename": true,
+          "size": null
+        },
+        "items": [
+          {
+            "account": "work",
+            "decision": "ask",
+            "outcome": "intent",
+            "resource": "gdrive:file:docBudget",
+            "rule": "rule: ask (owner-agent-source gdrive:*); purpose fits (0.90)",
+            "rule_source": "owner-agent-source"
+          },
+          {
+            "decision": "ask",
+            "outcome": "claimed",
+            "resource": "gdrive:file:docBudget",
+            "rule": "query approval"
+          }
+        ],
+        "jev": {
+          "model": "stub-model",
+          "need": "change one file in the owner's Drive",
+          "purpose_fit": 0.9
+        },
+        "purpose": "Prepare a fictional weekly review",
+        "question": null,
+        "request_id": "<req-12>",
+        "source": "gdrive",
+        "status": "intent",
+        "task_id": null,
+        "tool": "gdrive_update_file",
+        "ts": "<ts>",
+        "weak": false,
+        "write": {
+          "command_id": "<cmd-2>",
+          "phase": "intent"
+        }
+      }
+    },
+    {
+      "seq": 19,
       "entry": {
         "agent": "golden-agent",
         "approval_path": "elicitation",
@@ -1656,11 +1763,64 @@
         "task_id": null,
         "tool": "gdrive_update_file",
         "ts": "<ts>",
-        "weak": false
+        "weak": false,
+        "write": {
+          "command_id": "<cmd-2>",
+          "intent_seq": 18,
+          "outcome": "succeeded",
+          "phase": "result"
+        }
       }
     },
     {
-      "seq": 18,
+      "seq": 20,
+      "entry": {
+        "agent": "golden-agent",
+        "approval_path": "elicitation",
+        "args": {
+          "account": "work",
+          "file": "gdrive:file:pdfScan",
+          "from_count": 1,
+          "to": "gdrive:folder:fldFinance"
+        },
+        "items": [
+          {
+            "account": "work",
+            "decision": "ask",
+            "outcome": "intent",
+            "resource": "gdrive:file:pdfScan",
+            "rule": "rule: ask (owner-agent-source gdrive:*); purpose fits (0.90)",
+            "rule_source": "owner-agent-source"
+          },
+          {
+            "decision": "ask",
+            "outcome": "claimed",
+            "resource": "gdrive:file:pdfScan",
+            "rule": "query approval"
+          }
+        ],
+        "jev": {
+          "model": "stub-model",
+          "need": "move one file to another folder in the owner's Drive",
+          "purpose_fit": 0.9
+        },
+        "purpose": "Prepare a fictional weekly review",
+        "question": null,
+        "request_id": "<req-13>",
+        "source": "gdrive",
+        "status": "intent",
+        "task_id": null,
+        "tool": "gdrive_move_file",
+        "ts": "<ts>",
+        "weak": false,
+        "write": {
+          "command_id": "<cmd-3>",
+          "phase": "intent"
+        }
+      }
+    },
+    {
+      "seq": 21,
       "entry": {
         "agent": "golden-agent",
         "approval_path": "elicitation",
@@ -1703,11 +1863,17 @@
         "task_id": null,
         "tool": "gdrive_move_file",
         "ts": "<ts>",
-        "weak": false
+        "weak": false,
+        "write": {
+          "command_id": "<cmd-3>",
+          "intent_seq": 20,
+          "outcome": "succeeded",
+          "phase": "result"
+        }
       }
     },
     {
-      "seq": 19,
+      "seq": 22,
       "entry": {
         "agent": "owner-mode-agent",
         "approval_path": "owner",
@@ -1751,7 +1917,7 @@
       }
     },
     {
-      "seq": 20,
+      "seq": 23,
       "entry": {
         "agent": "owner-mode-agent",
         "approval_path": "owner",
@@ -1783,7 +1949,7 @@
       }
     },
     {
-      "seq": 21,
+      "seq": 24,
       "entry": {
         "agent": "owner-mode-agent",
         "approval_path": "owner",
@@ -1826,7 +1992,7 @@
       }
     },
     {
-      "seq": 22,
+      "seq": 25,
       "entry": {
         "agent": "owner-mode-agent",
         "approval_path": "owner",

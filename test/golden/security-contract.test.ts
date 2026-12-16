@@ -8,10 +8,8 @@ import { approvedRequest, CONNECTORS, contextFor, itemStates, openWorld, WRITE_C
  * Security contract tests (refactor plan, Phase 0, section 3.8). One set of tests runs for every connector.
  * A later phase can move a connector onto the shared lifecycle only while these tests pass unchanged.
  *
- * The tests named "KNOWN GAP" describe plan section 2.1: today a write reaches the provider before the claim
- * and the audit entry are committed. They are NOT the wanted behaviour. Each has a partner "WANTED in Phase 3"
- * test, marked it.fails. When Phase 3 fixes the order, the it.fails test starts to pass and vitest reports it.
- * Then: change it.fails to it, and delete the KNOWN GAP partner.
+ * Phase 3 closed the write gap of plan section 2.1: a write claims its execution and appends an intent entry before
+ * the provider call. The tests that stated the gap are gone. test/golden/write-protocol.test.ts holds the protocol tests.
  */
 type Response = Record<string, unknown>;
 const brokenAudit = (world: World): (() => void) => {
@@ -25,14 +23,6 @@ const attempt = async (run: () => Promise<Response>): Promise<Response> => {
 };
 
 describe.each(CONNECTORS)("security contract: %s (read)", (id) => {
-  /**
-   * Vault, WhatsApp, Gmail, Calendar and Drive commit the delivery claim and the audit entry in one transaction.
-   * Notion and Granola do not: the claim commits first, and the audit entry is a second transaction
-   * (src/notion/flow.ts "reply", src/granola/flow.ts "reply"). An audit failure then returns no data (fail-closed),
-   * but the approval is used up and no audit entry says so. Phase 0 found this. The plan (2.1) lists it only for Notion writes.
-   */
-  const claimIsAtomic = !["notion", "granola"].includes(id);
-
   it("an audit append that throws returns no data (approved request)", async () => {
     const world = await openWorld(id);
     const { ctx, requestId } = await approvedRequest(world);
@@ -42,7 +32,8 @@ describe.each(CONNECTORS)("security contract: %s (read)", (id) => {
     expect(world.hasData(failed)).toBe(false);
   });
 
-  (claimIsAtomic ? it : it.fails)(`${claimIsAtomic ? "" : "WANTED in Phase 3 or 4: "}an audit append that throws leaves no delivery claim, and the approval still works`, async () => {
+  // Every connector commits the delivery claim and the audit entry in one transaction. Notion and Granola do so since Phase 3.
+  it("an audit append that throws leaves no delivery claim, and the approval still works", async () => {
     const world = await openWorld(id);
     const { ctx, requestId } = await approvedRequest(world);
     const restore = brokenAudit(world);
@@ -53,19 +44,6 @@ describe.each(CONNECTORS)("security contract: %s (read)", (id) => {
     const retry = await world.app.warden.checkRequest(ctx, requestId) as unknown as Response;
     expect(world.hasData(retry)).toBe(true);
     expect(itemStates(world, requestId)).toContain("delivered");
-  });
-
-  if (!claimIsAtomic) it("KNOWN GAP (not wanted): today an audit failure uses up the approval, with no data and no audit entry", async () => {
-    const world = await openWorld(id);
-    const { ctx, requestId } = await approvedRequest(world);
-    const entriesBefore = world.app.audit.tail(1000).length;
-    const restore = brokenAudit(world);
-    const failed = await attempt(() => world.app.warden.checkRequest(ctx, requestId) as Promise<never>);
-    restore();
-    expect(world.hasData(failed)).toBe(false);
-    expect(itemStates(world, requestId)).toContain("delivered");
-    expect(world.app.audit.tail(1000)).toHaveLength(entriesBefore);
-    expect(world.hasData(await world.app.warden.checkRequest(ctx, requestId) as unknown as Response)).toBe(false);
   });
 
   it("an audit append that throws returns no data (allow rule, no approval)", async () => {
@@ -143,37 +121,13 @@ describe.each(WRITE_CONNECTORS)("security contract: %s (write)", (id) => {
     return seen;
   }
 
-  // Plan 2.1. Drive and Calendar: provider call, then claim and audit together. Notion: claim, provider call, then audit.
-  const TODAY: Record<typeof WRITE_CONNECTORS[number], { claimAfterProvider: boolean }> = {
-    calendar: { claimAfterProvider: true }, drive: { claimAfterProvider: true }, notion: { claimAfterProvider: false },
-  };
-
-  it("KNOWN GAP (plan 2.1, not wanted): today the provider call comes before the audit entry of the write", async () => {
-    const seen = await order(await openWorld(id));
-    expect(seen.claimAfterProvider).toBe(TODAY[id].claimAfterProvider);
-    // No audit entry exists before the provider call: no intent is on record when the provider changes data.
-    expect(seen.auditAfterProvider.length).toBeGreaterThan(0);
-    expect(seen.auditAfterProvider.every((after) => after)).toBe(true);
-  });
-
-  it.fails("WANTED in Phase 3: the claim and an intent audit entry are committed before the provider call", async () => {
+  it("the claim and an intent audit entry are committed before the provider call", async () => {
     const seen = await order(await openWorld(id));
     expect(seen.claimAfterProvider).toBe(false);
     expect(seen.auditAfterProvider[0]).toBe(false);
   });
 
-  it("KNOWN GAP (plan 2.1, not wanted): today an audit failure comes after the provider changed data", async () => {
-    const world = await openWorld(id);
-    const { ctx, requestId } = await approvedRequest(world, "write");
-    const restore = brokenAudit(world);
-    await attempt(() => world.app.warden.checkRequest(ctx, requestId) as Promise<never>);
-    restore();
-    expect(world.write!.providerWrites()).toBe(1);
-    // Drive and Calendar: the approval is still open, so the write can run again. Notion: the claim stays, the result audit is missing.
-    expect(itemStates(world, requestId).includes("delivered")).toBe(id === "notion");
-  });
-
-  it.fails("WANTED in Phase 3: an audit failure stops the write before the provider call", async () => {
+  it("an audit failure stops the write before the provider call", async () => {
     const world = await openWorld(id);
     const { ctx, requestId } = await approvedRequest(world, "write");
     const restore = brokenAudit(world);

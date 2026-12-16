@@ -51,6 +51,7 @@ import { NotionPolicy } from "./notion/policy.js";
 import { NotionMcpSource, type NotionSource } from "./notion/source.js";
 import { notionIdOf, type NotionTool } from "./notion/types.js";
 import { OwnerQueue } from "./owner-queue.js";
+import { WriteExecutionStore } from "./executions.js";
 import { PendingStore } from "./pending.js";
 import { SqlitePolicy } from "./policy.js";
 import { clockFrom, type Clock } from "./ports/clock.js";
@@ -71,6 +72,8 @@ export interface App {
   policy: SqlitePolicy;
   audit: SqliteAuditLog;
   pending: PendingStore;
+  /** one row for each external write that started (plan 3.6). The owner reconciles an unknown result here. */
+  executions: WriteExecutionStore;
   /** the configured approval TTL. The web pages use it for an audit entry whose pending request is not on file. */
   approvalTtlHours: number;
   warden: Warden;
@@ -203,6 +206,7 @@ export function createTenantContext(ports: TenantPorts, options: AppOptions = {}
   const audit = new SqliteAuditLog(db);
   const trust = new TrustGate({ read: options.readTrust ?? (() => trustOf(config)), ceiling: trustOf(config), audit, now, publishers: options.trustPublishers });
   const pending = new PendingStore(db, now, audit);
+  const executions = new WriteExecutionStore(db, now, audit);
   const transaction = <T>(run: () => T): T => db.transaction(run).immediate();
   const labels = new LabelStore(db);
   const messageSource = options.messageSource ?? new WhatsAppSource(socketTransport(paths.readerSocket));
@@ -271,7 +275,7 @@ export function createTenantContext(ports: TenantPorts, options: AppOptions = {}
   });
   const notionSource: NotionSource = options.notionSource ?? notionMcp!;
   const notionWorkspace = () => { try { return notionVault.load()?.workspace?.name ?? null; } catch { return null; } };
-  const notion = new NotionFlow({ source: notionSource, policy: notionPolicy, pending, audit, config, now, transaction, workspace: notionWorkspace });
+  const notion = new NotionFlow({ source: notionSource, policy: notionPolicy, pending, executions, audit, config, now, transaction, workspace: notionWorkspace });
   const notionStatus = (): NotionStatus => {
     let credentials;
     try { credentials = notionVault.load(); } catch { return { state: "unreadable", workspace: null, tools: 0, hidden: [], changed: [], reviewedAt: null }; }
@@ -285,7 +289,7 @@ export function createTenantContext(ports: TenantPorts, options: AppOptions = {}
   const messages = new MessageRouter({ whatsapp: whatsappMessages, email: emailMessages,
     whatsappEnabled, emailEnabled: () => emailSource.available(), pending });
   const drivePolicy = new DrivePolicy(rules, config.thresholds.purpose_fit_min);
-  const drive = new DriveFlow({ accounts: emailAccounts, tokens, policy: drivePolicy, resolver, pending, audit, config, now, transaction,
+  const drive = new DriveFlow({ accounts: emailAccounts, tokens, policy: drivePolicy, resolver, pending, executions, audit, config, now, transaction,
     apiFor: options.driveApiFor ?? ((a) => new GoogleDriveApi({ base: config.email.google.drive_api, upload: config.email.google.drive_upload, account: a.id,
       bearer: () => tokens.fresh(a.id), refresh: () => tokens.invalidate(a.id) })) });
   // Shared connector prep: each connector registers its resume route here, in one place.
@@ -349,7 +353,7 @@ export function createTenantContext(ports: TenantPorts, options: AppOptions = {}
     return (Object.keys(signals) as SourceId[]).filter((source) => on(signals[source]));
   };
   const calendarPolicy = new CalendarPolicy(rules, config.thresholds.purpose_fit_min);
-  const calendar = new CalendarFlow({ accounts: emailAccounts, tokens, policy: calendarPolicy, resolver, pending, audit, config, now, transaction,
+  const calendar = new CalendarFlow({ accounts: emailAccounts, tokens, policy: calendarPolicy, resolver, pending, executions, audit, config, now, transaction,
     apiFor: options.calendarApiFor ?? ((a) => new GoogleCalendarApi({ base: config.email.google.calendar_api, account: a.id,
       bearer: () => tokens.fresh(a.id), refresh: () => tokens.invalidate(a.id) })) });
   // calendar requests resume in the calendar flow. Its status words (such as clarify) and fields pass through unchanged.
@@ -360,7 +364,7 @@ export function createTenantContext(ports: TenantPorts, options: AppOptions = {}
   const feedback = new FeedbackStore(db, audit, now);
   const memoryRecall = new MemoryRecall(db, audit, config.memory.recall, now);
   return {
-    db, vault, agents, rules, policy, audit, pending, approvalTtlHours: config.approval_ttl_hours, warden, owner, feedback, memoryRecall, labels, messageSource, messagePolicy,
+    db, vault, agents, rules, policy, audit, pending, executions, approvalTtlHours: config.approval_ttl_hours, warden, owner, feedback, memoryRecall, labels, messageSource, messagePolicy,
     messages, whatsappMessages, emailMessages, emailAccounts, emailSource, emailPolicy, emailCheckDependencies, emailEnsureReady, attachments,
     granola, granolaPolicy, granolaVault, granolaFolders: () => granolaSource.folders(), granolaEnabled: () => toolSet.available("granola"), granolaStatus, whatsappSetUp, toolSet, enabledSources,
     notion, notionPolicy, notionVault, notionStatus,

@@ -123,7 +123,11 @@ export class GranolaFlow {
     return this.reply({ status: "upstream_error", message: "Granola is not available now. Tell the owner." });
   }
 
+  /** Entries that their own delivery transaction already appended. commit() does not append them again. */
+  private readonly appended = new WeakSet<AuditEntry>();
+
   private commit(entry: AuditEntry, response: GranolaResponse): GranolaResponse {
+    if (this.appended.has(entry)) return response;
     entry.status = response.status;
     entry.ts = this.now().toISOString();
     try { this.d.transaction(() => this.d.audit.append(entry)); } catch { return this.reply({ message: "Granola is not available now." }); }
@@ -336,7 +340,10 @@ export class GranolaFlow {
       const body = await this.content(agent, op, deliver);
       assertAuthorized(ctx);
 
-      return this.d.transaction(() => {
+      // The delivery claim and its audit entry commit in ONE transaction. When the append throws, the claim rolls back:
+      // no data goes out, the approval stays usable, and no claim exists without an audit entry.
+      const itemsBefore = entry.items.length;
+      const deliverTransaction = (): GranolaResponse => this.d.transaction(() => {
         const items = new Map<string, AuditItem>();
         let claimed = new Set<string>();
         if (request) {
@@ -372,12 +379,23 @@ export class GranolaFlow {
         const asked = rows.some((r) => r.decision.kind === "ask" && !outKeys.has(r.key));
         const hidden = rows.some((r) => r.decision.kind === "deny");
         const missing = op.ids.filter((id) => !rows.some((r) => r.meeting?.id === id));
-        return this.reply({
+        const response = this.reply({
           status: got || pending || (!rows.length && !missing.length && op.ids.length === 0) ? "ok" : "not_available",
           meetings, folders, answer, pending,
           message: !got && !pending && (asked || hidden) ? "The owner's rules do not let Warden return this now." : missing.length ? "Granola did not find some meetings." : null,
         });
+        entry.status = response.status;
+        entry.ts = this.now().toISOString();
+        this.d.audit.append(entry);
+        return response;
       });
+      // The marker is set only after the transaction returned, so a rollback still gets a failure entry.
+      try { const response = deliverTransaction(); this.appended.add(entry); return response; }
+      catch (error) {
+        // The transaction rolled back. The entry must not keep the answers and claims that it lost.
+        entry.items.length = itemsBefore;
+        throw error;
+      }
     } finally { release?.(); }
   }
 

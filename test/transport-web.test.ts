@@ -101,6 +101,7 @@ const TABLE: Array<[name: string, method: string, path: string, access: string]>
   ["approvals", "GET", "/approvals", "owner"],
   ["approvals.show", "GET", "/approvals/:request", "owner"],
   ["approvals.decide", "POST", "/approvals/:request", "owner"],
+  ["approvals.withdraw", "POST", "/approvals/:request/withdraw", "owner"],
   ["memory", "GET", "/memory", "owner"],
   ["memory.item", "GET", "/memory/:id", "owner"],
   ["api.rules", "GET", "/api/rules", "owner"],
@@ -239,6 +240,7 @@ describe("the route table", () => {
         expect((await post("/approvals/req_AAAAAAAAAAAA", { decision: "deny" })).status).toBe(404);
         expect((await post("/approvals/req_AAAAAAAAAAAA", { decision: "allow_always" })).status).toBe(400);
       },
+      "approvals.withdraw": async () => { expect((await post("/approvals/req_AAAAAAAAAAAA/withdraw")).status).toBe(404); },
       "memory": async () => { expect((await get("/memory")).status).toBe(200); },
       "memory.item": async () => { expect((await get("/memory/1")).status).toBe(404); },
       "drive.access.folder": async () => { expect((await post("/drive/access/folder", { agent: "*", folder: "" })).status).toBe(400); },
@@ -543,6 +545,165 @@ describe("the approval page", () => {
     // A denied request makes no provider read.
     expect(world.providerCalls().filter((call) => call.startsWith("export:")).length).toBe(0);
     expect(world.providerCalls().length).toBeGreaterThanOrEqual(calls);
+  });
+
+  describe("withdraw approval", () => {
+    const withdrawals = (world: World) => decisions(world).filter((e) => e.status === "approval_withdrawn");
+    /** A request that the owner approved on the page. Nothing was delivered yet. */
+    async function approvedOnPage(id: "vault" | "drive" = "vault") {
+      const world = await openWorld(id);
+      const { ctx, requestId } = await waiting(world);
+      await serve(world.app);
+      const s = await login();
+      const post = (path: string, form: Record<string, string> = {}) => send("POST", path, { cookie: s.cookie, form: { csrf: s.csrf, ...form } });
+      expect((await post(`/approvals/${requestId}`, { decision: "allow_once" })).status).toBe(303);
+      expect(itemStates(world, requestId)).toEqual(["approved_once"]);
+      return { world, ctx, requestId, s, post, withdraw: () => post(`/approvals/${requestId}/withdraw`) };
+    }
+
+    it("before the delivery: the request is denied, the agent gets nothing, and one audit entry records it", async () => {
+      const { world, ctx, requestId, s, post, withdraw } = await approvedOnPage();
+      // The page offers the withdrawal only for an approved request that was not delivered.
+      const list = await send("GET", "/approvals", { cookie: s.cookie });
+      expect(list.body).toContain("Approved, not delivered yet");
+      expect(list.body).toContain(`/approvals/${requestId}`);
+      const detail = await send("GET", `/approvals/${requestId}`, { cookie: s.cookie });
+      expect(detail.body).toContain(`action="/approvals/${requestId}/withdraw"`);
+      expect(detail.body).toContain("Withdraw approval");
+
+      const done = await withdraw();
+      expect([done.status, done.headers.location]).toEqual([303, "/approvals?ok=withdrawn"]);
+      expect((await send("GET", "/approvals?ok=withdrawn", { cookie: s.cookie })).body).toContain("The approval is withdrawn. The request is denied.");
+      expect(itemStates(world, requestId)).toEqual(["denied"]);
+      expect(withdrawals(world)).toHaveLength(1);
+      expect(withdrawals(world)[0]).toMatchObject({
+        tool: "owner_decision", status: "approval_withdrawn", request_id: requestId, approval_path: "owner", weak: false,
+        withdrawal: { items: 1 }, approved_by: { surface: "web", user: "owner" },
+      });
+      expect(withdrawals(world)[0]!.items).toEqual([expect.objectContaining({ rule: "approval withdrawn", decision: "deny", approval: "deny", outcome: "denied", delivered_count: 0 })]);
+      // The first answer of the owner keeps its bytes: it has no new field.
+      expect(decisions(world)[0]).not.toHaveProperty("withdrawal");
+
+      // As for a deny: the agent gets nothing, now and later. No answer can open the request again.
+      expect(world.hasData(await check(world, ctx, requestId))).toBe(false);
+      expect(world.hasData(await check(world, ctx, requestId))).toBe(false);
+      expect((await post(`/approvals/${requestId}`, { decision: "allow_once" })).status).toBe(409);
+      expect(itemStates(world, requestId)).toEqual(["denied"]);
+      const after = await send("GET", `/approvals/${requestId}`, { cookie: s.cookie });
+      expect(after.body).not.toContain("Withdraw approval");
+      expect((await send("GET", "/approvals", { cookie: s.cookie })).body).not.toContain("Approved, not delivered yet");
+      // The Activity page names the withdrawal.
+      expect((await send("GET", "/audit?view=flat", { cookie: s.cookie })).body).toContain("You withdrew your approval of a request from");
+      expect(world.app.audit.verify().ok).toBe(true);
+    });
+
+    it("a second withdrawal is refused and changes nothing", async () => {
+      const { world, requestId, withdraw } = await approvedOnPage();
+      expect((await withdraw()).status).toBe(303);
+      const before = entriesOf(world.app).length;
+      const again = await withdraw();
+      expect(again.status).toBe(409);
+      expect(again.body).toContain("No approval remains to withdraw. The request is denied or expired already.");
+      expect(itemStates(world, requestId)).toEqual(["denied"]);
+      expect(entriesOf(world.app).length).toBe(before);
+      expect(withdrawals(world)).toHaveLength(1);
+    });
+
+    it("two withdrawals at the same time: one wins", async () => {
+      const { world, withdraw } = await approvedOnPage();
+      const replies = await Promise.all([withdraw(), withdraw(), withdraw()]);
+      expect(replies.map((r) => r.status).sort()).toEqual([303, 409, 409]);
+      expect(withdrawals(world)).toHaveLength(1);
+    });
+
+    it("after the delivery: the withdrawal is refused with a clear message, and it changes nothing", async () => {
+      const { world, ctx, requestId, s, withdraw } = await approvedOnPage();
+      expect(world.hasData(await check(world, ctx, requestId))).toBe(true);
+      expect(itemStates(world, requestId)).toEqual(["delivered"]);
+      // The page offers no withdrawal after the delivery. A form that was open before still posts.
+      expect((await send("GET", `/approvals/${requestId}`, { cookie: s.cookie })).body).not.toContain("Withdraw approval");
+      const before = entriesOf(world.app).length;
+      const late = await withdraw();
+      expect(late.status).toBe(409);
+      expect(late.body).toContain("The delivery already happened or started. The approval cannot be withdrawn.");
+      expect(itemStates(world, requestId)).toEqual(["delivered"]);
+      expect(entriesOf(world.app).length).toBe(before);
+      expect(withdrawals(world)).toHaveLength(0);
+      // Single use holds: the delivered approval gives no second delivery.
+      expect(world.hasData(await check(world, ctx, requestId))).toBe(false);
+    });
+
+    it("during the delivery: a withdrawal that arrives while the provider read runs wins, and nothing is sent", async () => {
+      const { world, ctx, requestId, withdraw } = await approvedOnPage("drive");
+      const api = (world.app.drive as unknown as { deps: { apiFor(account: unknown): Record<string, unknown> } }).deps.apiFor(null);
+      const real = (api.export as (...args: unknown[]) => Promise<unknown>).bind(api);
+      const during: Reply[] = [];
+      api.export = async (...args: unknown[]) => {
+        const value = await real(...args);
+        during.push(await withdraw());
+        return value;
+      };
+      const reply = await check(world, ctx, requestId);
+      expect(world.providerCalls().some((call) => call.startsWith("export:"))).toBe(true);
+      // The delivery had not claimed the approval yet, so the withdrawal took it. The claim of the delivery then changed no row.
+      expect(during.map((r) => r.status)).toEqual([303]);
+      expect(world.hasData(reply)).toBe(false);
+      expect(reply).toMatchObject({ status: "not_available", content: null, files: [] });
+      expect(itemStates(world, requestId)).toEqual(["denied"]);
+      const last = entriesOf(world.app).at(-1)!;
+      // The entry of the call: the file was not returned, and the approval item is denied.
+      expect(last).toMatchObject({ tool: "check_request", status: "not_available", request_id: requestId });
+      expect(last.items.map((item) => [item.outcome, item.delivered_count])).toEqual([["not_returned", 0], ["denied", 0]]);
+      for (const item of last.items) expect(item).not.toHaveProperty("content_sha256");
+      expect(withdrawals(world)).toHaveLength(1);
+      expect(world.hasData(await check(world, ctx, requestId))).toBe(false);
+      expect(world.app.audit.verify().ok).toBe(true);
+    });
+
+    it("a request that still waits is not approved: the withdrawal is refused, and the owner denies it instead", async () => {
+      const world = await openWorld("vault");
+      const { requestId } = await waiting(world);
+      await serve(world.app);
+      const s = await login();
+      expect((await send("GET", `/approvals/${requestId}`, { cookie: s.cookie })).body).not.toContain("Withdraw approval");
+      const reply = await send("POST", `/approvals/${requestId}/withdraw`, { cookie: s.cookie, form: { csrf: s.csrf } });
+      expect(reply.status).toBe(409);
+      expect(reply.body).toContain("The request is not approved. Deny it instead.");
+      expect(itemStates(world, requestId)).toEqual(["pending"]);
+      expect(decisions(world)).toHaveLength(0);
+    });
+
+    it("only the owner can withdraw: an agent token, a missing CSRF token and a foreign origin are refused", async () => {
+      const { world, requestId, s } = await approvedOnPage();
+      const before = entriesOf(world.app).length;
+      const agentToken = world.app.agents.rotate(world.app.agents.list()[0]!.id);
+      const path = `/approvals/${requestId}/withdraw`;
+      // An agent token is no owner session, as a header or as a cookie.
+      for (const attempt of [{ headers: { Authorization: `Bearer ${agentToken}` } }, { cookie: `warden_session=${agentToken}` }] as Send[]) {
+        const reply = await send("POST", path, { ...attempt, form: { csrf: agentToken } });
+        expect([reply.status, reply.headers.location]).toEqual([303, "/login"]);
+      }
+      // The owner session with no CSRF token, and with a wrong one.
+      expect((await send("POST", path, { cookie: s.cookie, form: {} })).status).toBe(403);
+      expect((await send("POST", path, { cookie: s.cookie, form: { csrf: "wrong" } })).status).toBe(403);
+      // The owner session and its CSRF token, from another origin.
+      expect((await send("POST", path, { cookie: s.cookie, form: { csrf: s.csrf }, headers: { Origin: "https://evil.example" } })).status).toBe(403);
+      // A GET never withdraws.
+      expect((await send("GET", path, { cookie: s.cookie })).status).toBe(404);
+      expect(itemStates(world, requestId)).toEqual(["approved_once"]);
+      expect(entriesOf(world.app).length).toBe(before);
+      expect(withdrawals(world)).toHaveLength(0);
+    });
+
+    it("an unknown request and a request of another approval mode get 404", async () => {
+      const world = await openWorld("vault");
+      const first = await world.read(contextFor(world, new FakeApprover("none"), "client")) as { pending?: { request_id: string } };
+      await serve(world.app);
+      const s = await login();
+      const post = (id: string) => send("POST", `/approvals/${id}/withdraw`, { cookie: s.cookie, form: { csrf: s.csrf } });
+      expect((await post("req_AAAAAAAAAAAA")).status).toBe(404);
+      if (first.pending) expect((await post(first.pending.request_id)).status).toBe(404);
+    });
   });
 
   it("an agent cannot answer: its token is no owner session, and its own request is not on its page", async () => {

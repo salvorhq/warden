@@ -269,6 +269,8 @@ export function headline(entry: AuditEntry, names?: ChatNames): string {
     case "request_expired": return `A request from ${who} expired with no answer`;
     case "approve_request": return `${who} confirmed an approval`;
     case "owner_decision": {
+      const about = entry.source === "gcal" ? " about your calendar" : entry.source === "gdrive" ? " about your Google Drive" : entry.source ? ` about ${noun[0]}` : "";
+      if (entry.withdrawal) return `You withdrew your approval of a request from ${who}${about}`;
       const lead = entry.items.some((i) => i.approval === "deny") && !entry.items.some((i) => i.approval === "allow_once") ? "You denied" : "You approved";
       return `${lead} a request from ${who}${entry.source === "gcal" ? " about your calendar" : entry.source === "gdrive" ? " about your Google Drive" : entry.source ? ` about ${noun[0]}` : ""}`;
     }
@@ -298,6 +300,7 @@ const STATUS: Record<string, string> = {
   ok: "Done",
   received: "Received",
   decision_recorded: "Your decision is saved",
+  approval_withdrawn: "You withdrew your approval",
   not_available: "The source was not available",
   rejected: "Rejected",
   operation_failed: "It did not work",

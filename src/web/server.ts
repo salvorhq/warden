@@ -99,6 +99,7 @@ const APPROVAL_FLASH: Record<string, string> = {
   approved: "The request is approved one time.",
   denied: "The request is denied.",
   "deny-rule": "A deny rule applies. The request is denied.",
+  withdrawn: "The approval is withdrawn. The request is denied.",
 };
 
 class HttpError extends Error {
@@ -296,7 +297,7 @@ export async function startWeb(app: App, opts: WebOptions): Promise<WebServer> {
       rulesPage(await admin.rules.list(), await agentIds(), c.csrf, now(), form.values, form.names, form.drive, form.connector), flash);
   const ruleRefusal = (error: unknown): error is Error => error instanceof TargetError || error instanceof RuleInputError || error instanceof RuleConflictError;
   const approvalsList = async (c: OwnerContext, status: number, flash: Page["flash"]) =>
-    c.show(status, status === 200 ? "Approvals" : "Not found", "approvals", approvalsPage(await admin.approvals.list(), now()), flash);
+    c.show(status, status === 200 ? "Approvals" : "Not found", "approvals", approvalsPage(await admin.approvals.list(), now(), await admin.approvals.approved()), flash);
 
   type Context = PublicContext & OwnerContext;
   const table = new RouteTable<PublicContext, OwnerContext>();
@@ -409,6 +410,19 @@ export async function startWeb(app: App, opts: WebOptions): Promise<WebServer> {
       return redirect(c.res, `/approvals?ok=${decision === "deny" ? "denied" : result.denied ? "deny-rule" : "approved"}`);
     } catch (error) {
       // A refusal changed nothing. The second answer for a request gets this refusal.
+      if (!(error instanceof OwnerDecisionError)) throw error;
+      if (error.reason === "not_found") return approvalsList(c, 404, { kind: "error", text: "This request does not exist." });
+      return approvalsList(c, 409, { kind: "error", text: error.message });
+    }
+  });
+  // The owner withdraws an approval before the delivery. The same checks as an answer: the owner session, the origin and the CSRF token.
+  // The withdrawal and the delivery race on one guarded change. A withdrawal that came too late gets 409 and changes nothing.
+  add("approvals.withdraw", "POST", "/approvals/:request/withdraw", "owner", async (c, [id]) => {
+    const resource = c.form!.get("resource") || undefined;
+    try {
+      await admin.approvals.withdraw(id!, { ...(resource ? { resource } : {}), by: { surface: "web", user: c.session.user } });
+      return redirect(c.res, "/approvals?ok=withdrawn");
+    } catch (error) {
       if (!(error instanceof OwnerDecisionError)) throw error;
       if (error.reason === "not_found") return approvalsList(c, 404, { kind: "error", text: "This request does not exist." });
       return approvalsList(c, 409, { kind: "error", text: error.message });

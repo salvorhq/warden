@@ -356,7 +356,13 @@ export function buildMcpServer(
 export function warmToolSchemas(app: App, config: Config): void {
   const lifetime = new AbortController();
   try {
-    const server = buildMcpServer(app, config, { id: "warden-warmup", approval_mode: "client", chat_approval: true, prompt_wait_s: null, created_at: "" }, { signal: lifetime.signal });
+    // The warm-up must not read the tool set: the first read of a session is the start state of the watcher, and a
+    // read here would come before a connector change that the first session must see.
+    const quiet: App = Object.create(app, {
+      toolSet: { value: { available: () => false, subscribe: () => () => undefined } },
+      enabledSources: { value: () => [] },
+    }) as App;
+    const server = buildMcpServer(quiet, config, { id: "warden-warmup", approval_mode: "client", chat_approval: true, prompt_wait_s: null, created_at: "" }, { signal: lifetime.signal });
     listToolsOf(server);
   } finally { lifetime.abort(); }
 }

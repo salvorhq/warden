@@ -214,6 +214,7 @@ export class NotionFlow {
         if (outcome === "failed_before_send" && step.requestId) this.d.pending.cancelIfUnsent(step.requestId, step.claimed);
         this.appendWith(entry, response.status, step, outcome);
       });
+      this.appended.add(entry);
     } catch {
       this.appended.add(entry);
       return this.reply({ message: WRITE_UNRECORDED_MESSAGE });
@@ -293,8 +294,8 @@ export class NotionFlow {
     entry.ts = this.now().toISOString();
     if (step && outcome) entry.write = { command_id: step.commandId, phase: "result", outcome, intent_seq: step.intentSeq };
     const { seq } = this.d.audit.append(entry);
-    if (step && outcome) this.d.executions.finish(step.commandId, outcome, seq);
-    this.appended.add(entry);
+    // When the command is no longer in the intent state (the owner reconciled it during the call), everything rolls back.
+    if (step && outcome && !this.d.executions.finish(step.commandId, outcome, seq)) throw new Error("The write command is not open.");
   }
 
   private commit(entry: AuditEntry, response: NotionResponse): NotionResponse {
@@ -606,7 +607,8 @@ export class NotionFlow {
         return response;
       });
       let response: NotionResponse;
-      try { response = deliverTransaction(); }
+      // The marker is set only after the transaction returned, so a rollback still gets a failure entry.
+      try { response = deliverTransaction(); this.appended.add(entry); }
       catch (error) {
         entry.items.length = itemsBefore;
         if (step) {

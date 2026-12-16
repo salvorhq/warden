@@ -588,7 +588,7 @@ export class CalendarFlow {
     if (write) frame.write!.outcome = "succeeded";
     if (frame.ctx.signal?.aborted || frame.ctx.isAuthorized?.() === false) {
       // The event exists now. The audit must say so, but no data goes to a caller that is gone or no longer authorized.
-      if (result.created) this.finish(frame, "returned", null, result, viaApproval, decision, "caller_gone");
+      if (result.created) this.result(frame, () => this.finish(frame, "returned", null, result, viaApproval, decision, "caller_gone"));
       throw new Error("The call is no longer authorized");
     }
     if (write) return this.result(frame, () => this.finish(frame, "returned", null, result, viaApproval, decision));
@@ -651,7 +651,7 @@ export class CalendarFlow {
    */
   private finish(frame: Frame, outcome: string, message: string | null = null,
     result?: CallResult, viaApproval = false, decision?: ResourceDecision, note?: string): CalendarResponse {
-    return this.deps.transaction(() => {
+    const response = this.deps.transaction((): CalendarResponse => {
       const op = frame.op;
       const step = frame.write?.outcome ? frame.write : undefined;
       if (step?.outcome === "failed_before_send" && step.claimed && frame.requestId) {
@@ -699,14 +699,18 @@ export class CalendarFlow {
       frame.entry.status = status; frame.entry.ts = this.now().toISOString();
       if (step) frame.entry.write = { command_id: step.commandId, phase: "result", outcome: step.outcome, intent_seq: step.intentSeq };
       const { seq } = this.deps.audit.append(frame.entry);
-      if (step) this.deps.executions.finish(step.commandId, step.outcome!, seq);
-      frame.audited = true;
+      // The result entry and the stored result commit together. When the command is no longer in the intent state
+      // (the owner reconciled it during the call), everything rolls back, also a give-back.
+      if (step && !this.deps.executions.finish(step.commandId, step.outcome!, seq)) throw new Error("The write command is not open.");
       // a denial names no account, like a refusal for an unknown calendar.
       return { status, source: "gcal", untrusted: true, account: delivered || outcome !== "denied" ? op?.account.id ?? null : null,
         calendars: delivered ? result!.calendars : [], events: delivered ? result!.events : [], more: delivered ? result!.more : false,
         created: delivered && result!.created, pending,
         message: message ?? (outcome === "already_delivered" ? "This request was already used. Submit a new request." : null) };
     });
+    // Set only after the transaction returned: a rollback leaves the call without an entry, and safe() then writes one.
+    frame.audited = true;
+    return response;
   }
 
   private refused(frame: Frame, refusal: Refusal): CalendarResponse {

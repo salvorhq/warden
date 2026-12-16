@@ -205,10 +205,52 @@ describe.each(WRITE_CONNECTORS)("write protocol: %s", (id) => {
     expect(restarted.app.executions.unreconciled()).toMatchObject([{ command_id: command, state: "intent", request_id: requestId }]);
 
     // The owner looks at the provider and closes the command. The agent then gets the plain "used" answer. No second call.
-    expect(restarted.app.executions.reconcile(command, "applied")).toBe(true);
+    // A young intent row can be a call in progress, so the default refuses it. The first process is known to be gone here.
+    expect(restarted.app.executions.reconcile(command, "applied")).toBe(false);
+    expect(restarted.app.executions.reconcile(command, "applied", { intentOlderThanMs: 0 })).toBe(true);
     const after = await check(restarted, other, requestId);
     expect(after.message).toBe(WRITE_DONE_MESSAGE);
     expect(restarted.write!.providerWrites()).toBe(1);
+  });
+
+  it("the owner closes the command during the provider call: the late result rolls back, with no success and no give-back", async () => {
+    const world = await openWorld(id);
+    const { ctx, requestId } = await approvedRequest(world, "write");
+    const command = commandOf(world, requestId);
+    world.write!.onNextWrite(async () => {
+      world.app.executions.reconcile(command, "not_applied", { intentOlderThanMs: 0 });
+      throw world.write!.errors.rateLimited();
+    });
+    const reply = await check(world, ctx, requestId);
+    expect(world.write!.written(reply)).toBe(false);
+    expect(reply.message).toBe(WRITE_UNRECORDED_MESSAGE);
+    // The refusal would give the approval back. The command is closed, so it does not.
+    expect(itemStates(world, requestId)).toEqual(["delivered"]);
+    expect(world.app.executions.get(command)).toMatchObject({ state: "reconciled", resolution: "not_applied" });
+    expect(writeEntries(world).map((row) => row.entry.write!.phase)).toEqual(["intent", "reconcile"]);
+    expect(world.write!.written(await check(world, ctx, requestId))).toBe(false);
+    expect(world.write!.providerWrites()).toBe(0);
+  });
+
+  it("the caller is gone and the result append fails: no result entry is written outside the result transaction", async () => {
+    const world = await openWorld(id);
+    const { ctx, requestId } = await approvedRequest(world, "write");
+    const controller = new AbortController();
+    const real = world.app.audit.append.bind(world.app.audit);
+    let failures = 0;
+    world.write!.onNextWrite(async (apply) => {
+      const value = await apply();
+      controller.abort();
+      // The next append (the result entry) fails one time. A later append works again.
+      world.app.audit.append = (entry) => { if (failures++ === 0) throw new Error("fictional: busy"); return real(entry); };
+      return value;
+    });
+    const reply = await check(world, { ...ctx, signal: controller.signal }, requestId).catch((error: Error) => ({ thrown: error.message }) as Response);
+    world.app.audit.append = real;
+    expect(failures).toBeGreaterThan(0);
+    expect(world.write!.written(reply)).toBe(false);
+    expect(writeEntries(world).map((row) => row.entry.write!.phase)).toEqual(["intent"]);
+    expect(world.app.executions.get(commandOf(world, requestId))).toMatchObject({ state: "intent", result_seq: null });
   });
 
   it("a write that a rule allows has an intent and a result too, and an unknown result is on the owner's list", async () => {

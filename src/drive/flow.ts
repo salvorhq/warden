@@ -825,7 +825,7 @@ export class DriveFlow {
     if (write) frame.write!.outcome = "succeeded";
     if (frame.ctx.signal?.aborted || frame.ctx.isAuthorized?.() === false) {
       // The write happened. The audit must say so, but no data goes to a caller that is gone or no longer authorized.
-      if (result.written) this.finish(frame, "returned", null, result, viaApproval, decision, "caller_gone");
+      if (result.written) this.result(frame, () => this.finish(frame, "returned", null, result, viaApproval, decision, "caller_gone"));
       throw new Error("The call is no longer authorized");
     }
     if (write) return this.result(frame, () => this.finish(frame, "returned", null, result, viaApproval, decision));
@@ -932,7 +932,7 @@ export class DriveFlow {
    * A read is judged again here by the current rules, so a deny that the owner added during the download stops the delivery.
    */
   private finish(frame: Frame, outcome: string, message: string | null = null, result?: Result, viaApproval = false, decision?: ResourceDecision, note?: string): DriveResponse {
-    return this.deps.transaction(() => {
+    const response = this.deps.transaction((): DriveResponse => {
       const op = frame.op;
       const step = frame.write?.outcome ? frame.write : undefined;
       // The only give-back: proof that Drive made no change. An unknown result keeps the claim.
@@ -988,13 +988,17 @@ export class DriveFlow {
       frame.entry.status = status; frame.entry.ts = this.now().toISOString();
       if (step) frame.entry.write = { command_id: step.commandId, phase: "result", outcome: step.outcome, intent_seq: step.intentSeq };
       const { seq } = this.deps.audit.append(frame.entry);
-      if (step) this.deps.executions.finish(step.commandId, step.outcome!, seq);
-      frame.audited = true;
+      // The result entry and the stored result commit together. When the command is no longer in the intent state
+      // (the owner reconciled it during the call), everything rolls back, also a give-back.
+      if (step && !this.deps.executions.finish(step.commandId, step.outcome!, seq)) throw new Error("The write command is not open.");
       return { status, source: "gdrive", untrusted: true, account: op?.account.id ?? null,
         files: delivered ? result!.files : [], next_page_token: delivered ? result!.nextPageToken : null, content: delivered ? result!.content : null,
         written: delivered && result!.written, pending, ...(delivered && result!.filtered ? { notice: FILTERED_NOTICE } : {}),
         message: message ?? (outcome === "already_delivered" ? "This request was already used. Submit a new request." : null) };
     });
+    // Set only after the transaction returned: a rollback leaves the call without an entry, and safe() then writes one.
+    frame.audited = true;
+    return response;
   }
 
   private pendingInfo(frame: Frame, request: PendingRequest): PendingInfo | null {

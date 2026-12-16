@@ -387,10 +387,10 @@ export class GranolaFlow {
         entry.status = response.status;
         entry.ts = this.now().toISOString();
         this.d.audit.append(entry);
-        this.appended.add(entry);
         return response;
       });
-      try { return deliverTransaction(); }
+      // The marker is set only after the transaction returned, so a rollback still gets a failure entry.
+      try { const response = deliverTransaction(); this.appended.add(entry); return response; }
       catch (error) {
         // The transaction rolled back. The entry must not keep the answers and claims that it lost.
         entry.items.length = itemsBefore;

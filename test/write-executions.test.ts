@@ -88,6 +88,20 @@ describe("WriteExecutionStore", () => {
     expect(audit.tail(10)).toHaveLength(1);
   });
 
+  it("reconcile refuses a young intent row: that provider call can still be in progress", () => {
+    const db = tempDb();
+    const audit = new SqliteAuditLog(db);
+    let now = NOW;
+    const executions = new WriteExecutionStore(db, () => now, audit);
+    executions.begin({ commandId: "cmd_running", ...base, intentSeq: 1 });
+    expect(executions.reconcile("cmd_running", "not_applied")).toBe(false);
+    expect(executions.get("cmd_running")).toMatchObject({ state: "intent" });
+    expect(audit.tail(10)).toHaveLength(0);
+    now = new Date(NOW.getTime() + 600_000);
+    expect(executions.reconcile("cmd_running", "not_applied")).toBe(true);
+    expect(executions.get("cmd_running")).toMatchObject({ state: "reconciled", resolution: "not_applied" });
+  });
+
   it("reconcile does not touch a command with a known result, or an unknown command", () => {
     const { executions, audit } = store();
     executions.begin({ commandId: "cmd_done", ...base, intentSeq: 1 });

@@ -66,6 +66,8 @@ export function newCommandId(): string {
 export const isUnsettled = (execution: Pick<WriteExecution, "state"> | undefined): boolean =>
   execution?.state === "intent" || execution?.state === "outcome_unknown";
 
+/** Longer than any provider call: the time-outs are 30 and 60 seconds, with one retry. */
+export const INTENT_RECONCILE_AGE_MS = 600_000;
 export const WRITE_UNKNOWN_NOTE = "outcome_unknown";
 export const WRITE_DONE_MESSAGE = "This change is already done. Warden made it one time. Do not submit it again.";
 export const writeUnknownMessage = (provider: string): string =>
@@ -125,13 +127,18 @@ export class WriteExecutionStore {
   /**
    * Owner only. The owner looked at the provider and says what happened. The command closes and one audit entry records the answer,
    * in one transaction. The approval is NOT given back, also for "not_applied": the agent must submit a new request.
-   * Returns false when the command is not open. Throws when the audit append fails, and then nothing changes.
+   * Returns false when the command is not open, or when it is an intent row that is younger than `intentOlderThanMs`
+   * (default 10 minutes): that call can still be in progress. Pass 0 only when the process that made the call is known to be gone.
+   * Throws when the audit append fails, and then nothing changes.
    */
-  reconcile(commandId: string, resolution: WriteResolution): boolean {
+  reconcile(commandId: string, resolution: WriteResolution, options: { intentOlderThanMs?: number } = {}): boolean {
     if (resolution !== "applied" && resolution !== "not_applied") throw new Error("Invalid reconcile answer");
+    const minAge = options.intentOlderThanMs ?? INTENT_RECONCILE_AGE_MS;
     return this.db.transaction(() => {
       const execution = this.get(commandId);
       if (!execution || !isUnsettled(execution)) return false;
+      // An intent row can be a provider call that is still in progress. It can close only when it is older than any provider call.
+      if (execution.state === "intent" && this.now().getTime() - Date.parse(execution.updated_at) < minAge) return false;
       const at = this.now().toISOString();
       const changed = statement(this.db, `UPDATE write_executions SET state = 'reconciled', resolution = ?, updated_at = ?
         WHERE command_id = ? AND state IN ('intent','outcome_unknown')`).run(resolution, at, commandId).changes === 1;

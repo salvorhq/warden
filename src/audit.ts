@@ -1,3 +1,4 @@
+import { statement } from "./store/sqlite/statements.js";
 import type Database from "better-sqlite3";
 import { createHash } from "node:crypto";
 import type { AuditArgs } from "./messages/types.js";
@@ -194,20 +195,20 @@ export class SqliteAuditLog implements AuditLog {
 
   append(entry: AuditEntry): { seq: number; hash: string } {
     return this.db.transaction(() => {
-      const last = this.db.prepare("SELECT seq, hash FROM audit ORDER BY seq DESC LIMIT 1").get() as
+      const last = statement(this.db, "SELECT seq, hash FROM audit ORDER BY seq DESC LIMIT 1").get() as
         | { seq: number; hash: string }
         | undefined;
       const prev = last?.hash ?? GENESIS;
       const json = canonicalJson(entry);
       const hash = hashOf(prev, json);
       const seq = (last?.seq ?? 0) + 1;
-      this.db.prepare("INSERT INTO audit (seq, ts, entry, prev_hash, hash) VALUES (?, ?, ?, ?, ?)").run(seq, entry.ts, json, prev, hash);
+      statement(this.db, "INSERT INTO audit (seq, ts, entry, prev_hash, hash) VALUES (?, ?, ?, ?, ?)").run(seq, entry.ts, json, prev, hash);
       return { seq, hash };
     }).immediate();
   }
 
   verify(): { ok: boolean; brokenAt?: number } {
-    const rows = this.db.prepare("SELECT seq, ts, entry, prev_hash, hash FROM audit ORDER BY seq").all() as Array<{
+    const rows = statement(this.db, "SELECT seq, ts, entry, prev_hash, hash FROM audit ORDER BY seq").all() as Array<{
       seq: number;
       ts: string;
       entry: string;
@@ -231,7 +232,7 @@ export class SqliteAuditLog implements AuditLog {
 
   tail(n: number): Array<{ seq: number; hash: string; entry: AuditEntry }> {
     if (!Number.isSafeInteger(n) || n < 0) throw new Error("The audit count must be a non-negative integer");
-    const rows = this.db.prepare("SELECT seq, hash, entry FROM audit ORDER BY seq DESC LIMIT ?").all(n) as Array<{
+    const rows = statement(this.db, "SELECT seq, hash, entry FROM audit ORDER BY seq DESC LIMIT ?").all(n) as Array<{
       seq: number;
       hash: string;
       entry: string;

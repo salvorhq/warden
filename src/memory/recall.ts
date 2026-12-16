@@ -1,3 +1,4 @@
+import { statement } from "../store/sqlite/statements.js";
 import type Database from "better-sqlite3";
 import type { AuditLog, MemoryRecallAudit } from "../audit.js";
 import type { CallContext } from "../core.js";
@@ -115,7 +116,7 @@ export class MemoryRecall {
 
   /** True when the agent may see the other item of a proposal: the same permission, and not deleted unless asked. */
   private visible(fileId: number, scope: { projects?: string[]; sources?: string[]; includeDeleted: boolean }): boolean {
-    const f = this.db.prepare("SELECT tool, root, project, deleted FROM memory_files WHERE id = ?").get(fileId) as
+    const f = statement(this.db, "SELECT tool, root, project, deleted FROM memory_files WHERE id = ?").get(fileId) as
       { tool: string; root: string; project: string | null; deleted: number } | undefined;
     if (!f || (f.deleted && !scope.includeDeleted)) return false;
     if (scope.projects && !scope.projects.some((p) => (f.project ?? "").toLowerCase().includes(p.toLowerCase()))) return false;
@@ -125,7 +126,7 @@ export class MemoryRecall {
 
   /** The claim of a proposal comes from one version. A newer version of that item makes the claim superseded. */
   private memberState(fileId: number, versionId: number): RecallLink["other"]["state"] {
-    const latest = this.db.prepare("SELECT v.id, f.deleted FROM memory_versions v JOIN memory_files f ON f.id = v.file_id WHERE v.file_id = ? AND v.event != 'delete' ORDER BY v.version DESC LIMIT 1")
+    const latest = statement(this.db, "SELECT v.id, f.deleted FROM memory_versions v JOIN memory_files f ON f.id = v.file_id WHERE v.file_id = ? AND v.event != 'delete' ORDER BY v.version DESC LIMIT 1")
       .get(fileId) as { id: number; deleted: number } | undefined;
     if (latest?.id !== versionId) return "superseded";
     return latest.deleted ? "deleted-source" : "current";

@@ -1,3 +1,4 @@
+import { statement } from "../store/sqlite/statements.js";
 import fs from "node:fs";
 import { join } from "node:path";
 import { zstdDecompressSync } from "node:zlib";
@@ -143,7 +144,7 @@ export function readCodexMemoryDb(roots: MemoryRoots, workDir: string, guard?: L
       }
       const absent = CODEX_MEMORY_COLUMNS.filter((c) => !columns.has(c));
       if (absent.length) return { status: "unsupported", reason: `the table stage1_outputs has no ${absent.join(", ")} column` };
-      const rows = db.prepare(`SELECT thread_id, source_updated_at, raw_memory, rollout_summary, rollout_slug, generated_at
+      const rows = statement(db, `SELECT thread_id, source_updated_at, raw_memory, rollout_summary, rollout_slug, generated_at
         FROM stage1_outputs ORDER BY thread_id`).all() as Array<{
         thread_id: unknown; source_updated_at: unknown; raw_memory: unknown; rollout_summary: unknown; rollout_slug: unknown; generated_at: unknown;
       }>;

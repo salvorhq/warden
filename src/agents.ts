@@ -1,3 +1,4 @@
+import { statement } from "./store/sqlite/statements.js";
 import type Database from "better-sqlite3";
 import { createHash, randomBytes } from "node:crypto";
 
@@ -43,8 +44,7 @@ export class AgentStore {
     if (opts.approvalMode === "owner" && opts.chatApproval) throw new Error("Owner approval cannot use chat approval");
     const token = `wdn_${randomBytes(32).toString("base64url")}`;
     const createdAt = new Date().toISOString();
-    this.db
-      .prepare("INSERT INTO agents (id, token_hash, approval_mode, native_approval, chat_approval, prompt_wait_s, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+    statement(this.db, "INSERT INTO agents (id, token_hash, approval_mode, native_approval, chat_approval, prompt_wait_s, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
       .run(id, hashToken(token), opts.approvalMode === "owner" ? "owner" : "client", opts.approvalMode === "native" ? 1 : 0,
         opts.chatApproval || opts.approvalMode === "native" ? 1 : 0, opts.promptWaitS ?? null, createdAt);
     return { agent: this.get(id)!, token };
@@ -52,21 +52,21 @@ export class AgentStore {
 
   verify(token: string): AgentRow | undefined {
     if (!/^wdn_[A-Za-z0-9_-]{43}$/.test(token)) return undefined;
-    const r = this.db.prepare("SELECT id, approval_mode, native_approval, chat_approval, prompt_wait_s, created_at FROM agents WHERE token_hash = ?").get(
+    const r = statement(this.db, "SELECT id, approval_mode, native_approval, chat_approval, prompt_wait_s, created_at FROM agents WHERE token_hash = ?").get(
       hashToken(token),
     ) as DbRow | undefined;
     return r ? toRow(r) : undefined;
   }
 
   get(id: string): AgentRow | undefined {
-    const r = this.db.prepare("SELECT id, approval_mode, native_approval, chat_approval, prompt_wait_s, created_at FROM agents WHERE id = ?").get(id) as
+    const r = statement(this.db, "SELECT id, approval_mode, native_approval, chat_approval, prompt_wait_s, created_at FROM agents WHERE id = ?").get(id) as
       | DbRow
       | undefined;
     return r ? toRow(r) : undefined;
   }
 
   list(): AgentRow[] {
-    return (this.db.prepare("SELECT id, approval_mode, native_approval, chat_approval, prompt_wait_s, created_at FROM agents ORDER BY id").all() as DbRow[]).map(
+    return (statement(this.db, "SELECT id, approval_mode, native_approval, chat_approval, prompt_wait_s, created_at FROM agents ORDER BY id").all() as DbRow[]).map(
       toRow,
     );
   }
@@ -76,13 +76,13 @@ export class AgentStore {
     return this.db.transaction(() => {
       if (!this.get(id)) throw new Error(`Agent "${id}" does not exist`);
       if (id === nextId) return this.get(id)!;
-      if (this.get(nextId) || this.db.prepare("SELECT 1 FROM rules WHERE agent = ?").get(nextId) ||
-          this.db.prepare("SELECT 1 FROM pending_requests WHERE agent = ?").get(nextId)) {
+      if (this.get(nextId) || statement(this.db, "SELECT 1 FROM rules WHERE agent = ?").get(nextId) ||
+          statement(this.db, "SELECT 1 FROM pending_requests WHERE agent = ?").get(nextId)) {
         throw new Error(`Agent ID "${nextId}" already has state`);
       }
-      this.db.prepare("UPDATE agents SET id = ? WHERE id = ?").run(nextId, id);
-      this.db.prepare("UPDATE rules SET agent = ? WHERE agent = ?").run(nextId, id);
-      this.db.prepare("UPDATE pending_requests SET agent = ? WHERE agent = ?").run(nextId, id);
+      statement(this.db, "UPDATE agents SET id = ? WHERE id = ?").run(nextId, id);
+      statement(this.db, "UPDATE rules SET agent = ? WHERE agent = ?").run(nextId, id);
+      statement(this.db, "UPDATE pending_requests SET agent = ? WHERE agent = ?").run(nextId, id);
       return this.get(nextId)!;
     }).immediate();
   }
@@ -90,7 +90,7 @@ export class AgentStore {
   setApprovalMode(id: string, mode: ApprovalMode): AgentRow {
     if (!["client", "owner", "native"].includes(mode)) throw new Error("Use owner, client, or native for the approval mode");
     if (!this.get(id)) throw new Error(`Agent "${id}" does not exist`);
-    this.db.prepare(`UPDATE agents SET approval_mode = ?, native_approval = ?, chat_approval =
+    statement(this.db, `UPDATE agents SET approval_mode = ?, native_approval = ?, chat_approval =
       CASE WHEN ? = 'native' THEN 1 WHEN ? = 'owner' OR native_approval = 1 THEN 0 ELSE chat_approval END WHERE id = ?`)
       .run(mode === "owner" ? "owner" : "client", mode === "native" ? 1 : 0, mode, mode, id);
     return this.get(id)!;
@@ -98,13 +98,13 @@ export class AgentStore {
 
   rotate(id: string): string {
     const token = `wdn_${randomBytes(32).toString("base64url")}`;
-    if (!this.db.prepare("UPDATE agents SET token_hash = ? WHERE id = ?").run(hashToken(token), id).changes) {
+    if (!statement(this.db, "UPDATE agents SET token_hash = ? WHERE id = ?").run(hashToken(token), id).changes) {
       throw new Error(`Agent "${id}" does not exist`);
     }
     return token;
   }
 
   remove(id: string): boolean {
-    return this.db.prepare("DELETE FROM agents WHERE id = ?").run(id).changes > 0;
+    return statement(this.db, "DELETE FROM agents WHERE id = ?").run(id).changes > 0;
   }
 }

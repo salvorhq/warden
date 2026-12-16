@@ -1,3 +1,4 @@
+import { statement } from "../store/sqlite/statements.js";
 import type Database from "better-sqlite3";
 import type { AuditLog, MemoryCapture } from "../audit.js";
 import { contentHmac, suppressionCipher } from "./hmac-key.js";
@@ -122,17 +123,17 @@ export class MemoryStore {
   }
 
   file(path: string): MemoryFileRow | undefined {
-    return this.db.prepare("SELECT * FROM memory_files WHERE machine = ? AND path = ?").get(this.machine, path) as MemoryFileRow | undefined;
+    return statement(this.db, "SELECT * FROM memory_files WHERE machine = ? AND path = ?").get(this.machine, path) as MemoryFileRow | undefined;
   }
 
   versions(path: string): MemoryVersionRow[] {
-    return this.db.prepare(`SELECT v.* FROM memory_versions v JOIN memory_files f ON f.id = v.file_id
+    return statement(this.db, `SELECT v.* FROM memory_versions v JOIN memory_files f ON f.id = v.file_id
       WHERE f.machine = ? AND f.path = ? ORDER BY v.version`).all(this.machine, path) as MemoryVersionRow[];
   }
 
   /** Home-relative paths of the files that are not deleted on this machine. */
   livePaths(): string[] {
-    return (this.db.prepare("SELECT path FROM memory_files WHERE machine = ? AND deleted = 0 ORDER BY path").all(this.machine) as Array<{ path: string }>)
+    return (statement(this.db, "SELECT path FROM memory_files WHERE machine = ? AND deleted = 0 ORDER BY path").all(this.machine) as Array<{ path: string }>)
       .map((r) => r.path);
   }
 
@@ -144,7 +145,7 @@ export class MemoryStore {
 
   /** the project of a captured Codex session, by its thread id. Codex memory rows name the thread only. */
   sessionProject(threadId: string): string | null {
-    const row = this.db.prepare(`SELECT project FROM memory_files WHERE machine = ? AND root = 'codex-sessions' AND project IS NOT NULL
+    const row = statement(this.db, `SELECT project FROM memory_files WHERE machine = ? AND root = 'codex-sessions' AND project IS NOT NULL
       AND instr(path, ?) > 0 ORDER BY id DESC LIMIT 1`).get(this.machine, threadId) as { project: string } | undefined;
     return row?.project ?? null;
   }
@@ -185,7 +186,7 @@ export class MemoryStore {
         && this.now().getTime() - Date.parse(latest.captured_at) < STALE_WINDOW_MS) {
         return { result: "stale" as const, redactions };
       }
-      this.db.prepare("UPDATE memory_files SET last_seen_at = ?, stat_key = ?, deleted = 0, project = COALESCE(?, project) WHERE id = ?")
+      statement(this.db, "UPDATE memory_files SET last_seen_at = ?, stat_key = ?, deleted = 0, project = COALESCE(?, project) WHERE id = ?")
         .run(now, stat.key, info.project, file.id);
       if (latest && latest.event !== "delete" && latest.content_hmac === hash) return { result: "unchanged" as const, redactions };
       const event = latest && latest.event !== "delete" ? "edit" : "add";
@@ -202,7 +203,7 @@ export class MemoryStore {
       const file = this.file(path);
       if (!file || file.deleted) return false;
       const latest = this.latest(file.id);
-      this.db.prepare("UPDATE memory_files SET deleted = 1, stat_key = NULL, last_seen_at = ? WHERE id = ?").run(now, file.id);
+      statement(this.db, "UPDATE memory_files SET deleted = 1, stat_key = NULL, last_seen_at = ? WHERE id = ?").run(now, file.id);
       const info: Classified = { root: file.root as Classified["root"], tool: file.tool as Classified["tool"], kind: file.kind as Classified["kind"],
         index: file.is_index === 1, project: file.project, path: file.path };
       this.append(file, info, { event: "delete", content: null, hash: null, size: null, mtime: null, redactions: [], now, method: latest?.capture_method ?? "file" },
@@ -215,14 +216,14 @@ export class MemoryStore {
     files: number; deleted: number; versions: number; tombstones: number; redactions: number; last_capture: string | null;
     by_source: Array<{ tool: string; kind: string; files: number }>;
   } {
-    const one = <T>(sql: string) => this.db.prepare(sql).get(this.machine) as T;
+    const one = <T>(sql: string) => statement(this.db, sql).get(this.machine) as T;
     const files = one<{ live: number | null; gone: number | null }>("SELECT SUM(deleted = 0) AS live, SUM(deleted = 1) AS gone FROM memory_files WHERE machine = ?");
     const versions = one<{ n: number; tomb: number | null; last: string | null }>(`SELECT COUNT(*) AS n, SUM(v.event = 'delete') AS tomb, MAX(v.captured_at) AS last
       FROM memory_versions v JOIN memory_files f ON f.id = v.file_id WHERE f.machine = ?`);
-    const redactions = (this.db.prepare(`SELECT v.redactions FROM memory_versions v JOIN memory_files f ON f.id = v.file_id
+    const redactions = (statement(this.db, `SELECT v.redactions FROM memory_versions v JOIN memory_files f ON f.id = v.file_id
       WHERE f.machine = ? AND v.redactions != '[]'`).all(this.machine) as Array<{ redactions: string }>)
       .reduce((sum, r) => sum + (JSON.parse(r.redactions) as Redaction[]).reduce((s, x) => s + x.count, 0), 0);
-    const bySource = this.db.prepare(`SELECT tool, kind, COUNT(*) AS files FROM memory_files WHERE machine = ? AND deleted = 0
+    const bySource = statement(this.db, `SELECT tool, kind, COUNT(*) AS files FROM memory_files WHERE machine = ? AND deleted = 0
       GROUP BY tool, kind ORDER BY tool, kind`).all(this.machine) as Array<{ tool: string; kind: string; files: number }>;
     return { files: files.live ?? 0, deleted: files.gone ?? 0, versions: versions.n, tombstones: versions.tomb ?? 0, redactions,
       last_capture: versions.last, by_source: bySource };
@@ -230,7 +231,7 @@ export class MemoryStore {
 
   /** The newest versions on this machine, without content. */
   recent(limit: number): Array<{ id: number; path: string; tool: string; kind: string; version: number; event: string; captured_at: string; redactions: string }> {
-    return this.db.prepare(`SELECT v.id, f.path, f.tool, f.kind, v.version, v.event, v.captured_at, v.redactions
+    return statement(this.db, `SELECT v.id, f.path, f.tool, f.kind, v.version, v.event, v.captured_at, v.redactions
       FROM memory_versions v JOIN memory_files f ON f.id = v.file_id WHERE f.machine = ? ORDER BY v.id DESC LIMIT ?`)
       .all(this.machine, limit) as Array<{ id: number; path: string; tool: string; kind: string; version: number; event: string; captured_at: string; redactions: string }>;
   }
@@ -239,7 +240,7 @@ export class MemoryStore {
 
   /** Store the result of one scan of one source. */
   recordHealth(h: Omit<SourceHealth, "machine" | "errors"> & { errors: SourceHealth["errors"] }): void {
-    this.db.prepare(`INSERT INTO memory_source_health (machine, source, state, last_scan_at, last_success_at, counts, skips, errors, detail)
+    statement(this.db, `INSERT INTO memory_source_health (machine, source, state, last_scan_at, last_success_at, counts, skips, errors, detail)
       VALUES (@machine, @source, @state, @last_scan_at, @last_success_at, @counts, @skips, @errors, @detail)
       ON CONFLICT (machine, source) DO UPDATE SET state = excluded.state, last_scan_at = excluded.last_scan_at,
         last_success_at = COALESCE(excluded.last_success_at, memory_source_health.last_success_at), counts = excluded.counts,
@@ -252,15 +253,15 @@ export class MemoryStore {
 
   /** Add one error from an event (outside a scan). The list keeps the newest ten. */
   noteError(source: MemorySource, error: { path: string; error: string; at: string }): void {
-    const row = this.db.prepare("SELECT errors FROM memory_source_health WHERE machine = ? AND source = ?").get(this.machine, source) as { errors: string } | undefined;
+    const row = statement(this.db, "SELECT errors FROM memory_source_health WHERE machine = ? AND source = ?").get(this.machine, source) as { errors: string } | undefined;
     if (!row) return;
     const errors = [...(JSON.parse(row.errors) as SourceHealth["errors"]), error].slice(-MAX_HEALTH_ERRORS);
-    this.db.prepare("UPDATE memory_source_health SET errors = ? WHERE machine = ? AND source = ?").run(JSON.stringify(errors), this.machine, source);
+    statement(this.db, "UPDATE memory_source_health SET errors = ? WHERE machine = ? AND source = ?").run(JSON.stringify(errors), this.machine, source);
   }
 
   /** all: every machine (the owner web view). Default: this machine. */
   health(all = false): SourceHealth[] {
-    return (this.db.prepare(`SELECT * FROM memory_source_health ${all ? "" : "WHERE machine = ?"} ORDER BY source, machine`)
+    return (statement(this.db, `SELECT * FROM memory_source_health ${all ? "" : "WHERE machine = ?"} ORDER BY source, machine`)
       .all(...(all ? [] : [this.machine])) as Array<Record<string, string | null>>)
       .map((r) => ({
         machine: r.machine!, source: r.source as MemorySource, state: r.state as SourceHealth["state"], last_scan_at: r.last_scan_at ?? null,
@@ -284,7 +285,7 @@ export class MemoryStore {
       where.push(filter.sources.length ? `(f.tool IN (${filter.sources.map(() => "?").join(",")}) OR f.root IN (${filter.sources.map(() => "?").join(",")}))` : "0");
       params.push(...filter.sources, ...filter.sources);
     }
-    const files = this.db.prepare(`SELECT f.*, COALESCE(m.label, f.machine) AS machine_label FROM memory_files f
+    const files = statement(this.db, `SELECT f.*, COALESCE(m.label, f.machine) AS machine_label FROM memory_files f
       LEFT JOIN memory_machines m ON m.id = f.machine ${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY f.last_seen_at DESC, f.id DESC`)
       .all(...params) as Array<MemoryFileRow & { machine_label: string }>;
     const words = (filter.query ?? "").toLowerCase().split(/\s+/).filter(Boolean);
@@ -303,7 +304,7 @@ export class MemoryStore {
   }
 
   item(id: number, filter: ItemFilter = { includeHistory: true, includeDeleted: true, includeForgotten: true }): MemoryItem | null {
-    const f = this.db.prepare(`SELECT f.*, COALESCE(m.label, f.machine) AS machine_label FROM memory_files f
+    const f = statement(this.db, `SELECT f.*, COALESCE(m.label, f.machine) AS machine_label FROM memory_files f
       LEFT JOIN memory_machines m ON m.id = f.machine WHERE f.id = ?`).get(id) as (MemoryFileRow & { machine_label: string }) | undefined;
     return f ? this.toItem(f, filter) : null;
   }
@@ -317,10 +318,10 @@ export class MemoryStore {
     let text = note.trim();
     if (!text) throw new Error("The correction note must not be empty.");
     if (text.length > 4000) throw new Error("The correction note must be 4000 characters or less.");
-    const file = this.db.prepare("SELECT * FROM memory_files WHERE id = ?").get(fileId) as MemoryFileRow | undefined;
+    const file = statement(this.db, "SELECT * FROM memory_files WHERE id = ?").get(fileId) as MemoryFileRow | undefined;
     if (!file) throw new Error(`No memory item with id ${fileId}.`);
     if (versionId !== null) {
-      const v = this.db.prepare("SELECT content, forgotten_at FROM memory_versions WHERE id = ? AND file_id = ?").get(versionId, fileId) as
+      const v = statement(this.db, "SELECT content, forgotten_at FROM memory_versions WHERE id = ? AND file_id = ?").get(versionId, fileId) as
         { content: string | null; forgotten_at: string | null } | undefined;
       if (!v) throw new Error(`Version ${versionId} is not a version of item ${fileId}.`);
       if (v.forgotten_at && v.content === FORGOTTEN) throw new Error(`Version ${versionId} is forgotten. It takes no new note.`);
@@ -339,7 +340,7 @@ export class MemoryStore {
         approval_path: "owner", weak: false, status: "ok", request_id: null, source: "memory",
         memory_note: { file_id: fileId, version_id: versionId, chars: text.length },
       });
-      const r = this.db.prepare("INSERT INTO memory_annotations (file_id, version_id, note, created_at, audit_seq) VALUES (?, ?, ?, ?, ?)")
+      const r = statement(this.db, "INSERT INTO memory_annotations (file_id, version_id, note, created_at, audit_seq) VALUES (?, ?, ?, ?, ?)")
         .run(fileId, versionId, text, now, seq);
       return { id: Number(r.lastInsertRowid), audit_seq: seq, forgotten };
     }).immediate();
@@ -352,7 +353,7 @@ export class MemoryStore {
     if (why.length > 500) throw new Error("--reason must be 500 characters or less.");
     const now = this.now().toISOString();
     return this.db.transaction(() => {
-      const r = this.db.prepare("UPDATE memory_suppressions SET lifted_at = ? WHERE kind = 'path' AND path = ? AND lifted_at IS NULL").run(now, path);
+      const r = statement(this.db, "UPDATE memory_suppressions SET lifted_at = ? WHERE kind = 'path' AND path = ? AND lifted_at IS NULL").run(now, path);
       if (!r.changes) return 0;
       this.audit.append({
         ts: now, agent: "owner", tool: "memory_forget", question: null, purpose: null, task_id: null, jev: null, items: [],
@@ -360,7 +361,7 @@ export class MemoryStore {
         forget: { action: "resume", reason: why, by: ["path"], path, version_ids: [], file_ids: [], versions: 0, matches: 0 },
       });
       // The stat keys go, so the next scan reads the files again.
-      this.db.prepare("UPDATE memory_files SET stat_key = NULL WHERE path = ?").run(path);
+      statement(this.db, "UPDATE memory_files SET stat_key = NULL WHERE path = ?").run(path);
       this.suppressionCache = null;
       return r.changes;
     }).immediate();
@@ -400,7 +401,7 @@ export class MemoryStore {
       const params: Array<string | number> = [];
       if (ids.length) { where.push(`v.id IN (${ids.map(() => "?").join(",")})`); params.push(...ids); }
       if (opts.path !== undefined) { where.push("f.path = ?"); params.push(opts.path); }
-      const rows = this.db.prepare(`SELECT v.id, v.file_id, v.event, v.content, v.content_hmac, v.redactions, f.path FROM memory_versions v
+      const rows = statement(this.db, `SELECT v.id, v.file_id, v.event, v.content, v.content_hmac, v.redactions, f.path FROM memory_versions v
         JOIN memory_files f ON f.id = v.file_id ${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY v.id`)
         .all(...params) as Array<Pick<MemoryVersionRow, "id" | "file_id" | "event" | "content" | "content_hmac" | "redactions"> & { path: string }>;
       const missing = ids.filter((id) => !rows.some((r) => r.id === id));
@@ -436,7 +437,7 @@ export class MemoryStore {
       // Without a match: the notes on a forgotten version, and with --path alone all the notes on that path.
       const changedIds = new Set(rows.map((r) => r.id));
       const pathOnly = opts.path !== undefined && !ids.length;
-      const noteRows = this.db.prepare(`SELECT a.id, a.note, a.version_id, f.path FROM memory_annotations a JOIN memory_files f ON f.id = a.file_id ORDER BY a.id`)
+      const noteRows = statement(this.db, `SELECT a.id, a.note, a.version_id, f.path FROM memory_annotations a JOIN memory_files f ON f.id = a.file_id ORDER BY a.id`)
         .all() as Array<{ id: number; note: string; version_id: number | null; path: string }>;
       const noteChanges: Array<{ id: number; note: string }> = [];
       for (const n of noteRows) {
@@ -461,12 +462,12 @@ export class MemoryStore {
     const done = this.db.transaction(() => {
       const { action, changes, noteChanges, rules, result } = plan();
       if (!changes.length && !rules.length && !noteChanges.length) return result;
-      const gate = this.db.prepare("UPDATE memory_forget_gate SET open = ? WHERE id = 1");
+      const gate = statement(this.db, "UPDATE memory_forget_gate SET open = ? WHERE id = 1");
       gate.run(1);
       // The HMAC and the size describe the old content, so they go too.
-      const update = this.db.prepare(`UPDATE memory_versions SET content = ?, content_hmac = NULL, size_bytes = NULL, redactions = ?,
+      const update = statement(this.db, `UPDATE memory_versions SET content = ?, content_hmac = NULL, size_bytes = NULL, redactions = ?,
         forgotten_at = ? WHERE id = ?`);
-      const remove = this.db.prepare("DELETE FROM memory_versions WHERE id = ?");
+      const remove = statement(this.db, "DELETE FROM memory_versions WHERE id = ?");
       for (const c of changes) {
         if (action === "delete") { remove.run(c.id); continue; }
         const counts = JSON.parse(c.redactions) as Redaction[];
@@ -476,13 +477,13 @@ export class MemoryStore {
         update.run(c.content, JSON.stringify(counts), now, c.id);
       }
       // Dedup proposals keep no copy of forgotten text. A proposal with one member left is gone too.
-      for (const c of changes) this.db.prepare("DELETE FROM memory_dedup_members WHERE version_id = ?").run(c.id);
-      this.db.prepare(`DELETE FROM memory_dedup_members WHERE group_id IN
+      for (const c of changes) statement(this.db, "DELETE FROM memory_dedup_members WHERE version_id = ?").run(c.id);
+      statement(this.db, `DELETE FROM memory_dedup_members WHERE group_id IN
         (SELECT group_id FROM memory_dedup_members GROUP BY group_id HAVING COUNT(*) < 2)`).run();
-      this.db.prepare("DELETE FROM memory_dedup_groups WHERE id NOT IN (SELECT group_id FROM memory_dedup_members)").run();
+      statement(this.db, "DELETE FROM memory_dedup_groups WHERE id NOT IN (SELECT group_id FROM memory_dedup_members)").run();
       // B2: the owner notes. --delete removes the row. The default keeps the row with the text replaced.
-      const noteUpdate = this.db.prepare("UPDATE memory_annotations SET note = ? WHERE id = ?");
-      const noteRemove = this.db.prepare("DELETE FROM memory_annotations WHERE id = ?");
+      const noteUpdate = statement(this.db, "UPDATE memory_annotations SET note = ? WHERE id = ?");
+      const noteRemove = statement(this.db, "DELETE FROM memory_annotations WHERE id = ?");
       for (const n of noteChanges) if (action === "delete") noteRemove.run(n.id); else noteUpdate.run(n.note, n.id);
       const { seq } = this.audit.append({
         ts: now, agent: "warden-memory", tool: "memory_forget", question: null, purpose: null, task_id: null, jev: null, items: [],
@@ -495,12 +496,12 @@ export class MemoryStore {
           ...(result.notes ? { note_ids: result.note_ids } : {}),
         },
       });
-      const insert = this.db.prepare(`INSERT INTO memory_suppressions (kind, path, content_hmac, pattern_enc, regex, ignore_case, created_at, audit_seq)
+      const insert = statement(this.db, `INSERT INTO memory_suppressions (kind, path, content_hmac, pattern_enc, regex, ignore_case, created_at, audit_seq)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
       for (const r of rules) insert.run(r.kind, r.path, r.content_hmac, r.pattern_enc, opts.regex ? 1 : 0, opts.ignoreCase ? 1 : 0, now, seq);
       gate.run(0);
       // The gate must never commit open.
-      if ((this.db.prepare("SELECT open FROM memory_forget_gate WHERE id = 1").get() as { open: number }).open !== 0) {
+      if ((statement(this.db, "SELECT open FROM memory_forget_gate WHERE id = 1").get() as { open: number }).open !== 0) {
         throw new Error("the forget gate did not close");
       }
       return { ...result, audit_seq: seq };
@@ -534,9 +535,9 @@ export class MemoryStore {
 
   /** the rules without decryption. Path and content rules are plain, so a read without the HMAC key works. */
   private suppressions(): { paths: Set<string>; contents: Set<string> } {
-    const stamp = JSON.stringify(this.db.prepare("SELECT COUNT(*) AS n, MAX(id) AS last, COUNT(lifted_at) AS lifted FROM memory_suppressions").get());
+    const stamp = JSON.stringify(statement(this.db, "SELECT COUNT(*) AS n, MAX(id) AS last, COUNT(lifted_at) AS lifted FROM memory_suppressions").get());
     if (this.suppressionCache?.stamp === stamp) return this.suppressionCache;
-    const rows = this.db.prepare("SELECT * FROM memory_suppressions WHERE lifted_at IS NULL").all() as SuppressionRow[];
+    const rows = statement(this.db, "SELECT * FROM memory_suppressions WHERE lifted_at IS NULL").all() as SuppressionRow[];
     const paths = new Set<string>();
     const contents = new Set<string>();
     for (const r of rows) {
@@ -572,8 +573,8 @@ export class MemoryStore {
   private toItem(f: MemoryFileRow & { machine_label: string }, filter: ItemFilter): MemoryItem {
     // Without history, only the newest version with content is needed. That keeps recall cheap on large items.
     const rows = (filter.includeHistory
-      ? this.db.prepare("SELECT * FROM memory_versions WHERE file_id = ? ORDER BY version DESC")
-      : this.db.prepare("SELECT * FROM memory_versions WHERE file_id = ? AND event != 'delete' ORDER BY version DESC LIMIT 1"))
+      ? statement(this.db, "SELECT * FROM memory_versions WHERE file_id = ? ORDER BY version DESC")
+      : statement(this.db, "SELECT * FROM memory_versions WHERE file_id = ? AND event != 'delete' ORDER BY version DESC LIMIT 1"))
       .all(f.id) as MemoryVersionRow[];
     const latestContent = rows.find((r) => r.event !== "delete");
     const state = (r: MemoryVersionRow): VersionState => {
@@ -592,7 +593,7 @@ export class MemoryStore {
     const current = top && (top.state === "current" || (top.state === "deleted-source" && filter.includeDeleted)
       || (top.state === "forgotten" && filter.includeForgotten)) ? top : null;
     // B2: a note that forget replaced as a whole is shown in owner views with forgotten versions only. Recall never shows it.
-    const notes = (this.db.prepare("SELECT id, note, created_at, version_id FROM memory_annotations WHERE file_id = ? ORDER BY id").all(f.id) as MemoryItem["notes"])
+    const notes = (statement(this.db, "SELECT id, note, created_at, version_id FROM memory_annotations WHERE file_id = ? ORDER BY id").all(f.id) as MemoryItem["notes"])
       .filter((n) => filter.includeForgotten || n.note !== FORGOTTEN);
     return {
       id: f.id, source_tool: f.tool, kind: f.kind, root: f.root, project: f.project, path: f.path, machine: f.machine, machine_label: f.machine_label,
@@ -609,13 +610,13 @@ export class MemoryStore {
   }
 
   private latest(fileId: number): MemoryVersionRow | undefined {
-    return this.db.prepare("SELECT * FROM memory_versions WHERE file_id = ? ORDER BY version DESC LIMIT 1").get(fileId) as MemoryVersionRow | undefined;
+    return statement(this.db, "SELECT * FROM memory_versions WHERE file_id = ? ORDER BY version DESC LIMIT 1").get(fileId) as MemoryVersionRow | undefined;
   }
 
   private ensureFile(info: Classified, now: string): MemoryFileRow {
     const existing = this.file(info.path);
     if (existing) return existing;
-    this.db.prepare(`INSERT INTO memory_files (machine, path, tool, kind, is_index, root, project, first_seen_at, last_seen_at)
+    statement(this.db, `INSERT INTO memory_files (machine, path, tool, kind, is_index, root, project, first_seen_at, last_seen_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(this.machine, info.path, info.tool, info.kind, info.index ? 1 : 0, info.root, info.project, now, now);
     return this.file(info.path)!;
   }
@@ -637,9 +638,9 @@ export class MemoryStore {
       ts: v.now, agent: "warden-memory", tool: "memory_capture", question: null, purpose: null, task_id: null, jev: null, items: [],
       approval_path: "none", weak: false, status: "ok", request_id: null, source: "memory", memory,
     });
-    this.db.prepare(`INSERT INTO memory_versions (file_id, version, event, content, content_hmac, size_bytes, file_mtime, captured_at,
+    statement(this.db, `INSERT INTO memory_versions (file_id, version, event, content, content_hmac, size_bytes, file_mtime, captured_at,
       capture_method, redactions, audit_seq) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
       .run(file.id, version, v.event, v.content, v.hash, v.size, v.mtime, v.now, v.method, JSON.stringify(v.redactions), seq);
-    this.db.prepare("UPDATE memory_files SET last_version = MAX(last_version, ?) WHERE id = ?").run(version, file.id);
+    statement(this.db, "UPDATE memory_files SET last_version = MAX(last_version, ?) WHERE id = ?").run(version, file.id);
   }
 }

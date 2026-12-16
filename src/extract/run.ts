@@ -3,7 +3,7 @@ import { existsSync, realpathSync } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { dirname, join, sep } from "node:path";
-import { fileURLToPath } from "node:url";
+import { packagePaths } from "../ports/paths.js";
 import { homebrewReadSet, SANDBOX_EXEC, sandboxed, sandboxProfile, type OtoolRunner, type SandboxPolicy } from "./sandbox.js";
 
 /** get_attachment with format "text". "unavailable" means transcription is not installed on the Mac. */
@@ -39,9 +39,8 @@ export function textKind(type: string): Kind | null {
   return KINDS[type] ?? null;
 }
 
-const here = fileURLToPath(import.meta.url);
-/** tsx runs src/extract/run.ts, and Node strips the types of worker.ts. The build runs dist/extract/worker.js. */
-export const WORKER_PATH = join(dirname(here), here.endsWith(".ts") ? "worker.ts" : "worker.js");
+/** tsx runs src/extract/run.ts, and Node strips the types of worker.ts. The build runs dist/extract/worker.js. The Paths port finds it. */
+export const WORKER_PATH = packagePaths().extractWorker;
 
 /** The only folders the worker may read: its own folder and its two libraries. */
 function packageRoot(specifier: string, name: string): string {
@@ -154,35 +153,49 @@ function watchMemory(pid: number, limitMb: number, over: () => void): () => void
 
 /** At most this many extractor processes run at the same time. Others wait, up to limits.maxQueue. */
 const MAX_RUNNING = 2;
-let running = 0;
-const waiting: Array<() => void> = [];
 const BUSY: TextResult = Object.freeze({ status: "busy", chars: 0, truncated: false });
 const FAILED: TextResult = Object.freeze({ status: "failed", chars: 0, truncated: false });
 
-/** A release function, "busy" when the queue is full, or "aborted" when the signal fires first. An aborted job leaves the queue. */
-function slot(maxQueue: number, signal: AbortSignal | undefined): Promise<(() => void) | "busy" | "aborted"> {
-  if (signal?.aborted) return Promise.resolve("aborted");
-  const take = (): () => void => {
-    running++;
-    let done = false;
-    return () => { if (done) return; done = true; running--; waiting.shift()?.(); };
-  };
-  if (running < MAX_RUNNING) return Promise.resolve(take());
-  if (waiting.length >= maxQueue) return Promise.resolve("busy");
-  return new Promise((resolve) => {
-    const start = (): void => { signal?.removeEventListener("abort", abort); resolve(take()); };
-    const abort = (): void => {
-      const at = waiting.indexOf(start);
-      if (at >= 0) waiting.splice(at, 1);
-      resolve("aborted");
+/**
+ * The extractor slots of one context. Each Warden context has its own, so a busy extractor in one context does not
+ * make another context busy.
+ */
+export class ExtractSlots {
+  private running = 0;
+  private readonly waiting: Array<() => void> = [];
+  constructor(private readonly max = MAX_RUNNING) {}
+
+  /** A release function, "busy" when the queue is full, or "aborted" when the signal fires first. An aborted job leaves the queue. */
+  take(maxQueue: number, signal: AbortSignal | undefined): Promise<(() => void) | "busy" | "aborted"> {
+    if (signal?.aborted) return Promise.resolve("aborted");
+    const take = (): () => void => {
+      this.running++;
+      let done = false;
+      return () => { if (done) return; done = true; this.running--; this.waiting.shift()?.(); };
     };
-    waiting.push(start);
-    signal?.addEventListener("abort", abort, { once: true });
-  });
+    if (this.running < this.max) return Promise.resolve(take());
+    if (this.waiting.length >= maxQueue) return Promise.resolve("busy");
+    return new Promise((resolve) => {
+      const start = (): void => { signal?.removeEventListener("abort", abort); resolve(take()); };
+      const abort = (): void => {
+        const at = this.waiting.indexOf(start);
+        if (at >= 0) this.waiting.splice(at, 1);
+        resolve("aborted");
+      };
+      this.waiting.push(start);
+      signal?.addEventListener("abort", abort, { once: true });
+    });
+  }
+
+  /** The number of running and waiting jobs. */
+  get state(): { running: number; waiting: number } { return { running: this.running, waiting: this.waiting.length }; }
 }
 
-/** Tests only: the number of running and waiting jobs. */
-export const queueState = (): { running: number; waiting: number } => ({ running, waiting: waiting.length });
+/** The slots of a caller that has no context: a test or a script that calls extractText directly. A Warden context passes its own. */
+const standaloneSlots = new ExtractSlots();
+
+/** Tests only: the number of running and waiting jobs of the callers without a context. */
+export const queueState = (): { running: number; waiting: number } => standaloneSlots.state;
 
 export interface RunOptions {
   /** Tests only. */
@@ -191,6 +204,8 @@ export interface RunOptions {
   sandboxExec?: string;
   otool?: OtoolRunner;
   signal?: AbortSignal;
+  /** The slots of the context. Default: the slots of the callers without a context. */
+  slots?: ExtractSlots;
 }
 
 /** Runs the extractor in a sandboxed child process with memory caps, a clean environment, a wall-clock timeout and a stdout cap. */
@@ -200,7 +215,7 @@ export async function extractText(type: string, bytes: Buffer, limits: TextLimit
   // Fail closed: without the sandbox, no worker starts.
   const sandboxExec = options.sandboxExec ?? SANDBOX_EXEC;
   if (limits.sandbox && !existsSync(sandboxExec)) return FAILED;
-  const release = await slot(limits.maxQueue, options.signal);
+  const release = await (options.slots ?? standaloneSlots).take(limits.maxQueue, options.signal);
   if (release === "busy") return BUSY;
   if (release === "aborted") return FAILED;
   // The signal can fire after the slot opens and before the worker starts.

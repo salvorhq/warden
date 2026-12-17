@@ -92,19 +92,11 @@ async function installService(label, args, keepAlive, interval) {
   await installLaunchdService({ label, args, keepAlive, interval, home, prefix, cwd: paths.packageRoot() });
 }
 
-let built = false;
-/** A checkout builds dist/ first. A package install ships dist/ and skips this. */
+/** A checkout builds dist/ once, before setup reads any compiled module. A package install ships dist/ and skips this. */
 function build() {
-  if (built || packaged) return;
+  if (packaged) return;
   if (!values["no-install"]) run("npm", ["ci"]);
   run("npm", ["run", "build"]);
-  built = true;
-}
-
-/** Import a compiled module. In a checkout without dist/ yet, build first. */
-async function importBuilt(path) {
-  if (!existsSync(fileURLToPath(new URL(path, import.meta.url)))) build();
-  return import(path);
 }
 
 async function main() {
@@ -160,14 +152,15 @@ The services bind 127.0.0.1, and the Tailscale address when Tailscale runs. Setu
     return;
   }
   if (Number(process.versions.node.split(".")[0]) < 24) throw new Error("Use Node.js 24 or later.");
-  const { setupMode, parseSkip, skipNumberNote, resolveHomeInput, judgeHome } = await importBuilt("../dist/setup/plan.js");
-  ({ paths } = await importBuilt("../dist/setup/paths.js"));
+  // Build first, also when dist/ exists: after an upgrade in a checkout, dist/ holds the old flag rules.
+  build();
+  const { setupMode, parseSkip, skipNumberNote, resolveHomeInput, judgeHome, maskKey } = await import("../dist/setup/plan.js");
+  ({ paths } = await import("../dist/setup/paths.js"));
   home = values.home === undefined ? paths.home() : resolveHomeInput(values.home, { cwd: process.cwd(), userHome: homedir(), fallback: paths.home() });
   if (setupMode({ flags: values, stdinTty: Boolean(process.stdin.isTTY), stdoutTty: Boolean(process.stdout.isTTY) }) === "interactive") {
     const skip = parseSkip(values.skip ?? []);
     const skipNote = skipNumberNote(values.skip ?? []);
     if (skipNote) console.error(skipNote);
-    build();
     process.env.WARDEN_HOME = home;
     const { runInteractiveSetup } = await import("../dist/setup/interactive.js");
     node = (await import("../dist/node-path.js")).stableNodePath();
@@ -182,7 +175,6 @@ The services bind 127.0.0.1, and the Tailscale address when Tailscale runs. Setu
     return;
   }
   if (process.platform !== "darwin" && !values["no-service"]) throw new Error("launchd requires macOS. Use --no-service on another system.");
-  build();
   if (values.home !== undefined) {
     // --home in the scripted setup: the same checks as step 2, without questions. A folder with other files is used with a warning.
     const { probeHome } = await import("../dist/setup/home.js");
@@ -222,10 +214,8 @@ The services bind 127.0.0.1, and the Tailscale address when Tailscale runs. Setu
   } else if (shellKey && fromEnv) {
     if (/[\r\n]/.test(shellKey)) throw new Error("The API key must be one non-empty line.");
     saveKey(shellKey);
-    const { maskKey } = await importBuilt("../dist/setup/plan.js");
     console.log(`Saved OPENROUTER_API_KEY from the shell (${maskKey(shellKey)}).`);
   } else if (shellKey) {
-    const { maskKey } = await importBuilt("../dist/setup/plan.js");
     console.log(`Your shell has an OpenRouter API key (${maskKey(shellKey)}). It was not saved. To save it, run setup again with --api-key-from-env, or give --api-key-file FILE.`);
   } else {
     const key = await prompt("OpenRouter API key (hidden): ", true);

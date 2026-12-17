@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { skipNumberNote } from "../src/setup/plan.js";
 
@@ -47,5 +47,39 @@ describe("--skip numbers", () => {
     expect(skipNumberNote(["services"])).toBeUndefined();
     expect(skipNumberNote(["3,agent"])).toContain("3 means services");
     expect(skipNumberNote(["3"])).toContain("deprecated");
+  });
+});
+
+describe("setup with a stale dist/", () => {
+  // A fake install: src/ marks a checkout, and its build writes a new dist/setup/plan.js. Without src/ it is a package.
+  // Both copies of setupMode stop setup before it touches a data folder or a service.
+  function runStale(checkout: boolean) {
+    const repo = mkdtempSync(join(tmpdir(), "warden-upgrade-"));
+    try {
+      const write = (path: string, text: string) => { mkdirSync(dirname(join(repo, path)), { recursive: true }); writeFileSync(join(repo, path), text); };
+      const plan = (rules: string) => `export const parseSkip = () => new Set(); export const skipNumberNote = () => undefined;
+export const resolveHomeInput = (h) => h; export const judgeHome = () => ({ kind: "ok" }); export const maskKey = () => "****";
+export const setupMode = () => { throw new Error("${rules} flag rules"); };\n`;
+      write("scripts/setup.mjs", readFileSync("scripts/setup.mjs", "utf8"));
+      if (checkout) write("src/.keep", "");
+      write("dist/cli.js", "");
+      write("dist/setup/plan.js", plan("stale"));
+      write("dist/setup/paths.js", `export const paths = { home: () => "/nonexistent" };\n`);
+      write("build.mjs", `import { writeFileSync } from "node:fs";\nwriteFileSync("dist/setup/plan.js", ${JSON.stringify(plan("fresh"))});\n`);
+      write("package.json", JSON.stringify({ type: "module", scripts: { build: "node build.mjs" } }));
+      const r = spawnSync(process.execPath, [join(repo, "scripts/setup.mjs"), "--no-install", "--no-service"], {
+        cwd: repo, env: { ...process.env, WARDEN_HOME: home, WARDEN_SERVICE_PREFIX: "test.warden-scripted" }, encoding: "utf8", input: "",
+      });
+      return r.stdout + r.stderr;
+    } finally { rmSync(repo, { recursive: true, force: true }); }
+  }
+
+  it("builds a checkout before it reads the compiled flag rules", () => {
+    const out = runStale(true);
+    expect(out).toContain("Setup stopped: fresh flag rules");
+    expect(out).not.toContain("stale");
+  });
+  it("does not build a package install", () => {
+    expect(runStale(false)).toContain("Setup stopped: stale flag rules");
   });
 });

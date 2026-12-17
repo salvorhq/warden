@@ -45,7 +45,7 @@ export interface InteractiveOptions {
   connect?: string[];
   /** --google-address: the Google address for "google" in --connect. */
   googleAddress?: string;
-  /** --linger or --no-linger (Linux). Unset: turn linger on, without sudo. --linger may use sudo. */
+  /** --linger or --no-linger (Linux). Unset: the same as --linger. Linger tries loginctl, then sudo. */
   linger?: boolean;
   /** --dashboard: run the dashboard as a service, also in an existing config. --no-dashboard: a new config without it. */
   dashboard?: boolean;
@@ -395,10 +395,12 @@ async function setupFlow(opts: InteractiveOptions, answers: Answers, out: (line:
       out(`${progress(4, word(waiting) + suffix)} ${stepFailed ? "failed" : changed ? "done" : "already done"}`);
       notes(extra);
       if (linger) {
-        // Without --linger, setup does not use sudo: nobody said yes to a password prompt.
+        // First loginctl without sudo (polkit), then sudo. Without a terminal, sudo -n cannot wait for a password.
+        const terminal = Boolean((opts.input ?? process.stdin).isTTY);
         if (lingerEnabled(username)) { /* already on */ }
-        else if (enableLinger(username, { sudo: opts.linger === true })) notes(["Warden keeps running after you log out."]);
-        else notes([`Warden could not turn on linger, so it stops when you log out. To change that: sudo loginctl enable-linger ${username}`]);
+        else if (enableLinger(username, { terminal, beforeSudo: () => { if (terminal) notes(["Turning on linger needs sudo. sudo can ask for your password."]); } })) {
+          notes(["Warden keeps running after you log out."]);
+        } else notes([`Warden could not turn on linger, so it stops when you log out. To change that: sudo loginctl enable-linger ${username}`]);
       }
     }
   }

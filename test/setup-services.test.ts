@@ -9,7 +9,7 @@ vi.mock("node:child_process", async (importOriginal) => {
   const real = await importOriginal<typeof import("node:child_process")>();
   return { ...real, spawnSync: ((cmd: string, ...rest: unknown[]) => { calls.push(cmd); return (real.spawnSync as (...a: unknown[]) => unknown)(cmd, ...rest); }) as typeof real.spawnSync };
 });
-import { installLaunchdService, launchdOwnership, launchdPlistPath, launchdPlist, systemdOwnership, systemdQuote, systemdUnit, systemdUnitPath, type ServiceSpec } from "../src/setup/services.js";
+import { enableLinger, installLaunchdService, lingerCommands, launchdOwnership, launchdPlistPath, launchdPlist, systemdOwnership, systemdQuote, systemdUnit, systemdUnitPath, type ServiceSpec } from "../src/setup/services.js";
 
 const spec: ServiceSpec = {
   label: "test.warden-a.server", args: ["/opt/homebrew/opt/node@24/bin/node", "/pkg dir/dist/cli.js", "serve"],
@@ -79,5 +79,34 @@ describe("a server that waits for the API key", () => {
       expect(calls).not.toContain("launchctl");
       expect(calls).toContain("plutil");
     } finally { rmSync(launchdPlistPath(label), { force: true }); }
+  });
+});
+
+describe("linger (Linux)", () => {
+  it("tries loginctl without sudo first, then sudo, and sudo -n without a terminal", () => {
+    expect(lingerCommands("ann", { terminal: true })).toEqual([
+      { cmd: "loginctl", args: ["enable-linger", "ann"] },
+      { cmd: "sudo", args: ["loginctl", "enable-linger", "ann"] },
+    ]);
+    expect(lingerCommands("ann", { terminal: false })[1]).toEqual({ cmd: "sudo", args: ["-n", "loginctl", "enable-linger", "ann"] });
+  });
+  it("stops after loginctl works and does not use sudo", () => {
+    const ran: string[] = [];
+    let sudoNote = false;
+    expect(enableLinger("ann", { terminal: true, beforeSudo: () => { sudoNote = true; } }, (cmd) => { ran.push(cmd); return 0; })).toBe(true);
+    expect(ran).toEqual(["loginctl"]);
+    expect(sudoNote).toBe(false);
+  });
+  it("uses sudo when loginctl fails, and says so first", () => {
+    const ran: string[] = [];
+    let sudoNote = false;
+    const ok = enableLinger("ann", { terminal: true, beforeSudo: () => { sudoNote = true; } }, (cmd, args) => { ran.push([cmd, ...args].join(" ")); return cmd === "sudo" ? 0 : 1; });
+    expect(ok).toBe(true);
+    expect(ran).toEqual(["loginctl enable-linger ann", "sudo loginctl enable-linger ann"]);
+    expect(sudoNote).toBe(true);
+  });
+  it("returns false, without an error, when sudo fails or is missing", () => {
+    expect(enableLinger("ann", { terminal: false }, () => 1)).toBe(false);
+    expect(enableLinger("ann", { terminal: false }, (cmd) => (cmd === "sudo" ? null : 1))).toBe(false);
   });
 });

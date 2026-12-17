@@ -186,11 +186,25 @@ export function lingerEnabled(user: string): boolean {
 }
 
 /**
- * Turn on linger for the user. polkit often allows it without sudo. When that fails and sudo is true, try sudo, which can
- * ask for the password: only --linger allows that, because setup asks no question about linger. Returns false when it fails.
+ * The commands that turn on linger, in order. polkit often allows the first one without sudo. With a terminal, sudo can
+ * ask for the password (on /dev/tty). Without a terminal, sudo -n only uses cached credentials and never waits.
  */
-export function enableLinger(user: string, opts: { sudo: boolean }): boolean {
-  if (spawnSync("loginctl", ["enable-linger", user], { stdio: "ignore" }).status === 0) return true;
-  if (!opts.sudo) return false;
-  return spawnSync("sudo", ["loginctl", "enable-linger", user], { stdio: "ignore" }).status === 0;
+export function lingerCommands(user: string, opts: { terminal: boolean }): Array<{ cmd: string; args: string[] }> {
+  return [
+    { cmd: "loginctl", args: ["enable-linger", user] },
+    { cmd: "sudo", args: [...(opts.terminal ? [] : ["-n"]), "loginctl", "enable-linger", user] },
+  ];
+}
+
+/**
+ * Turn on linger for the user: try each of lingerCommands until one works. beforeSudo runs before the sudo command,
+ * so the owner knows why a password prompt shows. Returns false when all fail (also when sudo is not installed).
+ */
+export function enableLinger(user: string, opts: { terminal: boolean; beforeSudo?: () => void },
+  run: (cmd: string, args: string[]) => number | null = (cmd, args) => spawnSync(cmd, args, { stdio: "ignore" }).status): boolean {
+  for (const { cmd, args } of lingerCommands(user, opts)) {
+    if (cmd === "sudo") opts.beforeSudo?.();
+    if (run(cmd, args) === 0) return true;
+  }
+  return false;
 }

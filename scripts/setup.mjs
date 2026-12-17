@@ -126,8 +126,8 @@ Flags for the questions that setup does not ask:
   --connect LIST       Connect these sources at the end: google, granola, notion, whatsapp (macOS).
                        Separate them with commas. Repeat for more. Default: connect none.
   --google-address A   The Google address for --connect google
-  --linger, --no-linger  Linux: keep Warden running after you log out, or not (default: on, without
-                       sudo. --linger may ask for your sudo password)
+  --linger, --no-linger  Linux: keep Warden running after you log out, or not (default: on). Linger
+                       tries loginctl, then sudo. sudo may ask for your password
   --no-path-edit       Do not add the warden folder to PATH in your shell profile. Print the line.
   --dashboard          Run the dashboard as a service, also in an existing config (new configs do by default)
   --no-dashboard       A new config without the dashboard service

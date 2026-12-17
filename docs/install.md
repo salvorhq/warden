@@ -109,7 +109,11 @@ The npm output goes to a log file. The script shows the log path only when npm f
 - On Arch Linux and distros based on it (for example Omarchy), the script asks before it runs `sudo pacman -S --needed --noconfirm nodejs npm` when Node 24 or later is missing. It asks because `sudo` needs your consent.
 - On other distros, the script tells you how to install Node 24 (distro packages, NodeSource, or nvm) and stops.
 - When npm cannot write its global folder without `sudo`, Warden goes in `~/.local` and the command is `~/.local/bin/warden`. No `sudo` is used for npm.
-- systemd stops user services when you log out, unless linger is on. Setup runs `loginctl enable-linger` without `sudo`. When that fails, setup prints the command to run yourself: `sudo loginctl enable-linger $USER`. With `--linger`, setup itself tries `sudo` after that, and `sudo` can ask for your password. `--no-linger` leaves linger off.
+- systemd stops user services when you log out, unless linger is on. Setup turns on linger in two tries:
+  1. Setup runs `loginctl enable-linger $USER` without `sudo`.
+  2. If that fails, setup runs `sudo loginctl enable-linger $USER`. In a terminal, `sudo` can ask for your password. Without a terminal, setup uses `sudo -n`, which never waits for a password.
+
+  If both fail, the install continues. Setup prints the command to run yourself: `sudo loginctl enable-linger $USER`. `--no-linger` leaves linger off.
 - The WhatsApp reader is macOS only.
 - `warden service start`, `stop`, `restart` and `status` use launchd. On Linux, use `systemctl --user` (see below).
 
@@ -328,7 +332,7 @@ If you used Funnel, the memory watcher or `--client-rules`, see "Uninstall" in t
 | `--agent ID` | The first agent (default `claude-code`). |
 | `--connect LIST` | Connect these sources: `google`, `granola`, `notion`, `whatsapp` (macOS). Use commas, or repeat the flag. |
 | `--google-address ADDRESS` | The Google address for `--connect google`. |
-| `--linger`, `--no-linger` | Linux: linger on (and allow `sudo` for it), or off. Default: on, without `sudo`. |
+| `--linger`, `--no-linger` | Linux: linger on, or off. Default: on. Setup tries `loginctl` without `sudo`, then with `sudo`. |
 | `--no-path-edit` | Do not change your shell profile. Print the PATH line. |
 | `--dashboard`, `--no-dashboard` | Run the dashboard as a service, or not. An existing config keeps its own `web.service`. `--dashboard` turns it on. |
 | `--skip STEP` | Skip a part: `node`, `home`, `services`, `agent`, `connect` or `dashboard`. Repeat it, or use commas. The old numbers 1 to 6 still work but are deprecated. |

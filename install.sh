@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 # Warden installer.
 #
-#   curl -fsSL https://salvorsecurity.com/install.sh | bash
-#   curl -fsSL https://salvorsecurity.com/install.sh | bash -s -- --yes --no-setup
+#   git clone https://github.com/salvorhq/warden.git
+#   cd warden && ./install.sh
 #
 # What it does:
-#   1. Checks the OS (macOS or Linux) and shows what will happen. It asks one question: Start?
+#   1. Checks the OS (macOS or Linux) and shows what will happen. Then it starts. Ctrl-C stops it.
 #   2. [1/5] Finds a Node.js 24 or later, or offers to install one.
-#   3. [2/5] Runs "npm install -g @salvorhq/warden". The npm output goes to a log file.
+#   3. [2/5] Installs Warden with "npm install -g". From a checkout it first builds a package of the checkout
+#      (npm ci, npm pack). Without a checkout it installs @salvorhq/warden. The npm output goes to a log file.
 #   4. Starts "warden setup", which does steps 3 to 5: the data folder, the background service and the agent token.
 #
 # It never uses sudo on macOS. On Linux it asks before it runs sudo.
@@ -19,6 +20,7 @@
 set -euo pipefail
 
 WARDEN_PACKAGE="${WARDEN_INSTALL_PACKAGE:-@salvorhq/warden}"
+CHECKOUT=""        # the git checkout that holds this script, when there is one and no WARDEN_INSTALL_PACKAGE
 MIN_NODE=24
 
 NODE_CHOICE=""     # 24 | latest | current, empty: keep a suitable Node, else 24
@@ -41,14 +43,18 @@ usage() {
   cat <<'EOF'
 Usage: install.sh [options]
 
-The installer shows what it will do and asks one question: Start? Press Enter to accept
-the answer in [brackets]. Each step below can also come from a flag.
+The installer shows what it will do, then starts. Press Ctrl-C to stop. It asks only before
+it installs Node.js, and for the OpenRouter API key (hidden, press Enter to add it later).
+Each default below can be changed with a flag.
+
+Run from a git checkout, it builds and installs that checkout.
 
 Install:
   --node 24|latest|current  Node.js to use (macOS). Default: keep a Node 24 or later that is
                             already installed, else Node 24 from Homebrew. latest is the newest
                             Homebrew "node". current keeps the installed Node (24 or later).
-  --prefix DIR              Install into this npm prefix (DIR/bin/warden).
+  --prefix DIR              Install into this npm prefix (DIR/bin/warden). Default: the npm global
+                            folder, or ~/.local when npm cannot write that folder without sudo.
   --yes                     Do not ask. Take the default for every question (also in setup).
   --no-setup                Stop after the install. Run "warden setup" later.
   --dry-run                 Show what the installer would do. Change nothing.
@@ -56,20 +62,22 @@ Install:
 
 Setup (passed to "warden setup"):
   --home DIR                Data folder (default: WARDEN_HOME or ~/.config/warden).
-  --name NAME               Owner name (default: the full name of your account).
+  --name NAME               Owner name (default: the full name of your account, else the user name).
   --api-key-file FILE       Read the OpenRouter API key from FILE.
   --use-shell-key           Save OPENROUTER_API_KEY from the shell without the question.
   --agent ID                First agent (default: claude-code).
-  --connect LIST            Connect sources at the end without the question: google, granola,
-                            notion, whatsapp (macOS). Separate them with commas.
+  --connect LIST            Connect sources at the end: google, granola, notion, whatsapp (macOS).
+                            Separate them with commas. Default: connect none.
   --google-address ADDRESS  The Google address for --connect google.
-  --linger, --no-linger     Linux: keep Warden running after you log out (default: ask, yes).
+  --linger, --no-linger     Linux: keep Warden running after you log out (default: on, without sudo).
+                            --linger may ask for your sudo password.
+  --no-path-edit            Do not add the warden folder to PATH in your shell profile. Print the line.
   --dashboard               Run the dashboard as a service, also in an existing config.
   --no-dashboard            A new config without the dashboard service.
   --skip STEP               Skip a part of setup: services, agent, connect, dashboard (commas or repeat).
 
 Environment:
-  WARDEN_INSTALL_PACKAGE    Install this package or tarball instead of @salvorhq/warden.
+  WARDEN_INSTALL_PACKAGE    Install this package or tarball. Default: this checkout, else @salvorhq/warden.
   npm_config_prefix         The npm prefix, the same as --prefix.
   WARDEN_HOME               The data folder, the same as --home.
 EOF
@@ -168,6 +176,13 @@ brew_node_dir() {
   esac
 }
 
+# Exit 0 when DIR is a Warden git checkout: package.json of @salvorhq/warden, src/ and the prepack script.
+is_checkout() {
+  local dir="$1"
+  [ -n "$dir" ] && [ -f "$dir/package.json" ] && [ -d "$dir/src" ] && [ -f "$dir/scripts/prepack.mjs" ] &&
+    grep -q '"name": "@salvorhq/warden"' "$dir/package.json"
+}
+
 if [ "${WARDEN_INSTALL_LIB:-}" = 1 ]; then
   # sourced by the tests: stop before anything runs.
   # shellcheck disable=SC2317
@@ -196,7 +211,7 @@ while [ $# -gt 0 ]; do
       SETUP_ARGS+=(--skip "$2"); shift 2 ;;
     --name|--api-key-file|--connect|--google-address)
       need_value "$1" $#; SETUP_ARGS+=("$1" "$2"); shift 2 ;;
-    --use-shell-key|--linger|--no-linger|--dashboard) SETUP_ARGS+=("$1"); shift ;;
+    --use-shell-key|--linger|--no-linger|--dashboard|--no-path-edit) SETUP_ARGS+=("$1"); shift ;;
     --no-dashboard) NO_DASHBOARD=1; SETUP_ARGS+=("$1"); shift ;;
     -h|--help) usage; exit 0 ;;
     *) die "Unknown option: $1. Run with --help." ;;
@@ -295,6 +310,12 @@ tilde() {
   esac
 }
 
+# ./install.sh in a checkout installs that checkout. A piped script (curl | bash) has no file, so no checkout.
+if [ -z "${WARDEN_INSTALL_PACKAGE:-}" ] && [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ]; then
+  SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  is_checkout "$SCRIPT_DIR" && CHECKOUT="$SCRIPT_DIR"
+fi
+
 OS="$(detect_os "$(uname -s)")"
 say "Warden installer"
 say ""
@@ -375,10 +396,12 @@ if [ "$RUN_SETUP" = 1 ]; then
 else
   say "This installs Warden on $MACHINE:"
 fi
+WHAT="Warden"
+[ -n "$CHECKOUT" ] && WHAT="Warden, built from the checkout in $(tilde "$CHECKOUT")"
 case "$NODE_PLAN" in
-  keep) say "  - Warden, with the Node.js $(version_of "$NODE_BIN/node") that you already have" ;;
-  brew) say "  - Node.js from Homebrew (\"brew install $NODE_FORMULA\", asks first), then Warden" ;;
-  pacman) say "  - Node.js 24 or later, from pacman (asks before it uses sudo), then Warden" ;;
+  keep) say "  - $WHAT, with the Node.js $(version_of "$NODE_BIN/node") that you already have" ;;
+  brew) say "  - Node.js from Homebrew (\"brew install $NODE_FORMULA\", asks first), then $WHAT" ;;
+  pacman) say "  - Node.js 24 or later, from pacman (asks before it uses sudo), then $WHAT" ;;
 esac
 if [ "$RUN_SETUP" = 1 ]; then
   say "  - Your data in $(tilde "$DATA_DIR") (private to your user)"
@@ -395,11 +418,6 @@ fi
 say ""
 say "Press Enter to accept the answer in [brackets]. Press Ctrl-C to stop at any time."
 [ "$RUN_SETUP" = 1 ] && say "You can run \"warden setup\" again later. It keeps your data."
-say ""
-if ! confirm "Start?" y; then
-  say "Nothing was changed."
-  exit 0
-fi
 say ""
 
 # --- [1/5] Node.js ---
@@ -453,32 +471,50 @@ if [ -z "$PREFIX" ] && [ -x "$NPM" ]; then
   if [ -n "$GLOBAL" ] && [ ! -w "$GLOBAL/lib" ] && [ ! -w "$GLOBAL" ]; then
     say "$STEP2"
     STEP2_OPEN=1
-    say "      npm cannot write to $GLOBAL without sudo."
-    if confirm "      Install Warden in ~/.local instead? No sudo needed." y; then
-      PREFIX="$HOME/.local"
-    else
-      die "Choose a folder that you can write with --prefix DIR."
-    fi
+    say "      npm cannot write to $GLOBAL without sudo. Warden goes in ~/.local instead (no sudo)."
+    say "      To use another folder, run the installer with --prefix DIR."
+    PREFIX="$HOME/.local"
   fi
 fi
 
 INSTALL=("$NPM" install -g --no-fund --no-audit)
 [ -n "$PREFIX" ] && INSTALL+=(--prefix "$PREFIX")
-INSTALL+=("$WARDEN_PACKAGE")
-if [ "$STEP2_OPEN" = 0 ]; then printf '%s ' "$STEP2"; fi
+if [ "$STEP2_OPEN" = 0 ]; then
+  if [ -n "$CHECKOUT" ]; then say "$STEP2"; STEP2_OPEN=1; else printf '%s ' "$STEP2"; fi
+fi
 if [ "$DRY_RUN" = 1 ]; then
-  say ""
+  [ "$STEP2_OPEN" = 1 ] || say ""
+  if [ -n "$CHECKOUT" ]; then
+    say "      [dry-run] cd $CHECKOUT && $NPM ci && $NPM pack --pack-destination TEMP"
+    INSTALL+=("TEMP/salvorhq-warden-VERSION.tgz")
+  else
+    INSTALL+=("$WARDEN_PACKAGE")
+  fi
   say "      [dry-run] ${INSTALL[*]}"
 else
   # npm notices and progress go to a log. The log path shows only when npm fails.
   LOG="$(mktemp "${TMPDIR:-/tmp}/warden-install-XXXXXX")"
-  if npm_config_update_notifier=false "${INSTALL[@]}" >"$LOG" 2>&1; then
+  step_failed() {
+    if [ "$STEP2_OPEN" = 1 ]; then say "      failed"; else say "failed"; fi
+    die "$1 The npm output is in $LOG"
+  }
+  if [ -n "$CHECKOUT" ]; then
+    # npm pack runs "prepack", which compiles dist/. The tarball holds what npm publish would ship.
+    say "      Building a package from $(tilde "$CHECKOUT"). This takes a minute or two."
+    PACK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/warden-pack-XXXXXX")"
+    (cd "$CHECKOUT" && npm_config_update_notifier=false "$NPM" ci --no-fund --no-audit &&
+      npm_config_update_notifier=false "$NPM" pack --pack-destination "$PACK_DIR") >"$LOG" 2>&1 ||
+      step_failed "npm could not build Warden from $CHECKOUT."
+    WARDEN_PACKAGE="$(find "$PACK_DIR" -maxdepth 1 -name 'salvorhq-warden-*.tgz' | head -n 1)"
+    [ -n "$WARDEN_PACKAGE" ] || step_failed "npm pack made no package in $PACK_DIR."
+  fi
+  INSTALL+=("$WARDEN_PACKAGE")
+  if npm_config_update_notifier=false "${INSTALL[@]}" >>"$LOG" 2>&1; then
     rm -f "$LOG"
+    [ -n "$CHECKOUT" ] && rm -rf "$PACK_DIR"
     if [ "$STEP2_OPEN" = 1 ]; then say "      done"; else say "done"; fi
   else
-    [ "$STEP2_OPEN" = 1 ] || say "failed"
-    [ "$STEP2_OPEN" = 0 ] || say "      failed"
-    die "npm could not install $WARDEN_PACKAGE. The npm output is in $LOG"
+    step_failed "npm could not install $WARDEN_PACKAGE."
   fi
 fi
 
@@ -534,13 +570,17 @@ if [ "$DRY_RUN" = 1 ]; then
   say "[dry-run] ${SETUP[*]}"
   exit 0
 fi
+export WARDEN_INSTALL_PROFILE="$PROFILE"
+# --yes needs no answers, so setup runs also without a terminal. It reads nothing.
+if [ "$HAVE_TTY" = 0 ] && [ "$ASSUME_YES" = 1 ]; then
+  exec "${SETUP[@]}" </dev/null
+fi
 if [ "$HAVE_TTY" = 0 ]; then
   say ""
   say "Warden is installed. No terminal is available for questions. Run \"warden setup\" in a terminal to set it up."
   print_profile
   exit 0
 fi
-export WARDEN_INSTALL_PROFILE="$PROFILE"
 if [ "$HAVE_TTY" = 1 ]; then
   exec "${SETUP[@]}"
 else

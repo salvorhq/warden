@@ -186,10 +186,11 @@ export function lingerEnabled(user: string): boolean {
 }
 
 /**
- * Turn on linger for the user. polkit often allows it without sudo. When that fails, try sudo, which can ask for the
- * password. The owner agreed to this first. Returns false when both fail.
+ * Turn on linger for the user. polkit often allows it without sudo. When that fails and sudo is true, try sudo, which can
+ * ask for the password: only --linger allows that, because setup asks no question about linger. Returns false when it fails.
  */
-export function enableLinger(user: string): boolean {
+export function enableLinger(user: string, opts: { sudo: boolean }): boolean {
   if (spawnSync("loginctl", ["enable-linger", user], { stdio: "ignore" }).status === 0) return true;
+  if (!opts.sudo) return false;
   return spawnSync("sudo", ["loginctl", "enable-linger", user], { stdio: "ignore" }).status === 0;
 }

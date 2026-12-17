@@ -6,6 +6,7 @@ import { createInterface } from "node:readline";
 import { parseEnv } from "node:util";
 import { parseDocument } from "yaml";
 import { AgentStore } from "../agents.js";
+import { buildCatalog } from "../catalog.js";
 import { runCli } from "../cli.js";
 import { loadConfig, loadEnv, type Config } from "../config.js";
 import { openDb } from "../db.js";
@@ -44,12 +45,14 @@ export interface InteractiveOptions {
   connect?: string[];
   /** --google-address: the Google address for "google" in --connect. */
   googleAddress?: string;
-  /** --linger or --no-linger (Linux). Unset: ask. */
+  /** --linger or --no-linger (Linux). Unset: turn linger on, without sudo. --linger may use sudo. */
   linger?: boolean;
   /** --dashboard: run the dashboard as a service, also in an existing config. --no-dashboard: a new config without it. */
   dashboard?: boolean;
-  /** install.sh showed the overview, asked "Start?" and ran steps 1 and 2. */
+  /** install.sh showed the overview and ran steps 1 and 2. */
   afterInstall?: boolean;
+  /** --no-path-edit: print the PATH lines for the shell profile, and do not add them. */
+  noPathEdit?: boolean;
   /** Lines for the shell profile from install.sh, such as a PATH line. The summary shows them. */
   profileLines?: string[];
   /** A checkout has no npm bin folder, so setup also writes the warden command, which pins this data folder. Unset for an npm install. */
@@ -142,6 +145,27 @@ function enableWebService(home: string): void {
   chmodSync(path, 0o600);
 }
 
+/**
+ * --name for an existing config: change subject.name in config.yaml. Comments and the other keys stay. The vault
+ * descriptions that still hold the old name (the seed text) get the new name. Descriptions changed by hand stay.
+ */
+function renameOwner(home: string, config: Config, name: string): void {
+  const path = paths.config(home);
+  const doc = parseDocument(readFileSync(path, "utf8"));
+  doc.setIn(["subject", "name"], name);
+  writeFileSync(path, doc.toString(), { mode: 0o600 });
+  chmodSync(path, 0o600);
+  if (!existsSync(paths.db(config))) return;
+  const db = openDb(paths.db(config));
+  try {
+    const before = new Map(buildCatalog(config.subject.name).map((r) => [r.key, r.description]));
+    const update = db.prepare("UPDATE resources SET description = ? WHERE key = ? AND description = ?");
+    db.transaction(() => {
+      for (const r of buildCatalog(name)) update.run(r.description, r.key, before.get(r.key));
+    })();
+  } finally { db.close(); }
+}
+
 /** The full name of the account: "id -F" on macOS, the gecos field on Linux. null when there is none. */
 function systemFullName(username: string): string | null {
   try {
@@ -223,8 +247,6 @@ async function setupFlow(opts: InteractiveOptions, answers: Answers, out: (line:
     out("Press Enter to accept the answer in [brackets]. Press Ctrl-C to stop at any time.");
     out('You can run "warden setup" again later. It keeps your data.');
     out("");
-    if (!await answers.yesNo("Start?", true)) { out("Nothing was changed."); return 0; }
-    out("");
     out(`${progress(1, "Checking Node.js")} found ${process.version}`);
     const version = packageVersion();
     out(`${progress(2, "Checking Warden")} ${version ? `version ${version} ` : ""}is installed`);
@@ -242,22 +264,15 @@ async function setupFlow(opts: InteractiveOptions, answers: Answers, out: (line:
     if (home !== paths.defaultHome()) profile.push(shellExportLine(home));
   }
 
-  // The grouped questions. Each one shows only when it is needed and no flag answered it.
+  // The only question here is the API key. The owner name comes from --name or the account, and linger is on unless --no-linger.
   const config0 = configOrNull(opts.home);
-  const askName = !opts.skip.has("home") && !config0 && !opts.name;
   const key = opts.skip.has("home") ? { kind: "saved" as const }
     : keyPlan({ saved: envHasKey(opts.home), file: opts.apiKeyFile, shellKey: process.env.OPENROUTER_API_KEY });
   const askKey = key.kind === "ask" || (key.kind === "shell" && !opts.useShellKey);
-  const askLinger = os.kind === "linux" && !opts.skip.has("services") && opts.linger === undefined && !lingerEnabled(username);
-  const count = [askName, askKey, askLinger].filter(Boolean).length;
-  let name = opts.name;
+  const name = opts.name ?? (config0 ? undefined : ownerNameDefault({ fullName: (opts.system?.fullName ?? (() => systemFullName(username)))(), username }));
   let newKey: string | undefined;
-  let linger = opts.linger ?? false;
-  if (count) { out(""); out(questionsHeader(count)); }
-  if (askName) {
-    const fallback = ownerNameDefault({ fullName: (opts.system?.fullName ?? (() => systemFullName(username)))(), username });
-    name = await answers.ask(`  Your name (the person Warden protects) [${fallback}]: `, fallback);
-  }
+  const linger = os.kind === "linux" && !opts.skip.has("services") && opts.linger !== false;
+  if (askKey) { out(""); out(questionsHeader(1)); }
   if (key.kind === "file") newKey = readFileSync(key.path, "utf8").trim();
   if (key.kind === "shell") {
     if (opts.useShellKey) newKey = process.env.OPENROUTER_API_KEY!.trim();
@@ -269,7 +284,6 @@ async function setupFlow(opts: InteractiveOptions, answers: Answers, out: (line:
     }
   }
   if (key.kind === "ask") newKey = await answers.ask("  OpenRouter API key (hidden, press Enter to add it later): ", "", true) || undefined;
-  if (askLinger) linger = await answers.yesNo("  Keep Warden running after you log out?", true);
   out("");
 
   // [3/5] The data folder, the config, the database and the API key.
@@ -292,10 +306,18 @@ async function setupFlow(opts: InteractiveOptions, answers: Answers, out: (line:
           if (!config.bind.some((h) => h.startsWith("100."))) {
             extra.push(opts.noTailscale ? `Warden listens on ${machine} only (--no-tailscale).` : `Tailscale is not running, so only ${machine} can reach Warden.`);
           }
-        } else if (!existsSync(paths.db(config))) {
-          // initHome keeps an existing config and creates the database.
-          initHome({ name: config.subject.name }, quiet);
-          changed = true;
+        } else {
+          if (opts.name && opts.name !== config.subject.name) {
+            renameOwner(opts.home, config, opts.name);
+            extra.push(`The owner name is now ${opts.name}. A running server uses it after a restart.`);
+            config = configOrNull(opts.home)!;
+            changed = true;
+          }
+          if (!existsSync(paths.db(config))) {
+            // initHome keeps an existing config and creates the database.
+            initHome({ name: config.subject.name }, quiet);
+            changed = true;
+          }
         }
         if (opts.dashboard === true && !config.web.service) {
           enableWebService(opts.home);
@@ -372,10 +394,11 @@ async function setupFlow(opts: InteractiveOptions, answers: Answers, out: (line:
       }
       out(`${progress(4, word(waiting) + suffix)} ${stepFailed ? "failed" : changed ? "done" : "already done"}`);
       notes(extra);
-      if (os.kind === "linux" && linger) {
+      if (linger) {
+        // Without --linger, setup does not use sudo: nobody said yes to a password prompt.
         if (lingerEnabled(username)) { /* already on */ }
-        else if (enableLinger(username)) notes(["Warden keeps running after you log out."]);
-        else notes([`Warden could not turn on linger, so it stops when you log out. To change that later: sudo loginctl enable-linger ${username}`]);
+        else if (enableLinger(username, { sudo: opts.linger === true })) notes(["Warden keeps running after you log out."]);
+        else notes([`Warden could not turn on linger, so it stops when you log out. To change that: sudo loginctl enable-linger ${username}`]);
       }
     }
   }
@@ -410,28 +433,15 @@ async function setupFlow(opts: InteractiveOptions, answers: Answers, out: (line:
     }
   }
 
-  // Optional: the sources, once, at the end. The default is no.
-  if (!opts.skip.has("connect") && config) {
+  // The sources connect only with --connect. Without it, the summary says how to connect them later.
+  const sourceIds = sourceList(os.kind, existsSync(paths.reader())).map((s) => s.id);
+  if (!opts.skip.has("connect") && config && opts.connect !== undefined) {
     const readerBuilt = existsSync(paths.reader());
     const list = sourceList(os.kind, readerBuilt);
     let picks: Source[] = [];
-    if (opts.connect !== undefined) {
-      const parsed = parseSourcePicks(opts.connect.join(" "), list);
-      if (parsed === null) { out(""); out(`Unknown source in --connect. Use: ${list.map((s) => s.id).join(", ")}.`); failed = true; }
-      else picks = parsed;
-    } else {
-      out("");
-      out(`Optional: connect your sources (${list.map((s) => s.label.split(" ")[0]).join(", ")}).`);
-      out('You can do this later with "warden setup".');
-      if (await answers.yesNo("Connect sources now?", false)) {
-        list.forEach((s, i) => out(`  ${i + 1}  ${s.label}`));
-        for (;;) {
-          const parsed = parseSourcePicks(await answers.ask("Which ones? Type numbers with spaces, or press Enter for none: ", ""), list);
-          if (parsed) { picks = parsed; break; }
-          out("  Type numbers from the list, such as 1 3.");
-        }
-      }
-    }
+    const parsed = parseSourcePicks(opts.connect.join(" "), list);
+    if (parsed === null) { out(""); out(`Unknown source in --connect. Use: ${list.map((s) => s.id).join(", ")}.`); failed = true; }
+    else picks = parsed;
     if (picks.length) loadEnv(opts.home);
     for (const source of picks) {
       try { await connectSource(source, opts, answers, io, out, readerBuilt, os); }
@@ -439,7 +449,7 @@ async function setupFlow(opts: InteractiveOptions, answers: Answers, out: (line:
     }
   }
 
-  // PATH: offer to add the lines from install.sh to the login shell profile.
+  // PATH: add the lines from install.sh to the login shell profile, unless --no-path-edit.
   const otherLines = profile.filter((line) => !line.startsWith("export PATH="));
   for (const line of otherLines) out(`  Add this to your shell profile: ${line}`);
   const pathLines = profile.filter((line) => line.startsWith("export PATH="));
@@ -447,7 +457,7 @@ async function setupFlow(opts: InteractiveOptions, answers: Answers, out: (line:
   if (profile.length) {
     const target = profileTarget(process.env.SHELL);
     const manual = () => { for (const line of profile) out(`  Add this to your shell profile: ${line}`); };
-    if (!target) manual();
+    if (!target || opts.noPathEdit) manual();
     else {
       const file = join(homedir(), target.file);
       const wanted = profile.map((line) => profileLineFor(line, target.shell));
@@ -456,19 +466,16 @@ async function setupFlow(opts: InteractiveOptions, answers: Answers, out: (line:
       if (!missing.length) out(`  Your PATH is already set in ~/${target.file}.`);
       else {
         const dirs = profile.map((line) => /^export PATH="(.+):\$PATH"$/.exec(line.trim())?.[1] ?? line).map((d) => d.replace(/^\$HOME/, "~"));
-        out("");
-        const yes = await answers.yesNo(`Add ${dirs.join(" and ")} to your PATH in ~/${target.file}?`, true);
-        if (!yes) manual();
-        else {
-          try {
-            mkdirSync(dirname(file), { recursive: true });
-            const lead = current && !current.endsWith("\n") ? "\n" : "";
-            appendFileSync(file, `${lead}${"\n"}# Added by the Warden installer${"\n"}${missing.join("\n")}${"\n"}`);
-            out(`  Added to ~/${target.file}. Open a new terminal, or run: ${target.shell === "fish" ? "source" : "source"} ~/${target.file}`);
-          } catch (error) {
-            out(`  Could not write ~/${target.file}: ${(error as Error).message}`);
-            manual();
-          }
+        try {
+          mkdirSync(dirname(file), { recursive: true });
+          const lead = current && !current.endsWith("\n") ? "\n" : "";
+          appendFileSync(file, `${lead}${"\n"}# Added by the Warden installer${"\n"}${missing.join("\n")}${"\n"}`);
+          out(`  Added ${dirs.join(" and ")} to your PATH in ~/${target.file}: ${missing.join(" ")}`);
+          out(`  Open a new terminal, or run: source ~/${target.file}`);
+          out("  (--no-path-edit prints the line and changes no file.)");
+        } catch (error) {
+          out(`  Could not write ~/${target.file}: ${(error as Error).message}`);
+          manual();
         }
       }
     }
@@ -483,9 +490,14 @@ async function setupFlow(opts: InteractiveOptions, answers: Answers, out: (line:
   const row = (label: string, value: string) => out(`  ${label.padEnd(13)} ${value}`);
   const more = (value: string) => out(`  ${"".padEnd(13)} ${value}`);
   row("Data folder", tilde(opts.home));
+  if (final) {
+    row("Owner", final.subject.name);
+    more('another name: warden setup --interactive --name "Your Name"');
+  }
   if (existsSync(paths.agentToken(agentId))) {
     row("Agent token", `saved in ${tilde(paths.agentToken(agentId))}`);
-    more(`copy it with: warden token show ${agentId}`);
+    // pbcopy is macOS only. On Linux the token prints only when the owner asks for it with --print.
+    more(os.kind === "macos" ? `copy it with: warden token show ${agentId}` : `show it with: warden token show ${agentId} --print`);
   }
   if (final && servicesInstalled && !opts.skip.has("services") && os.kind !== "other") {
     const serverUp = os.kind === "macos" ? launchdRunning(serverLabel) : systemdActive(serverLabel);
@@ -512,6 +524,7 @@ async function setupFlow(opts: InteractiveOptions, answers: Answers, out: (line:
   const steps: string[] = [];
   if (!envHasKey(opts.home)) steps.push("Add your OpenRouter key with: warden setup");
   steps.push("Check that all is well: warden doctor");
+  if (!opts.skip.has("connect") && opts.connect === undefined) steps.push(`Connect a source when you want: warden setup --connect NAME (${sourceIds.join(", ")})`);
   if (servicesInstalled) steps.push(`Check the service: ${statusCommand}`);
   steps.forEach((s, i) => out(`  ${i + 1}. ${s}`));
   return failed ? 1 : 0;

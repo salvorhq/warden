@@ -21,7 +21,7 @@ const { values } = parseArgs({ options: {
   defaults: { type: "boolean" },
   "use-shell-key": { type: "boolean" }, "api-key-from-env": { type: "boolean" }, connect: { type: "string", multiple: true }, "google-address": { type: "string" },
   linger: { type: "boolean" }, "no-linger": { type: "boolean" }, dashboard: { type: "boolean" }, "no-dashboard": { type: "boolean" },
-  "after-install": { type: "boolean" },
+  "after-install": { type: "boolean" }, "no-path-edit": { type: "boolean" },
 } });
 // an npm install ships dist/ and no src/. It needs no npm ci and no build. (Bootstrap: this runs before dist/ exists.)
 const packaged = existsSync(join(repo, "dist", "cli.js")) && !existsSync(join(repo, "src"));
@@ -111,21 +111,24 @@ async function main() {
   if (values.help) {
     console.log(`Usage: warden setup [flags] (in a checkout: npm run setup -- [flags])
 
-In a terminal, setup shows what it will do and asks one question: Start? Then it asks only what it needs
-(your name, the OpenRouter API key) and does the rest. Press Enter to accept the answer in [brackets].
+In a terminal, setup shows what it will do and starts. It asks one question: the OpenRouter API key
+(hidden, press Enter to add it later). Everything else has a default and a flag. Press Ctrl-C to stop.
 Run it again at any time. Existing config, tokens and data stay as they are.
 
-Flags for the questions that setup no longer asks:
+Flags for the questions that setup does not ask:
   --home DIR           Data folder (default: WARDEN_HOME or ~/.config/warden)
-  --name NAME          Owner name for a new config (default: the full name of your account)
+  --name NAME          Owner name (default: the full name of your account, else the user name).
+                       With an existing config, --interactive --name NAME changes the name.
   --api-key-file FILE  Read the OpenRouter API key from FILE
   --use-shell-key      Save OPENROUTER_API_KEY from the shell without the question
   --api-key-from-env   The same as --use-shell-key
   --agent ID           First agent (default claude-code)
-  --connect LIST       Connect these sources at the end, without the question: google, granola, notion,
-                       whatsapp (macOS). Separate them with commas. Repeat for more.
+  --connect LIST       Connect these sources at the end: google, granola, notion, whatsapp (macOS).
+                       Separate them with commas. Repeat for more. Default: connect none.
   --google-address A   The Google address for --connect google
-  --linger, --no-linger  Linux: keep Warden running after you log out, or not (default: ask, yes)
+  --linger, --no-linger  Linux: keep Warden running after you log out, or not (default: on, without
+                       sudo. --linger may ask for your sudo password)
+  --no-path-edit       Do not add the warden folder to PATH in your shell profile. Print the line.
   --dashboard          Run the dashboard as a service, also in an existing config (new configs do by default)
   --no-dashboard       A new config without the dashboard service
   --skip STEP          Skip a part: home, services, agent, connect, dashboard (repeat, or use commas)
@@ -171,7 +174,7 @@ The services bind 127.0.0.1, and the Tailscale address when Tailscale runs. Setu
     process.exitCode = await runInteractiveSetup({ repo, home, homeFromFlag: values.home !== undefined, packaged, skip, defaults: Boolean(values.defaults),
       ...(!packaged || values["bin-dir"] ? { installCommand } : {}),
       name: values.name, aliases: values.alias, noTailscale: values["no-tailscale"], agent: values.agent, apiKeyFile: values["api-key-file"] && resolve(values["api-key-file"]), port: values.port,
-      useShellKey: Boolean(values["use-shell-key"] || values["api-key-from-env"]), googleAddress: values["google-address"], afterInstall: Boolean(values["after-install"]),
+      useShellKey: Boolean(values["use-shell-key"] || values["api-key-from-env"]), googleAddress: values["google-address"], afterInstall: Boolean(values["after-install"]), noPathEdit: Boolean(values["no-path-edit"]),
       ...(values.connect ? { connect: values.connect.flatMap(v => v.split(",")).map(v => v.trim()).filter(Boolean) } : {}),
       ...(values.linger || values["no-linger"] ? { linger: Boolean(values.linger) && !values["no-linger"] } : {}),
       ...(values.dashboard || values["no-dashboard"] ? { dashboard: Boolean(values.dashboard) && !values["no-dashboard"] } : {}),

@@ -104,7 +104,7 @@ export const SCRIPTED_FLAGS = [
 
 /** The options of the redesigned setup. Each of them selects the interactive flow, as --skip does. */
 export const INTERACTIVE_FLAGS = [
-  "use-shell-key", "connect", "google-address", "linger", "no-linger", "dashboard", "no-dashboard", "after-install",
+  "use-shell-key", "connect", "google-address", "linger", "no-linger", "dashboard", "no-dashboard", "after-install", "no-path-edit",
 ] as const;
 
 export interface ModeInput {

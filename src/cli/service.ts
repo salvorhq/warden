@@ -66,9 +66,9 @@ function systemd(cmd: ServiceAction, io: IO): number {
     const result = spawnSync("systemctl", ["--user", cmd, ...options, unit], { encoding: "utf8" });
     if (result.stdout) io.out(result.stdout.trimEnd());
     if (result.status === 0) continue;
-    failed = true;
-    // An inactive unit has exit code 3 and a complete status report on stdout.
+    // An inactive unit has exit code 3 and a complete status report on stdout. Like launchd status, a stopped unit is not an error.
     if (cmd === "status" && result.status === 3 && result.stdout && !result.stderr) continue;
+    failed = true;
     io.err(result.error?.message ?? (result.stderr?.trim() || `systemctl --user ${cmd} ${unit} failed.`));
   }
   return failed ? 1 : 0;

@@ -113,7 +113,7 @@ The npm output goes to a log file. The script shows the log path only when npm f
   1. Setup runs `loginctl enable-linger $USER` without `sudo`.
   2. If that fails, setup runs `sudo loginctl enable-linger $USER`. In a terminal, `sudo` can ask for your password. Without a terminal, setup uses `sudo -n`, which never waits for a password.
 
-  If both fail, the install continues. Setup shows how to turn on linger with `sudo loginctl enable-linger $USER`. The `--no-linger` option keeps the current state.
+  If both fail, the install continues. Setup prints the command to run yourself: `sudo loginctl enable-linger $USER`. `--no-linger` leaves linger off.
 - The WhatsApp reader is macOS only.
 - The `warden service` commands for start, stop, restart and status use `systemctl --user`.
 
@@ -336,7 +336,7 @@ If you used Funnel, the memory watcher or `--client-rules`, see "Uninstall" in t
 | `--agent ID` | The first agent (default `claude-code`). |
 | `--connect LIST` | Connect these sources: `google`, `granola`, `notion`, `whatsapp` (macOS). Use commas, or repeat the flag. |
 | `--google-address ADDRESS` | The Google address for `--connect google`. |
-| `--linger`, `--no-linger` | On Linux, setup tries to turn on linger by default. Use `--no-linger` to keep the current state. |
+| `--linger`, `--no-linger` | Linux: linger on, or off. Default: on. Setup tries `loginctl` without `sudo`, then with `sudo`. |
 | `--no-path-edit` | Do not change your shell profile. Print the PATH line. |
 | `--dashboard`, `--no-dashboard` | Run the dashboard as a service, or not. An existing config keeps its own `web.service`. `--dashboard` turns it on. |
 | `--skip STEP` | Skip a part: `node`, `home`, `services`, `agent`, `connect` or `dashboard`. Repeat it, or use commas. The old numbers 1 to 6 still work but are deprecated. |

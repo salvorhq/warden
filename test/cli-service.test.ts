@@ -71,15 +71,35 @@ describe("Linux service commands", () => {
     expect(calls()).toEqual([["systemctl", "--user", "restart", "dev.warden.server.service"]]);
   });
 
-  it("shows both units without journal lines and fails if one is inactive", async () => {
+  it("shows both units without journal lines and exits 0 if one is stopped, like launchd status", async () => {
     unit("dev.warden.server");
     unit("dev.warden.web");
     fake.spawn.mockReturnValueOnce(result(3, "server inactive\n")).mockReturnValueOnce(result(0, "web active\n"));
-    expect(await cli("service", "status")).toBe(1);
+    expect(await cli("service", "status")).toBe(0);
     expect(calls()).toEqual(["server", "web"].map(name =>
       ["systemctl", "--user", "status", "--no-pager", "--lines=0", "dev.warden." + name + ".service"]));
     expect(out).toEqual(["server inactive", "web active"]);
     expect(err).toEqual([]);
+  });
+
+  it("exits 0 when both units are stopped", async () => {
+    unit("dev.warden.server");
+    unit("dev.warden.web");
+    fake.spawn.mockReturnValue(result(3, "inactive (dead)\n"));
+    expect(await cli("service", "status")).toBe(0);
+    expect(out).toEqual(["inactive (dead)", "inactive (dead)"]);
+    expect(err).toEqual([]);
+  });
+
+  it.each([
+    ["a bus error", result(1, "", "Failed to connect to bus\n"), "Failed to connect to bus"],
+    ["exit 3 with an error", result(3, "", "Unit dev.warden.server.service could not be found.\n"), "Unit dev.warden.server.service could not be found."],
+    ["no systemctl", { ...result(null), error: new Error("spawnSync systemctl ENOENT") }, "spawnSync systemctl ENOENT"],
+  ])("fails status for %s", async (_name, reply, message) => {
+    unit("dev.warden.server");
+    fake.spawn.mockReturnValue(reply);
+    expect(await cli("service", "status")).toBe(1);
+    expect(err).toEqual([message]);
   });
 
   it("reports a systemctl failure", async () => {
@@ -110,6 +130,7 @@ describe("Linux doctor", () => {
     unit("example-2.server");
     fake.spawn.mockReturnValueOnce(result(0)).mockReturnValueOnce(result(0, "yes\n"));
     expect(await cli("doctor")).toBe(0);
+    expect(out.join("\n")).toMatch(/warn\s+whatsapp\s+not set up\n\s+fix: npm run build:reader, then npm run setup/);
     expect(calls()).toEqual([
       ["systemctl", "--user", "is-active", "--quiet", "example-2.server.service"],
       ["loginctl", "show-user", "alex", "-p", "Linger", "--value"],
@@ -117,6 +138,13 @@ describe("Linux doctor", () => {
     expect(out.join("\n")).toMatch(/ok\s+warden\s+the server runs/);
     expect(out.join("\n")).toMatch(/ok\s+linger\s+on/);
     expect(fake.exec).not.toHaveBeenCalled();
+  });
+
+  it("checks WhatsApp the same way as on macOS", async () => {
+    expect(await cli("doctor", "whatsapp")).toBe(0);
+    expect(out.join("\n")).toMatch(/warn\s+whatsapp\s+not set up\n\s+fix: npm run build:reader, then npm run setup/);
+    expect(out.join("\n")).not.toContain("needs macOS");
+    expect(calls()).toEqual([]);
   });
 
   it("warns about logout without failing or changing linger", async () => {

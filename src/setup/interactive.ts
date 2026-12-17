@@ -278,9 +278,15 @@ async function setupFlow(opts: InteractiveOptions, answers: Answers, out: (line:
     if (opts.useShellKey) newKey = process.env.OPENROUTER_API_KEY!.trim();
     else {
       out(`  Your shell has an OpenRouter API key: ${key.masked}`);
-      if (answers.finished) out("  Use the key from your shell? Not saved: give --use-shell-key to save it.");
-      else if (await answers.yesNo("  Use the key from your shell?", true)) newKey = process.env.OPENROUTER_API_KEY!.trim();
-      else newKey = await answers.ask("  OpenRouter API key (hidden, press Enter to add it later): ", "", true) || undefined;
+      const notSaved = "Not saved: give --use-shell-key to save it.";
+      if (answers.finished) out(`  Use the key from your shell? ${notSaved}`);
+      else {
+        const yes = await answers.yesNo("  Use the key from your shell?", true);
+        // An empty line (Enter) takes the shown default, yes. The end of input is no answer, so it never saves the key.
+        if (answers.finished) out(`  No answer. ${notSaved}`);
+        else if (yes) newKey = process.env.OPENROUTER_API_KEY!.trim();
+        else newKey = await answers.ask("  OpenRouter API key (hidden, press Enter to add it later): ", "", true) || undefined;
+      }
     }
   }
   if (key.kind === "ask") newKey = await answers.ask("  OpenRouter API key (hidden, press Enter to add it later): ", "", true) || undefined;

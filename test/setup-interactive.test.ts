@@ -114,6 +114,15 @@ describe("interactive setup (redesigned flow)", () => {
     expect(existsSync(join(start, ".env"))).toBe(false);
   });
 
+  it("does not save a shell key when the input ends at the question", async () => {
+    process.env.OPENROUTER_API_KEY = SHELL_KEY;
+    expect(await setup([])).toBe(0);
+    expect(prompts).toContain("  Use the key from your shell? [Y/n] ");
+    expect(existsSync(join(start, ".env"))).toBe(false);
+    expect(lines).toContain("  No answer. Not saved: give --use-shell-key to save it.");
+    expect(text()).not.toContain(SHELL_KEY);
+  });
+
   it("does not save a shell key with --defaults unless --use-shell-key", async () => {
     process.env.OPENROUTER_API_KEY = SHELL_KEY;
     expect(await setup([], { defaults: true })).toBe(0);

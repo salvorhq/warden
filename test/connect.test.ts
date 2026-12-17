@@ -158,7 +158,8 @@ describe("warden doctor", () => {
   it("names the new commands in the WhatsApp and Granola fixes", async () => {
     await init();
     await cli("doctor", "whatsapp");
-    expect(out.join("\n")).toMatch(/warn\s+whatsapp\s+not set up\n\s+fix: npm run build:reader, then npm run setup/);
+    if (process.platform === "linux") expect(out.join("\n")).toMatch(/warn\s+whatsapp\s+the WhatsApp reader needs macOS/);
+    else expect(out.join("\n")).toMatch(/warn\s+whatsapp\s+not set up\n\s+fix: npm run build:reader, then npm run setup/);
     out = [];
     await cli("doctor", "granola");
     expect(out.join("\n")).toMatch(/warn\s+granola\s+not connected\n\s+fix: warden granola connect/);

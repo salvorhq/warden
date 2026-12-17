@@ -1,5 +1,6 @@
 /** warden doctor: the health of each source and the one command that fixes it. */
 import { existsSync } from "node:fs";
+import { platform, userInfo } from "node:os";
 import type { App } from "../app.js";
 import { loadConfig, loadEnv, serviceLabel, type Config } from "../config.js";
 import { READER_CHECK_TIMEOUT_MS, checkReader, formatHealth, readFdaGrant, servicePid, waitsInOpen, whatsappHealth, type Health } from "../doctor.js";
@@ -9,6 +10,7 @@ import { TokenStore } from "../google/tokens.js";
 import { WhatsAppSource, socketTransport } from "../messages/whatsapp.js";
 import { UNKNOWN, type Command } from "./shared.js";
 import { paths } from "../setup/paths.js";
+import { lingerEnabled, systemdActivity, systemdOwnership } from "../setup/services.js";
 
 export const doctor: Command = async (sub, rest, { io, openManaged }) => {
   if (sub && !["service", "google", "granola", "notion", "whatsapp"].includes(sub) || rest.length) return UNKNOWN;
@@ -18,13 +20,40 @@ export const doctor: Command = async (sub, rest, { io, openManaged }) => {
   return rows.some((r) => r.status === "fail") ? 1 : 0;
 };
 
+function serverHealth(): Health {
+  const label = serviceLabel("server");
+  const stopped: Health = { source: "warden", status: "fail", detail: "the server does not run", fix: "warden service start" };
+  if (platform() !== "linux") {
+    const pid = servicePid(label);
+    return pid ? { source: "warden", status: "ok", detail: `the server runs (pid ${pid})` } : stopped;
+  }
+
+  const owner = systemdOwnership(label, paths.home());
+  if (owner === "free") return { source: "warden", status: "fail", detail: `${label}.service is not installed`, fix: "warden setup" };
+  if (owner === "other") return { source: "warden", status: "fail", detail: `${label}.service belongs to another Warden install`,
+    fix: "check WARDEN_HOME and WARDEN_SERVICE_PREFIX" };
+  switch (systemdActivity(label)) {
+    case "active": return { source: "warden", status: "ok", detail: "the server runs" };
+    case "inactive": return stopped;
+    case "unknown": return { source: "warden", status: "fail", detail: `cannot check ${label}.service`, fix: "warden service status" };
+  }
+}
+
+function lingerHealth(): Health {
+  const user = userInfo().username;
+  const linger = lingerEnabled(user);
+  if (linger === null) return { source: "linger", status: "warn", detail: "loginctl could not check linger",
+    fix: `loginctl show-user ${user} -p Linger` };
+  if (linger) return { source: "linger", status: "ok", detail: "on, services stay active after logout" };
+  return { source: "linger", status: "warn", detail: "off, services can stop after logout", fix: `sudo loginctl enable-linger ${user}` };
+}
+
 async function doctorRows(only: string | undefined, config: Config, openApp: () => { app: App }): Promise<Health[]> {
   const rows: Health[] = [];
   const want = (s: string) => !only || only === s;
   if (want("service")) {
-    const pid = servicePid(serviceLabel("server"));
-    rows.push(pid ? { source: "warden", status: "ok", detail: `the server runs (pid ${pid})` }
-      : { source: "warden", status: "fail", detail: "the server does not run", fix: "warden service start" });
+    rows.push(serverHealth());
+    if (platform() === "linux") rows.push(lingerHealth());
   }
   if (want("google") || want("granola") || want("notion")) {
     const { app } = openApp();
@@ -69,7 +98,9 @@ async function doctorRows(only: string | undefined, config: Config, openApp: () 
         : { source: "notion", status: "fail", detail: "the stored sign-in cannot be read", fix: "warden notion connect" });
     }
   }
-  if (want("whatsapp")) {
+  if (want("whatsapp") && platform() === "linux") {
+    if (only) rows.push({ source: "whatsapp", status: "warn", detail: "the WhatsApp reader needs macOS" });
+  } else if (want("whatsapp")) {
     const reader = paths.reader();
     const socket = paths.whatsappSocket(config);
     if (!existsSync(reader) && !existsSync(socket)) {

@@ -174,15 +174,22 @@ export function installSystemdService(spec: ServiceSpec, opts: { start?: boolean
   run(["restart", spec.label + ".service"]);
 }
 
-/** True when the systemd user unit is active. */
-export function systemdActive(label: string): boolean {
-  return spawnSync("systemctl", ["--user", "is-active", "--quiet", label + ".service"], { stdio: "ignore" }).status === 0;
+/** is-active exits with 3 for an inactive unit. A failed query does not mean the unit stopped. */
+export function systemdActivity(label: string): "active" | "inactive" | "unknown" {
+  const { status } = spawnSync("systemctl", ["--user", "is-active", "--quiet", label + ".service"], { stdio: "ignore" });
+  return status === 0 ? "active" : status === 3 ? "inactive" : "unknown";
 }
 
-/** Linux: true when systemd keeps the user services running after logout (loginctl linger). */
-export function lingerEnabled(user: string): boolean {
-  const result = spawnSync("loginctl", ["show-user", user, "--property=Linger", "--value"], { encoding: "utf8" });
-  return result.status === 0 && result.stdout.trim() === "yes";
+export function systemdActive(label: string): boolean {
+  return systemdActivity(label) === "active";
+}
+
+/** Linux: null when loginctl cannot report the linger state. */
+export function lingerEnabled(user: string): boolean | null {
+  const result = spawnSync("loginctl", ["show-user", user, "-p", "Linger", "--value"], { encoding: "utf8" });
+  if (result.status !== 0) return null;
+  const value = result.stdout.trim();
+  return value === "yes" ? true : value === "no" ? false : null;
 }
 
 /**

@@ -1,7 +1,7 @@
-/** warden service: the background services (launchd on macOS), the foreground server and the reboot check. */
+/** warden service: the background services, the foreground server and the reboot check. */
 import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, platform } from "node:os";
 import { buildApp } from "../app.js";
 import { loadConfig, loadEnv, type Config } from "../config.js";
 import { openDb } from "../db.js";
@@ -10,7 +10,7 @@ import { WhatsAppSource } from "../messages/whatsapp.js";
 import { MEMORY_LABEL, memoryServiceState } from "../memory/service.js";
 import { JevResolver } from "../resolver/jev.js";
 import { paths } from "../setup/paths.js";
-import { launchdPlistPath } from "../setup/services.js";
+import { launchdPlistPath, systemdOwnership } from "../setup/services.js";
 import { TRUSTED_UPSTREAMS } from "../upstream/trust.js";
 import { liveTrust, tailscaleIp, UNKNOWN, type Command, type Ctx, type IO } from "./shared.js";
 
@@ -34,13 +34,48 @@ export const service: Command = async (sub, rest, ctx) => {
     const result = spawnSync(process.execPath, [paths.script("check-reboot.mjs"), rest[0]!], { stdio: "inherit" });
     return result.status ?? 1;
   }
-  if (sub === "restart" && rest.every((a) => a === "--no-reader")) return await launchd(sub, rest, ctx);
-  if ((sub === "start" || sub === "stop" || sub === "status") && !rest.length) return await launchd(sub, rest, ctx);
+  if ((sub === "restart" && rest.every((a) => a === "--no-reader")) ||
+      ((sub === "start" || sub === "stop" || sub === "status") && !rest.length)) {
+    return platform() === "linux" ? systemd(sub, ctx.io) : launchd(sub, rest, ctx);
+  }
   return UNKNOWN;
 };
 
+type ServiceAction = "start" | "stop" | "restart" | "status";
+
+/** Setup always writes the server unit. The dashboard unit is optional. */
+function systemd(cmd: ServiceAction, io: IO): number {
+  const units: string[] = [];
+  for (const name of ["server", "web"]) {
+    const label = paths.serviceLabel(name);
+    const owner = systemdOwnership(label, paths.home());
+    if (owner === "other") {
+      io.err(`${label} belongs to another Warden install. Check WARDEN_HOME and WARDEN_SERVICE_PREFIX.`);
+      return 1;
+    }
+    if (owner === "ours") units.push(label + ".service");
+    else if (name === "server") {
+      io.err("Run warden setup first.");
+      return 1;
+    }
+  }
+  // Keep the journal out of status output. Check each unit so one failure cannot hide another unit's state.
+  const options = cmd === "status" ? ["--no-pager", "--lines=0"] : [];
+  let failed = false;
+  for (const unit of cmd === "stop" ? units.toReversed() : units) {
+    const result = spawnSync("systemctl", ["--user", cmd, ...options, unit], { encoding: "utf8" });
+    if (result.stdout) io.out(result.stdout.trimEnd());
+    if (result.status === 0) continue;
+    failed = true;
+    // An inactive unit has exit code 3 and a complete status report on stdout.
+    if (cmd === "status" && result.status === 3 && result.stdout && !result.stderr) continue;
+    io.err(result.error?.message ?? (result.stderr?.trim() || `systemctl --user ${cmd} ${unit} failed.`));
+  }
+  return failed ? 1 : 0;
+}
+
 /** start, stop, restart and status of the launchd services. */
-async function launchd(cmd: "start" | "stop" | "restart" | "status", rest: string[], { io }: Ctx): Promise<number> {
+async function launchd(cmd: ServiceAction, rest: string[], { io }: Ctx): Promise<number> {
   const domain = `gui/${process.getuid!()}`;
   // the reader restarts too, unless --no-reader. Without valid Full Disk Access, macOS asks again at each reader start.
   const withReader = !(cmd === "restart" && rest.includes("--no-reader"));
@@ -101,7 +136,7 @@ async function launchd(cmd: "start" | "stop" | "restart" | "status", rest: strin
   return failed ? 1 : 0;
 }
 
-/** The MCP server in the foreground. The launchd server service runs this. */
+/** The MCP server in the foreground. The server service runs this. */
 async function serve({ io, apps }: Ctx): Promise<number> {
   loadEnv();
   const config = serveConfig(loadConfig(), tailscaleIp(), io);

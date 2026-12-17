@@ -1,4 +1,7 @@
 /** The usage text. One group per noun. */
+import { platform } from "node:os";
+
+const linux = platform() === "linux";
 
 /** One usage entry: the syntax (extra strings continue it on more lines) and a short description. */
 type HelpEntry = [syntax: string | string[], description: string];
@@ -91,11 +94,11 @@ export const HELP_GROUPS: [heading: string, entries: HelpEntry[]][] = [
   ]],
   ["Service", [
     ["service reboot <arm|verify|status>", "Verify recovery after a full reboot"],
-    ["service restart [--no-reader]", "Restart the services and the WhatsApp reader"],
+    ["service restart [--no-reader]", linux ? "Restart the systemd user services" : "Restart the services and the WhatsApp reader"],
     ["service serve", "Run the MCP server in the foreground"],
-    ["service start", "Start the launchd services"],
-    ["service status", "Show launchd and Funnel status"],
-    ["service stop", "Stop the launchd services"],
+    ["service start", linux ? "Start the systemd user services" : "Start the launchd services"],
+    ["service status", linux ? "Show the status of the systemd user services" : "Show launchd and Funnel status"],
+    ["service stop", linux ? "Stop the systemd user services" : "Stop the launchd services"],
   ]],
   ["Setup and help", [
     ["--version", "Show the Warden version"],

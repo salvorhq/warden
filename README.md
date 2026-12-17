@@ -44,7 +44,7 @@ Check that it runs:
 warden doctor
 ```
 
-On Linux, check the service with `systemctl --user status dev.warden.server`.
+On macOS and Linux, run `warden service status` to check the services. On Linux, `warden doctor` also shows whether linger keeps the services active after logout.
 
 Moving from an older install? Run `warden data migrate --from <old folder>` before setup. See "Move from an older install" in the [reference](docs/reference.md#move-from-an-older-install). For a second install on the same computer, see "Run a second install" in the [reference](docs/reference.md#run-a-second-install).
 
@@ -74,7 +74,7 @@ Tool changes are strict by default: when Granola, Notion or Gmail changes a tool
 
 ## Upgrade and uninstall
 
-Upgrade: `git pull`, then `./install.sh`, then restart the services (`warden service restart` on macOS). Uninstall, with or without your data: see [docs/install.md](docs/install.md#uninstall).
+To upgrade on macOS or Linux, run `git pull`. Then run `./install.sh`. Run `warden service restart` to load the new code. To uninstall, see [docs/install.md](docs/install.md#uninstall).
 
 ## Hosted Warden
 

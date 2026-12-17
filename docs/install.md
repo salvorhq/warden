@@ -113,9 +113,9 @@ The npm output goes to a log file. The script shows the log path only when npm f
   1. Setup runs `loginctl enable-linger $USER` without `sudo`.
   2. If that fails, setup runs `sudo loginctl enable-linger $USER`. In a terminal, `sudo` can ask for your password. Without a terminal, setup uses `sudo -n`, which never waits for a password.
 
-  If both fail, the install continues. Setup prints the command to run yourself: `sudo loginctl enable-linger $USER`. `--no-linger` leaves linger off.
+  If both fail, the install continues. Setup shows how to turn on linger with `sudo loginctl enable-linger $USER`. The `--no-linger` option keeps the current state.
 - The WhatsApp reader is macOS only.
-- `warden service start`, `stop`, `restart` and `status` use launchd. On Linux, use `systemctl --user` (see below).
+- The `warden service` commands for start, stop, restart and status use `systemctl --user`.
 
 ## What setup does
 
@@ -165,10 +165,16 @@ Setup installs the services without a question. Skip them with `--skip services`
 | Files | `~/Library/LaunchAgents/dev.warden.server.plist`, `dev.warden.web.plist` | `~/.config/systemd/user/dev.warden.server.service`, `dev.warden.web.service` |
 | WhatsApp reader | `dev.warden.whatsapp.plist`, only when the reader is built | not available |
 | Starts | at login, and again after a failure | at boot with linger on, and again after a failure |
-| Status | `warden service status` | `systemctl --user status dev.warden.server` |
-| Restart | `warden service restart` | `systemctl --user restart dev.warden.server dev.warden.web` |
+| Status | `warden service status` | `warden service status` |
+| Start | `warden service start` | `warden service start` |
+| Stop | `warden service stop` | `warden service stop` |
+| Restart | `warden service restart` | `warden service restart` |
 
-`dev.warden.server` is the MCP server. `dev.warden.web` is the dashboard. `WARDEN_SERVICE_PREFIX` changes the `dev.warden` part of the names, for a second install. Setup never replaces a service that another install owns.
+`dev.warden.server` is the MCP server. `dev.warden.web` is the dashboard. On Linux, if you set `XDG_CONFIG_HOME`, setup puts the units in `$XDG_CONFIG_HOME/systemd/user`.
+
+On Linux, the four commands manage the server and the dashboard, if installed. On macOS, they leave the dashboard alone.
+
+For a second install, `WARDEN_SERVICE_PREFIX` replaces `dev.warden` in the names. Use the same `WARDEN_SERVICE_PREFIX` and `WARDEN_HOME` for setup, service commands and doctor. Setup never replaces a service that another install owns.
 
 ### The server waits for the API key
 
@@ -260,10 +266,7 @@ git pull
 ./install.sh
 ```
 
-The installer builds and installs the new version over the old one. Your data folder stays as it is. Then restart the services, because a running service keeps the old code:
-
-- macOS: `warden service restart`
-- Linux: `systemctl --user restart dev.warden.server dev.warden.web`
+The installer builds and installs the new version over the old one. Your data folder stays as it is. On macOS and Linux, run `warden service restart` to load the new code.
 
 For a checkout that uses `npm run setup`: run `git pull` and `npm run setup` again, then restart the services.
 
@@ -307,7 +310,8 @@ If you used Funnel, the memory watcher or `--client-rules`, see "Uninstall" in t
 
 ## Troubleshooting
 
-- Check the health first: `warden doctor`. It shows each part and the command that fixes it. On Linux, the `warden` service row uses launchd and is not correct yet. Use `systemctl --user status dev.warden.server`.
+- Run `warden doctor` to check all sources. Run `warden doctor service` to check the server. On Linux, both commands check the systemd user unit and show the linger state.
+- If linger is off, the services can stop when you log out. To keep them active, run `sudo loginctl enable-linger "$USER"`.
 - Logs: `~/.config/warden/logs/`, one file per service, such as `dev.warden.server.log`. A failed install prints the path of the npm log.
 - `warden: command not found`: open a new terminal, or run `source` on your shell profile. Check the PATH line in the profile. Find the command with `ls "$(npm prefix -g)/bin/warden" ~/.local/bin/warden`.
 - `env: node: No such file or directory`: Node 24 or later is not first on your PATH. Add the Node line that setup printed, such as `export PATH="/opt/homebrew/opt/node@24/bin:$PATH"`.
@@ -332,7 +336,7 @@ If you used Funnel, the memory watcher or `--client-rules`, see "Uninstall" in t
 | `--agent ID` | The first agent (default `claude-code`). |
 | `--connect LIST` | Connect these sources: `google`, `granola`, `notion`, `whatsapp` (macOS). Use commas, or repeat the flag. |
 | `--google-address ADDRESS` | The Google address for `--connect google`. |
-| `--linger`, `--no-linger` | Linux: linger on, or off. Default: on. Setup tries `loginctl` without `sudo`, then with `sudo`. |
+| `--linger`, `--no-linger` | On Linux, setup tries to turn on linger by default. Use `--no-linger` to keep the current state. |
 | `--no-path-edit` | Do not change your shell profile. Print the PATH line. |
 | `--dashboard`, `--no-dashboard` | Run the dashboard as a service, or not. An existing config keeps its own `web.service`. `--dashboard` turns it on. |
 | `--skip STEP` | Skip a part: `node`, `home`, `services`, `agent`, `connect` or `dashboard`. Repeat it, or use commas. The old numbers 1 to 6 still work but are deprecated. |

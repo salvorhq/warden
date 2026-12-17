@@ -947,7 +947,7 @@ describe("memory service: status, node path and log rotation", () => {
     expect(calls).toEqual(["launchctl print gui/501/dev.warden.memory", "launchctl print gui/501/dev.warden.memory"]);
   });
 
-  it("warden service status lists the memory job", async () => {
+  it.runIf(process.platform === "darwin")("warden service status lists the memory job", async () => {
     const out: string[] = [];
     const io = { out: (s: string) => out.push(s), err: () => {} };
     await runCli(["service", "status"], io);

@@ -11,7 +11,7 @@ vi.mock("node:child_process", async (actual) => {
 });
 vi.mock("node:os", async (actual) => {
   const mod = await actual<typeof import("node:os")>();
-  return { ...mod, homedir: () => fake.home ?? mod.homedir() };
+  return { ...mod, homedir: () => fake.home ?? mod.homedir(), platform: () => fake.home ? "darwin" : mod.platform() };
 });
 
 import { initHome, runCli } from "../src/cli.js";

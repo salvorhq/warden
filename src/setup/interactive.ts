@@ -349,7 +349,6 @@ async function setupFlow(opts: InteractiveOptions, answers: Answers, out: (line:
   const config = configOrNull(opts.home);
   const hasKey = envHasKey(opts.home);
   const serverLabel = paths.serviceLabel("server");
-  const statusCommand = os.kind === "linux" ? `systemctl --user status ${serverLabel}` : "warden service status";
   let webRunning = false;
   let servicesInstalled = false;
 
@@ -533,7 +532,7 @@ async function setupFlow(opts: InteractiveOptions, answers: Answers, out: (line:
   if (!envHasKey(opts.home)) steps.push("Add your OpenRouter key with: warden setup");
   steps.push("Check that all is well: warden doctor");
   if (!opts.skip.has("connect") && opts.connect === undefined) steps.push(`Connect a source when you want: warden setup --connect NAME (${sourceIds.join(", ")})`);
-  if (servicesInstalled) steps.push(`Check the service: ${statusCommand}`);
+  if (servicesInstalled) steps.push("Check the service: warden service status");
   steps.forEach((s, i) => out(`  ${i + 1}. ${s}`));
   return failed ? 1 : 0;
 }

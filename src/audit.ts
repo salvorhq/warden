@@ -53,6 +53,8 @@ export interface AuditEntry {
   args?: AuditArgs;
   /** a rule change from the web app. `before` is absent for a new rule. */
   rule?: { action: "create" | "update" | "delete"; id: number; before?: RuleSnapshot; after?: RuleSnapshot };
+  // The memory, forget, memory_note, memory_recall and memory_dedup fields belong to historical GAIA entries.
+  // Warden no longer writes them. They stay so that old entries still display and the hash chain still verifies.
   /** one memory capture. Never the content, never a redacted secret. */
   memory?: MemoryCapture;
   /** one "warden memory forget" run. Never the content, never the match text, not even its hash. */

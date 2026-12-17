@@ -20,7 +20,6 @@ import { funnel } from "./cli/funnel.js";
 import { google } from "./cli/google.js";
 import { granola } from "./cli/granola.js";
 import { USAGE } from "./cli/help.js";
-import { memory } from "./cli/memory.js";
 import { notion } from "./cli/notion.js";
 import { rule } from "./cli/rule.js";
 import { service } from "./cli/service.js";
@@ -39,7 +38,7 @@ export { initHome } from "./setup/init.js";
 
 /** Every noun and its command. doctor takes an optional source instead of an action. */
 const NOUNS: Readonly<Record<string, Command>> = {
-  agent, approval, audit, chat, data, doctor, email, feedback, funnel, google, granola, label, memory, notion, rule, service, token,
+  agent, approval, audit, chat, data, doctor, email, feedback, funnel, google, granola, label, notion, rule, service, token,
   trust, vault, web, whatsapp,
 };
 

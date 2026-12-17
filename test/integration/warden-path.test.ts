@@ -193,7 +193,8 @@ describe("Warden server and proxy: /warden and /mcp", () => {
     expect(http.urls[0]).toMatch(/\/mcp$/);
     const viaMcp = await tools(`${direct}/mcp`, agent.token);
     expect(viaMcp.name).toBe("warden");
-    expect(viaMcp.names).toContain("memory_recall");
+    expect(viaMcp.names).toContain("ask");
+    expect(viaMcp.names).not.toContain("memory_recall");
     expect(await tools(`${direct}/warden`, agent.token)).toEqual(viaMcp);
     const public_ = `http://127.0.0.1:${proxy.port}`;
     expect(await tools(`${public_}/warden`, agent.token, { Origin: TUNNEL })).toEqual(viaMcp);

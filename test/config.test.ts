@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { homedir } from "node:os";
-import { parseConfig, readerPath, whatsappDbPath, whatsappSocketPath } from "../src/config.js";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { join } from "node:path";
+import { loadConfig, parseConfig, readerPath, whatsappDbPath, whatsappSocketPath } from "../src/config.js";
 
 const minimal = `
 bind: ["127.0.0.1", "100.64.0.1"]
@@ -90,6 +92,43 @@ describe("attachments.text config", () => {
     for (const body of ["timeout_ms: 60001", "timeout_ms: 999", "max_memory_mb: 1025", "max_memory_mb: 63", "max_chars: 2000001", "max_chars: 999",
       "timeout_ms: 1500.5", "max_memory_mb: '256'", "max_queue: 65", "max_queue: -1", "max_queue: 1.5", "sandbox: 'no'", "sandbox: 0", "unknown: 1"]) {
       expect(() => text(body), body).toThrow(/attachments\.text/);
+    }
+  });
+});
+
+describe("the removed GAIA memory block", () => {
+  // a config.yaml from a Warden with GAIA. The memory: block must still load, and Warden ignores it.
+  const old = `${minimal}memory:
+  enabled: true
+  codex_sessions: true
+  session_settle_minutes: 15
+  recall:
+    default: deny
+    agents:
+      codex: { allow: true, projects: ["demo"], sources: ["claude-code"] }
+    max_chars_per_item: 5000
+  dedup: { enabled: true, max_pairs: 10, max_claim_chars: 200 }
+`;
+
+  it("accepts an old memory: block and ignores it", () => {
+    const c = parseConfig(old);
+    expect(c.memory).toBeUndefined();
+    expect(c).toEqual(parseConfig(minimal));
+    for (const body of ["memory: {}\n", "memory:\n", "memory: { enabled: false }\n", "memory: { some_future_key: 1 }\n", "memory: true\n", "memory: null\n"]) {
+      expect(parseConfig(minimal + body), body).toEqual(parseConfig(minimal));
+    }
+  });
+
+  it("loads an old config.yaml file with a memory: block, and stays strict for other keys", () => {
+    const dir = mkdtempSync(join(tmpdir(), "warden-config-memory-"));
+    try {
+      const file = join(dir, "config.yaml");
+      writeFileSync(file, old, { mode: 0o600 });
+      expect(loadConfig(file).memory).toBeUndefined();
+      expect(loadConfig(file)).toEqual(parseConfig(minimal));
+      expect(() => parseConfig(`${old}gaia: { enabled: true }\n`)).toThrow();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

@@ -148,7 +148,7 @@ describe("form experiments", () => {
 
   it("does not advertise expired experiments", async () => {
     const { client } = await fixture({ until: new Date(Date.now() - 1000).toISOString() });
-    expect((await client.listTools()).tools.map(t => t.name)).toEqual(["ask", "request_data", "check_request", "search_messages", "get_messages", "get_attachment", "message_digest", "gcal_list_calendars", "gcal_list_events", "gcal_get_event", "memory_recall", "submit_feedback"]);
+    expect((await client.listTools()).tools.map(t => t.name)).toEqual(["ask", "request_data", "check_request", "search_messages", "get_messages", "get_attachment", "message_digest", "gcal_list_calendars", "gcal_list_events", "gcal_get_event", "submit_feedback"]);
   });
 
   it("rejects overlapping experiments and releases the slot after a timeout", async () => {

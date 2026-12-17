@@ -1,5 +1,5 @@
 /* Salvor owner dashboard. Fonts, colours and components follow the Salvor landing page.
-   Warden pages use the gold hue. GAIA pages use the platinum hue. Each hue is one set of variables. */
+   Warden pages use the gold hue. The hue is one set of variables. */
 
 @font-face { font-family: 'Unica One'; font-style: normal; font-weight: 400; font-display: swap; src: url('/static/unica-one-latin.woff2') format('woff2'); }
 @font-face { font-family: 'Chakra Petch'; font-style: normal; font-weight: 400; font-display: swap; src: url('/static/chakra-petch-latin.woff2') format('woff2'); }
@@ -42,25 +42,7 @@
   --line: color-mix(in srgb, var(--accent) 15%, transparent);
   --line-strong: color-mix(in srgb, var(--accent) 24%, transparent);
 }
-/* GAIA platinum: the cool partner to the Warden gold. */
-.vault {
-  --accent: #a9b6c1;
-  --hover: #e0e6ea;
-  --text: #b3b8ba;
-  --strong: #d0d6da;
-  --muted: #9ea4a7;
-  --faint: #8a9195;
-  --heading: #c4ccd2;
-  --button-text: #d0d7dc;
-  --quiet-text: #b9c1c6;
-  --code: #c2cad0;
-  --label: #8f979c;
-  --placeholder: #6f777c;
-  --edge: #d6dee5;
-  --line: color-mix(in srgb, var(--accent) 15%, transparent);
-  --line-strong: color-mix(in srgb, var(--accent) 24%, transparent);
-}
-.warden, .vault { color: var(--text); }
+.warden { color: var(--text); }
 
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
@@ -92,7 +74,7 @@ a:hover { color: var(--hover); }
 code, .mono { font-family: var(--mono); font-size: .8125rem; overflow-wrap: anywhere; }
 p code, .hint code { color: var(--code); }
 /* A clear space before inline code: the mono face sets a narrow gap after body text. */
-.hint code, .source-text .meta code { padding-left: .35em; }
+.hint code { padding-left: .35em; }
 
 /* The Salvor mark: Asimovian in brushed gold, with SECURITY between two fine lines. */
 .salvor-mark { display: inline-flex; flex-direction: column; align-items: center; gap: .35rem; }
@@ -135,7 +117,7 @@ p code, .hint code { color: var(--code); }
 .salvor-mark.large .salvor-sub::before, .salvor-mark.large .salvor-sub::after { width: 1.75rem; }
 
 /* Chrome: a sidebar on the left on signed-in pages. The Salvor mark leads back to the overview.
-   Overview, then the Warden group and GAIA group, then a quiet Log out. Phones get a top bar with a Menu. */
+   Overview, then the Warden group, then a quiet Log out. Phones get a top bar with a Menu. */
 body.signed-in { display: grid; grid-template-columns: 232px minmax(0, 1fr); }
 .side {
   position: sticky;
@@ -514,27 +496,9 @@ footer { display: flex; justify-content: center; padding: 1.5rem; position: rela
 .status-sub .status-account { font-size: .8125rem; overflow-wrap: anywhere; }
 .alert { color: var(--error); }
 
-/* GAIA: source health with the tool marks, the items and one item. */
-.sources-health { list-style: none; margin: 0; padding: 0; }
-.source-row { display: grid; grid-template-columns: 2.25rem minmax(0, 1fr); gap: 1.25rem; padding: .9rem 0; }
-.source-row + .source-row { border-top: 1px solid color-mix(in srgb, var(--accent) 7%, transparent); }
-.source-row .tile { margin-top: .1rem; }
-.source-text p { margin: 0; }
-.source-head { display: flex; flex-wrap: wrap; align-items: center; gap: .25rem 1.25rem; margin-bottom: .2rem !important; }
-.source-name { color: var(--strong); font-size: 1.0625rem; }
-.source-text .meta { color: var(--faint); font-size: .8125rem; overflow-wrap: anywhere; }
-.source-text .meta.alert { color: var(--error); }
-.tool { display: inline-flex; align-items: center; gap: .4rem; color: var(--text); white-space: nowrap; }
-.tool img { width: 16px; height: 16px; opacity: .85; }
 .entry .meta.sub { grid-column: 2 / -1; justify-self: start; display: flex; flex-wrap: wrap; gap: .1rem 1rem; white-space: normal; font-size: .8125rem; color: var(--faint); }
-.entry .meta.sub .flag { color: var(--ask); }
 .meta-line { flex-wrap: wrap; gap: .25rem 1rem; }
-.versions .entry > div { display: grid; gap: .15rem; padding: .75rem 0; }
-.versions .entry .meta { grid-column: 1; justify-self: start; white-space: normal; flex-wrap: wrap; }
 .card h3 { font-size: .9375rem; font-weight: 400; color: var(--strong); margin: 1.25rem 0 .5rem; }
-.cli .facts { grid-template-columns: minmax(8rem, 11rem) 1fr; }
-.cli code { color: var(--code); }
-.memory-text { white-space: pre-wrap; overflow-wrap: anywhere; font-family: var(--mono); font-size: .85rem; line-height: 1.65; color: var(--strong); max-height: 32rem; overflow: auto; margin: 0; padding: 1rem 1.1rem; border-radius: 6px; background: #080b0f99; border: 1px solid color-mix(in srgb, var(--accent) 10%, transparent); }
 
 /* Phones: full-width forms, stacked feed and rule rows. */
 @media (max-width: 720px) {
@@ -599,8 +563,6 @@ footer { display: flex; justify-content: center; padding: 1.5rem; position: rela
   .stat a { padding: .75rem .85rem; }
   .stat strong { font-size: 1.5rem; }
   .panel { padding: 1.1rem 1rem; }
-  .source-row { grid-template-columns: 2.25rem minmax(0, 1fr); gap: .9rem; }
-  .cli .facts { grid-template-columns: 1fr; }
   .login-wrap { gap: 1.75rem; padding-top: 1.5rem; }
 }
 

@@ -33,7 +33,6 @@ export const paths = {
   funnelFile: (home?: string): string => at(home).funnel.config,
   funnelToken: (home?: string): string => at(home).funnel.token,
   funnelUpstreamToken: (home?: string): string => at(home).funnel.upstreamToken,
-  memoryKey: (home?: string): string => at(home).memory.hmacKey,
   agentToken: (id: string): string => at().tokenFile(id),
   /** <home>/<agent>-token: where an old install kept a token. Read only. */
   legacyToken: (id: string): string => at().legacyTokenFile(id),

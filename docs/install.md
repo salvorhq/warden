@@ -306,7 +306,7 @@ Remove everything: also delete the data folder. Do this only when you no longer 
 rm -rf ~/.config/warden
 ```
 
-If you used Funnel, the memory watcher or `--client-rules`, see "Uninstall" in the [reference](reference.md#uninstall) for the other services and files.
+If you used Funnel or `--client-rules`, see "Uninstall" in the [reference](reference.md#uninstall) for the other services and files.
 
 ## Troubleshooting
 

@@ -219,10 +219,10 @@ describe("macOS services", () => {
     expect(out.join("\n")).not.toContain("info");
   });
 
-  it("keeps launchd status and the memory row", async () => {
+  it("keeps launchd status with no memory row", async () => {
     expect(await cli("service", "status")).toBe(0);
     expect(calls()).toEqual([["launchctl", "print", target]]);
-    expect(out).toEqual(["astra3..server: running (pid 42)", "dev.warden.memory: not installed"]);
+    expect(out).toEqual(["astra3..server: running (pid 42)"]);
   });
 
   it("keeps start, restart and stop for a loaded service", async () => {

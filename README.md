@@ -80,10 +80,6 @@ To upgrade on macOS or Linux, run `git pull`. Then run `./install.sh`. Run `ward
 
 A hosted version is coming soon. See [docs/hosted.md](docs/hosted.md).
 
-## Not in this release
-
-GAIA, the shared memory for AI coding tools, is not part of the first public release. The code is in the tree but it is off by default. See "Memory watcher (GAIA)" in the [reference](docs/reference.md).
-
 ## Development
 
 ```sh

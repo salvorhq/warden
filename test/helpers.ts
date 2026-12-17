@@ -1,5 +1,3 @@
-import { appendFileSync, readFileSync } from "node:fs";
-import { join } from "node:path";
 import type Database from "better-sqlite3";
 import { afterEach } from "vitest";
 import { AgentStore } from "../src/agents.js";
@@ -51,16 +49,7 @@ export function seededVault(db: Database.Database): VaultSource {
 }
 
 export function testConfig(extra = ""): Config {
-  // GAIA memory is off by default. Most tests cover it, so the test config turns it on. test/memory-off.test.ts covers the default.
-  const config = parseConfig(`bind: ["127.0.0.1"]\nsubject: { name: "Alex", aliases: ["Alexander Example"] }\n${extra}`);
-  config.memory.enabled = true;
-  return config;
-}
-
-/** turns GAIA memory on in the config.yaml that initHome (warden setup) wrote in the temp WARDEN_HOME. */
-export function enableMemoryInConfig(): void {
-  const path = join(process.env.WARDEN_HOME!, "config.yaml");
-  if (!/^memory:/m.test(readFileSync(path, "utf8"))) appendFileSync(path, "\nmemory:\n  enabled: true\n");
+  return parseConfig(`bind: ["127.0.0.1"]\nsubject: { name: "Alex", aliases: ["Alexander Example"] }\n${extra}`);
 }
 
 /**

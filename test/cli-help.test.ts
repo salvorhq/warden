@@ -29,20 +29,6 @@ const NEW_SYNTAX = `
   google setup [--host <dns-name>] [--write-config]
   granola check [--accept] | connect [--paste] | disconnect
   notion check [--accept] | connect [--paste] | disconnect
-  memory correct <id> --note <text> [--version <n>]
-  memory dedup <dismiss|confirm|reopen> <id>
-  memory dedup list [--status <s>] [--json]
-  memory dedup propose [--dry-run]
-  memory export [--project <p>] [--source <s>] [--include-history] [--include-deleted] [--include-forgotten] [--out <file>]
-  memory forget (--id <n>... | --path <p> | --match <text> | --regex <re>) [--ignore-case] [--delete] [--dry-run] [--vacuum] --reason <text>
-  memory history <id> [--diff] [--json]
-  memory install [--print] | uninstall
-  memory list [--project <p>] [--source <s>] [--query <words>] [--include-history] [--include-deleted] [--include-forgotten] [--json]
-  memory resume --path <p> --reason <text>
-  memory scan
-  memory show <id> [--json]
-  memory status [--recent <n>]
-  memory watch [--debounce-ms 1000] [--rescan-minutes 10]
   rule list
   service reboot <arm|verify|status>
   service restart [--no-reader]
@@ -138,7 +124,7 @@ describe("usage text", () => {
   });
 
   it("puts every command under a noun, except setup, doctor, help and --version", async () => {
-    const nouns = new Set(["agent", "approval", "audit", "chat", "label", "data", "email", "feedback", "funnel", "google", "granola", "memory",
+    const nouns = new Set(["agent", "approval", "audit", "chat", "label", "data", "email", "feedback", "funnel", "google", "granola",
       "notion", "rule", "service", "token", "trust", "vault", "web", "whatsapp"]);
     for (const line of NEW_SYNTAX.trim().split("\n")) {
       const [first, second] = line.trim().split(" ");

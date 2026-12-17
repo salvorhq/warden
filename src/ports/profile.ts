@@ -19,8 +19,6 @@ export interface Capabilities {
   formExperiments: boolean;
   /** The WhatsApp reader on the owner's Mac. */
   whatsapp: boolean;
-  /** GAIA memory recall. */
-  memory: boolean;
   /** submit_feedback. */
   feedback: boolean;
   /** Text may name a local command, such as "warden approval show". */
@@ -29,7 +27,7 @@ export interface Capabilities {
 
 export function capabilitiesOf(profile: RuntimeProfile): Capabilities {
   const on = !profile.hosted;
-  return { chatApproval: on, formExperiments: on, whatsapp: on, memory: on, feedback: on, localCommands: on };
+  return { chatApproval: on, formExperiments: on, whatsapp: on, feedback: on, localCommands: on };
 }
 
 /** A part that only the hosted service has. A self-hosted Warden refuses it with this error. */

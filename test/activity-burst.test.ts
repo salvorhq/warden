@@ -17,6 +17,7 @@ const transcript = (msAgo: number, over: Partial<AuditEntry> = {}): AuditEntry =
 });
 const blocked = (msAgo: number, over: Partial<AuditEntry> = {}) =>
   transcript(msAgo, { items: [{ resource: "granola:meeting:fictional-1", rule: "deny granola", decision: "deny", outcome: "denied" }], status: "rejected", ...over });
+// a historical GAIA capture entry. Warden no longer writes it, but old audit logs hold it and must still read well.
 const capture = (msAgo: number, tool: "claude-code" | "codex" = "claude-code"): AuditEntry => ({
   ts: at(msAgo), agent: "warden-memory", tool: "memory_capture", question: null, purpose: null, task_id: null, jev: null, items: [],
   approval_path: "none", weak: false, status: "ok", request_id: null, source: "memory",

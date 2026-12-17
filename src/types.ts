@@ -23,12 +23,12 @@ export type ToolName = keyof ConnectorToolNames
   /** Google Drive tools. */
   | "gdrive_search" | "gdrive_list_folder" | "gdrive_get_file" | "gdrive_read_file"
   | "gdrive_create_file" | "gdrive_update_file" | "gdrive_upload_file" | "gdrive_move_file"
-  /** the memory watcher copied a Claude Code or Codex memory file. No agent call. */
-  | "memory_capture" | "memory_forget"
-  /** an owner correction note. a duplicate proposal run. No agent call. */
-  | "memory_correct" | "memory_dedup"
-  /** an agent recalled captured memory through the MCP server. */
-  | "memory_recall"
+  /**
+   * Historical GAIA audit entries only. Warden no longer writes them, but old audit logs hold them, and the
+   * Activity page and the hash chain check must still read them. memory_capture, memory_forget, memory_correct and
+   * memory_dedup had no agent call. memory_recall was an agent call to the removed memory_recall MCP tool.
+   */
+  | "memory_capture" | "memory_forget" | "memory_correct" | "memory_dedup" | "memory_recall"
   /** Warden accepted a tool change on a trusted upstream. No agent call. */
   | "tool_change"
   /** the owner granted or revoked trust for an upstream. No agent call. */

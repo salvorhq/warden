@@ -62,7 +62,7 @@ it("preserves MCP sessions and serves source-priority instructions over the prox
   await client.connect(transport);
   expect(client.getServerVersion()?.name).toBe("warden");
   expect(client.getInstructions()).toContain("Use Warden first");
-  expect((await client.listTools()).tools.map(tool => tool.name).sort()).toEqual(["ask", "check_request", "gcal_get_event", "gcal_list_calendars", "gcal_list_events", "get_attachment", "get_messages", "memory_recall", "message_digest", "request_data", "search_messages", "submit_feedback"]);
+  expect((await client.listTools()).tools.map(tool => tool.name).sort()).toEqual(["ask", "check_request", "gcal_get_event", "gcal_list_calendars", "gcal_list_events", "get_attachment", "get_messages", "message_digest", "request_data", "search_messages", "submit_feedback"]);
   const reply = await client.callTool({ name: "request_data", arguments: { resource: "vault://absent", purpose: "Test the proxy" } });
   expect(reply.structuredContent).toMatchObject({ status: "not_available" });
   expect(app.audit.tail(1)[0]!.entry.agent).toBe("funnel");
@@ -155,12 +155,12 @@ it("rotates one public token without affecting another client or shared access",
   expect((await fetch(url, { method: "DELETE", headers: {
     Authorization: `Bearer ${next}`, "Mcp-Session-Id": one.transport.sessionId!,
   } })).status).toBe(403);
-  expect((await two.client.listTools()).tools.length).toBe(12);
+  expect((await two.client.listTools()).tools.length).toBe(11);
   await connectNative(next);
   await connectNative(token);
   app.agents.remove(first.agent.id);
   expect((await fetch(url, { headers: { Authorization: `Bearer ${next}` } })).status).toBe(401);
-  expect((await two.client.listTools()).tools.length).toBe(12);
+  expect((await two.client.listTools()).tools.length).toBe(11);
 });
 
 it("revokes a replaced shared token while native credentials remain valid", async () => {

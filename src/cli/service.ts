@@ -1,13 +1,12 @@
 /** warden service: the background services, the foreground server and the reboot check. */
 import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { homedir, platform } from "node:os";
+import { platform } from "node:os";
 import { buildApp } from "../app.js";
 import { loadConfig, loadEnv, type Config } from "../config.js";
 import { openDb } from "../db.js";
 import { isTailnetIPv4, startHttp } from "../http.js";
 import { WhatsAppSource } from "../messages/whatsapp.js";
-import { MEMORY_LABEL, memoryServiceState } from "../memory/service.js";
 import { JevResolver } from "../resolver/jev.js";
 import { paths } from "../setup/paths.js";
 import { launchdPlistPath, systemdOwnership } from "../setup/services.js";
@@ -121,8 +120,6 @@ async function launchd(cmd: ServiceAction, rest: string[], { io }: Ctx): Promise
   if ((cmd === "restart" || cmd === "start") && withReader && existsSync(launchdPlistPath(readerLabel))) {
     io.out("If macOS asks \"warden-whatsapp-reader would like to access data from other apps\", its Full Disk Access is missing or stale. Run warden doctor.");
   }
-  // the memory watcher is a separate job. Status shows it. start, stop and restart leave it alone.
-  if (cmd === "status") io.out(`${MEMORY_LABEL}: ${memoryServiceState(homedir(), process.getuid!(), (c, a) => spawnSync(c, a, { encoding: "utf8" }))}`);
   if (cmd === "status" && existsSync(paths.funnelFile())) {
     const result = spawnSync("tailscale", ["funnel", "status"], { encoding: "utf8" });
     io.out(result.stdout.trim());

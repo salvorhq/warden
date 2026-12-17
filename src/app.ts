@@ -19,7 +19,6 @@ import { DrivePolicy } from "./drive/policy.js";
 import { ExtractSlots, extractText, textLimits } from "./extract/run.js";
 import { removeStaleJobs, transcribe, TranscribeSlots } from "./extract/transcribe.js";
 import { FeedbackStore } from "./feedback.js";
-import { MemoryRecall } from "./memory/recall.js";
 import { googleClientFrom } from "./google/oauth.js";
 import { TokenStore } from "./google/tokens.js";
 import { EmailAccountStore, type EmailAccountRow } from "./messages/email/accounts.js";
@@ -86,8 +85,6 @@ export interface App {
   lifecycle: Lifecycle;
   owner: OwnerQueue;
   feedback: FeedbackStore;
-  /** memory recall for agents, through the memory_recall MCP tool only. */
-  memoryRecall: MemoryRecall;
   labels: LabelStore;
   messageSource: MessageSource;
   messagePolicy: MessagePolicy;
@@ -376,9 +373,8 @@ export function createTenantContext(ports: TenantPorts, options: AppOptions = {}
   const warden = new Warden({ vault: vaultFlow, lifecycle });
   const owner = new OwnerQueue(lifecycle);
   const feedback = new FeedbackStore(db, audit, now);
-  const memoryRecall = new MemoryRecall(db, audit, config.memory.recall, now);
   return {
-    db, vault, agents, rules, policy, audit, pending, executions, approvalTtlHours: config.approval_ttl_hours, warden, lifecycle, owner, feedback, memoryRecall, labels, messageSource, messagePolicy,
+    db, vault, agents, rules, policy, audit, pending, executions, approvalTtlHours: config.approval_ttl_hours, warden, lifecycle, owner, feedback, labels, messageSource, messagePolicy,
     messages, whatsappMessages, emailMessages, emailAccounts, emailSource, emailPolicy, emailCheckDependencies, emailEnsureReady, attachments,
     granola, granolaPolicy, granolaVault, granolaFolders: () => granolaSource.folders(), granolaEnabled: () => toolSet.available("granola"), granolaStatus, whatsappSetUp, toolSet, enabledSources,
     notion, notionPolicy, notionVault, notionStatus,

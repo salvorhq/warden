@@ -418,7 +418,7 @@ describe("the hosted flag", () => {
     for (const on of ["1", "true", "TRUE"]) expect(profileFromFlag(on)).toBe(HOSTED);
     expect(() => profileFromFlag("yes")).toThrow("WARDEN_HOSTED");
     expect(makeApp().profile).toBe(SELF_HOSTED);
-    expect(capabilitiesOf(SELF_HOSTED)).toEqual({ chatApproval: true, formExperiments: true, whatsapp: true, memory: true, feedback: true, localCommands: true });
+    expect(capabilitiesOf(SELF_HOSTED)).toEqual({ chatApproval: true, formExperiments: true, whatsapp: true, feedback: true, localCommands: true });
     expect(Object.values(capabilitiesOf(HOSTED)).every((value) => value === false)).toBe(true);
   });
 
@@ -431,7 +431,7 @@ describe("the hosted flag", () => {
     await expect(startHttp(app, testConfig(), { port: 0 })).rejects.toThrow("Hosted agent sign-in (signed assertion and MCP OAuth) is not available in self-hosted Warden.");
   });
 
-  it("with a sign-in adapter from outside, the hosted profile hides the weak approval tool, the form tests, memory and feedback", async () => {
+  it("with a sign-in adapter from outside, the hosted profile hides the weak approval tool, the form tests and feedback", async () => {
     const tools = async (profile: typeof HOSTED) => {
       const app = makeApp({}, undefined, { ports: { profile } });
       const { token } = app.agents.add("codex", { chatApproval: true });
@@ -440,7 +440,7 @@ describe("the hosted flag", () => {
     };
     const local = await tools(SELF_HOSTED);
     const hosted = await tools(HOSTED);
-    const removed = ["test_approval_form", "list_form_experiments", "test_form_experiment", "test_form_unannotated", "approve_request", "memory_recall", "submit_feedback"];
+    const removed = ["test_approval_form", "list_form_experiments", "test_form_experiment", "test_form_unannotated", "approve_request", "submit_feedback"];
     for (const name of removed) expect(local).toContain(name);
     expect(hosted).toEqual(local.filter((name) => !removed.includes(name)));
   });

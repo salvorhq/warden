@@ -163,7 +163,7 @@ describe("waiting count and tags", () => {
   }
   const overview = (audit: Array<{ seq: number; entry: AuditEntry }>, wait?: ReturnType<typeof waitLookup>) => overviewPage({
     connectors: (["gmail", "google-calendar", "google-drive", "notion", "granola", "whatsapp"] as const).map((id) => ({ id, state: "off" as const })),
-    attention: { google: [], other: 0 }, audit, wait, rules: 0, agents: 1, memory: { health: [], items: 0, capped: false },
+    attention: { google: [], other: 0 }, audit, wait, rules: 0, agents: 1,
   }, now).html;
 
   it("counts a still-open request older than 7 days, and never an expired one", () => {
@@ -220,7 +220,7 @@ describe("inner tags in a decided request", () => {
   const store = { waitState: () => undefined };
   const rows = (entries: AuditEntry[]) => entries.map((entry, n) => ({ seq: n + 1, entry }));
   const overview = (audit: Array<{ seq: number; entry: AuditEntry }>, wait: ReturnType<typeof waitLookup>) => overviewPage({
-    connectors: [], attention: { google: [], other: 0 }, audit, wait, rules: 0, agents: 1, memory: { health: [], items: 0, capped: false },
+    connectors: [], attention: { google: [], other: 0 }, audit, wait, rules: 0, agents: 1,
   }, now).html;
 
   it("an approved request: the early pending entries are not tagged Waiting for you", () => {

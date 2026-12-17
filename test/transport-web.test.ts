@@ -102,8 +102,6 @@ const TABLE: Array<[name: string, method: string, path: string, access: string]>
   ["approvals.show", "GET", "/approvals/:request", "owner"],
   ["approvals.decide", "POST", "/approvals/:request", "owner"],
   ["approvals.withdraw", "POST", "/approvals/:request/withdraw", "owner"],
-  ["memory", "GET", "/memory", "owner"],
-  ["memory.item", "GET", "/memory/:id", "owner"],
   ["api.rules", "GET", "/api/rules", "owner"],
   ["api.audit", "GET", "/api/audit", "owner"],
   ["rules", "GET", "/rules", "owner"],
@@ -241,8 +239,6 @@ describe("the route table", () => {
         expect((await post("/approvals/req_AAAAAAAAAAAA", { decision: "allow_always" })).status).toBe(400);
       },
       "approvals.withdraw": async () => { expect((await post("/approvals/req_AAAAAAAAAAAA/withdraw")).status).toBe(404); },
-      "memory": async () => { expect((await get("/memory")).status).toBe(200); },
-      "memory.item": async () => { expect((await get("/memory/1")).status).toBe(404); },
       "drive.access.folder": async () => { expect((await post("/drive/access/folder", { agent: "*", folder: "" })).status).toBe(400); },
       "drive.access.full": async () => { expect((await post("/drive/access/full", { agent: "*" })).headers.location).toBe("/rules?ok=drive-full"); },
       "rules.delete": async () => {

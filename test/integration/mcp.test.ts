@@ -157,7 +157,7 @@ describe("native forms over MCP", () => {
 });
 
 describe("transport and auth", () => {
-  it.each(["check_request", "search_messages", "get_messages", "memory_recall", "message_digest"].flatMap(firstTool =>
+  it.each(["check_request", "search_messages", "get_messages", "message_digest"].flatMap(firstTool =>
     [true, false].map(getSupported => ({ firstTool, getSupported })),
   ))("refreshes the native catalog on $firstTool (GET supported: $getSupported)", async ({ firstTool, getSupported }) => {
     const changed = vi.fn();
@@ -180,7 +180,7 @@ describe("transport and auth", () => {
     const [error, tools] = changed.mock.calls[0]!;
     expect(error).toBeNull();
     const names = tools.map((tool: { name: string }) => tool.name);
-    expect(names).toEqual(["ask", "request_data", "check_request", "search_messages", "get_messages", "get_attachment", "message_digest", "gcal_list_calendars", "gcal_list_events", "gcal_get_event", "approve_request", "memory_recall", "submit_feedback"]);
+    expect(names).toEqual(["ask", "request_data", "check_request", "search_messages", "get_messages", "get_attachment", "message_digest", "gcal_list_calendars", "gcal_list_events", "gcal_get_event", "approve_request", "submit_feedback"]);
     // The refresh cannot add permissions, and listing again must not cause a loop.
     expect((await client.listTools()).tools.map((tool) => tool.name)).toEqual(names);
     await ask(client, { request_id: "req_missing" }, "check_request");
@@ -199,8 +199,8 @@ describe("transport and auth", () => {
 
   it("lists approve_request only for chat agents", async () => {
     const names = async (agent: string) => (await (await connect(agent)).listTools()).tools.map((t) => t.name).sort();
-    expect(await names("codex")).toEqual(["approve_request", "ask", "check_request", "gcal_get_event", "gcal_list_calendars", "gcal_list_events", "get_attachment", "get_messages", "memory_recall", "message_digest", "request_data", "search_messages", "submit_feedback"]);
-    expect(await names("plain")).toEqual(["ask", "check_request", "gcal_get_event", "gcal_list_calendars", "gcal_list_events", "get_attachment", "get_messages", "memory_recall", "message_digest", "request_data", "search_messages", "submit_feedback"]);
+    expect(await names("codex")).toEqual(["approve_request", "ask", "check_request", "gcal_get_event", "gcal_list_calendars", "gcal_list_events", "get_attachment", "get_messages", "message_digest", "request_data", "search_messages", "submit_feedback"]);
+    expect(await names("plain")).toEqual(["ask", "check_request", "gcal_get_event", "gcal_list_calendars", "gcal_list_events", "get_attachment", "get_messages", "message_digest", "request_data", "search_messages", "submit_feedback"]);
   });
 });
 

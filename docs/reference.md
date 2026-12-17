@@ -52,10 +52,10 @@ Setup writes the path of the current Node.js binary into the command and the lau
 
 ### Move from an older install
 
-`warden data migrate` copies the data of an older install into the current `WARDEN_HOME`: the config, connections and their credentials, agent tokens, rules, pending approvals, the audit log (with its hash chain), memory, the WhatsApp reader and its identity.
+`warden data migrate` copies the data of an older install into the current `WARDEN_HOME`: the config, connections and their credentials, agent tokens, rules, pending approvals, the audit log (with its hash chain), the WhatsApp reader and its identity.
 Agents keep their tokens, and the web app keeps its token and sessions.
 
-1. Stop the old services: `warden service stop` and, if you run them, the web app and the memory watcher.
+1. Stop the old services: `warden service stop` and, if you run it, the web app. If the old install has the memory watcher, remove it. See [Removed: GAIA memory](#removed-gaia-memory).
 2. Move the old folder aside, for example `mv ~/.config/warden ~/.config/warden-old`, or keep it where it is and use a new `WARDEN_HOME`.
 3. In the new checkout, run `npm ci && npm run build`, then `node dist/cli.js data migrate --from ~/.config/warden-old`.
 4. Run `npm run setup`. It finds the copied config and tokens and installs the services.
@@ -64,7 +64,7 @@ Migrate drops an old `email.callback_url` on port 8443 and prints it. Run `warde
 Migrate reads the old folder and never changes it. It copies the database with the SQLite backup API and checks the audit chain afterwards.
 Files that a fresh install already made in the target move to `pre-migrate-<time>/` inside it, so nothing is lost.
 It does not copy logs, sockets or temporary files. An absolute path into the old folder in `config.yaml`, `funnel.json` or `whatsapp-reader.json` is rewritten to the new folder.
-Re-run `warden memory install` and `warden service reboot arm` afterwards if you use them.
+Re-run `warden service reboot arm` afterwards if you use it.
 
 ### Run a second install
 
@@ -100,6 +100,8 @@ for label in server web proxy funnel whatsapp memory reboot-check; do
 done
 rm -f "$HOME/.local/bin/warden"
 ```
+
+The `memory` label is the memory watcher of an older install. See [Removed: GAIA memory](#removed-gaia-memory).
 
 Stop `warden web serve` if it runs (Ctrl-C).
 If you used `--funnel-port`, remove the Funnel entry with `tailscale funnel --https=<port> off`.
@@ -707,16 +709,6 @@ Run `warden help` to see the same list. The groups and the commands in each grou
 | `granola connect [--paste]` | Sign in to Granola in the browser. Warden stores the tokens encrypted. `--paste` signs in from another computer. |
 | `granola disconnect` | Delete the stored Granola credentials. |
 
-**Memory**
-
-| Command | Result |
-|---|---|
-| `memory forget ... --reason <text>` | Redact or delete captured memory that holds a secret. See [Forget a secret](#forget-a-secret). |
-| `memory install [--print]` / `uninstall` | Load or remove the `dev.warden.memory` launchd service. |
-| `memory status [--recent n]` | Show memory counts, the service state and recent versions without content. |
-| `memory watch` / `scan` | Copy Claude Code and Codex memory into Warden. See [Memory watcher](#memory-watcher-gaia). |
-
-
 **Notion**
 
 | Command | Result |
@@ -875,7 +867,7 @@ WhatsApp tests build the Rust reader with Cargo and use it over a private Unix s
 The tests isolate the home directory. They never open the real WhatsApp database.
 Run `cargo test --locked --manifest-path reader/Cargo.toml` for the Rust checks.
 The HTTP tests bind only `127.0.0.1`.
-No test and no development copy may open the live home `~/.config/warden/`. `openDb` and the memory key loader refuse it under a test run, from code in `~/dev/wt/` or `/tmp/`, and from code in any linked git worktree (a `.git` file). Use a temp `WARDEN_HOME`. Set `WARDEN_ALLOW_LIVE_DB=1` only if you really mean the live data.
+No test and no development copy may open the live home `~/.config/warden/`. `openDb` refuses it under a test run, from code in `~/dev/wt/` or `/tmp/`, and from code in any linked git worktree (a `.git` file). Use a temp `WARDEN_HOME`. Set `WARDEN_ALLOW_LIVE_DB=1` only if you really mean the live data.
 
 ### CI
 
@@ -1249,64 +1241,23 @@ A repeat of the same new file finds the first file. Warden never makes it twice.
 After a time-out, Warden does not retry the change. See "Changes to Drive, Calendar and Notion".
 The audit stores hashes and sizes, not file names or content.
 
-## Memory watcher (GAIA)
+## Removed: GAIA memory
 
-GAIA memory is not part of the first public release. It is off by default. The capture commands and the `memory_recall` tool work only when `config.yaml` sets `memory.enabled: true`. Treat it as experimental and unsupported.
+Older versions had GAIA, a memory watcher for AI coding tools, with the `warden memory` commands, the `memory_recall` MCP tool and the Memory dashboard pages. This version removes it. Warden is the MCP gateway, the approvals, the audit log and the connectors only.
 
-Warden keeps a copy of the memory that Claude Code and Codex write about you. This copy is GAIA.
+An install from an older version keeps its data:
 
-### What it watches
+- `config.yaml` can keep a `memory:` block. Warden accepts it and ignores it.
+- `warden.db` keeps the memory tables and their rows. Warden does not read them, and it does not delete them.
+- `~/.config/warden/memory-hmac.key` and `~/.config/warden/memory-machine-id` stay. Warden does not read them.
+- Old audit entries of GAIA stay in the audit log. The Activity page shows them, and the hash chain check covers them.
 
-Only these paths in your home folder:
+If you installed the memory watcher service, remove it:
 
-- `~/.claude/CLAUDE.md` and `~/.claude/rules/` (your rules, `kind = rules`)
-- `~/.claude/projects/*/memory/` (Claude Code auto memory, `kind = notes`)
-- `~/.claude/agent-memory/<agent>/` (user-scope subagent memory)
-- the `autoMemoryDirectory` folder from `~/.claude/settings.json`, when it is in your home folder, outside a protected folder and outside a git repo. Warden reads this setting only from the user settings file, never from project, local or policy settings.
-- `~/.codex/AGENTS.md` and `~/.codex/memories/`
-
-It reads only `.md`, `.txt`, `.json` and `.jsonl` files up to 1 MiB. It never reads transcripts, settings or credentials. A symlink that leaves these paths is refused.
-
-### Run it
-
-1. Build: `npm run build`.
-2. Try one scan: `warden memory scan`, then `warden memory status`.
-3. Install the service: `warden memory install`. Use `--print` to see the plist first.
-4. Remove the service: `warden memory uninstall`. The captured memory stays in `warden.db`.
-
-The service is `dev.warden.memory`. Its log is `~/.config/warden/logs/dev.warden.memory.log`. The watcher rotates the log at 10 MB and keeps 3 old files.
-`warden service status` shows the service state. `warden service start`, `stop` and `restart` do not touch it.
-If you update node, `warden memory status` shows a warning. Run `warden memory install` again.
-
-### Privacy
-
-- The watcher only reads. It never changes a memory file or a Claude Code or Codex setting.
-- Warden redacts API keys (also SendGrid keys, Telegram bot tokens and a token in a sentence such as "the API token for Kit is ..."), tokens, hex tokens after an auth word, bare hex runs of 40 or more characters (write "commit <sha>" to keep a SHA), `user/password` pairs after "credentials", "creds" or "login", private keys, passwords, PINs, `Authorization` and `Cookie` headers, URLs with credentials and long random values on `NAME=value` lines before it stores the text. On an assignment line, Warden redacts when in doubt. The log keeps the type and the count, never the secret. The spec lists the patterns and the trade-offs.
-- Every version is kept. A deleted file gets a tombstone, and its history stays.
-- Each capture writes an entry in the audit log, without content and without size. Rows and audit entries hold an HMAC of the content, not a plain hash. The key is `~/.config/warden/memory-hmac.key` (mode 0600). The first capture creates it.
-- Warden keeps the key out of Time Machine. It runs `tmutil addexclusion` on the key when it creates it, in `warden memory install` and in `npm run setup`. If you made the key before this fix, run this once:
-  `tmutil addexclusion ~/.config/warden/memory-hmac.key`
-  Check it with `tmutil isexcluded ~/.config/warden/memory-hmac.key`. The answer must start with `[Excluded]`.
-- Agents read this memory only through the Warden MCP tool `memory_recall`. GAIA has no MCP endpoint of its own.
-- The watcher is plain Node and needs no Full Disk Access. `~/.claude` and `~/.codex` are not protected folders.
-
-### Forget a secret
-
-Redaction uses patterns, so a secret can pass.
-
-> **Warning:** `warden memory forget` deletes or redacts only Warden's copy. It does not change the memory file. If the secret stays in the file, the next change to the file captures the whole file again, with the secret. Any change counts: an edit anywhere in the file, or a save that gives a new mtime. Always remove the secret from the file first.
-
-To remove it:
-
-1. Remove the secret from the memory file.
-2. Count the matches first. `-` reads the text from stdin, so the secret stays out of your shell history:
-   `warden memory forget --match - --dry-run`
-3. Replace each match with `[REDACTED:forgotten]`:
-   `warden memory forget --match - --reason "API key in a note"`
-4. To remove whole versions, use `--delete`.
-
-Other targets: `--id <n>` (the ids are in `warden memory status --recent 20`), `--path <file>` for every version of a file, and `--regex <re>` with `--ignore-case`. The filters combine.
-Each run writes one audit entry with the ids, the counts and your reason. It never stores the secret or the match text.
+```sh
+launchctl bootout "gui/$(id -u)/dev.warden.memory" 2>/dev/null
+rm -f "$HOME/Library/LaunchAgents/dev.warden.memory.plist"
+```
 
 ## Stable reader signing (no Full Disk Access prompts on rebuild)
 

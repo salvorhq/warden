@@ -179,35 +179,11 @@ const ConfigSchema = z
         } catch { return false; }
       }, { message: "Use http(s)://<host>[:port] with no path." }).optional(),
     }).strict().prefault({}),
-    /** GAIA (the memory watcher, recall and duplicate proposals). */
-    memory: z.object({
-      /** GAIA memory is not part of the first public release. Off by default: no memory_recall tool, no capture service. */
-      enabled: z.boolean().default(false),
-      /** capture Codex session transcripts (user and assistant text only). Off by default: transcripts are sensitive. */
-      codex_sessions: z.boolean().default(false),
-      /** a session is captured only after it was quiet this many minutes. */
-      session_settle_minutes: z.number().int().min(1).max(1440).default(10),
-      /** memory_recall for registered agents. Every call is audited. */
-      recall: z.object({
-        /** allow: every registered agent may recall (the owner's start setting). deny: only the agents below. */
-        default: z.enum(["allow", "deny"]).default("allow"),
-        /** The hook for tighter permissions later: per agent, an allow flag and the projects and sources it may see. */
-        agents: z.record(z.string().regex(/^[a-z0-9][a-z0-9_-]{0,63}$/), z.object({
-          allow: z.boolean().default(true),
-          projects: z.array(z.string().trim().min(1).max(200)).max(100).optional(),
-          sources: z.array(z.string().trim().min(1).max(40)).max(20).optional(),
-        }).strict()).default({}),
-        max_chars_per_item: z.number().int().min(500).max(200_000).default(20_000),
-      }).strict().prefault({}),
-      /** duplicate and conflict proposals with Jev through OpenRouter. OFF by default: it sends redacted memory text out. */
-      dedup: z.object({
-        enabled: z.boolean().default(false),
-        /** The most pairs that one run sends to Jev. */
-        max_pairs: z.number().int().min(1).max(500).default(40),
-        /** The most characters of one claim that go out. */
-        max_claim_chars: z.number().int().min(50).max(2000).default(400),
-      }).strict().prefault({}),
-    }).strict().prefault({}),
+    /**
+     * The removed GAIA memory feature. An older config.yaml can still hold a memory: block. Warden accepts any
+     * value there, so a strict config still loads, and ignores it: the parsed config has no memory key.
+     */
+    memory: z.unknown().optional().transform(() => undefined),
     whatsapp: z.object({
       db_path: z.string().trim().min(1).optional(),
       socket_path: z.string().trim().min(1).refine((path) => Buffer.byteLength(path) <= 100, { message: "socket_path is too long" }).optional(),

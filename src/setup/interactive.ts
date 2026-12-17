@@ -10,7 +10,6 @@ import { buildCatalog } from "../catalog.js";
 import { runCli } from "../cli.js";
 import { loadConfig, loadEnv, type Config } from "../config.js";
 import { openDb } from "../db.js";
-import { protectMemoryKey } from "../memory/hmac-key.js";
 import { stableNodePath } from "../node-path.js";
 import { privateWrite } from "../token-files.js";
 import { probeHome } from "./home.js";
@@ -334,8 +333,6 @@ async function setupFlow(opts: InteractiveOptions, answers: Answers, out: (line:
         if (opts.installCommand) {
           try { opts.installCommand(opts.home); } catch (error) { extra.push((error as Error).message); }
         }
-        // keep the memory HMAC key out of Time Machine. A key that does not exist yet gets it on creation.
-        protectMemoryKey(paths.memoryKey(opts.home));
         out(`${line} ${changed ? "done" : "already done"}`);
         notes(extra);
       } catch (error) {

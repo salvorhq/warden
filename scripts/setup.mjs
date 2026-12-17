@@ -227,9 +227,6 @@ The services bind 127.0.0.1, and the Tailscale address when Tailscale runs. Setu
   // an npm install puts warden in the npm bin folder. Write the command file only when asked.
   if (!packaged || values["bin-dir"] || values["replace-command"]) installCommand();
   if (values["client-rules"]) installClientRules();
-  // keep the memory HMAC key out of Time Machine. A key that does not exist yet gets it on creation.
-  const { protectMemoryKey } = await import("../dist/memory/hmac-key.js");
-  if (protectMemoryKey(paths.memoryKey(home))) console.log(`Excluded ${paths.memoryKey(home)} from Time Machine.`);
   const { openDb } = await import("../dist/db.js");
   const { AgentStore } = await import("../dist/agents.js");
   const config = loadConfig();

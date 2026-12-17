@@ -5,8 +5,6 @@ import { afterEach, describe, expect, it } from "vitest";
 import { initHome } from "../src/cli.js";
 import { dbPath, googleHome, granolaHome, loadConfig, notionHome, readerPath, wardenHome, whatsappSocketPath } from "../src/config.js";
 import { WORKER_PATH } from "../src/extract/run.js";
-import { MEMORY_HMAC_KEY_FILE } from "../src/memory/hmac-key.js";
-import { MACHINE_ID_FILE } from "../src/memory/machine.js";
 import { openContext } from "../src/ports/context.js";
 import { localPaths, packagePaths } from "../src/ports/paths.js";
 import { tokenPath } from "../src/token-files.js";
@@ -36,7 +34,8 @@ describe("Paths port, version 1", () => {
     expect(paths.upstreamDir("granola")).toBe(granolaHome());
     expect(paths.web.token).toBe(webTokenPath());
     expect({ key: paths.web.sessionKey, sessions: paths.web.sessions }).toEqual(webSessionPaths());
-    expect(paths.memory).toEqual({ hmacKey: join(home, MEMORY_HMAC_KEY_FILE), machineId: join(home, MACHINE_ID_FILE) });
+    // the files of the removed GAIA memory. Warden keeps them on disk and does not read them.
+    expect(paths.memory).toEqual({ hmacKey: join(home, "memory-hmac.key"), machineId: join(home, "memory-machine-id") });
     expect(paths.readerBinary).toBe(readerPath());
     expect(paths.readerSocket).toBe(join(home, "run", "whatsapp.sock"));
     expect(paths.logFile("dev.warden.server")).toBe(join(home, "logs", "dev.warden.server.log"));
@@ -66,7 +65,6 @@ describe("Paths port, version 1", () => {
     expect(pkg.kind).toBe("checkout");
     expect(existsSync(join(pkg.root, "package.json"))).toBe(true);
     expect(existsSync(join(pkg.webAssetsDir, "app.css"))).toBe(true);
-    expect(existsSync(join(pkg.launchdTemplatesDir, "dev.warden.memory.plist"))).toBe(true);
     expect(existsSync(join(pkg.readerSourceDir, "Cargo.toml"))).toBe(true);
     expect(existsSync(join(pkg.scriptsDir, "setup.mjs"))).toBe(true);
     expect(pkg.extractWorker).toBe(WORKER_PATH);

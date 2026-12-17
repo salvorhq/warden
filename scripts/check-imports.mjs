@@ -36,9 +36,8 @@ const CONNECTORS = {
   drive: ["drive/", "connectors/drive/"],
   notion: ["notion/", "connectors/notion/"],
   granola: ["granola/", "connectors/granola/"],
-  memory: ["memory/", "optional/memory/"],
 };
-const CONNECTOR_FOLDERS = ["messages/", "calendar/", "drive/", "notion/", "granola/", "google/", "upstream/", "memory/", "connectors/", "optional/"];
+const CONNECTOR_FOLDERS = ["messages/", "calendar/", "drive/", "notion/", "granola/", "google/", "upstream/", "connectors/", "optional/"];
 const IO_MODULES = /^(node:)?(fs|fs\/promises|http|https|net|child_process|os|path|url|tls|dgram)$|^better-sqlite3$|^@modelcontextprotocol\//;
 
 function files(dir) {
@@ -117,7 +116,7 @@ for (const path of files(src).sort()) {
   // The CLI must stay cheap for --help and --version (plan 2.10). Static imports of heavy parts are counted, not listed.
   // The entry is src/cli.ts plus one file for each noun in src/cli/. The entry imports each noun file at start.
   if (file === "cli.ts" || file.startsWith("cli/")) {
-    const heavy = imports.filter((item) => !item.typeOnly && !item.dynamic).map((item) => target(file, item.specifier)).filter((to) => to && (inSet(to, ["web/", "mcp/", "memory/", "http.ts", "app.ts", ...CONNECTOR_FOLDERS])));
+    const heavy = imports.filter((item) => !item.typeOnly && !item.dynamic).map((item) => target(file, item.specifier)).filter((to) => to && (inSet(to, ["web/", "mcp/", "http.ts", "app.ts", ...CONNECTOR_FOLDERS])));
     if (heavy.length) add("cli-loads-application", file, 1, `${heavy.length} static imports of the application, the transports or a connector`);
   }
 }
@@ -129,7 +128,7 @@ const RULES = {
   "package-path-outside-edge": "Only the Paths port finds package files from import.meta.url.",
   "core-imports-connector": "The core (policy, approvals, audit, lifecycle) does not import a connector.",
   "connector-imports-connector": "Connectors do not import each other. Shared code lives under connectors/shared/.",
-  "store-imports-connector": "The store does not import a connector (for example, the GAIA tables in src/db.ts).",
+  "store-imports-connector": "The store does not import a connector (for example, a connector table in src/db.ts).",
   "domain-does-io": "The domain imports no file system, SQLite, HTTP or provider SDK.",
   "library-imports-composition-root": "Only a transport or the runtime imports the composition root (src/app.ts, src/cli.ts).",
   "cli-loads-application": "The CLI entry (src/cli.ts and src/cli/**) does not load the application for --help and --version.",

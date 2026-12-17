@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { chatApprovalText, nativeApprovalText } from "../src/approvals/wording.js";
-import { buildInstructions } from "../src/mcp/instructions.js";
+import { buildInstructions, SOURCES } from "../src/mcp/instructions.js";
 import { makeApp } from "./helpers.js";
 import { MemorySource } from "./helpers/fake-granola.js";
 
@@ -14,11 +14,10 @@ describe("server instructions", () => {
     for (const absent of ["Notion", "Google Calendar", "Google Drive", "personal facts"]) expect(text).not.toContain(absent);
   });
 
-  it("names GAIA and its tagline in the memory_recall guidance", () => {
-    expect(buildInstructions(["granola"])).not.toContain("memory_recall");
-    const text = buildInstructions(["granola"], { memoryRecall: true });
-    expect(text).toContain("call memory_recall with the project name. It reads GAIA. Gaia, the world that is one shared mind. Collective memory.");
-    expect(text).not.toMatch(/the vault/i);
+  it("has no GAIA or memory_recall guidance", () => {
+    const text = buildInstructions([...SOURCES], { calendarWrite: true });
+    expect(text).not.toContain("memory_recall");
+    expect(text).not.toMatch(/gaia/i);
   });
 
   it("lists several sources in one sentence and adds their tool guidance", () => {

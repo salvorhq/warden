@@ -20,9 +20,6 @@ import { staticFiles } from "./assets.js";
 import { chatNameCache } from "./chat-names.js";
 import { targetCache } from "./pickers.js";
 import { layout, type Page } from "./html.js";
-import { MemoryDedup } from "../memory/dedup.js";
-import { MemoryStore } from "../memory/store.js";
-import { memoryItemPage, memoryPage } from "./memory-pages.js";
 import { overviewPage } from "./overview.js";
 import { isToolChangeMode, isToolChangeTarget } from "../upstream/trust.js";
 import { approvalPage, approvalsPage, AUDIT_KINDS, auditEntryPage, auditKind, auditPage, editRulePage, loginPage, rulesPage, connectionsPage, connectors, isConnectorId, attentionFacts, type AuditKind, type AuditView, type ConnectionsView } from "./pages.js";
@@ -290,7 +287,6 @@ export async function startWeb(app: App, opts: WebOptions): Promise<WebServer> {
     return auditPage(list.rows, list.filter, list.agents, await admin.audit.chain(), now(), await chatNames(), waitFor(list.scan), olderLink(list));
   }
 
-  const memoryStore = () => new MemoryStore(app.db, app.audit, "web", null);
   /** The Rules page as an answer: the list, with a message. `nav: null` marks no page in the menu (the common 404 page). */
   const rulesList = async (c: OwnerContext, status: number, flash: Page["flash"], form: { values?: Parameters<typeof rulesPage>[4]; names?: ChatNames; drive?: Parameters<typeof rulesPage>[6]; connector?: Parameters<typeof rulesPage>[7]; nav?: null } = {}) =>
     c.show(status, status === 404 ? "Not found" : "Rules", form.nav === null ? undefined : "rules",
@@ -345,16 +341,13 @@ export async function startWeb(app: App, opts: WebOptions): Promise<WebServer> {
   if (local) {
     add("logout", "POST", "/logout", "owner", ({ res, facts }) => redirect(res, "/login", { "Set-Cookie": local.signOut(facts) }));
   }
-  // the Salvor overview. It reads the same local facts as Connections, Activity and Memory, and changes nothing.
+  // the Salvor overview. It reads the same local facts as Connections and Activity, and changes nothing.
   add("overview", "GET", "/", "owner", async (c) => {
-    const store = memoryStore();
-    const items = store.items({ limit: 200 });
     const audit = await admin.audit.tail(AUDIT_SCAN);
     const view = await connections();
     return c.show(200, "Overview", "overview", overviewPage({
       connectors: connectors(view, now()).map((x) => ({ id: x.id, state: x.state })), attention: attentionFacts(view, now()),
       audit, wait: waitFor(audit), rules: (await admin.rules.list()).length, agents: (await admin.agents.list()).length,
-      memory: { health: store.health(true), items: items.length, capped: items.length >= 200 },
     }, now()));
   });
   add("connections", "GET", "/connections", "owner", async (c) => {
@@ -427,20 +420,6 @@ export async function startWeb(app: App, opts: WebOptions): Promise<WebServer> {
       if (error.reason === "not_found") return approvalsList(c, 404, { kind: "error", text: "This request does not exist." });
       return approvalsList(c, 409, { kind: "error", text: error.message });
     }
-  });
-  // the owner's read-only memory view. The owner session guards it. It changes nothing.
-  add("memory", "GET", "/memory", "owner", (c) => {
-    const store = memoryStore();
-    const q = c.url.searchParams;
-    const filter = { project: (q.get("project") ?? "").slice(0, 200), source: (q.get("source") ?? "").slice(0, 40), query: (q.get("query") ?? "").slice(0, 500) };
-    const items = store.items({ project: filter.project || undefined, source: filter.source || undefined, query: filter.query || undefined, limit: 200 });
-    return c.show(200, "Memory", "memory", memoryPage(store.health(true), items, new MemoryDedup(app.db, app.audit).groups(), filter, now()));
-  });
-  add("memory.item", "GET", "/memory/:id", "owner", (c, [id]) => {
-    const store = memoryStore();
-    const item = store.item(Number(id), { includeHistory: true, includeDeleted: true, includeForgotten: true });
-    if (item) return c.show(200, "Memory", "memory", memoryItemPage(item, new MemoryDedup(app.db, app.audit).groups({ fileId: item.id }), now()));
-    return c.show(404, "Not found", "memory", memoryPage(store.health(true), [], [], { project: "", source: "", query: "" }, now()), { kind: "error", text: "This item does not exist." });
   });
   add("api.rules", "GET", "/api/rules", "owner", async ({ res }) => json(res, 200, { rules: await admin.rules.list() }));
   add("api.audit", "GET", "/api/audit", "owner", async ({ res, url }) => {

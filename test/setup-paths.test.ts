@@ -4,7 +4,6 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { dbPath, granolaHome, notionHome, parseConfig, readerPath, wardenHome, whatsappSocketPath } from "../src/config.js";
-import { memoryHmacKeyPath } from "../src/memory/hmac-key.js";
 import { paths } from "../src/setup/paths.js";
 import { tokenPath } from "../src/token-files.js";
 import { webTokenPath } from "../src/web/auth.js";
@@ -15,7 +14,7 @@ describe("setup paths", () => {
   beforeEach(() => { home = mkdtempSync(join(tmpdir(), "warden-paths-")); process.env.WARDEN_HOME = home; });
   afterEach(() => { delete process.env.WARDEN_HOME; rmSync(home, { recursive: true, force: true }); });
 
-  it("matches config.ts, token-files.ts, web/auth.ts and memory/hmac-key.ts", () => {
+  it("matches config.ts, token-files.ts and web/auth.ts", () => {
     const config = parseConfig("bind: [\"127.0.0.1\"]\nsubject: { name: Ann }\n");
     expect(paths.home()).toBe(wardenHome());
     expect(paths.config()).toBe(join(wardenHome(), "config.yaml"));
@@ -26,7 +25,6 @@ describe("setup paths", () => {
     expect(paths.agentToken("claude-code")).toBe(tokenPath("claude-code"));
     expect(() => paths.agentToken("../x")).toThrow("Invalid agent ID.");
     expect(paths.webToken()).toBe(webTokenPath());
-    expect(paths.memoryKey()).toBe(memoryHmacKeyPath());
     expect(paths.granolaCredentials()).toBe(join(granolaHome(), "credentials.enc"));
     expect(paths.notionCredentials()).toBe(join(notionHome(), "credentials.enc"));
     expect(paths.funnelFile()).toBe(join(wardenHome(), "funnel.json"));

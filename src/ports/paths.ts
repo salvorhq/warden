@@ -37,7 +37,7 @@ export interface PackagePaths {
   readonly webAssetsDir: string;
   /** <root>/scripts. setup.mjs, build-reader.mjs, check-reboot.mjs, check-funnel.mjs, ensure-funnel.mjs. */
   readonly scriptsDir: string;
-  /** <root>/scripts/launchd. Holds dev.warden.memory.plist. The other service files are built in code. */
+  /** <root>/scripts/launchd. Holds no template file now. src/setup/services.ts builds the service files. */
   readonly launchdTemplatesDir: string;
   /** No systemd template file exists in version 1. src/setup/services.ts builds the unit text. */
   readonly systemdTemplatesDir: null;
@@ -70,7 +70,7 @@ export interface Paths {
   readonly web: { readonly token: string; readonly sessionKey: string; readonly sessions: string };
   /** <home>/funnel.json, <home>/funnel-token, <home>/funnel-upstream-token */
   readonly funnel: { readonly config: string; readonly token: string; readonly upstreamToken: string };
-  /** <home>/memory-hmac.key, <home>/memory-machine-id */
+  /** <home>/memory-hmac.key, <home>/memory-machine-id. Files of the removed GAIA memory. Warden keeps them and does not read them. */
   readonly memory: { readonly hmacKey: string; readonly machineId: string };
   /** <home>/run */
   readonly runDir: string;

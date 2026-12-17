@@ -36,7 +36,8 @@ describe("scripted setup and a shell OPENROUTER_API_KEY", () => {
     expect(r.out).not.toContain(SHELL_KEY);
   });
   it("saves a shell key with --use-shell-key too", () => {
-    run(["--use-shell-key"], { OPENROUTER_API_KEY: SHELL_KEY });
+    // --use-shell-key selects the interactive setup, which ignores --no-service. --skip services keeps launchd untouched.
+    run(["--use-shell-key", "--skip", "services"], { OPENROUTER_API_KEY: SHELL_KEY });
     expect(envFile()).toContain("OPENROUTER_API_KEY=");
   });
 });

@@ -114,7 +114,7 @@ describe("the removed GAIA memory block", () => {
     const c = parseConfig(old);
     expect(c.memory).toBeUndefined();
     expect(c).toEqual(parseConfig(minimal));
-    for (const body of ["memory: {}\n", "memory:\n", "memory: { enabled: false }\n", "memory: { some_future_key: 1 }\n"]) {
+    for (const body of ["memory: {}\n", "memory:\n", "memory: { enabled: false }\n", "memory: { some_future_key: 1 }\n", "memory: true\n", "memory: null\n"]) {
       expect(parseConfig(minimal + body), body).toEqual(parseConfig(minimal));
     }
   });

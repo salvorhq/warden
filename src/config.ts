@@ -181,7 +181,7 @@ const ConfigSchema = z
     }).strict().prefault({}),
     /**
      * The removed GAIA memory feature. An older config.yaml can still hold a memory: block. Warden accepts any
-     * value there, so a strict config still loads, and ignores it: the parsed config has no memory key.
+     * value there, so a strict config still loads, and ignores it: the parsed memory value is undefined.
      */
     memory: z.unknown().optional().transform(() => undefined),
     whatsapp: z.object({

@@ -52,7 +52,7 @@ Setup writes the path of the current Node.js binary into the command and the lau
 
 ### Move from an older install
 
-`warden data migrate` copies the data of an older install into the current `WARDEN_HOME`: the config, connections and their credentials, agent tokens, rules, pending approvals, the audit log (with its hash chain), the WhatsApp reader and its identity.
+`warden data migrate` copies the data of an older install into the current `WARDEN_HOME`: the config, connections and their credentials, agent tokens, rules, pending approvals, the audit log (with its hash chain), the WhatsApp reader and its identity, and the data of the removed GAIA memory.
 Agents keep their tokens, and the web app keeps its token and sessions.
 
 1. Stop the old services: `warden service stop` and, if you run it, the web app. If the old install has the memory watcher, remove it. See [Removed: GAIA memory](#removed-gaia-memory).

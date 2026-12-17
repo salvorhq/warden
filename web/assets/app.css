@@ -496,8 +496,6 @@ footer { display: flex; justify-content: center; padding: 1.5rem; position: rela
 .status-sub .status-account { font-size: .8125rem; overflow-wrap: anywhere; }
 .alert { color: var(--error); }
 
-.tool { display: inline-flex; align-items: center; gap: .4rem; color: var(--text); white-space: nowrap; }
-.tool img { width: 16px; height: 16px; opacity: .85; }
 .entry .meta.sub { grid-column: 2 / -1; justify-self: start; display: flex; flex-wrap: wrap; gap: .1rem 1rem; white-space: normal; font-size: .8125rem; color: var(--faint); }
 .meta-line { flex-wrap: wrap; gap: .25rem 1rem; }
 .card h3 { font-size: .9375rem; font-weight: 400; color: var(--strong); margin: 1.25rem 0 .5rem; }

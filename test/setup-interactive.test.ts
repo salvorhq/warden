@@ -5,7 +5,7 @@ import { Readable } from "node:stream";
 import { parse } from "yaml";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { runInteractiveSetup, type InteractiveOptions } from "../src/setup/interactive.js";
-import type { StepId } from "../src/setup/plan.js";
+import { profileTarget, type StepId } from "../src/setup/plan.js";
 
 // test/setup.ts points HOME at an empty temp folder, so ~ is safe here. No test runs the services step:
 // each one skips it, so no test calls launchctl or systemctl.
@@ -126,8 +126,13 @@ describe("interactive setup (redesigned flow)", () => {
     expect(await setup(["", "", ""], { afterInstall: true, profileLines: ['export PATH="/x/bin:$PATH"'] })).toBe(0);
     expect(prompts).not.toContain("Start? [Y/n] ");
     expect(lines.join("\n")).not.toMatch(/\[1\/5\]|\[2\/5\]|Warden setup/);
-    expect(text()).toContain("Add /x/bin to your PATH in ~/.zshrc? [Y/n]");
-    expect(readFileSync(join(homedir(), ".zshrc"), "utf8")).toContain('export PATH="/x/bin:$PATH"');
+    const profileFile = profileTarget(process.env.SHELL)?.file;
+    if (profileFile) {
+      expect(text()).toContain(`Add /x/bin to your PATH in ~/${profileFile}? [Y/n]`);
+      expect(readFileSync(join(homedir(), profileFile), "utf8")).toContain('export PATH="/x/bin:$PATH"');
+    } else {
+      expect(lines).toContain('  Add this to your shell profile: export PATH="/x/bin:$PATH"');
+    }
   });
 
   it("stops and changes nothing when the answer to Start is no", async () => {

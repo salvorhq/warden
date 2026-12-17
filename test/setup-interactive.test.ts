@@ -58,7 +58,7 @@ describe("interactive setup (redesigned flow)", () => {
     expect(lines).toContain("[4/5] Starting the background service... skipped");
     expect(lines).toContain("[5/5] Creating an access token for Claude Code... done");
     expect(lines).toContain("Warden is ready.");
-    expect(lines).toContain("  1. Add your OpenRouter API key: run warden setup");
+    expect(lines).toContain("  1. Add your OpenRouter key with: warden setup");
     expect(lines).toContain("                copy it with: warden token show claude-code");
     expect(config().subject.name).toBe("Ann Example");
     expect(config().web?.service).toBe(true);
@@ -126,7 +126,8 @@ describe("interactive setup (redesigned flow)", () => {
     expect(await setup(["", "", ""], { afterInstall: true, profileLines: ['export PATH="/x/bin:$PATH"'] })).toBe(0);
     expect(prompts).not.toContain("Start? [Y/n] ");
     expect(lines.join("\n")).not.toMatch(/\[1\/5\]|\[2\/5\]|Warden setup/);
-    expect(lines).toContain('  Add this to your shell profile: export PATH="/x/bin:$PATH"');
+    expect(text()).toContain("Add /x/bin to your PATH in ~/.zshrc? [Y/n]");
+    expect(readFileSync(join(homedir(), ".zshrc"), "utf8")).toContain('export PATH="/x/bin:$PATH"');
   });
 
   it("stops and changes nothing when the answer to Start is no", async () => {

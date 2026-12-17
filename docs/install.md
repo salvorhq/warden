@@ -119,8 +119,8 @@ What each step does:
 
 The server needs the OpenRouter API key. Without a key, setup installs the server service but does not start it:
 
-- On macOS, setup writes the launchd file in `~/Library/LaunchAgents` and does not load it. Add the key, then run `warden service start`. Or run `warden setup` again and give the key: setup then starts the server. Note: launchd loads the files in `~/Library/LaunchAgents` at the next login. When the key is still missing then, the server stops and launchd tries again every few seconds. Add the key before you log in again.
-- On Linux, setup writes the systemd unit and does not enable or start it. Add the key, then run `systemctl --user enable --now dev.warden.server.service`, or run `warden setup` again.
+- On macOS, setup writes the launchd file in `~/Library/LaunchAgents` and does not load it. Add your OpenRouter key with: `warden setup`. When the key is saved, `warden setup` enables and starts the server itself. Note: launchd loads the files in `~/Library/LaunchAgents` at the next login. When the key is still missing then, the server stops and launchd tries again every few seconds. Add the key before you log in again.
+- On Linux, setup writes the systemd unit and does not enable or start it. Add your OpenRouter key with: `warden setup`. When the key is saved, `warden setup` enables and starts the server itself.
 
 ### The dashboard
 
@@ -191,3 +191,7 @@ Run the last command again. Each step then reports `already done` or `skipped`.
 1. Remove the services. On macOS: `launchctl bootout gui/$(id -u)/dev.warden.server`, then delete the file in `~/Library/LaunchAgents`. Do the same for the other `dev.warden.*` services. On Linux: `systemctl --user disable --now dev.warden.server`, then delete the unit file.
 2. Remove the package: `npm uninstall -g @salvorhq/warden`.
 3. Remove the data only when you are sure: `~/.config/warden` holds your config, tokens, vault and audit log.
+
+### PATH
+
+When the Warden command folder is not on your PATH, the interactive setup asks to add it to your shell profile (default yes). The profile file depends on your login shell: bash uses ~/.bashrc, zsh uses ~/.zshrc, and fish uses ~/.config/fish/config.fish. The line uses $HOME, not ~, because ~ does not expand inside quotes. fish gets fish_add_path. Setup appends the line only when it is not already in the file. After a yes, open a new terminal or source the file. After a no, or for another shell, setup prints the line to add yourself.

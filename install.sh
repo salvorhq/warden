@@ -240,6 +240,24 @@ confirm() {
   esac
 }
 
+# pacman_node: install nodejs and npm with pacman. The output is kept and printed indented under the step.
+# It is printed in full on success and on failure, so no error is hidden. --noprogressbar keeps the download bars out.
+pacman_node() {
+  if [ "$DRY_RUN" = 1 ]; then
+    say "      [dry-run] sudo pacman -S --needed --noconfirm --noprogressbar nodejs npm"
+    return 0
+  fi
+  PACMAN_LOG="$(mktemp "${TMPDIR:-/tmp}/warden-pacman-XXXXXX")"
+  PACMAN_STATUS=0
+  # The redirect is done by this shell, into a file that this user owns.
+  # shellcheck disable=SC2024
+  sudo pacman -S --needed --noconfirm --noprogressbar nodejs npm >"$PACMAN_LOG" 2>&1 || PACMAN_STATUS=$?
+  sed 's/^/      /' "$PACMAN_LOG"
+  rm -f "$PACMAN_LOG"
+  return "$PACMAN_STATUS"
+}
+
+
 # run COMMAND...: runs it, or only prints it with --dry-run.
 run() {
   if [ "$DRY_RUN" = 1 ]; then
@@ -404,7 +422,7 @@ case "$NODE_PLAN" in
     say "[1/5] Checking Node.js... not found"
     say "      Warden needs Node.js $MIN_NODE or later. Install it with pacman?"
     if confirm "      This runs \"sudo pacman -S --needed --noconfirm nodejs npm\" and asks for your password." y; then
-      run sudo pacman -S --needed --noconfirm nodejs npm
+      pacman_node || die "pacman could not install Node.js. See the pacman output above."
       FOUND="$(find_node)"
       [ -n "$FOUND" ] || [ "$DRY_RUN" = 1 ] || die "Node is still missing after pacman. Check the pacman output."
       NODE_BIN="$(dirname "${FOUND:-/usr/bin/node}")"
@@ -480,13 +498,21 @@ fi
 PROFILE=""
 case ":$PATH:" in
   *":$BIN_DIR:"*) ;;
-  *) PROFILE="export PATH=\"$BIN_DIR:\$PATH\"" ;;
+  *)
+    case "$BIN_DIR" in
+      "$HOME"/*) PROFILE="export PATH=\"\$HOME${BIN_DIR#"$HOME"}:\$PATH\"" ;;
+      *) PROFILE="export PATH=\"$BIN_DIR:\$PATH\"" ;;
+    esac ;;
 esac
 # the warden command starts with "#!/usr/bin/env node", so the shell must find Node 24 or later first.
 SHELL_NODE="$(env PATH="$ORIGINAL_PATH" sh -c 'command -v node' 2>/dev/null || true)"
 if [ -z "$SHELL_NODE" ] || ! node_suitable "$(version_of "$SHELL_NODE")"; then
+  case "$NODE_BIN" in
+    "$HOME"/*) NODE_LINE="export PATH=\"\$HOME${NODE_BIN#"$HOME"}:\$PATH\"" ;;
+    *) NODE_LINE="export PATH=\"$NODE_BIN:\$PATH\"" ;;
+  esac
   PROFILE="${PROFILE:+$PROFILE
-}export PATH=\"$NODE_BIN:\$PATH\""
+}$NODE_LINE"
 fi
 
 print_profile() {

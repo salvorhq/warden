@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { detectOs, gecosName, googleAccountId, isPackagedInstall, keyPlan, LINUX_NOTE, maskKey, nodeMajor, nodeSuitable, ownerNameDefault, parseOsRelease, parseSkip,
+import { detectOs, gecosName, googleAccountId, isPackagedInstall, keyPlan, LINUX_NOTE, maskKey, nodeMajor, nodeSuitable, ownerNameDefault, parseOsRelease, parseSkip, profileLineFor, profileTarget,
   parseSourcePicks, parseYesNo, progress, questionsHeader, serviceAction, setupMode, sourceList } from "../src/setup/plan.js";
 
 describe("OS and distro detection", () => {
@@ -199,5 +199,19 @@ describe("the optional sources", () => {
   });
   it("derives the Google account ID from the address", () => {
     expect(googleAccountId("Ann.Example@example.com")).toBe("ann-example");
+  });
+});
+
+describe("shell profile", () => {
+  it("picks the profile file of bash, zsh and fish", () => {
+    expect(profileTarget("/bin/bash")?.file).toBe(".bashrc");
+    expect(profileTarget("/usr/bin/zsh")?.file).toBe(".zshrc");
+    expect(profileTarget("/usr/bin/fish")?.file).toBe(".config/fish/config.fish");
+    expect(profileTarget("/bin/dash")).toBeUndefined();
+  });
+  it("uses fish_add_path for fish and keeps the line for bash", () => {
+    const line = 'export PATH="$HOME/.local/bin:$PATH"';
+    expect(profileLineFor(line, "fish")).toBe("fish_add_path $HOME/.local/bin");
+    expect(profileLineFor(line, "bash")).toBe(line);
   });
 });

@@ -1,6 +1,7 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir, userInfo } from "node:os";
+import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { parseEnv } from "node:util";
 import { parseDocument } from "yaml";
@@ -14,7 +15,7 @@ import { privateWrite } from "../token-files.js";
 import { probeHome } from "./home.js";
 import { initHome } from "./init.js";
 import { paths } from "./paths.js";
-import { detectOs, gecosName, googleAccountId, judgeHome, keyPlan, LINUX_NOTE, ownerNameDefault, parseSourcePicks, parseYesNo, progress,
+import { detectOs, gecosName, googleAccountId, judgeHome, keyPlan, LINUX_NOTE, ownerNameDefault, parseSourcePicks, parseYesNo, profileLineFor, profileTarget, progress,
   questionsHeader, resolveHomeInput, serviceAction, shellExportLine, sourceList, type OsInfo, type ServiceAction, type Source, type StepId } from "./plan.js";
 import { enableLinger, installLaunchdService, installSystemdService, launchdLoaded, launchdOwnership, launchdRunning, lingerEnabled, systemdActive, systemdOwnership,
   type ServiceSpec } from "./services.js";
@@ -367,9 +368,7 @@ async function setupFlow(opts: InteractiveOptions, answers: Answers, out: (line:
         extra.push(`The background service was not fully installed. Fix the problem above, then run "warden setup" again. See the logs in ${tilde(paths.logs(opts.home))}.`);
       }
       if (waiting && serverInstalled) {
-        extra.push(os.kind === "linux"
-          ? `The server waits for the API key. Add the key, then run "systemctl --user enable --now ${serverLabel}.service".`
-          : 'The server waits for the API key. Add the key, then run "warden service start".');
+        extra.push("The Warden server waits for the API key. Add your OpenRouter key with: warden setup");
       }
       out(`${progress(4, word(waiting) + suffix)} ${stepFailed ? "failed" : changed ? "done" : "already done"}`);
       notes(extra);
@@ -440,6 +439,42 @@ async function setupFlow(opts: InteractiveOptions, answers: Answers, out: (line:
     }
   }
 
+  // PATH: offer to add the lines from install.sh to the login shell profile.
+  const otherLines = profile.filter((line) => !line.startsWith("export PATH="));
+  for (const line of otherLines) out(`  Add this to your shell profile: ${line}`);
+  const pathLines = profile.filter((line) => line.startsWith("export PATH="));
+  profile.splice(0, profile.length, ...pathLines);
+  if (profile.length) {
+    const target = profileTarget(process.env.SHELL);
+    const manual = () => { for (const line of profile) out(`  Add this to your shell profile: ${line}`); };
+    if (!target) manual();
+    else {
+      const file = join(homedir(), target.file);
+      const wanted = profile.map((line) => profileLineFor(line, target.shell));
+      const current = existsSync(file) ? readFileSync(file, "utf8") : "";
+      const missing = wanted.filter((line) => !current.split("\n").map((l) => l.trim()).includes(line));
+      if (!missing.length) out(`  Your PATH is already set in ~/${target.file}.`);
+      else {
+        const dirs = profile.map((line) => /^export PATH="(.+):\$PATH"$/.exec(line.trim())?.[1] ?? line).map((d) => d.replace(/^\$HOME/, "~"));
+        out("");
+        const yes = await answers.yesNo(`Add ${dirs.join(" and ")} to your PATH in ~/${target.file}?`, true);
+        if (!yes) manual();
+        else {
+          try {
+            mkdirSync(dirname(file), { recursive: true });
+            const lead = current && !current.endsWith("\n") ? "\n" : "";
+            appendFileSync(file, `${lead}${"\n"}# Added by the Warden installer${"\n"}${missing.join("\n")}${"\n"}`);
+            out(`  Added to ~/${target.file}. Open a new terminal, or run: ${target.shell === "fish" ? "source" : "source"} ~/${target.file}`);
+          } catch (error) {
+            out(`  Could not write ~/${target.file}: ${(error as Error).message}`);
+            manual();
+          }
+        }
+      }
+    }
+    profile.length = 0;
+  }
+
   // The summary. It names files and commands. It never prints a token.
   const final = configOrNull(opts.home);
   out("");
@@ -451,6 +486,12 @@ async function setupFlow(opts: InteractiveOptions, answers: Answers, out: (line:
   if (existsSync(paths.agentToken(agentId))) {
     row("Agent token", `saved in ${tilde(paths.agentToken(agentId))}`);
     more(`copy it with: warden token show ${agentId}`);
+  }
+  if (final && servicesInstalled && !opts.skip.has("services") && os.kind !== "other") {
+    const serverUp = os.kind === "macos" ? launchdRunning(serverLabel) : systemdActive(serverLabel);
+    if (serverUp) row("Server", "Warden server (running)");
+    else if (!envHasKey(opts.home)) row("Server", "Warden server (installed, waits for the API key)");
+    else row("Server", "Warden server (installed, not running)");
   }
   if (final) {
     const [url, ...tailnet] = dashboardUrls(final);
@@ -469,7 +510,7 @@ async function setupFlow(opts: InteractiveOptions, answers: Answers, out: (line:
   out("");
   out("To finish:");
   const steps: string[] = [];
-  if (!hasKey && !envHasKey(opts.home)) steps.push("Add your OpenRouter API key: run warden setup");
+  if (!envHasKey(opts.home)) steps.push("Add your OpenRouter key with: warden setup");
   steps.push("Check that all is well: warden doctor");
   if (servicesInstalled) steps.push(`Check the service: ${statusCommand}`);
   steps.forEach((s, i) => out(`  ${i + 1}. ${s}`));

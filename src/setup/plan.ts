@@ -188,6 +188,27 @@ export function shellExportLine(home: string): string {
   return `export WARDEN_HOME="${home.replace(/(["\\$`])/g, "\\$1")}"`;
 }
 
+export interface ProfileTarget { shell: "bash" | "zsh" | "fish"; file: string }
+
+/** The login shell's profile file. Only bash, zsh and fish are known. */
+export function profileTarget(shellPath: string | undefined): ProfileTarget | undefined {
+  const name = (shellPath ?? "").split("/").pop();
+  if (name === "bash") return { shell: "bash", file: ".bashrc" };
+  if (name === "zsh") return { shell: "zsh", file: ".zshrc" };
+  if (name === "fish") return { shell: "fish", file: ".config/fish/config.fish" };
+  return undefined;
+}
+
+/**
+ * The line to add to the profile for a line such as: export PATH="$HOME/.local/bin:$PATH".
+ * fish uses fish_add_path. Other lines stay as they are.
+ */
+export function profileLineFor(line: string, shell: ProfileTarget["shell"]): string {
+  const m = /^export PATH="(.+):\$PATH"$/.exec(line.trim());
+  if (shell === "fish" && m) return `fish_add_path ${m[1]!}`;
+  return line.trim();
+}
+
 /** The number of progress steps across install.sh and setup: Node.js, the package, the data folder, the service, the token. */
 export const PROGRESS_TOTAL = 5;
 

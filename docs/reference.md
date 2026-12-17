@@ -4,16 +4,16 @@ This page is the full reference for self-hosted Warden. Start with the [README](
 
 ## Set up
 
-Use Node.js 24 or later. On macOS, run:
+For a new install, follow [docs/install.md](install.md). To run Warden from a checkout, use Node.js 24 or later and run:
 
 ```sh
 npm run setup
 ```
 
-The script asks for the owner name and the OpenRouter key.
+In a terminal, the script asks only for the OpenRouter key. The owner name is the full name of your account, or `--name NAME`.
 It hides the key as you type.
 It installs dependencies, builds Warden, and installs the `warden` command in `~/.local/bin`.
-It creates the vault and an agent, then starts Warden through launchd.
+It creates the vault and an agent, then starts Warden through launchd (macOS) or systemd (Linux).
 Existing config, values, and tokens remain unchanged.
 The default agent is `claude-code`. When setup creates it, setup saves its token in `~/.config/warden/tokens/claude-code`.
 Runtime files use mode `0600`. The runtime directory uses mode `0700`.
@@ -94,7 +94,7 @@ For a second install, use its `WARDEN_SERVICE_PREFIX`, `WARDEN_HOME` and command
 
 ```sh
 warden service stop
-for label in server proxy funnel whatsapp memory reboot-check; do
+for label in server web proxy funnel whatsapp memory reboot-check; do
   launchctl bootout "gui/$(id -u)/dev.warden.$label" 2>/dev/null
   rm -f "$HOME/Library/LaunchAgents/dev.warden.$label.plist"
 done

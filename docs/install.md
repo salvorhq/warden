@@ -1,166 +1,349 @@
 # Install Warden
 
-Status: beta prototype. The macOS path is tested. Warden on Linux is new. Please report problems at https://github.com/salvorhq/warden/issues.
+Status: early preview. The macOS path is tested. Warden on Linux is new. Please report problems at https://github.com/salvorhq/warden/issues.
 
-You can install Warden without a git checkout. There are two entry points:
+This guide covers macOS and Linux. It tells you how to start, what the installer asks, what it writes, and how to add an agent, upgrade, uninstall and fix problems.
+
+## Start
+
+Run these two lines in a terminal:
 
 ```sh
-curl -fsSL https://salvorsecurity.com/install.sh | bash
+git clone https://github.com/salvorhq/warden.git
+cd warden && ./install.sh
 ```
 
-```sh
-npm install -g @salvorhq/warden
-warden setup
-```
+`./install.sh` in a checkout builds a package from that checkout (`npm ci`, then `npm pack`) and installs it with `npm install -g`. Then it starts `warden setup`. When the installer is done, you can move or delete the checkout. The installed copy does not use it.
 
-Both install the npm package `@salvorhq/warden`. The install script also finds or installs Node.js, and then starts `warden setup` for you.
+There is no one-line `curl ... | bash` start yet. Warden has no published release: the npm package is not published, and there is no tagged and checksummed download. A script piped from a URL that can change is not safe enough for a tool that guards your data, so start from a git checkout.
 
-To work on Warden itself, use a checkout and `npm run setup`. See the [README](../README.md).
+### Other ways to install
+
+- For work on Warden itself: `npm ci`, then `npm run setup` in the checkout. Setup builds `dist/` and writes the `warden` command to `~/.local/bin/warden`. That command and the services run the code in the checkout, so keep the checkout.
+- When `@salvorhq/warden` is published on npm: `npm install -g @salvorhq/warden`, then `warden setup`. Outside a checkout, `install.sh` installs that package.
+- `WARDEN_INSTALL_PACKAGE=/path/to/salvorhq-warden-0.1.0.tgz ./install.sh` installs a tarball that you built (see "Test from a local tarball").
 
 ## Requirements
 
-- macOS, or Linux (Warden on Linux is new).
-- Node.js 24 or later.
+- macOS (Apple silicon or Intel), or Linux.
+- Node.js 24 or later. The installer finds it, or offers to install it (see below).
+- git, to get the checkout.
 - An OpenRouter API key for the purpose check. You can add it later.
-- Rust (cargo) only for the WhatsApp reader on macOS. The basic install does not need Rust.
+- Tailscale, signed in, only if you want to reach Warden from your other devices.
+- Rust (cargo) only for the WhatsApp reader on macOS.
 
 The SQLite library (better-sqlite3) ships prebuilt binaries for macOS and Linux on x64 and arm64. You do not need a compiler.
 
-## What you see
+## What the installer asks
 
-The installer first shows what it will do, and asks one question: `Start? [Y/n]`. Then it shows five numbered steps:
+The installer first shows what it will do. Then it starts at once. Press Ctrl-C to stop it.
 
-1. `[1/5] Checking Node.js` (install.sh)
-2. `[2/5] Installing Warden` (install.sh)
-3. `[3/5] Setting up your data folder` (warden setup)
-4. `[4/5] Starting the background service` (warden setup)
-5. `[5/5] Creating an access token for Claude Code` (warden setup)
+It asks only these questions:
 
-Before step 3, setup asks only what it needs, in one group:
+| Question | When | Default | Flag |
+| --- | --- | --- | --- |
+| `Install it with Homebrew ("brew install node@24")? [Y/n]` | macOS, no Node 24 or later, Homebrew installed | yes | `--yes`, or `--node` |
+| `This runs "sudo pacman -S --needed --noconfirm nodejs npm" and asks for your password. [Y/n]` | Arch based Linux, no Node 24 or later | yes | `--yes` |
+| `OpenRouter API key (hidden, press Enter to add it later):` | no key saved yet | add it later | `--api-key-file FILE` |
+| `Use the key from your shell? [Y/n]` | `OPENROUTER_API_KEY` is set in your shell | yes | `--use-shell-key` |
+| `Use this folder anyway? [y/N]` | the data folder holds other files and no Warden config | no | `--home DIR` |
 
-- `Your name (the person Warden protects) [Ann Example]:` The default is the full name of your account (`id -F` on macOS, the gecos field of the passwd entry on Linux). With no full name, the default is your user name.
-- `OpenRouter API key (hidden, press Enter to add it later):`
-- When `OPENROUTER_API_KEY` is set in your shell, setup shows it masked (only the last 4 characters, such as `****abcd`) and asks `Use the key from your shell? [Y/n]`. It never saves the key without a yes. The scripted setup never saves it silently either: it saves the key from the shell only with `--api-key-from-env` (or `--use-shell-key`), and it prints what it did with the key.
-- On Linux: `Keep Warden running after you log out? [Y/n]` (see Linux below).
+The API key input is hidden. Setup never prints the key. When your shell has a key, setup shows only its last 4 characters, such as `****abcd`, and saves it only after a yes.
 
-At the end, setup asks `Connect sources now? [y/N]`. After a yes, it shows a numbered list (Google, Granola, Notion, and WhatsApp on macOS) and you type the numbers.
+So on a new Mac with Node 24, you answer one question: the API key. Press Enter to add it later.
 
-The last screen is a short summary: the data folder, where the agent token is saved (`warden token show claude-code` copies it), the dashboard address, and the next steps (`warden doctor`, and the service status command). Setup never prints a token.
+Setup does not ask these. It uses the default and prints the result:
 
-On the default path you press Enter four times: Start, name, API key, and connect sources. With a key in your shell, the key question is a yes or no.
+| Item | Default | Flag |
+| --- | --- | --- |
+| Owner name (the person Warden protects) | the full name of your account (`id -F` on macOS, the passwd entry on Linux), else your user name. The summary shows it as `Owner`. | `--name NAME` |
+| Data folder | `~/.config/warden` | `--home DIR`, or `WARDEN_HOME` |
+| Install folder | the npm global folder. When npm cannot write it without sudo (for example `/usr` on Linux), `~/.local`. | `--prefix DIR` |
+| PATH | when the `warden` folder is not on your PATH, setup adds one line to your shell profile and tells you | `--no-path-edit` |
+| Linux: keep running after you log out | on (linger) | `--no-linger` |
+| Connect sources (Google, Granola, Notion, WhatsApp) | none. The summary shows the command for later. | `--connect LIST` |
+| First agent | `claude-code` | `--agent ID` |
+| Dashboard service | on for a new config | `--no-dashboard` |
+| Background services | installed | `--skip services` |
 
-## The install script
+To change the owner name later, run `warden setup --interactive --name "Your Name"`. It changes `subject.name` in `config.yaml`. Restart the server after the change.
 
-Options:
+### PATH
 
-| Option | Effect |
-| --- | --- |
-| `--node 24` | Use Node 24 (macOS). |
-| `--node latest` | Use the newest Node from Homebrew (formula `node`). |
-| `--node current` | Keep the Node that is installed. It must be 24 or later. |
-| `--prefix DIR` | Install into this npm prefix. The command is `DIR/bin/warden`. |
-| `--yes` | Ask nothing. Take the default for each question, in the script and in setup. |
-| `--no-setup` | Stop after the install. Run `warden setup` later. |
-| `--dry-run` | Show each action. Change nothing. |
+The `warden` command must be on your PATH, and Node 24 or later must come first on your PATH (the command starts with `#!/usr/bin/env node`). When that is not so, setup adds the missing line to the profile of your login shell:
 
-The script passes these options to `warden setup`: `--home`, `--name`, `--api-key-file`, `--use-shell-key`, `--agent`, `--connect`, `--google-address`, `--linger`, `--no-linger`, `--dashboard`, `--no-dashboard` and `--skip`. See the table under warden setup. Run `install.sh --help` for the full list.
+- bash: `~/.bashrc`
+- zsh: `~/.zshrc`
+- fish: `~/.config/fish/config.fish` (it uses `fish_add_path`)
 
-To give options through a pipe, use `bash -s --`:
-
-```sh
-curl -fsSL https://salvorsecurity.com/install.sh | bash -s -- --yes --no-setup
-```
-
-The script reads your answers from `/dev/tty`, because a pipe uses standard input for the script. When there is no terminal, it takes the defaults and does not start setup.
-
-The npm output goes to a log file. The script shows the log path only when npm fails.
-
-The script never uses `sudo` on macOS. On Linux it asks before it uses `sudo`. It never installs Homebrew.
-
-### macOS
-
-- When a Node 24 or later is installed, the script uses it and asks nothing about Node.
-- When there is no suitable Node and Homebrew is installed, step 1 asks `Install it with Homebrew ("brew install node@24")? [Y/n]`. The script then uses the stable path, such as `/opt/homebrew/opt/node@24/bin`, and never a versioned `Cellar` path. A versioned path stops working after `brew upgrade`.
-- When Homebrew is missing, the script tells you how to install Node 24 and stops before it changes anything.
-
-Homebrew does not put `node@24` on `PATH`. The `warden` command starts with `#!/usr/bin/env node`, so it needs Node 24 or later first on `PATH`. When that is not so, the summary shows the line to add to your shell profile, for example:
+Setup adds the line only when it is not in the file yet, under the comment `# Added by the Warden installer`. Then open a new terminal, or run `source` on the file. With `--no-path-edit`, or with another shell, setup prints the line and you add it yourself, for example:
 
 ```sh
-export PATH="/opt/homebrew/opt/node@24/bin:$PATH"
+export PATH="$HOME/.local/bin:$PATH"
 ```
 
 The background services do not need this line. They use the full Node path.
 
+### Install script options
+
+| Option | Effect |
+| --- | --- |
+| `--node 24`, `--node latest`, `--node current` | macOS: the Node to use. Default: keep a Node 24 or later, else `node@24` from Homebrew. |
+| `--prefix DIR` | Install into this npm prefix. The command is `DIR/bin/warden`. |
+| `--yes` | Take the default for each question, also the Node install and the API key (added later). Without a terminal, setup then still runs. |
+| `--no-setup` | Stop after the install. Run `warden setup` later. |
+| `--dry-run` | Show each action. Change nothing. |
+
+The script passes these options to `warden setup`: `--home`, `--name`, `--api-key-file`, `--use-shell-key`, `--agent`, `--connect`, `--google-address`, `--linger`, `--no-linger`, `--no-path-edit`, `--dashboard`, `--no-dashboard` and `--skip`. Run `./install.sh --help` and `warden setup --help` for the full lists.
+
+The npm output goes to a log file. The script shows the log path only when npm fails. On macOS the script never uses `sudo` and never installs Homebrew.
+
+### macOS
+
+- With Node 24 or later installed, the script uses it.
+- Without it, and with Homebrew, the script asks to run `brew install node@24`. It then uses the stable path, such as `/opt/homebrew/opt/node@24/bin`, and never a versioned `Cellar` path, which stops working after `brew upgrade`.
+- Without Homebrew, the script tells you how to install Node 24 and stops before it changes anything.
+
 ### Linux
 
-Warden on Linux is new. Please report problems at https://github.com/salvorhq/warden/issues.
-
-- On Arch Linux and distros based on it (for example Omarchy), step 1 offers `sudo pacman -S --needed --noconfirm nodejs npm` (pacman does not ask again) when Node 24 or later is missing. The default is yes. The question says that it uses `sudo` and asks for your password.
+- On Arch Linux and distros based on it (for example Omarchy), the script asks before it runs `sudo pacman -S --needed --noconfirm nodejs npm` when Node 24 or later is missing. It asks because `sudo` needs your consent.
 - On other distros, the script tells you how to install Node 24 (distro packages, NodeSource, or nvm) and stops.
-- When the npm global folder is not writable (for example `/usr`), step 2 asks `Install Warden in ~/.local instead? No sudo needed. [Y/n]`. It does not use `sudo` for npm. When `~/.local/bin` is not on `PATH`, the summary shows the line for your shell profile.
-- The background services are systemd user units (see below).
-- systemd stops user services when you log out, unless linger is on. Setup asks `Keep Warden running after you log out? [Y/n]` (default yes) and then runs `loginctl enable-linger`. When that needs `sudo`, it asks for your password. When it fails, setup says so in one line and goes on. `--linger` and `--no-linger` answer the question.
+- When npm cannot write its global folder without `sudo`, Warden goes in `~/.local` and the command is `~/.local/bin/warden`. No `sudo` is used for npm.
+- systemd stops user services when you log out, unless linger is on. Setup runs `loginctl enable-linger` without `sudo`. When that fails, setup prints the command to run yourself: `sudo loginctl enable-linger $USER`. With `--linger`, setup itself tries `sudo` after that, and `sudo` can ask for your password. `--no-linger` leaves linger off.
 - The WhatsApp reader is macOS only.
-- `warden service start`, `stop`, `restart` and `status` use launchd and do not work on Linux yet. Use `systemctl --user` for the units. The summary shows the command.
+- `warden service start`, `stop`, `restart` and `status` use launchd. On Linux, use `systemctl --user` (see below).
 
-## warden setup
+## What setup does
 
-`warden setup` in a terminal, with no other options, starts the interactive setup. `warden setup --interactive` starts it too. It shows the same overview and the same `Start? [Y/n]` question as the install script. Steps 1 and 2 only check Node.js and the package.
+Setup shows five numbered steps. Steps 1 and 2 come from `install.sh`:
 
-Run setup again at any time. A step that is complete says `already done` and changes nothing. A second run does not change existing config, tokens or data. The only question on a second run is the one about sources (and the API key, when it is still missing).
+1. `[1/5] Checking Node.js`
+2. `[2/5] Installing Warden`
+3. `[3/5] Setting up your data folder`
+4. `[4/5] Starting the background service`
+5. `[5/5] Creating an access token for Claude Code`
 
-What each step does:
+Then it shows a summary: the data folder, the owner name, where the agent token is, the server state, the dashboard address and the next steps.
 
-- `[3/5]` The data folder. Setup uses `--home`, `WARDEN_HOME` or `~/.config/warden`, and does not ask. It asks only when that folder cannot be used: it is a file, its parent is not writable, or it holds other files and no `config.yaml` (then it asks `Use this folder anyway? [y/N]`). A folder that already holds a Warden install is used as it is. Setup creates the folder with mode 0700, a new config (mode 0600) and the database, and saves the API key in `.env`. When the folder is not `~/.config/warden`, the summary shows the `export WARDEN_HOME="..."` line for your shell profile. When Tailscale is not running, setup says that only this computer can reach Warden.
-- `[4/5]` The background services, without a question. On macOS: launchd agents for the server, the dashboard (when `web.service: true`) and the WhatsApp reader (when it is built). On Linux: systemd user units in `~/.config/systemd/user/`. `WARDEN_SERVICE_PREFIX` sets the service names. Setup never replaces a service that another install owns.
-- `[5/5]` The first agent token. Creates the agent (default `claude-code`) when it is missing and saves its token in the `tokens` folder. Setup does not print it. `warden token show claude-code` copies it.
+Run `warden setup` again at any time. A step that is complete says `already done`. A second run keeps your config, tokens and data. Use a second run to add the API key later.
+
+## What it writes and where
+
+### The program
+
+- `install.sh`: the package goes in the npm global folder, or in `--prefix DIR`, or in `~/.local`. The command is `<prefix>/bin/warden`. Find it with `command -v warden`.
+- `npm run setup` in a checkout: the command is `~/.local/bin/warden` (or `--bin-dir DIR`). It runs the code in the checkout.
+- PATH: one line in your shell profile, as above.
+
+### The data folder: `~/.config/warden`
+
+The folder has mode 0700: only your user can open it. Each file that holds a secret has mode 0600.
+
+| Path | What it holds |
+| --- | --- |
+| `config.yaml` | The settings: bind addresses, ports, the owner name (`subject.name`), the dashboard (`web.service`). |
+| `.env` | The OpenRouter API key (`OPENROUTER_API_KEY`). Mode 0600. |
+| `warden.db` | The database: the vault, agents (only token hashes), rules, approvals and the hash-chained audit log. |
+| `tokens/` | One file per agent, such as `tokens/claude-code`, with the agent token. Mode 0600. |
+| `web-token` | The token for the dashboard sign-in. |
+| `logs/` | One log per service, such as `logs/dev.warden.server.log`. Tokens never appear in the logs. |
+| `google/`, `granola/`, `notion/` | The sign-ins of connected sources, when you connect them. |
+| `bin/`, `run/` | macOS: the WhatsApp reader and its socket, when you build it. |
+
+Set `WARDEN_HOME` or give `--home DIR` to use another folder. Then setup shows the `export WARDEN_HOME="..."` line for your shell profile. Nothing in this folder belongs in git.
+
+### Background services
+
+Setup installs the services without a question. Skip them with `--skip services`.
+
+| | macOS (launchd) | Linux (systemd user units) |
+| --- | --- | --- |
+| Files | `~/Library/LaunchAgents/dev.warden.server.plist`, `dev.warden.web.plist` | `~/.config/systemd/user/dev.warden.server.service`, `dev.warden.web.service` |
+| WhatsApp reader | `dev.warden.whatsapp.plist`, only when the reader is built | not available |
+| Starts | at login, and again after a failure | at boot with linger on, and again after a failure |
+| Status | `warden service status` | `systemctl --user status dev.warden.server` |
+| Restart | `warden service restart` | `systemctl --user restart dev.warden.server dev.warden.web` |
+
+`dev.warden.server` is the MCP server. `dev.warden.web` is the dashboard. `WARDEN_SERVICE_PREFIX` changes the `dev.warden` part of the names, for a second install. Setup never replaces a service that another install owns.
 
 ### The server waits for the API key
 
-The server needs the OpenRouter API key. Without a key, setup installs the server service but does not start it:
+The server needs the OpenRouter API key. Without a key, setup installs the server service but does not start it. The summary shows `Warden server (installed, waits for the API key)`. Add the key with `warden setup`. When the key is saved, setup starts the server.
 
-- On macOS, setup writes the launchd file in `~/Library/LaunchAgents` and does not load it. Add your OpenRouter key with: `warden setup`. When the key is saved, `warden setup` enables and starts the server itself. Note: launchd loads the files in `~/Library/LaunchAgents` at the next login. When the key is still missing then, the server stops and launchd tries again every few seconds. Add the key before you log in again.
-- On Linux, setup writes the systemd unit and does not enable or start it. Add your OpenRouter key with: `warden setup`. When the key is saved, `warden setup` enables and starts the server itself.
+On macOS, launchd loads the files in `~/Library/LaunchAgents` at the next login. If the key is still missing then, the server stops, and launchd tries again every few seconds. Add the key before you log in again.
 
-### The dashboard
+## Ports and addresses
 
-A new config runs the dashboard as a service (`web.service: true`). It binds `127.0.0.1`, and the Tailscale address only when Tailscale runs, as the server does. It never binds `0.0.0.0`, `::` or a LAN address. The summary shows its address. Sign in with the web token: `warden token show web`.
+| Port | What | Addresses |
+| --- | --- | --- |
+| 7410 | The MCP server: `http://<address>:7410/mcp` (`/warden` is the same) | `127.0.0.1`, and your Tailscale address when Tailscale runs |
+| 7420 | The dashboard (owner web app) | `127.0.0.1`, and your Tailscale address when Tailscale runs |
+| 7411 | The Funnel proxy. Off by default. It exists only after `warden setup --funnel-port 10000`. Tailscale Funnel sends public HTTPS requests to it, and it passes them to the MCP server on 7410. | `127.0.0.1` only |
 
-An existing config keeps its own `web.service` setting. To run the dashboard as a service in an existing config, run `warden setup --dashboard`. `--no-dashboard` makes a new config without the service.
+Warden never binds `0.0.0.0`, `::` or a LAN address. The server refuses any other address. When Tailscale does not run at setup, Warden binds only `127.0.0.1` and setup says so. See "Public access through Funnel" in the [reference](reference.md#public-access-through-funnel) for port 7411.
 
-### Options
+## Tokens
 
-Each question that setup no longer asks has a flag:
+Each agent has its own token. Warden keeps only a hash of it in the database, and the token itself in `~/.config/warden/tokens/<agent>` (mode 0600). Setup creates the first token, for `claude-code`, and never prints it.
+
+| Task | Command |
+| --- | --- |
+| Create an agent and save its token | `warden agent add codex --save-token`, or `warden setup --interactive --agent codex` |
+| Copy a token to the clipboard (macOS) | `warden token show claude-code` |
+| Print a token (Linux, or over SSH) | `warden token show claude-code --print` |
+| Replace a token | `warden token rotate claude-code`. The old token stops at once. Give the new one to the client. |
+| Remove an agent | `warden agent remove codex` |
+| List the agents | `warden agent list` |
+| Show the dashboard token | `warden token show web` |
+
+`warden agent add codex` without `--save-token` prints the token once and saves no file. Store it at once.
+
+A token shows only when you ask for it. Do not paste a token into chat or a log. Clear the clipboard or the terminal scrollback after use.
+
+## Add an agent (MCP client)
+
+Use `127.0.0.1` on the same computer. Use your Tailscale address (`tailscale ip -4`) from another device on your tailnet.
+
+Claude Code:
+
+```sh
+claude mcp add --transport http warden http://127.0.0.1:7410/mcp --header "Authorization: Bearer <token>"
+```
+
+Codex reads the token from an environment variable. Set it before you start Codex:
+
+```sh
+export WARDEN_TOKEN='<token>'
+codex mcp add warden --url http://127.0.0.1:7410/mcp --bearer-token-env-var WARDEN_TOKEN
+```
+
+See "Connect a client" in the [reference](reference.md#connect-a-client) for the Codex tool timeout.
+
+Another MCP client that reads a JSON config with `mcpServers`:
+
+```json
+{
+  "mcpServers": {
+    "warden": {
+      "type": "http",
+      "url": "http://127.0.0.1:7410/mcp",
+      "headers": { "Authorization": "Bearer <token>" }
+    }
+  }
+}
+```
+
+Give each client its own agent and token. The audit log then shows which client asked.
+
+## Connect sources
+
+Setup does not connect sources unless you give `--connect`. Connect them when you want:
+
+```sh
+warden setup --connect google --google-address you@example.com
+warden setup --connect granola,notion
+```
+
+Or use the commands: `warden google connect`, `warden granola connect`, `warden notion connect`, and `warden whatsapp check` on macOS. The [reference](reference.md) covers each source.
+
+## Upgrade
+
+From a checkout:
+
+```sh
+cd warden
+git pull
+./install.sh
+```
+
+The installer builds and installs the new version over the old one. Your data folder stays as it is. Then restart the services, because a running service keeps the old code:
+
+- macOS: `warden service restart`
+- Linux: `systemctl --user restart dev.warden.server dev.warden.web`
+
+For a checkout that uses `npm run setup`: run `git pull` and `npm run setup` again, then restart the services.
+
+## Uninstall
+
+Remove the services, then the program. Your data stays until you delete it.
+
+macOS:
+
+```sh
+for label in server web whatsapp; do
+  launchctl bootout "gui/$(id -u)/dev.warden.$label" 2>/dev/null
+  rm -f "$HOME/Library/LaunchAgents/dev.warden.$label.plist"
+done
+```
+
+Linux:
+
+```sh
+systemctl --user disable --now dev.warden.server.service dev.warden.web.service
+rm -f ~/.config/systemd/user/dev.warden.server.service ~/.config/systemd/user/dev.warden.web.service
+systemctl --user daemon-reload
+```
+
+Then, on both:
+
+1. Remove the program: `npm uninstall -g @salvorhq/warden`. If you used `--prefix DIR` (or Warden went in `~/.local`), add `--prefix DIR`, such as `--prefix ~/.local`. For `npm run setup`, delete `~/.local/bin/warden` and the checkout.
+2. Remove the `# Added by the Warden installer` lines from your shell profile.
+3. Linux, if you do not need linger for anything else: `loginctl disable-linger $USER`.
+4. Revoke the access of connected sources at each provider (Google account permissions, Notion connections, Granola).
+
+Keep your data: stop here. `~/.config/warden` keeps your config, tokens, vault and audit log. A new install with the same data folder uses them again.
+
+Remove everything: also delete the data folder. Do this only when you no longer need the audit log.
+
+```sh
+rm -rf ~/.config/warden
+```
+
+If you used Funnel, the memory watcher or `--client-rules`, see "Uninstall" in the [reference](reference.md#uninstall) for the other services and files.
+
+## Troubleshooting
+
+- Check the health first: `warden doctor`. It shows each part and the command that fixes it. On Linux, the `warden` service row uses launchd and is not correct yet. Use `systemctl --user status dev.warden.server`.
+- Logs: `~/.config/warden/logs/`, one file per service, such as `dev.warden.server.log`. A failed install prints the path of the npm log.
+- `warden: command not found`: open a new terminal, or run `source` on your shell profile. Check the PATH line in the profile. Find the command with `ls "$(npm prefix -g)/bin/warden" ~/.local/bin/warden`.
+- `env: node: No such file or directory`: Node 24 or later is not first on your PATH. Add the Node line that setup printed, such as `export PATH="/opt/homebrew/opt/node@24/bin:$PATH"`.
+- API key missing: the summary says `waits for the API key`, or the server log says `OPENROUTER_API_KEY is missing`. Run `warden setup` and enter the key. It goes in `~/.config/warden/.env`.
+- Port in use: the server or dashboard does not start, and its log shows `EADDRINUSE`. Find the other program with `lsof -nP -iTCP:7410 -sTCP:LISTEN` (or `:7420`). Stop it, or change `port` (server) or `web.port` (dashboard) in `config.yaml`, then restart the services.
+- A service belongs to another Warden install: set `WARDEN_SERVICE_PREFIX` for a second install. See "Run a second install" in the [reference](reference.md#run-a-second-install).
+- Tailscale was off at setup: Warden binds only `127.0.0.1`. Start Tailscale, then add your Tailscale address to `bind` in `config.yaml` and restart the services.
+
+## warden setup in detail
+
+`warden setup` in a terminal, with no other options, starts the interactive setup. `warden setup --interactive` starts it too. It shows the same overview as the install script and checks Node.js and the package in steps 1 and 2.
+
+### Setup options
 
 | Option | Effect |
 | --- | --- |
 | `--home DIR` | The data folder (`WARDEN_HOME`). |
-| `--name NAME` | The owner name for a new config. |
+| `--name NAME` | The owner name. For an existing config, use it with `--interactive` to change the name. |
 | `--api-key-file FILE` | Read the OpenRouter key from this file. |
 | `--use-shell-key` | Save `OPENROUTER_API_KEY` from the shell without the question. |
 | `--api-key-from-env` | The same as `--use-shell-key`. The scripted setup needs it to save a key from the shell. |
 | `--agent ID` | The first agent (default `claude-code`). |
-| `--connect LIST` | Connect these sources without the question: `google`, `granola`, `notion`, `whatsapp` (macOS). Use commas, or repeat the flag. |
+| `--connect LIST` | Connect these sources: `google`, `granola`, `notion`, `whatsapp` (macOS). Use commas, or repeat the flag. |
 | `--google-address ADDRESS` | The Google address for `--connect google`. |
-| `--linger`, `--no-linger` | Linux: keep Warden running after you log out, or not. |
-| `--dashboard`, `--no-dashboard` | Run the dashboard as a service, or not (see above). |
-| `--skip STEP` | Skip a part: `node`, `home`, `services`, `agent`, `connect` or `dashboard`. Repeat it, or give a list with commas. The old numbers 1 to 6 still work and keep their old meaning (1 `node`, 2 `home`, 3 `services`, 4 `connect`, 5 `agent`, 6 `dashboard`). They are deprecated, and setup prints a note when you use one. Prefer the names. |
-| `--defaults` | Take the default answer for each question. Read nothing. A key from the shell is saved only with `--use-shell-key`. |
-| `--interactive` | Start the interactive setup, also without a terminal. |
+| `--linger`, `--no-linger` | Linux: linger on (and allow `sudo` for it), or off. Default: on, without `sudo`. |
+| `--no-path-edit` | Do not change your shell profile. Print the PATH line. |
+| `--dashboard`, `--no-dashboard` | Run the dashboard as a service, or not. An existing config keeps its own `web.service`. `--dashboard` turns it on. |
+| `--skip STEP` | Skip a part: `node`, `home`, `services`, `agent`, `connect` or `dashboard`. Repeat it, or use commas. The old numbers 1 to 6 still work but are deprecated. |
+| `--defaults` | Take the default for each question. Read nothing. A key from the shell is saved only with `--use-shell-key`. |
+| `--interactive` | Use the interactive setup, also without a terminal. |
 | `--no-interactive` | Use the scripted setup. |
 | `--after-install` | Used by the install script. Skip the overview and steps 1 and 2. |
 
-`--name`, `--agent` and `--api-key-file` alone still select the scripted setup, as before. Add `--interactive` to use them with the interactive setup. The install script does this for you.
-
-Without a terminal, answers can come on standard input, one line for each question.
+`--name`, `--agent` and `--api-key-file` alone select the scripted setup, as before. Add `--interactive` to use them with the interactive setup. The install script does this for you.
 
 ### Scripted setup
 
-Each option that setup had before (`--name`, `--no-prompt`, `--no-service`, `--funnel-port` and the others) still selects the scripted setup, as before. Run `warden setup --help` for the list. A new config from the scripted setup also runs the dashboard as a service, unless you give `--no-dashboard`.
+Each older option (`--name`, `--no-prompt`, `--no-service`, `--funnel-port` and the others) selects the scripted setup, as before. Run `warden setup --help` for the list. The scripted setup installs launchd services and needs macOS, unless you give `--no-service`.
 
-The scripted setup prints what it did with the OpenRouter API key. When `OPENROUTER_API_KEY` is set in the shell and no key is saved yet, it does not save it. It prints the key masked and says to run setup again with `--api-key-from-env`. `--api-key-file FILE` saves the key from a file.
-
-After an npm install, the scripted setup does not run `npm ci` or a build, and it does not write `~/.local/bin/warden`. Give `--bin-dir DIR` to write a `warden` command file anyway.
+The scripted setup prints what it did with the OpenRouter API key. When `OPENROUTER_API_KEY` is set in the shell and no key is saved yet, it does not save it. It prints the key masked and says to run setup again with `--api-key-from-env`.
 
 ## Test from a local tarball
 
@@ -185,13 +368,3 @@ export HOME=$(mktemp -d) WARDEN_HOME=$(mktemp -d)/warden WARDEN_SERVICE_PREFIX=t
 ```
 
 Run the last command again. Each step then reports `already done` or `skipped`.
-
-## Uninstall
-
-1. Remove the services. On macOS: `launchctl bootout gui/$(id -u)/dev.warden.server`, then delete the file in `~/Library/LaunchAgents`. Do the same for the other `dev.warden.*` services. On Linux: `systemctl --user disable --now dev.warden.server`, then delete the unit file.
-2. Remove the package: `npm uninstall -g @salvorhq/warden`.
-3. Remove the data only when you are sure: `~/.config/warden` holds your config, tokens, vault and audit log.
-
-### PATH
-
-When the Warden command folder is not on your PATH, the interactive setup asks to add it to your shell profile (default yes). The profile file depends on your login shell: bash uses ~/.bashrc, zsh uses ~/.zshrc, and fish uses ~/.config/fish/config.fish. The line uses $HOME, not ~, because ~ does not expand inside quotes. fish gets fish_add_path. Setup appends the line only when it is not already in the file. After a yes, open a new terminal or source the file. After a no, or for another shell, setup prints the line to add yourself.

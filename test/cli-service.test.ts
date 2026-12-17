@@ -130,7 +130,8 @@ describe("Linux doctor", () => {
     unit("example-2.server");
     fake.spawn.mockReturnValueOnce(result(0)).mockReturnValueOnce(result(0, "yes\n"));
     expect(await cli("doctor")).toBe(0);
-    expect(out.join("\n")).toMatch(/warn\s+whatsapp\s+not set up\n\s+fix: npm run build:reader, then npm run setup/);
+    expect(out.join("\n")).toMatch(/^info  whatsapp +macOS only, not available on Linux$/m);
+    expect(out.join("\n")).not.toContain("build:reader");
     expect(calls()).toEqual([
       ["systemctl", "--user", "is-active", "--quiet", "example-2.server.service"],
       ["loginctl", "show-user", "alex", "-p", "Linger", "--value"],
@@ -140,11 +141,18 @@ describe("Linux doctor", () => {
     expect(fake.exec).not.toHaveBeenCalled();
   });
 
-  it("checks WhatsApp the same way as on macOS", async () => {
+  it("shows WhatsApp as macOS only, without a fix, and exits 0", async () => {
     expect(await cli("doctor", "whatsapp")).toBe(0);
-    expect(out.join("\n")).toMatch(/warn\s+whatsapp\s+not set up\n\s+fix: npm run build:reader, then npm run setup/);
-    expect(out.join("\n")).not.toContain("needs macOS");
+    expect(out).toEqual(["info  whatsapp  macOS only, not available on Linux"]);
     expect(calls()).toEqual([]);
+  });
+
+  it("keeps the exit code of the other rows next to the WhatsApp info row", async () => {
+    unit("dev.warden.server");
+    fake.spawn.mockReturnValueOnce(result(3)).mockReturnValueOnce(result(0, "yes\n"));
+    expect(await cli("doctor")).toBe(1);
+    expect(out.join("\n")).toMatch(/FAIL\s+warden\s+the server does not run/);
+    expect(out.join("\n")).toMatch(/info\s+whatsapp\s+macOS only/);
   });
 
   it("warns about logout without failing or changing linger", async () => {
@@ -200,6 +208,15 @@ describe("macOS services", () => {
     expect(await cli("doctor", "service")).toBe(1);
     expect(out).toEqual(["FAIL  warden  the server does not run", "              fix: warden service start"]);
     expect(calls()).toEqual([["launchctl", "print", target], ["launchctl", "print", target]]);
+  });
+
+  it("keeps the WhatsApp setup warning and fix in doctor", async () => {
+    expect(await cli("doctor", "whatsapp")).toBe(0);
+    expect(out).toEqual(["warn  whatsapp  not set up", "                fix: npm run build:reader, then npm run setup"]);
+    out.length = 0;
+    expect(await cli("doctor")).toBe(0);
+    expect(out.join("\n")).toMatch(/warn\s+whatsapp\s+not set up\n\s+fix: npm run build:reader, then npm run setup/);
+    expect(out.join("\n")).not.toContain("info");
   });
 
   it("keeps launchd status and the memory row", async () => {

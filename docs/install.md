@@ -310,7 +310,7 @@ If you used Funnel, the memory watcher or `--client-rules`, see "Uninstall" in t
 
 ## Troubleshooting
 
-- Run `warden doctor` to check all sources. Run `warden doctor service` to check the server. On Linux, both commands check the systemd user unit and show the linger state.
+- Run `warden doctor` to check all sources. Run `warden doctor service` to check the server. On Linux, both commands check the systemd user unit and show the linger state. On Linux, `warden doctor` and `warden doctor whatsapp` show WhatsApp as `info` and macOS only. That row does not change the exit code.
 - If linger is off, the services can stop when you log out. To keep them active, run `sudo loginctl enable-linger "$USER"`.
 - Logs: `~/.config/warden/logs/`, one file per service, such as `dev.warden.server.log`. A failed install prints the path of the npm log.
 - `warden: command not found`: open a new terminal, or run `source` on your shell profile. Check the PATH line in the profile. Find the command with `ls "$(npm prefix -g)/bin/warden" ~/.local/bin/warden`.

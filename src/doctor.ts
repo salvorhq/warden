@@ -4,14 +4,17 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { CheckResult } from "./messages/types.js";
 
-/** One line of warden doctor: a source, its state, and the one command or step that fixes it. */
-export interface Health { source: string; status: "ok" | "warn" | "fail"; detail: string; fix?: string }
+/** One line of warden doctor: a source, its state, and the one command or step that fixes it.
+ * "info" is a neutral fact, such as a source that this platform does not support. It never fails doctor. */
+export interface Health { source: string; status: "ok" | "info" | "warn" | "fail"; detail: string; fix?: string }
+
+const STATUS_TEXT: Record<Health["status"], string> = { ok: "ok  ", info: "info", warn: "warn", fail: "FAIL" };
 
 export function formatHealth(rows: Health[]): string[] {
   const width = Math.max(...rows.map((r) => r.source.length));
   const lines: string[] = [];
   for (const r of rows) {
-    lines.push(`${r.status === "ok" ? "ok  " : r.status === "warn" ? "warn" : "FAIL"}  ${r.source.padEnd(width)}  ${r.detail}`);
+    lines.push(`${STATUS_TEXT[r.status]}  ${r.source.padEnd(width)}  ${r.detail}`);
     if (r.fix) lines.push(`      ${" ".repeat(width)}  fix: ${r.fix}`);
   }
   return lines;

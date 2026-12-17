@@ -98,7 +98,9 @@ async function doctorRows(only: string | undefined, config: Config, openApp: () 
         : { source: "notion", status: "fail", detail: "the stored sign-in cannot be read", fix: "warden notion connect" });
     }
   }
-  if (want("whatsapp")) {
+  if (want("whatsapp") && platform() === "linux") {
+    rows.push({ source: "whatsapp", status: "info", detail: "macOS only, not available on Linux" });
+  } else if (want("whatsapp")) {
     const reader = paths.reader();
     const socket = paths.whatsappSocket(config);
     if (!existsSync(reader) && !existsSync(socket)) {

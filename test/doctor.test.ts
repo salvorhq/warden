@@ -44,6 +44,11 @@ describe("warden doctor: WhatsApp", () => {
       { source: "whatsapp", status: "fail", detail: "not running", fix: "warden service restart" }]);
     expect(lines).toEqual(["ok    granola   connected", "FAIL  whatsapp  not running", "                fix: warden service restart"]);
   });
+
+  it("renders an info row in the same four-character column", () => {
+    expect(formatHealth([{ source: "whatsapp", status: "info", detail: "macOS only, not available on Linux" },
+      { source: "linger", status: "warn", detail: "off" }])).toEqual(["info  whatsapp  macOS only, not available on Linux", "warn  linger    off"]);
+  });
 });
 
 const OPEN = "    + 861 __open  (in libsystem_kernel.dylib) + 8  [0x181775694]";

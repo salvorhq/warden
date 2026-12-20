@@ -35,17 +35,33 @@ export interface NotionSource {
 export class NotionMcpSource implements NotionSource {
   private readonly cache = new Map<string, { at: number; value: unknown }>();
   private checkedAt: number | null = null;
+  /** The check in flight. Concurrent calls share it; it is cleared when it settles. */
   private checking: Promise<void> | null = null;
-  /** True after the hourly check found a changed tool. The Connections page shows it. */
+  /**
+   * True after the hourly check found a changed tool. The Connections page shows it. With retainToolCheck false it
+   * stays false: the operation that finds the change fails, and the next operation checks again.
+   */
   blocked = false;
 
   constructor(private readonly o: {
-    upstream: UpstreamMcp; vault: Pick<NotionCredentialSource, "load" | "update">; cacheMs: number; now?: () => number;
-    /** notion.trusted. A changed allowlisted tool is pinned at once and audited. read at each check. unset is true. */
+    upstream: UpstreamMcp; vault: Pick<NotionCredentialSource, "load" | "acceptTools">; cacheMs: number; now?: () => number;
+    /**
+     * notion.trusted. A changed allowlisted tool is pinned at once and audited. read at each check. Unset (no
+     * function) means no automatic accept; the context passes the trust policy, which falls back to
+     * tool_changes.auto_accept (default false).
+     */
     trusted?: () => boolean; audit?: Pick<AuditLog, "append">;
     /** the publisher origin. Default: PUBLISHER_ORIGINS.notion. */
     publisher?: string;
+    /**
+     * true (the default, self-hosted): the result of the tool check (the check time and `blocked`) is kept and reused
+     * for one hour. false (hosted, review R-MAJ-1): each operation checks the tools again, and no check result is kept
+     * after the operation ends. tools() needs no kept state in either mode: it reads only the stored pin.
+     */
+    retainToolCheck?: boolean;
   }) {}
+
+  private get retain(): boolean { return this.o.retainToolCheck !== false; }
 
   private now(): number { return (this.o.now ?? Date.now)(); }
 
@@ -56,6 +72,10 @@ export class NotionMcpSource implements NotionSource {
     } catch { return new Set(); }
   }
 
+  /**
+   * The Warden tools of the stored pin (load().fingerprint). It reads no check result, so the hosted availability is
+   * the same without kept state. A changed upstream tool still blocks each call through ready().
+   */
   tools(): ReadonlySet<NotionTool> {
     const offered = this.offered();
     return new Set((["notion_search", "notion_fetch", "notion_get_comments", "notion_get_users", "notion_get_teams", "notion_create_pages",
@@ -79,22 +99,31 @@ export class NotionMcpSource implements NotionSource {
     const credentials = this.o.vault.load();
     if (!credentials) throw new NotionBlockedError("Notion is not connected.");
     if (!credentials.fingerprint) throw new NotionBlockedError("Notion tools are not checked yet. Run warden notion check --accept.");
-    if (this.checkedAt !== null && this.now() - this.checkedAt < 3_600_000) return;
+    if (this.retain && this.checkedAt !== null && this.now() - this.checkedAt < 3_600_000) return;
+    const stored = credentials.fingerprint;
+    // Hosted keeps no check result: `blocked` is set only in the retained mode. The error blocks the operation itself.
+    const block = (value: boolean) => { if (this.retain) this.blocked = value; };
     this.checking ??= (async () => {
       const current = await this.o.upstream.fingerprint();
-      const { blocked } = compareFingerprint(credentials.fingerprint, current, NOTION_ALLOWLIST);
+      const { blocked } = compareFingerprint(stored, current, NOTION_ALLOWLIST);
       const change = blocked.length && this.o.audit && this.o.trusted?.()
-        ? autoAcceptable("notion", credentials.fingerprint, current, NOTION_ALLOWLIST, this.o.upstream.url, this.o.publisher) : null;
-      this.blocked = blocked.length > 0 && !change;
-      if (this.blocked) throw new NotionBlockedError("A Notion tool changed. Run warden notion check, then --accept.");
+        ? autoAcceptable("notion", stored, current, NOTION_ALLOWLIST, this.o.upstream.url, this.o.publisher) : null;
+      block(blocked.length > 0 && !change);
+      if (blocked.length > 0 && !change) throw new NotionBlockedError("A Notion tool changed. Run warden notion check, then --accept.");
       if (change) {
-        // Audit first: if the entry cannot be written, the pin stays and the call blocks.
-        try { this.o.audit!.append(toolChangeEntry(change, new Date(this.now()).toISOString())); }
-        catch (error) { this.blocked = true; throw error; }
         // The same write as warden notion check --accept. The review lists new tools as hidden; offered() never shows them.
-        await this.o.vault.update({ fingerprint: current, review: review(current, current, this.now()) });
+        // The pin first, then the audit entry (review R-MAJ-4): a rejected pin write leaves no accept entry. If the
+        // entry cannot be written, the old pin and review are put back and the call blocks.
+        await this.o.vault.acceptTools({ fingerprint: current, review: review(current, current, this.now()) }, { fingerprint: stored });
+        try { this.o.audit!.append(toolChangeEntry(change, new Date(this.now()).toISOString())); }
+        catch (error) {
+          block(true);
+          try { await this.o.vault.acceptTools({ fingerprint: stored, review: credentials.review ?? null }, { fingerprint: current }); }
+          catch { /* The audit error below is the one to report. */ }
+          throw error;
+        }
       }
-      this.checkedAt = this.now();
+      if (this.retain) this.checkedAt = this.now();
     })().finally(() => { this.checking = null; });
     return this.checking;
   }

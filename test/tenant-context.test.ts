@@ -24,19 +24,24 @@ import { GranolaVault, type GranolaCredentials } from "../src/granola/credential
 import { GRANOLA_ALLOWLIST } from "../src/granola/types.js";
 import { NOTION_ALLOWLIST } from "../src/notion/mapping.js";
 import { NotionVault, type NotionCredentials } from "../src/notion/credentials.js";
-import type { ConnectorCredentialSource, ConnectorCredentials } from "../src/ports/connector-credentials.js";
+import type { ConnectorCredentialSource, ConnectorCredentials, ConnectorView, GranolaConnectorView, NotionConnectorView, NotionToolAcceptance,
+  ToolAcceptance } from "../src/ports/connector-credentials.js";
+import { GranolaBlockedError, GranolaMcpSource } from "../src/granola/source.js";
+import { NotionBlockedError, NotionMcpSource } from "../src/notion/source.js";
 import type { Paths } from "../src/ports/paths.js";
 import { UpstreamMcp } from "../src/upstream/mcp.js";
-import type { UpstreamCredentials } from "../src/upstream/vault.js";
 import { startFakeGranola } from "./helpers/fake-granola.js";
 import { startFakeNotion, WIKI } from "./helpers/fake-notion.js";
 import { StubResolver, tempDb, testConfig } from "./helpers.js";
 
 const dirs: string[] = [];
 const temp = () => { const dir = mkdtempSync(join(tmpdir(), "warden-tenant-")); dirs.push(dir); return dir; };
-afterEach(() => {
+/** Fake servers close here, also when a test fails in its setup (review R-MIN-5). */
+const servers: Array<() => Promise<void>> = [];
+afterEach(async () => {
   vi.restoreAllMocks();
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+  for (const close of servers.splice(0)) await close();
 });
 
 /** Counts every timer that the code under test creates. */
@@ -58,17 +63,32 @@ class MemoryGoogleTokens implements GoogleTokenSource {
 /** Paths that throw on any read: a hosted context must not need a folder (review B-MAJ-2). */
 const noPaths = () => new Proxy({} as Paths, { get: (_target, key) => { throw new Error(`The hosted context read paths.${String(key)}.`); } });
 
-/** A broker-style connector credential source: the credentials in memory, a stamp that moves on each change. */
-class MemoryConnector<C extends UpstreamCredentials> implements ConnectorCredentialSource<C> {
+/**
+ * A broker-style connector credential source (review R-MAJ-3): load() gives only the read-only view, whose type has
+ * no token and no client field. The access token stays in a private field and leaves only through fresh().
+ */
+class MemoryConnector<V extends ConnectorView, A extends ToolAcceptance = ToolAcceptance> implements ConnectorCredentialSource<V, A> {
   freshCalls = 0;
   private version = 0;
-  constructor(public value: C | null) {}
-  load(): C | null { return this.value; }
-  async fresh(): Promise<string> { this.freshCalls++; if (!this.value) throw new Error("Not connected."); return this.value.tokens.access_token; }
+  constructor(public value: V | null, private readonly token: string) {}
+  load(): V | null { return this.value; }
+  async fresh(): Promise<string> { this.freshCalls++; if (!this.value) throw new Error("Not connected."); return this.token; }
   invalidate(): void {}
-  update(fields: Partial<C>): void { this.value = { ...this.value!, ...fields }; this.version++; }
+  acceptTools(accepted: A): void { this.value = { ...this.value!, ...accepted }; this.version++; }
   stamp(): string { return `v${this.version}`; }
 }
+
+/** The read-only view of fictional credentials: the fields of the port and no other. */
+const granolaView = (c: GranolaCredentials): GranolaConnectorView => ({ resource: c.resource, fingerprint: c.fingerprint });
+const notionView = (c: NotionCredentials): NotionConnectorView => ({ resource: c.resource, fingerprint: c.fingerprint, workspace: c.workspace, review: c.review });
+const memoryConnectors = (f: { granolaCredentials: GranolaCredentials; notionCredentials: NotionCredentials }) => ({
+  granola: new MemoryConnector<GranolaConnectorView>(granolaView(f.granolaCredentials), f.granolaCredentials.tokens.access_token),
+  notion: new MemoryConnector<NotionConnectorView, NotionToolAcceptance>(notionView(f.notionCredentials), f.notionCredentials.tokens.access_token),
+});
+
+/** The local connector credentials of a direct self-hosted createTenantContext call (review R-MAJ-6). */
+const localConnectors = (home: string) =>
+  localConnectorFiles({ granolaDir: join(home, "g"), notionDir: join(home, "n"), now: Date.now, logger: silentLogger }).credentials;
 
 function hostedContext(o: { config?: Config; connectors?: ConnectorCredentials } = {}) {
   const tokens = new MemoryGoogleTokens();
@@ -220,7 +240,7 @@ describe("createTenantContext and options.messageSource (review item 2)", () => 
   it("a direct caller that passes options.messageSource gets that source, and WhatsApp is on", async () => {
     const home = temp();
     const source = fixtureSource();
-    const app = createTenantContext({ ...portsWithoutProfile(home), profile: SELF_HOSTED },
+    const app = createTenantContext({ ...portsWithoutProfile(home), profile: SELF_HOSTED, connectors: localConnectors(home) },
       { messageSource: source, watch: false, notionHome: join(home, "n"), granolaHome: join(home, "g") });
     expect(app.messageSource).toBe(source);
     expect(await app.messageSource.listChats()).toEqual([{ uri: "wa:fictional", name: "Fictional chat" }]);
@@ -232,7 +252,7 @@ describe("createTenantContext and options.messageSource (review item 2)", () => 
   it("ports.whatsapp wins over options.messageSource", () => {
     const home = temp();
     const port = fixtureSource();
-    const app = createTenantContext({ ...portsWithoutProfile(home), profile: SELF_HOSTED, whatsapp: port },
+    const app = createTenantContext({ ...portsWithoutProfile(home), profile: SELF_HOSTED, whatsapp: port, connectors: localConnectors(home) },
       { messageSource: fixtureSource(), watch: false, notionHome: join(home, "n"), granolaHome: join(home, "g") });
     expect(app.messageSource).toBe(port);
     app.close();
@@ -240,7 +260,7 @@ describe("createTenantContext and options.messageSource (review item 2)", () => 
 
   it("with no source, WhatsApp is off and a read fails closed, with no file check", async () => {
     const home = temp();
-    const app = createTenantContext({ ...portsWithoutProfile(home), profile: SELF_HOSTED }, { watch: false, notionHome: join(home, "n"), granolaHome: join(home, "g") });
+    const app = createTenantContext({ ...portsWithoutProfile(home), profile: SELF_HOSTED, connectors: localConnectors(home) }, { watch: false, notionHome: join(home, "n"), granolaHome: join(home, "g") });
     expect(app.enabledSources()).not.toContain("whatsapp");
     expect(app.whatsappSetUp()).toBe(false);
     await expect(app.messageSource.read("wa:fictional", {} as never)).rejects.toBeInstanceOf(SourceUnavailableError);
@@ -298,12 +318,15 @@ async function connectorCredentials(fake: { mcpUrl: string; accessTokens: Set<st
 
 async function fakes() {
   const granola = await startFakeGranola();
+  servers.push(() => granola.close());
   const notion = await startFakeNotion();
+  servers.push(() => notion.close());
   const granolaCredentials: GranolaCredentials = await connectorCredentials(granola, "fictional-granola-access", GRANOLA_ALLOWLIST);
   const notionCredentials: NotionCredentials = { ...await connectorCredentials(notion, "fictional-notion-access", NOTION_ALLOWLIST), workspace: null, review: null };
   // A long cache in the config. The hosted profile must ignore it.
   const config = testConfig(`granola: { mcp_url: "${granola.mcpUrl}", cache_seconds: 600 }\nnotion: { mcp_url: "${notion.mcpUrl}", cache_seconds: 600 }\n`);
   const calls = (fake: { mcpCalls: Array<{ tool: string }> }, tool: string) => fake.mcpCalls.filter((c) => c.tool === tool).length;
+  // afterEach also closes both servers, so a failure in this setup leaves none open. A second close is harmless.
   return { granola, notion, granolaCredentials, notionCredentials, config, calls, close: async () => { await granola.close(); await notion.close(); } };
 }
 
@@ -319,19 +342,24 @@ describe("hosted connector credentials and caches (review B-MAJ-1, B-MAJ-2)", ()
     app.close();
   });
 
-  it("the hosted import graph reaches no file vault and no file stamp", async () => {
-    const guard = await import(new URL("../scripts/check-hosted-imports.mjs", import.meta.url).href) as { hostedSourceFiles(entries?: string[], o?: { root: string }): string[] };
-    const files = guard.hostedSourceFiles(undefined, { root: fileURLToPath(new URL("..", import.meta.url)) });
+  it("the hosted import graph has no guard error and reaches no file vault, no FileStamps and no fileStamp() module", async () => {
+    type Guard = { checkGraph(entries: string[], o: { root: string }): { files: string[]; findings: unknown[] } };
+    const guard = await import(new URL("../scripts/check-hosted-imports.mjs", import.meta.url).href) as Guard;
+    const { files, findings } = guard.checkGraph(["src/hosted-entry.ts"], { root: fileURLToPath(new URL("..", import.meta.url)) });
+    // The same check as npm run check:hosted-imports: no forbidden import and no stale allow-list entry.
+    expect(findings).toEqual([]);
     expect(files).toContain("src/tenant-context.ts");
-    for (const local of ["src/upstream/vault.ts", "src/granola/credentials.ts", "src/notion/credentials.ts", "src/runtime/file-stamps.ts", "src/runtime/connector-files.ts"]) {
+    expect(files).toContain("src/mcp/tool-set-core.ts");
+    // src/mcp/tool-set.ts holds the standalone fileStamp() helper and re-exports FileStamps: local only.
+    for (const local of ["src/upstream/vault.ts", "src/granola/credentials.ts", "src/notion/credentials.ts", "src/runtime/file-stamps.ts",
+      "src/runtime/connector-files.ts", "src/mcp/tool-set.ts"]) {
       expect(files).not.toContain(local);
     }
   });
 
   it("hosted: the injected credentials give the bearer tokens, and each call goes upstream despite cache_seconds", async () => {
     const f = await fakes();
-    const granola = new MemoryConnector(f.granolaCredentials);
-    const notion = new MemoryConnector(f.notionCredentials);
+    const { granola, notion } = memoryConnectors(f);
     const { app } = hostedContext({ config: f.config, connectors: { granola, notion } });
     try {
       expect(app.granolaStatus()).toEqual({ state: "ok" });
@@ -361,8 +389,8 @@ describe("hosted connector credentials and caches (review B-MAJ-1, B-MAJ-2)", ()
     const app = buildApp(config, tempDb(), new StubResolver(), undefined,
       { watch: false, googleHome: temp(), granolaHome: join(home, "granola"), notionHome: join(home, "notion"), whatsappEnabled: () => false });
     try {
-      expect(app.granolaVault.dir).toBe(join(home, "granola"));
-      expect(app.notionVault.dir).toBe(join(home, "notion"));
+      expect(app.granolaVault.folder).toBe(join(home, "granola"));
+      expect(app.notionVault.folder).toBe(join(home, "notion"));
       app.rules.setOwnerRule("bot", `notion:page:${WIKI}`, "allow");
       for (let n = 0; n < 3; n++) {
         expect(await app.granolaFolders()).toHaveLength(2);
@@ -371,5 +399,245 @@ describe("hosted connector credentials and caches (review B-MAJ-1, B-MAJ-2)", ()
       expect(f.calls(f.granola, "list_meeting_folders")).toBe(1);
       expect(f.calls(f.notion, "notion-fetch")).toBe(1);
     } finally { app.close(); await f.close(); }
+  });
+});
+
+describe("local API compatibility (review R-MAJ-6)", () => {
+  it("a self-hosted createTenantContext without ports.connectors throws and names the helper", () => {
+    const home = temp();
+    expect(() => createTenantContext({ ...portsWithoutProfile(home), profile: SELF_HOSTED }, { watch: false }))
+      .toThrow(/needs ports\.connectors\. Pass localConnectorFiles\(\.\.\.\)\.credentials/);
+    // One fixture source is not enough: the other connector would silently read as not connected.
+    expect(() => createTenantContext({ ...portsWithoutProfile(home), profile: SELF_HOSTED }, { watch: false, granolaSource: {} as never }))
+      .toThrow(/needs ports\.connectors/);
+  });
+
+  it("fixture sources for both connectors replace the connector credentials", () => {
+    const home = temp();
+    const app = createTenantContext({ ...portsWithoutProfile(home), profile: SELF_HOSTED },
+      { watch: false, granolaSource: {} as never, notionSource: { tools: () => new Set() } as never });
+    expect(app.granolaStatus()).toEqual({ state: "ok" });
+    app.close();
+  });
+
+  it("buildApp exposes the full file vaults, the same ones that back the context", () => {
+    const home = temp();
+    const app = buildApp(testConfig(), tempDb(), new StubResolver(), undefined,
+      { watch: false, googleHome: temp(), granolaHome: join(home, "granola"), notionHome: join(home, "notion"), whatsappEnabled: () => false });
+    try {
+      // Compile-time: the original types.
+      const granola: GranolaVault = app.granolaVault;
+      const notion: NotionVault = app.notionVault;
+      expect(granola).toBeInstanceOf(GranolaVault);
+      expect(notion).toBeInstanceOf(NotionVault);
+      for (const method of ["save", "remove", "pin", "exists", "version", "onChange", "update", "load", "fresh", "invalidate"] as const) {
+        expect(typeof granola[method]).toBe("function");
+        expect(typeof notion[method]).toBe("function");
+      }
+      expect(granola.exists()).toBe(false);
+      expect(app.granolaStatus()).toEqual({ state: "not_connected" });
+      // A save through the App vault is what the context reads.
+      granola.save({ resource: "http://127.0.0.1/mcp", server: { issuer: "http://127.0.0.1", authorization_endpoint: "http://127.0.0.1/a", token_endpoint: "http://127.0.0.1/t",
+        registration_endpoint: "http://127.0.0.1/r", scopes_supported: [] }, client: { client_id: "fictional", client_secret: null, redirect_uri: "http://127.0.0.1/cb" },
+        tokens: { access_token: "fictional-access", refresh_token: "fictional-refresh", expires_at: Date.now() + 3_600_000 }, fingerprint: null });
+      expect(app.granolaStatus()).toEqual({ state: "not_checked" });
+      granola.pin({ all: "{}", tools: {} });
+      expect(app.granolaStatus()).toEqual({ state: "ok" });
+    } finally { app.close(); }
+  });
+
+  it("the local adapter gives the context only the read-only view, no token and no client", async () => {
+    const f = await fakes();
+    const home = temp();
+    new GranolaVault(join(home, "g")).save(f.granolaCredentials);
+    new NotionVault(join(home, "n")).save(f.notionCredentials);
+    const ports = localConnectors(home);
+    expect(Object.keys(ports.granola.load()!).sort()).toEqual(["fingerprint", "resource"]);
+    expect(Object.keys(ports.notion.load()!).sort()).toEqual(["fingerprint", "resource", "review", "workspace"]);
+    expect(JSON.stringify([ports.granola.load(), ports.notion.load()])).not.toMatch(/fictional-(granola|notion)-access|fictional-refresh|fictional-client/);
+    expect(await ports.granola.fresh()).toBe("fictional-granola-access");
+  });
+});
+
+describe("hosted tool checks keep no state between operations (review R-MAJ-1)", () => {
+  it("hosted: a tool change between two calls is seen at once, with no clock change", async () => {
+    const f = await fakes();
+    const { app } = hostedContext({ config: f.config, connectors: memoryConnectors(f) });
+    try {
+      app.rules.setOwnerRule("bot", `notion:page:${WIKI}`, "allow");
+      expect(await app.granolaFolders()).toHaveLength(2);
+      expect(await app.notionTargets()).toHaveLength(1);
+      f.granola.state.schema = "v2";
+      f.notion.state.schema = "v2";
+      await expect(app.granolaFolders()).rejects.toBeInstanceOf(GranolaBlockedError);
+      // notionTargets drops a failed lookup: the blocked check gives no target and no fetch.
+      expect(await app.notionTargets()).toEqual([]);
+      expect(f.calls(f.notion, "notion-fetch")).toBe(1);
+      expect(app.notionStatus().state).toBe("ok");
+      // The upstream goes back: nothing of the blocked check was kept.
+      f.granola.state.schema = "v1";
+      f.notion.state.schema = "v1";
+      expect(await app.granolaFolders()).toHaveLength(2);
+      expect(await app.notionTargets()).toHaveLength(1);
+    } finally { app.close(); }
+  });
+
+  it("self-hosted: the hourly reuse stays, so a change within the hour is not seen", async () => {
+    const f = await fakes();
+    const home = temp();
+    new GranolaVault(join(home, "granola")).save(f.granolaCredentials);
+    new NotionVault(join(home, "notion")).save(f.notionCredentials);
+    // No response cache, so only the tool check reuse decides.
+    const config = testConfig(`granola: { mcp_url: "${f.granola.mcpUrl}", cache_seconds: 0 }\nnotion: { mcp_url: "${f.notion.mcpUrl}", cache_seconds: 0 }\n`);
+    const app = buildApp(config, tempDb(), new StubResolver(), undefined,
+      { watch: false, googleHome: temp(), granolaHome: join(home, "granola"), notionHome: join(home, "notion"), whatsappEnabled: () => false });
+    try {
+      app.rules.setOwnerRule("bot", `notion:page:${WIKI}`, "allow");
+      expect(await app.granolaFolders()).toHaveLength(2);
+      expect(await app.notionTargets()).toHaveLength(1);
+      f.granola.state.schema = "v2";
+      f.notion.state.schema = "v2";
+      expect(await app.granolaFolders()).toHaveLength(2);
+      expect(await app.notionTargets()).toHaveLength(1);
+      expect(f.calls(f.granola, "list_meeting_folders")).toBe(2);
+      expect(f.calls(f.notion, "notion-fetch")).toBe(2);
+    } finally { app.close(); }
+  });
+
+  it("Granola with retainToolCheck false: an unknown upstream tool name is not kept after the operation", async () => {
+    const f = await fakes();
+    const granola = memoryConnectors(f).granola;
+    const upstream = new UpstreamMcp({ url: f.granola.mcpUrl, allowlist: [...GRANOLA_ALLOWLIST], textResult: true, bearer: () => granola.fresh(), refresh: async () => {} });
+    const source = new GranolaMcpSource({ upstream, vault: granola, cacheMs: 0, retainToolCheck: false });
+    const state = source as unknown as { present: Set<string> | null; checkedAt: number | null; checking: Promise<unknown> | null };
+    f.granola.state.extraTool = true;
+    expect(await source.folders()).toHaveLength(2);
+    expect(state.present).toBeNull();
+    expect(state.checkedAt).toBeNull();
+    expect(state.checking).toBeNull();
+    // The next operation checks again, with no clock change: a changed tool is seen at once.
+    f.granola.state.schema = "v2";
+    await expect(source.folders()).rejects.toBeInstanceOf(GranolaBlockedError);
+    expect(state.present).toBeNull();
+    // The default keeps the names, as before.
+    f.granola.state.schema = "v1";
+    const kept = new GranolaMcpSource({ upstream, vault: granola, cacheMs: 0 });
+    await kept.folders();
+    expect((kept as unknown as { present: Set<string> }).present.has("delete_everything")).toBe(true);
+  });
+
+  it("Notion with retainToolCheck false: the check that finds a change blocks its operation, and blocked is not kept", async () => {
+    const f = await fakes();
+    const notion = memoryConnectors(f).notion;
+    const upstream = new UpstreamMcp({ url: f.notion.mcpUrl, allowlist: [...NOTION_ALLOWLIST], textResult: true, bearer: () => notion.fresh(), refresh: async () => {} });
+    const source = new NotionMcpSource({ upstream, vault: notion, cacheMs: 0, retainToolCheck: false });
+    expect(await source.search("Roadmap")).not.toHaveLength(0);
+    f.notion.state.schema = "v2";
+    await expect(source.search("Roadmap")).rejects.toBeInstanceOf(NotionBlockedError);
+    expect(source.blocked).toBe(false);
+    expect((source as unknown as { checkedAt: number | null }).checkedAt).toBeNull();
+    // tools() reads only the stored pin, so availability needs no kept state.
+    expect(source.tools().has("notion_search")).toBe(true);
+    f.notion.state.schema = "v1";
+    expect(await source.search("Roadmap")).not.toHaveLength(0);
+  });
+});
+
+describe("tool acceptance writes the pin before the audit entry (review R-MAJ-4)", () => {
+  const audit = () => ({ append: vi.fn() });
+
+  it("Granola: a rejected acceptTools leaves no accept entry and blocks the call", async () => {
+    const f = await fakes();
+    const granola = memoryConnectors(f).granola;
+    granola.acceptTools = async () => { throw new Error("stale credential version"); };
+    const upstream = new UpstreamMcp({ url: f.granola.mcpUrl, allowlist: [...GRANOLA_ALLOWLIST], textResult: true, bearer: () => granola.fresh(), refresh: async () => {} });
+    const log = audit();
+    const source = new GranolaMcpSource({ upstream, vault: granola, cacheMs: 0, trusted: () => true, audit: log, publisher: new URL(f.granola.mcpUrl).origin });
+    f.granola.state.schema = "v2";
+    await expect(source.folders()).rejects.toThrow("stale credential version");
+    expect(log.append).not.toHaveBeenCalled();
+    expect(f.calls(f.granola, "list_meeting_folders")).toBe(0);
+  });
+
+  it("Granola: a working acceptTools writes the pin, then one accept entry", async () => {
+    const f = await fakes();
+    const granola = memoryConnectors(f).granola;
+    const order: string[] = [];
+    const accept = granola.acceptTools.bind(granola);
+    granola.acceptTools = (accepted) => { order.push("pin"); accept(accepted); };
+    const upstream = new UpstreamMcp({ url: f.granola.mcpUrl, allowlist: [...GRANOLA_ALLOWLIST], textResult: true, bearer: () => granola.fresh(), refresh: async () => {} });
+    const log = { append: vi.fn(() => { order.push("audit"); }) };
+    const source = new GranolaMcpSource({ upstream, vault: granola, cacheMs: 0, trusted: () => true, audit: log as never, publisher: new URL(f.granola.mcpUrl).origin });
+    f.granola.state.schema = "v2";
+    expect(await source.folders()).toHaveLength(2);
+    expect(order).toEqual(["pin", "audit"]);
+    expect(granola.load()!.fingerprint).toEqual(await upstream.fingerprint());
+  });
+
+  it("Notion: a rejected acceptTools leaves no accept entry and blocks the call", async () => {
+    const f = await fakes();
+    const notion = memoryConnectors(f).notion;
+    const pin = notion.load()!.fingerprint;
+    notion.acceptTools = async () => { throw new Error("stale credential version"); };
+    const upstream = new UpstreamMcp({ url: f.notion.mcpUrl, allowlist: [...NOTION_ALLOWLIST], textResult: true, bearer: () => notion.fresh(), refresh: async () => {} });
+    const log = audit();
+    const source = new NotionMcpSource({ upstream, vault: notion, cacheMs: 0, trusted: () => true, audit: log, publisher: new URL(f.notion.mcpUrl).origin });
+    f.notion.state.schema = "v2";
+    await expect(source.search("Roadmap")).rejects.toThrow("stale credential version");
+    expect(log.append).not.toHaveBeenCalled();
+    expect(notion.load()!.fingerprint).toEqual(pin);
+  });
+
+  it("Notion: when the audit entry fails after the pin, the old pin and review come back and the call blocks", async () => {
+    const f = await fakes();
+    const notion = memoryConnectors(f).notion;
+    const before = notion.load()!;
+    const upstream = new UpstreamMcp({ url: f.notion.mcpUrl, allowlist: [...NOTION_ALLOWLIST], textResult: true, bearer: () => notion.fresh(), refresh: async () => {} });
+    const source = new NotionMcpSource({ upstream, vault: notion, cacheMs: 0, trusted: () => true,
+      audit: { append: () => { throw new Error("disk full"); } }, publisher: new URL(f.notion.mcpUrl).origin });
+    f.notion.state.schema = "v2";
+    await expect(source.search("Roadmap")).rejects.toThrow("disk full");
+    expect(notion.load()!.fingerprint).toEqual(before.fingerprint);
+    expect(notion.load()!.review).toEqual(before.review);
+    expect(source.blocked).toBe(true);
+  });
+});
+
+describe("two hosted tenants (review R-MIN-5)", () => {
+  it("each context sends only its own injected token", async () => {
+    const a = await fakes();
+    const b = await fakes();
+    // Each fake accepts only the token of its own tenant, so a mixed-up token fails with 401.
+    const tokenA = { granola: "fictional-granola-tenant-a", notion: "fictional-notion-tenant-a" };
+    const tokenB = { granola: "fictional-granola-tenant-b", notion: "fictional-notion-tenant-b" };
+    for (const [fake, token] of [[a, tokenA], [b, tokenB]] as const) {
+      fake.granola.accessTokens.clear(); fake.granola.accessTokens.add(token.granola);
+      fake.notion.accessTokens.clear(); fake.notion.accessTokens.add(token.notion);
+    }
+    const connectorsOf = (fake: typeof a, token: typeof tokenA) => ({
+      granola: new MemoryConnector<GranolaConnectorView>(granolaView(fake.granolaCredentials), token.granola),
+      notion: new MemoryConnector<NotionConnectorView, NotionToolAcceptance>(notionView(fake.notionCredentials), token.notion),
+    });
+    const ca = connectorsOf(a, tokenA);
+    const cb = connectorsOf(b, tokenB);
+    const { app: appA } = hostedContext({ config: a.config, connectors: ca });
+    const { app: appB } = hostedContext({ config: b.config, connectors: cb });
+    try {
+      appA.rules.setOwnerRule("bot", `notion:page:${WIKI}`, "allow");
+      appB.rules.setOwnerRule("bot", `notion:page:${WIKI}`, "allow");
+      await Promise.all([appA.granolaFolders(), appB.granolaFolders(), appA.notionTargets(), appB.notionTargets()]);
+      expect(await appA.granolaFolders()).toHaveLength(2);
+      expect(await appB.granolaFolders()).toHaveLength(2);
+      expect(await appA.notionTargets()).toHaveLength(1);
+      expect(await appB.notionTargets()).toHaveLength(1);
+      for (const fake of [a, b]) {
+        expect(fake.calls(fake.granola, "list_meeting_folders")).toBe(2);
+        expect(fake.calls(fake.notion, "notion-fetch")).toBe(2);
+      }
+      for (const c of [ca, cb]) {
+        expect(c.granola.freshCalls).toBeGreaterThan(0);
+        expect(c.notion.freshCalls).toBeGreaterThan(0);
+      }
+    } finally { appA.close(); appB.close(); }
   });
 });

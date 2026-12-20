@@ -102,3 +102,113 @@ describe("initSchema restores foreign_keys after a failed legacy rebuild (review
     }
   });
 });
+
+/** A database with the current schema. Fictional and empty. */
+function current(foreignKeys: boolean): Database.Database {
+  const db = new Database(":memory:");
+  initSchema(db);
+  db.pragma(`foreign_keys = ${foreignKeys ? "ON" : "OFF"}`);
+  return db;
+}
+
+/** The same database through the port. `hideTransaction`: the port cannot tell whether a transaction is open. */
+function wrap(db: Database.Database, o: { hideTransaction?: boolean; pragma?: (source: string) => "pass" | "ignore" | Error } = {}): SqlDatabase {
+  return {
+    prepare: (source) => db.prepare(source),
+    exec(source) { db.exec(source); return this; },
+    pragma(source, options) {
+      const action = o.pragma?.(source) ?? "pass";
+      if (action instanceof Error) throw action;
+      if (action === "ignore") return [];
+      return db.pragma(source, options);
+    },
+    transaction: (fn) => db.transaction(fn),
+    get inTransaction() { return o.hideTransaction ? undefined as never : db.inTransaction; },
+    get open() { return db.open; },
+    close() { db.close(); return this; },
+  };
+}
+
+const migrated = (db: Database.Database) => db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'schema_version'").get() !== undefined;
+
+describe("initSchema checks foreign_keys after every migration (review R-MAJ-5)", () => {
+  it("a failure of the final enable after a successful rebuild restores the prior setting and gives the error", () => {
+    for (const prior of [true, false]) {
+      const db = legacy(prior);
+      const injected = new Error("injected enable failure");
+      let thrown = false;
+      // The first foreign_keys = ON after the commit throws. The restore after it works.
+      const port = wrap(db, { pragma: (source) => source === "foreign_keys = ON" && migrated(db) && !thrown ? (thrown = true, injected) : "pass" });
+      let error: unknown;
+      try { initSchema(port); } catch (e) { error = e; }
+      expect(error).toBe(injected);
+      expect(migrated(db)).toBe(true);
+      expect(db.inTransaction).toBe(false);
+      expect(db.pragma("foreign_keys", { simple: true })).toBe(prior ? 1 : 0);
+      db.close();
+    }
+  });
+
+  it("a failure of the final enable that the restore cannot repair says to discard the connection", () => {
+    const db = legacy(true);
+    const injected = new Error("injected enable failure");
+    const port = wrap(db, { pragma: (source) => source === "foreign_keys = ON" && migrated(db) ? injected : "pass" });
+    let error: unknown;
+    try { initSchema(port); } catch (e) { error = e; }
+    expect((error as Error).message).toMatch(/Discard this database connection/);
+    expect((error as Error).cause).toBe(injected);
+    db.close();
+  });
+
+  it("inside an open transaction, a legacy rebuild is refused before anything changes", () => {
+    for (const prior of [true, false]) {
+      const db = legacy(prior);
+      const before = snapshot(db);
+      db.exec("BEGIN");
+      expect(() => initSchema(db)).toThrow(/inside an open transaction/);
+      expect(db.inTransaction).toBe(true);
+      db.exec("ROLLBACK");
+      expect(snapshot(db)).toEqual(before);
+      expect(db.pragma("foreign_keys", { simple: true })).toBe(prior ? 1 : 0);
+      db.close();
+    }
+  });
+
+  it("inside an open transaction with foreign_keys OFF, an ordinary migration is refused; with ON it runs as before", () => {
+    const off = current(false);
+    off.exec("BEGIN");
+    expect(() => initSchema(off)).toThrow(/inside an open transaction/);
+    off.exec("ROLLBACK");
+    expect(off.pragma("foreign_keys", { simple: true })).toBe(0);
+    off.close();
+    const on = current(true);
+    on.exec("BEGIN");
+    initSchema(on);
+    expect(on.inTransaction).toBe(true);
+    on.exec("COMMIT");
+    expect(on.pragma("foreign_keys", { simple: true })).toBe(1);
+    on.close();
+  });
+
+  it("a port that cannot tell about the outer transaction: SQLite ignores the pragma, and the read-back says to discard", () => {
+    const db = current(false);
+    db.exec("BEGIN");
+    let error: unknown;
+    try { initSchema(wrap(db, { hideTransaction: true })); } catch (e) { error = e; }
+    expect((error as Error).message).toBe("The schema migration finished but foreign_keys is not ON. Discard this database connection.");
+    // SQLite did ignore the change: the setting is still OFF.
+    expect(db.pragma("foreign_keys", { simple: true })).toBe(0);
+    db.exec("ROLLBACK");
+    db.close();
+  });
+
+  it("a pragma that has no effect and no error is found by the read-back", () => {
+    const db = legacy(false);
+    let error: unknown;
+    try { initSchema(wrap(db, { pragma: (source) => source === "foreign_keys = ON" ? "ignore" : "pass" })); } catch (e) { error = e; }
+    expect((error as Error).message).toMatch(/foreign_keys is not ON\. Discard this database connection\./);
+    expect((error as Error).cause).toBeUndefined();
+    expect(db.pragma("foreign_keys", { simple: true })).toBe(0);
+    db.close();
+  });
+});

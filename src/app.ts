@@ -12,6 +12,8 @@ import { localAttachmentText, type LocalTextSlots } from "./extract/local.js";
 import { removeStaleJobs } from "./extract/transcribe.js";
 import { googleClientFrom } from "./google/oauth.js";
 import { TokenStore } from "./google/tokens.js";
+import type { GranolaVault } from "./granola/credentials.js";
+import type { NotionVault } from "./notion/credentials.js";
 import { socketTransport, WhatsAppSource } from "./messages/whatsapp.js";
 import { clockFrom } from "./ports/clock.js";
 import { LocalCredentialStore } from "./ports/credentials.js";
@@ -24,8 +26,15 @@ import type { Resolver } from "./types.js";
 export { createTenantContext } from "./tenant-context.js";
 export type { AppOptions, GranolaStatus, NotionStatus, TenantContext, TenantCredentialParts, TenantPorts } from "./tenant-context.js";
 
-/** A self-hosted context: the better-sqlite3 Database, the file TokenStore and the local extractor slots. */
-export type App = TenantContext<Database.Database, TokenStore, LocalTextSlots>;
+/**
+ * A self-hosted context: the better-sqlite3 Database, the file TokenStore and the local extractor slots. granolaVault
+ * and notionVault are the full file vaults (save, remove, pin, exists, version, folder, onChange), as before the
+ * connector port (review R-MAJ-6). The portable TenantContext has only the narrow port there.
+ */
+export type App = Omit<TenantContext<Database.Database, TokenStore, LocalTextSlots>, "granolaVault" | "notionVault"> & {
+  granolaVault: GranolaVault;
+  notionVault: NotionVault;
+};
 
 /**
  * The call that every test and the CLI use. It is a thin wrapper: it makes the local ports of this process and
@@ -49,11 +58,13 @@ export function buildApp(config: Config, db: Database.Database, resolver: Resolv
   const connectors = localConnectorFiles({ granolaDir: options.granolaHome ?? local.paths.upstreamDir("granola"),
     notionDir: options.notionHome ?? local.paths.upstreamDir("notion"), now: clock.ms, logger: local.logger,
     granolaFetch: options.granolaFetch, notionFetch: options.notionFetch });
-  return createTenantContext({ config, db, resolver, paths: local.paths, secrets, clock, logger: local.logger,
+  const context = createTenantContext({ config, db, resolver, paths: local.paths, secrets, clock, logger: local.logger,
     profile,
     googleTokens,
     attachmentText: localAttachmentText(),
     whatsapp: options.messageSource ?? new WhatsAppSource(socketTransport(local.paths.readerSocket)),
     connectors: connectors.credentials,
     credentialStore: (parts) => new LocalCredentialStore({ google: googleTokens, ...connectors.vaults, ...parts }) }, { ...options, whatsappEnabled, whatsappSetUp });
+  // The same vaults that back the ports of the context, so a write through either one is seen by both.
+  return { ...context, granolaVault: connectors.vaults.granola, notionVault: connectors.vaults.notion };
 }

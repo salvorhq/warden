@@ -212,12 +212,20 @@ export interface AuditLog {
   verify(options: AuditVerifyOptions): AuditVerification;
   head(): { seq: number; hash: string };
   get(seq: number): AuditRow | undefined;
-  /** The stored hash of the row at `seq`, or undefined when the row is absent. It does not decode the entry. */
-  hashAt(seq: number): string | undefined;
   page(options: AuditPageOptions): AuditRow[];
   /** The agent names of the entries in a bounded sequence window, sorted. It reads no entry outside the window. */
   agents(window: { afterSeq: number; beforeSeq?: number }): string[];
   tail(n: number): Array<{ seq: number; hash: string; entry: AuditEntry }>;
+}
+
+/**
+ * What the checkpoint check (src/application/audit-chain.ts) reads from an audit log (review R-MIN-4). It is apart from
+ * AuditLog, so an AuditLog implementation for another consumer needs no hashAt(). SqliteAuditLog implements both.
+ */
+export interface AuditCheckpointReader {
+  verify(options: AuditVerifyOptions): AuditVerification;
+  /** The stored hash of the row at `seq`, or undefined when the row is absent. It does not decode the entry. */
+  hashAt(seq: number): string | undefined;
 }
 
 const GENESIS = "0".repeat(64);
@@ -243,7 +251,7 @@ export function canonicalJson(value: unknown): string {
 const hashOf = (prevHash: string, entryJson: string) =>
   createHash("sha256").update(prevHash).update(entryJson).digest("hex");
 
-export class SqliteAuditLog implements AuditLog {
+export class SqliteAuditLog implements AuditLog, AuditCheckpointReader {
   constructor(private readonly db: SqlDatabase) {}
 
   append(entry: AuditEntry): { seq: number; hash: string } {

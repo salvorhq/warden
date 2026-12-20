@@ -78,7 +78,7 @@ const ConfigSchema = z
         // the Google Drive REST API v3 and its upload endpoint.
         drive_api: z.url().default("https://www.googleapis.com/drive/v3"),
         drive_upload: z.url().default("https://www.googleapis.com/upload/drive/v3"),
-        /** true accepts a changed Gmail MCP tool on its own and writes it to the audit log. A missing tool still blocks. unset is true; false keeps strict pinning. */
+        /** true accepts a changed Gmail MCP tool on its own and writes it to the audit log. A missing tool still blocks. Unset, it follows tool_changes.auto_accept (default false, strict pinning); false keeps strict pinning. */
         trusted: z.boolean().optional(),
       }).strict().prefault({}),
     }).strict().prefault({}),
@@ -125,7 +125,7 @@ const ConfigSchema = z
       mcp_url: z.url().default("https://mcp.granola.ai/mcp"),
       cache_seconds: z.number().int().min(0).max(3600).default(180),
       calls_per_minute: z.number().int().min(1).max(600).default(60),
-      /** true accepts a changed Granola tool on its own and writes it to the audit log. A missing tool still blocks. unset is true; false keeps strict pinning. */
+      /** true accepts a changed Granola tool on its own and writes it to the audit log. A missing tool still blocks. Unset, it follows tool_changes.auto_accept (default false, strict pinning); false keeps strict pinning. */
       trusted: z.boolean().optional(),
     }).strict().prefault({}),
     notion: z.object({
@@ -134,7 +134,7 @@ const ConfigSchema = z
       calls_per_minute: z.number().int().min(1).max(600).default(60),
       /** the most text that one write may carry. */
       max_write_chars: z.number().int().min(100).max(2_000_000).default(200_000),
-      /** true accepts a changed Notion tool on its own and writes it to the audit log. A missing tool still blocks. unset is true; false keeps strict pinning. */
+      /** true accepts a changed Notion tool on its own and writes it to the audit log. A missing tool still blocks. Unset, it follows tool_changes.auto_accept (default false, strict pinning); false keeps strict pinning. */
       trusted: z.boolean().optional(),
     }).strict().prefault({}),
     /**

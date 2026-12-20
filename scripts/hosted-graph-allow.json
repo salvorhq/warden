@@ -51,12 +51,12 @@
       "tracking": "replace through port in Stream 2 or later"
     },
     {
-      "file": "src/mcp/tool-set.ts",
+      "file": "src/mcp/tool-set-core.ts",
       "allow": [
         "node:fs",
         "fs.watch"
       ],
-      "reason": "the tool-set file stamps and folder watch. The watch runs only when the watch option is true; the hosted profile forces it off (test/tenant-context.test.ts pins no watcher and no timer).",
+      "reason": "the portable ToolSet and its folder watch (existsSync and fs.watch only; the file stamp helpers stay in the local src/mcp/tool-set.ts). The watch runs only when the watch option is true; the hosted profile forces it off (test/tenant-context.test.ts pins no watcher and no timer).",
       "tracking": "replace through port in Stream 2 or later"
     },
     {

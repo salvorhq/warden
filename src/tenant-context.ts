@@ -35,7 +35,7 @@ import { GranolaPolicy } from "./granola/policy.js";
 import { GranolaMcpSource, type GranolaSource } from "./granola/source.js";
 import { GRANOLA_ALLOWLIST } from "./granola/types.js";
 import type { SourceId } from "./mcp/instructions.js";
-import { ToolSet, type ToolSource } from "./mcp/tool-set.js";
+import { ToolSet, type ToolSource } from "./mcp/tool-set-core.js";
 import { NotionFlow } from "./notion/flow.js";
 import { NOTION_ALLOWLIST, NOTION_TOOLS } from "./notion/mapping.js";
 import { NotionPolicy } from "./notion/policy.js";
@@ -97,7 +97,10 @@ export interface TenantContext<D extends SqlDatabase = SqlDatabase, G extends Go
   attachments: AttachmentService;
   granola: GranolaFlow;
   granolaPolicy: GranolaPolicy;
-  /** The Granola credentials (ports.connectors). Self-hosted: the file vault. */
+  /**
+   * The Granola credentials (ports.connectors): the read-only view, the access token and the tool acceptance. No
+   * refresh token and no client secret. The self-hosted App (src/app.ts) exposes the full file vault here.
+   */
   granolaVault: GranolaCredentialSource;
   /** the Granola tools show only while Granola is connected and its tools are pinned. */
   granolaEnabled: () => boolean;
@@ -108,7 +111,10 @@ export interface TenantContext<D extends SqlDatabase = SqlDatabase, G extends Go
   granolaFolders: () => Promise<import("./granola/types.js").FolderInfo[]>;
   notion: NotionFlow;
   notionPolicy: NotionPolicy;
-  /** The Notion credentials (ports.connectors). Self-hosted: the file vault. */
+  /**
+   * The Notion credentials (ports.connectors): the read-only view, the access token and the tool acceptance. No
+   * refresh token and no client secret. The self-hosted App (src/app.ts) exposes the full file vault here.
+   */
   notionVault: NotionCredentialSource;
   /** the Notion tools that agents see now. Empty until warden notion connect and a pinned tool list. */
   notionTools: () => ReadonlySet<NotionTool>;
@@ -233,8 +239,11 @@ export interface TenantPorts<D extends SqlDatabase = SqlDatabase, G extends Goog
   whatsapp?: MessageSource;
   /**
    * The Granola and Notion credentials (the ConnectorCredentialSource port). Self-hosted: the file vaults that buildApp
-   * makes. Hosted: the broker adapter. Absent: both connectors are not connected (notConnectedCredentials), as an
-   * absent WhatsApp source is never available. This context never makes a file vault itself.
+   * makes (localConnectorFiles in src/runtime/connector-files.ts). Hosted: the broker adapter. This context never makes
+   * a file vault itself.
+   * Absent, hosted: both connectors are not connected (notConnectedCredentials), as an absent WhatsApp source is never
+   * available. Absent, self-hosted: an error (review R-MAJ-6), unless options.granolaSource and options.notionSource
+   * replace both connectors; a silent "not connected" would hide the credentials on disk.
    */
   connectors?: ConnectorCredentials;
   /** Makes the CredentialStore of this context. close() stops it. Self-hosted: the local file store. */
@@ -259,7 +268,13 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
   // Hosted Warden keeps no upstream data, also no metadata (review B-MAJ-1): the connector caches are off, whatever the
   // config says. 0 means that each call goes to the upstream. Self-hosted: the configured seconds, as before.
   const cacheMs = (seconds: number) => profile.hosted ? 0 : seconds * 1000;
+  if (!ports.connectors && !profile.hosted && (!options.granolaSource || !options.notionSource)) {
+    throw new Error("createTenantContext with the self-hosted profile needs ports.connectors. Pass localConnectorFiles(...).credentials "
+      + "(src/runtime/connector-files.ts), or buildApp (src/app.ts), which does that.");
+  }
   const connectors = ports.connectors ?? notConnectedCredentials();
+  // Hosted keeps no tool check result between operations (review R-MAJ-1). Self-hosted: the hourly reuse, as before.
+  const retainToolCheck = !profile.hosted;
   const vault = new VaultSource(db);
   vault.seed(buildCatalog(config.subject.name));
   const agents = new AgentStore(db);
@@ -323,7 +338,7 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
   const granolaSource = options.granolaSource ?? new GranolaMcpSource({
     upstream: new UpstreamMcp({ url: config.granola.mcp_url, allowlist: GRANOLA_ALLOWLIST, textResult: true,
       bearer: () => granolaVault.fresh(), refresh: async () => granolaVault.invalidate() }),
-    vault: granolaVault, cacheMs: cacheMs(config.granola.cache_seconds), now: ms,
+    vault: granolaVault, cacheMs: cacheMs(config.granola.cache_seconds), now: ms, retainToolCheck,
     trusted: () => trust.trusted("granola"), publisher: trust.publisher("granola"), audit,
   });
   const granola = new GranolaFlow({ source: granolaSource, policy: granolaPolicy, config, now, lifecycle });
@@ -333,7 +348,7 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
   const notionMcp = options.notionSource ? null : new NotionMcpSource({
     upstream: new UpstreamMcp({ url: config.notion.mcp_url, allowlist: NOTION_ALLOWLIST, textResult: true, fetchImpl: options.notionFetch,
       bearer: () => notionVault.fresh(), refresh: async () => notionVault.invalidate() }),
-    vault: notionVault, cacheMs: cacheMs(config.notion.cache_seconds), now: ms,
+    vault: notionVault, cacheMs: cacheMs(config.notion.cache_seconds), now: ms, retainToolCheck,
     trusted: () => trust.trusted("notion"), publisher: trust.publisher("notion"), audit,
   });
   const notionSource: NotionSource = options.notionSource ?? notionMcp!;

@@ -18,28 +18,45 @@ export function assertSchemaSupported(db: SqlDatabase): number {
   return rows[0]!.version;
 }
 
+const foreignKeysOn = (db: SqlDatabase): boolean => Number(db.pragma("foreign_keys", { simple: true })) === 1;
+const DISCARD = "Discard this database connection.";
+
 export function migrateSchema(db: SqlDatabase): void {
   const version = assertSchemaSupported(db);
   // SQLite cannot change this pragma inside the migration transaction.
   const rebuild = version === 0 && memoryTablesOutdated(db);
   // initSchema takes a database that the caller owns. A failed migration gives the caller its own setting back.
-  const prior = Number(db.pragma("foreign_keys", { simple: true })) === 1;
+  const prior = foreignKeysOn(db);
+  // SQLite ignores a foreign_keys change inside an open transaction (review R-MAJ-5). A rebuild needs the change, and an
+  // ordinary migration needs it when the setting is OFF. Refuse before anything changes. A port that cannot tell
+  // (inTransaction is not a boolean) relies on the read-back check below.
+  if (db.inTransaction === true && (rebuild || !prior)) {
+    throw new Error("The schema migration must change foreign_keys, and SQLite ignores that change inside an open transaction. Commit or roll back the transaction first.");
+  }
   let failure: { error: unknown } | null = null;
   try {
     db.pragma(`foreign_keys = ${rebuild ? "OFF" : "ON"}`);
     migrateInTransaction(db, rebuild);
+    // In the same protected path: a failure here also restores the prior setting below.
+    if (rebuild) db.pragma("foreign_keys = ON");
   } catch (error) {
     failure = { error };
-    throw error;
-  } finally {
-    if (failure) {
-      try { db.pragma(`foreign_keys = ${prior ? "ON" : "OFF"}`); }
-      catch {
-        throw new Error("The schema migration failed and foreign_keys could not be restored. Discard this database connection.", { cause: failure.error });
-      }
-    }
   }
-  if (rebuild) db.pragma("foreign_keys = ON");
+  // The one restoration path. Success must end ON; a failure must end at the prior setting. The value is read back,
+  // because a pragma can have no effect without an error.
+  const intended = failure ? prior : true;
+  let effective: boolean | null = null;
+  let restoreError: unknown = null;
+  try {
+    if (failure) db.pragma(`foreign_keys = ${prior ? "ON" : "OFF"}`);
+    effective = foreignKeysOn(db);
+  } catch (error) { restoreError = error; }
+  if (effective !== intended) {
+    const what = failure ? "The schema migration failed and foreign_keys could not be restored." : "The schema migration finished but foreign_keys is not ON.";
+    const cause = failure ? failure.error : restoreError;
+    throw new Error(`${what} ${DISCARD}`, cause === null ? undefined : { cause });
+  }
+  if (failure) throw failure.error;
 }
 
 function migrateInTransaction(db: SqlDatabase, rebuild: boolean): void {

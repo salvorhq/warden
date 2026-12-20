@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { verifyFromCheckpoint, verifyFromLatestCheckpoint, verifyFullChain } from "../src/application/audit-chain.js";
-import { SqliteAuditLog, type AuditEntry } from "../src/audit.js";
+import { SqliteAuditLog, type AuditCheckpointReader, type AuditEntry } from "../src/audit.js";
 import type { AuditCheckpoint } from "../src/ports/audit-checkpoint.js";
 import { tempDb } from "./helpers.js";
 
@@ -108,5 +108,24 @@ describe("verifyFromLatestCheckpoint", () => {
   it("passes an error of the store to the caller", async () => {
     const { log } = chain(1);
     await expect(verifyFromLatestCheckpoint(log, { latest: async () => { throw new Error("store down"); } })).rejects.toThrow("store down");
+  });
+});
+
+describe("checkpoint reads in two snapshots (review R-MIN-3, R-MIN-4)", () => {
+  it("a head row that is deleted between hashAt() and verify() is never a success", async () => {
+    const { db, log, heads } = chain(5);
+    // The checkpoint is the head. Another connection deletes that row after the hash lookup.
+    const reader: AuditCheckpointReader = {
+      hashAt: (seq) => { const hash = log.hashAt(seq); db.prepare("DELETE FROM audit WHERE seq = ?").run(seq); return hash; },
+      verify: (options) => log.verify(options),
+    };
+    expect(verifyFromCheckpoint(reader, heads[4]!)).toEqual({ ok: false, reason: "chain_broken", brokenAt: 5, lastVerifiedSeq: 0 });
+  });
+
+  it("the checkpoint functions need only the small reader, not the whole AuditLog", async () => {
+    const { log, heads } = chain(3);
+    const reader: AuditCheckpointReader = { hashAt: (seq) => log.hashAt(seq), verify: (options) => log.verify(options) };
+    expect(verifyFromCheckpoint(reader, heads[1]!)).toEqual({ ok: true, lastVerifiedSeq: 3 });
+    expect(await verifyFromLatestCheckpoint(reader, { latest: async () => null })).toEqual({ ok: true, lastVerifiedSeq: 3 });
   });
 });

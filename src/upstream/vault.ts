@@ -157,6 +157,14 @@ export class UpstreamVault<C extends UpstreamCredentials = UpstreamCredentials> 
     this.update({ fingerprint } as Partial<C>);
   }
 
+  /**
+   * The one write of the ConnectorCredentialSource port (src/ports/connector-credentials.ts): the accepted tool pin, and
+   * for Notion the tool review. The same file write as update(). The local file ignores a stale-write check.
+   */
+  acceptTools(accepted: Partial<C>): void {
+    this.update(accepted);
+  }
+
   /** Change some fields and keep the rest. */
   update(fields: Partial<C>): void {
     const credentials = this.load();

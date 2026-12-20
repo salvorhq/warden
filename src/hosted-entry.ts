@@ -29,6 +29,8 @@ export type { GoogleTokenInfo, GoogleTokenSource } from "./ports/google-tokens.j
 
 // Review B-MAJ-2: the Granola and Notion credentials. The hosted caller passes them as ports.connectors.
 export { notConnectedCredentials, type ConnectorCredentials, type ConnectorCredentialSource, type GranolaCredentialSource, type NotionCredentialSource } from "./ports/connector-credentials.js";
+// Review R-MAJ-3: the read-only view and the narrow writes that a broker adapter implements.
+export type { ConnectorView, ExpectedCredential, GranolaConnectorView, NotionConnectorView, NotionToolAcceptance, ToolAcceptance } from "./ports/connector-credentials.js";
 
 // S6: static files.
 export type { AssetManifest, StaticAsset } from "./ports/assets.js";
@@ -36,6 +38,7 @@ export type { AssetManifest, StaticAsset } from "./ports/assets.js";
 // S8: audit checkpoints.
 export type { AuditCheckpoint, AuditCheckpointStore } from "./ports/audit-checkpoint.js";
 export { verifyFromCheckpoint, verifyFromLatestCheckpoint, verifyFullChain, type CheckpointVerification } from "./application/audit-chain.js";
+export type { AuditCheckpointReader } from "./audit.js";
 
 // The ports that were on main before this entry.
 export { HOSTED, SELF_HOSTED, capabilitiesOf, HostedOnlyError, type Capabilities, type RuntimeProfile } from "./ports/profile.js";

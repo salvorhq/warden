@@ -10,7 +10,7 @@
  * A break that any pass or any call finds stays reported until a later full pass finds the chain whole.
  * At startup the web app runs one full check before it serves (checkNow). Its result is kept in the same way.
  */
-import type { AuditLog } from "../audit.js";
+import type { AuditCheckpointReader, AuditLog } from "../audit.js";
 import type { AuditCheckpoint, AuditCheckpointStore } from "../ports/audit-checkpoint.js";
 
 export interface ChainStatus {
@@ -166,7 +166,7 @@ export interface CheckpointVerification {
  * The rows before the checkpoint are not read: a change there is found by the full check (verifyFullChain), which
  * stays available. A checkpoint sequence above the head is a missing row.
  */
-export function verifyFromCheckpoint(audit: Pick<AuditLog, "verify" | "hashAt">, checkpoint: AuditCheckpoint): CheckpointVerification {
+export function verifyFromCheckpoint(audit: AuditCheckpointReader, checkpoint: AuditCheckpoint): CheckpointVerification {
   const { seq, hash } = checkpoint ?? {};
   if (typeof seq !== "number" || !Number.isSafeInteger(seq) || seq < 0 || typeof hash !== "string" || !HASH.test(hash)) {
     return { ok: false, reason: "checkpoint_invalid", lastVerifiedSeq: 0 };
@@ -183,11 +183,14 @@ export function verifyFromCheckpoint(audit: Pick<AuditLog, "verify" | "hashAt">,
   // given a new hash fails here even when the checkpoint hash was also copied.
   const result = audit.verify({ fromSeq: Math.max(1, seq) });
   if (!result.ok) return { ok: false, reason: "chain_broken", brokenAt: result.brokenAt, lastVerifiedSeq: result.lastVerifiedSeq };
+  // hashAt() and verify() read in two snapshots (review R-MIN-3). A head row that is gone between them ends the chain
+  // below the checkpoint: that is never a success.
+  if (result.lastVerifiedSeq < seq) return { ok: false, reason: "chain_broken", brokenAt: result.lastVerifiedSeq + 1, lastVerifiedSeq: 0 };
   return { ok: true, lastVerifiedSeq: result.lastVerifiedSeq };
 }
 
 /** The full check of the chain, from entry 1 to the head. */
-export function verifyFullChain(audit: Pick<AuditLog, "verify">): CheckpointVerification {
+export function verifyFullChain(audit: Pick<AuditCheckpointReader, "verify">): CheckpointVerification {
   const result = audit.verify({ fromSeq: 1 });
   return result.ok ? { ok: true, lastVerifiedSeq: result.lastVerifiedSeq }
     : { ok: false, reason: "chain_broken", brokenAt: result.brokenAt, lastVerifiedSeq: result.lastVerifiedSeq };
@@ -197,7 +200,7 @@ export function verifyFullChain(audit: Pick<AuditLog, "verify">): CheckpointVeri
  * The start check of a context: from the newest checkpoint of the store, or the full check when the store has none.
  * An error of the store goes up to the caller, and the caller does not start.
  */
-export async function verifyFromLatestCheckpoint(audit: Pick<AuditLog, "verify" | "hashAt">, store: Pick<AuditCheckpointStore, "latest">): Promise<CheckpointVerification> {
+export async function verifyFromLatestCheckpoint(audit: AuditCheckpointReader, store: Pick<AuditCheckpointStore, "latest">): Promise<CheckpointVerification> {
   const checkpoint = await store.latest();
   return checkpoint === null ? verifyFullChain(audit) : verifyFromCheckpoint(audit, checkpoint);
 }

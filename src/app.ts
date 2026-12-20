@@ -17,6 +17,7 @@ import { clockFrom } from "./ports/clock.js";
 import { LocalCredentialStore } from "./ports/credentials.js";
 import { localPorts } from "./ports/local.js";
 import { capabilitiesOf } from "./ports/profile.js";
+import { localConnectorFiles } from "./runtime/connector-files.js";
 import { createTenantContext, type AppOptions, type TenantContext } from "./tenant-context.js";
 import type { Resolver } from "./types.js";
 
@@ -43,10 +44,16 @@ export function buildApp(config: Config, db: Database.Database, resolver: Resolv
   // The context turns whatsappEnabled off when the profile has no WhatsApp. whatsappSetUp reads that same answer.
   const whatsappOn = capabilitiesOf(profile).whatsapp ? whatsappEnabled : () => false;
   const whatsappSetUp = options.whatsappSetUp ?? (() => whatsappOn() || existsSync(local.paths.readerBinary));
-  return createTenantContext({ config, db, resolver, paths: local.paths, secrets, clock: clockFrom(now), logger: local.logger,
+  const clock = clockFrom(now);
+  // The Granola and Notion file vaults stay here, so the context root loads without them (review B-MAJ-2).
+  const connectors = localConnectorFiles({ granolaDir: options.granolaHome ?? local.paths.upstreamDir("granola"),
+    notionDir: options.notionHome ?? local.paths.upstreamDir("notion"), now: clock.ms, logger: local.logger,
+    granolaFetch: options.granolaFetch, notionFetch: options.notionFetch });
+  return createTenantContext({ config, db, resolver, paths: local.paths, secrets, clock, logger: local.logger,
     profile,
     googleTokens,
     attachmentText: localAttachmentText(),
     whatsapp: options.messageSource ?? new WhatsAppSource(socketTransport(local.paths.readerSocket)),
-    credentialStore: (parts) => new LocalCredentialStore({ google: googleTokens, ...parts }) }, { ...options, whatsappEnabled, whatsappSetUp });
+    connectors: connectors.credentials,
+    credentialStore: (parts) => new LocalCredentialStore({ google: googleTokens, ...connectors.vaults, ...parts }) }, { ...options, whatsappEnabled, whatsappSetUp });
 }

@@ -2,7 +2,7 @@ import type { AuditLog } from "../audit.js";
 import { compareFingerprint, UpstreamError, type UpstreamMcp } from "../upstream/mcp.js";
 import { autoAcceptable, toolChangeEntry } from "../upstream/trust.js";
 import { review } from "./connect.js";
-import type { NotionVault } from "./credentials.js";
+import type { NotionCredentialSource } from "../ports/connector-credentials.js";
 import { NOTION_ALLOWLIST, upstreamArgs, upstreamFor } from "./mapping.js";
 import { NotionFormatError, parseComments, parseFetch, parsePeople, parseSearch, parseWrite } from "./parse.js";
 import type { NotionCall, NotionMeta, NotionTool, Person, SearchHit } from "./types.js";
@@ -40,7 +40,7 @@ export class NotionMcpSource implements NotionSource {
   blocked = false;
 
   constructor(private readonly o: {
-    upstream: UpstreamMcp; vault: NotionVault; cacheMs: number; now?: () => number;
+    upstream: UpstreamMcp; vault: Pick<NotionCredentialSource, "load" | "update">; cacheMs: number; now?: () => number;
     /** notion.trusted. A changed allowlisted tool is pinned at once and audited. read at each check. unset is true. */
     trusted?: () => boolean; audit?: Pick<AuditLog, "append">;
     /** the publisher origin. Default: PUBLISHER_ORIGINS.notion. */
@@ -92,7 +92,7 @@ export class NotionMcpSource implements NotionSource {
         try { this.o.audit!.append(toolChangeEntry(change, new Date(this.now()).toISOString())); }
         catch (error) { this.blocked = true; throw error; }
         // The same write as warden notion check --accept. The review lists new tools as hidden; offered() never shows them.
-        this.o.vault.update({ fingerprint: current, review: review(current, current, this.now()) });
+        await this.o.vault.update({ fingerprint: current, review: review(current, current, this.now()) });
       }
       this.checkedAt = this.now();
     })().finally(() => { this.checking = null; });

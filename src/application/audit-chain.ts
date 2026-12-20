@@ -166,7 +166,7 @@ export interface CheckpointVerification {
  * The rows before the checkpoint are not read: a change there is found by the full check (verifyFullChain), which
  * stays available. A checkpoint sequence above the head is a missing row.
  */
-export function verifyFromCheckpoint(audit: Pick<AuditLog, "verify" | "get">, checkpoint: AuditCheckpoint): CheckpointVerification {
+export function verifyFromCheckpoint(audit: Pick<AuditLog, "verify" | "hashAt">, checkpoint: AuditCheckpoint): CheckpointVerification {
   const { seq, hash } = checkpoint ?? {};
   if (typeof seq !== "number" || !Number.isSafeInteger(seq) || seq < 0 || typeof hash !== "string" || !HASH.test(hash)) {
     return { ok: false, reason: "checkpoint_invalid", lastVerifiedSeq: 0 };
@@ -174,9 +174,10 @@ export function verifyFromCheckpoint(audit: Pick<AuditLog, "verify" | "get">, ch
   if (seq === 0) {
     if (hash !== GENESIS_HASH) return { ok: false, reason: "checkpoint_mismatch", brokenAt: 0, lastVerifiedSeq: 0 };
   } else {
-    const row = audit.get(seq);
-    if (!row) return { ok: false, reason: "checkpoint_missing", brokenAt: seq, lastVerifiedSeq: 0 };
-    if (row.hash !== hash) return { ok: false, reason: "checkpoint_mismatch", brokenAt: seq, lastVerifiedSeq: 0 };
+    // Only the stored hash: a damaged entry must reach the chain check below, which reports it as chain_broken.
+    const stored = audit.hashAt(seq);
+    if (stored === undefined) return { ok: false, reason: "checkpoint_missing", brokenAt: seq, lastVerifiedSeq: 0 };
+    if (stored !== hash) return { ok: false, reason: "checkpoint_mismatch", brokenAt: seq, lastVerifiedSeq: 0 };
   }
   // From the checkpoint row itself: its own hash is checked against its stored link, so a row that was changed and
   // given a new hash fails here even when the checkpoint hash was also copied.
@@ -196,7 +197,7 @@ export function verifyFullChain(audit: Pick<AuditLog, "verify">): CheckpointVeri
  * The start check of a context: from the newest checkpoint of the store, or the full check when the store has none.
  * An error of the store goes up to the caller, and the caller does not start.
  */
-export async function verifyFromLatestCheckpoint(audit: Pick<AuditLog, "verify" | "get">, store: Pick<AuditCheckpointStore, "latest">): Promise<CheckpointVerification> {
+export async function verifyFromLatestCheckpoint(audit: Pick<AuditLog, "verify" | "hashAt">, store: Pick<AuditCheckpointStore, "latest">): Promise<CheckpointVerification> {
   const checkpoint = await store.latest();
   return checkpoint === null ? verifyFullChain(audit) : verifyFromCheckpoint(audit, checkpoint);
 }

@@ -1,12 +1,8 @@
-import type { UpstreamProvider, WorkspaceInfo } from "../upstream/oauth.js";
+import type { WorkspaceInfo } from "../upstream/oauth.js";
 import { UpstreamVault, type UpstreamCredentials } from "../upstream/vault.js";
+import { NOTION_PROVIDER } from "./provider.js";
 
-export class NotionNeedsReconnectError extends Error { constructor(m: string) { super(m); this.name = "NotionNeedsReconnectError"; } }
-
-export const NOTION_PROVIDER: UpstreamProvider = {
-  label: "Notion", connectCommand: "warden notion connect",
-  needsReconnect: (m) => new NotionNeedsReconnectError(m), isReconnectError: (e) => e instanceof NotionNeedsReconnectError,
-};
+export { NOTION_PROVIDER, NotionNeedsReconnectError } from "./provider.js";
 
 /** The last tool review: what `warden notion check` found. Names only. */
 export interface ToolReview { at: string; hidden: string[]; missing: string[]; changed: string[] }

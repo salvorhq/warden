@@ -22,7 +22,27 @@ export function migrateSchema(db: SqlDatabase): void {
   const version = assertSchemaSupported(db);
   // SQLite cannot change this pragma inside the migration transaction.
   const rebuild = version === 0 && memoryTablesOutdated(db);
-  db.pragma(`foreign_keys = ${rebuild ? "OFF" : "ON"}`);
+  // initSchema takes a database that the caller owns. A failed migration gives the caller its own setting back.
+  const prior = Number(db.pragma("foreign_keys", { simple: true })) === 1;
+  let failure: { error: unknown } | null = null;
+  try {
+    db.pragma(`foreign_keys = ${rebuild ? "OFF" : "ON"}`);
+    migrateInTransaction(db, rebuild);
+  } catch (error) {
+    failure = { error };
+    throw error;
+  } finally {
+    if (failure) {
+      try { db.pragma(`foreign_keys = ${prior ? "ON" : "OFF"}`); }
+      catch {
+        throw new Error("The schema migration failed and foreign_keys could not be restored. Discard this database connection.", { cause: failure.error });
+      }
+    }
+  }
+  if (rebuild) db.pragma("foreign_keys = ON");
+}
+
+function migrateInTransaction(db: SqlDatabase, rebuild: boolean): void {
   db.transaction(() => {
     // Recheck after the write lock. Another process can finish a migration first.
     let current = assertSchemaSupported(db);
@@ -43,7 +63,6 @@ export function migrateSchema(db: SqlDatabase): void {
     // Keep the existing safety repair on every open, including versioned files.
     db.exec("UPDATE memory_forget_gate SET open = 0 WHERE open != 0");
   }).immediate();
-  if (rebuild) db.pragma("foreign_keys = ON");
 }
 
 /**

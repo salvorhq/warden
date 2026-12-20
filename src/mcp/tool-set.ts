@@ -24,9 +24,7 @@ export function fileStamp(dir: string, files: string[]): string {
   }).join("|");
 }
 
-// FileStamps moved to src/runtime/file-stamps.ts, so the Google token store does not depend on the MCP layer.
-// The re-export keeps the old import path working.
-export { FileStamps } from "../runtime/file-stamps.js";
+// FileStamps lives in src/runtime/file-stamps.ts. It is not re-exported here, so the hosted import graph does not reach it.
 
 export type ToolSnapshot = Readonly<Record<string, boolean>>;
 type Listener = (snapshot: ToolSnapshot, previous: ToolSnapshot) => void;

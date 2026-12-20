@@ -80,6 +80,21 @@ describe("verifyFromCheckpoint", () => {
       { seq: 1, hash: heads[0]!.hash.toUpperCase() }, { seq: 1, hash: "abc" }];
     for (const checkpoint of bad) expect(verifyFromCheckpoint(log, checkpoint as AuditCheckpoint)).toMatchObject({ ok: false, reason: "checkpoint_invalid" });
   });
+
+  it("returns chain_broken, and does not throw, when the checkpoint row holds invalid JSON (review B-MIN-1)", async () => {
+    const { db, log, heads } = chain(5);
+    // A good checkpoint still verifies before the damage.
+    expect(verifyFromCheckpoint(log, heads[2]!)).toEqual({ ok: true, lastVerifiedSeq: 5 });
+    // The stored hash stays, so the checkpoint lookup matches and only the chain check can see the damage.
+    db.prepare("UPDATE audit SET entry = '{not json' WHERE seq = 3").run();
+    expect(() => log.get(3)).toThrow(SyntaxError);
+    expect(log.hashAt(3)).toBe(heads[2]!.hash);
+    expect(verifyFromCheckpoint(log, heads[2]!)).toEqual({ ok: false, reason: "chain_broken", brokenAt: 3, lastVerifiedSeq: 2 });
+    expect(await verifyFromLatestCheckpoint(log, { latest: async () => heads[2]! })).toEqual({ ok: false, reason: "chain_broken", brokenAt: 3, lastVerifiedSeq: 2 });
+    // A checkpoint before the damaged row reports the same break. A checkpoint after it still verifies its own suffix.
+    expect(verifyFromCheckpoint(log, heads[0]!)).toEqual({ ok: false, reason: "chain_broken", brokenAt: 3, lastVerifiedSeq: 2 });
+    expect(verifyFromCheckpoint(log, heads[3]!)).toEqual({ ok: true, lastVerifiedSeq: 5 });
+  });
 });
 
 describe("verifyFromLatestCheckpoint", () => {

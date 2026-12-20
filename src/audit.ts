@@ -212,6 +212,8 @@ export interface AuditLog {
   verify(options: AuditVerifyOptions): AuditVerification;
   head(): { seq: number; hash: string };
   get(seq: number): AuditRow | undefined;
+  /** The stored hash of the row at `seq`, or undefined when the row is absent. It does not decode the entry. */
+  hashAt(seq: number): string | undefined;
   page(options: AuditPageOptions): AuditRow[];
   /** The agent names of the entries in a bounded sequence window, sorted. It reads no entry outside the window. */
   agents(window: { afterSeq: number; beforeSeq?: number }): string[];
@@ -268,6 +270,11 @@ export class SqliteAuditLog implements AuditLog {
     positiveInteger(seq, "sequence");
     const row = statement(this.db, "SELECT seq, hash, entry FROM audit WHERE seq = ?").get(seq) as StoredAuditRow | undefined;
     return row && decodeRow(row);
+  }
+
+  hashAt(seq: number): string | undefined {
+    positiveInteger(seq, "sequence");
+    return (statement(this.db, "SELECT hash FROM audit WHERE seq = ?").get(seq) as { hash: string } | undefined)?.hash;
   }
 
   /** Newest first. Pass the last sequence as beforeSeq for the next page. Time bounds are inclusive. */

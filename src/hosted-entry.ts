@@ -27,6 +27,9 @@ export type { MessageSource } from "./messages/types.js";
 // S3: Google tokens.
 export type { GoogleTokenInfo, GoogleTokenSource } from "./ports/google-tokens.js";
 
+// Review B-MAJ-2: the Granola and Notion credentials. The hosted caller passes them as ports.connectors.
+export { notConnectedCredentials, type ConnectorCredentials, type ConnectorCredentialSource, type GranolaCredentialSource, type NotionCredentialSource } from "./ports/connector-credentials.js";
+
 // S6: static files.
 export type { AssetManifest, StaticAsset } from "./ports/assets.js";
 

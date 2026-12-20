@@ -12,7 +12,7 @@ import type { PendingRequest } from "../pending.js";
 import type { ApprovalItem, Decision, ItemAnswer } from "../types.js";
 import { tightenOnly } from "../policy.js";
 import { UpstreamError } from "../upstream/mcp.js";
-import { NotionNeedsReconnectError } from "./credentials.js";
+import { NotionNeedsReconnectError } from "./provider.js";
 import { NOTION_TOOLS } from "./mapping.js";
 import { NotionFormatError } from "./parse.js";
 import type { NotionPolicy } from "./policy.js";

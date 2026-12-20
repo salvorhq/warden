@@ -1,7 +1,7 @@
 import type { AuditLog } from "../audit.js";
 import { compareFingerprint, UpstreamError, UpstreamMcp, type Fingerprint } from "../upstream/mcp.js";
 import { autoAcceptable, toolChangeEntry } from "../upstream/trust.js";
-import type { GranolaVault } from "./credentials.js";
+import type { GranolaCredentialSource } from "../ports/connector-credentials.js";
 import { GranolaFormatError, parseAnswer, parseFolders, parseMeetings, parseTranscript } from "./parse.js";
 import { GRANOLA_ALLOWLIST, type FolderInfo, type MeetingDetail, type MeetingMeta } from "./types.js";
 
@@ -52,7 +52,7 @@ export class GranolaMcpSource implements GranolaSource {
   private present: Set<string> | null = null;
 
   constructor(private readonly o: {
-    upstream: UpstreamMcp; vault: GranolaVault; cacheMs: number; now?: () => number;
+    upstream: UpstreamMcp; vault: Pick<GranolaCredentialSource, "load" | "update">; cacheMs: number; now?: () => number;
     /** granola.trusted. A changed allowlisted tool is pinned at once and audited. read at each check. unset is true. */
     trusted?: () => boolean; audit?: Pick<AuditLog, "append">;
     /** the publisher origin. Default: PUBLISHER_ORIGINS.granola. */
@@ -93,7 +93,7 @@ export class GranolaMcpSource implements GranolaSource {
         if (!change) throw new GranolaBlockedError("A Granola tool changed. Run warden granola check, then --accept.");
         // Audit first: if the entry cannot be written, the pin stays and the call blocks.
         this.o.audit!.append(toolChangeEntry(change, new Date(this.now()).toISOString()));
-        this.o.vault.pin(current);
+        await this.o.vault.update({ fingerprint: current });
       }
       this.present = new Set(Object.keys(current.tools));
       this.checkedAt = this.now();

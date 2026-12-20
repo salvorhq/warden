@@ -1,6 +1,7 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { buildApp, createTenantContext } from "../src/app.js";
 import { DRIVE_READONLY, GMAIL_READONLY } from "../src/google/oauth.js";
@@ -17,6 +18,18 @@ import { silentLogger } from "../src/ports/logger.js";
 import { localPaths } from "../src/ports/paths.js";
 import { HOSTED, SELF_HOSTED } from "../src/ports/profile.js";
 import { noSecrets } from "../src/ports/secrets.js";
+import { localConnectorFiles } from "../src/runtime/connector-files.js";
+import type { Config } from "../src/config.js";
+import { GranolaVault, type GranolaCredentials } from "../src/granola/credentials.js";
+import { GRANOLA_ALLOWLIST } from "../src/granola/types.js";
+import { NOTION_ALLOWLIST } from "../src/notion/mapping.js";
+import { NotionVault, type NotionCredentials } from "../src/notion/credentials.js";
+import type { ConnectorCredentialSource, ConnectorCredentials } from "../src/ports/connector-credentials.js";
+import type { Paths } from "../src/ports/paths.js";
+import { UpstreamMcp } from "../src/upstream/mcp.js";
+import type { UpstreamCredentials } from "../src/upstream/vault.js";
+import { startFakeGranola } from "./helpers/fake-granola.js";
+import { startFakeNotion, WIKI } from "./helpers/fake-notion.js";
 import { StubResolver, tempDb, testConfig } from "./helpers.js";
 
 const dirs: string[] = [];
@@ -42,16 +55,31 @@ class MemoryGoogleTokens implements GoogleTokenSource {
   stamp(): string { return `v${this.version}`; }
 }
 
-function hostedContext() {
-  const home = temp();
+/** Paths that throw on any read: a hosted context must not need a folder (review B-MAJ-2). */
+const noPaths = () => new Proxy({} as Paths, { get: (_target, key) => { throw new Error(`The hosted context read paths.${String(key)}.`); } });
+
+/** A broker-style connector credential source: the credentials in memory, a stamp that moves on each change. */
+class MemoryConnector<C extends UpstreamCredentials> implements ConnectorCredentialSource<C> {
+  freshCalls = 0;
+  private version = 0;
+  constructor(public value: C | null) {}
+  load(): C | null { return this.value; }
+  async fresh(): Promise<string> { this.freshCalls++; if (!this.value) throw new Error("Not connected."); return this.value.tokens.access_token; }
+  invalidate(): void {}
+  update(fields: Partial<C>): void { this.value = { ...this.value!, ...fields }; this.version++; }
+  stamp(): string { return `v${this.version}`; }
+}
+
+function hostedContext(o: { config?: Config; connectors?: ConnectorCredentials } = {}) {
   const tokens = new MemoryGoogleTokens();
   const credentials = Object.assign(new MemoryCredentialStore(), { close() {} });
   const factory = vi.fn(() => credentials);
+  // No temporary folder, no granolaHome and no notionHome: paths that throw prove that the context reads no file path.
   const app = createTenantContext({
-    config: testConfig(), db: tempDb(), resolver: new StubResolver(), paths: localPaths({ env: { WARDEN_HOME: home } }), secrets: noSecrets,
+    config: o.config ?? testConfig(), db: tempDb(), resolver: new StubResolver(), paths: noPaths(), secrets: noSecrets,
     clock: clockFrom(), logger: silentLogger, profile: HOSTED,
-    googleTokens: tokens, attachmentText: UNAVAILABLE_ATTACHMENT_TEXT, credentialStore: factory,
-  }, { notionHome: join(home, "notion"), granolaHome: join(home, "granola") });
+    googleTokens: tokens, attachmentText: UNAVAILABLE_ATTACHMENT_TEXT, credentialStore: factory, connectors: o.connectors,
+  });
   return { app, tokens, factory };
 }
 
@@ -167,9 +195,11 @@ describe("createTenantContext needs a profile (review item 1)", () => {
     writeFileSync(join(googleDir, "work.json"), "{}");
     const spies = timerSpy();
     const tokens = new TokenStore(googleDir, () => { throw new Error("No client in this test."); });
+    // The caller makes the file vaults (review B-MAJ-2): the context never makes one itself.
+    const files = localConnectorFiles({ granolaDir, notionDir, now: Date.now, logger: silentLogger });
     let store: LocalCredentialStore | undefined;
-    const app = createTenantContext({ ...portsWithoutProfile(home), profile: HOSTED, googleTokens: tokens,
-      credentialStore: (parts) => (store = new LocalCredentialStore({ google: tokens, ...parts })) }, { notionHome: notionDir, granolaHome: granolaDir, watch: true });
+    const app = createTenantContext({ ...portsWithoutProfile(home), profile: HOSTED, googleTokens: tokens, connectors: files.credentials,
+      credentialStore: (parts) => (store = new LocalCredentialStore({ google: tokens, ...files.vaults, ...parts })) }, { watch: true });
     const stop = app.toolSet.subscribe(() => {});
     const unsubscribe = app.credentials.subscribe(() => {});
     app.toolSet.refresh();
@@ -249,5 +279,97 @@ describe("createTenantContext and options.messageSource (review item 2)", () => 
     rmSync(paths.readerBinary);
     expect(hosted.whatsappSetUp()).toBe(false);
     hosted.close();
+  });
+});
+
+/** Fictional credentials for a fake upstream. The fake accepts this access token and no other. */
+async function connectorCredentials(fake: { mcpUrl: string; accessTokens: Set<string> }, token: string, allowlist: readonly string[]) {
+  fake.accessTokens.add(token);
+  const fingerprint = await new UpstreamMcp({ url: fake.mcpUrl, allowlist: [...allowlist], textResult: true, bearer: async () => token, refresh: async () => {} }).fingerprint();
+  return {
+    resource: fake.mcpUrl,
+    server: { issuer: "http://127.0.0.1", authorization_endpoint: "http://127.0.0.1/authorize", token_endpoint: "http://127.0.0.1/token",
+      registration_endpoint: "http://127.0.0.1/register", scopes_supported: [] },
+    client: { client_id: "fictional-client", client_secret: null, redirect_uri: "http://127.0.0.1/callback" },
+    tokens: { access_token: token, refresh_token: "fictional-refresh", expires_at: Date.now() + 3_600_000 },
+    fingerprint,
+  };
+}
+
+async function fakes() {
+  const granola = await startFakeGranola();
+  const notion = await startFakeNotion();
+  const granolaCredentials: GranolaCredentials = await connectorCredentials(granola, "fictional-granola-access", GRANOLA_ALLOWLIST);
+  const notionCredentials: NotionCredentials = { ...await connectorCredentials(notion, "fictional-notion-access", NOTION_ALLOWLIST), workspace: null, review: null };
+  // A long cache in the config. The hosted profile must ignore it.
+  const config = testConfig(`granola: { mcp_url: "${granola.mcpUrl}", cache_seconds: 600 }\nnotion: { mcp_url: "${notion.mcpUrl}", cache_seconds: 600 }\n`);
+  const calls = (fake: { mcpCalls: Array<{ tool: string }> }, tool: string) => fake.mcpCalls.filter((c) => c.tool === tool).length;
+  return { granola, notion, granolaCredentials, notionCredentials, config, calls, close: async () => { await granola.close(); await notion.close(); } };
+}
+
+describe("hosted connector credentials and caches (review B-MAJ-1, B-MAJ-2)", () => {
+  it("a hosted context needs no folder, and without connector credentials Granola and Notion are not connected", () => {
+    const { app } = hostedContext();
+    expect(app.granolaStatus()).toEqual({ state: "not_connected" });
+    expect(app.notionStatus().state).toBe("not_connected");
+    expect(app.granolaEnabled()).toBe(false);
+    expect(app.notionTools().size).toBe(0);
+    expect(app.enabledSources()).not.toContain("granola");
+    expect(app.enabledSources()).not.toContain("notion");
+    app.close();
+  });
+
+  it("the hosted import graph reaches no file vault and no file stamp", async () => {
+    const guard = await import(new URL("../scripts/check-hosted-imports.mjs", import.meta.url).href) as { hostedSourceFiles(entries?: string[], o?: { root: string }): string[] };
+    const files = guard.hostedSourceFiles(undefined, { root: fileURLToPath(new URL("..", import.meta.url)) });
+    expect(files).toContain("src/tenant-context.ts");
+    for (const local of ["src/upstream/vault.ts", "src/granola/credentials.ts", "src/notion/credentials.ts", "src/runtime/file-stamps.ts", "src/runtime/connector-files.ts"]) {
+      expect(files).not.toContain(local);
+    }
+  });
+
+  it("hosted: the injected credentials give the bearer tokens, and each call goes upstream despite cache_seconds", async () => {
+    const f = await fakes();
+    const granola = new MemoryConnector(f.granolaCredentials);
+    const notion = new MemoryConnector(f.notionCredentials);
+    const { app } = hostedContext({ config: f.config, connectors: { granola, notion } });
+    try {
+      expect(app.granolaStatus()).toEqual({ state: "ok" });
+      expect(app.notionStatus()).toMatchObject({ state: "ok" });
+      expect(app.enabledSources()).toEqual(expect.arrayContaining(["granola", "notion"]));
+      app.rules.setOwnerRule("bot", `notion:page:${WIKI}`, "allow");
+      for (let n = 1; n <= 3; n++) {
+        expect(await app.granolaFolders()).toHaveLength(2);
+        expect(await app.notionTargets()).toEqual([{ resource: `notion:page:${WIKI}`, name: "Team wiki", detail: "page" }]);
+        // The fakes accept only the injected tokens, and each operation fetches again.
+        expect(f.calls(f.granola, "list_meeting_folders")).toBe(n);
+        expect(f.calls(f.notion, "notion-fetch")).toBe(n);
+      }
+      expect(granola.freshCalls).toBeGreaterThanOrEqual(3);
+      expect(notion.freshCalls).toBeGreaterThanOrEqual(3);
+    } finally { app.close(); await f.close(); }
+  });
+
+  it("self-hosted: the file vaults on disk and the default cache, as before", async () => {
+    const f = await fakes();
+    const home = temp();
+    new GranolaVault(join(home, "granola")).save(f.granolaCredentials);
+    new NotionVault(join(home, "notion")).save(f.notionCredentials);
+    // The default config cache (180 seconds): the second call is served from the cache.
+    const config = testConfig(`granola: { mcp_url: "${f.granola.mcpUrl}" }\nnotion: { mcp_url: "${f.notion.mcpUrl}" }\n`);
+    expect(config.granola.cache_seconds).toBe(180);
+    const app = buildApp(config, tempDb(), new StubResolver(), undefined,
+      { watch: false, googleHome: temp(), granolaHome: join(home, "granola"), notionHome: join(home, "notion"), whatsappEnabled: () => false });
+    try {
+      expect(app.granolaVault.dir).toBe(join(home, "granola"));
+      expect(app.notionVault.dir).toBe(join(home, "notion"));
+      app.rules.setOwnerRule("bot", `notion:page:${WIKI}`, "allow");
+      for (let n = 0; n < 3; n++) {
+        expect(await app.granolaFolders()).toHaveLength(2);
+        expect(await app.notionTargets()).toHaveLength(1);
+      }
+      expect(f.calls(f.granola, "list_meeting_folders")).toBe(1);
+      expect(f.calls(f.notion, "notion-fetch")).toBe(1);
+    } finally { app.close(); await f.close(); }
   });
 });

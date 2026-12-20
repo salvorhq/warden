@@ -1,6 +1,7 @@
 import { connectUpstream, type ConnectDeps as BaseDeps } from "../upstream/connect.js";
 import { fingerprintTools, type Fingerprint } from "../upstream/mcp.js";
-import { NOTION_PROVIDER, type NotionVault, type ToolReview } from "./credentials.js";
+import type { NotionVault, ToolReview } from "./credentials.js";
+import { NOTION_PROVIDER } from "./provider.js";
 import { NOTION_ALLOWLIST } from "./mapping.js";
 
 export interface ConnectDeps extends BaseDeps { vault: NotionVault }

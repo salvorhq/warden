@@ -30,15 +30,12 @@ import { LabelStore } from "./messages/labels.js";
 import { MessagePolicy } from "./messages/policy.js";
 import type { MessageSource } from "./messages/types.js";
 import { unavailableMessageSource } from "./messages/unavailable.js";
-import { GranolaVault } from "./granola/credentials.js";
 import { GranolaFlow } from "./granola/flow.js";
 import { GranolaPolicy } from "./granola/policy.js";
 import { GranolaMcpSource, type GranolaSource } from "./granola/source.js";
 import { GRANOLA_ALLOWLIST } from "./granola/types.js";
 import type { SourceId } from "./mcp/instructions.js";
 import { ToolSet, type ToolSource } from "./mcp/tool-set.js";
-import { FileStamps } from "./runtime/file-stamps.js";
-import { NotionVault } from "./notion/credentials.js";
 import { NotionFlow } from "./notion/flow.js";
 import { NOTION_ALLOWLIST, NOTION_TOOLS } from "./notion/mapping.js";
 import { NotionPolicy } from "./notion/policy.js";
@@ -53,7 +50,8 @@ import type { Paths } from "./ports/paths.js";
 import { capabilitiesOf, type RuntimeProfile } from "./ports/profile.js";
 import { textLimits, type AttachmentText } from "./ports/attachment-text.js";
 import type { Clock } from "./ports/clock.js";
-import type { CredentialStore, UpstreamCredentialFiles } from "./ports/credentials.js";
+import { notConnectedCredentials, type ConnectorCredentials, type GranolaCredentialSource, type NotionCredentialSource } from "./ports/connector-credentials.js";
+import type { CredentialStore } from "./ports/credentials.js";
 import type { GoogleTokenSource } from "./ports/google-tokens.js";
 import type { SqlDatabase } from "./ports/sql.js";
 import { noApprovalNotifier, webApprovalNotifier } from "./ports/approval-notify.js";
@@ -99,7 +97,8 @@ export interface TenantContext<D extends SqlDatabase = SqlDatabase, G extends Go
   attachments: AttachmentService;
   granola: GranolaFlow;
   granolaPolicy: GranolaPolicy;
-  granolaVault: GranolaVault;
+  /** The Granola credentials (ports.connectors). Self-hosted: the file vault. */
+  granolaVault: GranolaCredentialSource;
   /** the Granola tools show only while Granola is connected and its tools are pinned. */
   granolaEnabled: () => boolean;
   /** the upstream sources whose tools come and go. Sessions subscribe to changes. */
@@ -109,7 +108,8 @@ export interface TenantContext<D extends SqlDatabase = SqlDatabase, G extends Go
   granolaFolders: () => Promise<import("./granola/types.js").FolderInfo[]>;
   notion: NotionFlow;
   notionPolicy: NotionPolicy;
-  notionVault: NotionVault;
+  /** The Notion credentials (ports.connectors). Self-hosted: the file vault. */
+  notionVault: NotionCredentialSource;
   /** the Notion tools that agents see now. Empty until warden notion connect and a pinned tool list. */
   notionTools: () => ReadonlySet<NotionTool>;
   /** local facts for the Connections page. No Notion call. */
@@ -159,8 +159,12 @@ export interface AppOptions {
   emailCheckDependencies?: Omit<AccountCheckDependencies, "accounts">;
   /** Tests replace the Granola MCP source. */
   granolaSource?: GranolaSource;
+  /** buildApp: the fetch of the Granola file vault (the token refresh). */
   granolaFetch?: typeof fetch;
-  /** Tests point the Granola credentials at a temporary folder. Then the files decide availability, also with a fixture source. */
+  /**
+   * buildApp: tests point the Granola credentials at a temporary folder. Then the files decide availability, also with
+   * a fixture source. createTenantContext reads no folder: it reads only whether this option is set.
+   */
   granolaHome?: string;
   /** Tests point the Google tokens at a temporary folder. */
   googleHome?: string;
@@ -168,7 +172,10 @@ export interface AppOptions {
   /** Tests replace the Notion MCP source. */
   notionSource?: NotionSource;
   notionFetch?: typeof fetch;
-  /** Tests point the Notion credentials at a temporary folder. Then the files decide which tools show. */
+  /**
+   * buildApp: tests point the Notion credentials at a temporary folder. Then the files decide which tools show.
+   * createTenantContext reads no folder: it reads only whether this option is set.
+   */
   notionHome?: string;
   /** Tests pass a fake Google Calendar client. */
   calendarApiFor?: (account: EmailAccountRow) => CalendarApi;
@@ -192,10 +199,11 @@ export interface AppOptions {
   watch?: boolean;
 }
 
-/** What createTenantContext gives the credential store factory. */
+/**
+ * What createTenantContext gives the credential store factory. The connector credentials come from the caller
+ * (ports.connectors), so a local store gets its file vaults from the composition root, not from here.
+ */
 export interface TenantCredentialParts {
-  notion: UpstreamCredentialFiles;
-  granola: UpstreamCredentialFiles;
   /** false: the store must create no timer and no folder watch. */
   watch: boolean;
   pollMs?: number;
@@ -223,6 +231,12 @@ export interface TenantPorts<D extends SqlDatabase = SqlDatabase, G extends Goog
   attachmentText: AttachmentText<S>;
   /** The WhatsApp source. Self-hosted: the reader socket. Absent: a source that is never available. */
   whatsapp?: MessageSource;
+  /**
+   * The Granola and Notion credentials (the ConnectorCredentialSource port). Self-hosted: the file vaults that buildApp
+   * makes. Hosted: the broker adapter. Absent: both connectors are not connected (notConnectedCredentials), as an
+   * absent WhatsApp source is never available. This context never makes a file vault itself.
+   */
+  connectors?: ConnectorCredentials;
   /** Makes the CredentialStore of this context. close() stops it. Self-hosted: the local file store. */
   credentialStore(parts: TenantCredentialParts): CredentialStore & { close(): void };
 }
@@ -233,7 +247,7 @@ export interface TenantPorts<D extends SqlDatabase = SqlDatabase, G extends Goog
  * The local parts come in through the ports: src/app.ts (buildApp) passes them for self-hosted Warden.
  */
 export function createTenantContext<D extends SqlDatabase, G extends GoogleTokenSource, S>(ports: TenantPorts<D, G, S>, options: AppOptions = {}): TenantContext<D, G, S> {
-  const { config, db, resolver, paths, clock, logger } = ports;
+  const { config, db, resolver, paths, clock } = ports;
   // One clock for every store. `now` is a Date clock and `ms` is the same instant in milliseconds.
   const { now, ms } = clock;
   const profile = ports.profile;
@@ -242,6 +256,10 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
   const can = capabilitiesOf(profile);
   // Hosted: no folder watch and no poll, so no timer (plan item S7). Self-hosted: as before, unless the caller says no.
   const watch = !profile.hosted && options.watch !== false;
+  // Hosted Warden keeps no upstream data, also no metadata (review B-MAJ-1): the connector caches are off, whatever the
+  // config says. 0 means that each call goes to the upstream. Self-hosted: the configured seconds, as before.
+  const cacheMs = (seconds: number) => profile.hosted ? 0 : seconds * 1000;
+  const connectors = ports.connectors ?? notConnectedCredentials();
   const vault = new VaultSource(db);
   vault.seed(buildCatalog(config.subject.name));
   const agents = new AgentStore(db);
@@ -300,24 +318,22 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
     extract: ports.attachmentText.extract,
     transcriber: ports.attachmentText.transcribe,
     backends: { whatsapp: whatsappMessages.attachmentBackend, email: emailMessages.attachmentBackend } });
-  const granolaDir = options.granolaHome ?? paths.upstreamDir("granola");
-  const granolaVault = new GranolaVault(granolaDir, ms, options.granolaFetch).useLogger(logger);
+  const granolaVault = connectors.granola;
   const granolaPolicy = new GranolaPolicy(rules);
   const granolaSource = options.granolaSource ?? new GranolaMcpSource({
     upstream: new UpstreamMcp({ url: config.granola.mcp_url, allowlist: GRANOLA_ALLOWLIST, textResult: true,
       bearer: () => granolaVault.fresh(), refresh: async () => granolaVault.invalidate() }),
-    vault: granolaVault, cacheMs: config.granola.cache_seconds * 1000, now: ms,
+    vault: granolaVault, cacheMs: cacheMs(config.granola.cache_seconds), now: ms,
     trusted: () => trust.trusted("granola"), publisher: trust.publisher("granola"), audit,
   });
   const granola = new GranolaFlow({ source: granolaSource, policy: granolaPolicy, config, now, lifecycle });
-  const notionDir = options.notionHome ?? paths.upstreamDir("notion");
-  const notionVault = new NotionVault(notionDir, ms, options.notionFetch).useLogger(logger);
-  const credentials = ports.credentialStore({ notion: notionVault, granola: granolaVault, watch, pollMs: options.toolSetPollMs });
+  const notionVault = connectors.notion;
+  const credentials = ports.credentialStore({ watch, pollMs: options.toolSetPollMs });
   const notionPolicy = new NotionPolicy(rules);
   const notionMcp = options.notionSource ? null : new NotionMcpSource({
     upstream: new UpstreamMcp({ url: config.notion.mcp_url, allowlist: NOTION_ALLOWLIST, textResult: true, fetchImpl: options.notionFetch,
       bearer: () => notionVault.fresh(), refresh: async () => notionVault.invalidate() }),
-    vault: notionVault, cacheMs: config.notion.cache_seconds * 1000, now: ms,
+    vault: notionVault, cacheMs: cacheMs(config.notion.cache_seconds), now: ms,
     trusted: () => trust.trusted("notion"), publisher: trust.publisher("notion"), audit,
   });
   const notionSource: NotionSource = options.notionSource ?? notionMcp!;
@@ -352,23 +368,21 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
   };
   // The 13 Notion tools share one folder. One read of the files serves all of them in one check.
   const notionFixtureOnly = options.notionSource !== undefined && options.notionHome === undefined;
-  // A file is read and hashed again only when its stat changed.
-  const stamps = new FileStamps();
   let notionMark: { at: number; stamp: string } | null = null;
   const notionStamp = () => {
     if (notionFixtureOnly) return `fixture:${[...notionSource.tools()].sort().join(",")}`;
-    if (!notionMark || Date.now() - notionMark.at > 20) notionMark = { at: Date.now(), stamp: stamps.of(notionDir, ["credentials.enc", "key"]) };
+    if (!notionMark || Date.now() - notionMark.at > 20) notionMark = { at: Date.now(), stamp: notionVault.stamp() };
     return notionMark.stamp;
   };
   // the Drive tools show while a Google account holds a Drive scope. The CLI changes the token files in another process.
   // gcal_create_event uses the same stamp. It shows while a Google account holds the Calendar write scope.
   const googleStamp = () => `${tokens.stamp()}#${JSON.stringify(emailAccounts.list().map((a) => [a.id, a.status]))}`;
   const toolSet = new ToolSet([{
-    id: "granola", dir: granolaDir,
-    stamp: () => fixtureOnly ? "fixture" : stamps.of(granolaDir, ["credentials.enc", "key"]),
+    id: "granola", dir: granolaVault.dir,
+    stamp: () => fixtureOnly ? "fixture" : granolaVault.stamp(),
     available: () => fixtureOnly || granolaVault.load()?.fingerprint != null,
   }, ...(Object.keys(NOTION_TOOLS) as NotionTool[]).map((tool): ToolSource => ({
-    id: `notion:${tool}`, dir: notionDir,
+    id: `notion:${tool}`, dir: notionVault.dir,
     stamp: notionStamp,
     available: () => notionSource.tools().has(tool),
   })), {

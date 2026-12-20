@@ -60,27 +60,11 @@
       "tracking": "replace through port in Stream 2 or later"
     },
     {
-      "file": "src/runtime/file-stamps.ts",
-      "allow": [
-        "node:fs"
-      ],
-      "reason": "FileStamps, the stat-and-hash cache of local credential and token files for the tool-set stamps and TokenStore.stamp().",
-      "tracking": "replace through port in Stream 2 or later"
-    },
-    {
       "file": "src/token-files.ts",
       "allow": [
         "node:fs"
       ],
-      "reason": "the local token file helpers (read, atomic write, mode 0600) of the local file vaults.",
-      "tracking": "replace through port in Stream 2 or later"
-    },
-    {
-      "file": "src/upstream/vault.ts",
-      "allow": [
-        "node:fs"
-      ],
-      "reason": "the encrypted file vault for the Notion and Granola credentials (credentials.enc and key).",
+      "reason": "the local token file helpers (read, atomic write, mode 0600). The hosted graph reaches it through the local ConfigProvider (src/ports/config.ts), not through a file vault.",
       "tracking": "replace through port in Stream 2 or later"
     },
     {

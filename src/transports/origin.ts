@@ -30,9 +30,23 @@ const refuse = (status: number, message: string): OriginVerdict => ({ ok: false,
  * MCP: the Host header must be one of the listener's own "address:port" values (exact text). A request with an
  * Origin header must name the same value over plain HTTP. A request with no Origin header (every MCP client that is
  * not a browser) passes.
+ * `scheme`: the scheme of an accepted Origin. Default "http", the local listener. A hosted root behind TLS passes
+ * "https". It is one scheme, never both.
+ * `strict` (opt-in, for a hosted root): an Origin header, when present, must be exactly scheme://<the Host of this
+ * request>, and a present but empty Origin is refused. Without it (the default, the local listener) an Origin may
+ * name any allowed host, as before. In both modes a request with no Origin header passes: MCP agents that are not
+ * browsers send none. The scheme names the text of the Origin header only. It does not prove that the request came
+ * over TLS: the hosted boundary must enforce that.
  */
 export class McpOriginPolicy implements OriginPolicy {
-  constructor(private readonly hosts: ReadonlySet<string>) {}
+  private readonly scheme: "http" | "https";
+  private readonly strict: boolean;
+
+  constructor(private readonly hosts: ReadonlySet<string>, options: { scheme?: "http" | "https"; strict?: boolean } = {}) {
+    this.scheme = options.scheme ?? "http";
+    if (this.scheme !== "http" && this.scheme !== "https") throw new Error("The MCP origin scheme must be http or https.");
+    this.strict = options.strict === true;
+  }
 
   checkHost(facts: OriginFacts): OriginVerdict {
     return this.hosts.has(facts.host ?? "") ? OK : refuse(403, "host not allowed");
@@ -40,7 +54,12 @@ export class McpOriginPolicy implements OriginPolicy {
 
   checkOrigin(facts: OriginFacts): OriginVerdict {
     const origin = facts.origin;
-    if (origin && ![...this.hosts].some((host) => origin === `http://${host}`)) return refuse(403, "origin not allowed");
+    if (this.strict) {
+      if (origin === undefined) return OK;
+      const host = facts.host ?? "";
+      return origin !== "" && this.hosts.has(host) && origin === `${this.scheme}://${host}` ? OK : refuse(403, "origin not allowed");
+    }
+    if (origin && ![...this.hosts].some((host) => origin === `${this.scheme}://${host}`)) return refuse(403, "origin not allowed");
     return OK;
   }
 }

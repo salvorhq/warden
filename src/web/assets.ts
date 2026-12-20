@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { AssetManifest, StaticAsset } from "../ports/assets.js";
+import type { AssetUrls } from "./asset-urls.js";
 import { packagePaths } from "../ports/paths.js";
 
 /** The only files under /static/. A name outside this list is a 404, so no path reaches the disk. */
@@ -93,3 +94,6 @@ export function assetUrl(name: string): string {
   if (!file) throw new Error(`Unknown static file: ${name}`);
   return `/static/${name}?v=${file.version}`;
 }
+
+/** The URLs of the package files, for the pages that a caller renders without its own AssetManifest. */
+export const packageAssetUrls: AssetUrls = Object.freeze({ url: assetUrl });

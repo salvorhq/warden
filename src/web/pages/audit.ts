@@ -1,6 +1,6 @@
 import type { AuditEntry } from "../../audit.js";
 import { activityGroups, APPROVAL_PATH, auditKind, burstSummary, eventTime, groupTag, headline, itemDecisionText, outcomeText, resultTag, statusText, toolName, type EntryKind, type WaitLookup } from "../activity.js";
-import { html, raw, type Raw } from "../html.js";
+import { html, raw, type Raw } from "../html-core.js";
 import { agentName, fullTime, relativeTime, ruleSentence, targetPhrase, when, type ChatNames } from "../words.js";
 import { selected, facts } from "./shared.js";
 

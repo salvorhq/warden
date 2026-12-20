@@ -2,7 +2,7 @@ import type { McpServer, RegisteredTool } from "@modelcontextprotocol/sdk/server
 import { pendingObject } from "./pending.js";
 import { shared } from "./tools.js";
 import { z } from "zod";
-import type { App } from "../app.js";
+import type { AnyTenantContext as App } from "../tenant-context.js";
 import type { CallContext } from "../core.js";
 import type { GranolaResponse } from "../granola/types.js";
 import { parseTimeArg } from "../messages/time.js";

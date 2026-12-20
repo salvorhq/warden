@@ -2,7 +2,7 @@ import { ACCOUNT_SCOPE, EMAIL_MESSAGE_URI, EMAIL_THREAD_URI } from "../messages/
 import { ALL_CALENDARS, CALENDAR_URI, EVENT_URI, isCalendarResource } from "../calendar/uri.js";
 import { ALL_DRIVE, FILE_URI, FOLDER_URI, isDriveResource } from "../drive/uri.js";
 import { CALENDAR_REQUEST_ITEM, DRIVE_REQUEST_ITEM, MESSAGE_QUERY_ITEM, MESSAGE_URI, type ChatKind } from "../messages/types.js";
-import { html, type Raw } from "./html.js";
+import { html, type Raw } from "./html-core.js";
 import { kindOf, takesOperation, type TargetKind } from "./targets.js";
 import { PEOPLE_ITEM, SEARCH_ITEM, WORKSPACE_ITEM, WRITE_OPS, type NotionOp } from "../notion/types.js";
 import { quoted } from "../notion/summary.js";
@@ -38,6 +38,9 @@ export function homeTimeZone(env: Record<string, string | undefined> = process.e
   return system && knownTimeZone(system) ? system : "UTC";
 }
 
+// Shared by every context in one isolate (hosted plan v3, section 6.1). It holds no tenant value: the zone comes from
+// the process environment, and an Intl.DateTimeFormat cannot be changed after it is made.
+// module-state-ok: a formatter cache keyed by the process time zone, the same for every tenant.
 let full: { zone: string; format: Intl.DateTimeFormat } | undefined;
 /** the full date and time formatter for the current home time zone. */
 function fullFormat(): Intl.DateTimeFormat {
@@ -47,7 +50,9 @@ function fullFormat(): Intl.DateTimeFormat {
   }
   return full.format;
 }
+// module-state-ok: an Intl.DateTimeFormat has no state that a call can change. It is the same for every tenant.
 const SHORT = new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "short" });
+// module-state-ok: an Intl.DateTimeFormat has no state that a call can change. It is the same for every tenant.
 const SHORT_YEAR = new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "short", year: "numeric" });
 
 /** "just now", "5 min ago", "2h ago", "yesterday", "3 days ago", then a short date. */

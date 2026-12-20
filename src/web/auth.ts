@@ -1,7 +1,8 @@
-import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { localPaths } from "../ports/paths.js";
+import { sameSecret } from "./same-secret.js";
 import { checkSecretFile } from "../ports/secret-files.js";
 import { privateWrite } from "../token-files.js";
 
@@ -37,12 +38,8 @@ export function rotateWebToken(path = webTokenPath()): string {
   return readWebToken(path);
 }
 
-const digest = (value: string) => createHash("sha256").update(value).digest();
-
-/** Constant-time compare. Hash first so that the length does not leak. */
-export function sameSecret(a: string, b: string): boolean {
-  return timingSafeEqual(digest(a), digest(b));
-}
+/** Constant-time compare. It lives in ./same-secret.ts, so the web core can use it without this file's disk access. */
+export { sameSecret };
 
 export interface Session {
   csrf: string;

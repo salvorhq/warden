@@ -1,5 +1,5 @@
 /** Small HTML helpers that more than one page uses. */
-import { html, raw } from "../html.js";
+import { html, raw } from "../html-core.js";
 
 export const csrfField = (csrf: string) => html`<input type="hidden" name="csrf" value="${csrf}">`;
 export const selected = (on: boolean) => (on ? raw(" selected") : "");

@@ -1,4 +1,4 @@
-import type { App } from "../app.js";
+import type { AnyTenantContext as App } from "../tenant-context.js";
 import { ALL_CALENDARS, CALENDAR_ID, CALENDAR_URI, calendarUri, EVENT_URI, isCalendarResource } from "../calendar/uri.js";
 import { ALL_DRIVE, driveIdOf, FILE_URI, fileUri, FOLDER_URI, folderUri as driveFolderUri, isDriveResource } from "../drive/uri.js";
 import type { OwnerCalendars } from "../calendar/flow.js";

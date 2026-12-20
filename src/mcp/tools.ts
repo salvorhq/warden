@@ -12,8 +12,14 @@ import { toJsonSchemaCompat } from "@modelcontextprotocol/sdk/server/zod-json-sc
 import { ListToolsRequestSchema, type Tool } from "@modelcontextprotocol/sdk/types.js";
 import type { z } from "zod";
 
+// Shared by every context in one isolate (hosted plan v3, section 6.1). It is safe because each entry is built from code
+// only: the key is a fixed tool name, and no build function reads a context, an agent, a rule or the config.
+// test/handlers-mcp.test.ts proves that two tenants get their own tool answers through it.
+// module-state-ok: tenant-independent schema objects, built from code only, never from tenant, agent or config values.
 const schemas = new Map<string, unknown>();
+// module-state-ok: a count of schema builds for tests and the benchmark. It holds no tenant value.
 let built = 0;
+// module-state-ok: a count of JSON Schema conversions for tests and the benchmark. It holds no tenant value.
 let converted = 0;
 
 /**
@@ -32,7 +38,9 @@ export function shared<S extends z.ZodRawShape>(key: string, build: () => S): z.
 
 type JsonSchema = Tool["inputSchema"];
 const EMPTY_OBJECT: JsonSchema = { type: "object", properties: {} };
+// module-state-ok: the JSON Schema of each schema object above. Derived from code only, the same for every tenant.
 const inputJson = new WeakMap<object, JsonSchema>();
+// module-state-ok: the JSON Schema of each schema object above. Derived from code only, the same for every tenant.
 const outputJson = new WeakMap<object, JsonSchema>();
 
 function jsonOf(cache: WeakMap<object, JsonSchema>, schema: unknown, pipeStrategy: "input" | "output"): JsonSchema | undefined {

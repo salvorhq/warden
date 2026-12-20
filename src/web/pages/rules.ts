@@ -1,10 +1,10 @@
 import { ALL_DRIVE, FOLDER_URI } from "../../drive/uri.js";
 import type { RuleRow } from "../../rules.js";
-import { html, raw, type Raw } from "../html.js";
+import { html, raw, type Raw } from "../html-core.js";
 import { kindOf, TARGET_FORM, takesOperation } from "../targets.js";
 import { agentName, DECISION_PHRASE, ruleSentence, targetPhrase, verbPhrase, verbSourceOf, verbTable, when, type ChatNames, type VerbSource } from "../words.js";
 import { csrfField, selected, status } from "./shared.js";
-import { CONNECTOR_NAME, type ConnectorId } from "./connections.js";
+import { CONNECTOR_NAME, type ConnectorId } from "./connections-core.js";
 
 /* ---------- Rules ---------- */
 

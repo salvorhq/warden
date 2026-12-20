@@ -1,5 +1,5 @@
 import type { OwnerSummary } from "../../application/connector.js";
-import { html, type Raw } from "../html.js";
+import { html, type Raw } from "../html-core.js";
 import { agentName, fullTime, when } from "../words.js";
 import { csrfField, facts, plural, status } from "./shared.js";
 

@@ -1,0 +1,716 @@
+/**
+ * The owner web app as a Web Standard fetch handler (hosted plan v3, item S4). Every route of the web app is here,
+ * in one copy. src/web/server.ts (startWeb) is the Node bridge: it turns an IncomingMessage into the input of this
+ * core and writes the Response back with the same status and headers.
+ *
+ * The core opens no listener, reads no file and keeps no module state. What a host must supply comes in through
+ * WebFetchOptions: the OwnerAuth, the AdminApi, the AssetManifest and the OriginPolicy. docs/hosted-handlers.md
+ * gives the full contract.
+ */
+import type { AuditEntry } from "../audit.js";
+import { OwnerDecisionError } from "../application/lifecycle.js";
+import { SettingRefusedError, type AdminApi } from "../ports/admin.js";
+import type { AssetManifest } from "../ports/assets.js";
+import type { OwnerAuth, OwnerRequest, OwnerSession } from "../ports/auth.js";
+import { RuleConflictError } from "../rules.js";
+import type { AnyTenantContext } from "../tenant-context.js";
+import type { OriginPolicy } from "../transports/origin.js";
+import { isToolChangeMode, isToolChangeTarget } from "../upstream/trust.js";
+import { waitLookup } from "../web/activity.js";
+import { chatNameCache, lookupChatNames } from "../web/chat-names.js";
+import { layout, type Page } from "../web/html-core.js";
+import { overviewPage } from "../web/overview-page.js";
+import { approvalPage, approvalsPage } from "../web/pages/approvals.js";
+import { AUDIT_KINDS, auditEntryPage, auditKind, auditPage, type AuditKind, type AuditView } from "../web/pages/audit.js";
+import { attentionFacts, connectionsPage, connectors, isConnectorId, type ConnectionsView } from "../web/pages/connections-core.js";
+import { loginPage } from "../web/pages/login.js";
+import { editRulePage, rulesPage } from "../web/pages/rules.js";
+import { listWithin, targetCache } from "../web/pickers.js";
+import { RuleInputError } from "../web/rule-changes.js";
+import { PASS, RouteTable, type RouteInfo, type RouteResult } from "../web/routes.js";
+import { sameSecret } from "../web/same-secret.js";
+import { isTargetKind, resolveTarget, TargetError } from "../web/targets.js";
+import type { ChatNames } from "../web/words.js";
+import { BodyError, readBodyLimited, utf8 } from "./body.js";
+
+/** The form body limit, as in src/web/server.ts before this file. */
+export const WEB_MAX_FORM = 16 * 1024;
+const AUDIT_SCAN = 5000;
+
+// font-src 'self' lets the page load the self-hosted fonts. Nothing else changed.
+const CSP = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; " +
+  "form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
+const SECURITY_HEADERS: Readonly<Record<string, string>> = Object.freeze({
+  "Content-Security-Policy": CSP,
+  "X-Content-Type-Options": "nosniff",
+  "X-Frame-Options": "DENY",
+  // "no-referrer" makes browsers send Origin: null on form posts, which the origin check refuses.
+  "Referrer-Policy": "same-origin",
+  "Cross-Origin-Opener-Policy": "same-origin",
+  "Cross-Origin-Resource-Policy": "same-origin",
+  "Cache-Control": "no-store",
+});
+
+const FLASH: Readonly<Record<string, string>> = Object.freeze({
+  created: "The rule is saved.",
+  updated: "The rule is changed.",
+  deleted: "The rule is deleted.",
+  "drive-folder": "The folder is allowed. Agents can use it and the folders inside it.",
+  "drive-full": "Full Drive access is on.",
+});
+const APPROVAL_FLASH: Readonly<Record<string, string>> = Object.freeze({
+  approved: "The request is approved one time.",
+  denied: "The request is denied.",
+  "deny-rule": "A deny rule applies. The request is denied.",
+  withdrawn: "The approval is withdrawn. The request is denied.",
+});
+
+class HttpError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message);
+  }
+}
+
+/** The owner lost the session, or the session changed, during a lookup before a state change. The answer of no session. */
+class StaleOwner extends Error {}
+
+/**
+ * The OwnerAuth threw. Every check wraps the exception in this private class, so no error class of a route (such as
+ * OwnerDecisionError or RuleInputError) thrown by an adapter can reach a route refusal that reads or shows data.
+ * No route catches it: the answer is the fixed 500.
+ */
+class AuthFailure extends Error {}
+
+/**
+ * The local owner-token sign-in (src/web/owner-auth.ts, LocalOwnerAuth). Only the self-hosted bridge passes it. With
+ * it the app has the sign-in form, the sign-out and the redirect to the form. A hosted root has no such form.
+ */
+export interface LocalSignIn {
+  authenticate(request: OwnerRequest): Promise<OwnerSession | null>;
+  blocked(client: string): number;
+  loginForm(request: OwnerRequest, fresh?: boolean): { csrf: string; setCookie: string };
+  loginCsrfOk(request: OwnerRequest, given: string): boolean;
+  signIn(request: OwnerRequest, client: string, token: string): { setCookie: string[] } | null;
+  signOut(request: OwnerRequest): string;
+}
+
+export interface WebFetchOptions {
+  /**
+   * The tenant of this handler, from a trusted source (the Durable Object, never the request). An owner session of
+   * another tenant at the first check gets the refusal of a request with no session, before any AdminApi call. A later
+   * check that finds another tenant gives the same refusal, but an AdminApi read can already have run. Self-hosted:
+   * LOCAL_TENANT.
+   */
+  tenant: string;
+  /** Who is the owner. Required: the core has no default sign-in. */
+  ownerAuth: OwnerAuth;
+  /** The owner's commands. */
+  admin: AdminApi;
+  /** The static files under /static/ and the URL of each one in the pages. */
+  assets: AssetManifest;
+  /** The Host check of every request and the Origin check of every POST. */
+  originPolicy: OriginPolicy;
+  /** The local sign-in form. Absent: no /login, no /logout, and an owner route without a session gets 401. */
+  signIn?: LocalSignIn;
+  /** Host values that a browser may reach only over TLS. A plain request for one gets 421. */
+  httpsHosts?: ReadonlySet<string>;
+  now?: () => number;
+  /** The largest form body. Default: 16 KiB, as before. */
+  maxFormBytes?: number;
+  /** The longest time the read of a form body may take, in milliseconds. Absent: no deadline. A read past it gets 408. */
+  formDeadlineMs?: number;
+  /**
+   * Reuse the chat, page, calendar and folder names of rule sentences for one minute, inside this handler: a page in
+   * that minute uses the names of the last lookup. The entries stay in memory after the minute, until a later lookup
+   * replaces them or the handler goes away. Default false: each page asks again and these web name caches keep
+   * nothing. The self-hosted bridge passes true, as before.
+   */
+  cacheNames?: boolean;
+}
+
+/** What a host knows of a request that the Request object does not say. */
+export interface WebRequestInfo {
+  /** The browser reached the app over TLS. Default: the scheme of the request URL is https. */
+  secure?: boolean;
+  /** The client address, for the sign-in limit. Default: "unknown". */
+  client?: string;
+}
+
+/** The input of the core: the Node bridge and the Request wrapper both build it. */
+export interface WebInput {
+  method: string;
+  /** The request target, such as "/rules?ok=created". */
+  url: string;
+  /** Header names in lower case, as Node gives them. */
+  headers: Readonly<Record<string, string | string[] | undefined>>;
+  /** The body stream. It is read only for a form POST, after the owner check. */
+  body: () => ReadableStream<Uint8Array> | null;
+  secure: boolean;
+  client: string;
+  /**
+   * The request target, parsed by the caller. The Request wrapper passes it, so the core does not parse `url` a
+   * second time. Absent (the Node bridge): the core parses `url` once.
+   */
+  target?: { pathname: string; search: string };
+  /** A client abort. It stops the read of a form body. */
+  signal?: AbortSignal;
+  /**
+   * The body was read before, in part or in full (Request.bodyUsed). The Request wrapper passes it. A used body gets
+   * 400 before the read, after the owner check, as any refusal of the body. Absent (the Node bridge): not used.
+   */
+  used?: () => boolean;
+}
+
+export interface WebFetchHandler {
+  (request: Request, info?: WebRequestInfo): Promise<Response>;
+  /** The route table: every route that this handler answers. */
+  readonly routes: RouteInfo[];
+  /** The core, for the Node bridge. A HEAD answer keeps its body here; the bridge and Node drop it. */
+  handleInput(input: WebInput): Promise<Response>;
+}
+
+/** The slot where a route handler puts its answer. One slot for each request. */
+interface Reply { response?: Response }
+
+/** What a handler of a public route can use. */
+interface PublicContext {
+  input: WebInput;
+  res: Reply;
+  /** The path and the query of the request, parsed once. */
+  url: { pathname: string; searchParams: URLSearchParams };
+  path: string;
+  isPost: boolean;
+  facts: OwnerRequest;
+}
+
+/** What a handler of an owner route can use. `form` is set for a POST, after the CSRF check. */
+interface OwnerContext {
+  session: OwnerSession;
+  form: URLSearchParams | null;
+  csrf: string;
+  /**
+   * Ask the OwnerAuth again. The same tenant, user and CSRF token as the first check of this request (copies, kept
+   * apart from the adapter object), or the answer of no session and no change. Each state change calls it after its
+   * last asynchronous lookup, and each refusal calls it before it reads the data of its page.
+   */
+  current(): Promise<void>;
+  show(status: number, title: string, nav: Page["nav"], body: Page["body"], flash?: Page["flash"]): void;
+}
+
+const first = (value: string | string[] | undefined): string | undefined => Array.isArray(value) ? value[0] : value;
+
+/** A status that a Response may not carry a body with. */
+const NULL_BODY = new Set([101, 204, 205, 304]);
+
+/**
+ * A request path that two parsers can read in two ways: "//x" (an authority to a URL parser), an encoded slash or
+ * backslash, a backslash, or a target that is not a path. It gets 400 before the routes and the owner check.
+ * The core applies it to the raw target (Node bridge only) and to the parsed path (both paths).
+ * A dot segment ("/a/../b", also encoded) is not refused: the one parse of the target resolves it, as before, and
+ * test/web.test.ts pins that answer (the owner check, then the route of the resolved path). A dot segment that
+ * leaves "//" at the start of the parsed path is refused by the second check.
+ */
+export function ambiguousPath(path: string): boolean {
+  if (!path.startsWith("/") || path.startsWith("//")) return true;
+  return /%2f|%5c|\\/i.test(path);
+}
+
+/** The name of an error class when it is a plain identifier, for the log. Never the message. */
+function errorClass(error: unknown): string {
+  if (error === null || typeof error !== "object") return "unknown";
+  let name: unknown;
+  try { name = (Object.getPrototypeOf(error) as { constructor?: { name?: unknown } } | null)?.constructor?.name; } catch { return "unknown"; }
+  return typeof name === "string" && /^[A-Za-z_$][A-Za-z0-9_$]{0,63}$/.test(name) ? name : "unknown";
+}
+
+export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptions): WebFetchHandler {
+  const { tenant, ownerAuth, admin, assets, originPolicy } = opts;
+  if (!tenant) throw new Error("createWebFetchHandler needs the tenant of the context.");
+  if (!ownerAuth) throw new Error("createWebFetchHandler needs an OwnerAuth.");
+  if (!admin) throw new Error("createWebFetchHandler needs an AdminApi.");
+  if (!assets) throw new Error("createWebFetchHandler needs an AssetManifest.");
+  if (!originPolicy) throw new Error("createWebFetchHandler needs an OriginPolicy.");
+  const now = opts.now ?? Date.now;
+  const httpsHosts = opts.httpsHosts ?? new Set<string>();
+  const maxForm = opts.maxFormBytes ?? WEB_MAX_FORM;
+  if (!Number.isSafeInteger(maxForm) || maxForm < 1) throw new Error("The form limit must be a positive integer.");
+  const formDeadline = opts.formDeadlineMs;
+  if (formDeadline !== undefined && (!Number.isSafeInteger(formDeadline) || formDeadline < 1)) throw new Error("The form deadline must be a positive integer.");
+  /** The sign-in form, the sign-out and the redirect to the form exist only with the local owner token. */
+  const local = opts.signIn ?? null;
+  const cache = opts.cacheNames === true;
+  const chatNamesOnly = cache ? chatNameCache(app.messageSource, now) : () => lookupChatNames(app.messageSource);
+  const names = (list: Parameters<typeof listWithin>[0]) => cache ? targetCache(list, now) : () => listWithin(list);
+  // Notion page titles for rule sentences come from Notion with the owner's token. These web name caches write none to storage.
+  const notionNames = names(() => app.notionStatus().state === "ok" ? app.notionTargets() : Promise.resolve([]));
+  // calendar names come from Google with the owner's token, for rule targets and sentences. These web name caches write none to storage.
+  const calendars = names(async () => (await app.calendar.ownerCalendars()).calendars);
+  // Drive folder names come from Google with the owner's token, for rule targets and sentences. These web name caches write none to storage.
+  const driveFolders = names(async () => (await app.drive.ownerFolders()).folders);
+  // a rule target reads the folders fresh, with the failed and cut-off accounts, so a name is never a guess from a partial list.
+  const folderReport = () => app.drive.ownerFolders();
+  const chatNames = async (): Promise<ChatNames> => {
+    const [chats, pages, found, folders] = await Promise.all([chatNamesOnly(), notionNames(), calendars(), driveFolders()]);
+    if (!pages.length && !found.length && !folders.length) return chats;
+    const merged = new Map(chats);
+    for (const p of pages) merged.set(p.resource, { name: p.name, kind: "notion" });
+    for (const c of found) merged.set(c.resource, { name: c.name, kind: "calendar" });
+    for (const f of folders) merged.set(f.resource, { name: f.name, kind: "folder" });
+    return merged;
+  };
+
+  function send(res: Reply, status: number, body: string | Uint8Array, type: string, headers: Record<string, string | string[]> = {}): void {
+    const out = new Headers();
+    for (const [name, value] of Object.entries({ ...SECURITY_HEADERS, "Content-Type": type, ...headers })) {
+      for (const one of Array.isArray(value) ? value : [value]) out.append(name, one);
+    }
+    res.response = new Response(NULL_BODY.has(status) ? null : body as BodyInit, { status, headers: out });
+  }
+  const text = (res: Reply, status: number, body: string, headers: Record<string, string | string[]> = {}) =>
+    send(res, status, body, "text/plain; charset=utf-8", headers);
+  // The sign-out control shows only when this handler has the route behind it (the local sign-in).
+  const page = (res: Reply, status: number, p: Page, headers: Record<string, string | string[]> = {}) =>
+    send(res, status, layout(local ? p : { ...p, logout: false }, assets), "text/html; charset=utf-8", headers);
+  const redirect = (res: Reply, location: string, headers: Record<string, string | string[]> = {}) =>
+    text(res, 303, "", { Location: location, ...headers });
+  const json = (res: Reply, status: number, value: unknown) => send(res, status, JSON.stringify(value), "application/json; charset=utf-8");
+
+  async function readForm(input: WebInput): Promise<URLSearchParams> {
+    const type = (first(input.headers["content-type"]) ?? "").split(";")[0]!.trim().toLowerCase();
+    if (type !== "application/x-www-form-urlencoded") throw new HttpError(415, "Send a form.");
+    try {
+      const bytes = await readBodyLimited(input.body(), first(input.headers["content-length"]) ?? null, maxForm,
+        { tooLarge: "The form is too large.", failed: "Invalid request.", timedOut: "The form took too long." },
+        { ...(input.signal ? { signal: input.signal } : {}), ...(formDeadline !== undefined ? { deadlineMs: formDeadline } : {}),
+          used: input.used?.() === true });
+      return new URLSearchParams(utf8(bytes));
+    } catch (error) {
+      if (error instanceof BodyError) throw new HttpError(error.status, error.message);
+      throw error;
+    }
+  }
+
+  function checkCsrf(form: URLSearchParams, expected: string): void {
+    const given = form.get("csrf") ?? "";
+    if (!given || !sameSecret(given, expected)) throw new HttpError(403, "The form expired. Reload the page and try again.");
+  }
+
+  const agentIds = async (): Promise<string[]> => (await admin.agents.list()).map((a) => a.id);
+
+  function ruleInput(form: URLSearchParams) {
+    return { agent: form.get("agent") ?? "", decision: form.get("decision") ?? "", operation: form.get("operation") ?? "*", note: form.get("note") ?? "" };
+  }
+
+  async function connections(): Promise<ConnectionsView> {
+    const status = await admin.connections.status();
+    return { ...status, agents: await admin.agents.list(),
+      trust: { ...await admin.trust.state(), accepted: await admin.trust.recentAutoAccepts(20), modes: await admin.trust.modes() } };
+  }
+
+  // what each "pending" entry's request is now. Read only: the pages never apply expiry or write to the audit log.
+  // the audit history decides for a request whose pending row is gone.
+  const waitFor = (history: ReadonlyArray<{ seq: number; entry: AuditEntry }>) => waitLookup(app.pending, app.approvalTtlHours, now(), history);
+
+  /**
+   * One bounded read of the log, newest first: at most AUDIT_SCAN entries below the cursor `before`. The kind and agent
+   * filters apply to that window, as before. `next` is the cursor of the entries below this page, when the log has more.
+   */
+  async function auditRows(params: URLSearchParams) {
+    const kind = (Object.hasOwn(AUDIT_KINDS, params.get("kind") ?? "") ? params.get("kind") : "all") as AuditKind;
+    const agent = params.get("agent") ?? "";
+    const limit = [50, 100, 200, 500].includes(Number(params.get("limit"))) ? Number(params.get("limit")) : 100;
+    // grouped is the default. The limit counts entries, before the grouping, so no entry shows twice.
+    const view: AuditView = params.get("view") === "flat" ? "flat" : "grouped";
+    const before = /^[1-9][0-9]{0,15}$/.test(params.get("before") ?? "") ? Number(params.get("before")) : undefined;
+    const scan = await admin.audit.page({ ...(before !== undefined ? { beforeSeq: before } : {}), limit: AUDIT_SCAN });
+    const matches = scan.filter(({ entry }) => (!agent || entry.agent === agent) && (kind === "all" || auditKind(entry) === kind));
+    const rows = matches.slice(0, limit);
+    // the agent filter lists only agents that have activity.
+    const agents = [...new Set(scan.map(({ entry }) => entry.agent))].sort();
+    // More matches in this window: continue below the last shown row. A full window: continue below the window.
+    const last = matches.length > limit ? rows.at(-1)!.seq : scan.length === AUDIT_SCAN ? scan.at(-1)!.seq : undefined;
+    const next = last !== undefined && last > 1 ? last : undefined;
+    return { rows, filter: { kind, agent, limit, view }, agents, scan, next };
+  }
+
+  function olderLink(list: { filter: { kind: AuditKind; agent: string; limit: number; view: AuditView }; next?: number }): string | undefined {
+    if (list.next === undefined) return undefined;
+    const query = new URLSearchParams({ kind: list.filter.kind, agent: list.filter.agent, limit: String(list.filter.limit) });
+    if (list.filter.view === "flat") query.set("view", "flat");
+    query.set("before", String(list.next));
+    return `/audit?${query.toString()}`;
+  }
+
+  async function activity(params: URLSearchParams) {
+    const list = await auditRows(params);
+    return auditPage(list.rows, list.filter, list.agents, await admin.audit.chain(), now(), await chatNames(), waitFor(list.scan), olderLink(list));
+  }
+
+  /** The Rules page as an answer: the list, with a message. `nav: null` marks no page in the menu (the common 404 page). */
+  const rulesList = async (c: OwnerContext, status: number, flash: Page["flash"], form: { values?: Parameters<typeof rulesPage>[4]; names?: ChatNames; drive?: Parameters<typeof rulesPage>[6]; connector?: Parameters<typeof rulesPage>[7]; nav?: null } = {}) =>
+    c.show(status, status === 404 ? "Not found" : "Rules", form.nav === null ? undefined : "rules",
+      rulesPage(await admin.rules.list(), await agentIds(), c.csrf, now(), form.values, form.names, form.drive, form.connector), flash);
+  const ruleRefusal = (error: unknown): error is Error => error instanceof TargetError || error instanceof RuleInputError || error instanceof RuleConflictError;
+  const approvalsList = async (c: OwnerContext, status: number, flash: Page["flash"]) =>
+    c.show(status, status === 200 ? "Approvals" : "Not found", "approvals", approvalsPage(await admin.approvals.list(), now(), await admin.approvals.approved()), flash);
+
+  type Context = PublicContext & OwnerContext;
+  const table = new RouteTable<PublicContext, OwnerContext>();
+  const add = (name: string, method: RouteInfo["method"], path: string, access: RouteInfo["access"],
+    handle: (c: Context, params: string[]) => RouteResult | Promise<RouteResult>) => table.add({ name, method, path, access, handle });
+
+  /* ---------- Public routes: no owner session ---------- */
+
+  add("static", "GET", "/static/*", "public", ({ res, url }, [file]) => {
+    const asset = assets.get(file!);
+    // An unknown file is not public: the request goes on to the owner check.
+    if (!asset) return PASS;
+    // Only a URL with the current content hash may be cached. Any other URL keeps no-store, so an upgrade never serves stale files.
+    const cacheHeader: Record<string, string> = url.searchParams.get("v") === asset.version ? { "Cache-Control": "private, max-age=31536000, immutable" } : {};
+    return send(res, 200, asset.bytes(), asset.type, cacheHeader);
+  });
+  // Browsers fetch /favicon.ico on their own. Unauthenticated, it used to redirect to /login and mint a new login cookie, so the shown form expired.
+  add("favicon", "GET", "/favicon.ico", "public", ({ res }) => send(res, 204, "", "image/x-icon"));
+  if (local) {
+    add("login.form", "GET", "/login", "public", async ({ res, facts }) => {
+      if (await local.authenticate(facts)) return redirect(res, "/");
+      const form = local.loginForm(facts);
+      return page(res, 200, loginPage(form.csrf, null), { "Set-Cookie": form.setCookie });
+    });
+    add("login.submit", "POST", "/login", "public", async ({ input, res, facts }) => {
+      const client = input.client;
+      const wait = local.blocked(client);
+      if (wait) return text(res, 429, "Too many failed logins. Try again later.", { "Retry-After": String(wait) });
+      const form = await readForm(input);
+      if (!local.loginCsrfOk(facts, form.get("csrf") ?? "")) throw new HttpError(403, "The form expired. Reload the page and try again.");
+      const signedIn = local.signIn(facts, client, form.get("token") ?? "");
+      if (!signedIn) {
+        const fresh = local.loginForm(facts, true);
+        return page(res, 401, loginPage(fresh.csrf, "The access token is not correct."), { "Set-Cookie": fresh.setCookie });
+      }
+      // the owner lands on the Salvor overview.
+      return redirect(res, "/", { "Set-Cookie": signedIn.setCookie });
+    });
+  }
+  // the Services page is now the Connections page. Old links and bookmarks still work. 302, so a browser does not keep it forever.
+  add("services.redirect", "GET", "/services", "public", ({ res }) => text(res, 302, "", { Location: "/connections" }));
+
+  /* ---------- Owner routes: an owner session, and the CSRF token for each POST ---------- */
+
+  if (local) {
+    add("logout", "POST", "/logout", "owner", ({ res, facts }) => redirect(res, "/login", { "Set-Cookie": local.signOut(facts) }));
+  }
+  // the Salvor overview. It reads the same local facts as Connections and Activity, and changes nothing.
+  add("overview", "GET", "/", "owner", async (c) => {
+    const audit = await admin.audit.tail(AUDIT_SCAN);
+    const view = await connections();
+    return c.show(200, "Overview", "overview", overviewPage({
+      connectors: connectors(view, now()).map((x) => ({ id: x.id, state: x.state })), attention: attentionFacts(view, now()),
+      audit, wait: waitFor(audit), rules: (await admin.rules.list()).length, agents: (await admin.agents.list()).length,
+    }, now(), assets));
+  });
+  add("connections", "GET", "/connections", "owner", async (c) => {
+    const notice = c.url.searchParams.get("ok") === "tool-changes"
+      ? { kind: "ok" as const, text: "Saved. Strict works at once. Auto-accept works after warden service restart." } : null;
+    return c.show(200, "Connections", "connections", connectionsPage(await connections(), now(), c.csrf, assets), notice);
+  });
+  add("tool-changes", "POST", "/tool-changes", "owner", async (c) => {
+    const { res, form } = c;
+    // the owner's session and the CSRF token are checked before this handler. The value is validated before config.yaml changes.
+    const target = form!.get("target") ?? "";
+    const mode = form!.get("mode") ?? "";
+    if (!isToolChangeTarget(target) || !isToolChangeMode(mode)) return text(res, 400, "Choose a connector and a setting.");
+    try {
+      await c.current();
+      await admin.trust.setMode(target, mode, "web");
+    } catch (error) {
+      if (!(error instanceof SettingRefusedError)) throw error;
+      return text(res, 400, "The setting could not be saved. Check config.yaml on the server.");
+    }
+    return redirect(res, "/connections?ok=tool-changes");
+  });
+  add("audit", "GET", "/audit", "owner", async (c) => c.show(200, "Activity", "audit", await activity(c.url.searchParams)));
+  add("audit.entry", "GET", "/audit/:id", "owner", async (c, [id]) => {
+    const seq = Number(id);
+    const found = await admin.audit.get(seq);
+    if (!found) {
+      await c.current();
+      return c.show(404, "Not found", "audit", await activity(new URLSearchParams()), { kind: "error", text: "This entry does not exist." });
+    }
+    // The later entries of the same request decide its state. A new entry reads the newest window, as before.
+    // An old entry reads the window that starts at the entry.
+    const head = (await admin.audit.head()).seq;
+    const history = seq > head - AUDIT_SCAN ? await admin.audit.tail(AUDIT_SCAN)
+      : await admin.audit.page({ afterSeq: seq - 1, beforeSeq: seq + AUDIT_SCAN, limit: AUDIT_SCAN });
+    return c.show(200, "Activity", "audit", auditEntryPage(seq, found.entry, now(), await chatNames(), waitFor(history)));
+  });
+  // the requests that wait for the owner. The answer goes through the lifecycle: the first answer wins.
+  // A GET makes no decision. The read applies an expiry that is due and writes its audit entry, as the local command does.
+  add("approvals", "GET", "/approvals", "owner", (c) => {
+    const flash = APPROVAL_FLASH[c.url.searchParams.get("ok") ?? ""];
+    return approvalsList(c, 200, flash ? { kind: "ok", text: flash } : null);
+  });
+  add("approvals.show", "GET", "/approvals/:request", "owner", async (c, [id]) => {
+    try {
+      return c.show(200, "Approval request", "approvals", approvalPage(await admin.approvals.show(id!), c.csrf, now()));
+    } catch (error) {
+      if (!(error instanceof OwnerDecisionError)) throw error;
+      await c.current();
+      return approvalsList(c, 404, { kind: "error", text: "This request does not exist." });
+    }
+  });
+  add("approvals.decide", "POST", "/approvals/:request", "owner", async (c, [id]) => {
+    const decision = c.form!.get("decision") ?? "";
+    if (decision !== "allow_once" && decision !== "deny") return text(c.res, 400, "Choose an answer.");
+    const resource = c.form!.get("resource") || undefined;
+    try {
+      await c.current();
+      const result = await admin.approvals.decide(id!, decision, { ...(resource ? { resource } : {}), by: { surface: "web", user: c.session.user } });
+      return redirect(c.res, `/approvals?ok=${decision === "deny" ? "denied" : result.denied ? "deny-rule" : "approved"}`);
+    } catch (error) {
+      // A refusal changed nothing. The second answer for a request gets this refusal.
+      if (!(error instanceof OwnerDecisionError)) throw error;
+      await c.current();
+      if (error.reason === "not_found") return approvalsList(c, 404, { kind: "error", text: "This request does not exist." });
+      return approvalsList(c, 409, { kind: "error", text: error.message });
+    }
+  });
+  // The owner withdraws an approval before the delivery. The same checks as an answer: the owner session, the origin and the CSRF token.
+  // The withdrawal and the delivery race on one guarded change. A withdrawal that came too late gets 409 and changes nothing.
+  add("approvals.withdraw", "POST", "/approvals/:request/withdraw", "owner", async (c, [id]) => {
+    const resource = c.form!.get("resource") || undefined;
+    try {
+      await c.current();
+      await admin.approvals.withdraw(id!, { ...(resource ? { resource } : {}), by: { surface: "web", user: c.session.user } });
+      return redirect(c.res, "/approvals?ok=withdrawn");
+    } catch (error) {
+      if (!(error instanceof OwnerDecisionError)) throw error;
+      await c.current();
+      if (error.reason === "not_found") return approvalsList(c, 404, { kind: "error", text: "This request does not exist." });
+      return approvalsList(c, 409, { kind: "error", text: error.message });
+    }
+  });
+  add("api.rules", "GET", "/api/rules", "owner", async ({ res }) => json(res, 200, { rules: await admin.rules.list() }));
+  add("api.audit", "GET", "/api/audit", "owner", async ({ res, url }) => {
+    const list = await auditRows(url.searchParams);
+    // `next` is present only when the log has older entries: pass it as `before` to read them.
+    return json(res, 200, { entries: list.rows, ...(list.next !== undefined ? { next: list.next } : {}) });
+  });
+  add("rules", "GET", "/rules", "owner", async (c) => {
+    const flash = FLASH[c.url.searchParams.get("ok") ?? ""];
+    // ?connector=<id> shows only the rules for one connector. An unknown value shows all rules.
+    const connector = c.url.searchParams.get("connector") ?? "";
+    return rulesList(c, 200, flash ? { kind: "ok", text: flash } : null, { names: await chatNames(), connector: isConnectorId(connector) ? connector : undefined });
+  });
+  add("rules.create", "POST", "/rules", "owner", async (c) => {
+    const form = c.form!;
+    const kind = form.get("kind") ?? "";
+    const values = { kind, target: form.get("target") ?? "", ...ruleInput(form) };
+    try {
+      if (!isTargetKind(kind)) throw new TargetError("Choose a target type.");
+      // a rule target reads the calendars and folders fresh, with the failed accounts, so a name or 'primary' is never a guess.
+      const resource = await resolveTarget(app, kind, values.target, { calendars: () => app.calendar.ownerCalendars(), driveFolders: folderReport });
+      // The lookup can take seconds. The owner must still be the same owner when the rule is saved.
+      await c.current();
+      await admin.rules.create(resource, ruleInput(form));
+    } catch (error) {
+      if (!ruleRefusal(error)) throw error;
+      // The lookup can take seconds. The refusal page shows the rules: the owner must still be the same owner.
+      await c.current();
+      return rulesList(c, 400, { kind: "error", text: error.message }, { values, names: await chatNames() });
+    }
+    return redirect(c.res, "/rules?ok=created");
+  });
+  // the Google Drive section of the Rules page. Both routes make an ordinary owner rule, and the change goes to the audit log.
+  const driveAccessRoute = (full: boolean) => async (c: Context) => {
+    const agent = c.form!.get("agent") ?? "";
+    const folder = (c.form!.get("folder") ?? "").trim();
+    try {
+      if (!full) {
+        const resource = await resolveTarget(app, "gdrive-folder", folder, { driveFolders: folderReport });
+        await c.current();
+        await admin.rules.create(resource, { agent, decision: "allow", operation: "*", note: "" });
+      } else {
+        await c.current();
+        await admin.rules.create("gdrive:*", { agent, decision: "allow", operation: "*", note: "Full Drive access" });
+      }
+    } catch (error) {
+      if (!ruleRefusal(error)) throw error;
+      await c.current();
+      return rulesList(c, 400, { kind: "error", text: error.message }, { names: await chatNames(), drive: { agent: agent || "*", folder } });
+    }
+    return redirect(c.res, full ? "/rules?ok=drive-full" : "/rules?ok=drive-folder");
+  };
+  add("drive.access.folder", "POST", "/drive/access/folder", "owner", driveAccessRoute(false));
+  add("drive.access.full", "POST", "/drive/access/full", "owner", driveAccessRoute(true));
+
+  /** The rule of a /rules/:id route. A missing rule answers 404 here, for each method, as before. */
+  const ruleOf = async (c: Context, id: string) => {
+    const rule = await admin.rules.get(Number(id));
+    if (!rule) {
+      await c.current();
+      await rulesList(c, 404, { kind: "error", text: "This rule does not exist." });
+    }
+    return rule;
+  };
+  add("rules.delete", "POST", "/rules/:id/delete", "owner", async (c, [id]) => {
+    if (!await ruleOf(c, id!)) return;
+    await c.current();
+    await admin.rules.remove(Number(id));
+    return redirect(c.res, "/rules?ok=deleted");
+  });
+  add("rules.edit", "GET", "/rules/:id/edit", "owner", async (c, [id]) => {
+    const rule = await ruleOf(c, id!);
+    if (!rule) return;
+    if (rule.source !== "owner") return redirect(c.res, "/rules");
+    return c.show(200, `Edit rule ${id}`, "rules", editRulePage(rule, await agentIds(), c.csrf, undefined, await chatNames()));
+  });
+  add("rules.update", "POST", "/rules/:id", "owner", async (c, [id]) => {
+    const rule = await ruleOf(c, id!);
+    if (!rule) return;
+    const input = ruleInput(c.form!);
+    try {
+      await c.current();
+      if (!await admin.rules.update(Number(id), input)) throw new RuleInputError("Only owner rules can change.");
+    } catch (error) {
+      if (!(error instanceof RuleInputError || error instanceof RuleConflictError)) throw error;
+      await c.current();
+      return c.show(400, `Edit rule ${id}`, "rules", editRulePage(rule, await agentIds(), c.csrf, input, await chatNames()), { kind: "error", text: error.message });
+    }
+    return redirect(c.res, "/rules?ok=updated");
+  });
+  // Every other method on a rule address: "This rule does not exist." for a missing rule, and the common 404 page for a rule that exists.
+  const ruleFallback = async (c: Context, [id]: string[]) => (await ruleOf(c, id!)) ? PASS : undefined;
+  add("rules.other", "ANY", "/rules/:id", "owner", ruleFallback);
+  add("rules.other.edit", "ANY", "/rules/:id/edit", "owner", ruleFallback);
+  add("rules.other.delete", "ANY", "/rules/:id/delete", "owner", ruleFallback);
+
+  async function route(input: WebInput, res: Reply): Promise<void> {
+    const host = first(input.headers.host);
+    const headerFacts = { host, origin: first(input.headers.origin), fetchSite: first(input.headers["sec-fetch-site"]) };
+    const hostVerdict = originPolicy.checkHost(headerFacts);
+    if (!hostVerdict.ok) return text(res, hostVerdict.status, hostVerdict.message);
+    // An HTTPS origin is reachable only through the local TLS proxy.
+    if (httpsHosts.has((host ?? "").toLowerCase()) && !input.secure) return text(res, 421, "Use the HTTPS address.");
+    // One parse of the target. An ambiguous path gets 400 before the routes and before the owner check. The Node
+    // bridge gives the raw target, so the rule runs on it first. The rule runs on the parsed path too, on both paths:
+    // a dot segment can make "//" ("/a/..//rules" is "//rules" after the parse), and the fetch path sees only that.
+    const raw = input.target ? input.target.pathname : (input.url || "/").split("?")[0]!;
+    if (ambiguousPath(raw)) return text(res, 400, "Bad request.");
+    const target = input.target ?? new URL(input.url || "/", "http://localhost");
+    if (ambiguousPath(target.pathname)) return text(res, 400, "Bad request.");
+    const url = { pathname: target.pathname, searchParams: new URLSearchParams(target.search) };
+    const path = url.pathname;
+    const method = input.method;
+    const isPost = method === "POST";
+    if (method !== "GET" && method !== "HEAD" && !isPost) return text(res, 405, "Method not allowed.", { Allow: "GET, HEAD, POST" });
+    // A state change must come from this origin. Browsers send Origin on every POST.
+    if (isPost) {
+      const originVerdict = originPolicy.checkOrigin({ ...headerFacts, secure: input.secure });
+      if (!originVerdict.ok) throw new HttpError(originVerdict.status, originVerdict.message);
+    }
+    const facts: OwnerRequest = { headers: input.headers, secure: input.secure };
+    const open: PublicContext = { input, res, url, path, isPost, facts };
+
+    // The public context has no session and no form. A public handler reads only the PublicContext part.
+    for (const { route: row, params } of table.matches("public", isPost, path)) {
+      if (await row.handle(open as Context, params) !== PASS) return;
+    }
+
+    // A session of another tenant is no session. An exception of the adapter becomes AuthFailure: the fixed 500.
+    const owner = async (): Promise<{ tenant: string; user: string; csrf: string } | null> => {
+      try {
+        const found = await ownerAuth.authenticate(facts);
+        if (!found) return null;
+        // Copies of the three values, read once: an adapter can give the same object again, changed.
+        const copy = { tenant: found.tenant, user: found.user, csrf: found.csrf };
+        return copy.tenant === tenant ? copy : null;
+      } catch {
+        throw new AuthFailure();
+      }
+    };
+    const noSession = () => {
+      res.response = undefined;
+      if (path.startsWith("/api/")) return json(res, 401, { error: "Log in first." });
+      return local ? redirect(res, "/login") : text(res, 401, "Sign in first.");
+    };
+    // The first check. Its tenant, user and CSRF token are the original values of this request: every later check,
+    // and the CSRF check of the form, compares with these, never with a later session.
+    const firstSession = await owner();
+    if (!firstSession) return noSession();
+    const original = Object.freeze(firstSession);
+    const same = (again: { tenant: string; user: string; csrf: string } | null) =>
+      again !== null && again.tenant === original.tenant && again.user === original.user && sameSecret(again.csrf, original.csrf);
+    const form = isPost ? await readForm(input) : null;
+    if (form) {
+      // The form can take long to arrive. The owner is checked again before any state change.
+      if (!same(await owner())) return noSession();
+      checkCsrf(form, original.csrf);
+    }
+    const csrf = original.csrf;
+    const current = async () => {
+      if (!same(await owner())) throw new StaleOwner();
+    };
+    const context: Context = {
+      ...open, session: original, form, csrf, current,
+      show: (status, title, nav, body, flash = null) => page(res, status, { title, nav, csrf, body, flash }),
+    };
+    try {
+      let answered: string | undefined;
+      for (const { route: row, params } of table.matches("owner", isPost, path)) {
+        if (await row.handle(context, params) !== PASS) { answered = row.name; break; }
+      }
+      if (answered === undefined) {
+        if (path.startsWith("/api/")) {
+          json(res, 404, { error: "Not found." });
+        } else {
+          // The fallback page shows the rules, after the asynchronous route lookups: check the owner first.
+          await current();
+          await rulesList(context, 404, { kind: "error", text: "This page does not exist." }, { nav: null });
+        }
+      }
+      // The last check, right before the answer leaves, for every owner answer: pages, data, the 404 answers and
+      // the redirects (303). A redirect can depend on protected data (a grant rule at an id, the result of an
+      // approval), and the session can end meanwhile. A change that completed stays committed: it is not retried
+      // and not undone, and the answer is the normal no-session answer. The AdminApi commit is the authority check
+      // of the change itself. Only the sign-out is exempt: it ends its own session.
+      if (res.response && answered !== "logout") await current();
+    } catch (error) {
+      if (!(error instanceof StaleOwner)) throw error;
+      return noSession();
+    }
+  }
+
+  async function handleInput(input: WebInput): Promise<Response> {
+    const res: Reply = {};
+    try {
+      await route(input, res);
+    } catch (error) {
+      if (error instanceof HttpError) { text(res, error.status, error.message); return res.response!; }
+      // Only a fixed word and the error class reach the log, never the message: it can hold a token or a query.
+      try { console.error(`[warden-web] error: ${errorClass(error)}`); } catch { /* Diagnostics must not change a request. */ }
+      text(res, 500, "Internal error.");
+      return res.response!;
+    }
+    if (!res.response) {
+      // A route that gave no answer is a defect. It must not fall through to a blank 200.
+      console.error("[warden-web] error: a route gave no answer");
+      text(res, 500, "Internal error.");
+    }
+    return res.response!;
+  }
+
+  const handler = async (request: Request, info: WebRequestInfo = {}): Promise<Response> => {
+    const url = new URL(request.url);
+    const headers: Record<string, string> = {};
+    request.headers.forEach((value, name) => { headers[name] = value; });
+    const response = await handleInput({
+      method: request.method, url: `${url.pathname}${url.search}`, target: { pathname: url.pathname, search: url.search },
+      headers, body: () => request.body, used: () => request.bodyUsed, signal: request.signal,
+      secure: info.secure ?? url.protocol === "https:", client: info.client ?? "unknown",
+    });
+    // A HEAD answer has the headers of the GET answer and no body.
+    return request.method === "HEAD" ? new Response(null, { status: response.status, headers: response.headers }) : response;
+  };
+  return Object.assign(handler, { routes: table.list(), handleInput });
+}

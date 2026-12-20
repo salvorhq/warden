@@ -14,6 +14,7 @@ import { buildMcpServer, warmToolSchemas } from "./mcp/server.js";
 import { SessionRegistry, type CloseReason, type SessionLimits } from "./mcp/sessions.js";
 import type { Authenticator, Principal } from "./ports/auth.js";
 import { isTailnetIPv4, listenUnix, validateBind } from "./transports/listen.js";
+import { authInfoOf, stillAuthorized } from "./transports/principal.js";
 import { McpOriginPolicy, type OriginPolicy } from "./transports/origin.js";
 
 export { isTailnetIPv4 };
@@ -165,7 +166,7 @@ export async function startHttp(
           session.principal.binding !== principal.binding)) return send(res, 403, "session belongs to another agent");
       if (sid && !session) return send(res, 404, "unknown session");
       // The SDK passes this object to each tool handler. It holds the binding, not the credential text.
-      (req as IncomingMessage & { auth?: unknown }).auth = { token: principal.binding, clientId: principal.agentId, scopes: [...principal.scopes] };
+      (req as IncomingMessage & { auth?: unknown }).auth = authInfoOf(principal);
       const body = req.method === "POST" ? await readBody(req, Boolean(session)) : undefined;
       if (session) {
         sessions.touch(session);
@@ -196,11 +197,7 @@ export async function startHttp(
         }),
         // "Is this principal still valid": the credential still belongs to the agent, and the agent kept the approval
         // settings that this session's tools were built for.
-        isAuthorized: () => {
-          try { authenticator.assertCurrent(principal); } catch { return false; }
-          const current = app.agents.get(principal.agentId);
-          return current !== undefined && current.approval_mode === agent.approval_mode && current.chat_approval === agent.chat_approval;
-        },
+        isAuthorized: stillAuthorized(authenticator, app.agents, principal, agent),
       });
       const transport: StreamableHTTPServerTransport = new StreamableHTTPServerTransport({
         sessionIdGenerator: randomUUID,

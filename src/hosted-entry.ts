@@ -1,10 +1,12 @@
 /**
- * The hosted entry (hosted plan v3, section 4.3, items S1 to S3 and S6 to S8). A Cloudflare Durable Object imports the
- * core from here: the context root, the schema and the port types. Nothing here is local-only: no SQLite driver, no
- * child process, no socket and no file wiring of the local runtime.
+ * The hosted entry (hosted plan v3, section 4.3, items S1 to S8). A Cloudflare Durable Object imports the
+ * core from here: the context root, the schema, the port types and the request handlers (docs/hosted-handlers.md).
+ * Nothing here is local-only: no SQLite driver, no child process, no socket and no file wiring of the local runtime.
  *
  * Two CI checks read this file as their start point: scripts/check-hosted-imports.mjs (the import graph) and
- * scripts/check-module-state.mjs (no mutable module-level state in the modules that it reaches).
+ * scripts/check-module-state.mjs. The second one finds the forms of mutable module-level state that its header
+ * lists, in the modules that it reaches. It does not see every form (a write through an alias, for example), and a
+ * module-state-ok comment opts a value out with a reason. Review new top-level state by hand as well.
  */
 
 // The context root.
@@ -54,3 +56,15 @@ export type { AdminApi } from "./ports/admin.js";
 export type { ApprovalNotice, ApprovalNotifier } from "./ports/approval-notify.js";
 export type { Config } from "./config.js";
 export type { Resolver } from "./types.js";
+
+// S4 and S5: the request handlers over Web Standard Request and Response. No listener and no session. No tenant,
+// agent, request or credential data in module state. The body read starts timers (an optional deadline and short
+// turns of the event loop) and clears them before it returns. The web lookup helpers start wait timers and clear
+// them too. The handlers do not clear the timers of a provider.
+export { createMcpFetchHandler, MCP_MAX_BODY, type McpFetchDeps, type McpFetchHandler, type McpLimits } from "./handlers/mcp.js";
+export { createWebFetchHandler, WEB_MAX_FORM, type LocalSignIn, type WebFetchHandler, type WebFetchOptions, type WebInput, type WebRequestInfo } from "./handlers/web.js";
+export type { RouteInfo } from "./web/routes.js";
+export type { AssetUrls } from "./web/asset-urls.js";
+export { McpOriginPolicy, WebOriginPolicy, type OriginFacts, type OriginPolicy, type OriginVerdict } from "./transports/origin.js";
+export { LOCAL_TENANT, NotCurrentError } from "./ports/auth.js";
+export type { AnyTenantContext } from "./tenant-context.js";

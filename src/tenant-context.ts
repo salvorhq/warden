@@ -145,6 +145,14 @@ export interface TenantContext<D extends SqlDatabase = SqlDatabase, G extends Go
   close(): void;
 }
 
+/**
+ * Any context, whatever its database, token source and extractor state. The MCP server and the request handlers
+ * take this type: they read the stores of the context and never its local ports. The connector credential sources
+ * (granolaVault, notionVault) are left out: the local App holds the full file vaults there, the portable context
+ * holds only the narrow port, and neither the MCP server nor the handlers read them.
+ */
+export type AnyTenantContext = Omit<TenantContext<SqlDatabase, GoogleTokenSource, unknown>, "granolaVault" | "notionVault">;
+
 export interface AppOptions {
   /**
    * Tests pass a fixture source. buildApp: the default asks warden-whatsapp-reader over its socket.

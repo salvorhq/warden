@@ -82,7 +82,14 @@ export class ToolSet {
   subscribe(listener: Listener): () => void {
     this.check();
     this.listeners.add(listener);
-    this.start();
+    try {
+      this.start();
+    } catch (error) {
+      // A start that fails leaves no listener, and no part of a watcher or timer when no other subscriber needs it.
+      this.listeners.delete(listener);
+      if (!this.listeners.size) this.stop();
+      throw error;
+    }
     let active = true;
     return () => {
       if (!active) return;

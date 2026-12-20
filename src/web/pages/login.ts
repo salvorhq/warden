@@ -1,4 +1,4 @@
-import { html, salvorMark, type Raw } from "../html.js";
+import { html, salvorMark, type Raw } from "../html-core.js";
 
 export function loginPage(loginCsrf: string, error: string | null): { title: string; body: Raw; flash: { kind: "error"; text: string } | null } {
   return {

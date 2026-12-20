@@ -2,7 +2,7 @@ import type { McpServer, RegisteredTool } from "@modelcontextprotocol/sdk/server
 import { z } from "zod";
 import { pendingObject } from "./pending.js";
 import { shared } from "./tools.js";
-import type { App } from "../app.js";
+import type { AnyTenantContext as App } from "../tenant-context.js";
 import type { CallContext } from "../core.js";
 import type { NotionCall, NotionResponse, NotionTool } from "../notion/types.js";
 

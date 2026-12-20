@@ -2,7 +2,7 @@ import type { McpServer, RegisteredTool } from "@modelcontextprotocol/sdk/server
 import { pendingObject } from "./pending.js";
 import { shared } from "./tools.js";
 import { z } from "zod";
-import type { App } from "../app.js";
+import type { AnyTenantContext as App } from "../tenant-context.js";
 import { calendarNotConnectedMessage, isCalendarNotConnected, type CalendarResponse } from "../calendar/flow.js";
 import { CALENDAR_ID, EVENT_URI } from "../calendar/uri.js";
 import type { CallContext } from "../core.js";

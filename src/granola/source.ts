@@ -114,14 +114,11 @@ export class GranolaMcpSource implements GranolaSource {
         const change = this.o.audit && this.o.trusted?.()
           ? autoAcceptable("granola", stored, current, GRANOLA_ALLOWLIST, this.o.upstream.url, this.o.publisher, true) : null;
         if (!change) throw new GranolaBlockedError("A Granola tool changed. Run warden granola check, then --accept.");
-        // The pin first, then the audit entry (review R-MAJ-4): a rejected pin write leaves no accept entry. If the entry
-        // cannot be written, the old pin is put back and the call blocks.
+        // Audit first, then the pin (review RR-MAJ-1). A pin is never saved without its accept entry. If the entry
+        // cannot be written, the old pin stays and the call blocks. If the pin write fails, the call blocks and the next
+        // check finds the change again: an extra accept entry is possible, a pin without an entry is not.
+        this.o.audit!.append(toolChangeEntry(change, new Date(this.now()).toISOString()));
         await this.o.vault.acceptTools({ fingerprint: current }, { fingerprint: stored });
-        try { this.o.audit!.append(toolChangeEntry(change, new Date(this.now()).toISOString())); }
-        catch (error) {
-          try { await this.o.vault.acceptTools({ fingerprint: stored }, { fingerprint: current }); } catch { /* The audit error below is the one to report. */ }
-          throw error;
-        }
       }
       const present = new Set(Object.keys(current.tools));
       if (this.retain) {

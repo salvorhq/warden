@@ -24,15 +24,15 @@ import { GranolaVault, type GranolaCredentials } from "../src/granola/credential
 import { GRANOLA_ALLOWLIST } from "../src/granola/types.js";
 import { NOTION_ALLOWLIST } from "../src/notion/mapping.js";
 import { NotionVault, type NotionCredentials } from "../src/notion/credentials.js";
-import type { ConnectorCredentialSource, ConnectorCredentials, ConnectorView, GranolaConnectorView, NotionConnectorView, NotionToolAcceptance,
-  ToolAcceptance } from "../src/ports/connector-credentials.js";
+import type { ConnectorCredentialSource, ConnectorCredentials, ConnectorView, ExpectedCredential, GranolaConnectorView, NotionConnectorView,
+  NotionToolAcceptance, ToolAcceptance } from "../src/ports/connector-credentials.js";
 import { GranolaBlockedError, GranolaMcpSource } from "../src/granola/source.js";
 import { NotionBlockedError, NotionMcpSource } from "../src/notion/source.js";
 import type { Paths } from "../src/ports/paths.js";
 import { UpstreamMcp } from "../src/upstream/mcp.js";
 import { startFakeGranola } from "./helpers/fake-granola.js";
-import { startFakeNotion, WIKI } from "./helpers/fake-notion.js";
-import { StubResolver, tempDb, testConfig } from "./helpers.js";
+import { ROADMAP, startFakeNotion, WIKI } from "./helpers/fake-notion.js";
+import { FakeApprover, StubResolver, tempDb, testConfig } from "./helpers.js";
 
 const dirs: string[] = [];
 const temp = () => { const dir = mkdtempSync(join(tmpdir(), "warden-tenant-")); dirs.push(dir); return dir; };
@@ -74,7 +74,20 @@ class MemoryConnector<V extends ConnectorView, A extends ToolAcceptance = ToolAc
   load(): V | null { return this.value; }
   async fresh(): Promise<string> { this.freshCalls++; if (!this.value) throw new Error("Not connected."); return this.token; }
   invalidate(): void {}
-  acceptTools(accepted: A): void { this.value = { ...this.value!, ...accepted }; this.version++; }
+  /** Every acceptTools call, with the pin that the caller expected (review RR-NIT-1). */
+  readonly accepts: Array<{ accepted: A; expected: ExpectedCredential | undefined }> = [];
+  /** When set, acceptTools rejects with this error and changes nothing. */
+  failWith: Error | null = null;
+  /** Like a broker: a stale expected pin is a conflict, and nothing changes. */
+  async acceptTools(accepted: A, expected?: ExpectedCredential): Promise<void> {
+    this.accepts.push({ accepted, expected });
+    if (this.failWith) throw this.failWith;
+    if (expected?.fingerprint !== undefined && JSON.stringify(expected.fingerprint) !== JSON.stringify(this.value?.fingerprint ?? null)) {
+      throw new Error("conflict: the stored pin changed");
+    }
+    this.value = { ...this.value!, ...accepted };
+    this.version++;
+  }
   stamp(): string { return `v${this.version}`; }
 }
 
@@ -387,7 +400,7 @@ describe("hosted connector credentials and caches (review B-MAJ-1, B-MAJ-2)", ()
     const config = testConfig(`granola: { mcp_url: "${f.granola.mcpUrl}" }\nnotion: { mcp_url: "${f.notion.mcpUrl}" }\n`);
     expect(config.granola.cache_seconds).toBe(180);
     const app = buildApp(config, tempDb(), new StubResolver(), undefined,
-      { watch: false, googleHome: temp(), granolaHome: join(home, "granola"), notionHome: join(home, "notion"), whatsappEnabled: () => false });
+      { watch: false, ports: { profile: SELF_HOSTED }, googleHome: temp(), granolaHome: join(home, "granola"), notionHome: join(home, "notion"), whatsappEnabled: () => false });
     try {
       expect(app.granolaVault.folder).toBe(join(home, "granola"));
       expect(app.notionVault.folder).toBe(join(home, "notion"));
@@ -490,7 +503,7 @@ describe("hosted tool checks keep no state between operations (review R-MAJ-1)",
     // No response cache, so only the tool check reuse decides.
     const config = testConfig(`granola: { mcp_url: "${f.granola.mcpUrl}", cache_seconds: 0 }\nnotion: { mcp_url: "${f.notion.mcpUrl}", cache_seconds: 0 }\n`);
     const app = buildApp(config, tempDb(), new StubResolver(), undefined,
-      { watch: false, googleHome: temp(), granolaHome: join(home, "granola"), notionHome: join(home, "notion"), whatsappEnabled: () => false });
+      { watch: false, ports: { profile: SELF_HOSTED }, googleHome: temp(), granolaHome: join(home, "granola"), notionHome: join(home, "notion"), whatsappEnabled: () => false });
     try {
       app.rules.setOwnerRule("bot", `notion:page:${WIKI}`, "allow");
       expect(await app.granolaFolders()).toHaveLength(2);
@@ -543,52 +556,103 @@ describe("hosted tool checks keep no state between operations (review R-MAJ-1)",
   });
 });
 
-describe("tool acceptance writes the pin before the audit entry (review R-MAJ-4)", () => {
+describe("tool acceptance writes the audit entry before the pin (review RR-MAJ-1)", () => {
   const audit = () => ({ append: vi.fn() });
-
-  it("Granola: a rejected acceptTools leaves no accept entry and blocks the call", async () => {
+  const granolaSetup = async (log: { append: (...args: never[]) => unknown }) => {
     const f = await fakes();
     const granola = memoryConnectors(f).granola;
-    granola.acceptTools = async () => { throw new Error("stale credential version"); };
     const upstream = new UpstreamMcp({ url: f.granola.mcpUrl, allowlist: [...GRANOLA_ALLOWLIST], textResult: true, bearer: () => granola.fresh(), refresh: async () => {} });
-    const log = audit();
-    const source = new GranolaMcpSource({ upstream, vault: granola, cacheMs: 0, trusted: () => true, audit: log, publisher: new URL(f.granola.mcpUrl).origin });
-    f.granola.state.schema = "v2";
-    await expect(source.folders()).rejects.toThrow("stale credential version");
-    expect(log.append).not.toHaveBeenCalled();
-    expect(f.calls(f.granola, "list_meeting_folders")).toBe(0);
-  });
-
-  it("Granola: a working acceptTools writes the pin, then one accept entry", async () => {
+    const source = new GranolaMcpSource({ upstream, vault: granola, cacheMs: 0, retainToolCheck: false, trusted: () => true, audit: log as never,
+      publisher: new URL(f.granola.mcpUrl).origin });
+    return { f, granola, upstream, source };
+  };
+  const notionSetup = async (log: { append: (...args: never[]) => unknown }) => {
     const f = await fakes();
-    const granola = memoryConnectors(f).granola;
+    const notion = memoryConnectors(f).notion;
+    const upstream = new UpstreamMcp({ url: f.notion.mcpUrl, allowlist: [...NOTION_ALLOWLIST], textResult: true, bearer: () => notion.fresh(), refresh: async () => {} });
+    const source = new NotionMcpSource({ upstream, vault: notion, cacheMs: 0, retainToolCheck: false, trusted: () => true, audit: log as never,
+      publisher: new URL(f.notion.mcpUrl).origin });
+    return { f, notion, upstream, source };
+  };
+
+  it("Granola: a working accept writes one accept entry, then the pin, and passes the old pin as expected", async () => {
     const order: string[] = [];
-    const accept = granola.acceptTools.bind(granola);
-    granola.acceptTools = (accepted) => { order.push("pin"); accept(accepted); };
-    const upstream = new UpstreamMcp({ url: f.granola.mcpUrl, allowlist: [...GRANOLA_ALLOWLIST], textResult: true, bearer: () => granola.fresh(), refresh: async () => {} });
     const log = { append: vi.fn(() => { order.push("audit"); }) };
-    const source = new GranolaMcpSource({ upstream, vault: granola, cacheMs: 0, trusted: () => true, audit: log as never, publisher: new URL(f.granola.mcpUrl).origin });
+    const { f, granola, upstream, source } = await granolaSetup(log);
+    const old = granola.load()!.fingerprint;
+    const accept = granola.acceptTools.bind(granola);
+    granola.acceptTools = (accepted, expected) => { order.push("pin"); return accept(accepted, expected); };
     f.granola.state.schema = "v2";
     expect(await source.folders()).toHaveLength(2);
-    expect(order).toEqual(["pin", "audit"]);
+    expect(order).toEqual(["audit", "pin"]);
+    expect(granola.accepts).toHaveLength(1);
+    expect(granola.accepts[0]!.expected).toEqual({ fingerprint: old });
     expect(granola.load()!.fingerprint).toEqual(await upstream.fingerprint());
   });
 
-  it("Notion: a rejected acceptTools leaves no accept entry and blocks the call", async () => {
-    const f = await fakes();
-    const notion = memoryConnectors(f).notion;
-    const pin = notion.load()!.fingerprint;
-    notion.acceptTools = async () => { throw new Error("stale credential version"); };
-    const upstream = new UpstreamMcp({ url: f.notion.mcpUrl, allowlist: [...NOTION_ALLOWLIST], textResult: true, bearer: () => notion.fresh(), refresh: async () => {} });
+  it("Granola: a rejected acceptTools blocks the call, keeps the old pin, and the next call detects the change again", async () => {
     const log = audit();
-    const source = new NotionMcpSource({ upstream, vault: notion, cacheMs: 0, trusted: () => true, audit: log, publisher: new URL(f.notion.mcpUrl).origin });
-    f.notion.state.schema = "v2";
-    await expect(source.search("Roadmap")).rejects.toThrow("stale credential version");
-    expect(log.append).not.toHaveBeenCalled();
-    expect(notion.load()!.fingerprint).toEqual(pin);
+    const { f, granola, upstream, source } = await granolaSetup(log);
+    const old = granola.load()!.fingerprint;
+    granola.failWith = new Error("stale credential version");
+    f.granola.state.schema = "v2";
+    await expect(source.folders()).rejects.toThrow("stale credential version");
+    expect(granola.load()!.fingerprint).toEqual(old);
+    expect(f.calls(f.granola, "list_meeting_folders")).toBe(0);
+    expect(log.append).toHaveBeenCalledTimes(1);
+    // The repeat call finds the same change, writes a second accept entry, and now pins it.
+    granola.failWith = null;
+    expect(await source.folders()).toHaveLength(2);
+    expect(log.append).toHaveBeenCalledTimes(2);
+    expect(granola.accepts.map((a) => a.expected)).toEqual([{ fingerprint: old }, { fingerprint: old }]);
+    expect(granola.load()!.fingerprint).toEqual(await upstream.fingerprint());
   });
 
-  it("Notion: when the audit entry fails after the pin, the old pin and review come back and the call blocks", async () => {
+  it("Granola: when the audit entry fails, the pin does not change and the call blocks", async () => {
+    const { f, granola, source } = await granolaSetup({ append: () => { throw new Error("disk full"); } });
+    const old = granola.load()!.fingerprint;
+    f.granola.state.schema = "v2";
+    await expect(source.folders()).rejects.toThrow("disk full");
+    expect(granola.accepts).toHaveLength(0);
+    expect(granola.load()!.fingerprint).toEqual(old);
+    expect(f.calls(f.granola, "list_meeting_folders")).toBe(0);
+  });
+
+  it("the test double refuses a stale expected pin", async () => {
+    const { granola } = await granolaSetup(audit());
+    const old = granola.load()!.fingerprint!;
+    await expect(granola.acceptTools({ fingerprint: { all: "{}", tools: {} } }, { fingerprint: { ...old, all: "other" } })).rejects.toThrow(/conflict/);
+    expect(granola.load()!.fingerprint).toEqual(old);
+  });
+
+  it("Notion: a rejected acceptTools blocks the call, keeps the old pin and review, and the next call detects the change again", async () => {
+    const log = audit();
+    const { f, notion, upstream, source } = await notionSetup(log);
+    const before = notion.load()!;
+    notion.failWith = new Error("stale credential version");
+    f.notion.state.schema = "v2";
+    await expect(source.search("Roadmap")).rejects.toThrow("stale credential version");
+    expect(notion.load()!.fingerprint).toEqual(before.fingerprint);
+    expect(notion.load()!.review).toEqual(before.review);
+    expect(log.append).toHaveBeenCalledTimes(1);
+    notion.failWith = null;
+    expect(await source.search("Roadmap")).not.toHaveLength(0);
+    expect(log.append).toHaveBeenCalledTimes(2);
+    expect(notion.accepts.map((a) => a.expected)).toEqual([{ fingerprint: before.fingerprint }, { fingerprint: before.fingerprint }]);
+    expect(notion.load()!.fingerprint).toEqual(await upstream.fingerprint());
+  });
+
+  it("Notion: when the audit entry fails, the pin and review do not change and the call blocks", async () => {
+    const { f, notion, source } = await notionSetup({ append: () => { throw new Error("disk full"); } });
+    const before = notion.load()!;
+    f.notion.state.schema = "v2";
+    await expect(source.search("Roadmap")).rejects.toThrow("disk full");
+    expect(notion.accepts).toHaveLength(0);
+    expect(notion.load()!.fingerprint).toEqual(before.fingerprint);
+    expect(notion.load()!.review).toEqual(before.review);
+  });
+
+  it("Notion self-hosted: when the audit entry fails, blocked is set, as before", async () => {
     const f = await fakes();
     const notion = memoryConnectors(f).notion;
     const before = notion.load()!;
@@ -598,8 +662,58 @@ describe("tool acceptance writes the pin before the audit entry (review R-MAJ-4)
     f.notion.state.schema = "v2";
     await expect(source.search("Roadmap")).rejects.toThrow("disk full");
     expect(notion.load()!.fingerprint).toEqual(before.fingerprint);
-    expect(notion.load()!.review).toEqual(before.review);
     expect(source.blocked).toBe(true);
+  });
+});
+
+describe("hosted Notion write: a tool check that fails before the send keeps the approval (review RR-MAJ-2)", () => {
+  const update = { tool: "notion_update_page", id: ROADMAP, command: "replace_content", properties: null, new_str: "New fictional text.", selection: null } as const;
+  /** A hosted context on the fake Notion, an approved update, and the arm that runs once, right after the first prepare() check of the write. */
+  async function approvedWrite(afterPrepare: (f: Awaited<ReturnType<typeof fakes>>) => void) {
+    const f = await fakes();
+    const { app } = hostedContext({ config: f.config, connectors: memoryConnectors(f) });
+    const { agent, token } = app.agents.add("bot", { approvalMode: "owner", chatApproval: false });
+    const ctx = { agent, approver: new FakeApprover("elicitation"), isAuthorized: () => app.agents.verify(token)?.id === "bot" } as never;
+    const prepare = NotionMcpSource.prototype.prepare;
+    let armed = true;
+    vi.spyOn(NotionMcpSource.prototype, "prepare").mockImplementation(async function (this: NotionMcpSource, tool) {
+      await prepare.call(this, tool);
+      if (armed) { armed = false; afterPrepare(f); }
+    });
+    const first = await app.notion.run(ctx, { purpose: "Prepare a fictional project update" }, update);
+    app.owner.decide(first.pending!.request_id, "allow_once");
+    const resume = () => app.notion.resume(ctx, first.pending!.request_id);
+    const lastWrite = () => app.audit.tail(1)[0]!.entry.write;
+    return { f, app, resume, lastWrite };
+  }
+
+  it("the first tool check passes, the second one in write() fails: not sent, and the approval stays usable", async () => {
+    const { f, app, resume, lastWrite } = await approvedWrite((fake) => { fake.notion.state.failLists = 1; });
+    try {
+      const failed = await resume();
+      expect(failed.write).toBeNull();
+      expect(f.calls(f.notion, "notion-update-page")).toBe(0);
+      expect(lastWrite()).toMatchObject({ phase: "result", outcome: "failed_before_send" });
+      expect(JSON.stringify(app.audit.tail(10))).not.toContain("outcome_unknown");
+      // The approval came back: the next try writes.
+      const again = await resume();
+      expect(again.write?.done).toBe(true);
+      expect(f.calls(f.notion, "notion-update-page")).toBe(1);
+    } finally { app.close(); }
+  });
+
+  it("a failure after the write request was sent is still outcome_unknown, and a retry is refused", async () => {
+    const { f, app, resume, lastWrite } = await approvedWrite((fake) => { fake.notion.state.failCalls = ["notion-update-page"]; });
+    try {
+      const failed = await resume();
+      expect(failed.write).toBeNull();
+      expect(f.calls(f.notion, "notion-update-page")).toBe(1);
+      expect(lastWrite()).toMatchObject({ phase: "result", outcome: "outcome_unknown" });
+      f.notion.state.failCalls = [];
+      const again = await resume();
+      expect(again.write?.done).not.toBe(true);
+      expect(f.calls(f.notion, "notion-update-page")).toBe(1);
+    } finally { app.close(); }
   });
 });
 

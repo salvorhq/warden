@@ -100,7 +100,11 @@ export async function startFakeNotion(opts: { workspace?: string | null } = {}) 
   const refreshTokens = new Set<string>();
   const tokenRequests: URLSearchParams[] = [];
   const mcpCalls: Array<{ tool: string; args: unknown }> = [];
-  const state = { schema: "v1" as "v1" | "v2", extraTool: false, rateLeft: 0, retryAfter: "1", issued: 0, pkceMethods: ["S256"] as string[] | null, drop: [] as string[] };
+  const state = { schema: "v1" as "v1" | "v2", extraTool: false, rateLeft: 0, retryAfter: "1", issued: 0, pkceMethods: ["S256"] as string[] | null, drop: [] as string[],
+    /** The number of next tools/list requests that get an HTTP 500. */
+    failLists: 0,
+    /** Upstream tool names whose tools/call is recorded in mcpCalls and then gets an HTTP 500. */
+    failCalls: [] as string[] };
   let base = "";
 
   const mcp = async (req: IncomingMessage, res: ServerResponse) => {
@@ -108,6 +112,13 @@ export async function startFakeNotion(opts: { workspace?: string | null } = {}) 
     if (!accessTokens.has(token)) { res.writeHead(401, { "WWW-Authenticate": "Bearer" }).end(); return; }
     if (state.rateLeft > 0) { state.rateLeft--; res.writeHead(429, { "Retry-After": state.retryAfter }).end(); return; }
     const raw = await bodyOf(req);
+    const message = (raw ? JSON.parse(raw) : undefined) as { method?: string; params?: { name?: string; arguments?: unknown } } | undefined;
+    if (message?.method === "tools/list" && state.failLists > 0) { state.failLists--; res.writeHead(500).end(); return; }
+    if (message?.method === "tools/call" && state.failCalls.includes(message.params?.name ?? "")) {
+      mcpCalls.push({ tool: message.params!.name!, args: message.params?.arguments });
+      res.writeHead(500).end();
+      return;
+    }
     const server = new McpServer({ name: "fake-notion", version: "1" });
     const reply = (value: unknown) => ({ content: [{ type: "text" as const, text: typeof value === "string" ? value : JSON.stringify(value) }] });
     const tool = <S extends z.ZodRawShape>(name: string, shape: S, run: (args: z.infer<z.ZodObject<S>>) => unknown) => state.drop.includes(name) ? undefined :

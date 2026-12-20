@@ -16,7 +16,7 @@ import { NotionNeedsReconnectError } from "./provider.js";
 import { NOTION_TOOLS } from "./mapping.js";
 import { NotionFormatError } from "./parse.js";
 import type { NotionPolicy } from "./policy.js";
-import { NotionBlockedError, type NotionSource } from "./source.js";
+import { NotionBlockedError, NotionToolCheckError, refusedBeforeWrite, type NotionSource } from "./source.js";
 import { oneLine } from "../text.js";
 import { quoted, readWords, writeWords } from "./summary.js";
 import {
@@ -52,8 +52,13 @@ const PROVIDER = "Notion";
 class WriteFailure extends Error {
   constructor(readonly error: unknown) { super("The Notion write failed."); }
 }
-/** A 429 or a blocked tool never reached Notion's write. Every other failure can come after the change: the result is unknown. */
-const refusedByNotion = (error: unknown) => (error instanceof UpstreamError && error.status === 429) || error instanceof NotionBlockedError;
+/**
+ * A 429, a blocked tool or a failed tool check before the send (NotionToolCheckError, review RR-MAJ-2) never reached
+ * Notion's write. Every other failure can come after the change: the result is unknown.
+ */
+const refusedByNotion = (error: unknown) => refusedBeforeWrite(error) || error instanceof NotionToolCheckError;
+/** The error that a NotionToolCheckError wraps. The answer and the audit note come from it. */
+const unwrap = (error: unknown) => (error instanceof NotionToolCheckError ? error.cause : error);
 const isStored = (value: unknown): value is NotionOperation => isNotionOperation(value as { op: string } | null);
 const sha = (value: unknown) => createHash("sha256").update(typeof value === "string" ? value : canonicalJson(value)).digest("hex");
 const uriOf = (m: Pick<NotionMeta, "id" | "kind">) => (m.kind === "database" ? databaseUri(m.id) : pageUri(m.id));
@@ -278,9 +283,10 @@ export class NotionFlow {
   }
 
   /** Map a failure to a response. No upstream text or secret reaches the agent. */
-  private failure(handle: Call, error: unknown): NotionResponse {
+  private failure(handle: Call, failed: unknown): NotionResponse {
     const entry = handle.entry;
-    if (error instanceof WriteFailure) return this.writeFailure(handle, error);
+    if (failed instanceof WriteFailure) return this.writeFailure(handle, failed);
+    const error = unwrap(failed);
     entry.items = entry.items.map((i) => (i.outcome === "pending" ? { ...i, outcome: "operation_failed" } : i));
     if (error instanceof UpstreamError && error.status === 429) {
       entry.note = "rate_limited_upstream";
@@ -564,7 +570,7 @@ export class NotionFlow {
       if (step) {
         // Step 2 of the write: the lifecycle sets the outcome. Warden cannot see the moment of the send, so the call counts as sent from its start.
         const sent = await handle.send((sending) => { sending(); return this.content(op, deliver); }, refusedByNotion,
-          (error) => error instanceof UpstreamError ? error.status : undefined);
+          (error) => { const cause = unwrap(error); return cause instanceof UpstreamError ? cause.status : undefined; });
         if ("error" in sent) {
           for (const r of deliver) entry.items.push({ resource: r.key, rule: r.decision.reason, decision: r.decision.kind, rule_source: r.decision.ruleSource, outcome: "operation_failed" });
           throw new WriteFailure(sent.error);

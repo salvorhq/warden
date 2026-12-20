@@ -21,6 +21,17 @@ export function assertSchemaSupported(db: SqlDatabase): number {
 const foreignKeysOn = (db: SqlDatabase): boolean => Number(db.pragma("foreign_keys", { simple: true })) === 1;
 const DISCARD = "Discard this database connection.";
 
+/**
+ * The connection must be discarded (review RR-MIN-3). `cause` is the first error: the migration error, or the restore
+ * error on the success path. `restoreError` is the error of the restoration after a failed migration, when it threw.
+ */
+export class MigrationDiscardError extends Error {
+  constructor(message: string, cause: unknown, readonly restoreError?: unknown) {
+    super(message, cause === null ? undefined : { cause });
+    this.name = "MigrationDiscardError";
+  }
+}
+
 export function migrateSchema(db: SqlDatabase): void {
   const version = assertSchemaSupported(db);
   // SQLite cannot change this pragma inside the migration transaction.
@@ -53,8 +64,9 @@ export function migrateSchema(db: SqlDatabase): void {
   } catch (error) { restoreError = error; }
   if (effective !== intended) {
     const what = failure ? "The schema migration failed and foreign_keys could not be restored." : "The schema migration finished but foreign_keys is not ON.";
-    const cause = failure ? failure.error : restoreError;
-    throw new Error(`${what} ${DISCARD}`, cause === null ? undefined : { cause });
+    // Both errors stay reachable: the migration error as the cause, and the restore error beside it.
+    if (failure) throw new MigrationDiscardError(`${what} ${DISCARD}`, failure.error, restoreError === null ? undefined : restoreError);
+    throw new MigrationDiscardError(`${what} ${DISCARD}`, restoreError);
   }
   if (failure) throw failure.error;
 }

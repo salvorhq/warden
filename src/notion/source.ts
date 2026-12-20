@@ -9,6 +9,17 @@ import type { NotionCall, NotionMeta, NotionTool, Person, SearchHit } from "./ty
 
 export class NotionBlockedError extends Error { constructor(m: string) { super(m); this.name = "NotionBlockedError"; } }
 
+/**
+ * The tool check inside write() failed before the write request was sent (review RR-MAJ-2). Notion made no change, so the
+ * flow treats it like a refusal: the approval stays usable. `cause` is the original error, which the flow maps to its answer.
+ */
+export class NotionToolCheckError extends Error {
+  constructor(cause: unknown) { super("The Notion tool check failed before the write was sent.", { cause }); this.name = "NotionToolCheckError"; }
+}
+
+/** A blocked tool or a 429: Notion refused before any change. */
+export const refusedBeforeWrite = (error: unknown) => (error instanceof UpstreamError && error.status === 429) || error instanceof NotionBlockedError;
+
 /** The calls that the flow needs. A test can replace this whole interface. */
 export interface NotionSource {
   /** The Warden tools that work now: each needs one of its upstream names in the pinned tool list. */
@@ -112,16 +123,12 @@ export class NotionMcpSource implements NotionSource {
       if (blocked.length > 0 && !change) throw new NotionBlockedError("A Notion tool changed. Run warden notion check, then --accept.");
       if (change) {
         // The same write as warden notion check --accept. The review lists new tools as hidden; offered() never shows them.
-        // The pin first, then the audit entry (review R-MAJ-4): a rejected pin write leaves no accept entry. If the
-        // entry cannot be written, the old pin and review are put back and the call blocks.
-        await this.o.vault.acceptTools({ fingerprint: current, review: review(current, current, this.now()) }, { fingerprint: stored });
+        // Audit first, then the pin (review RR-MAJ-1). A pin is never saved without its accept entry. If the entry
+        // cannot be written, the old pin stays and the call blocks. If the pin write fails, the call blocks and the next
+        // check finds the change again: an extra accept entry is possible, a pin without an entry is not.
         try { this.o.audit!.append(toolChangeEntry(change, new Date(this.now()).toISOString())); }
-        catch (error) {
-          block(true);
-          try { await this.o.vault.acceptTools({ fingerprint: stored, review: credentials.review ?? null }, { fingerprint: current }); }
-          catch { /* The audit error below is the one to report. */ }
-          throw error;
-        }
+        catch (error) { block(true); throw error; }
+        await this.o.vault.acceptTools({ fingerprint: current, review: review(current, current, this.now()) }, { fingerprint: stored });
       }
       if (this.retain) this.checkedAt = this.now();
     })().finally(() => { this.checking = null; });
@@ -133,10 +140,16 @@ export class NotionMcpSource implements NotionSource {
     if (!upstreamFor(tool, this.offered())) throw new NotionBlockedError("Notion does not offer this tool.");
   }
 
-  private async call(call: NotionCall): Promise<Record<string, unknown>> {
+  /** The tool check and the upstream name of a call. It sends nothing that changes Notion. */
+  private async upstreamName(tool: NotionTool): Promise<string> {
     await this.ready();
-    const name = upstreamFor(call.tool, this.offered());
+    const name = upstreamFor(tool, this.offered());
     if (!name) throw new NotionBlockedError("Notion does not offer this tool.");
+    return name;
+  }
+
+  private async call(call: NotionCall): Promise<Record<string, unknown>> {
+    const name = await this.upstreamName(call.tool);
     return this.o.upstream.call(name, upstreamArgs(call, name));
   }
 
@@ -165,7 +178,14 @@ export class NotionMcpSource implements NotionSource {
   }
 
   async write(call: NotionCall): Promise<string[]> {
-    try { return parseWrite(await this.call(call)); }
+    try {
+      // The tool check runs again here when the source keeps no check result (hosted). A failure of it comes before the write
+      // request, so it is a refusal and not an unknown outcome. A failure of the write request itself stays unknown.
+      let name: string;
+      try { name = await this.upstreamName(call.tool); }
+      catch (error) { throw refusedBeforeWrite(error) ? error : new NotionToolCheckError(error); }
+      return parseWrite(await this.o.upstream.call(name, upstreamArgs(call, name)));
+    }
     // A write can move a page or change a title. The next decision must read the new facts.
     finally { this.cache.clear(); }
   }

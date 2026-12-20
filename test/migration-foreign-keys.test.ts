@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import type { SqlDatabase } from "../src/ports/sql.js";
 import { memoryTablesOutdated } from "../src/store/sqlite/migrations/001-adopt-legacy.js";
-import { initSchema } from "../src/store/sqlite/migrations/index.js";
+import { initSchema, MigrationDiscardError } from "../src/store/sqlite/migrations/index.js";
 
 // Review B-MAJ-3: a failed legacy rebuild must give the caller its own foreign_keys setting back.
 const ddl = readFileSync(new URL("./fixtures/schema-2c5b855.sql", import.meta.url), "utf8")
@@ -80,14 +80,16 @@ describe("initSchema restores foreign_keys after a failed legacy rebuild (review
     }
   }
 
-  it("says the connection must be discarded when the restore fails too, and keeps the migration error as the cause", () => {
+  it("says the connection must be discarded when the restore fails too, and keeps both errors (review RR-MIN-3)", () => {
     const db = legacy(true);
     const { wrapper, injected } = failing(db, { exec: /INSERT INTO memory_versions_next/, restore: true });
     let thrown: unknown;
     try { initSchema(wrapper); } catch (error) { thrown = error; }
-    expect(thrown).toBeInstanceOf(Error);
+    expect(thrown).toBeInstanceOf(MigrationDiscardError);
     expect((thrown as Error).message).toMatch(/Discard this database connection/);
     expect((thrown as Error).cause).toBe(injected);
+    expect((thrown as MigrationDiscardError).restoreError).toBeInstanceOf(Error);
+    expect(((thrown as MigrationDiscardError).restoreError as Error).message).toBe("injected restore failure");
     db.close();
   });
 

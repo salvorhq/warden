@@ -11,6 +11,7 @@
  * At startup the web app runs one full check before it serves (checkNow). Its result is kept in the same way.
  */
 import type { AuditLog } from "../audit.js";
+import type { AuditCheckpoint, AuditCheckpointStore } from "../ports/audit-checkpoint.js";
 
 export interface ChainStatus {
   ok: boolean;
@@ -137,4 +138,65 @@ export class AuditChainMonitor {
     }
     this.schedule(() => this.step());
   }
+}
+
+/** The hash before the first entry. The same value as in src/audit.ts; the format does not change. */
+const GENESIS_HASH = "0".repeat(64);
+const HASH = /^[0-9a-f]{64}$/;
+
+export interface CheckpointVerification {
+  ok: boolean;
+  /**
+   * Why the check failed. checkpoint_invalid: the checkpoint has no valid sequence or hash. checkpoint_missing: the
+   * row at the checkpoint sequence is gone. checkpoint_mismatch: that row has another hash. chain_broken: a row from
+   * the checkpoint on fails the hash chain, or a row is missing.
+   */
+  reason?: "checkpoint_invalid" | "checkpoint_missing" | "checkpoint_mismatch" | "chain_broken";
+  brokenAt?: number;
+  /** The last sequence that passed. The checkpoint sequence counts only after its row matched. */
+  lastVerifiedSeq: number;
+}
+
+/**
+ * Verifies the audit chain from a checkpoint (plan item S8). It fails closed:
+ *  1. The checkpoint must have a non-negative integer sequence and a 64 character lowercase hex hash.
+ *  2. The row at checkpoint.seq must exist and its stored hash must equal checkpoint.hash. Sequence 0 means the
+ *     empty chain, with the genesis hash.
+ *  3. The row at checkpoint.seq and every later row must pass the hash chain, with no gap, up to the head.
+ * The rows before the checkpoint are not read: a change there is found by the full check (verifyFullChain), which
+ * stays available. A checkpoint sequence above the head is a missing row.
+ */
+export function verifyFromCheckpoint(audit: Pick<AuditLog, "verify" | "get">, checkpoint: AuditCheckpoint): CheckpointVerification {
+  const { seq, hash } = checkpoint ?? {};
+  if (typeof seq !== "number" || !Number.isSafeInteger(seq) || seq < 0 || typeof hash !== "string" || !HASH.test(hash)) {
+    return { ok: false, reason: "checkpoint_invalid", lastVerifiedSeq: 0 };
+  }
+  if (seq === 0) {
+    if (hash !== GENESIS_HASH) return { ok: false, reason: "checkpoint_mismatch", brokenAt: 0, lastVerifiedSeq: 0 };
+  } else {
+    const row = audit.get(seq);
+    if (!row) return { ok: false, reason: "checkpoint_missing", brokenAt: seq, lastVerifiedSeq: 0 };
+    if (row.hash !== hash) return { ok: false, reason: "checkpoint_mismatch", brokenAt: seq, lastVerifiedSeq: 0 };
+  }
+  // From the checkpoint row itself: its own hash is checked against its stored link, so a row that was changed and
+  // given a new hash fails here even when the checkpoint hash was also copied.
+  const result = audit.verify({ fromSeq: Math.max(1, seq) });
+  if (!result.ok) return { ok: false, reason: "chain_broken", brokenAt: result.brokenAt, lastVerifiedSeq: result.lastVerifiedSeq };
+  return { ok: true, lastVerifiedSeq: result.lastVerifiedSeq };
+}
+
+/** The full check of the chain, from entry 1 to the head. */
+export function verifyFullChain(audit: Pick<AuditLog, "verify">): CheckpointVerification {
+  const result = audit.verify({ fromSeq: 1 });
+  return result.ok ? { ok: true, lastVerifiedSeq: result.lastVerifiedSeq }
+    : { ok: false, reason: "chain_broken", brokenAt: result.brokenAt, lastVerifiedSeq: result.lastVerifiedSeq };
+}
+
+/**
+ * The start check of a context: from the newest checkpoint of the store, or the full check when the store has none.
+ * An error of the store goes up to the caller, and the caller does not start.
+ */
+export async function verifyFromLatestCheckpoint(audit: Pick<AuditLog, "verify" | "get">, store: Pick<AuditCheckpointStore, "latest">): Promise<CheckpointVerification> {
+  const checkpoint = await store.latest();
+  return checkpoint === null ? verifyFullChain(audit) : verifyFromCheckpoint(audit, checkpoint);
 }

@@ -1,5 +1,5 @@
 import { statement } from "./store/sqlite/statements.js";
-import type Database from "better-sqlite3";
+import type { SqlDatabase } from "./ports/sql.js";
 import { parse } from "yaml";
 import type { ResourceMeta, Source } from "./types.js";
 
@@ -19,7 +19,7 @@ const toMeta = (r: Row): ResourceMeta => ({
 });
 
 export class VaultSource implements Source {
-  constructor(private readonly db: Database.Database) {}
+  constructor(private readonly db: SqlDatabase) {}
 
   /** Insert catalog entries that do not exist yet. Never touches values. */
   seed(catalog: ResourceMeta[]): number {

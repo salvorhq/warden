@@ -5,8 +5,8 @@ import { join } from "node:path";
 /** One upstream source whose tools come and go with files that the CLI writes in another process. */
 export interface ToolSource {
   id: string;
-  /** The folder that holds the source's state. Warden watches it. It can be absent. */
-  dir: string;
+  /** The folder that holds the source's state. Warden watches it. It can be absent. A source without one is not watched. */
+  dir?: string;
   /** A cheap signature of the files on disk. Warden calls available() only when it changes. */
   stamp(): string;
   /** True when the source's tools may be offered. It must not throw or use the network. */
@@ -24,34 +24,27 @@ export function fileStamp(dir: string, files: string[]): string {
   }).join("|");
 }
 
-/**
- * The same facts as fileStamp(), with one difference in cost: a file is read and hashed again only when its stat
- * (inode, size, modification time, change time) changed. One instance belongs to one context.
- */
-export class FileStamps {
-  private readonly hashes = new Map<string, { stat: string; hash: string }>();
-
-  of(dir: string, files: string[]): string {
-    return files.map((name) => {
-      const path = join(dir, name);
-      try {
-        const stat = statSync(path);
-        const key = `${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
-        let known = this.hashes.get(path);
-        if (known?.stat !== key) this.hashes.set(path, known = { stat: key, hash: createHash("sha256").update(readFileSync(path)).digest("hex") });
-        return `${name}:${stat.size}:${stat.mtimeMs}:${known.hash}`;
-      } catch { this.hashes.delete(path); return `${name}:-`; }
-    }).join("|");
-  }
-}
+// FileStamps moved to src/runtime/file-stamps.ts, so the Google token store does not depend on the MCP layer.
+// The re-export keeps the old import path working.
+export { FileStamps } from "../runtime/file-stamps.js";
 
 export type ToolSnapshot = Readonly<Record<string, boolean>>;
 type Listener = (snapshot: ToolSnapshot, previous: ToolSnapshot) => void;
 
+export interface ToolSetOptions {
+  pollMs?: number;
+  debounceMs?: number;
+  /**
+   * false: no folder watch and no poll. The tool set creates no timer at all, and a change arrives only through an
+   * explicit check() or refresh() (hosted plan v3, item S7). Default: true, the self-hosted behaviour.
+   */
+  watch?: boolean;
+}
+
 /**
  * one watcher for the process. Sessions subscribe and enable or disable their tools.
  * fs.watch reports a change fast; the poll catches a missed event and a folder that appears later.
- * The watcher runs only while a session subscribes.
+ * The watcher runs only while a session subscribes, and never when the watch option is false.
  */
 export class ToolSet {
   private readonly stamps = new Map<string, string>();
@@ -61,7 +54,7 @@ export class ToolSet {
   private poll: NodeJS.Timeout | undefined;
   private debounce: NodeJS.Timeout | undefined;
 
-  constructor(private readonly sources: ToolSource[], private readonly options: { pollMs?: number; debounceMs?: number } = {}) {}
+  constructor(private readonly sources: ToolSource[], private readonly options: ToolSetOptions = {}) {}
 
   /** The current availability of one source. */
   available(id: string): boolean {
@@ -90,6 +83,15 @@ export class ToolSet {
     return true;
   }
 
+  /**
+   * Read every source again, also when its stamp did not change, and tell the subscribers about a change. The entry
+   * point for a context without a watch: the caller says that a credential or a setting changed.
+   */
+  refresh(): boolean {
+    this.stamps.clear();
+    return this.check();
+  }
+
   /** Get each change. Call the returned function to stop. The last one stops the watcher. */
   subscribe(listener: Listener): () => void {
     this.check();
@@ -115,7 +117,7 @@ export class ToolSet {
   }
 
   private start(): void {
-    if (this.poll) return;
+    if (this.poll || this.options.watch === false) return;
     this.poll = setInterval(() => { this.attach(); this.check(); }, this.options.pollMs ?? 15_000);
     this.poll.unref();
     this.attach();
@@ -132,7 +134,7 @@ export class ToolSet {
   /** Watch each folder that exists. A folder that is absent now gets a watcher on a later poll. */
   private attach(): void {
     for (const source of this.sources) {
-      if (this.watchers.has(source.id) || !existsSync(source.dir)) continue;
+      if (this.watchers.has(source.id) || source.dir === undefined || !existsSync(source.dir)) continue;
       try {
         const watcher = watch(source.dir, { persistent: false }, () => this.schedule());
         watcher.on("error", () => { watcher.close(); this.watchers.delete(source.id); });

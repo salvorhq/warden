@@ -34,6 +34,9 @@ jobs:
           workspaces: reader
       - run: npm ci
       - run: npm run typecheck
+      # The hosted entry must load in a Cloudflare Worker and keep no shared module state (hosted plan, S2 and S9).
+      - run: npm run check:hosted-imports
+      - run: npm run check:module-state
       - run: npm run build
       # test/global-setup.ts builds reader/ with cargo. test/setup.ts sets a temp HOME and WARDEN_HOME.
       - run: npm test

@@ -90,6 +90,11 @@ export interface LocalCredentialOptions {
   /** The fallback when a file event is missed. Default: 15 seconds. The timer runs only while a listener subscribes. */
   pollMs?: number;
   debounceMs?: number;
+  /**
+   * false: no folder watch and no poll, so the store creates no timer at all. A change of another process reaches
+   * the listeners only through an explicit LocalCredentialStore.check() (hosted plan v3, item S7). Default: true.
+   */
+  watch?: boolean;
 }
 
 const keyOf = (ref: CredentialRef) => ref.provider === "google" ? `google:${ref.account}` : ref.provider;
@@ -213,7 +218,7 @@ export class LocalCredentialStore implements CredentialStore {
   }
 
   private start(): void {
-    if (this.poll) return;
+    if (this.poll || this.o.watch === false) return;
     this.poll = setInterval(() => { this.attach(); this.check(); }, this.o.pollMs ?? 15_000);
     this.poll.unref();
     this.attach();

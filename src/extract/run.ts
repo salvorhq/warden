@@ -6,22 +6,9 @@ import { dirname, join, sep } from "node:path";
 import { packagePaths } from "../ports/paths.js";
 import { homebrewReadSet, SANDBOX_EXEC, sandboxed, sandboxProfile, type OtoolRunner, type SandboxPolicy } from "./sandbox.js";
 
-/** get_attachment with format "text". "unavailable" means transcription is not installed on the Mac. */
-export type TextStatus = "ok" | "unsupported" | "failed" | "timeout" | "busy" | "unavailable";
-export interface TextResult { status: TextStatus; chars: number; truncated: boolean; text?: string }
-export interface TextLimits {
-  timeoutMs: number; maxMemoryMb: number; maxChars: number;
-  /** The most jobs that wait for a free extractor. A job over the cap gets "busy". */
-  maxQueue: number;
-  /** Run the worker under sandbox-exec. When true and sandbox-exec is missing, the job fails and no worker starts. */
-  sandbox: boolean;
-}
-/** The defaults of attachments.text in the config. */
-export const TEXT_DEFAULTS: TextLimits = { timeoutMs: 15_000, maxMemoryMb: 256, maxChars: 200_000, maxQueue: 8, sandbox: true };
-/** attachments.text in the config, as limits. */
-export function textLimits(c: { timeout_ms: number; max_memory_mb: number; max_chars: number; max_queue: number; sandbox: boolean }): TextLimits {
-  return { timeoutMs: c.timeout_ms, maxMemoryMb: c.max_memory_mb, maxChars: c.max_chars, maxQueue: c.max_queue, sandbox: c.sandbox };
-}
+// The shared types and limits live in the AttachmentText port, so the hosted bundle can load them without this module.
+import type { TextLimits, TextResult } from "../ports/attachment-text.js";
+export { TEXT_DEFAULTS, textLimits, type TextLimits, type TextResult, type TextStatus } from "../ports/attachment-text.js";
 
 type Kind = "pdf" | "docx" | "xlsx" | "pptx" | "odt" | "txt" | "csv";
 const KINDS: Record<string, Kind> = {

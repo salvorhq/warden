@@ -1,4 +1,4 @@
-import type Database from "better-sqlite3";
+import type { SqlDatabase } from "../../../ports/sql.js";
 import { RULE_OPERATIONS } from "../../../rules.js";
 import { statement } from "../statements.js";
 
@@ -273,14 +273,14 @@ CREATE TABLE IF NOT EXISTS memory_dedup_members (
 );
 `;
 
-const columnsOf = (db: Database.Database, table: string) =>
+const columnsOf = (db: SqlDatabase, table: string) =>
   new Set((db.pragma(`table_info(${table})`) as Array<{ name: string }>).map((column) => column.name));
 
-const rulesSql = (db: Database.Database): string =>
+const rulesSql = (db: SqlDatabase): string =>
   (statement(db, "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'rules'").get() as { sql: string }).sql;
 
 /** Copy every rule into a table with the current CHECK list. Rule IDs and the AUTOINCREMENT history stay. */
-function rebuildRules(db: Database.Database, temp: string): void {
+function rebuildRules(db: SqlDatabase, temp: string): void {
   const previousSequence = (statement(db, "SELECT seq FROM sqlite_sequence WHERE name = 'rules'").get() as { seq: number } | undefined)?.seq ?? 0;
   // a rule from another branch (such as 'transcript') must survive the copy, or the rebuild would fail its CHECK.
   const kept = (statement(db, "SELECT DISTINCT operation FROM rules").all() as Array<{ operation: string }>).map((r) => r.operation)
@@ -295,7 +295,7 @@ function rebuildRules(db: Database.Database, temp: string): void {
 }
 
 /** true when a stored memory table has an older CHECK list (no grok-build tool, session kind or sqlite method). */
-export function memoryTablesOutdated(db: Database.Database): boolean {
+export function memoryTablesOutdated(db: SqlDatabase): boolean {
   const sql = (name: string) => (statement(db, "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) as { sql: string } | undefined)?.sql;
   const files = sql("memory_files");
   const versions = sql("memory_versions");
@@ -308,7 +308,7 @@ export function memoryTablesOutdated(db: Database.Database): boolean {
  * AUTOINCREMENT history stay, so a version id that forget --delete removed never comes back. The caller turns
  * foreign keys off first. DROP TABLE drops the append-only triggers; SCHEMA creates them again.
  */
-function rebuildMemoryTables(db: Database.Database): void {
+function rebuildMemoryTables(db: SqlDatabase): void {
   const seq = (name: string) => (statement(db, "SELECT seq FROM sqlite_sequence WHERE name = ?").get(name) as { seq: number } | undefined)?.seq ?? 0;
   const copy = (name: string, ddl: string) => {
     const previous = seq(name);
@@ -326,7 +326,7 @@ function rebuildMemoryTables(db: Database.Database): void {
 }
 
 /** Adopt the unversioned schema and repair older layouts. The caller owns the transaction. */
-export function adoptLegacy(db: Database.Database, rebuild: boolean): void {
+export function adoptLegacy(db: SqlDatabase, rebuild: boolean): void {
   // a database from an earlier build of this branch holds a plain SHA-256 of the content. Rename the column
   // and drop the old values: a plain hash of a short secret can be brute-forced. The triggers come back from SCHEMA.
   if (columnsOf(db, "memory_versions").has("content_sha256")) {

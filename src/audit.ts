@@ -1,5 +1,5 @@
 import { statement } from "./store/sqlite/statements.js";
-import type Database from "better-sqlite3";
+import type { SqlDatabase } from "./ports/sql.js";
 import { createHash } from "node:crypto";
 import type { WriteAudit } from "./executions.js";
 import type { ItemAnswer, RuleSource, ToolName } from "./types.js";
@@ -242,7 +242,7 @@ const hashOf = (prevHash: string, entryJson: string) =>
   createHash("sha256").update(prevHash).update(entryJson).digest("hex");
 
 export class SqliteAuditLog implements AuditLog {
-  constructor(private readonly db: Database.Database) {}
+  constructor(private readonly db: SqlDatabase) {}
 
   append(entry: AuditEntry): { seq: number; hash: string } {
     return this.db.transaction(() => {

@@ -113,7 +113,7 @@ export interface IntentLedger extends Ledger {
 }
 
 /** The stores of each lifecycle. They are private to this module, so a connector cannot reach them through its Call or its Lifecycle. */
-const DEPS = new WeakMap<Lifecycle, LifecycleDeps>();
+const DEPS = new WeakMap<Lifecycle, LifecycleDeps>(); // module-state-ok: keyed by the Lifecycle instance of one context; no other context holds that key.
 const depsOf = (life: Lifecycle): LifecycleDeps => DEPS.get(life)!;
 
 const WARDEN_UNAVAILABLE = (): WardenResponse => ({ status: "not_available", items: [], pending: null, message: null });

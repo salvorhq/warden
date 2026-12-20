@@ -9,7 +9,7 @@ import type { Config } from "../config.js";
 import { WRITE_DONE_MESSAGE, WRITE_UNKNOWN_NOTE, WRITE_UNRECORDED_MESSAGE, writeUnknownMessage, type WriteExecution } from "../executions.js";
 import { canonicalJson } from "../audit.js";
 import { NeedsReconnectError } from "../google/oauth.js";
-import type { TokenStore } from "../google/tokens.js";
+import type { GoogleTokenSource } from "../ports/google-tokens.js";
 import type { EmailAccountRow, EmailAccountStore } from "../messages/email/accounts.js";
 import { ACCOUNT_ID, normalizeAddress } from "../messages/email/uri.js";
 import { CALENDAR_REQUEST_ITEM, isCalendarOperation, SourceUnavailableError, type CalendarCall, type CalendarOperation,
@@ -50,7 +50,7 @@ export interface CreateEventInput {
 
 interface Dependencies {
   accounts: EmailAccountStore;
-  tokens: Pick<TokenStore, "load">;
+  tokens: Pick<GoogleTokenSource, "load">;
   apiFor: (account: EmailAccountRow) => CalendarApi;
   policy: CalendarPolicy; config: Config;
   now?: () => Date;
@@ -72,7 +72,7 @@ class Refusal extends Error {
 /** The refusal notes that mean: Google Calendar is not connected for this call. The agent gets a tool error. */
 const NOT_CONNECTED = new Set(["missing_calendar_scope", "needs_reconnect", "no_token", "no_account"]);
 /** Responses that the MCP layer must turn into a tool error. A WeakSet keeps the response shape as it is. */
-const notConnectedResponses = new WeakSet<CalendarResponse>();
+const notConnectedResponses = new WeakSet<CalendarResponse>(); // module-state-ok: keyed by one response object; only the caller that holds it can look it up.
 export const isCalendarNotConnected = (r: CalendarResponse): boolean => notConnectedResponses.has(r);
 
 /**

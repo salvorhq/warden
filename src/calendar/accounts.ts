@@ -1,5 +1,5 @@
 import { calendarAccessOf } from "../google/oauth.js";
-import type { TokenStore } from "../google/tokens.js";
+import type { GoogleTokenSource } from "../ports/google-tokens.js";
 import type { EmailAccountRow, EmailAccountStore } from "../messages/email/accounts.js";
 
 /** Google Calendar uses the token of a connected Google account. Gmail and Calendar share the sign-in. */
@@ -18,7 +18,7 @@ export interface CalendarAccess {
 export const CALENDAR_WRITE_TOOLS = "gcal:write";
 
 /** Local facts only: the account row and the stored token scope. No Google call. */
-export function calendarAccess(accounts: Pick<EmailAccountStore, "list">, tokens: Pick<TokenStore, "load">): CalendarAccess[] {
+export function calendarAccess(accounts: Pick<EmailAccountStore, "list">, tokens: Pick<GoogleTokenSource, "load">): CalendarAccess[] {
   return accounts.list().map((account) => {
     let scope: string | null = null;
     let broken = false;

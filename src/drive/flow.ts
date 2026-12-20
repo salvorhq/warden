@@ -6,7 +6,7 @@ import type { Call, CallOpening, Lifecycle } from "../application/lifecycle.js";
 import { assertWholeRequestItem, ownerBase, wholeRequestReview } from "../application/owner.js";
 import type { Config } from "../config.js";
 import { WRITE_DONE_MESSAGE, WRITE_UNKNOWN_NOTE, WRITE_UNRECORDED_MESSAGE, writeUnknownMessage, type WriteExecution } from "../executions.js";
-import type { TokenStore } from "../google/tokens.js";
+import type { GoogleTokenSource } from "../ports/google-tokens.js";
 import type { EmailAccountRow, EmailAccountStore } from "../messages/email/accounts.js";
 import { ACCOUNT_ID } from "../messages/email/uri.js";
 import { DRIVE_REQUEST_ITEM, isDriveOperation, SourceUnavailableError, type DriveCall, type DriveMedia, type DriveOperation,
@@ -65,7 +65,7 @@ export interface MoveFileInput extends Common { file: string; folder: string }
 
 interface Dependencies {
   accounts: EmailAccountStore;
-  tokens: Pick<TokenStore, "load">;
+  tokens: Pick<GoogleTokenSource, "load">;
   apiFor: (account: EmailAccountRow) => DriveApi;
   policy: DrivePolicy; config: Config;
   now?: () => Date;

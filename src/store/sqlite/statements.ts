@@ -1,11 +1,11 @@
-import type Database from "better-sqlite3";
+import type { SqlDatabase, SqlStatement } from "../../ports/sql.js";
 
 // A connection owns its statements. Bound the cache because some stores build variable SQL.
-const caches = new WeakMap<Database.Database, Map<string, Database.Statement>>();
+const caches = new WeakMap<SqlDatabase, Map<string, SqlStatement>>(); // module-state-ok: keyed by the database connection of one context; no other context holds that key.
 const MAX_STATEMENTS = 256;
 
 /** Return a reusable statement. Callers must not change its bind or result mode. */
-export function statement(db: Database.Database, sql: string): Database.Statement {
+export function statement(db: SqlDatabase, sql: string): SqlStatement {
   let cache = caches.get(db);
   if (!cache) { cache = new Map(); caches.set(db, cache); }
   let stmt = cache.get(sql);

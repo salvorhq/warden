@@ -1,0 +1,95 @@
+{
+  "note": "Modules that the hosted entry (src/hosted-entry.ts) still reaches and that import node:fs or node:http, or call fs.watch. scripts/check-hosted-imports.mjs fails on any other one, and on a stale entry. The context root files (src/hosted-entry.ts, src/tenant-context.ts) can never be listed. Each entry is a local adapter that a hosted context does not call; the next step is a port.",
+  "entries": [
+    {
+      "file": "src/config.ts",
+      "allow": [
+        "node:fs"
+      ],
+      "reason": "the self-hosted config file loader (loadConfig reads config.yaml). The context gets a loaded Config.",
+      "tracking": "replace through port in Stream 2 or later"
+    },
+    {
+      "file": "src/ports/config.ts",
+      "allow": [
+        "node:fs"
+      ],
+      "reason": "the local ConfigProvider adapter, the one YAML reader and writer of config.yaml.",
+      "tracking": "replace through port in Stream 2 or later"
+    },
+    {
+      "file": "src/ports/paths.ts",
+      "allow": [
+        "node:fs"
+      ],
+      "reason": "the local Paths adapter (localPaths, packagePaths). It checks the package folder with existsSync at call time only.",
+      "tracking": "replace through port in Stream 2 or later"
+    },
+    {
+      "file": "src/ports/secrets.ts",
+      "allow": [
+        "node:fs"
+      ],
+      "reason": "the local SecretStore adapter, which reads <home>/.env. The hosted context uses a store with no file.",
+      "tracking": "replace through port in Stream 2 or later"
+    },
+    {
+      "file": "src/ports/secret-files.ts",
+      "allow": [
+        "node:fs"
+      ],
+      "reason": "the file-mode rule for local secret files (statSync of the mode).",
+      "tracking": "replace through port in Stream 2 or later"
+    },
+    {
+      "file": "src/ports/credentials.ts",
+      "allow": [
+        "node:fs",
+        "fs.watch"
+      ],
+      "reason": "the local credential store (LocalCredentialStore). Its folder watch runs only when the watch option is true; the hosted profile forces it off (test/tenant-context.test.ts pins no watcher and no timer).",
+      "tracking": "replace through port in Stream 2 or later"
+    },
+    {
+      "file": "src/mcp/tool-set.ts",
+      "allow": [
+        "node:fs",
+        "fs.watch"
+      ],
+      "reason": "the tool-set file stamps and folder watch. The watch runs only when the watch option is true; the hosted profile forces it off (test/tenant-context.test.ts pins no watcher and no timer).",
+      "tracking": "replace through port in Stream 2 or later"
+    },
+    {
+      "file": "src/runtime/file-stamps.ts",
+      "allow": [
+        "node:fs"
+      ],
+      "reason": "FileStamps, the stat-and-hash cache of local credential and token files for the tool-set stamps and TokenStore.stamp().",
+      "tracking": "replace through port in Stream 2 or later"
+    },
+    {
+      "file": "src/token-files.ts",
+      "allow": [
+        "node:fs"
+      ],
+      "reason": "the local token file helpers (read, atomic write, mode 0600) of the local file vaults.",
+      "tracking": "replace through port in Stream 2 or later"
+    },
+    {
+      "file": "src/upstream/vault.ts",
+      "allow": [
+        "node:fs"
+      ],
+      "reason": "the encrypted file vault for the Notion and Granola credentials (credentials.enc and key).",
+      "tracking": "replace through port in Stream 2 or later"
+    },
+    {
+      "file": "src/upstream/local-flow.ts",
+      "allow": [
+        "node:http"
+      ],
+      "reason": "the loopback OAuth callback server of warden notion connect and warden granola connect. It runs only at connect time, never in a request.",
+      "tracking": "replace through port in Stream 2 or later"
+    }
+  ]
+}

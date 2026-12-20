@@ -1,10 +1,10 @@
 import { statement } from "./store/sqlite/statements.js";
-import type Database from "better-sqlite3";
+import type { SqlDatabase } from "./ports/sql.js";
 import { randomBytes } from "node:crypto";
 import type { AuditLog } from "./audit.js";
 import { assertAuthorized, type CallContext } from "./core.js";
-import { extractText, TEXT_DEFAULTS, type TextLimits, type TextResult } from "./extract/run.js";
-import { transcribe, TRANSCRIBE_DEFAULTS, type TranscribeConfig } from "./extract/transcribe.js";
+import { TEXT_DEFAULTS, TRANSCRIBE_DEFAULTS, UNAVAILABLE_ATTACHMENT_TEXT, type ExtractTextFn, type TextLimits, type TextResult,
+  type TranscribeConfig, type TranscribeFn } from "./ports/attachment-text.js";
 import type { Operation, SourceName } from "./messages/types.js";
 
 /** one approval covers a message and its attachments. A handle exists only for a delivered message. */
@@ -83,7 +83,7 @@ export interface HandleRow extends Omit<HandleInput, "locator"> { id: string; lo
 
 /** Unguessable, agent-bound, short-lived references to attachments of delivered messages. */
 export class AttachmentStore {
-  constructor(private readonly db: Database.Database, private readonly now: () => Date, readonly ttlMinutes: number) {}
+  constructor(private readonly db: SqlDatabase, private readonly now: () => Date, readonly ttlMinutes: number) {}
 
   mint(input: HandleInput): string {
     const id = `att_${randomBytes(18).toString("base64url")}`;
@@ -134,9 +134,10 @@ export class AttachmentService {
     text?: TextLimits;
     /** local transcription for audio. Default: not installed. */
     transcribe?: TranscribeConfig;
-    /** Tests only. */
-    extract?: typeof extractText;
-    transcriber?: typeof transcribe;
+    /** The extractor of the context (the AttachmentText port). Default: none, so text answers "unavailable". */
+    extract?: ExtractTextFn;
+    /** The transcriber of the context. Default: none, so text answers "unavailable". */
+    transcriber?: TranscribeFn;
   }) {}
 
   get limits(): { maxBytes: number; ttlMinutes: number; text: TextLimits; transcribe: TranscribeConfig } {
@@ -147,8 +148,8 @@ export class AttachmentService {
   private text(type: string, data: Buffer, signal: AbortSignal | undefined): Promise<TextResult> {
     const { text, transcribe: config } = this.limits;
     return isAudioType(type)
-      ? (this.d.transcriber ?? transcribe)(type, data, config, text.maxChars, { signal })
-      : (this.d.extract ?? extractText)(type, data, text, { signal });
+      ? (this.d.transcriber ?? UNAVAILABLE_ATTACHMENT_TEXT.transcribe)(type, data, config, text.maxChars, { signal })
+      : (this.d.extract ?? UNAVAILABLE_ATTACHMENT_TEXT.extract)(type, data, text, { signal });
   }
 
   /** With format "text", Warden extracts the text only after every check passed. The checks do not change. */

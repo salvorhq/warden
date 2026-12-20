@@ -1,5 +1,5 @@
 import { driveAccessOf } from "../google/oauth.js";
-import type { TokenStore } from "../google/tokens.js";
+import type { GoogleTokenSource } from "../ports/google-tokens.js";
 import type { EmailAccountRow, EmailAccountStore } from "../messages/email/accounts.js";
 
 /** Google Drive uses the token of a connected Google account. Gmail and Drive share the sign-in. */
@@ -19,7 +19,7 @@ export function reconsentCommand(id: string): string {
 }
 
 /** Local facts only: the account row and the stored token scope. No Google call. */
-export function driveAccess(accounts: Pick<EmailAccountStore, "list">, tokens: Pick<TokenStore, "load">): DriveAccess[] {
+export function driveAccess(accounts: Pick<EmailAccountStore, "list">, tokens: Pick<GoogleTokenSource, "load">): DriveAccess[] {
   return accounts.list().map((account) => {
     let scope: string | null = null;
     let broken = false;

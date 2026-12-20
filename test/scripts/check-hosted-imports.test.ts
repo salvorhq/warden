@@ -1,0 +1,373 @@
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { afterEach, describe, expect, it } from "vitest";
+
+const script = fileURLToPath(new URL("../../scripts/check-hosted-imports.mjs", import.meta.url));
+interface Finding { file: string; line: number; message: string; chain: string[] }
+const load = async () => await import(new URL("../../scripts/check-hosted-imports.mjs", import.meta.url).href) as {
+  checkGraph(entries: string[], o: { root: string }): { files: string[]; findings: Finding[] };
+  run(argv: string[], o: { root: string; log: (s: string) => void; error: (s: string) => void }): number;
+};
+
+const roots: string[] = [];
+afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
+
+/** A small fixture tree: path -> text. */
+function tree(files: Record<string, string>): string {
+  const root = mkdtempSync(join(tmpdir(), "warden-hosted-imports-"));
+  roots.push(root);
+  for (const [path, text] of Object.entries(files)) {
+    mkdirSync(dirname(join(root, path)), { recursive: true });
+    writeFileSync(join(root, path), text);
+  }
+  return root;
+}
+
+describe("check-hosted-imports", () => {
+  it("passes a clean graph and follows relative, re-export and package imports", async () => {
+    const { checkGraph } = await load();
+    const root = tree({
+      "src/entry.ts": 'export { a } from "./a.js";\nimport "./side.js";\nimport { b } from "pkg/sub";\nexport const c = b;\n',
+      "src/a.ts": 'import { createHash } from "node:crypto";\nexport const a = createHash;\n',
+      "src/side.ts": "export {};\n",
+      "node_modules/pkg/package.json": JSON.stringify({ name: "pkg", exports: { "./sub": { import: "./sub.js", require: "./sub.cjs" } } }),
+      "node_modules/pkg/sub.js": 'export { b } from "./inner.js";\n',
+      "node_modules/pkg/inner.js": "export const b = 1;\n",
+    });
+    const result = checkGraph(["src/entry.ts"], { root });
+    expect(result.findings).toEqual([]);
+    expect(result.files).toEqual(["node_modules/pkg/inner.js", "node_modules/pkg/sub.js", "src/a.ts", "src/entry.ts", "src/side.ts"]);
+  });
+
+  it("fails on each forbidden builtin, package and local-only file, with the chain", async () => {
+    const { checkGraph } = await load();
+    const root = tree({
+      "src/entry.ts": 'import "./a.js";\nimport "./extract/run.js";\nimport "./messages/whatsapp.js";\nimport "./ports/local.js";\nimport "./db.js";\n',
+      "src/a.ts": 'import { spawn } from "node:child_process";\nimport net from "net";\nimport "node:readline";\nimport { Worker } from "node:worker_threads";\nimport Database from "better-sqlite3";\nexport { spawn, net, Worker, Database };\n',
+      "src/extract/run.ts": "export {};\n",
+      "src/messages/whatsapp.ts": "export {};\n",
+      "src/ports/local.ts": "export {};\n",
+      "src/db.ts": "export {};\n",
+    });
+    const messages = checkGraph(["src/entry.ts"], { root }).findings.map((f) => `${f.file}: ${f.message}`).sort();
+    expect(messages).toEqual([
+      "src/a.ts: imports better-sqlite3",
+      "src/a.ts: imports node:child_process",
+      "src/a.ts: imports node:net",
+      "src/a.ts: imports node:readline",
+      "src/a.ts: imports node:worker_threads",
+      "src/db.ts: reaches a local-only module (src/db.ts)",
+      "src/extract/run.ts: reaches a local-only module (src/extract/)",
+      "src/messages/whatsapp.ts: reaches a local-only module (src/messages/whatsapp*)",
+      "src/ports/local.ts: reaches a local-only module (src/ports/local.ts)",
+    ]);
+    const via = checkGraph(["src/entry.ts"], { root }).findings.find((f) => f.message === "imports node:child_process")!;
+    expect(via.chain).toEqual(["src/entry.ts", "src/a.ts"]);
+  });
+
+  it("ignores type-only imports and type positions, and follows dynamic imports", async () => {
+    const { checkGraph } = await load();
+    const root = tree({
+      "src/entry.ts": [
+        'import type Database from "better-sqlite3";',
+        'import { type ChildProcess } from "node:child_process";',
+        'export type { Socket } from "node:net";',
+        'export type T = typeof import("./extract/run.js");',
+        'export const later = () => import("./lazy.js");',
+        "export type X = Database | ChildProcess;",
+      ].join("\n"),
+      "src/lazy.ts": 'export { spawn } from "node:child_process";\n',
+    });
+    const findings = checkGraph(["src/entry.ts"], { root }).findings;
+    expect(findings.map((f) => `${f.file}: ${f.message}`)).toEqual(["src/lazy.ts: imports node:child_process"]);
+  });
+
+  it("fails closed on an import it cannot follow and on a computed dynamic import", async () => {
+    const { checkGraph } = await load();
+    const root = tree({
+      "src/entry.ts": 'import "./missing.js";\nimport "not-installed";\nconst name = "x";\nexport const f = () => import(name);\n',
+    });
+    const messages = checkGraph(["src/entry.ts"], { root }).findings.map((f) => f.message).sort();
+    expect(messages).toEqual(['a dynamic import with a specifier that is not a string literal', 'cannot resolve "./missing.js"', 'cannot resolve "not-installed"']);
+  });
+
+  it("follows a package into its own imports", async () => {
+    const { checkGraph } = await load();
+    const root = tree({
+      "src/entry.ts": 'import "pkg";\n',
+      "node_modules/pkg/package.json": JSON.stringify({ name: "pkg", main: "index.js" }),
+      "node_modules/pkg/index.js": 'const cp = require("child_process");\nmodule.exports = cp;\n',
+    });
+    expect(checkGraph(["src/entry.ts"], { root }).findings.map((f) => `${f.file}: ${f.message}`)).toEqual(["node_modules/pkg/index.js: imports node:child_process"]);
+  });
+
+  it("exits 0 on the repo hosted entry and 1 on src/app.ts", () => {
+    const ok = spawnSync(process.execPath, [script], { encoding: "utf8" });
+    expect(ok.status, ok.stderr).toBe(0);
+    expect(ok.stdout).toMatch(/^check-hosted-imports: OK/);
+    const bad = spawnSync(process.execPath, [script, "src/app.ts"], { encoding: "utf8" });
+    expect(bad.status).toBe(1);
+    expect(bad.stderr).toContain("src/extract/");
+  });
+});
+
+const allowFile = (entries: unknown[]) => JSON.stringify({ entries });
+const entry = (file: string, allow: string[]) => ({ file, allow, reason: "a fixture adapter", tracking: "replace through port in Stream 2 or later" });
+const messagesOf = (findings: Finding[]) => findings.map((f) => `${f.file}: ${f.message}`).sort();
+
+describe("check-hosted-imports: loads that the graph cannot see", () => {
+  it.each([
+    ["process.getBuiltinModule with a literal", 'export const cp = process.getBuiltinModule("node:child_process");\n', "process.getBuiltinModule"],
+    ["process.getBuiltinModule with a computed name", 'const name = "fs";\nexport const fs = globalThis.process.getBuiltinModule(name);\n', "process.getBuiltinModule"],
+    ["getBuiltinModule through an element access", 'export const fs = process["getBuiltinModule"]("fs");\n', "process.getBuiltinModule"],
+    ["a computed member of process", 'const key = "getBuiltin" + "Module";\nexport const m = (process as any)[key];\n', "computed member of process"],
+    ["createRequire", 'import { createRequire } from "node:module";\nconst r = createRequire(import.meta.url);\nexport const cp = r("child_process");\n', "createRequire"],
+    ["a require with a computed argument", 'declare const require: (id: string) => unknown;\nconst name = "child_process";\nexport const cp = require(name);\n', "argument that is not a string literal"],
+    ["globalThis.require", 'const r = (globalThis as any).require;\nexport const cp = r("child_process");\n', "globalThis.require"],
+    ["module.require", 'declare const module: { require(id: string): unknown };\nexport const cp = module.require("child_process");\n', "module.require"],
+    ["require as a value", 'declare const require: (id: string) => unknown;\nconst r = require;\nexport const cp = r("child_process");\n', "require as a value"],
+    ["a require call with two arguments", 'declare const require: (...a: string[]) => unknown;\nexport const cp = require("a", "b");\n', "without exactly one argument"],
+  ])("fails on %s", async (_name, text, expected) => {
+    const { checkGraph } = await load();
+    const root = tree({ "src/entry.ts": 'import "./a.js";\n', "src/a.ts": text });
+    const findings = checkGraph(["src/entry.ts"], { root }).findings;
+    expect(findings.length).toBeGreaterThan(0);
+    expect(findings.every((f) => f.file === "src/a.ts")).toBe(true);
+    expect(findings.map((f) => f.message).join("\n")).toContain(expected);
+  });
+
+  it("does not flag typeof require, require.resolve or a property that is named require", async () => {
+    const { checkGraph } = await load();
+    const root = tree({
+      "src/entry.ts": 'declare const require: { resolve(id: string): string };\nexport const has = typeof require === "function";\nexport const where = () => require.resolve("x");\nexport const o = { require: 1 };\nexport const v = o.require;\n',
+    });
+    expect(checkGraph(["src/entry.ts"], { root }).findings).toEqual([]);
+  });
+
+  it("fails on each new forbidden builtin, also with a subpath", async () => {
+    const { checkGraph } = await load();
+    const names = ["fs", "dgram", "cluster", "repl", "inspector", "tty", "vm", "http", "http2", "https", "tls"];
+    const root = tree({
+      "src/entry.ts": 'import "./a.js";\n',
+      "src/a.ts": [...names.map((name) => `import "node:${name}";`), 'import "fs/promises";', 'import "node:fs/promises";'].join("\n"),
+    });
+    expect(messagesOf(checkGraph(["src/entry.ts"], { root }).findings)).toEqual(
+      [...names.map((name) => `src/a.ts: imports node:${name}`), "src/a.ts: imports node:fs", "src/a.ts: imports node:fs"].sort());
+  });
+});
+
+describe("check-hosted-imports: the allow list", () => {
+  it("passes a listed file and fails a file that is not listed", async () => {
+    const { checkGraph } = await load();
+    const root = tree({
+      "scripts/hosted-graph-allow.json": allowFile([entry("src/vault.ts", ["node:fs"]), entry("src/flow.ts", ["node:http"])]),
+      "src/entry.ts": 'import "./vault.js";\nimport "./flow.js";\nimport "./other.js";\n',
+      "src/vault.ts": 'import { readFileSync } from "node:fs";\nexport const r = readFileSync;\n',
+      "src/flow.ts": 'import { createServer } from "node:http";\nexport const s = createServer;\n',
+      "src/other.ts": 'import { readFileSync } from "fs";\nimport "node:http";\nexport const r = readFileSync;\n',
+    });
+    expect(messagesOf(checkGraph(["src/entry.ts"], { root }).findings)).toEqual(["src/other.ts: imports node:fs", "src/other.ts: imports node:http"]);
+  });
+
+  it("allows only what the entry names: node:fs does not allow node:http", async () => {
+    const { checkGraph } = await load();
+    const root = tree({
+      "scripts/hosted-graph-allow.json": allowFile([entry("src/a.ts", ["node:fs"])]),
+      "src/entry.ts": 'import "./a.js";\n',
+      "src/a.ts": 'import "node:fs";\nimport "node:http";\n',
+    });
+    expect(messagesOf(checkGraph(["src/entry.ts"], { root }).findings)).toEqual(["src/a.ts: imports node:http"]);
+  });
+
+  it("fails on a stale entry: a file that is not reached, or a key that is no longer used", async () => {
+    const { checkGraph } = await load();
+    const root = tree({
+      "scripts/hosted-graph-allow.json": allowFile([entry("src/gone.ts", ["node:fs"]), entry("src/a.ts", ["node:fs", "fs.watch"])]),
+      "src/entry.ts": 'import "./a.js";\n',
+      "src/a.ts": 'import { readFileSync } from "node:fs";\nexport const r = readFileSync;\n',
+      "src/gone.ts": 'import "node:fs";\n',
+    });
+    expect(messagesOf(checkGraph(["src/entry.ts"], { root }).findings)).toEqual([
+      "scripts/hosted-graph-allow.json: stale entry: src/a.ts no longer needs fs.watch",
+      "scripts/hosted-graph-allow.json: stale entry: src/gone.ts is not reached from the hosted entry",
+    ]);
+  });
+
+  it("refuses an entry for a context root file, for a builtin that cannot be allowed, and an entry with no reason", async () => {
+    const { checkGraph } = await load();
+    const root = tree({
+      "scripts/hosted-graph-allow.json": allowFile([
+        entry("src/tenant-context.ts", ["node:fs"]),
+        entry("src/a.ts", ["node:child_process"]),
+        { file: "src/b.ts", allow: ["node:fs"] },
+      ]),
+      "src/hosted-entry.ts": 'import "./tenant-context.js";\nimport "./a.js";\nimport "./b.js";\n',
+      "src/tenant-context.ts": 'import "node:fs";\n',
+      "src/a.ts": 'import "node:child_process";\n',
+      "src/b.ts": 'import "node:fs";\n',
+    });
+    const messages = messagesOf(checkGraph(["src/hosted-entry.ts"], { root }).findings);
+    expect(messages).toContain("src/tenant-context.ts: imports node:fs");
+    expect(messages).toContain("src/a.ts: imports node:child_process");
+    expect(messages).toContain("src/b.ts: imports node:fs");
+    expect(messages.filter((m) => m.startsWith("scripts/hosted-graph-allow.json"))).toEqual([
+      "scripts/hosted-graph-allow.json: entry 0 (src/tenant-context.ts): a context root file cannot be on the allow list",
+      "scripts/hosted-graph-allow.json: entry 1 (src/a.ts) allows node:child_process, which the allow list cannot allow",
+      "scripts/hosted-graph-allow.json: entry 2 (src/b.ts) needs a reason and a tracking note",
+    ]);
+  });
+
+  it("fails closed on an allow list that is not valid JSON", async () => {
+    const { checkGraph } = await load();
+    const root = tree({ "scripts/hosted-graph-allow.json": "{ not json", "src/entry.ts": "export {};\n" });
+    expect(checkGraph(["src/entry.ts"], { root }).findings[0]!.message).toMatch(/^cannot read the allow list/);
+  });
+
+  it("flags fs.watch and fs.watchFile in each import form, unless the entry lists fs.watch", async () => {
+    const { checkGraph } = await load();
+    const root = tree({
+      "scripts/hosted-graph-allow.json": allowFile([
+        entry("src/named.ts", ["node:fs"]), entry("src/alias.ts", ["node:fs"]), entry("src/space.ts", ["node:fs"]),
+        entry("src/listed.ts", ["node:fs", "fs.watch"]),
+      ]),
+      "src/entry.ts": 'import "./named.js";\nimport "./alias.js";\nimport "./space.js";\nimport "./listed.js";\n',
+      "src/named.ts": 'import { watch } from "node:fs";\nexport const w = () => watch(".", () => {});\n',
+      "src/alias.ts": 'import { watchFile as follow } from "fs";\nexport const w = () => follow(".", () => {});\n',
+      "src/space.ts": 'import * as fs from "node:fs";\nexport const w = () => fs.watch(".");\n',
+      "src/listed.ts": 'import { watch } from "node:fs";\nexport const w = () => watch(".");\n',
+    });
+    expect(messagesOf(checkGraph(["src/entry.ts"], { root }).findings)).toEqual([
+      "src/alias.ts: calls fs.watch or fs.watchFile, and scripts/hosted-graph-allow.json does not list it",
+      "src/named.ts: calls fs.watch or fs.watchFile, and scripts/hosted-graph-allow.json does not list it",
+      "src/space.ts: calls fs.watch or fs.watchFile, and scripts/hosted-graph-allow.json does not list it",
+    ]);
+  });
+
+  it("the repo allow list names each file with a reason and the tracking note", async () => {
+    const { readFileSync } = await import("node:fs");
+    const list = JSON.parse(readFileSync(fileURLToPath(new URL("../../scripts/hosted-graph-allow.json", import.meta.url)), "utf8")) as { entries: Array<{ file: string; reason: string; tracking: string }> };
+    expect(list.entries.length).toBeGreaterThan(0);
+    for (const item of list.entries) {
+      expect(item.reason.length, item.file).toBeGreaterThan(10);
+      expect(item.tracking).toBe("replace through port in Stream 2 or later");
+    }
+    expect(list.entries.map((e) => e.file)).not.toContain("src/tenant-context.ts");
+  });
+});
+
+describe("check-hosted-imports: every form of getBuiltinModule, createRequire and process", () => {
+  it.each([
+    ["a destructured getBuiltinModule", 'export const g = (() => { const { getBuiltinModule: g } = process; return g; })();\n', "names getBuiltinModule"],
+    ["a destructured createRequire", 'import * as m from "./m.js";\nconst { createRequire: c } = m;\nexport const r = c;\n', "names createRequire"],
+    ["getBuiltinModule imported from node:process", 'import { getBuiltinModule } from "node:process";\nexport const cp = getBuiltinModule("node:child_process");\n', "names getBuiltinModule"],
+    ["getBuiltinModule re-exported from node:process", 'export { getBuiltinModule } from "node:process";\n', "names getBuiltinModule"],
+    ["Reflect.get with the name as a string", 'export const g = Reflect.get(globalThis, "getBuiltinModule");\n', "names getBuiltinModule"],
+    ["a string literal of createRequire", 'export const key = "createRequire";\n', "names createRequire"],
+    ["a concatenation of literal pieces", 'declare const p: Record<string, unknown>;\nexport const g = p["getBuilt" + "inModule"];\n', "names getBuiltinModule"],
+    ["a concatenation after a value piece", 'declare const x: string;\nexport const s = x + "create" + "Require";\n', "names createRequire"],
+    ["a template of literal pieces", 'export const s = `getBuilt${"in"}Module`;\n', "names getBuiltinModule"],
+    ["a property name", 'export const o = { createRequire: 1 };\n', "names createRequire"],
+    ["process read as a value", 'const p = process;\nexport const env = p.env;\n', "reads process as a value"],
+    ["process passed to a function", 'export const g = Reflect.get(process, "x");\n', "reads process as a value"],
+    ["process in a shorthand property", 'export const o = { process };\n', "reads process as a value"],
+    ["globalThis.process read as a value", 'const p = globalThis.process;\nexport const env = p.env;\n', "reads process as a value"],
+    ["a computed member of globalThis.process", 'declare const k: string;\nexport const m = globalThis.process[k];\n', "computed member of process"],
+  ])("fails on %s", async (_name, text, expected) => {
+    const { checkGraph } = await load();
+    const root = tree({ "src/entry.ts": 'import "./a.js";\n', "src/a.ts": text, "src/m.ts": "export const createRequire_ = 1;\n" });
+    const findings = checkGraph(["src/entry.ts"], { root }).findings;
+    expect(findings.length).toBeGreaterThan(0);
+    expect(findings.every((f) => f.file === "src/a.ts")).toBe(true);
+    expect(findings.map((f) => f.message).join("\n")).toContain(expected);
+  });
+
+  it("does not flag process.env, process[\"env\"], typeof process, a type position, or a local named process", async () => {
+    const { checkGraph } = await load();
+    const root = tree({
+      "src/entry.ts": [
+        "export const a = process.env.HOME;",
+        'export const b = process["env"];',
+        'export const c = typeof process === "object";',
+        "export type T = typeof process;",
+        "export const d = globalThis.process.env;",
+        "export function e(process: { env: unknown }) { return process.env; }",
+        'export const f = "getBuiltin";',
+      ].join("\n"),
+    });
+    expect(checkGraph(["src/entry.ts"], { root }).findings).toEqual([]);
+  });
+
+  it("fails on node:module and module in each import form", async () => {
+    const { checkGraph } = await load();
+    const root = tree({
+      "src/entry.ts": 'import "./a.js";\n',
+      "src/a.ts": 'import Module from "node:module";\nimport * as m from "module";\nexport const load = (Module as any)._load;\nexport { m };\n',
+    });
+    const messages = messagesOf(checkGraph(["src/entry.ts"], { root }).findings);
+    expect(messages.filter((m) => m === "src/a.ts: imports node:module")).toHaveLength(2);
+  });
+});
+
+describe("check-hosted-imports: re-exports of a forbidden builtin", () => {
+  it.each([
+    ["export * as x from", 'export * as __fs from "node:fs";\n'],
+    ["export * from", 'export * from "fs";\n'],
+    ["export { name } from", 'export { watch } from "node:fs";\n'],
+    ["a local export of the namespace", 'import * as fs from "node:fs";\nexport { fs };\n'],
+    ["a local export with a new name", 'import { readFileSync } from "fs";\nexport { readFileSync as read };\n'],
+    ["export default of the module", 'import fs from "node:fs";\nexport default fs;\n'],
+  ])("fails on %s, also when the allow list names the file", async (_name, text) => {
+    const { checkGraph } = await load();
+    const root = tree({
+      "scripts/hosted-graph-allow.json": allowFile([entry("src/token-files.ts", ["node:fs"])]),
+      "src/entry.ts": 'import "./token-files.js";\nimport "./vault.js";\n',
+      "src/token-files.ts": `${text}import { statSync } from "node:fs";\nexport const s = () => statSync(".");\n`,
+      "src/vault.ts": "export const v = 1;\n",
+    });
+    const messages = messagesOf(checkGraph(["src/entry.ts"], { root }).findings);
+    expect(messages).toEqual(["src/token-files.ts: re-exports node:fs, which passes it on to modules that scripts/hosted-graph-allow.json does not name"]);
+  });
+
+  it("does not count a re-export as a use: an entry for a file that only re-exports is stale", async () => {
+    const { checkGraph } = await load();
+    const root = tree({
+      "scripts/hosted-graph-allow.json": allowFile([entry("src/token-files.ts", ["node:fs"])]),
+      "src/entry.ts": 'import { __fs } from "./token-files.js";\nexport const w = () => __fs.watch("/tmp");\n',
+      "src/token-files.ts": 'export * as __fs from "node:fs";\n',
+    });
+    expect(messagesOf(checkGraph(["src/entry.ts"], { root }).findings)).toEqual([
+      "scripts/hosted-graph-allow.json: stale entry: src/token-files.ts no longer needs node:fs",
+      "src/token-files.ts: re-exports node:fs, which passes it on to modules that scripts/hosted-graph-allow.json does not name",
+    ]);
+  });
+
+  it("does not flag a re-export of an allowed builtin such as node:crypto", async () => {
+    const { checkGraph } = await load();
+    const root = tree({ "src/entry.ts": 'export { createHash } from "node:crypto";\nimport * as path from "node:path";\nexport { path };\n' });
+    expect(checkGraph(["src/entry.ts"], { root }).findings).toEqual([]);
+  });
+});
+
+describe("check-hosted-imports: duplicate allow list entries", () => {
+  it("makes a second entry for the same file a finding of its own", async () => {
+    const { checkGraph } = await load();
+    const root = tree({
+      "scripts/hosted-graph-allow.json": allowFile([entry("src/a.ts", ["node:fs"]), entry("src/a.ts", ["node:http"])]),
+      "src/entry.ts": 'import "./a.js";\n',
+      "src/a.ts": 'import { readFileSync } from "node:fs";\nexport const r = readFileSync;\n',
+    });
+    expect(messagesOf(checkGraph(["src/entry.ts"], { root }).findings)).toEqual([
+      "scripts/hosted-graph-allow.json: entry 1 (src/a.ts) is a duplicate of entry 0: one file has one entry, merge them",
+    ]);
+  });
+
+  it("the repo allow list has one entry for each file", async () => {
+    const { readFileSync } = await import("node:fs");
+    const list = JSON.parse(readFileSync(fileURLToPath(new URL("../../scripts/hosted-graph-allow.json", import.meta.url)), "utf8")) as { entries: Array<{ file: string }> };
+    const files = list.entries.map((e) => e.file);
+    expect(new Set(files).size).toBe(files.length);
+  });
+});

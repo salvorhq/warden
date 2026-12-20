@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import type Database from "better-sqlite3";
+import type { SqlDatabase } from "./ports/sql.js";
 import type { AuditLog } from "./audit.js";
 import { statement } from "./store/sqlite/statements.js";
 
@@ -82,7 +82,7 @@ export const WRITE_UNRECORDED_MESSAGE = "The change may be done, but Warden coul
 
 export class WriteExecutionStore {
   constructor(
-    private readonly db: Database.Database,
+    private readonly db: SqlDatabase,
     private readonly now: () => Date = () => new Date(),
     private readonly audit: Pick<AuditLog, "append"> | null = null,
   ) {}

@@ -1,4 +1,4 @@
-import type Database from "better-sqlite3";
+import type { SqlDatabase } from "../ports/sql.js";
 import type { AuditLog, RuleSnapshot } from "../audit.js";
 import type { RuleOperation, WriteRuleOperation } from "../messages/types.js";
 import type { RuleRow, RuleStore } from "../rules.js";
@@ -111,7 +111,7 @@ function check(resource: string, input: RuleInput): { agent: string; decision: R
  * Each change and its audit entry commit in one transaction.
  */
 export class RuleChanges {
-  constructor(private readonly db: Database.Database, private readonly rules: RuleStore, private readonly audit: AuditLog,
+  constructor(private readonly db: SqlDatabase, private readonly rules: RuleStore, private readonly audit: AuditLog,
     private readonly now: () => Date = () => new Date()) {}
 
   create(resource: string, input: RuleInput): RuleRow {

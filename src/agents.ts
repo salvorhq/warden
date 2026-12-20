@@ -1,5 +1,5 @@
 import { statement } from "./store/sqlite/statements.js";
-import type Database from "better-sqlite3";
+import type { SqlDatabase } from "./ports/sql.js";
 import { createHash, randomBytes } from "node:crypto";
 
 export type ApprovalMode = "client" | "owner" | "native";
@@ -37,7 +37,7 @@ export function hashToken(token: string): string {
 }
 
 export class AgentStore {
-  constructor(private readonly db: Database.Database) {}
+  constructor(private readonly db: SqlDatabase) {}
 
   add(id: string, opts: { chatApproval?: boolean; promptWaitS?: number; approvalMode?: ApprovalMode } = {}): { agent: AgentRow; token: string } {
     if (!ID.test(id)) throw new Error(`Invalid agent id "${id}": use a-z, 0-9, - and _`);

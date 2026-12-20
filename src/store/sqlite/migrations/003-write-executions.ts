@@ -1,10 +1,10 @@
-import type Database from "better-sqlite3";
+import type { SqlDatabase } from "../../../ports/sql.js";
 
 /**
  * One row for each external write (Drive, Calendar, Notion) that Warden started. The row is new data only:
  * no existing table or row changes. `state` is the last known fact about the provider call.
  */
-export function addWriteExecutions(db: Database.Database): void {
+export function addWriteExecutions(db: SqlDatabase): void {
   db.exec(`
     CREATE TABLE IF NOT EXISTS write_executions (
       command_id TEXT PRIMARY KEY,

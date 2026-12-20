@@ -1,6 +1,6 @@
 import type { AuditLog, ToolChange } from "../../audit.js";
 import { checkScopes, NeedsReconnectError, ScopeError, TokenRefusalError } from "../../google/oauth.js";
-import type { TokenStore } from "../../google/tokens.js";
+import type { GoogleTokenSource } from "../../ports/google-tokens.js";
 import { compareFingerprint, UpstreamError, type Fingerprint, type UpstreamMcp } from "../../upstream/mcp.js";
 import { autoAcceptable, manualChange, toolChangeEntry } from "../../upstream/trust.js";
 import { SourceUnavailableError } from "../types.js";
@@ -9,7 +9,7 @@ import { GMAIL_ALLOWLIST } from "./gmail-mcp.js";
 
 export interface AccountCheckDependencies {
   accounts: EmailAccountStore;
-  tokens: Pick<TokenStore, "fresh" | "load">;
+  tokens: Pick<GoogleTokenSource, "fresh" | "load">;
   upstreamFor: (account: EmailAccountRow) => UpstreamMcp;
   labelsCount: (account: EmailAccountRow, token: string) => Promise<number>;
   /** email.google.trusted. A changed Gmail MCP tool is pinned after the reachability check and audited. read at each check. unset is true. */
@@ -135,7 +135,7 @@ async function runCheck(o: AccountCheckDependencies & { account: EmailAccountRow
 }
 
 // Manual checks and read checks share one order for each store and account.
-const checks = new WeakMap<EmailAccountStore, Map<string, Promise<AccountCheckResult>>>();
+const checks = new WeakMap<EmailAccountStore, Map<string, Promise<AccountCheckResult>>>(); // module-state-ok: keyed by the account store of one context; no other context holds that key.
 export async function checkAccount(o: AccountCheckDependencies & { account: EmailAccountRow; accept: boolean }): Promise<AccountCheckResult> {
   let active = checks.get(o.accounts);
   if (!active) { active = new Map(); checks.set(o.accounts, active); }

@@ -1,0 +1,443 @@
+import { AgentStore } from "./agents.js";
+import { Lifecycle } from "./application/lifecycle.js";
+import { AttachmentService, AttachmentStore } from "./attachments.js";
+import { SqliteAuditLog } from "./audit.js";
+import { buildCatalog } from "./catalog.js";
+import { transcribeConfig, type Config } from "./config.js";
+import { GoogleCalendarApi, type CalendarApi } from "./calendar/api.js";
+import { CalendarFlow } from "./calendar/flow.js";
+import { CalendarPolicy } from "./calendar/policy.js";
+import { Warden } from "./core.js";
+import { GoogleDriveApi, type DriveApi } from "./drive/api.js";
+import { CALENDAR_WRITE_TOOLS, calendarAccess } from "./calendar/accounts.js";
+import { driveAccess } from "./drive/accounts.js";
+import { DriveFlow } from "./drive/flow.js";
+import { DrivePolicy } from "./drive/policy.js";
+import { FeedbackStore } from "./feedback.js";
+import { EmailAccountStore, type EmailAccountRow } from "./messages/email/accounts.js";
+import type { GmailAdapter } from "./messages/email/adapter.js";
+import { createReadGate, type AccountCheckDependencies } from "./messages/email/check.js";
+import { EmailFlow } from "./messages/email/flow.js";
+import { GmailApiAdapter } from "./messages/email/gmail-api.js";
+import { GMAIL_ALLOWLIST, GmailMcpAdapter } from "./messages/email/gmail-mcp.js";
+import { EmailPolicy } from "./messages/email/policy.js";
+import { EmailSource } from "./messages/email/source.js";
+import { MessageRouter } from "./messages/router.js";
+import { UpstreamMcp } from "./upstream/mcp.js";
+import { TrustGate, trustOf, type TrustedUpstream, type TrustState } from "./upstream/trust.js";
+import { MessageFlow } from "./messages/flow.js";
+import { LabelStore } from "./messages/labels.js";
+import { MessagePolicy } from "./messages/policy.js";
+import type { MessageSource } from "./messages/types.js";
+import { unavailableMessageSource } from "./messages/unavailable.js";
+import { GranolaVault } from "./granola/credentials.js";
+import { GranolaFlow } from "./granola/flow.js";
+import { GranolaPolicy } from "./granola/policy.js";
+import { GranolaMcpSource, type GranolaSource } from "./granola/source.js";
+import { GRANOLA_ALLOWLIST } from "./granola/types.js";
+import type { SourceId } from "./mcp/instructions.js";
+import { ToolSet, type ToolSource } from "./mcp/tool-set.js";
+import { FileStamps } from "./runtime/file-stamps.js";
+import { NotionVault } from "./notion/credentials.js";
+import { NotionFlow } from "./notion/flow.js";
+import { NOTION_ALLOWLIST, NOTION_TOOLS } from "./notion/mapping.js";
+import { NotionPolicy } from "./notion/policy.js";
+import { NotionMcpSource, type NotionSource } from "./notion/source.js";
+import { notionIdOf, type NotionTool } from "./notion/types.js";
+import { OwnerQueue } from "./owner-queue.js";
+import { WriteExecutionStore } from "./executions.js";
+import { PendingStore } from "./pending.js";
+import { SqlitePolicy } from "./policy.js";
+import type { Logger } from "./ports/logger.js";
+import type { Paths } from "./ports/paths.js";
+import { capabilitiesOf, type RuntimeProfile } from "./ports/profile.js";
+import { textLimits, type AttachmentText } from "./ports/attachment-text.js";
+import type { Clock } from "./ports/clock.js";
+import type { CredentialStore, UpstreamCredentialFiles } from "./ports/credentials.js";
+import type { GoogleTokenSource } from "./ports/google-tokens.js";
+import type { SqlDatabase } from "./ports/sql.js";
+import { noApprovalNotifier, webApprovalNotifier } from "./ports/approval-notify.js";
+import { hostedWording, selfHostedWording } from "./approvals/wording.js";
+import type { SecretStore } from "./ports/secrets.js";
+import { RuleStore } from "./rules.js";
+import type { Resolver } from "./types.js";
+import { VaultSource } from "./vault.js";
+import { VaultFlow } from "./vault-flow.js";
+
+/**
+ * One Warden context. D is the database type, G the Google token source, S the per-context state of the text
+ * extractor. Self-hosted (src/app.ts) uses the better-sqlite3 Database, the file TokenStore and the local job slots.
+ */
+export interface TenantContext<D extends SqlDatabase = SqlDatabase, G extends GoogleTokenSource = GoogleTokenSource, S = undefined> {
+  db: D;
+  vault: VaultSource;
+  agents: AgentStore;
+  rules: RuleStore;
+  policy: SqlitePolicy;
+  audit: SqliteAuditLog;
+  pending: PendingStore;
+  /** one row for each external write that started (plan 3.6). The owner reconciles an unknown result here. */
+  executions: WriteExecutionStore;
+  /** the configured approval TTL. The web pages use it for an audit entry whose pending request is not on file. */
+  approvalTtlHours: number;
+  warden: Warden;
+  /** The shared request lifecycle. Each connector registers in it. */
+  lifecycle: Lifecycle;
+  owner: OwnerQueue;
+  feedback: FeedbackStore;
+  labels: LabelStore;
+  messageSource: MessageSource;
+  messagePolicy: MessagePolicy;
+  messages: MessageRouter;
+  whatsappMessages: MessageFlow;
+  emailMessages: EmailFlow;
+  emailAccounts: EmailAccountStore;
+  emailSource: EmailSource;
+  emailPolicy: EmailPolicy;
+  emailCheckDependencies: AccountCheckDependencies;
+  emailEnsureReady: (account: EmailAccountRow) => Promise<void>;
+  attachments: AttachmentService;
+  granola: GranolaFlow;
+  granolaPolicy: GranolaPolicy;
+  granolaVault: GranolaVault;
+  /** the Granola tools show only while Granola is connected and its tools are pinned. */
+  granolaEnabled: () => boolean;
+  /** the upstream sources whose tools come and go. Sessions subscribe to changes. */
+  toolSet: ToolSet;
+  /** the sources that are on now, from the same signals as the tools. No network call. */
+  enabledSources: () => SourceId[];
+  granolaFolders: () => Promise<import("./granola/types.js").FolderInfo[]>;
+  notion: NotionFlow;
+  notionPolicy: NotionPolicy;
+  notionVault: NotionVault;
+  /** the Notion tools that agents see now. Empty until warden notion connect and a pinned tool list. */
+  notionTools: () => ReadonlySet<NotionTool>;
+  /** local facts for the Connections page. No Notion call. */
+  notionStatus: () => NotionStatus;
+  /** local facts for the Connections page. No Granola call. */
+  granolaStatus: () => GranolaStatus;
+  /** true when the WhatsApp reader was ever set up: the reader program or its socket exists. Local facts only. */
+  whatsappSetUp: () => boolean;
+  /** Names for Notion rule targets, for the owner's pages only. */
+  notionTargets: () => Promise<Array<{ resource: string; name: string; detail: string | null }>>;
+  /** Google tokens, shared by Gmail, Google Calendar and Google Drive. */
+  googleTokens: G;
+  calendarPolicy: CalendarPolicy;
+  calendar: CalendarFlow;
+  drivePolicy: DrivePolicy;
+  drive: DriveFlow;
+  /** which upstreams accept a changed tool on their own. Read from config.yaml at each decision; never written here. */
+  trust: TrustGate;
+  /** The paths of this context. They are fixed when the context opens. */
+  paths: Paths;
+  /** The connector credentials of this context: access tokens and a change event. No refresh token leaves it. */
+  credentials: CredentialStore;
+  /** The extractor and transcription slots of this context. Another context has its own. A hosted context has none. */
+  extract: S;
+  /** Self-hosted (the default) or hosted. The transports and the tool list read it. */
+  profile: RuntimeProfile;
+  close(): void;
+}
+
+export interface AppOptions {
+  /**
+   * Tests pass a fixture source. buildApp: the default asks warden-whatsapp-reader over its socket.
+   * createTenantContext uses ports.whatsapp first, then this source, then a source that is never available.
+   */
+  messageSource?: MessageSource;
+  /**
+   * A presence hint only. Routing must not query private reader metadata. buildApp: the default is true for a
+   * fixture source or when the reader socket exists. createTenantContext: the default is true when a source was given.
+   */
+  whatsappEnabled?: () => boolean;
+  /**
+   * Tests say whether the WhatsApp reader was set up. buildApp: the default looks for the reader program and its socket.
+   * createTenantContext: the default is whatsappEnabled.
+   */
+  whatsappSetUp?: () => boolean;
+  emailAdapterFor?: (account: EmailAccountRow) => GmailAdapter;
+  emailCheckDependencies?: Omit<AccountCheckDependencies, "accounts">;
+  /** Tests replace the Granola MCP source. */
+  granolaSource?: GranolaSource;
+  granolaFetch?: typeof fetch;
+  /** Tests point the Granola credentials at a temporary folder. Then the files decide availability, also with a fixture source. */
+  granolaHome?: string;
+  /** Tests point the Google tokens at a temporary folder. */
+  googleHome?: string;
+  toolSetPollMs?: number;
+  /** Tests replace the Notion MCP source. */
+  notionSource?: NotionSource;
+  notionFetch?: typeof fetch;
+  /** Tests point the Notion credentials at a temporary folder. Then the files decide which tools show. */
+  notionHome?: string;
+  /** Tests pass a fake Google Calendar client. */
+  calendarApiFor?: (account: EmailAccountRow) => CalendarApi;
+  /** Tests pass a fake Google Drive client. */
+  driveApiFor?: (account: EmailAccountRow) => DriveApi;
+  /** reads the trust keys at each decision. The CLI reads config.yaml again. It can only lower the trust in `config`. */
+  readTrust?: () => TrustState;
+  /** Tests only: the fake upstream origins that count as the publisher. */
+  trustPublishers?: Partial<Record<TrustedUpstream, string>>;
+  /** Tests point the start-up cleanup of old transcription folders at a temporary folder. Default: os.tmpdir(). */
+  transcribeTmpRoot?: string;
+  /** The ports that the caller already has. buildApp makes a local port for each one that is absent. */
+  ports?: Partial<Pick<TenantPorts, "paths" | "secrets" | "logger" | "profile">>;
+  /**
+   * false: no folder watch and no poll in the tool set and the credential store, so the context creates no timer.
+   * A change then arrives through toolSet.refresh(). The CredentialStore port has no check(): the local store
+   * reads again through LocalCredentialStore.check(), and another store tells its subscribers when a credential changes.
+   * The hosted profile is always false.
+   * Default: true for self-hosted (hosted plan v3, item S7).
+   */
+  watch?: boolean;
+}
+
+/** What createTenantContext gives the credential store factory. */
+export interface TenantCredentialParts {
+  notion: UpstreamCredentialFiles;
+  granola: UpstreamCredentialFiles;
+  /** false: the store must create no timer and no folder watch. */
+  watch: boolean;
+  pollMs?: number;
+}
+
+/**
+ * What one Warden context needs from outside (refactor plan, section 3.5). The composition root passes these values.
+ * Nothing below this point reads WARDEN_HOME or process.env.
+ */
+export interface TenantPorts<D extends SqlDatabase = SqlDatabase, G extends GoogleTokenSource = GoogleTokenSource, S = undefined> {
+  /** A loaded settings snapshot. A check of it is synchronous. */
+  config: Config;
+  /** The SQLite database of this owner (the SqlDatabase port). The ledger stays next to the core. */
+  db: D;
+  resolver: Resolver;
+  paths: Paths;
+  secrets: SecretStore;
+  clock: Clock;
+  logger: Logger;
+  /** Self-hosted or hosted. Required: a hosted caller must not get a self-hosted context by mistake. */
+  profile: RuntimeProfile;
+  /** Google access tokens (the GoogleTokenSource port). Self-hosted: the file TokenStore. Hosted: the broker. */
+  googleTokens: G;
+  /** Text extraction and transcription (the AttachmentText port). Hosted: UNAVAILABLE_ATTACHMENT_TEXT. */
+  attachmentText: AttachmentText<S>;
+  /** The WhatsApp source. Self-hosted: the reader socket. Absent: a source that is never available. */
+  whatsapp?: MessageSource;
+  /** Makes the CredentialStore of this context. close() stops it. Self-hosted: the local file store. */
+  credentialStore(parts: TenantCredentialParts): CredentialStore & { close(): void };
+}
+
+/**
+ * Builds one Warden context from its ports. This module and everything it imports must load in a Cloudflare Worker:
+ * no child process, no socket, no SQLite driver and no file wiring of the local runtime (npm run check:hosted-imports).
+ * The local parts come in through the ports: src/app.ts (buildApp) passes them for self-hosted Warden.
+ */
+export function createTenantContext<D extends SqlDatabase, G extends GoogleTokenSource, S>(ports: TenantPorts<D, G, S>, options: AppOptions = {}): TenantContext<D, G, S> {
+  const { config, db, resolver, paths, clock, logger } = ports;
+  // One clock for every store. `now` is a Date clock and `ms` is the same instant in milliseconds.
+  const { now, ms } = clock;
+  const profile = ports.profile;
+  // The type requires a profile. A JavaScript caller can still omit it, so refuse that here too (fail closed).
+  if (!profile || typeof profile.hosted !== "boolean") throw new Error("createTenantContext needs a runtime profile (ports.profile).");
+  const can = capabilitiesOf(profile);
+  // Hosted: no folder watch and no poll, so no timer (plan item S7). Self-hosted: as before, unless the caller says no.
+  const watch = !profile.hosted && options.watch !== false;
+  const vault = new VaultSource(db);
+  vault.seed(buildCatalog(config.subject.name));
+  const agents = new AgentStore(db);
+  const rules = new RuleStore(db);
+  const policy = new SqlitePolicy(rules, config.defaults, config.thresholds.purpose_fit_min);
+  const audit = new SqliteAuditLog(db);
+  const trust = new TrustGate({ read: options.readTrust ?? (() => trustOf(config)), ceiling: trustOf(config), audit, now, publishers: options.trustPublishers });
+  const pending = new PendingStore(db, now, audit);
+  const executions = new WriteExecutionStore(db, now, audit);
+  const transaction = <T>(run: () => T): T => db.transaction(run).immediate();
+  // One lifecycle for every connector: approvals, the purpose check, the audit log and the write protocol.
+  const lifecycle = new Lifecycle({ pending, executions, audit, resolver, agents, approvalTtlHours: config.approval_ttl_hours, now, transaction,
+    // The self-hosted text names the local command. The link to the approval page is off unless web.approval_origin is set.
+    wording: can.localCommands ? selfHostedWording : hostedWording,
+    notifier: config.web.approval_origin ? webApprovalNotifier(config.web.approval_origin) : noApprovalNotifier });
+  const labels = new LabelStore(db);
+  // The source in use: the port, then the option (a direct caller of createTenantContext), then none.
+  const givenSource = ports.whatsapp ?? options.messageSource;
+  const messageSource = givenSource ?? unavailableMessageSource();
+  const messagePolicy = new MessagePolicy(rules, labels, config.thresholds.purpose_fit_min);
+  const attachmentStore = new AttachmentStore(db, now, config.attachments.handle_ttl_minutes);
+  const whatsappMessages = new MessageFlow({ source: messageSource, policy: messagePolicy, config, now, lifecycle, attachments: attachmentStore });
+  const emailAccounts = new EmailAccountStore(db, ms);
+  const tokens = ports.googleTokens;
+  const upstreamFor = (a: EmailAccountRow) => new UpstreamMcp({ url: config.email.google.gmail_mcp,
+    allowlist: GMAIL_ALLOWLIST, bearer: () => tokens.fresh(a.id), refresh: () => tokens.invalidate(a.id) });
+  const defaultChecks = { tokens, upstreamFor, labelsCount: async (_a: EmailAccountRow, token: string) => {
+    const res = await fetch(`${config.email.google.gmail_api}/labels`, {
+      headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(15_000),
+    });
+    if (!res.ok) throw new Error(`Gmail labels HTTP ${res.status}`);
+    const body = await res.json() as { labels?: unknown };
+    if (!Array.isArray(body.labels)) throw new Error("Gmail returned an invalid label list.");
+    return body.labels.length;
+  } };
+  const emailCheckDependencies: AccountCheckDependencies = { accounts: emailAccounts, trusted: () => trust.trusted("gmail"), publisher: trust.publisher("gmail"), audit,
+    ...(options.emailCheckDependencies ?? defaultChecks) };
+  const emailEnsureReady = createReadGate(emailCheckDependencies, (result) => {
+    try { for (const line of result.lines) console.error(`[warden] email_check: ${line}`); }
+    catch { /* Diagnostics must not change a request. */ }
+  });
+  const apiAdapter = (a: EmailAccountRow) => new GmailApiAdapter({ base: config.email.google.gmail_api, bearer: () => tokens.fresh(a.id), refresh: () => tokens.invalidate(a.id) });
+  const adapterFor = options.emailAdapterFor ?? ((a: EmailAccountRow): GmailAdapter =>
+    a.path === "api" ? apiAdapter(a) : new GmailMcpAdapter(upstreamFor(a), () => emailEnsureReady(a)));
+  // the read-only token also works for the Gmail API, so both paths read attachment bytes there.
+  const attachmentAdapterFor = options.emailAdapterFor ?? apiAdapter;
+  const emailSource = new EmailSource({ accounts: emailAccounts, adapterFor, attachmentAdapterFor, ensureReady: emailEnsureReady,
+    ownerAliases: () => config.email.owner_aliases, config: config.email });
+  const emailPolicy = new EmailPolicy(rules, labels, config.thresholds.purpose_fit_min);
+  const emailMessages = new EmailFlow({ source: emailSource, policy: emailPolicy, config, now, lifecycle, attachments: attachmentStore });
+  const extract = ports.attachmentText.slots;
+  const attachments = new AttachmentService({ store: attachmentStore, audit, maxBytes: config.attachments.max_bytes, now, transaction,
+    text: textLimits(config.attachments.text),
+    transcribe: transcribeConfig(config),
+    // The slots belong to this context (ports.attachmentText). They were module counters before.
+    extract: ports.attachmentText.extract,
+    transcriber: ports.attachmentText.transcribe,
+    backends: { whatsapp: whatsappMessages.attachmentBackend, email: emailMessages.attachmentBackend } });
+  const granolaDir = options.granolaHome ?? paths.upstreamDir("granola");
+  const granolaVault = new GranolaVault(granolaDir, ms, options.granolaFetch).useLogger(logger);
+  const granolaPolicy = new GranolaPolicy(rules);
+  const granolaSource = options.granolaSource ?? new GranolaMcpSource({
+    upstream: new UpstreamMcp({ url: config.granola.mcp_url, allowlist: GRANOLA_ALLOWLIST, textResult: true,
+      bearer: () => granolaVault.fresh(), refresh: async () => granolaVault.invalidate() }),
+    vault: granolaVault, cacheMs: config.granola.cache_seconds * 1000, now: ms,
+    trusted: () => trust.trusted("granola"), publisher: trust.publisher("granola"), audit,
+  });
+  const granola = new GranolaFlow({ source: granolaSource, policy: granolaPolicy, config, now, lifecycle });
+  const notionDir = options.notionHome ?? paths.upstreamDir("notion");
+  const notionVault = new NotionVault(notionDir, ms, options.notionFetch).useLogger(logger);
+  const credentials = ports.credentialStore({ notion: notionVault, granola: granolaVault, watch, pollMs: options.toolSetPollMs });
+  const notionPolicy = new NotionPolicy(rules);
+  const notionMcp = options.notionSource ? null : new NotionMcpSource({
+    upstream: new UpstreamMcp({ url: config.notion.mcp_url, allowlist: NOTION_ALLOWLIST, textResult: true, fetchImpl: options.notionFetch,
+      bearer: () => notionVault.fresh(), refresh: async () => notionVault.invalidate() }),
+    vault: notionVault, cacheMs: config.notion.cache_seconds * 1000, now: ms,
+    trusted: () => trust.trusted("notion"), publisher: trust.publisher("notion"), audit,
+  });
+  const notionSource: NotionSource = options.notionSource ?? notionMcp!;
+  const notionWorkspace = () => { try { return notionVault.load()?.workspace?.name ?? null; } catch { return null; } };
+  const notion = new NotionFlow({ source: notionSource, policy: notionPolicy, config, now, lifecycle, workspace: notionWorkspace });
+  const notionStatus = (): NotionStatus => {
+    let credentials;
+    try { credentials = notionVault.load(); } catch { return { state: "unreadable", workspace: null, tools: 0, hidden: [], changed: [], reviewedAt: null }; }
+    if (!credentials && !options.notionSource) return { state: "not_connected", workspace: null, tools: 0, hidden: [], changed: [], reviewedAt: null };
+    const review = credentials?.review ?? null;
+    const state = !options.notionSource && !credentials?.fingerprint ? "not_checked" : notionMcp?.blocked || review?.changed.length ? "blocked" : "ok";
+    return { state, workspace: credentials?.workspace?.name ?? null, tools: notionSource.tools().size, hidden: review?.hidden ?? [], changed: review?.changed ?? [], reviewedAt: review?.at ?? null };
+  };
+  // The WhatsApp reader runs on the owner's Mac. The hosted profile has none.
+  // buildApp passes the file checks (reader socket, reader program). Here the default reads only the source in use.
+  const whatsappEnabled = !can.whatsapp ? () => false : options.whatsappEnabled ?? (() => givenSource !== undefined);
+  const whatsappSetUp = options.whatsappSetUp ?? (() => whatsappEnabled());
+  const messages = new MessageRouter({ whatsapp: whatsappMessages, email: emailMessages,
+    whatsappEnabled, emailEnabled: () => emailSource.available() });
+  const drivePolicy = new DrivePolicy(rules, config.thresholds.purpose_fit_min);
+  const drive = new DriveFlow({ accounts: emailAccounts, tokens, policy: drivePolicy, config, now, lifecycle,
+    apiFor: options.driveApiFor ?? ((a) => new GoogleDriveApi({ base: config.email.google.drive_api, upload: config.email.google.drive_upload, account: a.id,
+      bearer: () => tokens.fresh(a.id), refresh: () => tokens.invalidate(a.id) })) });
+  // A fixture source without a test folder is always on, as before this fix.
+  const fixtureOnly = options.granolaSource !== undefined && options.granolaHome === undefined;
+  const granolaStatus = (): GranolaStatus => {
+    if (fixtureOnly) return { state: "ok" };
+    let credentials;
+    try { credentials = granolaVault.load(); } catch { return { state: "unreadable" }; }
+    if (!credentials) return { state: "not_connected" };
+    return { state: credentials.fingerprint ? "ok" : "not_checked" };
+  };
+  // The 13 Notion tools share one folder. One read of the files serves all of them in one check.
+  const notionFixtureOnly = options.notionSource !== undefined && options.notionHome === undefined;
+  // A file is read and hashed again only when its stat changed.
+  const stamps = new FileStamps();
+  let notionMark: { at: number; stamp: string } | null = null;
+  const notionStamp = () => {
+    if (notionFixtureOnly) return `fixture:${[...notionSource.tools()].sort().join(",")}`;
+    if (!notionMark || Date.now() - notionMark.at > 20) notionMark = { at: Date.now(), stamp: stamps.of(notionDir, ["credentials.enc", "key"]) };
+    return notionMark.stamp;
+  };
+  // the Drive tools show while a Google account holds a Drive scope. The CLI changes the token files in another process.
+  // gcal_create_event uses the same stamp. It shows while a Google account holds the Calendar write scope.
+  const googleStamp = () => `${tokens.stamp()}#${JSON.stringify(emailAccounts.list().map((a) => [a.id, a.status]))}`;
+  const toolSet = new ToolSet([{
+    id: "granola", dir: granolaDir,
+    stamp: () => fixtureOnly ? "fixture" : stamps.of(granolaDir, ["credentials.enc", "key"]),
+    available: () => fixtureOnly || granolaVault.load()?.fingerprint != null,
+  }, ...(Object.keys(NOTION_TOOLS) as NotionTool[]).map((tool): ToolSource => ({
+    id: `notion:${tool}`, dir: notionDir,
+    stamp: notionStamp,
+    available: () => notionSource.tools().has(tool),
+  })), {
+    id: "gdrive", dir: tokens.dir, stamp: googleStamp,
+    available: () => driveAccess(emailAccounts, tokens).some((a) => a.read),
+  }, {
+    id: CALENDAR_WRITE_TOOLS, dir: tokens.dir, stamp: googleStamp,
+    available: () => calendarAccess(emailAccounts, tokens).some((a) => a.write),
+  }], { pollMs: options.toolSetPollMs, watch });
+  const enabledSources = (): SourceId[] => {
+    const on = (check: () => boolean) => { try { return check(); } catch { return false; } };
+    const signals: Record<SourceId, () => boolean> = {
+      vault: () => true,
+      whatsapp: whatsappEnabled,
+      email: () => emailSource.available(),
+      granola: () => toolSet.available("granola"),
+      notion: () => (Object.keys(NOTION_TOOLS) as NotionTool[]).some((tool) => toolSet.available(`notion:${tool}`)),
+      // a read-only Calendar account turns Calendar on. The write tool has its own tool-set source.
+      calendar: () => calendarAccess(emailAccounts, tokens).some((a) => a.read),
+      drive: () => toolSet.available("gdrive"),
+    };
+    return (Object.keys(signals) as SourceId[]).filter((source) => on(signals[source]));
+  };
+  const calendarPolicy = new CalendarPolicy(rules, config.thresholds.purpose_fit_min);
+  const calendar = new CalendarFlow({ accounts: emailAccounts, tokens, policy: calendarPolicy, config, now, lifecycle,
+    apiFor: options.calendarApiFor ?? ((a) => new GoogleCalendarApi({ base: config.email.google.calendar_api, account: a.id,
+      bearer: () => tokens.fresh(a.id), refresh: () => tokens.invalidate(a.id) })) });
+  // Calendar and Drive requests resume through the lifecycle. Their status words (such as clarify) and fields pass through unchanged.
+  const vaultFlow = new VaultFlow({ source: vault, policy, config, now, lifecycle });
+  const warden = new Warden({ vault: vaultFlow, lifecycle });
+  const owner = new OwnerQueue(lifecycle);
+  const feedback = new FeedbackStore(db, audit, now);
+  return {
+    db, vault, agents, rules, policy, audit, pending, executions, approvalTtlHours: config.approval_ttl_hours, warden, lifecycle, owner, feedback, labels, messageSource, messagePolicy,
+    messages, whatsappMessages, emailMessages, emailAccounts, emailSource, emailPolicy, emailCheckDependencies, emailEnsureReady, attachments,
+    granola, granolaPolicy, granolaVault, granolaFolders: () => granolaSource.folders(), granolaEnabled: () => toolSet.available("granola"), granolaStatus, whatsappSetUp, toolSet, enabledSources,
+    notion, notionPolicy, notionVault, notionStatus,
+    notionTools: () => notionSource.tools(),
+    notionTargets: () => notionTargets(rules, notionSource),
+    googleTokens: tokens, calendarPolicy, calendar, drivePolicy, drive,
+    trust, paths, credentials, extract, profile,
+    close: () => { toolSet.close(); credentials.close(); if (db.open) db.close(); },
+  };
+}
+
+/** what the Connections page shows about Granola. Local facts only: the vault and its pinned tools. */
+export interface GranolaStatus {
+  state: "ok" | "not_connected" | "unreadable" | "not_checked";
+}
+
+/** what the Connections page shows about Notion. */
+export interface NotionStatus {
+  state: "ok" | "not_connected" | "unreadable" | "not_checked" | "blocked";
+  workspace: string | null;
+  /** The number of Notion tools that agents see. */
+  tools: number;
+  /** Upstream tools that Warden does not offer, from the last review. */
+  hidden: string[];
+  /** Allowed upstream tools whose schema changed since the pin. */
+  changed: string[];
+  reviewedAt: string | null;
+}
+
+/** the titles of the pages that Notion rules name. Owner pages only; Warden stores no title. */
+async function notionTargets(rules: RuleStore, source: NotionSource) {
+  const resources = [...new Set(rules.list().map((r) => r.resource).filter((r) => notionIdOf(r) !== null))].slice(0, 50);
+  const found = await Promise.all(resources.map((resource) => source.metadata(notionIdOf(resource)!).then((m) => m, () => null)));
+  return resources.flatMap((resource, n) => {
+    const m = found[n];
+    return m ? [{ resource, name: m.title, detail: m.kind }] : [];
+  });
+}

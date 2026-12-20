@@ -1,11 +1,11 @@
 import { statement } from "../store/sqlite/statements.js";
-import type Database from "better-sqlite3";
+import type { SqlDatabase } from "../ports/sql.js";
 import { CHAT_URI, LABEL_NAME } from "./types.js";
 import { EMAIL_ADDR_URI, EMAIL_DOMAIN_URI, isEmailResource } from "./email/uri.js";
 
 /** Spec §6: a label is a name and a set of chat URIs. Labels never hold message text. */
 export class LabelStore {
-  constructor(private readonly db: Database.Database) {}
+  constructor(private readonly db: SqlDatabase) {}
 
   add(chat: string, label: string): void {
     if (!LABEL_NAME.test(label)) throw new Error("Use a-z, 0-9 and - for the label name.");

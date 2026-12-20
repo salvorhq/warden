@@ -1,0 +1,50 @@
+/**
+ * The hosted entry (hosted plan v3, section 4.3, items S1 to S3 and S6 to S8). A Cloudflare Durable Object imports the
+ * core from here: the context root, the schema and the port types. Nothing here is local-only: no SQLite driver, no
+ * child process, no socket and no file wiring of the local runtime.
+ *
+ * Two CI checks read this file as their start point: scripts/check-hosted-imports.mjs (the import graph) and
+ * scripts/check-module-state.mjs (no mutable module-level state in the modules that it reaches).
+ */
+
+// The context root.
+export { createTenantContext } from "./tenant-context.js";
+export type { AppOptions, GranolaStatus, NotionStatus, TenantContext, TenantCredentialParts, TenantPorts } from "./tenant-context.js";
+
+// The schema, applied to a database that is already open.
+export { initSchema, SCHEMA_VERSION } from "./store/sqlite/migrations/index.js";
+
+// S1: the SqlDatabase port.
+export { PORTABLE_PRAGMAS } from "./ports/sql.js";
+export type { SqlDatabase, SqlPragmaOptions, SqlRunResult, SqlStatement, SqlTransaction } from "./ports/sql.js";
+
+// S2: the parts that a Worker cannot run come in through ports.
+export { UNAVAILABLE_ATTACHMENT_TEXT } from "./ports/attachment-text.js";
+export type { AttachmentText, AttachmentTextRun, ExtractTextFn, TextLimits, TextResult, TextStatus, TranscribeConfig, TranscribeFn } from "./ports/attachment-text.js";
+export { unavailableMessageSource } from "./messages/unavailable.js";
+export type { MessageSource } from "./messages/types.js";
+
+// S3: Google tokens.
+export type { GoogleTokenInfo, GoogleTokenSource } from "./ports/google-tokens.js";
+
+// S6: static files.
+export type { AssetManifest, StaticAsset } from "./ports/assets.js";
+
+// S8: audit checkpoints.
+export type { AuditCheckpoint, AuditCheckpointStore } from "./ports/audit-checkpoint.js";
+export { verifyFromCheckpoint, verifyFromLatestCheckpoint, verifyFullChain, type CheckpointVerification } from "./application/audit-chain.js";
+
+// The ports that were on main before this entry.
+export { HOSTED, SELF_HOSTED, capabilitiesOf, HostedOnlyError, type Capabilities, type RuntimeProfile } from "./ports/profile.js";
+export { clockFrom, systemClock, type Clock } from "./ports/clock.js";
+export { silentLogger, type LogFields, type Logger, type LogValue } from "./ports/logger.js";
+export { noSecrets, type SecretName, type SecretStore } from "./ports/secrets.js";
+export { PortConflictError, PortError, PortTimeoutError, PortUnavailableError, type PortName } from "./ports/errors.js";
+export { ANY_VERSION, type CredentialChange, type CredentialInfo, type CredentialRef, type CredentialStore, type UpstreamCredentialFiles } from "./ports/credentials.js";
+export type { Paths, UpstreamConnector } from "./ports/paths.js";
+export type { ConfigActor, ConfigPatch, ConfigPatchOp, ConfigProvider, ConfigSnapshot, ConfigValue, Revision } from "./ports/config.js";
+export type { AgentCredential, Authenticator, OwnerAuth, OwnerRequest, OwnerSession, Principal } from "./ports/auth.js";
+export type { AdminApi } from "./ports/admin.js";
+export type { ApprovalNotice, ApprovalNotifier } from "./ports/approval-notify.js";
+export type { Config } from "./config.js";
+export type { Resolver } from "./types.js";

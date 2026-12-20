@@ -5,24 +5,9 @@ import { dirname, join } from "node:path";
 import { safeInstallFolder, type TextResult } from "./run.js";
 import { homebrewReadSet, SANDBOX_EXEC, sandboxed, sandboxProfile, type OtoolRunner, type SandboxPolicy } from "./sandbox.js";
 
-/** local transcription with ffmpeg and whisper.cpp. Nothing leaves the Mac. */
-export interface TranscribeConfig {
-  /** Absolute paths. whisperCli or model null means transcription is not installed. */
-  whisperCli: string | null;
-  ffmpeg: string;
-  model: string | null;
-  language: string;
-  threads: number;
-  timeoutMs: number;
-  maxSeconds: number;
-  /** The most jobs that wait for the one transcription slot. A job over the cap gets "busy". */
-  maxQueue: number;
-  sandbox: boolean;
-}
-/** The defaults of attachments.transcribe in the config. */
-export const TRANSCRIBE_DEFAULTS: TranscribeConfig = {
-  whisperCli: null, ffmpeg: "/opt/homebrew/bin/ffmpeg", model: null, language: "auto", threads: 4, timeoutMs: 120_000, maxSeconds: 900, maxQueue: 4, sandbox: true,
-};
+// The config type and its defaults live in the AttachmentText port, so the hosted bundle can load them without this module.
+import type { TranscribeConfig } from "../ports/attachment-text.js";
+export { TRANSCRIBE_DEFAULTS, type TranscribeConfig } from "../ports/attachment-text.js";
 
 /**
  * ffmpeg reads only the input file (protocol "file"), with the demuxer of the checked type.

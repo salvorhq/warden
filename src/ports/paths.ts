@@ -108,11 +108,16 @@ export interface LocalPathsOptions {
 
 const AGENT_ID = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 
-/** src/ports/paths.ts and dist/ports/paths.js both sit two folders below the root. */
-const THIS_FILE = fileURLToPath(import.meta.url);
+/**
+ * src/ports/paths.ts and dist/ports/paths.js both sit two folders below the root. It is read at each call, not when
+ * the module loads: in a Worker bundle import.meta.url is not a file: URL, and the hosted entry reaches this module.
+ */
+const thisFile = (): string => fileURLToPath(import.meta.url);
 
-export function packagePaths(root = resolve(dirname(THIS_FILE), "..", "..")): PackagePaths {
-  const fromSource = THIS_FILE.endsWith(".ts");
+export function packagePaths(root?: string): PackagePaths {
+  const file = thisFile();
+  root ??= resolve(dirname(file), "..", "..");
+  const fromSource = file.endsWith(".ts");
   const codeDir = join(root, fromSource ? "src" : "dist");
   return {
     kind: existsSync(join(root, "src")) ? "checkout" : "package",

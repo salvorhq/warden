@@ -1,6 +1,6 @@
-import type Database from "better-sqlite3";
+import type { SqlDatabase } from "../../../ports/sql.js";
 
-export function addQueryIndexes(db: Database.Database): void {
+export function addQueryIndexes(db: SqlDatabase): void {
   // The existing UNIQUE index starts with agent and resource. It covers agent lookups.
   db.exec(`
     CREATE INDEX IF NOT EXISTS rules_resource_agent ON rules(resource, agent, source, operation);

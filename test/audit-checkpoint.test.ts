@@ -1,0 +1,97 @@
+import { describe, expect, it } from "vitest";
+import { verifyFromCheckpoint, verifyFromLatestCheckpoint, verifyFullChain } from "../src/application/audit-chain.js";
+import { SqliteAuditLog, type AuditEntry } from "../src/audit.js";
+import type { AuditCheckpoint } from "../src/ports/audit-checkpoint.js";
+import { tempDb } from "./helpers.js";
+
+const entry = (n: number): AuditEntry => ({
+  ts: `2026-10-12T10:00:0${n % 10}.000Z`, agent: "codex", tool: "ask", question: `fictional question ${n}`, purpose: "Fill in a form",
+  task_id: null, jev: null, items: [], approval_path: "none", weak: false, status: "ok", request_id: `req_${n}`,
+});
+
+function chain(count: number) {
+  const db = tempDb();
+  const log = new SqliteAuditLog(db);
+  const heads = Array.from({ length: count }, (_, n) => log.append(entry(n + 1)));
+  return { db, log, heads };
+}
+
+describe("verifyFromCheckpoint", () => {
+  it("passes a valid chain from a checkpoint to the head", () => {
+    const { log, heads } = chain(6);
+    expect(verifyFromCheckpoint(log, heads[2]!)).toEqual({ ok: true, lastVerifiedSeq: 6 });
+    expect(verifyFromCheckpoint(log, heads[5]!)).toEqual({ ok: true, lastVerifiedSeq: 6 });
+  });
+
+  it("passes the empty chain from checkpoint 0 with the genesis hash", () => {
+    const { log } = chain(0);
+    expect(verifyFromCheckpoint(log, { seq: 0, hash: "0".repeat(64) })).toEqual({ ok: true, lastVerifiedSeq: 0 });
+    expect(verifyFromCheckpoint(log, { seq: 0, hash: "f".repeat(64) })).toMatchObject({ ok: false, reason: "checkpoint_mismatch" });
+  });
+
+  it("catches a changed row after the checkpoint", () => {
+    const { db, log, heads } = chain(6);
+    db.prepare("UPDATE audit SET entry = replace(entry, 'question 5', 'question X') WHERE seq = 5").run();
+    expect(verifyFromCheckpoint(log, heads[2]!)).toEqual({ ok: false, reason: "chain_broken", brokenAt: 5, lastVerifiedSeq: 4 });
+  });
+
+  it("catches a changed checkpoint row even when its stored hash still matches the checkpoint", () => {
+    const { db, log, heads } = chain(4);
+    db.prepare("UPDATE audit SET entry = replace(entry, 'question 3', 'question X') WHERE seq = 3").run();
+    expect(verifyFromCheckpoint(log, heads[2]!)).toMatchObject({ ok: false, reason: "chain_broken", brokenAt: 3 });
+  });
+
+  it("does not read a changed row before the checkpoint, and the full check still catches it", () => {
+    const { db, log, heads } = chain(6);
+    db.prepare("UPDATE audit SET entry = replace(entry, 'question 1', 'question X') WHERE seq = 1").run();
+    expect(verifyFromCheckpoint(log, heads[3]!)).toEqual({ ok: true, lastVerifiedSeq: 6 });
+    expect(verifyFullChain(log)).toEqual({ ok: false, reason: "chain_broken", brokenAt: 1, lastVerifiedSeq: 0 });
+  });
+
+  it("fails on a checkpoint hash that does not match the stored row", () => {
+    const { log, heads } = chain(4);
+    expect(verifyFromCheckpoint(log, { seq: 2, hash: heads[3]!.hash })).toEqual({ ok: false, reason: "checkpoint_mismatch", brokenAt: 2, lastVerifiedSeq: 0 });
+  });
+
+  it("fails when the checkpoint row is missing: deleted, or above the head", () => {
+    const { db, log, heads } = chain(4);
+    expect(verifyFromCheckpoint(log, { seq: 9, hash: heads[3]!.hash })).toEqual({ ok: false, reason: "checkpoint_missing", brokenAt: 9, lastVerifiedSeq: 0 });
+    db.prepare("DELETE FROM audit WHERE seq = 2").run();
+    expect(verifyFromCheckpoint(log, heads[1]!)).toEqual({ ok: false, reason: "checkpoint_missing", brokenAt: 2, lastVerifiedSeq: 0 });
+  });
+
+  it("fails closed when the row before the checkpoint is missing: chain_broken at seq-1", () => {
+    const { db, log, heads } = chain(5);
+    db.prepare("DELETE FROM audit WHERE seq = 2").run();
+    // The checkpoint row 3 is still there with its hash, but its link to row 2 cannot be checked.
+    expect(verifyFromCheckpoint(log, heads[2]!)).toEqual({ ok: false, reason: "chain_broken", brokenAt: 2, lastVerifiedSeq: 0 });
+  });
+
+  it("fails on a gap after the checkpoint", () => {
+    const { db, log, heads } = chain(6);
+    db.prepare("DELETE FROM audit WHERE seq = 4").run();
+    // The first row after the gap breaks the chain.
+    expect(verifyFromCheckpoint(log, heads[1]!)).toEqual({ ok: false, reason: "chain_broken", brokenAt: 5, lastVerifiedSeq: 3 });
+  });
+
+  it("fails closed on a checkpoint without a valid sequence or hash", () => {
+    const { log, heads } = chain(2);
+    const bad: unknown[] = [null, {}, { seq: -1, hash: heads[0]!.hash }, { seq: 1.5, hash: heads[0]!.hash }, { seq: "1", hash: heads[0]!.hash },
+      { seq: 1, hash: heads[0]!.hash.toUpperCase() }, { seq: 1, hash: "abc" }];
+    for (const checkpoint of bad) expect(verifyFromCheckpoint(log, checkpoint as AuditCheckpoint)).toMatchObject({ ok: false, reason: "checkpoint_invalid" });
+  });
+});
+
+describe("verifyFromLatestCheckpoint", () => {
+  it("uses the newest checkpoint of the store, and the full check when the store has none", async () => {
+    const { db, log, heads } = chain(5);
+    db.prepare("UPDATE audit SET entry = replace(entry, 'question 1', 'question X') WHERE seq = 1").run();
+    expect(await verifyFromLatestCheckpoint(log, { latest: async () => heads[2]! })).toEqual({ ok: true, lastVerifiedSeq: 5 });
+    expect(await verifyFromLatestCheckpoint(log, { latest: async () => null })).toMatchObject({ ok: false, reason: "chain_broken", brokenAt: 1 });
+  });
+
+  it("passes an error of the store to the caller", async () => {
+    const { log } = chain(1);
+    await expect(verifyFromLatestCheckpoint(log, { latest: async () => { throw new Error("store down"); } })).rejects.toThrow("store down");
+  });
+});

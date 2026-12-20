@@ -55,7 +55,9 @@
     "test:client": "node scripts/client-fixture.mjs",
     "test:forms": "node scripts/check-forms.mjs",
     "bench": "npm run build && node scripts/bench/run.mjs",
-    "check:imports": "node scripts/check-imports.mjs"
+    "check:imports": "node scripts/check-imports.mjs",
+    "check:hosted-imports": "node scripts/check-hosted-imports.mjs",
+    "check:module-state": "node scripts/check-module-state.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.32.2",

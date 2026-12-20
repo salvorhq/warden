@@ -1,5 +1,5 @@
 import { statement } from "../../store/sqlite/statements.js";
-import type Database from "better-sqlite3";
+import type { SqlDatabase } from "../../ports/sql.js";
 import { ACCOUNT_ID, normalizeAddress } from "./uri.js";
 
 export type EmailPath = "mcp" | "api";
@@ -34,7 +34,7 @@ export interface OAuthSession {
 export const SESSION_MS = 10 * 60 * 1000;
 
 export class EmailAccountStore {
-  constructor(private readonly db: Database.Database, private readonly now: () => number = Date.now) {}
+  constructor(private readonly db: SqlDatabase, private readonly now: () => number = Date.now) {}
 
   add(id: string, address: string, path: EmailPath): EmailAccountRow {
     if (!ACCOUNT_ID.test(id)) throw new Error("Use a-z, 0-9 and - for the account ID (at most 32 characters).");

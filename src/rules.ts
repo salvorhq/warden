@@ -1,5 +1,5 @@
 import { statement } from "./store/sqlite/statements.js";
-import type Database from "better-sqlite3";
+import type { SqlDatabase } from "./ports/sql.js";
 import type { RuleOperation } from "./messages/types.js";
 import type { RuleDecision } from "./types.js";
 
@@ -45,7 +45,7 @@ export interface RuleFilter {
 }
 
 export class RuleStore {
-  constructor(private readonly db: Database.Database) {}
+  constructor(private readonly db: SqlDatabase) {}
 
   /** An upsert for tests and fixtures. The web app uses createOwnerRule and updateOwnerRule. */
   setOwnerRule(agent: string, resource: string, decision: RuleDecision, operation: RuleOperation = "*"): RuleRow {

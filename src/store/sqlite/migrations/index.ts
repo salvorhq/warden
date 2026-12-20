@@ -1,4 +1,4 @@
-import type Database from "better-sqlite3";
+import type { SqlDatabase } from "../../../ports/sql.js";
 import { statement } from "../statements.js";
 import { adoptLegacy, memoryTablesOutdated } from "./001-adopt-legacy.js";
 import { addQueryIndexes } from "./002-query-indexes.js";
@@ -6,7 +6,7 @@ import { addWriteExecutions } from "./003-write-executions.js";
 
 export const SCHEMA_VERSION = 3;
 
-export function assertSchemaSupported(db: Database.Database): number {
+export function assertSchemaSupported(db: SqlDatabase): number {
   if (!statement(db, "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_version'").get()) return 0;
   const rows = statement(db, "SELECT version FROM schema_version").all() as Array<{ version: number }>;
   if (rows.some(({ version }) => version > SCHEMA_VERSION)) {
@@ -18,7 +18,7 @@ export function assertSchemaSupported(db: Database.Database): number {
   return rows[0]!.version;
 }
 
-export function migrateSchema(db: Database.Database): void {
+export function migrateSchema(db: SqlDatabase): void {
   const version = assertSchemaSupported(db);
   // SQLite cannot change this pragma inside the migration transaction.
   const rebuild = version === 0 && memoryTablesOutdated(db);
@@ -44,4 +44,15 @@ export function migrateSchema(db: Database.Database): void {
     db.exec("UPDATE memory_forget_gate SET open = 0 WHERE open != 0");
   }).immediate();
   if (rebuild) db.pragma("foreign_keys = ON");
+}
+
+/**
+ * Applies the current schema to a database that is already open (hosted plan v3, item S1). It runs the same
+ * migrations as openDb() and nothing else: no file, no chmod, no journal_mode, no busy_timeout and no user_version.
+ * The schema version lives in the schema_version table, so a driver that refuses those pragmas still works.
+ * The only pragma it runs is foreign_keys (and table_info and foreign_key_check on a legacy file).
+ * It is safe to call again on a database with the current schema.
+ */
+export function initSchema(db: SqlDatabase): void {
+  migrateSchema(db);
 }

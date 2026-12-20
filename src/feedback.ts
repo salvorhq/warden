@@ -1,5 +1,5 @@
 import { statement } from "./store/sqlite/statements.js";
-import type Database from "better-sqlite3";
+import type { SqlDatabase } from "./ports/sql.js";
 import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
 import type { AuditLog } from "./audit.js";
@@ -37,7 +37,7 @@ export class FeedbackInputError extends Error {}
 
 export class FeedbackStore {
   constructor(
-    private readonly db: Database.Database,
+    private readonly db: SqlDatabase,
     private readonly audit: AuditLog,
     private readonly now: () => Date = () => new Date(),
   ) {}

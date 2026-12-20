@@ -3,7 +3,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { parse } from "yaml";
 import { z } from "zod";
-import type { TranscribeConfig } from "./extract/transcribe.js";
+import type { TranscribeConfig } from "./ports/attachment-text.js";
 import { localPaths, type Paths } from "./ports/paths.js";
 import { LocalSecretStore } from "./ports/secrets.js";
 

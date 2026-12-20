@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import type { AssetManifest, StaticAsset } from "../ports/assets.js";
 import { packagePaths } from "../ports/paths.js";
 
 /** The only files under /static/. A name outside this list is a 404, so no path reaches the disk. */
@@ -38,7 +39,12 @@ const hash = (body: Buffer) => createHash("sha256").update(body).digest("base64u
 export function staticFiles(): Map<string, StaticFile> {
   if (files) return files;
   // web/assets/ in the package. The Paths port finds it from src/ (tsx) and from dist/ (tsc).
-  const dir = packagePaths().webAssetsDir;
+  files = loadStaticFiles(packagePaths().webAssetsDir);
+  return files;
+}
+
+/** Reads and hashes the files of one folder. app.css names other files as /static/<name>; each gets its ?v= version. */
+function loadStaticFiles(dir: string): Map<string, StaticFile> {
   const loaded = new Map<string, StaticFile>();
   for (const [name, type] of Object.entries(TYPES)) {
     if (name === "app.css") continue;
@@ -51,8 +57,35 @@ export function staticFiles(): Map<string, StaticFile> {
     return `/static/${name}?v=${file.version}`;
   }));
   loaded.set("app.css", { body: css, type: TYPES["app.css"]!, version: hash(css) });
-  files = loaded;
-  return files;
+  return loaded;
+}
+
+/**
+ * The default AssetManifest (hosted plan v3, item S6): the files of a folder, read and hashed at first use. The
+ * state is on the instance. The default folder is web/assets/ in the package, the same files as staticFiles().
+ */
+export class DiskAssetManifest implements AssetManifest {
+  private loaded: Map<string, StaticFile> | undefined;
+  constructor(private readonly dir: string = packagePaths().webAssetsDir) {}
+
+  private files(): Map<string, StaticFile> {
+    return this.loaded ??= loadStaticFiles(this.dir);
+  }
+
+  url(name: string): string {
+    const file = this.files().get(name);
+    if (!file) throw new Error(`Unknown static file: ${name}`);
+    return `/static/${name}?v=${file.version}`;
+  }
+
+  get(name: string): StaticAsset | undefined {
+    const file = Object.hasOwn(TYPES, name) ? this.files().get(name) : undefined;
+    return file && { type: file.type, version: file.version, bytes: () => new Uint8Array(file.body) };
+  }
+
+  names(): string[] {
+    return [...this.files().keys()];
+  }
 }
 
 export function assetUrl(name: string): string {

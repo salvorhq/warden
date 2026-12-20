@@ -1,5 +1,7 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
+import { FileStamps } from "../runtime/file-stamps.js";
+import type { GoogleTokenSource } from "../ports/google-tokens.js";
 import { silentLogger, type Logger } from "../ports/logger.js";
 import { checkSecretFile, statStamp } from "../ports/secret-files.js";
 import { privateWrite } from "../token-files.js";
@@ -22,7 +24,7 @@ function validateTokens(value: unknown): TokenSet {
  * one token file per account, mode 0600, in a folder with mode 0700.
  * This class is the file layer under the local CredentialStore (src/ports/credentials.ts). The file format is unchanged.
  */
-export class TokenStore {
+export class TokenStore implements GoogleTokenSource {
   private readonly refreshing = new Map<string, Promise<string>>();
   /** The file text of each account, keyed by the stat stamp of the file. A changed file is read again. */
   private readonly cache = new Map<string, { stamp: string; text: string }>();
@@ -42,6 +44,16 @@ export class TokenStore {
     for (const listener of [...this.listeners]) {
       try { listener(); } catch { /* A listener cannot fail a save. */ }
     }
+  }
+
+  /** The files of this folder are read and hashed again only when their stat changed. */
+  private readonly stamps = new FileStamps();
+
+  /** One stamp of every token file in the folder. It changes when a file changes. It holds no token. */
+  stamp(): string {
+    let names: string[] = [];
+    try { names = readdirSync(this.dir).filter((n) => n.endsWith(".json")).sort(); } catch { /* No folder yet. */ }
+    return this.stamps.of(this.dir, names);
   }
 
   /** The stamp of the token file of one account, or null when it has none. It reads no content. */

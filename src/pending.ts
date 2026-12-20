@@ -1,5 +1,5 @@
 import { statement } from "./store/sqlite/statements.js";
-import type Database from "better-sqlite3";
+import type { SqlDatabase } from "./ports/sql.js";
 import { randomBytes } from "node:crypto";
 import type { ApprovalMode } from "./agents.js";
 import type { AuditLog } from "./audit.js";
@@ -69,7 +69,7 @@ const STATE_FOR: Record<ItemAnswer, ItemState> = {
 
 export class PendingStore {
   constructor(
-    private readonly db: Database.Database,
+    private readonly db: SqlDatabase,
     private readonly now: () => Date = () => new Date(),
     /** when set, each expiry that this store applies writes one audit entry in the same transaction. */
     private readonly audit: Pick<AuditLog, "append"> | null = null,

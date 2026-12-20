@@ -4,6 +4,14 @@ import { dirname } from "node:path";
 import { assertSchemaSupported, migrateSchema } from "./store/sqlite/migrations/index.js";
 export { MEMORY_TOOLS, MEMORY_KINDS, MEMORY_CAPTURE_METHODS } from "./store/sqlite/migrations/001-adopt-legacy.js";
 import { assertLiveDbAllowed, type LiveDbGuard } from "./live-db-guard.js";
+import type { SqlDatabase, SqlStatement } from "./ports/sql.js";
+
+// Compile-time checks: a better-sqlite3 Database and Statement keep the SqlDatabase port (src/ports/sql.ts).
+// tsc fails on these two lines when the driver types stop matching the port.
+type AssertSqlDatabase<T extends SqlDatabase> = T;
+type AssertSqlStatement<T extends SqlStatement> = T;
+export type LocalSqlDatabase = AssertSqlDatabase<Database.Database>;
+export type LocalSqlStatement = AssertSqlStatement<Database.Statement>;
 
 export interface OpenOptions {
   /**

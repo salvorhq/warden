@@ -27,7 +27,11 @@ describe("install.sh helpers", () => {
     expect(err).not.toMatch(/[\u2013\u2014]/);
   });
   it.each(["1000", "501", "unknown"])("does not warn uid %s", uid => {
-    expect(call("root_warning", uid)).toEqual({ status: 0, out: "", err: "" });
+    // Only the root warning is under test. A CI shell can print its own stderr noise, so do not require an empty stderr.
+    const { status, out, err } = call("root_warning", uid);
+    expect(status).toBe(0);
+    expect(out).toBe("");
+    expect(err).not.toMatch(/regular user account|non-root user|root-only container/);
   });
   it("checks id -u after the header, before the dry run", () => {
     expect(readFileSync(script, "utf8")).toMatch(

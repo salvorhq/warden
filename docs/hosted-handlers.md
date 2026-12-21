@@ -126,14 +126,14 @@ The handlers trust what the Durable Object passes in. These checks belong to the
 - The header size and the header count. The handlers read only the headers that they need.
 - The read-only connector scope of the beta. See "Known gaps".
 - The approval path of a stateless agent. See "Known gaps".
-- No storage of upstream names in approval records. See "Known gaps".
+- No storage of upstream names in approval records. Calendar and Drive are done (see "Hosted data seams"). The rest is in "Known gaps".
 
 ## Known gaps for hosted, tracked outside this PR
 
 These are existing behaviors of the connectors and of the hosted profile. They need a separate decision. Nobody may assume that they are solved:
 
-- Approval records store upstream names. Calendar names, Drive file and folder names, owner names and email addresses, and Notion and Granola descriptions go into `pending_requests` (the operation and the question). They stay after the decision. The calendar name also goes into the pending answer that the agent gets. A hosted storage format with identifiers only is needed.
-- Gmail attachment handles store the attachment file name, the account address and the message participants in `attachment_handles.locator`. An expired handle row stays in the table until another handle is created. A hosted handle needs stable identifiers and a fresh metadata read at use.
+- Approval records store upstream names. In the hosted profile, Calendar and Drive no longer do (see "Hosted data seams"). The remaining items: owner names and email addresses, and Notion and Granola descriptions go into `pending_requests` (the operation and the question). They stay after the decision. The calendar name also goes into the pending answer that the agent gets. A hosted storage format with identifiers only is needed.
+- Gmail attachment handles: in the hosted profile, the locator holds only the identifiers (see "Hosted data seams"). An expired handle row stays in the table until another handle is created. The email audit entries still hold the correspondent URI, and the email operation still holds the owner address.
 - The stateless approval path can be none. The default agent mode is client. A stateless server has no client form capability, and the hosted profile turns off chat approval. So a client or native agent gets `no_approval_path`. The hosted service must create owner-mode agents, or Warden needs an explicit hosted owner fallback.
 - No hosted read-only connector capability. Drive and Calendar write tools appear when the account's scopes allow them. A tool that is visible is not a permission to write: the connector policy checks still apply. But the hosted profile does not forbid the write tools, and a Drive read scope alone can turn on the tool group that holds write tools. No test pins a read-only restriction for the hosted beta.
 - The hosted instructions name tools that the hosted profile turns off (`approve_request`, `submit_feedback`).
@@ -142,6 +142,16 @@ These are existing behaviors of the connectors and of the hosted profile. They n
 - An MCP request reads the tool sources' stamps through `ToolSet.available()`, also in the hosted profile. The stamps come from the context's credential and token stores (the CredentialStore port). The file stamp helpers (`src/runtime/file-stamps.ts`) are no longer reached from the hosted graph, and `check:hosted-imports` pins that. A hosted adapter must make `stamp()` cheap and free of file access. No test forbids a file access during an MCP request.
 - The upstream MCP client (`src/upstream/mcp.ts`) uses the SDK client, which validates tool output schemas with Ajv. Ajv compiles a schema to code at run time, which can need dynamic code generation. That is not tested in workerd.
 - Connector caches (Notion, Granola) and the web name caches check the age of an entry only when it is read again. They do not erase old entries.
+
+## Hosted data seams
+
+These items apply only to the hosted profile. The self-hosted behavior does not change.
+
+- `AppOptions.googleFetch` (required). It is the one transport for Gmail, Calendar and Drive requests. `createTenantContext` throws without it. `check:hosted-imports` refuses a read of the global `fetch` in the hosted graph. Only `fetchImpl ?? fetch` and a parameter default are allowed.
+- Calendar and Drive store no upstream names. The pending operation and the question hold the calendar, file and folder URIs only. The account binding is the account id and its `created_at`. The approval page reads the names again at render time (the "Details" line, with the usual wait limit). If that read fails, the page shows the URIs. The execution reads the upstream data again and checks it again.
+- Gmail attachment handles. The locator holds `{ account, message, part, nth }` only (`HOSTED_EMAIL_LOCATOR_KEYS`). A fetch reads the message metadata again and checks the account and message policy again before it reads the bytes. A changed or denied message gives the note `denied`. `TenantPorts.attachments` is optional. It replaces the SQLite handle store.
+- Per-connector scope status. An email account whose Google sign-in does not allow Gmail gets the status `unavailable` with `GMAIL_SCOPE_MISSING`. Calendar and Drive stay available on the same sign-in.
+- `src/hosted-entry.ts` exports the Google API classes (`GoogleCalendarApi`, `GoogleDriveApi`, `GmailApiAdapter`) and `AttachmentStore`.
 
 ## The guards
 

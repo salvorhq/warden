@@ -371,3 +371,56 @@ describe("check-hosted-imports: duplicate allow list entries", () => {
     expect(new Set(files).size).toBe(files.length);
   });
 });
+
+describe("check-hosted-imports: the global fetch (review M11)", () => {
+  it.each([
+    ["a direct call", 'export const get = (u: string) => fetch(u);\n', "reads the global fetch outside an injected transport"],
+    ["fetch as a value", 'export const f = fetch;\n', "reads the global fetch outside an injected transport"],
+    ["fetch as an argument", 'declare function use(f: unknown): void;\nuse(fetch);\n', "reads the global fetch outside an injected transport"],
+    ["globalThis.fetch", 'export const get = (u: string) => globalThis.fetch(u);\n', "reads globalThis.fetch"],
+    ["self.fetch with a literal", 'declare const self: { fetch: typeof fetch };\nexport const f = self["fetch"];\n', "reads self.fetch"],
+  ])("fails on %s in a repo file of the graph", async (_name, text, expected) => {
+    const { checkGraph } = await load();
+    const root = tree({ "src/entry.ts": 'import "./a.js";\n', "src/a.ts": text });
+    const findings = checkGraph(["src/entry.ts"], { root }).findings;
+    expect(findings.length).toBeGreaterThan(0);
+    expect(findings.every((f) => f.file === "src/a.ts")).toBe(true);
+    expect(findings.map((f) => f.message).join("\n")).toContain(expected);
+  });
+
+  it("passes the injected transport: fetchImpl ?? fetch, a parameter default, typeof fetch, and members named fetch", async () => {
+    const { checkGraph } = await load();
+    const root = tree({
+      "src/entry.ts": 'import "./a.js";\n',
+      "src/a.ts": [
+        "export class Api {",
+        "  constructor(private readonly o: { fetchImpl?: typeof fetch }) {}",
+        "  get(u: string) { return (this.o.fetchImpl ?? fetch)(u); }",
+        "  async fetch(id: string) { return id; }",
+        "}",
+        "export async function profile(u: string, fetchImpl: typeof fetch = fetch) { return fetchImpl(u); }",
+        "export const backend = { fetch: async () => null };",
+        "export const call = (b: typeof backend) => b.fetch();",
+        "export type F = typeof fetch;",
+      ].join("\n"),
+    });
+    expect(checkGraph(["src/entry.ts"], { root }).findings).toEqual([]);
+  });
+
+  it("does not check the packages: the rule covers the core files", async () => {
+    const { checkGraph } = await load();
+    const root = tree({
+      "src/entry.ts": 'import "pkg";\n',
+      "node_modules/pkg/package.json": JSON.stringify({ name: "pkg", main: "index.js" }),
+      "node_modules/pkg/index.js": "module.exports = (u) => fetch(u);\n",
+    });
+    expect(checkGraph(["src/entry.ts"], { root }).findings).toEqual([]);
+  });
+
+  it("the repo hosted graph has no global fetch outside an injected transport", async () => {
+    const { checkGraph } = await load();
+    const repo = fileURLToPath(new URL("../..", import.meta.url));
+    const findings = checkGraph(["src/hosted-entry.ts"], { root: repo }).findings;
+    expect(findings.filter((f) => f.message.includes("fetch"))).toEqual([]);
+  });
+});

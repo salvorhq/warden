@@ -37,6 +37,12 @@
 //   - An allow list entry that the graph no longer needs (the file is not reached, or no longer imports the module
 //     or calls the watch) fails as stale. Remove it. Two entries for the same file fail too: merge them.
 //
+// The global fetch (review M11). In a repo file of the graph, a value read of the global fetch fails, unless it is the
+// default of an injected transport: the right side of ?? (fetchImpl ?? fetch) or the default of a parameter
+// (fetchImpl: typeof fetch = fetch). A direct call fetch(...), globalThis.fetch (also global, self, window) and fetch
+// read as any other value fail. A hosted context passes googleFetch, so the default is never used for Google there.
+// The rule covers the repo files only, not the packages.
+//
 // Known limits (review new code by hand as well):
 //   - a builtin reached through a package that the check cannot parse, eval or new Function with module code, and
 //     import.meta.require (Bun) are not detected;
@@ -211,9 +217,19 @@ const loaderMessage = (name) => name === "getBuiltinModule"
   ? "names getBuiltinModule (as in process.getBuiltinModule), which loads a builtin that the graph cannot see"
   : "names createRequire, which loads a module that the graph cannot see";
 
+/** True when this global fetch read is the default of an injected transport: a ?? b with fetch as b, or a parameter default. */
+function fetchDefault(node) {
+  const top = wrapped(node);
+  const parent = top.parent;
+  if (!parent) return false;
+  if (ts.isBinaryExpression(parent) && parent.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken && parent.right === top) return true;
+  return ts.isParameter(parent) && parent.initializer === top;
+}
+
 /**
- * Every value import of one source text: { specifier, line, dynamic }, { error, line } or { watch, line }.
- * `watch` is a call of fs.watch or fs.watchFile.
+ * Every value import of one source text: { specifier, line, dynamic }, { error, line }, { watch, line } or
+ * { fetch, line }. `watch` is a call of fs.watch or fs.watchFile. `fetch` is a read of the global fetch that is not
+ * the default of an injected transport.
  */
 export function importsOf(fileName, text) {
   const source = ts.createSourceFile(fileName, text, ts.ScriptTarget.Latest, true, scriptKind(fileName));
@@ -295,6 +311,14 @@ export function importsOf(fileName, text) {
       && GLOBAL_OBJECTS.has(identifierText(node.expression) ?? "")) {
       bypass(node, `reads ${identifierText(node.expression)}.require, which loads a module that the graph cannot see`);
       return;
+    }
+    if (ts.isIdentifier(node) && node.text === "fetch" && !notAValueRead(node) && !inTypePosition(node) && !fetchDefault(node)
+      && !(node.parent && ts.isTypeOfExpression(node.parent))) {
+      found.push({ fetch: "reads the global fetch outside an injected transport (use fetchImpl ?? fetch)", line: lineOf(node) });
+    }
+    if ((ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) && memberName(node) === "fetch"
+      && GLOBAL_OBJECTS.has(identifierText(node.expression) ?? "")) {
+      found.push({ fetch: `reads ${identifierText(node.expression)}.fetch, the global fetch outside an injected transport`, line: lineOf(node) });
     }
     if (ts.isIdentifier(node) && node.text === "require" && !notAValueRead(node)) {
       const parent = node.parent;
@@ -526,6 +550,11 @@ export function checkGraph(entries, { root = process.cwd() } = {}) {
     for (const item of importsOf(file, readFileSync(file, "utf8"))) {
       if (item.error) {
         findings.push({ file: relFile, line: item.line, message: item.error, chain: chain(file) });
+        continue;
+      }
+      if (item.fetch) {
+        // Packages are not checked: the rule is for the core files, which reach Google.
+        if (!relFile.includes("node_modules/")) findings.push({ file: relFile, line: item.line, message: item.fetch, chain: chain(file) });
         continue;
       }
       if (item.watch) {

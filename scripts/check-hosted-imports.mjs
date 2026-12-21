@@ -37,11 +37,29 @@
 //   - An allow list entry that the graph no longer needs (the file is not reached, or no longer imports the module
 //     or calls the watch) fails as stale. Remove it. Two entries for the same file fail too: merge them.
 //
-// The global fetch (review M11). In a repo file of the graph, a value read of the global fetch fails, unless it is the
-// default of an injected transport: the right side of ?? (fetchImpl ?? fetch) or the default of a parameter
-// (fetchImpl: typeof fetch = fetch). A direct call fetch(...), globalThis.fetch (also global, self, window) and fetch
-// read as any other value fail. A hosted context passes googleFetch, so the default is never used for Google there.
-// The rule covers the repo files only, not the packages.
+// The global fetch (review M11). The rule covers the repo files of the graph, not the packages. It builds one
+// TypeScript program over those files (with the tsconfig.json of the root, so lib and @types/node give the globals)
+// and asks the type checker where each name comes from. A name is the global fetch when its declaration is a global
+// value (a lib file, a script file, or a declare global block). An unresolved fetch fails closed. These fail:
+//   - fetch read as a value: a call fetch(u), f(fetch), const f = fetch, { fetch }, [fetch], export { fetch },
+//     export default fetch, x || fetch, c ? fetch : y;
+//   - a member fetch of a global object: globalThis.fetch, self.fetch, global.fetch, window.fetch, with ?. and ?.(),
+//     and ["fetch"] or [`fetch`]. This name rule holds also for a local that has the name of a global object;
+//   - a member fetch (also destructured: const { fetch } = x, const { fetch: f } = x) of any value whose type holds
+//     the global fetch, such as const g = globalThis; g.fetch, or g().fetch where g returns typeof globalThis;
+//   - a computed member of such a value (g()[k]);
+//   - a global object (FETCH_GLOBAL_OBJECTS: globalThis, global, self, window, as the checker resolves them) read in
+//     any other way than a property with a literal name that is not fetch or another global object name, and
+//     typeof. So const g = globalThis, f(globalThis), Reflect.get(globalThis, "fetch"), globalThis[k],
+//     const { fetch } = globalThis and globalThis.self fail. globalThis.crypto and typeof globalThis pass.
+// Allowed: the default of an injected transport, and only for a name in TRANSPORT_DEFAULT_NAMES (fetchImpl,
+// googleFetch): x ?? fetch where x is an identifier or a property access with that last name (this.o.fetchImpl ??
+// fetch), and a parameter with that name (fetchImpl: typeof fetch = fetch). Any other default fails. Not a read: a
+// local const, let, var, function, class member, parameter, catch variable or destructured local named fetch, an
+// import binding named fetch (unless the checker resolves it to the global fetch), an object key fetch, a member
+// fetch of a local object, and typeof fetch. A hosted context passes googleFetch, so the default is never used for
+// Google there. This guard does not replace that runtime requirement: tenant-context.ts must still refuse a hosted
+// context without googleFetch.
 //
 // Known limits (review new code by hand as well):
 //   - a builtin reached through a package that the check cannot parse, eval or new Function with module code, and
@@ -53,6 +71,14 @@
 //     (globalThis[k]), Object.values(globalThis), or a process object that a package hands back;
 //   - a builtin passed on by a listed file in a wrapped form (export const read = fs.readFileSync, or a function
 //     that returns the module) is not seen as a re-export. Review the exports of each listed file.
+//   - the global fetch rule does not check the packages (node_modules): a package can call the global fetch;
+//   - the global fetch reached without a name or a type that the checker can see is not seen: eval or new Function,
+//     this at the top of a script or in a sloppy function, Function("return this")(), a global object handed back
+//     as any or unknown (a function result, a parameter of type any), and a package value that holds the global
+//     fetch under another name;
+//   - a global object reached as a member of a value of type any (x.globalThis where x is any) is not seen;
+//   - a local declared with the name of a global object (const self = ...) is seen as that local for the value
+//     read rule, so const g = self is fine there, but self.fetch still fails by name.
 //
 // Usage: node scripts/check-hosted-imports.mjs [--json] [entry ...]
 // Default entry: src/hosted-entry.ts. Exit 1 on a finding.
@@ -217,19 +243,9 @@ const loaderMessage = (name) => name === "getBuiltinModule"
   ? "names getBuiltinModule (as in process.getBuiltinModule), which loads a builtin that the graph cannot see"
   : "names createRequire, which loads a module that the graph cannot see";
 
-/** True when this global fetch read is the default of an injected transport: a ?? b with fetch as b, or a parameter default. */
-function fetchDefault(node) {
-  const top = wrapped(node);
-  const parent = top.parent;
-  if (!parent) return false;
-  if (ts.isBinaryExpression(parent) && parent.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken && parent.right === top) return true;
-  return ts.isParameter(parent) && parent.initializer === top;
-}
-
 /**
- * Every value import of one source text: { specifier, line, dynamic }, { error, line }, { watch, line } or
- * { fetch, line }. `watch` is a call of fs.watch or fs.watchFile. `fetch` is a read of the global fetch that is not
- * the default of an injected transport.
+ * Every value import of one source text: { specifier, line, dynamic }, { error, line } or { watch, line }. `watch` is
+ * a call of fs.watch or fs.watchFile. The global fetch rule needs the type checker: see globalFetchReads.
  */
 export function importsOf(fileName, text) {
   const source = ts.createSourceFile(fileName, text, ts.ScriptTarget.Latest, true, scriptKind(fileName));
@@ -312,14 +328,6 @@ export function importsOf(fileName, text) {
       bypass(node, `reads ${identifierText(node.expression)}.require, which loads a module that the graph cannot see`);
       return;
     }
-    if (ts.isIdentifier(node) && node.text === "fetch" && !notAValueRead(node) && !inTypePosition(node) && !fetchDefault(node)
-      && !(node.parent && ts.isTypeOfExpression(node.parent))) {
-      found.push({ fetch: "reads the global fetch outside an injected transport (use fetchImpl ?? fetch)", line: lineOf(node) });
-    }
-    if ((ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) && memberName(node) === "fetch"
-      && GLOBAL_OBJECTS.has(identifierText(node.expression) ?? "")) {
-      found.push({ fetch: `reads ${identifierText(node.expression)}.fetch, the global fetch outside an injected transport`, line: lineOf(node) });
-    }
     if (ts.isIdentifier(node) && node.text === "require" && !notAValueRead(node)) {
       const parent = node.parent;
       const isCallee = parent && ts.isCallExpression(parent) && parent.expression === node;
@@ -371,6 +379,186 @@ export function importsOf(fileName, text) {
   };
   visit(source);
   return found;
+}
+
+// ---- The global fetch rule (review M11). It uses the TypeScript type checker, so a name resolves to its declaration.
+
+/**
+ * The only names that can take the global fetch as a default: `<name> ?? fetch` (the left side is an identifier or a
+ * property access whose last name is in this list) and a parameter `<name>: ... = fetch`. Each name is an injected
+ * transport that a hosted context passes in. Review a new name before you add it.
+ */
+export const TRANSPORT_DEFAULT_NAMES = Object.freeze(["fetchImpl", "googleFetch"]);
+/** The names of the global object. A read of one of them can reach the global fetch without the name fetch. */
+export const FETCH_GLOBAL_OBJECTS = Object.freeze(["globalThis", "global", "self", "window"]);
+/** Member names of a global object that are not allowed: fetch itself, and a path to the global object again. */
+const GLOBAL_MEMBER_NAMES = new Set(["fetch", ...FETCH_GLOBAL_OBJECTS]);
+
+/** True when a declaration declares a value in the global scope: a script file, or a declare global block. */
+function globalValueDeclaration(decl) {
+  if (!ts.isFunctionDeclaration(decl) && !ts.isVariableDeclaration(decl)) return false;
+  for (let at = decl.parent; at; at = at.parent) {
+    if (ts.isSourceFile(at)) return !ts.isExternalModule(at);
+    if (ts.isModuleDeclaration(at)) return (at.flags & ts.NodeFlags.GlobalAugmentation) !== 0;
+    if (!(ts.isVariableDeclarationList(at) || ts.isVariableStatement(at) || ts.isModuleBlock(at))) return false;
+  }
+  return false;
+}
+
+/** True when a symbol is a global value. An import binding is global only when its target is. */
+function globalSymbol(checker, symbol) {
+  if (symbol.flags & ts.SymbolFlags.Alias) {
+    const target = checker.getAliasedSymbol(symbol);
+    return target !== symbol && (target.declarations ?? []).some(globalValueDeclaration);
+  }
+  return (symbol.declarations ?? []).some(globalValueDeclaration);
+}
+
+/**
+ * The symbol that an identifier reads as a value: { symbol } (symbol is undefined when the checker cannot resolve
+ * the name), or null when the identifier is not a value read (a declared name, a property name, a type position).
+ */
+function readSymbol(checker, node) {
+  const parent = node.parent;
+  if (!parent || inTypePosition(node)) return null;
+  if (ts.isShorthandPropertyAssignment(parent) && parent.name === node) return { symbol: checker.getShorthandAssignmentValueSymbol(parent) };
+  if (ts.isExportSpecifier(parent)) {
+    if (parent.parent.parent.moduleSpecifier || (parent.propertyName && parent.name === node)) return null;
+    return { symbol: checker.getExportSpecifierLocalTargetSymbol(parent) };
+  }
+  // { fetch: f } = x: the property is checked on the type of x (a binding element of its own).
+  if (ts.isBindingElement(parent) && parent.propertyName === node) return null;
+  if (notAValueRead(node)) return null;
+  return { symbol: checker.getSymbolAtLocation(node) };
+}
+
+/** True when this read of fetch is the default of a reviewed transport (TRANSPORT_DEFAULT_NAMES). */
+function transportDefault(node) {
+  const top = wrapped(node);
+  const parent = top.parent;
+  if (!parent) return false;
+  if (ts.isBinaryExpression(parent) && parent.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken && parent.right === top) {
+    const left = unwrap(parent.left);
+    const name = ts.isIdentifier(left) ? left.text : ts.isPropertyAccessExpression(left) ? left.name.text : null;
+    return TRANSPORT_DEFAULT_NAMES.includes(name ?? "");
+  }
+  return ts.isParameter(parent) && parent.initializer === top && ts.isIdentifier(parent.name) && TRANSPORT_DEFAULT_NAMES.includes(parent.name.text);
+}
+
+/** True when the type of an expression has a member fetch that is the global fetch (typeof globalThis, Window). */
+function typeHoldsGlobalFetch(checker, node) {
+  const member = checker.getPropertyOfType(checker.getTypeAtLocation(node), "fetch");
+  return !!member && globalSymbol(checker, member);
+}
+
+/** Each read of the global fetch in one source file of a program: [{ fetch, line }]. */
+export function globalFetchReads(program, source) {
+  const checker = program.getTypeChecker();
+  const found = [];
+  const seen = new Set();
+  const flag = (node, message) => {
+    const line = source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1;
+    if (seen.has(`${line}:${message}`)) return;
+    seen.add(`${line}:${message}`);
+    found.push({ fetch: message, line });
+  };
+  const visit = (node) => {
+    if (ts.isIdentifier(node) && node.text === "fetch") {
+      const read = readSymbol(checker, node);
+      // An unresolved fetch fails closed: it can only be the global one.
+      const global = read && (!read.symbol || !read.symbol.declarations?.length || globalSymbol(checker, read.symbol));
+      if (global && !ts.isTypeOfExpression(wrapped(node).parent) && !transportDefault(node)) {
+        flag(node, `reads the global fetch outside an injected transport (use ${TRANSPORT_DEFAULT_NAMES[0]} ?? fetch)`);
+      }
+    }
+    if (ts.isIdentifier(node) && FETCH_GLOBAL_OBJECTS.includes(node.text)) {
+      const read = readSymbol(checker, node);
+      const global = read && (!read.symbol || !read.symbol.declarations?.length || globalSymbol(checker, read.symbol));
+      if (global) {
+        const top = wrapped(node);
+        const parent = top.parent;
+        const literalMember = parent && (ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent)) && parent.expression === top
+          ? memberName(parent) : null;
+        // globalThis.crypto and typeof globalThis are fine. globalThis.fetch is a finding of the member rule below.
+        const allowed = (parent && ts.isTypeOfExpression(parent)) || (literalMember !== null && (!GLOBAL_MEMBER_NAMES.has(literalMember) || literalMember === "fetch"));
+        if (!allowed) flag(node, `reads ${node.text} as a value or through a computed member, which can reach the global fetch`);
+      }
+    }
+    if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
+      const name = memberName(node);
+      const object = identifierText(node.expression);
+      if (name === "fetch" && object !== null && FETCH_GLOBAL_OBJECTS.includes(object)) {
+        // By name, also for a local that is named like a global object: fail closed.
+        flag(node, `reads ${object}.fetch, the global fetch outside an injected transport`);
+      } else if (name === "fetch" && typeHoldsGlobalFetch(checker, node.expression)) {
+        flag(node, "reads a member fetch that is the global fetch, outside an injected transport");
+      } else if (name === null && ts.isElementAccessExpression(node) && typeHoldsGlobalFetch(checker, node.expression)) {
+        flag(node, "reads a computed member of a value that holds the global fetch");
+      }
+    }
+    if (ts.isBindingElement(node) && ts.isObjectBindingPattern(node.parent) && !node.dotDotDotToken) {
+      const key = node.propertyName ?? node.name;
+      const keyName = ts.isIdentifier(key) || ts.isStringLiteralLike(key) ? key.text : ts.isComputedPropertyName(key) && ts.isStringLiteralLike(key.expression) ? key.expression.text : null;
+      if (keyName === "fetch" && typeHoldsGlobalFetch(checker, node.parent)) flag(node, "destructures the global fetch, outside an injected transport");
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
+  return found;
+}
+
+// Parsed lib and package files, shared by each program of this process. A program binds a file once, and a later
+// program reuses the bound file (as the language service does).
+const sharedFiles = new Map();
+
+/** The compiler options: the tsconfig.json of the root when it exists (lib, types), else ESNext with the DOM lib. */
+function programOptions(root) {
+  const config = path.join(root, "tsconfig.json");
+  let options = { target: ts.ScriptTarget.ESNext, module: ts.ModuleKind.ESNext, moduleResolution: ts.ModuleResolutionKind.Bundler, types: [] };
+  if (existsSync(config)) {
+    const read = ts.readConfigFile(config, (file) => readFileSync(file, "utf8"));
+    if (!read.error) options = ts.parseJsonConfigFileContent(read.config, ts.sys, root).options;
+  }
+  return { ...options, allowJs: true, noEmit: true, skipLibCheck: true, outDir: undefined, rootDir: undefined, declaration: false, sourceMap: false };
+}
+
+/** A program over the given files. `texts` (absolute path -> text) replaces the text on disk. */
+function makeProgram(files, root, texts = new Map()) {
+  const options = programOptions(root);
+  const host = ts.createCompilerHost(options, true);
+  const read = host.getSourceFile.bind(host);
+  const libDir = path.dirname(ts.getDefaultLibFilePath(options));
+  host.getCurrentDirectory = () => root;
+  host.getSourceFile = (fileName, version, onError, create) => {
+    if (texts.has(path.resolve(fileName))) return ts.createSourceFile(fileName, texts.get(path.resolve(fileName)), version, true, scriptKind(fileName));
+    if (!(fileName.startsWith(libDir) || fileName.includes("/node_modules/"))) return read(fileName, version, onError, create);
+    const key = `${fileName}\0${typeof version === "object" ? `${version.languageVersion}:${version.impliedNodeFormat}` : version}`;
+    if (!sharedFiles.has(key)) sharedFiles.set(key, read(fileName, version, onError, create));
+    return sharedFiles.get(key);
+  };
+  const exists = host.fileExists.bind(host);
+  host.fileExists = (fileName) => texts.has(path.resolve(fileName)) || exists(fileName);
+  return ts.createProgram({ rootNames: files, options, host });
+}
+
+/** The global fetch reads of each file: Map(absolute path -> [{ fetch, line }]). One program for all files. */
+function fetchReadsOfFiles(files, root) {
+  const out = new Map();
+  if (!files.length) return out;
+  const program = makeProgram(files, root);
+  for (const file of files) {
+    const source = program.getSourceFile(file);
+    if (!source) { out.set(file, [{ fetch: "the fetch rule cannot read this file", line: 0 }]); continue; }
+    out.set(file, globalFetchReads(program, source));
+  }
+  return out;
+}
+
+/** The global fetch reads of one source text, for a test or a quick check: [{ fetch, line }]. Default libs only. */
+export function fetchReadsOf(fileName, text, { root = path.dirname(path.resolve(fileName)) } = {}) {
+  const file = path.resolve(fileName);
+  const program = makeProgram([file], root, new Map([[file, text]]));
+  return globalFetchReads(program, program.getSourceFile(file));
 }
 
 function fileExists(file) {
@@ -510,7 +698,7 @@ export function loadAllowList(root) {
  * Walks the graph. Returns { files, findings }. Each finding has the chain of imports from the entry, so the
  * report shows how the forbidden module is reached.
  */
-export function checkGraph(entries, { root = process.cwd() } = {}) {
+export function checkGraph(entries, { root = process.cwd(), checkFetch = true } = {}) {
   const allowList = loadAllowList(root);
   const findings = [...allowList.findings];
   // file -> the keys that the allow list gives it. Each key that the walk uses is marked, the rest is stale.
@@ -550,11 +738,6 @@ export function checkGraph(entries, { root = process.cwd() } = {}) {
     for (const item of importsOf(file, readFileSync(file, "utf8"))) {
       if (item.error) {
         findings.push({ file: relFile, line: item.line, message: item.error, chain: chain(file) });
-        continue;
-      }
-      if (item.fetch) {
-        // Packages are not checked: the rule is for the core files, which reach Google.
-        if (!relFile.includes("node_modules/")) findings.push({ file: relFile, line: item.line, message: item.fetch, chain: chain(file) });
         continue;
       }
       if (item.watch) {
@@ -601,6 +784,13 @@ export function checkGraph(entries, { root = process.cwd() } = {}) {
     }
   }
   const files = [...seen].map(rel).sort();
+  if (checkFetch) {
+    // Packages are not checked: the rule is for the core files, which reach Google.
+    const own = [...seen].filter((file) => !rel(file).includes("node_modules/") && /\.(c|m)?(t|j)sx?$/.test(file) && !forbiddenFile(rel(file)));
+    for (const [file, items] of fetchReadsOfFiles(own, root)) {
+      for (const item of items) findings.push({ file: rel(file), line: item.line, message: item.fetch, chain: chain(file) });
+    }
+  }
   // A stale entry fails too: the allow list must shrink when the graph does.
   for (const [file, keys] of allowFor) {
     if (!files.includes(file)) {
@@ -616,7 +806,8 @@ export function checkGraph(entries, { root = process.cwd() } = {}) {
 
 /** The repo files (not node_modules) that the hosted entry reaches. check-module-state.mjs reads this list. */
 export function hostedSourceFiles(entries = [DEFAULT_ENTRY], { root = process.cwd() } = {}) {
-  return checkGraph(entries, { root }).files.filter((file) => !file.includes("node_modules/"));
+  // The file list does not depend on the fetch rule, so the type checker is not built here.
+  return checkGraph(entries, { root, checkFetch: false }).files.filter((file) => !file.includes("node_modules/"));
 }
 
 export function run(argv, { root = process.cwd(), log = console.log, error = console.error } = {}) {

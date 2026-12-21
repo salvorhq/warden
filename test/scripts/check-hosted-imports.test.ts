@@ -424,3 +424,105 @@ describe("check-hosted-imports: the global fetch (review M11)", () => {
     expect(findings.filter((f) => f.message.includes("fetch"))).toEqual([]);
   });
 });
+
+describe("check-hosted-imports: the global fetch rule resolves names with the type checker", () => {
+  const findingsOf = async (text: string) => {
+    const { checkGraph } = await load();
+    const root = tree({ "src/entry.ts": 'import "./a.js";\n', "src/a.ts": text });
+    return checkGraph(["src/entry.ts"], { root }).findings;
+  };
+
+  it.each([
+    ["a direct call", "export const get = (u: string) => fetch(u);\n"],
+    ["fetch passed as an argument", "declare function use(f: unknown): void;\nuse(fetch);\n"],
+    ["fetch bound to a const", "export const f = fetch;\n"],
+    ["fetch in a shorthand property", "export const o = { fetch };\n"],
+    ["fetch in an array", "export const a = [fetch];\n"],
+    ["fetch as the default export", "export default fetch;\n"],
+    ["globalThis.fetch", "export const f = globalThis.fetch;\n"],
+    ["self.fetch", "export const f = self.fetch;\n"],
+    ["global.fetch", "declare var global: typeof globalThis;\nexport const f = global.fetch;\n"],
+    ["window.fetch", "export const f = window.fetch;\n"],
+    ["globalThis?.fetch", "export const f = globalThis?.fetch;\n"],
+    ["globalThis.fetch?.()", "export const get = (u: string) => globalThis.fetch?.(u);\n"],
+    ['globalThis["fetch"]', 'export const f = globalThis["fetch"];\n'],
+    ["globalThis[`fetch`]", "export const f = globalThis[`fetch`];\n"],
+    ["globalThis[k] with a key that is not a literal", "declare const k: string;\nexport const f = (globalThis as any)[k];\n"],
+    ["an alias of globalThis", "const g = globalThis;\nexport const f = g.fetch;\n"],
+    ["globalThis passed as an argument", "declare function use(g: unknown): void;\nuse(globalThis);\n"],
+    ["globalThis.self", "export const s = globalThis.self;\n"],
+    ["a global object from a function", "declare function g(): typeof globalThis;\nexport const f = g().fetch;\n"],
+    ["a computed member of a global object from a function", "declare function g(): typeof globalThis;\ndeclare const k: \"crypto\";\nexport const f = g()[k];\n"],
+    ["const { fetch } = globalThis", "export const { fetch } = globalThis;\n"],
+    ["const { fetch: f } = self", "export const { fetch: f } = self;\n"],
+    ["destructuring from an alias of globalThis", "declare function g(): typeof globalThis;\nexport const { fetch: f } = g();\n"],
+    ['Reflect.get(globalThis, "fetch")', 'export const f = Reflect.get(globalThis, "fetch");\n'],
+    ["a default with a name that is not listed (??)", "export const f = (o: { foo?: typeof fetch }) => o.foo ?? fetch;\n"],
+    ["a parameter default with a name that is not listed", "export function p(foo: typeof fetch = fetch) { return foo; }\n"],
+    ["a default with ||", "declare const fetchImpl: typeof fetch | undefined;\nexport const f = fetchImpl || fetch;\n"],
+    ["a default with a conditional", "declare const fetchImpl: typeof fetch | undefined;\nexport const f = fetchImpl ? fetchImpl : fetch;\n"],
+    ["fetch with ?? on the left side", "declare const fetchImpl: typeof fetch | undefined;\nexport const f = fetch ?? fetchImpl;\n"],
+  ])("fails on %s", async (_name, text) => {
+    const findings = await findingsOf(text);
+    expect(findings.length).toBeGreaterThan(0);
+    expect(findings.every((f) => f.file === "src/a.ts" && f.line > 0)).toBe(true);
+    expect(findings.every((f) => /fetch|globalThis|self/.test(f.message))).toBe(true);
+  });
+
+  it.each([
+    ["a local const named fetch", 'const fetch = (u: string) => u;\nexport const r = fetch("x");\nexport const o = { fetch };\nexport const a = [fetch];\n'],
+    ["a local let named fetch", "let fetch = 1;\nfetch = 2;\nexport const r = fetch;\n"],
+    ["a local var named fetch", "var fetch = (u: string) => u;\nexport const r = fetch;\nexport { fetch };\n"],
+    ["a function named fetch", "function fetch() { return 1; }\nexport const r = fetch();\nexport default fetch;\n"],
+    ["a parameter named fetch", 'export const f = (fetch: (u: string) => void) => fetch("x");\n'],
+    ["an import binding named fetch", 'import { fetch } from "./x.js";\nexport const f = fetch;\nexport const r = fetch();\n'],
+    ["a class member named fetch", "export class A {\n  fetch() { return 1; }\n  go() { return this.fetch(); }\n}\n"],
+    ["an object key named fetch", "export const o = { fetch: 1, ['fetch']: 2 };\n"],
+    ["a member fetch of a local object", 'const o = { fetch: (u: string) => u };\nexport const r = o.fetch("x");\nexport const s = o["fetch"];\n'],
+    ["a catch variable named fetch", "try { void 0; } catch (fetch) { console.log(fetch); }\n"],
+    ["a destructured local named fetch", 'const o = { fetch: (u: string) => u };\nconst { fetch } = o;\nexport const r = fetch("x");\n'],
+    ["a destructured local with a new name", "const o = { fetch: 1 };\nexport const { fetch: f } = o;\n"],
+    ["a local named self", "export class A { go() { const self = this; return [self]; } }\n"],
+    ["a parameter named window", "export const f = (window: { start: number }) => window.start;\n"],
+    ["a literal member of a global object, and typeof", "export const c = globalThis.crypto;\nexport const t = typeof globalThis;\nexport const u = typeof fetch;\n"],
+    ["fetch in a type position", "export type F = typeof fetch;\nexport const f = (g: typeof globalThis.fetch) => g;\n"],
+  ])("passes %s", async (_name, text) => {
+    const files: Record<string, string> = text.includes('"./x.js"') ? { "src/x.ts": "export const fetch = () => 1;\n" } : {};
+    const { checkGraph } = await load();
+    const root = tree({ "src/entry.ts": 'import "./a.js";\n', "src/a.ts": text, ...files });
+    expect(checkGraph(["src/entry.ts"], { root }).findings).toEqual([]);
+  });
+
+  it("passes each listed transport default and lists exactly fetchImpl and googleFetch", async () => {
+    const { TRANSPORT_DEFAULT_NAMES } = await import(new URL("../../scripts/check-hosted-imports.mjs", import.meta.url).href) as { TRANSPORT_DEFAULT_NAMES: readonly string[] };
+    expect([...TRANSPORT_DEFAULT_NAMES]).toEqual(["fetchImpl", "googleFetch"]);
+    expect(Object.isFrozen(TRANSPORT_DEFAULT_NAMES)).toBe(true);
+    const findings = await findingsOf([
+      "declare const googleFetch: typeof fetch | undefined;",
+      "export const a = (googleFetch ?? fetch)('u');",
+      "export const b = (o: { fetchImpl?: typeof fetch }) => (o.fetchImpl ?? fetch)('u');",
+      "export const c = (o: { fetchImpl?: typeof fetch }) => o?.fetchImpl ?? (fetch);",
+      "export function d(fetchImpl: typeof fetch = fetch) { return fetchImpl; }",
+      "export class E { constructor(private readonly fetchImpl: typeof fetch = fetch) {} }",
+    ].join("\n"));
+    expect(findings).toEqual([]);
+  });
+
+  it("checks the import target: a module that passes on the global fetch is flagged where it reads it", async () => {
+    const { checkGraph } = await load();
+    const root = tree({
+      "src/entry.ts": 'import { fetch } from "./x.js";\nexport const r = fetch;\n',
+      "src/x.ts": "const f = fetch;\nexport { f as fetch };\n",
+    });
+    const findings = checkGraph(["src/entry.ts"], { root }).findings;
+    expect(findings.map((f) => `${f.file}:${f.line}`)).toEqual(["src/x.ts:1"]);
+  });
+
+  it("the repo hosted graph is clean under the checker rule", async () => {
+    const { checkGraph } = await load();
+    const repo = fileURLToPath(new URL("../..", import.meta.url));
+    const { files, findings } = checkGraph(["src/hosted-entry.ts"], { root: repo });
+    expect(findings.filter((f) => /fetch|globalThis|global object/.test(f.message))).toEqual([]);
+    expect(files).toContain("src/tenant-context.ts");
+  });
+});

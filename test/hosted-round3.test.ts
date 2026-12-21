@@ -78,3 +78,81 @@ describe("Google clients: the HTTP timeout starts before the token wait, as on m
   });
 });
 
+/* ---------- Finding 6: each list result is read again before delivery ---------- */
+
+describe("hosted Drive list: the direct parents of each result are read again after the list (review round 3, finding 6)", () => {
+  const denied = "den1";
+  type Listed = { status: string; files: Array<{ id?: string; uri?: string }>; pending: { request_id: string } | null };
+  const setUp = (h: ReturnType<typeof hosted>) => {
+    h.google.files[denied] = { id: denied, name: "Denied", mimeType: FOLDER_MIME, parents: [IDS.root], owners: [{ me: true }] };
+    h.app.rules.setOwnerRule("*", `gdrive:folder:${denied}`, "deny");
+  };
+  /** After the list answer, the next Drive request sees `change` applied: the file changes once the list is out. */
+  const afterList = (google: FakeGoogle, change: () => void) => {
+    let listed = false; let done = false;
+    google.during.hook = (url) => {
+      if (url.pathname === "/drive/v3/files") { listed = true; return; }
+      if (listed && !done) { done = true; change(); }
+    };
+  };
+  const filesOf = (r: Listed) => JSON.stringify(r.files);
+  /** A rule delivery needs folders that the owner owns: a shared folder turns an allow into an ask. */
+  const owned = (google: FakeGoogle) => { for (const f of Object.values(google.files)) f.ownedByMe = true; };
+  async function approvedList(h: ReturnType<typeof hosted>): Promise<string> {
+    h.app.rules.setOwnerRule("*", `gdrive:folder:${IDS.folder}`, "ask");
+    const asked = await h.app.drive.listFolder(h.ctx(), { folder: `gdrive:folder:${IDS.folder}`, purpose: "see the folder" }) as Listed;
+    expect(asked.pending?.request_id).toMatch(/^req_/);
+    h.app.owner.decide(asked.pending!.request_id, "allow_once");
+    return asked.pending!.request_id;
+  }
+
+  it("a file that moves to a denied folder after the list answer is left out", async () => {
+    const h = hosted();
+    setUp(h);
+    const id = await approvedList(h);
+    afterList(h.google, () => { h.google.files[IDS.file]!.parents = [denied]; });
+    const r = await h.app.lifecycle.resume(h.ctx(), id) as Listed;
+    expect(filesOf(r)).not.toContain(IDS.file);
+    // Guard: the file was read again after the list.
+    const list = h.google.calls.findIndex((u) => new URL(u).pathname === "/drive/v3/files");
+    expect(h.google.calls.slice(list + 1).some((u) => new URL(u).pathname === `/drive/v3/files/${IDS.file}`)).toBe(true);
+  });
+
+  it("a rule delivery: a file that moves after the list answer is left out, also into a folder that no rule denies", async () => {
+    const h = hosted();
+    setUp(h);
+    h.google.files.other1 = { id: "other1", name: "Other", mimeType: FOLDER_MIME, parents: [IDS.upper], owners: [{ me: true }] };
+    owned(h.google);
+    h.app.rules.setOwnerRule("*", `gdrive:folder:${IDS.upper}`, "allow");
+    afterList(h.google, () => { h.google.files[IDS.file]!.parents = ["other1"]; });
+    const r = await h.app.drive.listFolder(h.ctx(), { folder: `gdrive:folder:${IDS.folder}`, purpose: "see the folder" }) as Listed;
+    expect([r.status, r.pending]).toEqual(["ok", null]);
+    expect(filesOf(r)).not.toContain(IDS.file);
+  });
+
+  it("a new version after the list answer, and a list entry without a version, are left out", async () => {
+    for (const change of ["version", "none"] as const) {
+      const h = hosted();
+      if (change === "none") delete h.google.files[IDS.file]!.version;
+      const id = await approvedList(h);
+      if (change === "version") afterList(h.google, () => { h.google.files[IDS.file]!.version = "8"; });
+      const r = await h.app.lifecycle.resume(h.ctx(), id) as Listed;
+      expect(filesOf(r), change).not.toContain(IDS.file);
+    }
+  });
+
+  it("control: an unchanged file is delivered, by approval and by rule", async () => {
+    const a = hosted();
+    const id = await approvedList(a);
+    const r = await a.app.lifecycle.resume(a.ctx(), id) as Listed;
+    expect(r.status).toBe("ok");
+    expect(filesOf(r)).toContain(IDS.file);
+    const b = hosted();
+    owned(b.google);
+    b.app.rules.setOwnerRule("*", `gdrive:folder:${IDS.folder}`, "allow");
+    const direct = await b.app.drive.listFolder(b.ctx(), { folder: `gdrive:folder:${IDS.folder}`, purpose: "see the folder" }) as Listed;
+    expect([direct.status, direct.pending]).toEqual(["ok", null]);
+    expect(filesOf(direct)).toContain(IDS.file);
+  });
+});
+

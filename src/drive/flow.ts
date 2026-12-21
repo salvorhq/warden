@@ -933,6 +933,13 @@ export class DriveFlow {
     return this.fileTarget(this.ancestry(account), now);
   }
 
+  /** Hosted: the file read again is the same file as `before`: the same ID, not in the trash, the same version (both present), the same parents. */
+  private async sameFileNow(api: DriveApi, before: ApiFile): Promise<boolean> {
+    const now = await api.get(before.id);
+    return !!now && !now.trashed && now.id === before.id && before.version !== undefined && now.version === before.version &&
+      sameSet(parentsOf(now), parentsOf(before));
+  }
+
   private async call(frame: Frame, api: DriveApi, account: EmailAccountRow, file: ApiFile | null, viaApproval: boolean, ancestry: Ancestry, markSent?: () => void): Promise<Result> {
     const op = frame.op!; const agent = frame.ctx.agent.id; const call = op.call;
     const empty: Result = { files: [], nextPageToken: null, content: null, written: false };
@@ -951,6 +958,10 @@ export class DriveFlow {
       const kept: ApiFile[] = [];
       for (const f of files) {
         if (!DRIVE_ID.test(f.id)) continue;
+        // Hosted (review round 3, finding 6): the direct parents of each result come from a read after the list read,
+        // not from the list response. A file that is gone, in the trash, of another version or under other parents is
+        // left out, also when Drive gives no version.
+        if (this.deps.hosted && !(await this.sameFileNow(api, f))) continue;
         const d = await decideFor(f);
         if (d.kind !== "deny" && (viaApproval || d.kind === "allow")) kept.push(f);
       }

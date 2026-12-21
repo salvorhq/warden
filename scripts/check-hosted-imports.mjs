@@ -456,7 +456,7 @@ export const TRANSPORT_DEFAULT_DECLARATIONS = Object.freeze([
   "src/drive/api.ts#GoogleDriveApi.send",
   "src/google/oauth.ts#post",
   "src/google/oauth.ts#fetchProfileAddress",
-  "src/messages/email/gmail-api.ts#GmailApiAdapter.get",
+  "src/messages/email/gmail-api.ts#GmailApiAdapter.respond",
   "src/tenant-context.ts#createTenantContext.defaultChecks.labelsCount",
   "src/upstream/mcp.ts#UpstreamMcp.withClient",
   // Granola and Notion (not Google): the connect, token and MCP transports of those connectors.

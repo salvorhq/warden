@@ -6,7 +6,7 @@ import { documentType } from "../../attachments.js";
 import { participantFields, type AttachmentBytes, type AttachmentRef, type GmailAdapter, type MessageBody, type MessageMeta, type MessageSnapshot,
   type SnapshotPart, type ThreadMeta } from "./adapter.js";
 import { decodeBase64Url } from "./body.js";
-import { waitFor } from "../../google/wait.js";
+import { untilAborted, waitFor } from "../../google/wait.js";
 
 interface Part { partId?: string; mimeType?: string; filename?: string; headers?: Array<{ name: string; value: string }>; body?: { size?: number; data?: string; attachmentId?: string }; parts?: Part[] }
 interface ApiMessage { id: string; threadId: string; labelIds?: string[]; internalDate?: string; payload?: Part }
@@ -80,30 +80,48 @@ function fileParts(part: Part | undefined, revision: (part: Part) => string | nu
   return out;
 }
 
+const unreachable = (error: unknown): never => { throw new SourceUnavailableError("Gmail API unreachable", { cause: error }); };
+
 /** The `api` path: the Gmail REST API with Warden's bearer token. */
 export class GmailApiAdapter implements GmailAdapter {
   readonly path = "api" as const;
   readonly marksSpam = true;
   constructor(private readonly o: { base: string; bearer: () => Promise<string>; refresh: () => Promise<void>; fetchImpl?: typeof fetch }) {}
 
-  /** `signal` (the hosted issuance read only): the read and a retry wait also stop when it aborts. Absent: as before. */
   private async get<T>(path: string, params: Record<string, string | string[]> = {}, allowMissing = true, signal?: AbortSignal): Promise<T | null> {
+    const res = await this.respond(path, params, allowMissing, signal);
+    if (res === null) return null;
+    try { return (await res.json()) as T; }
+    catch (error) { throw new SourceUnavailableError("Gmail API returned invalid JSON.", { cause: error }); }
+  }
+
+  /**
+   * One Gmail answer with an ok status, or null for a 404 when `allowMissing`. No signal: as on main (674cc37), the token
+   * first and then the 30 s timeout (review round 5, finding 25). `signal` (the hosted issuance read only): the token
+   * wait, the refresh, the request and a retry wait also stop when it aborts (review round 5, minor 28).
+   */
+  private async respond(path: string, params: Record<string, string | string[]>, allowMissing: boolean, signal?: AbortSignal): Promise<Response | null> {
     const url = new URL(`${this.o.base}${path}`);
     for (const [k, v] of Object.entries(params)) for (const value of [v].flat()) url.searchParams.append(k, value);
     for (let attempt = 1; ; attempt++) {
-      const timeout = AbortSignal.timeout(30_000);
-      const res = await (this.o.fetchImpl ?? fetch)(url, { headers: { Authorization: `Bearer ${await this.o.bearer()}` }, signal: signal ? AbortSignal.any([signal, timeout]) : timeout })
-        .catch((error: unknown) => { throw new SourceUnavailableError("Gmail API unreachable", { cause: error }); });
+      let res: Response;
+      if (signal) {
+        const token = await untilAborted(this.o.bearer(), signal);
+        res = await (this.o.fetchImpl ?? fetch)(url, { headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]) })
+          .catch(unreachable);
+      } else {
+        res = await (this.o.fetchImpl ?? fetch)(url, { headers: { Authorization: `Bearer ${await this.o.bearer()}` }, signal: AbortSignal.timeout(30_000) })
+          .catch(unreachable);
+      }
       if (res.status === 404 && allowMissing) return null;
-      if (res.status === 401 && attempt === 1) { await this.o.refresh(); continue; }
+      if (res.status === 401 && attempt === 1) { await (signal ? untilAborted(this.o.refresh(), signal) : this.o.refresh()); continue; }
       if (res.status === 429 && attempt === 1) {
         if (signal) await waitFor(retryAfterMillis(res.headers.get("retry-after")), signal);
         else await new Promise((r) => setTimeout(r, retryAfterMillis(res.headers.get("retry-after"))));
         continue;
       }
       if (!res.ok) throw new SourceUnavailableError(`Gmail API HTTP ${res.status}`);
-      try { return (await res.json()) as T; }
-      catch (error) { throw new SourceUnavailableError("Gmail API returned invalid JSON.", { cause: error }); }
+      return res;
     }
   }
 

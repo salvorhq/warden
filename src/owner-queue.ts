@@ -8,7 +8,8 @@ import type { ItemAnswer } from "./types.js";
  * It knows no connector: the lifecycle finds the connector of each request by its stored payload.
  */
 export class OwnerQueue {
-  constructor(private readonly lifecycle: Pick<Lifecycle, "ownerList" | "ownerShow" | "ownerDecide" | "ownerApproved" | "ownerWithdraw">) {}
+  constructor(private readonly lifecycle: Pick<Lifecycle, "ownerList" | "ownerShow" | "ownerDecide" | "ownerApproved" | "ownerWithdraw">
+    & Partial<Pick<Lifecycle, "ownerDisplay">>) {}
 
   /** The waiting owner requests. Each one is in the words of its connector, with no private snapshot. */
   list(): OwnerSummary[] {
@@ -17,6 +18,11 @@ export class OwnerQueue {
 
   show(id: string): OwnerSummary {
     return this.lifecycle.ownerShow(id);
+  }
+
+  /** The names of one request, read again from its upstream for the approval page. Nothing is stored. */
+  async display(id: string): Promise<string | null> {
+    return this.lifecycle.ownerDisplay ? this.lifecycle.ownerDisplay(id) : null;
   }
 
   /** The owner's answer. A current deny rule defeats "allow_once". One "owner_decision" audit entry records it. */

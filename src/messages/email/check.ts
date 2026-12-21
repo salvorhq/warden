@@ -1,5 +1,5 @@
 import type { AuditLog, ToolChange } from "../../audit.js";
-import { checkScopes, NeedsReconnectError, ScopeError, TokenRefusalError } from "../../google/oauth.js";
+import { checkScopes, GMAIL_READONLY, grantedScopes, NeedsReconnectError, ScopeError, TokenRefusalError } from "../../google/oauth.js";
 import type { GoogleTokenSource } from "../../ports/google-tokens.js";
 import { compareFingerprint, UpstreamError, type Fingerprint, type UpstreamMcp } from "../../upstream/mcp.js";
 import { autoAcceptable, manualChange, toolChangeEntry } from "../../upstream/trust.js";
@@ -17,7 +17,16 @@ export interface AccountCheckDependencies {
   audit?: Pick<AuditLog, "append">;
   /** the publisher origin. Default: PUBLISHER_ORIGINS.gmail. */
   publisher?: string;
+  /**
+   * true (the hosted profile): a token without the Gmail read scope is a Gmail problem. The account gets the status
+   * "unavailable" with the detail GMAIL_SCOPE_MISSING, which only Gmail reads. The shared "needs_reconnect", which also
+   * turns off Calendar and Drive, stays for a token failure (no token, a refused refresh). Default false: as before.
+   */
+  gmailScopeOnly?: boolean;
 }
+
+/** The status detail of an account whose token lacks the Gmail read scope (the hosted profile). Calendar and Drive still work. */
+export const GMAIL_SCOPE_MISSING = "gmail_scope_missing: The Google sign-in does not allow Gmail.";
 export interface AccountCheckResult { id: string; status: AccountStatus; lines: string[] }
 
 export function errorChain(error: unknown): unknown[] {
@@ -55,11 +64,16 @@ async function runCheck(o: AccountCheckDependencies & { account: EmailAccountRow
   };
   const changed = (): void => { account = o.accounts.get(id)!; expected = signature(account); };
   let tokenPhase = true;
+  let gmailScopeMissing = false;
   try {
     const token = await o.tokens.fresh(id);
     current();
     const saved = o.tokens.load(id);
     if (!saved) throw new NeedsReconnectError("The account has no token.");
+    if (o.gmailScopeOnly && !grantedScopes(saved.scope).includes(GMAIL_READONLY)) {
+      gmailScopeMissing = true;
+      throw new ScopeError("Google did not grant gmail.readonly.");
+    }
     checkScopes(saved.scope);
     tokenPhase = false;
     let labels: number;
@@ -121,6 +135,10 @@ async function runCheck(o: AccountCheckDependencies & { account: EmailAccountRow
   } catch (error) {
     const row = o.accounts.get(id);
     if (!row || signature(row) !== expected) return result("unavailable", "The account changed during its check.");
+    if (gmailScopeMissing) {
+      o.accounts.setStatus(id, "unavailable", GMAIL_SCOPE_MISSING);
+      return result("unavailable", GMAIL_SCOPE_MISSING);
+    }
     const causes = errorChain(error);
     const reconnect = tokenPhase || causes.some((e) => e instanceof NeedsReconnectError || e instanceof ScopeError || e instanceof TokenRefusalError);
     const status = reconnect ? "needs_reconnect" : "unavailable";

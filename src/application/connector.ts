@@ -61,6 +61,11 @@ export interface OwnerView<Op> {
    * The lifecycle then checks the agent and the selection, records the answers and writes the audit entry, in one transaction.
    */
   review(request: PendingRequest, op: Op, answer: ItemAnswer, resource: string | undefined): OwnerReview;
+  /**
+   * Optional, for the approval page of the hosted profile: the names of the request, read again from the upstream with
+   * the owner's token at render time. It writes nothing. null: nothing to add. A stored request holds no such name.
+   */
+  display?(request: PendingRequest, op: Op): Promise<string | null>;
 }
 
 export interface OwnerReview {

@@ -56,6 +56,12 @@ interface Dependencies {
   now?: () => Date;
   /** The shared request lifecycle: the approval store, the audit log, the purpose check and the write protocol. */
   lifecycle: Lifecycle;
+  /**
+   * The hosted profile (review B1): a pending request stores selectors only. Its summary names the calendar by its ID,
+   * and the stored call holds no calendar name and no account address. The approval page reads the names again from
+   * Google (ownerDisplay). Default false: the summary and the stored call of self-hosted Warden, as before.
+   */
+  hosted?: boolean;
 }
 type CallResult = { calendars: CalendarOut[]; events: EventOut[]; more: boolean; created: boolean };
 /** One tool call. `call` is the lifecycle's handle; `ctx` and `entry` are its context and its audit entry. */
@@ -176,6 +182,7 @@ export class CalendarFlow {
             state: request.items.find((item) => item.state === "pending")?.state ?? request.items[0]?.state ?? "expired", count: null }] }),
         review: (request, op, answer, resource) => wholeRequestReview({ request, answer, resource, item: CALENDAR_REQUEST_ITEM,
           what: "Google Calendar request", question: `${op.op} Google Calendar`, source: "gcal", args: op.publicArgs }),
+        display: (_request, op) => this.ownerDisplay(op),
       },
     });
   }
@@ -211,11 +218,9 @@ export class CalendarFlow {
       if (!intWithin(limit, 250) || (input.query !== undefined && !textWithin(input.query, 200))) throw this.bad();
       const { account, calendar } = await this.pickCalendar(input.calendar, input.account, "search");
       const call: CalendarCall = { kind: "events", timeMin: min.toISOString(), timeMax: max.toISOString(), query: input.query?.trim() ?? null, limit };
-      const zone = calendar.timeZone && validTimeZone(calendar.timeZone) ? calendar.timeZone : "UTC";
       return this.start(frame, { tool: "gcal_list_events", op: "search", account, calendar: calendar.id, calendarName: nameOf(calendar), call,
         publicArgs: { calendar: calendar.id, account: account.id, time_min: call.timeMin, time_max: call.timeMax, query: call.query, limit },
-        summary: `List the events in ${calendarWords(nameOf(calendar))}, from ${formatRange(call.timeMin, call.timeMax, zone)}` +
-          (call.query ? `, that match ${JSON.stringify(oneLine(call.query, 200))}.` : "."),
+        summary: this.summaryOf(call, calendar, account.address),
         need: `the owner's calendar events from ${call.timeMin} to ${call.timeMax}${call.query ? ` that match "${call.query}"` : ""}` });
     });
   }
@@ -228,7 +233,7 @@ export class CalendarFlow {
       const { account, calendar } = await this.pickCalendar(target.calendar, input.account, "read");
       return this.start(frame, { tool: "gcal_get_event", op: "read", account, calendar: calendar.id, calendarName: nameOf(calendar),
         call: { kind: "event", eventId: target.id }, publicArgs: { calendar: calendar.id, account: account.id, event: eventUri(calendar.id, target.id) },
-        summary: `Read one event in ${calendarWords(nameOf(calendar))}.`, need: "one event in the owner's calendar" });
+        summary: this.summaryOf({ kind: "event", eventId: target.id }, calendar, account.address), need: "one event in the owner's calendar" });
     });
   }
 
@@ -242,7 +247,6 @@ export class CalendarFlow {
       // A deny wins first. start() gives it the same answer.
       if (this.deps.policy.calendar({ agent: ctx.agent.id, operation: "create", calendar: calendar.id, purposeFit: 1 }).kind !== "deny" &&
         !["owner", "writer"].includes(calendar.accessRole ?? "")) throw calendarUnavailable("read_only_calendar");
-      const zone = input.time_zone ?? (calendar.timeZone && validTimeZone(calendar.timeZone) ? calendar.timeZone : "UTC");
       const timed = "dateTime" in event.start;
       return this.start(frame, { tool: "gcal_create_event", op: "create", account, calendar: calendar.id, calendarName: nameOf(calendar),
         call: { kind: "create", event },
@@ -252,7 +256,7 @@ export class CalendarFlow {
           end: timed ? (event.end as { dateTime: string }).dateTime : (event.end as { date: string }).date,
           attendee_count: event.attendees.length, attachment_count: event.attachments.length, send_invitations: event.sendUpdates,
           content_sha256: sha256({ ...event, id: undefined }) },
-        summary: createSummary(nameOf(calendar), event, zone, account.address), need: "create one event in the owner's calendar" });
+        summary: this.summaryOf({ kind: "create", event }, calendar, account.address), need: "create one event in the owner's calendar" });
     });
   }
 
@@ -295,6 +299,39 @@ export class CalendarFlow {
       } catch { failed.push(account.address); /* One account fails alone. The others still list. */ }
     }
     return { calendars, accounts: accounts.map((a) => a.address), failed };
+  }
+
+  /**
+   * The prompt text of a call. Self-hosted: the calendar name and zone as Google gives them. Hosted: only the calendar ID
+   * and the agent's arguments, because the text is stored with the request (review B1). `calendar` is the calendar as read now.
+   */
+  private summaryOf(call: CalendarCall, calendar: ApiCalendar, ownerAddress: string | null, names = !this.deps.hosted): string {
+    const zone = names && calendar.timeZone && validTimeZone(calendar.timeZone) ? calendar.timeZone : "UTC";
+    const words = names ? calendarWords(nameOf(calendar)) : `the calendar ${calendarUri(calendar.id)}`;
+    switch (call.kind) {
+      case "calendars": return "List your Google calendars (names only).";
+      case "events": return `List the events in ${words}, from ${formatRange(call.timeMin, call.timeMax, zone)}` +
+        (call.query ? `, that match ${JSON.stringify(oneLine(call.query, 200))}.` : ".");
+      case "event": return `Read one event in ${words}.`;
+      case "create": {
+        // The zone of the agent wins. The all-day text uses no zone.
+        const own = "timeZone" in call.event.start ? call.event.start.timeZone : undefined;
+        const text = createSummary(names ? nameOf(calendar) : null, call.event, own ?? zone, ownerAddress);
+        return names ? text : text.replace(`Add an event to ${calendarWords(null)}.`, `Add an event to ${words}.`);
+      }
+    }
+  }
+
+  /**
+   * Owner only, hosted: the names of a stored request for the approval page, read again from Google with the owner's token.
+   * Nothing is written. null: the request names no calendar, or the read failed (the page then shows the IDs only).
+   */
+  async ownerDisplay(op: CalendarOperation): Promise<string | null> {
+    if (op.call.kind === "calendars" || op.calendar === null) return null;
+    const row = this.deps.accounts.get(op.account.id);
+    if (!row || !this.bound(row, op)) return null;
+    const calendar = (await this.deps.apiFor(row).calendars()).find((c) => c.id === op.calendar);
+    return calendar ? this.summaryOf(op.call, calendar, row.address, true) : null;
   }
 
   /* ---------- Input ---------- */
@@ -417,8 +454,10 @@ export class CalendarFlow {
   /* ---------- Authorization ---------- */
 
   private async start(frame: Frame, base: Omit<CalendarOperation, "version" | "source" | "purposeFit" | "calendarName"> & { calendarName?: string | null }): Promise<CalendarResponse> {
+    // Hosted: no calendar name and no account address in the stored call. The account ID and its created_at bind it.
     const op: CalendarOperation = { version: 2, source: "gcal", calendarName: null, ...base, purposeFit: null,
-      account: { id: base.account.id, address: base.account.address, created_at: base.account.created_at } };
+      ...(this.deps.hosted ? { calendarName: null } : {}),
+      account: { id: base.account.id, address: this.deps.hosted ? "" : base.account.address, created_at: base.account.created_at } };
     frame.op = op; frame.entry.args = op.publicArgs;
     frame.entry.question = op.call.kind === "events" ? op.call.query : null;
     const agent = frame.ctx.agent.id;
@@ -442,8 +481,17 @@ export class CalendarFlow {
    * it sends no email, so the event reaches people outside Warden. Only the owner's own answer may do that.
    */
   private needsApproval(agent: string, op: CalendarOperation): boolean {
-    if (op.call.kind === "create" && hasGuests(op.call.event, op.account.address)) return true;
+    if (op.call.kind === "create" && hasGuests(op.call.event, this.ownerAddress(op))) return true;
     return this.deps.policy.requiresApproval({ agent, operation: op.op, calendar: op.calendar, purposeFit: op.purposeFit });
+  }
+
+  /** The address of the bound account. Hosted: from the account row, because the stored call holds none. No row: none. */
+  private ownerAddress(op: CalendarOperation): string {
+    return this.deps.hosted ? this.deps.accounts.get(op.account.id)?.address ?? "" : op.account.address;
+  }
+  /** The account row is the one that the request bound. Hosted compares the ID and created_at, self-hosted also the address. */
+  private bound(row: EmailAccountRow, op: CalendarOperation): boolean {
+    return row.created_at === op.account.created_at && (this.deps.hosted || row.address === op.account.address);
   }
 
   /**
@@ -517,7 +565,7 @@ export class CalendarFlow {
       }
       if (!viaApproval && this.needsApproval(agent, op)) return { response: this.finish(frame, "rules_changed") };
       const row = this.deps.accounts.get(op.account.id);
-      if (!row || row.address !== op.account.address || row.created_at !== op.account.created_at) {
+      if (!row || !this.bound(row, op)) {
         return { response: this.finish(frame, "stale_calendar_request", "The Google account changed. Submit a new request.") };
       }
       let claimed = false;
@@ -565,7 +613,7 @@ export class CalendarFlow {
     if (!viaApproval && this.needsApproval(agent, op)) return this.finish(frame, "rules_changed");
     const row = this.deps.accounts.get(op.account.id);
     const access = this.access().find((a) => a.account.id === op.account.id);
-    if (!row || row.address !== op.account.address || row.created_at !== op.account.created_at) {
+    if (!row || !this.bound(row, op)) {
       return this.finish(frame, "stale_calendar_request", "The Google account changed. Submit a new request.");
     }
     if (!access || !this.usable(access, op.op)) return this.refused(frame, this.refuseAccess(access ?? { account: row, read: false, write: false, missing: [], problem: "no_token" }, op.op));

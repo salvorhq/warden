@@ -1,4 +1,4 @@
-import { documentType, safeName, type AttachmentBackend, type AttachmentStore, type HandleRow } from "../../attachments.js";
+import { documentType, safeName, type AttachmentBackend, type AttachmentHandleStore, type BackendFetch, type HandleRow, type HostedEmailLocator } from "../../attachments.js";
 import type { AuditEntry, AuditItem } from "../../audit.js";
 import type { Connector } from "../../application/connector.js";
 import { approvalPath, approved, intWithin, textWithin, type CallContext } from "../../application/context.js";
@@ -53,16 +53,24 @@ export interface EmailDigestInput {
   categories?: Category[]; purpose: string; task_id?: string | null;
 }
 interface Dependencies {
-  source: Pick<EmailSource, "name" | "attachment" | "accountsInScope" | "owners" | "participants" | "main" | "collect" | "thread" | "threadOf" | "body" | "spamThreadIds">;
+  source: Pick<EmailSource, "name" | "attachment" | "accountsInScope" | "owners" | "participants" | "main" | "collect" | "thread" | "threadOf" | "body" | "spamThreadIds">
+    & Partial<Pick<EmailSource, "meta">>;
   policy: EmailPolicy; config: Config;
+  /**
+   * The hosted profile: an attachment handle stores identifiers only (HOSTED_EMAIL_LOCATOR_KEYS). The fetch reads the
+   * participants again from Gmail and checks the rules again. Default false: the locator of self-hosted Warden, as before.
+   */
+  hosted?: boolean;
   /** without a store the flow lists attachments but issues no handles. */
-  attachments?: AttachmentStore;
+  attachments?: AttachmentHandleStore;
   now?: () => Date;
   /** The shared request lifecycle: the approval store, the purpose check, the audit log and the delivery transaction. */
   lifecycle: Lifecycle;
 }
 interface PreparedEmail {
   accountId: string; meta: MessageMeta; spam: boolean; body: MessageOut | null;
+  /** The stable Gmail part of each attachment (MessageBody.parts). The hosted handle stores it instead of the name. */
+  parts?: Array<string | null>;
   state: "unselected" | "selected" | "returned" | "missing" | "failed";
 }
 interface CandidateEvidence { candidate: ChatCandidate; accountId: string; meta: MessageMeta; address: string }
@@ -414,7 +422,7 @@ export class EmailFlow {
       await Promise.all(batch.map(async (e) => {
         try {
           const body = await this.deps.source.body(current.get(e.accountId)!, e.meta.id);
-          e.state = body ? "returned" : "missing"; e.body = body ? this.output(frame, e, body) : null;
+          e.state = body ? "returned" : "missing"; e.body = body ? this.output(frame, e, body) : null; e.parts = body?.parts;
         } catch (error) { this.fail(frame, e.accountId, error); e.state = "failed"; }
       }));
     }
@@ -434,12 +442,21 @@ export class EmailFlow {
     const body = e.body!; const store = this.deps.attachments; const account = frame.accounts.get(e.accountId);
     if (!body.attachments?.length) return body;
     const seen = new Map<string, number>();
-    const attachments = body.attachments.map((a) => {
-      const nth = seen.get(a.name) ?? 0; seen.set(a.name, nth + 1);
+    const attachments = body.attachments.map((a, index) => {
+      // Hosted: the stable part, not the name, picks the file again. A part without a stable ID gets no handle.
+      const part = this.deps.hosted ? e.parts?.[index] ?? null : null;
+      const key = this.deps.hosted ? `part:${part}` : a.name;
+      const nth = seen.get(key) ?? 0; seen.set(key, nth + 1);
       const type = documentType(a.name, a.type);
       const listed = { name: safeName(a.name), type: type ?? a.type, size: a.size };
       // A draft has no stable message ID for the Gmail API.
-      if (!store || !account || !type || e.meta.id.startsWith("d-")) return listed;
+      if (!store || !account || !type || e.meta.id.startsWith("d-") || this.deps.hosted && part === null) return listed;
+      if (this.deps.hosted) {
+        // No name, no participant, no address: the fetch reads them again from Gmail (review B2).
+        const locator: HostedEmailLocator = { account: e.accountId, message: e.meta.id, part: part!, nth };
+        return { id: store.mint({ agent: frame.ctx.agent.id, requestId: approved ? frame.call.requestId ?? null : null, source: "email", operation: frame.op!.op,
+          via: approved ? "approval" : "rule", type, size: a.size, locator: { ...locator } }), ...listed };
+      }
       const id = store.mint({ agent: frame.ctx.agent.id, requestId: approved ? frame.call.requestId ?? null : null, source: "email", operation: frame.op!.op,
         via: approved ? "approval" : "rule", type, size: a.size, locator: { account: e.accountId, address: account.address, created_at: account.created_at,
           message: e.meta.id, name: a.name, nth, participants: this.deps.source.participants(e.meta), purposeFit: frame.purposeFit ?? null } });
@@ -447,9 +464,43 @@ export class EmailFlow {
     });
     return { ...body, attachments };
   }
+  /**
+   * Hosted: the locator holds identifiers only. The account must be the one of the handle (made before the handle).
+   * The participants are read again in fetch(), so here only the account rules decide.
+   */
+  private hostedAccount(row: HandleRow): EmailAccountRow | undefined {
+    const loc = row.locator as Partial<HostedEmailLocator>;
+    const account = typeof loc.account === "string" ? this.deps.source.accountsInScope([loc.account])[0] : undefined;
+    if (!account || !(Date.parse(account.created_at) <= Date.parse(row.createdAt))) return undefined;
+    return account;
+  }
+  /** Hosted: the current rules for the current participants of the message. An approved handle survives a later "ask". */
+  private hostedDecision(agent: string, row: HandleRow, account: string, participants: string[] | null): boolean {
+    const input = { agent, operation: row.operation, account, purposeFit: null };
+    if (this.deps.policy.account(input).kind === "deny") return false;
+    return participants === null || this.deps.policy.message({ ...input, participants, approved: row.via === "approval" }).verdict === "deliver";
+  }
+  private async hostedFetch(row: HandleRow, maxBytes: number): Promise<BackendFetch> {
+    const loc = row.locator as Partial<HostedEmailLocator>;
+    const account = this.hostedAccount(row);
+    if (!account || typeof loc.message !== "string" || typeof loc.part !== "string" || !Number.isSafeInteger(loc.nth) || !this.deps.source.meta) return null;
+    // The message as it is now: a gone message, a changed one with participants that the rules deny, or invalid
+    // participants give no bytes.
+    const meta = await this.deps.source.meta(account, loc.message);
+    if (!meta) return null;
+    if (!meta.participantsValid || !this.hostedDecision(row.agent, row, account.id, this.deps.source.participants(meta))) return { denied: true };
+    const bytes = await this.deps.source.attachment(account, loc.message, { part: loc.part, nth: loc.nth! }, maxBytes);
+    // The rules can change during the download. The same participants are judged again by the current rules.
+    if (bytes && !("tooLarge" in bytes) && !this.hostedDecision(row.agent, row, account.id, this.deps.source.participants(meta))) return { denied: true };
+    return bytes && !("tooLarge" in bytes) ? { ...bytes, name: safeName(bytes.name) } : bytes;
+  }
   /** the fetch uses the current rules. A deny or a changed account blocks the file. */
   readonly attachmentBackend: AttachmentBackend = {
     permitted: (agent, row) => {
+      if (this.deps.hosted) {
+        const account = this.hostedAccount(row);
+        return !!account && this.hostedDecision(agent, row, account.id, null);
+      }
       const loc = row.locator as { account: string; address: string; created_at: string; participants: string[]; purposeFit: number | null };
       const account = this.deps.source.accountsInScope([loc.account])[0];
       if (!account || account.address !== loc.address || account.created_at !== loc.created_at) return false;
@@ -460,6 +511,7 @@ export class EmailFlow {
         this.deps.policy.message({ ...input, participants: loc.participants, approved: row.via === "approval" }).verdict === "deliver";
     },
     fetch: async (row: HandleRow, maxBytes) => {
+      if (this.deps.hosted) return this.hostedFetch(row, maxBytes);
       const loc = row.locator as { account: string; message: string; name: string; nth: number };
       const account = this.deps.source.accountsInScope([loc.account])[0];
       if (!account) return null;

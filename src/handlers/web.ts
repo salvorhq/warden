@@ -25,7 +25,7 @@ import { AUDIT_KINDS, auditEntryPage, auditKind, auditPage, type AuditKind, type
 import { attentionFacts, connectionsPage, connectors, isConnectorId, type ConnectionsView } from "../web/pages/connections-core.js";
 import { loginPage } from "../web/pages/login.js";
 import { editRulePage, rulesPage } from "../web/pages/rules.js";
-import { listWithin, targetCache } from "../web/pickers.js";
+import { listWithin, TARGET_WAIT_MS, targetCache } from "../web/pickers.js";
 import { RuleInputError } from "../web/rule-changes.js";
 import { PASS, RouteTable, type RouteInfo, type RouteResult } from "../web/routes.js";
 import { sameSecret } from "../web/same-secret.js";
@@ -221,6 +221,19 @@ function errorClass(error: unknown): string {
   let name: unknown;
   try { name = (Object.getPrototypeOf(error) as { constructor?: { name?: unknown } } | null)?.constructor?.name; } catch { return "unknown"; }
   return typeof name === "string" && /^[A-Za-z_$][A-Za-z0-9_$]{0,63}$/.test(name) ? name : "unknown";
+}
+
+/** The display names of a request within the wait of a name lookup. A failure or a time-out gives null. The timer is cleared. */
+async function displayWithin(read: () => Promise<string | null>, waitMs = TARGET_WAIT_MS): Promise<string | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const found = await Promise.race([read(), new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), waitMs); })]);
+    return typeof found === "string" && found ? found : null;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptions): WebFetchHandler {
@@ -452,7 +465,11 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
   });
   add("approvals.show", "GET", "/approvals/:request", "owner", async (c, [id]) => {
     try {
-      return c.show(200, "Approval request", "approvals", approvalPage(await admin.approvals.show(id!), c.csrf, now()));
+      const request = await admin.approvals.show(id!);
+      // Hosted: the stored request holds IDs only (review B1). The names come from the upstream now, for this page only.
+      // A failed or slow read shows the IDs only. Self-hosted: no read, the page as before.
+      const details = app.profile.hosted ? await displayWithin(() => app.owner.display(id!)) : null;
+      return c.show(200, "Approval request", "approvals", approvalPage(request, c.csrf, now(), details));
     } catch (error) {
       if (!(error instanceof OwnerDecisionError)) throw error;
       await c.current();

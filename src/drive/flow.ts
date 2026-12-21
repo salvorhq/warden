@@ -71,6 +71,12 @@ interface Dependencies {
   now?: () => Date;
   /** The shared request lifecycle: the approval store, the audit log, the purpose check and the write protocol. */
   lifecycle: Lifecycle;
+  /**
+   * The hosted profile (review B1): a pending request stores selectors only. Its summary names files and folders by
+   * their IDs, and the stored call holds no account address. The approval page reads the names again from Google
+   * (ownerDisplay). Default false: the summary and the stored call of self-hosted Warden, as before.
+   */
+  hosted?: boolean;
 }
 /** One tool call. `call` is the lifecycle's handle; `ctx` and `entry` are its context and its audit entry. */
 interface Frame {
@@ -195,6 +201,7 @@ export class DriveFlow {
             state: request.items.find((item) => item.state === "pending")?.state ?? request.items[0]?.state ?? "expired", count: null }] }),
         review: (request, op, answer, resource) => wholeRequestReview({ request, answer, resource, item: op.item,
           what: "Google Drive request", question: `${op.op} Google Drive`, source: "gdrive", args: op.publicArgs }),
+        display: (_request, op) => this.ownerDisplay(op),
       },
     });
   }
@@ -244,7 +251,7 @@ export class DriveFlow {
       return this.start(frame, { target, tool: "gdrive_list_folder", op: "search", account, item: DRIVE_REQUEST_ITEM,
         call: { kind: "list", folder: folder.id, limit, pageToken: input.page_token ?? null },
         publicArgs: { account: account.id, folder: folderUri(folder.id), limit, next_page: input.page_token !== undefined },
-        summary: `List the files in ${this.folderWords(folder)} (up to ${limit}). Names and details only. No file content.`,
+        summary: listWords(this.folderWords(folder), limit),
         need: "names and details of the files in one folder of the owner's Drive" });
     });
   }
@@ -255,7 +262,7 @@ export class DriveFlow {
       const { account, file, target } = await this.findFile(input.file, input.account, "read", frame);
       return this.start(frame, { target, tool: "gdrive_get_file", op: "read", account, item: fileUri(file.id),
         call: { kind: "get", file: file.id, parents: parentsOf(file) }, publicArgs: { account: account.id, file: fileUri(file.id) },
-        summary: `See the details of the file ${fileWords(file)} in ${await this.parentWords(account, file)}. No file content.`,
+        summary: getWords(await this.fileWords(account, file)),
         need: "the details of one file in the owner's Drive" });
     });
   }
@@ -290,8 +297,7 @@ export class DriveFlow {
       return this.start(frame, { target, tool: "gdrive_read_file", op: "read", account, item: fileUri(file.id),
         call: { kind: "read", file: file.id, parents: parentsOf(file), format, exportMime },
         publicArgs: { account: account.id, file: fileUri(file.id), format },
-        summary: `Read the content of the file ${fileWords(file)} in ${await this.parentWords(account, file)}` +
-          (format === "original" ? "." : `, as ${FORMAT_WORDS[format] ?? format}.`),
+        summary: readWords(await this.fileWords(account, file), format),
         need: "the content of one file in the owner's Drive" });
     });
   }
@@ -313,10 +319,7 @@ export class DriveFlow {
         media = this.media(contentType, Buffer.from(input.content, "utf8"));
       } else if (input.content_type !== undefined) throw this.bad("Give content with content_type.");
       const mimeType = spec.mime ?? media?.mimeType ?? "text/plain";
-      return this.newFile(frame, { tool: "gdrive_create_file", name, folder: input.folder, account: input.account, mimeType, media,
-        words: (folder) => input.type === "folder" ? `Add a new folder ${quoted(name)} to ${folder}.`
-          : `Add a new ${typeWords(mimeType)} ${quoted(name)} to ${folder}.` +
-            (media ? ` Content: ${sizeWords(media.size)} of ${typeWords(media.mimeType)} text.` : " It starts empty.") });
+      return this.newFile(frame, { tool: "gdrive_create_file", name, folder: input.folder, account: input.account, mimeType, media });
     });
   }
 
@@ -328,8 +331,7 @@ export class DriveFlow {
         throw this.bad("Give a name and a media type, such as application/pdf.");
       }
       const media = this.media(input.mime_type, this.decode(input.data_base64));
-      return this.newFile(frame, { tool: "gdrive_upload_file", name, folder: input.folder, account: input.account, mimeType: media.mimeType, media,
-        words: (folder) => `Upload a new ${typeWords(media.mimeType)} ${quoted(name)} (${sizeWords(media.size)}) to ${folder}.` });
+      return this.newFile(frame, { tool: "gdrive_upload_file", name, folder: input.folder, account: input.account, mimeType: media.mimeType, media });
     });
   }
 
@@ -366,11 +368,7 @@ export class DriveFlow {
         // The audit holds hashes and sizes, never the new name, text or bytes.
         publicArgs: { account: account.id, file: fileUri(file.id), rename: name !== null, description: description !== null,
           size: media?.size ?? null, mime_type: media?.mimeType ?? null, content_sha256: sha256(JSON.stringify({ name, description, media: media?.sha256 ?? null })) },
-        summary: [`Change the file ${fileWords(file)} in ${await this.parentWords(account, file)}.`,
-          name !== null ? `New name: ${quoted(name)}` : null,
-          description !== null ? (description ? `New description: ${quoted(description)}` : "Remove the description.") : null,
-          media ? `New content: ${sizeWords(media.size)} of ${typeWords(media.mimeType)}. It replaces the current content.` : null,
-        ].filter((l): l is string => l !== null).join("\n"),
+        summary: updateWords(await this.fileWords(account, file), name, description, media),
         need: "change one file in the owner's Drive" });
     });
   }
@@ -386,7 +384,7 @@ export class DriveFlow {
       return this.start(frame, { target, tool: "gdrive_move_file", op: "move", account, item: fileUri(file.id),
         call: { kind: "move", file: file.id, parents: parentsOf(file), to: folder.id },
         publicArgs: { account: account.id, file: fileUri(file.id), to: folderUri(folder.id), from_count: parentsOf(file).length },
-        summary: `Move the file ${fileWords(file)} from ${await this.parentWords(account, file)} to ${this.folderWords(folder)}.`,
+        summary: moveWords(await this.fileWords(account, file, "from"), this.folderWords(folder)),
         need: "move one file to another folder in the owner's Drive" });
     });
   }
@@ -579,8 +577,52 @@ export class DriveFlow {
     catch { return { ...from, levels: [], dest: into.levels, unresolved: true }; }
     return { ...from, each, dest: into.levels, unresolved: from.unresolved || into.unresolved, ...(from.shared || into.shared ? { shared: true } : {}) };
   }
-  private folderWords(folder: ApiFile): string {
-    return isRoot(folder) ? "your My Drive" : `the folder ${quoted(folder.name ?? "Untitled")}`;
+  /** Hosted: the folder by its ID, not its name, because the text is stored with the request (review B1). */
+  private folderWords(folder: ApiFile, names = !this.deps.hosted): string {
+    return isRoot(folder) ? "your My Drive" : names ? `the folder ${quoted(folder.name ?? "Untitled")}` : `the folder ${folderUri(folder.id)}`;
+  }
+  /**
+   * The file and its folders for the prompt: “Budget” (Google Sheet, 24 KB, owned by you) in the folder “Finance”.
+   * Hosted: the file and folder IDs only, with no Drive call. `link` joins the file and its folders.
+   */
+  private async fileWords(account: EmailAccountRow, file: ApiFile, link = "in", names = !this.deps.hosted): Promise<string> {
+    if (!names) {
+      const parents = parentsOf(file);
+      return `${fileUri(file.id)}${parents.length ? ` ${link} ${parents.length === 1 ? "the folder" : "the folders"} ${parents.slice(0, 5).map(folderUri).join(", ")}` : ""}`;
+    }
+    return `${fileWords(file)} ${link} ${await this.parentWords(account, file)}`;
+  }
+
+  /**
+   * Owner only, hosted: the names of a stored request for the approval page, read again from Google with the owner's token.
+   * Nothing is written. null: the request names no file or folder, or a read failed (the page then shows the IDs only).
+   */
+  async ownerDisplay(op: DriveOperation): Promise<string | null> {
+    const row = this.deps.accounts.get(op.account.id);
+    if (!row || !this.bound(row, op) || op.call.kind === "search") return null;
+    const call = op.call;
+    const api = this.deps.apiFor(row);
+    const folder = async (id: string) => { const f = await api.get(id); return f ? this.folderWords(f, true) : null; };
+    if (call.kind === "list" || call.kind === "create") {
+      const words = await folder(call.folder);
+      if (!words) return null;
+      return call.kind === "list" ? listWords(words, call.limit) : newFileWords(op.tool, call.name, call.mimeType, call.media, words);
+    }
+    const file = await api.get(call.file);
+    if (!file) return null;
+    switch (call.kind) {
+      case "get": return getWords(await this.fileWords(row, file, "in", true));
+      case "read": return readWords(await this.fileWords(row, file, "in", true), call.format);
+      case "update": return updateWords(await this.fileWords(row, file, "in", true), call.name, call.description, call.media);
+      case "move": {
+        const to = await folder(call.to);
+        return to ? moveWords(await this.fileWords(row, file, "from", true), to) : null;
+      }
+    }
+  }
+  /** The account row is the one that the request bound. Hosted compares the ID and created_at, self-hosted also the address. */
+  private bound(row: EmailAccountRow, op: DriveOperation): boolean {
+    return row.created_at === op.account.created_at && (this.deps.hosted || row.address === op.account.address);
   }
   /** Folder names for the prompt, at most five lookups. A folder that the owner cannot open has no name. */
   private async parentWords(account: EmailAccountRow, file: ApiFile): Promise<string> {
@@ -594,7 +636,7 @@ export class DriveFlow {
 
   /** gdrive_create_file and gdrive_upload_file. Warden gets the new file ID before the approval, so a retry never makes a second file. */
   private async newFile(frame: Frame, o: { tool: DriveTool; name: string; folder: string | undefined; account: string | undefined; mimeType: string;
-    media: DriveMedia | null; words: (folder: string) => string }): Promise<DriveResponse> {
+    media: DriveMedia | null }): Promise<DriveResponse> {
     const { account, folder, target } = await this.findFolder(o.folder ?? "root", o.account, "create", frame.ctx.agent.id);
     const agent = frame.ctx.agent.id;
     let id: string;
@@ -606,7 +648,7 @@ export class DriveFlow {
     return this.start(frame, { target, tool: o.tool, op: "create", account, item: DRIVE_REQUEST_ITEM,
       call: { kind: "create", id, key, name: o.name, folder: folder.id, mimeType: o.mimeType, media: o.media },
       publicArgs: { account: account.id, folder: folderUri(folder.id), file: fileUri(id), mime_type: o.mimeType, size: o.media?.size ?? null, content_sha256: contentSha },
-      summary: o.words(this.folderWords(folder)), need: "create one file in the owner's Drive" });
+      summary: newFileWords(o.tool, o.name, o.mimeType, o.media, this.folderWords(folder)), need: "create one file in the owner's Drive" });
   }
 
   /* ---------- Authorization ---------- */
@@ -624,8 +666,9 @@ export class DriveFlow {
   private async start(frame: Frame, input: Omit<DriveOperation, "version" | "source" | "purposeFit"> & { target: DriveTarget }): Promise<DriveResponse> {
     const { target, ...base } = input;
     frame.target = target;
+    // Hosted: no account address in the stored call. The account ID and its created_at bind it.
     const op: DriveOperation = { version: 2, source: "gdrive", ...base, purposeFit: null,
-      account: { id: base.account.id, address: base.account.address, created_at: base.account.created_at } };
+      account: { id: base.account.id, address: this.deps.hosted ? "" : base.account.address, created_at: base.account.created_at } };
     frame.op = op; frame.entry.args = op.publicArgs;
     frame.entry.question = op.call.kind === "search" ? op.call.query : null;
     const agent = frame.ctx.agent.id;
@@ -717,7 +760,7 @@ export class DriveFlow {
       }
       if (!viaApproval && decision.kind !== "allow") return { response: this.finish(frame, "rules_changed") };
       const row = this.deps.accounts.get(op.account.id);
-      if (!row || row.address !== op.account.address || row.created_at !== op.account.created_at) {
+      if (!row || !this.bound(row, op)) {
         return { response: this.finish(frame, "stale_drive_request", "The Google account changed. Submit a new request.") };
       }
       let claimed = false;
@@ -767,7 +810,7 @@ export class DriveFlow {
     };
     const row = this.deps.accounts.get(op.account.id);
     const access = this.access().find((a) => a.account.id === op.account.id);
-    if (!row || row.address !== op.account.address || row.created_at !== op.account.created_at) {
+    if (!row || !this.bound(row, op)) {
       return this.finish(frame, "stale_drive_request", "The Google account changed. Submit a new request.");
     }
     if (!access || !this.usable(access, op.op)) {
@@ -1025,6 +1068,27 @@ export class DriveFlow {
     frame.entry.status = "not_available"; frame.entry.note = "operation_failed"; frame.entry.items = [];
     return frame.call.fail(EMPTY());
   }
+}
+
+/* ---------- Prompt texts. `file` and `folder` are words: names (self-hosted, and the hosted approval page) or IDs (hosted storage). ---------- */
+
+const listWords = (folder: string, limit: number) => `List the files in ${folder} (up to ${limit}). Names and details only. No file content.`;
+const getWords = (file: string) => `See the details of the file ${file}. No file content.`;
+const readWords = (file: string, format: string) => `Read the content of the file ${file}` + (format === "original" ? "." : `, as ${FORMAT_WORDS[format] ?? format}.`);
+const moveWords = (file: string, folder: string) => `Move the file ${file} to ${folder}.`;
+function updateWords(file: string, name: string | null, description: string | null, media: DriveMedia | null): string {
+  return [`Change the file ${file}.`,
+    name !== null ? `New name: ${quoted(name)}` : null,
+    description !== null ? (description ? `New description: ${quoted(description)}` : "Remove the description.") : null,
+    media ? `New content: ${sizeWords(media.size)} of ${typeWords(media.mimeType)}. It replaces the current content.` : null,
+  ].filter((l): l is string => l !== null).join("\n");
+}
+/** gdrive_create_file and gdrive_upload_file. The name, type and content come from the agent. */
+function newFileWords(tool: DriveTool, name: string, mimeType: string, media: DriveMedia | null, folder: string): string {
+  if (tool === "gdrive_upload_file" && media) return `Upload a new ${typeWords(media.mimeType)} ${quoted(name)} (${sizeWords(media.size)}) to ${folder}.`;
+  if (mimeType === FOLDER_MIME) return `Add a new folder ${quoted(name)} to ${folder}.`;
+  return `Add a new ${typeWords(mimeType)} ${quoted(name)} to ${folder}.` +
+    (media ? ` Content: ${sizeWords(media.size)} of ${typeWords(media.mimeType)} text.` : " It starts empty.");
 }
 
 /** Names and owners come from Drive and from third parties. They stay as given; the agent must treat them as untrusted. */

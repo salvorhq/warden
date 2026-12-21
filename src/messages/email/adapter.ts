@@ -4,10 +4,20 @@ import { parseAddressList } from "./uri.js";
 export interface Addr { address: string; name: string | null }
 export interface MessageMeta { id: string; threadId: string; from: Addr | null; to: Addr[]; cc: Addr[]; participantsValid: boolean; at: string; labelIds: string[] }
 export interface ThreadMeta { id: string; messages: MessageMeta[] }
-export interface MessageBody { id: string; subject: string; text: string; html: string | null; attachments: Array<{ name: string; type: string; size: number | null }> }
+export interface MessageBody {
+  id: string; subject: string; text: string; html: string | null; attachments: Array<{ name: string; type: string; size: number | null }>;
+  /**
+   * The Gmail API path only: the stable part of each attachment, in the order of `attachments` (the part ID, else the
+   * attachment ID). null: the part has no such ID. It never reaches the agent.
+   */
+  parts?: Array<string | null>;
+}
 
-/** The nth attachment with this file name in the message listing. Names alone are not unique. */
-export interface AttachmentRef { name: string; nth: number }
+/**
+ * The nth attachment with this file name in the message listing. Names alone are not unique.
+ * The hosted profile stores no name: { part, nth } is the nth attachment with this stable part (MessageBody.parts).
+ */
+export type AttachmentRef = { name: string; nth: number } | { part: string; nth: number };
 export type AttachmentBytes = { name: string; type: string; size: number; data: Buffer } | { tooLarge: number };
 
 /** One account's read path. Both paths return the same shapes. */
@@ -22,6 +32,8 @@ export interface GmailAdapter {
   spamThreadIds?(q: string, maxPages: number): Promise<Set<string>>;
   /** only the Gmail API reads attachment bytes. null: the message or file is gone. */
   attachment?(messageId: string, ref: AttachmentRef, maxBytes: number): Promise<AttachmentBytes | null>;
+  /** The Gmail API path: the current participants of one message (format metadata, From, To and Cc). null: the message is gone. */
+  meta?(messageId: string): Promise<MessageMeta | null>;
 }
 
 export const splitAddressList = parseAddressList;

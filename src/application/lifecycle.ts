@@ -563,6 +563,17 @@ export class Lifecycle {
     return this.ownerSummary(this.ownerRequest(id));
   }
 
+  /**
+   * The names of one owner request for the approval page, read again from its upstream (OwnerView.display). It writes
+   * nothing. null: the connector adds nothing, or the read failed. Display only: no decision uses it.
+   */
+  async ownerDisplay(id: string): Promise<string | null> {
+    const request = this.ownerRequest(id);
+    const found = this.resolve(request);
+    if (!found?.connector.owner.display) return null;
+    try { return await found.connector.owner.display(request, found.op); } catch { return null; }
+  }
+
   /** The owner requests with an approval that the owner can still withdraw: approved, not delivered, and no item waits. */
   ownerApproved(): OwnerSummary[] {
     return this.deps.pending.listOwnerApproved().filter((request) => this.deps.agents.get(request.agent)).map((request) => this.ownerSummary(request));

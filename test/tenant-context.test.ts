@@ -103,6 +103,9 @@ const memoryConnectors = (f: { granolaCredentials: GranolaCredentials; notionCre
 const localConnectors = (home: string) =>
   localConnectorFiles({ granolaDir: join(home, "g"), notionDir: join(home, "n"), now: Date.now, logger: silentLogger }).credentials;
 
+/** The hosted profile needs a Google transport (review M11). These tests make no Google call, so it refuses each one. */
+const noGoogleFetch: typeof fetch = async () => { throw new Error("no Google call in this test"); };
+
 function hostedContext(o: { config?: Config; connectors?: ConnectorCredentials } = {}) {
   const tokens = new MemoryGoogleTokens();
   const credentials = Object.assign(new MemoryCredentialStore(), { close() {} });
@@ -112,7 +115,7 @@ function hostedContext(o: { config?: Config; connectors?: ConnectorCredentials }
     config: o.config ?? testConfig(), db: tempDb(), resolver: new StubResolver(), paths: noPaths(), secrets: noSecrets,
     clock: clockFrom(), logger: silentLogger, profile: HOSTED,
     googleTokens: tokens, attachmentText: UNAVAILABLE_ATTACHMENT_TEXT, credentialStore: factory, connectors: o.connectors,
-  });
+  }, { googleFetch: noGoogleFetch });
   return { app, tokens, factory };
 }
 
@@ -232,7 +235,7 @@ describe("createTenantContext needs a profile (review item 1)", () => {
     const files = localConnectorFiles({ granolaDir, notionDir, now: Date.now, logger: silentLogger });
     let store: LocalCredentialStore | undefined;
     const app = createTenantContext({ ...portsWithoutProfile(home), profile: HOSTED, googleTokens: tokens, connectors: files.credentials,
-      credentialStore: (parts) => (store = new LocalCredentialStore({ google: tokens, ...files.vaults, ...parts })) }, { watch: true });
+      credentialStore: (parts) => (store = new LocalCredentialStore({ google: tokens, ...files.vaults, ...parts })) }, { watch: true, googleFetch: noGoogleFetch });
     const stop = app.toolSet.subscribe(() => {});
     const unsubscribe = app.credentials.subscribe(() => {});
     app.toolSet.refresh();
@@ -282,7 +285,7 @@ describe("createTenantContext and options.messageSource (review item 2)", () => 
 
   it("the hosted profile keeps WhatsApp off, also with a source", () => {
     const home = temp();
-    const app = createTenantContext({ ...portsWithoutProfile(home), profile: HOSTED }, { messageSource: fixtureSource(), notionHome: join(home, "n"), granolaHome: join(home, "g") });
+    const app = createTenantContext({ ...portsWithoutProfile(home), profile: HOSTED }, { messageSource: fixtureSource(), notionHome: join(home, "n"), granolaHome: join(home, "g"), googleFetch: noGoogleFetch });
     expect(app.enabledSources()).not.toContain("whatsapp");
     expect(app.whatsappSetUp()).toBe(false);
     app.close();

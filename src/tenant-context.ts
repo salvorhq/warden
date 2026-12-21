@@ -1,6 +1,6 @@
 import { AgentStore } from "./agents.js";
 import { Lifecycle } from "./application/lifecycle.js";
-import { AttachmentService, AttachmentStore } from "./attachments.js";
+import { AttachmentService, AttachmentStore, type AttachmentHandleStore } from "./attachments.js";
 import { SqliteAuditLog } from "./audit.js";
 import { buildCatalog } from "./catalog.js";
 import { transcribeConfig, type Config } from "./config.js";
@@ -14,6 +14,7 @@ import { driveAccess } from "./drive/accounts.js";
 import { DriveFlow } from "./drive/flow.js";
 import { DrivePolicy } from "./drive/policy.js";
 import { FeedbackStore } from "./feedback.js";
+import { GMAIL_READONLY, grantedScopes } from "./google/oauth.js";
 import { EmailAccountStore, type EmailAccountRow } from "./messages/email/accounts.js";
 import type { GmailAdapter } from "./messages/email/adapter.js";
 import { createReadGate, type AccountCheckDependencies } from "./messages/email/check.js";
@@ -195,6 +196,12 @@ export interface AppOptions {
   calendarApiFor?: (account: EmailAccountRow) => CalendarApi;
   /** Tests pass a fake Google Drive client. */
   driveApiFor?: (account: EmailAccountRow) => DriveApi;
+  /**
+   * The one transport for every Google request of this context: the Gmail account check, the Gmail API and MCP paths,
+   * Google Calendar and Google Drive. Hosted: required, so no Google request uses the global fetch (review M11).
+   * Self-hosted: absent means the global fetch, as before.
+   */
+  googleFetch?: typeof fetch;
   /** reads the trust keys at each decision. The CLI reads config.yaml again. It can only lower the trust in `config`. */
   readTrust?: () => TrustState;
   /** Tests only: the fake upstream origins that count as the publisher. */
@@ -254,6 +261,11 @@ export interface TenantPorts<D extends SqlDatabase = SqlDatabase, G extends Goog
    * replace both connectors; a silent "not connected" would hide the credentials on disk.
    */
   connectors?: ConnectorCredentials;
+  /**
+   * The attachment handles (the AttachmentStore port). Absent: the core store over `db`, as before. A hosted caller can
+   * pass a store that refuses an email locator with keys other than HOSTED_EMAIL_LOCATOR_KEYS (review B2).
+   */
+  attachments?: AttachmentHandleStore;
   /** Makes the CredentialStore of this context. close() stops it. Self-hosted: the local file store. */
   credentialStore(parts: TenantCredentialParts): CredentialStore & { close(): void };
 }
@@ -270,6 +282,11 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
   const profile = ports.profile;
   // The type requires a profile. A JavaScript caller can still omit it, so refuse that here too (fail closed).
   if (!profile || typeof profile.hosted !== "boolean") throw new Error("createTenantContext needs a runtime profile (ports.profile).");
+  // Hosted: every Google request goes through the one hosted transport. No fallback to the global fetch (fail closed).
+  if (profile.hosted && typeof options.googleFetch !== "function") {
+    throw new Error("createTenantContext with the hosted profile needs options.googleFetch, the one transport for Google requests.");
+  }
+  const googleFetch = options.googleFetch;
   const can = capabilitiesOf(profile);
   // Hosted: no folder watch and no poll, so no timer (plan item S7). Self-hosted: as before, unless the caller says no.
   const watch = !profile.hosted && options.watch !== false;
@@ -303,14 +320,14 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
   const givenSource = ports.whatsapp ?? options.messageSource;
   const messageSource = givenSource ?? unavailableMessageSource();
   const messagePolicy = new MessagePolicy(rules, labels, config.thresholds.purpose_fit_min);
-  const attachmentStore = new AttachmentStore(db, now, config.attachments.handle_ttl_minutes);
+  const attachmentStore = ports.attachments ?? new AttachmentStore(db, now, config.attachments.handle_ttl_minutes);
   const whatsappMessages = new MessageFlow({ source: messageSource, policy: messagePolicy, config, now, lifecycle, attachments: attachmentStore });
   const emailAccounts = new EmailAccountStore(db, ms);
   const tokens = ports.googleTokens;
   const upstreamFor = (a: EmailAccountRow) => new UpstreamMcp({ url: config.email.google.gmail_mcp,
-    allowlist: GMAIL_ALLOWLIST, bearer: () => tokens.fresh(a.id), refresh: () => tokens.invalidate(a.id) });
+    allowlist: GMAIL_ALLOWLIST, fetchImpl: googleFetch, bearer: () => tokens.fresh(a.id), refresh: () => tokens.invalidate(a.id) });
   const defaultChecks = { tokens, upstreamFor, labelsCount: async (_a: EmailAccountRow, token: string) => {
-    const res = await fetch(`${config.email.google.gmail_api}/labels`, {
+    const res = await (googleFetch ?? fetch)(`${config.email.google.gmail_api}/labels`, {
       headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(15_000),
     });
     if (!res.ok) throw new Error(`Gmail labels HTTP ${res.status}`);
@@ -318,21 +335,26 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
     if (!Array.isArray(body.labels)) throw new Error("Gmail returned an invalid label list.");
     return body.labels.length;
   } };
+  // Hosted: a missing Gmail scope is a Gmail problem, not a shared reconnect (review M9). The option is set after the
+  // test dependencies, so a test cannot turn it off for the hosted profile.
   const emailCheckDependencies: AccountCheckDependencies = { accounts: emailAccounts, trusted: () => trust.trusted("gmail"), publisher: trust.publisher("gmail"), audit,
-    ...(options.emailCheckDependencies ?? defaultChecks) };
+    ...(options.emailCheckDependencies ?? defaultChecks), ...(profile.hosted ? { gmailScopeOnly: true } : {}) };
   const emailEnsureReady = createReadGate(emailCheckDependencies, (result) => {
     try { for (const line of result.lines) console.error(`[warden] email_check: ${line}`); }
     catch { /* Diagnostics must not change a request. */ }
   });
-  const apiAdapter = (a: EmailAccountRow) => new GmailApiAdapter({ base: config.email.google.gmail_api, bearer: () => tokens.fresh(a.id), refresh: () => tokens.invalidate(a.id) });
+  const apiAdapter = (a: EmailAccountRow) => new GmailApiAdapter({ base: config.email.google.gmail_api, fetchImpl: googleFetch,
+    bearer: () => tokens.fresh(a.id), refresh: () => tokens.invalidate(a.id) });
   const adapterFor = options.emailAdapterFor ?? ((a: EmailAccountRow): GmailAdapter =>
     a.path === "api" ? apiAdapter(a) : new GmailMcpAdapter(upstreamFor(a), () => emailEnsureReady(a)));
   // the read-only token also works for the Gmail API, so both paths read attachment bytes there.
   const attachmentAdapterFor = options.emailAdapterFor ?? apiAdapter;
+  // Hosted: Gmail needs its own scope in the stored token. Calendar and Drive read only their own scopes (review M9).
+  const gmailScope = (id: string) => { try { return grantedScopes(tokens.load(id)?.scope ?? "").includes(GMAIL_READONLY); } catch { return false; } };
   const emailSource = new EmailSource({ accounts: emailAccounts, adapterFor, attachmentAdapterFor, ensureReady: emailEnsureReady,
-    ownerAliases: () => config.email.owner_aliases, config: config.email });
+    ownerAliases: () => config.email.owner_aliases, config: config.email, ...(profile.hosted ? { gmailScope } : {}) });
   const emailPolicy = new EmailPolicy(rules, labels, config.thresholds.purpose_fit_min);
-  const emailMessages = new EmailFlow({ source: emailSource, policy: emailPolicy, config, now, lifecycle, attachments: attachmentStore });
+  const emailMessages = new EmailFlow({ source: emailSource, policy: emailPolicy, config, now, lifecycle, attachments: attachmentStore, hosted: profile.hosted });
   const extract = ports.attachmentText.slots;
   const attachments = new AttachmentService({ store: attachmentStore, audit, maxBytes: config.attachments.max_bytes, now, transaction,
     text: textLimits(config.attachments.text),
@@ -377,9 +399,9 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
   const messages = new MessageRouter({ whatsapp: whatsappMessages, email: emailMessages,
     whatsappEnabled, emailEnabled: () => emailSource.available() });
   const drivePolicy = new DrivePolicy(rules, config.thresholds.purpose_fit_min);
-  const drive = new DriveFlow({ accounts: emailAccounts, tokens, policy: drivePolicy, config, now, lifecycle,
+  const drive = new DriveFlow({ accounts: emailAccounts, tokens, policy: drivePolicy, config, now, lifecycle, hosted: profile.hosted,
     apiFor: options.driveApiFor ?? ((a) => new GoogleDriveApi({ base: config.email.google.drive_api, upload: config.email.google.drive_upload, account: a.id,
-      bearer: () => tokens.fresh(a.id), refresh: () => tokens.invalidate(a.id) })) });
+      fetchImpl: googleFetch, bearer: () => tokens.fresh(a.id), refresh: () => tokens.invalidate(a.id) })) });
   // A fixture source without a test folder is always on, as before this fix.
   const fixtureOnly = options.granolaSource !== undefined && options.granolaHome === undefined;
   const granolaStatus = (): GranolaStatus => {
@@ -430,9 +452,9 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
     return (Object.keys(signals) as SourceId[]).filter((source) => on(signals[source]));
   };
   const calendarPolicy = new CalendarPolicy(rules, config.thresholds.purpose_fit_min);
-  const calendar = new CalendarFlow({ accounts: emailAccounts, tokens, policy: calendarPolicy, config, now, lifecycle,
+  const calendar = new CalendarFlow({ accounts: emailAccounts, tokens, policy: calendarPolicy, config, now, lifecycle, hosted: profile.hosted,
     apiFor: options.calendarApiFor ?? ((a) => new GoogleCalendarApi({ base: config.email.google.calendar_api, account: a.id,
-      bearer: () => tokens.fresh(a.id), refresh: () => tokens.invalidate(a.id) })) });
+      fetchImpl: googleFetch, bearer: () => tokens.fresh(a.id), refresh: () => tokens.invalidate(a.id) })) });
   // Calendar and Drive requests resume through the lifecycle. Their status words (such as clarify) and fields pass through unchanged.
   const vaultFlow = new VaultFlow({ source: vault, policy, config, now, lifecycle });
   const warden = new Warden({ vault: vaultFlow, lifecycle });

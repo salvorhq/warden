@@ -38,7 +38,7 @@ ${undelivered.length ? html`<h2>Approved, not delivered yet</h2>
  * A request that no connector can read shows only "Deny".
  * A request with an approved item that was not delivered shows "Withdraw approval". That form posts to its own address.
  */
-export function approvalPage(request: OwnerSummary, csrf: string, now: number): Raw {
+export function approvalPage(request: OwnerSummary, csrf: string, now: number, details: string | null = null): Raw {
   const open = waits(request);
   const canWithdraw = approved(request);
   const form = (decision: "allow_once" | "deny", label: string, danger: boolean) => html`<form method="post" action="/approvals/${request.id}" class="inline">
@@ -51,6 +51,8 @@ ${canWithdraw ? html`<p>${status("allow", `${plural(canWithdraw, "item is", "ite
 ${facts([
     ["Agent", agentName(request.agent)],
     ["Question", request.question],
+    // Hosted only: the names read again from the upstream for this page. They are not stored.
+    ["Details", details],
     ["Purpose", request.purpose],
     ["Task", request.task_id],
     ["Request", request.id],

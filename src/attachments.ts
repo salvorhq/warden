@@ -81,6 +81,17 @@ export interface HandleInput {
 }
 export interface HandleRow extends Omit<HandleInput, "locator"> { id: string; locator: Record<string, unknown>; createdAt: string; expiresAt: string }
 
+/**
+ * The email locator of the hosted profile (review B2): identifiers only. `part` is the stable Gmail part (the part ID,
+ * else the attachment ID) and `nth` its position among parts with that key. No file name, no participant, no address.
+ */
+export interface HostedEmailLocator { account: string; message: string; part: string; nth: number }
+/** The only keys of a hosted email locator. A hosted AttachmentStore port can refuse a locator with any other key. */
+export const HOSTED_EMAIL_LOCATOR_KEYS: readonly string[] = Object.freeze(["account", "message", "part", "nth"]);
+
+/** The AttachmentStore port (TenantPorts.attachments): what the flows and the fetch use. */
+export type AttachmentHandleStore = Pick<AttachmentStore, "mint" | "get" | "ttlMinutes">;
+
 /** Unguessable, agent-bound, short-lived references to attachments of delivered messages. */
 export class AttachmentStore {
   constructor(private readonly db: SqlDatabase, private readonly now: () => Date, readonly ttlMinutes: number) {}
@@ -107,8 +118,11 @@ export class AttachmentStore {
 }
 
 export interface FetchedAttachment { name: string; type: string; size: number; data: Buffer }
-/** A source answers with the bytes, `{ tooLarge }` before it reads a file over the cap, or null when the file is gone. */
-export type BackendFetch = FetchedAttachment | { tooLarge: number } | null;
+/**
+ * A source answers with the bytes, `{ tooLarge }` before it reads a file over the cap, null when the file is gone, or
+ * `{ denied }` when the rules refuse the message as it is now (the hosted email fetch reads it again).
+ */
+export type BackendFetch = FetchedAttachment | { tooLarge: number } | { denied: true } | null;
 export interface AttachmentBackend {
   /** Current rules and account identity. A deny, a changed account or a hidden chat gives false. */
   permitted(agent: string, row: HandleRow): boolean;
@@ -124,7 +138,7 @@ export type AttachmentResult =
 /** Fetches one approved attachment. It never asks the owner again. */
 export class AttachmentService {
   constructor(private readonly d: {
-    store: AttachmentStore;
+    store: AttachmentHandleStore;
     backends: Record<SourceName, AttachmentBackend | undefined>;
     audit: AuditLog;
     maxBytes: number;
@@ -167,6 +181,7 @@ export class AttachmentService {
           assertAuthorized(ctx);
           // The rules can change during the download. Check again before the bytes leave Warden.
           if (!fetched) note = "source_failed";
+          else if ("denied" in fetched) note = "denied";
           else if ("tooLarge" in fetched) { result = { status: "too_large", size: fetched.tooLarge }; note = "too_large"; }
           else if (fetched.data.length > this.d.maxBytes) { result = { status: "too_large", size: fetched.data.length }; note = "too_large"; }
           else if (!backend.permitted(ctx.agent.id, row)) note = "denied";

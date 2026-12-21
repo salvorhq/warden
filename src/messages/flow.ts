@@ -1,4 +1,4 @@
-import { mediaType, safeName, type AttachmentBackend, type AttachmentOut, type AttachmentStore, type HandleRow } from "../attachments.js";
+import { mediaType, safeName, type AttachmentBackend, type AttachmentHandleStore, type AttachmentOut, type HandleRow } from "../attachments.js";
 import type { AuditEntry, AuditItem } from "../audit.js";
 import type { Connector } from "../application/connector.js";
 import { approvalPath, approved, intWithin, textWithin, type CallContext } from "../application/context.js";
@@ -36,7 +36,7 @@ interface Dependencies {
   policy: Pick<MessagePolicy, "decide" | "requiresQueryApproval">;
   config: Config;
   /** without a store the flow issues no attachment handles. */
-  attachments?: AttachmentStore;
+  attachments?: AttachmentHandleStore;
   now?: () => Date;
   /** The shared request lifecycle: the approval store, the purpose check, the audit log and the delivery transaction. */
   lifecycle: Lifecycle;

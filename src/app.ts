@@ -64,7 +64,9 @@ export function buildApp(config: Config, db: Database.Database, resolver: Resolv
     attachmentText: localAttachmentText(),
     whatsapp: options.messageSource ?? new WhatsAppSource(socketTransport(local.paths.readerSocket)),
     connectors: connectors.credentials,
-    credentialStore: (parts) => new LocalCredentialStore({ google: googleTokens, ...connectors.vaults, ...parts }) }, { ...options, whatsappEnabled, whatsappSetUp });
+    credentialStore: (parts) => new LocalCredentialStore({ google: googleTokens, ...connectors.vaults, ...parts }) },
+    // A Node process has one Google transport: the global fetch. This root names it for the hosted profile, which needs it.
+    { ...options, whatsappEnabled, whatsappSetUp, googleFetch: options.googleFetch ?? (profile.hosted ? fetch : undefined) });
   // The same vaults that back the ports of the context, so a write through either one is seen by both.
   return { ...context, granolaVault: connectors.vaults.granola, notionVault: connectors.vaults.notion };
 }

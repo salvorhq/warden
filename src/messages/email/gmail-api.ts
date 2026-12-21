@@ -5,11 +5,11 @@ import { documentType } from "../../attachments.js";
 import { participantFields, type AttachmentBytes, type AttachmentRef, type GmailAdapter, type MessageBody, type MessageMeta, type ThreadMeta } from "./adapter.js";
 import { decodeBase64Url } from "./body.js";
 
-interface Part { mimeType?: string; filename?: string; headers?: Array<{ name: string; value: string }>; body?: { size?: number; data?: string; attachmentId?: string }; parts?: Part[] }
+interface Part { partId?: string; mimeType?: string; filename?: string; headers?: Array<{ name: string; value: string }>; body?: { size?: number; data?: string; attachmentId?: string }; parts?: Part[] }
 interface ApiMessage { id: string; threadId: string; labelIds?: string[]; internalDate?: string; payload?: Part }
 
 const partSchema: z.ZodType<Part> = z.lazy(() => z.object({
-  mimeType: z.string().optional(), filename: z.string().optional(),
+  partId: z.string().optional(), mimeType: z.string().optional(), filename: z.string().optional(),
   headers: z.array(z.object({ name: z.string(), value: z.string() })).optional(),
   body: z.object({ size: z.number().nonnegative().optional(), data: z.string().optional(), attachmentId: z.string().optional() }).optional(),
   parts: z.array(partSchema).optional(),
@@ -33,20 +33,24 @@ export function toMeta(m: ApiMessage): MessageMeta {
   };
 }
 
-function walk(part: Part | undefined, out: { text: string[]; html: string[]; attachments: MessageBody["attachments"] }): void {
+/** The stable key of a file part: the part ID, else the attachment ID. */
+const partKey = (part: Part): string | null => part.partId || part.body?.attachmentId || null;
+
+function walk(part: Part | undefined, out: { text: string[]; html: string[]; attachments: MessageBody["attachments"]; parts: Array<string | null> }): void {
   if (!part) return;
   if (part.filename) {
     out.attachments.push({ name: part.filename, type: part.mimeType ?? "application/octet-stream", size: part.body?.size ?? null });
+    out.parts.push(partKey(part));
     return;
   } else if (part.mimeType === "text/plain" && part.body?.data) out.text.push(decodeBase64Url(part.body.data));
   else if (part.mimeType === "text/html" && part.body?.data) out.html.push(decodeBase64Url(part.body.data));
   for (const child of part.parts ?? []) walk(child, out);
 }
 
-interface FilePart { name: string; type: string; size: number | null; attachmentId?: string; data?: string }
+interface FilePart { name: string; type: string; size: number | null; part: string | null; attachmentId?: string; data?: string }
 function fileParts(part: Part | undefined, out: FilePart[] = []): FilePart[] {
   if (!part) return out;
-  if (part.filename) out.push({ name: part.filename, type: part.mimeType ?? "application/octet-stream", size: part.body?.size ?? null,
+  if (part.filename) out.push({ name: part.filename, type: part.mimeType ?? "application/octet-stream", size: part.body?.size ?? null, part: partKey(part),
     ...(part.body?.attachmentId ? { attachmentId: part.body.attachmentId } : {}), ...(part.body?.data ? { data: part.body.data } : {}) });
   else for (const child of part.parts ?? []) fileParts(child, out);
   return out;
@@ -112,18 +116,33 @@ export class GmailApiAdapter implements GmailAdapter {
     if (response === null) return null;
     const m = parse(messageSchema, response);
     if (m.id !== messageId) throw new SourceUnavailableError("Gmail API returned another message.");
-    const out = { text: [] as string[], html: [] as string[], attachments: [] as MessageBody["attachments"] };
+    const out = { text: [] as string[], html: [] as string[], attachments: [] as MessageBody["attachments"], parts: [] as Array<string | null> };
     walk(m.payload, out);
-    return { id: m.id, subject: headerOf(m.payload, "Subject"), text: out.text.join("\n"), html: out.html.length ? out.html.join("\n") : null, attachments: out.attachments };
+    return { id: m.id, subject: headerOf(m.payload, "Subject"), text: out.text.join("\n"), html: out.html.length ? out.html.join("\n") : null, attachments: out.attachments,
+      parts: out.parts };
   }
 
-  /** The attachment ID changes between reads, so the file is found again by its name and position. */
+  /** The current participants of one message. The hosted attachment fetch reads them again before it reads the bytes. */
+  async meta(messageId: string): Promise<MessageMeta | null> {
+    const response = await this.get(`/messages/${encodeURIComponent(messageId)}`, { format: "metadata", metadataHeaders: ["From", "To", "Cc"],
+      fields: "id,threadId,labelIds,internalDate,payload/headers" });
+    if (response === null) return null;
+    const m = parse(messageSchema, response);
+    if (m.id !== messageId) throw new SourceUnavailableError("Gmail API returned another message.");
+    try { return toMeta(m); }
+    catch (error) { throw new SourceUnavailableError("Gmail API returned invalid metadata.", { cause: error }); }
+  }
+
+  /**
+   * The attachment ID changes between reads, so the file is found again by its name and position, or (hosted) by its
+   * stable part and position.
+   */
   async attachment(messageId: string, ref: AttachmentRef, maxBytes: number): Promise<AttachmentBytes | null> {
     const response = await this.get(`/messages/${encodeURIComponent(messageId)}`, { format: "full" });
     if (response === null) return null;
     const m = parse(messageSchema, response);
     if (m.id !== messageId) throw new SourceUnavailableError("Gmail API returned another message.");
-    const file = fileParts(m.payload).filter((f) => f.name === ref.name)[ref.nth];
+    const file = fileParts(m.payload).filter((f) => "part" in ref ? f.part === ref.part : f.name === ref.name)[ref.nth];
     const type = file && documentType(file.name, file.type);
     if (!file || !type) return null;
     if (file.size !== null && file.size > maxBytes) return { tooLarge: file.size };

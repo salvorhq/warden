@@ -34,13 +34,20 @@ export class EmailSource {
     ensureReady: (account: EmailAccountRow) => Promise<void>;
     ownerAliases: () => string[];
     config: Config["email"];
+    /**
+     * The hosted profile: true when the stored token of the account holds the Gmail read scope. An account without it
+     * is not a Gmail account, also with the status "ok". Absent (self-hosted): the status alone decides, as before.
+     */
+    gmailScope?: (accountId: string) => boolean;
   }) {}
 
-  available(): boolean { return this.d.accounts.list().some((a) => a.status === "ok" && !(a.path === "mcp" && a.tool_blocked)); }
+  private usable(a: EmailAccountRow): boolean {
+    return a.status === "ok" && !(a.path === "mcp" && a.tool_blocked) && (!this.d.gmailScope || this.d.gmailScope(a.id));
+  }
+  available(): boolean { return this.d.accounts.list().some((a) => this.usable(a)); }
   /** Inclusive rows support policy/identity checks, never source reads. */
   accountsInScope(ids: string[] | null, opts: { includeUnavailable?: boolean } = {}): EmailAccountRow[] {
-    return this.d.accounts.list().filter((a) => (opts.includeUnavailable || a.status === "ok" && !(a.path === "mcp" && a.tool_blocked)) &&
-      (!ids || ids.includes(a.id)));
+    return this.d.accounts.list().filter((a) => (opts.includeUnavailable || this.usable(a)) && (!ids || ids.includes(a.id)));
   }
   owners(): Set<string> {
     return new Set([...this.d.accounts.addresses(), ...this.d.ownerAliases().map((a) => a.toLowerCase())]);
@@ -133,6 +140,15 @@ export class EmailSource {
 
   async body(account: EmailAccountRow, messageId: string): Promise<MessageBody | null> {
     return this.guard(account, () => this.d.adapterFor(account).body(messageId));
+  }
+
+  /** The current participants of one message, through the Gmail API path (the hosted attachment fetch). */
+  async meta(account: EmailAccountRow, messageId: string): Promise<MessageMeta | null> {
+    return this.guard(account, async () => {
+      const adapter = (this.d.attachmentAdapterFor ?? this.d.adapterFor)(account);
+      if (!adapter.meta) throw new SourceUnavailableError("This account path cannot read message metadata.");
+      return adapter.meta(messageId);
+    });
   }
 
   async attachment(account: EmailAccountRow, messageId: string, ref: AttachmentRef, maxBytes: number): Promise<AttachmentBytes | null> {

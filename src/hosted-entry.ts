@@ -34,6 +34,20 @@ export { notConnectedCredentials, type ConnectorCredentials, type ConnectorCrede
 // Review R-MAJ-3: the read-only view and the narrow writes that a broker adapter implements.
 export type { ConnectorView, ExpectedCredential, GranolaConnectorView, NotionConnectorView, NotionToolAcceptance, ToolAcceptance } from "./ports/connector-credentials.js";
 
+// Review M11 (CP-3): the Google API classes. The context gives each one options.googleFetch. A hosted caller that
+// builds its own (calendarApiFor, driveApiFor, emailAdapterFor) passes the same transport as fetchImpl.
+export { GoogleCalendarApi, type ApiCalendar, type ApiEvent, type CalendarApi } from "./calendar/api.js";
+export { GoogleDriveApi, type ApiFile, type DriveApi } from "./drive/api.js";
+export { GmailApiAdapter } from "./messages/email/gmail-api.js";
+export type { GmailAdapter } from "./messages/email/adapter.js";
+export type { EmailAccountRow } from "./messages/email/accounts.js";
+
+// Review B2 (CP-2): the AttachmentStore port (ports.attachments) and the keys of a hosted email locator.
+export { AttachmentStore, HOSTED_EMAIL_LOCATOR_KEYS, type AttachmentHandleStore, type HandleInput, type HandleRow, type HostedEmailLocator } from "./attachments.js";
+
+// Review M9 (CP-4): the status detail of an account whose token lacks the Gmail read scope. Calendar and Drive still work.
+export { GMAIL_SCOPE_MISSING } from "./messages/email/check.js";
+
 // S6: static files.
 export type { AssetManifest, StaticAsset } from "./ports/assets.js";
 

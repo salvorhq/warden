@@ -17,6 +17,40 @@ function call(fn: string, ...args: string[]): { status: number; out: string; err
 }
 
 describe("install.sh helpers", () => {
+  it("warns root on stderr and continues", () => {
+    const { status, out, err } = call("root_warning", "0");
+    expect(status).toBe(0);
+    expect(out).toBe("");
+    expect(err).toContain("regular user account");
+    expect(err).toContain("non-root user");
+    expect(err).toContain("root-only container or VPS");
+    expect(err).not.toMatch(/[\u2013\u2014]/);
+  });
+  it.each(["1000", "501", "unknown"])("does not warn uid %s", uid => {
+    expect(call("root_warning", uid)).toEqual({ status: 0, out: "", err: "" });
+  });
+  it("checks id -u after the header, before the dry run", () => {
+    expect(readFileSync(script, "utf8")).toMatch(
+      /say "Warden installer"\s+if \[ "\$\(id -u 2>\/dev\/null \|\| true\)" = 0 \]; then\s+root_warning 0\s+fi\s+say ""\s+\[ "\$DRY_RUN"/,
+    );
+  });
+  it.each([
+    ["exit 1", false],
+    ["echo 501", false],
+    ["echo 0", true],
+  ] as const)("continues the dry run when id runs %s", (command, warn) => {
+    const home = mkdtempSync(join(dir, "dry-"));
+    writeFileSync(join(home, "id"), `#!/bin/sh\n[ "$1" = -u ] || exit 2\n${command}\n`, { mode: 0o755 });
+    writeFileSync(join(home, "node"), "#!/bin/sh\necho v24.0.0\n", { mode: 0o755 });
+    const result = spawnSync("bash", [script, "--dry-run", "--prefix", home], {
+      encoding: "utf8", env: { HOME: home, PATH: home + ":/usr/bin:/bin" },
+    });
+    expect(result.status).toBe(0);
+    expect(result.stdout).toContain("[dry-run]");
+    expect(result.stderr).not.toContain("integer expression");
+    expect(result.stderr.includes("regular user account")).toBe(warn);
+    if (!warn) expect(result.stderr).toBe("");
+  });
   it("detects the OS from uname", () => {
     expect(call("detect_os", "Darwin").out).toBe("macos");
     expect(call("detect_os", "Linux").out).toBe("linux");

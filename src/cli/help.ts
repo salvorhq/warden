@@ -85,6 +85,7 @@ export const HELP_GROUPS: [heading: string, entries: HelpEntry[]][] = [
       "[--home <dir>] [--agent <id>] [--funnel-port 10000] [--no-service]"],
     "Create the config, the database and the services"],
     ["setup [--interactive] [--defaults] [--home <dir>] [--skip <step>]...", "Set up Warden step by step. --help lists the flags"],
+    ["uninstall [--dry-run] [--yes | -y] [--keep-data] [--disable-linger]", "Remove Warden and optionally keep its data"],
   ]],
   ["Token", [
     ["token rotate <agent-id|web|funnel>", "Replace a token. The old one stops working"],

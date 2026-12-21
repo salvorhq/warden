@@ -6,6 +6,8 @@ This guide covers macOS and Linux. It tells you how to start, what the installer
 
 ## Start
 
+If you run the installer as root, it warns you to use a regular user account and continues.
+
 Run these two lines in a terminal:
 
 ```sh
@@ -272,41 +274,132 @@ For a checkout that uses `npm run setup`: run `git pull` and `npm run setup` aga
 
 ## Uninstall
 
-Remove the services, then the program. Your data stays until you delete it.
+Run `warden uninstall` to remove Warden and its data. Check the plan before you confirm.
 
-macOS:
+- `--help` or `-h` shows the usage and flags.
+- `--dry-run` shows the plan without changes.
+- `--keep-data` keeps the data folder, including your tokens, vault and audit log.
+- `--yes` or `-y` skips the question. Use this flag for a terminal without user input.
+- `--disable-linger` turns off linger on Linux. This affects all user services.
+
+For a second install, set its `WARDEN_HOME` and `WARDEN_SERVICE_PREFIX` first.
+Warden checks the prefix of the current copy, the default global prefix and `~/.local`.
+It uses `npm_config_prefix` if that value is an absolute path.
+Otherwise, it uses the parent of the folder that contains the Node executable (`dirname(dirname(process.execPath))`).
+It checks each prefix for `lib/node_modules/@salvorhq/warden`. The dry run does not call npm.
+Check all npm prefixes in the plan. Other installs can share the program.
+If you chose a custom `--bin-dir`, check that folder for a command file after the uninstall.
+
+Warden stops the services for this install. The process sweep matches the program path only.
+If another service file names the same program, Warden reports that file and skips the sweep.
+It cannot identify a second install that you started by hand in a terminal.
+Stop that install first if it uses the same program.
+
+Warden recognizes a data folder only if `config.yaml` passes the current Warden schema check.
+If a nonempty folder lacks a valid `config.yaml`, Warden keeps the folder and its contents, even if `warden.db` exists.
+Warden continues the other uninstall steps and exits with code 1.
+Check `WARDEN_HOME` and follow the steps under [By hand](install.md#by-hand-when-the-warden-command-is-gone).
+
+Warden checks the name and type of each entry at the top level of the data folder.
+If one name is unknown or has the wrong type, Warden refuses to remove anything from the folder.
+It lists the first 20 unknown names and gives the count of any others.
+It continues the other uninstall steps and exits with code 1.
+A dry run shows the same refusal and exits with code 1 without changes.
+
+If Warden refuses a shared folder, choose one of these options.
+
+- Remove Warden's own entries by hand.
+- Move the other files out of the folder. Then run `warden uninstall` again.
+- Run `warden uninstall --keep-data` to keep the entire folder. This option also works with a shared folder.
+
+If the folder holds only Warden entries, Warden removes them one at a time.
+It removes the folder only when it is empty.
+Warden checks the folder again after the prompt. If the folder becomes shared, it removes nothing from it.
+
+Warden recognizes these entries.
+
+- `config.yaml`, `.env`, `warden.db`, `warden.db-wal`, `warden.db-shm` and `warden.db-journal`
+- The folders `tokens/`, `google/`, `granola/`, `notion/`, `bin/`, `build/`, `logs/`, `tmp/` and `run/`, with their contents
+- `web-token`, `web-session-key` and `web-sessions.json`
+- `funnel.json`, `funnel-token`, `funnel-upstream-token` and `funnel-watchdog.json`
+- `whatsapp-reader.json`, `memory-hmac.key`, `memory-machine-id` and `signing-identity`
+- `reboot-baseline.json` and `reboot-report.json`
+- Legacy token files with names that match `^[a-z0-9][a-z0-9_-]{0,63}-token$`
+- Temporary copies of these files with a suffix that matches `\.[a-f0-9]{16}\.tmp$`
+- A link with a known name is removed as a link. Warden does not change its target.
+
+Token files at the top level must be regular files. For example, `github-token` matches the legacy rule.
+Warden removes a regular `.DS_Store` file. It keeps a folder or link with that name.
+Warden always keeps and lists each `pre-migrate-*/` folder.
+These folders can contain your files from before `warden data migrate`.
+Delete an older copy by hand only if you no longer need it.
+Neither these folders nor `.DS_Store` make the data folder shared.
+
+Warden refuses to remove a protected folder, even through a symbolic link or a change in letter case.
+For a link to another data folder, it removes only the link.
+Check the plan with `warden uninstall --dry-run` before you confirm.
+If you store other files in a known folder, use `--keep-data`.
+
+Warden removes its service files, installer temp files and program. It keeps the Git checkout.
+It removes Warden blocks from client rules. In shell profiles, it removes the installer marker and one blank line before it.
+It removes at most two PATH lines after the marker. Check those lines in the plan.
+A PATH line that you added can match the installer format.
+Before each edit, Warden saves a copy with the suffix `.warden-bak`. If that file exists, it adds `.1`, `.2` and so on.
+
+Warden reports MCP entries and leaves them in place. It keeps databases that you specify with `db_path`.
+For a relative path, check the program folder and the folder where you ran the command.
+Warden treats `~/` in `db_path` as literal text. The plan also shows the path under your home folder.
+It leaves the WhatsApp database alone. Remove the MCP entries and turn off Funnel by hand.
+Revoke access in Google account permissions, Notion connections and Granola.
+
+### By hand (when the warden command is gone)
+
+Check that each service file names your Warden data folder.
+If a service belongs to another install, skip that service.
+For a second install, set its `WARDEN_SERVICE_PREFIX` before you use these commands.
+
+On macOS, remove the launchd jobs.
 
 ```sh
-for label in server web whatsapp; do
-  launchctl bootout "gui/$(id -u)/dev.warden.$label" 2>/dev/null
-  rm -f "$HOME/Library/LaunchAgents/dev.warden.$label.plist"
+prefix="${WARDEN_SERVICE_PREFIX:-dev.warden}"
+for name in whatsapp server web proxy funnel reboot-check memory; do
+  label="$prefix.$name"
+  launchctl bootout "gui/$(id -u)/$label" 2>/dev/null
+  rm -f "$HOME/Library/LaunchAgents/$label.plist"
 done
 ```
 
-Linux:
+On Linux, remove the systemd user units.
 
 ```sh
-systemctl --user disable --now dev.warden.server.service dev.warden.web.service
-rm -f ~/.config/systemd/user/dev.warden.server.service ~/.config/systemd/user/dev.warden.web.service
+prefix="${WARDEN_SERVICE_PREFIX:-dev.warden}"
+units="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+for name in server web; do
+  unit="$prefix.$name.service"
+  systemctl --user disable --now "$unit"
+  rm -f "$units/$unit"
+done
 systemctl --user daemon-reload
 ```
 
-Then, on both:
+Then complete these steps on both systems.
 
-1. Remove the program: `npm uninstall -g @salvorhq/warden`. If you used `--prefix DIR` (or Warden went in `~/.local`), add `--prefix DIR`, such as `--prefix ~/.local`. For `npm run setup`, delete `~/.local/bin/warden` and the checkout.
-2. Remove the `# Added by the Warden installer` lines from your shell profile.
-3. Linux, if you do not need linger for anything else: `loginctl disable-linger $USER`.
-4. Revoke the access of connected sources at each provider (Google account permissions, Notion connections, Granola).
+1. Stop any Warden process that you started by hand.
+2. Run `npm uninstall -g @salvorhq/warden`. For a custom prefix, add `--prefix DIR`, for example `--prefix ~/.local`.
+3. If you used `npm run setup`, check for `# Warden MCP command` in `~/.local/bin/warden`. Remove that file only if it belongs to Warden. You can also delete the checkout.
+4. Remove `# Added by the Warden installer` and its PATH lines from your shell profile.
+5. On Linux, if no other service needs linger, run `loginctl disable-linger "$USER"`.
+6. Remove the MCP entries and revoke access at each provider. See the [reference](reference.md#uninstall) for Funnel and client rules.
+7. Open a new shell.
 
-Keep your data: stop here. `~/.config/warden` keeps your config, tokens, vault and audit log. A new install with the same data folder uses them again.
+To keep your data, stop here. A new install can use the same data folder.
 
-Remove everything: also delete the data folder. Do this only when you no longer need the audit log.
+If you no longer need your data, check the folder before you delete it.
+For the default folder only, run the command below. For a custom folder, check `WARDEN_HOME` first.
 
 ```sh
 rm -rf ~/.config/warden
 ```
-
-If you used Funnel or `--client-rules`, see "Uninstall" in the [reference](reference.md#uninstall) for the other services and files.
 
 ## Troubleshooting
 

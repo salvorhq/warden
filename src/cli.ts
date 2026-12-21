@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * The warden command: warden <noun> <action> [arguments] [flags]. Only setup, doctor, help and --version sit at the top.
+ * The warden command: warden <noun> <action> [arguments] [flags]. Only setup, uninstall, doctor, help and --version sit at the top.
  * Each noun lives in src/cli/<noun>.ts. A word that is not a command prints one "Unknown command" line and the usage.
  */
 import { spawnSync } from "node:child_process";
@@ -26,6 +26,7 @@ import { service } from "./cli/service.js";
 import { open, UNKNOWN, type Command, type IO } from "./cli/shared.js";
 import { token } from "./cli/token.js";
 import { trust } from "./cli/trust.js";
+import { runUninstall } from "./cli/uninstall.js";
 import { vault } from "./cli/vault.js";
 import { web } from "./cli/web.js";
 import { whatsapp } from "./cli/whatsapp.js";
@@ -62,6 +63,8 @@ export async function runCli(argv: string[], io: IO = { out: console.log, err: c
       case "--version":
       case "-V":
         io.out(`warden ${WARDEN_VERSION}`); return 0;
+      case "uninstall":
+        return await runUninstall(argv.slice(1), io);
       case "setup": {
         const result = spawnSync(process.execPath, [paths.script("setup.mjs"), ...argv.slice(1)], { stdio: "inherit" });
         return result.status ?? 1;

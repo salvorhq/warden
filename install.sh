@@ -85,6 +85,12 @@ EOF
 
 # --- small helpers. Tests source this file with WARDEN_INSTALL_LIB=1 and call them. ---
 
+root_warning() {
+  if [ "$1" = 0 ]; then
+    warn "Warden is designed for a regular user account. Running the installer as root can cause permission or user service problems on a normal Mac or Linux machine. Switch to a non-root user, unless you are installing on purpose in a root-only container or VPS."
+  fi
+}
+
 # The major version from "v24.3.0" or "24.3.0". Empty when it does not parse.
 node_major() {
   local v="${1#v}"
@@ -318,6 +324,9 @@ fi
 
 OS="$(detect_os "$(uname -s)")"
 say "Warden installer"
+if [ "$(id -u 2>/dev/null || true)" = 0 ]; then
+  root_warning 0
+fi
 say ""
 [ "$DRY_RUN" = 1 ] && say "Dry run: nothing is installed or changed." && say ""
 

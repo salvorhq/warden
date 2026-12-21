@@ -21,7 +21,7 @@ export interface ServiceSpec {
   pathEnv?: string;
 }
 
-const xml = (s: string) => s.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
+export const xml = (s: string) => s.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
 const privateWrite = (path: string, content: string) => { writeFileSync(path, content, { mode: 0o600 }); chmodSync(path, 0o600); };
 const DEFAULT_PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin";
 

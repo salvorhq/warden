@@ -38,6 +38,7 @@ const NEW_SYNTAX = `
   help
   setup --name <name> [--alias <alias>]... [--no-tailscale] [--port 7410] [--home <dir>] [--agent <id>] [--funnel-port 10000] [--no-service]
   setup [--interactive] [--defaults] [--home <dir>] [--skip <step>]...
+  uninstall [--dry-run] [--yes | -y] [--keep-data] [--disable-linger]
   token rotate <agent-id|web|funnel>
   token show <agent-id> [--print]
   token show web
@@ -123,12 +124,12 @@ describe("usage text", () => {
     }
   });
 
-  it("puts every command under a noun, except setup, doctor, help and --version", async () => {
+  it("puts every command under a noun, except setup, uninstall, doctor, help and --version", async () => {
     const nouns = new Set(["agent", "approval", "audit", "chat", "label", "data", "email", "feedback", "funnel", "google", "granola",
       "notion", "rule", "service", "token", "trust", "vault", "web", "whatsapp"]);
     for (const line of NEW_SYNTAX.trim().split("\n")) {
       const [first, second] = line.trim().split(" ");
-      if (["setup", "doctor", "help", "--version"].includes(first!)) continue;
+      if (["setup", "uninstall", "doctor", "help", "--version"].includes(first!)) continue;
       expect(nouns.has(first!), line).toBe(true);
       // The second word is the action, or a choice of actions such as <allow|deny>.
       expect(second ?? "", line).toMatch(/^(?:[a-z][\w-]*|<[a-z|]+>)$/);

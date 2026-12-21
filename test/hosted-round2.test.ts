@@ -408,14 +408,18 @@ describe("hosted attachment: the final check before every result that discloses 
   });
 
   it("a rule change during an oversized attachment read gives not_available, not the size", async () => {
-    const oversized = (google: FakeGoogle) => { google.mail.parts = [{ ...google.mail.parts[0]!, size: null }]; return google; };
+    // Round 4, finding 4: no handle is issued over the cap, so the part is small at issuance (no size field) and over the cap at the fetch.
+    const oversized = (google: FakeGoogle) => { google.mail.parts = [{ ...google.mail.parts[0]!, size: null, text: "tiny" }]; return google; };
+    const grow = (google: FakeGoogle) => { google.mail.parts = [{ ...google.mail.parts[0]!, text: google.c.attachmentText }]; };
     const small = (c: { attachments: { max_bytes: number } }) => { c.attachments.max_bytes = 10; };
     const h = await delivered({ google: oversized(fakeGoogle()), config: small as never });
+    grow(h.google);
     h.google.during.hook = (url) => { if (url.pathname.includes("/attachments/")) h.app.rules.setOwnerRule("*", `email://addr/${h.google.c.ccPeer}`, "deny"); };
     expect(await h.app.attachments.get(h.ctx(), h.handle)).toEqual({ status: "not_available" });
     expect(h.app.audit.tail(1)[0]!.entry.note).toBe("denied");
     // Guard: with no change, the same read answers too_large.
     const g = await delivered({ google: oversized(fakeGoogle()), config: small as never });
+    grow(g.google);
     expect(await g.app.attachments.get(g.ctx(), g.handle)).toEqual({ status: "too_large", size: g.google.c.attachmentText.length });
   });
 });

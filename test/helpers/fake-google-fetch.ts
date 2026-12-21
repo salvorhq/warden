@@ -47,7 +47,8 @@ const b64url = (text: string) => Buffer.from(text, "utf8").toString("base64url")
 /** One attachment part of the fake message. */
 /** `size`: the size field of the part. Absent: the text length. null: no size field. */
 /** `contentId`: the X-Attachment-Id header of the part, as Gmail gives for each attachment. Absent: "f_<attachmentId>". */
-export interface FakePart { partId: string; filename: string; attachmentId: string; text: string; size?: number | null; contentId?: string }
+/** `partId`: absent gives a part with no part ID. */
+export interface FakePart { partId?: string; filename: string; attachmentId: string; text: string; size?: number | null; contentId?: string }
 export interface FakeMail {
   from: string; to: string[]; cc: string[];
   /** The attachment parts as Google gives them now. A test can change or remove them between delivery and fetch. */
@@ -60,6 +61,8 @@ export interface FakeMail {
   attachmentSize?: number;
   /** The internalDate of the message. null: Gmail gives none. */
   internalDate: string | null;
+  /** The attachment read answers with this HTTP error status instead of the bytes. */
+  attachmentStatus?: number;
 }
 export interface FakeGoogle {
   fetch: typeof fetch;
@@ -124,6 +127,7 @@ export function fakeGoogle(c: Canaries = canaries(), o: { duplicate?: boolean } 
     if (at.startsWith(`${GMAIL}/threads`)) return json({ threads: [{ id: IDS.thread }] });
     const attachment = new RegExp(`^/gmail/v1/users/me/messages/${IDS.message}/attachments/([^/?]+)$`).exec(url.pathname)?.[1];
     if (attachment) {
+      if (mail.attachmentStatus) return json({ error: { code: mail.attachmentStatus } }, mail.attachmentStatus);
       const part = mail.parts.find((p) => p.attachmentId === decodeURIComponent(attachment));
       return part && !mail.gone ? json({ size: mail.attachmentSize ?? part.text.length, data: b64url(part.text) }) : json({ error: { code: 404 } }, 404);
     }

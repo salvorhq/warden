@@ -1,4 +1,4 @@
-import { documentType, emailProof, hostedEmailType, hostedEvidenceOf, proofSalt, safeName, type AttachmentBackend, type AttachmentHandleStore, type BackendFetch,
+import { contentDigest, documentType, emailProof, hostedEmailType, hostedEvidenceOf, proofSalt, proofStructureFits, safeName, type AttachmentBackend, type AttachmentHandleStore, type BackendFetch,
   type HandleRow, type HostedEmailLocator } from "../../attachments.js";
 import type { AuditEntry, AuditItem } from "../../audit.js";
 import type { Connector } from "../../application/connector.js";
@@ -15,7 +15,7 @@ import { parseTimeArg, parseWindow } from "../time.js";
 import { CATEGORIES, HOSTED_OPERATION_FORMAT, isEmailOperation, MESSAGE_QUERY_ITEM, type StoredOperation, type AuditArgs, type Category, type ChatCandidate, type ChatResult,
   type EmailOperation, type EmailQuery, type MessageOut, type MessageResponse } from "../types.js";
 import type { EmailAccountRow } from "./accounts.js";
-import { folderOf, type Addr, type MessageBody, type MessageMeta } from "./adapter.js";
+import { folderOf, type Addr, type MessageBody, type MessageMeta, type SnapshotPart } from "./adapter.js";
 import { bodyText } from "./body.js";
 import type { EmailPolicy } from "./policy.js";
 import { buildGmailQuery } from "./query.js";
@@ -89,6 +89,10 @@ interface PreparedEmail {
   parts?: Array<string | null>;
   /** The content revision of each attachment (MessageBody.revisions). The hosted proof binds it. */
   revisions?: Array<string | null>;
+  /** The file part of each attachment (MessageBody.files), in memory for the hosted digest read. */
+  files?: SnapshotPart[];
+  /** Hosted: the sha256 digest of the bytes of each attachment, read once at issuance. null: no digest, no handle. */
+  digests?: Array<string | null>;
   state: "unselected" | "selected" | "returned" | "missing" | "failed";
 }
 interface CandidateEvidence { candidate: ChatCandidate; accountId: string; meta: MessageMeta; address: string }
@@ -480,9 +484,35 @@ export class EmailFlow {
         try {
           const body = await this.deps.source.body(current.get(e.accountId)!, e.meta.id);
           e.state = body ? "returned" : "missing"; e.body = body ? this.output(frame, e, body) : null; e.parts = body?.parts; e.revisions = body?.revisions;
+          if (this.deps.hosted) e.files = body?.files;
         } catch (error) { this.fail(frame, e.accountId, error); e.state = "failed"; }
       }));
     }
+    // Hosted (review round 4, finding 4): the bytes of each attachment that can get a handle are read once, one at a
+    // time, and only their digest stays in memory for the proof. A part without a digest gets no handle.
+    if (this.deps.hosted && this.deps.attachments) {
+      for (const e of selected) {
+        if (e.state !== "returned" || !e.files || e.files.length !== e.body?.attachments?.length) continue;
+        const digests: Array<string | null> = [];
+        for (const file of e.files) digests.push(await this.digestOf(frame, e, file));
+        e.digests = digests;
+      }
+    }
+  }
+  /**
+   * Hosted: the sha256 digest of the bytes of one file part, read through the source in memory. null (no handle): no
+   * stable part, a type with no handle, a draft, over the attachment size cap, no bytes, a failed read, or a stopped call.
+   */
+  private async digestOf(frame: Frame, e: PreparedEmail, file: SnapshotPart): Promise<string | null> {
+    const max = this.deps.config.attachments.max_bytes;
+    const account = this.currentAccounts(frame).find((a) => a.id === e.accountId);
+    const signal = frame.ctx.signal;
+    if (!account || !this.deps.source.partBytes || signal?.aborted || file.part === null || e.meta.id.startsWith("d-") || !documentType(file.name, file.type)
+      || file.size !== null && file.size > max) return null;
+    try {
+      const bytes = await this.deps.source.partBytes(account, e.meta.id, file, max, signal ? { signal } : {});
+      return bytes && !("tooLarge" in bytes) && bytes.data.length <= max ? contentDigest(bytes.data) : null;
+    } catch { return null; }
   }
   private main(frame: Frame, entry: PreparedEmail): Addr {
     return this.deps.source.main(entry.meta) ?? { address: frame.accounts.get(entry.accountId)!.address, name: "me" };
@@ -517,12 +547,13 @@ export class EmailFlow {
         if (connection === undefined || !e.parts || !approved && (fit === null || this.deps.policy.message({ ...this.input(frame, e.accountId),
           participants: this.deps.source.participants(e.meta), approved: false }).verdict !== "deliver")) return listed;
         // No name, no participant, no address, no Gmail type or size: the fetch reads them again from Gmail (review B2, M2).
-        // The proof binds the message identity and its content revision at this delivery (review round 2 and 3,
-        // finding 4). An adapter that gives no revision for every part gets no handle.
+        // The proof binds the message identity, its content revision and the digest of the part's bytes at this
+        // delivery (review round 2, 3 and 4, finding 4). No revision for every part, or no digest: no handle.
         const locator: HostedEmailLocator = { account: e.accountId, message: e.meta.id, part: part!, nth };
-        const parts = e.parts; const revisions = e.revisions;
-        const proof = revisions?.length === body.attachments!.length ? emailProof(proofSalt(), { message: e.meta.id, participants: participantSet(e.meta),
-          parts: body.attachments!.map((x, i) => ({ part: parts[i] ?? null, size: x.size, revision: revisions[i] })), index }) : undefined;
+        const parts = e.parts; const revisions = e.revisions; const digests = e.digests;
+        const proof = revisions?.length === body.attachments!.length && digests?.length === body.attachments!.length ? emailProof(proofSalt(), {
+          message: e.meta.id, participants: participantSet(e.meta), parts: body.attachments!.map((x, i) => ({ part: parts[i] ?? null, size: x.size, revision: revisions[i] })),
+          index, digest: digests[index] }) : undefined;
         if (!proof) return listed;
         return { id: store.mint({ agent: frame.ctx.agent.id, requestId: approved ? frame.call.requestId ?? null : null, source: "email", operation: frame.op!.op,
           via: approved ? "approval" : "rule", type: hostedEmailType({ grant: connection, proof, ...(approved ? {} : { fit: fit! }) }), size: null,
@@ -564,7 +595,7 @@ export class EmailFlow {
    * Hosted (review round 1, M4, M6): ONE current read of the message gives the participants and the part list. The
    * proof of the handle must fit that snapshot: the same participant set, the same complete part list (keys, sizes and
    * content revisions) and the part at the same index (review round 2 and 3, finding 4). The rules judge that snapshot, the bytes of that part
-   * are read, and the service judges the same snapshot again right before any result (check), also a too_large one
+   * are read and must have the digest of the issuance (round 4), and the service judges the same snapshot again right before any result (check), also a too_large one
    * (finding 19). A changed message, a gone message and an adapter that cannot read a snapshot give no bytes.
    */
   private async hostedFetch(row: HandleRow, maxBytes: number): Promise<BackendFetch> {
@@ -582,12 +613,14 @@ export class EmailFlow {
     const decide = () => !!this.hostedAccount(row) && this.hostedDecision(row.agent, row, account.id, participants);
     if (!decide()) return { denied: true };
     const index = snapshot.parts.indexOf(file);
-    const now = emailProof(proof.slice(0, proof.indexOf(".")), { message: snapshot.meta.id, participants: participantSet(snapshot.meta),
-      parts: snapshot.parts.map((p) => ({ part: p.part, size: p.size, revision: p.revision })), index });
-    if (!now || now !== proof) return null;
+    const evidence = { message: snapshot.meta.id, participants: participantSet(snapshot.meta),
+      parts: snapshot.parts.map((p) => ({ part: p.part, size: p.size, revision: p.revision })), index };
+    if (!proofStructureFits(proof, evidence)) return null;
     const bytes = await this.deps.source.partBytes(account, loc.message, file, maxBytes);
     if (!bytes) return null;
     if ("tooLarge" in bytes) return { tooLarge: bytes.tooLarge, check: decide };
+    // The downloaded bytes must be the bytes of the issuance (review round 4, finding 4). Else no bytes leave this method.
+    if (emailProof(proof.slice(0, proof.indexOf(".")), { ...evidence, digest: contentDigest(bytes.data) }) !== proof) return null;
     return { ...bytes, name: safeName(bytes.name), check: decide };
   }
   /** the fetch uses the current rules. A deny or a changed account blocks the file. */

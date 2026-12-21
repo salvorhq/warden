@@ -6,6 +6,7 @@ import { documentType } from "../../attachments.js";
 import { participantFields, type AttachmentBytes, type AttachmentRef, type GmailAdapter, type MessageBody, type MessageMeta, type MessageSnapshot,
   type SnapshotPart, type ThreadMeta } from "./adapter.js";
 import { decodeBase64Url } from "./body.js";
+import { waitFor } from "../../google/wait.js";
 
 interface Part { partId?: string; mimeType?: string; filename?: string; headers?: Array<{ name: string; value: string }>; body?: { size?: number; data?: string; attachmentId?: string }; parts?: Part[] }
 interface ApiMessage { id: string; threadId: string; labelIds?: string[]; internalDate?: string; payload?: Part }
@@ -85,16 +86,19 @@ export class GmailApiAdapter implements GmailAdapter {
   readonly marksSpam = true;
   constructor(private readonly o: { base: string; bearer: () => Promise<string>; refresh: () => Promise<void>; fetchImpl?: typeof fetch }) {}
 
-  private async get<T>(path: string, params: Record<string, string | string[]> = {}, allowMissing = true): Promise<T | null> {
+  /** `signal` (the hosted issuance read only): the read and a retry wait also stop when it aborts. Absent: as before. */
+  private async get<T>(path: string, params: Record<string, string | string[]> = {}, allowMissing = true, signal?: AbortSignal): Promise<T | null> {
     const url = new URL(`${this.o.base}${path}`);
     for (const [k, v] of Object.entries(params)) for (const value of [v].flat()) url.searchParams.append(k, value);
     for (let attempt = 1; ; attempt++) {
-      const res = await (this.o.fetchImpl ?? fetch)(url, { headers: { Authorization: `Bearer ${await this.o.bearer()}` }, signal: AbortSignal.timeout(30_000) })
+      const timeout = AbortSignal.timeout(30_000);
+      const res = await (this.o.fetchImpl ?? fetch)(url, { headers: { Authorization: `Bearer ${await this.o.bearer()}` }, signal: signal ? AbortSignal.any([signal, timeout]) : timeout })
         .catch((error: unknown) => { throw new SourceUnavailableError("Gmail API unreachable", { cause: error }); });
       if (res.status === 404 && allowMissing) return null;
       if (res.status === 401 && attempt === 1) { await this.o.refresh(); continue; }
       if (res.status === 429 && attempt === 1) {
-        await new Promise((r) => setTimeout(r, retryAfterMillis(res.headers.get("retry-after"))));
+        if (signal) await waitFor(retryAfterMillis(res.headers.get("retry-after")), signal);
+        else await new Promise((r) => setTimeout(r, retryAfterMillis(res.headers.get("retry-after"))));
         continue;
       }
       if (!res.ok) throw new SourceUnavailableError(`Gmail API HTTP ${res.status}`);
@@ -140,9 +144,10 @@ export class GmailApiAdapter implements GmailAdapter {
     const m = parse(messageSchema, response);
     if (m.id !== messageId) throw new SourceUnavailableError("Gmail API returned another message.");
     const out = { text: [] as string[], html: [] as string[], attachments: [] as MessageBody["attachments"], parts: [] as Array<string | null>, revisions: [] as Array<string | null> };
-    walk(m.payload, out, revisions(m));
+    const revision = revisions(m);
+    walk(m.payload, out, revision);
     return { id: m.id, subject: headerOf(m.payload, "Subject"), text: out.text.join("\n"), html: out.html.length ? out.html.join("\n") : null, attachments: out.attachments,
-      parts: out.parts, revisions: out.revisions };
+      parts: out.parts, revisions: out.revisions, files: fileParts(m.payload, revision) };
   }
 
   /**
@@ -161,14 +166,14 @@ export class GmailApiAdapter implements GmailAdapter {
   }
 
   /** The bytes of one part of a snapshot. An answer of another size than the part is not this part, so it fails. */
-  async partBytes(messageId: string, file: SnapshotPart, maxBytes: number): Promise<AttachmentBytes | null> {
+  async partBytes(messageId: string, file: SnapshotPart, maxBytes: number, opts: { signal?: AbortSignal } = {}): Promise<AttachmentBytes | null> {
     const type = documentType(file.name, file.type);
     if (!type) return null;
     if (file.size !== null && file.size > maxBytes) return { tooLarge: file.size };
     let data: Buffer;
     if (file.attachmentId) {
       const body = parse(z.object({ size: z.number().nonnegative().optional(), data: z.string() }),
-        await this.get(`/messages/${encodeURIComponent(messageId)}/attachments/${encodeURIComponent(file.attachmentId)}`, {}, false));
+        await this.get(`/messages/${encodeURIComponent(messageId)}/attachments/${encodeURIComponent(file.attachmentId)}`, {}, false, opts.signal));
       data = Buffer.from(body.data, "base64url");
       if (body.size !== undefined && body.size !== data.length) throw new SourceUnavailableError("Gmail API returned an attachment of another size.");
     } else if (file.data !== undefined) data = Buffer.from(file.data, "base64url");

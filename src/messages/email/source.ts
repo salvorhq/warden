@@ -160,11 +160,11 @@ export class EmailSource {
   }
 
   /** The bytes of one part of a snapshot, through the Gmail API path. */
-  async partBytes(account: EmailAccountRow, messageId: string, part: SnapshotPart, maxBytes: number): Promise<AttachmentBytes | null> {
+  async partBytes(account: EmailAccountRow, messageId: string, part: SnapshotPart, maxBytes: number, opts?: { signal?: AbortSignal }): Promise<AttachmentBytes | null> {
     return this.guard(account, async () => {
       const adapter = (this.d.attachmentAdapterFor ?? this.d.adapterFor)(account);
       if (!adapter.partBytes) throw new SourceUnavailableError("This account path cannot read attachments.");
-      return adapter.partBytes(messageId, part, maxBytes);
+      return opts ? adapter.partBytes(messageId, part, maxBytes, opts) : adapter.partBytes(messageId, part, maxBytes);
     });
   }
 

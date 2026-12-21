@@ -17,6 +17,12 @@ export interface MessageBody {
    * hosted profile issues a handle only when every attachment has one. It never reaches the agent or storage.
    */
   revisions?: Array<string | null>;
+  /**
+   * The Gmail API path only: the file part of each attachment from the same response, in the order of `attachments`.
+   * The hosted profile reads the bytes of each part once at issuance to bind a content digest into the proof (review
+   * round 4, finding 4). In memory only. It never reaches the agent or storage.
+   */
+  files?: SnapshotPart[];
 }
 
 /**
@@ -53,7 +59,7 @@ export interface GmailAdapter {
    * The Gmail API path: the bytes of one part of a snapshot. It throws when the answer does not fit the part (another
    * size). null: the part has no bytes.
    */
-  partBytes?(messageId: string, part: SnapshotPart, maxBytes: number): Promise<AttachmentBytes | null>;
+  partBytes?(messageId: string, part: SnapshotPart, maxBytes: number, opts?: { signal?: AbortSignal }): Promise<AttachmentBytes | null>;
 }
 
 export const splitAddressList = parseAddressList;

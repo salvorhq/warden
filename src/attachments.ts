@@ -123,18 +123,36 @@ export function hostedEvidenceOf(type: string): HostedEmailEvidence | undefined 
 }
 /** A new random salt for the proof of one hosted handle: 16 bytes, base64url (22 characters). */
 export const proofSalt = (): string => randomBytes(16).toString("base64url");
-/**
- * The proof of a hosted email handle: "<salt>.<sha256 hex>" of the message ID, the sorted set of participant addresses,
- * the key, the size and the content revision (MessageBody.revisions) of each file part of the complete part list in
- * order, and the index of the handle's part in that list. No name, no type. The same message read again gives the same
- * proof; a changed participant, part list, part size, position or content revision gives another one. Every part must
- * have a revision (review round 3, finding 4): emailProof is undefined without one, so no handle is issued.
- */
-export function emailProof(salt: string, evidence: { message: string; participants: string[]; parts: Array<{ part: string | null; size: number | null; revision: string | null | undefined }>; index: number }): string | undefined {
+/** The evidence of a hosted email handle that one read of the message gives. */
+export interface EmailProofEvidence { message: string; participants: string[]; parts: Array<{ part: string | null; size: number | null; revision: string | null | undefined }>; index: number }
+const DIGEST_VALUE = /^[0-9a-f]{64}$/;
+/** The content digest of the bytes of one attachment part: sha256 hex. It stays in memory. */
+export const contentDigest = (data: Buffer): string => createHash("sha256").update(data).digest("hex");
+function proofStructure(evidence: EmailProofEvidence): string | undefined {
   if (evidence.parts.some((p) => typeof p.revision !== "string" || !p.revision)) return undefined;
-  const canonical = JSON.stringify({ v: 2, message: evidence.message, participants: [...new Set(evidence.participants)].sort(),
+  return JSON.stringify({ v: 3, message: evidence.message, participants: [...new Set(evidence.participants)].sort(),
     parts: evidence.parts.map((p) => [p.part, p.size, p.revision]), index: evidence.index });
-  return `${salt}.${createHash("sha256").update(salt).update("\n").update(canonical).digest("hex")}`;
+}
+const proofHalf = (salt: string, label: string, input: string) => createHash("sha256").update(salt).update("\n").update(label).update("\n").update(input).digest("hex").slice(0, 32);
+/**
+ * The proof of a hosted email handle: "<salt>.<structure><content>", two halves of 32 sha256 hex each. The structure
+ * half binds the message ID, the sorted set of participant addresses, the key, the size and the content revision
+ * (MessageBody.revisions) of each file part of the complete part list in order, and the index of the handle's part.
+ * The content half binds the same input plus the sha256 digest of the bytes of the handle's part, read at issuance
+ * (review round 4, finding 4). No name, no type. The fetch checks the structure half before it reads any bytes, and the
+ * complete proof after the download. Every part must have a revision and the digest must be a sha256 hex (review round
+ * 3 and 4, finding 4): emailProof is undefined without them, so no handle is issued.
+ */
+export function emailProof(salt: string, evidence: EmailProofEvidence & { digest: string | null | undefined }): string | undefined {
+  const structure = proofStructure(evidence);
+  if (!structure || typeof evidence.digest !== "string" || !DIGEST_VALUE.test(evidence.digest)) return undefined;
+  return `${salt}.${proofHalf(salt, "structure", structure)}${proofHalf(salt, "content", `${structure}\n${evidence.digest}`)}`;
+}
+/** The first check of a hosted fetch, before any bytes are read: the structure half of `proof` fits this read. */
+export function proofStructureFits(proof: string, evidence: EmailProofEvidence): boolean {
+  const dot = proof.indexOf(".");
+  const structure = proofStructure(evidence);
+  return dot > 0 && !!structure && proof.slice(dot + 1, dot + 33) === proofHalf(proof.slice(0, dot), "structure", structure);
 }
 
 /** The AttachmentStore port (TenantPorts.attachments): what the flows and the fetch use. */

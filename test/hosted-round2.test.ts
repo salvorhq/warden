@@ -442,14 +442,24 @@ describe("the Google API classes stop the token wait and a retry wait at the sig
     const refresh = vi.fn(async () => {});
     const cal = new GoogleCalendarApi({ base: "https://www.googleapis.com/calendar/v3", account: "work", bearer: async () => "at-fictional", refresh, fetchImpl: limited });
     const drive = new GoogleDriveApi({ base: "https://www.googleapis.com/drive/v3", upload: "https://www.googleapis.com/upload/drive/v3", account: "work", bearer: async () => "at-fictional", refresh, fetchImpl: limited });
+    // A controlled clock (review round 3, minor 21): the abort must end the retry wait, and no retry may follow it.
+    vi.useFakeTimers();
     for (const read of [(s: AbortSignal) => cal.calendars({ signal: s }), (s: AbortSignal) => drive.get(IDS.file, { signal: s })]) {
+      limited.mockClear();
       const stop = new AbortController();
-      const started = Date.now();
-      const pending = read(stop.signal);
-      setTimeout(() => stop.abort(), 50);
-      await expect(pending).rejects.toThrow();
-      expect(Date.now() - started).toBeLessThan(5_000);
+      const state: { done: boolean; error?: unknown } = { done: false };
+      read(stop.signal).then(() => { state.done = true; }, (error: unknown) => { state.done = true; state.error = error; });
+      await vi.advanceTimersByTimeAsync(0);
+      // The first answer was a 429: the read waits for the retry.
+      expect([limited.mock.calls.length, state.done]).toEqual([1, false]);
+      stop.abort();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(state.done).toBe(true);
+      expect((state.error as Error | undefined)?.name).toBe("AbortError");
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(limited).toHaveBeenCalledTimes(1);
     }
+    vi.useRealTimers();
     const denied = vi.fn(async () => new Response("{}", { status: 401 }));
     const cal401 = new GoogleCalendarApi({ base: "https://www.googleapis.com/calendar/v3", account: "work", bearer: async () => "at-fictional", refresh, fetchImpl: denied });
     await expect(cal401.calendars({ readOnly: true })).rejects.toThrow();

@@ -15,7 +15,7 @@ import { parseTimeArg, parseWindow } from "../time.js";
 import { CATEGORIES, HOSTED_OPERATION_FORMAT, isEmailOperation, MESSAGE_QUERY_ITEM, type StoredOperation, type AuditArgs, type Category, type ChatCandidate, type ChatResult,
   type EmailOperation, type EmailQuery, type MessageOut, type MessageResponse } from "../types.js";
 import type { EmailAccountRow } from "./accounts.js";
-import { folderOf, type Addr, type MessageBody, type MessageMeta, type SnapshotPart } from "./adapter.js";
+import { folderOf, type Addr, type MessageBody, type MessageMeta, type ReadBudget, type SnapshotPart } from "./adapter.js";
 import { bodyText } from "./body.js";
 import type { EmailPolicy } from "./policy.js";
 import { buildGmailQuery } from "./query.js";
@@ -33,6 +33,12 @@ export const HOSTED_DOMAIN = "email://participant-domain";
 export const HOSTED_LABEL = "email://label";
 export const HOSTED_OTHER = "email://resource";
 const BODY_BATCH = 5;
+/**
+ * Hosted (review round 5, finding 26): the issuance reads of one call read at most this many times the attachment size
+ * cap in answer bytes (base64 JSON). At the hosted cap of 5 MiB that is 20 MiB, about three attachments at the cap.
+ * After that the call reads no more bytes and issues no more handles: the attachments are listed with no ID.
+ */
+export const ISSUANCE_READ_FACTOR = 4;
 const ACCOUNT_CONCURRENCY = 4;
 
 /** Account stages share no body results. Preserve input order and drain every worker before finalization. */
@@ -105,6 +111,8 @@ interface Frame {
   prepared: PreparedEmail[]; candidates: CandidateEvidence[]; nameResult: "none" | "empty" | "clarify" | "resolved";
   aroundTarget?: { accountId: string; meta: MessageMeta };
   resolvedAddress?: string; queries: Record<string, string[]>;
+  /** Hosted: the bytes that the issuance reads of this call may still read (ISSUANCE_READ_FACTOR). */
+  readBudget?: ReadBudget;
 }
 const isStored = (value: unknown): value is EmailOperation => !!value && typeof value === "object" && isEmailOperation(value as StoredOperation);
 const publicArgs = (input: object, keys: string[]): AuditArgs => Object.fromEntries(keys.filter((k) =>
@@ -491,26 +499,28 @@ export class EmailFlow {
     // Hosted (review round 4, finding 4): the bytes of each attachment that can get a handle are read once, one at a
     // time, and only their digest stays in memory for the proof. A part without a digest gets no handle.
     if (this.deps.hosted && this.deps.attachments) {
+      const budget = frame.readBudget ??= { left: ISSUANCE_READ_FACTOR * this.deps.config.attachments.max_bytes };
       for (const e of selected) {
         if (e.state !== "returned" || !e.files || e.files.length !== e.body?.attachments?.length) continue;
         const digests: Array<string | null> = [];
-        for (const file of e.files) digests.push(await this.digestOf(frame, e, file));
+        for (const file of e.files) digests.push(await this.digestOf(frame, e, file, budget));
         e.digests = digests;
       }
     }
   }
   /**
    * Hosted: the sha256 digest of the bytes of one file part, read through the source in memory. null (no handle): no
-   * stable part, a type with no handle, a draft, over the attachment size cap, no bytes, a failed read, or a stopped call.
+   * stable part, a type with no handle, a draft, over the attachment size cap, no bytes, a failed read, a stopped call,
+   * or no read budget left in this call.
    */
-  private async digestOf(frame: Frame, e: PreparedEmail, file: SnapshotPart): Promise<string | null> {
+  private async digestOf(frame: Frame, e: PreparedEmail, file: SnapshotPart, budget: ReadBudget): Promise<string | null> {
     const max = this.deps.config.attachments.max_bytes;
     const account = this.currentAccounts(frame).find((a) => a.id === e.accountId);
     const signal = frame.ctx.signal;
     if (!account || !this.deps.source.partBytes || signal?.aborted || file.part === null || e.meta.id.startsWith("d-") || !documentType(file.name, file.type)
-      || file.size !== null && file.size > max) return null;
+      || file.size !== null && file.size > max || budget.left <= 0) return null;
     try {
-      const bytes = await this.deps.source.partBytes(account, e.meta.id, file, max, signal ? { signal } : {});
+      const bytes = await this.deps.source.partBytes(account, e.meta.id, file, max, signal ? { signal, budget } : { budget });
       return bytes && !("tooLarge" in bytes) && bytes.data.length <= max ? contentDigest(bytes.data) : null;
     } catch { return null; }
   }
@@ -595,8 +605,8 @@ export class EmailFlow {
    * Hosted (review round 1, M4, M6): ONE current read of the message gives the participants and the part list. The
    * proof of the handle must fit that snapshot: the same participant set, the same complete part list (keys, sizes and
    * content revisions) and the part at the same index (review round 2 and 3, finding 4). The rules judge that snapshot, the bytes of that part
-   * are read and must have the digest of the issuance (round 4), and the service judges the same snapshot again right before any result (check), also a too_large one
-   * (finding 19). A changed message, a gone message and an adapter that cannot read a snapshot give no bytes.
+   * are read and must have the digest of the issuance (round 4), and the service judges the same snapshot again right before any result (check, finding 19).
+   * Bytes over the cap cannot be checked, so they give not_available (round 5, minor 27). A changed message, a gone message and an adapter that cannot read a snapshot give no bytes.
    */
   private async hostedFetch(row: HandleRow, maxBytes: number): Promise<BackendFetch> {
     const loc = row.locator as Partial<HostedEmailLocator>;
@@ -618,7 +628,8 @@ export class EmailFlow {
     if (!proofStructureFits(proof, evidence)) return null;
     const bytes = await this.deps.source.partBytes(account, loc.message, file, maxBytes);
     if (!bytes) return null;
-    if ("tooLarge" in bytes) return { tooLarge: bytes.tooLarge, check: decide };
+    // Over the cap now: the bytes cannot be checked against the issuance, so the message changed (review round 5, minor 27).
+    if ("tooLarge" in bytes) return decide() ? null : { denied: true };
     // The downloaded bytes must be the bytes of the issuance (review round 4, finding 4). Else no bytes leave this method.
     if (emailProof(proof.slice(0, proof.indexOf(".")), { ...evidence, digest: contentDigest(bytes.data) }) !== proof) return null;
     return { ...bytes, name: safeName(bytes.name), check: decide };

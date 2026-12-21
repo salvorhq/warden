@@ -5,7 +5,7 @@ import { UpstreamError } from "../../upstream/mcp.js";
 import { SourceUnavailableError } from "../types.js";
 import type { EmailAccountRow, EmailAccountStore } from "./accounts.js";
 import { errorChain } from "./check.js";
-import type { Addr, AttachmentBytes, AttachmentRef, GmailAdapter, MessageBody, MessageMeta, MessageSnapshot, SnapshotPart } from "./adapter.js";
+import type { Addr, AttachmentBytes, AttachmentRef, GmailAdapter, MessageBody, MessageMeta, MessageSnapshot, PartReadOptions, SnapshotPart } from "./adapter.js";
 
 export class AccountFailure extends Error {
   constructor(readonly account: string, readonly kind: "needs_reconnect" | "unavailable" | "transient", detail: string) {
@@ -160,7 +160,7 @@ export class EmailSource {
   }
 
   /** The bytes of one part of a snapshot, through the Gmail API path. */
-  async partBytes(account: EmailAccountRow, messageId: string, part: SnapshotPart, maxBytes: number, opts?: { signal?: AbortSignal }): Promise<AttachmentBytes | null> {
+  async partBytes(account: EmailAccountRow, messageId: string, part: SnapshotPart, maxBytes: number, opts?: PartReadOptions): Promise<AttachmentBytes | null> {
     return this.guard(account, async () => {
       const adapter = (this.d.attachmentAdapterFor ?? this.d.adapterFor)(account);
       if (!adapter.partBytes) throw new SourceUnavailableError("This account path cannot read attachments.");

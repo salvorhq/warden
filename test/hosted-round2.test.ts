@@ -417,10 +417,14 @@ describe("hosted attachment: the final check before every result that discloses 
     h.google.during.hook = (url) => { if (url.pathname.includes("/attachments/")) h.app.rules.setOwnerRule("*", `email://addr/${h.google.c.ccPeer}`, "deny"); };
     expect(await h.app.attachments.get(h.ctx(), h.handle)).toEqual({ status: "not_available" });
     expect(h.app.audit.tail(1)[0]!.entry.note).toBe("denied");
-    // Guard: with no change, the same read answers too_large.
+    // Guard: with no rule change the same read is not a denial. Round 5, minor 27: bytes over the cap cannot be checked
+    // against the issuance, so the answer is not_available with no size, and the note is not "denied".
     const g = await delivered({ google: oversized(fakeGoogle()), config: small as never });
     grow(g.google);
-    expect(await g.app.attachments.get(g.ctx(), g.handle)).toEqual({ status: "too_large", size: g.google.c.attachmentText.length });
+    const mark = g.google.calls.length;
+    expect(await g.app.attachments.get(g.ctx(), g.handle)).toEqual({ status: "not_available" });
+    expect(g.app.audit.tail(1)[0]!.entry.note).toBe("source_failed");
+    expect(g.google.calls.slice(mark).filter((u) => u.includes("/attachments/"))).toHaveLength(1);
   });
 });
 

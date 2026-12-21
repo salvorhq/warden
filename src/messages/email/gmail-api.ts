@@ -4,7 +4,7 @@ import { z } from "zod";
 import { SourceUnavailableError } from "../types.js";
 import { documentType } from "../../attachments.js";
 import { participantFields, type AttachmentBytes, type AttachmentRef, type GmailAdapter, type MessageBody, type MessageMeta, type MessageSnapshot,
-  type SnapshotPart, type ThreadMeta } from "./adapter.js";
+  type PartReadOptions, type SnapshotPart, type ThreadMeta } from "./adapter.js";
 import { decodeBase64Url } from "./body.js";
 import { untilAborted, waitFor } from "../../google/wait.js";
 
@@ -81,6 +81,31 @@ function fileParts(part: Part | undefined, revision: (part: Part) => string | nu
 }
 
 const unreachable = (error: unknown): never => { throw new SourceUnavailableError("Gmail API unreachable", { cause: error }); };
+/** The base64 length of `bytes` bytes: 4 characters for each 3 bytes, with padding. */
+const encodedLength = (bytes: number) => Math.ceil(bytes / 3) * 4;
+/** The JSON around the data of one attachment answer (size, attachmentId, quotes, spaces): far less than this. */
+const ATTACHMENT_ENVELOPE = 4096;
+/**
+ * The JSON of `res`, read through the body stream with at most `limit` bytes (review round 5, finding 26). A larger
+ * Content-Length or body gives { over }, and the read is cancelled at once. `took` gets the size of each chunk read.
+ */
+async function boundedJson(res: Response, limit: number, took: (bytes: number) => void): Promise<{ over: true } | { json: unknown }> {
+  const length = res.headers.get("content-length");
+  if (length !== null && Number(length) > limit) { await res.body?.cancel().catch(() => {}); return { over: true }; }
+  const chunks: Uint8Array[] = []; let total = 0;
+  const reader = res.body?.getReader();
+  try {
+    for (;;) {
+      const next = reader ? await reader.read() : { done: true as const, value: undefined };
+      if (next.done) break;
+      total += next.value.byteLength; took(next.value.byteLength);
+      if (total > limit) { await reader!.cancel().catch(() => {}); return { over: true }; }
+      chunks.push(next.value);
+    }
+  } catch (error) { unreachable(error); }
+  try { return { json: JSON.parse(Buffer.concat(chunks).toString("utf8")) as unknown }; }
+  catch (error) { throw new SourceUnavailableError("Gmail API returned invalid JSON.", { cause: error }); }
+}
 
 /** The `api` path: the Gmail REST API with Warden's bearer token. */
 export class GmailApiAdapter implements GmailAdapter {
@@ -88,8 +113,8 @@ export class GmailApiAdapter implements GmailAdapter {
   readonly marksSpam = true;
   constructor(private readonly o: { base: string; bearer: () => Promise<string>; refresh: () => Promise<void>; fetchImpl?: typeof fetch }) {}
 
-  private async get<T>(path: string, params: Record<string, string | string[]> = {}, allowMissing = true, signal?: AbortSignal): Promise<T | null> {
-    const res = await this.respond(path, params, allowMissing, signal);
+  private async get<T>(path: string, params: Record<string, string | string[]> = {}, allowMissing = true): Promise<T | null> {
+    const res = await this.respond(path, params, allowMissing);
     if (res === null) return null;
     try { return (await res.json()) as T; }
     catch (error) { throw new SourceUnavailableError("Gmail API returned invalid JSON.", { cause: error }); }
@@ -183,19 +208,38 @@ export class GmailApiAdapter implements GmailAdapter {
     return { meta, parts: fileParts(m.payload, revisions(m)) };
   }
 
-  /** The bytes of one part of a snapshot. An answer of another size than the part is not this part, so it fails. */
-  async partBytes(messageId: string, file: SnapshotPart, maxBytes: number, opts: { signal?: AbortSignal } = {}): Promise<AttachmentBytes | null> {
+  /**
+   * The bytes of one part of a snapshot. An answer of another size than the part is not this part, so it fails. The
+   * read is bounded (review round 5, finding 26): the answer body stops at the base64 length of `maxBytes` plus the
+   * JSON envelope, and a longer data value is refused before it is decoded. A cut read gives { tooLarge } with a size
+   * just over the cap. `budget`: a declared size over the bytes left is not read, the read stops at the bytes left
+   * (null, no bytes), and each chunk read is taken from it. An inline part needs no read and takes nothing.
+   */
+  async partBytes(messageId: string, file: SnapshotPart, maxBytes: number, opts: PartReadOptions = {}): Promise<AttachmentBytes | null> {
     const type = documentType(file.name, file.type);
     if (!type) return null;
     if (file.size !== null && file.size > maxBytes) return { tooLarge: file.size };
+    const encodedMax = encodedLength(maxBytes);
+    const over = { tooLarge: maxBytes + 1 };
     let data: Buffer;
     if (file.attachmentId) {
-      const body = parse(z.object({ size: z.number().nonnegative().optional(), data: z.string() }),
-        await this.get(`/messages/${encodeURIComponent(messageId)}/attachments/${encodeURIComponent(file.attachmentId)}`, {}, false, opts.signal));
+      const budget = opts.budget;
+      const limit = encodedMax + ATTACHMENT_ENVELOPE;
+      const bound = budget ? Math.min(limit, budget.left) : limit;
+      if (bound <= 0 || budget && file.size !== null && encodedLength(file.size) > budget.left) return null;
+      const res = await this.respond(`/messages/${encodeURIComponent(messageId)}/attachments/${encodeURIComponent(file.attachmentId)}`, {}, false, opts.signal);
+      if (!res) return null;
+      const read = await boundedJson(res, bound, (bytes) => { if (budget) budget.left -= bytes; });
+      if ("over" in read) return bound < limit ? null : over;
+      const body = parse(z.object({ size: z.number().nonnegative().optional(), data: z.string() }), read.json);
+      // 4 more characters than the padded length of the cap decode to a few bytes over it at most, refused below.
+      if (body.data.length > encodedMax + 4) return over;
       data = Buffer.from(body.data, "base64url");
       if (body.size !== undefined && body.size !== data.length) throw new SourceUnavailableError("Gmail API returned an attachment of another size.");
-    } else if (file.data !== undefined) data = Buffer.from(file.data, "base64url");
-    else return null;
+    } else if (file.data !== undefined) {
+      if (file.data.length > encodedMax + 4) return over;
+      data = Buffer.from(file.data, "base64url");
+    } else return null;
     if (file.size !== null && file.size !== data.length) throw new SourceUnavailableError("The attachment does not fit its message part.");
     if (data.length > maxBytes) return { tooLarge: data.length };
     return { name: file.name, type, size: data.length, data };

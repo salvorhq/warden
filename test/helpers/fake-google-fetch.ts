@@ -77,8 +77,13 @@ export interface FakeGoogle {
   files: Record<string, Record<string, unknown>>;
 }
 
-/** Options of the fake. `duplicate`: two attachments with the same file name in two parts (review round 1, section 5). */
-export function fakeGoogle(c: Canaries = canaries(), o: { duplicate?: boolean } = {}): FakeGoogle {
+/**
+ * Options of the fake. `duplicate`: two attachments with the same file name in two parts (review round 1, section 5).
+ * `messages`: this many messages, "m1" (IDS.message) to "mN", each alone in thread "t1" to "tN", with the same parts.
+ */
+export function fakeGoogle(c: Canaries = canaries(), o: { duplicate?: boolean; messages?: number } = {}): FakeGoogle {
+  const count = o.messages ?? 1;
+  const known = (id: string, prefix: string) => new RegExp(`^${prefix}([1-9][0-9]*)$`).test(id) && Number(id.slice(1)) <= count;
   const calls: string[] = [];
   const parts: FakePart[] = [{ partId: IDS.part, filename: c.attachmentName, attachmentId: IDS.attachment, text: c.attachmentText }];
   if (o.duplicate) parts.push({ partId: "2", filename: c.attachmentName, attachmentId: "a2", text: c.secondText });
@@ -92,9 +97,9 @@ export function fakeGoogle(c: Canaries = canaries(), o: { duplicate?: boolean } 
     { name: "Subject", value: c.subject },
     { name: "Date", value: "Mon, 14 Dec 2026 10:00:00 +0000" },
   ];
-  const meta = () => ({ id: mail.otherId ? "m-other" : IDS.message, threadId: IDS.thread, labelIds: ["INBOX"], ...(mail.internalDate === null ? {} : { internalDate: mail.internalDate }), payload: { headers: headers() } });
-  const full = () => ({
-    ...meta(),
+  const meta = (n = 1) => ({ id: mail.otherId ? "m-other" : `m${n}`, threadId: `t${n}`, labelIds: ["INBOX"], ...(mail.internalDate === null ? {} : { internalDate: mail.internalDate }), payload: { headers: headers() } });
+  const full = (n = 1) => ({
+    ...meta(n),
     payload: {
       mimeType: "multipart/mixed", headers: headers(),
       parts: [
@@ -123,17 +128,20 @@ export function fakeGoogle(c: Canaries = canaries(), o: { duplicate?: boolean } 
   const route = (url: URL): Response => {
     const at = url.href;
     if (at.startsWith(`${GMAIL}/labels`)) return json({ labels: [{ id: "INBOX" }] });
-    if (at.startsWith(`${GMAIL}/threads/${IDS.thread}`)) return json({ id: IDS.thread, messages: [meta()] });
-    if (at.startsWith(`${GMAIL}/threads`)) return json({ threads: [{ id: IDS.thread }] });
-    const attachment = new RegExp(`^/gmail/v1/users/me/messages/${IDS.message}/attachments/([^/?]+)$`).exec(url.pathname)?.[1];
-    if (attachment) {
+    const thread = /^\/gmail\/v1\/users\/me\/threads\/([^/]+)$/.exec(url.pathname)?.[1];
+    if (thread && known(thread, "t")) return json({ id: thread, messages: [meta(Number(thread.slice(1)))] });
+    if (url.pathname === "/gmail/v1/users/me/threads") return json({ threads: Array.from({ length: count }, (_, i) => ({ id: `t${i + 1}` })) });
+    const [, owner, attachment] = /^\/gmail\/v1\/users\/me\/messages\/([^/]+)\/attachments\/([^/?]+)$/.exec(url.pathname) ?? [];
+    if (attachment && owner && known(owner, "m")) {
       if (mail.attachmentStatus) return json({ error: { code: mail.attachmentStatus } }, mail.attachmentStatus);
       const part = mail.parts.find((p) => p.attachmentId === decodeURIComponent(attachment));
       return part && !mail.gone ? json({ size: mail.attachmentSize ?? part.text.length, data: b64url(part.text) }) : json({ error: { code: 404 } }, 404);
     }
-    if (at.startsWith(`${GMAIL}/messages/${IDS.message}`)) {
+    const message = /^\/gmail\/v1\/users\/me\/messages\/([^/]+)$/.exec(url.pathname)?.[1];
+    if (message && known(message, "m")) {
       if (mail.gone) return json({ error: { code: 404 } }, 404);
-      return json(url.searchParams.get("format") === "metadata" ? meta() : full());
+      const n = Number(message.slice(1));
+      return json(url.searchParams.get("format") === "metadata" ? meta(n) : full(n));
     }
     if (at.startsWith(`${CALENDAR}/users/me/calendarList`)) return json({ items: [calendarItem] });
     if (at.startsWith(`${CALENDAR}/calendars/${encodeURIComponent(IDS.calendar)}/events/${IDS.event}`)) return json(event);

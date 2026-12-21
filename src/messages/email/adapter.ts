@@ -59,8 +59,16 @@ export interface GmailAdapter {
    * The Gmail API path: the bytes of one part of a snapshot. It throws when the answer does not fit the part (another
    * size). null: the part has no bytes.
    */
-  partBytes?(messageId: string, part: SnapshotPart, maxBytes: number, opts?: { signal?: AbortSignal }): Promise<AttachmentBytes | null>;
+  partBytes?(messageId: string, part: SnapshotPart, maxBytes: number, opts?: PartReadOptions): Promise<AttachmentBytes | null>;
 }
+
+/**
+ * The read budget of one hosted call (review round 5, finding 26): the encoded bytes that the issuance reads of the call
+ * may still read. Each read takes the bytes that it actually read. It lives in the call frame, never in a module.
+ */
+export interface ReadBudget { left: number }
+/** `signal`: the read and its waits stop when it aborts. `budget`: the read stops at the bytes left and takes the bytes read. */
+export interface PartReadOptions { signal?: AbortSignal; budget?: ReadBudget }
 
 export const splitAddressList = parseAddressList;
 

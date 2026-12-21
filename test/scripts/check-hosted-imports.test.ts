@@ -8,7 +8,7 @@ import { afterEach, describe, expect, it } from "vitest";
 const script = fileURLToPath(new URL("../../scripts/check-hosted-imports.mjs", import.meta.url));
 interface Finding { file: string; line: number; message: string; chain: string[] }
 const load = async () => await import(new URL("../../scripts/check-hosted-imports.mjs", import.meta.url).href) as {
-  checkGraph(entries: string[], o: { root: string }): { files: string[]; findings: Finding[] };
+  checkGraph(entries: string[], o: { root: string; transportDefaults?: readonly string[] }): { files: string[]; findings: Finding[] };
   run(argv: string[], o: { root: string; log: (s: string) => void; error: (s: string) => void }): number;
 };
 
@@ -404,7 +404,8 @@ describe("check-hosted-imports: the global fetch (review M11)", () => {
         "export type F = typeof fetch;",
       ].join("\n"),
     });
-    expect(checkGraph(["src/entry.ts"], { root }).findings).toEqual([]);
+    // Review round 2 (finding 9): each default sits in a reviewed declaration.
+    expect(checkGraph(["src/entry.ts"], { root, transportDefaults: ["src/a.ts#Api.get", "src/a.ts#profile"] }).findings).toEqual([]);
   });
 
   it("does not check the packages: the rule covers the core files", async () => {
@@ -426,10 +427,10 @@ describe("check-hosted-imports: the global fetch (review M11)", () => {
 });
 
 describe("check-hosted-imports: the global fetch rule resolves names with the type checker", () => {
-  const findingsOf = async (text: string) => {
+  const findingsOf = async (text: string, transportDefaults?: readonly string[]) => {
     const { checkGraph } = await load();
     const root = tree({ "src/entry.ts": 'import "./a.js";\n', "src/a.ts": text });
-    return checkGraph(["src/entry.ts"], { root }).findings;
+    return checkGraph(["src/entry.ts"], { root, ...(transportDefaults ? { transportDefaults } : {}) }).findings;
   };
 
   it.each([
@@ -504,7 +505,7 @@ describe("check-hosted-imports: the global fetch rule resolves names with the ty
       "export const c = (o: { fetchImpl?: typeof fetch }) => o?.fetchImpl ?? (fetch);",
       "export function d(fetchImpl: typeof fetch = fetch) { return fetchImpl; }",
       "export class E { constructor(private readonly fetchImpl: typeof fetch = fetch) {} }",
-    ].join("\n"));
+    ].join("\n"), ["src/a.ts#a", "src/a.ts#b", "src/a.ts#c", "src/a.ts#d", "src/a.ts#E.constructor"]);
     expect(findings).toEqual([]);
   });
 
@@ -524,5 +525,72 @@ describe("check-hosted-imports: the global fetch rule resolves names with the ty
     const { files, findings } = checkGraph(["src/hosted-entry.ts"], { root: repo });
     expect(findings.filter((f) => /fetch|globalThis|global object/.test(f.message))).toEqual([]);
     expect(files).toContain("src/tenant-context.ts");
+  });
+});
+
+describe("check-hosted-imports: reviewed transport defaults and the origin of a global object name (review round 2, finding 9)", () => {
+  const findingsOf = async (text: string, transportDefaults?: readonly string[]) => {
+    const { checkGraph } = await load();
+    const root = tree({ "src/entry.ts": 'import "./a.js";\n', "src/a.ts": text });
+    return checkGraph(["src/entry.ts"], { root, ...(transportDefaults ? { transportDefaults } : {}) }).findings;
+  };
+  const unreviewed = (findings: Finding[]) => findings.filter((f) => f.message.includes("an unreviewed transport default")).map((f) => f.line);
+
+  it.each([
+    ["a parameter default in another function", "export function other(fetchImpl: typeof fetch = fetch) { return fetchImpl; }\n"],
+    ["a ?? default in another class method", "export class X {\n  constructor(private readonly o: { fetchImpl?: typeof fetch }) {}\n  m(u: string) { return (this.o.fetchImpl ?? fetch)(u); }\n}\n"],
+    ["a default in an anonymous callback", "declare function use(f: () => unknown): void;\ndeclare const googleFetch: typeof fetch | undefined;\nuse(() => googleFetch ?? fetch);\n"],
+    ["a default in a callback inside a reviewed method", "export class Api {\n  constructor(private readonly o: { fetchImpl?: typeof fetch }) {}\n  get() { return [1].map(() => this.o.fetchImpl ?? fetch); }\n}\n"],
+  ])("rejects an unrelated transport default: %s", async (_name, text) => {
+    const findings = await findingsOf(text, ["src/a.ts#Api.get"]);
+    expect(unreviewed(findings).length).toBeGreaterThan(0);
+  });
+
+  it("accepts the same forms inside the reviewed declarations, and only those", async () => {
+    const text = [
+      "export function other(fetchImpl: typeof fetch = fetch) { return fetchImpl; }",
+      "export class X {",
+      "  constructor(private readonly o: { fetchImpl?: typeof fetch }) {}",
+      "  m(u: string) { const f = this.o.fetchImpl ?? fetch; return f(u); }",
+      "}",
+      "declare const googleFetch: typeof fetch | undefined;",
+      "export const checks = { count: async () => (googleFetch ?? fetch)('u') };",
+    ].join("\n");
+    expect(await findingsOf(text, ["src/a.ts#other", "src/a.ts#X.m", "src/a.ts#checks.count"])).toEqual([]);
+    // The same text with one entry less: that default is a finding, the others are not.
+    expect(unreviewed(await findingsOf(text, ["src/a.ts#other", "src/a.ts#checks.count"]))).toEqual([4]);
+  });
+
+  it("a reviewed entry for a file of the graph that holds no default is a stale finding", async () => {
+    const findings = await findingsOf("export const n = 1;\n", ["src/a.ts#gone"]);
+    expect(findings.map((f) => f.message)).toEqual(["stale transport default: src/a.ts#gone holds no transport default in the hosted graph"]);
+    // An entry for a file outside the graph says nothing about this graph.
+    expect(await findingsOf("export const n = 1;\n", ["src/other.ts#gone"])).toEqual([]);
+  });
+
+  it("accepts a member fetch of a local object named self", async () => {
+    expect(await findingsOf("const self = { fetch: (u: string) => u };\nexport const r = self.fetch(\"x\");\nexport const s = self[\"fetch\"];\n")).toEqual([]);
+    expect(await findingsOf("export const f = (window: { fetch: (u: string) => string }) => window.fetch(\"x\");\n")).toEqual([]);
+  });
+
+  it.each([
+    ["a local self whose value is globalThis", "const self = globalThis;\nexport const f = self.fetch;\n"],
+    ["an ambient self (declare emits nothing, so it is the global one)", "declare const self: { fetch: typeof fetch };\nexport const f = self.fetch;\n"],
+    ["the global self", "export const f = self.fetch;\n"],
+  ])("still rejects %s", async (_name, text) => {
+    const findings = await findingsOf(text);
+    expect(findings.length).toBeGreaterThan(0);
+    expect(findings.every((f) => f.file === "src/a.ts" && f.line > 0)).toBe(true);
+  });
+
+  it("the repo hosted graph is clean with the real list, and every entry names a reviewed declaration of that graph", async () => {
+    const mod = await import(new URL("../../scripts/check-hosted-imports.mjs", import.meta.url).href) as {
+      checkGraph(entries: string[], o: { root: string }): { files: string[]; findings: Finding[] }; TRANSPORT_DEFAULT_DECLARATIONS: readonly string[];
+    };
+    expect(Object.isFrozen(mod.TRANSPORT_DEFAULT_DECLARATIONS)).toBe(true);
+    const repo = fileURLToPath(new URL("../..", import.meta.url));
+    const { files, findings } = mod.checkGraph(["src/hosted-entry.ts"], { root: repo });
+    expect(findings).toEqual([]);
+    for (const entry of mod.TRANSPORT_DEFAULT_DECLARATIONS) expect(files, entry).toContain(entry.split("#")[0]);
   });
 });

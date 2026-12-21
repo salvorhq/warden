@@ -44,7 +44,9 @@
 //   - fetch read as a value: a call fetch(u), f(fetch), const f = fetch, { fetch }, [fetch], export { fetch },
 //     export default fetch, x || fetch, c ? fetch : y;
 //   - a member fetch of a global object: globalThis.fetch, self.fetch, global.fetch, window.fetch, with ?. and ?.(),
-//     and ["fetch"] or [`fetch`]. This name rule holds also for a local that has the name of a global object;
+//     and ["fetch"] or [`fetch`]. The checker resolves the object first: a local value named like a global object
+//     (const self = { fetch: f }, a parameter named window) is checked by its type (the next rule) instead. An
+//     ambient one (declare const self: ...) or an unresolved one counts as the global object: fail closed;
 //   - a member fetch (also destructured: const { fetch } = x, const { fetch: f } = x) of any value whose type holds
 //     the global fetch, such as const g = globalThis; g.fetch, or g().fetch where g returns typeof globalThis;
 //   - a computed member of such a value (g()[k]);
@@ -52,9 +54,15 @@
 //     any other way than a property with a literal name that is not fetch or another global object name, and
 //     typeof. So const g = globalThis, f(globalThis), Reflect.get(globalThis, "fetch"), globalThis[k],
 //     const { fetch } = globalThis and globalThis.self fail. globalThis.crypto and typeof globalThis pass.
-// Allowed: the default of an injected transport, and only for a name in TRANSPORT_DEFAULT_NAMES (fetchImpl,
-// googleFetch): x ?? fetch where x is an identifier or a property access with that last name (this.o.fetchImpl ??
-// fetch), and a parameter with that name (fetchImpl: typeof fetch = fetch). Any other default fails. Not a read: a
+// Allowed: the default of an injected transport, and only when both hold (review round 2, finding 9):
+//   - the name is in TRANSPORT_DEFAULT_NAMES (fetchImpl, googleFetch): x ?? fetch where x is an identifier or a
+//     property access with that last name (this.o.fetchImpl ?? fetch), or a parameter with that name
+//     (fetchImpl: typeof fetch = fetch);
+//   - the declaration around it is in TRANSPORT_DEFAULT_DECLARATIONS ("<file>#<path>", such as
+//     "src/messages/email/gmail-api.ts#GmailApiAdapter.get"). A default in another declaration, or in an anonymous
+//     function (a callback), is "an unreviewed transport default". An entry whose file is in the graph but whose
+//     declaration holds no default any more is a stale finding.
+// Any other default fails. Not a read: a
 // local const, let, var, function, class member, parameter, catch variable or destructured local named fetch, an
 // import binding named fetch (unless the checker resolves it to the global fetch), an object key fetch, a member
 // fetch of a local object, and typeof fetch. A hosted context passes googleFetch, so the default is never used for
@@ -77,8 +85,11 @@
 //     as any or unknown (a function result, a parameter of type any), and a package value that holds the global
 //     fetch under another name;
 //   - a global object reached as a member of a value of type any (x.globalThis where x is any) is not seen;
-//   - a local declared with the name of a global object (const self = ...) is seen as that local for the value
-//     read rule, so const g = self is fine there, but self.fetch still fails by name.
+//   - a local declared with the name of a global object (const self = ...) is seen as that local, for the value
+//     read rule and for the member rule. Its member fetch is then judged by its type only, so a local self whose
+//     type the checker cannot see (any) is not seen;
+//   - the guard checks where a transport default sits, not what a caller passes: a reviewed declaration still
+//     falls back to the global fetch when a caller omits the transport. The hosted factories must refuse that.
 //
 // Usage: node scripts/check-hosted-imports.mjs [--json] [entry ...]
 // Default entry: src/hosted-entry.ts. Exit 1 on a finding.
@@ -432,17 +443,104 @@ function readSymbol(checker, node) {
   return { symbol: checker.getSymbolAtLocation(node) };
 }
 
-/** True when this read of fetch is the default of a reviewed transport (TRANSPORT_DEFAULT_NAMES). */
-function transportDefault(node) {
+/**
+ * The reviewed declarations that may hold a transport default (review round 2, finding 9), as
+ * "<repo-relative file>#<declaration path>". The path is the chain of named holders around the default, outermost
+ * first: a function, a class and its member (constructor for a constructor), a const, or an object key that holds an
+ * arrow function. A default in another declaration, or in an anonymous function, is a finding. Review a new entry
+ * before you add it: it must be a Google client that a hosted context gives the injected transport.
+ */
+export const TRANSPORT_DEFAULT_DECLARATIONS = Object.freeze([
+  // Google: a hosted context passes options.googleFetch to each of these.
+  "src/calendar/api.ts#GoogleCalendarApi.call",
+  "src/drive/api.ts#GoogleDriveApi.send",
+  "src/google/oauth.ts#post",
+  "src/google/oauth.ts#fetchProfileAddress",
+  "src/messages/email/gmail-api.ts#GmailApiAdapter.get",
+  "src/tenant-context.ts#createTenantContext.defaultChecks.labelsCount",
+  "src/upstream/mcp.ts#UpstreamMcp.withClient",
+  // Granola and Notion (not Google): the connect, token and MCP transports of those connectors.
+  "src/granola/oauth.ts#discover",
+  "src/granola/oauth.ts#registerClient",
+  "src/granola/oauth.ts#exchangeCode",
+  "src/granola/oauth.ts#refreshAccess",
+  "src/upstream/oauth.ts#discoverServer",
+  "src/upstream/oauth.ts#registerUpstreamClient",
+  "src/upstream/oauth.ts#exchangeUpstreamCode",
+  "src/upstream/oauth.ts#refreshUpstreamAccess",
+  "src/upstream/connect.ts#connectUpstream",
+]);
+
+const FUNCTION_LIKE = (node) => ts.isFunctionDeclaration(node) || ts.isFunctionExpression(node) || ts.isArrowFunction(node) || ts.isMethodDeclaration(node)
+  || ts.isConstructorDeclaration(node) || ts.isGetAccessorDeclaration(node) || ts.isSetAccessorDeclaration(node);
+const nameText = (name) => name && (ts.isIdentifier(name) || ts.isStringLiteralLike(name) || ts.isPrivateIdentifier(name)) ? name.text : null;
+/** True when a node gives a name to the function or the value that it holds. */
+function holderName(node) {
+  if (ts.isConstructorDeclaration(node)) return "constructor";
+  if (ts.isFunctionDeclaration(node) || ts.isClassDeclaration(node) || ts.isClassExpression(node) || ts.isMethodDeclaration(node)
+    || ts.isGetAccessorDeclaration(node) || ts.isSetAccessorDeclaration(node) || ts.isPropertyDeclaration(node) || ts.isPropertyAssignment(node)
+    || ts.isVariableDeclaration(node)) return nameText(node.name);
+  return null;
+}
+
+/**
+ * The declaration path of a node (see TRANSPORT_DEFAULT_DECLARATIONS), or null when the nearest function around it
+ * has no name: a callback, or a function that no named const, key or member holds.
+ */
+export function declarationPath(node) {
+  const names = [];
+  let inFunction = false;
+  for (let at = node.parent; at && !ts.isSourceFile(at); at = at.parent) {
+    if (FUNCTION_LIKE(at) && !inFunction) {
+      inFunction = true;
+      const held = (ts.isArrowFunction(at) || ts.isFunctionExpression(at)) && at.parent && holderName(at.parent) !== null && at.parent.initializer === at;
+      if (holderName(at) === null && !held) return null;
+      // A local inside the body of the nearest function names a value there, not the declaration: drop it.
+      names.length = 0;
+    }
+    const name = holderName(at);
+    if (name !== null) names.unshift(name);
+  }
+  return names.length ? names.join(".") : null;
+}
+
+/**
+ * True when this read of fetch is the default of a reviewed transport: the name is in TRANSPORT_DEFAULT_NAMES and the
+ * declaration around it is in `allowed` (TRANSPORT_DEFAULT_DECLARATIONS). `used` collects the entries that matched.
+ * Returns "unreviewed" for a default with a listed name in a declaration that the list does not name.
+ */
+function transportDefault(node, where) {
   const top = wrapped(node);
   const parent = top.parent;
   if (!parent) return false;
+  let named = false;
   if (ts.isBinaryExpression(parent) && parent.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken && parent.right === top) {
     const left = unwrap(parent.left);
     const name = ts.isIdentifier(left) ? left.text : ts.isPropertyAccessExpression(left) ? left.name.text : null;
-    return TRANSPORT_DEFAULT_NAMES.includes(name ?? "");
+    named = TRANSPORT_DEFAULT_NAMES.includes(name ?? "");
+  } else {
+    named = ts.isParameter(parent) && parent.initializer === top && ts.isIdentifier(parent.name) && TRANSPORT_DEFAULT_NAMES.includes(parent.name.text);
   }
-  return ts.isParameter(parent) && parent.initializer === top && ts.isIdentifier(parent.name) && TRANSPORT_DEFAULT_NAMES.includes(parent.name.text);
+  if (!named) return false;
+  const declaration = declarationPath(top);
+  const key = declaration === null ? null : `${where.file}#${declaration}`;
+  if (key === null || !where.allowed.includes(key)) return "unreviewed";
+  where.used?.add(key);
+  return true;
+}
+
+/**
+ * True when an identifier named like a global object is a local value of this program: it resolves to a declaration
+ * that is not a global value and not ambient (declare const self: ... emits nothing, so at run time the name is the
+ * global object). Unresolved names are not local: fail closed.
+ */
+function localObject(checker, node) {
+  if (!ts.isIdentifier(node)) return false;
+  const read = readSymbol(checker, node);
+  const symbol = read?.symbol;
+  if (!symbol || !symbol.declarations?.length || globalSymbol(checker, symbol)) return false;
+  if (symbol.flags & ts.SymbolFlags.Alias) return false;
+  return symbol.declarations.every((decl) => (decl.flags & ts.NodeFlags.Ambient) === 0 && !decl.getSourceFile().isDeclarationFile);
 }
 
 /** True when the type of an expression has a member fetch that is the global fetch (typeof globalThis, Window). */
@@ -451,8 +549,13 @@ function typeHoldsGlobalFetch(checker, node) {
   return !!member && globalSymbol(checker, member);
 }
 
-/** Each read of the global fetch in one source file of a program: [{ fetch, line }]. */
-export function globalFetchReads(program, source) {
+/**
+ * Each read of the global fetch in one source file of a program: [{ fetch, line }]. `file` is the path of the source
+ * relative to the root (for TRANSPORT_DEFAULT_DECLARATIONS), `transportDefaults` the reviewed declarations, and
+ * `used` (a Set) collects the entries that matched.
+ */
+export function globalFetchReads(program, source, { file = "", transportDefaults = TRANSPORT_DEFAULT_DECLARATIONS, used } = {}) {
+  const where = { file, allowed: transportDefaults, used };
   const checker = program.getTypeChecker();
   const found = [];
   const seen = new Set();
@@ -467,8 +570,10 @@ export function globalFetchReads(program, source) {
       const read = readSymbol(checker, node);
       // An unresolved fetch fails closed: it can only be the global one.
       const global = read && (!read.symbol || !read.symbol.declarations?.length || globalSymbol(checker, read.symbol));
-      if (global && !ts.isTypeOfExpression(wrapped(node).parent) && !transportDefault(node)) {
-        flag(node, `reads the global fetch outside an injected transport (use ${TRANSPORT_DEFAULT_NAMES[0]} ?? fetch)`);
+      if (global && !ts.isTypeOfExpression(wrapped(node).parent)) {
+        const reviewed = transportDefault(node, where);
+        if (reviewed === "unreviewed") flag(node, "an unreviewed transport default: the declaration is not in TRANSPORT_DEFAULT_DECLARATIONS");
+        else if (!reviewed) flag(node, `reads the global fetch outside an injected transport (use ${TRANSPORT_DEFAULT_NAMES[0]} ?? fetch)`);
       }
     }
     if (ts.isIdentifier(node) && FETCH_GLOBAL_OBJECTS.includes(node.text)) {
@@ -487,8 +592,8 @@ export function globalFetchReads(program, source) {
     if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
       const name = memberName(node);
       const object = identifierText(node.expression);
-      if (name === "fetch" && object !== null && FETCH_GLOBAL_OBJECTS.includes(object)) {
-        // By name, also for a local that is named like a global object: fail closed.
+      if (name === "fetch" && object !== null && FETCH_GLOBAL_OBJECTS.includes(object) && !localObject(checker, unwrap(node.expression))) {
+        // By name, unless the checker resolves the object to a local value (an ambient or unresolved name fails closed).
         flag(node, `reads ${object}.fetch, the global fetch outside an injected transport`);
       } else if (name === "fetch" && typeHoldsGlobalFetch(checker, node.expression)) {
         flag(node, "reads a member fetch that is the global fetch, outside an injected transport");
@@ -542,23 +647,23 @@ function makeProgram(files, root, texts = new Map()) {
 }
 
 /** The global fetch reads of each file: Map(absolute path -> [{ fetch, line }]). One program for all files. */
-function fetchReadsOfFiles(files, root) {
+function fetchReadsOfFiles(files, root, { transportDefaults = TRANSPORT_DEFAULT_DECLARATIONS, used } = {}) {
   const out = new Map();
   if (!files.length) return out;
   const program = makeProgram(files, root);
   for (const file of files) {
     const source = program.getSourceFile(file);
     if (!source) { out.set(file, [{ fetch: "the fetch rule cannot read this file", line: 0 }]); continue; }
-    out.set(file, globalFetchReads(program, source));
+    out.set(file, globalFetchReads(program, source, { file: posix(path.relative(root, file)), transportDefaults, used }));
   }
   return out;
 }
 
 /** The global fetch reads of one source text, for a test or a quick check: [{ fetch, line }]. Default libs only. */
-export function fetchReadsOf(fileName, text, { root = path.dirname(path.resolve(fileName)) } = {}) {
+export function fetchReadsOf(fileName, text, { root = path.dirname(path.resolve(fileName)), transportDefaults = TRANSPORT_DEFAULT_DECLARATIONS } = {}) {
   const file = path.resolve(fileName);
   const program = makeProgram([file], root, new Map([[file, text]]));
-  return globalFetchReads(program, program.getSourceFile(file));
+  return globalFetchReads(program, program.getSourceFile(file), { file: posix(path.relative(root, file)), transportDefaults });
 }
 
 function fileExists(file) {
@@ -698,7 +803,7 @@ export function loadAllowList(root) {
  * Walks the graph. Returns { files, findings }. Each finding has the chain of imports from the entry, so the
  * report shows how the forbidden module is reached.
  */
-export function checkGraph(entries, { root = process.cwd(), checkFetch = true } = {}) {
+export function checkGraph(entries, { root = process.cwd(), checkFetch = true, transportDefaults = TRANSPORT_DEFAULT_DECLARATIONS } = {}) {
   const allowList = loadAllowList(root);
   const findings = [...allowList.findings];
   // file -> the keys that the allow list gives it. Each key that the walk uses is marked, the rest is stale.
@@ -787,8 +892,14 @@ export function checkGraph(entries, { root = process.cwd(), checkFetch = true } 
   if (checkFetch) {
     // Packages are not checked: the rule is for the core files, which reach Google.
     const own = [...seen].filter((file) => !rel(file).includes("node_modules/") && /\.(c|m)?(t|j)sx?$/.test(file) && !forbiddenFile(rel(file)));
-    for (const [file, items] of fetchReadsOfFiles(own, root)) {
+    const usedDefaults = new Set();
+    for (const [file, items] of fetchReadsOfFiles(own, root, { transportDefaults, used: usedDefaults })) {
       for (const item of items) findings.push({ file: rel(file), line: item.line, message: item.fetch, chain: chain(file) });
+    }
+    // A reviewed declaration in a file of the graph that holds no default any more is stale: the list must shrink
+    // with the code. An entry for a file outside the graph says nothing about this graph.
+    for (const entry of transportDefaults) {
+      if (files.includes(entry.split("#")[0]) && !usedDefaults.has(entry)) findings.push({ file: "scripts/check-hosted-imports.mjs", line: 0, message: `stale transport default: ${entry} holds no transport default in the hosted graph`, chain: [entry] });
     }
   }
   // A stale entry fails too: the allow list must shrink when the graph does.

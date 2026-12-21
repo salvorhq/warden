@@ -502,6 +502,8 @@ export class EmailFlow {
       const budget = frame.readBudget ??= { left: ISSUANCE_READ_FACTOR * this.deps.config.attachments.max_bytes };
       for (const e of selected) {
         if (e.state !== "returned" || !e.files || e.files.length !== e.body?.attachments?.length) continue;
+        // Without a content revision for every part no handle can come, so no part is read (review round 5, minor 29).
+        if (e.revisions?.length !== e.files.length || e.revisions.some((r) => typeof r !== "string" || !r)) continue;
         const digests: Array<string | null> = [];
         for (const file of e.files) digests.push(await this.digestOf(frame, e, file, budget));
         e.digests = digests;

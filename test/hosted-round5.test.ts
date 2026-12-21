@@ -1,5 +1,5 @@
 /**
- * Hosted no-storage, review round 5 (findings 25 and 26, minors 27 and 28). Each refusal test has a control that the
+ * Hosted no-storage, review round 5 (findings 25 and 26, minors 27, 28 and 29). Each refusal test has a control that the
  * unchanged case still works.
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -294,5 +294,22 @@ describe("hosted fetch: bytes over the cap cannot be checked, so not_available (
     const answer = await h.app.attachments.get(h.ctx(), handle!);
     expect(answer).toEqual({ status: "not_available" });
     expect(JSON.stringify(answer)).not.toContain(String(CAP + 50));
+  });
+});
+
+/* ---------- Minor 29: no download when a revision is absent in the part list ---------- */
+
+describe("hosted issuance: the complete revision list comes before the first download (review round 5, minor 29)", () => {
+  it("one of two parts with no part ID (no revision): no download and no handle; control: both with part IDs", async () => {
+    const google = fakeGoogle(undefined, { duplicate: true });
+    google.mail.parts = [google.mail.parts[0]!, { ...google.mail.parts[1]!, partId: undefined }];
+    const h = hosted({ google });
+    const answer = await approvedSearch(h);
+    expect(listedOf(answer)).toHaveLength(2);
+    expect(handlesOf(answer)).toEqual([]);
+    expect(attachmentCalls(h)).toEqual([]);
+    const both = hosted({ google: fakeGoogle(undefined, { duplicate: true }) });
+    expect(handlesOf(await approvedSearch(both))).toHaveLength(2);
+    expect(attachmentCalls(both)).toHaveLength(2);
   });
 });

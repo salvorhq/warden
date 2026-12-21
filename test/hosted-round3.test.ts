@@ -212,6 +212,8 @@ describe("hosted attachment handle: the proof binds the content revision (review
     expect(JSON.stringify(answer)).toContain(google.c.attachmentName);
     expect(handlesOf(answer)).toEqual([]);
     expect(h.db.prepare("SELECT COUNT(*) AS n FROM attachment_handles").get()).toEqual({ n: 0 });
+    // Review round 5, minor 29: no revision, so no download either.
+    expect(attachmentCalls(h, 0)).toEqual([]);
   });
 
   it("the adapter: the same message gives the same revision; another content ID, internalDate or no part ID changes it", async () => {
@@ -248,5 +250,7 @@ describe("hosted attachment handle: the proof binds the content revision (review
     expect(JSON.stringify(answer)).toContain(google.c.attachmentName);
     expect(handlesOf(answer)).toEqual([]);
     expect(h.db.prepare("SELECT COUNT(*) AS n FROM attachment_handles").get()).toEqual({ n: 0 });
+    // Review round 5, minor 29: no revision, so no download either.
+    expect(attachmentCalls(h, 0)).toEqual([]);
   });
 });

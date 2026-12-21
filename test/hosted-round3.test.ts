@@ -230,5 +230,23 @@ describe("hosted attachment handle: the proof binds the content revision (review
     google.mail.internalDate = null;
     expect((await api.snapshot(IDS.message))!.parts[0]!.revision).toBeNull();
     expect((await api.body(IDS.message))!.revisions).toEqual([null]);
+    // Review round 4, nit 24: a part with no part ID has no revision, with the internalDate present.
+    google.mail.internalDate = "1797242400000";
+    expect((await api.snapshot(IDS.message))!.parts[0]!.revision).toBe(first);
+    google.mail.parts = [{ ...original, partId: undefined }];
+    const snapshot = (await api.snapshot(IDS.message))!.parts[0]!;
+    expect(snapshot.part).toBe(original.attachmentId);
+    expect(snapshot.revision).toBeNull();
+    expect((await api.body(IDS.message))!.revisions).toEqual([null]);
+  });
+
+  it("a hosted message part with no part ID gets no handle (review round 4, nit 24)", async () => {
+    const google = fakeGoogle();
+    google.mail.parts = [{ ...google.mail.parts[0]!, partId: undefined }];
+    const h = hosted({ google });
+    const answer = await approvedSearch(h);
+    expect(JSON.stringify(answer)).toContain(google.c.attachmentName);
+    expect(handlesOf(answer)).toEqual([]);
+    expect(h.db.prepare("SELECT COUNT(*) AS n FROM attachment_handles").get()).toEqual({ n: 0 });
   });
 });

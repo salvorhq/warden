@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { retryAfterMillis } from "../../upstream/mcp.js";
 import { z } from "zod";
 import { SourceUnavailableError } from "../types.js";
@@ -37,22 +38,44 @@ export function toMeta(m: ApiMessage): MessageMeta {
 /** The stable key of a file part: the part ID, else the attachment ID. */
 const partKey = (part: Part): string | null => part.partId || part.body?.attachmentId || null;
 
-function walk(part: Part | undefined, out: { text: string[]; html: string[]; attachments: MessageBody["attachments"]; parts: Array<string | null> }): void {
+/** Every part of the MIME tree, in order. */
+const allParts = (part: Part | undefined, out: Part[] = []): Part[] => {
+  if (part) { out.push(part); for (const child of part.parts ?? []) allParts(child, out); }
+  return out;
+};
+/**
+ * The content revision of the file parts of one message (review round 3, finding 4). Gmail changes no part of a message
+ * after it exists, only its labels. The revision is a sha256 hex of the fields of the same response that Gmail never
+ * changes: the internalDate, and for every part of the MIME tree its part ID, MIME type, file name, body size, headers
+ * and any inline data, plus the part ID of the file part. It leaves out the attachment ID (it changes between reads),
+ * the labels and the history ID. It stays in memory. null: the message has no internalDate or the part has no part ID.
+ */
+function revisions(m: ApiMessage): (part: Part) => string | null {
+  if (!m.internalDate) return () => null;
+  const tree = allParts(m.payload).map((p) => [p.partId ?? null, p.mimeType ?? null, p.filename ?? null, p.body?.size ?? null,
+    (p.headers ?? []).map((h) => [h.name, h.value]), p.body?.data ?? null]);
+  const base = JSON.stringify(["gmail-revision-1", m.internalDate, tree]);
+  return (part) => part.partId ? createHash("sha256").update(base).update("\n").update(part.partId).digest("hex") : null;
+}
+
+function walk(part: Part | undefined, out: { text: string[]; html: string[]; attachments: MessageBody["attachments"]; parts: Array<string | null>; revisions: Array<string | null> },
+  revision: (part: Part) => string | null): void {
   if (!part) return;
   if (part.filename) {
     out.attachments.push({ name: part.filename, type: part.mimeType ?? "application/octet-stream", size: part.body?.size ?? null });
     out.parts.push(partKey(part));
+    out.revisions.push(revision(part));
     return;
   } else if (part.mimeType === "text/plain" && part.body?.data) out.text.push(decodeBase64Url(part.body.data));
   else if (part.mimeType === "text/html" && part.body?.data) out.html.push(decodeBase64Url(part.body.data));
-  for (const child of part.parts ?? []) walk(child, out);
+  for (const child of part.parts ?? []) walk(child, out, revision);
 }
 
-function fileParts(part: Part | undefined, out: SnapshotPart[] = []): SnapshotPart[] {
+function fileParts(part: Part | undefined, revision: (part: Part) => string | null, out: SnapshotPart[] = []): SnapshotPart[] {
   if (!part) return out;
   if (part.filename) out.push({ name: part.filename, type: part.mimeType ?? "application/octet-stream", size: part.body?.size ?? null, part: partKey(part),
-    ...(part.body?.attachmentId ? { attachmentId: part.body.attachmentId } : {}), ...(part.body?.data ? { data: part.body.data } : {}) });
-  else for (const child of part.parts ?? []) fileParts(child, out);
+    revision: revision(part), ...(part.body?.attachmentId ? { attachmentId: part.body.attachmentId } : {}), ...(part.body?.data ? { data: part.body.data } : {}) });
+  else for (const child of part.parts ?? []) fileParts(child, revision, out);
   return out;
 }
 
@@ -116,10 +139,10 @@ export class GmailApiAdapter implements GmailAdapter {
     if (response === null) return null;
     const m = parse(messageSchema, response);
     if (m.id !== messageId) throw new SourceUnavailableError("Gmail API returned another message.");
-    const out = { text: [] as string[], html: [] as string[], attachments: [] as MessageBody["attachments"], parts: [] as Array<string | null> };
-    walk(m.payload, out);
+    const out = { text: [] as string[], html: [] as string[], attachments: [] as MessageBody["attachments"], parts: [] as Array<string | null>, revisions: [] as Array<string | null> };
+    walk(m.payload, out, revisions(m));
     return { id: m.id, subject: headerOf(m.payload, "Subject"), text: out.text.join("\n"), html: out.html.length ? out.html.join("\n") : null, attachments: out.attachments,
-      parts: out.parts };
+      parts: out.parts, revisions: out.revisions };
   }
 
   /**
@@ -134,7 +157,7 @@ export class GmailApiAdapter implements GmailAdapter {
     let meta: MessageMeta;
     try { meta = toMeta(m); }
     catch (error) { throw new SourceUnavailableError("Gmail API returned invalid metadata.", { cause: error }); }
-    return { meta, parts: fileParts(m.payload) };
+    return { meta, parts: fileParts(m.payload, revisions(m)) };
   }
 
   /** The bytes of one part of a snapshot. An answer of another size than the part is not this part, so it fails. */
@@ -164,7 +187,7 @@ export class GmailApiAdapter implements GmailAdapter {
     if (response === null) return null;
     const m = parse(messageSchema, response);
     if (m.id !== messageId) throw new SourceUnavailableError("Gmail API returned another message.");
-    const file = fileParts(m.payload).filter((f) => "part" in ref ? f.part === ref.part : f.name === ref.name)[ref.nth];
+    const file = fileParts(m.payload, () => null).filter((f) => "part" in ref ? f.part === ref.part : f.name === ref.name)[ref.nth];
     const type = file && documentType(file.name, file.type);
     if (!file || !type) return null;
     if (file.size !== null && file.size > maxBytes) return { tooLarge: file.size };

@@ -94,8 +94,9 @@ export const HOSTED_EMAIL_LOCATOR_KEYS: readonly string[] = Object.freeze(["acco
  * gives. The fetch takes the type and the size from the current read. Its parameters hold the evidence of the handle,
  * in this order (review round 2, findings 4, 5 and 7):
  * - grant: the connection ID (GoogleTokenInfo.generation) that the handle is bound to. Required.
- * - proof: "<salt>.<sha256 hex>", a one-way digest of the message identity at the issue (the participant set and the
- *   structure of the complete file part list, see emailProof), with a random salt of this handle. Required.
+ * - proof: "<salt>.<sha256 hex>", a one-way digest of the message identity at the issue (the participant set, the
+ *   structure and the content revisions of the complete file part list, see emailProof), with a random salt of this
+ *   handle. Required.
  * - fit: the purpose score of a rule handle, so the fetch decides the purpose again with the threshold of its own
  *   context. Required for a rule handle, absent for an approval handle.
  * No parameter holds an upstream value: the grant and the fit are Warden values, and the proof is a salted hash.
@@ -124,13 +125,15 @@ export function hostedEvidenceOf(type: string): HostedEmailEvidence | undefined 
 export const proofSalt = (): string => randomBytes(16).toString("base64url");
 /**
  * The proof of a hosted email handle: "<salt>.<sha256 hex>" of the message ID, the sorted set of participant addresses,
- * the key and the size of each file part of the complete part list in order, and the index of the handle's part in
- * that list. No name, no type. The same message read again gives the same proof; a changed participant, part list,
- * part size or position gives another one.
+ * the key, the size and the content revision (MessageBody.revisions) of each file part of the complete part list in
+ * order, and the index of the handle's part in that list. No name, no type. The same message read again gives the same
+ * proof; a changed participant, part list, part size, position or content revision gives another one. Every part must
+ * have a revision (review round 3, finding 4): emailProof is undefined without one, so no handle is issued.
  */
-export function emailProof(salt: string, evidence: { message: string; participants: string[]; parts: Array<{ part: string | null; size: number | null }>; index: number }): string {
-  const canonical = JSON.stringify({ v: 1, message: evidence.message, participants: [...new Set(evidence.participants)].sort(),
-    parts: evidence.parts.map((p) => [p.part, p.size]), index: evidence.index });
+export function emailProof(salt: string, evidence: { message: string; participants: string[]; parts: Array<{ part: string | null; size: number | null; revision: string | null | undefined }>; index: number }): string | undefined {
+  if (evidence.parts.some((p) => typeof p.revision !== "string" || !p.revision)) return undefined;
+  const canonical = JSON.stringify({ v: 2, message: evidence.message, participants: [...new Set(evidence.participants)].sort(),
+    parts: evidence.parts.map((p) => [p.part, p.size, p.revision]), index: evidence.index });
   return `${salt}.${createHash("sha256").update(salt).update("\n").update(canonical).digest("hex")}`;
 }
 

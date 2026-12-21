@@ -156,3 +156,79 @@ describe("hosted Drive list: the direct parents of each result are read again af
   });
 });
 
+/* ---------- Finding 4: the proof binds the content revision of the parts ---------- */
+
+type Delivered = { status: string; chats: Array<{ messages: Array<{ attachments?: Array<{ id?: string }> }> }>; pending: { request_id: string } | null };
+const handlesOf = (a: Delivered) => a.chats.flatMap((c) => c.messages.flatMap((m) => (m.attachments ?? []).map((x) => x.id).filter((id): id is string => !!id)));
+const attachmentCalls = (h: { google: FakeGoogle }, from: number) => h.google.calls.slice(from).filter((u) => u.includes("/attachments/"));
+const search = (h: ReturnType<typeof hosted>) => h.app.messages.search(h.ctx(), { query: "plan", purpose: "find the plan", source: "email" } as never) as Promise<Delivered>;
+async function approvedSearch(h: ReturnType<typeof hosted>): Promise<Delivered> {
+  const asked = await search(h);
+  expect(asked.pending?.request_id).toMatch(/^req_/);
+  h.app.owner.decide(asked.pending!.request_id, "allow_once");
+  const answer = await h.app.lifecycle.resume(h.ctx(), asked.pending!.request_id) as Delivered;
+  expect(answer.status).toBe("ok");
+  return answer;
+}
+async function delivered(o: HostedOptions = {}) {
+  const h = hosted(o);
+  const handle = handlesOf(await approvedSearch(h))[0];
+  expect(handle).toMatch(/^att_/);
+  return { ...h, handle: handle!, mark: h.google.calls.length };
+}
+
+describe("hosted attachment handle: the proof binds the content revision (review round 3, finding 4)", () => {
+  it("other content with the same part ID and byte length gives not_available, and no bytes are read", async () => {
+    const h = await delivered();
+    const original = h.google.mail.parts[0]!;
+    const other = "X".repeat(original.text.length);
+    expect(other.length).toBe(original.text.length);
+    // Another attachment in the same part: Gmail gives it another X-Attachment-Id.
+    h.google.mail.parts = [{ ...original, text: other, contentId: "f_other" }];
+    expect(await h.app.attachments.get(h.ctx(), h.handle)).toEqual({ status: "not_available" });
+    expect(attachmentCalls(h, h.mark)).toEqual([]);
+    // Control: the unchanged message delivers its bytes.
+    h.google.mail.parts = [original];
+    expect((await h.app.attachments.get(h.ctx(), h.handle)).status).toBe("ok");
+    expect(attachmentCalls(h, h.mark).length).toBe(1);
+  });
+
+  it("another internalDate, or none, at the fetch gives not_available", async () => {
+    const h = await delivered();
+    for (const date of ["1797242400001", null]) {
+      h.google.mail.internalDate = date;
+      expect(await h.app.attachments.get(h.ctx(), h.handle), String(date)).toEqual({ status: "not_available" });
+    }
+    expect(attachmentCalls(h, h.mark)).toEqual([]);
+    h.google.mail.internalDate = "1797242400000";
+    expect((await h.app.attachments.get(h.ctx(), h.handle)).status).toBe("ok");
+  });
+
+  it("a message with no content revision (no internalDate) gets no handle: the attachment is listed only", async () => {
+    const google = fakeGoogle();
+    google.mail.internalDate = null;
+    const h = hosted({ google });
+    const answer = await approvedSearch(h);
+    expect(JSON.stringify(answer)).toContain(google.c.attachmentName);
+    expect(handlesOf(answer)).toEqual([]);
+    expect(h.db.prepare("SELECT COUNT(*) AS n FROM attachment_handles").get()).toEqual({ n: 0 });
+  });
+
+  it("the adapter: the same message gives the same revision; another content ID, internalDate or no part ID changes it", async () => {
+    const google = fakeGoogle();
+    const api = new GmailApiAdapter({ base: GMAIL, bearer: async () => "at-fictional-work", refresh: async () => {}, fetchImpl: google.fetch });
+    const first = (await api.snapshot(IDS.message))!.parts[0]!.revision;
+    expect(first).toMatch(/^[0-9a-f]{64}$/);
+    expect((await api.body(IDS.message))!.revisions).toEqual([first]);
+    expect((await api.snapshot(IDS.message))!.parts[0]!.revision).toBe(first);
+    const original = google.mail.parts[0]!;
+    google.mail.parts = [{ ...original, contentId: "f_other" }];
+    expect((await api.snapshot(IDS.message))!.parts[0]!.revision).not.toBe(first);
+    google.mail.parts = [original];
+    google.mail.internalDate = "1797242400001";
+    expect((await api.snapshot(IDS.message))!.parts[0]!.revision).not.toBe(first);
+    google.mail.internalDate = null;
+    expect((await api.snapshot(IDS.message))!.parts[0]!.revision).toBeNull();
+    expect((await api.body(IDS.message))!.revisions).toEqual([null]);
+  });
+});

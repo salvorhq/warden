@@ -11,6 +11,12 @@ export interface MessageBody {
    * attachment ID). null: the part has no such ID. It never reaches the agent.
    */
   parts?: Array<string | null>;
+  /**
+   * The Gmail API path only: the content revision of each attachment, in the order of `attachments` (review round 3,
+   * finding 4). An opaque digest of fields that Gmail never changes for this message. null: none is available. The
+   * hosted profile issues a handle only when every attachment has one. It never reaches the agent or storage.
+   */
+  revisions?: Array<string | null>;
 }
 
 /**
@@ -21,7 +27,8 @@ export type AttachmentRef = { name: string; nth: number } | { part: string; nth:
 export type AttachmentBytes = { name: string; type: string; size: number; data: Buffer } | { tooLarge: number };
 
 /** One file part of a message snapshot. It stays in memory for one fetch. It never reaches the agent or storage. */
-export interface SnapshotPart { name: string; type: string; size: number | null; part: string | null; attachmentId?: string; data?: string }
+/** `revision`: as MessageBody.revisions, from the same response. Absent or null: no content revision. */
+export interface SnapshotPart { name: string; type: string; size: number | null; part: string | null; revision?: string | null; attachmentId?: string; data?: string }
 /**
  * One current read of a message (the hosted attachment fetch, review round 1, M4): the participants and the file parts
  * come from the same Gmail response, so the policy and the part identity judge the same message.

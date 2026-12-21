@@ -46,7 +46,8 @@ const b64url = (text: string) => Buffer.from(text, "utf8").toString("base64url")
 
 /** One attachment part of the fake message. */
 /** `size`: the size field of the part. Absent: the text length. null: no size field. */
-export interface FakePart { partId: string; filename: string; attachmentId: string; text: string; size?: number | null }
+/** `contentId`: the X-Attachment-Id header of the part, as Gmail gives for each attachment. Absent: "f_<attachmentId>". */
+export interface FakePart { partId: string; filename: string; attachmentId: string; text: string; size?: number | null; contentId?: string }
 export interface FakeMail {
   from: string; to: string[]; cc: string[];
   /** The attachment parts as Google gives them now. A test can change or remove them between delivery and fetch. */
@@ -57,6 +58,8 @@ export interface FakeMail {
   otherId: boolean;
   /** The attachment read answers with this size field instead of the right one. */
   attachmentSize?: number;
+  /** The internalDate of the message. null: Gmail gives none. */
+  internalDate: string | null;
 }
 export interface FakeGoogle {
   fetch: typeof fetch;
@@ -77,7 +80,7 @@ export function fakeGoogle(c: Canaries = canaries(), o: { duplicate?: boolean } 
   const parts: FakePart[] = [{ partId: IDS.part, filename: c.attachmentName, attachmentId: IDS.attachment, text: c.attachmentText }];
   if (o.duplicate) parts.push({ partId: "2", filename: c.attachmentName, attachmentId: "a2", text: c.secondText });
   const mail: FakeMail = { from: `${c.peerName} <${c.peer}>`, to: [c.owner, `${c.toPeerName} <${c.toPeer}>`], cc: [`${c.ccPeerName} <${c.ccPeer}>`],
-    parts, gone: false, otherId: false };
+    parts, gone: false, otherId: false, internalDate: "1797242400000" };
   const during: FakeGoogle["during"] = {};
   const headers = () => [
     { name: "From", value: mail.from },
@@ -86,7 +89,7 @@ export function fakeGoogle(c: Canaries = canaries(), o: { duplicate?: boolean } 
     { name: "Subject", value: c.subject },
     { name: "Date", value: "Mon, 14 Dec 2026 10:00:00 +0000" },
   ];
-  const meta = () => ({ id: mail.otherId ? "m-other" : IDS.message, threadId: IDS.thread, labelIds: ["INBOX"], internalDate: "1797242400000", payload: { headers: headers() } });
+  const meta = () => ({ id: mail.otherId ? "m-other" : IDS.message, threadId: IDS.thread, labelIds: ["INBOX"], ...(mail.internalDate === null ? {} : { internalDate: mail.internalDate }), payload: { headers: headers() } });
   const full = () => ({
     ...meta(),
     payload: {
@@ -94,6 +97,8 @@ export function fakeGoogle(c: Canaries = canaries(), o: { duplicate?: boolean } 
       parts: [
         { partId: "0", mimeType: "text/plain", body: { data: b64url(c.mailText), size: c.mailText.length } },
         ...mail.parts.map((p) => ({ partId: p.partId, mimeType: "application/pdf", filename: p.filename,
+          headers: [{ name: "Content-Type", value: `application/pdf; name="${p.filename}"` }, { name: "Content-Disposition", value: `attachment; filename="${p.filename}"` },
+            { name: "Content-Transfer-Encoding", value: "base64" }, { name: "X-Attachment-Id", value: p.contentId ?? `f_${p.attachmentId}` }],
           body: { attachmentId: p.attachmentId, ...(p.size === null ? {} : { size: p.size ?? p.text.length }) } })),
       ],
     },

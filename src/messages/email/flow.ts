@@ -87,6 +87,8 @@ interface PreparedEmail {
   accountId: string; meta: MessageMeta; spam: boolean; body: MessageOut | null;
   /** The stable Gmail part of each attachment (MessageBody.parts). The hosted handle stores it instead of the name. */
   parts?: Array<string | null>;
+  /** The content revision of each attachment (MessageBody.revisions). The hosted proof binds it. */
+  revisions?: Array<string | null>;
   state: "unselected" | "selected" | "returned" | "missing" | "failed";
 }
 interface CandidateEvidence { candidate: ChatCandidate; accountId: string; meta: MessageMeta; address: string }
@@ -477,7 +479,7 @@ export class EmailFlow {
       await Promise.all(batch.map(async (e) => {
         try {
           const body = await this.deps.source.body(current.get(e.accountId)!, e.meta.id);
-          e.state = body ? "returned" : "missing"; e.body = body ? this.output(frame, e, body) : null; e.parts = body?.parts;
+          e.state = body ? "returned" : "missing"; e.body = body ? this.output(frame, e, body) : null; e.parts = body?.parts; e.revisions = body?.revisions;
         } catch (error) { this.fail(frame, e.accountId, error); e.state = "failed"; }
       }));
     }
@@ -515,11 +517,13 @@ export class EmailFlow {
         if (connection === undefined || !e.parts || !approved && (fit === null || this.deps.policy.message({ ...this.input(frame, e.accountId),
           participants: this.deps.source.participants(e.meta), approved: false }).verdict !== "deliver")) return listed;
         // No name, no participant, no address, no Gmail type or size: the fetch reads them again from Gmail (review B2, M2).
-        // The proof binds the message identity at this delivery (review round 2, finding 4).
+        // The proof binds the message identity and its content revision at this delivery (review round 2 and 3,
+        // finding 4). An adapter that gives no revision for every part gets no handle.
         const locator: HostedEmailLocator = { account: e.accountId, message: e.meta.id, part: part!, nth };
-        const parts = e.parts;
-        const proof = emailProof(proofSalt(), { message: e.meta.id, participants: participantSet(e.meta),
-          parts: body.attachments!.map((x, i) => ({ part: parts[i] ?? null, size: x.size })), index });
+        const parts = e.parts; const revisions = e.revisions;
+        const proof = revisions?.length === body.attachments!.length ? emailProof(proofSalt(), { message: e.meta.id, participants: participantSet(e.meta),
+          parts: body.attachments!.map((x, i) => ({ part: parts[i] ?? null, size: x.size, revision: revisions[i] })), index }) : undefined;
+        if (!proof) return listed;
         return { id: store.mint({ agent: frame.ctx.agent.id, requestId: approved ? frame.call.requestId ?? null : null, source: "email", operation: frame.op!.op,
           via: approved ? "approval" : "rule", type: hostedEmailType({ grant: connection, proof, ...(approved ? {} : { fit: fit! }) }), size: null,
           locator: { ...locator } }), ...listed };
@@ -558,8 +562,8 @@ export class EmailFlow {
   }
   /**
    * Hosted (review round 1, M4, M6): ONE current read of the message gives the participants and the part list. The
-   * proof of the handle must fit that snapshot: the same participant set, the same complete part list (keys and sizes)
-   * and the part at the same index (review round 2, finding 4). The rules judge that snapshot, the bytes of that part
+   * proof of the handle must fit that snapshot: the same participant set, the same complete part list (keys, sizes and
+   * content revisions) and the part at the same index (review round 2 and 3, finding 4). The rules judge that snapshot, the bytes of that part
    * are read, and the service judges the same snapshot again right before any result (check), also a too_large one
    * (finding 19). A changed message, a gone message and an adapter that cannot read a snapshot give no bytes.
    */
@@ -579,8 +583,8 @@ export class EmailFlow {
     if (!decide()) return { denied: true };
     const index = snapshot.parts.indexOf(file);
     const now = emailProof(proof.slice(0, proof.indexOf(".")), { message: snapshot.meta.id, participants: participantSet(snapshot.meta),
-      parts: snapshot.parts.map((p) => ({ part: p.part, size: p.size })), index });
-    if (now !== proof) return null;
+      parts: snapshot.parts.map((p) => ({ part: p.part, size: p.size, revision: p.revision })), index });
+    if (!now || now !== proof) return null;
     const bytes = await this.deps.source.partBytes(account, loc.message, file, maxBytes);
     if (!bytes) return null;
     if ("tooLarge" in bytes) return { tooLarge: bytes.tooLarge, check: decide };

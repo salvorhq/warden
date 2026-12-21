@@ -223,16 +223,21 @@ function errorClass(error: unknown): string {
   return typeof name === "string" && /^[A-Za-z_$][A-Za-z0-9_$]{0,63}$/.test(name) ? name : "unknown";
 }
 
-/** The display names of a request within the wait of a name lookup. A failure or a time-out gives null. The timer is cleared. */
-async function displayWithin(read: () => Promise<string | null>, waitMs = TARGET_WAIT_MS): Promise<string | null> {
+/**
+ * The display names of a request within the wait of a name lookup. A failure or a time-out gives null. At the deadline
+ * the signal aborts, so the upstream reads stop too (review round 1, M8). The timer is cleared.
+ */
+async function displayWithin(read: (signal: AbortSignal) => Promise<string | null>, waitMs = TARGET_WAIT_MS): Promise<string | null> {
+  const deadline = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    const found = await Promise.race([read(), new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), waitMs); })]);
-    return typeof found === "string" && found ? found : null;
+    const found = await Promise.race([read(deadline.signal), new Promise<null>((resolve) => { timer = setTimeout(() => { deadline.abort(); resolve(null); }, waitMs); })]);
+    return typeof found === "string" && found && !deadline.signal.aborted ? found : null;
   } catch {
     return null;
   } finally {
     clearTimeout(timer);
+    deadline.abort();
   }
 }
 
@@ -468,7 +473,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
       const request = await admin.approvals.show(id!);
       // Hosted: the stored request holds IDs only (review B1). The names come from the upstream now, for this page only.
       // A failed or slow read shows the IDs only. Self-hosted: no read, the page as before.
-      const details = app.profile.hosted ? await displayWithin(() => app.owner.display(id!)) : null;
+      const details = app.profile.hosted ? await displayWithin((signal) => app.owner.display(id!, signal)) : null;
       return c.show(200, "Approval request", "approvals", approvalPage(request, c.csrf, now(), details));
     } catch (error) {
       if (!(error instanceof OwnerDecisionError)) throw error;

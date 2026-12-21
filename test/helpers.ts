@@ -112,6 +112,9 @@ export class FakeApprover implements Approver {
   }
 }
 
+/** A Google transport for a hosted app that makes no Google call. A hosted app needs one (AppOptions.googleFetch). */
+export const noGoogleFetch: typeof fetch = async () => { throw new Error("no Google call in this test"); };
+
 export function makeApp(table: StubResolver["table"] = {}, now?: () => Date, options: AppOptions = {}): App & { resolver: StubResolver } {
   const resolver = new StubResolver(table);
   const messageSource = options.messageSource ?? new WhatsAppSource(socketTransport("/nonexistent/warden-test/whatsapp.sock"));

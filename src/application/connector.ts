@@ -64,8 +64,9 @@ export interface OwnerView<Op> {
   /**
    * Optional, for the approval page of the hosted profile: the names of the request, read again from the upstream with
    * the owner's token at render time. It writes nothing. null: nothing to add. A stored request holds no such name.
+   * The read checks the current connector access first, and stops when `signal` aborts (the page deadline).
    */
-  display?(request: PendingRequest, op: Op): Promise<string | null>;
+  display?(request: PendingRequest, op: Op, signal?: AbortSignal): Promise<string | null>;
 }
 
 export interface OwnerReview {

@@ -58,7 +58,8 @@ const RATE_REASONS = new Set(["rateLimitExceeded", "userRateLimitExceeded", "RAT
 const SIZE_REASONS = new Set(["exportSizeLimitExceeded"]);
 
 export interface DriveApi {
-  get(id: string): Promise<ApiFile | null>;
+  /** `signal`: the caller stops the read (the hosted approval display at its deadline). */
+  get(id: string, o?: { signal?: AbortSignal }): Promise<ApiFile | null>;
   /**
    * only the parent IDs of one file (files.get, fields=id,parents,ownedByMe,driveId). null when Drive does not show the file.
    * `shared` is true for a file that someone else owns outside a shared drive, such as a folder in "Shared with me".
@@ -74,7 +75,7 @@ export interface DriveApi {
   update(id: string, patch: { name?: string; description?: string }, o: { media?: NewMedia | null; addParents?: string[]; removeParents?: string[] }): Promise<ApiFile | null>;
 }
 
-interface Call { method: "GET" | "POST" | "PATCH"; url: URL; body?: { type: string; data: Buffer } }
+interface Call { method: "GET" | "POST" | "PATCH"; url: URL; body?: { type: string; data: Buffer }; signal?: AbortSignal }
 
 /** the Google Drive REST API v3 with Warden's bearer token. Same pattern as the Gmail API adapter. */
 export class GoogleDriveApi implements DriveApi {
@@ -92,7 +93,7 @@ export class GoogleDriveApi implements DriveApi {
   private async send(call: Call): Promise<Response> {
     for (let attempt = 1; ; attempt++) {
       const res = await (this.o.fetchImpl ?? fetch)(call.url, {
-        method: call.method, signal: AbortSignal.timeout(60_000),
+        method: call.method, signal: call.signal ? AbortSignal.any([call.signal, AbortSignal.timeout(60_000)]) : AbortSignal.timeout(60_000),
         headers: { Authorization: `Bearer ${await this.o.bearer()}`, ...(call.body ? { "Content-Type": call.body.type } : {}) },
         ...(call.body ? { body: new Uint8Array(call.body.data) } : {}),
       }).catch((error: unknown) => { throw new SourceUnavailableError("Google Drive unreachable", { cause: error }); });
@@ -119,8 +120,9 @@ export class GoogleDriveApi implements DriveApi {
     catch (error) { throw new SourceUnavailableError("Google Drive returned invalid JSON.", { cause: error }); }
   }
 
-  async get(id: string): Promise<ApiFile | null> {
-    const { status, json } = await this.json({ method: "GET", url: this.url(this.o.base, `/files/${encodeURIComponent(id)}`, { fields: FILE_FIELDS }) }, [404]);
+  async get(id: string, o: { signal?: AbortSignal } = {}): Promise<ApiFile | null> {
+    const { status, json } = await this.json({ method: "GET", url: this.url(this.o.base, `/files/${encodeURIComponent(id)}`, { fields: FILE_FIELDS }),
+      ...(o.signal ? { signal: o.signal } : {}) }, [404]);
     if (status === 404) return null;
     const file = parse(fileSchema, json);
     // "root" is an alias. Google answers with the real ID.

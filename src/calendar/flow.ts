@@ -9,7 +9,7 @@ import type { Config } from "../config.js";
 import { WRITE_DONE_MESSAGE, WRITE_UNKNOWN_NOTE, WRITE_UNRECORDED_MESSAGE, writeUnknownMessage, type WriteExecution } from "../executions.js";
 import { canonicalJson } from "../audit.js";
 import { NeedsReconnectError } from "../google/oauth.js";
-import type { GoogleTokenSource } from "../ports/google-tokens.js";
+import { connectionOf, sameConnection, type GoogleTokenSource } from "../ports/google-tokens.js";
 import type { EmailAccountRow, EmailAccountStore } from "../messages/email/accounts.js";
 import { ACCOUNT_ID, normalizeAddress } from "../messages/email/uri.js";
 import { CALENDAR_REQUEST_ITEM, isCalendarOperation, SourceUnavailableError, type CalendarCall, type CalendarOperation,
@@ -182,7 +182,7 @@ export class CalendarFlow {
             state: request.items.find((item) => item.state === "pending")?.state ?? request.items[0]?.state ?? "expired", count: null }] }),
         review: (request, op, answer, resource) => wholeRequestReview({ request, answer, resource, item: CALENDAR_REQUEST_ITEM,
           what: "Google Calendar request", question: `${op.op} Google Calendar`, source: "gcal", args: op.publicArgs }),
-        display: (_request, op) => this.ownerDisplay(op),
+        display: (_request, op, signal) => this.ownerDisplay(op, signal),
       },
     });
   }
@@ -326,11 +326,13 @@ export class CalendarFlow {
    * Owner only, hosted: the names of a stored request for the approval page, read again from Google with the owner's token.
    * Nothing is written. null: the request names no calendar, or the read failed (the page then shows the IDs only).
    */
-  async ownerDisplay(op: CalendarOperation): Promise<string | null> {
+  async ownerDisplay(op: CalendarOperation, signal?: AbortSignal): Promise<string | null> {
     if (op.call.kind === "calendars" || op.calendar === null) return null;
     const row = this.deps.accounts.get(op.account.id);
-    if (!row || !this.bound(row, op)) return null;
-    const calendar = (await this.deps.apiFor(row).calendars()).find((c) => c.id === op.calendar);
+    // The bound account, its connection and a current read access, before any Google call (review round 1, M8).
+    const access = this.access().find((a) => a.account.id === op.account.id);
+    if (!row || !this.bound(row, op) || !access?.read) return null;
+    const calendar = (await this.deps.apiFor(row).calendars(signal ? { signal } : {})).find((c) => c.id === op.calendar);
     return calendar ? this.summaryOf(op.call, calendar, row.address, true) : null;
   }
 
@@ -454,10 +456,11 @@ export class CalendarFlow {
   /* ---------- Authorization ---------- */
 
   private async start(frame: Frame, base: Omit<CalendarOperation, "version" | "source" | "purposeFit" | "calendarName"> & { calendarName?: string | null }): Promise<CalendarResponse> {
-    // Hosted: no calendar name and no account address in the stored call. The account ID and its created_at bind it.
+    // Hosted: no calendar name and no account address in the stored call. The account ID, its created_at and the
+    // connection ID of the token port (when it gives one) bind it.
     const op: CalendarOperation = { version: 2, source: "gcal", calendarName: null, ...base, purposeFit: null,
       ...(this.deps.hosted ? { calendarName: null } : {}),
-      account: { id: base.account.id, address: this.deps.hosted ? "" : base.account.address, created_at: base.account.created_at } };
+      account: { id: base.account.id, address: this.deps.hosted ? "" : base.account.address, created_at: base.account.created_at, ...this.connectionField(base.account.id) } };
     frame.op = op; frame.entry.args = op.publicArgs;
     frame.entry.question = op.call.kind === "events" ? op.call.query : null;
     const agent = frame.ctx.agent.id;
@@ -489,9 +492,36 @@ export class CalendarFlow {
   private ownerAddress(op: CalendarOperation): string {
     return this.deps.hosted ? this.deps.accounts.get(op.account.id)?.address ?? "" : op.account.address;
   }
-  /** The account row is the one that the request bound. Hosted compares the ID and created_at, self-hosted also the address. */
+  /**
+   * The account row is the one that the request bound. Self-hosted compares created_at and the address. Hosted compares
+   * created_at and the connection ID (review round 1, M5): a reconnect that keeps the account row still changes it.
+   */
   private bound(row: EmailAccountRow, op: CalendarOperation): boolean {
-    return row.created_at === op.account.created_at && (this.deps.hosted || row.address === op.account.address);
+    if (row.created_at !== op.account.created_at) return false;
+    return this.deps.hosted ? sameConnection(op.account.generation, connectionOf(this.deps.tokens, row.id)) : row.address === op.account.address;
+  }
+  private connectionField(account: string): { generation?: string } {
+    const generation = this.deps.hosted ? connectionOf(this.deps.tokens, account) : null;
+    return typeof generation === "string" ? { generation } : {};
+  }
+
+  /**
+   * Hosted (review round 1, M6): the final read decision, inside the delivery transaction. The bound account and its
+   * connection, the connector scope, and the rule of each calendar and event decide again. A string is the refusal.
+   */
+  private hostedFinal(agent: string, op: CalendarOperation, result: CallResult, viaApproval: boolean): CallResult | "stale_calendar_request" | "denied" {
+    const row = this.deps.accounts.get(op.account.id);
+    const access = this.access().find((a) => a.account.id === op.account.id);
+    if (!row || !this.bound(row, op) || !access || !this.usable(access, op.op)) return "stale_calendar_request";
+    const delivers = (d: ResourceDecision) => d.kind !== "deny" && (viaApproval || d.kind === "allow");
+    const event = (id: string) => delivers(this.deps.policy.event({ agent, operation: op.op, calendar: op.calendar!, event: id, purposeFit: op.purposeFit }));
+    switch (op.call.kind) {
+      case "calendars":
+        return { ...result, calendars: result.calendars.filter((c) => delivers(this.deps.policy.calendar({ agent, operation: op.op, calendar: c.id, purposeFit: op.purposeFit }))) };
+      case "event": return event(op.call.eventId) ? result : "denied";
+      case "events": return { ...result, events: result.events.filter((e) => event(e.id)) };
+      default: return result;
+    }
   }
 
   /**
@@ -716,6 +746,11 @@ export class CalendarFlow {
           result = undefined; outcome = "denied";
         } else if (!viaApproval && this.needsApproval(frame.ctx.agent.id, op)) {
           result = undefined; outcome = "rules_changed";
+        } else if (this.deps.hosted) {
+          const final = this.hostedFinal(frame.ctx.agent.id, op, result, viaApproval);
+          if (final === "denied") { ledger.deny([CALENDAR_REQUEST_ITEM]); result = undefined; outcome = "denied"; }
+          else if (final === "stale_calendar_request") { result = undefined; outcome = final; message = "The Google account changed. Submit a new request."; }
+          else result = final;
         }
       }
       let request = ledger.request();

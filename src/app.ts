@@ -43,11 +43,20 @@ export type App = Omit<TenantContext<Database.Database, TokenStore, LocalTextSlo
 export function buildApp(config: Config, db: Database.Database, resolver: Resolver, now?: () => Date, options: AppOptions = {}): App {
   const local = localPorts({ paths: options.ports?.paths ?? pathsFor(config), logger: options.ports?.logger });
   const secrets = options.ports?.secrets ?? local.secrets;
+  const profile = options.ports?.profile ?? local.profile;
+  // Hosted: the caller names the one Google transport. This root supplies none, also not the global fetch (review
+  // round 1, M3). It refuses before it makes any local service.
+  const googleFetch = options.googleFetch;
+  if (profile.hosted && typeof googleFetch !== "function") {
+    throw new Error("buildApp with the hosted profile needs options.googleFetch, the one transport for Google requests.");
+  }
   // The token store keeps the system clock, as before this phase: a test clock must not change when a token counts as expired.
-  const googleTokens = new TokenStore(options.googleHome ?? local.paths.googleDir, () => googleClientFrom(config, secrets)).useLogger(local.logger);
+  // Hosted: its token refresh and revocation use the same transport. Self-hosted: the client as before.
+  const googleTokens = new TokenStore(options.googleHome ?? local.paths.googleDir, profile.hosted
+    ? async () => ({ ...await googleClientFrom(config, secrets), fetchImpl: googleFetch })
+    : () => googleClientFrom(config, secrets)).useLogger(local.logger);
   // a crash or a kill can leave a job folder with audio behind. A running job is never older than the timeout.
   removeStaleJobs(options.transcribeTmpRoot ?? tmpdir(), config.attachments.transcribe.timeout_ms);
-  const profile = options.ports?.profile ?? local.profile;
   // The local presence checks read the reader files. They stay here, so the context root loads without node:fs.
   const whatsappEnabled = options.whatsappEnabled ?? (() => options.messageSource !== undefined || existsSync(local.paths.readerSocket));
   // The context turns whatsappEnabled off when the profile has no WhatsApp. whatsappSetUp reads that same answer.
@@ -64,9 +73,7 @@ export function buildApp(config: Config, db: Database.Database, resolver: Resolv
     attachmentText: localAttachmentText(),
     whatsapp: options.messageSource ?? new WhatsAppSource(socketTransport(local.paths.readerSocket)),
     connectors: connectors.credentials,
-    credentialStore: (parts) => new LocalCredentialStore({ google: googleTokens, ...connectors.vaults, ...parts }) },
-    // A Node process has one Google transport: the global fetch. This root names it for the hosted profile, which needs it.
-    { ...options, whatsappEnabled, whatsappSetUp, googleFetch: options.googleFetch ?? (profile.hosted ? fetch : undefined) });
+    credentialStore: (parts) => new LocalCredentialStore({ google: googleTokens, ...connectors.vaults, ...parts }) }, { ...options, whatsappEnabled, whatsappSetUp });
   // The same vaults that back the ports of the context, so a write through either one is seen by both.
   return { ...context, granolaVault: connectors.vaults.granola, notionVault: connectors.vaults.notion };
 }

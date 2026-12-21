@@ -1,4 +1,5 @@
-import { documentType, safeName, type AttachmentBackend, type AttachmentHandleStore, type BackendFetch, type HandleRow, type HostedEmailLocator } from "../../attachments.js";
+import { documentType, hostedEmailType, hostedGrantOf, safeName, type AttachmentBackend, type AttachmentHandleStore, type BackendFetch, type HandleRow,
+  type HostedEmailLocator } from "../../attachments.js";
 import type { AuditEntry, AuditItem } from "../../audit.js";
 import type { Connector } from "../../application/connector.js";
 import { approvalPath, approved, intWithin, textWithin, type CallContext } from "../../application/context.js";
@@ -6,6 +7,7 @@ import type { Call, CallOpening, Lifecycle } from "../../application/lifecycle.j
 import { assertWholeRequestItem, ownerBase, wholeRequestReview } from "../../application/owner.js";
 import type { Config } from "../../config.js";
 import type { PendingRequest } from "../../pending.js";
+import { sameConnection } from "../../ports/google-tokens.js";
 import type { ItemAnswer, PendingInfo, ResourceDecision } from "../../types.js";
 import { auditArgsOf, describeNeed, describeOperation } from "../operation.js";
 import { normalize, parseQuery, QueryValidationError } from "../query.js";
@@ -18,10 +20,13 @@ import { bodyText } from "./body.js";
 import type { EmailPolicy } from "./policy.js";
 import { buildGmailQuery } from "./query.js";
 import { AccountFailure, type EmailSource } from "./source.js";
-import { ACCOUNT_ID, addrUri, domainOf, normalizeAddress, parseMessageUri, parseSelector, messageUri, threadUri } from "./uri.js";
+import { ACCOUNT_ID, addrUri, domainOf, EMAIL_ADDR_URI, EMAIL_DOMAIN_URI, normalizeAddress, parseMessageUri, parseSelector, messageUri, threadUri } from "./uri.js";
 import { chatApprovalText, nativeApprovalText } from "../../approvals/wording.js";
 
 const GENERIC_ITEM = { uri: MESSAGE_QUERY_ITEM, description: "Email query", reason: "Approval required." };
+/** The hosted audit categories for a participant address and a participant domain (review round 1, B1). */
+export const HOSTED_PARTICIPANT = "email://participant";
+export const HOSTED_DOMAIN = "email://participant-domain";
 const BODY_BATCH = 5;
 const ACCOUNT_CONCURRENCY = 4;
 
@@ -54,13 +59,19 @@ export interface EmailDigestInput {
 }
 interface Dependencies {
   source: Pick<EmailSource, "name" | "attachment" | "accountsInScope" | "owners" | "participants" | "main" | "collect" | "thread" | "threadOf" | "body" | "spamThreadIds">
-    & Partial<Pick<EmailSource, "meta">>;
+    & Partial<Pick<EmailSource, "snapshot" | "partBytes">>;
   policy: EmailPolicy; config: Config;
   /**
    * The hosted profile: an attachment handle stores identifiers only (HOSTED_EMAIL_LOCATOR_KEYS). The fetch reads the
    * participants again from Gmail and checks the rules again. Default false: the locator of self-hosted Warden, as before.
    */
   hosted?: boolean;
+  /**
+   * The hosted profile: the connection ID of an account now (connectionOf over the token port). A request and a handle
+   * keep the ID of their connection, and a changed ID makes them not_available (review round 1, M5). null: the port
+   * gives none, so the account's created_at binds alone. undefined: unreadable, so nothing binds. Absent: always null.
+   */
+  connection?: (accountId: string) => string | null | undefined;
   /** without a store the flow lists attachments but issues no handles. */
   attachments?: AttachmentHandleStore;
   now?: () => Date;
@@ -188,7 +199,7 @@ export class EmailFlow {
     frame.op = op; frame.entry.args = auditArgsOf(op); frame.entry.question = query.op === "search" ? query.query : null;
     const accounts = this.deps.source.accountsInScope(query.accounts);
     frame.checkedAccounts = accounts.map((a) => a.id); frame.accounts = new Map(accounts.map((a) => [a.id, a]));
-    op.accountIdentities = Object.fromEntries(accounts.map((a) => [a.id, { address: a.address, created_at: a.created_at }]));
+    op.accountIdentities = Object.fromEntries(accounts.map((a) => [a.id, this.identityOf(a)]));
     op.scope = accounts.filter((a) => this.scopeDecision(frame, a.id).kind !== "deny").map((a) => a.id);
     if (!op.scope.length) return this.finish(frame);
     // The lifecycle runs the purpose check. The fit goes to the policy, which can only keep a rule result or make it stricter.
@@ -222,6 +233,22 @@ export class EmailFlow {
       return this.complete(frame);
     });
   }
+  /**
+   * The identity that a request binds. Self-hosted: the address and created_at, as before. Hosted (review round 1, M5,
+   * minor 11): created_at and the connection ID. No address, because the account row holds it.
+   */
+  private identityOf(a: EmailAccountRow): { address: string; created_at: string; generation?: string } {
+    if (!this.deps.hosted) return { address: a.address, created_at: a.created_at };
+    const generation = this.connection(a.id);
+    return { address: "", created_at: a.created_at, ...(typeof generation === "string" ? { generation } : {}) };
+  }
+  private connection(account: string): string | null | undefined {
+    return this.deps.connection ? this.deps.connection(account) : null;
+  }
+  private sameIdentity(identity: { address: string; created_at: string; generation?: string }, a: EmailAccountRow): boolean {
+    if (identity.created_at !== a.created_at) return false;
+    return this.deps.hosted ? sameConnection(identity.generation, this.connection(a.id)) : identity.address === a.address;
+  }
   private input(frame: Frame, account: string) {
     return { agent: frame.ctx.agent.id, operation: frame.op!.op, account, purposeFit: frame.purposeFit };
   }
@@ -254,7 +281,7 @@ export class EmailFlow {
     if (!frame.op || (!frame.direct && !(frame.preparedApproval && this.eligible(frame, request)))) return [];
     const accounts = this.deps.source.accountsInScope(frame.op.scope, { includeUnavailable: true }).filter((a) => {
       const identity = frame.op!.accountIdentities?.[a.id];
-      if (!identity || identity.address !== a.address || identity.created_at !== a.created_at) return false;
+      if (!identity || !this.sameIdentity(identity, a)) return false;
       const original = frame.accounts.get(a.id);
       if (original && (a.address !== original.address || a.created_at !== original.created_at || a.path !== original.path)) return false;
       const decision = this.scopeDecision(frame, a.id);
@@ -452,10 +479,15 @@ export class EmailFlow {
       // A draft has no stable message ID for the Gmail API.
       if (!store || !account || !type || e.meta.id.startsWith("d-") || this.deps.hosted && part === null) return listed;
       if (this.deps.hosted) {
-        // No name, no participant, no address: the fetch reads them again from Gmail (review B2).
+        // A rule handle records that the rules and the purpose check allowed the message (review round 1, M7). The fetch
+        // trusts that record, so the handle exists only when that holds now. An approval handle needs the approval.
+        const connection = this.connection(e.accountId);
+        if (connection === undefined || !approved && this.deps.policy.message({ ...this.input(frame, e.accountId),
+          participants: this.deps.source.participants(e.meta), approved: false }).verdict !== "deliver") return listed;
+        // No name, no participant, no address, no Gmail type or size: the fetch reads them again from Gmail (review B2, M2).
         const locator: HostedEmailLocator = { account: e.accountId, message: e.meta.id, part: part!, nth };
         return { id: store.mint({ agent: frame.ctx.agent.id, requestId: approved ? frame.call.requestId ?? null : null, source: "email", operation: frame.op!.op,
-          via: approved ? "approval" : "rule", type, size: a.size, locator: { ...locator } }), ...listed };
+          via: approved ? "approval" : "rule", type: hostedEmailType(connection), size: null, locator: { ...locator } }), ...listed };
       }
       const id = store.mint({ agent: frame.ctx.agent.id, requestId: approved ? frame.call.requestId ?? null : null, source: "email", operation: frame.op!.op,
         via: approved ? "approval" : "rule", type, size: a.size, locator: { account: e.accountId, address: account.address, created_at: account.created_at,
@@ -465,34 +497,49 @@ export class EmailFlow {
     return { ...body, attachments };
   }
   /**
-   * Hosted: the locator holds identifiers only. The account must be the one of the handle (made before the handle).
-   * The participants are read again in fetch(), so here only the account rules decide.
+   * Hosted: the locator holds identifiers only. The account must be usable now (status, Gmail scope), and the handle's
+   * connection must be the current one (the grant parameter of its type, review round 1, M5). Without a connection
+   * ID from the port, the account must be older than the handle.
    */
   private hostedAccount(row: HandleRow): EmailAccountRow | undefined {
     const loc = row.locator as Partial<HostedEmailLocator>;
+    const grant = hostedGrantOf(row.type);
     const account = typeof loc.account === "string" ? this.deps.source.accountsInScope([loc.account])[0] : undefined;
-    if (!account || !(Date.parse(account.created_at) <= Date.parse(row.createdAt))) return undefined;
-    return account;
+    if (!account || grant === undefined || !sameConnection(grant ?? undefined, this.connection(account.id))) return undefined;
+    return Date.parse(account.created_at) <= Date.parse(row.createdAt) ? account : undefined;
   }
-  /** Hosted: the current rules for the current participants of the message. An approved handle survives a later "ask". */
+  /**
+   * Hosted: the current rules for the participants of the snapshot. An approved handle survives a later "ask". A rule
+   * handle exists only when the purpose check passed at its issue (withHandles), so its fit counts as passed; a rule
+   * that now says "ask" still stops it (review round 1, M7).
+   */
   private hostedDecision(agent: string, row: HandleRow, account: string, participants: string[] | null): boolean {
-    const input = { agent, operation: row.operation, account, purposeFit: null };
+    const input = { agent, operation: row.operation, account, purposeFit: row.via === "rule" ? 1 : null };
     if (this.deps.policy.account(input).kind === "deny") return false;
     return participants === null || this.deps.policy.message({ ...input, participants, approved: row.via === "approval" }).verdict === "deliver";
   }
+  /**
+   * Hosted (review round 1, M4, M6): ONE current read of the message gives the participants and the part list. The part
+   * must still be at the same part ID and position. The rules judge that snapshot, the bytes of that part are read, and
+   * the service judges the same snapshot again right before delivery (check). A part that cannot be matched, a gone
+   * message and an adapter that cannot read a snapshot give no bytes.
+   */
   private async hostedFetch(row: HandleRow, maxBytes: number): Promise<BackendFetch> {
     const loc = row.locator as Partial<HostedEmailLocator>;
     const account = this.hostedAccount(row);
-    if (!account || typeof loc.message !== "string" || typeof loc.part !== "string" || !Number.isSafeInteger(loc.nth) || !this.deps.source.meta) return null;
-    // The message as it is now: a gone message, a changed one with participants that the rules deny, or invalid
-    // participants give no bytes.
-    const meta = await this.deps.source.meta(account, loc.message);
-    if (!meta) return null;
-    if (!meta.participantsValid || !this.hostedDecision(row.agent, row, account.id, this.deps.source.participants(meta))) return { denied: true };
-    const bytes = await this.deps.source.attachment(account, loc.message, { part: loc.part, nth: loc.nth! }, maxBytes);
-    // The rules can change during the download. The same participants are judged again by the current rules.
-    if (bytes && !("tooLarge" in bytes) && !this.hostedDecision(row.agent, row, account.id, this.deps.source.participants(meta))) return { denied: true };
-    return bytes && !("tooLarge" in bytes) ? { ...bytes, name: safeName(bytes.name) } : bytes;
+    if (!account || typeof loc.message !== "string" || typeof loc.part !== "string" || !Number.isSafeInteger(loc.nth) || loc.nth! < 0
+      || !this.deps.source.snapshot || !this.deps.source.partBytes) return null;
+    const snapshot = await this.deps.source.snapshot(account, loc.message);
+    if (!snapshot || snapshot.meta.id !== loc.message) return null;
+    const file = snapshot.parts.filter((p) => p.part === loc.part)[loc.nth!];
+    if (!file || !documentType(file.name, file.type)) return null;
+    if (!snapshot.meta.participantsValid) return { denied: true };
+    const participants = this.deps.source.participants(snapshot.meta);
+    const decide = () => !!this.hostedAccount(row) && this.hostedDecision(row.agent, row, account.id, participants);
+    if (!decide()) return { denied: true };
+    const bytes = await this.deps.source.partBytes(account, loc.message, file, maxBytes);
+    if (!bytes || "tooLarge" in bytes) return bytes;
+    return { ...bytes, name: safeName(bytes.name), check: decide };
   }
   /** the fetch uses the current rules. A deny or a changed account blocks the file. */
   readonly attachmentBackend: AttachmentBackend = {
@@ -529,9 +576,20 @@ export class EmailFlow {
       message: ["Warden needs the owner's approval for this query.", `Request: ${request.id}`, `Operation: ${describeOperation(frame.op!)}`,
         `Purpose: ${request.purpose}`, action].join("\n"), ...this.deps.lifecycle.pendingFields(request) };
   }
+  /**
+   * Hosted (review round 1, B1): the audit names no participant. An address or a domain becomes a fixed category, and
+   * the rule text names only the decision and its source. Account IDs, decisions and counts stay.
+   */
+  private auditForm(decision: ResourceDecision): { resource: string; rule: string } {
+    if (!this.deps.hosted) return { resource: decision.resource, rule: decision.reason };
+    const resource = EMAIL_ADDR_URI.test(decision.resource) ? HOSTED_PARTICIPANT : EMAIL_DOMAIN_URI.test(decision.resource) ? HOSTED_DOMAIN : decision.resource;
+    // The rule text of a participant decision can name the matched rule (an address, a domain or a label).
+    return resource === decision.resource ? { resource, rule: decision.reason } : { resource, rule: `rule: ${decision.kind} (${decision.ruleSource})` };
+  }
   private auditItem(frame: Frame, decision: ResourceDecision, account: string | null, outcome: string): AuditItem {
-    let item = frame.entry.items.find((i) => i.resource === decision.resource && i.decision === decision.kind && i.rule === decision.reason && i.outcome === outcome);
-    if (!item) { item = { resource: decision.resource, rule: decision.reason, rule_source: decision.ruleSource,
+    const { resource, rule } = this.auditForm(decision);
+    let item = frame.entry.items.find((i) => i.resource === resource && i.decision === decision.kind && i.rule === rule && i.outcome === outcome);
+    if (!item) { item = { resource, rule, rule_source: decision.ruleSource,
       decision: decision.kind, outcome, count: 0, delivered_count: 0 }; frame.entry.items.push(item); }
     if (account) item.account = [...new Set([...(item.account?.split(",") ?? []), account])].sort().join(",");
     return item;
@@ -575,7 +633,10 @@ export class EmailFlow {
       if (canReturn && frame.nameResult === "clarify") {
         const evidence = this.candidateEvidence(frame, current);
         candidates = [...new Map(evidence.map((e) => [e.candidate.chat, e.candidate])).values()].slice(0, 10);
-        for (const e of evidence) this.auditItem(frame, this.deps.policy.correspondent({ ...this.input(frame, e.accountId), address: e.address }), e.accountId, "candidate");
+        for (const e of evidence) {
+          const item = this.auditItem(frame, this.deps.policy.correspondent({ ...this.input(frame, e.accountId), address: e.address }), e.accountId, "candidate");
+          if (this.deps.hosted) item.count = (item.count ?? 0) + 1;
+        }
       } else if (canReturn) {
         const groups = new Map<string, PreparedEmail[]>();
         const bodyAccounts = new Set(permitted.filter((e) => e.state !== "unselected").map((e) => e.accountId));
@@ -638,8 +699,12 @@ export class EmailFlow {
         frame.entry.note !== "stale_email_request";
       const status = candidates.length ? "clarify" : canReturn || awaitingAnswer ? "ok" : "not_available";
       chats.sort((a, b) => (b.last_at ?? "").localeCompare(a.last_at ?? ""));
+      // Hosted: the number of Gmail queries for each account, not their text, which can hold a resolved address or a
+      // denied participant (review round 1, B1). The agent's own arguments stay.
+      const queries: AuditArgs = this.deps.hosted ? { query_counts: JSON.stringify(Object.fromEntries(Object.entries(frame.queries).map(([id, list]) => [id, list.length]))) }
+        : { queries: JSON.stringify(frame.queries) };
       if (op) frame.entry.args = { ...auditArgsOf(op), paths: JSON.stringify(Object.fromEntries([...frame.accounts].map(([id, a]) => [id, a.path]))),
-        queries: JSON.stringify(frame.queries), failed_accounts: JSON.stringify(Object.fromEntries([...frame.failed].map(([id, kinds]) => [id, [...kinds]]))) };
+        ...queries, failed_accounts: JSON.stringify(Object.fromEntries([...frame.failed].map(([id, kinds]) => [id, [...kinds]]))) };
       const around = op?.query.op === "read" ? op.query.around : null;
       if (around && chats.some((c) => c.messages.some((m) => m.uri === around))) frame.entry.args!.around = around;
       frame.entry.status = status;

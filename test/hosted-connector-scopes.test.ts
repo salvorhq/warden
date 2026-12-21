@@ -12,7 +12,9 @@ import { CALENDAR_EVENTS, CALENDAR_READONLY, DRIVE_READONLY, GMAIL_READONLY, Nee
 import { checkAccount } from "../src/messages/email/check.js";
 import { makeApp } from "./helpers.js";
 import { fakeGoogle } from "./helpers/fake-google-fetch.js";
-import { hostedApp, NOW } from "./helpers/hosted-app.js";
+import { hostedApp, namedError, NOW } from "./helpers/hosted-app.js";
+import { NotCurrentError } from "../src/ports/auth.js";
+import type { GoogleTokenFailure } from "../src/ports/google-tokens.js";
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -84,6 +86,63 @@ describe("hosted: each connector follows its own scope (review M9)", () => {
     h.app.emailAccounts.setStatus("work", "ok");
     expect((await check(h)).status).toBe("ok");
     expect(h.app.emailSource.available()).toBe(true);
+  });
+});
+
+describe("hosted: only a confirmed credential failure sets the shared needs_reconnect (review round 1, M10)", () => {
+  const unchanged = async (h: ReturnType<typeof hostedApp>, failure: Error) => {
+    const before = h.app.emailAccounts.get("work")!;
+    h.tokens.failure = failure;
+    const result = await check(h);
+    // This call is unavailable. The stored status stays, so Calendar and Drive keep working.
+    expect(result.status).toBe("unavailable");
+    expect(h.app.emailAccounts.get("work")).toEqual(before);
+    expect([h.app.calendar.available(), h.app.drive.available()]).toEqual([true, true]);
+  };
+
+  it("a temporary broker failure leaves the status", async () => {
+    await unchanged(hostedApp(), namedError("GoogleTokenUnavailableError", "The credential broker is not available."));
+  });
+
+  it("a changed grant (the broker answers for a grant that this tenant did not record yet) leaves the status", async () => {
+    // The hosted source gives GoogleTokenUnavailableError for a grant generation mismatch, until the notice arrives.
+    await unchanged(hostedApp({ generation: "g1" }), namedError("GoogleTokenUnavailableError", "grant generation mismatch"));
+  });
+
+  it("a cancelled request or a lost authority leaves the status", async () => {
+    await unchanged(hostedApp(), new NotCurrentError());
+    await unchanged(hostedApp(), namedError("AbortError", "The request was cancelled."));
+  });
+
+  it("a refused refresh (the hosted NeedsReconnectError, by name) and no token set needs_reconnect", async () => {
+    const h = hostedApp();
+    h.tokens.failure = namedError("NeedsReconnectError", "scope_refused");
+    expect((await check(h)).status).toBe("needs_reconnect");
+    expect(h.app.emailAccounts.get("work")!.status).toBe("needs_reconnect");
+    const none = hostedApp({ scope: null });
+    expect((await check(none)).status).toBe("needs_reconnect");
+  });
+
+  it("GoogleTokenSource.classify decides when the port has it", async () => {
+    const h = hostedApp();
+    const seen: unknown[] = [];
+    const classify = (error: unknown): GoogleTokenFailure => { seen.push(error); return (error as Error).message === "confirmed" ? "reconnect" : "temporary"; };
+    Object.assign(h.tokens, { classify });
+    await unchanged(h, namedError("NeedsReconnectError", "not confirmed by the port"));
+    h.tokens.failure = new Error("confirmed");
+    expect((await check(h)).status).toBe("needs_reconnect");
+    expect(seen).toHaveLength(2);
+  });
+
+  it("a temporary failure during a Gmail read after the check leaves the status too", async () => {
+    const h = hostedApp();
+    h.app.rules.setOwnerRule("*", "email:*", "allow");
+    expect((await check(h)).status).toBe("ok");
+    const before = h.app.emailAccounts.get("work")!;
+    h.tokens.failure = namedError("GoogleTokenUnavailableError");
+    const r = await h.app.messages.search(h.ctx(), { query: "plan", purpose: "find the plan", source: "email" } as never) as { status: string };
+    expect(r.status).toBe("not_available");
+    expect(h.app.emailAccounts.get("work")).toEqual(before);
   });
 });
 

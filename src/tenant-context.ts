@@ -17,7 +17,7 @@ import { FeedbackStore } from "./feedback.js";
 import { GMAIL_READONLY, grantedScopes } from "./google/oauth.js";
 import { EmailAccountStore, type EmailAccountRow } from "./messages/email/accounts.js";
 import type { GmailAdapter } from "./messages/email/adapter.js";
-import { createReadGate, type AccountCheckDependencies } from "./messages/email/check.js";
+import { createReadGate, tokenFailureOf, type AccountCheckDependencies } from "./messages/email/check.js";
 import { EmailFlow } from "./messages/email/flow.js";
 import { GmailApiAdapter } from "./messages/email/gmail-api.js";
 import { GMAIL_ALLOWLIST, GmailMcpAdapter } from "./messages/email/gmail-mcp.js";
@@ -53,7 +53,7 @@ import { textLimits, type AttachmentText } from "./ports/attachment-text.js";
 import type { Clock } from "./ports/clock.js";
 import { notConnectedCredentials, type ConnectorCredentials, type GranolaCredentialSource, type NotionCredentialSource } from "./ports/connector-credentials.js";
 import type { CredentialStore } from "./ports/credentials.js";
-import type { GoogleTokenSource } from "./ports/google-tokens.js";
+import { connectionOf, type GoogleTokenSource } from "./ports/google-tokens.js";
 import type { SqlDatabase } from "./ports/sql.js";
 import { noApprovalNotifier, webApprovalNotifier } from "./ports/approval-notify.js";
 import { hostedWording, selfHostedWording } from "./approvals/wording.js";
@@ -338,9 +338,10 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
   // Hosted: a missing Gmail scope is a Gmail problem, not a shared reconnect (review M9). The option is set after the
   // test dependencies, so a test cannot turn it off for the hosted profile.
   const emailCheckDependencies: AccountCheckDependencies = { accounts: emailAccounts, trusted: () => trust.trusted("gmail"), publisher: trust.publisher("gmail"), audit,
-    ...(options.emailCheckDependencies ?? defaultChecks), ...(profile.hosted ? { gmailScopeOnly: true } : {}) };
+    ...(options.emailCheckDependencies ?? defaultChecks), ...(profile.hosted ? { gmailScopeOnly: true, classifyTokenFailures: true } : {}) };
   const emailEnsureReady = createReadGate(emailCheckDependencies, (result) => {
-    try { for (const line of result.lines) console.error(`[warden] email_check: ${line}`); }
+    // Hosted: the account ID and the status only. A detail line can carry upstream words (a tool name, an error text).
+    try { for (const line of profile.hosted ? [`${result.id}: ${result.status}`] : result.lines) console.error(`[warden] email_check: ${line}`); }
     catch { /* Diagnostics must not change a request. */ }
   });
   const apiAdapter = (a: EmailAccountRow) => new GmailApiAdapter({ base: config.email.google.gmail_api, fetchImpl: googleFetch,
@@ -352,11 +353,15 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
   // Hosted: Gmail needs its own scope in the stored token. Calendar and Drive read only their own scopes (review M9).
   const gmailScope = (id: string) => { try { return grantedScopes(tokens.load(id)?.scope ?? "").includes(GMAIL_READONLY); } catch { return false; } };
   const emailSource = new EmailSource({ accounts: emailAccounts, adapterFor, attachmentAdapterFor, ensureReady: emailEnsureReady,
-    ownerAliases: () => config.email.owner_aliases, config: config.email, ...(profile.hosted ? { gmailScope } : {}) });
+    ownerAliases: () => config.email.owner_aliases, config: config.email,
+    ...(profile.hosted ? { gmailScope, tokenFailure: (error: unknown) => tokenFailureOf(tokens, error) } : {}) });
   const emailPolicy = new EmailPolicy(rules, labels, config.thresholds.purpose_fit_min);
-  const emailMessages = new EmailFlow({ source: emailSource, policy: emailPolicy, config, now, lifecycle, attachments: attachmentStore, hosted: profile.hosted });
+  // Hosted: requests and handles bind the connection ID of the token port (GoogleTokenInfo.generation, review round 1, M5).
+  const connection = (id: string) => connectionOf(tokens, id);
+  const emailMessages = new EmailFlow({ source: emailSource, policy: emailPolicy, config, now, lifecycle, attachments: attachmentStore, hosted: profile.hosted,
+    ...(profile.hosted ? { connection } : {}) });
   const extract = ports.attachmentText.slots;
-  const attachments = new AttachmentService({ store: attachmentStore, audit, maxBytes: config.attachments.max_bytes, now, transaction,
+  const attachments = new AttachmentService({ store: attachmentStore, audit, maxBytes: config.attachments.max_bytes, now, transaction, hosted: profile.hosted,
     text: textLimits(config.attachments.text),
     transcribe: transcribeConfig(config),
     // The slots belong to this context (ports.attachmentText). They were module counters before.

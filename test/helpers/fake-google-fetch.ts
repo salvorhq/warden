@@ -13,13 +13,19 @@ export const DRIVE = "https://www.googleapis.com/drive/v3";
 export const GOOGLE_HOSTS = new Set(["gmail.googleapis.com", "www.googleapis.com"]);
 
 /** The fixed IDs. They are selectors, not upstream names, so they may be stored. */
-export const IDS = { calendar: "team1@group.calendar.google.com", event: "evt1", file: "file1", folder: "fold1", root: "root0", message: "m1", thread: "t1", attachment: "a1", part: "1" };
+export const IDS = { calendar: "team1@group.calendar.google.com", event: "evt1", file: "file1", folder: "fold1", upper: "upper1", root: "root0", message: "m1", thread: "t1", attachment: "a1", part: "1" };
 
 export interface Canaries {
   owner: string; calendarName: string; calendarZone: string; eventTitle: string; eventPlace: string; eventText: string;
   attendeeName: string; attendeeEmail: string; organizerName: string;
   fileName: string; folderName: string; fileOwnerName: string; fileOwnerEmail: string; fileText: string;
   peer: string; peerName: string; subject: string; mailText: string; attachmentName: string; attachmentText: string;
+  /** Gmail: an external To and an external Cc participant, besides the sender. */
+  toPeer: string; toPeerName: string; ccPeer: string; ccPeerName: string;
+  /** Drive: the parent of the file's folder, under My Drive. */
+  upperName: string;
+  /** Gmail: the second attachment of the duplicate fixture (same file name, another part). */
+  secondText: string;
 }
 
 export function canaries(): Canaries {
@@ -30,38 +36,61 @@ export function canaries(): Canaries {
     organizerName: canary("organizername"), fileName: canary("filename"), folderName: canary("foldername"), fileOwnerName: canary("fileowner"),
     fileOwnerEmail: mail("fileowneremail"), fileText: canary("filetext"), peer: mail("peer"), peerName: canary("peername"), subject: canary("subject"),
     mailText: canary("mailtext"), attachmentName: `${canary("attname")}.pdf`, attachmentText: canary("attbytes"),
+    toPeer: mail("topeer"), toPeerName: canary("topeername"), ccPeer: mail("ccpeer"), ccPeerName: canary("ccpeername"),
+    upperName: canary("uppername"), secondText: canary("secondbytes"),
   };
 }
 
 const json = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status, headers: { "content-type": "application/json" } });
 const b64url = (text: string) => Buffer.from(text, "utf8").toString("base64url");
 
+/** One attachment part of the fake message. */
+export interface FakePart { partId: string; filename: string; attachmentId: string; text: string; size?: number }
+export interface FakeMail {
+  from: string; to: string[]; cc: string[];
+  /** The attachment parts as Google gives them now. A test can change or remove them between delivery and fetch. */
+  parts: FakePart[];
+  /** The message is gone (404). */
+  gone: boolean;
+  /** The message read answers with another message ID. */
+  otherId: boolean;
+  /** The attachment read answers with this size field instead of the right one. */
+  attachmentSize?: number;
+}
 export interface FakeGoogle {
   fetch: typeof fetch;
   /** Every URL that reached this fake, in order. */
   calls: string[];
   c: Canaries;
-  /** Gmail: the message as Google gives it now. A test can change the participants between delivery and fetch. */
-  mail: { from: string };
+  /** Gmail: the message as Google gives it now. A test can change it between delivery and fetch. */
+  mail: FakeMail;
+  /** Runs before each answer, with the URL: a test changes a rule or the account during a provider read. */
+  during: { hook?: (url: URL) => void | Promise<void> };
 }
 
-export function fakeGoogle(c: Canaries = canaries()): FakeGoogle {
+/** Options of the fake. `duplicate`: two attachments with the same file name in two parts (review round 1, section 5). */
+export function fakeGoogle(c: Canaries = canaries(), o: { duplicate?: boolean } = {}): FakeGoogle {
   const calls: string[] = [];
-  const mail = { from: `${c.peerName} <${c.peer}>` };
+  const parts: FakePart[] = [{ partId: IDS.part, filename: c.attachmentName, attachmentId: IDS.attachment, text: c.attachmentText }];
+  if (o.duplicate) parts.push({ partId: "2", filename: c.attachmentName, attachmentId: "a2", text: c.secondText });
+  const mail: FakeMail = { from: `${c.peerName} <${c.peer}>`, to: [c.owner, `${c.toPeerName} <${c.toPeer}>`], cc: [`${c.ccPeerName} <${c.ccPeer}>`],
+    parts, gone: false, otherId: false };
+  const during: FakeGoogle["during"] = {};
   const headers = () => [
     { name: "From", value: mail.from },
-    { name: "To", value: c.owner },
+    { name: "To", value: mail.to.join(", ") },
+    ...(mail.cc.length ? [{ name: "Cc", value: mail.cc.join(", ") }] : []),
     { name: "Subject", value: c.subject },
     { name: "Date", value: "Mon, 14 Dec 2026 10:00:00 +0000" },
   ];
-  const meta = () => ({ id: IDS.message, threadId: IDS.thread, labelIds: ["INBOX"], internalDate: "1797242400000", payload: { headers: headers() } });
+  const meta = () => ({ id: mail.otherId ? "m-other" : IDS.message, threadId: IDS.thread, labelIds: ["INBOX"], internalDate: "1797242400000", payload: { headers: headers() } });
   const full = () => ({
     ...meta(),
     payload: {
       mimeType: "multipart/mixed", headers: headers(),
       parts: [
         { partId: "0", mimeType: "text/plain", body: { data: b64url(c.mailText), size: c.mailText.length } },
-        { partId: IDS.part, mimeType: "application/pdf", filename: c.attachmentName, body: { attachmentId: IDS.attachment, size: c.attachmentText.length } },
+        ...mail.parts.map((p) => ({ partId: p.partId, mimeType: "application/pdf", filename: p.filename, body: { attachmentId: p.attachmentId, size: p.size ?? p.text.length } })),
       ],
     },
   });
@@ -75,7 +104,8 @@ export function fakeGoogle(c: Canaries = canaries()): FakeGoogle {
   const files: Record<string, unknown> = {
     [IDS.file]: { id: IDS.file, name: c.fileName, mimeType: "text/plain", size: String(c.fileText.length), parents: [IDS.folder],
       owners: [{ displayName: c.fileOwnerName, emailAddress: c.fileOwnerEmail, me: false }] },
-    [IDS.folder]: { id: IDS.folder, name: c.folderName, mimeType: "application/vnd.google-apps.folder", parents: [IDS.root], owners: [{ me: true }] },
+    [IDS.folder]: { id: IDS.folder, name: c.folderName, mimeType: "application/vnd.google-apps.folder", parents: [IDS.upper], owners: [{ me: true }] },
+    [IDS.upper]: { id: IDS.upper, name: c.upperName, mimeType: "application/vnd.google-apps.folder", parents: [IDS.root], owners: [{ me: true }] },
     [IDS.root]: { id: IDS.root, name: "My Drive", mimeType: "application/vnd.google-apps.folder", owners: [{ me: true }] },
   };
   const route = (url: URL): Response => {
@@ -83,11 +113,19 @@ export function fakeGoogle(c: Canaries = canaries()): FakeGoogle {
     if (at.startsWith(`${GMAIL}/labels`)) return json({ labels: [{ id: "INBOX" }] });
     if (at.startsWith(`${GMAIL}/threads/${IDS.thread}`)) return json({ id: IDS.thread, messages: [meta()] });
     if (at.startsWith(`${GMAIL}/threads`)) return json({ threads: [{ id: IDS.thread }] });
-    if (at.startsWith(`${GMAIL}/messages/${IDS.message}/attachments/${IDS.attachment}`)) return json({ size: c.attachmentText.length, data: b64url(c.attachmentText) });
-    if (at.startsWith(`${GMAIL}/messages/${IDS.message}`)) return json(url.searchParams.get("format") === "metadata" ? meta() : full());
+    const attachment = new RegExp(`^/gmail/v1/users/me/messages/${IDS.message}/attachments/([^/?]+)$`).exec(url.pathname)?.[1];
+    if (attachment) {
+      const part = mail.parts.find((p) => p.attachmentId === decodeURIComponent(attachment));
+      return part && !mail.gone ? json({ size: mail.attachmentSize ?? part.text.length, data: b64url(part.text) }) : json({ error: { code: 404 } }, 404);
+    }
+    if (at.startsWith(`${GMAIL}/messages/${IDS.message}`)) {
+      if (mail.gone) return json({ error: { code: 404 } }, 404);
+      return json(url.searchParams.get("format") === "metadata" ? meta() : full());
+    }
     if (at.startsWith(`${CALENDAR}/users/me/calendarList`)) return json({ items: [calendarItem] });
     if (at.startsWith(`${CALENDAR}/calendars/${encodeURIComponent(IDS.calendar)}/events/${IDS.event}`)) return json(event);
     if (at.startsWith(`${CALENDAR}/calendars/${encodeURIComponent(IDS.calendar)}/events`)) return json({ items: [event] });
+    if (url.pathname === "/drive/v3/files" && (url.searchParams.get("q") ?? "").includes(`'${IDS.folder}' in parents`)) return json({ files: [files[IDS.file]] });
     const file = /^\/drive\/v3\/files\/([^/]+)$/.exec(url.pathname)?.[1];
     if (file && url.searchParams.get("alt") === "media" && file === IDS.file) return new Response(c.fileText, { status: 200 });
     if (file && files[file]) return json(files[file]);
@@ -98,9 +136,11 @@ export function fakeGoogle(c: Canaries = canaries()): FakeGoogle {
     const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
     calls.push(url.href);
     if (!GOOGLE_HOSTS.has(url.hostname)) throw new Error(`The fake Google refuses ${url.hostname}.`);
+    if (init?.signal?.aborted) throw new DOMException("The read was stopped.", "AbortError");
+    await during.hook?.(url);
     const auth = new Headers(init?.headers).get("authorization") ?? "";
     if (!auth.startsWith("Bearer at-fictional")) return json({ error: { code: 401 } }, 401);
     return route(url);
   };
-  return { fetch: fetchImpl, calls, c, mail };
+  return { fetch: fetchImpl, calls, c, mail, during };
 }

@@ -20,6 +20,14 @@ export interface MessageBody {
 export type AttachmentRef = { name: string; nth: number } | { part: string; nth: number };
 export type AttachmentBytes = { name: string; type: string; size: number; data: Buffer } | { tooLarge: number };
 
+/** One file part of a message snapshot. It stays in memory for one fetch. It never reaches the agent or storage. */
+export interface SnapshotPart { name: string; type: string; size: number | null; part: string | null; attachmentId?: string; data?: string }
+/**
+ * One current read of a message (the hosted attachment fetch, review round 1, M4): the participants and the file parts
+ * come from the same Gmail response, so the policy and the part identity judge the same message.
+ */
+export interface MessageSnapshot { meta: MessageMeta; parts: SnapshotPart[] }
+
 /** One account's read path. Both paths return the same shapes. */
 export interface GmailAdapter {
   readonly path: "mcp" | "api";
@@ -32,8 +40,13 @@ export interface GmailAdapter {
   spamThreadIds?(q: string, maxPages: number): Promise<Set<string>>;
   /** only the Gmail API reads attachment bytes. null: the message or file is gone. */
   attachment?(messageId: string, ref: AttachmentRef, maxBytes: number): Promise<AttachmentBytes | null>;
-  /** The Gmail API path: the current participants of one message (format metadata, From, To and Cc). null: the message is gone. */
-  meta?(messageId: string): Promise<MessageMeta | null>;
+  /** The Gmail API path: one current read of a message (format full). null: the message is gone. */
+  snapshot?(messageId: string): Promise<MessageSnapshot | null>;
+  /**
+   * The Gmail API path: the bytes of one part of a snapshot. It throws when the answer does not fit the part (another
+   * size). null: the part has no bytes.
+   */
+  partBytes?(messageId: string, part: SnapshotPart, maxBytes: number): Promise<AttachmentBytes | null>;
 }
 
 export const splitAddressList = parseAddressList;

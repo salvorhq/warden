@@ -49,7 +49,11 @@ export interface EmailOperation {
   scope: string[];
   selector: string | null;
   /** New approvals bind account IDs to a mailbox and its connection. Old unbound email requests cannot resume. */
-  accountIdentities?: Record<string, { address: string; created_at: string }>;
+  /**
+   * Hosted: the address is "" and `generation` is the connection ID (GoogleTokenInfo.generation) when the port gives one.
+   * Self-hosted: the address, as before.
+   */
+  accountIdentities?: Record<string, { address: string; created_at: string; generation?: string }>;
   output: "messages" | "clarify";
 }
 
@@ -63,7 +67,8 @@ export interface CalendarOperation {
   op: CalendarOperationName;
   tool: "gcal_list_calendars" | "gcal_list_events" | "gcal_get_event" | "gcal_create_event";
   /** the approval binds to the account identity. */
-  account: { id: string; address: string; created_at: string };
+  /** Hosted: the address is "", and `generation` is the connection ID when the token port gives one. */
+  account: { id: string; address: string; created_at: string; generation?: string };
   /** The resolved calendar ID. null for the calendar list. */
   calendar: string | null;
   calendarName: string | null;
@@ -85,7 +90,8 @@ export interface DriveOperation {
   op: DriveOperationName;
   tool: DriveTool;
   /** the approval binds to the account identity. */
-  account: { id: string; address: string; created_at: string };
+  /** Hosted: the address is "", and `generation` is the connection ID when the token port gives one. */
+  account: { id: string; address: string; created_at: string; generation?: string };
   item: string;
   call: DriveCall;
   publicArgs: AuditArgs;

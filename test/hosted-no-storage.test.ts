@@ -12,11 +12,15 @@
  * Drive file call, and a Gmail search with an attachment that the owner approves and the agent fetches.
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { AttachmentStore, createTenantContext, HOSTED_EMAIL_LOCATOR_KEYS, type AttachmentHandleStore, type HandleInput } from "../src/hosted-entry.js";
+import { AttachmentStore, createTenantContext, HOSTED_EMAIL_LOCATOR_KEYS, HOSTED_EMAIL_TYPE, UNAVAILABLE_ATTACHMENT_TEXT, type AttachmentHandleStore, type AttachmentText,
+  type HandleInput } from "../src/hosted-entry.js";
+import { GMAIL_READONLY } from "../src/google/oauth.js";
+import { HOSTED_PARTICIPANT } from "../src/messages/email/flow.js";
 import { CALENDAR_REQUEST_ITEM } from "../src/messages/types.js";
 import { FakeApprover, makeApp } from "./helpers.js";
-import { fakeGoogle, GOOGLE_HOSTS, IDS } from "./helpers/fake-google-fetch.js";
-import { ALL_SCOPES as ALL, hostedApp as hosted, hostedPorts, NOW, upstream, type HostedOptions } from "./helpers/hosted-app.js";
+import { fakeGoogle, GOOGLE_HOSTS, IDS, type FakeGoogle } from "./helpers/fake-google-fetch.js";
+import { ALL_SCOPES as ALL, hostedApp as hosted, hostedPorts, NOW, refuseGlobalFetch, upstream, type HostedOptions } from "./helpers/hosted-app.js";
+import { HOSTED } from "../src/ports/profile.js";
 import { dumpAll, hits } from "./helpers/sqlite-dump.js";
 
 afterEach(() => vi.unstubAllGlobals());
@@ -65,10 +69,14 @@ describe("hosted: a Calendar request stores no upstream name (review B1)", () =>
     expect(dumpAll(h.db)).toEqual(before);
 
     h.app.owner.decide(id, "allow_once");
-    const delivered = await h.app.lifecycle.resume(h.ctx(), id) as { status: string; events: Array<{ title: string; attendees: Array<{ email: string }> }> };
+    const delivered = await h.app.lifecycle.resume(h.ctx(), id) as { status: string; events: Array<{ title: string; attendees: Array<{ email: string }> } & Record<string, unknown>> };
     // Guard: the delivery happened, with the event data for the agent.
     expect(delivered.status).toBe("ok");
     expect(delivered.events.map((e) => e.title)).toEqual([h.google.c.eventTitle]);
+    // The delivered event holds every upstream field, the attendees too, so the empty store below is not an empty read.
+    const c = h.google.c;
+    expect(delivered.events[0]).toMatchObject({ location: c.eventPlace, description: c.eventText, organizer: c.owner, start: "2026-12-16T10:00:00Z",
+      attendees: [{ email: c.attendeeEmail, name: c.attendeeName, response: "accepted" }, { email: c.owner, organizer: true }] });
     expect(h.store()).toEqual([]);
     // The owner's own address stays only in the account registry that the hosted layer writes.
     expect(h.owner()).toEqual(["email_accounts.address: owner"]);
@@ -145,6 +153,21 @@ describe("hosted: a Drive request stores no upstream name (review B1)", () => {
     expect(h.store()).toEqual([]);
   });
 
+  it("list folder: the delivery lists the file, and no file, folder or upper folder name is stored", async () => {
+    const h = hosted();
+    h.app.rules.setOwnerRule("*", `gdrive:folder:${IDS.folder}`, "ask");
+    const id = requestIdOf(await h.app.drive.listFolder(h.ctx(), { folder: `gdrive:folder:${IDS.folder}`, purpose: "see the folder" }));
+    h.google.calls.length = 0;
+    h.app.owner.decide(id, "allow_once");
+    const delivered = await h.app.lifecycle.resume(h.ctx(), id) as { status: string; files: Array<{ name: string }> };
+    // Guard: the delivery listed the folder, and the policy walked the folders above it (the upper folder too).
+    expect(delivered.status).toBe("ok");
+    expect(delivered.files.map((f) => f.name)).toEqual([h.google.c.fileName]);
+    expect(h.google.calls.some((u) => u.includes(`/files/${IDS.upper}`))).toBe(true);
+    expect(h.store()).toEqual([]);
+    expect(h.owner()).toEqual(["email_accounts.address: owner"]);
+  });
+
   it("a native approval relays the stored summary only", async () => {
     const h = hosted({ approvalMode: "native", chat: true });
     h.app.rules.setOwnerRule("*", `gdrive:folder:${IDS.folder}`, "ask");
@@ -157,71 +180,169 @@ describe("hosted: a Drive request stores no upstream name (review B1)", () => {
   });
 });
 
-describe("hosted: a Gmail attachment handle stores identifiers only (review B2)", () => {
-  async function delivered(o: HostedOptions = {}) {
-    const h = hosted(o);
-    const first = await h.app.messages.search(h.ctx(), { query: "plan", purpose: "find the plan", source: "email" } as never);
-    const id = requestIdOf(first);
-    h.app.owner.decide(id, "allow_once");
-    const answer = await h.app.lifecycle.resume(h.ctx(), id) as { status: string; chats: Array<{ messages: Array<{ attachments?: Array<{ id?: string; name: string }> }> }> };
-    expect(answer.status).toBe("ok");
-    const attachment = answer.chats[0]?.messages[0]?.attachments?.[0];
-    // Guard: the message was delivered with a handle for its attachment.
-    expect(attachment?.id).toMatch(/^att_/);
-    return { ...h, first, answer, handle: attachment!.id! };
-  }
+type Delivered = { status: string; chats: Array<{ chat: string; messages: Array<{ attachments?: Array<{ id?: string; name: string; type: string; size: number | null }> }> }> };
+const handlesOf = (a: Delivered) => a.chats.flatMap((c) => c.messages.flatMap((m) => (m.attachments ?? []).map((x) => x.id).filter((id): id is string => !!id)));
+const attachmentCalls = (h: { google: FakeGoogle }, from: number) => h.google.calls.slice(from).filter((u) => u.includes("/attachments/"));
 
-  it("the handle row holds { account, message, part, nth }, and the agent gets the file after the approval", async () => {
+/** A Gmail search that the owner approves, delivered with one handle for each attachment. */
+async function delivered(o: HostedOptions = {}) {
+  const h = hosted(o);
+  const first = await h.app.messages.search(h.ctx(), { query: "plan", purpose: "find the plan", source: "email" } as never);
+  const requestId = requestIdOf(first);
+  h.app.owner.decide(requestId, "allow_once");
+  const answer = await h.app.lifecycle.resume(h.ctx(), requestId) as Delivered;
+  expect(answer.status).toBe("ok");
+  // Guard: the message was delivered with a handle for its attachment.
+  const handle = handlesOf(answer)[0];
+  expect(handle).toMatch(/^att_/);
+  return { ...h, first, answer, handle: handle!, requestId, mark: h.google.calls.length };
+}
+
+describe("hosted: a Gmail attachment handle stores identifiers only (review B2, round 1 M2)", () => {
+  it("the complete handle row holds IDs and fixed values only, and the agent gets the file after the approval", async () => {
     const h = await delivered();
-    const rows = h.db.prepare("SELECT * FROM attachment_handles").all() as Array<{ locator: string }>;
-    expect(rows).toHaveLength(1);
-    expect(JSON.parse(rows[0]!.locator)).toEqual({ account: "work", message: IDS.message, part: IDS.part, nth: 0 });
-    expect(Object.keys(JSON.parse(rows[0]!.locator))).toEqual([...HOSTED_EMAIL_LOCATOR_KEYS]);
-    expect(hits(rows.map((r) => ({ table: "attachment_handles", column: "*", value: JSON.stringify(r) })), h.google.c as never)).toEqual([]);
+    const rows = h.db.prepare("SELECT * FROM attachment_handles").all();
+    expect(rows).toEqual([{ id: h.handle, agent: h.ctx().agent.id, request_id: h.requestId, source: "email", operation: "search", via: "approval",
+      type: HOSTED_EMAIL_TYPE, size: null, locator: JSON.stringify({ account: "work", message: IDS.message, part: IDS.part, nth: 0 }),
+      created_at: NOW.toISOString(), expires_at: new Date(NOW.getTime() + h.app.attachments.limits.ttlMinutes * 60_000).toISOString() }]);
+    expect(Object.keys(JSON.parse((rows[0] as { locator: string }).locator))).toEqual([...HOSTED_EMAIL_LOCATOR_KEYS]);
 
     const fetched = await h.app.attachments.get(h.ctx(), h.handle);
     expect(fetched.status).toBe("ok");
     if (fetched.status !== "ok") return;
-    // The file name goes to the agent after the approval. It is not stored.
-    expect(fetched.attachment.name).toBe(h.google.c.attachmentName);
+    // The file name, type and size go to the agent after the approval, from the current read. They are not stored.
+    expect(fetched.attachment).toEqual({ name: h.google.c.attachmentName, type: "application/pdf", size: h.google.c.attachmentText.length });
     expect(fetched.data.toString("utf8")).toBe(h.google.c.attachmentText);
-    // The fetch read the participants again (format metadata) before it read the bytes.
-    const meta = h.google.calls.findIndex((u) => u.includes(`/messages/${IDS.message}?`) && u.includes("format=metadata"));
-    const bytes = h.google.calls.findIndex((u) => u.includes(`/attachments/${IDS.attachment}`));
-    expect(meta).toBeGreaterThanOrEqual(0);
-    expect(bytes).toBeGreaterThan(meta);
+    // ONE current read of the message (format full) gives the participants and the parts, then the bytes of that part.
+    const after = h.google.calls.slice(h.mark).map((u) => new URL(u));
+    expect(after.map((u) => [u.pathname, u.searchParams.get("format")])).toEqual([
+      [`/gmail/v1/users/me/messages/${IDS.message}`, "full"], [`/gmail/v1/users/me/messages/${IDS.message}/attachments/${IDS.attachment}`, null]]);
+    // The audit entry of the fetch holds no upstream type or size.
+    expect(h.app.audit.tail(1)[0]!.entry).toMatchObject({ tool: "get_attachment", note: "returned", args: {} });
     expect(h.global).not.toHaveBeenCalled();
   });
 
-  it("every table holds no file name, subject, text or participant beyond two known residuals outside CP-2", async () => {
+  it("every table, after the delivery and a successful fetch: no participant, file name, subject or text, and the audit chain verifies", async () => {
     const h = await delivered();
-    await h.app.attachments.get(h.ctx(), h.handle);
-    // Known and reported (outside review B2): the audit entry of a delivered email names the correspondent URI
-    // (email://addr/<peer>), and the email request binds the account address (accountIdentities). The owner address also
-    // sits in email_accounts, which the hosted layer writes. Nothing else.
-    expect(h.store()).toEqual(["audit.entry: peer"]);
-    expect(h.owner()).toEqual(["email_accounts.address: owner", "pending_requests.operation: owner"]);
-    expect(hits(dumpAll(h.db).filter((c) => c.table === "attachment_handles"), h.google.c as never)).toEqual([]);
+    // Guard: the agent got real upstream data, with external From, To and Cc participants.
+    for (const who of [h.google.c.peer, h.google.c.toPeer, h.google.c.ccPeer]) expect(JSON.stringify(h.answer)).toContain(who);
+    const fetched = await h.app.attachments.get(h.ctx(), h.handle);
+    expect(fetched.status).toBe("ok");
+    expect(h.store()).toEqual([]);
+    // The owner's own address stays only in the account registry that the hosted layer writes (minor 11).
+    expect(h.owner()).toEqual(["email_accounts.address: owner"]);
+    expect(h.app.audit.verify().ok).toBe(true);
+    const search = h.app.audit.tail(5).map((r) => r.entry).find((e) => e.tool === "approve_request" || e.tool === "check_request" || e.items.some((i) => i.outcome === "returned"))!;
+    expect(search.items.map((i) => i.resource)).toContain(HOSTED_PARTICIPANT);
+    expect(JSON.stringify(search)).not.toMatch(/email:\/\/addr\//);
+    expect(search.args).toMatchObject({ query: "plan", query_counts: JSON.stringify({ work: 1 }) });
+    expect(search.args).not.toHaveProperty("queries");
   });
 
-  it("a changed message whose new participants are denied gives not_available, and no bytes are read", async () => {
+  it("denied messages: a deny on the participants' domain stores no participant", async () => {
+    const h = hosted();
+    h.app.rules.setOwnerRule("*", "email://domain/example.org", "deny");
+    const id = requestIdOf(await h.app.messages.search(h.ctx(), { query: "plan", purpose: "find the plan", source: "email" } as never));
+    h.app.owner.decide(id, "allow_once");
+    const answer = await h.app.lifecycle.resume(h.ctx(), id) as Delivered;
+    // Guard: Gmail answered with the message, and the rules denied it.
+    expect(h.google.calls.some((u) => u.includes(`/threads/${IDS.thread}`))).toBe(true);
+    expect(answer.chats).toEqual([]);
+    const entry = h.app.audit.tail(1)[0]!.entry;
+    expect(entry.items.find((i) => i.outcome === "denied")).toMatchObject({ resource: HOSTED_PARTICIPANT, decision: "deny", count: 3, account: "work" });
+    expect(h.store()).toEqual([]);
+    expect(h.app.audit.verify().ok).toBe(true);
+  });
+
+  it("candidate lists: a name that fits three participants gives candidates, and none is stored", async () => {
+    const h = hosted();
+    const id = requestIdOf(await h.app.messages.read(h.ctx(), { chat: "CANARY", purpose: "find the thread", source: "email" } as never));
+    h.app.owner.decide(id, "allow_once");
+    const answer = await h.app.lifecycle.resume(h.ctx(), id) as { status: string; candidates?: Array<{ chat: string }> };
+    // Guard: the agent got the three candidate URIs.
+    expect(answer.status).toBe("clarify");
+    expect(answer.candidates!.map((c) => c.chat).sort()).toEqual([h.google.c.ccPeer, h.google.c.peer, h.google.c.toPeer].map((a) => `email://addr/${a}`).sort());
+    expect(h.app.audit.tail(1)[0]!.entry.items.find((i) => i.outcome === "candidate")).toMatchObject({ resource: HOSTED_PARTICIPANT, count: 3 });
+    expect(h.store()).toEqual([]);
+  });
+
+  it("a resolved name: the Gmail query that holds the resolved address is not stored", async () => {
+    const h = hosted();
+    const name = h.google.c.ccPeerName;
+    const id = requestIdOf(await h.app.messages.read(h.ctx(), { chat: name, purpose: "find the thread", source: "email" } as never));
+    h.app.owner.decide(id, "allow_once");
+    const answer = await h.app.lifecycle.resume(h.ctx(), id) as Delivered;
+    // Guard: the name resolved to one address, and the second Gmail query used it.
+    expect(answer.status).toBe("ok");
+    const queries = h.google.calls.map((u) => new URL(u).searchParams.get("q") ?? "");
+    expect(queries.some((q) => q.includes(h.google.c.ccPeer))).toBe(true);
+    // The name is the agent's own argument, which the request and the audit keep (as the purpose). The address is not.
+    const { ccPeerName: _agentArgument, ...rest } = upstream(h.google.c);
+    expect(hits(dumpAll(h.db), rest)).toEqual([]);
+  });
+
+  it("the duplicate fixture: two files with the same name in two parts get two handles, and each fetch gives its own bytes", async () => {
+    const h = await delivered({ google: fakeGoogle(undefined, { duplicate: true }) });
+    const handles = handlesOf(h.answer);
+    expect(handles).toHaveLength(2);
+    const locators = (h.db.prepare("SELECT locator FROM attachment_handles ORDER BY rowid").all() as Array<{ locator: string }>).map((r) => JSON.parse(r.locator));
+    expect(locators).toEqual([{ account: "work", message: IDS.message, part: IDS.part, nth: 0 }, { account: "work", message: IDS.message, part: "2", nth: 0 }]);
+    const texts = await Promise.all(handles.map(async (id) => { const r = await h.app.attachments.get(h.ctx(), id); return r.status === "ok" ? r.data.toString("utf8") : r.status; }));
+    expect(texts).toEqual([h.google.c.attachmentText, h.google.c.secondText]);
+    expect(h.store()).toEqual([]);
+  });
+});
+
+describe("hosted: the attachment fetch judges one current message snapshot (review round 1, M4)", () => {
+  it("a changed part list, with no new rule, gives not_available, and no bytes are read", async () => {
+    const h = await delivered();
+    h.google.mail.parts = [{ ...h.google.mail.parts[0]!, partId: "7" }];
+    expect(await h.app.attachments.get(h.ctx(), h.handle)).toEqual({ status: "not_available" });
+    expect(attachmentCalls(h, h.mark)).toEqual([]);
+  });
+
+  it("a message that is gone gives not_available", async () => {
+    const h = await delivered();
+    h.google.mail.gone = true;
+    expect(await h.app.attachments.get(h.ctx(), h.handle)).toEqual({ status: "not_available" });
+    expect(attachmentCalls(h, h.mark)).toEqual([]);
+  });
+
+  it("inconsistent answers: another message in the read, or an attachment of another size, give not_available", async () => {
+    const h = await delivered();
+    h.google.mail.otherId = true;
+    expect(await h.app.attachments.get(h.ctx(), h.handle)).toEqual({ status: "not_available" });
+    expect(attachmentCalls(h, h.mark)).toEqual([]);
+    h.google.mail.otherId = false;
+    h.google.mail.attachmentSize = h.google.c.attachmentText.length + 5;
+    expect(await h.app.attachments.get(h.ctx(), h.handle)).toEqual({ status: "not_available" });
+    h.google.mail.attachmentSize = undefined;
+    h.google.mail.parts = [{ ...h.google.mail.parts[0]!, size: 3 }];
+    expect(await h.app.attachments.get(h.ctx(), h.handle)).toEqual({ status: "not_available" });
+    // Guard: the same handle works with consistent answers.
+    h.google.mail.parts = [{ ...h.google.mail.parts[0]!, size: undefined }];
+    expect((await h.app.attachments.get(h.ctx(), h.handle)).status).toBe("ok");
+  });
+
+  it("new participants that the rules deny give not_available, and no bytes are read", async () => {
     const h = await delivered();
     const other = "denied-peer@blocked.example";
     h.app.rules.setOwnerRule("*", `email://addr/${other}`, "deny");
     h.google.mail.from = `Someone <${other}>`;
-    const calls = h.google.calls.length;
     expect(await h.app.attachments.get(h.ctx(), h.handle)).toEqual({ status: "not_available" });
-    expect(h.google.calls.slice(calls).some((u) => u.includes("/attachments/"))).toBe(false);
+    expect(attachmentCalls(h, h.mark)).toEqual([]);
     expect(h.app.audit.tail(1)[0]!.entry).toMatchObject({ tool: "get_attachment", note: "denied" });
   });
 
-  it("a deny on the current participant after the delivery gives not_available", async () => {
-    const h = await delivered();
-    h.app.rules.setOwnerRule("*", `email://addr/${h.google.c.peer}`, "deny");
-    expect(await h.app.attachments.get(h.ctx(), h.handle)).toEqual({ status: "not_available" });
+  it("a deny on a current To or Cc participant after the delivery gives not_available", async () => {
+    for (const who of ["toPeer", "ccPeer"] as const) {
+      const h = await delivered();
+      h.app.rules.setOwnerRule("*", `email://addr/${h.google.c[who]}`, "deny");
+      expect(await h.app.attachments.get(h.ctx(), h.handle), who).toEqual({ status: "not_available" });
+    }
   });
 
-  it("an account that was removed and connected again gives not_available", async () => {
+  it("an account that was removed and connected again (a new created_at, no connection ID) gives not_available", async () => {
     const h = await delivered();
     h.app.emailAccounts.remove("work");
     h.app.db.prepare("INSERT INTO email_accounts (id, address, path, created_at) VALUES ('work', ?, 'api', ?)").run(h.google.c.owner, new Date(NOW.getTime() + 60_000).toISOString());
@@ -248,11 +369,175 @@ describe("hosted: a Gmail attachment handle stores identifiers only (review B2)"
       const first = await ctxHosted.app.messages.search(ctxHosted.ctx(), { query: "plan", purpose: "find the plan", source: "email" } as never);
       const id = requestIdOf(first);
       ctxHosted.app.owner.decide(id, "allow_once");
-      return { ...ctxHosted, answer: await ctxHosted.app.lifecycle.resume(ctxHosted.ctx(), id) as { chats: Array<{ messages: Array<{ attachments?: Array<{ id?: string }> }> }> } };
+      return { ...ctxHosted, answer: await ctxHosted.app.lifecycle.resume(ctxHosted.ctx(), id) as Delivered };
     })();
     expect(minted).toHaveLength(1);
-    const handle = h.answer.chats[0]!.messages[0]!.attachments![0]!.id!;
-    expect((await h.app.attachments.get(h.ctx(), handle)).status).toBe("ok");
+    expect(minted[0]).toMatchObject({ type: HOSTED_EMAIL_TYPE, size: null });
+    expect((await h.app.attachments.get(h.ctx(), handlesOf(h.answer)[0]!)).status).toBe("ok");
+  });
+});
+
+describe("hosted: a rule handle keeps its purpose decision outside the locator (review round 1, M7)", () => {
+  async function byRule() {
+    const h = hosted();
+    h.app.rules.setOwnerRule("*", "email:*", "allow");
+    const answer = await h.app.messages.search(h.ctx(), { query: "plan", purpose: "find the plan", source: "email" } as never) as Delivered & { pending: unknown };
+    // Guard: the rules delivered the message without a request, with a handle.
+    expect([answer.status, answer.pending]).toEqual(["ok", null]);
+    const handle = handlesOf(answer)[0]!;
+    expect(handle).toMatch(/^att_/);
+    return { ...h, handle, mark: h.google.calls.length };
+  }
+
+  it("a rule delivery issues a rule handle, and its fetch succeeds", async () => {
+    const h = await byRule();
+    expect(h.db.prepare("SELECT via, request_id, type, size FROM attachment_handles").get()).toEqual({ via: "rule", request_id: null, type: HOSTED_EMAIL_TYPE, size: null });
+    const fetched = await h.app.attachments.get(h.ctx(), h.handle);
+    expect(fetched.status).toBe("ok");
+    expect(h.store()).toEqual([]);
+  });
+
+  it("a rule that now says ask stops a rule handle, and an approval handle survives it", async () => {
+    const h = await byRule();
+    h.app.rules.setOwnerRule("*", "email:*", "ask");
+    expect(await h.app.attachments.get(h.ctx(), h.handle)).toEqual({ status: "not_available" });
+    const a = await delivered();
+    a.app.rules.setOwnerRule("*", "email:*", "ask");
+    expect((await a.app.attachments.get(a.ctx(), a.handle)).status).toBe("ok");
+  });
+
+  it("a rule handle is not issued when the purpose check did not pass", async () => {
+    const h = hosted();
+    h.app.rules.setOwnerRule("*", "email:*", "allow");
+    (h.app.lifecycle as unknown as { deps: { resolver: { purposeFit: number | null } } }).deps.resolver.purposeFit = null;
+    const answer = await h.app.messages.search(h.ctx(), { query: "plan", purpose: "find the plan", source: "email" } as never) as Delivered;
+    expect(handlesOf(answer)).toEqual([]);
+    expect(h.db.prepare("SELECT COUNT(*) AS n FROM attachment_handles").get()).toEqual({ n: 0 });
+  });
+});
+
+describe("hosted: requests and handles bind the connection ID (review round 1, M5)", () => {
+  it("Gmail: a reconnect that keeps the account ID and created_at but changes the generation stops the handle", async () => {
+    const h = await delivered({ generation: "g1" });
+    expect(h.db.prepare("SELECT type FROM attachment_handles").get()).toEqual({ type: `${HOSTED_EMAIL_TYPE}; grant=g1` });
+    const op = JSON.parse((h.db.prepare("SELECT operation FROM pending_requests").get() as { operation: string }).operation).payload;
+    expect(op.accountIdentities).toEqual({ work: { address: "", created_at: NOW.toISOString(), generation: "g1" } });
+    const before = h.app.emailAccounts.get("work")!;
+    h.tokens.generations.set("work", "g2");
+    expect(h.app.emailAccounts.get("work")).toEqual(before);
+    expect(await h.app.attachments.get(h.ctx(), h.handle)).toEqual({ status: "not_available" });
+    expect(attachmentCalls(h, h.mark)).toEqual([]);
+    // Guard: the generation was the reason.
+    h.tokens.generations.set("work", "g1");
+    expect((await h.app.attachments.get(h.ctx(), h.handle)).status).toBe("ok");
+  });
+
+  it("Gmail: a pending request of the old generation does not deliver", async () => {
+    const h = hosted({ generation: "g1" });
+    const id = requestIdOf(await h.app.messages.search(h.ctx(), { query: "plan", purpose: "find the plan", source: "email" } as never));
+    h.tokens.generations.set("work", "g2");
+    h.app.owner.decide(id, "allow_once");
+    const answer = await h.app.lifecycle.resume(h.ctx(), id) as Delivered;
+    expect([answer.status, answer.chats]).toEqual(["not_available", []]);
+  });
+
+  it("Calendar and Drive: a pending request of the old generation does not deliver, and the old generation still does", async () => {
+    const h = hosted({ generation: "g1" });
+    h.app.rules.setOwnerRule("*", `gdrive:folder:${IDS.folder}`, "ask");
+    const cal = requestIdOf(await h.app.calendar.listEvents(h.ctx(), { calendar: IDS.calendar, ...RANGE, purpose: "plan" }));
+    const drive = requestIdOf(await h.app.drive.getFile(h.ctx(), { file: FILE, purpose: "read" }));
+    for (const id of [cal, drive]) {
+      expect(JSON.parse((h.db.prepare("SELECT operation FROM pending_requests WHERE id = ?").get(id) as { operation: string }).operation).payload.account)
+        .toEqual({ id: "work", address: "", created_at: NOW.toISOString(), generation: "g1" });
+      h.app.owner.decide(id, "allow_once");
+    }
+    h.tokens.generations.set("work", "g2");
+    const notes: string[] = [];
+    for (const id of [cal, drive]) {
+      expect((await h.app.lifecycle.resume(h.ctx(), id) as { status: string }).status).toBe("not_available");
+      notes.push(h.app.audit.tail(1)[0]!.entry.note!);
+    }
+    expect(notes).toEqual(["stale_calendar_request", "stale_drive_request"]);
+    // Guard: the approval was not used, and the old connection delivers.
+    h.tokens.generations.set("work", "g1");
+    for (const id of [cal, drive]) expect((await h.app.lifecycle.resume(h.ctx(), id) as { status: string }).status).toBe("ok");
+  });
+});
+
+describe("hosted: the final read decision right before delivery (review round 1, M6)", () => {
+  it("Calendar: a deny on the event during the events read removes it, and a reconnect during the read refuses the delivery", async () => {
+    const h = hosted({ generation: "g1" });
+    const id = requestIdOf(await h.app.calendar.listEvents(h.ctx(), { calendar: IDS.calendar, ...RANGE, purpose: "plan" }));
+    h.app.owner.decide(id, "allow_once");
+    h.google.during.hook = (url) => { if (url.pathname.endsWith("/events")) h.app.rules.setOwnerRule("*", `gcal:event:${IDS.calendar}:${IDS.event}`, "deny"); };
+    const r = await h.app.lifecycle.resume(h.ctx(), id) as { status: string; events: unknown[] };
+    expect([r.status, r.events]).toEqual(["ok", []]);
+
+    const h2 = hosted({ generation: "g1" });
+    const id2 = requestIdOf(await h2.app.calendar.listEvents(h2.ctx(), { calendar: IDS.calendar, ...RANGE, purpose: "plan" }));
+    h2.app.owner.decide(id2, "allow_once");
+    h2.google.during.hook = (url) => { if (url.pathname.endsWith("/events")) h2.tokens.generations.set("work", "g2"); };
+    const r2 = await h2.app.lifecycle.resume(h2.ctx(), id2) as { status: string; events: unknown[] };
+    expect([r2.status, r2.events]).toEqual(["not_available", []]);
+    expect(h2.app.audit.tail(1)[0]!.entry.note).toBe("stale_calendar_request");
+  });
+
+  it("Calendar: a deny on the event during the event read refuses it, and a lost scope during the read too", async () => {
+    const h = hosted();
+    const id = requestIdOf(await h.app.calendar.getEvent(h.ctx(), { event: `gcal:event:${IDS.calendar}:${IDS.event}`, purpose: "read" }));
+    h.app.owner.decide(id, "allow_once");
+    h.google.during.hook = (url) => { if (url.pathname.includes(`/events/${IDS.event}`)) h.app.rules.setOwnerRule("*", `gcal:event:${IDS.calendar}:${IDS.event}`, "deny"); };
+    expect((await h.app.lifecycle.resume(h.ctx(), id) as { status: string }).status).toBe("not_available");
+    expect(h.app.audit.tail(1)[0]!.entry.note).toBe("denied");
+
+    const h2 = hosted();
+    const id2 = requestIdOf(await h2.app.calendar.getEvent(h2.ctx(), { event: `gcal:event:${IDS.calendar}:${IDS.event}`, purpose: "read" }));
+    h2.app.owner.decide(id2, "allow_once");
+    h2.google.during.hook = (url) => { if (url.pathname.includes(`/events/${IDS.event}`)) h2.tokens.scopes.set("work", GMAIL_READONLY); };
+    expect((await h2.app.lifecycle.resume(h2.ctx(), id2) as { status: string }).status).toBe("not_available");
+  });
+
+  it("Drive: a reconnect or a deny during the download refuses the delivery", async () => {
+    for (const change of ["reconnect", "deny"] as const) {
+      const h = hosted({ generation: "g1" });
+      h.app.rules.setOwnerRule("*", `gdrive:folder:${IDS.folder}`, "ask");
+      const id = requestIdOf(await h.app.drive.readFile(h.ctx(), { file: FILE, purpose: "read" }));
+      h.app.owner.decide(id, "allow_once");
+      h.google.during.hook = (url) => {
+        if (url.searchParams.get("alt") !== "media") return;
+        if (change === "reconnect") h.tokens.generations.set("work", "g2"); else h.app.rules.setOwnerRule("*", FILE, "deny");
+      };
+      const r = await h.app.lifecycle.resume(h.ctx(), id) as { status: string; content: unknown };
+      expect([r.status, r.content ?? null], change).toEqual(["not_available", null]);
+      expect(h.app.audit.tail(1)[0]!.entry.note, change).toBe(change === "reconnect" ? "stale_drive_request" : "denied");
+    }
+  });
+
+  it("Gmail: a reconnect or a deny during the attachment read refuses the delivery", async () => {
+    for (const change of ["reconnect", "deny"] as const) {
+      const h = await delivered({ generation: "g1" });
+      h.google.during.hook = (url) => {
+        if (!url.pathname.includes("/attachments/")) return;
+        if (change === "reconnect") h.tokens.generations.set("work", "g2"); else h.app.rules.setOwnerRule("*", `email://addr/${h.google.c.ccPeer}`, "deny");
+      };
+      expect(await h.app.attachments.get(h.ctx(), h.handle), change).toEqual({ status: "not_available" });
+      // Guard: the bytes were read, so the final decision stopped them.
+      expect(attachmentCalls(h, h.mark), change).toHaveLength(1);
+    }
+  });
+
+  it("Gmail: a reconnect or a deny during the text extraction refuses the delivery", async () => {
+    for (const change of ["reconnect", "deny"] as const) {
+      let during = () => {};
+      const attachmentText: AttachmentText = { slots: undefined, transcribe: UNAVAILABLE_ATTACHMENT_TEXT.transcribe,
+        extract: async (_type, bytes) => { during(); return { status: "ok", chars: bytes.length, truncated: false, text: bytes.toString("utf8") }; } };
+      const h = await delivered({ generation: "g1", attachmentText });
+      during = () => { if (change === "reconnect") h.tokens.generations.set("work", "g2"); else h.app.rules.setOwnerRule("*", `email://addr/${h.google.c.toPeer}`, "deny"); };
+      expect(await h.app.attachments.get(h.ctx(), h.handle, { format: "text" }), change).toEqual({ status: "not_available" });
+      // Guard: without a change, the same text request delivers.
+      const g = await delivered({ attachmentText: { ...attachmentText, extract: async (_t, b) => ({ status: "ok", chars: b.length, truncated: false, text: b.toString("utf8") }) } });
+      expect((await g.app.attachments.get(g.ctx(), g.handle, { format: "text" })).status).toBe("ok");
+    }
   });
 });
 
@@ -261,6 +546,31 @@ describe("hosted: one Google transport (review M11)", () => {
     const ports = hostedPorts();
     expect(() => createTenantContext(ports, { watch: false })).toThrow("needs options.googleFetch");
     expect(() => createTenantContext(ports, { watch: false, googleFetch: "fetch" as never })).toThrow("needs options.googleFetch");
+  });
+
+  it("buildApp: the hosted profile refuses to build without googleFetch, and supplies no global fetch itself (review round 1, M3)", () => {
+    refuseGlobalFetch();
+    expect(() => makeApp({}, () => NOW, { ports: { profile: HOSTED } })).toThrow("buildApp with the hosted profile needs options.googleFetch");
+    expect(() => makeApp({}, () => NOW, { ports: { profile: HOSTED }, googleFetch: "fetch" as never })).toThrow("needs options.googleFetch");
+    // Self-hosted: no transport needed, as before.
+    expect(makeApp({}, () => NOW).profile.hosted).toBe(false);
+  });
+
+  it("buildApp, hosted: the local token store refreshes through googleFetch, never the global fetch", async () => {
+    const global = refuseGlobalFetch();
+    const seen: string[] = [];
+    const googleFetch: typeof fetch = async (input) => {
+      seen.push(new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url).href);
+      return new Response(JSON.stringify({ error: "invalid_grant" }), { status: 400, headers: { "content-type": "application/json" } });
+    };
+    const secrets = { get: async (name: string) => name === "GOOGLE_CLIENT_ID" ? "cid-fictional" : "cs-fictional" };
+    const app = makeApp({}, () => NOW, { ports: { profile: HOSTED, secrets }, googleFetch });
+    app.googleTokens.save("work", { access_token: "at-fictional-old", refresh_token: "rt-fictional", expires_at: 0, scope: ALL });
+    await expect(app.googleTokens.fresh("work")).rejects.toThrow();
+    // The refresh (and the revocation after the refusal) went to Google through the one transport.
+    expect(seen.length).toBeGreaterThan(0);
+    expect(seen.every((u) => new URL(u).hostname.endsWith("google.com") || new URL(u).hostname.endsWith("googleapis.com"))).toBe(true);
+    expect(global).not.toHaveBeenCalled();
   });
 
   it("every Google request of Calendar, Drive, Gmail and the account check goes through googleFetch, never the global fetch", async () => {
@@ -323,7 +633,7 @@ describe("self-hosted: the same scenarios store what they stored before (compati
     expect(handle.name).toBe(c.attachmentName);
     const locator = JSON.parse((l.app.db.prepare("SELECT locator FROM attachment_handles").get() as { locator: string }).locator);
     expect(locator).toEqual({ account: "work", address: c.owner, created_at: NOW.toISOString(), message: IDS.message, name: c.attachmentName, nth: 0,
-      participants: [c.peer], purposeFit: null });
+      participants: [c.peer, c.toPeer, c.ccPeer], purposeFit: null });
     // The agent output has no stable part: the self-hosted answer shape is unchanged.
     expect(Object.keys(handle).sort()).toEqual(["id", "name", "size", "type"]);
     expect((await l.app.attachments.get(l.ctx(), handle.id!)).status).toBe("ok");

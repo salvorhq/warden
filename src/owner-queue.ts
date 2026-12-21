@@ -20,9 +20,9 @@ export class OwnerQueue {
     return this.lifecycle.ownerShow(id);
   }
 
-  /** The names of one request, read again from its upstream for the approval page. Nothing is stored. */
-  async display(id: string): Promise<string | null> {
-    return this.lifecycle.ownerDisplay ? this.lifecycle.ownerDisplay(id) : null;
+  /** The names of one request, read again from its upstream for the approval page. Nothing is stored. `signal`: the deadline. */
+  async display(id: string, signal?: AbortSignal): Promise<string | null> {
+    return this.lifecycle.ownerDisplay ? this.lifecycle.ownerDisplay(id, signal) : null;
   }
 
   /** The owner's answer. A current deny rule defeats "allow_once". One "owner_decision" audit entry records it. */

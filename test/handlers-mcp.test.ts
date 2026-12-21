@@ -16,7 +16,7 @@ import { ToolSet, type ToolSource } from "../src/mcp/tool-set.js";
 import { LOCAL_TENANT, NotCurrentError, type Authenticator, type Principal } from "../src/ports/auth.js";
 import { HOSTED } from "../src/ports/profile.js";
 import { McpOriginPolicy } from "../src/transports/origin.js";
-import { FICTIONAL, makeApp, StubResolver, tempDb, testConfig } from "./helpers.js";
+import { FICTIONAL, makeApp, noGoogleFetch, StubResolver, tempDb, testConfig } from "./helpers.js";
 import { MemoryNotionSource, ROADMAP } from "./helpers/fake-notion.js";
 
 const HOST = "warden.example";
@@ -249,7 +249,7 @@ describe("createMcpFetchHandler: the stateless MCP endpoint (hosted plan S4, S5)
   });
 
   it("the hosted profile has no submit_feedback, so the body limit is the one limit", async () => {
-    const app = buildApp(testConfig(), tempDb(), new StubResolver(), undefined, { ports: { profile: HOSTED } });
+    const app = buildApp(testConfig(), tempDb(), new StubResolver(), undefined, { ports: { profile: HOSTED }, googleFetch: noGoogleFetch });
     const { token } = app.agents.add("codex");
     const handler = createMcpFetchHandler({ app, config: testConfig(), tenant: LOCAL_TENANT, authenticator: new LocalBearerAuthenticator(app.agents),
       originPolicy: new McpOriginPolicy(new Set([HOST])), limits: { maxBodyBytes: 1000 } });
@@ -506,7 +506,7 @@ describe("tenant isolation of the fetch handlers (hosted plan section 6.1)", () 
   it("the shared schema cache gives each tenant its own tool list: different config, profile and agent settings", async () => {
     const self = tenantOf("self");
     const tokenSelf = self.agent("codex", { approvalMode: "client", chatApproval: true });
-    const hostedApp = buildApp(testConfig(), tempDb(), new StubResolver(), undefined, { ports: { profile: HOSTED } });
+    const hostedApp = buildApp(testConfig(), tempDb(), new StubResolver(), undefined, { ports: { profile: HOSTED }, googleFetch: noGoogleFetch });
     const hostedToken = hostedApp.agents.add("codex", { approvalMode: "client", chatApproval: true }).token;
     const hosted = createMcpFetchHandler({ app: hostedApp, config: testConfig(), tenant: LOCAL_TENANT, authenticator: new LocalBearerAuthenticator(hostedApp.agents),
       originPolicy: new McpOriginPolicy(new Set([HOST])) });
@@ -816,7 +816,7 @@ describe("review fixes of the MCP fetch handler", () => {
   });
 
   it("V7: a hosted context refuses to build a handler with googleCallbackHosts, and the callback never runs", async () => {
-    const app = buildApp(testConfig(), tempDb(), new StubResolver(), undefined, { ports: { profile: HOSTED } });
+    const app = buildApp(testConfig(), tempDb(), new StubResolver(), undefined, { ports: { profile: HOSTED }, googleFetch: noGoogleFetch });
     const complete = vi.spyOn(app.emailAccounts, "completeSession");
     const deps = { app, config: testConfig(), tenant: "t1", authenticator: new LocalBearerAuthenticator(app.agents),
       originPolicy: new McpOriginPolicy(new Set([HOST]), { scheme: "https", strict: true }) };
@@ -888,7 +888,7 @@ describe("the shared schema caches do not carry one tenant into another (review 
     const spec = SPEC[which];
     const config = m.helpers.testConfig(spec.config);
     const app = m.app.buildApp(config, m.helpers.tempDb(), new m.helpers.StubResolver(), undefined,
-      { ports: { profile: m.profile.HOSTED }, ...(spec.notion ? { notionSource: new m.notion.MemoryNotionSource() } : {}) });
+      { ports: { profile: m.profile.HOSTED }, googleFetch: m.helpers.noGoogleFetch, ...(spec.notion ? { notionSource: new m.notion.MemoryNotionSource() } : {}) });
     const { token } = app.agents.add("codex", { approvalMode: spec.mode, chatApproval: spec.chat });
     app.rules.setOwnerRule("codex", "vault://person/dob", spec.rule);
     const handler = m.mcp.createMcpFetchHandler({ app, config, tenant: LOCAL_TENANT, authenticator: new m.bearer.LocalBearerAuthenticator(app.agents),
@@ -1100,7 +1100,7 @@ describe("review round 3 of the MCP fetch handler", () => {
   });
 
   it("V16: a later change to the options object cannot enable the Google callback of a hosted handler", async () => {
-    const app = buildApp(testConfig(), tempDb(), new StubResolver(), undefined, { ports: { profile: HOSTED } });
+    const app = buildApp(testConfig(), tempDb(), new StubResolver(), undefined, { ports: { profile: HOSTED }, googleFetch: noGoogleFetch });
     const complete = vi.spyOn(app.emailAccounts, "completeSession");
     const deps: McpFetchDeps = { app, config: testConfig(), tenant: "t1", authenticator: new LocalBearerAuthenticator(app.agents),
       originPolicy: new McpOriginPolicy(new Set([HOST]), { scheme: "https", strict: true }) };

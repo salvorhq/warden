@@ -2,7 +2,8 @@ import { retryAfterMillis } from "../../upstream/mcp.js";
 import { z } from "zod";
 import { SourceUnavailableError } from "../types.js";
 import { documentType } from "../../attachments.js";
-import { participantFields, type AttachmentBytes, type AttachmentRef, type GmailAdapter, type MessageBody, type MessageMeta, type ThreadMeta } from "./adapter.js";
+import { participantFields, type AttachmentBytes, type AttachmentRef, type GmailAdapter, type MessageBody, type MessageMeta, type MessageSnapshot,
+  type SnapshotPart, type ThreadMeta } from "./adapter.js";
 import { decodeBase64Url } from "./body.js";
 
 interface Part { partId?: string; mimeType?: string; filename?: string; headers?: Array<{ name: string; value: string }>; body?: { size?: number; data?: string; attachmentId?: string }; parts?: Part[] }
@@ -47,8 +48,7 @@ function walk(part: Part | undefined, out: { text: string[]; html: string[]; att
   for (const child of part.parts ?? []) walk(child, out);
 }
 
-interface FilePart { name: string; type: string; size: number | null; part: string | null; attachmentId?: string; data?: string }
-function fileParts(part: Part | undefined, out: FilePart[] = []): FilePart[] {
+function fileParts(part: Part | undefined, out: SnapshotPart[] = []): SnapshotPart[] {
   if (!part) return out;
   if (part.filename) out.push({ name: part.filename, type: part.mimeType ?? "application/octet-stream", size: part.body?.size ?? null, part: partKey(part),
     ...(part.body?.attachmentId ? { attachmentId: part.body.attachmentId } : {}), ...(part.body?.data ? { data: part.body.data } : {}) });
@@ -122,15 +122,37 @@ export class GmailApiAdapter implements GmailAdapter {
       parts: out.parts };
   }
 
-  /** The current participants of one message. The hosted attachment fetch reads them again before it reads the bytes. */
-  async meta(messageId: string): Promise<MessageMeta | null> {
-    const response = await this.get(`/messages/${encodeURIComponent(messageId)}`, { format: "metadata", metadataHeaders: ["From", "To", "Cc"],
-      fields: "id,threadId,labelIds,internalDate,payload/headers" });
+  /**
+   * One current read of a message for the hosted attachment fetch: the participants and the file parts of the same
+   * response (review round 1, M4).
+   */
+  async snapshot(messageId: string): Promise<MessageSnapshot | null> {
+    const response = await this.get(`/messages/${encodeURIComponent(messageId)}`, { format: "full" });
     if (response === null) return null;
     const m = parse(messageSchema, response);
     if (m.id !== messageId) throw new SourceUnavailableError("Gmail API returned another message.");
-    try { return toMeta(m); }
+    let meta: MessageMeta;
+    try { meta = toMeta(m); }
     catch (error) { throw new SourceUnavailableError("Gmail API returned invalid metadata.", { cause: error }); }
+    return { meta, parts: fileParts(m.payload) };
+  }
+
+  /** The bytes of one part of a snapshot. An answer of another size than the part is not this part, so it fails. */
+  async partBytes(messageId: string, file: SnapshotPart, maxBytes: number): Promise<AttachmentBytes | null> {
+    const type = documentType(file.name, file.type);
+    if (!type) return null;
+    if (file.size !== null && file.size > maxBytes) return { tooLarge: file.size };
+    let data: Buffer;
+    if (file.attachmentId) {
+      const body = parse(z.object({ size: z.number().nonnegative().optional(), data: z.string() }),
+        await this.get(`/messages/${encodeURIComponent(messageId)}/attachments/${encodeURIComponent(file.attachmentId)}`, {}, false));
+      data = Buffer.from(body.data, "base64url");
+      if (body.size !== undefined && body.size !== data.length) throw new SourceUnavailableError("Gmail API returned an attachment of another size.");
+    } else if (file.data !== undefined) data = Buffer.from(file.data, "base64url");
+    else return null;
+    if (file.size !== null && file.size !== data.length) throw new SourceUnavailableError("The attachment does not fit its message part.");
+    if (data.length > maxBytes) return { tooLarge: data.length };
+    return { name: file.name, type, size: data.length, data };
   }
 
   /**

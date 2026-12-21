@@ -43,7 +43,8 @@ const SCOPE_REASONS = new Set(["insufficientPermissions", "ACCESS_TOKEN_SCOPE_IN
 const RATE_REASONS = new Set(["rateLimitExceeded", "userRateLimitExceeded", "RATE_LIMIT_EXCEEDED"]);
 
 export interface CalendarApi {
-  calendars(): Promise<ApiCalendar[]>;
+  /** `signal`: the caller stops the read (the hosted approval display at its deadline). */
+  calendars(o?: { signal?: AbortSignal }): Promise<ApiCalendar[]>;
   events(calendar: string, q: { timeMin: string; timeMax: string; query: string | null; limit: number }): Promise<{ events: ApiEvent[]; more: boolean }>;
   event(calendar: string, id: string): Promise<ApiEvent | null>;
   /** "exists" means that an event with this ID is already there: an earlier try created it. */
@@ -54,12 +55,12 @@ export interface CalendarApi {
 export class GoogleCalendarApi implements CalendarApi {
   constructor(private readonly o: { base: string; account: string; bearer: () => Promise<string>; refresh: () => Promise<void>; fetchImpl?: typeof fetch }) {}
 
-  private async call(method: "GET" | "POST", path: string, params: Record<string, string>, body?: unknown): Promise<{ status: number; json: unknown }> {
+  private async call(method: "GET" | "POST", path: string, params: Record<string, string>, body?: unknown, stop?: AbortSignal): Promise<{ status: number; json: unknown }> {
     const url = new URL(`${this.o.base}${path}`);
     for (const [k, v] of Object.entries(params)) url.searchParams.set(k, v);
     for (let attempt = 1; ; attempt++) {
       const res = await (this.o.fetchImpl ?? fetch)(url, {
-        method, signal: AbortSignal.timeout(30_000),
+        method, signal: stop ? AbortSignal.any([stop, AbortSignal.timeout(30_000)]) : AbortSignal.timeout(30_000),
         headers: { Authorization: `Bearer ${await this.o.bearer()}`, ...(body ? { "Content-Type": "application/json" } : {}) },
         ...(body ? { body: JSON.stringify(body) } : {}),
       }).catch((error: unknown) => { throw new SourceUnavailableError("Google Calendar unreachable", { cause: error }); });
@@ -81,11 +82,11 @@ export class GoogleCalendarApi implements CalendarApi {
     return new Promise((r) => setTimeout(r, retryAfterMillis(res.headers.get("retry-after"))));
   }
 
-  async calendars(): Promise<ApiCalendar[]> {
+  async calendars(o: { signal?: AbortSignal } = {}): Promise<ApiCalendar[]> {
     const out: ApiCalendar[] = [];
     let pageToken: string | undefined;
     for (let page = 0; page < 5; page++) {
-      const { json } = await this.call("GET", "/users/me/calendarList", { maxResults: "250", ...(pageToken ? { pageToken } : {}) });
+      const { json } = await this.call("GET", "/users/me/calendarList", { maxResults: "250", ...(pageToken ? { pageToken } : {}) }, undefined, o.signal);
       const list = parse(z.object({ items: z.array(calendarSchema).optional(), nextPageToken: z.string().optional() }), json);
       out.push(...(list.items ?? []));
       if (!list.nextPageToken) break;

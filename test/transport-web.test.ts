@@ -15,7 +15,7 @@ import { RuleChanges } from "../src/web/rule-changes.js";
 import { startWeb, type WebOptions, type WebServer } from "../src/web/server.js";
 import { WebOriginPolicy } from "../src/transports/origin.js";
 import { approvedRequest, contextFor, itemStates, openWorld, type World } from "./golden/worlds.js";
-import { FakeApprover, makeApp, testConfig } from "./helpers.js";
+import { FakeApprover, makeApp, noGoogleFetch, testConfig } from "./helpers.js";
 import type { CallContext } from "../src/core.js";
 
 type Reply = { status: number; headers: Record<string, string | string[] | undefined>; body: string };
@@ -313,7 +313,7 @@ describe("the owner sign-in seam", () => {
   });
 
   it("the hosted profile refuses to start the web app without a hosted sign-in adapter", async () => {
-    const app = makeApp({}, undefined, { ports: { profile: HOSTED } });
+    const app = makeApp({}, undefined, { ports: { profile: HOSTED }, googleFetch: noGoogleFetch });
     await expect(startWeb(app, { hosts: ["127.0.0.1"], port: 0, tokenPath })).rejects.toThrow(HostedOnlyError);
     await expect(startWeb(app, { hosts: ["127.0.0.1"], port: 0, tokenPath })).rejects.toThrow("not available in self-hosted Warden");
     // The stub of this build refuses each request: it never gives a session.

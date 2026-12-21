@@ -1,6 +1,7 @@
 import type { AuditLog, ToolChange } from "../../audit.js";
 import { checkScopes, GMAIL_READONLY, grantedScopes, NeedsReconnectError, ScopeError, TokenRefusalError } from "../../google/oauth.js";
-import type { GoogleTokenSource } from "../../ports/google-tokens.js";
+import { NotCurrentError } from "../../ports/auth.js";
+import type { GoogleTokenFailure, GoogleTokenSource } from "../../ports/google-tokens.js";
 import { compareFingerprint, UpstreamError, type Fingerprint, type UpstreamMcp } from "../../upstream/mcp.js";
 import { autoAcceptable, manualChange, toolChangeEntry } from "../../upstream/trust.js";
 import { SourceUnavailableError } from "../types.js";
@@ -9,7 +10,7 @@ import { GMAIL_ALLOWLIST } from "./gmail-mcp.js";
 
 export interface AccountCheckDependencies {
   accounts: EmailAccountStore;
-  tokens: Pick<GoogleTokenSource, "fresh" | "load">;
+  tokens: Pick<GoogleTokenSource, "fresh" | "load"> & Partial<Pick<GoogleTokenSource, "classify">>;
   upstreamFor: (account: EmailAccountRow) => UpstreamMcp;
   labelsCount: (account: EmailAccountRow, token: string) => Promise<number>;
   /** email.google.trusted. A changed Gmail MCP tool is pinned after the reachability check and audited. read at each check. unset is true. */
@@ -23,6 +24,33 @@ export interface AccountCheckDependencies {
    * turns off Calendar and Drive, stays for a token failure (no token, a refused refresh). Default false: as before.
    */
   gmailScopeOnly?: boolean;
+  /**
+   * true (the hosted profile): a failed fresh() sets the shared "needs_reconnect" only for a confirmed credential failure
+   * (tokenFailureOf gives "reconnect"). A token service that is not available now, a grant that changed, or a caller that
+   * lost its authority leave the stored status as it is: the check gives "unavailable" for this call and writes nothing.
+   * Default false: every failure of the token step sets "needs_reconnect", as before.
+   */
+  classifyTokenFailures?: boolean;
+}
+
+const CREDENTIAL_ERRORS = new Set(["NeedsReconnectError", "ScopeError", "TokenRefusalError"]);
+const AUTHORITY_ERRORS = new Set(["NotCurrentError", "AbortError"]);
+/**
+ * The hosted meaning of an error from GoogleTokenSource.fresh(). The port's classify() decides when it exists (an
+ * unknown answer or a throw counts as "temporary"). Without it: the core credential errors, also by name, as the hosted
+ * token source throws its own classes, are "reconnect"; a lost authority is "not_current"; anything else is "temporary".
+ */
+export function tokenFailureOf(tokens: Partial<Pick<GoogleTokenSource, "classify">>, error: unknown): GoogleTokenFailure {
+  if (tokens.classify) {
+    try {
+      const kind = tokens.classify(error);
+      return kind === "reconnect" || kind === "not_current" ? kind : "temporary";
+    } catch { return "temporary"; }
+  }
+  const names = errorChain(error).map((e) => e instanceof Error ? e.name : "");
+  if (errorChain(error).some((e) => e instanceof NeedsReconnectError || e instanceof ScopeError || e instanceof TokenRefusalError)
+    || names.some((n) => CREDENTIAL_ERRORS.has(n))) return "reconnect";
+  return errorChain(error).some((e) => e instanceof NotCurrentError) || names.some((n) => AUTHORITY_ERRORS.has(n)) ? "not_current" : "temporary";
 }
 
 /** The status detail of an account whose token lacks the Gmail read scope (the hosted profile). Calendar and Drive still work. */
@@ -65,8 +93,10 @@ async function runCheck(o: AccountCheckDependencies & { account: EmailAccountRow
   const changed = (): void => { account = o.accounts.get(id)!; expected = signature(account); };
   let tokenPhase = true;
   let gmailScopeMissing = false;
+  // Hosted: the failure of fresh() itself, which the token port classifies. A core check below is a confirmed failure.
+  let freshFailed = false;
   try {
-    const token = await o.tokens.fresh(id);
+    const token = await o.tokens.fresh(id).catch((error: unknown) => { freshFailed = true; throw error; });
     current();
     const saved = o.tokens.load(id);
     if (!saved) throw new NeedsReconnectError("The account has no token.");
@@ -140,6 +170,12 @@ async function runCheck(o: AccountCheckDependencies & { account: EmailAccountRow
       return result("unavailable", GMAIL_SCOPE_MISSING);
     }
     const causes = errorChain(error);
+    if (o.classifyTokenFailures && tokenPhase) {
+      const kind = freshFailed ? tokenFailureOf(o.tokens, error)
+        : causes.some((e) => e instanceof NeedsReconnectError || e instanceof ScopeError || e instanceof TokenRefusalError) ? "reconnect" : "temporary";
+      // Not a confirmed credential failure: this call is unavailable, and the shared status stays (review M10).
+      if (kind !== "reconnect") return result("unavailable", kind === "not_current" ? "The request lost its authority." : "The token service is not available now.");
+    }
     const reconnect = tokenPhase || causes.some((e) => e instanceof NeedsReconnectError || e instanceof ScopeError || e instanceof TokenRefusalError);
     const status = reconnect ? "needs_reconnect" : "unavailable";
     const refused = account.path === "mcp" && causes.some((e) => e instanceof UpstreamError && e.status === 403);

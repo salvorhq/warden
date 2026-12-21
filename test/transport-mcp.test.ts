@@ -14,7 +14,7 @@ import { LOCAL_TENANT, NotCurrentError, type Authenticator, type Principal } fro
 import { capabilitiesOf, HOSTED, HostedOnlyError, profileFromFlag, SELF_HOSTED } from "../src/ports/profile.js";
 import { validateBind } from "../src/transports/listen.js";
 import { McpOriginPolicy, WebOriginPolicy } from "../src/transports/origin.js";
-import { makeApp, testConfig } from "./helpers.js";
+import { makeApp, noGoogleFetch, testConfig } from "./helpers.js";
 
 type Http = Awaited<ReturnType<typeof startHttp>>;
 const open: Http[] = [];
@@ -426,14 +426,14 @@ describe("the hosted flag", () => {
     await expect(hostedAuthenticator.authenticate({ authorization: "Bearer x" })).rejects.toThrow("is not available in self-hosted Warden.");
     expect(() => hostedAuthenticator.assertCurrent({ tenant: "t", agentId: "a", method: "oauth", scopes: [], binding: "b" })).toThrow(HostedOnlyError);
     await expect(hostedOwnerAuth.authenticate({ headers: {}, secure: true })).rejects.toThrow(HostedOnlyError);
-    const app = makeApp({}, undefined, { ports: { profile: HOSTED } });
+    const app = makeApp({}, undefined, { ports: { profile: HOSTED }, googleFetch: noGoogleFetch });
     app.agents.add("codex");
     await expect(startHttp(app, testConfig(), { port: 0 })).rejects.toThrow("Hosted agent sign-in (signed assertion and MCP OAuth) is not available in self-hosted Warden.");
   });
 
   it("with a sign-in adapter from outside, the hosted profile hides the weak approval tool, the form tests and feedback", async () => {
     const tools = async (profile: typeof HOSTED) => {
-      const app = makeApp({}, undefined, { ports: { profile } });
+      const app = makeApp({}, undefined, { ports: { profile }, ...(profile.hosted ? { googleFetch: noGoogleFetch } : {}) });
       const { token } = app.agents.add("codex", { chatApproval: true });
       const http = await start(app, { authenticator: new LocalBearerAuthenticator(app.agents) }, `form_probe_until: "2099-01-01T00:00:00Z"`);
       return listTools(http.ports[0]!, bearer(token), await session(http.ports[0]!, bearer(token)));

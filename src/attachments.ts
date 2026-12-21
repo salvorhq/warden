@@ -89,6 +89,22 @@ export interface HostedEmailLocator { account: string; message: string; part: st
 /** The only keys of a hosted email locator. A hosted AttachmentStore port can refuse a locator with any other key. */
 export const HOSTED_EMAIL_LOCATOR_KEYS: readonly string[] = Object.freeze(["account", "message", "part", "nth"]);
 
+/**
+ * The type column of a hosted email handle (review round 1, M2): a fixed internal value, never the type that Gmail
+ * gives. The fetch takes the type and the size from the current read. The optional parameter "grant" holds the
+ * connection ID (GoogleTokenInfo.generation) that the handle is bound to: an opaque Warden-side ID, not upstream data.
+ */
+export const HOSTED_EMAIL_TYPE = "application/x-warden-email-part";
+export function hostedEmailType(generation: string | null): string {
+  return generation === null ? HOSTED_EMAIL_TYPE : `${HOSTED_EMAIL_TYPE}; grant=${generation}`;
+}
+/** The connection ID of a hosted email handle type: null for none, undefined when the type is not a hosted email type. */
+export function hostedGrantOf(type: string): string | null | undefined {
+  if (type === HOSTED_EMAIL_TYPE) return null;
+  const prefix = `${HOSTED_EMAIL_TYPE}; grant=`;
+  return type.startsWith(prefix) && type.length > prefix.length ? type.slice(prefix.length) : undefined;
+}
+
 /** The AttachmentStore port (TenantPorts.attachments): what the flows and the fetch use. */
 export type AttachmentHandleStore = Pick<AttachmentStore, "mint" | "get" | "ttlMinutes">;
 
@@ -117,7 +133,14 @@ export class AttachmentStore {
   }
 }
 
-export interface FetchedAttachment { name: string; type: string; size: number; data: Buffer }
+export interface FetchedAttachment {
+  name: string; type: string; size: number; data: Buffer;
+  /**
+   * The hosted email fetch: the decision of the current rules on the message snapshot that this fetch read, which the
+   * backend keeps in memory until the attachment is delivered. The service calls it right before delivery. Never stored.
+   */
+  check?: () => boolean;
+}
 /**
  * A source answers with the bytes, `{ tooLarge }` before it reads a file over the cap, null when the file is gone, or
  * `{ denied }` when the rules refuse the message as it is now (the hosted email fetch reads it again).
@@ -152,6 +175,11 @@ export class AttachmentService {
     extract?: ExtractTextFn;
     /** The transcriber of the context. Default: none, so text answers "unavailable". */
     transcriber?: TranscribeFn;
+    /**
+     * The hosted profile (review round 1, M2): a handle row holds no upstream type or size. The answer takes the type
+     * and the size from the current read, and the audit entry holds neither. Default false: as before.
+     */
+    hosted?: boolean;
   }) {}
 
   get limits(): { maxBytes: number; ttlMinutes: number; text: TextLimits; transcribe: TranscribeConfig } {
@@ -184,16 +212,17 @@ export class AttachmentService {
           else if ("denied" in fetched) note = "denied";
           else if ("tooLarge" in fetched) { result = { status: "too_large", size: fetched.tooLarge }; note = "too_large"; }
           else if (fetched.data.length > this.d.maxBytes) { result = { status: "too_large", size: fetched.data.length }; note = "too_large"; }
-          else if (!backend.permitted(ctx.agent.id, row)) note = "denied";
-          // The type is the one that Warden checked when it issued the handle.
+          else if (!this.permitted(backend, ctx.agent.id, row, fetched)) note = "denied";
+          // The type is the one that Warden checked when it issued the handle. Hosted: the one of the current read.
           else {
-            const ok: AttachmentResult = { status: "ok", attachment: { name: fetched.name, type: row.type, size: fetched.data.length }, data: fetched.data };
+            const type = this.d.hosted ? fetched.type : row.type;
+            const ok: AttachmentResult = { status: "ok", attachment: { name: fetched.name, type, size: fetched.data.length }, data: fetched.data };
             if (options.format === "text") {
-              ok.text = await this.text(row.type, fetched.data, ctx.signal);
+              ok.text = await this.text(type, fetched.data, ctx.signal);
               assertAuthorized(ctx);
             }
             // Extraction and transcription take time. Check the rules again before the text leaves Warden.
-            if (options.format === "text" && !backend.permitted(ctx.agent.id, row)) note = "denied";
+            if (options.format === "text" && !this.permitted(backend, ctx.agent.id, row, fetched)) note = "denied";
             else { result = ok; note = "returned"; }
           }
         } catch (error) {
@@ -206,7 +235,15 @@ export class AttachmentService {
     return result;
   }
 
-  /** The entry holds counts and types only. Never a name, a message URI, bytes, text or a transcript. */
+  /** The final decision before delivery: the current rules and account, and the decision on the snapshot of this fetch. */
+  private permitted(backend: AttachmentBackend, agent: string, row: HandleRow, fetched: FetchedAttachment): boolean {
+    return backend.permitted(agent, row) && (fetched.check ? fetched.check() : !this.d.hosted || row.source !== "email");
+  }
+
+  /**
+   * The entry holds counts and types only. Never a name, a message URI, bytes, text or a transcript.
+   * Hosted: no type and no size either, because both come from the upstream (review round 1, M2).
+   */
   private audit(ctx: CallContext, row: HandleRow | undefined, result: AttachmentResult, note: string, format: "text" | undefined): void {
     const text = result.status === "ok" ? result.text : undefined;
     const delivered = result.status === "ok";
@@ -216,10 +253,10 @@ export class AttachmentService {
       ...(row ? { source: row.source } : {}), note,
       items: [{ resource: "warden://attachment", rule: row?.via === "approval" ? "parent message approved" : row ? "parent message allowed by rule" : "no handle",
         decision: delivered ? "allow" : "deny", outcome: note, delivered_count: delivered ? 1 : 0 }],
-      args: { type: row?.type ?? null, size: result.status === "ok" ? result.attachment.size : null,
+      args: { ...(this.d.hosted ? {} : { type: row?.type ?? null, size: result.status === "ok" ? result.attachment.size : null }),
         ...(format === "text" ? { format, text_status: text?.status ?? null, text_chars: text?.chars ?? null } : {}),
         // a transcript, not the text of a document. Never the transcript itself.
-        ...(format === "text" && row && isAudioType(row.type) ? { text_kind: "transcript" } : {}) },
+        ...(format === "text" && row && !this.d.hosted && isAudioType(row.type) ? { text_kind: "transcript" } : {}) },
     }));
   }
 }

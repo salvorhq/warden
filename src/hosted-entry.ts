@@ -27,7 +27,9 @@ export { unavailableMessageSource } from "./messages/unavailable.js";
 export type { MessageSource } from "./messages/types.js";
 
 // S3: Google tokens.
-export type { GoogleTokenInfo, GoogleTokenSource } from "./ports/google-tokens.js";
+export type { GoogleTokenFailure, GoogleTokenInfo, GoogleTokenSource } from "./ports/google-tokens.js";
+// Review round 1 (M5, M10): the form of a connection ID (GoogleTokenInfo.generation).
+export { GOOGLE_GENERATION } from "./ports/google-tokens.js";
 
 // Review B-MAJ-2: the Granola and Notion credentials. The hosted caller passes them as ports.connectors.
 export { notConnectedCredentials, type ConnectorCredentials, type ConnectorCredentialSource, type GranolaCredentialSource, type NotionCredentialSource } from "./ports/connector-credentials.js";
@@ -43,7 +45,7 @@ export type { GmailAdapter } from "./messages/email/adapter.js";
 export type { EmailAccountRow } from "./messages/email/accounts.js";
 
 // Review B2 (CP-2): the AttachmentStore port (ports.attachments) and the keys of a hosted email locator.
-export { AttachmentStore, HOSTED_EMAIL_LOCATOR_KEYS, type AttachmentHandleStore, type HandleInput, type HandleRow, type HostedEmailLocator } from "./attachments.js";
+export { AttachmentStore, HOSTED_EMAIL_LOCATOR_KEYS, HOSTED_EMAIL_TYPE, type AttachmentHandleStore, type HandleInput, type HandleRow, type HostedEmailLocator } from "./attachments.js";
 
 // Review M9 (CP-4): the status detail of an account whose token lacks the Gmail read scope. Calendar and Drive still work.
 export { GMAIL_SCOPE_MISSING } from "./messages/email/check.js";

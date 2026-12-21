@@ -1,10 +1,11 @@
 import type { Config } from "../../config.js";
 import { NeedsReconnectError, ScopeError, TokenRefusalError } from "../../google/oauth.js";
+import type { GoogleTokenFailure } from "../../ports/google-tokens.js";
 import { UpstreamError } from "../../upstream/mcp.js";
 import { SourceUnavailableError } from "../types.js";
 import type { EmailAccountRow, EmailAccountStore } from "./accounts.js";
 import { errorChain } from "./check.js";
-import type { Addr, AttachmentBytes, AttachmentRef, GmailAdapter, MessageBody, MessageMeta } from "./adapter.js";
+import type { Addr, AttachmentBytes, AttachmentRef, GmailAdapter, MessageBody, MessageMeta, MessageSnapshot, SnapshotPart } from "./adapter.js";
 
 export class AccountFailure extends Error {
   constructor(readonly account: string, readonly kind: "needs_reconnect" | "unavailable" | "transient", detail: string) {
@@ -39,6 +40,11 @@ export class EmailSource {
      * is not a Gmail account, also with the status "ok". Absent (self-hosted): the status alone decides, as before.
      */
     gmailScope?: (accountId: string) => boolean;
+    /**
+     * The hosted profile: the meaning of a failed read (tokenFailureOf). Only "reconnect" sets the shared
+     * needs_reconnect (review M10). Absent (self-hosted): the core credential errors set it, as before.
+     */
+    tokenFailure?: (error: unknown) => GoogleTokenFailure;
   }) {}
 
   private usable(a: EmailAccountRow): boolean {
@@ -83,7 +89,9 @@ export class EmailSource {
     catch (error) {
       const current = this.d.accounts.get(account.id);
       const sameAccount = current?.path === account.path && current.address === account.address && current.created_at === account.created_at;
-      if (errorChain(error).some((e) => e instanceof NeedsReconnectError || e instanceof ScopeError || e instanceof TokenRefusalError)) {
+      const credential = this.d.tokenFailure ? this.d.tokenFailure(error) === "reconnect"
+        : errorChain(error).some((e) => e instanceof NeedsReconnectError || e instanceof ScopeError || e instanceof TokenRefusalError);
+      if (credential) {
         if (sameAccount) this.d.accounts.setStatus(account.id, "needs_reconnect", "The token check failed.");
         throw new AccountFailure(account.id, "needs_reconnect", "The token check failed.");
       }
@@ -142,12 +150,21 @@ export class EmailSource {
     return this.guard(account, () => this.d.adapterFor(account).body(messageId));
   }
 
-  /** The current participants of one message, through the Gmail API path (the hosted attachment fetch). */
-  async meta(account: EmailAccountRow, messageId: string): Promise<MessageMeta | null> {
+  /** One current read of a message, through the Gmail API path (the hosted attachment fetch). */
+  async snapshot(account: EmailAccountRow, messageId: string): Promise<MessageSnapshot | null> {
     return this.guard(account, async () => {
       const adapter = (this.d.attachmentAdapterFor ?? this.d.adapterFor)(account);
-      if (!adapter.meta) throw new SourceUnavailableError("This account path cannot read message metadata.");
-      return adapter.meta(messageId);
+      if (!adapter.snapshot) throw new SourceUnavailableError("This account path cannot read a message snapshot.");
+      return adapter.snapshot(messageId);
+    });
+  }
+
+  /** The bytes of one part of a snapshot, through the Gmail API path. */
+  async partBytes(account: EmailAccountRow, messageId: string, part: SnapshotPart, maxBytes: number): Promise<AttachmentBytes | null> {
+    return this.guard(account, async () => {
+      const adapter = (this.d.attachmentAdapterFor ?? this.d.adapterFor)(account);
+      if (!adapter.partBytes) throw new SourceUnavailableError("This account path cannot read attachments.");
+      return adapter.partBytes(messageId, part, maxBytes);
     });
   }
 

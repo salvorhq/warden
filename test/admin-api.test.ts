@@ -14,7 +14,7 @@ import { HOSTED } from "../src/ports/profile.js";
 import { localAdmin } from "../src/runtime/local-admin.js";
 import { RuleInputError } from "../src/web/rule-changes.js";
 import { contextFor, DOB, FITS, itemStates, openWorld, PURPOSE } from "./golden/worlds.js";
-import { FakeApprover, FICTIONAL, makeApp, StubResolver, tempDb, testConfig } from "./helpers.js";
+import { FakeApprover, FICTIONAL, makeApp, noGoogleFetch, StubResolver, tempDb, testConfig } from "./helpers.js";
 
 let dir: string;
 beforeEach(() => { dir = mkdtempSync(join(tmpdir(), "warden-admin-")); });
@@ -350,7 +350,7 @@ describe("the wording profile and the approval link", () => {
       expect(text).toContain("approval page");
       expect(text).toContain("check_request");
     }
-    expect(makeApp({}, undefined, { ports: { profile: HOSTED } }).lifecycle.wording).toBe(hostedWording);
+    expect(makeApp({}, undefined, { ports: { profile: HOSTED }, googleFetch: noGoogleFetch }).lifecycle.wording).toBe(hostedWording);
   });
 
   it("the notifier makes a link to the approval page, and sends no message", async () => {

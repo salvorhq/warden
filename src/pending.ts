@@ -132,8 +132,17 @@ export class PendingStore {
     return req && this.readRequest(req);
   }
 
-  private readRequest(req: StoredRequest): PendingRequest {
-    if (this.now().toISOString() >= req.expires_at) this.expire(req);
+  /**
+   * Read only (the hosted approval display, review round 1, M8): the request as stored. It applies no expiry, changes no
+   * row and writes no audit entry. A caller must check expires_at itself.
+   */
+  peek(id: string): PendingRequest | undefined {
+    const req = statement(this.db, "SELECT * FROM pending_requests WHERE id = ?").get(id) as StoredRequest | undefined;
+    return req && this.readRequest(req, false);
+  }
+
+  private readRequest(req: StoredRequest, applyExpiry = true): PendingRequest {
+    if (applyExpiry && this.now().toISOString() >= req.expires_at) this.expire(req);
     const items = statement(this.db, "SELECT resource, description, reason, state, count FROM pending_items WHERE request_id = ? ORDER BY rowid")
       .all(req.id) as PendingItemRow[];
     const { native_approval, operation, ...stored } = req;

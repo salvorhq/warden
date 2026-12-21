@@ -15,8 +15,10 @@ import { HOSTED } from "../src/ports/profile.js";
 import { localAdmin } from "../src/runtime/local-admin.js";
 import { WebOriginPolicy } from "../src/transports/origin.js";
 import { FakeApprover, makeApp } from "./helpers.js";
-import { fakeGoogle, IDS } from "./helpers/fake-google-fetch.js";
+import { canaries, canary, fakeGoogle, IDS, type Canaries } from "./helpers/fake-google-fetch.js";
 import { ALL_SCOPES, NOW, refuseGlobalFetch, upstream } from "./helpers/hosted-app.js";
+import { GMAIL_READONLY } from "../src/google/oauth.js";
+import { TARGET_WAIT_MS } from "../src/web/pickers.js";
 import { dumpAll, hits } from "./helpers/sqlite-dump.js";
 
 const cleanups: Array<() => void> = [];
@@ -30,13 +32,20 @@ const manifest: AssetManifest = {
 };
 const RANGE = { time_min: "2026-12-15T00:00:00Z", time_max: "2026-12-20T00:00:00Z" };
 
-function web(hosted: boolean) {
-  const google = fakeGoogle();
-  // The page read can fail on purpose: then Google answers 503 to every call.
-  const broken = { on: false };
-  const googleFetch: typeof fetch = async (input, init) => broken.on ? new Response("{}", { status: 503 }) : google.fetch(input, init);
+function web(hosted: boolean, o: { names?: Partial<Canaries> } = {}) {
+  const google = fakeGoogle({ ...canaries(), ...o.names });
+  // The page read can fail on purpose: then Google answers 503 to every call. `hang`: Google never answers, until the
+  // read is stopped; `aborted` counts the reads that were stopped.
+  const broken = { on: false, hang: false, aborted: 0 };
+  const googleFetch: typeof fetch = async (input, init) => {
+    if (broken.hang) {
+      return new Promise<Response>((_resolve, reject) => init?.signal?.addEventListener("abort", () => { broken.aborted++; reject(new DOMException("stopped", "AbortError")); }));
+    }
+    return broken.on ? new Response("{}", { status: 503 }) : google.fetch(input, init);
+  };
   if (hosted) refuseGlobalFetch(); else vi.stubGlobal("fetch", googleFetch);
-  const app = makeApp({}, () => NOW, hosted ? { ports: { profile: HOSTED }, googleFetch } : {});
+  const clock = { at: NOW.getTime() };
+  const app = makeApp({}, () => new Date(clock.at), hosted ? { ports: { profile: HOSTED }, googleFetch } : {});
   app.emailAccounts.add("work", google.c.owner, "api");
   app.emailAccounts.setStatus("work", "ok");
   app.googleTokens.save("work", { access_token: "at-fictional", refresh_token: "rt-fictional", expires_at: Date.now() + 3_600_000 * 24 * 365, scope: ALL_SCOPES });
@@ -46,15 +55,18 @@ function web(hosted: boolean) {
   cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
   const own = localAdmin(app, { settings: new LocalConfigProvider(join(dir, "config.yaml")), webTokenPath: join(dir, "web-token"), now: () => NOW.getTime() });
   cleanups.push(() => own.close());
-  const ownerAuth: OwnerAuth = { authenticate: async () => ({ tenant: LOCAL_TENANT, user: "owner@example.com", csrf: "c".repeat(43) }) };
+  // `session.user`: a test changes the owner session while the page reads from Google.
+  const session = { user: "owner@example.com" };
+  const ownerAuth: OwnerAuth = { authenticate: async () => ({ tenant: LOCAL_TENANT, user: session.user, csrf: "c".repeat(43) }) };
   const handler = createWebFetchHandler(app, { tenant: LOCAL_TENANT, ownerAuth, admin: own.admin, assets: manifest,
     originPolicy: new WebOriginPolicy(new Set([HOST])), now: () => NOW.getTime() });
+  const get = (id: string) => handler(new Request(`https://${HOST}/approvals/${id}`, { headers: { host: HOST } }));
   const page = async (id: string) => {
-    const r = await handler(new Request(`https://${HOST}/approvals/${id}`, { headers: { host: HOST } }));
+    const r = await get(id);
     expect(r.status).toBe(200);
     return r.text();
   };
-  return { app, google, broken, ctx, page };
+  return { app, google, broken, ctx, page, get, session, clock };
 }
 
 describe("hosted approval page: names at render time, nothing stored (review B1)", () => {
@@ -90,6 +102,72 @@ describe("hosted approval page: names at render time, nothing stored (review B1)
     expect(body).not.toContain(w.google.c.calendarName);
     expect(body).toContain(`gcal:calendar:${IDS.calendar}`);
     expect(body).toContain("Approve one time");
+  });
+});
+
+describe("hosted approval page: read only and bounded (review round 1, M8)", () => {
+  const list = (w: ReturnType<typeof web>) => w.app.calendar.listEvents(w.ctx(), { calendar: IDS.calendar, ...RANGE, purpose: "plan the week" });
+  const state = (w: ReturnType<typeof web>, id: string) => ({
+    audit: w.app.audit.head(),
+    request: w.app.db.prepare("SELECT expires_at FROM pending_requests WHERE id = ?").get(id),
+    items: w.app.db.prepare("SELECT state FROM pending_items WHERE request_id = ?").all(id),
+  });
+
+  it("a name with HTML is escaped on the page", async () => {
+    const marker = canary("html");
+    const w = web(true, { names: { calendarName: `<img src=x onerror=alert(1)>${marker}` } });
+    const r = await list(w);
+    const body = await w.page(r.pending!.request_id);
+    expect(body).toContain(`&#60;img src=x onerror=alert(1)&#62;${marker}`);
+    expect(body).not.toContain("<img src=x");
+    expect(hits(dumpAll(w.app.db), { marker })).toEqual([]);
+  });
+
+  it("a page view writes nothing: every table, the audit head, the request expiry and the item states stay", async () => {
+    const w = web(true);
+    const id = (await list(w)).pending!.request_id;
+    const before = { dump: dumpAll(w.app.db), state: state(w, id) };
+    expect((await w.page(id))).toContain(w.google.c.calendarName);
+    expect({ dump: dumpAll(w.app.db), state: state(w, id) }).toEqual(before);
+  });
+
+  it("the display read applies no expiry: an expired request shows no names, makes no Google call and writes nothing", async () => {
+    const w = web(true);
+    const id = (await list(w)).pending!.request_id;
+    w.clock.at = Date.parse((w.app.db.prepare("SELECT expires_at FROM pending_requests WHERE id = ?").get(id) as { expires_at: string }).expires_at) + 1_000;
+    const before = { dump: dumpAll(w.app.db), calls: w.google.calls.length };
+    expect(await w.app.owner.display(id)).toBeNull();
+    expect({ dump: dumpAll(w.app.db), calls: w.google.calls.length }).toEqual(before);
+  });
+
+  it("the display checks the connector access first: without the Calendar scope it makes no Google call", async () => {
+    const w = web(true);
+    const id = (await list(w)).pending!.request_id;
+    w.app.googleTokens.save("work", { access_token: "at-fictional", refresh_token: "rt-fictional", expires_at: Date.now() + 3_600_000 * 24 * 365, scope: GMAIL_READONLY });
+    const calls = w.google.calls.length;
+    expect(await w.app.owner.display(id)).toBeNull();
+    expect(w.google.calls.length).toBe(calls);
+  });
+
+  it("a slow read ends at the deadline: the page shows the IDs only, and the Google read is stopped", async () => {
+    const w = web(true);
+    const id = (await list(w)).pending!.request_id;
+    w.broken.hang = true;
+    const started = Date.now();
+    const body = await w.page(id);
+    expect(Date.now() - started).toBeLessThan(TARGET_WAIT_MS + 1_500);
+    expect(body).not.toContain("<dt>Details</dt>");
+    expect(body).toContain(`gcal:calendar:${IDS.calendar}`);
+    expect(w.broken.aborted).toBe(1);
+  });
+
+  it("a changed owner session during the read gives the no-session answer, without the names", async () => {
+    const w = web(true);
+    const id = (await list(w)).pending!.request_id;
+    w.google.during.hook = (url) => { if (url.pathname.endsWith("/calendarList")) w.session.user = "someone-else@example.com"; };
+    const r = await w.get(id);
+    expect(r.status).not.toBe(200);
+    expect(await r.text()).not.toContain(w.google.c.calendarName);
   });
 });
 

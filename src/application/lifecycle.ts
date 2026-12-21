@@ -565,13 +565,20 @@ export class Lifecycle {
 
   /**
    * The names of one owner request for the approval page, read again from its upstream (OwnerView.display). It writes
-   * nothing. null: the connector adds nothing, or the read failed. Display only: no decision uses it.
+   * nothing: the request read applies no expiry and appends no audit entry (review round 1, M8). null: no such owner
+   * request, a request that expired or has no open item, a connector that adds nothing, a failed read, or `signal`
+   * aborted. Display only: no decision uses it.
    */
-  async ownerDisplay(id: string): Promise<string | null> {
-    const request = this.ownerRequest(id);
+  async ownerDisplay(id: string, signal?: AbortSignal): Promise<string | null> {
+    const request = this.deps.pending.peek(id);
+    if (!request || request.approval_mode !== "owner" || this.now().toISOString() >= request.expires_at) return null;
+    if (!request.items.some((item) => item.state === "pending" || item.state === "approved_once" || item.state === "approved_always")) return null;
     const found = this.resolve(request);
-    if (!found?.connector.owner.display) return null;
-    try { return await found.connector.owner.display(request, found.op); } catch { return null; }
+    if (!found?.connector.owner.display || signal?.aborted) return null;
+    try {
+      const shown = await found.connector.owner.display(request, found.op, signal);
+      return signal?.aborted ? null : shown;
+    } catch { return null; }
   }
 
   /** The owner requests with an approval that the owner can still withdraw: approved, not delivered, and no item waits. */

@@ -171,7 +171,7 @@ describe("createTenantContext with injected ports (hosted plan S2, S3, S7)", () 
 
   it("the hosted profile turns the watch off even when the option asks for it", () => {
     const spies = timerSpy();
-    const app = buildApp(testConfig(), tempDb(), new StubResolver(), undefined, { watch: true, ports: { profile: HOSTED }, googleHome: temp(), notionHome: temp(), granolaHome: temp() });
+    const app = buildApp(testConfig(), tempDb(), new StubResolver(), undefined, { watch: true, ports: { profile: HOSTED }, googleFetch: noGoogleFetch, googleHome: temp(), notionHome: temp(), granolaHome: temp() });
     const stop = app.toolSet.subscribe(() => {});
     const unsubscribe = app.credentials.subscribe(() => {});
     expect(created(spies)).toBe(0);
@@ -309,7 +309,7 @@ describe("createTenantContext and options.messageSource (review item 2)", () => 
     expect(on.enabledSources()).toContain("whatsapp");
     on.close();
     // The hosted profile: the socket does not turn WhatsApp on, and only the program marks it set up, as before.
-    const hosted = buildApp(testConfig(), tempDb(), new StubResolver(), undefined, { ...options, ports: { paths, profile: HOSTED } });
+    const hosted = buildApp(testConfig(), tempDb(), new StubResolver(), undefined, { ...options, ports: { paths, profile: HOSTED }, googleFetch: noGoogleFetch });
     expect(hosted.enabledSources()).not.toContain("whatsapp");
     expect(hosted.whatsappSetUp()).toBe(true);
     rmSync(paths.readerBinary);

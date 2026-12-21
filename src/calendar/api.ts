@@ -64,10 +64,10 @@ export class GoogleCalendarApi implements CalendarApi {
     for (const [k, v] of Object.entries(params)) url.searchParams.set(k, v);
     const stop = read?.signal;
     for (let attempt = 1; ; attempt++) {
-      const token = await (read ? untilAborted(this.o.bearer(read), stop) : this.o.bearer());
+      // The 30 second timeout starts before the token wait, as on main: it covers the token and the response (review round 3, finding 20).
       const res = await (this.o.fetchImpl ?? fetch)(url, {
         method, signal: stop ? AbortSignal.any([stop, AbortSignal.timeout(30_000)]) : AbortSignal.timeout(30_000),
-        headers: { Authorization: `Bearer ${token}`, ...(body ? { "Content-Type": "application/json" } : {}) },
+        headers: { Authorization: `Bearer ${await (read ? untilAborted(this.o.bearer(read), stop) : this.o.bearer())}`, ...(body ? { "Content-Type": "application/json" } : {}) },
         ...(body ? { body: JSON.stringify(body) } : {}),
       }).catch((error: unknown) => { throw new SourceUnavailableError("Google Calendar unreachable", { cause: error }); });
       // A display read makes no token maintenance: no refresh after a 401.

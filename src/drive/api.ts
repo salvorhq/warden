@@ -97,10 +97,10 @@ export class GoogleDriveApi implements DriveApi {
   private async send(call: Call): Promise<Response> {
     const stop = call.read?.signal;
     for (let attempt = 1; ; attempt++) {
-      const token = await (call.read ? untilAborted(this.o.bearer(call.read), stop) : this.o.bearer());
+      // The 60 second timeout starts before the token wait, as on main: it covers the token and the response (review round 3, finding 20).
       const res = await (this.o.fetchImpl ?? fetch)(call.url, {
         method: call.method, signal: stop ? AbortSignal.any([stop, AbortSignal.timeout(60_000)]) : AbortSignal.timeout(60_000),
-        headers: { Authorization: `Bearer ${token}`, ...(call.body ? { "Content-Type": call.body.type } : {}) },
+        headers: { Authorization: `Bearer ${await (call.read ? untilAborted(this.o.bearer(call.read), stop) : this.o.bearer())}`, ...(call.body ? { "Content-Type": call.body.type } : {}) },
         ...(call.body ? { body: new Uint8Array(call.body.data) } : {}),
       }).catch((error: unknown) => { throw new SourceUnavailableError("Google Drive unreachable", { cause: error }); });
       // A display read makes no token maintenance: no refresh after a 401.

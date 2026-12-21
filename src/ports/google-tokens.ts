@@ -53,6 +53,21 @@ export function sameConnection(stored: string | undefined, now: string | null | 
   return now !== undefined && (stored ?? null) === now;
 }
 
+/**
+ * The hosted profile (review round 2, finding 5): a connection ID is required. A request or a handle is issued only
+ * with one, and it delivers only when the stored ID and the current ID are both present and equal. null and
+ * undefined of connectionOf both refuse here.
+ */
+export function hostedConnectionOf(tokens: Pick<GoogleTokenSource, "load">, accountId: string): string | undefined {
+  const now = connectionOf(tokens, accountId);
+  return typeof now === "string" ? now : undefined;
+}
+export function sameHostedConnection(stored: unknown, now: string | undefined): boolean {
+  return typeof stored === "string" && GOOGLE_GENERATION.test(stored) && now !== undefined && stored === now;
+}
+/** The agent's answer when the hosted token port gives no connection ID. It names no upstream value. */
+export const NO_CONNECTION_ID_MESSAGE = "Warden cannot bind this request to the current Google connection. Ask the owner to connect the Google account again.";
+
 export type GoogleTokenFailure = "reconnect" | "temporary" | "not_current";
 
 export interface GoogleTokenSource {
@@ -76,4 +91,11 @@ export interface GoogleTokenSource {
    * Self-hosted Warden does not read it.
    */
   classify?(error: unknown): GoogleTokenFailure;
+  /**
+   * Optional, hosted approval page only (review round 2, finding 8): an access token for a display read, with no
+   * maintenance. It must not refresh, mark, narrow or write anything (no account status, no scope, no token row),
+   * and it must stop when `signal` aborts. It throws when no usable token exists now. Absent: the hosted page reads no
+   * names and shows the IDs only.
+   */
+  peek?(accountId: string, options?: { signal?: AbortSignal }): Promise<string>;
 }

@@ -1,6 +1,6 @@
 import { statement } from "./store/sqlite/statements.js";
 import type { SqlDatabase } from "./ports/sql.js";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import type { AuditLog } from "./audit.js";
 import { assertAuthorized, type CallContext } from "./core.js";
 import { TEXT_DEFAULTS, TRANSCRIBE_DEFAULTS, UNAVAILABLE_ATTACHMENT_TEXT, type ExtractTextFn, type TextLimits, type TextResult,
@@ -91,18 +91,47 @@ export const HOSTED_EMAIL_LOCATOR_KEYS: readonly string[] = Object.freeze(["acco
 
 /**
  * The type column of a hosted email handle (review round 1, M2): a fixed internal value, never the type that Gmail
- * gives. The fetch takes the type and the size from the current read. The optional parameter "grant" holds the
- * connection ID (GoogleTokenInfo.generation) that the handle is bound to: an opaque Warden-side ID, not upstream data.
+ * gives. The fetch takes the type and the size from the current read. Its parameters hold the evidence of the handle,
+ * in this order (review round 2, findings 4, 5 and 7):
+ * - grant: the connection ID (GoogleTokenInfo.generation) that the handle is bound to. Required.
+ * - proof: "<salt>.<sha256 hex>", a one-way digest of the message identity at the issue (the participant set and the
+ *   structure of the complete file part list, see emailProof), with a random salt of this handle. Required.
+ * - fit: the purpose score of a rule handle, so the fetch decides the purpose again with the threshold of its own
+ *   context. Required for a rule handle, absent for an approval handle.
+ * No parameter holds an upstream value: the grant and the fit are Warden values, and the proof is a salted hash.
  */
 export const HOSTED_EMAIL_TYPE = "application/x-warden-email-part";
-export function hostedEmailType(generation: string | null): string {
-  return generation === null ? HOSTED_EMAIL_TYPE : `${HOSTED_EMAIL_TYPE}; grant=${generation}`;
+export interface HostedEmailEvidence { grant: string; proof: string; fit?: number }
+const GRANT_VALUE = /^[A-Za-z0-9._:-]{1,64}$/;
+const PROOF_VALUE = /^[A-Za-z0-9_-]{22}\.[0-9a-f]{64}$/;
+const FIT_VALUE = /^[0-9.e-]{1,32}$/;
+export function hostedEmailType(e: HostedEmailEvidence): string {
+  return `${HOSTED_EMAIL_TYPE}; grant=${e.grant}; proof=${e.proof}${e.fit === undefined ? "" : `; fit=${String(e.fit)}`}`;
 }
-/** The connection ID of a hosted email handle type: null for none, undefined when the type is not a hosted email type. */
-export function hostedGrantOf(type: string): string | null | undefined {
-  if (type === HOSTED_EMAIL_TYPE) return null;
-  const prefix = `${HOSTED_EMAIL_TYPE}; grant=`;
-  return type.startsWith(prefix) && type.length > prefix.length ? type.slice(prefix.length) : undefined;
+/** The evidence of a hosted email handle type, or undefined when the type is not one in the exact form above. */
+export function hostedEvidenceOf(type: string): HostedEmailEvidence | undefined {
+  const [kind, grant, proof, fit, ...rest] = type.split("; ");
+  if (kind !== HOSTED_EMAIL_TYPE || rest.length || !grant?.startsWith("grant=") || !proof?.startsWith("proof=")) return undefined;
+  const g = grant.slice(6); const p = proof.slice(6);
+  if (!GRANT_VALUE.test(g) || !PROOF_VALUE.test(p)) return undefined;
+  if (fit === undefined) return { grant: g, proof: p };
+  const f = fit.startsWith("fit=") ? fit.slice(4) : "";
+  const n = Number(f);
+  if (!FIT_VALUE.test(f) || !Number.isFinite(n) || n < 0 || n > 1 || String(n) !== f) return undefined;
+  return { grant: g, proof: p, fit: n };
+}
+/** A new random salt for the proof of one hosted handle: 16 bytes, base64url (22 characters). */
+export const proofSalt = (): string => randomBytes(16).toString("base64url");
+/**
+ * The proof of a hosted email handle: "<salt>.<sha256 hex>" of the message ID, the sorted set of participant addresses,
+ * the key and the size of each file part of the complete part list in order, and the index of the handle's part in
+ * that list. No name, no type. The same message read again gives the same proof; a changed participant, part list,
+ * part size or position gives another one.
+ */
+export function emailProof(salt: string, evidence: { message: string; participants: string[]; parts: Array<{ part: string | null; size: number | null }>; index: number }): string {
+  const canonical = JSON.stringify({ v: 1, message: evidence.message, participants: [...new Set(evidence.participants)].sort(),
+    parts: evidence.parts.map((p) => [p.part, p.size]), index: evidence.index });
+  return `${salt}.${createHash("sha256").update(salt).update("\n").update(canonical).digest("hex")}`;
 }
 
 /** The AttachmentStore port (TenantPorts.attachments): what the flows and the fetch use. */
@@ -145,7 +174,7 @@ export interface FetchedAttachment {
  * A source answers with the bytes, `{ tooLarge }` before it reads a file over the cap, null when the file is gone, or
  * `{ denied }` when the rules refuse the message as it is now (the hosted email fetch reads it again).
  */
-export type BackendFetch = FetchedAttachment | { tooLarge: number } | { denied: true } | null;
+export type BackendFetch = FetchedAttachment | { tooLarge: number; check?: () => boolean } | { denied: true } | null;
 export interface AttachmentBackend {
   /** Current rules and account identity. A deny, a changed account or a hidden chat gives false. */
   permitted(agent: string, row: HandleRow): boolean;
@@ -208,11 +237,18 @@ export class AttachmentService {
           const fetched = await backend.fetch(row, this.d.maxBytes);
           assertAuthorized(ctx);
           // The rules can change during the download. Check again before the bytes leave Warden.
+          // Hosted (review round 2, finding 19): a too_large answer names an upstream size, so it comes only after the
+          // same final check as the bytes: the handle, its agent and its expiry, the account and the rules.
           if (!fetched) note = "source_failed";
           else if ("denied" in fetched) note = "denied";
-          else if ("tooLarge" in fetched) { result = { status: "too_large", size: fetched.tooLarge }; note = "too_large"; }
-          else if (fetched.data.length > this.d.maxBytes) { result = { status: "too_large", size: fetched.data.length }; note = "too_large"; }
+          else if ("tooLarge" in fetched || fetched.data.length > this.d.maxBytes) {
+            const size = "tooLarge" in fetched ? fetched.tooLarge : fetched.data.length;
+            const refused = this.d.hosted ? this.refusal(backend, ctx, row, fetched.check) : null;
+            if (refused) note = refused;
+            else { result = { status: "too_large", size }; note = "too_large"; }
+          }
           else if (!this.permitted(backend, ctx.agent.id, row, fetched)) note = "denied";
+          else if (this.d.hosted && !this.live(ctx, row)) note = "expired";
           // The type is the one that Warden checked when it issued the handle. Hosted: the one of the current read.
           else {
             const type = this.d.hosted ? fetched.type : row.type;
@@ -222,7 +258,9 @@ export class AttachmentService {
               assertAuthorized(ctx);
             }
             // Extraction and transcription take time. Check the rules again before the text leaves Warden.
-            if (options.format === "text" && !this.permitted(backend, ctx.agent.id, row, fetched)) note = "denied";
+            const refused = options.format !== "text" ? null : this.d.hosted ? this.refusal(backend, ctx, row, fetched.check)
+              : this.permitted(backend, ctx.agent.id, row, fetched) ? null : "denied";
+            if (refused) note = refused;
             else { result = ok; note = "returned"; }
           }
         } catch (error) {
@@ -236,13 +274,25 @@ export class AttachmentService {
   }
 
   /** The final decision before delivery: the current rules and account, and the decision on the snapshot of this fetch. */
-  private permitted(backend: AttachmentBackend, agent: string, row: HandleRow, fetched: FetchedAttachment): boolean {
+  private permitted(backend: AttachmentBackend, agent: string, row: HandleRow, fetched: { check?: () => boolean }): boolean {
     return backend.permitted(agent, row) && (fetched.check ? fetched.check() : !this.d.hosted || row.source !== "email");
+  }
+  /** Hosted: the handle still exists for this agent and has not expired, and the call still has its authority. */
+  private live(ctx: CallContext, row: HandleRow): boolean {
+    if (ctx.signal?.aborted || ctx.isAuthorized?.() === false) return false;
+    const now = this.d.store.get(row.id, ctx.agent.id);
+    return !!now && now.agent === row.agent && now.expiresAt === row.expiresAt && this.d.now().toISOString() < row.expiresAt;
+  }
+  /** Hosted: the final check right before a result that discloses upstream information. null: it passes. */
+  private refusal(backend: AttachmentBackend, ctx: CallContext, row: HandleRow, check: (() => boolean) | undefined): "denied" | "expired" | null {
+    if (!this.permitted(backend, ctx.agent.id, row, { check })) return "denied";
+    return this.live(ctx, row) ? null : "expired";
   }
 
   /**
    * The entry holds counts and types only. Never a name, a message URI, bytes, text or a transcript.
-   * Hosted: no type and no size either, because both come from the upstream (review round 1, M2).
+   * Hosted: no type, no size and no character count either, because they come from the upstream (review round 1, M2,
+   * round 2, finding 17).
    */
   private audit(ctx: CallContext, row: HandleRow | undefined, result: AttachmentResult, note: string, format: "text" | undefined): void {
     const text = result.status === "ok" ? result.text : undefined;
@@ -254,7 +304,8 @@ export class AttachmentService {
       items: [{ resource: "warden://attachment", rule: row?.via === "approval" ? "parent message approved" : row ? "parent message allowed by rule" : "no handle",
         decision: delivered ? "allow" : "deny", outcome: note, delivered_count: delivered ? 1 : 0 }],
       args: { ...(this.d.hosted ? {} : { type: row?.type ?? null, size: result.status === "ok" ? result.attachment.size : null }),
-        ...(format === "text" ? { format, text_status: text?.status ?? null, text_chars: text?.chars ?? null } : {}),
+        // Hosted (review round 2, finding 17): no measurement of the upstream content, so no character count.
+        ...(format === "text" ? { format, text_status: text?.status ?? null, ...(this.d.hosted ? {} : { text_chars: text?.chars ?? null }) } : {}),
         // a transcript, not the text of a document. Never the transcript itself.
         ...(format === "text" && row && !this.d.hosted && isAudioType(row.type) ? { text_kind: "transcript" } : {}) },
     }));

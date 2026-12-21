@@ -9,10 +9,10 @@ import type { Config } from "../config.js";
 import { WRITE_DONE_MESSAGE, WRITE_UNKNOWN_NOTE, WRITE_UNRECORDED_MESSAGE, writeUnknownMessage, type WriteExecution } from "../executions.js";
 import { canonicalJson } from "../audit.js";
 import { NeedsReconnectError } from "../google/oauth.js";
-import { connectionOf, sameConnection, type GoogleTokenSource } from "../ports/google-tokens.js";
+import { hostedConnectionOf, NO_CONNECTION_ID_MESSAGE, sameHostedConnection, type GoogleTokenSource } from "../ports/google-tokens.js";
 import type { EmailAccountRow, EmailAccountStore } from "../messages/email/accounts.js";
 import { ACCOUNT_ID, normalizeAddress } from "../messages/email/uri.js";
-import { CALENDAR_REQUEST_ITEM, isCalendarOperation, SourceUnavailableError, type CalendarCall, type CalendarOperation,
+import { CALENDAR_REQUEST_ITEM, HOSTED_OPERATION_FORMAT, isCalendarOperation, SourceUnavailableError, type CalendarCall, type CalendarOperation,
   type CalendarOperationName, type NewEvent, type StoredOperation } from "../messages/types.js";
 import type { PendingRequest } from "../pending.js";
 import type { ItemAnswer, PendingInfo, ResourceDecision, Status } from "../types.js";
@@ -50,7 +50,7 @@ export interface CreateEventInput {
 
 interface Dependencies {
   accounts: EmailAccountStore;
-  tokens: Pick<GoogleTokenSource, "load">;
+  tokens: Pick<GoogleTokenSource, "load" | "peek">;
   apiFor: (account: EmailAccountRow) => CalendarApi;
   policy: CalendarPolicy; config: Config;
   now?: () => Date;
@@ -172,7 +172,10 @@ export class CalendarFlow {
         { name: "gcal_create_event", handler: (ctx, input: CreateEventInput) => this.createEvent(ctx, input) },
       ],
       available: () => this.available(),
-      payload: { version: 2, check: (_op, items) => assertWholeRequestItem(items, CALENDAR_REQUEST_ITEM), adopt: (stored) => isStored(stored) ? stored : null, read: (version, payload) => version === 2 && isStored(payload) ? payload : null },
+      // Hosted (review round 2, finding 18): only a request in the hosted format. An older row is unreadable here, so its
+      // summary is never shown, returned or copied.
+      payload: { version: 2, check: (_op, items) => assertWholeRequestItem(items, CALENDAR_REQUEST_ITEM), adopt: (stored) => this.readable(stored) ? stored : null,
+        read: (version, payload) => version === 2 && this.readable(payload) ? payload : null },
       // check_request has an `items` key. This connector returns its data in its own fields, so the key is empty.
       resume: async (ctx, requestId, answer) => ({ ...(await this.resume(ctx, requestId, answer)), items: [] }),
       owner: {
@@ -192,6 +195,11 @@ export class CalendarFlow {
     let frame: Frame | undefined;
     const of = (call: Call): Frame => frame ??= { call, ctx: call.ctx, entry: call.entry };
     return this.deps.lifecycle.run(ctx, this.connector, opening, { work: (call) => work(of(call)), failure: (call, error) => this.failed(of(call), error), unavailable: EMPTY });
+  }
+
+  /** A stored Calendar operation. Hosted: also in the hosted format. */
+  private readable(value: unknown): value is CalendarOperation {
+    return isStored(value) && (!this.deps.hosted || value.format === HOSTED_OPERATION_FORMAT);
   }
 
   /** True when at least one Google account has a token with calendar scopes. */
@@ -330,9 +338,11 @@ export class CalendarFlow {
     if (op.call.kind === "calendars" || op.calendar === null) return null;
     const row = this.deps.accounts.get(op.account.id);
     // The bound account, its connection and a current read access, before any Google call (review round 1, M8).
+    // The token comes from peek(), with no maintenance write. A port without it gives no names (round 2, finding 8).
     const access = this.access().find((a) => a.account.id === op.account.id);
-    if (!row || !this.bound(row, op) || !access?.read) return null;
-    const calendar = (await this.deps.apiFor(row).calendars(signal ? { signal } : {})).find((c) => c.id === op.calendar);
+    const hosted = !!this.deps.hosted;
+    if (!row || !this.bound(row, op) || !access?.read || hosted && !this.deps.tokens.peek) return null;
+    const calendar = (await this.deps.apiFor(row).calendars(hosted ? { signal, readOnly: true } : signal ? { signal } : undefined)).find((c) => c.id === op.calendar);
     return calendar ? this.summaryOf(op.call, calendar, row.address, true) : null;
   }
 
@@ -459,11 +469,13 @@ export class CalendarFlow {
     // Hosted: no calendar name and no account address in the stored call. The account ID, its created_at and the
     // connection ID of the token port (when it gives one) bind it.
     const op: CalendarOperation = { version: 2, source: "gcal", calendarName: null, ...base, purposeFit: null,
-      ...(this.deps.hosted ? { calendarName: null } : {}),
+      ...(this.deps.hosted ? { calendarName: null, format: HOSTED_OPERATION_FORMAT } : {}),
       account: { id: base.account.id, address: this.deps.hosted ? "" : base.account.address, created_at: base.account.created_at, ...this.connectionField(base.account.id) } };
     frame.op = op; frame.entry.args = op.publicArgs;
     frame.entry.question = op.call.kind === "events" ? op.call.query : null;
     const agent = frame.ctx.agent.id;
+    // Hosted (review round 2, finding 5): no request and no read without the connection ID of the account.
+    if (this.deps.hosted && op.account.generation === undefined) return this.finish(frame, "no_connection_id", NO_CONNECTION_ID_MESSAGE);
     // A current deny ends the call before Jev sees anything. a deny on a named calendar gives the same answer as an unknown calendar.
     if (this.deps.policy.calendar({ agent, operation: op.op, calendar: op.calendar, purposeFit: 1 }).kind === "deny") {
       return this.finish(frame, "denied", op.calendar === null ? null : CALENDAR_UNAVAILABLE);
@@ -498,11 +510,11 @@ export class CalendarFlow {
    */
   private bound(row: EmailAccountRow, op: CalendarOperation): boolean {
     if (row.created_at !== op.account.created_at) return false;
-    return this.deps.hosted ? sameConnection(op.account.generation, connectionOf(this.deps.tokens, row.id)) : row.address === op.account.address;
+    return this.deps.hosted ? sameHostedConnection(op.account.generation, hostedConnectionOf(this.deps.tokens, row.id)) : row.address === op.account.address;
   }
   private connectionField(account: string): { generation?: string } {
-    const generation = this.deps.hosted ? connectionOf(this.deps.tokens, account) : null;
-    return typeof generation === "string" ? { generation } : {};
+    const generation = this.deps.hosted ? hostedConnectionOf(this.deps.tokens, account) : undefined;
+    return generation !== undefined ? { generation } : {};
   }
 
   /**

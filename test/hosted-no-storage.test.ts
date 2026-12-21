@@ -12,8 +12,8 @@
  * Drive file call, and a Gmail search with an attachment that the owner approves and the agent fetches.
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { AttachmentStore, createTenantContext, HOSTED_EMAIL_LOCATOR_KEYS, HOSTED_EMAIL_TYPE, UNAVAILABLE_ATTACHMENT_TEXT, type AttachmentHandleStore, type AttachmentText,
-  type HandleInput } from "../src/hosted-entry.js";
+import { AttachmentStore, createTenantContext, HOSTED_EMAIL_LOCATOR_KEYS, HOSTED_OPERATION_FORMAT, hostedCalendarApi, hostedDriveApi, hostedGmailAdapter,
+  NO_CONNECTION_ID_MESSAGE, UNAVAILABLE_ATTACHMENT_TEXT, type AttachmentHandleStore, type AttachmentText, type HandleInput } from "../src/hosted-entry.js";
 import { GMAIL_READONLY } from "../src/google/oauth.js";
 import { HOSTED_PARTICIPANT } from "../src/messages/email/flow.js";
 import { CALENDAR_REQUEST_ITEM } from "../src/messages/types.js";
@@ -180,6 +180,9 @@ describe("hosted: a Drive request stores no upstream name (review B1)", () => {
   });
 });
 
+/** The type column of a hosted email handle: fixed, with the grant, the salted proof and (rule handles) the fit (review round 2). */
+const handleType = (fit?: string) => new RegExp(`^application/x-warden-email-part; grant=g1; proof=[A-Za-z0-9_-]{22}\\.[0-9a-f]{64}${fit === undefined ? "" : `; fit=${fit.replace(".", "\\.")}`}$`);
+
 type Delivered = { status: string; chats: Array<{ chat: string; messages: Array<{ attachments?: Array<{ id?: string; name: string; type: string; size: number | null }> }> }> };
 const handlesOf = (a: Delivered) => a.chats.flatMap((c) => c.messages.flatMap((m) => (m.attachments ?? []).map((x) => x.id).filter((id): id is string => !!id)));
 const attachmentCalls = (h: { google: FakeGoogle }, from: number) => h.google.calls.slice(from).filter((u) => u.includes("/attachments/"));
@@ -203,7 +206,7 @@ describe("hosted: a Gmail attachment handle stores identifiers only (review B2, 
     const h = await delivered();
     const rows = h.db.prepare("SELECT * FROM attachment_handles").all();
     expect(rows).toEqual([{ id: h.handle, agent: h.ctx().agent.id, request_id: h.requestId, source: "email", operation: "search", via: "approval",
-      type: HOSTED_EMAIL_TYPE, size: null, locator: JSON.stringify({ account: "work", message: IDS.message, part: IDS.part, nth: 0 }),
+      type: expect.stringMatching(handleType()), size: null, locator: JSON.stringify({ account: "work", message: IDS.message, part: IDS.part, nth: 0 }),
       created_at: NOW.toISOString(), expires_at: new Date(NOW.getTime() + h.app.attachments.limits.ttlMinutes * 60_000).toISOString() }]);
     expect(Object.keys(JSON.parse((rows[0] as { locator: string }).locator))).toEqual([...HOSTED_EMAIL_LOCATOR_KEYS]);
 
@@ -217,8 +220,10 @@ describe("hosted: a Gmail attachment handle stores identifiers only (review B2, 
     const after = h.google.calls.slice(h.mark).map((u) => new URL(u));
     expect(after.map((u) => [u.pathname, u.searchParams.get("format")])).toEqual([
       [`/gmail/v1/users/me/messages/${IDS.message}`, "full"], [`/gmail/v1/users/me/messages/${IDS.message}/attachments/${IDS.attachment}`, null]]);
-    // The audit entry of the fetch holds no upstream type or size.
-    expect(h.app.audit.tail(1)[0]!.entry).toMatchObject({ tool: "get_attachment", note: "returned", args: {} });
+    // The audit entry of the fetch holds no upstream type or size: exactly no argument (review round 2, section 3).
+    const entry = h.app.audit.tail(1)[0]!.entry;
+    expect(entry).toMatchObject({ tool: "get_attachment", note: "returned" });
+    expect(entry.args).toEqual({});
     expect(h.global).not.toHaveBeenCalled();
   });
 
@@ -334,6 +339,13 @@ describe("hosted: the attachment fetch judges one current message snapshot (revi
     expect(h.app.audit.tail(1)[0]!.entry).toMatchObject({ tool: "get_attachment", note: "denied" });
   });
 
+  it("a deny on the current, unchanged sender after the delivery gives not_available", async () => {
+    const h = await delivered();
+    h.app.rules.setOwnerRule("*", `email://addr/${h.google.c.peer}`, "deny");
+    expect(await h.app.attachments.get(h.ctx(), h.handle)).toEqual({ status: "not_available" });
+    expect(attachmentCalls(h, h.mark)).toEqual([]);
+  });
+
   it("a deny on a current To or Cc participant after the delivery gives not_available", async () => {
     for (const who of ["toPeer", "ccPeer"] as const) {
       const h = await delivered();
@@ -342,7 +354,7 @@ describe("hosted: the attachment fetch judges one current message snapshot (revi
     }
   });
 
-  it("an account that was removed and connected again (a new created_at, no connection ID) gives not_available", async () => {
+  it("an account that was removed and connected again (a new created_at, the same connection ID) gives not_available", async () => {
     const h = await delivered();
     h.app.emailAccounts.remove("work");
     h.app.db.prepare("INSERT INTO email_accounts (id, address, path, created_at) VALUES ('work', ?, 'api', ?)").run(h.google.c.owner, new Date(NOW.getTime() + 60_000).toISOString());
@@ -372,7 +384,7 @@ describe("hosted: the attachment fetch judges one current message snapshot (revi
       return { ...ctxHosted, answer: await ctxHosted.app.lifecycle.resume(ctxHosted.ctx(), id) as Delivered };
     })();
     expect(minted).toHaveLength(1);
-    expect(minted[0]).toMatchObject({ type: HOSTED_EMAIL_TYPE, size: null });
+    expect(minted[0]).toMatchObject({ type: expect.stringMatching(handleType()), size: null });
     expect((await h.app.attachments.get(h.ctx(), handlesOf(h.answer)[0]!)).status).toBe("ok");
   });
 });
@@ -391,7 +403,7 @@ describe("hosted: a rule handle keeps its purpose decision outside the locator (
 
   it("a rule delivery issues a rule handle, and its fetch succeeds", async () => {
     const h = await byRule();
-    expect(h.db.prepare("SELECT via, request_id, type, size FROM attachment_handles").get()).toEqual({ via: "rule", request_id: null, type: HOSTED_EMAIL_TYPE, size: null });
+    expect(h.db.prepare("SELECT via, request_id, type, size FROM attachment_handles").get()).toEqual({ via: "rule", request_id: null, type: expect.stringMatching(handleType("0.9")), size: null });
     const fetched = await h.app.attachments.get(h.ctx(), h.handle);
     expect(fetched.status).toBe("ok");
     expect(h.store()).toEqual([]);
@@ -419,7 +431,7 @@ describe("hosted: a rule handle keeps its purpose decision outside the locator (
 describe("hosted: requests and handles bind the connection ID (review round 1, M5)", () => {
   it("Gmail: a reconnect that keeps the account ID and created_at but changes the generation stops the handle", async () => {
     const h = await delivered({ generation: "g1" });
-    expect(h.db.prepare("SELECT type FROM attachment_handles").get()).toEqual({ type: `${HOSTED_EMAIL_TYPE}; grant=g1` });
+    expect(h.db.prepare("SELECT type FROM attachment_handles").get()).toEqual({ type: expect.stringMatching(handleType()) });
     const op = JSON.parse((h.db.prepare("SELECT operation FROM pending_requests").get() as { operation: string }).operation).payload;
     expect(op.accountIdentities).toEqual({ work: { address: "", created_at: NOW.toISOString(), generation: "g1" } });
     const before = h.app.emailAccounts.get("work")!;
@@ -567,9 +579,43 @@ describe("hosted: one Google transport (review M11)", () => {
     const app = makeApp({}, () => NOW, { ports: { profile: HOSTED, secrets }, googleFetch });
     app.googleTokens.save("work", { access_token: "at-fictional-old", refresh_token: "rt-fictional", expires_at: 0, scope: ALL });
     await expect(app.googleTokens.fresh("work")).rejects.toThrow();
-    // The refresh (and the revocation after the refusal) went to Google through the one transport.
+    // The refresh went to Google through the one transport.
     expect(seen.length).toBeGreaterThan(0);
     expect(seen.every((u) => new URL(u).hostname.endsWith("google.com") || new URL(u).hostname.endsWith("googleapis.com"))).toBe(true);
+    expect(global).not.toHaveBeenCalled();
+  });
+
+  it("buildApp, hosted: a refreshed token without the needed scope is revoked through googleFetch too (review round 2, section 3)", async () => {
+    const global = refuseGlobalFetch();
+    const seen: string[] = [];
+    const googleFetch: typeof fetch = async (input) => {
+      const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
+      seen.push(`${url.origin}${url.pathname}`);
+      // The refresh answers with a token that lacks the Gmail scope, so refreshAccess enters refuseToken and revokes it.
+      if (url.pathname === "/token") return new Response(JSON.stringify({ access_token: "at-fictional-narrow", expires_in: 3600, scope: "openid" }), { status: 200, headers: { "content-type": "application/json" } });
+      return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
+    };
+    const secrets = { get: async (name: string) => name === "GOOGLE_CLIENT_ID" ? "cid-fictional" : "cs-fictional" };
+    const app = makeApp({}, () => NOW, { ports: { profile: HOSTED, secrets }, googleFetch });
+    app.googleTokens.save("work", { access_token: "at-fictional-old", refresh_token: "rt-fictional", expires_at: 0, scope: ALL });
+    await expect(app.googleTokens.fresh("work")).rejects.toThrow();
+    expect(seen).toEqual(["https://oauth2.googleapis.com/token", "https://oauth2.googleapis.com/revoke"]);
+    expect(global).not.toHaveBeenCalled();
+  });
+
+  it("the hosted entry exports no Google API class, and each hosted factory refuses to build without a transport (review round 2, finding 9)", async () => {
+    const entry = await import("../src/hosted-entry.js") as Record<string, unknown>;
+    for (const name of ["GoogleCalendarApi", "GoogleDriveApi", "GmailApiAdapter"]) expect(entry[name], name).toBeUndefined();
+    const base = { base: "https://www.googleapis.com/x", upload: "https://www.googleapis.com/upload", account: "work", bearer: async () => "at-fictional", refresh: async () => {} };
+    expect(() => hostedCalendarApi(base as never)).toThrow("hostedCalendarApi needs fetchImpl");
+    expect(() => hostedDriveApi(base as never)).toThrow("hostedDriveApi needs fetchImpl");
+    expect(() => hostedGmailAdapter(base as never)).toThrow("hostedGmailAdapter needs fetchImpl");
+    expect(() => hostedDriveApi({ ...base, fetchImpl: "fetch" } as never)).toThrow("needs fetchImpl");
+    // Guard: with the transport, the factory builds a class that uses it, never the global fetch.
+    const global = refuseGlobalFetch();
+    const google = fakeGoogle();
+    const api = hostedCalendarApi({ ...base, base: "https://www.googleapis.com/calendar/v3", fetchImpl: google.fetch });
+    expect((await api.calendars()).map((c) => c.id)).toEqual([IDS.calendar]);
     expect(global).not.toHaveBeenCalled();
   });
 

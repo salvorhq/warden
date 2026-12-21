@@ -45,7 +45,8 @@ const json = (value: unknown, status = 200) => new Response(JSON.stringify(value
 const b64url = (text: string) => Buffer.from(text, "utf8").toString("base64url");
 
 /** One attachment part of the fake message. */
-export interface FakePart { partId: string; filename: string; attachmentId: string; text: string; size?: number }
+/** `size`: the size field of the part. Absent: the text length. null: no size field. */
+export interface FakePart { partId: string; filename: string; attachmentId: string; text: string; size?: number | null }
 export interface FakeMail {
   from: string; to: string[]; cc: string[];
   /** The attachment parts as Google gives them now. A test can change or remove them between delivery and fetch. */
@@ -66,6 +67,8 @@ export interface FakeGoogle {
   mail: FakeMail;
   /** Runs before each answer, with the URL: a test changes a rule or the account during a provider read. */
   during: { hook?: (url: URL) => void | Promise<void> };
+  /** Drive: the files and folders by ID, as Google gives them now. A test can move or change one during a read. */
+  files: Record<string, Record<string, unknown>>;
 }
 
 /** Options of the fake. `duplicate`: two attachments with the same file name in two parts (review round 1, section 5). */
@@ -90,7 +93,8 @@ export function fakeGoogle(c: Canaries = canaries(), o: { duplicate?: boolean } 
       mimeType: "multipart/mixed", headers: headers(),
       parts: [
         { partId: "0", mimeType: "text/plain", body: { data: b64url(c.mailText), size: c.mailText.length } },
-        ...mail.parts.map((p) => ({ partId: p.partId, mimeType: "application/pdf", filename: p.filename, body: { attachmentId: p.attachmentId, size: p.size ?? p.text.length } })),
+        ...mail.parts.map((p) => ({ partId: p.partId, mimeType: "application/pdf", filename: p.filename,
+          body: { attachmentId: p.attachmentId, ...(p.size === null ? {} : { size: p.size ?? p.text.length }) } })),
       ],
     },
   });
@@ -101,8 +105,8 @@ export function fakeGoogle(c: Canaries = canaries(), o: { duplicate?: boolean } 
     organizer: { email: c.owner, displayName: c.organizerName },
     attendees: [{ email: c.attendeeEmail, displayName: c.attendeeName, responseStatus: "accepted" }, { email: c.owner, organizer: true }],
   };
-  const files: Record<string, unknown> = {
-    [IDS.file]: { id: IDS.file, name: c.fileName, mimeType: "text/plain", size: String(c.fileText.length), parents: [IDS.folder],
+  const files: Record<string, Record<string, unknown>> = {
+    [IDS.file]: { id: IDS.file, name: c.fileName, mimeType: "text/plain", size: String(c.fileText.length), parents: [IDS.folder], version: "7",
       owners: [{ displayName: c.fileOwnerName, emailAddress: c.fileOwnerEmail, me: false }] },
     [IDS.folder]: { id: IDS.folder, name: c.folderName, mimeType: "application/vnd.google-apps.folder", parents: [IDS.upper], owners: [{ me: true }] },
     [IDS.upper]: { id: IDS.upper, name: c.upperName, mimeType: "application/vnd.google-apps.folder", parents: [IDS.root], owners: [{ me: true }] },
@@ -142,5 +146,5 @@ export function fakeGoogle(c: Canaries = canaries(), o: { duplicate?: boolean } 
     if (!auth.startsWith("Bearer at-fictional")) return json({ error: { code: 401 } }, 401);
     return route(url);
   };
-  return { fetch: fetchImpl, calls, c, mail, during };
+  return { fetch: fetchImpl, calls, c, mail, during, files };
 }

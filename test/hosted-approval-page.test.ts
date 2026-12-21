@@ -16,7 +16,9 @@ import { localAdmin } from "../src/runtime/local-admin.js";
 import { WebOriginPolicy } from "../src/transports/origin.js";
 import { FakeApprover, makeApp } from "./helpers.js";
 import { canaries, canary, fakeGoogle, IDS, type Canaries } from "./helpers/fake-google-fetch.js";
-import { ALL_SCOPES, NOW, refuseGlobalFetch, upstream } from "./helpers/hosted-app.js";
+import { ALL_SCOPES, hostedPorts, MemoryTokens, NOW, refuseGlobalFetch, upstream } from "./helpers/hosted-app.js";
+import { clockFrom, createTenantContext } from "../src/hosted-entry.js";
+import type { App } from "../src/app.js";
 import { GMAIL_READONLY } from "../src/google/oauth.js";
 import { TARGET_WAIT_MS } from "../src/web/pickers.js";
 import { dumpAll, hits } from "./helpers/sqlite-dump.js";
@@ -32,7 +34,7 @@ const manifest: AssetManifest = {
 };
 const RANGE = { time_min: "2026-12-15T00:00:00Z", time_max: "2026-12-20T00:00:00Z" };
 
-function web(hosted: boolean, o: { names?: Partial<Canaries> } = {}) {
+function web(hosted: boolean, o: { names?: Partial<Canaries>; peek?: boolean } = {}) {
   const google = fakeGoogle({ ...canaries(), ...o.names });
   // The page read can fail on purpose: then Google answers 503 to every call. `hang`: Google never answers, until the
   // read is stopped; `aborted` counts the reads that were stopped.
@@ -45,10 +47,16 @@ function web(hosted: boolean, o: { names?: Partial<Canaries> } = {}) {
   };
   if (hosted) refuseGlobalFetch(); else vi.stubGlobal("fetch", googleFetch);
   const clock = { at: NOW.getTime() };
-  const app = makeApp({}, () => new Date(clock.at), hosted ? { ports: { profile: HOSTED }, googleFetch } : {});
+  // Hosted: a context of the hosted entry with a token port that gives the connection ID and the display token
+  // (peek), as the hosted wiring must (review round 2, findings 5 and 8). `peek: false`: a port without peek().
+  const tokens = new MemoryTokens(new Map([["work", ALL_SCOPES]]), new Map([["work", "g1"]]));
+  if (o.peek === false) Object.defineProperty(tokens, "peek", { value: undefined });
+  const app = hosted
+    ? createTenantContext({ ...hostedPorts(tokens), clock: clockFrom(() => new Date(clock.at)), profile: HOSTED }, { googleFetch, watch: false }) as unknown as App
+    : makeApp({}, () => new Date(clock.at));
   app.emailAccounts.add("work", google.c.owner, "api");
   app.emailAccounts.setStatus("work", "ok");
-  app.googleTokens.save("work", { access_token: "at-fictional", refresh_token: "rt-fictional", expires_at: Date.now() + 3_600_000 * 24 * 365, scope: ALL_SCOPES });
+  if (!hosted) app.googleTokens.save("work", { access_token: "at-fictional", refresh_token: "rt-fictional", expires_at: Date.now() + 3_600_000 * 24 * 365, scope: ALL_SCOPES });
   const agent = app.agents.add("agent-one", { approvalMode: "owner" }).agent;
   const ctx = () => ({ agent: app.agents.get(agent.id)!, approver: new FakeApprover("elicitation") });
   const dir = mkdtempSync(join(tmpdir(), "warden-hosted-page-"));
@@ -66,7 +74,7 @@ function web(hosted: boolean, o: { names?: Partial<Canaries> } = {}) {
     expect(r.status).toBe(200);
     return r.text();
   };
-  return { app, google, broken, ctx, page, get, session, clock };
+  return { app, google, broken, ctx, page, get, session, clock, tokens };
 }
 
 describe("hosted approval page: names at render time, nothing stored (review B1)", () => {
@@ -143,7 +151,7 @@ describe("hosted approval page: read only and bounded (review round 1, M8)", () 
   it("the display checks the connector access first: without the Calendar scope it makes no Google call", async () => {
     const w = web(true);
     const id = (await list(w)).pending!.request_id;
-    w.app.googleTokens.save("work", { access_token: "at-fictional", refresh_token: "rt-fictional", expires_at: Date.now() + 3_600_000 * 24 * 365, scope: GMAIL_READONLY });
+    w.tokens.scopes.set("work", GMAIL_READONLY);
     const calls = w.google.calls.length;
     expect(await w.app.owner.display(id)).toBeNull();
     expect(w.google.calls.length).toBe(calls);
@@ -168,6 +176,60 @@ describe("hosted approval page: read only and bounded (review round 1, M8)", () 
     const r = await w.get(id);
     expect(r.status).not.toBe(200);
     expect(await r.text()).not.toContain(w.google.c.calendarName);
+  });
+});
+
+describe("hosted approval page: the whole GET route is read only (review round 2, finding 8)", () => {
+  const list = (w: ReturnType<typeof web>) => w.app.calendar.listEvents(w.ctx(), { calendar: IDS.calendar, ...RANGE, purpose: "plan the week" });
+  const expiresAt = (w: ReturnType<typeof web>, id: string) => Date.parse((w.app.db.prepare("SELECT expires_at FROM pending_requests WHERE id = ?").get(id) as { expires_at: string }).expires_at);
+
+  it("GET of an expired request: the page shows it expired, with no names, no Google call and no write to any table", async () => {
+    const w = web(true);
+    const id = (await list(w)).pending!.request_id;
+    w.clock.at = expiresAt(w, id) + 1_000;
+    const before = { dump: dumpAll(w.app.db), calls: w.google.calls.length, head: w.app.audit.head() };
+    const body = await w.page(id);
+    expect(body).not.toContain(w.google.c.calendarName);
+    expect(body).not.toContain("Approve one time");
+    expect({ dump: dumpAll(w.app.db), calls: w.google.calls.length, head: w.app.audit.head() }).toEqual(before);
+    // Guard: the expiry is real. A decision applies it and writes its entry.
+    expect(() => w.app.owner.decide(id, "allow_once")).toThrow();
+    expect(w.app.audit.head().seq).toBeGreaterThan(before.head.seq);
+  });
+
+  it("GET of a live request: the token comes from peek(), never fresh() or invalidate(), and nothing is written", async () => {
+    const w = web(true);
+    const id = (await list(w)).pending!.request_id;
+    const fresh = vi.spyOn(w.tokens, "fresh");
+    const invalidate = vi.spyOn(w.tokens, "invalidate");
+    const before = dumpAll(w.app.db);
+    expect(await w.page(id)).toContain(w.google.c.calendarName);
+    expect([fresh.mock.calls.length, invalidate.mock.calls.length, w.tokens.peeks]).toEqual([0, 0, 1]);
+    expect(dumpAll(w.app.db)).toEqual(before);
+  });
+
+  it("GET while the display token never comes: the page ends at the deadline with the IDs only, and the token wait is stopped", async () => {
+    const w = web(true);
+    const id = (await list(w)).pending!.request_id;
+    w.tokens.peekHang = true;
+    const calls = w.google.calls.length;
+    const started = Date.now();
+    const body = await w.page(id);
+    expect(Date.now() - started).toBeLessThan(TARGET_WAIT_MS + 1_500);
+    expect(body).not.toContain("<dt>Details</dt>");
+    expect(body).toContain(`gcal:calendar:${IDS.calendar}`);
+    expect([w.tokens.peeks, w.tokens.peekAborted, w.google.calls.length - calls]).toEqual([1, 1, 0]);
+  });
+
+  it("GET with a token port that has no peek(): the page shows the IDs only, with no Google call and no token use", async () => {
+    const w = web(true, { peek: false });
+    const id = (await list(w)).pending!.request_id;
+    const fresh = vi.spyOn(w.tokens, "fresh");
+    const calls = w.google.calls.length;
+    const body = await w.page(id);
+    expect(body).not.toContain("<dt>Details</dt>");
+    expect(body).toContain("Approve one time");
+    expect([fresh.mock.calls.length, w.google.calls.length - calls]).toEqual([0, 0]);
   });
 });
 

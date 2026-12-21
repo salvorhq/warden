@@ -3,6 +3,7 @@ import { z } from "zod";
 import { retryAfterMillis } from "../upstream/mcp.js";
 import { SourceUnavailableError } from "../messages/types.js";
 import { reconsentCommand } from "./accounts.js";
+import { untilAborted, waitFor, type ReadOptions } from "../google/wait.js";
 
 /** Google refused the call because the token lacks a Drive scope. The owner must sign in again. */
 export class DriveScopeError extends Error {
@@ -58,8 +59,11 @@ const RATE_REASONS = new Set(["rateLimitExceeded", "userRateLimitExceeded", "RAT
 const SIZE_REASONS = new Set(["exportSizeLimitExceeded"]);
 
 export interface DriveApi {
-  /** `signal`: the caller stops the read (the hosted approval display at its deadline). */
-  get(id: string, o?: { signal?: AbortSignal }): Promise<ApiFile | null>;
+  /**
+   * `signal`: the caller stops the read, the token wait and a retry wait too (the hosted approval display at its
+   * deadline). `readOnly`: the token comes from bearer({ readOnly }), and a 401 fails instead of a refresh.
+   */
+  get(id: string, o?: ReadOptions): Promise<ApiFile | null>;
   /**
    * only the parent IDs of one file (files.get, fields=id,parents,ownedByMe,driveId). null when Drive does not show the file.
    * `shared` is true for a file that someone else owns outside a shared drive, such as a folder in "Shared with me".
@@ -75,11 +79,11 @@ export interface DriveApi {
   update(id: string, patch: { name?: string; description?: string }, o: { media?: NewMedia | null; addParents?: string[]; removeParents?: string[] }): Promise<ApiFile | null>;
 }
 
-interface Call { method: "GET" | "POST" | "PATCH"; url: URL; body?: { type: string; data: Buffer }; signal?: AbortSignal }
+interface Call { method: "GET" | "POST" | "PATCH"; url: URL; body?: { type: string; data: Buffer }; read?: ReadOptions }
 
 /** the Google Drive REST API v3 with Warden's bearer token. Same pattern as the Gmail API adapter. */
 export class GoogleDriveApi implements DriveApi {
-  constructor(private readonly o: { base: string; upload: string; account: string; bearer: () => Promise<string>; refresh: () => Promise<void>; fetchImpl?: typeof fetch }) {}
+  constructor(private readonly o: { base: string; upload: string; account: string; bearer: (o?: ReadOptions) => Promise<string>; refresh: () => Promise<void>; fetchImpl?: typeof fetch }) {}
 
   private url(base: string, path: string, params: Record<string, string>): URL {
     const url = new URL(`${base}${path}`);
@@ -91,26 +95,29 @@ export class GoogleDriveApi implements DriveApi {
 
   /** One call. A 401 refreshes once. A 429 or a 403 rate limit waits for Retry-After and tries once more. */
   private async send(call: Call): Promise<Response> {
+    const stop = call.read?.signal;
     for (let attempt = 1; ; attempt++) {
+      const token = await (call.read ? untilAborted(this.o.bearer(call.read), stop) : this.o.bearer());
       const res = await (this.o.fetchImpl ?? fetch)(call.url, {
-        method: call.method, signal: call.signal ? AbortSignal.any([call.signal, AbortSignal.timeout(60_000)]) : AbortSignal.timeout(60_000),
-        headers: { Authorization: `Bearer ${await this.o.bearer()}`, ...(call.body ? { "Content-Type": call.body.type } : {}) },
+        method: call.method, signal: stop ? AbortSignal.any([stop, AbortSignal.timeout(60_000)]) : AbortSignal.timeout(60_000),
+        headers: { Authorization: `Bearer ${token}`, ...(call.body ? { "Content-Type": call.body.type } : {}) },
         ...(call.body ? { body: new Uint8Array(call.body.data) } : {}),
       }).catch((error: unknown) => { throw new SourceUnavailableError("Google Drive unreachable", { cause: error }); });
-      if (res.status === 401 && attempt === 1) { await res.body?.cancel(); await this.o.refresh(); continue; }
+      // A display read makes no token maintenance: no refresh after a 401.
+      if (res.status === 401 && attempt === 1 && !call.read?.readOnly) { await res.body?.cancel(); await this.o.refresh(); continue; }
       if (res.status === 403) {
         const reasons = await reasonsOf(res);
         if (reasons.some((r) => SCOPE_REASONS.has(r))) throw new DriveScopeError(this.o.account);
-        if (attempt === 1 && reasons.some((r) => RATE_REASONS.has(r))) { await this.wait(res); continue; }
+        if (attempt === 1 && reasons.some((r) => RATE_REASONS.has(r))) { await this.wait(res, stop); continue; }
         if (reasons.some((r) => SIZE_REASONS.has(r))) return new Response(null, { status: 413 });
         throw new DriveForbiddenError(reasons[0] ?? "forbidden");
       }
-      if (res.status === 429 && attempt === 1) { await res.body?.cancel(); await this.wait(res); continue; }
+      if (res.status === 429 && attempt === 1) { await res.body?.cancel(); await this.wait(res, stop); continue; }
       return res;
     }
   }
-  private wait(res: Response): Promise<void> {
-    return new Promise((r) => setTimeout(r, retryAfterMillis(res.headers.get("retry-after"))));
+  private wait(res: Response, signal?: AbortSignal): Promise<void> {
+    return waitFor(retryAfterMillis(res.headers.get("retry-after")), signal);
   }
   private async json(call: Call, accept: number[] = []): Promise<{ status: number; json: unknown }> {
     const res = await this.send(call);
@@ -120,9 +127,9 @@ export class GoogleDriveApi implements DriveApi {
     catch (error) { throw new SourceUnavailableError("Google Drive returned invalid JSON.", { cause: error }); }
   }
 
-  async get(id: string, o: { signal?: AbortSignal } = {}): Promise<ApiFile | null> {
+  async get(id: string, o?: ReadOptions): Promise<ApiFile | null> {
     const { status, json } = await this.json({ method: "GET", url: this.url(this.o.base, `/files/${encodeURIComponent(id)}`, { fields: FILE_FIELDS }),
-      ...(o.signal ? { signal: o.signal } : {}) }, [404]);
+      ...(o ? { read: o } : {}) }, [404]);
     if (status === 404) return null;
     const file = parse(fileSchema, json);
     // "root" is an alias. Google answers with the real ID.

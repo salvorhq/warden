@@ -139,9 +139,19 @@ describe("hosted: only a confirmed credential failure sets the shared needs_reco
     h.app.rules.setOwnerRule("*", "email:*", "allow");
     expect((await check(h)).status).toBe("ok");
     const before = h.app.emailAccounts.get("work")!;
-    h.tokens.failure = namedError("GoogleTokenUnavailableError");
+    // The token fails only once the Gmail adapter has started the search (the thread list), so the failure is in the
+    // intended read, after the read gate (review round 2, section 3).
+    const reads: string[] = [];
+    h.google.during.hook = (url) => {
+      reads.push(url.pathname);
+      if (url.pathname === "/gmail/v1/users/me/threads") h.tokens.failure = namedError("GoogleTokenUnavailableError");
+    };
     const r = await h.app.messages.search(h.ctx(), { query: "plan", purpose: "find the plan", source: "email" } as never) as { status: string };
     expect(r.status).toBe("not_available");
+    // Guard: the adapter reached the thread list, and the failure stopped the thread read after it.
+    expect(reads).toContain("/gmail/v1/users/me/threads");
+    expect(reads.some((p) => p.startsWith("/gmail/v1/users/me/threads/"))).toBe(false);
+    expect(h.app.audit.tail(1)[0]!.entry.note).toBe("source_unavailable");
     expect(h.app.emailAccounts.get("work")).toEqual(before);
   });
 });

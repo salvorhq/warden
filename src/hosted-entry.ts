@@ -29,18 +29,22 @@ export type { MessageSource } from "./messages/types.js";
 // S3: Google tokens.
 export type { GoogleTokenFailure, GoogleTokenInfo, GoogleTokenSource } from "./ports/google-tokens.js";
 // Review round 1 (M5, M10): the form of a connection ID (GoogleTokenInfo.generation).
-export { GOOGLE_GENERATION } from "./ports/google-tokens.js";
+export { GOOGLE_GENERATION, NO_CONNECTION_ID_MESSAGE } from "./ports/google-tokens.js";
+// Review round 2 (finding 18): the format marker of a hosted operation.
+export { HOSTED_OPERATION_FORMAT } from "./messages/types.js";
 
 // Review B-MAJ-2: the Granola and Notion credentials. The hosted caller passes them as ports.connectors.
 export { notConnectedCredentials, type ConnectorCredentials, type ConnectorCredentialSource, type GranolaCredentialSource, type NotionCredentialSource } from "./ports/connector-credentials.js";
 // Review R-MAJ-3: the read-only view and the narrow writes that a broker adapter implements.
 export type { ConnectorView, ExpectedCredential, GranolaConnectorView, NotionConnectorView, NotionToolAcceptance, ToolAcceptance } from "./ports/connector-credentials.js";
 
-// Review M11 (CP-3): the Google API classes. The context gives each one options.googleFetch. A hosted caller that
-// builds its own (calendarApiFor, driveApiFor, emailAdapterFor) passes the same transport as fetchImpl.
-export { GoogleCalendarApi, type ApiCalendar, type ApiEvent, type CalendarApi } from "./calendar/api.js";
-export { GoogleDriveApi, type ApiFile, type DriveApi } from "./drive/api.js";
-export { GmailApiAdapter } from "./messages/email/gmail-api.js";
+// Review M11 (CP-3), round 2 finding 9: the Google API factories. The context gives each class options.googleFetch. A
+// hosted caller that builds its own (calendarApiFor, driveApiFor, emailAdapterFor) uses these factories, which refuse
+// to build without fetchImpl. The classes themselves are not exported here, so their global fetch default is not.
+export { hostedCalendarApi, hostedDriveApi, hostedGmailAdapter } from "./google/hosted-apis.js";
+export type { ApiCalendar, ApiEvent, CalendarApi } from "./calendar/api.js";
+export type { ApiFile, DriveApi } from "./drive/api.js";
+export type { ReadOptions } from "./google/wait.js";
 export type { GmailAdapter } from "./messages/email/adapter.js";
 export type { EmailAccountRow } from "./messages/email/accounts.js";
 

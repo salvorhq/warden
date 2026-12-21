@@ -55,7 +55,16 @@ export interface EmailOperation {
    */
   accountIdentities?: Record<string, { address: string; created_at: string; generation?: string }>;
   output: "messages" | "clarify";
+  /** Hosted only: HOSTED_OPERATION_FORMAT. Self-hosted operations have no such field, as before. */
+  format?: typeof HOSTED_OPERATION_FORMAT;
 }
+
+/**
+ * The format marker of a hosted operation (review round 2, finding 18). A hosted Calendar, Drive or email operation
+ * that this core stores holds it: its question, summary and stored call hold IDs and the agent's arguments only. The
+ * hosted flows read no stored operation without it, so a row of an older core is never shown, returned or copied.
+ */
+export const HOSTED_OPERATION_FORMAT = "hosted-ids-1";
 
 /**
  * one Google Calendar tool call. Warden stores the exact call, so an approval covers this call only.
@@ -67,7 +76,7 @@ export interface CalendarOperation {
   op: CalendarOperationName;
   tool: "gcal_list_calendars" | "gcal_list_events" | "gcal_get_event" | "gcal_create_event";
   /** the approval binds to the account identity. */
-  /** Hosted: the address is "", and `generation` is the connection ID when the token port gives one. */
+  /** Hosted: the address is "", and `generation` is the connection ID of the token port (required in hosted). */
   account: { id: string; address: string; created_at: string; generation?: string };
   /** The resolved calendar ID. null for the calendar list. */
   calendar: string | null;
@@ -77,6 +86,8 @@ export interface CalendarOperation {
   summary: string;
   need: string;
   purposeFit: number | null;
+  /** Hosted only: HOSTED_OPERATION_FORMAT. */
+  format?: typeof HOSTED_OPERATION_FORMAT;
 }
 
 /**
@@ -90,7 +101,7 @@ export interface DriveOperation {
   op: DriveOperationName;
   tool: DriveTool;
   /** the approval binds to the account identity. */
-  /** Hosted: the address is "", and `generation` is the connection ID when the token port gives one. */
+  /** Hosted: the address is "", and `generation` is the connection ID of the token port (required in hosted). */
   account: { id: string; address: string; created_at: string; generation?: string };
   item: string;
   call: DriveCall;
@@ -98,6 +109,8 @@ export interface DriveOperation {
   summary: string;
   need: string;
   purposeFit: number | null;
+  /** Hosted only: HOSTED_OPERATION_FORMAT. */
+  format?: typeof HOSTED_OPERATION_FORMAT;
 }
 
 export type CalendarOperationName = "search" | "read" | "create";

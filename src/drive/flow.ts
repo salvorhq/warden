@@ -6,10 +6,11 @@ import type { Call, CallOpening, Lifecycle } from "../application/lifecycle.js";
 import { assertWholeRequestItem, ownerBase, wholeRequestReview } from "../application/owner.js";
 import type { Config } from "../config.js";
 import { WRITE_DONE_MESSAGE, WRITE_UNKNOWN_NOTE, WRITE_UNRECORDED_MESSAGE, writeUnknownMessage, type WriteExecution } from "../executions.js";
-import { connectionOf, sameConnection, type GoogleTokenSource } from "../ports/google-tokens.js";
+import { hostedConnectionOf, NO_CONNECTION_ID_MESSAGE, sameHostedConnection, type GoogleTokenSource } from "../ports/google-tokens.js";
+import type { ReadOptions } from "../google/wait.js";
 import type { EmailAccountRow, EmailAccountStore } from "../messages/email/accounts.js";
 import { ACCOUNT_ID } from "../messages/email/uri.js";
-import { DRIVE_REQUEST_ITEM, isDriveOperation, SourceUnavailableError, type DriveCall, type DriveMedia, type DriveOperation,
+import { DRIVE_REQUEST_ITEM, HOSTED_OPERATION_FORMAT, isDriveOperation, SourceUnavailableError, type DriveCall, type DriveMedia, type DriveOperation,
   type DriveOperationName, type DriveTool, type StoredOperation } from "../messages/types.js";
 import type { PendingRequest } from "../pending.js";
 import type { ItemAnswer, PendingInfo, ResourceDecision, Status } from "../types.js";
@@ -65,7 +66,7 @@ export interface MoveFileInput extends Common { file: string; folder: string }
 
 interface Dependencies {
   accounts: EmailAccountStore;
-  tokens: Pick<GoogleTokenSource, "load">;
+  tokens: Pick<GoogleTokenSource, "load" | "peek">;
   apiFor: (account: EmailAccountRow) => DriveApi;
   policy: DrivePolicy; config: Config;
   now?: () => Date;
@@ -191,7 +192,10 @@ export class DriveFlow {
         { name: "gdrive_move_file", handler: (ctx, input: MoveFileInput) => this.moveFile(ctx, input) },
       ],
       available: () => this.available(),
-      payload: { version: 2, check: (op, items) => assertWholeRequestItem(items, op.item), adopt: (stored) => isStored(stored) ? stored : null, read: (version, payload) => version === 2 && isStored(payload) ? payload : null },
+      // Hosted (review round 2, finding 18): only a request in the hosted format. An older row is unreadable here, so its
+      // summary is never shown, returned or copied.
+      payload: { version: 2, check: (op, items) => assertWholeRequestItem(items, op.item), adopt: (stored) => this.readable(stored) ? stored : null,
+        read: (version, payload) => version === 2 && this.readable(payload) ? payload : null },
       // check_request has an `items` key. This connector returns its data in its own fields, so the key is empty.
       resume: async (ctx, requestId, answer) => ({ ...(await this.resume(ctx, requestId, answer)), items: [] }),
       owner: {
@@ -497,9 +501,13 @@ export class DriveFlow {
     if (error instanceof SourceUnavailableError) return new Refusal("not_available", "source_unavailable", "Google Drive is not available now. Try again later.");
     throw error;
   }
-  private async get(account: EmailAccountRow, id: string, signal?: AbortSignal): Promise<ApiFile | null> {
-    try { return await this.deps.apiFor(account).get(id, ...(signal ? [{ signal }] : [])); }
+  private async get(account: EmailAccountRow, id: string, read?: ReadOptions): Promise<ApiFile | null> {
+    try { return await this.deps.apiFor(account).get(id, ...(read ? [read] : [])); }
     catch (error) { throw this.sourceRefusal(error); }
+  }
+  /** A stored Drive operation. Hosted: also in the hosted format. */
+  private readable(value: unknown): value is DriveOperation {
+    return isStored(value) && (!this.deps.hosted || value.format === HOSTED_OPERATION_FORMAT);
   }
   /**
    * A file ID, URI or link. The first account that can see the file serves it.
@@ -585,12 +593,12 @@ export class DriveFlow {
    * The file and its folders for the prompt: “Budget” (Google Sheet, 24 KB, owned by you) in the folder “Finance”.
    * Hosted: the file and folder IDs only, with no Drive call. `link` joins the file and its folders.
    */
-  private async fileWords(account: EmailAccountRow, file: ApiFile, link = "in", names = !this.deps.hosted, signal?: AbortSignal): Promise<string> {
+  private async fileWords(account: EmailAccountRow, file: ApiFile, link = "in", names = !this.deps.hosted, read?: ReadOptions): Promise<string> {
     if (!names) {
       const parents = parentsOf(file);
       return `${fileUri(file.id)}${parents.length ? ` ${link} ${parents.length === 1 ? "the folder" : "the folders"} ${parents.slice(0, 5).map(folderUri).join(", ")}` : ""}`;
     }
-    return `${fileWords(file)} ${link} ${await this.parentWords(account, file, signal)}`;
+    return `${fileWords(file)} ${link} ${await this.parentWords(account, file, read)}`;
   }
 
   /**
@@ -600,11 +608,13 @@ export class DriveFlow {
   async ownerDisplay(op: DriveOperation, signal?: AbortSignal): Promise<string | null> {
     const row = this.deps.accounts.get(op.account.id);
     // The bound account, its connection and a current read access, before any Google call (review round 1, M8).
+    // The token comes from peek(), with no maintenance write. A port without it gives no names (round 2, finding 8).
     const access = this.access().find((a) => a.account.id === op.account.id);
-    if (!row || !this.bound(row, op) || !access?.read || op.call.kind === "search") return null;
+    const hosted = !!this.deps.hosted;
+    if (!row || !this.bound(row, op) || !access?.read || op.call.kind === "search" || hosted && !this.deps.tokens.peek) return null;
     const call = op.call;
     const api = this.deps.apiFor(row);
-    const stop = signal ? { signal } : {};
+    const stop: ReadOptions | undefined = hosted ? { signal, readOnly: true } : signal ? { signal } : undefined;
     const folder = async (id: string) => { const f = await api.get(id, stop); return f ? this.folderWords(f, true) : null; };
     if (call.kind === "list" || call.kind === "create") {
       const words = await folder(call.folder);
@@ -614,12 +624,12 @@ export class DriveFlow {
     const file = await api.get(call.file, stop);
     if (!file) return null;
     switch (call.kind) {
-      case "get": return getWords(await this.fileWords(row, file, "in", true, signal));
-      case "read": return readWords(await this.fileWords(row, file, "in", true, signal), call.format);
-      case "update": return updateWords(await this.fileWords(row, file, "in", true, signal), call.name, call.description, call.media);
+      case "get": return getWords(await this.fileWords(row, file, "in", true, stop));
+      case "read": return readWords(await this.fileWords(row, file, "in", true, stop), call.format);
+      case "update": return updateWords(await this.fileWords(row, file, "in", true, stop), call.name, call.description, call.media);
       case "move": {
         const to = await folder(call.to);
-        return to ? moveWords(await this.fileWords(row, file, "from", true, signal), to) : null;
+        return to ? moveWords(await this.fileWords(row, file, "from", true, stop), to) : null;
       }
     }
   }
@@ -629,11 +639,11 @@ export class DriveFlow {
    */
   private bound(row: EmailAccountRow, op: DriveOperation): boolean {
     if (row.created_at !== op.account.created_at) return false;
-    return this.deps.hosted ? sameConnection(op.account.generation, connectionOf(this.deps.tokens, row.id)) : row.address === op.account.address;
+    return this.deps.hosted ? sameHostedConnection(op.account.generation, hostedConnectionOf(this.deps.tokens, row.id)) : row.address === op.account.address;
   }
   private connectionField(account: string): { generation?: string } {
-    const generation = this.deps.hosted ? connectionOf(this.deps.tokens, account) : null;
-    return typeof generation === "string" ? { generation } : {};
+    const generation = this.deps.hosted ? hostedConnectionOf(this.deps.tokens, account) : undefined;
+    return generation !== undefined ? { generation } : {};
   }
   /** Hosted (review round 1, M6): the bound account, its connection and the connector scope, right before delivery. */
   private connected(op: DriveOperation): boolean {
@@ -642,10 +652,10 @@ export class DriveFlow {
     return !!row && this.bound(row, op) && !!access && this.usable(access, op.op);
   }
   /** Folder names for the prompt, at most five lookups. A folder that the owner cannot open has no name. */
-  private async parentWords(account: EmailAccountRow, file: ApiFile, signal?: AbortSignal): Promise<string> {
+  private async parentWords(account: EmailAccountRow, file: ApiFile, read?: ReadOptions): Promise<string> {
     const names: string[] = [];
     for (const id of parentsOf(file).slice(0, 5)) {
-      const folder = await this.get(account, id, signal);
+      const folder = await this.get(account, id, read);
       names.push(folder ? (isRoot(folder) ? "My Drive" : folder.name ?? "Untitled") : "a folder that you cannot open");
     }
     return foldersWords(names);
@@ -685,11 +695,13 @@ export class DriveFlow {
     frame.target = target;
     // Hosted: no account address in the stored call. The account ID, its created_at and the connection ID of the token
     // port (when it gives one) bind it.
-    const op: DriveOperation = { version: 2, source: "gdrive", ...base, purposeFit: null,
+    const op: DriveOperation = { version: 2, source: "gdrive", ...base, purposeFit: null, ...(this.deps.hosted ? { format: HOSTED_OPERATION_FORMAT } : {}),
       account: { id: base.account.id, address: this.deps.hosted ? "" : base.account.address, created_at: base.account.created_at, ...this.connectionField(base.account.id) } };
     frame.op = op; frame.entry.args = op.publicArgs;
     frame.entry.question = op.call.kind === "search" ? op.call.query : null;
     const agent = frame.ctx.agent.id;
+    // Hosted (review round 2, finding 5): no request and no read without the connection ID of the account.
+    if (this.deps.hosted && op.account.generation === undefined) return this.finish(frame, "no_connection_id", NO_CONNECTION_ID_MESSAGE);
     // A current deny ends the call before Jev sees anything.
     if (this.deps.policy.decide({ agent, operation: op.op, target, purposeFit: 1 }).kind === "deny") return this.finish(frame, "denied");
     // The lifecycle runs the purpose check. The fit goes to the policy, which can only keep a rule result or make it stricter.
@@ -883,6 +895,13 @@ export class DriveFlow {
     } else {
       try {
         result = await this.call(frame, api, row, file, viaApproval, ancestry);
+        // Hosted (review round 2, finding 6): the file and its place are read again after the download, right before
+        // the delivery transaction. That transaction then judges the current place, not the one from before the read.
+        if (this.deps.hosted) {
+          const now = await this.placeNow(api, row, op, file);
+          if (!now) return this.finish(frame, "file_changed", "The file changed during the read. Submit a new request.");
+          frame.target = now;
+        }
       } catch (error) {
         const refusal = this.sourceRefusal(error);
         // A source failure of a read leaves the approval unused, so check_request can retry it.
@@ -898,14 +917,33 @@ export class DriveFlow {
     return this.finish(frame, "returned", null, result, viaApproval);
   }
 
+  /**
+   * Hosted: the place of a read target now, after the read. A file must still be the same file: not gone, not in the
+   * trash, the same version (both present) and the same parents. Its folders are walked again with no cached level.
+   * A list walks its folder again. null: the evidence changed or is not available.
+   */
+  private async placeNow(api: DriveApi, account: EmailAccountRow, op: DriveOperation, before: ApiFile | null): Promise<DriveTarget | null> {
+    const call = op.call;
+    if (call.kind === "search") return { levels: [], search: true };
+    if (call.kind === "list") return this.folderTarget(this.ancestry(account), call.folder);
+    if (call.kind !== "get" && call.kind !== "read") return null;
+    const now = await api.get(call.file);
+    if (!before || !now || now.trashed || now.id !== before.id || before.version === undefined || now.version !== before.version ||
+      !sameSet(parentsOf(now), parentsOf(before))) return null;
+    return this.fileTarget(this.ancestry(account), now);
+  }
+
   private async call(frame: Frame, api: DriveApi, account: EmailAccountRow, file: ApiFile | null, viaApproval: boolean, ancestry: Ancestry, markSent?: () => void): Promise<Result> {
     const op = frame.op!; const agent = frame.ctx.agent.id; const call = op.call;
     const empty: Result = { files: [], nextPageToken: null, content: null, written: false };
     // A list approval covers each file that no rule denies. Without an approval, only files that a rule allows go out.
     // every file is judged by the folders above it, also in a search result. A file outside the allowed folders never goes out.
     const places = new Map<string, DriveTarget>();
+    // Hosted (review round 2, finding 6): the places of a list or search result are walked after the list read, with
+    // no level cached from before it.
+    let walk = ancestry;
     const decideFor = async (f: ApiFile, operation: DriveOperationName = "search") => {
-      const place = await this.fileTarget(ancestry, f);
+      const place = await this.fileTarget(walk, f);
       places.set(f.id, place);
       return this.deps.policy.decide({ agent, operation, target: place, purposeFit: op.purposeFit });
     };
@@ -927,6 +965,7 @@ export class DriveFlow {
           ? await api.list(["trashed = false", ...(call.query ? [`fullText contains ${literal(call.query)}`] : []), ...(call.type ? [KIND_QUERY[call.type as DriveKind]] : [])].join(" and "),
             { limit: call.limit, pageToken: call.pageToken, ...(call.query ? {} : { orderBy: "modifiedTime desc" }) })
           : await api.list(`${literal(call.folder)} in parents and trashed = false`, { limit: call.limit, pageToken: call.pageToken, orderBy: "folder,name" });
+        if (this.deps.hosted) walk = this.ancestry(account);
         const kept = await delivered(found.files);
         // A page token after a filtered page would show that more matching files exist outside the allowed folders.
         const dropped = kept.length < found.files.length;
@@ -1050,7 +1089,8 @@ export class DriveFlow {
       const status: Status = delivered || request?.items[0]?.state === "pending" ? "ok" : "not_available";
       if (!delivered && !["pending", "returned"].includes(outcome)) frame.entry.note = outcome;
       if (op && result?.written && delivered) frame.entry.args = { ...op.publicArgs, written: true };
-      if (op && delivered && result!.content) frame.entry.args = { ...op.publicArgs, size: result!.content.size, truncated: result!.content.truncated };
+      // Hosted (review round 2, finding 17): no measurement of the upstream content (byte length, truncation). The hash stays.
+      if (op && delivered && result!.content) frame.entry.args = this.deps.hosted ? { ...op.publicArgs } : { ...op.publicArgs, size: result!.content.size, truncated: result!.content.truncated };
       if (note) frame.entry.note = note;
       frame.entry.status = status;
       return { status, source: "gdrive", untrusted: true, account: op?.account.id ?? null,

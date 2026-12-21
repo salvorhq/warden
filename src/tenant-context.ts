@@ -15,6 +15,7 @@ import { DriveFlow } from "./drive/flow.js";
 import { DrivePolicy } from "./drive/policy.js";
 import { FeedbackStore } from "./feedback.js";
 import { GMAIL_READONLY, grantedScopes } from "./google/oauth.js";
+import type { ReadOptions } from "./google/wait.js";
 import { EmailAccountStore, type EmailAccountRow } from "./messages/email/accounts.js";
 import type { GmailAdapter } from "./messages/email/adapter.js";
 import { createReadGate, tokenFailureOf, type AccountCheckDependencies } from "./messages/email/check.js";
@@ -311,7 +312,7 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
   const executions = new WriteExecutionStore(db, now, audit);
   const transaction = <T>(run: () => T): T => db.transaction(run).immediate();
   // One lifecycle for every connector: approvals, the purpose check, the audit log and the write protocol.
-  const lifecycle = new Lifecycle({ pending, executions, audit, resolver, agents, approvalTtlHours: config.approval_ttl_hours, now, transaction,
+  const lifecycle = new Lifecycle({ pending, executions, audit, resolver, agents, approvalTtlHours: config.approval_ttl_hours, now, transaction, hosted: profile.hosted,
     // The self-hosted text names the local command. The link to the approval page is off unless web.approval_origin is set.
     wording: can.localCommands ? selfHostedWording : hostedWording,
     notifier: config.web.approval_origin ? webApprovalNotifier(config.web.approval_origin) : noApprovalNotifier });
@@ -324,6 +325,10 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
   const whatsappMessages = new MessageFlow({ source: messageSource, policy: messagePolicy, config, now, lifecycle, attachments: attachmentStore });
   const emailAccounts = new EmailAccountStore(db, ms);
   const tokens = ports.googleTokens;
+  // The bearer of a Calendar or Drive read. A display read (readOnly, the hosted approval page) takes its token from
+  // peek(), which makes no maintenance write, and stops at the signal. A port without peek() gives none (review round 2, finding 8).
+  const googleBearer = (id: string) => (o?: ReadOptions): Promise<string> => !o?.readOnly ? tokens.fresh(id)
+    : tokens.peek ? tokens.peek(id, o.signal ? { signal: o.signal } : {}) : Promise.reject(new Error("The token port has no read-only token."));
   const upstreamFor = (a: EmailAccountRow) => new UpstreamMcp({ url: config.email.google.gmail_mcp,
     allowlist: GMAIL_ALLOWLIST, fetchImpl: googleFetch, bearer: () => tokens.fresh(a.id), refresh: () => tokens.invalidate(a.id) });
   const defaultChecks = { tokens, upstreamFor, labelsCount: async (_a: EmailAccountRow, token: string) => {
@@ -406,7 +411,7 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
   const drivePolicy = new DrivePolicy(rules, config.thresholds.purpose_fit_min);
   const drive = new DriveFlow({ accounts: emailAccounts, tokens, policy: drivePolicy, config, now, lifecycle, hosted: profile.hosted,
     apiFor: options.driveApiFor ?? ((a) => new GoogleDriveApi({ base: config.email.google.drive_api, upload: config.email.google.drive_upload, account: a.id,
-      fetchImpl: googleFetch, bearer: () => tokens.fresh(a.id), refresh: () => tokens.invalidate(a.id) })) });
+      fetchImpl: googleFetch, bearer: googleBearer(a.id), refresh: () => tokens.invalidate(a.id) })) });
   // A fixture source without a test folder is always on, as before this fix.
   const fixtureOnly = options.granolaSource !== undefined && options.granolaHome === undefined;
   const granolaStatus = (): GranolaStatus => {
@@ -459,7 +464,7 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
   const calendarPolicy = new CalendarPolicy(rules, config.thresholds.purpose_fit_min);
   const calendar = new CalendarFlow({ accounts: emailAccounts, tokens, policy: calendarPolicy, config, now, lifecycle, hosted: profile.hosted,
     apiFor: options.calendarApiFor ?? ((a) => new GoogleCalendarApi({ base: config.email.google.calendar_api, account: a.id,
-      fetchImpl: googleFetch, bearer: () => tokens.fresh(a.id), refresh: () => tokens.invalidate(a.id) })) });
+      fetchImpl: googleFetch, bearer: googleBearer(a.id), refresh: () => tokens.invalidate(a.id) })) });
   // Calendar and Drive requests resume through the lifecycle. Their status words (such as clarify) and fields pass through unchanged.
   const vaultFlow = new VaultFlow({ source: vault, policy, config, now, lifecycle });
   const warden = new Warden({ vault: vaultFlow, lifecycle });

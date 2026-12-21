@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { retryAfterMillis } from "../upstream/mcp.js";
 import { SourceUnavailableError, type NewEvent } from "../messages/types.js";
+import { untilAborted, waitFor, type ReadOptions } from "../google/wait.js";
 
 /** Google refused the call because the token lacks a calendar scope. The owner must sign in again. */
 export class CalendarScopeError extends Error {
@@ -43,8 +44,11 @@ const SCOPE_REASONS = new Set(["insufficientPermissions", "ACCESS_TOKEN_SCOPE_IN
 const RATE_REASONS = new Set(["rateLimitExceeded", "userRateLimitExceeded", "RATE_LIMIT_EXCEEDED"]);
 
 export interface CalendarApi {
-  /** `signal`: the caller stops the read (the hosted approval display at its deadline). */
-  calendars(o?: { signal?: AbortSignal }): Promise<ApiCalendar[]>;
+  /**
+   * `signal`: the caller stops the read, the token wait and a retry wait too (the hosted approval display at its
+   * deadline). `readOnly`: the token comes from bearer({ readOnly }), and a 401 fails instead of a refresh.
+   */
+  calendars(o?: ReadOptions): Promise<ApiCalendar[]>;
   events(calendar: string, q: { timeMin: string; timeMax: string; query: string | null; limit: number }): Promise<{ events: ApiEvent[]; more: boolean }>;
   event(calendar: string, id: string): Promise<ApiEvent | null>;
   /** "exists" means that an event with this ID is already there: an earlier try created it. */
@@ -53,40 +57,43 @@ export interface CalendarApi {
 
 /** the Google Calendar REST API v3 with Warden's bearer token. Same pattern as the Gmail API adapter. */
 export class GoogleCalendarApi implements CalendarApi {
-  constructor(private readonly o: { base: string; account: string; bearer: () => Promise<string>; refresh: () => Promise<void>; fetchImpl?: typeof fetch }) {}
+  constructor(private readonly o: { base: string; account: string; bearer: (o?: ReadOptions) => Promise<string>; refresh: () => Promise<void>; fetchImpl?: typeof fetch }) {}
 
-  private async call(method: "GET" | "POST", path: string, params: Record<string, string>, body?: unknown, stop?: AbortSignal): Promise<{ status: number; json: unknown }> {
+  private async call(method: "GET" | "POST", path: string, params: Record<string, string>, body?: unknown, read?: ReadOptions): Promise<{ status: number; json: unknown }> {
     const url = new URL(`${this.o.base}${path}`);
     for (const [k, v] of Object.entries(params)) url.searchParams.set(k, v);
+    const stop = read?.signal;
     for (let attempt = 1; ; attempt++) {
+      const token = await (read ? untilAborted(this.o.bearer(read), stop) : this.o.bearer());
       const res = await (this.o.fetchImpl ?? fetch)(url, {
         method, signal: stop ? AbortSignal.any([stop, AbortSignal.timeout(30_000)]) : AbortSignal.timeout(30_000),
-        headers: { Authorization: `Bearer ${await this.o.bearer()}`, ...(body ? { "Content-Type": "application/json" } : {}) },
+        headers: { Authorization: `Bearer ${token}`, ...(body ? { "Content-Type": "application/json" } : {}) },
         ...(body ? { body: JSON.stringify(body) } : {}),
       }).catch((error: unknown) => { throw new SourceUnavailableError("Google Calendar unreachable", { cause: error }); });
-      if (res.status === 401 && attempt === 1) { await this.o.refresh(); continue; }
+      // A display read makes no token maintenance: no refresh after a 401.
+      if (res.status === 401 && attempt === 1 && !read?.readOnly) { await this.o.refresh(); continue; }
       if (res.status === 403) {
         const reasons = await reasonsOf(res);
         if (reasons.some((r) => SCOPE_REASONS.has(r))) throw new CalendarScopeError(this.o.account);
-        if (attempt === 1 && reasons.some((r) => RATE_REASONS.has(r))) { await this.wait(res); continue; }
+        if (attempt === 1 && reasons.some((r) => RATE_REASONS.has(r))) { await this.wait(res, stop); continue; }
         throw new SourceUnavailableError("Google Calendar HTTP 403", { status: 403 });
       }
-      if (res.status === 429 && attempt === 1) { await this.wait(res); continue; }
+      if (res.status === 429 && attempt === 1) { await this.wait(res, stop); continue; }
       if (res.status === 404 || res.status === 410 || res.status === 409) return { status: res.status, json: null };
       if (!res.ok) throw new SourceUnavailableError(`Google Calendar HTTP ${res.status}`, { status: res.status });
       try { return { status: res.status, json: await res.json() }; }
       catch (error) { throw new SourceUnavailableError("Google Calendar returned invalid JSON.", { cause: error }); }
     }
   }
-  private wait(res: Response): Promise<void> {
-    return new Promise((r) => setTimeout(r, retryAfterMillis(res.headers.get("retry-after"))));
+  private wait(res: Response, signal?: AbortSignal): Promise<void> {
+    return waitFor(retryAfterMillis(res.headers.get("retry-after")), signal);
   }
 
-  async calendars(o: { signal?: AbortSignal } = {}): Promise<ApiCalendar[]> {
+  async calendars(o?: ReadOptions): Promise<ApiCalendar[]> {
     const out: ApiCalendar[] = [];
     let pageToken: string | undefined;
     for (let page = 0; page < 5; page++) {
-      const { json } = await this.call("GET", "/users/me/calendarList", { maxResults: "250", ...(pageToken ? { pageToken } : {}) }, undefined, o.signal);
+      const { json } = await this.call("GET", "/users/me/calendarList", { maxResults: "250", ...(pageToken ? { pageToken } : {}) }, undefined, o);
       const list = parse(z.object({ items: z.array(calendarSchema).optional(), nextPageToken: z.string().optional() }), json);
       out.push(...(list.items ?? []));
       if (!list.nextPageToken) break;

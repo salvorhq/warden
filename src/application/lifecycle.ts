@@ -35,7 +35,18 @@ export interface LifecycleDeps {
   wording?: Wording;
   /** Where the owner answers a request on the web. Default: no link. */
   notifier?: ApprovalNotifier;
+  /**
+   * The hosted profile (review round 2, findings 8 and 18): ownerShow reads the request with no write (PendingStore.peek),
+   * and an entry or a summary of a request that no connector can read, or of a withdrawal, holds a fixed text instead
+   * of the stored question. Default false: as before.
+   */
+  hosted?: boolean;
 }
+
+/** Hosted: the question of a request that no connector can read, on the owner page and in its audit entry. */
+export const HOSTED_UNREADABLE_QUESTION = "A request that this Warden cannot read. Deny it, or let it expire.";
+/** Hosted: the question of the audit entry of a withdrawal. */
+export const HOSTED_WITHDRAWN_QUESTION = "The owner withdrew an approval.";
 
 /** Who gave an owner answer, when it did not come from the local command. Absent on every entry of the local command and on old rows. */
 export interface ApprovedBy {
@@ -560,7 +571,14 @@ export class Lifecycle {
   }
 
   ownerShow(id: string): OwnerSummary {
-    return this.ownerSummary(this.ownerRequest(id));
+    if (!this.deps.hosted) return this.ownerSummary(this.ownerRequest(id));
+    // Hosted (review round 2, finding 8): the page view writes nothing. A request that is due shows its open items
+    // as expired, from memory: no row changes and no audit entry is appended. A later decision applies the expiry.
+    const request = this.deps.pending.peek(id);
+    if (!request || request.approval_mode !== "owner") throw new OwnerDecisionError("not_found", "No owner request has this ID.");
+    const due = this.now().toISOString() >= request.expires_at;
+    const open = new Set(["pending", "approved_once", "approved_always"]);
+    return this.ownerSummary(due ? { ...request, items: request.items.map((item) => open.has(item.state) ? { ...item, state: "expired" as const } : item) } : request);
   }
 
   /**
@@ -592,7 +610,7 @@ export class Lifecycle {
    */
   private ownerSummary(request: PendingRequest): OwnerSummary {
     const found = this.resolve(request);
-    if (!found) return { ...ownerBase(request), operation: null, items: request.items, unreadable: true };
+    if (!found) return { ...ownerBase(request), ...(this.deps.hosted ? { question: HOSTED_UNREADABLE_QUESTION } : {}), operation: null, items: request.items, unreadable: true };
     return found.connector.owner.summary(request, found.op);
   }
 
@@ -605,7 +623,7 @@ export class Lifecycle {
       answers: () => Object.fromEntries(selected.map((item) => [item.resource, "deny" as const])),
       record: (changed) => ({
         entry: {
-          question: request.question,
+          question: this.deps.hosted ? HOSTED_UNREADABLE_QUESTION : request.question,
           items: changed.map((uri) => ({ resource: uri, rule: "unreadable request", decision: "deny" as const, approval: "deny" as const, outcome: "denied", delivered_count: 0 })),
         },
         result: { changed: changed.length, denied: changed.length },
@@ -668,7 +686,8 @@ export class Lifecycle {
       if (changed.length !== approved.length) throw new OwnerDecisionError("refused", WITHDRAW_TOO_LATE);
       const source = this.resolve(request)?.connector.source;
       this.deps.audit.append({
-        ts: this.now().toISOString(), agent: request.agent, tool: "owner_decision", question: request.question, purpose: request.purpose, task_id: request.task_id, jev: null,
+        ts: this.now().toISOString(), agent: request.agent, tool: "owner_decision", question: this.deps.hosted ? HOSTED_WITHDRAWN_QUESTION : request.question,
+        purpose: request.purpose, task_id: request.task_id, jev: null,
         items: changed.map((uri) => ({ resource: uri, rule: "approval withdrawn", decision: "deny" as const, approval: "deny" as const, outcome: "denied", delivered_count: 0 })),
         approval_path: "owner", weak: false, status: "approval_withdrawn", request_id: id,
         ...(source !== undefined ? { source } : {}),

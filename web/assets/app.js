@@ -1,4 +1,4 @@
-// Minimal script: a delete confirmation, the rule form follows the chosen target type, the Connections toggles, and times show in the browser time zone.
+// Keep form submission and all access decisions on the server.
 document.addEventListener("submit", (e) => {
   const msg = e.target.getAttribute("data-confirm");
   if (msg && !window.confirm(msg)) e.preventDefault();
@@ -62,4 +62,162 @@ for (const t of document.querySelectorAll("time[datetime]")) {
   const local = date.toLocaleString(undefined, { weekday: "short", day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" });
   t.title = local;
   if (t.hasAttribute("data-full")) t.textContent = local;
+}
+
+const menu = document.getElementById("menu");
+if (menu) {
+  const close = document.getElementById("close-rail");
+  const shade = document.getElementById("shade");
+  const drawer = (show) => {
+    document.body.classList.toggle("drawer", show);
+    menu.setAttribute("aria-expanded", String(show));
+    shade.hidden = !show;
+    document.querySelector("main").inert = show;
+    document.getElementById("mobile").inert = show;
+    (show ? close : menu).focus();
+  };
+  menu.addEventListener("click", () => drawer(true));
+  for (const el of [close, shade]) el.addEventListener("click", () => drawer(false));
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && !shade.hidden) drawer(false);
+  });
+  matchMedia("(width < 900px)").addEventListener("change", () => {
+    if (!shade.hidden) drawer(false);
+  });
+}
+
+const setup = document.getElementById("setup");
+if (setup) {
+  const id = setup.form.elements.namedItem("id");
+  let suggested = "";
+  const sync = () => {
+    const radio = setup.querySelector(":checked");
+    if (!id.value || id.value === suggested) {
+      suggested = radio.dataset.suggestion;
+      id.value = suggested;
+    }
+    for (const panel of document.querySelectorAll("[data-preview]")) {
+      panel.hidden = panel.dataset.preview !== radio.value;
+    }
+  };
+  setup.addEventListener("change", sync);
+  sync();
+}
+
+if (kind) {
+  const agent = kind.form.elements.namedItem("agent");
+  const icons = document.getElementById("agent-icons").content;
+  const services = {
+    email: ["gmail", "Gmail"], gcal: ["google-calendar", "Google Calendar"],
+    gdrive: ["google-drive", "Google Drive"], whatsapp: ["whatsapp", "WhatsApp"],
+    notion: ["notion", "Notion"], granola: ["granola", "Granola"], label: ["vault", "Label"],
+  };
+  const preview = () => {
+    const key = agent.value.split(/[-_]/)[0];
+    const tile = [...icons.children].find((item) => item.dataset.harness === key) || icons.querySelector('[data-harness="custom"]');
+    document.getElementById("agent-preview").replaceChildren(tile.cloneNode(true), agent.selectedOptions[0].textContent);
+    const [service, title] = services[kind.value.split("-")[0]] || ["vault", "Vault"];
+    const icon = document.createElement("span");
+    icon.className = "tile";
+    icon.dataset.service = service;
+    document.getElementById("service-preview").replaceChildren(icon, title);
+  };
+  kind.form.addEventListener("change", preview);
+  preview();
+}
+
+for (const opener of document.querySelectorAll("[data-open]")) {
+  const modal = document.getElementById(opener.dataset.open);
+  opener.addEventListener("click", () => modal.showModal());
+  for (const close of modal.querySelectorAll("[data-dismiss]")) {
+    close.addEventListener("click", () => modal.close());
+  }
+  modal.addEventListener("click", (e) => {
+    if (e.target !== modal) return;
+    const rect = modal.getBoundingClientRect();
+    if (e.clientX < rect.left || e.clientX > rect.right || e.clientY < rect.top || e.clientY > rect.bottom) modal.close();
+  });
+  if (modal.hasAttribute("data-retry")) {
+    const error = document.querySelector("main > .flash.error");
+    if (error) modal.querySelector("form").before(error.cloneNode(true));
+    modal.showModal();
+  } else if (modal.id === "add-rule" && location.pathname === "/rules" && new URLSearchParams(location.search).get("open") === "add") {
+    modal.showModal();
+  }
+}
+
+const bulk = document.getElementById("selection");
+if (bulk) {
+  const all = document.getElementById("all");
+  const boxes = [...document.querySelectorAll('input[form="selection"]')];
+  const limit = Number(bulk.dataset.limit);
+  const sync = () => {
+    const selected = boxes.filter((box) => box.checked);
+    const count = selected.length;
+    const denyOnly = selected.some((box) => box.hasAttribute("data-deny-only"));
+    all.checked = count === boxes.length;
+    all.indeterminate = count > 0 && !all.checked;
+    bulk.hidden = !count;
+    document.getElementById("total").textContent = count + " selected" +
+      (count > limit ? " · Select up to " + limit : denyOnly ? " · Deny only" : "");
+    for (const button of bulk.querySelectorAll('[name="decision"]')) {
+      button.disabled = count > limit || (denyOnly && button.value === "allow_once");
+    }
+  };
+  function selectAll(checked) {
+    for (const box of boxes) box.checked = checked;
+    sync();
+  }
+  all.addEventListener("change", () => selectAll(all.checked));
+  document.getElementById("clear").addEventListener("click", () => {
+    selectAll(false);
+    all.focus();
+  });
+  for (const box of boxes) box.addEventListener("change", sync);
+  window.addEventListener("pageshow", sync);
+  sync();
+}
+
+function closeOptions(restore) {
+  const button = document.querySelector('[data-options][aria-expanded="true"]');
+  if (!button) return;
+  document.getElementById(button.getAttribute("aria-controls")).hidden = true;
+  button.setAttribute("aria-expanded", "false");
+  if (restore) button.focus();
+}
+document.addEventListener("click", (e) => {
+  const button = e.target.closest("[data-options]");
+  const open = button?.getAttribute("aria-expanded") === "false";
+  closeOptions(false);
+  if (!open) return;
+  const choices = document.getElementById(button.getAttribute("aria-controls"));
+  button.setAttribute("aria-expanded", "true");
+  choices.hidden = false;
+  choices.classList.remove("above");
+  const rect = choices.getBoundingClientRect();
+  choices.classList.toggle("above", rect.bottom > innerHeight && rect.top > rect.height + 50);
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") closeOptions(true);
+});
+
+let toastTimer;
+for (const button of document.querySelectorAll("[data-copy]")) {
+  button.addEventListener("click", async () => {
+    const toast = document.getElementById("toast");
+    const content = button.closest(".copy-box").querySelector("code");
+    try {
+      await navigator.clipboard.writeText(content.textContent);
+      toast.textContent = "Copied";
+    } catch {
+      const range = document.createRange();
+      range.selectNodeContents(content);
+      const selection = window.getSelection();
+      selection.removeAllRanges();
+      selection.addRange(range);
+      toast.textContent = "Use Copy to copy the selected text.";
+    }
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { toast.textContent = ""; }, 3000);
+  });
 }

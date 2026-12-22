@@ -425,7 +425,7 @@ describe("the approval page", () => {
     expect(list.body).toContain(`/approvals/${requestId}`);
     const detail = await send("GET", `/approvals/${requestId}`, { cookie: s.cookie });
     expect(detail.status).toBe(200);
-    expect(detail.body).toContain("Approve one time");
+    expect(detail.body).toContain("Allow once");
     expect(detail.body).toContain('name="decision" value="deny"');
     // The page shows the request. It shows no private value.
     expect(world.hasData(await check(world, ctx, requestId))).toBe(false);

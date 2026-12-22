@@ -109,7 +109,7 @@ describe("hosted approval page: names at render time, nothing stored (review B1)
     expect(body).not.toContain("<dt>Details</dt>");
     expect(body).not.toContain(w.google.c.calendarName);
     expect(body).toContain(`gcal:calendar:${IDS.calendar}`);
-    expect(body).toContain("Approve one time");
+    expect(body).toContain("Allow once");
   });
 });
 
@@ -190,7 +190,7 @@ describe("hosted approval page: the whole GET route is read only (review round 2
     const before = { dump: dumpAll(w.app.db), calls: w.google.calls.length, head: w.app.audit.head() };
     const body = await w.page(id);
     expect(body).not.toContain(w.google.c.calendarName);
-    expect(body).not.toContain("Approve one time");
+    expect(body).not.toContain("Allow once");
     expect({ dump: dumpAll(w.app.db), calls: w.google.calls.length, head: w.app.audit.head() }).toEqual(before);
     // Guard: the expiry is real. A decision applies it and writes its entry.
     expect(() => w.app.owner.decide(id, "allow_once")).toThrow();
@@ -228,7 +228,7 @@ describe("hosted approval page: the whole GET route is read only (review round 2
     const calls = w.google.calls.length;
     const body = await w.page(id);
     expect(body).not.toContain("<dt>Details</dt>");
-    expect(body).toContain("Approve one time");
+    expect(body).toContain("Allow once");
     expect([fresh.mock.calls.length, w.google.calls.length - calls]).toEqual([0, 0]);
   });
 });

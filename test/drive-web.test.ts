@@ -202,7 +202,8 @@ describe("web app with Drive rules", () => {
 
     const services = await send("GET", "/connections", { cookie });
     expect(services.body).toMatch(/id="google-drive">[\s\S]*?Connected</);
-    expect(services.body).toContain("googledrive-simple.svg");
+    expect(services.body).toContain("v3-drive.svg");
+    expect((await send("GET", "/static/v3-drive.svg")).status).toBe(200);
     expect((await send("GET", "/static/googledrive-simple.svg")).status).toBe(200);
   });
 });

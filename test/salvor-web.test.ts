@@ -10,7 +10,7 @@ import { overviewPage } from "../src/web/overview.js";
 import { startWeb } from "../src/web/server.js";
 import { makeApp } from "./helpers.js";
 
-// the Salvor dashboard chrome (sidebar) and the overview (admin home). Fictional data only.
+// the Warden dashboard chrome (sidebar) and the overview (admin home). Fictional data only.
 
 type Reply = { status: number; headers: Record<string, string | string[] | undefined>; body: string };
 let dir: string;
@@ -61,48 +61,50 @@ async function serve(app: App): Promise<string> {
 function fictionalApp(): App {
   const app = makeApp();
   app.agents.add("demo-agent", { approvalMode: "owner" });
+  const request = app.pending.create({ agent: "demo-agent", approvalMode: "owner", question: "Which meetings?", purpose: "Prepare notes",
+    taskId: null, items: [{ uri: "granola:*", description: "Meetings", reason: "owner rule" }] }, 24);
   app.audit.append({ ts: new Date().toISOString(), agent: "demo-agent", tool: "granola_list_meetings", question: null, purpose: "Prepare notes", task_id: null, jev: null,
-    items: [{ resource: "granola:*", rule: "owner rule", decision: "ask", outcome: "pending" }], approval_path: "owner", weak: false, status: "pending", request_id: null, source: "granola" });
+    items: [{ resource: "granola:*", rule: "owner rule", decision: "ask", outcome: "pending" }], approval_path: "owner", weak: false, status: "pending", request_id: request.id, source: "granola" });
   app.audit.append({ ts: new Date().toISOString(), agent: "demo-agent", tool: "ask", question: "Which wine?", purpose: "Book a table", task_id: null, jev: null,
     items: [{ resource: "pref_wines", rule: "default", decision: "ask", outcome: "denied", approval: "deny" }], approval_path: "owner", weak: false, status: "ok", request_id: null });
   return app;
 }
 
-describe("Salvor dashboard", () => {
-  it("brands the login page as Salvor and keeps the token command", async () => {
+describe("Warden dashboard", () => {
+  it("brands the login page as Warden and keeps the token command", async () => {
     web = await startWeb(makeApp(), { hosts: ["127.0.0.1"], port: 0, tokenPath });
     port = web.port;
     const page = (await send("GET", "/login")).body;
-    expect(page).toContain("<title>Log in · Salvor</title>");
-    expect(page).toContain('<span class="salvor-name">Salvor</span>');
+    expect(page).toContain("<title>Log in · Warden</title>");
+    expect(page).toContain('<div class="login-brand" role="img" aria-label="Warden">');
     expect(page).toContain("<code>warden token show web</code>");
-    expect(page).not.toContain("· Warden</title>");
+    expect(page).not.toContain("· Salvor</title>");
   });
 
-  it("uses Salvor titles and a sidebar with the navigation grouped by product", async () => {
+  it("shares the Warden navigation between desktop and mobile", async () => {
     const app = fictionalApp();
     const cookie = await serve(app);
     const seq = app.audit.tail(1)[0]!.seq;
     const pages = [
-      ["/", "Overview", "/", ""], ["/audit", "Activity", "/audit", "warden"], ["/audit?view=flat", "Activity", "/audit", "warden"],
-      [`/audit/${seq}`, "Activity", "/audit", "warden"], ["/connections", "Connections", "/connections", "warden"], ["/rules", "Rules", "/rules", "warden"],
+      ["/", "Dashboard", "/"], ["/audit", "Activity", "/audit"], ["/audit?view=flat", "Activity", "/audit"],
+      [`/audit/${seq}`, "Activity", "/audit"], ["/connections", "Integrations", "/connections"], ["/rules", "Rules", "/rules"],
+      ["/agents", "Agents", "/agents"], ["/settings", "Settings", "/settings"], ["/approvals", "Approvals", "/approvals"],
     ] as const;
-    for (const [path, title, current, product] of pages) {
+    for (const [path, title, current] of pages) {
       const page = (await send("GET", path, { cookie })).body;
-      expect(page, path).toContain(`<title>${title} · Salvor</title>`);
-      expect(page, path).toContain(`<body class="signed-in${product ? ` ${product}` : ""}">`);
-      // The desktop sidebar and the phone menu: the same navigation, with unique label ids.
-      expect(page, path).toContain('<aside class="side">\n<a class="brand" href="/" aria-label="Salvor Security: overview">');
-      expect(page, path).toContain('<header class="bar">\n<a class="brand" href="/" aria-label="Salvor Security: overview">');
-      expect(page, path).toContain('<details class="menu"><summary>Menu</summary><div class="menu-panel"><nav class="side-nav" aria-label="Main">');
-      for (const where of ["side", "menu"]) {
-        expect(page, path).toContain(`<div class="nav-group warden" role="group" aria-labelledby="${where}-warden"><p class="nav-label" id="${where}-warden">Warden</p>`);
-      }
+      expect(page, path).toContain(`<title>${title} · Warden</title>`);
+      expect(page, path).toContain('<body class="signed-in">');
+      expect(page, path).toContain('<aside id="rail">');
+      expect(page, path).toContain('<header id="mobile">');
+      expect(page, path).toContain('aria-controls="rail" aria-expanded="false"');
+      expect(page, path).toContain('src="/static/mascot.svg?v=');
       const navs = page.match(/<nav class="side-nav" aria-label="Main">[\s\S]*?<\/nav>/g)!;
-      expect(navs, path).toHaveLength(2);
+      expect(navs, path).toHaveLength(1);
       for (const nav of navs) {
-        expect(nav).toMatch(/<ul class="nav-list"><li><a href="\/"[^>]*>Overview<\/a><\/li><\/ul>/);
-        expect(nav).toMatch(/Warden<\/p><ul class="nav-list"><li><a href="\/audit"[^>]*>Activity<\/a><\/li><li><a href="\/approvals"[^>]*>Approvals<\/a><\/li><li><a href="\/connections"[^>]*>Connections<\/a><\/li><li><a href="\/rules"[^>]*>Rules<\/a><\/li><\/ul>/);
+        expect([...nav.matchAll(/<a href="([^"]+)"[^>]*><svg[^>]*>.*?<\/svg>([^<]+)<\/a>/g)].map((m) => m.slice(1))).toEqual([
+          ["/", "Dashboard"], ["/approvals", "Approvals"], ["/rules", "Rules"], ["/agents", "Agents"],
+          ["/connections", "Integrations"], ["/audit", "Activity"], ["/settings", "Settings"],
+        ]);
         // GAIA is removed: no GAIA group and no Memory page in the navigation.
         expect(nav).not.toContain("GAIA");
         expect(nav).not.toContain('href="/memory"');
@@ -110,13 +112,13 @@ describe("Salvor dashboard", () => {
         expect(nav.match(/aria-current="page"/g), path).toHaveLength(1);
         expect(nav, path).toContain(`<a href="${current}" aria-current="page">`);
       }
-      // Log out stays a POST form with the CSRF field, in the sidebar and in the menu.
+      // Log out stays a POST form with the CSRF field, in the shared rail.
       const logouts = page.match(/<form method="post" action="\/logout" class="logout"><input type="hidden" name="csrf" value="[^"]+"><button class="page-control">/g);
-      expect(logouts, path).toHaveLength(2);
+      expect(logouts, path).toHaveLength(1);
       // The old top navigation is gone.
       expect(page, path).not.toContain('<header class="top">');
       expect(page, path).not.toContain("nav-links");
-      expect(page, path).not.toContain("\u2014");
+      expect(page, path).not.toMatch(/[\u2013\u2014]/);
       expect(page, path).not.toMatch(/<script(?![^>]*\ssrc=)/);
       expect(page, path).not.toMatch(/\sstyle=|<style|\son[a-z]+=/i);
     }
@@ -137,8 +139,8 @@ describe("Salvor dashboard", () => {
     port = web.port;
     const page = (await send("GET", "/login")).body;
     expect(page).toContain("<body>");
-    expect(page).not.toContain('class="side"');
-    expect(page).not.toContain('class="bar"');
+    expect(page).not.toContain('id="rail"');
+    expect(page).not.toContain('id="mobile"');
     expect(page).not.toContain('action="/logout"');
   });
 
@@ -147,8 +149,8 @@ describe("Salvor dashboard", () => {
     const page = await send("GET", "/", { cookie });
     expect(page.status).toBe(200);
     const body = page.body;
-    expect(body).toContain("<title>Overview · Salvor</title>");
-    expect(body).toContain("<h1>Overview</h1>");
+    expect(body).toContain("<title>Dashboard · Warden</title>");
+    expect(body).toContain("<h1>Dashboard</h1>");
     // No lander: no product cards, no large wordmarks, no taglines.
     for (const old of ['class="products"', "product-warden", "product-vault", "product-lead", "wordmark", "vault-mark", "vault-dial", "source-button", "role=\"tooltip\""]) {
       expect(body).not.toContain(old);
@@ -156,27 +158,28 @@ describe("Salvor dashboard", () => {
     for (const tagline of ["AI agents get your private data only through requests you approve.", "The memory your AI coding tools wrote or loaded"]) {
       expect(body).not.toContain(tagline);
     }
-    // What waits for the owner, with a link to Activity.
-    expect(body).toMatch(/<section class="needs" aria-labelledby="needs-title">[\s\S]*1 request waits for you\.<\/span><a href="\/audit">Open Activity<\/a>/);
+    expect(body).toMatch(/<section class="panel feature">[\s\S]*1 request waits for you\.<\/span>[\s\S]*href="\/approvals\/req_[\w-]+">Review request/);
+    expect(body).toContain("Recent activity");
+    expect(body).toContain('<span class="stat-label">Audit activity</span>');
     // The counts: the audit log of the last 7 days, the rules and the agents.
     expect(body).toMatch(/<ul class="stats" aria-label="At a glance">/);
     expect(body).toMatch(/<a href="\/audit"><strong>2<\/strong><span class="stat-label">Requests<\/span><span class="stat-note">Last 7 days<\/span><\/a>/);
-    expect(body).toMatch(/<li class="stat ask"><a href="\/audit"><strong>1<\/strong><span class="stat-label">Waiting for you<\/span>/);
+    expect(body).toMatch(/<li class="stat ask"><a href="\/approvals"><strong>1<\/strong><span class="stat-label">Pending approvals<\/span>/);
     expect(body).toMatch(/<a href="\/audit\?kind=denials"><strong>1<\/strong><span class="stat-label">Blocked<\/span>/);
-    expect(body).toMatch(/<a href="\/rules"><strong>0<\/strong><span class="stat-label">Rules<\/span>/);
-    expect(body).toMatch(/<a href="\/connections#agents-title"><strong>1<\/strong><span class="stat-label">Agent<\/span>/);
+    expect(body).toMatch(/<a href="\/rules"><strong>0<\/strong><span class="stat-label">Active rules<\/span>/);
+    expect(body).toMatch(/<a href="\/agents"><strong>1<\/strong><span class="stat-label">Connected agents<\/span>/);
     // Connections (Warden): a short list with a small mark and a state. No GAIA memory panel or count.
-    expect(body).toContain('<h2 id="connections-title"><span class="product-label">Warden</span>Connections</h2><a class="panel-link" href="/connections">Open Connections</a>');
+    expect(body).toContain('Integrations</h2><a href="/connections">Manage</a>');
     expect(body).not.toContain("GAIA");
     expect(body).not.toContain("sources-title");
     expect(body).not.toContain("/memory");
     expect(body).not.toContain("Memory item");
     for (const name of ["Gmail", "Google Calendar", "Google Drive", "Notion", "Granola", "WhatsApp"]) {
-      expect(body).toMatch(new RegExp(`<span class="status-name"><img src="/static/[a-z-]+\\.svg\\?v=[^"]+" width="16" height="16" alt=""><span class="status-copy">${name}</span></span><span class="status`));
+      expect(body).toMatch(new RegExp(`<span class="status-name"><img src="/static/[a-z0-9-]+\\.svg\\?v=[^"]+" width="16" height="16" alt=""><span class="status-copy">${name}</span></span><span class="status`));
     }
     expect(body).not.toContain("Private data access");
     expect(body).not.toContain("Universal memory");
-    expect(body).not.toContain("\u2014");
+    expect(body).not.toMatch(/[\u2013\u2014]/);
     // Every mark comes from the static allow-list.
     for (const [, name] of body.matchAll(/<img src="\/static\/([a-z0-9.-]+)\?v=/g)) expect((await send("GET", `/static/${name}`)).status, name).toBe(200);
     // CSP: the header does not change, no inline script or style, and no external URL.
@@ -208,8 +211,8 @@ describe("Salvor dashboard", () => {
     }
     // the GAIA styles are gone with GAIA.
     for (const gaia of [".vault", ".memory-text", ".source-row", "GAIA"]) expect(css, gaia).not.toContain(gaia);
-    expect(css).toContain(".side {");
-    expect(css).toContain("details.menu > summary");
+    expect(css).toContain("#rail {");
+    expect(css).toContain(".drawer #rail");
   });
 
   it("has no memory pages", async () => {
@@ -240,7 +243,7 @@ describe("Salvor dashboard", () => {
         ...(["gmail", "google-calendar", "google-drive"] as const).map((id) => ({ id, state: "error" as const })),
         ...(["notion", "granola", "whatsapp"] as const).map((id) => ({ id, state: "off" as const })),
       ],
-      attention, audit: [], rules: 0, agents: 0,
+      attention, audit: [], approvals: [], clientPending: 0, rules: 0, agents: 0,
     }, Date.now()).html;
     // One broken Google account makes three rows red, but counts once. its address shows once, on its own row.
     const one = view({ google: ["demo@example.com"], other: 0 });
@@ -285,6 +288,9 @@ describe("Salvor dashboard", () => {
     const body = overviewPage({
       connectors: (["gmail", "google-calendar", "google-drive", "notion", "granola", "whatsapp"] as const).map((id) => ({ id, state: "off" as const })),
       attention: { google: [], other: 0 },
+      approvals: ["2026-11-01T12:00:00Z", "2026-11-10T13:00:00Z"].map((created_at, n) =>
+        ({ id: `req_${n}`, created_at, agent: "demo-agent", question: "Which wine?", purpose: "Book a table" })),
+      clientPending: 0,
       audit: [
         { seq: 1, entry: request("2026-11-01T12:00:00Z", "pending") },
         { seq: 2, entry: request("2026-11-01T13:00:00Z", "denied") },
@@ -297,7 +303,7 @@ describe("Salvor dashboard", () => {
       rules: 0, agents: 1,
     }, now).html;
     expect(body).toContain("2 requests wait for you.</span>");
-    expect(body).toMatch(/<a href="\/audit"><strong>2<\/strong><span class="stat-label">Waiting for you<\/span><span class="stat-note">Open now<\/span><\/a>/);
+    expect(body).toMatch(/<a href="\/approvals"><strong>2<\/strong><span class="stat-label">Pending approvals<\/span><\/a>/);
     // Requests and Blocked stay last 7 days: the 10-day-old pending and blocked entries are out of that window.
     expect(body).toMatch(/<a href="\/audit"><strong>2<\/strong><span class="stat-label">Requests<\/span><span class="stat-note">Last 7 days<\/span><\/a>/);
     expect(body).toMatch(/<a href="\/audit\?kind=denials"><strong>0<\/strong><span class="stat-label">Blocked<\/span><span class="stat-note">Last 7 days<\/span><\/a>/);

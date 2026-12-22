@@ -287,7 +287,7 @@ describe("web server restart", () => {
     await start();
     const page = await send("GET", "/connections", { cookie });
     expect(page.status).toBe(200);
-    expect(page.body).toContain("<h1>Connections</h1>");
+    expect(page.body).toContain("<h1>Integrations</h1>");
     expect(csrfOf((await send("GET", "/rules", { cookie })).body)).toBe(csrf);
   });
 

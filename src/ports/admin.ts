@@ -49,8 +49,8 @@ export interface RulesAdmin {
 }
 
 export interface ApprovalsAdmin {
-  /** The requests that wait for the owner. */
-  list(): Promise<OwnerSummary[]>;
+  /** The requests that wait for the owner. A read-only list skips due requests without recording expiry. */
+  list(options?: { readOnly?: boolean }): Promise<OwnerSummary[]>;
   /** Throws when no owner request has this id. */
   show(id: string): Promise<OwnerSummary>;
   /**

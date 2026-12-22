@@ -102,14 +102,26 @@ export class PendingStore {
     return this.get(id)!;
   }
 
-  listOwner(): PendingRequest[] {
+  /** Native requests also use the client column value. Count each request once, even with multiple items. */
+  countClientPending(): number {
+    const row = statement(this.db, `SELECT COUNT(*) AS total FROM pending_requests r
+      JOIN agents a ON a.id = r.agent
+      WHERE r.approval_mode = 'client' AND r.expires_at > ?
+      AND EXISTS (SELECT 1 FROM pending_items i WHERE i.request_id = r.id AND i.state = 'pending')`)
+      .get(this.now().toISOString()) as { total: number };
+    return row.total;
+  }
+
+  listOwner({ readOnly = false }: { readOnly?: boolean } = {}): PendingRequest[] {
     // Include approved items too: this method has always applied their expiry.
     const rows = statement(this.db, `SELECT r.* FROM pending_requests r
       WHERE r.approval_mode = 'owner' AND EXISTS (
         SELECT 1 FROM pending_items i WHERE i.request_id = r.id
           AND i.state IN ('pending','approved_once','approved_always'))
       ORDER BY r.created_at, r.id`).all() as StoredRequest[];
-    return rows.map((r) => this.readRequest(r)).filter((r) => r.items.some((i) => i.state === "pending"));
+    const now = readOnly ? this.now().toISOString() : null;
+    return rows.filter((r) => !now || r.expires_at > now)
+      .map((r) => this.readRequest(r, !readOnly)).filter((r) => r.items.some((i) => i.state === "pending"));
   }
 
   /**

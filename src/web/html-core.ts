@@ -40,63 +40,81 @@ export interface Page {
   logout?: boolean;
 }
 
-/** the Salvor mark. Salvor is the company and the dashboard. Warden is its product. */
-export const salvorMark = (large = false) =>
-  html`<span class="salvor-mark${large ? " large" : ""}"><span class="salvor-name">Salvor</span><span class="salvor-sub">Security</span></span>`;
+// Salvor design system paths. The stroke follows the tile's foreground color.
+const paths = Object.freeze({
+  dashboard: 'M3 4Q3 3 4 3H9Q10 3 10 4V9Q10 10 9 10H4Q3 10 3 9ZM14 4Q14 3 15 3H20Q21 3 21 4V9Q21 10 20 10H15Q14 10 14 9ZM3 15Q3 14 4 14H9Q10 14 10 15V20Q10 21 9 21H4Q3 21 3 20ZM14 15Q14 14 15 14H20Q21 14 21 15V20Q21 21 20 21H15Q14 21 14 20Z',
+  approvals: 'M2 14l3-10h14l3 10v5q0 1-1 1H3q-1 0-1-1zM2 14h6l2 3h4l2-3h6M9 9l2 2 4-4',
+  rules: 'M3 7h3m6 0h9M3 17h9m6 0h3M6 7a3 3 0 1 0 6 0 3 3 0 1 0-6 0m6 10a3 3 0 1 0 6 0 3 3 0 1 0-6 0',
+  integrations: 'M9 3H4a1 1 0 0 0-1 1v5a3 3 0 1 1 0 6v5a1 1 0 0 0 1 1h5a3 3 0 1 1 6 0h4a1 1 0 0 0 1-1v-5a3 3 0 1 0 0-6V4a1 1 0 0 0-1-1h-4a3 3 0 1 1-6 0Z',
+  activity: 'M2 12h5l3-9 4.5 18L18 12h4',
+  settings: 'M10 2h4l.8 2.5 2 .9 2.5-1.1 2.2 3.6-2 2.1v4l2 2.1-2.2 3.6-2.5-1.1-2 .9L14 22h-4l-.8-2.5-2-.9-2.5 1.1-2.2-3.6 2-2.1v-4l-2-2.1 2.2-3.6 2.5 1.1 2-.9ZM8.5 12a3.5 3.5 0 1 0 7 0 3.5 3.5 0 1 0-7 0',
+  agents:'M10 21v-4m-6 4v-3q0-4 6-4t6 4v3M6.5 7a3.5 3.5 0 1 0 7 0 3.5 3.5 0 1 0-7 0M17 4q6 3.5 0 7m1 3q4 1 4 5v2',
+  arrow:'M3 12h18m-7-7 7 7-7 7',
+  check:'m4 12 5 5L20 6',
+  verified:'M3 12a9 9 0 1 0 18 0 9 9 0 1 0-18 0m5 0 3 3 5-6',
+  close:'m6 6 12 12M6 18 18 6',
+  menu:'M3 5h18M3 12h18M3 19h18',
+  plus:'M4 12h16M12 4v16',
+  down:'m6 9 6 6 6-6',
+  cursor:'M12 2 3 7v10l9 5 9-5V7zM3 7l9 5 9-5M12 12v10m0-10 9 5',
+  custom:'M8 16 4 12l4-4m8 0 4 4-4 4M14 4l-4 16',
+  clock:'M3 12a9 9 0 1 0 18 0 9 9 0 1 0-18 0M12 7v5l3 2',
+  chain:'m10 13.5 4-4M7 11l-2 2a5 5 0 0 0 7 7l3-3a5 5 0 0 0 0-7M17 13l2-2a5 5 0 0 0-7-7L9 7a5 5 0 0 0 0 7',
+  copy:'M9 9h12v12H9zM15 5V3H3v12h2',
+  trash:'M3 6h18M9 6V3h6v3m-10 0 1 15h12l1-15m-9 4v7m4-7v7',
+  editor: 'M3 8l3-2 11 11V7L6 18l-3-2L17 2l4 2v16l-4 2z',
+  logout: "M10 4H4v16h6M9 12h12m-5-5 5 5-5 5",
+});
+export const glyph = (name: keyof typeof paths) => html`<svg aria-hidden="true" class="icon ${name}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="${paths[name]}"/></svg>`;
 
-/** the product of a page. Warden pages use the gold hue. */
-const PRODUCT: Record<NonNullable<Page["nav"]>, "warden" | null> = {
-  overview: null, connections: "warden", audit: "warden", approvals: "warden", rules: "warden", agents: "warden", settings: "warden",
-};
+const brand = (assets: AssetUrls) => html`<a class="brand" href="/" aria-label="Warden dashboard">
+<img src="${assets.url("mascot.svg")}" width="34" height="34" alt="Warden">
+<svg viewBox="42 4 123 30" aria-hidden="true">
+        <g fill="currentColor" fill-rule="evenodd">
+          <path d="M43 8h4.6l5 16 5.2-16h3.8l5.2 16 5-16h4.5l-7.5 22h-4.1l-5-15.5L54.5 30h-4.1z"/>
+          <path d="M88.7 13.8h4V30h-4v-2a7.3 7.3 0 0 1-5.7 2.4c-10.6 0-10.6-17 0-17 2.4 0 4.4.9 5.7 2.5zm-4.8 3.2c-6.2 0-6.2 9.8 0 9.8 6.4 0 6.4-9.8 0-9.8"/>
+          <path d="M96.5 13.8h4v2.8q1.6-3.3 6.2-3.1v4.1q-6.2-.5-6.2 5.8V30h-4z"/>
+          <path d="M121 8.8 125 7v23h-4v-2a7.3 7.3 0 0 1-5.7 2.4c-10.6 0-10.6-17 0-17 2.4 0 4.4.9 5.7 2.5zm-4.8 8.2c-6.2 0-6.2 9.8 0 9.8 6.4 0 6.4-9.8 0-9.8"/>
+          <path d="M144.7 23.2h-12.6c.8 4.6 6.6 5.1 9 2l3 1.8c-3.7 5.8-16.2 4.5-16.2-5.1 0-11.4 17.9-11.7 16.8 1.3zm-12.6-2.9h8.7c-.8-4.8-7.7-4.8-8.7 0"/>
+          <path d="M147.6 13.8h4v2.1c3.4-4.5 11.6-2.9 11.6 4.3V30h-4.1v-9.1c0-5.3-7.5-5.1-7.5.6V30h-4z"/>
+        </g>
+      </svg></a>`;
 
-/**
- * the sidebar navigation. Overview, then a Warden group, then a quiet Log out.
- * The page writes it twice: once in the desktop sidebar and once in the phone menu, a native <details>. CSS shows one
- * of the two, so the other is display: none and out of the accessibility tree. `id` keeps the label ids unique.
- */
-function sideNav(page: Page, id: string): Raw {
-  const link = (key: NonNullable<Page["nav"]>, href: string, label: string) =>
-    html`<li><a href="${href}"${page.nav === key ? raw(' aria-current="page"') : ""}>${label}</a></li>`;
+function sideNav(page: Page): Raw {
+  const link = (key: NonNullable<Page["nav"]>, href: string, label: string, icon: keyof typeof paths) =>
+    html`<a href="${href}"${page.nav === key ? raw(' aria-current="page"') : ""}>${glyph(icon)}${label}</a>`;
   return html`<nav class="side-nav" aria-label="Main">
-<ul class="nav-list">${link("overview", "/", "Overview")}</ul>
-<div class="nav-group warden" role="group" aria-labelledby="${id}-warden"><p class="nav-label" id="${id}-warden">Warden</p><ul class="nav-list">${link("audit", "/audit", "Activity")}${link("approvals", "/approvals", "Approvals")}${link("connections", "/connections", "Connections")}${link("rules", "/rules", "Rules")}</ul></div>
+${link("overview", "/", "Dashboard", "dashboard")}
+${link("approvals", "/approvals", "Approvals", "approvals")}
+${link("rules", "/rules", "Rules", "rules")}
+${link("agents", "/agents", "Agents", "agents")}
+${link("connections", "/connections", "Integrations", "integrations")}
+${link("audit", "/audit", "Activity", "activity")}
+${link("settings", "/settings", "Settings", "settings")}
 </nav>
-${page.logout === false ? "" : html`<form method="post" action="/logout" class="logout"><input type="hidden" name="csrf" value="${page.csrf}"><button class="page-control"><span>Log out</span><svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true" focusable="false"><path d="M7 2.5H3.5v11H7M6.5 8h7M11 5.5 13.5 8 11 10.5"/></svg></button></form>`}`;
+${page.logout === false ? "" : html`<form method="post" action="/logout" class="logout"><input type="hidden" name="csrf" value="${page.csrf}"><button class="page-control">${glyph("logout")}Log out</button></form>`}`;
 }
 
-const brand = () => html`<a class="brand" href="/" aria-label="Salvor Security: overview">${salvorMark()}</a>`;
-
-/** `assets` gives the URL of each static file: the AssetManifest of the web app. */
 export function layout(page: Page, assets: AssetUrls): string {
-  const product = page.nav ? PRODUCT[page.nav] : null;
-  const classes = [page.csrf ? "signed-in" : "", product ?? ""].filter(Boolean).join(" ");
-  const content = html`<main>
-${page.flash ? html`<p class="flash ${page.flash.kind}" role="status">${page.flash.text}</p>` : ""}
-${page.body}
-</main>
-<footer><span class="lockup" role="img" aria-label="Salvor Security"><span class="salvor" aria-hidden="true">SALVOR</span><span class="security" aria-hidden="true">SECURITY</span></span></footer>`;
   return "<!doctype html>" + html`<html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="same-origin">
-<meta name="theme-color" content="#080b0f">
-<title>${page.title} · Salvor</title>
+<meta name="theme-color" content="#0e0f12">
+<title>${page.title} · Warden</title>
 <link rel="icon" href="${assets.url("favicon.svg")}" type="image/svg+xml">
-<link rel="preload" href="${assets.url("chakra-petch-latin.woff2")}" as="font" type="font/woff2" crossorigin>
-<link rel="preload" href="${assets.url("unica-one-latin.woff2")}" as="font" type="font/woff2" crossorigin>
-<link rel="preload" href="${assets.url("asimovian-latin.woff2")}" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="${assets.url("manrope-latin.woff2")}" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="${assets.url("app.css")}">
 <script src="${assets.url("app.js")}" defer></script>
-</head><body${classes ? html` class="${classes}"` : ""}>
-${page.csrf ? html`<aside class="side">
-${brand()}
-${sideNav(page, "side")}
-</aside>
-<header class="bar">
-${brand()}
-<details class="menu"><summary>Menu</summary><div class="menu-panel">${sideNav(page, "menu")}</div></details>
-</header>
-<div class="content">
-${content}
-</div>` : content}
+</head><body${page.csrf ? raw(' class="signed-in"') : ""}>
+${page.csrf ? html`<a class="skip" href="#main">Skip to main content</a>
+<header id="mobile">${brand(assets)}<button id="menu" aria-label="Show navigation" aria-controls="rail" aria-expanded="false">${glyph("menu")}</button></header>
+<div id="shade" hidden></div>
+<aside id="rail"><div class="between" id="brand-row">${brand(assets)}<button id="close-rail" aria-label="Hide navigation">${glyph("close")}</button></div>
+${sideNav(page)}</aside>` : ""}
+<main id="main" tabindex="-1">
+${page.flash ? html`<p class="flash ${page.flash.kind}" role="status">${page.flash.text}</p>` : ""}
+${page.body}
+</main>
+<div role="status" id="toast"></div>
 </body></html>`.html;
 }

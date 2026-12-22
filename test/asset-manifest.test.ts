@@ -32,11 +32,11 @@ describe("DiskAssetManifest (hosted plan S6)", () => {
     const dir = mkdtempSync(join(tmpdir(), "warden-assets-"));
     dirs.push(dir);
     const files = staticFiles();
-    for (const [name, file] of files) writeFileSync(join(dir, name), name === "unica-one-latin.woff2" ? Buffer.from("fictional font") : name === "app.css" ? readCss() : file.body);
+    for (const [name, file] of files) writeFileSync(join(dir, name), name === "manrope-latin.woff2" ? Buffer.from("fictional font") : name === "app.css" ? readCss() : file.body);
     const other = new DiskAssetManifest(dir);
-    expect(other.get("unica-one-latin.woff2")!.version).not.toBe(files.get("unica-one-latin.woff2")!.version);
+    expect(other.get("manrope-latin.woff2")!.version).not.toBe(files.get("manrope-latin.woff2")!.version);
     // app.css names the font with the version of its own folder.
-    expect(Buffer.from(other.get("app.css")!.bytes()).toString("utf8")).toContain(other.url("unica-one-latin.woff2"));
+    expect(Buffer.from(other.get("app.css")!.bytes()).toString("utf8")).toContain(other.url("manrope-latin.woff2"));
     expect(new DiskAssetManifest().get("favicon.svg")!.version).toBe(files.get("favicon.svg")!.version);
   });
 });
@@ -56,4 +56,14 @@ describe("StaticAsset.bytes()", () => {
     expect(staticFiles().get("favicon.svg")!.body.equals(before)).toBe(true);
     expect(manifest.get("favicon.svg")!.bytes()).not.toBe(manifest.get("favicon.svg")!.bytes());
   });
+});
+
+it("keeps dark text and a gold border on every gold hover state", () => {
+  const css = readCss().toString();
+  const rules = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)];
+  for (const selector of ["main a.gold:hover", ".button.gold:hover", "button.gold:hover"]) {
+    const rule = rules.findLast(([, selectors]) => selectors!.split(",").some((s) => s.trim() === selector));
+    expect(rule?.[2], selector).toMatch(/(?:^|;)\s*color:\s*#201a10\s*;/);
+    expect(rule?.[2], selector).toMatch(/border-color:\s*#d7b97e\s*;/);
+  }
 });

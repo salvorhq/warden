@@ -112,37 +112,36 @@ async function signedIn(t: Awaited<ReturnType<typeof both>>) {
 }
 
 /**
- * The login page as the renderer of main (e534210) gave it through startWeb, captured once from that revision. Only
+ * The Option 10 login page through startWeb. Only
  * the CSRF token (random) and the asset hashes (?v=, they follow the package files) are placeholders. The text is
  * a literal, so a change of the shared renderer core shows here, not only as a difference between the two paths.
  */
-const MAIN_LOGIN_HTML = [
+const LOGIN_HTML = [
   "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">",
   "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">",
   "<meta name=\"referrer\" content=\"same-origin\">",
-  "<meta name=\"theme-color\" content=\"#080b0f\">",
-  "<title>Log in \u00b7 Salvor</title>",
+  "<meta name=\"theme-color\" content=\"#0e0f12\">",
+  "<title>Log in \u00b7 Warden</title>",
   "<link rel=\"icon\" href=\"/static/favicon.svg?v=<hash>\" type=\"image/svg+xml\">",
-  "<link rel=\"preload\" href=\"/static/chakra-petch-latin.woff2?v=<hash>\" as=\"font\" type=\"font/woff2\" crossorigin>",
-  "<link rel=\"preload\" href=\"/static/unica-one-latin.woff2?v=<hash>\" as=\"font\" type=\"font/woff2\" crossorigin>",
-  "<link rel=\"preload\" href=\"/static/asimovian-latin.woff2?v=<hash>\" as=\"font\" type=\"font/woff2\" crossorigin>",
+  "<link rel=\"preload\" href=\"/static/manrope-latin.woff2?v=<hash>\" as=\"font\" type=\"font/woff2\" crossorigin>",
   "<link rel=\"stylesheet\" href=\"/static/app.css?v=<hash>\">",
   "<script src=\"/static/app.js?v=<hash>\" defer></script>",
   "</head><body>",
-  "<main>",
+  "",
+  "<main id=\"main\" tabindex=\"-1\">",
   "",
   "<div class=\"login-wrap\">",
-  "<p class=\"login-brand\"><span class=\"salvor-mark large\"><span class=\"salvor-name\">Salvor</span><span class=\"salvor-sub\">Security</span></span></p>",
   "<form method=\"post\" action=\"/login\" class=\"card login\">",
-  "<h1>Log in</h1>",
+  "<div class=\"login-brand\" role=\"img\" aria-label=\"Warden\"></div>",
+  "<h1>Log in to Warden</h1>",
   "<p class=\"hint\">Run <code>warden token show web</code> on the server to show the access token. Paste it here.</p>",
   "<input type=\"hidden\" name=\"csrf\" value=\"<csrf>\">",
   "<label>Access token <input type=\"password\" name=\"token\" autocomplete=\"current-password\" required autofocus></label>",
-  "<button>Log in</button>",
+  "<button class=\"gold\">Log in</button>",
   "</form>",
   "</div>",
   "</main>",
-  "<footer><span class=\"lockup\" role=\"img\" aria-label=\"Salvor Security\"><span class=\"salvor\" aria-hidden=\"true\">SALVOR</span><span class=\"security\" aria-hidden=\"true\">SECURITY</span></span></footer>",
+  "<div role=\"status\" id=\"toast\"></div>",
   "</body></html>",
 ].join("\n");
 
@@ -285,7 +284,7 @@ describe("createWebFetchHandler for a hosted root (no Node, no disk, no sign-in 
   /** A manifest in memory, as a build step can make it. */
   const manifest: AssetManifest = {
     url: (name) => `/static/${name}?v=h-${name.length}`,
-    get: (name) => ["app.css", "app.js", "favicon.svg", "gmail-simple.svg"].includes(name)
+    get: (name) => ["app.css", "app.js", "favicon.svg", "v3-gmail.svg"].includes(name)
       ? { type: name.endsWith(".css") ? "text/css; charset=utf-8" : "text/plain", version: `h-${name.length}`, bytes: () => new TextEncoder().encode(`/* ${name} */`) }
       : undefined,
     names: () => ["app.css", "app.js"],
@@ -324,7 +323,7 @@ describe("createWebFetchHandler for a hosted root (no Node, no disk, no sign-in 
     expect(page.status).toBe(200);
     const body = await page.text();
     expect(body).toContain('href="/static/app.css?v=h-7"');
-    expect(body).toContain('src="/static/gmail-simple.svg?v=h-16"');
+    expect(body).toContain('src="/static/v3-gmail.svg?v=h-12"');
     expect(page.headers.get("content-security-policy")).toContain("default-src 'none'");
     const head = await call("HEAD", "/connections");
     expect([head.status, await head.text()]).toEqual([200, ""]);
@@ -598,15 +597,15 @@ describe("old renderer calls keep working (review m6)", () => {
     expect(page).toContain(`href="${css}"`);
     expect(page).toContain('action="/logout"');
     const view = { whatsapp: { ok: false, cause: "not_configured", detail: "x" }, accounts: [], calendar: [], drive: [], notion: { state: "not_connected" }, agents: [] } as never;
-    const icon = new DiskAssetManifest().url("gmail-simple.svg");
+    const icon = new DiskAssetManifest().url("v3-gmail.svg");
     expect(connectionsPage(view, NOW).html).toContain(`src="${icon}"`);
     expect(connectionsPage(view, NOW, "x".repeat(43)).html).toBe(pages.connectionsPage(view, NOW, "x".repeat(43)).html);
     const rows = connectors(view, NOW);
     expect(rows[0]!.icon).toBeInstanceOf(Raw);
     expect(rows[0]!.icon.html).toBe(`<span class="tile"><img src="${icon}" width="20" height="20" alt=""></span>`);
     expect(rows.map((row) => row.id)).toEqual(pages.connectors(view, NOW).map((row) => row.id));
-    const overview = overviewPage({ connectors: [{ id: "gmail", state: "ok" }], attention: { google: [], other: 0 }, audit: [], rules: 0, agents: 0 }, NOW);
-    expect(overview.html).toContain(`src="${new DiskAssetManifest().url("gmail-simple.svg")}"`);
+    const overview = overviewPage({ connectors: [{ id: "gmail", state: "ok" }], attention: { google: [], other: 0 }, audit: [], approvals: [], clientPending: 0, rules: 0, agents: 0 }, NOW);
+    expect(overview.html).toContain(`src="${new DiskAssetManifest().url("v3-gmail.svg")}"`);
   });
 });
 
@@ -689,15 +688,15 @@ describe("the Node bridge body stream (review V5)", () => {
   });
 });
 
-describe("HTML parity with main (review M12)", () => {
-  it("the login page through the fetch handler and through the Node bridge is the literal page of main", async () => {
+describe("HTML parity for the login page", () => {
+  it("the login page through the fetch handler and through the Node bridge matches the login fixture", async () => {
     const t = await both();
     const hashes = (html: string) => [...html.matchAll(/\?v=([A-Za-z0-9_-]{12})/g)].map((m) => m[1]);
     const manifest = new DiskAssetManifest();
     for (const reply of [await t.fetched("GET", "/login"), await t.node("GET", "/login")]) {
       expect([reply.status, reply.headers["content-type"]]).toEqual([200, "text/html; charset=utf-8"]);
       const normal = reply.body.replace(/name="csrf" value="[^"]+"/g, 'name="csrf" value="<csrf>"').replace(/\?v=[A-Za-z0-9_-]{12}/g, "?v=<hash>");
-      expect(normal).toBe(MAIN_LOGIN_HTML);
+      expect(normal).toBe(LOGIN_HTML);
       // Each hash is the hash of the package file that the URL names.
       const urls = [...reply.body.matchAll(/\/static\/([a-z0-9.-]+)\?v=/g)].map((m) => m[1]!);
       expect(hashes(reply.body)).toEqual(urls.map((name) => manifest.get(name)!.version));

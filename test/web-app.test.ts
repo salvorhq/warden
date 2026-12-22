@@ -1,0 +1,125 @@
+import { readFileSync } from "node:fs";
+import { runInNewContext } from "node:vm";
+import { expect, it, vi } from "vitest";
+
+const script = readFileSync(new URL("../web/assets/app.js", import.meta.url), "utf8");
+
+// Run the shipped script with only the DOM methods each control uses.
+function events() {
+  const handlers = new Map<string, Array<(event: object) => void>>();
+  return {
+    addEventListener(type: string, handler: (event: object) => void) {
+      if (!handlers.has(type)) handlers.set(type, []);
+      handlers.get(type)!.push(handler);
+    },
+    fire(type: string, event = {}) {
+      for (const handler of handlers.get(type) ?? []) handler(event);
+    },
+  };
+}
+
+function load(ids: Record<string, object>, selectors: Record<string, object[]>, search = "") {
+  const document = {
+    ...events(),
+    getElementById: (id: string) => ids[id] ?? null,
+    querySelectorAll: (selector: string) => selectors[selector] ?? [],
+    querySelector: (selector: string) => selectors[selector]?.[0] ?? null,
+  };
+  const window = events();
+  runInNewContext(script, { document, window, innerHeight: 600, location: { pathname: "/rules", search }, URLSearchParams });
+  return { document, window };
+}
+
+function queue(limit: number) {
+  const all = { ...events(), checked: false, indeterminate: false, focus: vi.fn() };
+  const clear = events();
+  const total = { textContent: "" };
+  const allow = { value: "allow_once", disabled: false };
+  const deny = { value: "deny", disabled: false };
+  const selection = { hidden: true, dataset: { limit: String(limit) },
+    querySelectorAll: (selector: string) => selector === '[name="decision"]' ? [allow, deny] : [] };
+  const box = (denyOnly: boolean) => ({ ...events(), checked: false, hasAttribute: (name: string) => denyOnly && name === "data-deny-only" });
+  const normal = box(false);
+  const unreadable = box(true);
+  const { window } = load({ all, clear, total, selection }, { 'input[form="selection"]': [normal, unreadable] });
+  return { all, clear, total, selection, allow, deny, normal, unreadable, window };
+}
+
+it("selects all, restricts a mixed selection to Deny and clears the bulk bar", () => {
+  const q = queue(2);
+  expect(q.selection.hidden).toBe(true);
+  q.all.checked = true;
+  q.all.fire("change");
+  expect([q.normal.checked, q.unreadable.checked, q.selection.hidden]).toEqual([true, true, false]);
+  expect(q.total.textContent).toBe("2 selected · Deny only");
+  expect([q.allow.disabled, q.deny.disabled]).toEqual([true, false]);
+  q.unreadable.checked = false;
+  q.unreadable.fire("change");
+  expect([q.all.checked, q.all.indeterminate, q.allow.disabled]).toEqual([false, true, false]);
+  expect(q.total.textContent).toBe("1 selected");
+  q.clear.fire("click");
+  expect([q.normal.checked, q.all.indeterminate, q.selection.hidden]).toEqual([false, false, true]);
+  expect(q.all.focus).toHaveBeenCalledOnce();
+});
+
+it("checks the bulk limit again when the browser restores the page", () => {
+  const q = queue(1);
+  q.normal.checked = q.unreadable.checked = true;
+  q.window.fire("pageshow");
+  expect(q.total.textContent).toBe("2 selected · Select up to 1");
+  expect([q.allow.disabled, q.deny.disabled]).toEqual([true, true]);
+  q.all.checked = false;
+  q.all.fire("change");
+  expect([q.normal.checked, q.unreadable.checked, q.selection.hidden]).toEqual([false, false, true]);
+});
+
+it("opens the split menu above the button, closes on outside click and restores focus on Escape", () => {
+  const expanded = '[data-options][aria-expanded="true"]';
+  const selectors: Record<string, object[]> = {};
+  const button = {
+    focus: vi.fn(),
+    closest: (selector: string) => selector === "[data-options]" ? button : null,
+    getAttribute: (name: string) => name === "aria-controls" ? "choices" : String(!!selectors[expanded]?.length),
+    setAttribute(name: string, value: string) {
+      if (name === "aria-expanded") selectors[expanded] = value === "true" ? [button] : [];
+    },
+  };
+  const choices = { hidden: true, classList: { remove: vi.fn(), toggle: vi.fn() },
+    getBoundingClientRect: () => ({ top: 550, bottom: 650, height: 100 }) };
+  const { document } = load({ choices }, selectors);
+  document.fire("click", { target: button });
+  expect(choices.hidden).toBe(false);
+  expect(button.getAttribute("aria-expanded")).toBe("true");
+  expect(choices.classList.toggle).toHaveBeenCalledWith("above", true);
+  document.fire("click", { target: { closest: () => null } });
+  expect(choices.hidden).toBe(true);
+  expect(button.focus).not.toHaveBeenCalled();
+  document.fire("click", { target: button });
+  document.fire("keydown", { key: "Escape" });
+  expect(choices.hidden).toBe(true);
+  expect(button.getAttribute("aria-expanded")).toBe("false");
+  expect(button.focus).toHaveBeenCalledOnce();
+});
+
+it.each(["add-agent", "add-rule"])("opens %s and closes it on dismiss or a backdrop click", (id) => {
+  const opener = { ...events(), dataset: { open: id } };
+  const dismiss = events();
+  const modal = {
+    ...events(), id, showModal: vi.fn(), close: vi.fn(), hasAttribute: () => false,
+    querySelectorAll: (selector: string) => selector === "[data-dismiss]" ? [dismiss] : [],
+    getBoundingClientRect: () => ({ left: 20, right: 200, top: 20, bottom: 300 }),
+  };
+  load({ [id]: modal }, { "[data-open]": [opener] }, "?open=add");
+  expect(modal.showModal).toHaveBeenCalledTimes(id === "add-rule" ? 1 : 0);
+  if (id === "add-rule") dismiss.fire("click");
+  opener.fire("click");
+  expect(modal.showModal).toHaveBeenCalledTimes(id === "add-rule" ? 2 : 1);
+  modal.close.mockClear();
+  modal.fire("click", { target: modal, clientX: 100, clientY: 100 });
+  expect(modal.close).not.toHaveBeenCalled();
+  dismiss.fire("click");
+  expect(modal.close).toHaveBeenCalledOnce();
+  opener.fire("click");
+  modal.fire("click", { target: modal, clientX: 10, clientY: 100 });
+  expect(modal.close).toHaveBeenCalledTimes(2);
+});

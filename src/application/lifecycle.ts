@@ -566,8 +566,8 @@ export class Lifecycle {
   }
 
   /** The owner's queue: every waiting owner request of an agent that still exists, in the words of its connector. */
-  ownerList(): OwnerSummary[] {
-    return this.deps.pending.listOwner().filter((request) => this.deps.agents.get(request.agent)).map((request) => this.ownerSummary(request));
+  ownerList(options?: { readOnly?: boolean }): OwnerSummary[] {
+    return this.deps.pending.listOwner(options).filter((request) => this.deps.agents.get(request.agent)).map((request) => this.ownerSummary(request));
   }
 
   ownerShow(id: string): OwnerSummary {

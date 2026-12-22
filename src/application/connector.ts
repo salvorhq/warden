@@ -97,6 +97,9 @@ export type CheckResponse = WardenResponse & Partial<CheckFields>;
 export const checkShape = <R extends { status: string }>(result: R): Omit<R, "status"> & { status: "ok" | "not_available"; chats: [] } =>
   ({ ...result, status: result.status === "ok" ? "ok" : "not_available", chats: [] });
 
+/** A rule on the displayed item cannot cover the call. A symbol keeps this hint out of the CLI JSON. */
+export const NO_EXACT_RULE = Symbol("no exact rule");
+
 /** One request in the owner's queue. The key order of the value is the printed order. */
 export interface OwnerSummary extends Pick<PendingRequest, "id" | "agent" | "approval_mode" | "question" | "purpose" | "task_id" | "created_at" | "expires_at"> {
   /** The call in public words: its name and its audit arguments. Null for a vault request. */
@@ -107,6 +110,7 @@ export interface OwnerSummary extends Pick<PendingRequest, "id" | "agent" | "app
   items: PendingItemRow[];
   /** Set by the lifecycle when no registered connector can read the request. The owner can only deny it. */
   unreadable?: true;
+  [NO_EXACT_RULE]?: boolean;
 }
 
 /** A connector of any payload type, for the registry. */

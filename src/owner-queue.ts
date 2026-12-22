@@ -12,8 +12,8 @@ export class OwnerQueue {
     & Partial<Pick<Lifecycle, "ownerDisplay">>) {}
 
   /** The waiting owner requests. Each one is in the words of its connector, with no private snapshot. */
-  list(): OwnerSummary[] {
-    return this.lifecycle.ownerList();
+  list(options?: { readOnly?: boolean }): OwnerSummary[] {
+    return this.lifecycle.ownerList(options);
   }
 
   show(id: string): OwnerSummary {

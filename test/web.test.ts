@@ -221,7 +221,7 @@ describe("authentication", () => {
     expect(setCookies(form)[0]).toMatch(/^warden_login=[^;]+; Path=\/; HttpOnly; SameSite=Strict; Max-Age=600$/);
     const page = await send("GET", "/connections", { cookie: session.split(";")[0] });
     expect(page.status).toBe(200);
-    expect(page.body).toContain("<h1>Connections</h1>");
+    expect(page.body).toContain("<h1>Integrations</h1>");
     expect(page.body).not.toContain(token);
   });
 
@@ -703,7 +703,7 @@ describe("plain-language pages", () => {
     app.emailAccounts.add("work", "me@example.com", "api");
     app.emailAccounts.setStatus("work", "needs_reconnect", "token revoked");
     const page = (await send("GET", "/connections", { cookie })).body;
-    expect(page).toContain("<h1>Connections</h1>");
+    expect(page).toContain("<h1>Integrations</h1>");
     expect(page).toContain('<span class="dot error" aria-hidden="true"></span>Needs attention</span>');
     expect(page).toContain("Google signed this account out.");
     expect(page).toContain("me@example.com");
@@ -734,7 +734,7 @@ describe("plain-language pages", () => {
     expect(list).toContain("The rule is saved.");
     expect(list).toContain("Never let any agent read emails from x@y.example.");
     expect(list).toMatch(/<a class="button quiet" href="\/rules\/\d+\/edit">Edit<\/a>/);
-    expect(list).toMatch(/<button class="danger">Delete<\/button>/);
+    expect(list).toMatch(/<button class="trash-button" aria-label="Delete rule: Never let any agent read emails from x@y\.example"[^>]*><svg/);
     const id = app.rules.list()[0]!.id;
     const edit = (await send("GET", `/rules/${id}/edit`, { cookie })).body;
     expect(edit).toContain("Now: Never let any agent read emails from x@y.example.");

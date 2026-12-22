@@ -1,0 +1,79 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <path id="wsm-crest" d="M128 12C162 32 193 41 231 44Q235 44.3 235 48.5V87C235 160 202 209 128 244C54 209 21 160 21 87V48.5Q21 44.3 25 44C63 41 94 32 128 12Z"/>
+    <path id="wsm-face" d="M128 26C157 42 190 52 223 55.5V87C223 154 193 198 128 230.5C63 198 33 154 33 87V55.5C66 52 99 42 128 26Z"/>
+    <path id="wsm-field" d="M128 41C154 55 185 64 209 67V87C209 147 184 185 128 215C72 185 47 147 47 87V67C71 64 102 55 128 41Z"/>
+    <linearGradient id="wsm-gold" gradientUnits="userSpaceOnUse" x1="61" y1="31" x2="190" y2="214">
+      <stop stop-color="#bca57d"/>
+      <stop offset=".13" stop-color="#fff1cd"/>
+      <stop offset=".28" stop-color="#e3cfaa"/>
+      <stop offset=".42" stop-color="#aa8a58"/>
+      <stop offset=".57" stop-color="#b3a281"/>
+      <stop offset=".79" stop-color="#f1dcae"/>
+      <stop offset=".91" stop-color="#ffebbc"/>
+      <stop offset="1" stop-color="#bca57d"/>
+    </linearGradient>
+    <linearGradient id="wsm-bevel" gradientUnits="userSpaceOnUse" x1="24" y1="66" x2="230" y2="93">
+      <stop stop-color="#ffedc8"/>
+      <stop offset=".15" stop-color="#947343"/>
+      <stop offset=".43" stop-color="#685131"/>
+      <stop offset=".68" stop-color="#bca57d"/>
+      <stop offset=".85" stop-color="#fff4d8"/>
+      <stop offset="1" stop-color="#92723e"/>
+    </linearGradient>
+    <linearGradient id="wsm-obsidian" gradientUnits="userSpaceOnUse" x1="75" y1="38" x2="150" y2="218">
+      <stop stop-color="#35393e"/>
+      <stop offset=".4" stop-color="#12161c"/>
+      <stop offset=".68" stop-color="#080b0f"/>
+      <stop offset="1" stop-color="#16191d"/>
+    </linearGradient>
+    <linearGradient id="wsm-polish" x2=".22" y2="1">
+      <stop stop-color="#f1dcae" stop-opacity=".24"/>
+      <stop offset=".45" stop-color="#f1dcae" stop-opacity="0"/>
+      <stop offset=".9" stop-color="#f1dcae" stop-opacity=".09"/>
+      <stop offset="1" stop-color="#f1dcae" stop-opacity=".2"/>
+    </linearGradient>
+    <linearGradient id="wsm-amber" x1=".2" y1="0" x2=".65" y2="1">
+      <stop stop-color="#fff3d4"/>
+      <stop offset=".45" stop-color="#f1dcae"/>
+      <stop offset="1" stop-color="#edb86a"/>
+    </linearGradient>
+    <linearGradient id="wsm-fade" x2="0" y2="1">
+      <stop stop-color="#fff" stop-opacity="0"/>
+      <stop offset=".05" stop-color="#fff"/>
+      <stop offset=".95" stop-color="#fff"/>
+      <stop offset="1" stop-color="#fff" stop-opacity="0"/>
+    </linearGradient>
+    <mask id="wsm-falloff" maskUnits="userSpaceOnUse" x="0" y="0" width="256" height="256">
+      <rect width="256" height="256" fill="url(#wsm-fade)"/>
+    </mask>
+    <filter id="wsm-aura" x="-60%" y="-60%" width="220%" height="220%">
+      <feGaussianBlur stdDeviation="8"/>
+    </filter>
+    <filter id="wsm-glow" x="-35%" y="-35%" width="170%" height="170%">
+      <feGaussianBlur stdDeviation="2.5"/>
+    </filter>
+    <g id="wsm-eyes">
+      <rect x="79" y="89" width="26" height="62" rx="13" transform="rotate(-12 92 120)"/>
+      <rect x="151" y="89" width="26" height="62" rx="13" transform="rotate(12 164 120)"/>
+    </g>
+  </defs>
+
+  <g fill="none" stroke="#f8ae43" mask="url(#wsm-falloff)">
+    <use href="#wsm-crest" stroke-width="9" filter="url(#wsm-aura)" opacity=".55"/>
+    <use href="#wsm-crest" stroke-width="4" filter="url(#wsm-glow)" opacity=".48"/>
+  </g>
+  <use href="#wsm-crest" fill="url(#wsm-gold)" stroke="url(#wsm-gold)" stroke-width="1.5" stroke-linejoin="round"/>
+  <path d="M128 12L128 18C98 35 62 46 26 49L22 45Q23 44 25 44C63 41 94 32 128 12Z" fill="#fff5d5" opacity=".8"/>
+  <path d="M128 244V239C198 204 230 158 230 87V49L234 45Q235 46 235 48.5V87C235 160 202 209 128 244Z" fill="url(#wsm-bevel)"/>
+  <path d="M128 19C159 37 192 46 229 50V87C229 158 197 203 128 237C59 203 27 158 27 87V50C64 46 97 37 128 19Z" fill="url(#wsm-bevel)" stroke="#fff1cd" stroke-width=".8" stroke-opacity=".65"/>
+  <use href="#wsm-face" fill="url(#wsm-obsidian)" stroke="#65461d" stroke-width="1.5"/>
+  <path d="M128 26V230.5C193 198 223 154 223 87V55.5C190 52 157 42 128 26Z" fill="#020406" opacity=".44"/>
+  <path d="M33 55.5C66 52 99 42 128 26C157 42 190 52 223 55.5L209 67C185 64 154 55 128 41C102 55 71 64 47 67Z" fill="#c6b8a0" opacity=".11"/>
+  <path d="M33 55.5L47 67V87C47 147 72 185 128 215V230.5C63 198 33 154 33 87Z" fill="#020305" opacity=".58"/>
+  <use href="#wsm-field" fill="none" stroke="url(#wsm-polish)" stroke-width="1.5"/>
+  <use href="#wsm-face" fill="none" stroke="url(#wsm-gold)" stroke-width="1.4"/>
+  <use href="#wsm-eyes" fill="#ffa72e" filter="url(#wsm-aura)" opacity=".48"/>
+  <use href="#wsm-eyes" fill="#ffbe57" filter="url(#wsm-glow)" opacity=".62"/>
+  <use href="#wsm-eyes" fill="url(#wsm-amber)"/>
+</svg>

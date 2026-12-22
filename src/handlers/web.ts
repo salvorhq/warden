@@ -26,7 +26,7 @@ import { approvalPage, approvalsPage } from "../web/pages/approvals.js";
 import { AUDIT_KINDS, auditEntryPage, auditKind, auditPage, type AuditKind, type AuditView } from "../web/pages/audit.js";
 import { attentionFacts, connectionsPage, connectors, isConnectorId, type ConnectionsView } from "../web/pages/connections-core.js";
 import { loginPage } from "../web/pages/login.js";
-import { editRulePage, rulesPage } from "../web/pages/rules.js";
+import { driveAccess, editRulePage, rulesPage } from "../web/pages/rules.js";
 import { settingsPage } from "../web/pages/settings.js";
 import { listWithin, TARGET_WAIT_MS, targetCache } from "../web/pickers.js";
 import { AGENT_PATTERN, RuleInputError } from "../web/rule-changes.js";
@@ -374,7 +374,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     // More matches in this window: continue below the last shown row. A full window: continue below the window.
     const last = matches.length > limit ? rows.at(-1)!.seq : scan.length === AUDIT_SCAN ? scan.at(-1)!.seq : undefined;
     const next = last !== undefined && last > 1 ? last : undefined;
-    return { rows, filter: { kind, agent, limit, view }, agents, scan, next };
+    return { rows, matches, filter: { kind, agent, limit, view }, agents, scan, next };
   }
 
   function olderLink(list: { filter: { kind: AuditKind; agent: string; limit: number; view: AuditView }; next?: number }): string | undefined {
@@ -387,16 +387,19 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
 
   async function activity(params: URLSearchParams) {
     const list = await auditRows(params);
-    return auditPage(list.rows, list.filter, list.agents, await admin.audit.chain(), now(), await chatNames(), waitFor(list.scan), olderLink(list));
+    // Give the page all matches in this bounded scan so it can filter decisions before the display limit.
+    const end = list.scan.length === AUDIT_SCAN ? list.scan.at(-1)?.seq : undefined;
+    return auditPage(list.matches, { ...list.filter, decision: params.get("decision") ?? "" }, list.agents,
+      await admin.audit.chain(), now(), await chatNames(), waitFor(list.scan), end && end > 1 ? olderLink({ filter: list.filter, next: end }) : undefined);
   }
 
   /** The Rules page as an answer: the list, with a message. `nav: null` marks no page in the menu (the common 404 page). */
-  const rulesList = async (c: OwnerContext, status: number, flash: Page["flash"], form: { values?: Parameters<typeof rulesPage>[4]; names?: ChatNames; drive?: Parameters<typeof rulesPage>[6]; connector?: Parameters<typeof rulesPage>[7]; nav?: null } = {}) =>
+  const rulesList = async (c: OwnerContext, status: number, flash: Page["flash"], form: { values?: Parameters<typeof rulesPage>[4]; names?: ChatNames; drive?: Parameters<typeof rulesPage>[6]; connector?: Parameters<typeof rulesPage>[7]; query?: URLSearchParams; nav?: null } = {}) =>
     c.show(status, status === 404 ? "Not found" : "Rules", form.nav === null ? undefined : "rules",
-      rulesPage(await admin.rules.list(), await agentIds(), c.csrf, now(), form.values, form.names, form.drive, form.connector), flash);
+      rulesPage(await admin.rules.list(), await agentIds(), c.csrf, now(), form.values, form.names, form.drive, form.connector, form.query), flash);
   const ruleRefusal = (error: unknown): error is Error => error instanceof TargetError || error instanceof RuleInputError || error instanceof RuleConflictError;
   const approvalsList = async (c: OwnerContext, status: number, flash: Page["flash"], title = status === 200 ? "Approvals" : "Not found") =>
-    c.show(status, title, "approvals", approvalsPage(await admin.approvals.list(), now(), await admin.approvals.approved()), flash);
+    c.show(status, title, "approvals", approvalsPage(await admin.approvals.list(), now(), await admin.approvals.approved(), c.csrf, MAX_BULK), flash);
 
   const agentsList = async (c: OwnerContext, status: number, flash: Page["flash"], extra: { created?: CreatedAgent; form?: AgentForm } = {}) =>
     c.show(status, "Agents", "agents", agentsPage(await admin.agents.list(), await admin.rules.list(), c.csrf, now(), extra.created, extra.form), flash);
@@ -461,19 +464,22 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
   if (local) {
     add("logout", "POST", "/logout", "owner", ({ res, facts }) => redirect(res, "/login", { "Set-Cookie": local.signOut(facts) }));
   }
-  // the Salvor overview. It reads the same local facts as Connections and Activity, and changes nothing.
+  // The Dashboard skips due approvals without recording expiry.
   add("overview", "GET", "/", "owner", async (c) => {
     const audit = await admin.audit.tail(AUDIT_SCAN);
     const view = await connections();
-    return c.show(200, "Overview", "overview", overviewPage({
+    return c.show(200, "Dashboard", "overview", overviewPage({
       connectors: connectors(view, now()).map((x) => ({ id: x.id, state: x.state })), attention: attentionFacts(view, now()),
-      audit, wait: waitFor(audit), rules: (await admin.rules.list()).length, agents: (await admin.agents.list()).length,
+      approvals: await admin.approvals.list({ readOnly: true }), clientPending: app.pending.countClientPending(),
+      audit, chain: await admin.audit.chain(), wait: waitFor(audit), rules: (await admin.rules.list()).length, agents: (await admin.agents.list()).length,
     }, now(), assets));
   });
   add("connections", "GET", "/connections", "owner", async (c) => {
     const notice = c.url.searchParams.get("ok") === "tool-changes"
       ? { kind: "ok" as const, text: "Saved. Strict works at once. Auto-accept works after warden service restart." } : null;
-    return c.show(200, "Connections", "connections", connectionsPage(await connections(), now(), c.csrf, assets), notice);
+    const view = await connections();
+    const drive = driveAccess(await admin.rules.list(), view.agents.map((a) => a.id), c.csrf, await chatNames());
+    return c.show(200, "Integrations", "connections", connectionsPage(view, now(), c.csrf, assets, drive), notice);
   });
   add("tool-changes", "POST", "/tool-changes", "owner", async (c) => {
     const { res, form } = c;
@@ -668,7 +674,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     const flash = FLASH[c.url.searchParams.get("ok") ?? ""];
     // ?connector=<id> shows only the rules for one connector. An unknown value shows all rules.
     const connector = c.url.searchParams.get("connector") ?? "";
-    return rulesList(c, 200, flash ? { kind: "ok", text: flash } : null, { names: await chatNames(), connector: isConnectorId(connector) ? connector : undefined });
+    return rulesList(c, 200, flash ? { kind: "ok", text: flash } : null, { names: await chatNames(), query: c.url.searchParams, connector: isConnectorId(connector) ? connector : undefined });
   });
   add("rules.create", "POST", "/rules", "owner", async (c) => {
     const form = c.form!;

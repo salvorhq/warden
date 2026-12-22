@@ -67,8 +67,8 @@ export interface ServiceRow {
 
 /** the icon of each connector, also for the overview. Granola uses its official symbol, as on the public site. */
 export const CONNECTOR_ICON: Record<ConnectorId, string> = {
-  gmail: "gmail-simple.svg", "google-calendar": "googlecalendar-simple.svg", "google-drive": "googledrive-simple.svg",
-  notion: "notion-simple.svg", granola: "granola.svg", whatsapp: "whatsapp-simple.svg",
+  gmail: "v3-gmail.svg", "google-calendar": "v3-calendar.svg", "google-drive": "v3-drive.svg",
+  notion: "v3-notion.svg", granola: "v3-granola.svg", whatsapp: "v3-whatsapp.svg",
 };
 export const icon = (file: string, assets: AssetUrls) => html`<span class="tile"><img src="${assets.url(file)}" width="20" height="20" alt=""></span>`;
 
@@ -85,7 +85,7 @@ const rulesLink = (id: ConnectorId) =>
 function problemList(problems: Problem[]): Raw | "" {
   return problems.length ? html`<ul class="problems">${problems.map((p) => html`<li>
 <span class="dot error" aria-hidden="true"></span>
-<p><span class="problem-name">${p.name}</span> <span class="problem-text">${p.text}</span></p>
+<p>${p.action === "Reconnect" ? html`<span class="pill amber">Sign in again</span> ` : ""}<span class="problem-name">${p.name}</span> <span class="problem-text">${p.text}</span></p>
 ${popover(p.action, true, p.fix)}
 </li>`)}</ul>` : "";
 }
@@ -183,9 +183,9 @@ const upstreamConnect = (id: string) => html`<p>Run this on the server:</p><p>${
 
 function googleServices(list: GoogleAccount[]): ServiceRow[] {
   return [
-    { id: "gmail", iconFile: "gmail-simple.svg", about: "Search and read email. Warden never sends email.", ...googleState(list, (a) => a.gmail), problems: [] },
-    { id: "google-calendar", iconFile: "googlecalendar-simple.svg", about: "See events. Each new event asks you first.", ...googleState(list, (a) => a.calendar), problems: [] },
-    { id: "google-drive", iconFile: "googledrive-simple.svg", about: "Read files. Each change asks you, unless a folder rule allows it.", ...googleState(list, (a) => a.drive), problems: [] },
+    { id: "gmail", iconFile: CONNECTOR_ICON["gmail"], about: "Search and read email. Warden never sends email.", ...googleState(list, (a) => a.gmail), problems: [] },
+    { id: "google-calendar", iconFile: CONNECTOR_ICON["google-calendar"], about: "See events. Each new event asks you first.", ...googleState(list, (a) => a.calendar), problems: [] },
+    { id: "google-drive", iconFile: CONNECTOR_ICON["google-drive"], about: "Read files. Each change asks you, unless a folder rule allows it.", ...googleState(list, (a) => a.drive), problems: [] },
   ];
 }
 
@@ -208,7 +208,7 @@ const NOTION_PROBLEM: Record<Exclude<NotionStatus["state"], "ok" | "not_connecte
 };
 
 function notionService(n: NotionStatus, now: number): ServiceRow {
-  const base = { id: "notion" as const, iconFile: "notion-simple.svg", about: "Read pages. Every change asks you first.", connect: upstreamConnect("notion") };
+  const base = { id: "notion" as const, iconFile: CONNECTOR_ICON["notion"], about: "Read pages. Every change asks you first.", connect: upstreamConnect("notion") };
   if (n.state === "not_connected") return { ...base, state: "new", count: null, problems: [] };
   const review = n.hidden.length ? `${plural(n.hidden.length, "new tool is", "new tools are")} hidden until you review ${n.hidden.length === 1 ? "it" : "them"}` : "No new tools";
   const details = facts([["Workspace", n.workspace ?? "not named"], ["Tools that agents can use", n.tools], ["Tool review", review],
@@ -239,7 +239,7 @@ const WHATSAPP_PROBLEM: Record<string, string> = {
 };
 
 function whatsappService(wa: ConnectionsView["whatsapp"], now: number): ServiceRow {
-  const base = { id: "whatsapp" as const, iconFile: "whatsapp-simple.svg", about: "Search and read chats on this Mac. Read only.",
+  const base = { id: "whatsapp" as const, iconFile: CONNECTOR_ICON["whatsapp"], about: "Search and read chats on this Mac. Read only.",
     connect: html`<p>WhatsApp uses the WhatsApp desktop app on the server. Run this on the server:</p><p>${command("warden setup")}</p>
 <p class="hint">Give the WhatsApp reader Full Disk Access in System Settings. Then run ${command("warden service restart")} and ${command("warden whatsapp check")}.</p>` };
   // never set up is "Not set up" with Connect. Only a reader that was set up and now fails needs attention.
@@ -264,10 +264,10 @@ const AGENT_APPROVAL: Record<string, string> = {
 const UPSTREAM_NAME: Record<ToolChange["upstream"], string> = { granola: "Granola", notion: "Notion", gmail: "Gmail (MCP)" };
 
 /** the tool change settings. A form writes config.yaml (POST /tool-changes, CSRF-checked). Strict by default. */
-function trustCard(t: NonNullable<ConnectionsView["trust"]>, now: number, csrf?: string): Raw {
+export function trustControls(t: Omit<NonNullable<ConnectionsView["trust"]>, "accepted">, csrf?: string): Raw {
   const choice = (target: string, options: Array<[string, string]>, current: string) => csrf ? html`<form method="post" action="/tool-changes" class="inline">
 <input type="hidden" name="csrf" value="${csrf}"><input type="hidden" name="target" value="${target}">
-<select name="mode" aria-label="Tool changes">${options.map(([v, label]) => v === current ? html`<option value="${v}" selected>${label}</option>` : html`<option value="${v}">${label}</option>`)}</select>
+<select name="mode" aria-label="Tool changes for ${target}">${options.map(([v, label]) => v === current ? html`<option value="${v}" selected>${label}</option>` : html`<option value="${v}">${label}</option>`)}</select>
 <button>Save</button></form>` : html``;
   const own = (value: boolean | undefined) => value === undefined ? "default" : value ? "auto" : "strict";
   const row = (upstream: ToolChange["upstream"], trusted: boolean) => html`<dt>${UPSTREAM_NAME[upstream]}</dt><dd>${trusted
@@ -276,11 +276,14 @@ function trustCard(t: NonNullable<ConnectionsView["trust"]>, now: number, csrf?:
 <p class="hint">When a trusted service changes one of its tools, Warden accepts the change and writes it to the audit log. A missing tool pauses the service, except for Granola, where only the tools that need it pause. New tools stay hidden.</p>
 ${t.modes ? html`<dl class="facts"><dt>Default for all connectors</dt><dd>${choice("all", [["strict", "Strict"], ["auto", "Auto-accept"]], t.modes.auto ? "auto" : "strict")}</dd></dl>` : ""}
 <dl class="facts">${row("granola", t.granola)}${row("notion", t.notion)}${row("gmail", t.gmail)}</dl>
-<h3>Tool changes accepted automatically</h3>
-${t.accepted.length ? html`<ul class="tool-changes">${t.accepted.map(({ seq, ts, change }) => html`<li><a href="/audit/${seq}">${when(ts, now)}</a>: ${UPSTREAM_NAME[change.upstream]}${change.account ? ` (${change.account})` : ""} changed ${change.changed.join(", ")}${change.hidden_new.length ? `. New hidden tools: ${change.hidden_new.join(", ")}` : ""}</li>`)}</ul>`
-    : html`<p class="muted">None yet.</p>`}
 <p class="hint">Tool changes are strict by default: a changed tool blocks until you accept it with <code>warden &lt;connector&gt; check --accept</code>. Choose auto-accept for all connectors or for one. The same settings are <code>tool_changes.auto_accept</code> and <code>&lt;connector&gt;.trusted</code> in config.yaml, or <code>warden trust set</code>. Strict works at once. Auto-accept works after <code>warden service restart</code>. Auto-accept applies only to the publisher's own server address.</p>
 </section>`;
+}
+
+function trustHistory(t: NonNullable<ConnectionsView["trust"]>, now: number): Raw {
+  return html`<h3>Tool changes accepted automatically</h3>
+${t.accepted.length ? html`<ul class="tool-changes">${t.accepted.map(({ seq, ts, change }) => html`<li><a href="/audit/${seq}">${when(ts, now)}</a>: ${UPSTREAM_NAME[change.upstream]}${change.account ? ` (${change.account})` : ""} changed ${change.changed.join(", ")}${change.hidden_new.length ? `. New hidden tools: ${change.hidden_new.join(", ")}` : ""}</li>`)}</ul>`
+    : html`<p class="muted">None yet.</p>`}`;
 }
 
 /** Broken accounts: Google addresses, and how many of Notion, Granola and WhatsApp need attention. One Google account counts once. */
@@ -305,20 +308,20 @@ export function attentionNoun(google: number, other: number): string {
 
 /** a summary, the Google group, the other connectors, then the agents. */
 /** `assets` gives the URL of each icon. ./connections.ts keeps the old call with the package files as the default. */
-export function connectionsPage(view: ConnectionsView, now: number, csrf: string | undefined, assets: AssetUrls): Raw {
+export function connectionsPage(view: ConnectionsView, now: number, csrf: string | undefined, assets: AssetUrls, drive?: Raw): Raw {
   const google = googleAccounts(view);
   const others = [notionService(view.notion, now), granolaService(view.granola ?? { state: "not_connected" }), whatsappService(view.whatsapp, now)];
   const all = [...googleServices(google), ...others];
   const connected = all.filter((s) => s.state === "ok").length;
   const attention = attentionFacts(view, now);
   const broken = attention.google.length + attention.other;
-  return html`<h1>Connections</h1>
-<p class="lead">The places your agents can look, and the agents that ask.</p>
+  return html`<h1>Integrations</h1>
 <ul class="tally" aria-label="Summary"><li>${status("allow", "")}<strong>${connected}</strong> of ${all.length} connected</li>${broken
     ? html`<li>${status("error", "")}<strong>${broken}</strong> ${attentionNoun(attention.google.length, attention.other)}</li>` : ""}</ul>
 ${googleGroup(google, now, assets)}
+${drive ? html`<details class="card drive"><summary>Manage Google Drive access</summary>${drive}</details>` : ""}
 <section class="group" aria-labelledby="more-title">
-<h2 class="section" id="more-title">More connections</h2>
+<h2 class="section" id="more-title">Other integrations</h2>
 <ul class="svcs">${others.map((row) => serviceRow(row, assets))}</ul>
 </section>
 <section class="group" aria-labelledby="agents-title">
@@ -331,5 +334,5 @@ ${facts([["Agent ID", a.id], ["Approval mode", a.approval_mode], ["Chat approval
 </details></li>`)}</ul>` : html`<p class="muted">No agent has connected yet.</p>`}
 </section>
 ${view.trust ? html`<section class="group" aria-labelledby="trust-title"><h2 class="section" id="trust-title">Tool changes</h2>
-${trustCard(view.trust, now, csrf)}</section>` : ""}`;
+${trustControls(view.trust, csrf)}${trustHistory(view.trust, now)}</section>` : ""}`;
 }

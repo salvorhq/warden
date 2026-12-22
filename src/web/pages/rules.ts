@@ -1,9 +1,11 @@
+import { EVENT_URI } from "../../calendar/uri.js";
 import { ALL_DRIVE, FOLDER_URI } from "../../drive/uri.js";
+import { WRITE_OPS, type NotionOp } from "../../notion/types.js";
 import type { RuleRow } from "../../rules.js";
 import { html, raw, type Raw } from "../html-core.js";
 import { kindOf, TARGET_FORM, takesOperation } from "../targets.js";
 import { agentName, DECISION_PHRASE, ruleSentence, targetPhrase, verbPhrase, verbSourceOf, verbTable, when, type ChatNames, type VerbSource } from "../words.js";
-import { csrfField, selected, status } from "./shared.js";
+import { addButton, agentIcon, csrfField, dialogHeading, selected, status, trash, who } from "./shared.js";
 import { CONNECTOR_NAME, type ConnectorId } from "./connections-core.js";
 
 /* ---------- Rules ---------- */
@@ -29,17 +31,22 @@ ${withOperation ? html`<details class="more options"${rule.operation !== "*" ? r
     : html`<input type="hidden" name="operation" value="*">`}`;
 }
 
+function deleteForm(r: RuleRow, csrf: string, names?: ChatNames): Raw {
+  const sentence = ruleSentence(r, names);
+  return html`<form method="post" action="/rules/${r.id}/delete" class="inline" data-confirm="Delete this rule? ${sentence}.">${csrfField(csrf)}${trash(`Delete rule: ${sentence}`)}</form>`;
+}
+
 /**
  * the Google Drive access section. Without a rule an agent has no access to Drive.
  * "Allow a folder" makes an allow rule for the folder (any kind of request). It covers the folder and every subfolder.
  * "Full Drive access" makes an allow rule for all of Drive. It is off until the owner turns it on.
  */
-function driveAccess(rules: RuleRow[], agents: string[], csrf: string, names: ChatNames, deleteForm: (r: RuleRow) => Raw, state: DriveForm): Raw {
+export function driveAccess(rules: RuleRow[], agents: string[], csrf: string, names: ChatNames = new Map(), state: DriveForm = { agent: "*", folder: "" }): Raw {
   const owner = rules.filter((r) => r.source === "owner");
   const folders = owner.filter((r) => FOLDER_URI.test(r.resource) && r.operation === "*" && r.decision === "allow");
   const full = owner.filter((r) => r.resource === ALL_DRIVE && r.operation === "*" && r.decision === "allow");
   const known = [...names].filter(([resource, v]) => FOLDER_URI.test(resource) && v.kind === "folder").map(([, v]) => v.name);
-  const who = (r: RuleRow) => (r.agent === "*" ? "Any agent" : agentName(r.agent));
+  const driveAgent = (r: RuleRow) => (r.agent === "*" ? "Any agent" : agentName(r.agent));
   return html`<h2 class="section">Google Drive access</h2>
 <p class="lead">Agents have no access to your Google Drive until you allow a folder here. An allowed folder includes every folder inside it.
 A folder that you do not allow stays closed, and so do its subfolders, unless you allow a subfolder too. Changes to files still ask you.</p>
@@ -54,8 +61,8 @@ ${agentSelect(state.agent, agents)}
 </form>
 ${folders.length ? html`<ul class="rules">${folders.map((r) => html`<li class="rule">
 <span class="dot allow" aria-hidden="true"></span>
-<div class="rule-text"><p class="sentence-line">${who(r)} can use ${targetPhrase(r.resource, names)}, and the folders inside it.</p></div>
-<div class="actions">${deleteForm(r)}</div></li>`)}</ul>`
+<div class="rule-text"><p class="sentence-line">${driveAgent(r)} can use ${targetPhrase(r.resource, names)}, and the folders inside it.</p></div>
+<div class="actions">${deleteForm(r, csrf, names)}</div></li>`)}</ul>`
     : html`<p class="muted empty">No folder is allowed. No agent can use your Google Drive.</p>`}
 <section class="card" id="drive-full">
 <h3>Full Drive access <span class="tag ${full.length ? "deny" : "ok"}">${full.length ? "On" : "Off"}</span></h3>
@@ -63,8 +70,8 @@ ${folders.length ? html`<ul class="rules">${folders.map((r) => html`<li class="r
 Folders that you block with a “never” rule stay blocked. Changes to files still ask you.</p>
 ${full.length ? html`<ul class="rules">${full.map((r) => html`<li class="rule">
 <span class="dot allow" aria-hidden="true"></span>
-<div class="rule-text"><p class="sentence-line">Full Drive access is on for ${who(r).toLowerCase()}.</p></div>
-<div class="actions"><form method="post" action="/rules/${r.id}/delete" class="inline" data-confirm="Turn off full Drive access for ${who(r)}?">${csrfField(csrf)}<button>Turn off</button></form></div></li>`)}</ul>` : ""}
+<div class="rule-text"><p class="sentence-line">Full Drive access is on for ${driveAgent(r).toLowerCase()}.</p></div>
+<div class="actions"><form method="post" action="/rules/${r.id}/delete" class="inline" data-confirm="Turn off full Drive access for ${driveAgent(r)}?">${csrfField(csrf)}<button>Turn off</button></form></div></li>`)}</ul>` : ""}
 <form method="post" action="/drive/access/full" class="inline-form" data-confirm="Give this agent access to all of your Google Drive?">${csrfField(csrf)}
 ${agentSelect(state.agent, agents)}
 <button class="danger">Turn on full Drive access</button>
@@ -84,21 +91,63 @@ export const connectorOf = (resource: string): ConnectorId | null => {
 /** The first target type in the rule form when the page shows one connector. */
 const FIRST_KIND: Record<ConnectorId, string> = { gmail: "email-address", "google-calendar": "gcal-calendar", "google-drive": "gdrive-folder", notion: "notion-page", granola: "granola-folder", whatsapp: "whatsapp-chat" };
 
+// Keep the exact selector for the existing resolver. A generic query is not a grant to an entire service.
+function ruleDefaults(query?: URLSearchParams, connector?: ConnectorId) {
+  const fromRequest = query?.get("open") === "add";
+  const resource = fromRequest ? query.get("resource") : null;
+  const agent = fromRequest ? query.get("agent") : null;
+  let kind = resource ? kindOf(resource) : connector ? FIRST_KIND[connector] : "email-address";
+  let target = resource ?? "";
+  if (kind === "email-account") target = target.split(":")[1]!;
+  if (kind === "email-address" || kind === "email-domain") target = target.split("/").at(-1)!;
+  if (kind.endsWith("-all")) target = "";
+  if (resource && (EVENT_URI.test(resource) || (kind === "whatsapp-chat" && resource.includes("/msg/")))) target = "";
+  if (resource && kind === "vault" && /^(warden|notion|email):/.test(resource)) {
+    kind = resource.startsWith("notion:") ? "notion-page" : resource.endsWith("/calendar") ? "gcal-calendar"
+      : resource.endsWith("/drive") ? "gdrive-folder" : "email-address";
+    target = "";
+  }
+  const operation = fromRequest ? query.get("operation") : null;
+  return { kind, target, agent: agent || "*", decision: "allow",
+    operation: OPERATIONS.find(([op]) => op === operation)?.[0] ?? "*", note: "" };
+}
+
+const serviceIcon = (resource: string) => {
+  const service = connectorOf(resource);
+  return html`<span class="tile" data-service="${service ?? "vault"}" role="img" aria-label="${service ? CONNECTOR_NAME[service] : kindOf(resource) === "label" ? "Label" : "Vault"}"></span>`;
+};
+
 export function rulesPage(rules: RuleRow[], agents: string[], csrf: string, now: number,
   form?: { kind: string; target: string; agent: string; decision: string; operation: string; note: string }, names?: ChatNames, drive: DriveForm = { agent: "*", folder: "" },
-  connector?: ConnectorId): Raw {
+  connector?: ConnectorId, query?: URLSearchParams): Raw {
   // /rules?connector=<id> shows only the rules of one connector. The Connections page links here.
   const shown = connector ? rules.filter((r) => connectorOf(r.resource) === connector) : rules;
   const owner = shown.filter((r) => r.source === "owner");
   const grants = shown.filter((r) => r.source === "grant");
-  const f = form ?? { kind: connector ? FIRST_KIND[connector] : "email-address", target: "", agent: "*", decision: "allow", operation: "*", note: "" };
-  const deleteForm = (r: RuleRow) => html`<form method="post" action="/rules/${r.id}/delete" class="inline" data-confirm="${`Delete this rule? ${ruleSentence(r, names)}.`}">${csrfField(csrf)}<button class="danger">Delete</button></form>`;
-  return html`<h1>Rules</h1>
-<p class="lead">Rules decide what your agents get without asking you. Agents can only ask for a one-time OK. They cannot make rules.</p>
+  const f = form ?? ruleDefaults(query, connector);
+  const table = (rows: RuleRow[]) => html`<section class="panel"><table class="data rules-table">
+<thead><tr><th>Agent</th><th>Resource</th><th>Operation</th><th>Decision</th><th>Actions</th></tr></thead>
+<tbody>${rows.map((r) => html`<tr>
+<td>${who(r.agent)}</td>
+<td><div class="who">${serviceIcon(r.resource)}<div>${targetPhrase(r.resource, names, WRITE_OPS.has(r.operation as NotionOp))}
+<p>${r.note ? html`${r.note} · ` : ""}Added ${when(r.created_at, now)}</p></div></div></td>
+<td><span class="pill">${r.operation === "*" ? "Any" : r.operation.replaceAll("_", " ")}</span></td>
+<td><span class="pill ${r.decision}">${{ allow: "Allow", deny: "Deny", ask: "Ask" }[r.decision]}</span></td>
+<td><div class="actions">${r.source === "owner" ? html`<a class="button quiet" href="/rules/${r.id}/edit">Edit</a>` : ""}${deleteForm(r, csrf, names)}</div></td>
+</tr>`)}</tbody></table></section>`;
+  return html`<div class="heading between"><h1>Rules</h1>${addButton("rule")}</div>
 ${connector ? html`<p class="filter-note" role="status">${status("ask", "")}Only the rules for <strong>${CONNECTOR_NAME[connector]}</strong>. <a href="/rules">Show all rules</a></p>` : ""}
-${!connector || connector === "google-drive" ? driveAccess(rules, agents, csrf, names ?? new Map(), deleteForm, drive) : ""}
-<h2 class="section">Add a rule</h2>
-<form method="post" action="/rules" class="card builder">${csrfField(csrf)}
+${owner.length ? table(owner) : html`<p class="panel empty">${connector ? `No rules for ${CONNECTOR_NAME[connector]} yet.` : "No rules yet."} Warden asks you every time.</p>`}
+${grants.length ? html`<h2 class="section">Older permissions</h2>
+<p class="hint">Earlier versions of Warden saved these when you chose “Always allow”. You can remove them.</p>${table(grants)}` : ""}
+<dialog id="add-rule" aria-labelledby="modal-title"${form ? raw(" data-retry") : ""}>
+${dialogHeading("rule")}
+${query?.get("open") === "add" && query.has("resource") ? html`<p class="rule-hint">Check the agent, target and operation. This rule also applies to future requests.</p>` : ""}
+<form method="post" action="/rules" class="builder">${csrfField(csrf)}
+<div class="rule-preview between" aria-live="polite">
+<span class="who" id="agent-preview"></span>
+<span class="who" id="service-preview"></span></div>
+<template id="agent-icons">${["claude", "codex", "cursor", "grok", "vscode", "custom", "*"].map(agentIcon)}</template>
 <div class="sentence">
 ${decisionSelect(f.decision)}
 ${agentSelect(f.agent, agents)}
@@ -107,21 +156,9 @@ ${verbGlue(f.decision, f.operation, f.kind === "vault", f.kind.startsWith("gcal-
 <label class="word grow" id="target-field"><span class="sr">Which one</span><input name="target" value="${f.target}" placeholder="${TARGET_FORM[f.kind as keyof typeof TARGET_FORM]?.placeholder ?? ""}" autocomplete="off"></label>
 </div>
 ${extraFields(f, true)}
-<div class="form-actions"><button>Add rule</button></div>
-</form>
-<h2 class="section">Your rules</h2>
-${owner.length ? html`<ul class="rules">${owner.map((r) => html`<li class="rule">
-<span class="dot ${r.decision}" aria-hidden="true"></span>
-<div class="rule-text"><p class="sentence-line">${ruleSentence(r, names)}.</p>
-<p class="muted small">${r.note ? html`${r.note} · ` : ""}Added ${when(r.created_at, now)}</p></div>
-<div class="actions"><a class="button quiet" href="/rules/${r.id}/edit">Edit</a>${deleteForm(r)}</div></li>`)}</ul>`
-    : html`<p class="muted empty">${connector ? `No rules for ${CONNECTOR_NAME[connector]} yet.` : "No rules yet."} Warden asks you every time.</p>`}
-${grants.length ? html`<h2 class="section">Older permissions</h2>
-<p class="hint">Earlier versions of Warden saved these when you chose “Always allow”. Warden no longer does this. You can remove them.</p>
-<ul class="rules">${grants.map((r) => html`<li class="rule">
-<span class="dot ${r.decision}" aria-hidden="true"></span>
-<div class="rule-text"><p class="sentence-line">${ruleSentence(r, names)}.</p><p class="muted small">Added ${when(r.created_at, now)}</p></div>
-<div class="actions">${deleteForm(r)}</div></li>`)}</ul>` : ""}`;
+<div class="actions"><button type="button" data-dismiss>Cancel</button><button class="gold">Add rule</button></div>
+</form></dialog>
+${!connector || connector === "google-drive" ? driveAccess(rules, agents, csrf, names, drive) : ""}`;
 }
 
 export function editRulePage(rule: RuleRow, agents: string[], csrf: string, input?: RuleFormValues, names?: ChatNames): Raw {
@@ -139,6 +176,6 @@ ${verbGlue(v.decision, v.operation, !withOperation, verbSourceOf(rule.resource))
 </div>
 ${extraFields(v, withOperation)}
 <p class="hint">To cover something else, add a new rule and delete this one.</p>
-<div class="form-actions"><button>Save</button> <a class="button quiet" href="/rules">Cancel</a></div>
+<div class="form-actions"><button class="gold">Save</button> <a class="button quiet" href="/rules">Cancel</a></div>
 </form>`;
 }

@@ -49,7 +49,7 @@ describe("Connections page connectors", () => {
     const order = CONNECTOR_IDS.map((id) => page.indexOf(`id="${id}"`));
     expect(order.every((n) => n > 0)).toBe(true);
     expect([...order].sort((a, b) => a - b)).toEqual(order);
-    expect(page).toContain("<h1>Connections</h1>");
+    expect(page).toContain("<h1>Integrations</h1>");
   });
 
   it("shows a fresh install as not set up, with Connect, and never as needing attention", () => {
@@ -277,8 +277,8 @@ describe("GET /connections", () => {
     const { app, cookie } = await login({ granolaHome });
     const page = await send("GET", "/connections", { cookie });
     expect(page.status).toBe(200);
-    expect(page.body).toContain("<title>Connections · Salvor</title>");
-    expect(page.body).toContain('<a href="/connections" aria-current="page">Connections</a>');
+    expect(page.body).toContain("<title>Integrations · Warden</title>");
+    expect(page.body).toMatch(/<a href="\/connections" aria-current="page"><svg[^>]*>.*?<\/svg>Integrations<\/a>/);
     expect(stateOf(page.body, "granola")).toBe("Connected");
     expect(rowOf(page.body, "notion")).toContain(">Connect</summary>");
     expect(page.body).not.toContain("fictional-access");

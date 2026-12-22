@@ -91,7 +91,7 @@ function snapshot(row: RuleRow): RuleSnapshot {
   return { agent: row.agent, resource: row.resource, operation: row.operation, decision: row.decision, source: row.source, note: row.note };
 }
 
-function check(resource: string, input: RuleInput): { agent: string; decision: RuleDecision; operation: RuleOperation; note: string | null } {
+export function checkRuleInput(resource: string, input: RuleInput): { agent: string; decision: RuleDecision; operation: RuleOperation; note: string | null } {
   const agent = input.agent.trim() || "*";
   if (!AGENT_PATTERN.test(agent)) throw new RuleInputError("Choose an agent from the list.");
   if (!DECISIONS.has(input.decision)) throw new RuleInputError("Choose what Warden does: allow, deny or ask.");
@@ -115,7 +115,7 @@ export class RuleChanges {
     private readonly now: () => Date = () => new Date()) {}
 
   create(resource: string, input: RuleInput): RuleRow {
-    const value = check(resource, input);
+    const value = checkRuleInput(resource, input);
     return this.db.transaction(() => {
       const row = this.rules.createOwnerRule(value.agent, resource, value.decision, value.operation, value.note);
       this.log("create", row.id, undefined, row);
@@ -127,7 +127,7 @@ export class RuleChanges {
     return this.db.transaction(() => {
       const before = this.rules.get(id);
       if (!before || before.source !== "owner") return undefined;
-      const row = this.rules.updateOwnerRule(id, check(before.resource, input));
+      const row = this.rules.updateOwnerRule(id, checkRuleInput(before.resource, input));
       if (row) this.log("update", id, before, row);
       return row;
     }).immediate();

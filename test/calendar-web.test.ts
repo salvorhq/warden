@@ -298,7 +298,8 @@ describe("web app with calendar rules", () => {
 
     const services = await send("GET", "/connections", { cookie });
     expect(services.body).toMatch(/id="google-calendar">[\s\S]*?Connected</);
-    expect(services.body).toContain("googlecalendar-simple.svg");
+    expect(services.body).toContain("v3-calendar.svg");
+    expect((await send("GET", "/static/v3-calendar.svg")).status).toBe(200);
     expect((await send("GET", "/static/googlecalendar-simple.svg")).status).toBe(200);
   });
 });

@@ -11,7 +11,8 @@ import { LocalConfigProvider } from "../src/ports/config.js";
 import { localAdmin } from "../src/runtime/local-admin.js";
 import { WebOriginPolicy } from "../src/transports/origin.js";
 import { DiskAssetManifest } from "../src/web/assets.js";
-import { contextFor, itemStates, openWorld } from "./golden/worlds.js";
+import { contextFor, itemStates, openWorld, PURPOSE } from "./golden/worlds.js";
+import { ORPHAN, Q4, ROADMAP, WIKI } from "./helpers/fake-notion.js";
 import { FakeApprover, makeApp } from "./helpers.js";
 
 const HOST = "owner.warden.example";
@@ -89,6 +90,27 @@ describe("POST /approvals/bulk", () => {
     expect(new Set(ids).size).toBe(count);
     return { world, ids, t: open(world.app) };
   }
+
+  it("links each checkbox to the bulk form and each allow rule to the exact request", async () => {
+    const { ids, t } = await waiting(2);
+    const page = await (await t.get("/approvals")).text();
+    expect(page).toContain('id="all" type="checkbox"');
+    expect(page).toMatch(/action="\/approvals\/bulk" id="selection"[^>]*hidden>/);
+    expect(page).not.toContain('value="allow_always"');
+    for (const id of ids) {
+      expect(page).toContain(`name="request" form="selection" value="${id}"`);
+      expect(page).toContain(`action="/approvals/${id}"`);
+    }
+    const request = (await t.admin.approvals.list())[0]!;
+    const resource = request.items[0]!.resource;
+    const link = "/rules?" + new URLSearchParams({ open: "add", agent: request.agent, resource });
+    expect(page).toContain(`href="${link.replaceAll("&", "&#38;")}"`);
+    const rules = await (await t.get(link)).text();
+    expect(rules).toContain(`<option value="${request.agent}" selected>`);
+    expect(rules).toContain(`name="target" value="${resource}"`);
+    expect(rules).toContain('<option value="allow" selected>');
+    expect(await t.admin.rules.list()).toHaveLength(0);
+  });
 
   it("answers each request, skips one that was already answered, and records who answered", async () => {
     const { world, ids, t } = await waiting(3);
@@ -515,11 +537,173 @@ describe("the Settings page", () => {
 it("the new pages have no inline script, no inline handler, and no em or en dash", async () => {
   const t = open();
   t.app.agents.add("codex");
-  const pages = [await t.get("/agents"), await t.post("/agents", { id: "one", harness: "codex" }), await t.get("/settings"), await t.post("/settings/verify-audit")];
+  const pages = [await t.get("/"), await t.get("/approvals"), await t.get("/rules"), await t.get("/connections"), await t.get("/audit"),
+    await t.get("/agents"), await t.post("/agents", { id: "one", harness: "codex" }), await t.get("/settings"), await t.post("/settings/verify-audit")];
   for (const page of pages) {
     const body = await page.text();
+    expect(page.status).toBe(200);
+    expect(body).toContain('<nav class="side-nav" aria-label="Main">');
+    for (const [form] of body.matchAll(/<form method="post"[^>]*>[\s\S]*?<\/form>/g)) {
+      expect(form).toContain(`name="csrf" value="${CSRF}"`);
+    }
     expect(body.match(/<script(?![^>]*\ssrc=)/g)).toBeNull();
     expect(body).not.toMatch(/\son[a-z]+=|\sstyle=/);
     expect(body).not.toMatch(/[\u2013\u2014]/);
   }
+});
+
+it("offers the six clients, Drive access and tool change controls", async () => {
+  const t = open();
+  const agents = await (await t.get("/agents")).text();
+  expect(agents).toContain('<dialog id="add-agent"');
+  expect([...agents.matchAll(/type="radio" name="harness" value="([^"]+)"/g)].map((m) => m[1]))
+    .toEqual(["claude", "codex", "cursor", "grok", "vscode", "custom"]);
+  expect(agents).toMatch(/class="icon custom"[^>]*stroke="currentColor"/);
+  const integrations = await (await t.get("/connections")).text();
+  for (const path of ["folder", "full"]) expect(integrations).toContain(`action="/drive/access/${path}"`);
+  vi.spyOn(t.admin.trust, "modes").mockResolvedValue({ auto: false });
+  const settings = await (await t.get("/settings")).text();
+  expect(settings).toContain('action="/tool-changes"');
+  expect(settings).toContain("Verify integrity");
+});
+
+it("escapes the rule defaults and never applies them on a GET", async () => {
+  const t = open();
+  const tag = '"><script>alert(1)</script>';
+  const query = new URLSearchParams({ open: "add", resource: tag, agent: tag });
+  const page = await (await t.get(`/rules?${query}`)).text();
+  expect(page).toContain('name="target" value="&#34;&#62;&#60;script&#62;');
+  expect(page).not.toContain(tag);
+  expect(await t.admin.rules.list()).toHaveLength(0);
+});
+
+it("filters audit items by their rule decision and keeps the selected decision in both views", async () => {
+  const t = open();
+  const decisions = ["allow", "deny", ...Array<"allow">(50).fill("allow")] as const;
+  for (const decision of decisions) {
+    t.app.audit.append({ agent: "codex", ts: new Date().toISOString(), tool: "ask", status: "ok", approval_path: "none", weak: false,
+      question: null, request_id: null, task_id: null, jev: null, purpose: null,
+      items: [{ resource: "vault://pref/flowers", decision, rule: "owner", outcome: decision === "allow" ? "returned" : "denied" }] });
+  }
+  const page = await (await t.get("/audit?limit=50&decision=deny")).text();
+  expect(page).toContain('<option value="deny" selected>');
+  expect(page).toContain('href="/audit/2"');
+  expect(page).not.toContain('href="/audit/1"');
+  expect(page.match(/href="\/audit\?[^"]*decision=deny/g)).toHaveLength(2);
+});
+
+it("links only owner requests to Approvals and sends client and native requests to Activity", async () => {
+  const t = open();
+  const add = (mode: "client" | "native" | "owner") => {
+    const { agent } = t.app.agents.add(mode + "-agent", { approvalMode: mode });
+    const request = t.app.pending.create({ agent: agent.id, approvalMode: mode, question: "Which flowers?", purpose: "Send flowers", taskId: null,
+      items: [{ uri: "vault://pref/flowers", description: "Flowers", reason: "ask" }] }, 24);
+    t.app.audit.append({ ts: request.created_at, agent: agent.id, tool: "ask", question: request.question, purpose: request.purpose,
+      task_id: null, jev: null, approval_path: "none", weak: false, status: "pending", request_id: request.id,
+      items: [{ resource: request.items[0]!.resource, rule: "default", decision: "ask", outcome: "pending" }] });
+    return request.id;
+  };
+  const client = add("client");
+  const native = add("native");
+  const page = await (await t.get("/")).text();
+  expect(page).toContain('<strong>0</strong><span class="stat-label">Pending approvals</span>');
+  expect(page).not.toContain("Review request");
+  expect(page).not.toContain("Waiting for you");
+  expect(page).toContain('2 requests await approval in the client. <a href="/audit">View Activity</a>');
+
+  const owner = add("owner");
+  const mixed = await (await t.get("/")).text();
+  expect(mixed).toContain('<strong>1</strong><span class="stat-label">Pending approvals</span>');
+  expect(mixed).toContain(`href="/approvals/${owner}">Review request`);
+  expect((await t.get(`/approvals/${owner}`)).status).toBe(200);
+  expect(mixed).toContain("2 requests await approval in the client.");
+  for (const id of [client, native]) expect(mixed).not.toContain(`/approvals/${id}`);
+});
+
+it("skips expired requests on the Dashboard without changing the audit log or the requests", async () => {
+  let now = new Date("2026-10-01T12:00:00Z");
+  const t = open(makeApp({}, () => now));
+  const requests = (["owner", "client", "native"] as const).map((mode) => {
+    const { agent } = t.app.agents.add(mode + "-agent", { approvalMode: mode });
+    return t.app.pending.create({ agent: agent.id, approvalMode: mode, question: "Which flowers?", purpose: "Send flowers", taskId: null,
+      items: [{ uri: "vault://pref/flowers", description: "Flowers", reason: "ask" }] }, 24);
+  });
+  const head = await t.admin.audit.head();
+  now = new Date("2026-10-02T12:00:00Z");
+  const page = await (await t.get("/")).text();
+  expect(page).toContain("Nothing waits for you.");
+  expect(page).not.toContain("approval in the client");
+  expect(await t.admin.audit.head()).toEqual(head);
+  for (const request of requests) expect(t.app.pending.peek(request.id)).toEqual(request);
+});
+
+it("opens the rule form with the exact Notion write and saves a rule that covers it", async () => {
+  const world = await openWorld("notion");
+  const ctx = contextFor(world, new FakeApprover("none"), "owner");
+  const write = world.write!;
+  const id = (await write.request(ctx)).pending!.request_id;
+  const t = open(world.app);
+  const request = await t.admin.approvals.show(id);
+  const resource = request.items[0]!.resource;
+  const link = "/rules?" + new URLSearchParams({ open: "add", agent: request.agent, resource, operation: "update" });
+  for (const path of ["/approvals", `/approvals/${id}`]) {
+    expect(await (await t.get(path)).text()).toContain(`href="${link.replaceAll("&", "&#38;")}">Create allow rule`);
+  }
+  const form = await (await t.get(link)).text();
+  expect(form).toContain(`name="target" value="${resource}"`);
+  expect(form).toContain(`<option value="${request.agent}" selected>`);
+  expect(form).toMatch(/value="notion-page"[^>]* selected>/);
+  expect(form).toContain('<details class="more options" open><summary>More options</summary>');
+  expect(form).toContain('<option value="update" selected>');
+  expect(await t.admin.rules.list()).toHaveLength(0);
+  expect((await t.post("/rules", { kind: "notion-page", target: resource, agent: request.agent, decision: "allow", operation: "update" })).status).toBe(303);
+  expect(write.written(await write.request(ctx))).toBe(true);
+});
+
+it.each(["calendar", "drive"] as const)("omits the rule link for a generic %s write target", async (connector) => {
+  const world = await openWorld(connector);
+  const ctx = contextFor(world, new FakeApprover("none"), "owner");
+  const id = (await world.write!.request(ctx)).pending!.request_id;
+  const t = open(world.app);
+  const page = await (await t.get(`/approvals/${id}`)).text();
+  expect(page).toContain("Allow once");
+  expect(page).not.toContain("Create allow rule");
+  expect(page).not.toContain("data-options");
+});
+
+it("omits a file rule for a Drive write that needs a folder rule", async () => {
+  const world = await openWorld("drive");
+  const ctx = contextFor(world, new FakeApprover("none"), "owner");
+  const reply = await world.app.drive.updateFile(ctx, { file: "docBudget", name: "Budget v2", purpose: PURPOSE });
+  const t = open(world.app);
+  const page = await (await t.get(`/approvals/${reply.pending!.request_id}`)).text();
+  expect(page).toContain("gdrive:file:docBudget");
+  expect(page).not.toContain("Create allow rule");
+});
+
+it("omits a Notion rule when the displayed page alone cannot cover the request", async () => {
+  const world = await openWorld("notion");
+  const ctx = contextFor(world, new FakeApprover("none"), "owner");
+  const t = open(world.app);
+  for (const call of [
+    { tool: "notion_duplicate_page", id: ROADMAP },
+    { tool: "notion_move_page", id: Q4, to: { kind: "page", id: WIKI } },
+    { tool: "notion_fetch", id: ORPHAN },
+  ] as const) {
+    const reply = await world.app.notion.run(ctx, { purpose: PURPOSE }, call);
+    const page = await (await t.get(`/approvals/${reply.pending!.request_id}`)).text();
+    expect(page).toContain("Allow once");
+    expect(page).not.toContain("Create allow rule");
+  }
+});
+
+it("shows the Drive folder name in Integrations, the delete prompt and the suggestions", async () => {
+  const world = await openWorld("drive");
+  world.app.rules.setOwnerRule("*", "gdrive:folder:fldFinance", "allow", "*");
+  const t = open(world.app);
+  const page = await (await t.get("/connections")).text();
+  expect(page).toContain("Any agent can use the Drive folder “Finance”");
+  expect(page).toMatch(/data-confirm="Delete this rule\? [^"]*the Drive folder “Finance”/);
+  expect(page).toMatch(/aria-label="Delete rule: [^"]*the Drive folder “Finance”/);
+  expect(page).toMatch(/<datalist id="drive-folders">[^]*?<option value="Finance">/);
 });

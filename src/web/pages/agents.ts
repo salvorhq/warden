@@ -1,8 +1,8 @@
 import type { AgentRow, ApprovalMode } from "../../agents.js";
 import type { RuleRow } from "../../rules.js";
-import { html, type Raw } from "../html-core.js";
+import { html, raw, glyph, type Raw } from "../html-core.js";
 import { agentName, when } from "../words.js";
-import { csrfField, plural, selected } from "./shared.js";
+import { addButton, agentIcon, csrfField, dialogHeading, selected, trash, who } from "./shared.js";
 
 /* ---------- Agents ---------- */
 
@@ -14,7 +14,7 @@ const MODE_LABEL: Readonly<Record<ApprovalMode, string>> = Object.freeze({
 export const isApprovalMode = (value: string): value is ApprovalMode => Object.hasOwn(MODE_LABEL, value);
 
 const HARNESS_LABEL = Object.freeze({
-  claude: "Claude Code", codex: "Codex", cursor: "Cursor", grok: "Grok", vscode: "VS Code", custom: "Another client",
+  claude: "Claude Code", codex: "Codex", cursor: "Cursor", grok: "Grok Bot", vscode: "VS Code", custom: "Custom MCP",
 });
 export type Harness = keyof typeof HARNESS_LABEL;
 /** The harness selects only the setup text. An unknown value gives the general text. */
@@ -48,38 +48,51 @@ const tokenHint = (harness: Harness) =>
 const createdCard = (created: CreatedAgent) => html`<section class="card" id="new-token">
 <h2>Token of ${agentName(created.id)}</h2>
 <p>This is the token of <code>${created.id}</code>. Warden shows it one time. Copy it now.</p>
-<pre><code>${created.token}</code></pre>
+<div class="copy-box"><pre><code>${created.token}</code></pre>
+<button type="button" data-copy>${glyph("copy")}Copy</button></div>
 </section>
 <section class="card" id="new-agent">
 <h2>Setup for ${HARNESS_LABEL[created.harness]}</h2>
-<pre><code>${snippet(created.harness)}</code></pre>
+<div class="copy-box"><pre><code>${snippet(created.harness)}</code></pre>
+<button type="button" data-copy>${glyph("copy")}Copy setup</button></div>
 <p class="hint">${tokenHint(created.harness)}</p>
 <p class="hint">Replace <code>${MCP_URL}</code> with the MCP address of your Warden. For a Warden on this computer, the default is <code>http://127.0.0.1:7410/mcp</code>.</p>
 </section>`;
 
 const modeOptions = (current: string) => Object.entries(MODE_LABEL).map(([value, label]) => html`<option value="${value}"${selected(value === current)}>${label}</option>`);
 
+const suggestions = Object.freeze({ claude: "claude-code", codex: "codex", cursor: "cursor", grok: "grok-bot", vscode: "vscode", custom: "custom-mcp" });
+
 /** `agents` is null when the list cannot be read after an agent was added. The page must still show the token. */
-export function agentsPage(agents: AgentRow[] | null, rules: RuleRow[], csrf: string, now: number, created?: CreatedAgent, form: AgentForm = { id: "", mode: "client", harness: "claude" }): Raw {
+export function agentsPage(agents: AgentRow[] | null, rules: RuleRow[], csrf: string, now: number, created?: CreatedAgent, input?: AgentForm): Raw {
+  const form = input ?? { id: "", mode: "client", harness: "claude" };
   const own = (id: string) => rules.filter((rule) => rule.agent === id).length;
-  return html`<h1>Agents</h1>
-<p class="lead">Each agent has its own token and its own rules.</p>
+  return html`<div class="heading between"><h1>Agents</h1>${addButton("agent")}</div>
 ${created ? createdCard(created) : ""}
-<h2 class="section">Your agents</h2>
+<section class="panel"><h2 class="section-title">${glyph("agents")}Connected agents</h2>
 ${agents === null ? html`<p class="muted empty">The list cannot be read now. Copy the token first. Then open the <a href="/agents">Agents</a> page again.</p>`
-    : agents.length ? html`<ul class="rules">${agents.map((a) => html`<li class="rule">
-<div class="rule-text"><p class="sentence-line">${agentName(a.id)} <code>${a.id}</code></p>
-<p class="muted small">Added ${when(a.created_at, now)} · ${plural(own(a.id), "rule names", "rules name")} this agent</p></div>
-<div class="actions"><form method="post" action="/agents/mode" class="inline">${csrfField(csrf)}<input type="hidden" name="agent" value="${a.id}">
-<select name="mode" aria-label="Approval mode of ${a.id}">${modeOptions(a.approval_mode)}</select> <button>Save</button></form>
-<form method="post" action="/agents/remove" class="inline" data-confirm="Remove the agent ${a.id}? Its token stops at once.">${csrfField(csrf)}<input type="hidden" name="agent" value="${a.id}"><button class="danger">Remove</button></form></div></li>`)}</ul>
-<p class="hint">Reconnect the client after you change its approval mode. The rules of a removed agent stay on the <a href="/rules">Rules</a> page. A new agent with the same ID gets them.</p>`
-    : html`<p class="muted empty">No agent is connected yet.</p>`}
-<h2 class="section">Add an agent</h2>
-<form method="post" action="/agents" class="card">${csrfField(csrf)}
+    : agents.length ? html`<table class="data agents-table"><thead><tr><th>Agent</th><th>Agent ID</th><th>Approval mode</th><th>Rules</th><th>Remove</th></tr></thead>
+<tbody>${agents.map((a) => html`<tr>
+<td>${who(a.id)}<p>Added ${when(a.created_at, now)}</p></td><td><code>${a.id}</code></td>
+<td><form method="post" action="/agents/mode" class="inline">${csrfField(csrf)}<input type="hidden" name="agent" value="${a.id}">
+<select name="mode" aria-label="Approval mode of ${a.id}">${modeOptions(a.approval_mode)}</select><button>Update</button></form></td>
+<td><span class="pill">${own(a.id)}<span class="sr"> rules</span></span></td>
+<td><form method="post" action="/agents/remove" data-confirm="Remove the agent ${a.id}? Its token stops at once.">${csrfField(csrf)}<input type="hidden" name="agent" value="${a.id}">${trash(`Remove ${a.id}`)}</form></td>
+</tr>`)}</tbody></table>`
+    : html`<p class="muted empty">No agent is connected yet.</p>`}</section>
+<p class="hint">Reconnect the client after you change its approval mode. The rules of a removed agent stay on the <a href="/rules">Rules</a> page. A new agent with the same ID gets them.</p>
+<dialog id="add-agent" aria-labelledby="modal-title"${input ? raw(" data-retry") : ""}>
+${dialogHeading("agent")}
+<form method="post" action="/agents">${csrfField(csrf)}
+<fieldset id="setup"><legend>Choose a client</legend>
+${(Object.keys(HARNESS_LABEL) as Harness[]).map((key) => html`<label>
+<input type="radio" name="harness" value="${key}" data-suggestion="${suggestions[key]}"${key === form.harness ? raw(" checked") : ""}>
+<span class="who">${agentIcon(key)}${HARNESS_LABEL[key]}</span></label>`)}
+</fieldset>
 <label>Agent ID <input name="id" value="${form.id}" placeholder="claude-code" maxlength="64" autocomplete="off" required></label>
-<label>Approval <select name="approval_mode">${modeOptions(form.mode)}</select></label>
-<label>Client <select name="harness">${Object.entries(HARNESS_LABEL).map(([value, label]) => html`<option value="${value}"${selected(value === form.harness)}>${label}</option>`)}</select></label>
-<div class="form-actions"><button>Add agent</button></div>
-</form>`;
+<label>Approval mode <select name="approval_mode">${modeOptions(form.mode)}</select></label>
+<div id="preview" aria-live="polite">${(Object.keys(HARNESS_LABEL) as Harness[]).map((key) =>
+    html`<div data-preview="${key}"${key !== form.harness ? raw(" hidden") : ""}><strong>Setup for ${HARNESS_LABEL[key]}</strong><pre><code>${snippet(key)}</code></pre></div>`)}</div>
+<div class="actions"><button type="button" data-dismiss>Cancel</button><button class="gold">Add agent</button></div>
+</form></dialog>`;
 }

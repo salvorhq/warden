@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import type { AuditArgs, AuditItem } from "../audit.js";
 import { canonicalJson } from "../audit.js";
-import { checkShape, type Connector } from "../application/connector.js";
+import { checkShape, NO_EXACT_RULE, type Connector } from "../application/connector.js";
 import { approvalPath, approved, type CallContext } from "../application/context.js";
 import type { Call, Ledger, Lifecycle } from "../application/lifecycle.js";
 import { ownerBase, pendingItems } from "../application/owner.js";
@@ -116,7 +116,13 @@ export class NotionFlow {
       resume: async (ctx, requestId, answer) => checkShape(await this.resume(ctx, requestId, answer)),
       owner: {
         // The stored call can hold new page text. The owner list shows the item descriptions, not the call.
-        summary: (request, op) => ({ ...ownerBase(request), question: `${op.op} Notion ${op.write ? "(change)" : "pages"}`, operation: { op: op.op, args: op.args }, items: request.items }),
+        summary: (request, op) => ({
+          ...ownerBase(request), question: `${op.op} Notion ${op.write ? "(change)" : "pages"}`,
+          operation: { op: op.op, args: op.args }, items: request.items,
+          // Copies need the parent, moves need both ends, and unknown parents always require approval.
+          [NO_EXACT_RULE]: op.tool === "notion_duplicate_page" || op.tool === "notion_move_page" ||
+            request.items.some(({ resource }) => op.chains?.[resource]?.some((chain) => chain.ancestors === null)),
+        }),
         // One item for each page, or one bulk item. A deny rule that now covers the page wins.
         review: (request, op, answer, resource) => {
           const selected = pendingItems(request, resource);

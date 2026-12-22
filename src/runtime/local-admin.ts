@@ -83,7 +83,8 @@ export function localAdmin(app: App, options: LocalAdminOptions): LocalAdmin {
       page: async (opts) => app.audit.page(opts),
       tail: async (count) => app.audit.tail(count),
       agents: async (window) => app.audit.agents(window),
-      verify: async (opts) => app.audit.verify(opts ?? {}),
+      // Through the monitor: it keeps the result of a full check, so chain() never says the opposite after it.
+      verify: async (opts) => chain.verify(opts),
       chain: async () => chain.status(),
     },
     trust: {

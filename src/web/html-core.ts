@@ -32,7 +32,7 @@ function render(value: unknown): string {
 
 export interface Page {
   title: string;
-  nav?: "overview" | "connections" | "audit" | "approvals" | "rules";
+  nav?: "overview" | "connections" | "audit" | "approvals" | "rules" | "agents" | "settings";
   csrf?: string;
   body: Raw;
   flash?: { kind: "ok" | "error"; text: string } | null;
@@ -46,7 +46,7 @@ export const salvorMark = (large = false) =>
 
 /** the product of a page. Warden pages use the gold hue. */
 const PRODUCT: Record<NonNullable<Page["nav"]>, "warden" | null> = {
-  overview: null, connections: "warden", audit: "warden", approvals: "warden", rules: "warden",
+  overview: null, connections: "warden", audit: "warden", approvals: "warden", rules: "warden", agents: "warden", settings: "warden",
 };
 
 /**

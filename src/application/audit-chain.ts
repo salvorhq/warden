@@ -9,8 +9,9 @@
  *    in slices between requests. A new full pass starts when the last one is older than `recheckMs`.
  * A break that any pass or any call finds stays reported until a later full pass finds the chain whole.
  * At startup the web app runs one full check before it serves (checkNow). Its result is kept in the same way.
+ * A full check that the owner starts (verify) is kept in the same way too.
  */
-import type { AuditCheckpointReader, AuditLog } from "../audit.js";
+import type { AuditCheckpointReader, AuditLog, AuditVerification, AuditVerifyOptions } from "../audit.js";
 import type { AuditCheckpoint, AuditCheckpointStore } from "../ports/audit-checkpoint.js";
 
 export interface ChainStatus {
@@ -92,15 +93,26 @@ export class AuditChainMonitor {
   }
 
   /**
+   * One check of the chain, now, in this call. The result of a full check is kept as a full pass, so the next status()
+   * agrees with it. A check of a part is not kept: it says nothing about the other entries.
+   */
+  verify(options: AuditVerifyOptions = {}): AuditVerification {
+    const result = this.audit.verify(options);
+    if ((options.fromSeq ?? 1) === 1 && options.toSeq === undefined) {
+      this.lastPass = { ok: result.ok, ...(result.ok ? {} : { brokenAt: result.brokenAt }), through: result.lastVerifiedSeq, at: this.now() };
+      // A running background pass started before this check. This check replaces it.
+      this.cursor = null;
+    }
+    return result;
+  }
+
+  /**
    * One full check of the chain, now, in this call. The web app runs it one time at startup, before it serves.
    * The result is kept as a full pass: a break stays reported until a later full pass finds the chain whole, as for
    * every other check here. An error of the read goes up to the caller, and the caller does not start.
    */
   checkNow(): ChainStatus {
-    const result = this.audit.verify({ fromSeq: 1 });
-    this.lastPass = { ok: result.ok, ...(result.ok ? {} : { brokenAt: result.brokenAt }), through: result.lastVerifiedSeq, at: this.now() };
-    // A running background pass started before this check. This check replaces it.
-    this.cursor = null;
+    this.verify({ fromSeq: 1 });
     return this.status();
   }
 

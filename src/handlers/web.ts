@@ -8,6 +8,7 @@
  * gives the full contract.
  */
 import type { AuditEntry } from "../audit.js";
+import type { ChainStatus } from "../application/audit-chain.js";
 import { OwnerDecisionError } from "../application/lifecycle.js";
 import { SettingRefusedError, type AdminApi } from "../ports/admin.js";
 import type { AssetManifest } from "../ports/assets.js";
@@ -20,13 +21,15 @@ import { waitLookup } from "../web/activity.js";
 import { chatNameCache, lookupChatNames } from "../web/chat-names.js";
 import { layout, type Page } from "../web/html-core.js";
 import { overviewPage } from "../web/overview-page.js";
+import { agentsPage, harnessOf, isApprovalMode, type AgentForm, type CreatedAgent } from "../web/pages/agents.js";
 import { approvalPage, approvalsPage } from "../web/pages/approvals.js";
 import { AUDIT_KINDS, auditEntryPage, auditKind, auditPage, type AuditKind, type AuditView } from "../web/pages/audit.js";
 import { attentionFacts, connectionsPage, connectors, isConnectorId, type ConnectionsView } from "../web/pages/connections-core.js";
 import { loginPage } from "../web/pages/login.js";
 import { editRulePage, rulesPage } from "../web/pages/rules.js";
+import { settingsPage } from "../web/pages/settings.js";
 import { listWithin, TARGET_WAIT_MS, targetCache } from "../web/pickers.js";
-import { RuleInputError } from "../web/rule-changes.js";
+import { AGENT_PATTERN, RuleInputError } from "../web/rule-changes.js";
 import { PASS, RouteTable, type RouteInfo, type RouteResult } from "../web/routes.js";
 import { sameSecret } from "../web/same-secret.js";
 import { isTargetKind, resolveTarget, TargetError } from "../web/targets.js";
@@ -36,6 +39,9 @@ import { BodyError, readBodyLimited, utf8 } from "./body.js";
 /** The form body limit, as in src/web/server.ts before this file. */
 export const WEB_MAX_FORM = 16 * 1024;
 const AUDIT_SCAN = 5000;
+/** The most requests that one bulk answer takes. */
+const MAX_BULK = 100;
+const REQUEST_ID = /^req_[A-Za-z0-9_-]{1,64}$/;
 
 // font-src 'self' lets the page load the self-hosted fonts. Nothing else changed.
 const CSP = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; " +
@@ -63,6 +69,12 @@ const APPROVAL_FLASH: Readonly<Record<string, string>> = Object.freeze({
   denied: "The request is denied.",
   "deny-rule": "A deny rule applies. The request is denied.",
   withdrawn: "The approval is withdrawn. The request is denied.",
+  "bulk-decided": "Warden processed the selected requests. A request that was already answered or expired did not change. A deny rule still applies.",
+  "bulk-partial": "Warden recorded some answers, but refused others. A refused request did not change. Open each request that still waits.",
+});
+const AGENT_FLASH: Readonly<Record<string, string>> = Object.freeze({
+  "agent-updated": "The approval mode is changed. Reconnect the client.",
+  "agent-removed": "The agent is removed. Its token does not work now.",
 });
 
 class HttpError extends Error {
@@ -241,6 +253,20 @@ async function displayWithin(read: (signal: AbortSignal) => Promise<string | nul
   }
 }
 
+/** An agent ID as AgentStore accepts it. AGENT_PATTERN is the same expression, and it also takes "*" for a rule. */
+const isAgentId = (id: string) => id !== "*" && AGENT_PATTERN.test(id);
+
+/** The words of an agent ID, as agentName() in src/web/words.ts splits them: "you__" is "you". */
+const agentWords = (id: string) => id.toLowerCase().split(/[-_]+/).filter(Boolean).join(" ");
+/** The names of the owner in the audit log ("owner") and in the pages ("You"). */
+const OWNER_NAMES: readonly string[] = ["owner", "you"];
+
+/**
+ * The AdminApi refused the command: this owner or this host cannot run it. The hosted adapter is outside this
+ * repository, so its error class is known only by name.
+ */
+const isRefusal = (error: unknown) => error instanceof SettingRefusedError || errorClass(error) === "HostedAdminRefusedError";
+
 export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptions): WebFetchHandler {
   const { tenant, ownerAuth, admin, assets, originPolicy } = opts;
   if (!tenant) throw new Error("createWebFetchHandler needs the tenant of the context.");
@@ -369,8 +395,25 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     c.show(status, status === 404 ? "Not found" : "Rules", form.nav === null ? undefined : "rules",
       rulesPage(await admin.rules.list(), await agentIds(), c.csrf, now(), form.values, form.names, form.drive, form.connector), flash);
   const ruleRefusal = (error: unknown): error is Error => error instanceof TargetError || error instanceof RuleInputError || error instanceof RuleConflictError;
-  const approvalsList = async (c: OwnerContext, status: number, flash: Page["flash"]) =>
-    c.show(status, status === 200 ? "Approvals" : "Not found", "approvals", approvalsPage(await admin.approvals.list(), now(), await admin.approvals.approved()), flash);
+  const approvalsList = async (c: OwnerContext, status: number, flash: Page["flash"], title = status === 200 ? "Approvals" : "Not found") =>
+    c.show(status, title, "approvals", approvalsPage(await admin.approvals.list(), now(), await admin.approvals.approved()), flash);
+
+  const agentsList = async (c: OwnerContext, status: number, flash: Page["flash"], extra: { created?: CreatedAgent; form?: AgentForm } = {}) =>
+    c.show(status, "Agents", "agents", agentsPage(await admin.agents.list(), await admin.rules.list(), c.csrf, now(), extra.created, extra.form), flash);
+  /** A refusal of an agent command. The owner is checked again before the page reads its data. */
+  const agentRefusal = async (c: OwnerContext, status: number, message: string, form?: AgentForm) => {
+    await c.current();
+    return agentsList(c, status, { kind: "error", text: message }, { ...(form ? { form } : {}) });
+  };
+  /** An agent command threw. The page gets a fixed text: the message of an unknown error can hold a detail of the store. */
+  const agentFailure = (c: OwnerContext, error: unknown, form?: AgentForm) => {
+    if (isRefusal(error)) return agentRefusal(c, 403, "This Warden does not allow this change here.", form);
+    console.error(`[warden-web] error: ${errorClass(error)}`);
+    return agentRefusal(c, 400, "The change was not possible. Reload the page and try again.", form);
+  };
+  /** `live` is the result of a full check in this request. It replaces the kept status, which can be older and say the opposite. */
+  const settingsView = async (c: OwnerContext, flash: Page["flash"] = null, live?: Pick<ChainStatus, "ok" | "brokenAt" | "verifiedThrough" | "complete">) =>
+    c.show(200, "Settings", "settings", settingsPage({ chain: live ?? await admin.audit.chain(), head: await admin.audit.head(), modes: await admin.trust.modes(), trust: await admin.trust.state() }, c.csrf), flash);
 
   type Context = PublicContext & OwnerContext;
   const table = new RouteTable<PublicContext, OwnerContext>();
@@ -481,6 +524,33 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
       return approvalsList(c, 404, { kind: "error", text: "This request does not exist." });
     }
   });
+  // One answer for many requests. Each request is its own command, with the same rules as the answer to one request.
+  add("approvals.bulk", "POST", "/approvals/bulk", "owner", async (c) => {
+    const decision = c.form!.get("decision") ?? "";
+    // "allow_always" is no owner answer: the lifecycle refuses it, and the route for one request does too.
+    if (decision !== "allow_once" && decision !== "deny") return text(c.res, 400, "Choose an answer.");
+    const ids = c.form!.getAll("request");
+    if (!ids.length || ids.length > MAX_BULK || !ids.every((id) => REQUEST_ID.test(id))) return text(c.res, 400, `Choose 1 to ${MAX_BULK} requests.`);
+    let changed = 0;
+    let refused = 0;
+    for (const id of new Set(ids)) {
+      await c.current();
+      try {
+        const result = await admin.approvals.decide(id, decision, { by: { surface: "web", user: c.session.user } });
+        if (result.changed) changed++;
+      } catch (error) {
+        if (!(error instanceof OwnerDecisionError)) throw error;
+        // Nothing changed. "answered" and "not_found": no answer is possible now. "refused": the request can still wait
+        // for an answer, for example when no connector can read it and the owner can only deny it.
+        if (error.reason === "refused") refused++;
+      }
+    }
+    if (changed) return redirect(c.res, `/approvals?ok=${refused ? "bulk-partial" : "bulk-decided"}`);
+    await c.current();
+    return approvalsList(c, 409, { kind: "error", text: refused
+      ? "No request changed. Warden refused this answer. Open each request that still waits."
+      : "No request changed. The selected requests are already answered or expired, or they do not exist." }, "Approvals");
+  });
   add("approvals.decide", "POST", "/approvals/:request", "owner", async (c, [id]) => {
     const decision = c.form!.get("decision") ?? "";
     if (decision !== "allow_once" && decision !== "deny") return text(c.res, 400, "Choose an answer.");
@@ -511,6 +581,82 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
       if (error.reason === "not_found") return approvalsList(c, 404, { kind: "error", text: "This request does not exist." });
       return approvalsList(c, 409, { kind: "error", text: error.message });
     }
+  });
+  add("agents", "GET", "/agents", "owner", (c) => {
+    const ok = c.url.searchParams.get("ok") ?? "";
+    return agentsList(c, 200, Object.hasOwn(AGENT_FLASH, ok) ? { kind: "ok", text: AGENT_FLASH[ok]! } : null);
+  });
+  add("agents.create", "POST", "/agents", "owner", async (c) => {
+    const id = c.form!.get("id") ?? "";
+    const mode = c.form!.get("approval_mode") ?? "";
+    const harness = harnessOf(c.form!.get("harness") ?? "");
+    const form: AgentForm = { id, mode, harness };
+    // An agent with a name of the owner looks like the owner in the audit log and in the pages.
+    const words = agentWords(id);
+    if (OWNER_NAMES.includes(words)) return agentRefusal(c, 400, `The agent ID ${words} is reserved. Choose another ID.`, form);
+    if (!isAgentId(id)) return agentRefusal(c, 400, "Use a-z, 0-9, - and _ for the agent ID.", form);
+    if (mode && !isApprovalMode(mode)) return agentRefusal(c, 400, "Choose an approval mode.", form);
+    if ((await agentIds()).includes(id)) return agentRefusal(c, 400, "An agent with this ID exists.", form);
+    await c.current();
+    let token: string;
+    try {
+      ({ token } = await admin.agents.add(id, isApprovalMode(mode) ? { approvalMode: mode } : {}));
+    } catch (error) {
+      return agentFailure(c, error, form);
+    }
+    // The token goes only into this no-store page. Never a redirect: a URL stays in the history and in logs.
+    const created: CreatedAgent = { id, token, harness };
+    const added = { kind: "ok" as const, text: "The agent is added." };
+    try {
+      return await agentsList(c, 200, added, { created });
+    } catch (error) {
+      // The agent exists and only this answer has its token. A failed read of a list must not lose it.
+      console.error(`[warden-web] error: ${errorClass(error)}`);
+      return c.show(200, "Agents", "agents", agentsPage(null, [], c.csrf, now(), created), added);
+    }
+  });
+  add("agents.mode", "POST", "/agents/mode", "owner", async (c) => {
+    const id = c.form!.get("agent") ?? "";
+    const mode = c.form!.get("mode") ?? "";
+    if (!isAgentId(id) || !isApprovalMode(mode)) return agentRefusal(c, 400, "Choose an agent and an approval mode.");
+    if (!(await agentIds()).includes(id)) return agentRefusal(c, 404, "This agent does not exist.");
+    await c.current();
+    try {
+      await admin.agents.setApprovalMode(id, mode);
+    } catch (error) {
+      return agentFailure(c, error);
+    }
+    return redirect(c.res, "/agents?ok=agent-updated");
+  });
+  add("agents.remove", "POST", "/agents/remove", "owner", async (c) => {
+    const id = c.form!.get("agent") ?? "";
+    if (!isAgentId(id)) return agentRefusal(c, 400, "Choose an agent.");
+    await c.current();
+    let removed: boolean;
+    try {
+      removed = await admin.agents.remove(id);
+    } catch (error) {
+      return agentFailure(c, error);
+    }
+    return removed ? redirect(c.res, "/agents?ok=agent-removed") : agentRefusal(c, 404, "This agent does not exist.");
+  });
+  add("settings", "GET", "/settings", "owner", (c) => settingsView(c));
+  // The full check changes nothing. It is a POST because it can take long on a long log.
+  add("settings.verify-audit", "POST", "/settings/verify-audit", "owner", async (c) => {
+    const { ok, brokenAt, lastVerifiedSeq } = await admin.audit.verify();
+    // The check can take long. The owner must still be the same owner before the page reads its data.
+    await c.current();
+    const result = ok ? "The full check passed." : brokenAt === undefined ? "The log was changed." : `The log was changed near entry ${brokenAt}.`;
+    return settingsView(c, { kind: ok ? "ok" : "error", text: `${result} Last verified entry: ${lastVerifiedSeq}.` },
+      { ok, ...(brokenAt === undefined ? {} : { brokenAt }), verifiedThrough: lastVerifiedSeq, complete: true });
+  });
+  add("settings.audit-export", "GET", "/settings/audit-export", "owner", async ({ res }) => {
+    const head = await admin.audit.head();
+    // Newest first, and never above the head: an entry that comes between the two reads is not in this file.
+    const entries = await admin.audit.page({ beforeSeq: head.seq + 1, limit: AUDIT_SCAN });
+    // The sequence starts at 1 and has no gap, so a file with every entry has as many entries as the head sequence.
+    const complete = entries.length === head.seq;
+    return send(res, 200, JSON.stringify({ head, complete, entries }), "application/json; charset=utf-8", { "Content-Disposition": 'attachment; filename="warden-audit.json"' });
   });
   add("api.rules", "GET", "/api/rules", "owner", async ({ res }) => json(res, 200, { rules: await admin.rules.list() }));
   add("api.audit", "GET", "/api/audit", "owner", async ({ res, url }) => {

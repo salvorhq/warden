@@ -19,8 +19,8 @@ const addWarning = (form) => {
   if (!text) return "";
   const value = (name) => form.elements.namedItem(name).value;
   const own = (from, key) => (from && Object.hasOwn(from, key) ? from[key] : undefined);
-  const found = own(JSON.parse(text), value("kind"));
-  return (found?.on.includes(value("decision")) && own(own(found.agents, value("agent")), value("operation"))) || "";
+  const found = own(JSON.parse(text), value("kind")) || [];
+  return found.filter((entry) => entry.on.includes(value("decision"))).map((entry) => own(own(entry.agents, value("agent")), value("operation"))).find(Boolean) || "";
 };
 document.addEventListener("submit", (e) => {
   const decision = e.target.elements.namedItem("decision")?.value;

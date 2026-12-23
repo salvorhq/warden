@@ -88,14 +88,14 @@ function passes(r: RuleRow, id: ConnectorId): readonly Op[] {
 }
 
 /** Rules of one kind that open the same kinds of request. */
-interface Tally { noun: string; ops: readonly Op[]; count: number; agents: Map<string, number>; named: string[] }
+interface Tally { noun: string; source: RuleRow["source"]; ops: readonly Op[]; count: number; agents: Map<string, number>; named: string[] }
 interface AllowRules { count: number; nouns: Map<string, number>; ops: Op[]; agents: string[]; named: string[] }
 /**
  * `drop`: a rule that goes away or changes. `removed`: nothing replaces it, so an Allow rule that it does not hide, or that
  * needs its access, is not in the answer. `beside`: a rule that stays and decides before the rules for any agent on its
- * target. `ops`: these kinds of request only. `noun`: these kinds of rule only.
+ * target. `ops`: these kinds of request only. `noun`: these kinds of rule only, by name and by source.
  */
-interface AllowQuery { drop?: RuleRow | undefined; removed?: boolean; beside?: RuleRow; ops?: readonly Op[] | undefined; noun?: ((noun: string) => boolean) | undefined }
+interface AllowQuery { drop?: RuleRow | undefined; removed?: boolean; beside?: RuleRow; ops?: readonly Op[] | undefined; noun?: ((noun: string, source: RuleRow["source"]) => boolean) | undefined }
 const isFileRule = (noun: string): boolean => noun === RULE_NOUN["gdrive-file"];
 /** A Drive rule that gives access. A file rule never does (DrivePolicy). */
 const givesAccess = (r: RuleRow): boolean => r.decision !== "deny" && (r.resource === ALL_DRIVE || FOLDER_URI.test(r.resource));
@@ -120,6 +120,8 @@ class RuleIndex {
   private askFolderCount = 0;
   /** How many rules give access to Drive, by agent. The agent "" has the rules of every agent. */
   private readonly grants = new Map<string, number>();
+  /** The kinds of request that the Deny rules name, by target type and agent. */
+  private readonly denials = new Map<string, Set<RuleOperation>>();
   private readonly reachable = new Map<Tally, Pick<Tally, "count" | "agents">>();
   /** A Drive file has a rule for any agent that is not a Deny. */
   sharedFileRule = false;
@@ -151,6 +153,9 @@ class RuleIndex {
       } else if (r.decision === "ask" && FOLDER_URI.test(r.resource)) {
         this.askFolders.set(r.agent, (this.askFolders.get(r.agent) ?? 0) + 1);
         this.askFolderCount++;
+      } else if (r.decision === "deny") {
+        const key = `${kindOf(r.resource)} ${r.agent}`;
+        this.denials.set(key, (this.denials.get(key) ?? new Set<RuleOperation>()).add(r.operation));
       }
     }
   }
@@ -160,9 +165,9 @@ class RuleIndex {
     let tallies = this.allowed.get(where);
     if (!tallies) this.allowed.set(where, tallies = new Map());
     const noun = nounOf(r, connectorOf(r.resource)!);
-    const key = `${noun} ${ops.join(",")}`;
+    const key = `${noun} ${r.source} ${ops.join(",")}`;
     let t = tallies.get(key);
-    if (!t) tallies.set(key, t = { noun, ops, count: 0, agents: new Map(), named: [] });
+    if (!t) tallies.set(key, t = { noun, source: r.source, ops, count: 0, agents: new Map(), named: [] });
     t.count++;
     t.agents.set(r.agent, (t.agents.get(r.agent) ?? 0) + 1);
     if (t.named.length <= NAMED && this.names?.has(r.resource) && !t.named.includes(r.resource)) t.named.push(r.resource);
@@ -244,14 +249,14 @@ class RuleIndex {
     const local = on ? this.rowsFor(agent, on.resource).filter((r) => r.decision === "allow") : [];
     const gone = new Map<string, Map<string, number>>();
     for (const r of local) {
-      const key = `${nounOf(r, id)} ${this.open(r, id, anyone).join(",")}`;
+      const key = `${nounOf(r, id)} ${r.source} ${this.open(r, id, anyone).join(",")}`;
       const by = gone.get(key) ?? new Map<string, number>();
       gone.set(key, by.set(r.agent, (by.get(r.agent) ?? 0) + 1));
     }
     const found: AllowRules = { count: 0, nouns: new Map(), ops: [], agents: [], named: [] };
-    const add = (t: { noun: string; ops: readonly Op[] }, count: number, agents: Iterable<string>, named: string[]) => {
+    const add = (t: Pick<Tally, "noun" | "source" | "ops">, count: number, agents: Iterable<string>, named: string[]) => {
       const ops = through(t.ops, walls).filter((op) => !wanted || wanted.includes(op));
-      if (!ops.length || count <= 0 || (noun && !noun(t.noun)) || (noFiles && isFileRule(t.noun))) return;
+      if (!ops.length || count <= 0 || (noun && !noun(t.noun, t.source)) || (noFiles && isFileRule(t.noun))) return;
       found.count += count;
       found.nouns.set(t.noun, (found.nouns.get(t.noun) ?? 0) + count);
       found.ops = OP_ORDER.filter((op) => found.ops.includes(op) || ops.includes(op));
@@ -261,7 +266,7 @@ class RuleIndex {
       }
       for (const uri of named) if (!found.named.includes(uri)) found.named.push(uri);
     };
-    for (const r of local) if (counts(r)) add({ noun: nounOf(r, id), ops: this.open(r, id, anyone, drop) }, 1, [r.agent], this.names?.has(r.resource) ? [r.resource] : []);
+    for (const r of local) if (counts(r)) add({ noun: nounOf(r, id), source: r.source, ops: this.open(r, id, anyone, drop) }, 1, [r.agent], this.names?.has(r.resource) ? [r.resource] : []);
     for (const where of anyone ? [""] : [agent, "*"]) for (const [key, t] of this.allowed.get(`${id} ${where}`) ?? []) {
       if (t.noun === leaf) continue;
       if (needsAccess && anyone && isFileRule(t.noun)) {
@@ -280,6 +285,24 @@ class RuleIndex {
       add(t, t.count - minus, agents, t.named.filter((uri) => uri !== drop?.resource));
     }
     return found.count ? found : null;
+  }
+
+  /**
+   * The kinds of request where a new Ask or Allow rule can hide a Deny on its own target. An agent's own rule hides the rule
+   * for any agent, and a rule for one kind of request hides the rule for any kind. The form does not know the exact folder or
+   * address, so a Deny on any target of that type counts. Where a Deny always wins, a new rule hides none.
+   */
+  uncovers(id: ConnectorId, kind: TargetKind, agent: string, operation: RuleOperation): readonly Op[] {
+    if (DENY_WINS.has(id)) return [];
+    const denies = (who: string, op: RuleOperation) => this.denials.get(`${kind} ${who}`)?.has(op) ?? false;
+    // On all of the integration the exact target is known, so the agent's own rules there count too.
+    const own = kind === ALL_KIND[id] ? this.rowsOf(agent, ALL_OF[id]).filter((r) => r.source === "owner") : [];
+    return (operation === "*" ? ANY_KIND[id] : [operation]).filter((op) => {
+      if (own.some((r) => r.operation === op)) return false;
+      const any = own.find((r) => r.operation === "*");
+      if (any && (any.decision === "deny" || ANY_KIND[id].includes(op))) return operation !== "*" && any.decision === "deny";
+      return (operation !== "*" && denies(agent, "*")) || (agent !== "*" && (denies("*", "*") || denies("*", op)));
+    });
   }
 
   /** Another Drive folder has an Ask rule that can apply to this agent ("*": to any agent), without the rule `r`. */
@@ -396,8 +419,8 @@ const DRIVE_ACCESS = { all: ["full Drive access", "a part of Drive access"], fol
  * What changes after the owner removes a rule, for each control that deletes one. An agent's own rule hides the rule for
  * any agent, one kind of request hides "any kind", and a deny hides every other rule. So a removal can give more access.
  * `off`: nothing stays open in this place of Drive for the agent of the rule. `text`: what stays, or what can grow, or "".
- * A Drive rule gets the access of its own place, and a warning about the other Allow rules that can apply then. In Calendar
- * and Notion, each Deny or Ask gets the warning. For another integration, only a Deny or an Ask on all of it gets it.
+ * A Drive rule gets the access of its own place, and a warning about the other Allow rules that can apply then. For every
+ * other integration, each Deny or Ask gets the warning, on all of it or on one target.
  */
 function afterRemoval(rules: RuleIndex, r: RuleRow, names?: ChatNames): Removal {
   let found = rules.removals.get(r);
@@ -411,7 +434,7 @@ function removalOf(rules: RuleIndex, r: RuleRow, names?: ChatNames): Removal {
   // An Ask for any kind of request never applies to a change in Notion (NotionPolicy), so its removal opens no change.
   const ops = id === "notion" && r.decision === "ask" && r.operation === "*" ? ANY_KIND.notion : r.operation === "*" || (id === "google-drive" && r.decision !== "deny") ? undefined : [r.operation];
   const warning = mayAllow(rules.allows(id, r.agent, { drop: r, removed: true, ops }), id, r.agent, names);
-  if (id !== "google-drive") return { off: false, text: r.decision !== "allow" && (r.resource === ALL_OF[id] || DENY_WINS.has(id)) ? warning : "" };
+  if (id !== "google-drive") return { off: false, text: r.decision !== "allow" ? warning : "" };
   const folder = FOLDER_URI.exec(r.resource)?.[1];
   const file = FILE_URI.exec(r.resource)?.[1];
   const place: DrivePlace = { levels: folder ? [[folder]] : [], ...(file ? { file } : {}) };
@@ -641,13 +664,26 @@ function ruleItem(r: RuleRow, csrf: string, now: number, names: ChatNames | unde
 /** The target types by integration, for the form. app.js shows only the group of the chosen integration. */
 const SERVICE_OF_KIND = (kind: string): ServiceId => CONNECTOR_OF_KIND.find(([prefix]) => kind.startsWith(prefix))?.[1] ?? (kind === "label" ? "label" : "vault");
 
-/** The warnings of the add form: by target type, then by agent, then by kind of request. `on`: the decisions that need the warning. */
-type AddWarnings = Record<string, { on: Decision[]; agents: Record<string, Record<string, string>> }>;
+/**
+ * The warnings of the add form: by target type, then by agent, then by kind of request. `on`: the decisions that need the
+ * warning. The first one with a text for the fields of the form applies.
+ */
+type AddWarnings = Record<string, Array<{ on: Decision[]; agents: Record<string, Record<string, string>> }>>;
+
+/**
+ * The narrower rules that a Deny on one target type can block in Gmail, Granola and WhatsApp. In Gmail and WhatsApp each type
+ * also blocks the older permissions, so one address or one chat is in this list too (EmailPolicy, MessagePolicy).
+ */
+const INSIDE: Partial<Record<TargetKind, readonly TargetKind[]>> = {
+  "email-all": ["email-address", "email-domain", "email-account"], "email-account": ["email-address", "email-domain"], "email-domain": ["email-address"], "email-address": [],
+  "granola-all": ["granola-folder", "granola-meeting"], "granola-folder": ["granola-meeting"], "whatsapp-all": ["whatsapp-chat"], "whatsapp-chat": [],
+};
 
 /**
  * The Allow rules that a new rule can let take effect. A Drive rule that is not a Deny gives access, and then a file rule can
  * apply. A file rule of one agent for one kind of request hides the rule for any agent on that file for the other kinds, and
  * then the rule of the folder decides them. A new Allow default gets the same warning as in the table of the default rules.
+ * In Gmail, Granola and WhatsApp a new rule can hide a Deny, and then the narrower Allow rules can apply.
  */
 function addWarnings(index: RuleIndex, agents: string[], ids: readonly ConnectorId[], names?: ChatNames): AddWarnings {
   const found: AddWarnings = {};
@@ -657,15 +693,26 @@ function addWarnings(index: RuleIndex, agents: string[], ids: readonly Connector
   }));
   if (ids.includes("google-drive") && index.sharedFileRule) {
     const warnings = each((agent) => (agent === "*" ? [] : DRIVE_OPS.map((op) => [op, mayAllow(index.allows("google-drive", agent, { noun: (noun) => !isFileRule(noun), ops: DRIVE_OPS.filter((other) => other !== op) }), "google-drive", agent, names)])));
-    if (Object.keys(warnings).length) found["gdrive-file"] = { on: ["ask", "allow"], agents: warnings };
+    if (Object.keys(warnings).length) found["gdrive-file"] = [{ on: ["ask", "allow"], agents: warnings }];
   }
   for (const id of ids) {
     const warnings = id === "google-drive"
       ? each((agent) => (["*", ...DRIVE_READS] as const).map((op) => [op, mayAllow(index.allows(id, agent, { noun: isFileRule, ops: op === "*" ? undefined : [op] }), id, agent, names)]))
       : each((agent) => [["*", mayAllow(index.allows(id, agent), id, agent, names, true)]]);
     if (!Object.keys(warnings).length) continue;
-    if (id === "google-drive") found["gdrive-folder"] = found["gdrive-all"] = { on: ["ask", "allow"], agents: warnings };
-    else found[ALL_KIND[id]] = { on: ["allow"], agents: warnings };
+    if (id === "google-drive") found["gdrive-folder"] = found["gdrive-all"] = [{ on: ["ask", "allow"], agents: warnings }];
+    else found[ALL_KIND[id]] = [{ on: ["allow"], agents: warnings }];
+  }
+  for (const [kind, inside] of Object.entries(INSIDE) as Array<[TargetKind, readonly TargetKind[]]>) {
+    const id = CONNECTOR_OF_KIND.find(([prefix]) => kind.startsWith(prefix))![1];
+    if (!ids.includes(id)) continue;
+    const nouns = new Set(inside.map((k) => RULE_NOUN[k]));
+    const noun = (name: string, source: RuleRow["source"]) => nouns.has(name) || (source === "grant" && id !== "granola");
+    const warnings = each((agent) => (["*", ...OP_ORDER.filter((op) => !WRITE_OPS.has(op as NotionOp))] as const).map((op) => {
+      const ops = index.uncovers(id, kind, agent, op);
+      return [op, ops.length ? mayAllow(index.allows(id, agent, { ops, noun }), id, agent, names) : ""];
+    }));
+    if (Object.keys(warnings).length) (found[kind] ??= []).push({ on: ["ask", "allow"], agents: warnings });
   }
   return found;
 }

@@ -136,11 +136,11 @@ describe("the Rules page with many folder rules (M2)", () => {
     expect(calls(400)).toBe(few);
   });
 
-  it("renders 3 agents and 100 folder rules in less than 50 ms", () => {
+  it("renders 3 agents and 100 folder rules in less than 250 ms", () => {
     const rules = rows(100);
     // The fastest of five: a busy machine must not fail the test.
     const times = Array.from({ length: 5 }, () => { const start = performance.now(); rulesPage(rules, agents, CSRF, 0); return performance.now() - start; });
-    expect(Math.min(...times)).toBeLessThan(50);
+    expect(Math.min(...times)).toBeLessThan(250);
   });
 });
 

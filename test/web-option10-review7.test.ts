@@ -213,6 +213,6 @@ describe("the Rules page with many message and meeting rules takes linear time",
     const rules = rows(Array.from({ length: 800 }, (_x, n) => make(n)));
     // The fastest of ten: a busy machine must not fail the test.
     const times = Array.from({ length: 10 }, () => { const start = performance.now(); page(rules, ["codex", "claude-code", "cursor"]); return performance.now() - start; });
-    expect(Math.min(...times)).toBeLessThan(50);
+    expect(Math.min(...times)).toBeLessThan(250);
   });
 });

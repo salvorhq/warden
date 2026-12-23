@@ -56,7 +56,7 @@ import { notConnectedCredentials, type ConnectorCredentials, type GranolaCredent
 import type { CredentialStore } from "./ports/credentials.js";
 import { connectionOf, type GoogleTokenSource } from "./ports/google-tokens.js";
 import type { SqlDatabase } from "./ports/sql.js";
-import { noApprovalNotifier, webApprovalNotifier } from "./ports/approval-notify.js";
+import { approvalOrigin, noApprovalNotifier, webApprovalNotifier } from "./ports/approval-notify.js";
 import { hostedWording, selfHostedWording } from "./approvals/wording.js";
 import type { SecretStore } from "./ports/secrets.js";
 import { RuleStore } from "./rules.js";
@@ -313,11 +313,13 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
   const pending = new PendingStore(db, now, audit);
   const executions = new WriteExecutionStore(db, now, audit);
   const transaction = <T>(run: () => T): T => db.transaction(run).immediate();
+  const origin = approvalOrigin(config.web);
   // One lifecycle for every connector: approvals, the purpose check, the audit log and the write protocol.
   const lifecycle = new Lifecycle({ pending, executions, audit, resolver, agents, approvalTtlHours: config.approval_ttl_hours, now, transaction, hosted: profile.hosted,
-    // The self-hosted text names the local command. The link to the approval page is off unless web.approval_origin is set.
+    // The self-hosted text names the local command. Its link is a path when no public address is configured.
+    // A hosted agent has no web app next to it, so hosted Warden gives an absolute link or none.
     wording: can.localCommands ? selfHostedWording : hostedWording,
-    notifier: config.web.approval_origin ? webApprovalNotifier(config.web.approval_origin) : noApprovalNotifier });
+    notifier: origin || !profile.hosted ? webApprovalNotifier(origin) : noApprovalNotifier });
   const labels = new LabelStore(db);
   // The source in use: the port, then the option (a direct caller of createTenantContext), then none.
   const givenSource = ports.whatsapp ?? options.messageSource;

@@ -1116,14 +1116,14 @@ export class DriveFlow {
     if (state !== "pending" && !(state && approved(state))) return null;
     // An approved request that failed at the source waits only for a retry, in every approval mode.
     const action = approved(state!) ? "Call check_request to retry this approved request." :
-      request.approval_mode === "owner" ? this.deps.lifecycle.wording.ownerRun(request.id) :
+      request.approval_mode === "owner" ? this.deps.lifecycle.ownerText("ownerRun", request) :
       request.approval_mode === "native" ? nativeApprovalText(request.id) : approvalPath(frame.ctx) === "chat" ?
         chatApprovalText() :
         "Call check_request to request approval again.";
     // The summary holds Drive metadata (file, owner and folder names). The agent gets it only when it must show the request itself.
     const relay = request.approval_mode === "native" || (request.approval_mode === "client" && approvalPath(frame.ctx) === "chat");
     return { request_id: request.id, expires_at: request.expires_at, items: [this.itemOf(frame.op!).description],
-      message: ["Warden needs the owner's approval for this Google Drive request.", `Request: ${request.id}`,
+      message: [approved(state!) ? "This Google Drive request has approval, but Warden did not finish it." : "Warden needs the owner's approval for this Google Drive request.", `Request: ${request.id}`,
         ...(relay ? [frame.op!.summary, `Purpose: ${oneLine(request.purpose, 2000)}`] : []), action].join("\n"), ...this.deps.lifecycle.pendingFields(request) };
   }
 

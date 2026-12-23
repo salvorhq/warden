@@ -35,7 +35,8 @@ export interface Page {
   nav?: "overview" | "connections" | "audit" | "approvals" | "rules" | "agents" | "settings";
   csrf?: string;
   body: Raw;
-  flash?: { kind: "ok" | "error"; text: string } | null;
+  /** `brief`: a short result. app.js shows it for a moment. Without a script it stays as a small text. */
+  flash?: { kind: "ok" | "error"; text: string; brief?: boolean } | null;
   /** false: no sign-out control, because no sign-out route exists (a hosted root without the local sign-in). Default: shown. */
   logout?: boolean;
   /** The address of the sign-out form. Default: /logout. */
@@ -122,7 +123,7 @@ ${page.csrf ? html`<a class="skip" href="#main">Skip to main content</a>
 <aside id="rail"><div class="between" id="brand-row">${brand(assets)}<button id="close-rail" aria-label="Hide navigation">${glyph("close")}</button></div>
 ${sideNav(page)}</aside>` : ""}
 <main id="main" tabindex="-1">
-${page.flash ? html`<p class="flash ${page.flash.kind}" role="status">${page.flash.text}</p>` : ""}
+${page.flash?.brief ? html`<p class="notice" role="status" data-toast>${page.flash.text}</p>` : page.flash ? html`<p class="flash ${page.flash.kind}" role="status">${page.flash.text}</p>` : ""}
 ${page.body}
 </main>
 <div role="status" id="toast"></div>

@@ -12,6 +12,7 @@ import { localAdmin } from "../src/runtime/local-admin.js";
 import { WebOriginPolicy } from "../src/transports/origin.js";
 import { DiskAssetManifest } from "../src/web/assets.js";
 import { contextFor, itemStates, NOW, openWorld, PURPOSE } from "./golden/worlds.js";
+import { MemorySource } from "./helpers/fake-granola.js";
 import { ORPHAN, Q4, ROADMAP, WIKI } from "./helpers/fake-notion.js";
 import { FakeApprover, makeApp } from "./helpers.js";
 
@@ -236,7 +237,7 @@ describe("the Agents page", () => {
   it("the Claude Code setup is a .mcp.json file that names the variable, and no shell command", async () => {
     const t = open();
     const body = await (await t.post("/agents", { id: "claude-code", harness: "claude" })).text();
-    const setup = /<section class="card" id="new-agent">.*?<\/section>/s.exec(body)![0];
+    const setup = /<div class="tab-panel" data-tab="claude">.*?<\/p><\/div>/s.exec(body)![0];
     const code = /<pre><code>([^<]*mcpServers[^<]*)<\/code><\/pre>/.exec(setup)![1]!.replace(/&#(\d+);/g, (_, n: string) => String.fromCharCode(Number(n)));
     expect(JSON.parse(code)).toEqual({ mcpServers: { warden: { type: "http", url: "<warden-mcp-url>", headers: { Authorization: "Bearer ${WARDEN_TOKEN}" } } } });
     // A shell expands $WARDEN_TOKEN into the arguments of the command, and other processes can read them.
@@ -265,11 +266,40 @@ describe("the Agents page", () => {
     ] as const) {
       const body = await (await t.post("/agents", { id: `agent-${harness}`, harness })).text();
       const reveal = /<section class="card" id="new-token">.*?<\/section>/s.exec(body)![0];
-      const setup = /<section class="card" id="new-agent">.*?<\/section>/s.exec(body)![0];
+      const setup = /<section class="card harness" id="new-agent".*?<\/section>/s.exec(body)![0];
       expect(body.match(new RegExp(TOKEN, "g"))).toHaveLength(1);
       expect(reveal).toMatch(TOKEN);
-      expect(setup).toContain(placeholder);
+      // One tab for each client. The tab of the chosen client is open.
+      expect(/id="tab-(\w+)" checked>/.exec(setup)?.[1]).toBe(harness);
+      expect(new RegExp(`data-tab="${harness}">.*?</p></div></div>`, "s").exec(setup)![0]).toContain(placeholder);
+      expect(setup).toContain("Set up your client");
+      expect(setup).not.toMatch(TOKEN);
     }
+  });
+
+  it("Codex Desktop has the token in http_headers, and Claude Desktop starts with its own connector (review M3)", async () => {
+    const t = open();
+    const text = (s: string) => s.replace(/&#(\d+);/g, (_, n: string) => String.fromCharCode(Number(n)));
+    const parts = async (id: string, harness: string) => {
+      const body = await (await t.post("/agents", { id, harness })).text();
+      const panel = new RegExp(`<div class="tab-panel" data-tab="${harness}">.*?</p></div></div>`, "s").exec(body)![0];
+      return [...panel.matchAll(/<strong>([^<]+)<\/strong><div class="copy-box"><pre><code>([^<]*)<\/code>/g)].map((m) => [m[1]!, text(m[2]!)] as const);
+    };
+    const codex = await parts("codex", "codex");
+    expect(codex.map(([name]) => name)).toEqual(["Codex Desktop", "Codex CLI"]);
+    expect(codex[0]![1]).toBe('[mcp_servers.warden]\nurl = "<warden-mcp-url>"\nhttp_headers = { Authorization = "Bearer <token>" }');
+    expect(codex[0]![1]).not.toContain("bearer_token_env_var");
+    expect(codex[1]![1]).toBe('codex mcp add warden --url "<warden-mcp-url>" --bearer-token-env-var WARDEN_TOKEN');
+    const claude = await parts("desk", "claude-desktop");
+    expect(claude.map(([name]) => name)).toEqual(["Custom connector", "Local server"]);
+    expect(claude[0]![1]).toBe("Authorization: Bearer <token>");
+    // An exact version: npx never gives the token to a release that nobody read.
+    expect(JSON.parse(claude[1]![1])).toEqual({ mcpServers: { warden: { command: "npx",
+      args: ["-y", "mcp-remote@0.19.1", "<warden-mcp-url>", "--header", "Authorization:${WARDEN_AUTH}"], env: { WARDEN_AUTH: "Bearer <token>" } } } });
+    // The preview of the form shows the default part, and no page names the package without its version.
+    const form = await (await t.get("/agents")).text();
+    expect(form).toContain("http_headers = { Authorization = ");
+    expect(form).not.toMatch(/mcp-remote(?!@0\.19\.1)/);
   });
 
   it.each(["agents", "rules"] as const)("a failed read of the %s after the agent is added does not lose the token", async (list) => {
@@ -553,12 +583,12 @@ it("the new pages have no inline script, no inline handler, and no em or en dash
   }
 });
 
-it("offers the six clients, Drive access and tool change controls", async () => {
+it("offers the eight clients, Drive access and tool change controls", async () => {
   const t = open();
   const agents = await (await t.get("/agents")).text();
   expect(agents).toContain('<dialog id="add-agent"');
   expect([...agents.matchAll(/type="radio" name="harness" value="([^"]+)"/g)].map((m) => m[1]))
-    .toEqual(["claude", "codex", "grok", "muse", "cursor", "custom"]);
+    .toEqual(["codex", "claude", "claude-desktop", "chatgpt", "cursor", "grok", "muse", "custom"]);
   expect(agents).toMatch(/class="icon custom"[^>]*stroke="currentColor"/);
   const integrations = await (await t.get("/connections")).text();
   for (const path of ["folder", "full"]) expect(integrations).toContain(`action="/drive/access/${path}"`);
@@ -594,7 +624,7 @@ it("filters audit items by their rule decision and keeps the selected decision i
 });
 
 it("links only owner requests to Approvals and sends client and native requests to Activity", async () => {
-  const t = open();
+  const t = open(makeApp({}, undefined, { granolaSource: new MemorySource() }));
   const add = (mode: "client" | "native" | "owner") => {
     const { agent } = t.app.agents.add(mode + "-agent", { approvalMode: mode });
     const request = t.app.pending.create({ agent: agent.id, approvalMode: mode, question: "Which flowers?", purpose: "Send flowers", taskId: null,
@@ -624,7 +654,7 @@ it("links only owner requests to Approvals and sends client and native requests 
 
 it("skips expired requests on the Dashboard without changing the audit log or the requests", async () => {
   let now = new Date("2026-10-01T12:00:00Z");
-  const t = open(makeApp({}, () => now));
+  const t = open(makeApp({}, () => now, { granolaSource: new MemorySource() }));
   const requests = (["owner", "client", "native"] as const).map((mode) => {
     const { agent } = t.app.agents.add(mode + "-agent", { approvalMode: mode });
     return t.app.pending.create({ agent: agent.id, approvalMode: mode, question: "Which flowers?", purpose: "Send flowers", taskId: null,

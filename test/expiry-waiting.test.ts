@@ -13,6 +13,7 @@ import { overviewPage } from "../src/web/overview.js";
 import { auditEntryPage, auditPage } from "../src/web/pages.js";
 import { startWeb } from "../src/web/server.js";
 import { makeApp, tempDb } from "./helpers.js";
+import { MemorySource } from "./helpers/fake-granola.js";
 
 // an approval that expires with no answer is not "waiting" any more. Fictional data only.
 
@@ -164,7 +165,7 @@ describe("waiting count and tags", () => {
     return { store, open, gone, audit: audit2, wait: waitLookup(store, 24, now) };
   }
   const overview = (audit: Array<{ seq: number; entry: AuditEntry }>, wait: ReturnType<typeof waitLookup>, approvals: OwnerSummary[] = []) => overviewPage({
-    connectors: (["gmail", "google-calendar", "google-drive", "notion", "granola", "whatsapp"] as const).map((id) => ({ id, state: "off" as const })),
+    connectors: (["gmail", "google-calendar", "google-drive", "notion", "granola", "whatsapp"] as const).map((id) => ({ id, state: id === "granola" ? "ok" : "off" })),
     attention: [], audit, wait, approvals, clientPending: 0, agents: 1, csrf: "c",
   }, now).html;
 
@@ -222,7 +223,7 @@ describe("inner tags in a decided request", () => {
   const store = { waitState: () => undefined };
   const rows = (entries: AuditEntry[]) => entries.map((entry, n) => ({ seq: n + 1, entry }));
   const overview = (audit: Array<{ seq: number; entry: AuditEntry }>, wait: ReturnType<typeof waitLookup>) => overviewPage({
-    connectors: [], attention: [], audit, wait, approvals: [], clientPending: 0, agents: 1, csrf: "c",
+    connectors: [{ id: "granola", state: "ok" }], attention: [], audit, wait, approvals: [], clientPending: 0, agents: 1, csrf: "c",
   }, now).html;
 
   it("an approved request: the early pending entries are not tagged Waiting for you", () => {
@@ -361,7 +362,8 @@ describe("expired requests in the web app and the owner queue", () => {
   });
 
   it("an approved request with no pending row: no inner Waiting for you tag in Activity or on the entry page", async () => {
-    const app = makeApp({});
+    const app = makeApp({}, undefined, { granolaSource: new MemorySource() });
+    app.agents.add("demo-agent", { approvalMode: "owner" });
     const ts = (minutesAgo: number) => new Date(Date.now() - minutesAgo * 60_000).toISOString();
     const add = (minutesAgo: number, tool: AuditEntry["tool"], outcome: string, approval?: "allow_once") => app.audit.append({
       ...pendingEntry(ts(minutesAgo), "req_demo_0001", tool), status: outcome === "pending" ? "pending" : "ok",

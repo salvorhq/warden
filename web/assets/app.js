@@ -174,9 +174,19 @@ if (menu) {
 const setup = document.getElementById("setup");
 if (setup) {
   const id = setup.form.elements.namedItem("id");
-  let suggested = "";
+  const name = setup.form.elements.namedItem("name");
+  // After a form error, the fields keep the text of the owner, also an empty one. The client of the form gave the first text.
+  const first = setup.querySelector(":checked");
+  const retry = "retry" in setup.closest("dialog").dataset;
+  let suggested = retry ? first.dataset.suggestion : "";
+  let suggestedName = retry ? first.dataset.name : "";
   const sync = () => {
     const radio = setup.querySelector(":checked");
+    // The client gives the first name. A name that the owner typed stays.
+    if (!name.value || name.value === suggestedName) {
+      suggestedName = radio.dataset.name;
+      name.value = suggestedName;
+    }
     if (!id.value || id.value === suggested) {
       suggested = radio.dataset.suggestion;
       id.value = suggested;
@@ -186,19 +196,20 @@ if (setup) {
     }
   };
   setup.addEventListener("change", sync);
-  sync();
+  if (!retry) sync();
 }
 
 if (kind) {
   const agent = kind.form.elements.namedItem("agent");
   const icons = document.getElementById("agent-icons").content;
+  const clients = JSON.parse(document.getElementById("agent-icons").dataset?.clients || "{}");
   const services = {
     email: ["gmail", "Gmail"], gcal: ["google-calendar", "Google Calendar"],
     gdrive: ["google-drive", "Google Drive"], whatsapp: ["whatsapp", "WhatsApp"],
     notion: ["notion", "Notion"], granola: ["granola", "Granola"], label: ["vault", "Label"],
   };
   const preview = () => {
-    const key = agent.value.split(/[-_]/)[0];
+    const key = agent.value === "*" ? "*" : own(clients, agent.value);
     const tile = [...icons.children].find((item) => item.dataset.harness === key) || icons.querySelector('[data-harness="custom"]');
     document.getElementById("agent-preview").replaceChildren(tile.cloneNode(true), agent.selectedOptions[0].textContent);
     const [service, title] = services[kind.value.split("-")[0]] || ["vault", "Vault"];
@@ -292,7 +303,15 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") closeOptions(true);
 });
 
+// the short message after an answer: the toast shows it and then goes away.
 let toastTimer;
+const answered = document.querySelector("[data-toast]");
+if (answered) {
+  document.getElementById("toast").textContent = answered.textContent;
+  answered.remove();
+  toastTimer = setTimeout(() => { document.getElementById("toast").textContent = ""; }, 2500);
+}
+// each Copy button copies the text next to it.
 for (const button of document.querySelectorAll("[data-copy]")) {
   button.addEventListener("click", async () => {
     const toast = document.getElementById("toast");
@@ -301,6 +320,8 @@ for (const button of document.querySelectorAll("[data-copy]")) {
       await navigator.clipboard.writeText(button.dataset.copy || content.textContent);
       toast.textContent = "Copied";
     } catch {
+      // The text can be inside a closed Manage panel. The owner must see what is selected.
+      if (content.closest("details")) content.closest("details").open = true;
       const range = document.createRange();
       range.selectNodeContents(content);
       const selection = window.getSelection();

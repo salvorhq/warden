@@ -315,7 +315,7 @@ export class VaultFlow {
       ...this.deps.lifecycle.pendingFields(request),
     };
     const action = request.approval_mode === "owner"
-      ? this.deps.lifecycle.wording.ownerReview(request.id)
+      ? this.deps.lifecycle.ownerText("ownerReview", request)
       : request.approval_mode === "native"
       ? nativeApprovalText(request.id)
       : frame.call.path() === "chat"

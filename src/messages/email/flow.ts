@@ -663,12 +663,14 @@ export class EmailFlow {
   };
   private pendingInfo(frame: Frame, request?: PendingRequest): PendingInfo | null {
     if (!request || !request.items.some((i) => i.state === "pending" || approved(i.state))) return null;
-    const action = request.approval_mode === "owner" ? this.deps.lifecycle.wording.ownerRun(request.id) :
+    // An approved query that failed at the source waits only for a retry, in every approval mode.
+    const action = approved(request.items[0]!.state) ? "Call check_request to retry this approved query." :
+      request.approval_mode === "owner" ? this.deps.lifecycle.ownerText("ownerRun", request) :
       request.approval_mode === "native" ? nativeApprovalText(request.id) : approvalPath(frame.ctx) === "chat" ?
         chatApprovalText() :
-        approved(request.items[0]!.state) ? "Call check_request to retry this approved query." : "Call check_request to request approval again.";
+        "Call check_request to request approval again.";
     return { request_id: request.id, expires_at: request.expires_at, items: ["Email query"],
-      message: ["Warden needs the owner's approval for this query.", `Request: ${request.id}`, `Operation: ${describeOperation(frame.op!)}`,
+      message: [approved(request.items[0]!.state) ? "This query has approval, but Warden did not deliver it." : "Warden needs the owner's approval for this query.", `Request: ${request.id}`, `Operation: ${describeOperation(frame.op!)}`,
         `Purpose: ${request.purpose}`, action].join("\n"), ...this.deps.lifecycle.pendingFields(request) };
   }
   /**

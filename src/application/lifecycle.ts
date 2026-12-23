@@ -451,13 +451,19 @@ export class Lifecycle {
   private get deps(): LifecycleDeps { return depsOf(this); }
 
   /**
-   * The optional fields of a `pending` answer. Empty unless the owner must answer this request and the address of the
-   * web app is known. Then it holds approval_url: a link to the approval page. The link does not approve by itself.
+   * The optional fields of a `pending` answer. Empty unless the owner must answer this request and the host gives links.
+   * Then it holds approval_url: a link to the approval page. The link does not approve by itself. `items`: without an item
+   * that waits, such as after an approval, the owner has nothing to answer.
    */
-  pendingFields(request: Pick<PendingRequest, "id" | "approval_mode">): { approval_url?: string } {
-    if (request.approval_mode !== "owner") return {};
+  pendingFields(request: Pick<PendingRequest, "id" | "approval_mode"> & { items?: ReadonlyArray<{ state: string }> }): { approval_url?: string } {
+    if (request.approval_mode !== "owner" || request.items?.every((item) => item.state !== "pending")) return {};
     const url = (this.deps.notifier ?? noApprovalNotifier).approvalUrl(request.id);
     return url ? { approval_url: url } : {};
+  }
+
+  /** The words for a request that the owner must answer, with the same link as approval_url. */
+  ownerText(form: keyof Wording, request: Pick<PendingRequest, "id" | "approval_mode">): string {
+    return this.wording[form](request.id, this.pendingFields(request).approval_url);
   }
 
   /* ---------- Connectors ---------- */

@@ -203,12 +203,12 @@ it("a rotation keeps the client that the owner chooses for a custom agent ID (m5
   app.agents.add("codex");
   const t = open(app);
   const page = await t.text("/agents");
-  expect(page).toContain('aria-label="Client of work-laptop"');
-  expect(page).not.toContain('aria-label="Client of codex"');
-  const setup = async (fields: Record<string, string>) => /Setup for ([^<]+)</.exec(await (await t.post("/agents/rotate", fields)).text())?.[1];
+  expect(page).toContain('aria-label="Client of Work Laptop"');
+  expect(page).not.toContain('aria-label="Client of Codex"');
+  const setup = async (fields: Record<string, string>) => / checked><label for="tab-\w+">([^<]+)</.exec(await (await t.post("/agents/rotate", fields)).text())?.[1];
   expect(await setup({ agent: "work-laptop", harness: "claude" })).toBe("Claude Code");
-  expect(await setup({ agent: "work-laptop" })).toBe("Custom MCP");
-  expect(await setup({ agent: "work-laptop", harness: "nope" })).toBe("Custom MCP");
+  expect(await setup({ agent: "work-laptop" })).toBe("Custom");
+  expect(await setup({ agent: "work-laptop", harness: "nope" })).toBe("Custom");
   expect(await setup({ agent: "codex" })).toBe("Codex");
 });
 

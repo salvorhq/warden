@@ -8,6 +8,7 @@
  * No command here takes a customer id. One process serves one customer.
  * No command here is reachable with an agent token: the MCP transport has no route to this interface.
  */
+import type { AgentIdentity } from "../agent-clients.js";
 import type { AgentRow, ApprovalMode } from "../agents.js";
 import type { GranolaStatus, NotionStatus } from "../app.js";
 import type { ChainStatus } from "../application/audit-chain.js";
@@ -25,9 +26,11 @@ import type { ToolChangeMode, TrustedUpstream, TrustState } from "../upstream/tr
 
 export interface AgentsAdmin {
   list(): Promise<AgentRow[]>;
+  /** The names for the pages, also of removed agents that the host still knows. Default: the agents of list(). */
+  known?(): Promise<readonly AgentIdentity[]>;
   get(id: string): Promise<AgentRow | undefined>;
   /** The token is in the answer one time. The store keeps only its hash. */
-  add(id: string, options?: { chatApproval?: boolean; promptWaitS?: number; approvalMode?: ApprovalMode }): Promise<{ agent: AgentRow; token: string }>;
+  add(id: string, options?: { chatApproval?: boolean; promptWaitS?: number; approvalMode?: ApprovalMode; label?: string; client?: string }): Promise<{ agent: AgentRow; token: string }>;
   setApprovalMode(id: string, mode: ApprovalMode): Promise<AgentRow>;
   rename(id: string, nextId: string): Promise<AgentRow>;
   /** A new token. The old token stops at once. */

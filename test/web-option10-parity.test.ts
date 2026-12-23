@@ -2,15 +2,18 @@ import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { AgentRow } from "../src/agents.js";
 import { buildApp, type App } from "../src/app.js";
 import type { AuditEntry } from "../src/audit.js";
 import { createWebFetchHandler } from "../src/handlers/web.js";
 import { LOCAL_TENANT, type OwnerAuth } from "../src/ports/auth.js";
 import { LocalConfigProvider } from "../src/ports/config.js";
+import type { RuleRow } from "../src/rules.js";
 import { localAdmin } from "../src/runtime/local-admin.js";
 import { WebOriginPolicy } from "../src/transports/origin.js";
 import { DiskAssetManifest } from "../src/web/assets.js";
 import type { HostedWebOptions } from "../src/web/hosted.js";
+import { agentsPage } from "../src/web/pages/agents.js";
 import { makeApp, StubResolver, tempDb, testConfig } from "./helpers.js";
 
 const HOST = "owner.warden.example";
@@ -243,7 +246,7 @@ describe("two agents with the same name show their agent ID on each page (round 
       expect(activity).toContain(`<option value="${id}">Work Bot (${id})</option>`);
     }
     expect(await t.text("/audit/1")).toMatch(/<dt>Who<\/dt><dd>Work Bot \(work[-_]bot\)<\/dd>/);
-    expect(await (await t.post("/agents/rotate", { agent: "work-bot", harness: "custom" })).text()).toContain("Token of Work Bot (work-bot)");
+    expect(await (await t.post("/agents/rotate", { agent: "work-bot", harness: "custom" })).text()).toContain("Token for Work Bot (work-bot)");
   });
 
   it("the entry page keeps the agent IDs of removed agents apart", async () => {
@@ -328,16 +331,68 @@ describe("the default rules", () => {
 });
 
 describe("the Agents page", () => {
-  it("lists each agent with the endpoint and a masked token", async () => {
+  /** The page text of a list with one agent row for each entry, as an AdminApi of a host gives it. */
+  const rows = (agents: AgentRow[], rules: RuleRow[] = []) => agentsPage(agents, rules, "c", NOW, undefined, undefined, MCP).html;
+  const NOW = Date.parse("2026-12-01T12:00:00Z");
+  const row = (over: Partial<AgentRow>): AgentRow => ({ id: "codex", approval_mode: "owner", chat_approval: false, prompt_wait_s: null, created_at: "2026-12-01T11:00:00Z", ...over });
+  const HOST_ID = "ag_515fb3d9-8c3e-430c-b558-29742e4ed144";
+  const title = (page: string) => /<div class="agent-id"><span class="who"><span class="tile"[^>]*>.*?<\/span>([^<]*)<\/span>/s.exec(page)?.[1];
+
+  it("the title of a row is the label, else the name from the ID, and never a generated ID", () => {
+    expect(title(rows([row({ id: HOST_ID, label: "ChatGPT" })]))).toBe("ChatGPT");
+    expect(title(rows([row({ id: HOST_ID, label: "<b>x</b>" })]))).toBe("&#60;b&#62;x&#60;/b&#62;");
+    for (const label of [undefined, "", "  "]) expect(title(rows([row({ id: HOST_ID, ...(label === undefined ? {} : { label }) })]))).toBe("Unnamed agent");
+    expect(title(rows([row({ id: "claude-code" })]))).toBe("Claude Code");
+    expect(rows([row({ id: HOST_ID, label: "Claude Code" })])).toContain('data-harness="claude"');
+    // The ID shows one time, in the Manage panel, and in the hidden field of each form.
+    expect(rows([row({ id: HOST_ID, label: "ChatGPT" })]).split(`>${HOST_ID}<`)).toHaveLength(2);
+    expect(rows([row({ id: HOST_ID, label: "ChatGPT" })])).not.toContain("Ag 515fb3d9");
+  });
+
+  it("a row has the badge, the rule count, Copy MCP URL, Manage and Revoke, in plain words", () => {
+    const rule = (agent: string) => ({ agent }) as RuleRow;
+    const page = rows([row({})], [rule("codex"), rule("*")]);
+    const line = between(page, '<li class="agent-row">', "</li>");
+    expect(line).toContain('<span class="pill allow">Active</span>');
+    expect(line).toContain('<a class="agent-rules" href="/rules">1 rule</a>');
+    expect(line).toMatch(/<button type="button" data-copy="[^"]+" aria-label="Copy the MCP URL for Codex">.*Copy MCP URL<\/button>/);
+    expect(line).toContain('<summary class="button" aria-label="Manage Codex">Manage</summary>');
+    expect(line).toContain('data-confirm="Revoke Codex? Its token stops at once."');
+    // The script selects this text when the browser refuses the clipboard.
+    expect(line).toContain(`<div class="copy-box"><code>${MCP}</code></div>`);
+    expect(rows([row({})], [rule("codex"), rule("codex")])).toContain(">2 rules</a>");
+    expect(rows([row({})])).toContain(">0 rules</a>");
+    expect(page).not.toMatch(/You answer in this app|Agent tokens page|>Copy<\/button><\/div><\/li>/);
+    expect(page).toContain("Ask me in Warden");
+  });
+
+  it("Add agent opens the dialog on this page, and the answer has the token and the setup on this page", async () => {
+    const t = open(makeApp(), { mcpUrl: MCP });
+    const page = await t.text("/agents");
+    expect(page).toContain('data-open="add-agent"');
+    expect(page).toContain('<dialog id="add-agent"');
+    expect(page).not.toContain("/account/tokens");
+    const created = await (await t.post("/agents", { id: "work-laptop", harness: "cursor" })).text();
+    expect(created).toContain("Token for Work Laptop</h2>");
+    expect(created).toContain("Set up your client");
+    expect([...created.matchAll(/data-tab="([\w-]+)"/g)].map((m) => m[1])).toEqual(["codex", "claude", "claude-desktop", "chatgpt", "cursor", "grok", "muse", "custom"]);
+    expect(created).toContain('id="tab-cursor" checked>');
+    expect(created).toContain('aria-current="page"');
+    // Each tab has its rule in the style sheet, also the one that is not offered.
+    const css = readFileSync(join(import.meta.dirname, "../web/assets/app.css"), "utf8");
+    for (const key of ["claude", "claude-desktop", "codex", "chatgpt", "grok", "muse", "cursor", "vscode", "custom"]) expect(css).toContain(`.harness:has(#tab-${key}:checked) [data-tab="${key}"]`);
+  });
+
+  it("lists each agent with the MCP URL and a masked token", async () => {
     const app = makeApp();
     const { token } = app.agents.add("codex");
     const page = await open(app, { mcpUrl: MCP }).text("/agents");
-    expect(page).toContain("Connected agents &amp; MCP endpoints");
+    expect(page).toContain('<h2 id="agents-title">Connected agents</h2>');
     expect(page).toContain(`data-copy="${MCP}"`);
     expect(page).toContain("wdn_********");
     expect(page).not.toContain(token);
     for (const action of ["rotate", "remove"]) expect(page).toContain(`action="/agents/${action}"`);
-    expect(page.match(/class="setup-steps"/g)).toHaveLength(6);
+    expect(page.match(/class="setup-steps"/g)).toHaveLength(8);
   });
 
   it("POST /agents/rotate shows a new token one time and stops the old one", async () => {
@@ -455,7 +510,7 @@ describe("the hosted option", () => {
     const app = makeApp();
     const t = open(app, hosted);
     const start = between(await t.text("/"), 'id="getting-started"', "</section>");
-    expect(start).toContain('href="/account/tokens">Connect an agent</a>');
+    expect(start).toContain('href="/agents">Connect an agent</a>');
     expect(start).toContain('href="/connect/google/start?connector=gmail"');
     expect(start).toContain("WhatsApp works only with self-hosted Warden on macOS.");
     expect(start).not.toContain("whatsapp");
@@ -463,9 +518,9 @@ describe("the hosted option", () => {
     expect(await t.text("/")).toContain('href="/connect/google/start?connector=gmail">Reauthenticate</a>');
   });
 
-  it("Settings: passkeys, tokens and the hosted export", async () => {
+  it("Settings: passkeys, agents and the hosted export", async () => {
     const page = await open(makeApp(), hosted).text("/settings");
-    for (const link of ["/account/passkeys", "/account/tokens", "/account/export"]) expect(page).toContain(`href="${link}"`);
+    for (const link of ["/account/passkeys", "/agents", "/account/export"]) expect(page).toContain(`href="${link}"`);
     expect(page).not.toContain("/settings/audit-export");
   });
 

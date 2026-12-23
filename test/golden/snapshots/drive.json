@@ -788,7 +788,8 @@
           "items": [
             "Google Drive file"
           ],
-          "message": "Warden needs the owner's approval for this Google Drive request.\nRequest: <req-5>\nAsk the owner to run warden approval show <req-5>. Then call check_request."
+          "message": "Warden needs the owner's approval for this Google Drive request.\nRequest: <req-5>\nAsk the owner to open /approvals/<req-5> in the Warden web app and answer this request there, or to run warden approval show <req-5>. Then call check_request.",
+          "approval_url": "/approvals/<req-5>"
         },
         "message": null
       },

@@ -344,14 +344,26 @@ For Claude Code:
 claude mcp add --transport http warden http://<tailscale-ip>:7410/mcp --header "Authorization: Bearer <claude-agent-token>"
 ```
 
-For Codex, set the token in the environment before you start Codex:
+For Codex Desktop, add this entry to `~/.codex/config.toml`:
+
+```toml
+[mcp_servers.warden]
+url = "http://<tailscale-ip>:7410/mcp"
+http_headers = { Authorization = "Bearer <codex-agent-token>" }
+tool_timeout_sec = 90
+```
+
+An app of macOS does not get the variables of your shell, so do not use `bearer_token_env_var` there.
+The file then holds the token. Do not share it.
+
+For the Codex CLI, set the token in the environment before you start Codex:
 
 ```sh
 export WARDEN_TOKEN='<codex-agent-token>'
 codex mcp add warden --url http://<tailscale-ip>:7410/mcp --bearer-token-env-var WARDEN_TOKEN
 ```
 
-You can instead add this entry to `~/.codex/config.toml`:
+For the Codex CLI, you can instead add this entry to `~/.codex/config.toml`:
 
 ```toml
 [mcp_servers.warden]
@@ -360,7 +372,7 @@ bearer_token_env_var = "WARDEN_TOKEN"
 tool_timeout_sec = 90
 ```
 
-Codex reads the token from the named environment variable.
+The Codex CLI then reads the token from the named environment variable.
 The 90-second tool timeout permits a resolver retry and the 45-second approval wait.
 If you use the command above, add this timeout to the resulting config entry.
 See the [official OpenAI documentation](https://learn.chatgpt.com/docs/extend/mcp#streamable-http-servers).
@@ -435,6 +447,13 @@ warden approval deny <request-id>
 For vault requests, add `--resource <uri>` to decide one item.
 Message requests use one query decision.
 Tell the client to call `check_request` with the same ID.
+
+The web app can also answer the request. The pending answer has the link in `pending.approval_url` and in `pending.message`.
+The link opens `/approvals/<request-id>`, the page of that one request. The link does not approve the request.
+
+- With `web.approval_origin`, the link starts with that address.
+- Without it, the link starts with the first web address in `web.public_origins`.
+- With no public address, the link is the path `/approvals/<request-id>` in the web app.
 Approval permits one delivery. Denial and expiry return no value.
 Changing the mode does not convert old requests or reverse a form decline.
 Agent tokens cannot authorize this local command through MCP or HTTP.
@@ -933,6 +952,7 @@ web:
   service: true
   hosts: ["127.0.0.1"]                                   # unset: 127.0.0.1 and the Tailscale address
   public_origins: ["https://<your-mac>.<tailnet>.ts.net:7443"]   # served by tailscale serve
+  approval_origin: "https://<your-mac>.<tailnet>.ts.net:7443"    # unset: the first web address of public_origins
   port: 7420
 ```
 

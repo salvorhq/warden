@@ -361,7 +361,7 @@ describe("the wording profile and the approval link", () => {
     await expect(notifier.pending({ request_id: "req_1", agent: "a", expires_at: "2026-01-01T00:00:00Z", items: 1 })).resolves.toBeUndefined();
   });
 
-  it("approval_url: only with web.approval_origin, and only for a request that waits for the owner", async () => {
+  it("approval_url: absolute with web.approval_origin, else a path, and only for a request that waits for the owner", async () => {
     const make = (extra: string) => {
       const app = buildApp(testConfig(extra), tempDb(), new StubResolver({ [DOB]: FITS }), undefined, { whatsappEnabled: () => false });
       for (const [key, value] of Object.entries(FICTIONAL)) app.vault.set(key, value);
@@ -377,9 +377,9 @@ describe("the wording profile and the approval link", () => {
     expect(owner.pending!.approval_url).toBe(`https://box.ts.net:7443/approvals/${owner.pending!.request_id}`);
     const client = await ask(linked, "client");
     if (client.pending) expect(client.pending).not.toHaveProperty("approval_url");
-    // The default: no link, and the answer has the fields that it had before.
+    // The default: no public address, so the link is the path in the web app.
     const plain = await ask(make(""), "owner");
     expect(plain.pending).not.toBeNull();
-    expect(plain.pending).not.toHaveProperty("approval_url");
+    expect(plain.pending!.approval_url).toBe(`/approvals/${plain.pending!.request_id}`);
   });
 });

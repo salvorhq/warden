@@ -161,7 +161,9 @@ describe("the route table", () => {
         for (const attempt of attempts) {
           const reply = await send(method, samplePath(route), { ...attempt, ...(method === "POST" ? { form: { csrf: "x", decision: "allow_once", agent: "*", kind: "email-all" } } : {}) });
           if (route.path.startsWith("/api/")) expect([route.name, reply.status, reply.body]).toEqual([route.name, 401, '{"error":"Log in first."}']);
-          else expect([route.name, reply.status, reply.headers.location]).toEqual([route.name, 303, "/login"]);
+          else expect([route.name, reply.status, reply.headers.location]).toEqual([route.name, 303,
+            // The page of one request keeps its ID for the time after the sign-in.
+            route.name === "approvals.show" ? `/login?request=${samplePath(route).slice("/approvals/".length)}` : "/login"]);
         }
       }
     }
@@ -241,7 +243,7 @@ describe("the route table", () => {
         expect(body.entries.length).toBeGreaterThan(0);
         expect(body).not.toHaveProperty("next");
       },
-      "approvals": async () => { expect((await get("/approvals")).body).toContain("No request waits for you."); },
+      "approvals": async () => { expect((await get("/approvals")).body).toContain("No pending requests."); },
       "approvals.show": async () => { expect((await get("/approvals/req_AAAAAAAAAAAA")).status).toBe(404); },
       "approvals.decide": async () => {
         expect((await post("/approvals/req_AAAAAAAAAAAA", { decision: "deny" })).status).toBe(404);
@@ -442,7 +444,7 @@ describe("the approval page", () => {
     // The approval works one time.
     expect(world.hasData(await check(world, ctx, requestId))).toBe(true);
     expect(world.hasData(await check(world, ctx, requestId))).toBe(false);
-    expect((await send("GET", "/approvals", { cookie: s.cookie })).body).toContain("No request waits for you.");
+    expect((await send("GET", "/approvals", { cookie: s.cookie })).body).toContain("No pending requests.");
     expect(world.app.audit.verify().ok).toBe(true);
   });
 
@@ -587,7 +589,7 @@ describe("the approval page", () => {
 
       const done = await withdraw();
       expect([done.status, done.headers.location]).toEqual([303, "/approvals?ok=withdrawn"]);
-      expect((await send("GET", "/approvals?ok=withdrawn", { cookie: s.cookie })).body).toContain("The approval is withdrawn. The request is denied.");
+      expect((await send("GET", "/approvals?ok=withdrawn", { cookie: s.cookie })).body).toContain("Approval withdrawn");
       expect(itemStates(world, requestId)).toEqual(["denied"]);
       expect(withdrawals(world)).toHaveLength(1);
       expect(withdrawals(world)[0]).toMatchObject({
@@ -728,7 +730,7 @@ describe("the approval page", () => {
     for (const attempt of [{ headers: { Authorization: `Bearer ${agentToken}` } }, { cookie: `warden_session=${agentToken}` }] as Send[]) {
       const reply = await send("POST", `/approvals/${requestId}`, { ...attempt, form: { csrf: agentToken, decision: "allow_once" } });
       expect([reply.status, reply.headers.location]).toEqual([303, "/login"]);
-      expect((await send("GET", `/approvals/${requestId}`, attempt)).headers.location).toBe("/login");
+      expect((await send("GET", `/approvals/${requestId}`, attempt)).headers.location).toBe(`/login?request=${requestId}`);
     }
     expect(itemStates(world, requestId)).toEqual(["pending"]);
     expect(decisions(world)).toHaveLength(0);
@@ -740,7 +742,7 @@ describe("the approval page", () => {
     const first = await world.read(ctx) as { pending?: { request_id: string } };
     await serve(world.app);
     const s = await login();
-    expect((await send("GET", "/approvals", { cookie: s.cookie })).body).toContain("No request waits for you.");
+    expect((await send("GET", "/approvals", { cookie: s.cookie })).body).toContain("No pending requests.");
     if (first.pending) {
       const id = first.pending.request_id;
       expect((await send("GET", `/approvals/${id}`, { cookie: s.cookie })).status).toBe(404);
@@ -766,10 +768,10 @@ describe("the approval page", () => {
 });
 
 describe("the approval link in a pending answer", () => {
-  it("is absent by default, and present for an owner request when web.approval_origin is set", async () => {
+  it("is a path by default, and web.approval_origin must be an address with no path", async () => {
     const plain = await openWorld("vault");
     const first = await plain.read(contextFor(plain, new FakeApprover("none"), "owner")) as { pending: Record<string, unknown> };
-    expect(first.pending).not.toHaveProperty("approval_url");
+    expect(first.pending.approval_url).toBe(`/approvals/${first.pending.request_id}`);
     expect(testConfig().web).not.toHaveProperty("approval_origin");
     expect(() => testConfig('web: { approval_origin: "https://box.ts.net:7443/path" }')).toThrow();
     expect(() => testConfig('web: { approval_origin: "ftp://box.ts.net" }')).toThrow();

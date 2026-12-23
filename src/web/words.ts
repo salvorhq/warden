@@ -1,3 +1,4 @@
+import { clientOf, type AgentClient, type AgentIdentity } from "../agent-clients.js";
 import { ACCOUNT_SCOPE, EMAIL_MESSAGE_URI, EMAIL_THREAD_URI } from "../messages/email/uri.js";
 import { ALL_CALENDARS, CALENDAR_URI, EVENT_URI, isCalendarResource } from "../calendar/uri.js";
 import { ALL_DRIVE, FILE_URI, FOLDER_URI, isDriveResource } from "../drive/uri.js";
@@ -9,26 +10,75 @@ import { quoted } from "../notion/summary.js";
 
 /** plain words for the owner. Raw IDs, URIs and ISO times stay out of the visible text. */
 
-/** "claude-code" becomes "Claude Code". The owner is "You". */
+/** An ID that a host made, such as "ag_515fb3d9-8c3e-430c-b558-29742e4ed144". It is no name. */
+const GENERATED_ID = /^ag_[0-9a-f-]{8,}$/;
+
+/** "claude-code" becomes "Claude Code". The owner is "You". An ID that a host made is no name. */
 export function agentName(id: string): string {
   if (id === "owner") return "You";
   if (id === "*") return "any agent";
+  if (GENERATED_ID.test(id)) return "Unnamed agent";
   return id.split(/[-_]+/).filter(Boolean).map((w) => w[0]!.toUpperCase() + w.slice(1)).join(" ") || id;
 }
 
-export type AgentNamer = (id: string) => string;
-/** The names for a list of agents. "work-bot" and "work_bot" are both "Work Bot", so each one gets its agent ID too: "Work Bot (work-bot)". */
-export function agentNames(ids: Iterable<string>): AgentNamer {
-  const used = new Map<string, number>();
-  // An agent can have the ID "any-agent", so "any agent" counts as a used name.
-  for (const id of new Set(["*", ...ids])) {
-    const name = agentName(id).toLowerCase();
-    used.set(name, (used.get(name) ?? 0) + 1);
+/** The first letter as a capital. The other text stays. */
+export const sentenceCase = (text: string): string => text.replace(/^\p{Ll}/u, (c) => c.toUpperCase());
+
+/** The name of an agent ID. `client`: the MCP client of the agent, for its icon. */
+export interface AgentNamer {
+  (id: string): string;
+  readonly client?: (id: string) => AgentClient | undefined;
+}
+/** The form in which two names are compared: the owner must be able to tell them apart. */
+const nameKey = (name: string): string => name.normalize("NFKC").replace(/\s+/g, " ").trim().toLowerCase();
+/** The pages use these names for somebody else, so no agent gets one of them. */
+const RESERVED_NAMES: readonly string[] = Object.freeze(["any agent", "you"]);
+
+/**
+ * The names for a list of agents: the label, else the name from the ID. No two agents have one name. "work-bot" and
+ * "work_bot" are both "Work Bot", so each one gets its agent ID too: "Work Bot (work-bot)". An ID that a host made gives its
+ * first eight characters: "Codex (e28a7f93)", and all of it when that is not enough. The order of the list changes no name.
+ */
+export function agentNames(agents: Iterable<string | AgentIdentity>): AgentNamer {
+  const known = new Map<string, AgentIdentity>();
+  for (const agent of agents) {
+    const next = typeof agent === "string" ? { id: agent } : agent;
+    const old = known.get(next.id);
+    if (!old || (!old.label?.trim() && next.label?.trim())) known.set(next.id, next);
   }
-  return (id) => {
-    const name = agentName(id);
-    return id !== "*" && (used.get(name.toLowerCase()) ?? 0) > 1 ? `${name} (${id})` : name;
+  /** The forms of a name, from the short one to the one with the full ID. */
+  const forms = (id: string): readonly string[] => {
+    const plain = known.get(id)?.label?.trim() || agentName(id);
+    return [plain, `${plain} (${GENERATED_ID.test(id) ? id.slice(3, 11) : id})`, `${plain} (${id})`];
   };
+  const named = [...known.keys()].filter((id) => id !== "*" && id !== "owner").map((id) => ({ id, forms: forms(id), at: 0 }));
+  // Each agent of a group with one name gets its next form, until no group is left. The forms end, so this ends.
+  for (let changed = true; changed;) {
+    changed = false;
+    const groups = new Map<string, typeof named>();
+    for (const agent of named) {
+      const key = nameKey(agent.forms[agent.at]!);
+      const group = groups.get(key);
+      if (group) group.push(agent);
+      else groups.set(key, [agent]);
+    }
+    for (const [key, group] of groups) {
+      if (group.length < 2 && !RESERVED_NAMES.includes(key)) continue;
+      for (const agent of group) {
+        if (agent.at === agent.forms.length - 1) continue;
+        agent.at += 1;
+        changed = true;
+      }
+    }
+  }
+  const names = new Map(named.map((agent) => [agent.id, agent.forms[agent.at]!]));
+  const used = new Set([...RESERVED_NAMES, ...[...names.values()].map(nameKey)]);
+  const nameOf = (id: string) => {
+    if (id === "*" || id === "owner") return agentName(id);
+    // An agent that is not in the list never gets the name of one that is.
+    return names.get(id) ?? forms(id).find((name) => !used.has(nameKey(name))) ?? id;
+  };
+  return Object.assign(nameOf, { client: (id: string) => clientOf(known.get(id) ?? { id }) });
 }
 
 const DAY = 86_400_000;

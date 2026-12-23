@@ -867,7 +867,8 @@
           "items": [
             "Google Calendar request"
           ],
-          "message": "Warden needs the owner's approval for this calendar request.\nRequest: <req-5>\nList the events in your calendar “Work”, from Thu 15 Oct 2026, 01:00 to Thu 22 Oct 2026, 01:00 (Europe/Lisbon time).\nPurpose: Prepare a fictional weekly review\nAsk the owner to run warden approval show <req-5>. Then call check_request."
+          "message": "Warden needs the owner's approval for this calendar request.\nRequest: <req-5>\nList the events in your calendar “Work”, from Thu 15 Oct 2026, 01:00 to Thu 22 Oct 2026, 01:00 (Europe/Lisbon time).\nPurpose: Prepare a fictional weekly review\nAsk the owner to open /approvals/<req-5> in the Warden web app and answer this request there, or to run warden approval show <req-5>. Then call check_request.",
+          "approval_url": "/approvals/<req-5>"
         },
         "message": null
       },

@@ -658,7 +658,7 @@ export class NotionFlow {
   private pendingText(ctx: CallContext, request: PendingRequest, op: NotionOperation, items: Array<{ resource: string; description: string; reason: string; state: string }>): string {
     if (items.every((i) => approved(i.state))) return "Approval is saved. Call check_request again to complete delivery.";
     const action = request.approval_mode === "owner"
-      ? this.d.lifecycle.wording.ownerReview(request.id)
+      ? this.d.lifecycle.ownerText("ownerReview", request)
       : request.approval_mode === "native"
       ? nativeApprovalText(request.id)
       : approvalPath(ctx) === "chat" && op.write

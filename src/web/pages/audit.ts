@@ -1,3 +1,4 @@
+import type { AgentIdentity } from "../../agent-clients.js";
 import type { AuditEntry } from "../../audit.js";
 import { activityDecisions, activityGroups, activityGroupTag, activityTag, APPROVAL_PATH, askedOwner, auditKind, burstSummary, entryAgents, eventTime, groupActivity, groupKey, headline, itemDecisionText, outcomeText, statusText, partlyAllowed, partlyApproved, toolName, weakChat, type EntryKind, type WaitLookup } from "../activity.js";
 import { glyph, html, raw, type Raw } from "../html-core.js";
@@ -115,7 +116,7 @@ function viewLink(filter: AuditFilter, view: AuditView, label: string): Raw {
 }
 
 export function auditPage(rows: Array<{ seq: number; entry: AuditEntry }>, filter: AuditFilter,
-  agents: string[], chain: { ok: boolean; brokenAt?: number; complete?: boolean; lastCheck?: { at: number; ok: boolean } }, now: number, names?: ChatNames, wait?: WaitLookup, older?: string, scan = rows, known: readonly string[] = []): Raw {
+  agents: string[], chain: { ok: boolean; brokenAt?: number; complete?: boolean; lastCheck?: { at: number; ok: boolean } }, now: number, names?: ChatNames, wait?: WaitLookup, older?: string, scan = rows, known: readonly (string | AgentIdentity)[] = []): Raw {
   const nameOf = agentNames([...known, ...agents, ...scan.flatMap(({ entry }) => entryAgents(entry))]);
   // A long log is checked in parts. Until the first full check ends, the page says so and claims no more.
   const chainText = !chain.ok ? (chain.brokenAt === undefined ? "Warning: the log was changed." : `Warning: the log was changed near entry ${chain.brokenAt}.`)
@@ -180,7 +181,7 @@ function entryNote(entry: AuditEntry): Raw | string {
   return html`<p class="muted">${entry.note}</p>`;
 }
 
-export function auditEntryPage(seq: number, entry: AuditEntry, now: number, names?: ChatNames, wait?: WaitLookup, known: readonly string[] = []): Raw {
+export function auditEntryPage(seq: number, entry: AuditEntry, now: number, names?: ChatNames, wait?: WaitLookup, known: readonly (string | AgentIdentity)[] = []): Raw {
   const nameOf = agentNames([...known, ...entryAgents(entry)]);
   const r = entry.rule;
   const args = entry.args ?? {};

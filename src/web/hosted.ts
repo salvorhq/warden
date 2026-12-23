@@ -26,7 +26,6 @@ export function hostedAction(name: "signOutAction" | "googleDisconnectAction", v
   return value;
 }
 
-export const HOSTED_TOKENS = "/account/tokens";
 export const HOSTED_PASSKEYS = "/account/passkeys";
 export const HOSTED_EXPORT = "/account/export";
 

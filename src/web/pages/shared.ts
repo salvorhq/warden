@@ -1,4 +1,5 @@
 /** Small HTML helpers that more than one page uses. */
+import { clientOf, type AgentClient } from "../../agent-clients.js";
 import { agentName, type AgentNamer } from "../words.js";
 import { glyph, html, raw, type Raw } from "../html-core.js";
 import { SERVICE_NAME, type ServiceId } from "../services.js";
@@ -13,15 +14,16 @@ export const plural = (n: number, one: string, many: string) => `${n} ${n === 1 
 
 export const trash = (label: string) => html`<button class="trash-button" aria-label="${label}" title="${label}">${glyph("trash")}</button>`;
 
-export function agentIcon(id: string) {
-  const key = id.split(/[-_]/)[0];
-  const icon = id === "owner" ? glyph("user") : key === "muse" ? glyph("muse") : key === "cursor" ? glyph("cursor") : key === "vscode" ? glyph("editor")
-    : id === "*" ? glyph("agents") : key === "claude" || key === "codex" || key === "grok" ? "" : glyph("custom");
+/** The mark of the client of an agent. An agent of an unknown client gets the general mark. */
+export function agentIcon(id: string, client: AgentClient | undefined = clientOf({ id })) {
+  const key = id === "owner" || id === "*" ? id : client ?? "custom";
+  const icon = key === "owner" ? glyph("user") : key === "*" ? glyph("agents") : key === "muse" || key === "cursor" || key === "custom" ? glyph(key)
+    : key === "vscode" ? glyph("editor") : "";
   return html`<span class="tile" data-harness="${key}">${icon}</span>`;
 }
 
 /** `nameOf`: the names on a page with a list of agents, where two agents can have the same name (agentNames). */
-export const who = (id: string, nameOf: AgentNamer = agentName) => html`<span class="who">${agentIcon(id)}${id === "*" ? "Any agent" : nameOf(id)}</span>`;
+export const who = (id: string, nameOf: AgentNamer = agentName) => html`<span class="who">${agentIcon(id, nameOf.client?.(id))}${id === "*" ? "Any agent" : nameOf(id)}</span>`;
 
 /** The mark of a service. Its name stands next to it, so the mark itself says nothing. */
 export const serviceIcon = (service: ServiceId) =>

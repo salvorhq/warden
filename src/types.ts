@@ -158,7 +158,7 @@ export interface PendingInfo {
   expires_at: string;
   items: string[];
   message: string;
-  /** Optional and new. A link to the approval page of the request in the owner web app. Present only when the owner must answer there and the address is configured. */
+  /** Optional and new. A link to the approval page of the request in the owner web app. Present only when the owner must answer there. Absolute when Warden knows its public address, else the path /approvals/<request-id>. */
   approval_url?: string;
 }
 

@@ -168,8 +168,9 @@ const ConfigSchema = z
       public_origins: z.array(z.string().url()).default([]),
       port: z.number().int().min(1024).max(65535).default(7420),
       /**
-       * The address of the web app as the owner's browser reaches it, such as https://box.example.ts.net:7443. Off unless set.
-       * When set, a pending request that waits for the owner carries the optional field approval_url, a link to its approval page.
+       * The address of the web app as the owner's browser reaches it, such as https://box.example.ts.net:7443.
+       * A pending request that waits for the owner carries approval_url, a link to its approval page, and the same link in its message.
+       * Unset: the link uses the first web address of public_origins. With no such address it is the path /approvals/<request-id>.
        * The link shows the request only to a signed-in owner. It does not approve by itself.
        */
       approval_origin: z.string().url().refine((value) => {

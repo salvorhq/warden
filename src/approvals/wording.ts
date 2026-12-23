@@ -30,20 +30,32 @@ export function chatApprovalText(): string {
  * The hosted profile names no command and no machine: the owner answers on the approval page.
  */
 export interface Wording {
-  /** The owner must answer. The long form: the vault, Granola and Notion use it. */
-  ownerReview(requestId: string): string;
+  /** The owner must answer. The long form: the vault, Granola and Notion use it. `link` is approval_url, when it is known. */
+  ownerReview(requestId: string, link?: string): string;
   /** The owner must answer. The short form: messages, Gmail, Google Calendar and Google Drive use it. */
-  ownerRun(requestId: string): string;
+  ownerRun(requestId: string, link?: string): string;
 }
 
+/**
+ * The link stands between two spaces, with no punctuation and no line break after it. The text is also sent inside JSON,
+ * where a line break is the two characters "\n", and a client that finds links in text would take them into the link.
+ */
+const openLink = (link: string) => link.startsWith("/")
+  ? `open ${link} in the Warden web app and answer this request there`
+  : `open ${link} and answer this request there`;
+
 export const selfHostedWording: Wording = {
-  ownerReview: (requestId) => `Ask the owner to review this request with warden approval show ${requestId}. ` +
+  ownerReview: (requestId, link) => (link
+    ? `Ask the owner to ${openLink(link)}, or to review it with warden approval show ${requestId}. `
+    : `Ask the owner to review this request with warden approval show ${requestId}. `) +
     "Only the owner can approve it on the Warden Mac. Wait for the owner, then call check_request. Do not approve it yourself.",
-  ownerRun: (requestId) => `Ask the owner to run warden approval show ${requestId}. Then call check_request.`,
+  ownerRun: (requestId, link) => (link
+    ? `Ask the owner to ${openLink(link)}, or to run warden approval show ${requestId}. `
+    : `Ask the owner to run warden approval show ${requestId}. `) + "Then call check_request.",
 };
 
 export const hostedWording: Wording = {
-  ownerReview: () => "Ask the owner to open the Warden approval page and answer this request. " +
+  ownerReview: (_requestId, link) => `Ask the owner to ${link ? openLink(link) : "open the Warden approval page and answer this request"}. ` +
     "Only the owner can approve it there. Wait for the owner, then call check_request. Do not approve it yourself.",
-  ownerRun: () => "Ask the owner to open the Warden approval page and answer this request. Then call check_request.",
+  ownerRun: (_requestId, link) => `Ask the owner to ${link ? openLink(link) : "open the Warden approval page and answer this request"}. Then call check_request.`,
 };

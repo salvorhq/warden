@@ -1,9 +1,10 @@
+import type { AgentIdentity } from "../agent-clients.js";
 import type { OwnerSummary } from "../application/connector.js";
 import type { AuditEntry } from "../audit.js";
 import { activityTag, entryAgents, eventTime, headline, type WaitLookup } from "./activity.js";
 import type { AssetUrls } from "./asset-urls.js";
 import { glyph, html, type Raw } from "./html-core.js";
-import { HOSTED_TOKENS, hostedConnect } from "./hosted.js";
+import { hostedConnect } from "./hosted.js";
 import { heroCard } from "./pages/approvals.js";
 import { CONNECTOR_ICON, icon, type AttentionItem, type State } from "./pages/connections-core.js";
 import { flow, pill, plural, status } from "./pages/shared.js";
@@ -31,8 +32,8 @@ export interface OverviewView {
   approvals: OwnerSummary[];
   clientPending: number;
   agents: number;
-  /** The agent IDs of this Warden, for the names. */
-  agentIds?: readonly string[];
+  /** The agents of this Warden, for the names and the icons. */
+  known?: readonly AgentIdentity[];
   /** The CSRF token of the session, for the answer forms of the approval card. */
   csrf: string;
   /** true: the hosted links. Default: the self-hosted links. */
@@ -41,6 +42,7 @@ export interface OverviewView {
 
 /** WhatsApp needs the desktop app on the owner's Mac, so the hosted service does not offer it. */
 const offered = (v: OverviewView) => v.connectors.filter((c) => !v.hosted || c.id !== "whatsapp");
+const hasConnectedIntegration = (v: OverviewView) => offered(v).some((c) => c.state === "ok");
 
 /* ---------- Getting started ---------- */
 
@@ -51,7 +53,7 @@ function step(n: number, done: boolean, title: string, body: Raw): Raw {
 
 /** Three steps. The card goes away when all are done. app.js can also hide it in this browser. */
 function gettingStarted(v: OverviewView, assets: AssetUrls): Raw | "" {
-  const connected = offered(v).some((c) => c.state === "ok");
+  const connected = hasConnectedIntegration(v);
   const called = v.approvals.length > 0 || v.audit.some(({ entry }) => agentRequest(entry));
   const steps = [connected, v.agents > 0, called];
   if (steps.every(Boolean)) return "";
@@ -63,7 +65,7 @@ function gettingStarted(v: OverviewView, assets: AssetUrls): Raw | "" {
 ${step(1, connected, "Connect your first integration", html`<p>Choose where your private data is. Your agents get nothing until you allow it.</p>
 <div class="connect-links">${links}</div>${v.hosted ? html`<p class="hint">WhatsApp works only with self-hosted Warden on macOS.</p>` : ""}`)}
 ${step(2, v.agents > 0, "Connect your first AI agent", html`<p>Give Claude Code, Codex or another MCP client its own token.</p>
-<a class="button gold" href="${v.hosted ? HOSTED_TOKENS : "/agents"}">Connect an agent</a>`)}
+<a class="button gold" href="/agents">Connect an agent</a>`)}
 ${step(3, called, "See your first protected call", html`<p>Ask your agent to check your inbox or calendar. Warden pauses the call until you approve it. The request shows on this Dashboard or in the client, as the approval mode of the agent says.</p>`)}
 </ol></section>`;
 }
@@ -75,7 +77,7 @@ function attentionPanel(v: OverviewView, assets: AssetUrls): Raw {
   const body = v.attention.length ? html`<ul class="attention">${v.attention.map((a) => html`<li>${icon(CONNECTOR_ICON[a.id], assets)}
 <div class="attention-text"><strong>${a.name}</strong><p>${a.account ? html`<span class="attention-account">${a.account}</span> ` : ""}${a.text}</p></div>
 <a class="button gold small" href="${(v.hosted && a.reauth && hostedConnect(a.id)) || `/connections#${a.anchor}`}">${a.reauth ? "Reauthenticate" : "Review"}</a></li>`)}</ul>${manage}`
-    : offered(v).some((c) => c.state === "ok") ? html`<div class="calm">${glyph("verified")}<p>All connected integrations are healthy</p></div>${manage}`
+    : hasConnectedIntegration(v) ? html`<div class="calm">${glyph("verified")}<p>All connected integrations are healthy</p></div>${manage}`
       : html`<div class="calm">${glyph("integrations")}<p>Connect your first integration. Then your agents can ask for its data.</p><a class="button gold" href="/connections">Connect integration</a></div>`;
   return html`<section class="panel needs-attention" aria-labelledby="attention-title">
 <h2 id="attention-title">${glyph(v.attention.length ? "alert" : "clock")}Needs attention</h2>
@@ -87,8 +89,9 @@ ${body}</section>`;
 /** `assets` gives the URL of each icon. src/web/overview.ts keeps the old call with the package files as the default. */
 export function overviewPage(v: OverviewView, now: number, assets: AssetUrls): Raw {
   const waiting = v.approvals.length;
+  const setupDone = v.agents > 0 && hasConnectedIntegration(v);
   const recent = v.audit.slice(-RECENT).reverse();
-  const nameOf = agentNames([...v.agentIds ?? [], ...v.approvals.map((r) => r.agent), ...recent.flatMap(({ entry }) => entryAgents(entry))]);
+  const nameOf = agentNames([...v.known ?? [], ...v.approvals.map((r) => r.agent), ...recent.flatMap(({ entry }) => entryAgents(entry))]);
   // The same order as the Approvals page: the newest request is the large card.
   const first = [...v.approvals].sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at))[0];
   const warning = v.chain && !v.chain.ok ? `The audit log changed${v.chain.brokenAt ? ` near entry ${v.chain.brokenAt}` : ""}.`
@@ -96,7 +99,8 @@ export function overviewPage(v: OverviewView, now: number, assets: AssetUrls): R
   return html`<div class="heading between"><h1>Dashboard</h1></div>
 ${warning ? html`<p class="flash ${v.chain?.ok ? "warn" : "error"}" role="alert">${warning} <a href="/settings#audit-log">Check integrity</a></p>` : ""}
 ${gettingStarted(v, assets)}
-${first ? heroCard(first, v.csrf, now, { total: waiting, nameOf }) : html`<p class="needs-none">${status("allow", "Nothing waits for you.")}</p>`}
+${first ? heroCard(first, v.csrf, now, { total: waiting, nameOf, returnTo: "/" })
+    : setupDone ? html`<p class="needs-none">${status("allow", "Nothing waits for you.")}</p>` : ""}
 ${v.clientPending ? html`<p class="panel-note">${plural(v.clientPending, "request awaits", "requests await")} approval in the client. <a href="/audit">View Activity</a></p>` : ""}
 <div class="snapshot">
 <section class="panel recent" aria-labelledby="recent-title">

@@ -222,7 +222,15 @@ Claude Code:
 claude mcp add --transport http warden http://127.0.0.1:7410/mcp --header "Authorization: Bearer <token>"
 ```
 
-Codex reads the token from an environment variable. Set it before you start Codex:
+Codex Desktop reads the token from `~/.codex/config.toml`:
+
+```toml
+[mcp_servers.warden]
+url = "http://127.0.0.1:7410/mcp"
+http_headers = { Authorization = "Bearer <token>" }
+```
+
+The Codex CLI reads the token from an environment variable. Set it before you start Codex:
 
 ```sh
 export WARDEN_TOKEN='<token>'

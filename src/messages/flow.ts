@@ -424,15 +424,18 @@ export class MessageFlow {
   private pendingInfo(frame: Frame, request: PendingRequest | undefined): PendingInfo | null {
     const op = frame.op;
     if (!request || !op || !request.items.some((item) => item.state === "pending" || approved(item.state))) return null;
-    const action = request.approval_mode === "owner"
-      ? this.deps.lifecycle.wording.ownerRun(request.id)
+    // An approved query that failed at the source waits only for a retry, in every approval mode.
+    const action = approved(request.items[0]!.state)
+      ? "Call check_request to retry this approved query."
+      : request.approval_mode === "owner"
+      ? this.deps.lifecycle.ownerText("ownerRun", request)
       : request.approval_mode === "native"
       ? nativeApprovalText(request.id)
       : approvalPath(frame.ctx) === "chat"
       ? chatApprovalText()
       : "Call check_request to request approval again.";
     return { request_id: request.id, expires_at: request.expires_at, items: ["WhatsApp query"],
-      message: ["Warden needs the owner's approval for this query.", `Request: ${request.id}`,
+      message: [approved(request.items[0]!.state) ? "This query has approval, but Warden did not deliver it." : "Warden needs the owner's approval for this query.", `Request: ${request.id}`,
         `Operation: ${describeOperation(op)}`, `Purpose: ${request.purpose}`, action].join("\n"), ...this.deps.lifecycle.pendingFields(request) };
   }
 

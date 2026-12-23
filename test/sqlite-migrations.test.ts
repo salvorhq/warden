@@ -52,10 +52,10 @@ describe("numbered SQLite migrations", () => {
     for (let pass = 0; pass < 2; pass++) {
       const db = openDb(path);
       try {
-        // Version 3 adds one new, empty table. Every table of the old file keeps its rows.
+        // Version 3 adds one new, empty table, and version 4 two empty columns. Every table of the old file keeps its rows.
         const { write_executions: added, ...kept } = snapshot(db);
         expect(added).toEqual([]);
-        expect(kept).toEqual(before);
+        expect(kept).toEqual({ ...before, agents: before.agents!.map((row) => ({ ...row as object, label: null, client: null })) });
         expect(db.prepare("SELECT version FROM schema_version").get()).toEqual({ version: SCHEMA_VERSION });
         expect(new SqliteAuditLog(db).verify({ batch: 1 })).toEqual({ ok: true, lastVerifiedSeq: 3 });
         expect(new SqliteAuditLog(db).head()).toEqual({ seq: 3, hash: prev });
@@ -109,7 +109,7 @@ describe("numbered SQLite migrations", () => {
         const { write_executions: added, ...kept } = snapshot(db);
         expect(added).toEqual([]);
         expect(kept).toEqual(before);
-        expect(db.prepare("SELECT version FROM schema_version").get()).toEqual({ version: 3 });
+        expect(db.prepare("SELECT version FROM schema_version").get()).toEqual({ version: SCHEMA_VERSION });
         expect(new SqliteAuditLog(db).head()).toEqual({ seq: 1, hash });
         expect(new SqliteAuditLog(db).verify().ok).toBe(true);
       } finally { db.close(); }

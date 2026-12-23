@@ -7,6 +7,7 @@
  * WebFetchOptions: the OwnerAuth, the AdminApi, the AssetManifest and the OriginPolicy. docs/hosted-handlers.md
  * gives the full contract.
  */
+import { isAgentLabel, type AgentIdentity } from "../agent-clients.js";
 import type { AuditEntry } from "../audit.js";
 import type { ChainStatus } from "../application/audit-chain.js";
 import { OwnerDecisionError } from "../application/lifecycle.js";
@@ -35,7 +36,7 @@ import { PASS, RouteTable, type RouteInfo, type RouteResult } from "../web/route
 import { isServiceId } from "../web/services.js";
 import { sameSecret } from "../web/same-secret.js";
 import { isTargetKind, resolveTarget, TargetError } from "../web/targets.js";
-import type { ChatNames } from "../web/words.js";
+import { agentName, type ChatNames } from "../web/words.js";
 import { BodyError, readBodyLimited, utf8 } from "./body.js";
 
 /** The form body limit, as in src/web/server.ts before this file. */
@@ -74,14 +75,20 @@ const FLASH: Readonly<Record<string, string>> = Object.freeze({
   "drive-full": "Full Drive access is on.",
 });
 const APPROVAL_FLASH: Readonly<Record<string, string>> = Object.freeze({
-  approved: "The request is approved one time.",
-  denied: "The request is denied.",
   mixed: "Warden approved a part of the request one time, and denied the other part. A deny rule applies to the denied part, or it is no longer available.",
   "deny-rule": "A deny rule applies. The request is denied.",
-  withdrawn: "The approval is withdrawn. The request is denied.",
   "bulk-decided": "Warden processed the selected requests. A request that was already answered or expired did not change. A deny rule still applies.",
   "bulk-partial": "Warden recorded some answers, but refused others. A refused request did not change. Open each request that still waits.",
 });
+/** The short messages. They go away after a moment, so a result that needs an explanation stays in APPROVAL_FLASH. */
+const APPROVAL_TOAST: Readonly<Record<string, string>> = Object.freeze({
+  approved: "Approved once", denied: "Denied", withdrawn: "Approval withdrawn",
+});
+const approvalFlash = (values: URLSearchParams): Page["flash"] => {
+  const ok = values.get("ok") ?? "";
+  if (Object.hasOwn(APPROVAL_TOAST, ok)) return { kind: "ok", text: APPROVAL_TOAST[ok]!, brief: true };
+  return Object.hasOwn(APPROVAL_FLASH, ok) ? { kind: "ok", text: APPROVAL_FLASH[ok]! } : null;
+};
 const AGENT_FLASH: Readonly<Record<string, string>> = Object.freeze({
   "agent-updated": "The approval mode is changed. Reconnect the client.",
   "agent-removed": "The agent is removed. Its token does not work now.",
@@ -365,6 +372,8 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
   }
 
   const agentIds = async (): Promise<string[]> => (await admin.agents.list()).map((a) => a.id);
+  /** The agents for the names on the pages. It can have removed agents, so it never decides that an agent exists. */
+  const knownAgents = async (): Promise<readonly AgentIdentity[]> => admin.agents.known ? admin.agents.known() : admin.agents.list();
 
   /** The default that decides about a vault item without a rule, as SqlitePolicy reads it. */
   const vaultDefault: VaultDefaultOf = (uri) => {
@@ -421,7 +430,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
       const list = await auditRows(params);
       const filter: AuditFilter = { ...list.filter, ...extra };
       const end = list.scan.length === AUDIT_SCAN ? list.scan.at(-1)!.seq : 0;
-      return auditPage(list.matches, filter, list.agents, await admin.audit.chain(), now(), await chatNames(), waitFor(list.scan), end > 1 ? auditUrl(filter, filter.view, end) : undefined, list.scan, await agentIds());
+      return auditPage(list.matches, filter, list.agents, await admin.audit.chain(), now(), await chatNames(), waitFor(list.scan), end > 1 ? auditUrl(filter, filter.view, end) : undefined, list.scan, await knownAgents());
     }
     const after = /^[1-9][0-9]{0,15}$/.test(params.get("after") ?? "") ? Number(params.get("after")) : 0;
     const window = new URLSearchParams(params);
@@ -430,7 +439,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     const filter: AuditFilter = { ...list.filter, ...extra, sort: "oldest" };
     const end = after + AUDIT_SCAN;
     const more = (await admin.audit.head()).seq > end;
-    return auditPage([...list.matches].reverse(), filter, list.agents, await admin.audit.chain(), now(), await chatNames(), waitFor(list.scan), more ? auditUrl(filter, filter.view, end) : undefined, list.scan, await agentIds());
+    return auditPage([...list.matches].reverse(), filter, list.agents, await admin.audit.chain(), now(), await chatNames(), waitFor(list.scan), more ? auditUrl(filter, filter.view, end) : undefined, list.scan, await knownAgents());
   }
 
   /** The number in the menu. Read only. A failed read gives no number: it must not lose the page, which can hold a new token. */
@@ -446,19 +455,21 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
   /** The Rules page as an answer: the list, with a message. `nav: null` marks no page in the menu (the common 404 page). */
   const rulesList = async (c: OwnerContext, status: number, flash: Page["flash"], form: { values?: Parameters<typeof rulesPage>[4]; names?: ChatNames; drive?: Parameters<typeof rulesPage>[6]; connector?: Parameters<typeof rulesPage>[7]; query?: URLSearchParams; nav?: null } = {}) =>
     c.show(status, status === 404 ? "Not found" : "Rules", form.nav === null ? undefined : "rules",
-      rulesPage(await admin.rules.list(), await agentIds(), c.csrf, now(), form.values, form.names, form.drive, form.connector, form.query, hosted, vaultDefault), flash);
+      rulesPage(await admin.rules.list(), await agentIds(), c.csrf, now(), form.values, form.names, form.drive, form.connector, form.query, hosted, vaultDefault, await knownAgents()), flash);
   const ruleRefusal = (error: unknown): error is Error => error instanceof TargetError || error instanceof RuleInputError || error instanceof RuleConflictError;
   const approvalsList = async (c: OwnerContext, status: number, flash: Page["flash"], title = status === 200 ? "Approvals" : "Not found", sort: ApprovalSort = "newest") => {
     const waiting = await admin.approvals.list();
-    return c.show(status, title, "approvals", approvalsPage(waiting, now(), await admin.approvals.approved(), c.csrf, MAX_BULK, sort, await agentIds()), flash, waiting.length);
+    return c.show(status, title, "approvals", approvalsPage(waiting, now(), await admin.approvals.approved(), c.csrf, MAX_BULK, sort, await knownAgents()), flash, waiting.length);
   };
 
   /** The order of the Approvals page, from its query or from an answer form. */
   const sortOf = (values: URLSearchParams | null): ApprovalSort => values?.get("sort") === "oldest" ? "oldest" : "newest";
   const approvalsUrl = (ok: string, sort: ApprovalSort) => `/approvals?ok=${ok}${sort === "oldest" ? "&sort=oldest" : ""}`;
+  /** Only the exact value "/" goes back to the Dashboard. Every other value goes to Approvals, so the form cannot name an address. */
+  const answeredUrl = (ok: string, form: URLSearchParams | null) => form?.get("return_to") === "/" ? `/?ok=${ok}` : approvalsUrl(ok, sortOf(form));
 
   const agentsList = async (c: OwnerContext, status: number, flash: Page["flash"], extra: { created?: CreatedAgent; form?: AgentForm } = {}) =>
-    c.show(status, "Agents", "agents", agentsPage(await admin.agents.list(), await admin.rules.list(), c.csrf, now(), extra.created, extra.form, opts.mcpUrl), flash);
+    c.show(status, "Agents", "agents", agentsPage(await admin.agents.list(), await admin.rules.list(), c.csrf, now(), extra.created, extra.form, opts.mcpUrl, await knownAgents()), flash);
   /** A refusal of an agent command. The owner is checked again before the page reads its data. */
   const agentRefusal = async (c: OwnerContext, status: number, message: string, form?: AgentForm) => {
     await c.current();
@@ -504,10 +515,17 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
   // Browsers fetch /favicon.ico on their own. Unauthenticated, it used to redirect to /login and mint a new login cookie, so the shown form expired.
   add("favicon", "GET", "/favicon.ico", "public", ({ res }) => send(res, 204, "", "image/x-icon"));
   if (local) {
-    add("login.form", "GET", "/login", "public", async ({ res, facts }) => {
-      if (await local.authenticate(facts)) return redirect(res, "/");
+    // The approval link of a request keeps its request through the sign-in. Only a request ID goes along, never an address.
+    const requestOf = (values: URLSearchParams): string | null => {
+      const id = values.get("request") ?? "";
+      return REQUEST_ID.test(id) ? id : null;
+    };
+    const landing = (request: string | null) => (request ? `/approvals/${request}` : "/");
+    add("login.form", "GET", "/login", "public", async ({ res, facts, url }) => {
+      const request = requestOf(url.searchParams);
+      if (await local.authenticate(facts)) return redirect(res, landing(request));
       const form = local.loginForm(facts);
-      return page(res, 200, loginPage(form.csrf, null), { "Set-Cookie": form.setCookie });
+      return page(res, 200, loginPage(form.csrf, null, request), { "Set-Cookie": form.setCookie });
     });
     add("login.submit", "POST", "/login", "public", async ({ input, res, facts }) => {
       const client = input.client;
@@ -515,13 +533,14 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
       if (wait) return text(res, 429, "Too many failed logins. Try again later.", { "Retry-After": String(wait) });
       const form = await readForm(input);
       if (!local.loginCsrfOk(facts, form.get("csrf") ?? "")) throw new HttpError(403, "The form expired. Reload the page and try again.");
+      const request = requestOf(form);
       const signedIn = local.signIn(facts, client, form.get("token") ?? "");
       if (!signedIn) {
         const fresh = local.loginForm(facts, true);
-        return page(res, 401, loginPage(fresh.csrf, "The access token is not correct."), { "Set-Cookie": fresh.setCookie });
+        return page(res, 401, loginPage(fresh.csrf, "The access token is not correct.", request), { "Set-Cookie": fresh.setCookie });
       }
-      // the owner lands on the Salvor overview.
-      return redirect(res, "/", { "Set-Cookie": signedIn.setCookie });
+      // the owner lands on the Salvor overview, or on the request of the approval link.
+      return redirect(res, landing(request), { "Set-Cookie": signedIn.setCookie });
     });
   }
   // the Services page is now the Connections page. Old links and bookmarks still work. 302, so a browser does not keep it forever.
@@ -540,14 +559,14 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     return c.show(200, "Dashboard", "overview", overviewPage({
       connectors: connectors(view, now()).map((x) => ({ id: x.id, state: x.state })), attention: attentionItems(view, now(), hosted),
       approvals, clientPending: app.pending.countClientPending(), csrf: c.csrf, hosted,
-      audit, chain: await admin.audit.chain(), wait: waitFor(audit), agents: view.agents.length, agentIds: view.agents.map((a) => a.id),
-    }, now(), assets), null, approvals.length);
+      audit, chain: await admin.audit.chain(), wait: waitFor(audit), agents: view.agents.length, known: await knownAgents(),
+    }, now(), assets), approvalFlash(c.url.searchParams), approvals.length);
   });
   add("connections", "GET", "/connections", "owner", async (c) => {
     const notice = c.url.searchParams.get("ok") === "tool-changes"
       ? { kind: "ok" as const, text: hosted ? "Saved." : "Saved. Strict works at once. Auto-accept works after warden service restart." } : null;
     const view = await connections();
-    const drive = driveAccess(await admin.rules.list(), view.agents.map((a) => a.id), c.csrf, await chatNames());
+    const drive = driveAccess(await admin.rules.list(), view.agents.map((a) => a.id), c.csrf, await chatNames(), undefined, undefined, await knownAgents());
     return c.show(200, "Integrations", "connections", connectionsPage(view, now(), c.csrf, assets, drive, hosted, googleDisconnect), notice);
   });
   add("tool-changes", "POST", "/tool-changes", "owner", async (c) => {
@@ -580,14 +599,13 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
       : await admin.audit.page({ afterSeq: seq - 1, beforeSeq: seq + AUDIT_SCAN, limit: AUDIT_SCAN });
     // A removed agent can have the same name as the agent of this entry. The log near the entry still has its ID.
     const near = [...history, ...await admin.audit.page({ beforeSeq: seq, limit: AUDIT_SCAN })];
-    const known = new Set([...await agentIds(), ...near.flatMap((row) => entryAgents(row.entry))]);
-    return c.show(200, "Activity", "audit", auditEntryPage(seq, found.entry, now(), await chatNames(), waitFor(history), [...known]));
+    const known = [...await knownAgents(), ...new Set(near.flatMap((row) => entryAgents(row.entry)))];
+    return c.show(200, "Activity", "audit", auditEntryPage(seq, found.entry, now(), await chatNames(), waitFor(history), known));
   });
   // the requests that wait for the owner. The answer goes through the lifecycle: the first answer wins.
   // A GET makes no decision. The read applies an expiry that is due and writes its audit entry, as the local command does.
   add("approvals", "GET", "/approvals", "owner", (c) => {
-    const flash = APPROVAL_FLASH[c.url.searchParams.get("ok") ?? ""];
-    return approvalsList(c, 200, flash ? { kind: "ok", text: flash } : null, "Approvals", sortOf(c.url.searchParams));
+    return approvalsList(c, 200, approvalFlash(c.url.searchParams), "Approvals", sortOf(c.url.searchParams));
   });
   add("approvals.show", "GET", "/approvals/:request", "owner", async (c, [id]) => {
     try {
@@ -595,7 +613,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
       // Hosted: the stored request holds IDs only (review B1). The names come from the upstream now, for this page only.
       // A failed or slow read shows the IDs only. Self-hosted: no read, the page as before.
       const details = app.profile.hosted ? await displayWithin((signal) => app.owner.display(id!, signal)) : null;
-      return c.show(200, "Approval request", "approvals", approvalPage(request, c.csrf, now(), details, sortOf(c.url.searchParams), await agentIds()));
+      return c.show(200, "Approval request", "approvals", approvalPage(request, c.csrf, now(), details, sortOf(c.url.searchParams), await knownAgents()));
     } catch (error) {
       if (!(error instanceof OwnerDecisionError)) throw error;
       await c.current();
@@ -638,7 +656,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
       const result = await admin.approvals.decide(id!, decision, { ...(resource ? { resource } : {}), by: { surface: "web", user: c.session.user } });
       // `changed` counts the items that took the answer, and `denied` counts the denied ones of these.
       const outcome = decision === "deny" ? "denied" : !result.denied ? "approved" : result.denied < result.changed ? "mixed" : "deny-rule";
-      return redirect(c.res, approvalsUrl(outcome, sortOf(c.form)));
+      return redirect(c.res, answeredUrl(outcome, c.form));
     } catch (error) {
       // A refusal changed nothing. The second answer for a request gets this refusal.
       if (!(error instanceof OwnerDecisionError)) throw error;
@@ -670,22 +688,26 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     const id = c.form!.get("id") ?? "";
     const mode = c.form!.get("approval_mode") ?? "";
     const harness = harnessOf(c.form!.get("harness") ?? "");
-    const form: AgentForm = { id, mode, harness };
+    const name = (c.form!.get("name") ?? "").normalize("NFC").trim();
+    const form: AgentForm = { id, name, mode, harness };
     // An agent with a name of the owner looks like the owner in the audit log and in the pages.
     const words = agentWords(id);
     if (OWNER_NAMES.includes(words)) return agentRefusal(c, 400, `The agent ID ${words} is reserved. Choose another ID.`, form);
     if (!isAgentId(id)) return agentRefusal(c, 400, "Use a-z, 0-9, - and _ for the agent ID.", form);
     if (mode && !isApprovalMode(mode)) return agentRefusal(c, 400, "Choose an approval mode.", form);
+    if (name && !isAgentLabel(name)) return agentRefusal(c, 400, "Choose another name. Use 1 to 64 letters, numbers, spaces and . _ ' ( ) & + - only.", form);
     if ((await agentIds()).includes(id)) return agentRefusal(c, 400, "An agent with this ID exists.", form);
+    // The pages make the same name from the ID. Without a label, the name still follows the ID after a rename.
+    const label = name && name !== agentName(id) ? { label: name } : {};
     await c.current();
     let token: string;
     try {
-      ({ token } = await admin.agents.add(id, isApprovalMode(mode) ? { approvalMode: mode } : {}));
+      ({ token } = await admin.agents.add(id, { ...(isApprovalMode(mode) ? { approvalMode: mode } : {}), ...label, ...(c.form!.has("harness") ? { client: harness } : {}) }));
     } catch (error) {
       return agentFailure(c, error, form);
     }
     // The token goes only into this no-store page. Never a redirect: a URL stays in the history and in logs.
-    return showToken(c, { id, token, harness }, "The agent is added.");
+    return showToken(c, { id, ...label, token, harness }, "The agent is added.");
   });
   add("agents.mode", "POST", "/agents/mode", "owner", async (c) => {
     const id = c.form!.get("agent") ?? "";
@@ -705,15 +727,17 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     const id = c.form!.get("agent") ?? "";
     if (!isAgentId(id)) return agentRefusal(c, 400, "Choose an agent.");
     if (!(await agentIds()).includes(id)) return agentRefusal(c, 404, "This agent does not exist.");
-    await c.current();
     const chosen = c.form!.get("harness");
+    const agent: AgentIdentity = await admin.agents.get(id) ?? { id };
+    // The last await before the change: a session that ended during the reads above makes no new token.
+    await c.current();
     let token: string;
     try {
       token = await admin.agents.rotate(id);
     } catch (error) {
       return agentFailure(c, error);
     }
-    return showToken(c, { id, token, harness: chosen ? harnessOf(chosen) : harnessOfAgent(id) }, "The agent has a new token. The old token does not work now.");
+    return showToken(c, { id, ...(agent.label ? { label: agent.label } : {}), token, harness: chosen ? harnessOf(chosen) : harnessOfAgent(agent) }, "The agent has a new token. The old token does not work now.");
   });
   add("agents.remove", "POST", "/agents/remove", "owner", async (c) => {
     const id = c.form!.get("agent") ?? "";
@@ -824,7 +848,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     const rule = await ruleOf(c, id!);
     if (!rule) return;
     if (rule.source !== "owner") return redirect(c.res, "/rules");
-    return c.show(200, `Edit rule ${id}`, "rules", editRulePage(rule, await agentIds(), c.csrf, undefined, await chatNames(), await admin.rules.list(), vaultDefault));
+    return c.show(200, `Edit rule ${id}`, "rules", editRulePage(rule, await agentIds(), c.csrf, undefined, await chatNames(), await admin.rules.list(), vaultDefault, await knownAgents()));
   });
   add("rules.update", "POST", "/rules/:id", "owner", async (c, [id]) => {
     const rule = await ruleOf(c, id!);
@@ -836,7 +860,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     } catch (error) {
       if (!(error instanceof RuleInputError || error instanceof RuleConflictError)) throw error;
       await c.current();
-      return c.show(400, `Edit rule ${id}`, "rules", editRulePage(rule, await agentIds(), c.csrf, input, await chatNames(), await admin.rules.list(), vaultDefault), { kind: "error", text: error.message });
+      return c.show(400, `Edit rule ${id}`, "rules", editRulePage(rule, await agentIds(), c.csrf, input, await chatNames(), await admin.rules.list(), vaultDefault, await knownAgents()), { kind: "error", text: error.message });
     }
     return redirect(c.res, "/rules?ok=updated");
   });
@@ -893,7 +917,9 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     const noSession = () => {
       res.response = undefined;
       if (path.startsWith("/api/")) return json(res, 401, { error: "Log in first." });
-      return local ? redirect(res, "/login") : text(res, 401, "Sign in first.");
+      // After the sign-in, an approval link still opens its own request.
+      const asked = input.method === "GET" && path.startsWith("/approvals/") ? path.slice("/approvals/".length) : "";
+      return local ? redirect(res, REQUEST_ID.test(asked) ? `/login?request=${asked}` : "/login") : text(res, 401, "Sign in first.");
     };
     // The first check. Its tenant, user and CSRF token are the original values of this request: every later check,
     // and the CSRF check of the form, compares with these, never with a later session.

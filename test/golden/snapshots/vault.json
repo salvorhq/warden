@@ -269,7 +269,8 @@
           "items": [
             "Alex's date of birth"
           ],
-          "message": "Warden needs the owner's approval.\nRequest: <req-5>\nAgent: owner-mode-agent\nPurpose: Prepare a fictional weekly review\n- Alex's date of birth (vault://person/dob): rule: ask (default); purpose fits (0.90)\nAsk the owner to review this request with warden approval show <req-5>. Only the owner can approve it on the Warden Mac. Wait for the owner, then call check_request. Do not approve it yourself."
+          "message": "Warden needs the owner's approval.\nRequest: <req-5>\nAgent: owner-mode-agent\nPurpose: Prepare a fictional weekly review\n- Alex's date of birth (vault://person/dob): rule: ask (default); purpose fits (0.90)\nAsk the owner to open /approvals/<req-5> in the Warden web app and answer this request there, or to review it with warden approval show <req-5>. Only the owner can approve it on the Warden Mac. Wait for the owner, then call check_request. Do not approve it yourself.",
+          "approval_url": "/approvals/<req-5>"
         },
         "message": null
       },

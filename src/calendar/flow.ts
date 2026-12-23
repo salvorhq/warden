@@ -814,12 +814,14 @@ export class CalendarFlow {
     if (state !== "pending" && !(state && approved(state))) return null;
     // The chat path cannot approve a new event, so it gets no instruction to call approve_request.
     if (frame.op!.op === "create" && this.selfApproved(frame.ctx)) return null;
-    const action = request.approval_mode === "owner" ? this.deps.lifecycle.wording.ownerRun(request.id) :
+    // An approved request that failed at the source waits only for a retry, in every approval mode.
+    const action = approved(state!) ? "Call check_request to retry this approved request." :
+      request.approval_mode === "owner" ? this.deps.lifecycle.ownerText("ownerRun", request) :
       request.approval_mode === "native" ? nativeApprovalText(request.id) : approvalPath(frame.ctx) === "chat" ?
         chatApprovalText() :
-        approved(state!) ? "Call check_request to retry this approved request." : "Call check_request to request approval again.";
+        "Call check_request to request approval again.";
     return { request_id: request.id, expires_at: request.expires_at, items: ["Google Calendar request"],
-      message: ["Warden needs the owner's approval for this calendar request.", `Request: ${request.id}`, frame.op!.summary,
+      message: [approved(state!) ? "This calendar request has approval, but Warden did not finish it." : "Warden needs the owner's approval for this calendar request.", `Request: ${request.id}`, frame.op!.summary,
         `Purpose: ${oneLine(request.purpose, 2000)}`, action].join("\n"), ...this.deps.lifecycle.pendingFields(request) };
   }
 

@@ -9,6 +9,7 @@ import { overviewPage } from "../src/web/overview.js";
 import type { AttentionItem } from "../src/web/pages/connections-core.js";
 import { startWeb } from "../src/web/server.js";
 import { makeApp } from "./helpers.js";
+import { MemorySource } from "./helpers/fake-granola.js";
 
 // the Warden dashboard chrome (sidebar) and the overview (admin home). Fictional data only.
 
@@ -185,7 +186,8 @@ describe("Warden dashboard", () => {
   });
 
   it("says so when nothing waits for the owner", async () => {
-    const app = makeApp();
+    const app = makeApp({}, undefined, { granolaSource: new MemorySource() });
+    app.agents.add("demo-agent", { approvalMode: "owner" });
     const cookie = await serve(app);
     const body = (await send("GET", "/", { cookie })).body;
     expect(body).toContain('<p class="needs-none">');
@@ -263,7 +265,7 @@ describe("Warden dashboard", () => {
       expires_at: "2026-11-20T12:00:00Z", operation: null, items: [],
     }));
     const body = overviewPage({
-      connectors: [], attention: [], approvals, clientPending: 0, audit: [], agents: 1, csrf: "c",
+      connectors: [{ id: "granola", state: "ok" }], attention: [], approvals, clientPending: 0, audit: [], agents: 1, csrf: "c",
     }, now).html;
     expect(body).toContain("<h2>Which wine 1?</h2>");
     expect(body).not.toContain("Which wine 0?");

@@ -92,6 +92,43 @@ describe("binding", () => {
   });
 });
 
+describe("the approval link without a session (review m2)", () => {
+  it("opens exactly its own request after the sign-in, also after a wrong token", async () => {
+    const app = makeApp();
+    await serve(app);
+    const agent = app.agents.add("codex", { approvalMode: "owner" }).agent;
+    const [one, two] = ["first", "second"].map((question) =>
+      app.pending.create({ approvalMode: "owner", agent: agent.id, question, purpose: "test", taskId: null, items: [{ uri: "vault://test/item", description: "item", reason: "test" }] }, 1).id);
+    const lost = await send("GET", `/approvals/${one}`, { cookie: "warden_session=expired" });
+    expect([lost.status, lost.headers.location]).toEqual([303, `/login?request=${one}`]);
+    const form = await send("GET", `/login?request=${one}`);
+    expect(form.body).toContain(`<input type="hidden" name="request" value="${one}">`);
+    const wrong = await send("POST", "/login", { cookie: cookieValue(form, "warden_login")!, form: { csrf: csrfOf(form.body), token: "wrong", request: one! } });
+    expect(wrong.status).toBe(401);
+    expect(wrong.body).toContain(`name="request" value="${one}"`);
+    const done = await send("POST", "/login", { cookie: cookieValue(wrong, "warden_login")!, form: { csrf: csrfOf(wrong.body), token, request: one! } });
+    expect([done.status, done.headers.location]).toEqual([303, `/approvals/${one}`]);
+    const cookie = cookieValue(done, "warden_session")!;
+    const page = await send("GET", done.headers.location as string, { cookie });
+    expect([page.status, page.body.includes(`action="/approvals/${one}"`), page.body.includes(two!)]).toEqual([200, true, false]);
+    // A browser with a session does not see the form.
+    expect((await send("GET", `/login?request=${two}`, { cookie })).headers.location).toBe(`/approvals/${two}`);
+  });
+
+  it("takes a request ID only, never an address", async () => {
+    await serve(makeApp());
+    for (const path of ["/approvals/withdraw", "/approvals/req_1.x", "/approvals/req_1/x", "/approvals", "/audit/1"]) {
+      expect([path, (await send("GET", path)).headers.location]).toEqual([path, "/login"]);
+    }
+    for (const bad of ["https://evil.example", "//evil.example", "req_1/../settings", "req_", `req_${"x".repeat(65)}`, "\"><script>"]) {
+      const form = await send("GET", `/login?request=${encodeURIComponent(bad)}`);
+      expect([bad, form.body.includes('name="request"')]).toEqual([bad, false]);
+      const done = await send("POST", "/login", { cookie: cookieValue(form, "warden_login")!, form: { csrf: csrfOf(form.body), token, request: bad } });
+      expect([bad, done.headers.location]).toEqual([bad, "/"]);
+    }
+  });
+});
+
 describe("authentication", () => {
   beforeEach(async () => serve(makeApp()));
 

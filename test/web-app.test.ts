@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
-import { expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 const script = readFileSync(new URL("../web/assets/app.js", import.meta.url), "utf8");
 
@@ -109,6 +109,35 @@ it("a default rule takes the color of the new choice at once", () => {
   form.fire("change");
   expect(field.className).toBe("decision deny");
   expect(form.classList.toggle).toHaveBeenLastCalledWith("changed", true);
+});
+
+describe("the client picker (review m4)", () => {
+  const CLIENTS = { codex: { suggestion: "codex", name: "Codex" }, cursor: { suggestion: "cursor", name: "Cursor" } };
+  function picker(first: keyof typeof CLIENTS, name: string, id: string, retry: boolean) {
+    const fields = { name: { value: name }, id: { value: id } };
+    let radio: { value: string; dataset: object } = { value: first, dataset: CLIENTS[first] };
+    const setup = { ...events(), form: { elements: { namedItem: (key: "name" | "id") => fields[key] } }, querySelector: () => radio, closest: () => ({ dataset: retry ? { retry: "" } : {} }) };
+    load({ setup }, {});
+    return { values: () => [fields.name.value, fields.id.value], choose: (key: keyof typeof CLIENTS) => { radio = { value: key, dataset: CLIENTS[key] }; setup.fire("change"); } };
+  }
+
+  it("fills a new form, and follows the client", () => {
+    const p = picker("codex", "", "", false);
+    expect(p.values()).toEqual(["Codex", "codex"]);
+    p.choose("cursor");
+    expect(p.values()).toEqual(["Cursor", "cursor"]);
+  });
+
+  it("after a form error, a suggested value follows the client and a value of the owner stays", () => {
+    const suggested = picker("codex", "Codex", "codex", true);
+    suggested.choose("cursor");
+    expect(suggested.values()).toEqual(["Cursor", "cursor"]);
+    const own = picker("codex", "My laptop", "laptop", true);
+    own.choose("cursor");
+    expect(own.values()).toEqual(["My laptop", "laptop"]);
+    // An empty name after the error is the choice of the owner.
+    expect(picker("codex", "", "codex", true).values()).toEqual(["", "codex"]);
+  });
 });
 
 it.each(["add-agent", "add-rule"])("opens %s and closes it on dismiss or a backdrop click", (id) => {

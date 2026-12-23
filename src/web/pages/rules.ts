@@ -1,3 +1,4 @@
+import type { AgentIdentity } from "../../agent-clients.js";
 import { CalendarPolicy } from "../../calendar/policy.js";
 import { ALL_CALENDARS, calendarUri, EVENT_URI } from "../../calendar/uri.js";
 import { DrivePolicy, type DriveTarget } from "../../drive/policy.js";
@@ -185,7 +186,7 @@ class RuleIndex {
   readonly nameOf: AgentNamer;
 
   /** `known`: the agents that the page names next to the agents of the rules. `defaultOf`: the defaults of the vault items. */
-  constructor(all: RuleRow[], private readonly names?: ChatNames, known: readonly string[] = [], private readonly defaultOf: VaultDefaultOf = () => undefined) {
+  constructor(all: RuleRow[], private readonly names?: ChatNames, known: readonly (string | AgentIdentity)[] = [], private readonly defaultOf: VaultDefaultOf = () => undefined) {
     this.nameOf = agentNames([...known, ...all.map((r) => r.agent)]);
     const used: Array<[RuleRow, ConnectorId]> = [];
     const agents = new Set<string>();
@@ -793,7 +794,8 @@ const FULL_DRIVE: Record<Decision | "mixed" | "off", { tag: string; tone: string
  * "Allow a folder" makes an allow rule for the folder (any kind of request). It covers the folder and every subfolder.
  * "Full Drive access" makes an allow rule for all of Drive. It is off until the owner turns it on.
  */
-export function driveAccess(rules: RuleRow[], agents: string[], csrf: string, names: ChatNames = new Map(), state: DriveForm = { agent: "*", folder: "" }, drive = new RuleIndex(rules, names, [...agents, state.agent])): Raw {
+export function driveAccess(rules: RuleRow[], agents: string[], csrf: string, names: ChatNames = new Map(), state: DriveForm = { agent: "*", folder: "" }, drive?: RuleIndex, identities: readonly (string | AgentIdentity)[] = []): Raw {
+  drive ??= new RuleIndex(rules, names, [...identities, ...agents, state.agent]);
   const owner = rules.filter((r) => r.source === "owner");
   const folders = owner.filter((r) => FOLDER_URI.test(r.resource));
   const full = owner.filter((r) => r.resource === ALL_DRIVE);
@@ -1068,7 +1070,7 @@ function addRuleForm(f: RuleFormValues & { kind: string; target: string }, agent
 <div class="rule-preview" aria-live="polite">
 <span class="who" id="agent-preview"></span><span class="flow-arrow">${glyph("arrow")}</span>
 <span class="who" id="service-preview"></span><span class="pill allow" id="decision-preview"></span></div>
-<template id="agent-icons">${["claude", "codex", "cursor", "grok", "muse", "vscode", "custom", "*"].map(agentIcon)}</template>
+<template id="agent-icons" data-clients="${JSON.stringify(Object.fromEntries([...agents, f.agent].filter((a) => a && a !== "*").map((a) => [a, index.nameOf.client?.(a) ?? "custom"])))}">${["claude", "claude-desktop", "codex", "chatgpt", "cursor", "grok", "muse", "vscode", "custom", "*"].map((id) => agentIcon(id))}</template>
 <div class="form-grid">
 <label>Agent <select name="agent"><option value="*"${selected(f.agent === "*" || f.agent === "")}>any agent</option>${[...new Set([...agents, ...(f.agent && f.agent !== "*" ? [f.agent] : [])])].map((a) => html`<option value="${a}"${selected(f.agent === a)}>${index.nameOf(a)}</option>`)}</select></label>
 <label class="needs-script">Integration <select id="integration">${services.map((id) => html`<option value="${id}"${selected(id === service)}>${SERVICE_NAME[id]}</option>`)}</select></label>
@@ -1085,7 +1087,7 @@ ${hint ? html`<p class="hint" id="add-warning" role="status">${hint}</p>` : ""}
 
 export function rulesPage(rules: RuleRow[], agents: string[], csrf: string, now: number,
   form?: { kind: string; target: string; agent: string; decision: string; operation: string; note: string }, names?: ChatNames, drive: DriveForm = { agent: "*", folder: "" },
-  connector?: ConnectorId, query?: URLSearchParams, hosted = false, vaultDefault?: VaultDefaultOf): Raw {
+  connector?: ConnectorId, query?: URLSearchParams, hosted = false, vaultDefault?: VaultDefaultOf, known: readonly (string | AgentIdentity)[] = []): Raw {
   // /rules?connector=<id> shows only the rules of one connector. The Connections page links here.
   const shown = connector ? rules.filter((r) => connectorOf(r.resource) === connector) : rules;
   const owner = shown.filter((r) => r.source === "owner");
@@ -1094,7 +1096,7 @@ export function rulesPage(rules: RuleRow[], agents: string[], csrf: string, now:
   // The hosted service has no WhatsApp.
   const ids = CONNECTOR_IDS.filter((id) => !(hosted && id === "whatsapp"));
   // The effect of a removal depends on every rule, not only on the rules that show.
-  const index = new RuleIndex(rules, names, [...agents, f.agent, drive.agent], vaultDefault);
+  const index = new RuleIndex(rules, names, [...known, ...agents, f.agent, drive.agent], vaultDefault);
   const list = (rows: RuleRow[]) => html`<ul class="rule-list">${rows.map((r) => ruleItem(r, csrf, now, index.nameOf, names, afterRemoval(index, r, names).text))}</ul>`;
   return html`<div class="heading between"><h1>Rules</h1></div>
 ${connector ? html`<p class="filter-note" role="status">${status("ask", "")}Only the rules for <strong>${CONNECTOR_NAME[connector]}</strong>. <a href="/rules">Show all rules</a></p>` : ""}
@@ -1111,12 +1113,12 @@ ${addRuleForm(f, agents, csrf, ids, index, names)}</dialog>
 ${!connector || connector === "google-drive" ? driveAccess(rules, agents, csrf, names, drive, index) : ""}`;
 }
 
-export function editRulePage(rule: RuleRow, agents: string[], csrf: string, input?: RuleFormValues, names?: ChatNames, rules: RuleRow[] = [], vaultDefault?: VaultDefaultOf): Raw {
+export function editRulePage(rule: RuleRow, agents: string[], csrf: string, input?: RuleFormValues, names?: ChatNames, rules: RuleRow[] = [], vaultDefault?: VaultDefaultOf, known: readonly (string | AgentIdentity)[] = []): Raw {
   const v = input ?? { agent: rule.agent, decision: rule.decision, operation: rule.operation, note: rule.note ?? "" };
   const withOperation = takesOperation(rule.resource);
   // The rule can hide Allow rules of its agent. The form can also give it another agent or kind of request, so the page has
   // the warning for each agent, and app.js asks with the ones of the old and the new agent.
-  const index = new RuleIndex(rules, names, [...agents, rule.agent, v.agent], vaultDefault);
+  const index = new RuleIndex(rules, names, [...known, ...agents, rule.agent, v.agent], vaultDefault);
   const warnings: Record<string, string> = {};
   for (const agent of new Set(["*", rule.agent, v.agent || "*", ...agents])) {
     const warning = uncovered(index, rule, agent, names);

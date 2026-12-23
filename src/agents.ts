@@ -1,11 +1,16 @@
 import { statement } from "./store/sqlite/statements.js";
 import type { SqlDatabase } from "./ports/sql.js";
 import { createHash, randomBytes } from "node:crypto";
+import { isAgentClient, isAgentLabel } from "./agent-clients.js";
 
 export type ApprovalMode = "client" | "owner" | "native";
 
 export interface AgentRow {
   id: string;
+  /** The display name of the agent. None: the pages make the name from the ID. */
+  label?: string;
+  /** The MCP client of the agent, such as "codex" (CLIENT_NAME). None: the pages read it from the name or the ID. */
+  client?: string;
   approval_mode: ApprovalMode;
   chat_approval: boolean;
   prompt_wait_s: number | null;
@@ -19,11 +24,14 @@ interface DbRow {
   chat_approval: number;
   prompt_wait_s: number | null;
   created_at: string;
+  label: string | null;
+  client: string | null;
 }
 
-const toRow = ({ native_approval, ...r }: DbRow): AgentRow => ({
+const COLUMNS = "id, approval_mode, native_approval, chat_approval, prompt_wait_s, created_at, label, client";
+const toRow = ({ native_approval, label, client, ...r }: DbRow): AgentRow => ({
   ...r, approval_mode: r.approval_mode === "client" && native_approval === 1 ? "native" : r.approval_mode,
-  chat_approval: r.chat_approval === 1,
+  chat_approval: r.chat_approval === 1, ...(label === null ? {} : { label }), ...(client === null ? {} : { client }),
 });
 const ID = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 
@@ -39,7 +47,7 @@ export function hashToken(token: string): string {
 export class AgentStore {
   constructor(private readonly db: SqlDatabase) {}
 
-  add(id: string, opts: { chatApproval?: boolean; promptWaitS?: number; approvalMode?: ApprovalMode } = {}): { agent: AgentRow; token: string } {
+  add(id: string, opts: { chatApproval?: boolean; promptWaitS?: number; approvalMode?: ApprovalMode; label?: string; client?: string } = {}): { agent: AgentRow; token: string } {
     if (!ID.test(id)) throw new Error(`Invalid agent id "${id}": use a-z, 0-9, - and _`);
     if (opts.promptWaitS !== undefined && (!Number.isFinite(opts.promptWaitS) || opts.promptWaitS <= 0)) {
       throw new Error("The prompt wait must be a positive number");
@@ -47,11 +55,13 @@ export class AgentStore {
     if (this.get(id)) throw new Error(`Agent "${id}" exists`);
     if (opts.approvalMode && !["client", "owner", "native"].includes(opts.approvalMode)) throw new Error("Invalid approval mode");
     if (opts.approvalMode === "owner" && opts.chatApproval) throw new Error("Owner approval cannot use chat approval");
+    if (opts.label !== undefined && !isAgentLabel(opts.label)) throw new Error("Invalid agent name");
+    if (opts.client !== undefined && !isAgentClient(opts.client)) throw new Error("Invalid agent client");
     const token = `wdn_${randomBytes(32).toString("base64url")}`;
     const createdAt = new Date().toISOString();
-    statement(this.db, "INSERT INTO agents (id, token_hash, approval_mode, native_approval, chat_approval, prompt_wait_s, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+    statement(this.db, "INSERT INTO agents (id, token_hash, approval_mode, native_approval, chat_approval, prompt_wait_s, created_at, label, client) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
       .run(id, hashToken(token), opts.approvalMode === "owner" ? "owner" : "client", opts.approvalMode === "native" ? 1 : 0,
-        opts.chatApproval || opts.approvalMode === "native" ? 1 : 0, opts.promptWaitS ?? null, createdAt);
+        opts.chatApproval || opts.approvalMode === "native" ? 1 : 0, opts.promptWaitS ?? null, createdAt, opts.label ?? null, opts.client ?? null);
     return { agent: this.get(id)!, token };
   }
 
@@ -62,21 +72,21 @@ export class AgentStore {
 
   /** The agent that holds the token with this SHA-256 hash now. A rotated or removed token finds nothing. */
   byTokenHash(hash: string): AgentRow | undefined {
-    const r = statement(this.db, "SELECT id, approval_mode, native_approval, chat_approval, prompt_wait_s, created_at FROM agents WHERE token_hash = ?").get(
+    const r = statement(this.db, `SELECT ${COLUMNS} FROM agents WHERE token_hash = ?`).get(
       hash,
     ) as DbRow | undefined;
     return r ? toRow(r) : undefined;
   }
 
   get(id: string): AgentRow | undefined {
-    const r = statement(this.db, "SELECT id, approval_mode, native_approval, chat_approval, prompt_wait_s, created_at FROM agents WHERE id = ?").get(id) as
+    const r = statement(this.db, `SELECT ${COLUMNS} FROM agents WHERE id = ?`).get(id) as
       | DbRow
       | undefined;
     return r ? toRow(r) : undefined;
   }
 
   list(): AgentRow[] {
-    return (statement(this.db, "SELECT id, approval_mode, native_approval, chat_approval, prompt_wait_s, created_at FROM agents ORDER BY id").all() as DbRow[]).map(
+    return (statement(this.db, `SELECT ${COLUMNS} FROM agents ORDER BY id`).all() as DbRow[]).map(
       toRow,
     );
   }

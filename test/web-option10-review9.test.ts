@@ -9,7 +9,7 @@ import type { RuleRow, RuleStore } from "../src/rules.js";
 import { SqlitePolicy } from "../src/policy.js";
 import { editRulePage, rulesPage, type VaultDefaultOf } from "../src/web/pages/rules.js";
 
-/** Review rounds 9 to 13 of the Option 10 v2 pages. Fictional data only. */
+/** Review rounds 9 to 14 of the Option 10 v2 pages. Fictional data only. */
 
 const CSRF = "c".repeat(43);
 const FOLDER = "granola:folder:team";
@@ -834,6 +834,67 @@ describe("the add form names the private notes for a new meeting rule (round 13,
     for (const change of [{ decision: "ask" }, { decision: "deny" }, { operation: "search" }, { operation: "transcript" }, { agent: "claude-code" }] as Array<Record<string, string>>) expect(add([notes], change), JSON.stringify(change)).toBe("");
     expect(add([["codex", "granola:*", "deny", "private_notes"], ["codex", MEETING, "allow", "private_notes"]], {})).toBe("");
     expect(add([["codex", "granola:*", "allow"]], {})).toBe("");
+  });
+});
+
+describe("a broad WhatsApp Allow under an exact Deny loses no approval (round 14, m1)", () => {
+  const all: Rule = ["codex", "whatsapp:*", "allow"];
+  const add = (rules: Rule[], agent: string, operation = "read") => open(page(rows(rules)))({ kind: "whatsapp-chat", agent, decision: "deny", operation });
+
+  it.each<[string, Rule[], string]>([
+    ["an agent's own exact Deny", [["*", CHAT, "ask"], all, ["codex", "whatsapp:*", "deny", "read"]], "*"],
+    ["a shared exact Deny", [["*", CHAT, "ask"], ["*", "whatsapp:*", "allow"], ["*", "whatsapp:*", "deny", "read"]], "*"],
+    ["the exact Deny of the agent in the form", [["codex", CHAT, "ask"], all, ["codex", "whatsapp:*", "deny", "read"]], "codex"],
+    ["the agent's own Deny over a shared Allow", [["codex", CHAT, "ask"], ["*", "whatsapp:*", "allow"], ["codex", "whatsapp:*", "deny"]], "codex"],
+  ])("%s", (_, rules, agent) => {
+    expect(dropped("whatsapp", rules, [...rules, [agent, CHAT, "deny", "read"]])).toBe(false);
+    expect(add(rules, agent)).toBe("");
+  });
+
+  it("still asks for the other kinds of request, for an exact Allow, and for another agent", () => {
+    const shared: Rule = ["*", CHAT, "ask"];
+    const denied: Rule = ["codex", "whatsapp:*", "deny", "read"];
+    expect(add([shared, all, denied], "*", "search")).toContain("replaces the Ask rule for searching");
+    expect(add([shared, ["codex", "whatsapp:*", "deny"], ["codex", "whatsapp:*", "allow", "read"]], "*")).toContain("replaces the Ask rule for reading");
+    expect(add([shared, all, denied, ["claude-code", "whatsapp:*", "allow"]], "*")).toContain("replaces the Ask rule for reading");
+  });
+});
+
+describe("the add form names the private notes for a folder and for all of Granola (round 14, m2)", () => {
+  const ONE = "take effect for Codex without your approval: 1 operation rule for all of Granola. Without a question: reading private notes.";
+  const notes: Rule = ["codex", "granola:*", "allow", "private_notes"];
+  const leaves = (rules: Rule[]) => { const policy = new GranolaPolicy(store(rows(rules))); return policy.meeting("codex", "read", "m1", ["team"]).kind === "allow" && policy.privateNotesAllowed("codex", "m1", ["team"]); };
+  const add = (rules: Rule[], change: Record<string, string>) => open(page(rows(rules)))({ decision: "allow", operation: "read", ...change });
+  const SCOPES: Array<[kind: string, resource: string]> = [["granola-meeting", MEETING], ["granola-folder", FOLDER], ["granola-all", "granola:*"]];
+
+  it.each(SCOPES)("%s: asks when the new rule lets the notes leave", (kind, resource) => {
+    for (const agent of ["codex", "*"]) {
+      expect([leaves([notes]), leaves([notes, [agent, resource, "allow", "read"]])]).toEqual([false, true]);
+      expect(add([notes], { kind, agent })).toBe(`This can let 1 Allow rule ${ONE}`);
+      expect(leaves([notes, [agent, resource, "allow"]])).toBe(true);
+      expect(add([notes], { kind, agent, operation: "*" })).toContain(`1 Allow rule`);
+      expect(add([notes], { kind, agent, operation: "*" })).toContain("Without a question: reading private notes.");
+    }
+    // A rule for the notes of one meeting counts too.
+    expect(add([["codex", MEETING, "allow", "private_notes"]], { kind })).toContain("1 Granola meeting rule. Without a question: reading private notes.");
+  });
+
+  it.each(SCOPES)("%s: stays quiet when the notes stay closed", (kind) => {
+    for (const change of [{ decision: "ask" }, { decision: "deny" }, { operation: "search" }, { operation: "transcript" }, { agent: "claude-code" }] as Array<Record<string, string>>) expect(add([notes], { kind, ...change }), JSON.stringify(change)).toBe("");
+    expect(add([["codex", "granola:*", "deny", "private_notes"], ["codex", MEETING, "allow", "private_notes"]], { kind })).toBe("");
+  });
+
+  it.each(["granola-folder", "granola-all"])("%s: names the notes one time next to the rules that it uncovers", (kind) => {
+    const resource = kind === "granola-all" ? "granola:*" : FOLDER;
+    const text = add([["*", resource, "deny", "read"], ["codex", MEETING, "allow", "read"], notes], { kind });
+    expect(text).toContain("1 Granola meeting rule. Without a question: reading.");
+    expect(text.split("reading private notes")).toHaveLength(2);
+  });
+
+  it("names the notes next to a folder rule that uncovers only a search", () => {
+    const text = add([["*", FOLDER, "deny", "search"], ["codex", MEETING, "allow", "search"], notes], { kind: "granola-folder", operation: "*" });
+    expect(text).toContain("Without a question: searching.");
+    expect(text).toContain("Without a question: reading private notes.");
   });
 });
 

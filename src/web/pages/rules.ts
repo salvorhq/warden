@@ -216,6 +216,8 @@ class RuleIndex {
           this.count(this.allowed, `${id} ${who}`, r, id, ops);
           if (EMAIL_DOMAIN_URI.test(r.resource)) this.count(this.byDomain, `${r.resource} ${who}`, r, id, ops);
           if (isWide(r)) for (const op of ops) {
+            // The rule of the same agent for this exact kind of request decides, so this Allow opens nothing here.
+            if (r.operation !== op && this.find(r.agent, r.resource, "owner", op)) continue;
             this.wideAllows.add(`${id} ${who} ${op}`);
             if (who && who !== "*") this.wideAgents.set(`${id} ${op}`, (this.wideAgents.get(`${id} ${op}`) ?? new Set<string>()).add(who));
           }
@@ -520,6 +522,9 @@ class RuleIndex {
     const asks = (who: string) => this.queryAsks.get(`${id} ${who} ${op}`) ?? 0;
     if (id === "whatsapp") {
       if (asks("*") + (agent === "*" ? 0 : asks(agent)) > 1) return undefined;
+      // The agent's own rule on all of WhatsApp decides before an Allow rule for any agent.
+      const own = agent === "*" ? undefined : this.find(agent, ALL_CHATS, "owner", op) ?? this.find(agent, ALL_CHATS, "owner");
+      if (own && own.decision !== "allow" && !(decision === "allow" && WIDE_KINDS.has(kind))) return undefined;
       // Without an Allow rule for any agent, only the agents with their own Allow rule can lose the approval.
       const anyone = (decision === "allow" && WIDE_KINDS.has(kind)) || this.wideAllows.has(`${id} * ${op}`);
       if (agent === "*" && !anyone && ![...this.wideAgents.get(`${id} ${op}`) ?? []].some((who) => asks("*") + asks(who) <= 1)) return undefined;
@@ -987,7 +992,8 @@ const INSIDE: Partial<Record<TargetKind, readonly TargetKind[]>> = {
  * apply. A file rule of one agent for one kind of request hides the rule for any agent on that file for the other kinds, and
  * then the rule of the folder decides them. A new Allow default gets the same warning as in the table of the default rules.
  * In Gmail, Granola and WhatsApp a new rule can hide a Deny, and then the narrower Allow rules can apply.
- * A new Allow rule for reading one Granola meeting also lets its private notes leave, when another rule allows them.
+ * A new Allow rule for reading in Granola, on a meeting, a folder or all of it, also lets the private notes leave, when
+ * another rule allows them.
  */
 function addWarnings(index: RuleIndex, agents: string[], ids: readonly ConnectorId[], names?: ChatNames): AddWarnings {
   const found: AddWarnings = {};
@@ -1010,17 +1016,22 @@ function addWarnings(index: RuleIndex, agents: string[], ids: readonly Connector
   for (const [kind, inside] of Object.entries(INSIDE) as Array<[TargetKind, readonly TargetKind[]]>) {
     const readers = readersOfKind(kind).filter((id) => ids.includes(id));
     const nouns = new Set(inside.map((k) => RULE_NOUN[k]));
-    const warnings = each((agent) => (["*", ...OP_ORDER.filter((op) => !WRITE_OPS.has(op as NotionOp))] as const).map((op) => {
-      const texts = readers.flatMap((id) => {
-        const ops = index.uncovers(id, kind, agent, op);
-        if (!ops.length) return [];
-        const allows = index.allows(id, agent, { ops, noun: (name, source) => nouns.has(name) || (source === "grant" && id !== "granola") });
-        const notes = id === "granola" && allows?.ops.includes("read") ? index.notes(agent, ALL_GRANOLA) : null;
-        return [mayAllow(allows, id, agent, names), mayAllow(notes, id, agent, names)];
-      });
-      return [op, texts.filter(Boolean).join(" ")];
-    }));
-    if (Object.keys(warnings).length) (found[kind] ??= []).push({ on: ["ask", "allow"], agents: warnings });
+    // In Granola, an Allow for reading also opens the private notes of the meetings that it lets pass itself.
+    const decisions: Decision[][] = readers.includes("granola") ? [["ask"], ["allow"]] : [["ask", "allow"]];
+    for (const on of decisions) {
+      const warnings = each((agent) => (["*", ...OP_ORDER.filter((op) => !WRITE_OPS.has(op as NotionOp))] as const).map((op) => {
+        const texts = readers.flatMap((id) => {
+          const ops = index.uncovers(id, kind, agent, op);
+          const allows = ops.length ? index.allows(id, agent, { ops, noun: (name, source) => nouns.has(name) || (source === "grant" && id !== "granola") }) : null;
+          const uncovered = allows?.ops.includes("read") ?? false;
+          const reads = !on.includes("ask") && (op === "*" || op === "read");
+          const notes = id === "granola" && (uncovered || reads) ? index.notes(agent, ALL_GRANOLA) : null;
+          return [mayAllow(allows, id, agent, names), mayAllow(notes, id, agent, names, !uncovered && index.readsGranola(agent))];
+        });
+        return [op, texts.filter(Boolean).join(" ")];
+      }));
+      if (Object.keys(warnings).length) (found[kind] ??= []).push({ on, agents: warnings });
+    }
   }
   if (ids.includes("granola")) {
     const warnings = each((agent) => {

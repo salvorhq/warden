@@ -1,5 +1,6 @@
 import { NO_EXACT_RULE, type OwnerSummary } from "../../application/connector.js";
 import { EVENT_URI } from "../../calendar/uri.js";
+import { fullLine } from "../../text.js";
 import { checkRuleInput, RuleInputError } from "../rule-changes.js";
 import { glyph, html, type Raw } from "../html-core.js";
 import { SERVICE_NAME, serviceOfRequest } from "../services.js";
@@ -42,6 +43,17 @@ const moreLines = (request: OwnerSummary): Raw | "" => {
   const rest = headline(request)[1];
   return rest ? html`<p class="lines">${rest}</p>` : "";
 };
+
+/** No card or row lists more items than this. The text says how many are missing, and the details page has them all. */
+const SHOWN_ITEMS = 5;
+/** No description is longer than this. fullLine says how much is missing. */
+const ITEM_CHARS = 2000;
+/** The target and the effect of each item that waits. The question of a Notion change names neither, so this comes before the answers. */
+function pendingItems(request: OwnerSummary): Raw | "" {
+  const pending = request.items.filter((item) => item.state === "pending");
+  const more = pending.length - SHOWN_ITEMS;
+  return pending.length ? html`${pending.slice(0, SHOWN_ITEMS).map((item) => html`<p class="lines">${fullLine(item.description || item.resource, ITEM_CHARS)}</p>`)}${more > 0 ? html`<p class="lines">And ${plural(more, "more item", "more items")}. Open Details to see all of them.</p>` : ""}` : "";
+}
 
 export type ApprovalSort = "newest" | "oldest";
 /** Keep the chosen order after an answer. The newest first is the default, so it needs no field. */
@@ -92,7 +104,7 @@ export function heroCard(request: OwnerSummary, csrf: string, now: number, optio
 ${waves}
 <div class="hero-top">${options.select ? pickBox(request) : ""}${flow(request.agent, serviceOfRequest(request), options.nameOf)}<span class="hero-time">${when(request.created_at, now)}</span></div>
 <h2>${requestTitle(request, options.nameOf)}</h2>
-${moreLines(request)}
+${moreLines(request)}${pendingItems(request)}
 ${request.purpose ? html`<p class="purpose">${request.purpose}</p>` : ""}
 ${items > 1 ? html`<p class="purpose">This approval covers ${items} items.</p>` : ""}
 ${request.unreadable ? html`<p class="purpose">This Warden cannot read the request. You can only deny it.</p>` : ""}
@@ -111,7 +123,7 @@ function requestRow(r: OwnerSummary, now: number, csrf: string, sort: ApprovalSo
   const note = [r.unreadable ? "You can only deny this request." : waits(r) > 1 ? plural(waits(r), "item", "items") : "", r.purpose].filter(Boolean).join(" · ");
   return html`<tr data-request>
 <td>${pickBox(r)}</td>
-<td><div class="request">${serviceIcon(service)}<div><span class="request-title">${SERVICE_NAME[service]} · ${subject(r, sort, nameOf)}</span>${moreLines(r)}${note ? html`<p>${note}</p>` : ""}</div></div></td>
+<td><div class="request">${serviceIcon(service)}<div><span class="request-title">${SERVICE_NAME[service]} · ${subject(r, sort, nameOf)}</span>${moreLines(r)}${pendingItems(r)}${note ? html`<p>${note}</p>` : ""}</div></div></td>
 <td>${who(r.agent, nameOf)}</td><td>${when(r.created_at, now)}</td><td><div class="row-actions">${detailsLink(r, sort)}${answers(r, csrf, sort)}</div></td>
 </tr>`;
 }

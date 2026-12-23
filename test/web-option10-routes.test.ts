@@ -11,7 +11,7 @@ import { LocalConfigProvider } from "../src/ports/config.js";
 import { localAdmin } from "../src/runtime/local-admin.js";
 import { WebOriginPolicy } from "../src/transports/origin.js";
 import { DiskAssetManifest } from "../src/web/assets.js";
-import { contextFor, itemStates, openWorld, PURPOSE } from "./golden/worlds.js";
+import { contextFor, itemStates, NOW, openWorld, PURPOSE } from "./golden/worlds.js";
 import { ORPHAN, Q4, ROADMAP, WIKI } from "./helpers/fake-notion.js";
 import { FakeApprover, makeApp } from "./helpers.js";
 
@@ -696,6 +696,61 @@ it("omits a Notion rule when the displayed page alone cannot cover the request",
     expect(page).toContain("Allow once");
     expect(page).not.toContain("Always allow");
   }
+});
+
+describe("the Dashboard and Approvals describe each item before the answers (round 14, M1)", () => {
+  const REPLACE = { tool: "notion_update_page", id: ROADMAP, command: "replace_content", properties: null, new_str: "New text.", selection: null } as const;
+  const CHANGES = [
+    ["an update", REPLACE, "Replace all the text of the page “Roadmap”, in the page “Team wiki” with 9 characters of text"],
+    ["a move", { tool: "notion_move_page", id: Q4, to: { kind: "page", id: WIKI } }, "Move the page “Q4 plan”, now in the page “Roadmap”, to a new place: in the page “Team wiki” (at the top level)"],
+    ["a deletion", { tool: "notion_delete_page", id: Q4 }, "Delete the page “Q4 plan”, in the page “Roadmap”"],
+  ] as const;
+  /** The part of a card or a row in front of its answer form. */
+  const before = (page: string, id: string) => {
+    const end = page.indexOf(`action="/approvals/${id}"`);
+    expect(end).toBeGreaterThan(-1);
+    return page.slice(page.lastIndexOf("data-request", end), end);
+  };
+  const request = (app: App, items: Array<{ uri: string; description: string }>) => {
+    if (!app.agents.get("codex")) app.agents.add("codex", { approvalMode: "owner" });
+    return app.pending.create({ agent: "codex", approvalMode: "owner", question: "Which flowers?", purpose: "Send flowers", taskId: null, items: items.map((item) => ({ ...item, reason: "ask" })) }, 24).id;
+  };
+
+  it.each(CHANGES)("%s in Notion: the large card and the table row", async (_, call, text) => {
+    const world = await openWorld("notion");
+    const ctx = contextFor(world, new FakeApprover("none"), "owner");
+    const id = (await world.app.notion.run(ctx, { purpose: PURPOSE }, call)).pending!.request_id;
+    const t = open(world.app);
+    const shown = `<p class="lines">${text}</p>`;
+    for (const path of ["/", "/approvals"]) expect(before(await (await t.get(path)).text(), id), path).toContain(shown);
+    // One of the two orders puts the request in the table.
+    // The clock of this app stands still, so the second request gets a later time of its own.
+    Object.assign(world.app.pending, { now: () => new Date(NOW.getTime() + 60_000) });
+    request(world.app, [{ uri: "vault://pref/flowers", description: "Flowers" }]);
+    const pages = await Promise.all(["newest", "oldest"].map(async (sort) => (await t.get(`/approvals?sort=${sort}`)).text()));
+    expect(pages.filter((page) => page.slice(page.indexOf("<tbody>")).includes(`action="/approvals/${id}"`))).toHaveLength(1);
+    for (const page of pages) expect(before(page, id)).toContain(shown);
+  });
+
+  it("escapes a description and cuts a very long one with a note", async () => {
+    const t = open();
+    const id = request(t.app, [{ uri: "vault://pref/a", description: "<script>alert(1)</script>" }, { uri: "vault://pref/b", description: "x".repeat(2100) }]);
+    for (const path of ["/", "/approvals"]) {
+      const page = await (await t.get(path)).text();
+      expect(before(page, id)).toContain('<p class="lines">&#60;script&#62;alert(1)&#60;/script&#62;</p>');
+      expect(page).not.toContain("<script>alert(1)");
+      expect(before(page, id)).toContain(`${"x".repeat(2000)} [100 more characters not shown]</p>`);
+    }
+  });
+
+  it("shows five items, then how many are missing, and no item that has an answer", async () => {
+    const t = open();
+    const id = request(t.app, Array.from({ length: 8 }, (_, n) => ({ uri: `vault://pref/item${n}`, description: `Item ${n}.` })));
+    const lines = async () => [...before(await (await t.get("/")).text(), id).matchAll(/<p class="lines">([^<]*)<\/p>/g)].map((m) => m[1]);
+    expect(await lines()).toEqual(["Item 0.", "Item 1.", "Item 2.", "Item 3.", "Item 4.", "And 3 more items. Open Details to see all of them."]);
+    t.app.pending.answer(id, { "vault://pref/item0": "deny", "vault://pref/item1": "deny" });
+    expect(await lines()).toEqual(["Item 2.", "Item 3.", "Item 4.", "Item 5.", "Item 6.", "And 1 more item. Open Details to see all of them."]);
+  });
 });
 
 it("shows the Drive folder name in Integrations, the delete prompt and the suggestions", async () => {

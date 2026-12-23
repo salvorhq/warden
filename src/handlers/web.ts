@@ -17,7 +17,7 @@ import { RuleConflictError } from "../rules.js";
 import type { AnyTenantContext } from "../tenant-context.js";
 import type { OriginPolicy } from "../transports/origin.js";
 import { isToolChangeMode, isToolChangeTarget } from "../upstream/trust.js";
-import { waitLookup } from "../web/activity.js";
+import { entryAgents, waitLookup } from "../web/activity.js";
 import { chatNameCache, lookupChatNames } from "../web/chat-names.js";
 import { layout, type Page } from "../web/html-core.js";
 import { hostedAction, type HostedWebOptions } from "../web/hosted.js";
@@ -27,7 +27,7 @@ import { approvalPage, approvalsPage, type ApprovalSort } from "../web/pages/app
 import { AUDIT_KINDS, auditEntryPage, auditPage, auditUrl, matchesKind, type AuditFilter, type AuditKind, type AuditView } from "../web/pages/audit.js";
 import { attentionItems, connectionsPage, connectors, isConnectorId, type ConnectionsView } from "../web/pages/connections-core.js";
 import { loginPage } from "../web/pages/login.js";
-import { driveAccess, editRulePage, rulesPage } from "../web/pages/rules.js";
+import { driveAccess, editRulePage, rulesPage, type VaultDefaultOf } from "../web/pages/rules.js";
 import { settingsPage } from "../web/pages/settings.js";
 import { listWithin, TARGET_WAIT_MS, targetCache } from "../web/pickers.js";
 import { AGENT_PATTERN, RuleInputError } from "../web/rule-changes.js";
@@ -366,6 +366,12 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
 
   const agentIds = async (): Promise<string[]> => (await admin.agents.list()).map((a) => a.id);
 
+  /** The default that decides about a vault item without a rule, as SqlitePolicy reads it. */
+  const vaultDefault: VaultDefaultOf = (uri) => {
+    const sensitivity = app.vault.getMeta(uri)?.sensitivity;
+    return sensitivity && { sensitivity, decision: app.vaultDefaults[sensitivity] };
+  };
+
   function ruleInput(form: URLSearchParams) {
     return { agent: form.get("agent") ?? "", decision: form.get("decision") ?? "", operation: form.get("operation") ?? "*", note: form.get("note") ?? "" };
   }
@@ -440,7 +446,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
   /** The Rules page as an answer: the list, with a message. `nav: null` marks no page in the menu (the common 404 page). */
   const rulesList = async (c: OwnerContext, status: number, flash: Page["flash"], form: { values?: Parameters<typeof rulesPage>[4]; names?: ChatNames; drive?: Parameters<typeof rulesPage>[6]; connector?: Parameters<typeof rulesPage>[7]; query?: URLSearchParams; nav?: null } = {}) =>
     c.show(status, status === 404 ? "Not found" : "Rules", form.nav === null ? undefined : "rules",
-      rulesPage(await admin.rules.list(), await agentIds(), c.csrf, now(), form.values, form.names, form.drive, form.connector, form.query, hosted), flash);
+      rulesPage(await admin.rules.list(), await agentIds(), c.csrf, now(), form.values, form.names, form.drive, form.connector, form.query, hosted, vaultDefault), flash);
   const ruleRefusal = (error: unknown): error is Error => error instanceof TargetError || error instanceof RuleInputError || error instanceof RuleConflictError;
   const approvalsList = async (c: OwnerContext, status: number, flash: Page["flash"], title = status === 200 ? "Approvals" : "Not found", sort: ApprovalSort = "newest") => {
     const waiting = await admin.approvals.list();
@@ -572,7 +578,10 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     const head = (await admin.audit.head()).seq;
     const history = seq > head - AUDIT_SCAN ? await admin.audit.tail(AUDIT_SCAN)
       : await admin.audit.page({ afterSeq: seq - 1, beforeSeq: seq + AUDIT_SCAN, limit: AUDIT_SCAN });
-    return c.show(200, "Activity", "audit", auditEntryPage(seq, found.entry, now(), await chatNames(), waitFor(history), await agentIds()));
+    // A removed agent can have the same name as the agent of this entry. The log near the entry still has its ID.
+    const near = [...history, ...await admin.audit.page({ beforeSeq: seq, limit: AUDIT_SCAN })];
+    const known = new Set([...await agentIds(), ...near.flatMap((row) => entryAgents(row.entry))]);
+    return c.show(200, "Activity", "audit", auditEntryPage(seq, found.entry, now(), await chatNames(), waitFor(history), [...known]));
   });
   // the requests that wait for the owner. The answer goes through the lifecycle: the first answer wins.
   // A GET makes no decision. The read applies an expiry that is due and writes its audit entry, as the local command does.
@@ -815,7 +824,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     const rule = await ruleOf(c, id!);
     if (!rule) return;
     if (rule.source !== "owner") return redirect(c.res, "/rules");
-    return c.show(200, `Edit rule ${id}`, "rules", editRulePage(rule, await agentIds(), c.csrf, undefined, await chatNames(), await admin.rules.list()));
+    return c.show(200, `Edit rule ${id}`, "rules", editRulePage(rule, await agentIds(), c.csrf, undefined, await chatNames(), await admin.rules.list(), vaultDefault));
   });
   add("rules.update", "POST", "/rules/:id", "owner", async (c, [id]) => {
     const rule = await ruleOf(c, id!);
@@ -827,7 +836,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     } catch (error) {
       if (!(error instanceof RuleInputError || error instanceof RuleConflictError)) throw error;
       await c.current();
-      return c.show(400, `Edit rule ${id}`, "rules", editRulePage(rule, await agentIds(), c.csrf, input, await chatNames(), await admin.rules.list()), { kind: "error", text: error.message });
+      return c.show(400, `Edit rule ${id}`, "rules", editRulePage(rule, await agentIds(), c.csrf, input, await chatNames(), await admin.rules.list(), vaultDefault), { kind: "error", text: error.message });
     }
     return redirect(c.res, "/rules?ok=updated");
   });

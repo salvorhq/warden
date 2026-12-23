@@ -2,7 +2,7 @@ import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { App } from "../src/app.js";
+import { buildApp, type App } from "../src/app.js";
 import type { AuditEntry } from "../src/audit.js";
 import { createWebFetchHandler } from "../src/handlers/web.js";
 import { LOCAL_TENANT, type OwnerAuth } from "../src/ports/auth.js";
@@ -11,7 +11,7 @@ import { localAdmin } from "../src/runtime/local-admin.js";
 import { WebOriginPolicy } from "../src/transports/origin.js";
 import { DiskAssetManifest } from "../src/web/assets.js";
 import type { HostedWebOptions } from "../src/web/hosted.js";
-import { makeApp } from "./helpers.js";
+import { makeApp, StubResolver, tempDb, testConfig } from "./helpers.js";
 
 const HOST = "owner.warden.example";
 const CSRF = "c".repeat(43);
@@ -246,6 +246,28 @@ describe("two agents with the same name show their agent ID on each page (round 
     expect(await (await t.post("/agents/rotate", { agent: "work-bot", harness: "custom" })).text()).toContain("Token of Work Bot (work-bot)");
   });
 
+  it("the entry page keeps the agent IDs of removed agents apart", async () => {
+    const app = makeApp();
+    for (const agent of ["work-bot", "work_bot", "codex"]) app.audit.append(entry({ agent }));
+    expect(app.agents.list()).toHaveLength(0);
+    const t = open(app);
+    // Each entry finds the other agent in the entries before it or after it.
+    for (const [n, id] of ["work-bot", "work_bot"].entries()) {
+      const page = await t.text(`/audit/${n + 1}`);
+      expect(page).toContain(`<dt>Who</dt><dd>Work Bot (${id})</dd>`);
+      expect(page).not.toMatch(BARE);
+    }
+    expect(await t.text("/audit/3")).toContain("<dt>Who</dt><dd>Codex</dd>");
+  });
+
+  it("the entry page of an old entry finds the other removed agent on both sides", async () => {
+    const app = makeApp();
+    for (const agent of ["work_bot", "work-bot", "work_bot"]) app.audit.append(entry({ agent }));
+    app.db.transaction(() => { for (let n = 0; n < 5001; n++) app.audit.append(entry()); })();
+    const t = open(app);
+    for (const [n, id] of ["work_bot", "work-bot", "work_bot"].entries()) expect(await t.text(`/audit/${n + 1}`)).toContain(`<dt>Who</dt><dd>Work Bot (${id})</dd>`);
+  });
+
   it("a name that one agent has stays short", async () => {
     const app = makeApp();
     ask(app, "Which flowers?", "work-bot");
@@ -470,4 +492,29 @@ it("the web sources have no long dash", () => {
   const root = join(import.meta.dirname, "..");
   const files = [...readdirSync(join(root, "src/web"), { recursive: true, encoding: "utf8" }).filter((f) => f.endsWith(".ts")).map((f) => join("src/web", f)), "src/handlers/web.ts", "web/assets/app.css", "web/assets/app.js"];
   expect(files.filter((f) => /[\u2013\u2014]/.test(readFileSync(join(root, f), "utf8")))).toEqual([]);
+});
+
+describe("the configured default of a vault item (round 13, M1)", () => {
+  const WINES = "vault://preferences/wines";
+  const save = (t: ReturnType<typeof open>, agent: string, decision: string, resource = WINES) => t.admin.rules.create(resource, { agent, decision, operation: "*", note: "" });
+
+  it.each([["ask", "codex", "Codex"], ["deny", "codex", "Codex"], ["ask", "*", "any agent without its own rule"], ["deny", "*", "any agent without its own rule"]])("a %s rule for %s on a low sensitivity item", async (decision, agent, who) => {
+    const app = makeApp();
+    app.agents.add("codex");
+    const t = open(app);
+    const { id } = await save(t, agent, decision);
+    const text = `This can let the default for low sensitivity details take effect for ${who} without your approval: Allow.`;
+    const page = await t.text("/rules");
+    expect(page).toContain(`If you remove this rule: ${text}</span>`);
+    expect(/data-confirm="(Delete this rule[^"]*)"/.exec(page)![1]).toContain(text);
+    expect(await t.text(`/rules/${id}/edit`)).toContain(`If you change the agent: ${text}</p>`);
+  });
+
+  it("follows the settings of the owner", async () => {
+    const t = open(buildApp(testConfig("defaults: { low: ask, medium: allow, high: ask }"), tempDb(), new StubResolver({})));
+    await save(t, "codex", "deny");
+    expect(await t.text("/rules")).not.toContain("If you remove this rule");
+    await save(t, "codex", "deny", "vault://person/phone");
+    expect(await t.text("/rules")).toContain("the default for medium sensitivity details take effect for Codex without your approval: Allow.");
+  });
 });

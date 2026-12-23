@@ -10,6 +10,8 @@ const ruleQuestion = (form, decision) => {
   if (agent === rule.agent && operation === rule.operation && decision === rule.decision) return "";
   // A vault item has one decision for each agent, so only another agent can let another rule decide.
   if (rule.agentOnly && agent === rule.agent) return "";
+  // A rule for any agent also decides for the old agent, so the default of the item does not apply.
+  if (rule.defaultOnly && agent === "*") return "";
   // A Deny for any kind of request, for the same agent, closes its own target. But without an Ask rule, a query can lose its approval.
   if (decision === "deny" && operation === "*" && agent === rule.agent) return rule.denied ? `Change this rule? ${rule.denied}` : "";
   // A Deny for a new agent opens nothing on its own target. But it can replace the Ask rule of that agent, and then a query can lose its approval.

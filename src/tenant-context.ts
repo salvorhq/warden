@@ -80,6 +80,8 @@ export interface TenantContext<D extends SqlDatabase = SqlDatabase, G extends Go
   executions: WriteExecutionStore;
   /** the configured approval TTL. The web pages use it for an audit entry whose pending request is not on file. */
   approvalTtlHours: number;
+  /** the configured decision for each sensitivity of a vault item, when no rule decides (SqlitePolicy). The Rules page warns with it. */
+  vaultDefaults: Readonly<Config["defaults"]>;
   warden: Warden;
   /** The shared request lifecycle. Each connector registers in it. */
   lifecycle: Lifecycle;
@@ -471,7 +473,7 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
   const owner = new OwnerQueue(lifecycle);
   const feedback = new FeedbackStore(db, audit, now);
   return {
-    db, vault, agents, rules, policy, audit, pending, executions, approvalTtlHours: config.approval_ttl_hours, warden, lifecycle, owner, feedback, labels, messageSource, messagePolicy,
+    db, vault, agents, rules, policy, audit, pending, executions, approvalTtlHours: config.approval_ttl_hours, vaultDefaults: config.defaults, warden, lifecycle, owner, feedback, labels, messageSource, messagePolicy,
     messages, whatsappMessages, emailMessages, emailAccounts, emailSource, emailPolicy, emailCheckDependencies, emailEnsureReady, attachments,
     granola, granolaPolicy, granolaVault, granolaFolders: () => granolaSource.folders(), granolaEnabled: () => toolSet.available("granola"), granolaStatus, whatsappSetUp, toolSet, enabledSources,
     notion, notionPolicy, notionVault, notionStatus,

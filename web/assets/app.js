@@ -13,10 +13,19 @@ const ruleQuestion = (form, decision) => {
   const found = agents.filter((who) => Object.hasOwn(rule.warnings, who)).map((who) => rule.warnings[who]);
   return found.length ? `Change this rule? ${found.join(" ")}` : "";
 };
+// A new rule can let other Allow rules take effect. The server gives the text for each target type, agent and kind of request.
+const addWarning = (form) => {
+  const text = form.getAttribute("data-add-warnings");
+  if (!text) return "";
+  const value = (name) => form.elements.namedItem(name).value;
+  const own = (from, key) => (from && Object.hasOwn(from, key) ? from[key] : undefined);
+  const found = own(JSON.parse(text), value("kind"));
+  return (found?.on.includes(value("decision")) && own(own(found.agents, value("agent")), value("operation"))) || "";
+};
 document.addEventListener("submit", (e) => {
   const decision = e.target.elements.namedItem("decision")?.value;
   const msg = e.target.getAttribute("data-confirm") || ((decision === "allow" || decision === "ask") && e.target.getAttribute("data-confirm-" + decision))
-    || ruleQuestion(e.target, decision);
+    || ruleQuestion(e.target, decision) || (addWarning(e.target) && `Save this rule? ${addWarning(e.target)}`);
   if (msg && !window.confirm(msg)) e.preventDefault();
 });
 // a button with aria-expanded opens and closes the panel that aria-controls names. A button gets Enter and Space from the browser.
@@ -38,7 +47,7 @@ for (const form of document.querySelectorAll(".default-cell")) {
   const field = form.elements.namedItem("decision");
   const sync = () => {
     form.classList.toggle("changed", !field.selectedOptions[0]?.defaultSelected);
-    // the color follows the choice at once. "Folders only" has no value and keeps the closed color.
+    // the color follows the choice at once. "Folders only" and "No default" have no value and keep the closed color.
     field.className = "decision " + (field.value || "deny");
   };
   form.addEventListener("change", sync);
@@ -89,6 +98,16 @@ if (kind) {
   };
   kind.addEventListener("change", sync);
   sync();
+  // the warning of the add form follows each field.
+  const warning = document.getElementById("add-warning");
+  if (warning) {
+    const update = () => {
+      warning.textContent = addWarning(kind.form);
+      warning.hidden = !warning.textContent;
+    };
+    kind.form.addEventListener("change", update);
+    update();
+  }
 }
 
 // the rule sentence verb follows the decision, the operation and the target type.

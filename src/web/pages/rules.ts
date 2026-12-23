@@ -71,11 +71,11 @@ const DENY_WINS: ReadonlySet<ConnectorId> = new Set(["google-calendar", "google-
 const ANY_KIND: Record<ConnectorId, readonly Op[]> = { gmail: ["search", "read", "digest"], "google-calendar": ["search", "read"], "google-drive": ["search", "read"], notion: ["search", "read"],
   granola: ["search", "read", "transcript"], whatsapp: ["search", "read", "digest"] };
 /** A target with nothing inside it. A rule on one of them never applies to another one. */
-const LEAF: ReadonlySet<string> = new Set(["Drive file rule", "email address rule", "WhatsApp chat rule", "Granola meeting rule"]);
+const LEAF: ReadonlySet<string> = new Set(["Drive file rule", "Google calendar rule", "Google calendar event rule", "email address rule", "WhatsApp chat rule", "Granola meeting rule"]);
 const RULE_NOUN: Partial<Record<TargetKind, string>> = { "email-address": "email address rule", "email-domain": "email domain rule", "email-account": "email account rule", "whatsapp-chat": "WhatsApp chat rule",
   "granola-folder": "Granola folder rule", "granola-meeting": "Granola meeting rule", "notion-page": "Notion page rule", "notion-database": "Notion database rule", "gcal-calendar": "Google calendar rule",
   "gdrive-folder": "Drive folder rule", "gdrive-file": "Drive file rule" };
-const nounOf = (r: RuleRow, id: ConnectorId): string => RULE_NOUN[kindOf(r.resource)] ?? `${r.operation === "*" ? "general" : "operation"} rule for all of ${CONNECTOR_NAME[id]}`;
+const nounOf = (r: RuleRow, id: ConnectorId): string => EVENT_URI.test(r.resource) ? "Google calendar event rule" : RULE_NOUN[kindOf(r.resource)] ?? `${r.operation === "*" ? "general" : "operation"} rule for all of ${CONNECTOR_NAME[id]}`;
 
 /**
  * The kinds of request that an Allow rule can let pass without a question. An Allow for a change counts only on an exact
@@ -90,8 +90,17 @@ function passes(r: RuleRow, id: ConnectorId): readonly Op[] {
 /** Rules of one kind that open the same kinds of request. */
 interface Tally { noun: string; ops: readonly Op[]; count: number; agents: Map<string, number>; named: string[] }
 interface AllowRules { count: number; nouns: Map<string, number>; ops: Op[]; agents: string[]; named: string[] }
-/** `drop`: a rule that goes away. `only`: one kind of request. `noun`: one kind of rule. */
-interface AllowQuery { drop?: RuleRow | undefined; only?: Op | undefined; noun?: string | undefined }
+/**
+ * `drop`: a rule that goes away or changes. `removed`: nothing replaces it, so an Allow rule that it does not hide, or that
+ * needs its access, is not in the answer. `beside`: a rule that stays and decides before the rules for any agent on its
+ * target. `ops`: these kinds of request only. `noun`: these kinds of rule only.
+ */
+interface AllowQuery { drop?: RuleRow | undefined; removed?: boolean; beside?: RuleRow; ops?: readonly Op[] | undefined; noun?: ((noun: string) => boolean) | undefined }
+const isFileRule = (noun: string): boolean => noun === RULE_NOUN["gdrive-file"];
+/** A Drive rule that gives access. A file rule never does (DrivePolicy). */
+const givesAccess = (r: RuleRow): boolean => r.decision !== "deny" && (r.resource === ALL_DRIVE || FOLDER_URI.test(r.resource));
+/** An Ask rule hides this Allow rule on the same target. The agent's own rule, and a rule for the exact kind of request, come first. */
+const hides = (ask: RuleRow, r: RuleRow): boolean => (r.agent === ask.agent && r.source === ask.source ? r.operation === "*" : ask.agent !== "*");
 /** No text names more agents or targets than this, so its length does not grow with the number of rules. */
 const NAMED = 3;
 
@@ -109,6 +118,11 @@ class RuleIndex {
   /** The agents with an Ask rule on a Drive folder, and how many each has. */
   private readonly askFolders = new Map<string, number>();
   private askFolderCount = 0;
+  /** How many rules give access to Drive, by agent. The agent "" has the rules of every agent. */
+  private readonly grants = new Map<string, number>();
+  private readonly reachable = new Map<Tally, Pick<Tally, "count" | "agents">>();
+  /** A Drive file has a rule for any agent that is not a Deny. */
+  sharedFileRule = false;
   /** The effect of each removal (afterRemoval). Both rule lists of the page show it. */
   readonly removals = new Map<RuleRow, Removal>();
   /** Each agent with a Drive rule. */
@@ -129,6 +143,8 @@ class RuleIndex {
     this.agents = [...agents];
     for (const [key, rows] of this.rows) this.marks.set(key, mark(rows));
     for (const [r, id] of used) {
+      if (r.agent === "*" && r.decision !== "deny" && FILE_URI.test(r.resource)) this.sharedFileRule = true;
+      if (givesAccess(r)) for (const who of [r.agent, ""]) this.grants.set(who, (this.grants.get(who) ?? 0) + 1);
       if (r.decision === "allow") {
         this.count(`${id} ${r.agent}`, r, this.open(r, id));
         this.count(`${id} `, r, this.open(r, id, true));
@@ -172,6 +188,30 @@ class RuleIndex {
     return through(ops, walls);
   }
 
+  /** Without `drop`, a rule still gives this agent access to Drive ("": any agent has access). */
+  private keepsAccess(agent: string, drop: RuleRow): boolean {
+    const left = (who: string) => (this.grants.get(who) ?? 0) - (givesAccess(drop) && (who === "" || who === drop.agent) ? 1 : 0) > 0;
+    return left(agent) || left("*");
+  }
+  /**
+   * The agents whose Drive file rules can still apply without `drop`, a rule for any agent: a file rule needs access from a
+   * folder rule or from a rule on all of Drive. Without a rule for any agent the answer does not depend on `drop`, so it is computed once.
+   */
+  private reached(t: Tally, drop: RuleRow): Pick<Tally, "count" | "agents"> {
+    if (this.keepsAccess("*", drop)) return t;
+    let found = this.reachable.get(t);
+    if (!found) {
+      const agents = new Map([...t.agents].filter(([who]) => this.keepsAccess(who === "*" ? "" : who, drop)));
+      this.reachable.set(t, found = { count: [...agents.values()].reduce((sum, n) => sum + n, 0), agents });
+    }
+    return found;
+  }
+
+  /** A rule on all of Drive names one kind of request, for this agent or for any agent. */
+  hasDriveOperationRule(agent: string): boolean {
+    return [...new Set([agent, "*"])].some((who) => this.rowsOf(who, ALL_DRIVE).some((r) => r.operation !== "*"));
+  }
+
   /** The agents that a rule for any agent also affects, and that can get another result than "any agent": the ones with a Drive rule here or on all of Drive. */
   nearAgents(resource: string): { agents: string[]; more: boolean } {
     const own = new Set((this.byResource.get(resource) ?? []).map((r) => r.agent));
@@ -191,12 +231,17 @@ class RuleIndex {
    * page does not know which folder or page is inside which, so a rule in the answer can apply, but does not always apply.
    * null: no Allow rule can apply.
    */
-  allows(id: ConnectorId, agent: string, { drop, only, noun }: AllowQuery = {}): AllowRules | null {
+  allows(id: ConnectorId, agent: string, { drop, removed = false, beside, ops: wanted, noun }: AllowQuery = {}): AllowRules | null {
     const anyone = agent === "*";
     const walls = DENY_WINS.has(id) ? [this.denied("*", ALL_OF[id], drop), ...(anyone ? [] : [this.denied(agent, ALL_OF[id], drop)])] : [];
     const leaf = drop && LEAF.has(nounOf(drop, id)) ? nounOf(drop, id) : undefined;
-    // The counts do not know `drop`, so the rules on its target leave the counts and get an answer of their own.
-    const local = drop ? this.rowsFor(agent, drop.resource).filter((r) => r.decision === "allow") : [];
+    const needsAccess = id === "google-drive" && removed && drop?.decision !== "deny" ? drop : undefined;
+    // Without access, no file rule of this agent applies.
+    const noFiles = needsAccess !== undefined && !this.keepsAccess(anyone ? "" : agent, needsAccess);
+    // The counts do not know `drop` or `beside`, so the rules on that target leave the counts and get an answer of their own.
+    const on = drop ?? beside;
+    const counts = (r: RuleRow) => r.id !== drop?.id && !(beside && !anyone && r.agent === "*") && !(removed && drop?.decision === "ask" && !hides(drop, r));
+    const local = on ? this.rowsFor(agent, on.resource).filter((r) => r.decision === "allow") : [];
     const gone = new Map<string, Map<string, number>>();
     for (const r of local) {
       const key = `${nounOf(r, id)} ${this.open(r, id, anyone).join(",")}`;
@@ -205,8 +250,8 @@ class RuleIndex {
     }
     const found: AllowRules = { count: 0, nouns: new Map(), ops: [], agents: [], named: [] };
     const add = (t: { noun: string; ops: readonly Op[] }, count: number, agents: Iterable<string>, named: string[]) => {
-      const ops = through(t.ops, walls).filter((op) => !only || op === only);
-      if (!ops.length || count <= 0 || (noun && t.noun !== noun)) return;
+      const ops = through(t.ops, walls).filter((op) => !wanted || wanted.includes(op));
+      if (!ops.length || count <= 0 || (noun && !noun(t.noun)) || (noFiles && isFileRule(t.noun))) return;
       found.count += count;
       found.nouns.set(t.noun, (found.nouns.get(t.noun) ?? 0) + count);
       found.ops = OP_ORDER.filter((op) => found.ops.includes(op) || ops.includes(op));
@@ -216,9 +261,14 @@ class RuleIndex {
       }
       for (const uri of named) if (!found.named.includes(uri)) found.named.push(uri);
     };
-    for (const r of local) if (r.id !== drop!.id) add({ noun: nounOf(r, id), ops: this.open(r, id, anyone, drop) }, 1, [r.agent], this.names?.has(r.resource) ? [r.resource] : []);
+    for (const r of local) if (counts(r)) add({ noun: nounOf(r, id), ops: this.open(r, id, anyone, drop) }, 1, [r.agent], this.names?.has(r.resource) ? [r.resource] : []);
     for (const where of anyone ? [""] : [agent, "*"]) for (const [key, t] of this.allowed.get(`${id} ${where}`) ?? []) {
       if (t.noun === leaf) continue;
+      if (needsAccess && anyone && isFileRule(t.noun)) {
+        const { count, agents } = this.reached(t, needsAccess);
+        add(t, count, agents.has("*") ? ["*"] : agents.keys(), t.named);
+        continue;
+      }
       const less = gone.get(key);
       const left = (who: string) => (t.agents.get(who) ?? 0) - (less?.get(who) ?? 0);
       const minus = [...(less ?? [])].reduce((sum, [who, n]) => sum + (t.agents.has(who) ? n : 0), 0);
@@ -274,14 +324,20 @@ const push = (map: Map<string, RuleRow[]>, key: string, r: RuleRow): void => {
 const through = (ops: readonly Op[], walls: Array<Set<RuleOperation>>): readonly Op[] => ops.filter((op) => !walls.some((wall) => wall.has("*") || wall.has(op)));
 const indexOf = (rules: RuleRow[] | RuleIndex): RuleIndex => (rules instanceof RuleIndex ? rules : new RuleIndex(rules));
 
-/** The warning about the Allow rules that can apply after a change. "": no Allow rule can apply. */
-function mayAllow(found: AllowRules | null, id: ConnectorId, agent: string, names?: ChatNames): string {
+/** "1 Drive file rule and 2 Drive folder rules" */
+const nounsOf = (found: AllowRules): string => inWords([...found.nouns].map(([noun, n]) => `${n} ${n === 1 ? noun : noun.replace("rule", "rules")}`));
+
+/**
+ * The warning about the Allow rules that can apply after a change. "": no Allow rule can apply.
+ * `already`: some of them can apply before the change too, so the text does not say that the change is the cause.
+ */
+function mayAllow(found: AllowRules | null, id: ConnectorId, agent: string, names?: ChatNames, already = false): string {
   if (!found) return "";
   const who = agent !== "*" ? agentName(agent) : found.agents.includes("*") ? "any agent" : found.agents.length > NAMED ? "several agents" : inWords(found.agents.map(agentName));
-  const nouns = inWords([...found.nouns].map(([noun, n]) => `${n} ${n === 1 ? noun : noun.replace("rule", "rules")}`));
   const named = found.named.slice(0, NAMED).map((uri) => targetPhrase(uri, names));
   const ops = id === "google-drive" ? driveWords(found.ops as DriveOperationName[]) : inWords(found.ops.map((op) => OP_WORD[op]));
-  return `This can let ${found.count === 1 ? "1 Allow rule" : `${found.count} Allow rules`} take effect for ${who} without your approval: ${nouns}${named.length ? `, such as ${inWords(named)}` : ""}. Without a question: ${ops}.`;
+  const rules = found.count === 1 ? "1 Allow rule" : `${found.count} Allow rules`;
+  return `${already ? `${rules} can` : `This can let ${rules}`} take effect for ${who} without your approval: ${nounsOf(found)}${named.length ? `, such as ${inWords(named)}` : ""}. Without a question: ${ops}.`;
 }
 
 /** The same for all of Drive, or for one folder. */
@@ -311,16 +367,20 @@ export function fullDriveAccess(rules: RuleRow[] | RuleIndex, agents: string[]):
 /**
  * What the other rules change for the kinds of request that this rule names. `now`: the color of the row.
  * A change to a file asks under a plain allow too (DrivePolicy), so only a question about searching or reading counts.
+ * `except`: the Allow rules that can pass without the approval that an Ask rule promises, or "".
  */
-function driveEffect(rules: RuleIndex, r: RuleRow, folder?: string): { now: Decision; note: string } {
+function driveEffect(rules: RuleIndex, r: RuleRow, folder?: string): { now: Decision; note: string; except: string } {
   const by = driveByOperation(rules, r.agent, folder);
   const ops = DRIVE_OPS.filter((op) => r.operation === "*" || r.operation === op);
-  if (r.decision === "deny" || !ops.length) return { now: r.decision, note: "" };
+  if (r.decision === "deny" || !ops.length) return { now: r.decision, note: "", except: "" };
   const closed = ops.filter((op) => by.get(op) === "deny" || by.get(op) === null);
-  if (closed.length === ops.length) return { now: "deny", note: " Another rule blocks this now." };
+  if (closed.length === ops.length) return { now: "deny", note: " Another rule blocks this now.", except: "" };
   const asks = r.decision === "allow" ? ops.filter((op) => DRIVE_READS.includes(op) && by.get(op) === "ask") : [];
   const opens = r.decision === "ask" ? ops.filter((op) => by.get(op) === "allow") : [];
+  // The nearest folder with a rule decides, so a rule on all of Drive does not count in a folder with an Ask rule.
+  const passing = r.decision === "ask" ? rules.allows("google-drive", r.agent, { beside: r, ops: ops.filter((op) => !closed.includes(op)), noun: folder ? (noun) => !noun.includes(" for all of ") : undefined }) : null;
   return {
+    except: passing ? `, except where a custom Allow rule applies: ${nounsOf(passing)}` : "",
     now: closed.length || asks.length ? "ask" : r.decision,
     note: `${closed.length ? ` Another rule blocks ${driveWords(closed)} now.` : ""}${asks.length ? ` Another rule makes Warden ask you about ${driveWords(asks)}.` : ""}${opens.length ? ` Another rule allows ${driveWords(opens)} without a question.` : ""}`,
   };
@@ -336,8 +396,8 @@ const DRIVE_ACCESS = { all: ["full Drive access", "a part of Drive access"], fol
  * What changes after the owner removes a rule, for each control that deletes one. An agent's own rule hides the rule for
  * any agent, one kind of request hides "any kind", and a deny hides every other rule. So a removal can give more access.
  * `off`: nothing stays open in this place of Drive for the agent of the rule. `text`: what stays, or what can grow, or "".
- * A Drive rule gets the access of its own place, and a warning about the other Allow rules that can apply then. For
- * another integration, only a Deny or an Ask on all of it gets the warning.
+ * A Drive rule gets the access of its own place, and a warning about the other Allow rules that can apply then. In Calendar
+ * and Notion, each Deny or Ask gets the warning. For another integration, only a Deny or an Ask on all of it gets it.
  */
 function afterRemoval(rules: RuleIndex, r: RuleRow, names?: ChatNames): Removal {
   let found = rules.removals.get(r);
@@ -348,9 +408,10 @@ function removalOf(rules: RuleIndex, r: RuleRow, names?: ChatNames): Removal {
   const id = connectorOf(r.resource);
   if (!id || r.source !== "owner") return { off: false, text: "" };
   // Only a Drive rule for one kind of request that is not a Deny also closes the other kinds (DrivePolicy).
-  const only = r.operation === "*" || (id === "google-drive" && r.decision !== "deny") ? undefined : r.operation;
-  const warning = mayAllow(rules.allows(id, r.agent, { drop: r, only }), id, r.agent, names);
-  if (id !== "google-drive") return { off: false, text: r.resource === ALL_OF[id] && r.decision !== "allow" ? warning : "" };
+  // An Ask for any kind of request never applies to a change in Notion (NotionPolicy), so its removal opens no change.
+  const ops = id === "notion" && r.decision === "ask" && r.operation === "*" ? ANY_KIND.notion : r.operation === "*" || (id === "google-drive" && r.decision !== "deny") ? undefined : [r.operation];
+  const warning = mayAllow(rules.allows(id, r.agent, { drop: r, removed: true, ops }), id, r.agent, names);
+  if (id !== "google-drive") return { off: false, text: r.decision !== "allow" && (r.resource === ALL_OF[id] || DENY_WINS.has(id)) ? warning : "" };
   const folder = FOLDER_URI.exec(r.resource)?.[1];
   const file = FILE_URI.exec(r.resource)?.[1];
   const place: DrivePlace = { levels: folder ? [[folder]] : [], ...(file ? { file } : {}) };
@@ -420,38 +481,42 @@ export function driveAccess(rules: RuleRow[], agents: string[], csrf: string, na
   const owner = rules.filter((r) => r.source === "owner");
   const folders = owner.filter((r) => FOLDER_URI.test(r.resource));
   const full = owner.filter((r) => r.resource === ALL_DRIVE);
-  const access = FULL_DRIVE[fullDriveAccess(drive, agents) ?? "off"];
+  const level = fullDriveAccess(drive, agents) ?? "off";
+  const access = FULL_DRIVE[level];
+  // A file rule can still let a request pass without the approval.
+  const excepted = !folders.length && level === "ask" && full.some((r) => driveEffect(drive, r).except);
+  const noFolder = excepted ? access.noFolder.replace(/\.$/, ", except where a custom Allow rule applies.") : access.noFolder;
   const known = [...names].filter(([resource, v]) => FOLDER_URI.test(resource) && v.kind === "folder").map(([, v]) => v.name);
   const driveAgent = (r: RuleRow) => (r.agent === "*" ? "Any agent" : agentName(r.agent));
   // A rule with one kind of request keeps its own sentence. Another deny rule can block what this rule opens.
-  const sentence = (r: RuleRow, note: string, words: Record<Decision, string>) => html`${r.operation === "*" ? words[r.decision] : ruleSentence(r, names)}.${note}`;
+  const sentence = (r: RuleRow, { note, except }: { note: string; except: string }, words: Record<Decision, string>) => html`${r.operation === "*" ? words[r.decision] : ruleSentence(r, names)}${except}.${note}`;
   const ruleItemOf = (r: RuleRow, text: Raw, now: Decision, action: Raw) => html`<li class="rule">
 <span class="dot ${now}" aria-hidden="true"></span>
 <div class="rule-text"><p class="sentence-line">${text}</p></div>
 <div class="actions">${action}</div></li>`;
   const withRemoval = (text: Raw, after: string) => (after ? html`${text}<br>${removalNote(after)}` : text);
   const folderItem = (r: RuleRow) => {
-    const { now, note } = driveEffect(drive, r, r.resource);
+    const effect = driveEffect(drive, r, r.resource);
     const what = targetPhrase(r.resource, names);
     const after = afterRemoval(drive, r, names).text;
-    return ruleItemOf(r, withRemoval(sentence(r, note, {
+    return ruleItemOf(r, withRemoval(sentence(r, effect, {
       allow: `${driveAgent(r)} can use ${what}, and the folders inside it`,
       ask: `${driveAgent(r)} can use ${what}, and the folders inside it, only when you approve the request`,
       deny: `${driveAgent(r)} can never use ${what}, or the folders inside it`,
-    }), after), now, deleteForm(r, csrf, names, after));
+    }), after), effect.now, deleteForm(r, csrf, names, after));
   };
   const fullItem = (r: RuleRow) => {
-    const { now, note } = driveEffect(drive, r);
+    const effect = driveEffect(drive, r);
     const agent = driveAgent(r).toLowerCase();
     const switchable = r.decision !== "deny" && r.operation === "*";
     const after = afterRemoval(drive, r, names);
     const question = `${after.off ? `Turn off full Drive access for ${driveAgent(r)}?` : "Remove this rule?"}${after.text ? ` ${after.text}` : ""}`;
-    const text = sentence(r, note, {
+    const text = sentence(r, effect, {
       allow: `Full Drive access is on for ${agent}`,
       ask: `Full Drive access needs your approval each time for ${agent}`,
       deny: `All of Google Drive is blocked for ${agent}`,
     });
-    return ruleItemOf(r, withRemoval(text, after.text), now, switchable ? html`<form method="post" action="/rules/${r.id}/delete" class="inline" data-confirm="${question}">${csrfField(csrf)}<button>${after.off ? "Turn off" : "Remove rule"}</button></form>` : deleteForm(r, csrf, names, after.text));
+    return ruleItemOf(r, withRemoval(text, after.text), effect.now, switchable ? html`<form method="post" action="/rules/${r.id}/delete" class="inline" data-confirm="${question}">${csrfField(csrf)}<button>${after.off ? "Turn off" : "Remove rule"}</button></form>` : deleteForm(r, csrf, names, after.text));
   };
   return html`<h2 class="section">Google Drive access</h2>
 <p class="lead">${folders.length || full.length ? "An agent can use only what your rules open." : "Agents have no access to your Google Drive until you allow a folder here."} An allowed folder includes every folder inside it.
@@ -465,7 +530,7 @@ ${agentSelect(state.agent, agents)}
 </div>
 <div class="form-actions"><button>Allow this folder</button></div>
 </form>
-${folders.length ? html`<ul class="rules">${folders.map(folderItem)}</ul>` : html`<p class="muted empty">${access.noFolder}</p>`}
+${folders.length ? html`<ul class="rules">${folders.map(folderItem)}</ul>` : html`<p class="muted empty">${noFolder}</p>`}
 <section class="card" id="drive-full">
 <h3>Full Drive access <span class="tag ${access.tone}">${access.tag}</span></h3>
 <p class="hint">This is an option. It is off by default. When it is on, the agent can reach every file and folder in your Google Drive, including shared drives and files that others shared with you.
@@ -539,13 +604,16 @@ function defaultCell(id: ConnectorId, agent: string, defaults: Map<string, RuleR
   const inherited = any && (!own || now !== own.decision);
   const name = agent === "*" ? "Any agent" : agentName(agent);
   // Without a rule, Drive is closed except for the allowed folders. A saved Deny would close those folders too.
-  const closed = now === null ? html`<option value="" selected disabled>Folders only</option>` : "";
+  // A rule for one kind of request on all of Drive opens or blocks more than folders, but it is not a default.
+  const closed = now === null ? html`<option value="" selected disabled>${index.hasDriveOperationRule(agent) ? "No default" : "Folders only"}</option>` : "";
   // A Deny default can hide a custom Allow rule. The cell and the question say what a new default can open.
   // Without a rule, Drive hides only the file rules: a file rule needs access from another rule.
-  const opens = now === "deny" || now === null ? mayAllow(index.allows(id, agent, { drop: own, noun: now === null ? RULE_NOUN["gdrive-file"] : undefined }), id, agent, names) : "";
-  return html`<td><form method="post" action="${own ? `/rules/${own.id}` : "/rules"}" class="default-cell" data-confirm-allow="Let ${name.replace(/^Any/, "any")} use all of ${CONNECTOR_NAME[id]} without a question to you?${opens ? ` ${opens}` : ""}"${opens ? html` data-confirm-ask="Change this default to Ask me? ${opens}"` : ""}>${csrfField(csrf)}
+  const opens = now === "deny" || now === null ? mayAllow(index.allows(id, agent, { drop: own, noun: now === null ? isFileRule : undefined }), id, agent, names) : "";
+  // An Ask default can hide an Allow rule for any agent. An Allow default does not, so its question names the custom Allow rules too.
+  const allowed = now === "ask" ? mayAllow(index.allows(id, agent, { drop: own }), id, agent, names, true) : "";
+  return html`<td><form method="post" action="${own ? `/rules/${own.id}` : "/rules"}" class="default-cell" data-confirm-allow="Let ${name.replace(/^Any/, "any")} use all of ${CONNECTOR_NAME[id]} without a question to you?${opens || allowed ? ` ${opens || allowed}` : ""}"${opens ? html` data-confirm-ask="Change this default to Ask me? ${opens}"` : ""}>${csrfField(csrf)}
 ${own ? "" : html`<input type="hidden" name="kind" value="${ALL_KIND[id]}">`}<input type="hidden" name="agent" value="${agent}"><input type="hidden" name="operation" value="*"><input type="hidden" name="note" value="${own?.note ?? ""}">
-<select name="decision" class="decision ${now ?? "deny"}" aria-label="${CONNECTOR_NAME[id]} for ${name}" required>${closed}${(["ask", "allow", "deny"] as const).map((d) => html`<option value="${d}"${selected(d === now)}>${DECISION_LABEL[d]}</option>`)}</select><button class="cell-save">Save</button></form>${inherited ? html`<p class="inherited">From any agent</p>` : ""}${opens ? html`<p class="inherited">If you choose Ask me or Allow: ${opens}</p>` : ""}</td>`;
+<select name="decision" class="decision ${now ?? "deny"}" aria-label="${CONNECTOR_NAME[id]} for ${name}" required>${closed}${(["ask", "allow", "deny"] as const).map((d) => html`<option value="${d}"${selected(d === now)}>${DECISION_LABEL[d]}</option>`)}</select><button class="cell-save">Save</button></form>${inherited ? html`<p class="inherited">From any agent</p>` : ""}${opens ? html`<p class="inherited">If you choose Ask me or Allow: ${opens}</p>` : ""}${allowed ? html`<p class="inherited">If you choose Allow: ${allowed}</p>` : ""}</td>`;
 }
 
 function defaultRules(rules: RuleRow[], agents: string[], csrf: string, ids: readonly ConnectorId[], index: RuleIndex, names?: ChatNames): Raw {
@@ -573,11 +641,41 @@ function ruleItem(r: RuleRow, csrf: string, now: number, names: ChatNames | unde
 /** The target types by integration, for the form. app.js shows only the group of the chosen integration. */
 const SERVICE_OF_KIND = (kind: string): ServiceId => CONNECTOR_OF_KIND.find(([prefix]) => kind.startsWith(prefix))?.[1] ?? (kind === "label" ? "label" : "vault");
 
-function addRuleForm(f: RuleFormValues & { kind: string; target: string }, agents: string[], csrf: string, ids: readonly ConnectorId[]): Raw {
+/** The warnings of the add form: by target type, then by agent, then by kind of request. `on`: the decisions that need the warning. */
+type AddWarnings = Record<string, { on: Decision[]; agents: Record<string, Record<string, string>> }>;
+
+/**
+ * The Allow rules that a new rule can let take effect. A Drive rule that is not a Deny gives access, and then a file rule can
+ * apply. A file rule of one agent for one kind of request hides the rule for any agent on that file for the other kinds, and
+ * then the rule of the folder decides them. A new Allow default gets the same warning as in the table of the default rules.
+ */
+function addWarnings(index: RuleIndex, agents: string[], ids: readonly ConnectorId[], names?: ChatNames): AddWarnings {
+  const found: AddWarnings = {};
+  const each = (textsOf: (agent: string) => Array<[string, string]>) => Object.fromEntries(agents.flatMap((agent) => {
+    const texts = textsOf(agent).filter(([, text]) => text);
+    return texts.length ? [[agent, Object.fromEntries(texts)]] : [];
+  }));
+  if (ids.includes("google-drive") && index.sharedFileRule) {
+    const warnings = each((agent) => (agent === "*" ? [] : DRIVE_OPS.map((op) => [op, mayAllow(index.allows("google-drive", agent, { noun: (noun) => !isFileRule(noun), ops: DRIVE_OPS.filter((other) => other !== op) }), "google-drive", agent, names)])));
+    if (Object.keys(warnings).length) found["gdrive-file"] = { on: ["ask", "allow"], agents: warnings };
+  }
+  for (const id of ids) {
+    const warnings = id === "google-drive"
+      ? each((agent) => (["*", ...DRIVE_READS] as const).map((op) => [op, mayAllow(index.allows(id, agent, { noun: isFileRule, ops: op === "*" ? undefined : [op] }), id, agent, names)]))
+      : each((agent) => [["*", mayAllow(index.allows(id, agent), id, agent, names, true)]]);
+    if (!Object.keys(warnings).length) continue;
+    if (id === "google-drive") found["gdrive-folder"] = found["gdrive-all"] = { on: ["ask", "allow"], agents: warnings };
+    else found[ALL_KIND[id]] = { on: ["allow"], agents: warnings };
+  }
+  return found;
+}
+
+function addRuleForm(f: RuleFormValues & { kind: string; target: string }, agents: string[], csrf: string, ids: readonly ConnectorId[], index: RuleIndex, names?: ChatNames): Raw {
+  const warnings = addWarnings(index, [...new Set(["*", ...agents, f.agent || "*"])], ids, names);
   const service = SERVICE_OF_KIND(f.kind);
   const services: ServiceId[] = [...ids, "vault", "label"];
   const kinds = Object.entries(TARGET_FORM).filter(([k]) => services.includes(SERVICE_OF_KIND(k)));
-  return html`<form method="post" action="/rules" class="builder">${csrfField(csrf)}
+  return html`<form method="post" action="/rules" class="builder"${Object.keys(warnings).length ? html` data-add-warnings="${JSON.stringify(warnings)}"` : ""}>${csrfField(csrf)}
 <div class="rule-preview" aria-live="polite">
 <span class="who" id="agent-preview"></span><span class="flow-arrow">${glyph("arrow")}</span>
 <span class="who" id="service-preview"></span><span class="pill allow" id="decision-preview"></span></div>
@@ -591,6 +689,7 @@ function addRuleForm(f: RuleFormValues & { kind: string; target: string }, agent
 <label id="target-field">Scope <input name="target" value="${f.target}" placeholder="${TARGET_FORM[f.kind as keyof typeof TARGET_FORM]?.placeholder ?? ""}" autocomplete="off"></label>
 </div>
 <label><span>Note <span class="optional">(optional)</span></span><input name="note" value="${f.note}" maxlength="200" placeholder="A reminder for yourself, such as Bank"></label>
+${Object.keys(warnings).length ? html`<p class="hint" id="add-warning" role="status">A new Ask or Allow rule can let your other Allow rules take effect without your approval.</p>` : ""}
 <div class="actions"><button type="button" data-dismiss>Cancel</button><button class="gold">Save rule</button></div>
 </form>`;
 }
@@ -619,7 +718,7 @@ ${grants.length ? html`<section class="panel" aria-labelledby="grants-title"><di
 <dialog id="add-rule" aria-labelledby="modal-title"${form ? raw(" data-retry") : ""}>
 ${dialogHeading("rule")}
 ${query?.get("open") === "add" && query.has("resource") ? html`<p class="rule-hint">Check the agent, target and operation. This rule also applies to future requests.</p>` : ""}
-${addRuleForm(f, agents, csrf, ids)}</dialog>
+${addRuleForm(f, agents, csrf, ids, index, names)}</dialog>
 ${!connector || connector === "google-drive" ? driveAccess(rules, agents, csrf, names, drive, index) : ""}`;
 }
 

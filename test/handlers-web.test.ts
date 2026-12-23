@@ -120,7 +120,7 @@ const LOGIN_HTML = [
   "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">",
   "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">",
   "<meta name=\"referrer\" content=\"same-origin\">",
-  "<meta name=\"theme-color\" content=\"#0e0f12\">",
+  "<meta name=\"theme-color\" content=\"#07080a\">",
   "<title>Log in \u00b7 Warden</title>",
   "<link rel=\"icon\" href=\"/static/favicon.svg?v=<hash>\" type=\"image/svg+xml\">",
   "<link rel=\"preload\" href=\"/static/manrope-latin.woff2?v=<hash>\" as=\"font\" type=\"font/woff2\" crossorigin>",
@@ -604,7 +604,7 @@ describe("old renderer calls keep working (review m6)", () => {
     expect(rows[0]!.icon).toBeInstanceOf(Raw);
     expect(rows[0]!.icon.html).toBe(`<span class="tile"><img src="${icon}" width="20" height="20" alt=""></span>`);
     expect(rows.map((row) => row.id)).toEqual(pages.connectors(view, NOW).map((row) => row.id));
-    const overview = overviewPage({ connectors: [{ id: "gmail", state: "ok" }], attention: { google: [], other: 0 }, audit: [], approvals: [], clientPending: 0, rules: 0, agents: 0 }, NOW);
+    const overview = overviewPage({ connectors: [{ id: "gmail", state: "off" }], attention: [], audit: [], approvals: [], clientPending: 0, agents: 0, csrf: "x".repeat(43) }, NOW);
     expect(overview.html).toContain(`src="${new DiskAssetManifest().url("v3-gmail.svg")}"`);
   });
 });

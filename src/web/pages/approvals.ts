@@ -2,8 +2,9 @@ import { NO_EXACT_RULE, type OwnerSummary } from "../../application/connector.js
 import { EVENT_URI } from "../../calendar/uri.js";
 import { checkRuleInput, RuleInputError } from "../rule-changes.js";
 import { glyph, html, type Raw } from "../html-core.js";
+import { SERVICE_NAME, serviceOfRequest } from "../services.js";
 import { agentName, fullTime, when } from "../words.js";
-import { csrfField, facts, plural, status, who } from "./shared.js";
+import { csrfField, facts, flow, plural, selected, serviceIcon, status, who } from "./shared.js";
 
 /* ---------- Approvals ---------- */
 
@@ -31,52 +32,107 @@ function allowRule(request: OwnerSummary, resource: string): string | null {
   return `/rules?${params}`;
 }
 
-function answers(request: OwnerSummary, csrf: string): Raw {
+/** The first line of the question, and its other lines: the exact facts of a write. Both are always shown. */
+const headline = (request: Pick<OwnerSummary, "question">): [first: string, rest: string] => {
+  const text = (request.question ?? "").trim();
+  const end = text.indexOf("\n");
+  return end < 0 ? [text, ""] : [text.slice(0, end).trim(), text.slice(end + 1).trim()];
+};
+const moreLines = (request: OwnerSummary): Raw | "" => {
+  const rest = headline(request)[1];
+  return rest ? html`<p class="lines">${rest}</p>` : "";
+};
+
+/** The question in plain words, or the name of the call when the request has no question. */
+export const requestTitle = (request: Pick<OwnerSummary, "question" | "operation" | "agent">): string =>
+  headline(request)[0] || (request.operation ? request.operation.op.replaceAll("_", " ").replace(/^./, (c) => c.toUpperCase()) : `Access request from ${agentName(request.agent)}`);
+
+/**
+ * The real answer forms: one POST with the CSRF token of the session. "Always allow" is never an answer. It opens the
+ * rule form with the agent, the target and the operation filled in. It shows only when a rule can cover the request.
+ */
+function answers(request: OwnerSummary, csrf: string, allow = "Allow"): Raw {
   const pending = request.items.filter((item) => item.state === "pending");
   const links = pending.flatMap((item) => {
     const href = allowRule(request, item.resource);
-    return href ? [html`<a href="${href}">Create allow rule${pending.length > 1 ? ` for ${item.description || item.resource}` : ""}</a>`] : [];
+    return href ? [html`<a href="${href}">Always allow${pending.length > 1 ? ` ${item.description || item.resource}` : ""}</a>`] : [];
   });
-  const once = html`<button class="gold" data-choice="once" name="decision" value="allow_once">${glyph("check")}Allow once</button>`;
-  return html`<form method="post" action="/approvals/${request.id}" class="actions">
+  const once = (label: string) => html`<button class="gold" data-choice="once" name="decision" value="allow_once">${glyph("check")}${label}</button>`;
+  return html`<form method="post" action="/approvals/${request.id}" class="actions answers">
 ${csrfField(csrf)}
-<button class="danger" name="decision" value="deny">Deny</button>
-${request.unreadable ? "" : !links.length ? once : html`<div class="split">
-${once}
+${request.unreadable ? "" : !links.length ? once("Allow once") : html`<div class="split">
+${once(allow)}
 <button type="button" class="gold" data-options aria-controls="options-${request.id}" aria-expanded="false" aria-label="More allow options">${glyph("down")}</button>
 <div class="choices" id="options-${request.id}" hidden>
 <button name="decision" value="allow_once">${glyph("check")}Allow once</button>
 ${links}
-</div></div>`}</form>`;
+</div></div>`}
+<button class="danger" data-choice="deny" name="decision" value="deny">Deny</button></form>`;
+}
+
+const pickBox = (r: OwnerSummary) =>
+  html`<input type="checkbox" name="request" form="selection" value="${r.id}" aria-label="Select ${r.id}"${r.unreadable ? html` data-deny-only` : ""}>`;
+const detailsLink = (r: OwnerSummary) => html`<a class="details-link" href="/approvals/${r.id}">Details ${glyph("right")}</a>`;
+
+/** Decoration only: gold lines that cross. Static SVG paths, so the CSP needs no change. */
+const waves = html`<svg class="contours" aria-hidden="true" viewBox="0 0 660 320" preserveAspectRatio="none">
+${Array.from({ length: 34 }, (_, n) => html`<path d="M0 ${200 + n * 3.4} C130 ${268 + n * 1.6} 210 ${36 + n * 7} 330 ${96 + n * 3.6} S500 ${268 - n * 5.6} 580 ${120 + n * 1.2} S640 ${150 - n * 3} 662 ${60 + n * 3.4}"/>`)}
+</svg>`;
+
+/** The first request that waits, large. The Dashboard and the Approvals page show the same card. */
+export function heroCard(request: OwnerSummary, csrf: string, now: number, options: { total?: number; select?: boolean } = {}): Raw {
+  return html`<section class="panel feature" data-request aria-label="Pending approval">
+${waves}
+<div class="hero-top">${options.select ? pickBox(request) : ""}${flow(request.agent, serviceOfRequest(request))}<span class="hero-time">${when(request.created_at, now)}</span></div>
+<h2>${requestTitle(request)}</h2>
+${moreLines(request)}
+${request.purpose ? html`<p class="purpose">${request.purpose}</p>` : ""}
+${request.unreadable ? html`<p class="purpose">This Warden cannot read the request. You can only deny it.</p>` : ""}
+<div class="hero-foot">${answers(request, csrf)}${detailsLink(request)}
+${options.total ? html`<a class="view-all" href="/approvals">View all ${plural(options.total, "approval", "approvals")} ${glyph("arrow")}</a>` : ""}</div>
+</section>`;
 }
 
 const withdraw = (id: string, csrf: string) => html`<form method="post" action="/approvals/${id}/withdraw" class="inline">
 ${csrfField(csrf)}<button class="danger">Withdraw approval</button></form>`;
 
-const subject = (request: OwnerSummary) => html`<a class="subject" href="/approvals/${request.id}">${request.question || request.operation?.op || "Access request"}</a>`;
+const subject = (request: OwnerSummary) => html`<a class="subject" href="/approvals/${request.id}">${requestTitle(request)}</a>`;
 
-export function approvalsPage(requests: OwnerSummary[], now: number, undelivered: OwnerSummary[], csrf: string, maxBulk: number): Raw {
-  return html`<div class="heading between"><h1>Approvals</h1></div>
-<section class="panel queue">
-${requests.length ? html`<table class="data"><thead><tr>
+export type ApprovalSort = "newest" | "oldest";
+
+function requestRow(r: OwnerSummary, now: number, csrf: string): Raw {
+  const service = serviceOfRequest(r);
+  const note = [r.unreadable ? "You can only deny this request." : waits(r) > 1 ? plural(waits(r), "item", "items") : "", r.purpose].filter(Boolean).join(" · ");
+  return html`<tr data-request>
+<td>${pickBox(r)}</td>
+<td><div class="request">${serviceIcon(service)}<div><span class="request-title">${SERVICE_NAME[service]} · ${subject(r)}</span>${moreLines(r)}${note ? html`<p>${note}</p>` : ""}</div></div></td>
+<td>${who(r.agent)}</td><td>${when(r.created_at, now)}</td><td><div class="row-actions">${detailsLink(r)}${answers(r, csrf)}</div></td>
+</tr>`;
+}
+
+/** The first request is the large card. The table has the others, and its header selects all of them, also the card. */
+export function approvalsPage(requests: OwnerSummary[], now: number, undelivered: OwnerSummary[], csrf: string, maxBulk: number, sort: ApprovalSort = "newest"): Raw {
+  const time = (r: OwnerSummary) => Date.parse(r.created_at) || 0;
+  const ordered = [...requests].sort((a, b) => sort === "oldest" ? time(a) - time(b) : time(b) - time(a));
+  const [first, ...rest] = ordered;
+  return html`<div class="heading between"><h1>Approvals</h1>
+<form method="get" action="/approvals" class="inline sort"><select name="sort" aria-label="Sort approvals" data-autosubmit>
+<option value="newest"${selected(sort === "newest")}>Newest first</option><option value="oldest"${selected(sort === "oldest")}>Oldest first</option></select><button class="no-script">Sort</button></form></div>
+${first ? heroCard(first, csrf, now, { select: true }) : html`<section class="panel"><div class="empty">${glyph("verified")}<p>No request waits for you.</p></div></section>`}
+${rest.length ? html`<section class="panel queue"><table class="data"><thead><tr>
 <th><input id="all" type="checkbox" aria-label="Select all approvals"></th>
-<th><label for="all">Pending requests</label></th><th>Agent</th><th>Time</th><th>Actions</th></tr></thead>
-<tbody>${requests.map((r) => html`<tr data-request>
-<td><input type="checkbox" name="request" form="selection" value="${r.id}" aria-label="Select ${r.id}"${r.unreadable ? html` data-deny-only` : ""}></td>
-<td>${subject(r)}<p>${r.unreadable ? "You can only deny this request." : plural(waits(r), "item", "items")}${r.purpose ? ` · ${r.purpose}` : ""}</p></td>
-<td>${who(r.agent)}</td><td>${when(r.created_at, now)}</td><td>${answers(r, csrf)}</td>
-</tr>`)}</tbody></table>
-<form method="post" action="/approvals/bulk" id="selection" data-limit="${maxBulk}" hidden>
+<th><label for="all">Integration and request</label></th><th>Agent</th><th>Time</th><th>Actions</th></tr></thead>
+<tbody>${rest.map((r) => requestRow(r, now, csrf))}</tbody></table></section>` : ""}
+${first ? html`<form method="post" action="/approvals/bulk" id="selection" data-limit="${maxBulk}" hidden>
 ${csrfField(csrf)}<strong id="total" aria-live="polite"></strong>
 <button class="gold" name="decision" value="allow_once">Allow once</button>
 <button class="danger" name="decision" value="deny">Deny</button>
-<button type="button" id="clear" class="plain">Clear</button>
-</form>` : html`<div class="empty">${glyph("verified")}<p>No request waits for you.</p></div>`}
-</section>
+<button type="button" id="clear" class="plain" aria-label="Clear the selection">${glyph("close")}</button>
+</form>` : ""}
 <p class="hint">An answer applies once. Warden checks your rules again before it sends data.</p>
 ${undelivered.length ? html`<section class="card"><h2>Approved, not delivered yet</h2>
 <p class="hint">You can withdraw an approval until delivery starts.</p>
-<ul class="rules">${undelivered.map((r) => html`<li class="between"><div>${subject(r)}<p>${agentName(r.agent)} · ${when(r.created_at, now)}</p></div>${withdraw(r.id, csrf)}</li>`)}</ul></section>` : ""}`;
+<ul class="rules">${undelivered.map((r) => html`<li class="between"><div>${subject(r)}${moreLines(r)}<p>${agentName(r.agent)} · ${when(r.created_at, now)}</p></div>${withdraw(r.id, csrf)}</li>`)}</ul></section>` : ""}`;
 }
 
 /**
@@ -89,7 +145,8 @@ export function approvalPage(request: OwnerSummary, csrf: string, now: number, d
   const canWithdraw = approved(request);
   return html`<p class="back"><a href="/approvals">All approvals</a></p>
 <h1>Approval request</h1>
-<section class="card">
+<section class="card" data-request>
+<div class="detail-flow">${flow(request.agent, serviceOfRequest(request))}</div>
 <p>${status(open ? "ask" : "", open ? `${plural(open, "item waits", "items wait")} for your answer.` : "No item waits for an answer.")}</p>
 ${canWithdraw ? html`<p>${status("allow", `${plural(canWithdraw, "item is", "items are")} approved and not delivered yet.`)}</p>` : ""}
 ${facts([
@@ -109,7 +166,7 @@ ${request.unreadable ? html`<p class="flash error">This Warden cannot read the r
 <h2>What it covers</h2>
 <ul class="rules">${request.items.map((item) => html`<li><span class="rule-text">${item.description || item.resource}${item.count !== null ? ` (${item.count})` : ""}</span>
 <span class="meta">${item.resource} · ${itemState(item.state)}${item.reason ? ` · ${item.reason}` : ""}</span></li>`)}</ul>
-${open ? answers(request, csrf) : ""}
+${open ? answers(request, csrf, "Allow once") : ""}
 ${canWithdraw ? html`<div class="form-actions">${withdraw(request.id, csrf)}</div>
 <p class="hint">A withdrawal denies the request. It works only before the delivery starts.</p>` : ""}
 </section>`;

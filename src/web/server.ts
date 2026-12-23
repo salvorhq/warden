@@ -84,6 +84,8 @@ export interface WebOptions {
   socketPath?: string;
   /** The Host header values that the socket serves. Default: "localhost". */
   socketHosts?: string[];
+  /** The address of the MCP server, for the Agents page. Absent: the page shows a placeholder. */
+  mcpUrl?: string;
 }
 
 /** The most bytes of a refused form that the bridge reads and drops, so that the 413 can reach the client. More closes the connection. */
@@ -204,7 +206,7 @@ export async function startWeb(app: App, opts: WebOptions): Promise<WebServer> {
 
   // One process serves one customer: the local tenant. Every owner session of the local sign-in has it.
   const core = createWebFetchHandler(app, {
-    tenant: LOCAL_TENANT, ownerAuth, admin, assets, originPolicy, httpsHosts, now, cacheNames: true, ...(local ? { signIn: local } : {}),
+    tenant: LOCAL_TENANT, ownerAuth, admin, assets, originPolicy, httpsHosts, now, cacheNames: true, ...(opts.mcpUrl ? { mcpUrl: opts.mcpUrl } : {}), ...(local ? { signIn: local } : {}),
   });
 
   /** The Node bridge: the same status, the same headers (also each Set-Cookie) and the same body as the core gives. */

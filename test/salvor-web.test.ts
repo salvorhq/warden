@@ -3,10 +3,10 @@ import { request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import type { AuditEntry } from "../src/audit.js";
 import type { App } from "../src/app.js";
 import { ensureWebToken } from "../src/web/auth.js";
 import { overviewPage } from "../src/web/overview.js";
+import type { AttentionItem } from "../src/web/pages/connections-core.js";
 import { startWeb } from "../src/web/server.js";
 import { makeApp } from "./helpers.js";
 
@@ -101,7 +101,7 @@ describe("Warden dashboard", () => {
       const navs = page.match(/<nav class="side-nav" aria-label="Main">[\s\S]*?<\/nav>/g)!;
       expect(navs, path).toHaveLength(1);
       for (const nav of navs) {
-        expect([...nav.matchAll(/<a href="([^"]+)"[^>]*><svg[^>]*>.*?<\/svg>([^<]+)<\/a>/g)].map((m) => m.slice(1))).toEqual([
+        expect([...nav.matchAll(/<a href="([^"]+)"[^>]*><svg[^>]*>.*?<\/svg>([^<]+)(?:<span class="badge">.*?<\/span><\/span>)?<\/a>/g)].map((m) => m.slice(1))).toEqual([
           ["/", "Dashboard"], ["/approvals", "Approvals"], ["/rules", "Rules"], ["/agents", "Agents"],
           ["/connections", "Integrations"], ["/audit", "Activity"], ["/settings", "Settings"],
         ]);
@@ -158,24 +158,18 @@ describe("Warden dashboard", () => {
     for (const tagline of ["AI agents get your private data only through requests you approve.", "The memory your AI coding tools wrote or loaded"]) {
       expect(body).not.toContain(tagline);
     }
-    expect(body).toMatch(/<section class="panel feature">[\s\S]*1 request waits for you\.<\/span>[\s\S]*href="\/approvals\/req_[\w-]+">Review request/);
+    // The request that waits, with its real answers. No KPI row and no counts of the last 7 days.
+    expect(body).toMatch(/<section class="panel feature"[^>]*>[\s\S]*action="\/approvals\/req_[\w-]+"[\s\S]*View all 1 approval /);
     expect(body).toContain("Recent activity");
-    expect(body).toContain('<span class="stat-label">Audit activity</span>');
-    // The counts: the audit log of the last 7 days, the rules and the agents.
-    expect(body).toMatch(/<ul class="stats" aria-label="At a glance">/);
-    expect(body).toMatch(/<a href="\/audit"><strong>2<\/strong><span class="stat-label">Requests<\/span><span class="stat-note">Last 7 days<\/span><\/a>/);
-    expect(body).toMatch(/<li class="stat ask"><a href="\/approvals"><strong>1<\/strong><span class="stat-label">Pending approvals<\/span>/);
-    expect(body).toMatch(/<a href="\/audit\?kind=denials"><strong>1<\/strong><span class="stat-label">Blocked<\/span>/);
-    expect(body).toMatch(/<a href="\/rules"><strong>0<\/strong><span class="stat-label">Active rules<\/span>/);
-    expect(body).toMatch(/<a href="\/agents"><strong>1<\/strong><span class="stat-label">Connected agents<\/span>/);
-    // Connections (Warden): a short list with a small mark and a state. No GAIA memory panel or count.
-    expect(body).toContain('Integrations</h2><a href="/connections">Manage</a>');
+    for (const old of ['class="stats"', "stat-label", "Last 7 days", "Audit activity", "0 Blocked"]) expect(body, old).not.toContain(old);
+    expect(body).toContain('id="attention-title"');
+    expect(body).toContain('id="getting-started"');
     expect(body).not.toContain("GAIA");
     expect(body).not.toContain("sources-title");
     expect(body).not.toContain("/memory");
     expect(body).not.toContain("Memory item");
     for (const name of ["Gmail", "Google Calendar", "Google Drive", "Notion", "Granola", "WhatsApp"]) {
-      expect(body).toMatch(new RegExp(`<span class="status-name"><img src="/static/[a-z0-9-]+\\.svg\\?v=[^"]+" width="16" height="16" alt=""><span class="status-copy">${name}</span></span><span class="status`));
+      expect(body).toMatch(new RegExp(`<a class="button" href="/connections#[a-z-]+"><span class="tile"[^>]*><img src="/static/[a-z0-9-]+\\.svg\\?v=[^"]+"[^>]*></span>${name}</a>`));
     }
     expect(body).not.toContain("Private data access");
     expect(body).not.toContain("Universal memory");
@@ -237,75 +231,43 @@ describe("Warden dashboard", () => {
     }
     expect((await send("GET", "/static/favicon-salvor.svg")).status).not.toBe(200);
   });
-  it("counts broken accounts, not connections, in the attention lines", () => {
-    const view = (attention: { google: string[]; other: number }) => overviewPage({
+  it("lists broken accounts, not connections, in Needs attention", () => {
+    const google = (account: string) => ({ id: "gmail" as const, anchor: "google-problems", name: "Google", account, text: "Google signed this account out.", reauth: true });
+    const view = (attention: AttentionItem[]) => overviewPage({
       connectors: [
         ...(["gmail", "google-calendar", "google-drive"] as const).map((id) => ({ id, state: "error" as const })),
         ...(["notion", "granola", "whatsapp"] as const).map((id) => ({ id, state: "off" as const })),
       ],
-      attention, audit: [], approvals: [], clientPending: 0, rules: 0, agents: 0,
+      attention, audit: [], approvals: [], clientPending: 0, agents: 0, csrf: "c",
     }, Date.now()).html;
-    // One broken Google account makes three rows red, but counts once. its address shows once, on its own row.
-    const one = view({ google: ["demo@example.com"], other: 0 });
-    expect(one).toContain("1 Google account needs attention.</span>");
-    expect(one).toContain("0 of 6 connected<span class=\"alert\"> · 1 Google account needs attention</span>");
-    expect(one).not.toContain("connection needs attention");
-    expect(one).not.toContain("1 account needs attention");
-    // the account row has the address only. The three service rows keep the red "Needs attention" state.
-    const accountRow = (address: string) => `<li class="status-sub"><span class="status-name"><span class="status-copy"><span class="status-account">${address}</span></span></span></li>`;
-    expect(one.split("Needs attention").length - 1).toBe(3);
-    expect(view({ google: ["demo@example.com", "alex@example.com"], other: 0 }).split("Needs attention").length - 1).toBe(3);
-    for (const name of ["Gmail", "Google Calendar", "Google Drive"]) expect(one).toContain(`<span class="status-copy">${name}</span></span>`);
+    const items = (page: string) => /<ul class="attention">([\s\S]*?)<\/ul>/.exec(page)![1]!.split("<li>").length - 1;
+    // One broken Google account breaks three services, but it is one item with its address.
+    const one = view([google("demo@example.com")]);
+    expect(items(one)).toBe(1);
     expect(one.split("demo@example.com").length - 1).toBe(1);
-    expect(one).toContain(`Google Drive</span></span><span class="status alert"><span class="dot error" aria-hidden="true"></span>Needs attention</span></li>${accountRow("demo@example.com")}<li>`);
-    const twoGoogle = view({ google: ["demo@example.com", "alex@example.com"], other: 0 });
-    expect(twoGoogle).toContain("2 Google accounts need attention.</span>");
-    expect(twoGoogle).toContain(" · 2 Google accounts need attention</span>");
-    // each broken account has its own row with only its own address. No row lists both.
-    expect(twoGoogle).toContain(accountRow("demo@example.com") + accountRow("alex@example.com"));
-    expect(twoGoogle).not.toContain("demo@example.com, alex@example.com");
-    expect(twoGoogle.split("alex@example.com").length - 1).toBe(1);
-    // A non-Google broken account keeps the generic wording, and the Google rows stay quiet.
-    const other = view({ google: [], other: 1 });
-    expect(other).toContain("1 account needs attention.</span>");
-    expect(other).toContain(" · 1 account needs attention</span>");
-    expect(other).not.toContain("Google account");
-    expect(other).not.toContain("status-account");
-    const mixed = view({ google: ["demo@example.com"], other: 1 });
-    expect(mixed).toContain("2 accounts need attention.</span>");
-    expect(mixed).toContain(" · 2 accounts need attention</span>");
-    expect(mixed).toContain(accountRow("demo@example.com"));
+    expect(one).toContain('href="/connections#google-problems">Reauthenticate</a>');
+    // Each broken account has its own item with only its own address.
+    const two = view([google("demo@example.com"), google("alex@example.com")]);
+    expect(items(two)).toBe(2);
+    expect(two).not.toContain("demo@example.com, alex@example.com");
+    // A problem that a new sign-in does not fix asks for a review.
+    const other = view([{ id: "whatsapp", anchor: "whatsapp", name: "WhatsApp", text: "The reader is not running.", reauth: false }]);
+    expect(other).toContain('href="/connections#whatsapp">Review</a>');
+    expect(other).not.toContain("Reauthenticate");
   });
 
-  it("shows still-waiting requests of any age, and keeps the 7-day window for request and blocked counts", () => {
+  it("shows still-waiting requests of any age, newest first, with the full count", () => {
     const now = Date.parse("2026-11-11T12:00:00Z");
-    const request = (ts: string, outcome: "pending" | "denied" | "returned" | "approved", request_id: string | null = null): AuditEntry => ({
-      ts, agent: "demo-agent", tool: "ask", question: "Which wine?", purpose: "Book a table", task_id: null, jev: null,
-      items: [{ resource: "pref_wines", rule: "default", decision: "ask", outcome,
-        ...(outcome === "denied" ? { approval: "deny" as const } : outcome === "approved" ? { approval: "allow_once" as const } : {}) }],
-      approval_path: "owner", weak: false, status: outcome === "pending" ? "pending" : "ok", request_id,
-    });
+    const approvals = ["2026-11-01T12:00:00Z", "2026-11-10T13:00:00Z"].map((created_at, n) => ({
+      id: `req_${n}`, created_at, agent: "demo-agent", approval_mode: "owner" as const, question: `Which wine ${n}?`, purpose: "Book a table", task_id: null,
+      expires_at: "2026-11-20T12:00:00Z", operation: null, items: [],
+    }));
     const body = overviewPage({
-      connectors: (["gmail", "google-calendar", "google-drive", "notion", "granola", "whatsapp"] as const).map((id) => ({ id, state: "off" as const })),
-      attention: { google: [], other: 0 },
-      approvals: ["2026-11-01T12:00:00Z", "2026-11-10T13:00:00Z"].map((created_at, n) =>
-        ({ id: `req_${n}`, created_at, agent: "demo-agent", question: "Which wine?", purpose: "Book a table" })),
-      clientPending: 0,
-      audit: [
-        { seq: 1, entry: request("2026-11-01T12:00:00Z", "pending") },
-        { seq: 2, entry: request("2026-11-01T13:00:00Z", "denied") },
-        { seq: 3, entry: request("2026-11-10T12:00:00Z", "returned") },
-        { seq: 4, entry: request("2026-11-10T13:00:00Z", "pending") },
-        // A later owner_decision in the same group replaces Waiting for you, even if the first entry is older than 7 days.
-        { seq: 5, entry: request("2026-11-01T14:00:00Z", "pending", "req_answered") },
-        { seq: 6, entry: { ...request("2026-11-10T14:00:00Z", "approved", "req_answered"), tool: "owner_decision", status: "decision_recorded" } },
-      ],
-      rules: 0, agents: 1,
+      connectors: [], attention: [], approvals, clientPending: 0, audit: [], agents: 1, csrf: "c",
     }, now).html;
-    expect(body).toContain("2 requests wait for you.</span>");
-    expect(body).toMatch(/<a href="\/approvals"><strong>2<\/strong><span class="stat-label">Pending approvals<\/span><\/a>/);
-    // Requests and Blocked stay last 7 days: the 10-day-old pending and blocked entries are out of that window.
-    expect(body).toMatch(/<a href="\/audit"><strong>2<\/strong><span class="stat-label">Requests<\/span><span class="stat-note">Last 7 days<\/span><\/a>/);
-    expect(body).toMatch(/<a href="\/audit\?kind=denials"><strong>0<\/strong><span class="stat-label">Blocked<\/span><span class="stat-note">Last 7 days<\/span><\/a>/);
+    expect(body).toContain("<h2>Which wine 1?</h2>");
+    expect(body).not.toContain("Which wine 0?");
+    expect(body).toContain("View all 2 approvals ");
+    expect(body).not.toContain("Nothing waits for you.");
   });
 });

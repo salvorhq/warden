@@ -1,6 +1,7 @@
 /** Small HTML helpers that more than one page uses. */
 import { agentName } from "../words.js";
-import { glyph, html, raw } from "../html-core.js";
+import { glyph, html, raw, type Raw } from "../html-core.js";
+import { SERVICE_NAME, type ServiceId } from "../services.js";
 
 export const csrfField = (csrf: string) => html`<input type="hidden" name="csrf" value="${csrf}">`;
 export const selected = (on: boolean) => (on ? raw(" selected") : "");
@@ -14,16 +15,34 @@ export const trash = (label: string) => html`<button class="trash-button" aria-l
 
 export function agentIcon(id: string) {
   const key = id.split(/[-_]/)[0];
-  const icon = key === "cursor" ? glyph("cursor") : key === "vscode" ? glyph("editor")
+  const icon = id === "owner" ? glyph("user") : key === "muse" ? glyph("muse") : key === "cursor" ? glyph("cursor") : key === "vscode" ? glyph("editor")
     : id === "*" ? glyph("agents") : key === "claude" || key === "codex" || key === "grok" ? "" : glyph("custom");
   return html`<span class="tile" data-harness="${key}">${icon}</span>`;
 }
 
-export const who = (id: string) => html`<span class="who">${agentIcon(id)}${agentName(id)}</span>`;
+export const who = (id: string) => html`<span class="who">${agentIcon(id)}${id === "*" ? "Any agent" : agentName(id)}</span>`;
+
+/** The mark of a service. Its name stands next to it, so the mark itself says nothing. */
+export const serviceIcon = (service: ServiceId) =>
+  html`<span class="tile" data-service="${service}" aria-hidden="true">${service === "rules" ? glyph("rules") : service === "warden" || service === "label" ? glyph("shield") : ""}</span>`;
+export const serviceChip = (service: ServiceId) => html`<span class="who">${serviceIcon(service)}${SERVICE_NAME[service]}</span>`;
+
+/** Who asks for what: the agent, an arrow, the service. */
+export const flow = (agent: string, service: ServiceId): Raw =>
+  html`<span class="flow">${who(agent)}<span class="flow-arrow">${glyph("arrow")}<span class="sr"> to </span></span>${serviceChip(service)}</span>`;
+
+export type PillTone = "allow" | "ask" | "deny" | "info" | "";
+export const pill = (tone: PillTone, text: string) => html`<span class="pill ${tone}">${text}</span>`;
+
+/** The steps behind a button. A native details element, so it needs no script. */
+export const popover = (label: unknown, tone: "" | " quiet" | " gold" | " icon-only", steps: Raw, aria?: string) => html`<details class="connect">
+<summary class="button small${tone}"${aria ? html` aria-label="${aria}"` : ""}>${label}</summary>
+<div class="connect-panel">${steps}</div>
+</details>`;
 
 export const addButton = (name: "agent" | "rule") =>
-  html`<button class="gold" type="button" data-open="add-${name}">${glyph("plus")}Add ${name}</button>`;
+  html`<button class="gold" type="button" data-open="add-${name}">${glyph("plus")}Add ${name === "rule" ? "new rule" : name}</button>`;
 
 export const dialogHeading = (name: "agent" | "rule") =>
-  html`<div class="between"><h2 id="modal-title">${glyph(name === "rule" ? "rules" : "agents")}Add ${name}</h2>
+  html`<div class="between"><h2 id="modal-title">${glyph(name === "rule" ? "rules" : "agents")}Add ${name === "rule" ? "new rule" : name}</h2>
 <button class="plain" type="button" data-dismiss aria-label="Close">${glyph("close")}</button></div>`;

@@ -191,7 +191,7 @@ describe("connections page", () => {
       calendar: calendarAccess(app.emailAccounts, app.googleTokens), drive: [], notion, agents: [] };
     const page = connectionsPage(view, Date.now()).html;
     expect(page).toContain("<h3>Google Calendar</h3>");
-    expect(page).toMatch(/id="google-calendar">[\s\S]*?Connected<\/span><span class="count">2 accounts<\/span>/);
+    expect(page).toMatch(/id="google-calendar">[\s\S]*?<span class="count">2 accounts<\/span>[\s\S]*?<span class="pill allow">Active<\/span>/);
     expect(page).toContain('<li>Calendar <span class="note">read only</span></li>');
     expect(page).not.toContain("Partly on");
     expect(page).toContain("To turn on new events");
@@ -204,7 +204,7 @@ describe("connections page", () => {
 
   it("asks to connect Gmail first when no Google account exists", () => {
     const page = connectionsPage({ whatsapp: { ok: false, cause: "not_configured", detail: "x" }, accounts: [], calendar: [], drive: [], notion, agents: [] }, Date.now()).html;
-    expect(page).toMatch(/id="google-calendar">[\s\S]*?Not set up/);
+    expect(page).toMatch(/id="google-calendar">[\s\S]*?Not connected/);
     expect(page).toContain("One Google sign-in also asks for Google Calendar and Google Drive.");
   });
 });
@@ -297,7 +297,7 @@ describe("web app with calendar rules", () => {
     expect(app.rules.list().some((r) => r.resource.includes("primary"))).toBe(false);
 
     const services = await send("GET", "/connections", { cookie });
-    expect(services.body).toMatch(/id="google-calendar">[\s\S]*?Connected</);
+    expect(services.body).toMatch(/id="google-calendar">[\s\S]*?Active</);
     expect(services.body).toContain("v3-calendar.svg");
     expect((await send("GET", "/static/v3-calendar.svg")).status).toBe(200);
     expect((await send("GET", "/static/googlecalendar-simple.svg")).status).toBe(200);

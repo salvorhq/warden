@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { SqliteAuditLog, type AuditEntry } from "../src/audit.js";
+import type { OwnerSummary } from "../src/application/connector.js";
 import type { App } from "../src/app.js";
 import { PendingStore } from "../src/pending.js";
 import { groupActivity, groupTag, resultTag, waitLookup } from "../src/web/activity.js";
@@ -162,27 +163,26 @@ describe("waiting count and tags", () => {
     clock = new Date(now);
     return { store, open, gone, audit: audit2, wait: waitLookup(store, 24, now) };
   }
-  const overview = (audit: Array<{ seq: number; entry: AuditEntry }>, wait: ReturnType<typeof waitLookup>, approvals: ReturnType<PendingStore["listOwner"]> = []) => overviewPage({
+  const overview = (audit: Array<{ seq: number; entry: AuditEntry }>, wait: ReturnType<typeof waitLookup>, approvals: OwnerSummary[] = []) => overviewPage({
     connectors: (["gmail", "google-calendar", "google-drive", "notion", "granola", "whatsapp"] as const).map((id) => ({ id, state: "off" as const })),
-    attention: { google: [], other: 0 }, audit, wait, approvals, clientPending: 0, rules: 0, agents: 1,
+    attention: [], audit, wait, approvals, clientPending: 0, agents: 1, csrf: "c",
   }, now).html;
 
   it("counts a still-open request older than 7 days, and never an expired one", () => {
     const { store, audit, wait, open } = setup();
-    const approvals = store.listOwner({ readOnly: true });
+    const approvals = store.listOwner({ readOnly: true }).map((r): OwnerSummary => ({ ...r, operation: null }));
     const body = overview(audit, wait, approvals);
     // The recent audit entry with no request ID cannot be answered.
-    expect(body).toContain("1 request waits for you.</span>");
-    expect(body).toMatch(/<strong>1<\/strong><span class="stat-label">Pending approvals<\/span>/);
-    expect(body).toContain(`href="/approvals/${open.id}">Review request`);
-    expect(overview([], wait, approvals)).toContain("1 request waits for you.</span>");
+    expect(body).toContain("View all 1 approval ");
+    expect(body).toContain(`action="/approvals/${open.id}"`);
+    expect(overview([], wait, approvals)).toContain("View all 1 approval ");
   });
 
   it("an expired request alone says Nothing waits", () => {
     const { audit, wait } = setup();
     const body = overview([audit[0]!], wait);
     expect(body).toContain("Nothing waits for you.");
-    expect(body).toMatch(/<strong>0<\/strong><span class="stat-label">Pending approvals<\/span>/);
+    expect(body).not.toContain("data-request");
   });
 
   it("tags an expired request Expired, also in a group with later entries", () => {
@@ -222,7 +222,7 @@ describe("inner tags in a decided request", () => {
   const store = { waitState: () => undefined };
   const rows = (entries: AuditEntry[]) => entries.map((entry, n) => ({ seq: n + 1, entry }));
   const overview = (audit: Array<{ seq: number; entry: AuditEntry }>, wait: ReturnType<typeof waitLookup>) => overviewPage({
-    connectors: [], attention: { google: [], other: 0 }, audit, wait, approvals: [], clientPending: 0, rules: 0, agents: 1,
+    connectors: [], attention: [], audit, wait, approvals: [], clientPending: 0, agents: 1, csrf: "c",
   }, now).html;
 
   it("an approved request: the early pending entries are not tagged Waiting for you", () => {
@@ -246,7 +246,7 @@ describe("inner tags in a decided request", () => {
     // The rows of the opened group carry no "Waiting for you" tag.
     const page = auditPage([...history].reverse(), { kind: "all", agent: "", limit: 100, view: "grouped" }, ["demo-agent"], { ok: true }, now, undefined, wait).html;
     expect(page).not.toContain("Waiting for you");
-    expect(page).toContain('<span class="tag allow">Approved</span>');
+    expect(page).toContain('<span class="pill allow">Approved by you</span>');
   });
 
   it("an expired request: the early pending entries say Expired, also inside the TTL", () => {
@@ -268,7 +268,7 @@ describe("inner tags in a decided request", () => {
     const open = rows([pendingEntry(at(9 * 24 * 60), "req_open"), pendingEntry(at(9 * 24 * 60 - 5), "req_open", "check_request")]);
     const wait = waitLookup(store, 14 * 24, now, open);
     expect(resultTag(open[0]!.entry, wait)?.text).toBe("Waiting for you");
-    expect(overview(open, wait)).not.toContain("Review request");
+    expect(overview(open, wait)).not.toContain("data-request");
     // A pending row that still waits beats a later answer in the history.
     const decided = rows([pendingEntry(at(10), "req_open"), answered(at(5), "req_open", "owner_decision", "approved", "allow_once")]);
     expect(resultTag(decided[0]!.entry, waitLookup({ waitState: () => "waiting" }, 24, now, decided))?.text).toBe("Waiting for you");
@@ -336,12 +336,12 @@ describe("expired requests in the web app and the owner queue", () => {
 
     const { port, cookie } = await login(app);
     let home = await send(port, "GET", "/", { cookie });
-    expect(home.body).toContain("1 request waits for you.</span>");
-    expect(home.body).toMatch(/<strong>1<\/strong><span class="stat-label">Pending approvals<\/span>/);
+    expect(home.body).toContain("View all 1 approval ");
+    expect(home.body).toContain('<span class="badge">1<');
     // The pages are read only: no expiry entry yet.
     expect(app.audit.tail(50).some(({ entry }) => entry.tool === "request_expired")).toBe(false);
     let activity = await send(port, "GET", "/audit", { cookie });
-    expect(activity.body).toContain('<span class="tag ">Expired</span>');
+    expect(activity.body).toContain('<span class="pill ask">Expired</span>');
     expect((activity.body.match(/Waiting for you<\/span>/g) ?? []).length).toBe(1);
 
     // The owner cannot answer it. The expiry entry is written and stays.
@@ -353,13 +353,11 @@ describe("expired requests in the web app and the owner queue", () => {
     expect(app.audit.verify()).toEqual({ ok: true });
 
     home = await send(port, "GET", "/", { cookie });
-    expect(home.body).toContain("1 request waits for you.</span>");
+    expect(home.body).toContain("View all 1 approval ");
     activity = await send(port, "GET", "/audit", { cookie });
     expect(activity.body).toContain("A request from");
     expect(activity.body).toContain("expired with no answer");
     expect((activity.body.match(/Waiting for you<\/span>/g) ?? []).length).toBe(1);
-    // The Requests count leaves the expiry entry out: it is not an agent request.
-    expect(home.body).toMatch(/<strong>0<\/strong><span class="stat-label">Requests<\/span>/);
   });
 
   it("an approved request with no pending row: no inner Waiting for you tag in Activity or on the entry page", async () => {
@@ -374,7 +372,7 @@ describe("expired requests in the web app and the owner queue", () => {
     add(40, "check_request", "returned");
     const { port, cookie } = await login(app);
     const activity = await send(port, "GET", "/audit", { cookie });
-    expect(activity.body).toContain('<span class="tag allow">Approved</span>');
+    expect(activity.body).toContain('<span class="pill allow">Approved by you</span>');
     expect(activity.body).not.toContain("Waiting for you</span>");
     const entry = await send(port, "GET", `/audit/${first.seq}`, { cookie });
     expect(entry.status).toBe(200);

@@ -20,17 +20,19 @@ import { isToolChangeMode, isToolChangeTarget } from "../upstream/trust.js";
 import { waitLookup } from "../web/activity.js";
 import { chatNameCache, lookupChatNames } from "../web/chat-names.js";
 import { layout, type Page } from "../web/html-core.js";
+import type { HostedWebOptions } from "../web/hosted.js";
 import { overviewPage } from "../web/overview-page.js";
-import { agentsPage, harnessOf, isApprovalMode, type AgentForm, type CreatedAgent } from "../web/pages/agents.js";
-import { approvalPage, approvalsPage } from "../web/pages/approvals.js";
-import { AUDIT_KINDS, auditEntryPage, auditKind, auditPage, type AuditKind, type AuditView } from "../web/pages/audit.js";
-import { attentionFacts, connectionsPage, connectors, isConnectorId, type ConnectionsView } from "../web/pages/connections-core.js";
+import { agentsPage, harnessOf, harnessOfAgent, isApprovalMode, type AgentForm, type CreatedAgent } from "../web/pages/agents.js";
+import { approvalPage, approvalsPage, type ApprovalSort } from "../web/pages/approvals.js";
+import { AUDIT_KINDS, auditEntryPage, auditKind, auditPage, auditUrl, type AuditFilter, type AuditKind, type AuditView } from "../web/pages/audit.js";
+import { attentionItems, connectionsPage, connectors, isConnectorId, type ConnectionsView } from "../web/pages/connections-core.js";
 import { loginPage } from "../web/pages/login.js";
 import { driveAccess, editRulePage, rulesPage } from "../web/pages/rules.js";
 import { settingsPage } from "../web/pages/settings.js";
 import { listWithin, TARGET_WAIT_MS, targetCache } from "../web/pickers.js";
 import { AGENT_PATTERN, RuleInputError } from "../web/rule-changes.js";
 import { PASS, RouteTable, type RouteInfo, type RouteResult } from "../web/routes.js";
+import { isServiceId } from "../web/services.js";
 import { sameSecret } from "../web/same-secret.js";
 import { isTargetKind, resolveTarget, TargetError } from "../web/targets.js";
 import type { ChatNames } from "../web/words.js";
@@ -39,6 +41,13 @@ import { BodyError, readBodyLimited, utf8 } from "./body.js";
 /** The form body limit, as in src/web/server.ts before this file. */
 export const WEB_MAX_FORM = 16 * 1024;
 const AUDIT_SCAN = 5000;
+/** The columns of the CSV export. */
+const CSV_COLUMNS = ["seq", "time", "agent", "tool", "status", "source", "question", "purpose", "resources", "decisions", "outcomes", "request_id", "hash"] as const;
+/** One CSV field. A spreadsheet runs a field that starts with one of these characters, so a quote mark goes before it. */
+const csvField = (value: unknown): string => {
+  const text = String(value ?? "");
+  return `"${(/^[=+\-@\t\r]/.test(text) ? `'${text}` : text).replaceAll('"', '""')}"`;
+};
 /** The most requests that one bulk answer takes. */
 const MAX_BULK = 100;
 const REQUEST_ID = /^req_[A-Za-z0-9_-]{1,64}$/;
@@ -138,6 +147,13 @@ export interface WebFetchOptions {
    * nothing. The self-hosted bridge passes true, as before.
    */
   cacheNames?: boolean;
+  /**
+   * The pages of the hosted service: its connect, export and account links, and no server command. Absent or not
+   * enabled: the self-hosted pages. It changes only the pages. It opens no route and changes no check.
+   */
+  hosted?: HostedWebOptions;
+  /** The MCP address that the Agents page shows. Absent: the page shows a placeholder. */
+  mcpUrl?: string;
 }
 
 /** What a host knows of a request that the Request object does not say. */
@@ -206,7 +222,8 @@ interface OwnerContext {
    * last asynchronous lookup, and each refusal calls it before it reads the data of its page.
    */
   current(): Promise<void>;
-  show(status: number, title: string, nav: Page["nav"], body: Page["body"], flash?: Page["flash"]): void;
+  /** `pending`: the number of waiting requests, when the route has it. Without it, show() reads the number for the menu. */
+  show(status: number, title: string, nav: Page["nav"], body: Page["body"], flash?: Page["flash"], pending?: number): Promise<void>;
 }
 
 const first = (value: string | string[] | undefined): string | undefined => Array.isArray(value) ? value[0] : value;
@@ -282,6 +299,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
   if (formDeadline !== undefined && (!Number.isSafeInteger(formDeadline) || formDeadline < 1)) throw new Error("The form deadline must be a positive integer.");
   /** The sign-in form, the sign-out and the redirect to the form exist only with the local owner token. */
   const local = opts.signIn ?? null;
+  const hosted = opts.hosted?.enabled === true;
   const cache = opts.cacheNames === true;
   const chatNamesOnly = cache ? chatNameCache(app.messageSource, now) : () => lookupChatNames(app.messageSource);
   const names = (list: Parameters<typeof listWithin>[0]) => cache ? targetCache(list, now) : () => listWithin(list);
@@ -357,16 +375,17 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
 
   /**
    * One bounded read of the log, newest first: at most AUDIT_SCAN entries below the cursor `before`. The kind and agent
-   * filters apply to that window, as before. `next` is the cursor of the entries below this page, when the log has more.
+   * filters apply to that window, as before. `window` reads another part of the log. `next` is the cursor of the entries below this page, when the log has more.
    */
-  async function auditRows(params: URLSearchParams) {
+  async function auditRows(params: URLSearchParams, window?: { afterSeq: number; beforeSeq: number }) {
     const kind = (Object.hasOwn(AUDIT_KINDS, params.get("kind") ?? "") ? params.get("kind") : "all") as AuditKind;
     const agent = params.get("agent") ?? "";
     const limit = [50, 100, 200, 500].includes(Number(params.get("limit"))) ? Number(params.get("limit")) : 100;
     // grouped is the default. The limit counts entries, before the grouping, so no entry shows twice.
     const view: AuditView = params.get("view") === "flat" ? "flat" : "grouped";
-    const before = /^[1-9][0-9]{0,15}$/.test(params.get("before") ?? "") ? Number(params.get("before")) : undefined;
-    const scan = await admin.audit.page({ ...(before !== undefined ? { beforeSeq: before } : {}), limit: AUDIT_SCAN });
+    const cursor = (name: string) => /^[1-9][0-9]{0,15}$/.test(params.get(name) ?? "") ? Number(params.get(name)) : undefined;
+    const before = cursor("before");
+    const scan = await admin.audit.page({ ...(window ?? (before !== undefined ? { beforeSeq: before } : {})), limit: AUDIT_SCAN });
     const matches = scan.filter(({ entry }) => (!agent || entry.agent === agent) && (kind === "all" || auditKind(entry) === kind));
     const rows = matches.slice(0, limit);
     // the agent filter lists only agents that have activity.
@@ -377,32 +396,51 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     return { rows, matches, filter: { kind, agent, limit, view }, agents, scan, next };
   }
 
-  function olderLink(list: { filter: { kind: AuditKind; agent: string; limit: number; view: AuditView }; next?: number }): string | undefined {
-    if (list.next === undefined) return undefined;
-    const query = new URLSearchParams({ kind: list.filter.kind, agent: list.filter.agent, limit: String(list.filter.limit) });
-    if (list.filter.view === "flat") query.set("view", "flat");
-    query.set("before", String(list.next));
-    return `/audit?${query.toString()}`;
+  /**
+   * The Activity page. The page gets every match in one bounded scan, so it can filter by decision and integration before
+   * the display limit. The newest first reads down from `before`. The oldest first reads up from `after`.
+   */
+  async function activity(params: URLSearchParams) {
+    const integration = params.get("integration") ?? "";
+    const extra = { decision: params.get("decision") ?? "", integration: isServiceId(integration) ? integration : "" as const };
+    if (params.get("sort") !== "oldest") {
+      const list = await auditRows(params);
+      const filter: AuditFilter = { ...list.filter, ...extra };
+      const end = list.scan.length === AUDIT_SCAN ? list.scan.at(-1)!.seq : 0;
+      return auditPage(list.matches, filter, list.agents, await admin.audit.chain(), now(), await chatNames(), waitFor(list.scan), end > 1 ? auditUrl(filter, filter.view, end) : undefined);
+    }
+    const after = /^[1-9][0-9]{0,15}$/.test(params.get("after") ?? "") ? Number(params.get("after")) : 0;
+    const window = new URLSearchParams(params);
+    window.delete("before");
+    const list = await auditRows(window, { afterSeq: after, beforeSeq: after + AUDIT_SCAN + 1 });
+    const filter: AuditFilter = { ...list.filter, ...extra, sort: "oldest" };
+    const end = after + AUDIT_SCAN;
+    const more = (await admin.audit.head()).seq > end;
+    return auditPage([...list.matches].reverse(), filter, list.agents, await admin.audit.chain(), now(), await chatNames(), waitFor(list.scan), more ? auditUrl(filter, filter.view, end) : undefined);
   }
 
-  async function activity(params: URLSearchParams) {
-    const list = await auditRows(params);
-    // Give the page all matches in this bounded scan so it can filter decisions before the display limit.
-    const end = list.scan.length === AUDIT_SCAN ? list.scan.at(-1)?.seq : undefined;
-    return auditPage(list.matches, { ...list.filter, decision: params.get("decision") ?? "" }, list.agents,
-      await admin.audit.chain(), now(), await chatNames(), waitFor(list.scan), end && end > 1 ? olderLink({ filter: list.filter, next: end }) : undefined);
-  }
+  /** The number in the menu. Read only. A failed read gives no number: it must not lose the page, which can hold a new token. */
+  const pendingCount = async (): Promise<number> => {
+    try {
+      return (await admin.approvals.list({ readOnly: true })).length;
+    } catch (error) {
+      console.error(`[warden-web] error: ${errorClass(error)}`);
+      return 0;
+    }
+  };
 
   /** The Rules page as an answer: the list, with a message. `nav: null` marks no page in the menu (the common 404 page). */
   const rulesList = async (c: OwnerContext, status: number, flash: Page["flash"], form: { values?: Parameters<typeof rulesPage>[4]; names?: ChatNames; drive?: Parameters<typeof rulesPage>[6]; connector?: Parameters<typeof rulesPage>[7]; query?: URLSearchParams; nav?: null } = {}) =>
     c.show(status, status === 404 ? "Not found" : "Rules", form.nav === null ? undefined : "rules",
-      rulesPage(await admin.rules.list(), await agentIds(), c.csrf, now(), form.values, form.names, form.drive, form.connector, form.query), flash);
+      rulesPage(await admin.rules.list(), await agentIds(), c.csrf, now(), form.values, form.names, form.drive, form.connector, form.query, hosted), flash);
   const ruleRefusal = (error: unknown): error is Error => error instanceof TargetError || error instanceof RuleInputError || error instanceof RuleConflictError;
-  const approvalsList = async (c: OwnerContext, status: number, flash: Page["flash"], title = status === 200 ? "Approvals" : "Not found") =>
-    c.show(status, title, "approvals", approvalsPage(await admin.approvals.list(), now(), await admin.approvals.approved(), c.csrf, MAX_BULK), flash);
+  const approvalsList = async (c: OwnerContext, status: number, flash: Page["flash"], title = status === 200 ? "Approvals" : "Not found", sort: ApprovalSort = "newest") => {
+    const waiting = await admin.approvals.list();
+    return c.show(status, title, "approvals", approvalsPage(waiting, now(), await admin.approvals.approved(), c.csrf, MAX_BULK, sort), flash, waiting.length);
+  };
 
   const agentsList = async (c: OwnerContext, status: number, flash: Page["flash"], extra: { created?: CreatedAgent; form?: AgentForm } = {}) =>
-    c.show(status, "Agents", "agents", agentsPage(await admin.agents.list(), await admin.rules.list(), c.csrf, now(), extra.created, extra.form), flash);
+    c.show(status, "Agents", "agents", agentsPage(await admin.agents.list(), await admin.rules.list(), c.csrf, now(), extra.created, extra.form, opts.mcpUrl), flash);
   /** A refusal of an agent command. The owner is checked again before the page reads its data. */
   const agentRefusal = async (c: OwnerContext, status: number, message: string, form?: AgentForm) => {
     await c.current();
@@ -414,9 +452,21 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     console.error(`[warden-web] error: ${errorClass(error)}`);
     return agentRefusal(c, 400, "The change was not possible. Reload the page and try again.", form);
   };
+  /** The one page with a new token. */
+  const showToken = async (c: OwnerContext, created: CreatedAgent, message: string) => {
+    const flash = { kind: "ok" as const, text: message };
+    try {
+      return await agentsList(c, 200, flash, { created });
+    } catch (error) {
+      // The store keeps only the hash, so only this answer has the token. A failed read of a list must not lose it.
+      console.error(`[warden-web] error: ${errorClass(error)}`);
+      return c.show(200, "Agents", "agents", agentsPage(null, [], c.csrf, now(), created, undefined, opts.mcpUrl), flash);
+    }
+  };
   /** `live` is the result of a full check in this request. It replaces the kept status, which can be older and say the opposite. */
   const settingsView = async (c: OwnerContext, flash: Page["flash"] = null, live?: Pick<ChainStatus, "ok" | "brokenAt" | "verifiedThrough" | "complete">) =>
-    c.show(200, "Settings", "settings", settingsPage({ chain: live ?? await admin.audit.chain(), head: await admin.audit.head(), modes: await admin.trust.modes(), trust: await admin.trust.state() }, c.csrf), flash);
+    c.show(200, "Settings", "settings", settingsPage({ chain: live ?? await admin.audit.chain(), head: await admin.audit.head(), modes: await admin.trust.modes(), trust: await admin.trust.state(),
+      user: c.session.user, signOut: local !== null, hosted }, c.csrf), flash);
 
   type Context = PublicContext & OwnerContext;
   const table = new RouteTable<PublicContext, OwnerContext>();
@@ -468,18 +518,19 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
   add("overview", "GET", "/", "owner", async (c) => {
     const audit = await admin.audit.tail(AUDIT_SCAN);
     const view = await connections();
+    const approvals = await admin.approvals.list({ readOnly: true });
     return c.show(200, "Dashboard", "overview", overviewPage({
-      connectors: connectors(view, now()).map((x) => ({ id: x.id, state: x.state })), attention: attentionFacts(view, now()),
-      approvals: await admin.approvals.list({ readOnly: true }), clientPending: app.pending.countClientPending(),
-      audit, chain: await admin.audit.chain(), wait: waitFor(audit), rules: (await admin.rules.list()).length, agents: (await admin.agents.list()).length,
-    }, now(), assets));
+      connectors: connectors(view, now()).map((x) => ({ id: x.id, state: x.state })), attention: attentionItems(view, now(), hosted),
+      approvals, clientPending: app.pending.countClientPending(), csrf: c.csrf, hosted,
+      audit, chain: await admin.audit.chain(), wait: waitFor(audit), agents: view.agents.length,
+    }, now(), assets), null, approvals.length);
   });
   add("connections", "GET", "/connections", "owner", async (c) => {
     const notice = c.url.searchParams.get("ok") === "tool-changes"
-      ? { kind: "ok" as const, text: "Saved. Strict works at once. Auto-accept works after warden service restart." } : null;
+      ? { kind: "ok" as const, text: hosted ? "Saved." : "Saved. Strict works at once. Auto-accept works after warden service restart." } : null;
     const view = await connections();
     const drive = driveAccess(await admin.rules.list(), view.agents.map((a) => a.id), c.csrf, await chatNames());
-    return c.show(200, "Integrations", "connections", connectionsPage(view, now(), c.csrf, assets, drive), notice);
+    return c.show(200, "Integrations", "connections", connectionsPage(view, now(), c.csrf, assets, drive, hosted), notice);
   });
   add("tool-changes", "POST", "/tool-changes", "owner", async (c) => {
     const { res, form } = c;
@@ -515,7 +566,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
   // A GET makes no decision. The read applies an expiry that is due and writes its audit entry, as the local command does.
   add("approvals", "GET", "/approvals", "owner", (c) => {
     const flash = APPROVAL_FLASH[c.url.searchParams.get("ok") ?? ""];
-    return approvalsList(c, 200, flash ? { kind: "ok", text: flash } : null);
+    return approvalsList(c, 200, flash ? { kind: "ok", text: flash } : null, "Approvals", c.url.searchParams.get("sort") === "oldest" ? "oldest" : "newest");
   });
   add("approvals.show", "GET", "/approvals/:request", "owner", async (c, [id]) => {
     try {
@@ -611,15 +662,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
       return agentFailure(c, error, form);
     }
     // The token goes only into this no-store page. Never a redirect: a URL stays in the history and in logs.
-    const created: CreatedAgent = { id, token, harness };
-    const added = { kind: "ok" as const, text: "The agent is added." };
-    try {
-      return await agentsList(c, 200, added, { created });
-    } catch (error) {
-      // The agent exists and only this answer has its token. A failed read of a list must not lose it.
-      console.error(`[warden-web] error: ${errorClass(error)}`);
-      return c.show(200, "Agents", "agents", agentsPage(null, [], c.csrf, now(), created), added);
-    }
+    return showToken(c, { id, token, harness }, "The agent is added.");
   });
   add("agents.mode", "POST", "/agents/mode", "owner", async (c) => {
     const id = c.form!.get("agent") ?? "";
@@ -633,6 +676,20 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
       return agentFailure(c, error);
     }
     return redirect(c.res, "/agents?ok=agent-updated");
+  });
+  // The old token stops at once. The new token goes only into this no-store page, as for a new agent.
+  add("agents.rotate", "POST", "/agents/rotate", "owner", async (c) => {
+    const id = c.form!.get("agent") ?? "";
+    if (!isAgentId(id)) return agentRefusal(c, 400, "Choose an agent.");
+    if (!(await agentIds()).includes(id)) return agentRefusal(c, 404, "This agent does not exist.");
+    await c.current();
+    let token: string;
+    try {
+      token = await admin.agents.rotate(id);
+    } catch (error) {
+      return agentFailure(c, error);
+    }
+    return showToken(c, { id, token, harness: harnessOfAgent(id) }, "The agent has a new token. The old token does not work now.");
   });
   add("agents.remove", "POST", "/agents/remove", "owner", async (c) => {
     const id = c.form!.get("agent") ?? "";
@@ -656,12 +713,18 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     return settingsView(c, { kind: ok ? "ok" : "error", text: `${result} Last verified entry: ${lastVerifiedSeq}.` },
       { ok, ...(brokenAt === undefined ? {} : { brokenAt }), verifiedThrough: lastVerifiedSeq, complete: true });
   });
-  add("settings.audit-export", "GET", "/settings/audit-export", "owner", async ({ res }) => {
+  add("settings.audit-export", "GET", "/settings/audit-export", "owner", async ({ res, url }) => {
     const head = await admin.audit.head();
     // Newest first, and never above the head: an entry that comes between the two reads is not in this file.
     const entries = await admin.audit.page({ beforeSeq: head.seq + 1, limit: AUDIT_SCAN });
     // The sequence starts at 1 and has no gap, so a file with every entry has as many entries as the head sequence.
     const complete = entries.length === head.seq;
+    if (url.searchParams.get("format") === "csv") {
+      const line = (values: readonly unknown[]) => values.map(csvField).join(",");
+      const rows = entries.map(({ seq, hash, entry: e }) => line([seq, e.ts, e.agent, e.tool, e.status, e.source, e.question, e.purpose,
+        e.items.map((i) => i.resource).join("; "), e.items.map((i) => i.decision).join("; "), e.items.map((i) => i.outcome).join("; "), e.request_id, hash]));
+      return send(res, 200, `${[line(CSV_COLUMNS), ...rows].join("\r\n")}\r\n`, "text/csv; charset=utf-8", { "Content-Disposition": 'attachment; filename="warden-audit.csv"' });
+    }
     return send(res, 200, JSON.stringify({ head, complete, entries }), "application/json; charset=utf-8", { "Content-Disposition": 'attachment; filename="warden-audit.json"' });
   });
   add("api.rules", "GET", "/api/rules", "owner", async ({ res }) => json(res, 200, { rules: await admin.rules.list() }));
@@ -827,7 +890,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     };
     const context: Context = {
       ...open, session: original, form, csrf, current,
-      show: (status, title, nav, body, flash = null) => page(res, status, { title, nav, csrf, body, flash }),
+      show: async (status, title, nav, body, flash = null, pending) => page(res, status, { title, nav, csrf, body, flash, pending: pending ?? await pendingCount() }),
     };
     try {
       let answered: string | undefined;

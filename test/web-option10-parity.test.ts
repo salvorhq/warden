@@ -1,0 +1,380 @@
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { App } from "../src/app.js";
+import type { AuditEntry } from "../src/audit.js";
+import { createWebFetchHandler } from "../src/handlers/web.js";
+import { LOCAL_TENANT, type OwnerAuth } from "../src/ports/auth.js";
+import { LocalConfigProvider } from "../src/ports/config.js";
+import { localAdmin } from "../src/runtime/local-admin.js";
+import { WebOriginPolicy } from "../src/transports/origin.js";
+import { DiskAssetManifest } from "../src/web/assets.js";
+import type { HostedWebOptions } from "../src/web/hosted.js";
+import { makeApp } from "./helpers.js";
+
+const HOST = "owner.warden.example";
+const CSRF = "c".repeat(43);
+const TOKEN = /wdn_[A-Za-z0-9_-]{43}/;
+const MCP = "https://mcp.warden.example/mcp";
+/** Every address that only the hosted service has. */
+const HOSTED_LINK = /\/(?:connect|account)\//;
+const PAGES = ["/", "/approvals", "/rules", "/agents", "/connections", "/audit", "/settings"];
+
+const cleanups: Array<() => void> = [];
+afterEach(() => {
+  for (const cleanup of cleanups.splice(0).reverse()) cleanup();
+  vi.restoreAllMocks();
+});
+
+function open(app: App = makeApp(), options: { hosted?: HostedWebOptions; mcpUrl?: string } = {}) {
+  const dir = mkdtempSync(join(tmpdir(), "warden-parity-"));
+  cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+  const own = localAdmin(app, { settings: new LocalConfigProvider(join(dir, "config.yaml")), webTokenPath: join(dir, "web-token"), chain: {} });
+  cleanups.push(() => own.close());
+  const ownerAuth: OwnerAuth = { authenticate: async () => ({ tenant: LOCAL_TENANT, user: "sam", csrf: CSRF }) };
+  const handler = createWebFetchHandler(app, { tenant: LOCAL_TENANT, ownerAuth, admin: own.admin, assets: new DiskAssetManifest(), originPolicy: new WebOriginPolicy(new Set([HOST])), ...options });
+  const get = (path: string) => handler(new Request(`https://${HOST}${path}`, { headers: { host: HOST } }));
+  const text = async (path: string) => (await get(path)).text();
+  const post = (path: string, fields: Record<string, string> = {}) => handler(new Request(`https://${HOST}${path}`, {
+    method: "POST", headers: { host: HOST, origin: `https://${HOST}`, "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ csrf: CSRF, ...fields }).toString(),
+  }));
+  return { app, admin: own.admin, get, text, post };
+}
+
+/** An app with a clock that moves, so that requests have an order. */
+function clocked() {
+  let at = Date.now() - 3_600_000;
+  const app = makeApp({}, () => new Date(at));
+  return { app, tick: () => { at += 60_000; } };
+}
+/** A request that waits. The owner list shows only the requests of an agent that exists. */
+const ask = (app: App, question: string, agent = "codex") => {
+  if (!app.agents.get(agent)) app.agents.add(agent, { approvalMode: "owner" });
+  return app.pending.create({
+    agent, approvalMode: "owner", question, purpose: "Send flowers", taskId: null,
+    items: [{ uri: "vault://pref/flowers", description: "Flowers", reason: "ask" }],
+  }, 24).id;
+};
+const entry = (over: Partial<AuditEntry> = {}): AuditEntry => ({
+  ts: new Date().toISOString(), agent: "codex", tool: "ask", question: null, purpose: null, task_id: null, jev: null, approval_path: "none", weak: false, status: "ok", request_id: null,
+  items: [{ resource: "vault://pref/flowers", decision: "allow", rule: "owner", outcome: "returned" }], ...over,
+});
+/** A Google account with a fictional address. */
+function google(app: App, id: string, status: "ok" | "needs_reconnect" = "ok") {
+  app.emailAccounts.add(id, `sam@${id}.example`, "api");
+  app.emailAccounts.setStatus(id, status);
+  app.googleTokens.save(id, { access_token: "at-fictional", refresh_token: "rt-fictional", expires_at: Date.now() + 86_400_000, scope: "https://www.googleapis.com/auth/gmail.readonly" });
+}
+const between = (page: string, start: string, end: string) => { const at = page.indexOf(start); expect(at, start).toBeGreaterThan(-1); return page.slice(at, page.indexOf(end, at)); };
+
+describe("the shell", () => {
+  it("has six main links, and Settings alone in the footer group", async () => {
+    const page = await open().text("/rules");
+    const [main, foot] = between(page, '<nav class="side-nav"', "</nav>").split('<div class="nav-foot">') as [string, string];
+    const links = (part: string) => [...part.matchAll(/<a href="([^"]+)"/g)].map((m) => m[1]);
+    expect(links(main)).toEqual(["/", "/approvals", "/rules", "/agents", "/connections", "/audit"]);
+    expect(links(foot)).toEqual(["/settings"]);
+    const css = readFileSync(join(import.meta.dirname, "../web/assets/app.css"), "utf8");
+    expect(css).toMatch(/\.nav-foot \{[^}]*margin-top: auto/);
+  });
+
+  it("shows the pending count on each page only when a request waits", async () => {
+    const t = open();
+    for (const path of PAGES) expect(await t.text(path), path).not.toContain('class="badge"');
+    ask(t.app, "Which flowers?");
+    ask(t.app, "Which vase?");
+    for (const path of PAGES) expect(await t.text(path), path).toContain('<span class="badge">2<span class="sr"> pending</span></span>');
+  });
+
+  it("a count that cannot be read does not break a page", async () => {
+    const t = open();
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    vi.spyOn(t.admin.approvals, "list").mockRejectedValue(new Error("secret-detail"));
+    const r = await t.get("/rules");
+    expect(r.status).toBe(200);
+    expect(await r.text()).not.toContain("secret-detail");
+  });
+});
+
+describe("the Dashboard", () => {
+  it("shows the newest request large, with the real answers, and no KPI row", async () => {
+    const { app, tick } = clocked();
+    ask(app, "Which vase?");
+    tick();
+    const id = ask(app, "Which flowers?\nFor: Alex");
+    const page = await open(app).text("/");
+    const hero = between(page, '<section class="panel feature"', "</section>");
+    expect(hero).toContain("<h2>Which flowers?</h2>");
+    expect(hero).toContain('<p class="lines">For: Alex</p>');
+    expect(hero).toContain('<p class="purpose">Send flowers</p>');
+    expect(hero).toContain(`action="/approvals/${id}"`);
+    expect(hero).toMatch(/data-options[\s\S]*Allow once<\/button>\s*<a href="\/rules\?open=add[^"]*">Always allow<\/a>/);
+    expect(hero).toContain('value="deny">Deny</button>');
+    expect(hero).toContain("View all 2 approvals ");
+    expect(hero).toContain('class="contours" aria-hidden="true"');
+    expect(page).not.toMatch(/class="stats"|stat-label|Last 7 days/);
+  });
+
+  it("Needs attention: no integration, all healthy, and a broken account", async () => {
+    const app = makeApp();
+    const t = open(app);
+    const panel = async () => between(await t.text("/"), '<section class="panel needs-attention"', "</section>");
+    expect(await panel()).toMatch(/<a class="button gold" href="\/connections">Connect integration<\/a>/);
+    google(app, "home");
+    expect(await panel()).toContain("All connected integrations are healthy");
+    expect(await panel()).toContain("Manage integrations");
+    google(app, "old", "needs_reconnect");
+    const broken = await panel();
+    expect(broken).toContain("sam@old.example");
+    expect(broken).not.toContain("sam@home.example");
+    expect(broken).toContain('<a class="button gold small" href="/connections#google-problems">Reauthenticate</a>');
+    expect(broken).not.toContain("healthy");
+  });
+
+  it("Getting started marks each finished step and goes away after the third", async () => {
+    const app = makeApp();
+    const t = open(app);
+    const card = async () => /<section class="panel onboarding"[\s\S]*?<\/section>/.exec(await t.text("/"))?.[0];
+    const first = (await card())!;
+    expect(first).toContain("0 of 3 steps done");
+    expect(first).toContain('href="/agents">Connect an agent</a>');
+    for (const id of ["gmail", "google-calendar", "google-drive", "notion", "granola", "whatsapp"]) expect(first).toContain(`href="/connections#${id}"`);
+    expect(first).toContain("data-dismiss-onboarding");
+    google(app, "home");
+    expect(await card()).toContain("1 of 3 steps done");
+    app.agents.add("codex");
+    expect(await card()).toContain("2 of 3 steps done");
+    // The owner's own changes are not a protected call.
+    app.audit.append(entry({ agent: "owner", tool: "rule_change", items: [] }));
+    expect(await card()).toContain("2 of 3 steps done");
+    app.audit.append(entry());
+    expect(await card()).toBeUndefined();
+  });
+});
+
+describe("the Approvals page", () => {
+  it("sorts by age: the first request is the large card and the table has the rest", async () => {
+    const { app, tick } = clocked();
+    const ids = ["One?", "Two?", "Three?"].map((q) => { const id = ask(app, q); tick(); return id; });
+    const t = open(app);
+    const order = async (path: string) => [...(await t.text(path)).matchAll(/class="details-link" href="\/approvals\/([^"]+)"/g)].map((m) => m[1]);
+    expect(await order("/approvals")).toEqual([...ids].reverse());
+    expect(await order("/approvals?sort=oldest")).toEqual(ids);
+    expect(await order("/approvals?sort=nope")).toEqual([...ids].reverse());
+    expect(await t.text("/approvals?sort=oldest")).toContain('<option value="oldest" selected>');
+  });
+
+  it("one request has no table and no select-all box, and escapes its text", async () => {
+    const app = makeApp();
+    ask(app, "<img src=x onerror=alert(1)>\n<b>more</b>");
+    const page = await open(app).text("/approvals");
+    expect(page).toContain("data-request");
+    expect(page).not.toContain('id="all"');
+    expect(page).not.toContain("<img src=x");
+    expect(page).not.toContain("<b>more</b>");
+  });
+});
+
+describe("the default rules", () => {
+  const cell = (page: string, label: string) => new RegExp(`<select name="decision" class="decision ([a-z]+)" aria-label="${label}"`).exec(page)?.[1];
+
+  it("show the decision that Warden applies", async () => {
+    const app = makeApp();
+    app.agents.add("codex");
+    const t = open(app);
+    let page = await t.text("/rules");
+    expect(cell(page, "Gmail for Codex")).toBe("ask");
+    // Without a rule, Drive is closed except for the allowed folders.
+    expect(page).toContain("Folders only</option>");
+    app.rules.setOwnerRule("*", "email:*", "deny");
+    app.rules.setOwnerRule("codex", "email:*", "allow");
+    app.rules.setOwnerRule("*", "gcal:*", "deny");
+    app.rules.setOwnerRule("codex", "gcal:*", "allow");
+    page = await t.text("/rules");
+    // Gmail: the agent's own rule wins. Calendar: a deny for any agent wins.
+    expect(cell(page, "Gmail for Codex")).toBe("allow");
+    expect(cell(page, "Google Calendar for Codex")).toBe("deny");
+    expect(page).toContain('<p class="inherited">From any agent</p>');
+  });
+
+  it("a cell saves a rule and changes it, with no second rule", async () => {
+    const app = makeApp();
+    app.agents.add("codex");
+    const t = open(app);
+    const fields = { kind: "email-all", target: "", agent: "codex", operation: "*", note: "" };
+    expect((await t.post("/rules", { ...fields, decision: "deny" })).status).toBe(303);
+    const [rule] = await t.admin.rules.list();
+    const page = await t.text("/rules");
+    expect(page).toContain(`action="/rules/${rule!.id}" class="default-cell"`);
+    expect((await t.post(`/rules/${rule!.id}`, { agent: "codex", operation: "*", note: "", decision: "ask" })).status).toBe(303);
+    expect((await t.admin.rules.list()).map((r) => [r.agent, r.resource, r.decision])).toEqual([["codex", "email:*", "ask"]]);
+  });
+});
+
+describe("the Agents page", () => {
+  it("lists each agent with the endpoint and a masked token", async () => {
+    const app = makeApp();
+    const { token } = app.agents.add("codex");
+    const page = await open(app, { mcpUrl: MCP }).text("/agents");
+    expect(page).toContain("Connected agents &amp; MCP endpoints");
+    expect(page).toContain(`data-copy="${MCP}"`);
+    expect(page).toContain("wdn_********");
+    expect(page).not.toContain(token);
+    for (const action of ["rotate", "remove"]) expect(page).toContain(`action="/agents/${action}"`);
+    expect(page.match(/class="setup-steps"/g)).toHaveLength(6);
+  });
+
+  it("POST /agents/rotate shows a new token one time and stops the old one", async () => {
+    const app = makeApp();
+    const { token } = app.agents.add("codex", { approvalMode: "owner" });
+    const t = open(app);
+    const r = await t.post("/agents/rotate", { agent: "codex" });
+    const body = await r.text();
+    expect([r.status, r.headers.get("cache-control")]).toEqual([200, "no-store"]);
+    expect(body.match(new RegExp(TOKEN, "g"))).toHaveLength(1);
+    const next = TOKEN.exec(body)![0];
+    expect(app.agents.verify(token)).toBeUndefined();
+    expect(app.agents.verify(next)).toMatchObject({ id: "codex", approval_mode: "owner" });
+    expect(await t.text("/agents")).not.toContain(next);
+  });
+
+  it("POST /agents/rotate refuses a bad ID, an unknown agent and a wrong CSRF token", async () => {
+    const app = makeApp();
+    const { token } = app.agents.add("codex");
+    const t = open(app);
+    expect((await t.post("/agents/rotate", { agent: "../x" })).status).toBe(400);
+    expect((await t.post("/agents/rotate", { agent: "nobody" })).status).toBe(404);
+    expect((await t.post("/agents/rotate", { agent: "codex", csrf: "wrong" })).status).toBe(403);
+    expect(app.agents.verify(token)).toMatchObject({ id: "codex" });
+  });
+});
+
+describe("the Activity page", () => {
+  it("filters by integration and sorts by age", async () => {
+    const app = makeApp();
+    const mail = app.audit.append(entry({ tool: "search_messages", source: "email", items: [{ resource: "email:*", rule: "r", decision: "allow", outcome: "returned", delivered_count: 2 }] })).seq;
+    const vault = app.audit.append(entry()).seq;
+    const t = open(app);
+    const seqs = async (query: string) => [...(await t.text(`/audit?view=flat${query}`)).matchAll(/href="\/audit\/(\d+)"/g)].map((m) => Number(m[1]));
+    expect(await seqs("")).toEqual([vault, mail]);
+    expect(await seqs("&sort=oldest")).toEqual([mail, vault]);
+    expect(await seqs("&integration=gmail")).toEqual([mail]);
+    expect(await seqs("&integration=vault")).toEqual([vault]);
+    expect(await seqs("&integration=nope")).toEqual([vault, mail]);
+    expect(await t.text("/audit?integration=gmail")).toContain('<option value="gmail" selected>');
+  });
+
+  it("the oldest first has a next page, and no entry shows two times", async () => {
+    const app = makeApp();
+    for (let n = 0; n < 60; n++) app.audit.append(entry());
+    const t = open(app);
+    const seen: number[] = [];
+    let path: string | undefined = "/audit?view=flat&limit=50&sort=oldest";
+    for (let n = 0; path && n < 5; n++) {
+      const page: string = await t.text(path);
+      seen.push(...[...page.matchAll(/href="\/audit\/(\d+)"/g)].map((m) => Number(m[1])));
+      path = /href="(\/audit\?[^"]*after=\d+[^"]*)"/.exec(page)?.[1]!.replaceAll("&#38;", "&");
+    }
+    expect(seen).toEqual(app.audit.tail(1000).map((row) => row.seq));
+  });
+});
+
+describe("the Settings page", () => {
+  it("has the account, preferences, export and shortcut cards", async () => {
+    const page = await open().text("/settings");
+    for (const title of ["Account &amp; Profile", "Approval &amp; Notification Preferences", "Audit Log Export", "Keyboard Shortcuts"]) expect(page).toContain(`<h2>${title}</h2>`);
+    expect(page).toContain("The log has 0 entries.");
+    for (const key of ["J", "K", "X", "Enter", "A", "D", "1", "7"]) expect(page).toContain(`<kbd>${key}</kbd>`);
+    expect(page).toContain('href="/settings/audit-export?format=csv"');
+  });
+
+  it("the CSV export quotes its fields and stops a spreadsheet formula", async () => {
+    const app = makeApp();
+    app.audit.append(entry({ question: '=HYPERLINK("https://evil.example"),\nnext' }));
+    const r = await open(app).get("/settings/audit-export?format=csv");
+    expect([r.status, r.headers.get("content-type"), r.headers.get("cache-control")]).toEqual([200, "text/csv; charset=utf-8", "no-store"]);
+    expect(r.headers.get("content-disposition")).toContain("warden-audit.csv");
+    const body = await r.text();
+    expect(body).toContain(`'=HYPERLINK(""https://evil.example"")`);
+    expect(body).not.toMatch(/(^|[,"])=HYPERLINK/m);
+  });
+});
+
+describe("the hosted option", () => {
+  const hosted = { hosted: { enabled: true }, mcpUrl: MCP };
+
+  it("is off by default: no page has a hosted link, also with enabled: false", async () => {
+    const app = makeApp();
+    google(app, "old", "needs_reconnect");
+    app.agents.add("codex");
+    for (const t of [open(app), open(app, { hosted: { enabled: false } })]) {
+      for (const path of PAGES) {
+        const page = await t.text(path);
+        expect(page.match(/(?:href|action)="[^"]*"/g)!.filter((link) => HOSTED_LINK.test(link)), path).toEqual([]);
+        expect(page, path).not.toContain("Self-hosted macOS only");
+      }
+    }
+  });
+
+  it("Integrations: each service starts at its hosted address, and WhatsApp has no Connect", async () => {
+    const page = await open(makeApp(), hosted).text("/connections");
+    for (const link of ["/connect/google/start?connector=gmail", "/connect/google/start?connector=calendar", "/connect/google/start?connector=drive", "/connect/notion/start", "/connect/granola/start"]) {
+      expect(page).toContain(`href="${link}"`);
+    }
+    const whatsapp = between(page, '<tr class="svc unavailable" id="whatsapp" aria-disabled="true">', "</tr>");
+    expect(whatsapp).toContain("Self-hosted macOS only");
+    expect(whatsapp).not.toMatch(/Connect<|<button|<form/);
+    // No command for a server that the owner does not have.
+    expect(page).not.toMatch(/warden (?:google|notion|granola|setup|service|trust)/);
+  });
+
+  it("a connected Notion has the hosted disconnect as a POST with the CSRF token", async () => {
+    const app = makeApp();
+    vi.spyOn(app, "notionStatus").mockReturnValue({ state: "ok", workspace: "Example Co", tools: 3, hidden: [], changed: [], reviewedAt: null });
+    const form = between(await open(app, hosted).text("/connections"), '<form method="post" action="/connect/notion/disconnect"', "</form>");
+    expect(form).toContain(`name="csrf" value="${CSRF}"`);
+  });
+
+  it("Dashboard: the steps and a broken account go to the hosted addresses", async () => {
+    const app = makeApp();
+    const t = open(app, hosted);
+    const start = between(await t.text("/"), 'id="getting-started"', "</section>");
+    expect(start).toContain('href="/account/tokens">Connect an agent</a>');
+    expect(start).toContain('href="/connect/google/start?connector=gmail"');
+    expect(start).toContain("WhatsApp works only with self-hosted Warden on macOS.");
+    expect(start).not.toContain("whatsapp");
+    google(app, "old", "needs_reconnect");
+    expect(await t.text("/")).toContain('href="/connect/google/start?connector=gmail">Reauthenticate</a>');
+  });
+
+  it("Settings: passkeys, tokens and the hosted export", async () => {
+    const page = await open(makeApp(), hosted).text("/settings");
+    for (const link of ["/account/passkeys", "/account/tokens", "/account/export"]) expect(page).toContain(`href="${link}"`);
+    expect(page).not.toContain("/settings/audit-export");
+  });
+
+  it("opens no new route", async () => {
+    const t = open(makeApp(), hosted);
+    for (const path of ["/account/tokens", "/account/export", "/connect/notion/start"]) expect((await t.get(path)).status, path).toBe(404);
+  });
+
+  it("has no inline script, inline style or long dash", async () => {
+    const app = makeApp();
+    app.agents.add("codex");
+    ask(app, "Which flowers?");
+    for (const t of [open(app, hosted), open(app)]) {
+      for (const path of PAGES) {
+        const page = await t.text(path);
+        expect(page, path).not.toMatch(/<script(?![^>]*\ssrc=)|<style|\sstyle=|\son[a-z]+=/i);
+        expect(page, path).not.toMatch(/[\u2013\u2014]/);
+      }
+    }
+  });
+});
+
+it("the web sources have no long dash", () => {
+  const root = join(import.meta.dirname, "..");
+  const files = [...readdirSync(join(root, "src/web"), { recursive: true, encoding: "utf8" }).filter((f) => f.endsWith(".ts")).map((f) => join("src/web", f)), "src/handlers/web.ts", "web/assets/app.css", "web/assets/app.js"];
+  expect(files.filter((f) => /[\u2013\u2014]/.test(readFileSync(join(root, f), "utf8")))).toEqual([]);
+});

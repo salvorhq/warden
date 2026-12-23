@@ -38,6 +38,8 @@ export interface Page {
   flash?: { kind: "ok" | "error"; text: string } | null;
   /** false: no sign-out control, because no sign-out route exists (a hosted root without the local sign-in). Default: shown. */
   logout?: boolean;
+  /** How many requests wait for the owner. The menu shows the number when it is above 0. */
+  pending?: number;
 }
 
 // Salvor design system paths. The stroke follows the tile's foreground color.
@@ -63,6 +65,12 @@ const paths = Object.freeze({
   copy:'M9 9h12v12H9zM15 5V3H3v12h2',
   trash:'M3 6h18M9 6V3h6v3m-10 0 1 15h12l1-15m-9 4v7m4-7v7',
   editor: 'M3 8l3-2 11 11V7L6 18l-3-2L17 2l4 2v16l-4 2z',
+  user: 'M8 8a4 4 0 1 0 8 0 4 4 0 1 0-8 0M5 21q0-6 7-6t7 6',
+  muse: 'M4 18V6l8 8 8-8v12',
+  shield: 'M12 3q4 2.5 8 2.8V11q0 6.5-8 10-8-3.5-8-10V5.8Q8 5.5 12 3Z',
+  right: 'm9 6 6 6-6 6',
+  alert: 'M12 4 2.5 20h19zM12 10v4m0 3v.01',
+  key: 'M3 15a4 4 0 1 0 8 0 4 4 0 1 0-8 0m7-3 9-9m-4 4 3 3',
   logout: "M10 4H4v16h6M9 12h12m-5-5 5 5-5 5",
 });
 export const glyph = (name: keyof typeof paths) => html`<svg aria-hidden="true" class="icon ${name}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="${paths[name]}"/></svg>`;
@@ -81,25 +89,25 @@ const brand = (assets: AssetUrls) => html`<a class="brand" href="/" aria-label="
       </svg></a>`;
 
 function sideNav(page: Page): Raw {
-  const link = (key: NonNullable<Page["nav"]>, href: string, label: string, icon: keyof typeof paths) =>
-    html`<a href="${href}"${page.nav === key ? raw(' aria-current="page"') : ""}>${glyph(icon)}${label}</a>`;
+  const link = (key: NonNullable<Page["nav"]>, href: string, label: string, icon: keyof typeof paths, count = 0) =>
+    html`<a href="${href}"${page.nav === key ? raw(' aria-current="page"') : ""}>${glyph(icon)}${label}${count > 0 ? html`<span class="badge">${count}<span class="sr"> pending</span></span>` : ""}</a>`;
   return html`<nav class="side-nav" aria-label="Main">
 ${link("overview", "/", "Dashboard", "dashboard")}
-${link("approvals", "/approvals", "Approvals", "approvals")}
+${link("approvals", "/approvals", "Approvals", "approvals", page.pending)}
 ${link("rules", "/rules", "Rules", "rules")}
 ${link("agents", "/agents", "Agents", "agents")}
 ${link("connections", "/connections", "Integrations", "integrations")}
 ${link("audit", "/audit", "Activity", "activity")}
-${link("settings", "/settings", "Settings", "settings")}
+<div class="nav-foot">${link("settings", "/settings", "Settings", "settings")}</div>
 </nav>
-${page.logout === false ? "" : html`<form method="post" action="/logout" class="logout"><input type="hidden" name="csrf" value="${page.csrf}"><button class="page-control">${glyph("logout")}Log out</button></form>`}`;
+${page.logout === false ? "" : html`<form method="post" action="/logout" class="logout"><input type="hidden" name="csrf" value="${page.csrf}"><button class="page-control">${glyph("logout")}<span class="sr">Log out</span></button></form>`}`;
 }
 
 export function layout(page: Page, assets: AssetUrls): string {
   return "<!doctype html>" + html`<html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="same-origin">
-<meta name="theme-color" content="#0e0f12">
+<meta name="theme-color" content="#07080a">
 <title>${page.title} · Warden</title>
 <link rel="icon" href="${assets.url("favicon.svg")}" type="image/svg+xml">
 <link rel="preload" href="${assets.url("manrope-latin.woff2")}" as="font" type="font/woff2" crossorigin>

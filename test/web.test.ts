@@ -642,8 +642,8 @@ describe("plain-language pages", () => {
       expect(found).toHaveLength(2);
       const [task, request] = found as [string, string];
       // The request group: the summary, then each entry behind a native details element.
-      expect(request).toMatch(/<details><summary>\n<span class="dot allow" aria-hidden="true"><\/span>\n<span class="what">Claude Code wants your private detail “home address”<\/span>/);
-      expect(request).toContain('<span class="tag allow">Approved</span>');
+      expect(request).toMatch(/<details><summary>\n<span class="dot allow" aria-hidden="true"><\/span>\n<span class="flow">[\s\S]*?<\/span>\n<span class="what">Claude Code wants your private detail “home address”<\/span>/);
+      expect(request).toContain('<span class="pill allow">Approved by you</span>');
       expect(request).toContain('<span class="count">3 entries</span><span>Claude Code</span><span>Ask, Check request, Owner decision</span><span>started <time');
       expect(request.match(/<li class="entry"><a href="\/audit\/\d+">/g)).toHaveLength(3);
       expect(request).toContain(`href="/audit/${asked.seq}"`);
@@ -704,15 +704,16 @@ describe("plain-language pages", () => {
     app.emailAccounts.setStatus("work", "needs_reconnect", "token revoked");
     const page = (await send("GET", "/connections", { cookie })).body;
     expect(page).toContain("<h1>Integrations</h1>");
-    expect(page).toContain('<span class="dot error" aria-hidden="true"></span>Needs attention</span>');
+    expect(page).toContain('<span class="pill ask">Needs reauth</span>');
     expect(page).toContain("Google signed this account out.");
     expect(page).toContain("me@example.com");
-    expect(page).toContain("Claude Code");
     expect(page).toContain('<details class="more">');
     // Raw IDs and paths are present only inside a details element.
     const outside = page.replace(/<details[\s\S]*?<\/details>/g, "");
     for (const raw of ["token revoked", "needs_reconnect", "claude-code", "quiet-agent", ">work<"]) expect(outside, raw).not.toContain(raw);
-    expect(page).toContain("<dt>Agent ID</dt><dd>claude-code</dd>");
+    // The agents have their own page, with their IDs.
+    expect(page).not.toContain("Agent ID");
+    expect((await send("GET", "/agents", { cookie })).body).toContain('<span class="mono">claude-code</span>');
   });
 
   it("builds rules as sentences with the same field names", async () => {
@@ -722,8 +723,7 @@ describe("plain-language pages", () => {
     expect(page).toContain(">Always allow</option>");
     expect(page).toContain(">Never let</option>");
     expect(page).toContain(">Always ask before</option>");
-    expect(page).toContain('<span class="glue" id="verb"');
-    expect(page).toContain(">to read</span>");
+    for (const label of ["Agent", "Integration", "Decision", "Action", "Scope"]) expect(page).toContain(`${label} <`);
     expect(page).toContain(">any agent</option>");
     expect(page).toContain('<option value="claude-code">Claude Code</option>');
     expect(page).toContain(">emails from</option>");

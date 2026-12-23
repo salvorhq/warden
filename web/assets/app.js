@@ -1,6 +1,7 @@
 // Keep form submission and all access decisions on the server.
 document.addEventListener("submit", (e) => {
-  const msg = e.target.getAttribute("data-confirm");
+  const allow = e.target.elements.namedItem("decision");
+  const msg = e.target.getAttribute("data-confirm") || (allow?.value === "allow" && e.target.getAttribute("data-confirm-allow"));
   if (msg && !window.confirm(msg)) e.preventDefault();
 });
 // a button with aria-expanded opens and closes the panel that aria-controls names. A button gets Enter and Space from the browser.
@@ -13,7 +14,44 @@ document.addEventListener("click", (e) => {
   button.setAttribute("aria-expanded", String(open));
   panel.hidden = !open;
 });
+// a sort or filter select shows its result at once. Without a script, the form has a button.
+for (const field of document.querySelectorAll("[data-autosubmit]")) {
+  field.addEventListener("change", () => field.form.requestSubmit());
+}
+// a default rule is saved only with its Save button. The button shows when the choice is new.
+for (const form of document.querySelectorAll(".default-cell")) {
+  const field = form.elements.namedItem("decision");
+  const sync = () => form.classList.toggle("changed", !field.selectedOptions[0]?.defaultSelected);
+  form.addEventListener("change", sync);
+  window.addEventListener("pageshow", sync);
+}
+// the Getting started card stays hidden in this browser after a dismiss.
+const start = document.getElementById("getting-started");
+if (start) {
+  const key = "warden.getting-started.dismissed";
+  try { start.hidden = localStorage.getItem(key) === "1"; } catch { /* No storage: show the card. */ }
+  start.querySelector("[data-dismiss-onboarding]").addEventListener("click", () => {
+    start.hidden = true;
+    try { localStorage.setItem(key, "1"); } catch { /* No storage: hide it on this page only. */ }
+    document.getElementById("main").focus();
+  });
+}
 const kind = document.getElementById("kind");
+// the integration chooses which target types the form offers. The server reads only the target type.
+const integration = document.getElementById("integration");
+if (kind && integration) {
+  const groups = [...kind.querySelectorAll("optgroup")];
+  const sync = () => {
+    for (const group of groups) group.hidden = group.disabled = group.dataset.service !== integration.value;
+  };
+  integration.addEventListener("change", () => {
+    sync();
+    kind.value = groups.find((group) => !group.disabled).querySelector("option").value;
+    kind.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  integration.value = kind.selectedOptions[0].parentElement.dataset.service;
+  sync();
+}
 if (kind) {
   const sync = () => {
     const k = kind.value;
@@ -26,7 +64,7 @@ if (kind) {
       if (input && option) input.placeholder = option.getAttribute("data-placeholder") || "";
     }
     if (op) {
-      op.closest("details").hidden = k === "vault";
+      op.hidden = k === "vault";
       if (k === "vault") op.querySelector("select").value = "*";
     }
   };
@@ -121,6 +159,10 @@ if (kind) {
     icon.className = "tile";
     icon.dataset.service = service;
     document.getElementById("service-preview").replaceChildren(icon, title);
+    const decision = kind.form.elements.namedItem("decision");
+    const pill = document.getElementById("decision-preview");
+    pill.className = "pill " + decision.value;
+    pill.textContent = decision.selectedOptions[0].dataset.label;
   };
   kind.form.addEventListener("change", preview);
   preview();
@@ -155,8 +197,10 @@ if (bulk) {
     const selected = boxes.filter((box) => box.checked);
     const count = selected.length;
     const denyOnly = selected.some((box) => box.hasAttribute("data-deny-only"));
-    all.checked = count === boxes.length;
-    all.indeterminate = count > 0 && !all.checked;
+    if (all) {
+      all.checked = count === boxes.length;
+      all.indeterminate = count > 0 && !all.checked;
+    }
     bulk.hidden = !count;
     document.getElementById("total").textContent = count + " selected" +
       (count > limit ? " · Select up to " + limit : denyOnly ? " · Deny only" : "");
@@ -168,10 +212,10 @@ if (bulk) {
     for (const box of boxes) box.checked = checked;
     sync();
   }
-  all.addEventListener("change", () => selectAll(all.checked));
+  all?.addEventListener("change", () => selectAll(all.checked));
   document.getElementById("clear").addEventListener("click", () => {
     selectAll(false);
-    all.focus();
+    (all || boxes[0]).focus();
   });
   for (const box of boxes) box.addEventListener("change", sync);
   window.addEventListener("pageshow", sync);
@@ -205,9 +249,9 @@ let toastTimer;
 for (const button of document.querySelectorAll("[data-copy]")) {
   button.addEventListener("click", async () => {
     const toast = document.getElementById("toast");
-    const content = button.closest(".copy-box").querySelector("code");
+    const content = (button.closest(".copy-box") || button.closest("li").querySelector(".copy-box")).querySelector("code");
     try {
-      await navigator.clipboard.writeText(content.textContent);
+      await navigator.clipboard.writeText(button.dataset.copy || content.textContent);
       toast.textContent = "Copied";
     } catch {
       const range = document.createRange();
@@ -221,3 +265,30 @@ for (const button of document.querySelectorAll("[data-copy]")) {
     toastTimer = setTimeout(() => { toast.textContent = ""; }, 3000);
   });
 }
+
+// the keyboard shortcuts of the Settings page. J and K move the focus to the Details link of an approval, so Enter opens
+// it. A, D and X act only on the approval that has the focus.
+document.addEventListener("keydown", (e) => {
+  if (!/^[1-7adjkx]$/i.test(e.key)) return;
+  if (e.defaultPrevented || e.repeat || e.ctrlKey || e.metaKey || e.altKey || document.querySelector("dialog[open]") || document.body.classList.contains("drawer")) return;
+  if (e.target.closest?.("input:not([type=checkbox]),select,textarea,[contenteditable]")) return;
+  const key = e.key.toLowerCase();
+  if (/^[1-7]$/.test(key)) {
+    document.querySelectorAll(".side-nav a")[Number(key) - 1]?.click();
+    return;
+  }
+  const current = document.activeElement?.closest("[data-request]");
+  if (key === "j" || key === "k") {
+    const requests = [...document.querySelectorAll("[data-request]")].filter((item) => item.querySelector(".details-link"));
+    const at = requests.indexOf(current);
+    const next = requests[at < 0 ? 0 : Math.min(requests.length - 1, Math.max(0, at + (key === "j" ? 1 : -1)))];
+    if (!next) return;
+    next.querySelector(".details-link").focus();
+    next.scrollIntoView({ block: "nearest" });
+  } else if (current && key === "x") {
+    current.querySelector('input[name="request"]')?.click();
+  } else if (current && (key === "a" || key === "d")) {
+    current.querySelector(`[data-choice="${key === "a" ? "once" : "deny"}"]`)?.click();
+  } else return;
+  e.preventDefault();
+});

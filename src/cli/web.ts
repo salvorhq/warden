@@ -12,7 +12,8 @@ export const web: Command = async (sub, rest, { io, openManaged }) => {
     options: { host: { type: "string", multiple: true }, name: { type: "string", multiple: true }, "public-origin": { type: "string", multiple: true }, port: { type: "string" } } });
   if (positionals.length) return UNKNOWN;
   // config.yaml (web:) gives the defaults, so the launchd service and a manual start match.
-  const webConfig = loadConfig().web;
+  const config = loadConfig();
+  const webConfig = config.web;
   const port = Number(values.port ?? webConfig.port ?? WEB_PORT);
   if (!Number.isSafeInteger(port) || port < 1 || port > 65535) throw new Error("The port must be an integer from 1 to 65535.");
   const requested = values.host?.flatMap((h) => h.split(",")).map((h) => h.trim()) ?? webConfig.hosts;
@@ -31,7 +32,7 @@ export const web: Command = async (sub, rest, { io, openManaged }) => {
   const names = values.name?.flatMap((h) => h.split(",")).map((h) => h.trim()).filter(Boolean) ?? webConfig.names
     ?? (hosts.some((h) => h !== "127.0.0.1") ? [tailscaleDnsName()].filter((n): n is string => Boolean(n)) : []);
   const origins = values["public-origin"] ?? webConfig.public_origins;
-  const web = await startWeb(app, { hosts, hostNames: names, publicOrigins: origins, port });
+  const web = await startWeb(app, { hosts, hostNames: names, publicOrigins: origins, port, mcpUrl: `http://127.0.0.1:${config.port}/mcp` });
   for (const o of origins) io.out(`The Warden web app is served at ${o}/ through the local HTTPS proxy`);
   for (const u of web.urls) io.out(`The Warden web app listens on ${u}`);
   io.out("Run warden token show web to show the access token.");

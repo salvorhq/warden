@@ -130,7 +130,7 @@ describe("connections page", () => {
       drive: driveAccess(app.emailAccounts, app.googleTokens), calendar: [], notion: NO_NOTION, agents: [] };
     const page = connectionsPage(view, Date.now()).html;
     expect(page).toContain("<h3>Google Drive</h3>");
-    expect(page).toMatch(/id="google-drive">[\s\S]*?Connected<\/span><span class="count">2 accounts<\/span>/);
+    expect(page).toMatch(/id="google-drive">[\s\S]*?<span class="count">2 accounts<\/span>[\s\S]*?<span class="pill allow">Active<\/span>/);
     expect(page).toContain('<li>Drive <span class="note">read only</span></li>');
     expect(page).toContain("file changes");
     expect(page).toContain("warden google reconsent beta");
@@ -143,7 +143,7 @@ describe("connections page", () => {
 
   it("asks to connect Gmail first when no Google account exists", () => {
     const page = connectionsPage({ whatsapp: { ok: false, cause: "not_configured", detail: "x" }, accounts: [], drive: [], calendar: [], notion: NO_NOTION, agents: [] }, Date.now()).html;
-    expect(page).toMatch(/id="google-drive">[\s\S]*?Not set up/);
+    expect(page).toMatch(/id="google-drive">[\s\S]*?Not connected/);
     expect(page).toContain("One Google sign-in also asks for Google Calendar and Google Drive.");
   });
 });
@@ -201,7 +201,7 @@ describe("web app with Drive rules", () => {
     expect((await create({ kind: "gdrive-all", target: "", decision: "deny", operation: "move" })).status).toBe(303);
 
     const services = await send("GET", "/connections", { cookie });
-    expect(services.body).toMatch(/id="google-drive">[\s\S]*?Connected</);
+    expect(services.body).toMatch(/id="google-drive">[\s\S]*?Active</);
     expect(services.body).toContain("v3-drive.svg");
     expect((await send("GET", "/static/v3-drive.svg")).status).toBe(200);
     expect((await send("GET", "/static/googledrive-simple.svg")).status).toBe(200);

@@ -102,6 +102,37 @@ export function resultTag(entry: AuditEntry, lookup?: WaitLookup): ResultTag | n
   return null;
 }
 
+/** The outcomes that gave the agent something, or made the change that it asked for. */
+const GIVEN = new Set(["returned", "delivered", "already_delivered", "written", "created"]);
+
+export type ActivityTag = { text: string; tone: ResultTag["tone"] | "info" };
+
+/**
+ * The label of an entry on the Dashboard and in Activity: who decided, in plain words. It starts from resultTag(), so
+ * the state of a request that waited is the same everywhere. A result with no decision keeps no label.
+ */
+export function activityTag(entry: AuditEntry, lookup?: WaitLookup): ActivityTag | null {
+  if (entry.rule) return { text: { create: "Rule added", update: "Rule changed", delete: "Rule removed" }[entry.rule.action], tone: "info" };
+  if (entry.withdrawal) return { text: "Withdrawn by you", tone: "deny" };
+  const tag = resultTag(entry, lookup);
+  if (tag?.text === "Blocked") {
+    // An entry that names neither the owner's answer nor a deny rule does not say who refused.
+    const by = entry.items.some((i) => i.approval === "deny") ? " by you" : entry.items.some((i) => i.decision === "deny") ? " by rule" : "";
+    return { text: `Denied${by}`, tone: "deny" };
+  }
+  if (tag?.text === "Approved") return { text: "Approved by you", tone: "allow" };
+  if (tag?.text === "Expired") return { text: "Expired", tone: "ask" };
+  if (tag) return tag;
+  const byRule = entry.items.every((i) => i.decision === "allow" && i.approval === undefined) && entry.items.some((i) => GIVEN.has(i.outcome));
+  return byRule ? { text: "Allowed by rule", tone: "allow" } : null;
+}
+
+/** The label of a group, entries newest first, in the words of activityTag(). A block wins, then the newest decision. */
+export function activityGroupTag(entries: AuditEntry[], lookup?: WaitLookup): ActivityTag | null {
+  const tags = entries.map((e) => ({ tag: activityTag(e, lookup), result: resultTag(e, lookup) }));
+  return (tags.find((t) => t.result?.tone === "deny") ?? tags.find((t) => t.result !== null) ?? tags.find((t) => t.tag !== null))?.tag ?? null;
+}
+
 const SOURCE_NOUN: Record<string, [string, string, string]> = {
   email: ["email", "email", "emails"],
   whatsapp: ["WhatsApp", "WhatsApp message", "WhatsApp messages"],

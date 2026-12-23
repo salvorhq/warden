@@ -175,10 +175,10 @@ describe("Connections page Notion row", () => {
   const render = (notion: NotionStatus) => connectionsPage({ ...base, notion }, Date.parse("2026-10-16T12:00:00Z")).html;
   it("shows the workspace, the tools and the review status", () => {
     const html = render({ state: "ok", workspace: "Example Co", tools: 12, hidden: ["notion-get-self", "notion-spawn-agent"], changed: [], reviewedAt: "2026-10-16T11:00:00Z" });
-    expect(html).toMatch(/<h3>Notion<\/h3>[\s\S]*?<span class="status"><span class="dot allow" aria-hidden="true"><\/span>Connected<\/span>/);
+    expect(html).toMatch(/<h3>Notion<\/h3>[\s\S]*?<span class="pill allow">Active<\/span>/);
     expect(html).toContain("Example Co");
     expect(html).toContain("2 new tools are hidden until you review them");
-    expect(html).toContain("Every change asks you first.");
+    expect(html).toContain("Read pages, change with approval");
     expect(html).toContain(">12 tools</button>");
   });
   it("tells the owner how to connect or review", () => {

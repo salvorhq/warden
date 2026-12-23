@@ -17,6 +17,6 @@ export function connectors(view: ConnectionsView, now: number): Service[] {
   return connectorRows(view, now).map((row) => ({ ...row, icon: icon(row.iconFile, packageAssetUrls) }));
 }
 
-export function connectionsPage(view: ConnectionsView, now: number, csrf?: string, assets: AssetUrls = packageAssetUrls): Raw {
-  return connectionsPageWith(view, now, csrf, assets);
+export function connectionsPage(view: ConnectionsView, now: number, csrf?: string, assets: AssetUrls = packageAssetUrls, hosted = false): Raw {
+  return connectionsPageWith(view, now, csrf, assets, undefined, hosted);
 }

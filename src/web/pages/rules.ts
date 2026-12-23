@@ -2,11 +2,11 @@ import { EVENT_URI } from "../../calendar/uri.js";
 import { ALL_DRIVE, FOLDER_URI } from "../../drive/uri.js";
 import { WRITE_OPS, type NotionOp } from "../../notion/types.js";
 import type { RuleRow } from "../../rules.js";
-import { html, raw, type Raw } from "../html-core.js";
-import { kindOf, TARGET_FORM, takesOperation } from "../targets.js";
+import { glyph, html, raw, type Raw } from "../html-core.js";
+import { CONNECTOR_IDS, CONNECTOR_NAME, SERVICE_NAME, type ConnectorId, type ServiceId } from "../services.js";
+import { kindOf, TARGET_FORM, takesOperation, type TargetKind } from "../targets.js";
 import { agentName, DECISION_PHRASE, ruleSentence, targetPhrase, verbPhrase, verbSourceOf, verbTable, when, type ChatNames, type VerbSource } from "../words.js";
-import { addButton, agentIcon, csrfField, dialogHeading, selected, status, trash, who } from "./shared.js";
-import { CONNECTOR_NAME, type ConnectorId } from "./connections-core.js";
+import { addButton, agentIcon, csrfField, dialogHeading, flow, pill, selected, serviceChip, status, trash, who } from "./shared.js";
 
 /* ---------- Rules ---------- */
 
@@ -112,52 +112,109 @@ function ruleDefaults(query?: URLSearchParams, connector?: ConnectorId) {
     operation: OPERATIONS.find(([op]) => op === operation)?.[0] ?? "*", note: "" };
 }
 
-const serviceIcon = (resource: string) => {
-  const service = connectorOf(resource);
-  return html`<span class="tile" data-service="${service ?? "vault"}" role="img" aria-label="${service ? CONNECTOR_NAME[service] : kindOf(resource) === "label" ? "Label" : "Vault"}"></span>`;
-};
+/* The default rules: one decision for each agent and integration. Each cell is one owner rule on all of the integration. */
+
+const ALL_KIND: Record<ConnectorId, TargetKind> = { gmail: "email-all", "google-calendar": "gcal-all", "google-drive": "gdrive-all", notion: "notion-all", granola: "granola-all", whatsapp: "whatsapp-all" };
+const DECISION_LABEL: Record<Decision, string> = { ask: "Ask me", allow: "Allow", deny: "Deny" };
+
+/** The integration of a default rule: an owner rule on all of one integration, for any kind of request. */
+function defaultOf(rule: RuleRow): ConnectorId | null {
+  if (rule.source !== "owner" || rule.operation !== "*") return null;
+  const kind = kindOf(rule.resource);
+  return CONNECTOR_IDS.find((id) => ALL_KIND[id] === kind) ?? null;
+}
+
+/**
+ * The decision that applies when no custom rule does. The agent's own default wins over the default for any agent.
+ * In Calendar, Drive and Notion a deny for any agent also wins over the agent's own rule (see each policy).
+ */
+function effectiveDefault(own: RuleRow | undefined, any: RuleRow | undefined, id: ConnectorId): Decision | null {
+  if (any?.decision === "deny" && (id === "google-calendar" || id === "google-drive" || id === "notion")) return "deny";
+  return own?.decision ?? any?.decision ?? (id === "google-drive" ? null : "ask");
+}
+
+function defaultCell(id: ConnectorId, agent: string, defaults: Map<string, RuleRow>, csrf: string): Raw {
+  const own = defaults.get(`${id} ${agent}`);
+  const any = agent === "*" ? undefined : defaults.get(`${id} *`);
+  const now = effectiveDefault(own, any, id);
+  const inherited = any && (!own || now !== own.decision);
+  const name = agent === "*" ? "Any agent" : agentName(agent);
+  // Without a rule, Drive is closed except for the allowed folders. A saved Deny would close those folders too.
+  const closed = now === null ? html`<option value="" selected disabled>Folders only</option>` : "";
+  return html`<td><form method="post" action="${own ? `/rules/${own.id}` : "/rules"}" class="default-cell" data-confirm-allow="Let ${name.replace(/^Any/, "any")} use all of ${CONNECTOR_NAME[id]} without a question to you?">${csrfField(csrf)}
+${own ? "" : html`<input type="hidden" name="kind" value="${ALL_KIND[id]}">`}<input type="hidden" name="agent" value="${agent}"><input type="hidden" name="operation" value="*"><input type="hidden" name="note" value="${own?.note ?? ""}">
+<select name="decision" class="decision ${now ?? "deny"}" aria-label="${CONNECTOR_NAME[id]} for ${name}" required>${closed}${(["ask", "allow", "deny"] as const).map((d) => html`<option value="${d}"${selected(d === now)}>${DECISION_LABEL[d]}</option>`)}</select><button class="cell-save">Save</button></form>${inherited ? html`<p class="inherited">From any agent</p>` : ""}</td>`;
+}
+
+function defaultRules(rules: RuleRow[], agents: string[], csrf: string, ids: readonly ConnectorId[]): Raw {
+  const columns = agents.length ? agents : ["*"];
+  const defaults = new Map(rules.flatMap((r): Array<[string, RuleRow]> => { const id = defaultOf(r); return id ? [[`${id} ${r.agent}`, r]] : []; }));
+  return html`<section class="panel" aria-labelledby="defaults-title"><div class="panel-head"><div><h2 id="defaults-title">Default rules</h2>
+<p>Choose the default access for each agent and integration. A change to your data still asks you.</p></div></div>
+<div class="scroll-x" tabindex="0" role="group" aria-label="Default rules table"><table class="matrix"><thead><tr><th>Integration</th>${columns.map((a) => html`<th>${who(a)}</th>`)}</tr></thead>
+<tbody>${ids.map((id) => html`<tr><th scope="row">${serviceChip(id)}</th>${columns.map((a) => defaultCell(id, a, defaults, csrf))}</tr>`)}</tbody></table></div></section>`;
+}
+
+/* The custom rules */
+
+const ruleService = (resource: string): ServiceId => connectorOf(resource) ?? (kindOf(resource) === "label" ? "label" : "vault");
+const operationLabel = (operation: string) => OPERATIONS.find(([op]) => op === operation)?.[1] ?? operation.replaceAll("_", " ");
+
+function ruleItem(r: RuleRow, csrf: string, now: number, names?: ChatNames): Raw {
+  return html`<li class="rule-row"><div class="rule-main"><div class="rule-flow">${flow(r.agent, ruleService(r.resource))}${pill(r.decision, DECISION_LABEL[r.decision])}</div>
+<p class="rule-scope">${operationLabel(r.operation)} · ${targetPhrase(r.resource, names, WRITE_OPS.has(r.operation as NotionOp))}</p>
+<p>${r.note ? html`${r.note} · ` : ""}Added ${when(r.created_at, now)}</p></div>
+<div class="actions">${r.source === "owner" ? html`<a class="button quiet" href="/rules/${r.id}/edit">Edit</a>` : ""}${deleteForm(r, csrf, names)}</div></li>`;
+}
+
+/** The target types by integration, for the form. app.js shows only the group of the chosen integration. */
+const SERVICE_OF_KIND = (kind: string): ServiceId => CONNECTOR_OF_KIND.find(([prefix]) => kind.startsWith(prefix))?.[1] ?? (kind === "label" ? "label" : "vault");
+
+function addRuleForm(f: RuleFormValues & { kind: string; target: string }, agents: string[], csrf: string, ids: readonly ConnectorId[]): Raw {
+  const service = SERVICE_OF_KIND(f.kind);
+  const services: ServiceId[] = [...ids, "vault", "label"];
+  const kinds = Object.entries(TARGET_FORM).filter(([k]) => services.includes(SERVICE_OF_KIND(k)));
+  return html`<form method="post" action="/rules" class="builder">${csrfField(csrf)}
+<div class="rule-preview" aria-live="polite">
+<span class="who" id="agent-preview"></span><span class="flow-arrow">${glyph("arrow")}</span>
+<span class="who" id="service-preview"></span><span class="pill allow" id="decision-preview"></span></div>
+<template id="agent-icons">${["claude", "codex", "cursor", "grok", "muse", "vscode", "custom", "*"].map(agentIcon)}</template>
+<div class="form-grid">
+<label>Agent <select name="agent"><option value="*"${selected(f.agent === "*" || f.agent === "")}>any agent</option>${[...new Set([...agents, ...(f.agent && f.agent !== "*" ? [f.agent] : [])])].map((a) => html`<option value="${a}"${selected(f.agent === a)}>${agentName(a)}</option>`)}</select></label>
+<label class="needs-script">Integration <select id="integration">${services.map((id) => html`<option value="${id}"${selected(id === service)}>${SERVICE_NAME[id]}</option>`)}</select></label>
+<label>Decision <select name="decision">${(["allow", "deny", "ask"] as const).map((d) => html`<option value="${d}" data-label="${DECISION_LABEL[d]}"${selected(f.decision === d)}>${DECISION_PHRASE[d]}</option>`)}</select></label>
+<label id="op-field">Action <select name="operation">${OPERATIONS.map(([o, label]) => html`<option value="${o}"${selected(f.operation === o)}>${label}</option>`)}</select></label>
+<label>Applies to <select name="kind" id="kind">${services.map((id) => html`<optgroup label="${SERVICE_NAME[id]}" data-service="${id}">${kinds.filter(([k]) => SERVICE_OF_KIND(k) === id).map(([k, v]) => html`<option value="${k}" data-ask="${v.ask}" data-placeholder="${v.placeholder}"${selected(f.kind === k)}>${v.phrase}</option>`)}</optgroup>`)}</select></label>
+<label id="target-field">Scope <input name="target" value="${f.target}" placeholder="${TARGET_FORM[f.kind as keyof typeof TARGET_FORM]?.placeholder ?? ""}" autocomplete="off"></label>
+</div>
+<label><span>Note <span class="optional">(optional)</span></span><input name="note" value="${f.note}" maxlength="200" placeholder="A reminder for yourself, such as Bank"></label>
+<div class="actions"><button type="button" data-dismiss>Cancel</button><button class="gold">Save rule</button></div>
+</form>`;
+}
 
 export function rulesPage(rules: RuleRow[], agents: string[], csrf: string, now: number,
   form?: { kind: string; target: string; agent: string; decision: string; operation: string; note: string }, names?: ChatNames, drive: DriveForm = { agent: "*", folder: "" },
-  connector?: ConnectorId, query?: URLSearchParams): Raw {
+  connector?: ConnectorId, query?: URLSearchParams, hosted = false): Raw {
   // /rules?connector=<id> shows only the rules of one connector. The Connections page links here.
   const shown = connector ? rules.filter((r) => connectorOf(r.resource) === connector) : rules;
   const owner = shown.filter((r) => r.source === "owner");
   const grants = shown.filter((r) => r.source === "grant");
   const f = form ?? ruleDefaults(query, connector);
-  const table = (rows: RuleRow[]) => html`<section class="panel"><table class="data rules-table">
-<thead><tr><th>Agent</th><th>Resource</th><th>Operation</th><th>Decision</th><th>Actions</th></tr></thead>
-<tbody>${rows.map((r) => html`<tr>
-<td>${who(r.agent)}</td>
-<td><div class="who">${serviceIcon(r.resource)}<div>${targetPhrase(r.resource, names, WRITE_OPS.has(r.operation as NotionOp))}
-<p>${r.note ? html`${r.note} · ` : ""}Added ${when(r.created_at, now)}</p></div></div></td>
-<td><span class="pill">${r.operation === "*" ? "Any" : r.operation.replaceAll("_", " ")}</span></td>
-<td><span class="pill ${r.decision}">${{ allow: "Allow", deny: "Deny", ask: "Ask" }[r.decision]}</span></td>
-<td><div class="actions">${r.source === "owner" ? html`<a class="button quiet" href="/rules/${r.id}/edit">Edit</a>` : ""}${deleteForm(r, csrf, names)}</div></td>
-</tr>`)}</tbody></table></section>`;
-  return html`<div class="heading between"><h1>Rules</h1>${addButton("rule")}</div>
+  // The hosted service has no WhatsApp.
+  const ids = CONNECTOR_IDS.filter((id) => !(hosted && id === "whatsapp"));
+  const list = (rows: RuleRow[]) => html`<ul class="rule-list">${rows.map((r) => ruleItem(r, csrf, now, names))}</ul>`;
+  return html`<div class="heading between"><h1>Rules</h1></div>
 ${connector ? html`<p class="filter-note" role="status">${status("ask", "")}Only the rules for <strong>${CONNECTOR_NAME[connector]}</strong>. <a href="/rules">Show all rules</a></p>` : ""}
-${owner.length ? table(owner) : html`<p class="panel empty">${connector ? `No rules for ${CONNECTOR_NAME[connector]} yet.` : "No rules yet."} Warden asks you every time.</p>`}
-${grants.length ? html`<h2 class="section">Older permissions</h2>
-<p class="hint">Earlier versions of Warden saved these when you chose “Always allow”. You can remove them.</p>${table(grants)}` : ""}
+${defaultRules(rules, agents, csrf, connector ? ids.filter((id) => id === connector) : ids)}
+<section class="panel" aria-labelledby="custom-title"><div class="panel-head"><div><h2 id="custom-title">Custom rules</h2>
+<p>These rules override the defaults for a specific action and scope. A saved default is in this list too.</p></div>${addButton("rule")}</div>
+${owner.length ? list(owner) : html`<p class="empty">${connector ? `No rules for ${CONNECTOR_NAME[connector]} yet.` : "No rules yet."} Warden asks you every time.</p>`}</section>
+${grants.length ? html`<section class="panel" aria-labelledby="grants-title"><div class="panel-head"><div><h2 id="grants-title">Older permissions</h2>
+<p>Earlier versions of Warden saved these when you chose “Always allow”. You can remove them.</p></div></div>${list(grants)}</section>` : ""}
 <dialog id="add-rule" aria-labelledby="modal-title"${form ? raw(" data-retry") : ""}>
 ${dialogHeading("rule")}
 ${query?.get("open") === "add" && query.has("resource") ? html`<p class="rule-hint">Check the agent, target and operation. This rule also applies to future requests.</p>` : ""}
-<form method="post" action="/rules" class="builder">${csrfField(csrf)}
-<div class="rule-preview between" aria-live="polite">
-<span class="who" id="agent-preview"></span>
-<span class="who" id="service-preview"></span></div>
-<template id="agent-icons">${["claude", "codex", "cursor", "grok", "vscode", "custom", "*"].map(agentIcon)}</template>
-<div class="sentence">
-${decisionSelect(f.decision)}
-${agentSelect(f.agent, agents)}
-${verbGlue(f.decision, f.operation, f.kind === "vault", f.kind.startsWith("gcal-") ? "gcal" : f.kind.startsWith("gdrive-") ? "gdrive" : null)}
-<label class="word"><span class="sr">What it covers</span><select name="kind" id="kind">${Object.entries(TARGET_FORM).map(([k, v]) => html`<option value="${k}" data-ask="${v.ask}" data-placeholder="${v.placeholder}"${selected(f.kind === k)}>${v.phrase}</option>`)}</select></label>
-<label class="word grow" id="target-field"><span class="sr">Which one</span><input name="target" value="${f.target}" placeholder="${TARGET_FORM[f.kind as keyof typeof TARGET_FORM]?.placeholder ?? ""}" autocomplete="off"></label>
-</div>
-${extraFields(f, true)}
-<div class="actions"><button type="button" data-dismiss>Cancel</button><button class="gold">Add rule</button></div>
-</form></dialog>
+${addRuleForm(f, agents, csrf, ids)}</dialog>
 ${!connector || connector === "google-drive" ? driveAccess(rules, agents, csrf, names, drive) : ""}`;
 }
 

@@ -83,6 +83,7 @@ export type { Resolver } from "./types.js";
 // them too. The handlers do not clear the timers of a provider.
 export { createMcpFetchHandler, MCP_MAX_BODY, type McpFetchDeps, type McpFetchHandler, type McpLimits } from "./handlers/mcp.js";
 export { createWebFetchHandler, WEB_MAX_FORM, type LocalSignIn, type WebFetchHandler, type WebFetchOptions, type WebInput, type WebRequestInfo } from "./handlers/web.js";
+export type { HostedWebOptions } from "./web/hosted.js";
 export type { RouteInfo } from "./web/routes.js";
 export type { AssetUrls } from "./web/asset-urls.js";
 export { McpOriginPolicy, WebOriginPolicy, type OriginFacts, type OriginPolicy, type OriginVerdict } from "./transports/origin.js";

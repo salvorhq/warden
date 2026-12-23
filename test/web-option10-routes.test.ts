@@ -48,6 +48,7 @@ const POSTS: Array<[path: string, fields: Record<string, string>]> = [
   ["/approvals/bulk", { decision: "deny", request: "req_AAAAAAAAAAAA" }],
   ["/agents", { id: "new-agent" }],
   ["/agents/mode", { agent: "codex", mode: "owner" }],
+  ["/agents/rotate", { agent: "codex" }],
   ["/agents/remove", { agent: "codex" }],
   ["/settings/verify-audit", {}],
 ];
@@ -108,7 +109,7 @@ describe("POST /approvals/bulk", () => {
     const rules = await (await t.get(link)).text();
     expect(rules).toContain(`<option value="${request.agent}" selected>`);
     expect(rules).toContain(`name="target" value="${resource}"`);
-    expect(rules).toContain('<option value="allow" selected>');
+    expect(rules).toContain('<option value="allow" data-label="Allow" selected>');
     expect(await t.admin.rules.list()).toHaveLength(0);
   });
 
@@ -236,7 +237,7 @@ describe("the Agents page", () => {
     const t = open();
     const body = await (await t.post("/agents", { id: "claude-code", harness: "claude" })).text();
     const setup = /<section class="card" id="new-agent">.*?<\/section>/s.exec(body)![0];
-    const code = /<pre><code>(.*?)<\/code><\/pre>/s.exec(setup)![1]!.replace(/&#(\d+);/g, (_, n: string) => String.fromCharCode(Number(n)));
+    const code = /<pre><code>([^<]*mcpServers[^<]*)<\/code><\/pre>/.exec(setup)![1]!.replace(/&#(\d+);/g, (_, n: string) => String.fromCharCode(Number(n)));
     expect(JSON.parse(code)).toEqual({ mcpServers: { warden: { type: "http", url: "<warden-mcp-url>", headers: { Authorization: "Bearer ${WARDEN_TOKEN}" } } } });
     // A shell expands $WARDEN_TOKEN into the arguments of the command, and other processes can read them.
     expect(setup).not.toMatch(/claude mcp add|--header/);
@@ -557,7 +558,7 @@ it("offers the six clients, Drive access and tool change controls", async () => 
   const agents = await (await t.get("/agents")).text();
   expect(agents).toContain('<dialog id="add-agent"');
   expect([...agents.matchAll(/type="radio" name="harness" value="([^"]+)"/g)].map((m) => m[1]))
-    .toEqual(["claude", "codex", "cursor", "grok", "vscode", "custom"]);
+    .toEqual(["claude", "codex", "grok", "muse", "cursor", "custom"]);
   expect(agents).toMatch(/class="icon custom"[^>]*stroke="currentColor"/);
   const integrations = await (await t.get("/connections")).text();
   for (const path of ["folder", "full"]) expect(integrations).toContain(`action="/drive/access/${path}"`);
@@ -606,15 +607,16 @@ it("links only owner requests to Approvals and sends client and native requests 
   const client = add("client");
   const native = add("native");
   const page = await (await t.get("/")).text();
-  expect(page).toContain('<strong>0</strong><span class="stat-label">Pending approvals</span>');
-  expect(page).not.toContain("Review request");
+  expect(page).toContain("Nothing waits for you.");
+  expect(page).not.toContain('class="badge"');
+  expect(page).not.toContain("data-request");
   expect(page).not.toContain("Waiting for you");
   expect(page).toContain('2 requests await approval in the client. <a href="/audit">View Activity</a>');
 
   const owner = add("owner");
   const mixed = await (await t.get("/")).text();
-  expect(mixed).toContain('<strong>1</strong><span class="stat-label">Pending approvals</span>');
-  expect(mixed).toContain(`href="/approvals/${owner}">Review request`);
+  expect(mixed).toContain('<span class="badge">1<');
+  expect(mixed).toContain(`<a class="details-link" href="/approvals/${owner}">Details `);
   expect((await t.get(`/approvals/${owner}`)).status).toBe(200);
   expect(mixed).toContain("2 requests await approval in the client.");
   for (const id of [client, native]) expect(mixed).not.toContain(`/approvals/${id}`);
@@ -647,13 +649,12 @@ it("opens the rule form with the exact Notion write and saves a rule that covers
   const resource = request.items[0]!.resource;
   const link = "/rules?" + new URLSearchParams({ open: "add", agent: request.agent, resource, operation: "update" });
   for (const path of ["/approvals", `/approvals/${id}`]) {
-    expect(await (await t.get(path)).text()).toContain(`href="${link.replaceAll("&", "&#38;")}">Create allow rule`);
+    expect(await (await t.get(path)).text()).toContain(`href="${link.replaceAll("&", "&#38;")}">Always allow`);
   }
   const form = await (await t.get(link)).text();
   expect(form).toContain(`name="target" value="${resource}"`);
   expect(form).toContain(`<option value="${request.agent}" selected>`);
   expect(form).toMatch(/value="notion-page"[^>]* selected>/);
-  expect(form).toContain('<details class="more options" open><summary>More options</summary>');
   expect(form).toContain('<option value="update" selected>');
   expect(await t.admin.rules.list()).toHaveLength(0);
   expect((await t.post("/rules", { kind: "notion-page", target: resource, agent: request.agent, decision: "allow", operation: "update" })).status).toBe(303);
@@ -667,7 +668,7 @@ it.each(["calendar", "drive"] as const)("omits the rule link for a generic %s wr
   const t = open(world.app);
   const page = await (await t.get(`/approvals/${id}`)).text();
   expect(page).toContain("Allow once");
-  expect(page).not.toContain("Create allow rule");
+  expect(page).not.toContain("Always allow");
   expect(page).not.toContain("data-options");
 });
 
@@ -678,7 +679,7 @@ it("omits a file rule for a Drive write that needs a folder rule", async () => {
   const t = open(world.app);
   const page = await (await t.get(`/approvals/${reply.pending!.request_id}`)).text();
   expect(page).toContain("gdrive:file:docBudget");
-  expect(page).not.toContain("Create allow rule");
+  expect(page).not.toContain("Always allow");
 });
 
 it("omits a Notion rule when the displayed page alone cannot cover the request", async () => {
@@ -693,7 +694,7 @@ it("omits a Notion rule when the displayed page alone cannot cover the request",
     const reply = await world.app.notion.run(ctx, { purpose: PURPOSE }, call);
     const page = await (await t.get(`/approvals/${reply.pending!.request_id}`)).text();
     expect(page).toContain("Allow once");
-    expect(page).not.toContain("Create allow rule");
+    expect(page).not.toContain("Always allow");
   }
 });
 

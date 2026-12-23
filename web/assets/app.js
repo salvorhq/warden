@@ -7,8 +7,8 @@ const ruleQuestion = (form, decision) => {
   const agent = form.elements.namedItem("agent").value;
   const operation = form.elements.namedItem("operation").value;
   if (agent === rule.agent && operation === rule.operation && decision === rule.decision) return "";
-  // A Deny for any kind of request, for the same agent, only closes more.
-  if (decision === "deny" && operation === "*" && agent === rule.agent) return "";
+  // A Deny for any kind of request, for the same agent, closes its own target. But without an Ask rule, a query can lose its approval.
+  if (decision === "deny" && operation === "*" && agent === rule.agent) return rule.denied ? `Change this rule? ${rule.denied}` : "";
   const agents = [rule.agent, ...(agent !== rule.agent && decision !== "deny" ? [agent] : [])];
   const found = agents.filter((who) => Object.hasOwn(rule.warnings, who)).map((who) => rule.warnings[who]);
   return found.length ? `Change this rule? ${found.join(" ")}` : "";

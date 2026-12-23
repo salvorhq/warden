@@ -99,7 +99,7 @@ describe("the add form warns when a new rule replaces an Ask rule (M1)", () => {
       expect(open(page(rows([["codex", all, "allow"], ["*", target, "ask"]])))({ kind, agent: "*", decision: "deny", operation: "read" })).toContain("You have 1 Ask rule for any agent: ");
       const text = open(page(rows([["*", all, "allow"], ["codex", LABEL, "ask"]])))({ kind: "label", decision: "allow", operation: "search" });
       expect(text).toContain("You have 1 Ask rule for Codex: anything labelled legal.");
-      expect(text).toContain("Gmail and WhatsApp requests");
+      expect(text).toContain(`Then ${service} requests`);
     });
 
     it("keeps the other warning of the form in front of this one", () => {

@@ -113,14 +113,19 @@ interface AllowRules { count: number; nouns: Map<string, number>; ops: Op[]; age
 /**
  * `drop`: a rule that goes away or changes. `removed`: nothing replaces it, so an Allow rule that it does not hide, or that
  * needs its access, is not in the answer. `beside`: a rule that stays and decides before the rules for any agent on its
- * target. `ops`: these kinds of request only. `noun`: these kinds of rule only, by name and by source.
+ * target. `ops`: these kinds of request only. `noun`: these kinds of rule only, by name and by source. `denied`: a Deny on the
+ * same target replaces `drop`, so only the query approval can go away.
  */
-interface AllowQuery { drop?: RuleRow | undefined; removed?: boolean; beside?: RuleRow; ops?: readonly Op[] | undefined; noun?: ((noun: string, source: RuleRow["source"]) => boolean) | undefined }
+interface AllowQuery { drop?: RuleRow | undefined; removed?: boolean; denied?: boolean; beside?: RuleRow; ops?: readonly Op[] | undefined; noun?: ((noun: string, source: RuleRow["source"]) => boolean) | undefined }
 const isFileRule = (noun: string): boolean => noun === RULE_NOUN["gdrive-file"];
 /** A Drive rule that gives access. A file rule never does (DrivePolicy). */
 const givesAccess = (r: RuleRow): boolean => r.decision !== "deny" && (r.resource === ALL_DRIVE || FOLDER_URI.test(r.resource));
 /** An Ask rule hides this Allow rule on the same target. The agent's own rule, and a rule for the exact kind of request, come first. */
 const hides = (ask: RuleRow, r: RuleRow): boolean => (r.agent === ask.agent && r.source === ask.source ? r.operation === "*" : ask.agent !== "*");
+/** An owner rule that decides about a whole search in Gmail or WhatsApp. */
+const isWide = (r: RuleRow): boolean => r.source === "owner" && WIDE_KINDS.has(kindOf(r.resource));
+/** The rules of one agent that decide before its label rules (EmailPolicy, MessagePolicy), so a label rule never hides them. */
+const BEFORE_LABEL: ReadonlySet<string | undefined> = new Set([RULE_NOUN["email-address"], RULE_NOUN["email-domain"], RULE_NOUN["whatsapp-chat"]]);
 /** The Ask rules on one type of target that a new rule for one kind of request replaces. */
 interface Replaced { count: number; named: string[] }
 /** No text names more agents or targets than this, so its length does not grow with the number of rules. */
@@ -143,6 +148,8 @@ class RuleIndex {
   private readonly asks = new Map<string, Replaced>();
   /** The kinds of request that an Allow rule opens on all of Gmail, an email account or all of WhatsApp, by integration and agent. */
   private readonly wideAllows = new Set<string>();
+  /** How many Ask rules make Warden ask about each query (requiresQueryApproval), by integration, agent and kind of request. No label rules: the page does not know which integration a label covers. */
+  private readonly queryAsks = new Map<string, number>();
   /** How many Deny rules on one Granola folder or meeting each agent has. */
   private readonly granolaDenials = new Map<string, number>();
   /** The agents with an Ask rule on a Drive folder, and how many each has. */
@@ -182,7 +189,7 @@ class RuleIndex {
         for (const [who, ops] of [[r.agent, this.open(r, id)], ["", this.open(r, id, true)]] as const) {
           this.count(this.allowed, `${id} ${who}`, r, id, ops);
           if (EMAIL_DOMAIN_URI.test(r.resource)) this.count(this.byDomain, `${r.resource} ${who}`, r, id, ops);
-          if (r.source === "owner" && WIDE_KINDS.has(kindOf(r.resource))) for (const op of ops) this.wideAllows.add(`${id} ${who} ${op}`);
+          if (isWide(r)) for (const op of ops) this.wideAllows.add(`${id} ${who} ${op}`);
         }
       } else if (r.decision === "ask" && FOLDER_URI.test(r.resource)) {
         this.askFolders.set(r.agent, (this.askFolders.get(r.agent) ?? 0) + 1);
@@ -191,6 +198,10 @@ class RuleIndex {
         const key = `${kindOf(r.resource)} ${r.agent}`;
         this.denials.set(key, (this.denials.get(key) ?? new Set<RuleOperation>()).add(r.operation));
         if (insideGranola(r)) this.granolaDenials.set(r.agent, (this.granolaDenials.get(r.agent) ?? 0) + 1);
+      }
+      if (kindOf(r.resource) !== "label") for (const op of this.askedOps(r, id)) {
+        const key = `${id} ${r.agent} ${op}`;
+        this.queryAsks.set(key, (this.queryAsks.get(key) ?? 0) + 1);
       }
       // A label has two integrations, but its rule counts one time.
       if (r.decision === "ask" && r.operation === "*" && r.source === "owner" && id === readersOf(r)[0] && LABEL_READERS.includes(id)) this.countAsk(r, id);
@@ -207,6 +218,24 @@ class RuleIndex {
       found.count++;
       if (found.named.length < NAMED) found.named.push(r.resource);
     }
+  }
+
+  /** The kinds of query that an Ask rule makes Warden ask about, and that no other rule of the same agent on the same target decides. */
+  private askedOps(r: RuleRow, id: ConnectorId): readonly Op[] {
+    if (r.decision !== "ask" || r.source !== "owner" || !LABEL_READERS.includes(id)) return [];
+    const own = this.rowsOf(r.agent, r.resource).filter((x) => x.source === "owner" && x.id !== r.id);
+    return ANY_KIND[id].filter((op) => (r.operation === "*" ? !own.some((x) => x.operation === op) : r.operation === op));
+  }
+  /**
+   * The kinds of query that need no approval for an agent ("*": for any agent) when an Ask rule goes away, if an Allow rule covers
+   * them. This does not depend on the rule that decides about one target: each Ask rule of the agent, or for any agent, counts.
+   */
+  private freed(ask: RuleRow, id: ConnectorId, agent: string): readonly Op[] {
+    const itself = kindOf(ask.resource) === "label" ? 0 : 1;
+    const asks = (who: string, op: Op) => this.queryAsks.get(`${id} ${who} ${op}`) ?? 0;
+    // Without the rule for one kind of request, an Ask for any kind on the same target still asks.
+    const stays = ask.operation !== "*" && this.rowsOf(ask.agent, ask.resource).some((x) => x.source === "owner" && x.operation === "*" && x.decision === "ask");
+    return stays ? [] : this.askedOps(ask, id).filter((op) => asks("*", op) + (agent === "*" ? 0 : asks(agent, op)) - (agent === "*" && ask.agent !== "*" ? 0 : itself) <= 0);
   }
 
   private count(into: Map<string, Map<string, Tally>>, where: string, r: RuleRow, id: ConnectorId, ops: readonly Op[]): void {
@@ -285,7 +314,7 @@ class RuleIndex {
    * page does not know which folder or page is inside which, so a rule in the answer can apply, but does not always apply.
    * null: no Allow rule can apply.
    */
-  allows(id: ConnectorId, agent: string, { drop, removed = false, beside, ops: wanted, noun }: AllowQuery = {}): AllowRules | null {
+  allows(id: ConnectorId, agent: string, { drop, removed = false, denied = false, beside, ops: wanted, noun }: AllowQuery = {}): AllowRules | null {
     const anyone = agent === "*";
     const walls = DENY_WINS.has(id) ? [this.denied("*", ALL_OF[id], drop), ...(anyone ? [] : [this.denied(agent, ALL_OF[id], drop)])] : [];
     const leaf = drop && LEAF.has(nounOf(drop, id)) ? nounOf(drop, id) : undefined;
@@ -294,7 +323,10 @@ class RuleIndex {
     const noFiles = needsAccess !== undefined && !this.keepsAccess(anyone ? "" : agent, needsAccess);
     // The counts do not know `drop` or `beside`, so the rules on that target leave the counts and get an answer of their own.
     const on = drop ?? beside;
-    const counts = (r: RuleRow) => r.id !== drop?.id && !(beside && !anyone && r.agent === "*") && !(removed && drop?.decision === "ask" && !hides(drop, r));
+    const counts = (r: RuleRow) => !denied && r.id !== drop?.id && !(beside && !anyone && r.agent === "*") && !(removed && drop?.decision === "ask" && !hides(drop, r));
+    // An Ask rule for any agent does not hide an agent's own Allow rule on the same target, but it asks about each query.
+    const asked = (r: RuleRow): readonly Op[] => (drop?.decision === "ask" && drop.agent === "*" && r.agent !== "*" && isWide(r)
+      ? this.freed(drop, id, r.agent).filter((op) => r.operation === op || !this.rowsOf(r.agent, r.resource).some((x) => x.source === "owner" && x.operation === op)) : []);
     const local = on ? this.rowsFor(agent, on.resource).filter((r) => r.decision === "allow") : [];
     const gone = new Map<string, Map<string, number>>();
     for (const r of local) {
@@ -315,11 +347,17 @@ class RuleIndex {
       }
       for (const uri of named) if (!found.named.includes(uri)) found.named.push(uri);
     };
-    for (const r of local) if (counts(r)) add({ noun: nounOf(r, id), source: r.source, ops: this.open(r, id, anyone, drop) }, 1, [r.agent], this.names?.has(r.resource) ? [r.resource] : []);
+    for (const r of local) {
+      const open = this.open(r, id, anyone, drop);
+      add({ noun: nounOf(r, id), source: r.source, ops: counts(r) ? open : through(asked(r), [new Set(OP_ORDER.filter((op) => !open.includes(op)))]) }, 1, [r.agent], this.names?.has(r.resource) ? [r.resource] : []);
+    }
     // For a rule on one email address, only the rules on its own domain count.
     const domain = domainOfRule(drop);
-    const tallies = (anyone ? [""] : [agent, "*"]).flatMap((where) => [
-      ...[...this.allowed.get(`${id} ${where}`) ?? []].filter(([, t]) => !domain || t.noun !== RULE_NOUN["email-domain"]),
+    const label = drop !== undefined && !anyone && drop.agent === agent && kindOf(drop.resource) === "label";
+    // A Deny of one agent on all of the integration blocks the rules for any agent.
+    const wheres = anyone ? [""] : denied && drop && drop.resource === ALL_OF[id] ? [agent] : [agent, "*"];
+    const tallies = wheres.flatMap((where) => [
+      ...[...this.allowed.get(`${id} ${where}`) ?? []].filter(([, t]) => (!domain || t.noun !== RULE_NOUN["email-domain"]) && !(label && where === agent && t.source === "owner" && BEFORE_LABEL.has(t.noun))),
       ...(domain ? this.byDomain.get(`${domain} ${where}`) ?? [] : []),
     ]);
     for (const [key, t] of tallies) {
@@ -342,10 +380,34 @@ class RuleIndex {
     return found.count ? found : null;
   }
 
+  /** The Allow rules that let a query pass without an approval when a Deny on the same target replaces an Ask rule. */
+  freedByDeny(id: ConnectorId, ask: RuleRow): AllowRules | null {
+    const wide = new Set([...WIDE_KINDS].map((kind) => RULE_NOUN[kind]));
+    const noun = (name: string, source: RuleRow["source"]) => source === "owner" && (wide.has(name) || name.endsWith(` for all of ${CONNECTOR_NAME[id]}`));
+    const ops = this.freed(ask, id, ask.agent);
+    return ops.length ? this.allows(id, ask.agent, { drop: ask, denied: true, ops, noun }) : null;
+  }
+
+  /**
+   * The Allow rules for private notes in Granola. A meeting that passes without a question brings its private notes too, when
+   * a rule allows them (privateNotesAllowed). `target`: the folder or the meeting, when the page knows it. GranolaPolicy decides.
+   */
+  notes(agent: string, target: string, drop?: RuleRow): AllowRules | null {
+    const [, kind, key = ""] = target.split(":");
+    const d = this.granola().meeting(agent, "private_notes", kind === "meeting" ? key : "", kind === "folder" ? [key] : []);
+    // An agent can have its own rule instead of a Deny for any agent.
+    if (agent !== "*" && d.kind === "deny" && d.ruleSource !== "default") return null;
+    // A rule for reading never hides a rule for private notes, so this is not a question about the removal.
+    return this.allows("granola", agent, { drop, ops: ["private_notes"] });
+  }
+  private readonly find = (who: string, resource: string, source: string, operation = "*") => this.rowsOf(who, resource).find((x) => x.source === source && x.operation === operation);
+  private granola(): GranolaPolicy { return new GranolaPolicy({ find: this.find } as unknown as RuleStore); }
+
   /**
    * The kinds of request where a new Ask or Allow rule can hide a Deny on its own target. An agent's own rule hides the rule
    * for any agent, and a rule for one kind of request hides the rule for any kind. The form does not know the exact folder or
-   * address, so a Deny on any target of that type counts. Where a Deny always wins, a new rule hides none.
+   * address, so a Deny on any target of that type counts. Where a Deny always wins, a new rule hides none. A label rule can only
+   * activate an older permission, and a label Deny for any agent blocks that next to the agent's own rule too.
    */
   uncovers(id: ConnectorId, kind: TargetKind, agent: string, operation: RuleOperation): readonly Op[] {
     if (DENY_WINS.has(id)) return [];
@@ -356,7 +418,7 @@ class RuleIndex {
       if (own.some((r) => r.operation === op)) return false;
       const any = own.find((r) => r.operation === "*");
       if (any && (any.decision === "deny" || ANY_KIND[id].includes(op))) return operation !== "*" && any.decision === "deny";
-      return (operation !== "*" && denies(agent, "*")) || (agent !== "*" && (denies("*", "*") || denies("*", op)));
+      return (operation !== "*" && denies(agent, "*")) || (agent !== "*" && kind !== "label" && (denies("*", "*") || denies("*", op)));
     });
   }
 
@@ -365,9 +427,8 @@ class RuleIndex {
    * An Ask on one target makes Warden ask about each search of all of the integration (requiresQueryApproval), so without
    * it other results can pass too. That needs an Allow rule on all of the integration or on an account.
    */
-  replacedAsks(kind: TargetKind, agent: string, op: Op, decision: Decision): Replaced | undefined {
-    const ids = kind === "label" ? LABEL_READERS : CONNECTOR_IDS.filter((id) => connectorOfKind(kind) === id);
-    const wide = (decision === "allow" && WIDE_KINDS.has(kind)) || ids.some((id) => (agent === "*" ? [""] : [agent, "*"]).some((who) => this.wideAllows.has(`${id} ${who} ${op}`)));
+  replacedAsks(id: ConnectorId, kind: TargetKind, agent: string, op: Op, decision: Decision): Replaced | undefined {
+    const wide = (decision === "allow" && WIDE_KINDS.has(kind)) || (agent === "*" ? [""] : [agent, "*"]).some((who) => this.wideAllows.has(`${id} ${who} ${op}`));
     return wide ? this.asks.get(`${kind} ${agent} ${op}`) : undefined;
   }
 
@@ -379,8 +440,8 @@ class RuleIndex {
     if (r.decision !== "deny" || !insideGranola(r)) return null;
     const denials = (who: string) => (this.granolaDenials.get(who) ?? 0) - (who === r.agent ? 1 : 0);
     if (denials("*") > 0) return null;
-    const find = (who: string, resource: string, source: string, operation = "*") => this.rowsOf(who, resource).find((x) => x.source === source && x.operation === operation);
-    const policy = new GranolaPolicy({ find } as unknown as RuleStore);
+    const find = this.find;
+    const policy = this.granola();
     const passes = (who: string) => (who === "*" || denials(who) <= 0) && policy.digest(who).kind === "allow";
     // Only the last Deny for any agent comes here, so one page reads this list one time.
     const agents = r.agent !== "*" ? [r.agent] : [...new Set(["*", ...(this.byResource.get(ALL_GRANOLA) ?? []).map((x) => x.agent)])];
@@ -449,6 +510,16 @@ function mayAllow(found: AllowRules | null, id: ConnectorId, agent: string, name
   return `${already ? `${rules} can` : `This can let ${rules}`} take effect for ${who} without your approval: ${nounsOf(found)}${named.length ? `, such as ${inWords(named)}` : ""}. Without a question: ${ops}.`;
 }
 
+/** The warning about each Allow rule that can apply without the rule `r` (mayAllow), in every integration that reads `r`. */
+function uncovered(rules: RuleIndex, r: RuleRow, agent: string, names?: ChatNames, query: Pick<AllowQuery, "removed" | "ops"> = {}): string {
+  return readersOf(r).map((id, n) => {
+    // Each integration reads the label rules, but the text names them one time.
+    const found = rules.allows(id, agent, { ...query, drop: r, noun: n ? (noun) => noun !== RULE_NOUN.label : undefined });
+    const notes = id === "granola" && found?.ops.includes("read") && query.ops && !query.ops.includes("private_notes") ? rules.notes(agent, r.resource, r) : null;
+    return [mayAllow(found, id, agent, names), mayAllow(notes, id, agent, names)];
+  }).flat().filter(Boolean).join(" ");
+}
+
 /** The same for all of Drive, or for one folder. */
 const driveByOperation = (rules: RuleIndex, agent: string, folder?: string): DriveByOperation =>
   rules.at(agent, { levels: folder ? [[folder.slice("gdrive:folder:".length)]] : [] });
@@ -515,15 +586,16 @@ function afterRemoval(rules: RuleIndex, r: RuleRow, names?: ChatNames): Removal 
 }
 function removalOf(rules: RuleIndex, r: RuleRow, names?: ChatNames): Removal {
   const id = connectorOf(r.resource);
-  if (!id || r.source !== "owner") return { off: false, text: "" };
+  if (r.source !== "owner") return { off: false, text: "" };
   // Only a Drive rule for one kind of request that is not a Deny also closes the other kinds (DrivePolicy).
   // An Ask for any kind of request never applies to a change in Notion (NotionPolicy), so its removal opens no change.
-  const ops = id === "notion" && r.decision === "ask" && r.operation === "*" ? ANY_KIND.notion : r.operation === "*" || (id === "google-drive" && r.decision !== "deny") ? undefined : [r.operation];
+  // It never applies to private notes in Granola either (GranolaPolicy), so they count only next to a read.
+  const open = r.decision !== "ask" || r.operation !== "*" ? undefined : id === "notion" ? ANY_KIND.notion : id === "granola" ? OP_ORDER.filter((op) => op !== "private_notes") : undefined;
+  const ops = open ?? (r.operation === "*" || (id === "google-drive" && r.decision !== "deny") ? undefined : [r.operation]);
   // A digest needs its own check: a Deny on one folder or meeting for any kind of request blocks it.
   const inner = r.decision === "deny" && insideGranola(r);
   const wanted = inner ? (ops ?? OP_ORDER).filter((op) => op !== "digest") : ops;
-  const warning = [mayAllow(rules.allows(id, r.agent, { drop: r, removed: true, ops: wanted }), id, r.agent, names),
-    inner ? mayAllow(rules.digestsAfter(r), id, r.agent, names) : ""].filter(Boolean).join(" ");
+  const warning = [uncovered(rules, r, r.agent, names, { removed: true, ops: wanted }), inner ? mayAllow(rules.digestsAfter(r), "granola", r.agent, names) : ""].filter(Boolean).join(" ");
   if (id !== "google-drive") return { off: false, text: r.decision !== "allow" ? warning : "" };
   const folder = FOLDER_URI.exec(r.resource)?.[1];
   const file = FILE_URI.exec(r.resource)?.[1];
@@ -663,6 +735,7 @@ export interface DriveForm { agent: string; folder: string }
 const CONNECTOR_OF_KIND: Array<[string, ConnectorId]> = [["email-", "gmail"], ["gcal-", "google-calendar"], ["gdrive-", "google-drive"], ["notion-", "notion"], ["granola-", "granola"], ["whatsapp-", "whatsapp"]];
 const connectorOfKind = (kind: string): ConnectorId | null => CONNECTOR_OF_KIND.find(([prefix]) => kind.startsWith(prefix))?.[1] ?? null;
 export const connectorOf = (resource: string): ConnectorId | null => connectorOfKind(kindOf(resource));
+const readersOfKind = (kind: TargetKind): readonly ConnectorId[] => (kind === "label" ? LABEL_READERS : CONNECTOR_IDS.filter((id) => connectorOfKind(kind) === id));
 /** The first target type in the rule form when the page shows one connector. */
 const FIRST_KIND: Record<ConnectorId, string> = { gmail: "email-address", "google-calendar": "gcal-calendar", "google-drive": "gdrive-folder", notion: "notion-page", granola: "granola-folder", whatsapp: "whatsapp-chat" };
 
@@ -768,10 +841,10 @@ function replacesAsk(found: Replaced | undefined, kind: TargetKind, agent: strin
 
 /**
  * The narrower rules that a Deny on one target type can block in Gmail, Granola and WhatsApp. In Gmail and WhatsApp each type
- * also blocks the older permissions, so one address or one chat is in this list too (EmailPolicy, MessagePolicy).
+ * also blocks the older permissions, so one address, one chat or a label is in this list too (EmailPolicy, MessagePolicy).
  */
 const INSIDE: Partial<Record<TargetKind, readonly TargetKind[]>> = {
-  "email-all": ["email-address", "email-domain", "email-account"], "email-account": ["email-address", "email-domain"], "email-domain": ["email-address"], "email-address": [],
+  "email-all": ["email-address", "email-domain", "email-account"], "email-account": ["email-address", "email-domain"], "email-domain": ["email-address"], "email-address": [], label: [],
   "granola-all": ["granola-folder", "granola-meeting"], "granola-folder": ["granola-meeting"], "whatsapp-all": ["whatsapp-chat"], "whatsapp-chat": [],
 };
 
@@ -800,22 +873,29 @@ function addWarnings(index: RuleIndex, agents: string[], ids: readonly Connector
     else found[ALL_KIND[id]] = [{ on: ["allow"], agents: warnings }];
   }
   for (const [kind, inside] of Object.entries(INSIDE) as Array<[TargetKind, readonly TargetKind[]]>) {
-    const id = CONNECTOR_OF_KIND.find(([prefix]) => kind.startsWith(prefix))![1];
-    if (!ids.includes(id)) continue;
+    const readers = readersOfKind(kind).filter((id) => ids.includes(id));
     const nouns = new Set(inside.map((k) => RULE_NOUN[k]));
-    const noun = (name: string, source: RuleRow["source"]) => nouns.has(name) || (source === "grant" && id !== "granola");
     const warnings = each((agent) => (["*", ...OP_ORDER.filter((op) => !WRITE_OPS.has(op as NotionOp))] as const).map((op) => {
-      const ops = index.uncovers(id, kind, agent, op);
-      return [op, ops.length ? mayAllow(index.allows(id, agent, { ops, noun }), id, agent, names) : ""];
+      const texts = readers.flatMap((id) => {
+        const ops = index.uncovers(id, kind, agent, op);
+        if (!ops.length) return [];
+        const allows = index.allows(id, agent, { ops, noun: (name, source) => nouns.has(name) || (source === "grant" && id !== "granola") });
+        const notes = id === "granola" && allows?.ops.includes("read") ? index.notes(agent, ALL_GRANOLA) : null;
+        return [mayAllow(allows, id, agent, names), mayAllow(notes, id, agent, names)];
+      });
+      return [op, texts.filter(Boolean).join(" ")];
     }));
     if (Object.keys(warnings).length) (found[kind] ??= []).push({ on: ["ask", "allow"], agents: warnings });
   }
-  const readers = LABEL_READERS.filter((id) => ids.includes(id));
   for (const kind of ["email-address", "email-domain", "email-account", "email-all", "whatsapp-chat", "whatsapp-all", "label"] as const) {
-    const services = readers.filter((id) => kind === "label" || connectorOfKind(kind) === id);
+    const services = readersOfKind(kind).filter((id) => ids.includes(id));
     if (!services.length) continue;
     for (const decision of ["allow", "deny"] as const) {
-      const warnings = each((agent) => ANY_KIND[services[0]!].map((op) => [op, replacesAsk(index.replacedAsks(kind, agent, op, decision), kind, agent, op, inWords(services.map((id) => CONNECTOR_NAME[id])), names)]));
+      const warnings = each((agent) => ANY_KIND[services[0]!].map((op) => {
+        // Only an integration with an Allow rule that is wide enough can lose the approval.
+        const found = services.flatMap((id) => { const asks = index.replacedAsks(id, kind, agent, op, decision); return asks ? [{ id, asks }] : []; });
+        return [op, replacesAsk(found[0]?.asks, kind, agent, op, inWords(found.map(({ id }) => CONNECTOR_NAME[id])), names)];
+      }));
       if (Object.keys(warnings).length) (found[kind] ??= []).push({ on: [decision], also: true, agents: warnings });
     }
   }
@@ -882,16 +962,17 @@ export function editRulePage(rule: RuleRow, agents: string[], csrf: string, inpu
   const withOperation = takesOperation(rule.resource);
   // The rule can hide Allow rules of its agent. The form can also give it another agent or kind of request, so the page has
   // the warning for each agent, and app.js asks with the ones of the old and the new agent.
-  const id = connectorOf(rule.resource);
   const index = new RuleIndex(rules, names);
   const warnings: Record<string, string> = {};
-  if (id) for (const agent of new Set(["*", rule.agent, v.agent || "*", ...agents])) {
-    const warning = mayAllow(index.allows(id, agent, { drop: rule }), id, agent, names);
+  for (const agent of new Set(["*", rule.agent, v.agent || "*", ...agents])) {
+    const warning = uncovered(index, rule, agent, names);
     if (warning) warnings[agent] = warning;
   }
   const own = warnings[rule.agent];
   const others = Object.keys(warnings).some((agent) => agent !== rule.agent);
-  const facts = JSON.stringify({ agent: rule.agent, operation: rule.operation, decision: rule.decision, warnings });
+  // A Deny closes its own target, but the query approval of an Ask rule goes away.
+  const denied = readersOf(rule).map((id) => mayAllow(index.freedByDeny(id, rule), id, rule.agent, names)).filter(Boolean).join(" ");
+  const facts = JSON.stringify({ agent: rule.agent, operation: rule.operation, decision: rule.decision, warnings, denied });
   return html`<p class="back"><a href="/rules">← Back to rules</a></p>
 <h1>Change a rule</h1>
 <p class="lead">Now: ${ruleSentence(rule, names)}.</p>

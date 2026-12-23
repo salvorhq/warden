@@ -1,0 +1,349 @@
+import { readFileSync } from "node:fs";
+import { runInNewContext } from "node:vm";
+import { describe, expect, it, vi } from "vitest";
+import { GranolaPolicy } from "../src/granola/policy.js";
+import { EmailPolicy } from "../src/messages/email/policy.js";
+import { MessagePolicy } from "../src/messages/policy.js";
+import type { RuleRow, RuleStore } from "../src/rules.js";
+import { editRulePage, rulesPage } from "../src/web/pages/rules.js";
+
+/** Review round 9 of the Option 10 v2 pages. Fictional data only. */
+
+const CSRF = "c".repeat(43);
+const FOLDER = "granola:folder:team";
+const MEETING = "granola:meeting:m1";
+const ADDRESS = "email://addr/sam@bank.example";
+const DOMAIN = "email://domain/bank.example";
+const ACCOUNT = "email:work:*";
+const CHAT = "whatsapp://chat/marta@s.whatsapp.net";
+const LABEL = "label:legal";
+const OTHER_LABEL = "label:family";
+const OPERATIONS = ["search", "read", "digest"] as const;
+const ALL_KINDS = "Without a question: searching, reading and getting a digest.";
+type Rule = [agent: string, resource: string, decision: RuleRow["decision"], operation?: RuleRow["operation"], source?: RuleRow["source"]];
+
+const rows = (rules: Rule[]): RuleRow[] => rules.map(([agent, resource, decision, operation = "*", source = "owner"], n) => ({ id: n + 1, agent, resource, operation, decision, source, created_at: "2026-11-11T12:00:00.000Z", created_by_request: null, note: null }));
+const page = (rules: RuleRow[], agents = ["codex", "claude-code"]) => rulesPage(rules, agents, CSRF, 0).html;
+const removals = (html: string, id = 1) => [...html.matchAll(new RegExp(`action="/rules/${id}/delete"[^>]*data-confirm="([^"]*)"`, "g"))].map((m) => m[1]!);
+const store = (rules: RuleRow[]) => {
+  const find = (who: string, resource: string, source: string, op = "*") => rules.find((r) => r.agent === who && r.resource === resource && r.source === source && r.operation === op);
+  return { list: () => rules, find, findFor: (who: string, resource: string, source: string, op: string) => find(who, resource, source, op) ?? find(who, resource, source) } as unknown as RuleStore;
+};
+/** The same numbers in each run. */
+const picker = (seed: number) => <T,>(from: readonly T[]): T => { seed = (seed * 1103515245 + 12345) % 2147483648; return from[Math.floor(seed / 65536) % from.length]!; };
+const keyOf = (r: Rule) => `${r[0]} ${r[1]} ${r[3] ?? "*"} ${r[4] ?? "owner"}`;
+const unique = (list: Rule[]) => [...new Map(list.map((r) => [keyOf(r), r])).values()];
+
+/** Runs app.js with the add form of a page. */
+function open(html: string) {
+  const data = /<form method="post" action="\/rules" class="builder"[^>]*?data-add-warnings="([^"]*)"/.exec(html)?.[1]?.replaceAll("&#34;", '"') ?? null;
+  const values: Record<string, string> = { kind: "granola-all", agent: "codex", decision: "ask", operation: "*" };
+  let changed = () => undefined as void;
+  let submit!: (e: object) => void;
+  const confirm = vi.fn((_: string) => false);
+  const element = () => ({ replaceChildren: () => undefined, dataset: {}, className: "", textContent: "" });
+  const form = { getAttribute: (name: string) => (name === "data-add-warnings" ? data : null), elements: { namedItem: (name: string) => ({ get value() { return values[name]; }, selectedOptions: [{ textContent: "", dataset: {}, getAttribute: () => "" }] }) },
+    addEventListener: (_: string, run: () => void) => { const before = changed; changed = () => { before(); run(); }; } };
+  const kind = { get value() { return values.kind; }, form, addEventListener: () => undefined, selectedOptions: [{ getAttribute: () => "" }] };
+  const warning = { textContent: "", hidden: false };
+  const icon = { dataset: { harness: "custom" }, cloneNode: () => element() };
+  const byId: Record<string, object | null> = { kind, "add-warning": html.includes('id="add-warning"') ? warning : null, "agent-icons": { content: { children: [icon], querySelector: () => icon } },
+    "agent-preview": element(), "service-preview": element(), "decision-preview": element() };
+  const document = { addEventListener: (type: string, run: (e: object) => void) => { if (type === "submit") submit = run; }, getElementById: (id: string) => byId[id] ?? null, querySelectorAll: () => [], querySelector: () => null, createElement: element };
+  runInNewContext(readFileSync(new URL("../web/assets/app.js", import.meta.url), "utf8"), { document, window: { confirm, addEventListener: () => undefined }, location: { pathname: "/rules", search: "" }, URLSearchParams });
+  /** The text in the form. The question before the save must have the same text. */
+  return (change: Record<string, string>): string => {
+    Object.assign(values, { agent: "codex", decision: "ask", operation: "*" }, change);
+    changed();
+    const text = warning.hidden ? "" : warning.textContent;
+    confirm.mockClear();
+    submit({ preventDefault: () => undefined, target: form });
+    expect(confirm.mock.calls[0]?.[0] ?? "").toBe(text && `Save this rule? ${text}`);
+    return text;
+  };
+}
+
+const queryPolicy: Record<string, (rules: RuleRow[], operation: "search" | "read" | "digest") => boolean> = {
+  gmail: (rules, operation) => new EmailPolicy(store(rules), { labelsOf: () => [], chatsOf: () => [] }, 0).requiresQueryApproval({ agent: "codex", operation, purposeFit: 1, accounts: ["work"] }),
+  whatsapp: (rules, operation) => new MessagePolicy(store(rules), { labelsOf: () => [] }, 0).requiresQueryApproval({ agent: "codex", operation, purpose: "", taskId: null, need: "", purposeFit: 1 }),
+};
+
+/** The text in the row and the question before the removal of the first rule. */
+const warned = (rules: Rule[]): string => {
+  const html = page(rows(rules));
+  const [question] = removals(html);
+  const row = html.split('<li class="rule-row">').find((part) => part.includes('action="/rules/1/delete"'))!;
+  const note = /<span class="muted">If you remove this rule: ([^<]*)<\/span>/.exec(row)?.[1] ?? "";
+  if (note) expect(question).toContain(note);
+  else expect(question).not.toContain("without your approval");
+  return note;
+};
+
+/** Sends the edit form of the first rule through app.js. The answer is the question, or "" when there is none. */
+function edit(rules: Rule[], change: Partial<Record<"agent" | "operation" | "decision", string>>): string {
+  const list = rows(rules);
+  const html = editRulePage(list[0]!, ["codex", "claude-code"], CSRF, undefined, undefined, list).html;
+  const value = /<form[^>]*? data-rule="([^"]*)"/.exec(html)?.[1]?.replaceAll("&#34;", '"') ?? null;
+  let submit!: (e: object) => void;
+  const confirm = vi.fn((_: string) => false);
+  const document = { addEventListener: (type: string, run: (e: object) => void) => { if (type === "submit") submit = run; }, getElementById: () => null, querySelectorAll: () => [], querySelector: () => null };
+  runInNewContext(readFileSync(new URL("../web/assets/app.js", import.meta.url), "utf8"), { document, window: { confirm, addEventListener: () => undefined }, location: { pathname: "/rules/1/edit", search: "" }, URLSearchParams });
+  const { agent, operation, decision } = list[0]!;
+  const fields: Record<string, string> = { agent, operation, decision, ...change };
+  submit({ preventDefault: () => undefined, target: { elements: { namedItem: (name: string) => ({ value: fields[name] }) }, getAttribute: (name: string) => (name === "data-rule" ? value : null) } });
+  return confirm.mock.calls[0]?.[0] ?? "";
+}
+const dropped = (name: string, before: Rule[], after: Rule[]) => OPERATIONS.some((op) => queryPolicy[name]!(rows(before), op) && !queryPolicy[name]!(rows(after), op));
+const general = (service: string, what = ALL_KINDS) => `This can let 1 Allow rule take effect for Codex without your approval: 1 general rule for all of ${service}. ${what}`;
+const MESSAGES: Array<[name: string, all: string, target: string, service: string]> = [["gmail", "email:*", ADDRESS, "Gmail"], ["whatsapp", "whatsapp:*", CHAT, "WhatsApp"]];
+
+describe("the edit form asks before Ask becomes Deny (M1)", () => {
+  it.each(MESSAGES)("%s", (name, all, target, service) => {
+    for (const resource of [target, LABEL]) for (const agent of ["codex", "*"]) {
+      const rest: Rule[] = [["codex", all, "allow"]];
+      const rules: Rule[] = [[agent, resource, "ask"], ...rest];
+      expect(dropped(name, rules, [[agent, resource, "deny"], ...rest])).toBe(true);
+      expect(edit(rules, { decision: "deny" })).toBe(`Change this rule? ${general(service)}`);
+    }
+    expect(edit([["codex", target, "ask", "read"], ["codex", all, "allow"]], { decision: "deny", operation: "*" })).toBe(`Change this rule? ${general(service, "Without a question: reading.")}`);
+    // A shared Ask on all of the integration does not hide the agent's own Allow, but it asks about each query.
+    expect(edit([["*", all, "ask"], ["codex", all, "allow"]], { decision: "deny" })).toBe(`Change this rule? ${general(service)}`);
+  });
+
+  it.each(MESSAGES)("%s: asks nothing when a query keeps its approval", (_, all, target) => {
+    const quiet: Rule[][] = [
+      [["codex", target, "ask"]],
+      [["codex", target, "ask"], ["claude-code", all, "allow"]],
+      [["codex", target, "ask"], ["codex", target, "ask", "read"], ["codex", all, "allow", "read"]],
+      [["codex", target, "ask"], ["codex", all, "allow"], ["*", all, "ask"]],
+      [["codex", target, "deny", "read"], ["codex", all, "allow"]],
+      [["codex", all, "ask"], ["*", all, "allow"]],
+    ];
+    for (const rules of quiet) expect(edit(rules, { decision: "deny", operation: "*" }), JSON.stringify(rules)).toBe("");
+  });
+
+  it.each(MESSAGES)("%s: never stays silent when the real policy drops the query approval", (name, all, target) => {
+    const pick = picker(53);
+    const targets = [all, ...(name === "gmail" ? [ACCOUNT, DOMAIN] : []), target, LABEL];
+    let lost = 0;
+    for (let round = 0; round < 4000; round++) {
+      const rules = unique([[pick(["codex", "*"]), pick(targets), "ask", pick(["*", "read"] as const)], ...Array.from({ length: 3 }, (): Rule => [pick(["codex", "*"]), pick(targets), pick(["allow", "allow", "ask", "deny"] as const), pick(["*", "*", "read"] as const)])]);
+      const [first, ...rest] = rules as [Rule, ...Rule[]];
+      const denied: Rule = [first[0], first[1], "deny", "*"];
+      if (first[2] !== "ask" || rest.some((r) => keyOf(r) === keyOf(denied)) || !dropped(name, rules, [denied, ...rest])) continue;
+      lost++;
+      expect(edit(rules, { decision: "deny", operation: "*" }), JSON.stringify(rules)).toContain("without your approval");
+    }
+    expect(lost).toBeGreaterThan(50);
+  });
+});
+
+describe("the removal of a shared Ask rule names the agent that loses the query approval (M2)", () => {
+  it.each(MESSAGES)("%s", (name, all, target, service) => {
+    const allow: Rule = ["codex", all, "allow"];
+    for (const resource of [all, target, LABEL]) {
+      const rules: Rule[] = [["*", resource, "ask"], allow];
+      expect(dropped(name, rules, [allow])).toBe(true);
+      expect(warned(rules), resource).toBe(general(service));
+    }
+    expect(warned([["*", all, "ask", "read"], allow])).toBe(general(service, "Without a question: reading."));
+    expect(warned([["*", all, "ask"], ["codex", all, "allow", "read"]])).toContain("Without a question: reading.");
+  });
+
+  it.each(MESSAGES)("%s: stays quiet when another rule keeps the approval", (_, all, target) => {
+    const allow: Rule = ["codex", all, "allow"];
+    for (const rules of [
+      [["*", all, "ask"], allow, ["codex", target, "ask"]],
+      [["*", all, "ask"], allow, ["*", target, "ask"]],
+      [["*", all, "ask", "read"], allow, ["*", all, "ask"]],
+      [["*", all, "ask", "read"], ["codex", all, "allow", "digest"]],
+      [["*", all, "ask", "read"], allow, ["codex", all, "deny", "read"]],
+    ] as Rule[][]) expect(warned(rules), JSON.stringify(rules)).toBe("");
+  });
+
+  it.each(MESSAGES)("%s: never stays silent when the real policy drops the query approval", (name, all, target) => {
+    const pick = picker(59);
+    const targets = [all, all, ...(name === "gmail" ? [ACCOUNT, DOMAIN] : []), target, LABEL];
+    let lost = 0;
+    for (let round = 0; round < 3000; round++) {
+      const rules = unique(Array.from({ length: 4 }, (): Rule => [pick(["codex", "*"]), pick(targets), pick(["allow", "ask", "deny"] as const), pick(["*", "*", "read"] as const)]));
+      if (rules[0]![2] !== "ask" || !dropped(name, rules, rules.slice(1))) continue;
+      lost++;
+      expect(warned(rules), JSON.stringify(rules)).toContain("without your approval");
+    }
+    expect(lost).toBeGreaterThan(50);
+  });
+});
+
+/** The address and the chat have both labels. */
+const labels = { labelsOf: () => ["legal", "family"], chatsOf: () => [ADDRESS, CHAT] };
+const passed = (rules: Rule[]) => OPERATIONS.flatMap((operation) => [
+  ...(new EmailPolicy(store(rows(rules)), labels, 0).correspondent({ agent: "codex", operation, account: "work", address: "sam@bank.example", purposeFit: 1 }).kind === "allow" ? [`gmail ${operation}`] : []),
+  ...(new MessagePolicy(store(rows(rules)), labels, 0).decide({ agent: "codex", operation, purpose: "", taskId: null, need: "", purposeFit: 1, chats: [CHAT] })[0]!.kind === "allow" ? [`whatsapp ${operation}`] : []),
+]);
+const LABEL_TARGETS = [LABEL, LABEL, OTHER_LABEL, "email:*", ACCOUNT, DOMAIN, ADDRESS, "whatsapp:*", CHAT];
+const labelRules = (pick: ReturnType<typeof picker>): Rule[] => unique([[pick(["codex", "*"]), LABEL, pick(["deny", "ask"] as const), pick(["*", "read"] as const)], ...Array.from({ length: 4 }, (): Rule =>
+  pick([0, 0, 0, 1]) ? ["codex", pick([ADDRESS, CHAT]), "allow", pick(["read", "digest"] as const), "grant"] : [pick(["codex", "*"]), pick(LABEL_TARGETS), pick(["allow", "allow", "ask", "deny"] as const), pick(["*", "*", "read"] as const)])]);
+
+describe("a label rule warns about the Allow rules that it hides (M3)", () => {
+  const OTHER = `This can let 1 Allow rule take effect for Codex without your approval: 1 label rule. ${ALL_KINDS}`;
+
+  it.each(["deny", "ask"] as const)("another label on the same address and chat, after a %s", (decision) => {
+    const rules: Rule[] = [["codex", LABEL, decision], ["codex", OTHER_LABEL, "allow"]];
+    expect([passed(rules), passed(rules.slice(1)).length]).toEqual([[], 6]);
+    expect(warned(rules)).toBe(OTHER);
+    for (const change of [{ decision: decision === "deny" ? "ask" : "allow" }, { operation: "read" }, { agent: "claude-code" }]) expect(edit(rules, change), JSON.stringify(change)).toBe(`Change this rule? ${OTHER}`);
+    expect(edit(rules, {})).toBe("");
+  });
+
+  it("names the Allow rules of both integrations, and each label rule one time", () => {
+    const rules: Rule[] = [["codex", LABEL, "deny"], ["codex", OTHER_LABEL, "allow"], ["codex", "email:*", "allow"], ["codex", "whatsapp:*", "allow", "read"]];
+    const text = "This can let 2 Allow rules take effect for Codex without your approval: 1 label rule and 1 general rule for all of Gmail. Without a question: searching, reading and getting a digest. "
+      + "This can let 1 Allow rule take effect for Codex without your approval: 1 operation rule for all of WhatsApp. Without a question: reading.";
+    expect(warned(rules)).toBe(text);
+    expect(edit(rules, { decision: "ask" })).toBe(`Change this rule? ${text}`);
+  });
+
+  it("stays quiet when no other Allow rule can apply", () => {
+    for (const rules of [
+      [["codex", LABEL, "deny"]],
+      [["codex", LABEL, "allow"], ["codex", OTHER_LABEL, "allow"]],
+      [["codex", LABEL, "deny"], ["claude-code", OTHER_LABEL, "allow"]],
+      [["codex", LABEL, "deny", "read"], ["codex", OTHER_LABEL, "allow", "digest"]],
+      [["codex", LABEL, "deny"], ["codex", FOLDER, "allow"]],
+      // The agent's own rule on the address or the chat decides before its label rule.
+      [["codex", LABEL, "deny"], ["codex", ADDRESS, "allow"], ["codex", DOMAIN, "allow"], ["codex", CHAT, "allow"]],
+    ] as Rule[][]) expect(warned(rules), JSON.stringify(rules)).toBe("");
+  });
+
+  it("never stays silent about a request that the real policies let pass after the removal or the edit", () => {
+    const pick = picker(61);
+    let opened = 0;
+    for (let round = 0; round < 3000; round++) {
+      const rules = labelRules(pick);
+      if (rules[0]![2] === "allow") continue;
+      const before = passed(rules);
+      if (passed(rules.slice(1)).some((x) => !before.includes(x))) {
+        opened++;
+        expect(warned(rules), JSON.stringify(rules)).toContain("without your approval");
+      }
+      const asked: Rule[] = [[rules[0]![0], LABEL, "ask", rules[0]![3]!], ...rules.slice(1)];
+      if (rules[0]![2] === "deny" && passed(asked).some((x) => !before.includes(x))) expect(edit(rules, { decision: "ask" }), JSON.stringify(rules)).toContain("without your approval");
+    }
+    expect(opened).toBeGreaterThan(50);
+  });
+});
+
+describe("the add form warns when a new label rule activates an older permission (M4)", () => {
+  it.each([["Gmail", ADDRESS, "email address rule"], ["WhatsApp", CHAT, "WhatsApp chat rule"]])("%s", (_, target, noun) => {
+    const old: Rule[] = [["codex", LABEL, "deny"], ["codex", target, "allow", "read", "grant"]];
+    expect([passed(old).length, passed([...old, ["codex", LABEL, "ask", "read"]]).length]).toEqual([0, 1]);
+    const form = open(page(rows(old)));
+    const text = `This can let 1 Allow rule take effect for Codex without your approval: 1 ${noun}. Without a question: reading.`;
+    for (const decision of ["ask", "allow"]) expect(form({ kind: "label", decision, operation: "read" })).toBe(text);
+    for (const change of [{ decision: "deny", operation: "read" }, { operation: "digest" }, { operation: "*" }, { operation: "read", agent: "claude-code" }] as Array<Record<string, string>>) expect(form({ kind: "label", ...change }), JSON.stringify(change)).toBe("");
+  });
+
+  it("names the older permissions of both integrations", () => {
+    const text = open(page(rows([["*", LABEL, "deny"], ["codex", ADDRESS, "allow", "read", "grant"], ["codex", CHAT, "allow", "read", "grant"]])))({ kind: "label", agent: "*", operation: "read" });
+    expect(text).toContain("1 email address rule.");
+    expect(text).toContain("1 WhatsApp chat rule.");
+  });
+
+  it("stays quiet when a shared label Deny still blocks the older permission", () => {
+    const old: Rule[] = [["*", LABEL, "deny"], ["codex", ADDRESS, "allow", "read", "grant"]];
+    expect(passed([...old, ["codex", LABEL, "ask", "read"]])).toEqual([]);
+    expect(open(page(rows(old)))({ kind: "label", operation: "read" })).toBe("");
+  });
+
+  it("never stays silent about a request that the real policies let pass", () => {
+    const pick = picker(67);
+    let opened = 0;
+    for (let round = 0; round < 6000; round++) {
+      const added: Rule = [pick(["codex", "*"]), LABEL, "ask", pick(["*", "read", "digest"] as const)];
+      const old = labelRules(pick).filter((r) => keyOf(r) !== keyOf(added));
+      const before = passed(old);
+      if (!passed([...old, added]).some((x) => !before.includes(x))) continue;
+      opened++;
+      expect(open(page(rows(old), ["codex"]))({ kind: "label", agent: added[0], operation: added[3]! }), JSON.stringify([added, ...old])).toContain("without your approval");
+    }
+    expect(opened).toBeGreaterThan(20);
+  });
+});
+
+describe("a label warning names only the integrations that can lose the query approval (m1)", () => {
+  it("one integration, or both", () => {
+    const text = (...rules: Rule[]) => open(page(rows([["codex", LABEL, "ask"], ...rules])))({ kind: "label", decision: "allow", operation: "read" });
+    expect(text(["codex", "email:*", "allow"])).toMatch(/Then Gmail requests that need your approval now/);
+    expect(text(["*", ACCOUNT, "allow"])).toMatch(/Then Gmail requests that need your approval now/);
+    expect(text(["codex", "whatsapp:*", "allow"])).toMatch(/Then WhatsApp requests that need your approval now/);
+    expect(text(["codex", "whatsapp:*", "allow", "digest"], ["codex", "email:*", "allow"])).toMatch(/Then Gmail requests that need your approval now/);
+    expect(text(["codex", "whatsapp:*", "allow"], ["codex", "email:*", "allow"])).toMatch(/Then Gmail and WhatsApp requests that need your approval now/);
+  });
+});
+
+describe("a warning about a Granola read includes the private notes (m2)", () => {
+  const NOTES = "This can let 1 Allow rule take effect for Codex without your approval: 1 operation rule for all of Granola. Without a question: reading private notes.";
+  const notes: Rule = ["codex", "granola:*", "allow", "private_notes"];
+  const read: Rule = ["codex", "granola:*", "allow"];
+  /** granola_get_meeting returns the private notes without a question (GranolaFlow). */
+  const leaves = (rules: Rule[]) => { const policy = new GranolaPolicy(store(rows(rules))); return policy.meeting("codex", "read", "m1", ["team"]).kind === "allow" && policy.privateNotesAllowed("codex", "m1", ["team"]); };
+
+  it.each([["folder", FOLDER], ["meeting", MEETING], ["default", "granola:*"]])("the removal of a read rule on one %s", (_, target) => {
+    for (const agent of target === "granola:*" ? ["codex"] : ["codex", "*"]) for (const decision of ["deny", "ask"] as const) {
+      const rules: Rule[] = [[agent, target, decision, "read"], read, notes];
+      expect([leaves(rules), leaves(rules.slice(1))]).toEqual([false, true]);
+      expect(warned(rules)).toBe(`This can let 1 Allow rule take effect for Codex without your approval: 1 general rule for all of Granola. Without a question: reading. ${NOTES}`);
+    }
+  });
+
+  it("does not name them when they stay closed", () => {
+    for (const rules of [
+      [["codex", FOLDER, "deny", "read"], notes],
+      [["codex", FOLDER, "deny", "search"], read, notes],
+      [["codex", FOLDER, "deny", "read"], read, ["claude-code", "granola:*", "allow", "private_notes"]],
+      [["codex", FOLDER, "deny", "read"], read, ["codex", FOLDER, "deny", "private_notes"], notes],
+      [["codex", FOLDER, "deny", "read"], read, ["codex", "granola:*", "deny", "private_notes"], ["codex", MEETING, "allow", "private_notes"]],
+    ] as Rule[][]) expect(warned(rules), JSON.stringify(rules)).not.toContain("private notes");
+  });
+
+  it("the add form names them when a new rule for reading hides a Deny for reading", () => {
+    const old: Rule[] = [["*", "granola:*", "deny", "read"], ["codex", MEETING, "allow"], notes];
+    expect(leaves(old)).toBe(false);
+    for (const operation of ["read", "*", "search"] as const) {
+      expect(leaves([...old, ["codex", "granola:*", "ask", operation]])).toBe(operation !== "search");
+      expect(open(page(rows(old)))({ kind: "granola-all", operation }).includes(NOTES), operation).toBe(operation !== "search");
+    }
+    // A Deny for any kind of request still blocks the notes.
+    expect(open(page(rows([["*", "granola:*", "deny"], ["codex", MEETING, "allow"], ["codex", MEETING, "allow", "private_notes"]])))({ kind: "granola-all", operation: "read" })).not.toContain("private notes");
+  });
+
+  it("never stays silent about the notes when the real policy lets them leave after the removal", () => {
+    const pick = picker(71);
+    let opened = 0;
+    for (let round = 0; round < 4000; round++) {
+      const rules = unique([[pick(["codex", "*"]), pick([FOLDER, MEETING, "granola:*"]), pick(["deny", "ask"] as const), pick(["*", "read", "read"] as const)], ...Array.from({ length: 4 }, (): Rule =>
+        [pick(["codex", "*"]), pick([FOLDER, MEETING, "granola:*", "granola:*"]), pick(["allow", "allow", "ask", "deny"] as const), pick(["*", "read", "private_notes", "private_notes"] as const)])]);
+      if (rules[0]![2] === "allow" || leaves(rules) || !leaves(rules.slice(1))) continue;
+      opened++;
+      expect(warned(rules), JSON.stringify(rules)).toContain("reading private notes");
+    }
+    expect(opened).toBeGreaterThan(50);
+  });
+});
+
+describe("the Rules page takes linear time with shared Ask rules, labels and private notes", () => {
+  it.each<[string, (n: number) => Rule]>([
+    ["one shared Ask default, many agents", (n) => (n === 0 ? ["*", "email:*", "ask"] : n % 2 ? [`agent-${n}`, "email:*", "allow"] : ["*", `email://addr/p${n}@bank.example`, "ask", "read"])],
+    ["many label Deny rules", (n) => (n % 2 ? [`agent-${n}`, LABEL, "allow"] : ["*", `label:l${n}`, n % 4 ? "deny" : "ask", "read"])],
+    ["many private notes", (n) => (n % 2 ? [`agent-${n}`, "granola:*", "allow", n % 4 === 1 ? "private_notes" : "read"] : ["*", `granola:meeting:m${n}`, "deny", "read"])],
+  ])("%s", (_, make) => {
+    const best = (count: number) => {
+      const rules = rows(Array.from({ length: count }, (_x, n) => make(n)));
+      return Math.min(...Array.from({ length: 8 }, () => { const start = performance.now(); page(rules, ["codex", "claude-code"]); return performance.now() - start; }));
+    };
+    best(800);
+    // Eight times the rules: about 8 in linear time, 64 in quadratic time.
+    expect(best(6400) / best(800)).toBeLessThan(24);
+  });
+});

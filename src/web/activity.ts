@@ -16,7 +16,7 @@ const hasDenial = (entry: AuditEntry): boolean => entry.items.some((i) => i.appr
 export function auditKind(entry: AuditEntry, lookup?: WaitLookup): EntryKind {
   if (entry.tool === "rule_change") return "rules";
   if (hasDenial(entry)) return stillWaits(entry, lookup) ? "requests" : partlyAllowed(entry) || partlyApproved(entry) ? "partial" : "denials";
-  if (entry.items.some((i) => i.approval === "allow_once" || (i.approval as string) === "always_allow" || i.outcome === "approved")) return "approvals";
+  if (entry.items.some(approvedItem)) return "approvals";
   return "requests";
 }
 
@@ -137,6 +137,9 @@ export function entryDenial(entry: AuditEntry): ReturnType<typeof itemDenial> {
 /** The answer came from the chat. The agent can supply such an answer, so it never counts as the owner's own answer. */
 export const weakChat = (entry: AuditEntry): boolean => entry.weak || entry.approval_path === "chat";
 
+/** The entry records an approval of this item. A delivery alone does not prove one: a rule can allow the item. */
+const approvedItem = (item: AuditItem): boolean => item.approval === "allow_once" || (item.approval as string) === "always_allow" || item.outcome === "approved";
+
 /** This call gave the agent one item and denied another. An item that an earlier call delivered does not count. */
 export const partlyAllowed = (entry: AuditEntry): boolean => {
   const given = (i: AuditItem) => GIVEN.has(i.outcome) && i.outcome !== "already_delivered";
@@ -181,6 +184,8 @@ export function activityDecisions(entry: AuditEntry, lookup?: WaitLookup): Activ
   if (decision === null) return [];
   if (decision !== "partial" && decision !== "mixed" && !(decision === "waiting" && hasDenial(entry))) return [decision];
   const found = new Set<ActivityDecision>([decision]);
+  // The label says "Waiting for you", but the agent already got a part.
+  if (partlyAllowed(entry)) found.add("partial");
   for (const item of entry.items) {
     const denial = itemDenial(item);
     if (denial !== null) { if (!GIVEN.has(item.outcome)) found.add(denialOf(entry, denial)); }
@@ -223,10 +228,55 @@ export function activityTag(entry: AuditEntry, lookup?: WaitLookup): ActivityTag
   return decision && decision !== "rule" ? ACTIVITY_TAG[decision] : null;
 }
 
-/** The label of a group, entries newest first, in the words of activityTag(). A block wins, then the newest decision. */
+/**
+ * What the entries say about one item in the end, from the newest entry that tells. A delivery or a denial can leave out
+ * who decided, so an older entry then gives the name. `given`: the agent got the item. null: no entry names a decision.
+ */
+function itemResult(seen: Array<{ entry: AuditEntry; item: AuditItem }>, lookup?: WaitLookup): { decision: ActivityDecision | null; given: boolean } {
+  let given = false;
+  let denied = false;
+  let byRule = false;
+  for (const { entry, item } of seen) {
+    const denial = GIVEN.has(item.outcome) ? null : itemDenial(item);
+    if (denial !== null) {
+      if (given) continue;
+      if (denial !== "unknown") return { decision: entry.withdrawal ? "withdrawn" : denialOf(entry, denial), given };
+      denied = true;
+    } else if (denied) {
+      // The item was refused after this entry. An older approval does not count any more.
+      if (approvedItem(item)) break;
+    } else if (approvedItem(item)) return { decision: approvalOf(entry), given: given || GIVEN.has(item.outcome) };
+    else if (GIVEN.has(item.outcome)) {
+      given = true;
+      byRule ||= item.decision === "allow";
+    } else if (!given && (item.outcome === "expired" || item.outcome === "pending")) {
+      const state = item.outcome === "expired" ? "expired" : lookup ? lookup(entry) : "waiting";
+      if (state !== "settled") return { decision: state, given };
+    }
+  }
+  return { decision: denied ? "denied" : byRule ? "allow" : null, given };
+}
+
+/**
+ * The label of a group, entries newest first, in the words of activityTag(). It reads the final result of every item of the
+ * request, so an item that was denied first does not hide an item that the agent got later.
+ */
 export function activityGroupTag(entries: AuditEntry[], lookup?: WaitLookup): ActivityTag | null {
-  const tags = entries.map((e) => ({ tag: activityTag(e, lookup), result: resultTag(e, lookup) }));
-  return (tags.find((t) => t.result?.tone === "deny") ?? tags.find((t) => t.result !== null) ?? tags.find((t) => t.tag !== null))?.tag ?? null;
+  const items = new Map<string, Array<{ entry: AuditEntry; item: AuditItem }>>();
+  for (const entry of entries) for (const item of entry.items) {
+    const seen = items.get(item.resource);
+    if (seen) seen.push({ entry, item });
+    else items.set(item.resource, [{ entry, item }]);
+  }
+  const results = [...items.values()].map((seen) => itemResult(seen, lookup));
+  const found = new Set(results.map((r) => r.decision));
+  const first = (...order: Array<Exclude<ActivityDecision, "rule">>) => order.find((d) => found.has(d));
+  const denial = first("withdrawn", "refused", "chat_denied", "deny", "denied");
+  const given = results.some((r) => r.given);
+  const decision = first("waiting") ?? (denial && given ? "partial" : denial && first("approved", "chat") ? "mixed" : denial) ?? first("expired", "approved", "chat", "allow");
+  if (decision) return ACTIVITY_TAG[decision];
+  // No item tells a decision, such as a rule change.
+  return entries.map((e) => activityTag(e, lookup)).find((tag) => tag !== null) ?? null;
 }
 
 const SOURCE_NOUN: Record<string, [string, string, string]> = {
@@ -397,8 +447,11 @@ export function headline(entry: AuditEntry, names?: ChatNames): string {
     case "approve_request": {
       // The recorded decision, not the call: the answer from the chat can be a denial, and a rule can override it.
       const by = entryDenial(entry);
-      if (by === null || partlyAllowed(entry)) return `${who} confirmed an approval`;
-      if (partlyApproved(entry)) return `${who} confirmed an approval of a part of a request`;
+      const approved = entry.items.some((i) => approvedItem(i) && itemDenial(i) === null);
+      if (approved && (by === null || partlyAllowed(entry))) return `${who} confirmed an approval`;
+      if (approved && partlyApproved(entry)) return `${who} confirmed an approval of a part of a request`;
+      // An unknown, expired or still open request: the answer approved nothing.
+      if (by === null) return `${who} tried to answer ${entry.items.some((i) => i.outcome === "expired") ? "a request that had expired" : "an earlier request"}`;
       return by === "owner" ? `A request from ${who} was denied in chat` : by === "rule" ? `Your rules denied a request from ${who}` : `A request from ${who} was denied`;
     }
     case "owner_decision": {

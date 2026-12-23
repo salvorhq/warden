@@ -1,5 +1,5 @@
 import type { AuditEntry } from "../../audit.js";
-import { activityDecisions, activityGroups, activityGroupTag, activityTag, APPROVAL_PATH, askedOwner, auditKind, burstSummary, eventTime, headline, itemDecisionText, outcomeText, statusText, partlyApproved, toolName, weakChat, type EntryKind, type WaitLookup } from "../activity.js";
+import { activityDecisions, activityGroups, activityGroupTag, activityTag, APPROVAL_PATH, askedOwner, auditKind, burstSummary, eventTime, groupActivity, groupKey, headline, itemDecisionText, outcomeText, statusText, partlyAllowed, partlyApproved, toolName, weakChat, type EntryKind, type WaitLookup } from "../activity.js";
 import { glyph, html, raw, type Raw } from "../html-core.js";
 import { ACTIVITY_SERVICES, SERVICE_NAME, serviceOfEntry, type ServiceId } from "../services.js";
 import { agentName, fullTime, relativeTime, ruleSentence, targetPhrase, when, type ChatNames } from "../words.js";
@@ -11,9 +11,9 @@ export const AUDIT_KINDS = { all: "Everything", requests: "Requests", approvals:
 export type AuditKind = keyof typeof AUDIT_KINDS;
 export { auditKind };
 
-/** The "Kind" filter. An answer that approved one item and denied another is an approval and a denial. */
+/** The "Kind" filter. An answer that approved one item and denied another is an approval and a denial. A partial delivery stays one while another item waits. */
 export const matchesKind = (entry: AuditEntry, kind: AuditKind, wait?: WaitLookup): boolean =>
-  kind === "all" || auditKind(entry, wait) === kind || ((kind === "approvals" || kind === "denials") && partlyApproved(entry));
+  kind === "all" || auditKind(entry, wait) === kind || ((kind === "approvals" || kind === "denials") && partlyApproved(entry)) || (kind === "partial" && partlyAllowed(entry));
 
 /** The "Decision or status" filter. Each key is an ActivityDecision, the value behind the label of an entry. "ask" is wider: every entry that asked the owner. An entry with more than one result also matches the decisions of its items. */
 export const AUDIT_DECISIONS = { allow: "Allowed by a rule", ask: "Asked you", deny: "Denied by a rule", approved: "Approved by you", refused: "Denied by you", chat: "Approved in chat", chat_denied: "Denied in chat", partial: "Partially allowed", waiting: "Waiting", expired: "Expired", rule: "Rule changes" } as const;
@@ -40,12 +40,12 @@ ${flow(entry.agent, serviceOfEntry(entry))}
 <span class="what">${headline(entry, names)}</span>
 <span class="meta">${tagOf(entry, wait)}${when(eventTime(entry), now)}</span>${glyph("right")}</a></li>`;
 
-/** related entries behind one summary row. A native details element opens it, so it needs no script. */
-function groupRow(rows: Array<{ seq: number; entry: AuditEntry }>, now: number, names?: ChatNames, wait?: WaitLookup): Raw {
+/** related entries behind one summary row. `all`: every entry of the request, also the ones that a filter hides, for the label. A native details element opens it, so it needs no script. */
+function groupRow(rows: Array<{ seq: number; entry: AuditEntry }>, now: number, names?: ChatNames, wait?: WaitLookup, all = rows): Raw {
   if (rows.length === 1) return entryRow(rows[0]!, now, names, wait);
   const newest = rows[0]!.entry;
   const oldest = rows[rows.length - 1]!.entry;
-  const tag = activityGroupTag(rows.map((r) => r.entry), wait);
+  const tag = activityGroupTag(all.map((r) => r.entry), wait);
   const tools = [...new Set(rows.map((r) => toolName(r.entry.tool)).reverse())].join(", ");
   const started = relativeTime(eventTime(oldest), now) !== relativeTime(eventTime(newest), now) ? html`<span>started ${when(eventTime(oldest), now)}</span>` : "";
   return html`<li class="entry thread"><details><summary>
@@ -115,7 +115,7 @@ function viewLink(filter: AuditFilter, view: AuditView, label: string): Raw {
 }
 
 export function auditPage(rows: Array<{ seq: number; entry: AuditEntry }>, filter: AuditFilter,
-  agents: string[], chain: { ok: boolean; brokenAt?: number; complete?: boolean; lastCheck?: { at: number; ok: boolean } }, now: number, names?: ChatNames, wait?: WaitLookup, older?: string): Raw {
+  agents: string[], chain: { ok: boolean; brokenAt?: number; complete?: boolean; lastCheck?: { at: number; ok: boolean } }, now: number, names?: ChatNames, wait?: WaitLookup, older?: string, scan = rows): Raw {
   // A long log is checked in parts. Until the first full check ends, the page says so and claims no more.
   const chainText = !chain.ok ? (chain.brokenAt === undefined ? "Warning: the log was changed." : `Warning: the log was changed near entry ${chain.brokenAt}.`)
     : chain.complete === false ? "Everything your agents did is listed here. The newest entries passed the check. The check of the full log runs now."
@@ -135,6 +135,8 @@ export function auditPage(rows: Array<{ seq: number; entry: AuditEntry }>, filte
   const newestFirst = oldest ? [...visible].reverse() : visible;
   const groups = flat ? newestFirst.map((row) => ({ kind: "single", rows: [row] })) : activityGroups(newestFirst);
   if (oldest) groups.reverse();
+  // `scan` holds the entries before the filters, so the label of a group tells the result of its whole request.
+  const whole = new Map(flat ? [] : groupActivity([...scan].sort((a, b) => b.seq - a.seq)).map((group) => [groupKey(group[0]!.entry), group]));
   const narrowed = Boolean(choice || filter.integration);
   return html`<div class="heading between"><h1>Activity</h1></div>
 ${chain.ok ? "" : html`<p class="flash error" role="alert">${chainText}</p>`}
@@ -150,7 +152,7 @@ ${chain.ok ? "" : html`<p class="flash error" role="alert">${chainText}</p>`}
 ${flat ? html`<input type="hidden" name="view" value="flat">` : ""}<button class="no-script">Show</button>
 </form>
 <p class="view-switch"><span>View</span>${viewLink(filter, "grouped", "Grouped")}${viewLink(filter, "flat", "Every entry")}</p>
-${groups.length ? html`<section class="panel"><ol class="feed log">${groups.map((g) => g.kind === "burst" ? burstRow(g.rows, now, names, wait) : groupRow(g.rows, now, names, wait))}</ol></section>`
+${groups.length ? html`<section class="panel"><ol class="feed log">${groups.map((g) => g.kind === "burst" ? burstRow(g.rows, now, names, wait) : groupRow(g.rows, now, names, wait, whole.get(groupKey(g.rows[0]!.entry))))}</ol></section>`
     : html`<p class="panel empty">${narrowed && rows.length ? "No entry on this page matches the filters." : "Nothing here yet."}</p>`}
 ${next ? html`<p class="hint"><a href="${next}">${oldest ? "Newer" : "Older"} entries</a></p>` : ""}
 ${chain.ok ? html`<p class="hint">${chainText}</p>` : ""}

@@ -415,7 +415,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
       const list = await auditRows(params);
       const filter: AuditFilter = { ...list.filter, ...extra };
       const end = list.scan.length === AUDIT_SCAN ? list.scan.at(-1)!.seq : 0;
-      return auditPage(list.matches, filter, list.agents, await admin.audit.chain(), now(), await chatNames(), waitFor(list.scan), end > 1 ? auditUrl(filter, filter.view, end) : undefined);
+      return auditPage(list.matches, filter, list.agents, await admin.audit.chain(), now(), await chatNames(), waitFor(list.scan), end > 1 ? auditUrl(filter, filter.view, end) : undefined, list.scan);
     }
     const after = /^[1-9][0-9]{0,15}$/.test(params.get("after") ?? "") ? Number(params.get("after")) : 0;
     const window = new URLSearchParams(params);
@@ -424,7 +424,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     const filter: AuditFilter = { ...list.filter, ...extra, sort: "oldest" };
     const end = after + AUDIT_SCAN;
     const more = (await admin.audit.head()).seq > end;
-    return auditPage([...list.matches].reverse(), filter, list.agents, await admin.audit.chain(), now(), await chatNames(), waitFor(list.scan), more ? auditUrl(filter, filter.view, end) : undefined);
+    return auditPage([...list.matches].reverse(), filter, list.agents, await admin.audit.chain(), now(), await chatNames(), waitFor(list.scan), more ? auditUrl(filter, filter.view, end) : undefined, list.scan);
   }
 
   /** The number in the menu. Read only. A failed read gives no number: it must not lose the page, which can hold a new token. */
@@ -815,7 +815,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     const rule = await ruleOf(c, id!);
     if (!rule) return;
     if (rule.source !== "owner") return redirect(c.res, "/rules");
-    return c.show(200, `Edit rule ${id}`, "rules", editRulePage(rule, await agentIds(), c.csrf, undefined, await chatNames()));
+    return c.show(200, `Edit rule ${id}`, "rules", editRulePage(rule, await agentIds(), c.csrf, undefined, await chatNames(), await admin.rules.list()));
   });
   add("rules.update", "POST", "/rules/:id", "owner", async (c, [id]) => {
     const rule = await ruleOf(c, id!);
@@ -827,7 +827,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     } catch (error) {
       if (!(error instanceof RuleInputError || error instanceof RuleConflictError)) throw error;
       await c.current();
-      return c.show(400, `Edit rule ${id}`, "rules", editRulePage(rule, await agentIds(), c.csrf, input, await chatNames()), { kind: "error", text: error.message });
+      return c.show(400, `Edit rule ${id}`, "rules", editRulePage(rule, await agentIds(), c.csrf, input, await chatNames(), await admin.rules.list()), { kind: "error", text: error.message });
     }
     return redirect(c.res, "/rules?ok=updated");
   });

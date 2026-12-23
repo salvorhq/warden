@@ -1,7 +1,7 @@
 // Keep form submission and all access decisions on the server.
 document.addEventListener("submit", (e) => {
-  const allow = e.target.elements.namedItem("decision");
-  const msg = e.target.getAttribute("data-confirm") || (allow?.value === "allow" && e.target.getAttribute("data-confirm-allow"));
+  const decision = e.target.elements.namedItem("decision")?.value;
+  const msg = e.target.getAttribute("data-confirm") || ((decision === "allow" || decision === "ask") && e.target.getAttribute("data-confirm-" + decision));
   if (msg && !window.confirm(msg)) e.preventDefault();
 });
 // a button with aria-expanded opens and closes the panel that aria-controls names. A button gets Enter and Space from the browser.

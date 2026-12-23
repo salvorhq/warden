@@ -123,7 +123,7 @@ function disconnectControls(s: ServiceRow, c: TableContext): Raw | "" {
   const action = google ? c.googleDisconnect : hostedDisconnect(s.id);
   const question = google ? "Disconnect Google? Gmail, Google Calendar and Google Drive share one sign-in. Your agents lose access to all three at once."
     : `Disconnect ${name}? Your agents lose access at once.`;
-  return action && c.csrf ? html`<form method="post" action="${action}" class="inline" data-confirm="${question}">${csrfField(c.csrf)}<button>Disconnect</button><button class="trash-button" aria-label="${label}" title="${label}">${glyph("trash")}</button></form>` : "";
+  return action && c.csrf ? html`<form method="post" action="${action}" class="inline" data-confirm="${question}">${csrfField(c.csrf)}${google ? html`<p class="disconnect-note">Disconnects Gmail, Google Calendar and Google Drive together.</p>` : ""}<button>Disconnect</button><button class="trash-button" aria-label="${label}" title="${label}">${glyph("trash")}</button></form>` : "";
 }
 
 function serviceRow(s: ServiceRow, c: TableContext): Raw {

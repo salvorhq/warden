@@ -40,28 +40,100 @@ function deleteForm(r: RuleRow, csrf: string, names?: ChatNames): Raw {
 
 const DRIVE_OPS: readonly DriveOperationName[] = ["search", "read", "create", "update", "move"];
 
+const DRIVE_READS: readonly DriveOperationName[] = ["search", "read"];
+const DRIVE_WORD: Partial<Record<DriveOperationName, string>> = { search: "searching", read: "reading", create: "adding files", update: "changing files", move: "moving files" };
+const driveWords = (ops: readonly DriveOperationName[]): string => {
+  const words = ops.map((op) => DRIVE_WORD[op] ?? op);
+  return words.length > 1 ? `${words.slice(0, -1).join(", ")} and ${words.at(-1)}` : words.join("");
+};
+
+/** The decision for each kind of request. null: no rule opens it and no rule blocks it, so it is closed. */
+type DriveByOperation = Map<DriveOperationName, Decision | null>;
+/** "mixed": the kinds of request do not get the same decision, so no single word is true for all of them. */
+type DriveSummary = Decision | "mixed" | null;
+
 /**
- * What an agent gets in all of Drive, or in one folder, by the rules that apply now. DrivePolicy decides, as for a real
- * call, so the page cannot say something else than Warden does. "allow": at least one kind of request passes without a
- * question. "ask": it passes only with an approval. "deny": a deny rule blocks it. null: no rule, so it is closed.
+ * What an agent gets in all of Drive, or in one folder, by the rules that apply now, for each kind of request.
+ * DrivePolicy decides, as for a real call, so the page cannot say something else than Warden does.
  */
-export function driveDecision(rules: RuleRow[], agent: string, folder?: string): Decision | null {
+function driveByOperation(rules: RuleRow[], agent: string, folder?: string): DriveByOperation {
   const owner = rules.filter((r) => r.source === "owner");
   const allFor = (who: string, resource: string) => owner.filter((r) => r.agent === who && r.resource === resource);
   const policy = new DrivePolicy({ list: () => owner, allFor, find: (who, resource, _source, operation = "*") => allFor(who, resource).find((r) => r.operation === operation) }, 0);
   const levels = folder ? [[folder.slice("gdrive:folder:".length)]] : [];
-  const found = DRIVE_OPS.map((operation) => policy.decide({ agent, operation, target: { levels }, purposeFit: 1 }));
-  return (["allow", "ask"] as const).find((kind) => found.some((d) => d.kind === kind)) ?? (found.some((d) => d.ruleSource !== "default") ? "deny" : null);
+  return new Map(DRIVE_OPS.map((operation) => {
+    const d = policy.decide({ agent, operation, target: { levels }, purposeFit: 1 });
+    return [operation, d.kind === "deny" && d.ruleSource === "default" ? null : d.kind];
+  }));
 }
+
+/**
+ * One word for all kinds of request. "allow": searching and reading pass without a question, and no change is closed (a
+ * change can still ask). "ask": what is open passes only with an approval, and no rule blocks a part. "deny": a rule blocks
+ * it and nothing is open. "mixed": anything else that is open, such as an allowed search with a blocked read.
+ */
+function driveSummary(by: DriveByOperation): DriveSummary {
+  const found = [...by.values()];
+  if (!found.some((d) => d === "allow" || d === "ask")) return found.includes("deny") ? "deny" : null;
+  if (DRIVE_READS.every((op) => by.get(op) === "allow") && found.every((d) => d === "allow" || d === "ask")) return "allow";
+  return found.includes("allow") || found.includes("deny") ? "mixed" : "ask";
+}
+export const driveDecision = (rules: RuleRow[], agent: string, folder?: string): DriveSummary => driveSummary(driveByOperation(rules, agent, folder));
 
 /** The widest access to all of Drive that any agent has. */
-export function fullDriveAccess(rules: RuleRow[], agents: string[]): Decision | null {
+export function fullDriveAccess(rules: RuleRow[], agents: string[]): DriveSummary {
   const found = [...new Set(["*", ...agents, ...rules.map((r) => r.agent)])].map((agent) => driveDecision(rules, agent));
-  return (["allow", "ask", "deny"] as const).find((kind) => found.includes(kind)) ?? null;
+  return (["allow", "mixed", "ask", "deny"] as const).find((kind) => found.includes(kind)) ?? null;
 }
 
-const FULL_DRIVE: Record<Decision | "off", { tag: string; tone: string; noFolder: string }> = {
+/**
+ * What the other rules change for the kinds of request that this rule names. `now`: the color of the row.
+ * A change to a file asks under a plain allow too (DrivePolicy), so only a question about searching or reading counts.
+ */
+function driveEffect(rules: RuleRow[], r: RuleRow, folder?: string): { now: Decision; note: string } {
+  const by = driveByOperation(rules, r.agent, folder);
+  const ops = DRIVE_OPS.filter((op) => r.operation === "*" || r.operation === op);
+  if (r.decision === "deny" || !ops.length) return { now: r.decision, note: "" };
+  const closed = ops.filter((op) => by.get(op) === "deny" || by.get(op) === null);
+  if (closed.length === ops.length) return { now: "deny", note: " Another rule blocks this now." };
+  const asks = r.decision === "allow" ? ops.filter((op) => DRIVE_READS.includes(op) && by.get(op) === "ask") : [];
+  const opens = r.decision === "ask" ? ops.filter((op) => by.get(op) === "allow") : [];
+  return {
+    now: closed.length || asks.length ? "ask" : r.decision,
+    note: `${closed.length ? ` Another rule blocks ${driveWords(closed)} now.` : ""}${asks.length ? ` Another rule makes Warden ask you about ${driveWords(asks)}.` : ""}${opens.length ? ` Another rule allows ${driveWords(opens)} without a question.` : ""}`,
+  };
+}
+
+const DRIVE_RANK = { closed: 0, ask: 1, allow: 2 } as const;
+const driveRank = (d: Decision | null | undefined): number => DRIVE_RANK[d === "allow" || d === "ask" ? d : "closed"];
+
+/**
+ * The access to all of Drive after the owner removes a rule. An agent's own rule hides the rule for any agent, so the
+ * removal of an "ask" can give more access. `off`: nothing stays open for the agent of the rule. `text`: what stays, or "".
+ */
+function driveAfterRemoval(rules: RuleRow[], r: RuleRow, agents: string[]): { off: boolean; text: string } {
+  const rest = rules.filter((x) => x.id !== r.id);
+  const after = driveByOperation(rest, r.agent);
+  const whole = driveSummary(after);
+  // Without every kind of request, an "ask" is not full access.
+  const summary = whole === "ask" && [...after.values()].some((d) => d !== "ask") ? "mixed" : whole;
+  const name = r.agent === "*" ? "Any agent" : agentName(r.agent);
+  if (summary === null || summary === "deny") {
+    // The rule for any agent is gone. An agent with a rule of its own does not lose its access.
+    const keep = r.agent !== "*" ? [] : [...new Set([...agents, ...rest.map((x) => x.agent)])].filter((a) => a !== "*" && [...driveByOperation(rest, a).values()].some((d) => driveRank(d) > 0));
+    return { off: true, text: keep.map((a) => `${agentName(a)} keeps its access from its own rule.`).join(" ") };
+  }
+  const before = driveByOperation(rules, r.agent);
+  const more = DRIVE_OPS.some((op) => driveRank(after.get(op)) > driveRank(before.get(op)));
+  const list = (d: Decision) => DRIVE_OPS.filter((op) => after.get(op) === d);
+  const detail = summary !== "mixed" ? "" : `${list("allow").length ? ` Without a question: ${driveWords(list("allow"))}.` : ""}${list("ask").length ? ` Only with your approval: ${driveWords(list("ask"))}.` : ""}`;
+  const what = { allow: "full Drive access without a question", ask: "full Drive access, only with your approval each time", mixed: "a part of Drive access" }[summary];
+  return { off: false, text: `${more ? `This gives ${name} more access: ${what}, from another rule.` : `${name} keeps ${what}${summary === "ask" ? "," : ""} from another rule.`}${detail}` };
+}
+
+const FULL_DRIVE: Record<Decision | "mixed" | "off", { tag: string; tone: string; noFolder: string }> = {
   allow: { tag: "On", tone: "deny", noFolder: "No folder has its own rule. Full Drive access is on, so an agent can use your Google Drive without a question." },
+  mixed: { tag: "Partly on", tone: "ask", noFolder: "No folder has its own rule. Your rules open only some kinds of request, or treat them differently. See the rules for all of Google Drive below." },
   ask: { tag: "Ask me", tone: "ask", noFolder: "No folder has its own rule. An agent can use your Google Drive only when you approve the request." },
   deny: { tag: "Blocked", tone: "ok", noFolder: "No folder is allowed. Your rules block Google Drive." },
   off: { tag: "Off", tone: "ok", noFolder: "No folder is allowed. No agent can use your Google Drive." },
@@ -80,29 +152,33 @@ export function driveAccess(rules: RuleRow[], agents: string[], csrf: string, na
   const known = [...names].filter(([resource, v]) => FOLDER_URI.test(resource) && v.kind === "folder").map(([, v]) => v.name);
   const driveAgent = (r: RuleRow) => (r.agent === "*" ? "Any agent" : agentName(r.agent));
   // A rule with one kind of request keeps its own sentence. Another deny rule can block what this rule opens.
-  const sentence = (r: RuleRow, now: Decision, words: Record<Decision, string>) => html`${r.operation === "*" ? words[r.decision] : ruleSentence(r, names)}.${now === "deny" && r.decision !== "deny" ? " Another rule blocks this now." : ""}`;
+  const sentence = (r: RuleRow, note: string, words: Record<Decision, string>) => html`${r.operation === "*" ? words[r.decision] : ruleSentence(r, names)}.${note}`;
   const ruleItemOf = (r: RuleRow, text: Raw, now: Decision, action: Raw) => html`<li class="rule">
 <span class="dot ${now}" aria-hidden="true"></span>
 <div class="rule-text"><p class="sentence-line">${text}</p></div>
 <div class="actions">${action}</div></li>`;
   const folderItem = (r: RuleRow) => {
-    const now = driveDecision(rules, r.agent, r.resource) === "deny" ? "deny" : r.decision;
+    const { now, note } = driveEffect(rules, r, r.resource);
     const what = targetPhrase(r.resource, names);
-    return ruleItemOf(r, sentence(r, now, {
+    return ruleItemOf(r, sentence(r, note, {
       allow: `${driveAgent(r)} can use ${what}, and the folders inside it`,
       ask: `${driveAgent(r)} can use ${what}, and the folders inside it, only when you approve the request`,
       deny: `${driveAgent(r)} can never use ${what}, or the folders inside it`,
     }), now, deleteForm(r, csrf, names));
   };
   const fullItem = (r: RuleRow) => {
-    const now = driveDecision(rules, r.agent) === "deny" ? "deny" : r.decision;
+    const { now, note } = driveEffect(rules, r);
     const agent = driveAgent(r).toLowerCase();
-    const off = r.decision !== "deny" && r.operation === "*";
-    return ruleItemOf(r, sentence(r, now, {
+    const switchable = r.decision !== "deny" && r.operation === "*";
+    const after = switchable ? driveAfterRemoval(rules, r, agents) : { off: false, text: "" };
+    const question = `${after.off ? `Turn off full Drive access for ${driveAgent(r)}?` : "Remove this rule?"}${after.text ? ` ${after.text}` : ""}`;
+    const text = sentence(r, note, {
       allow: `Full Drive access is on for ${agent}`,
       ask: `Full Drive access needs your approval each time for ${agent}`,
       deny: `All of Google Drive is blocked for ${agent}`,
-    }), now, off ? html`<form method="post" action="/rules/${r.id}/delete" class="inline" data-confirm="Turn off full Drive access for ${driveAgent(r)}?">${csrfField(csrf)}<button>Turn off</button></form>` : deleteForm(r, csrf, names));
+    });
+    // The effect of the removal shows in the row too, for a browser without scripts.
+    return ruleItemOf(r, after.text ? html`${text}<br><span class="muted">If you remove this rule: ${after.text}</span>` : text, now, switchable ? html`<form method="post" action="/rules/${r.id}/delete" class="inline" data-confirm="${question}">${csrfField(csrf)}<button>${after.off ? "Turn off" : "Remove rule"}</button></form>` : deleteForm(r, csrf, names));
   };
   return html`<h2 class="section">Google Drive access</h2>
 <p class="lead">${folders.length || full.length ? "An agent can use only what your rules open." : "Agents have no access to your Google Drive until you allow a folder here."} An allowed folder includes every folder inside it.

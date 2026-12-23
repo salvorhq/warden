@@ -20,7 +20,7 @@ import { isToolChangeMode, isToolChangeTarget } from "../upstream/trust.js";
 import { waitLookup } from "../web/activity.js";
 import { chatNameCache, lookupChatNames } from "../web/chat-names.js";
 import { layout, type Page } from "../web/html-core.js";
-import type { HostedWebOptions } from "../web/hosted.js";
+import { hostedAction, type HostedWebOptions } from "../web/hosted.js";
 import { overviewPage } from "../web/overview-page.js";
 import { agentsPage, harnessOf, harnessOfAgent, isApprovalMode, type AgentForm, type CreatedAgent } from "../web/pages/agents.js";
 import { approvalPage, approvalsPage, type ApprovalSort } from "../web/pages/approvals.js";
@@ -300,9 +300,12 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
   /** The sign-in form, the sign-out and the redirect to the form exist only with the local owner token. */
   const local = opts.signIn ?? null;
   const hosted = opts.hosted?.enabled === true;
+  // Both forms carry the CSRF token, so a bad address stops the start, also when the hosted pages are off.
+  const signOutAction = hostedAction("signOutAction", opts.hosted?.signOutAction);
+  const googleDisconnectAction = hostedAction("googleDisconnectAction", opts.hosted?.googleDisconnectAction);
   /** Where the sign-out form posts: the local route, or the route that the hosted root owns. null: no control. */
-  const signOut = local ? "/logout" : (hosted && opts.hosted?.signOutAction) || null;
-  const googleDisconnect = hosted ? opts.hosted?.googleDisconnectAction : undefined;
+  const signOut = local ? "/logout" : (hosted && signOutAction) || null;
+  const googleDisconnect = hosted ? googleDisconnectAction : undefined;
   const cache = opts.cacheNames === true;
   const chatNamesOnly = cache ? chatNameCache(app.messageSource, now) : () => lookupChatNames(app.messageSource);
   const names = (list: Parameters<typeof listWithin>[0]) => cache ? targetCache(list, now) : () => listWithin(list);

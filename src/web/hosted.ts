@@ -12,6 +12,20 @@ export interface HostedWebOptions {
   googleDisconnectAction?: string;
 }
 
+/**
+ * A form address of the hosted options. The page puts the CSRF token of the owner in this form, so the address must stay on
+ * this origin. It throws for each other value: no "/" at the start, "//" or a backslash (another host to a browser), a scheme,
+ * a space or a control character. An absent option stays absent.
+ */
+export function hostedAction(name: "signOutAction" | "googleDisconnectAction", value: unknown): string | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "string" || !value.startsWith("/") || value.startsWith("//")
+    || /[\\\s\u0000-\u001f\u007f-\u009f]/.test(value) || /[a-z][a-z0-9+.-]*:/i.test(value)) {
+    throw new Error(`hosted.${name} must be a path on this origin: it starts with one "/" and has no scheme, backslash, space or control character.`);
+  }
+  return value;
+}
+
 export const HOSTED_TOKENS = "/account/tokens";
 export const HOSTED_PASSKEYS = "/account/passkeys";
 export const HOSTED_EXPORT = "/account/export";

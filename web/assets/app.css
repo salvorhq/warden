@@ -460,6 +460,7 @@ body:not(.signed-in) main { min-height: 100dvh; display: grid; align-content: ce
 .access { color: var(--soft); margin-top: 0 }
 main a.rules-link { font-size: 13px }
 .svc-actions { justify-content: flex-end; flex-wrap: wrap; gap: 8px }
+.disconnect-note { flex: 1 0 100%; margin: 0; color: var(--muted); font-size: 12px }
 .svc:target { background-color: #c9a96e12 }
 .svc-more td { padding: 0 var(--pad); border: 0; text-align: left !important }
 .svc-more:hover { background: none !important }

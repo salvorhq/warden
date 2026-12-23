@@ -1,5 +1,5 @@
 import type { AuditEntry } from "../../audit.js";
-import { activityDecision, activityGroups, activityGroupTag, activityTag, APPROVAL_PATH, askedOwner, auditKind, burstSummary, eventTime, headline, itemDecisionText, outcomeText, statusText, toolName, type EntryKind, type WaitLookup } from "../activity.js";
+import { activityDecisions, activityGroups, activityGroupTag, activityTag, APPROVAL_PATH, askedOwner, auditKind, burstSummary, eventTime, headline, itemDecisionText, outcomeText, statusText, toolName, weakChat, type EntryKind, type WaitLookup } from "../activity.js";
 import { glyph, html, raw, type Raw } from "../html-core.js";
 import { ACTIVITY_SERVICES, SERVICE_NAME, serviceOfEntry, type ServiceId } from "../services.js";
 import { agentName, fullTime, relativeTime, ruleSentence, targetPhrase, when, type ChatNames } from "../words.js";
@@ -11,13 +11,13 @@ export const AUDIT_KINDS = { all: "Everything", requests: "Requests", approvals:
 export type AuditKind = keyof typeof AUDIT_KINDS;
 export { auditKind };
 
-/** The "Decision or status" filter. Each key is an ActivityDecision, the value behind the label of an entry. Only "ask" is wider: every entry that asked the owner. */
-export const AUDIT_DECISIONS = { allow: "Allowed by a rule", ask: "Asked you", deny: "Denied by a rule", approved: "Approved by you", refused: "Denied by you", waiting: "Waiting", expired: "Expired", rule: "Rule changes" } as const;
+/** The "Decision or status" filter. Each key is an ActivityDecision, the value behind the label of an entry. "ask" is wider: every entry that asked the owner. A partial delivery also matches the decisions of its items. */
+export const AUDIT_DECISIONS = { allow: "Allowed by a rule", ask: "Asked you", deny: "Denied by a rule", approved: "Approved by you", refused: "Denied by you", chat: "Approved in chat", chat_denied: "Denied in chat", partial: "Partially allowed", waiting: "Waiting", expired: "Expired", rule: "Rule changes" } as const;
 export type AuditDecision = keyof typeof AUDIT_DECISIONS;
 export const isAuditDecision = (value: string): value is AuditDecision => Object.hasOwn(AUDIT_DECISIONS, value);
 
 export const matchesDecision = (entry: AuditEntry, decision: AuditDecision, wait?: WaitLookup): boolean =>
-  decision === "ask" ? askedOwner(entry) : activityDecision(entry, wait) === decision;
+  decision === "ask" ? askedOwner(entry) : activityDecisions(entry, wait).includes(decision);
 
 const TONE: Record<EntryKind, string> = { requests: "", approvals: "allow", denials: "deny", rules: "ask" };
 const tagOf = (entry: AuditEntry, wait?: WaitLookup) => {
@@ -196,7 +196,7 @@ ${entry.approval_path !== "none" ? html`<dt>Approval</dt><dd>${APPROVAL_PATH[ent
 </dl>
 ${entry.items.length ? html`<h2>What it covers</h2>
 <ul class="parts">${entry.items.map((i) => html`<li><strong>${targetPhrase(i.resource, names)}</strong>
-<span class="muted">${itemDecisionText(i)}. ${outcomeText(i.outcome)}.</span></li>`)}</ul>` : ""}
+<span class="muted">${itemDecisionText(i, weakChat(entry))}. ${outcomeText(i.outcome, weakChat(entry))}.</span></li>`)}</ul>` : ""}
 ${entryNote(entry)}
 <details class="more"><summary>Details</summary>
 ${facts([["Entry", seq], ["Tool", entry.tool], ["Status code", entry.status], ["Request", entry.request_id], ["Task", entry.task_id], ["Agent ID", entry.agent],

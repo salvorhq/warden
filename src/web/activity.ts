@@ -114,9 +114,11 @@ export type ActivityTag = { text: string; tone: ResultTag["tone"] | "info" };
  * With a deny rule in place the rule decides, whatever the owner answered, so the item then never says "by you".
  */
 export function itemDenial(item: AuditItem): "owner" | "rule" | "unknown" | null {
+  // The item is gone. No rule and no answer decided, also when the entry records the decision "deny".
+  if (item.rule === "resource unavailable" && (item.approval === "deny" || item.decision === "deny")) return "unknown";
   if (item.approval === "deny") {
     if ((item.ignored_answer !== undefined && item.ignored_answer !== "deny") || item.rule.startsWith("rule: deny")) return "rule";
-    return item.rule === "resource unavailable" ? "unknown" : "owner";
+    return "owner";
   }
   if (item.decision === "deny") return "rule";
   return item.outcome === "denied" ? "unknown" : null;
@@ -128,19 +130,35 @@ export function entryDenial(entry: AuditEntry): ReturnType<typeof itemDenial> {
   return (["owner", "rule", "unknown"] as const).find((by) => found.includes(by)) ?? null;
 }
 
-export type ActivityDecision = "rule" | "withdrawn" | "refused" | "deny" | "denied" | "approved" | "allow" | "waiting" | "expired";
+/** The answer came from the chat. The agent can supply such an answer, so it never counts as the owner's own answer. */
+export const weakChat = (entry: AuditEntry): boolean => entry.weak || entry.approval_path === "chat";
+
+/** This call gave the agent one item and denied another. An item that an earlier call delivered does not count. */
+export const partlyAllowed = (entry: AuditEntry): boolean => {
+  const given = (i: AuditItem) => GIVEN.has(i.outcome) && i.outcome !== "already_delivered";
+  return entry.items.some(given) && entry.items.some((i) => !GIVEN.has(i.outcome) && itemDenial(i) !== null);
+};
+/** The entry is a denial and gave the agent nothing. */
+const blocked = (entry: AuditEntry): boolean => auditKind(entry) === "denials" && !partlyAllowed(entry);
+
+export type ActivityDecision = "rule" | "withdrawn" | "refused" | "deny" | "denied" | "approved" | "chat" | "chat_denied" | "partial" | "allow" | "waiting" | "expired";
+
+const denialOf = (entry: AuditEntry, by: ReturnType<typeof itemDenial>): ActivityDecision =>
+  by === "owner" ? (weakChat(entry) ? "chat_denied" : "refused") : by === "rule" ? "deny" : "denied";
+const approvalOf = (entry: AuditEntry): ActivityDecision => (weakChat(entry) ? "chat" : "approved");
 
 /**
- * The one decision of an entry. The labels (activityTag) and the "Decision or status" filter both read it, so a filter
- * always gives the entries that show its label. null: a result with no decision.
+ * The one decision of an entry, for its label (activityTag). The "Decision or status" filter reads activityDecisions(),
+ * which starts from it, so a filter always gives the entries that show its label. null: a result with no decision.
  * "refused": the owner denied it. "deny": a rule denied it. "denied": the entry does not say who denied it.
+ * "chat" and "chat_denied": the answer came from the chat. "partial": one item was given and another was denied.
  */
 export function activityDecision(entry: AuditEntry, lookup?: WaitLookup): ActivityDecision | null {
   if (entry.rule) return "rule";
   if (entry.withdrawal) return "withdrawn";
   switch (resultTag(entry, lookup)?.text) {
-    case "Blocked": return ({ owner: "refused", rule: "deny", unknown: "denied" } as const)[entryDenial(entry) ?? "unknown"];
-    case "Approved": return "approved";
+    case "Blocked": return partlyAllowed(entry) ? "partial" : denialOf(entry, entryDenial(entry));
+    case "Approved": return approvalOf(entry);
     case "Expired": return "expired";
     case "Waiting for you": return "waiting";
   }
@@ -148,8 +166,27 @@ export function activityDecision(entry: AuditEntry, lookup?: WaitLookup): Activi
   return byRule ? "allow" : null;
 }
 
-/** The entry asked the owner, whatever came of it. */
-export const askedOwner = (entry: AuditEntry): boolean => entry.items.some((i) => i.decision === "ask" || i.approval !== undefined);
+/** Every decision of an entry, for the filter. A partial delivery also has the decisions of its items: who allowed and who denied. */
+export function activityDecisions(entry: AuditEntry, lookup?: WaitLookup): ActivityDecision[] {
+  const decision = activityDecision(entry, lookup);
+  if (decision !== "partial") return decision ? [decision] : [];
+  const found = new Set<ActivityDecision>(["partial"]);
+  for (const item of entry.items) {
+    const denial = itemDenial(item);
+    if (denial !== null) { if (!GIVEN.has(item.outcome)) found.add(denialOf(entry, denial)); }
+    else if (item.approval !== undefined) found.add(approvalOf(entry));
+    else if (item.decision === "allow" && GIVEN.has(item.outcome)) found.add("allow");
+  }
+  return [...found];
+}
+
+/**
+ * The entry asked the owner, whatever came of it. An "ask" decision alone does not prove that: without an approval path
+ * the call ends and no request exists. An answer, an approval path, a request or a waiting item proves it.
+ */
+export const askedOwner = (entry: AuditEntry): boolean => entry.items.some((i) => i.approval !== undefined
+  || (i.decision === "ask" && i.outcome !== "no_approval_path"
+    && (entry.approval_path !== "none" || entry.request_id !== null || i.outcome === "pending" || i.outcome === "expired")));
 
 const ACTIVITY_TAG: Record<Exclude<ActivityDecision, "rule">, ActivityTag> = {
   withdrawn: { text: "Withdrawn by you", tone: "deny" },
@@ -157,6 +194,9 @@ const ACTIVITY_TAG: Record<Exclude<ActivityDecision, "rule">, ActivityTag> = {
   deny: { text: "Denied by rule", tone: "deny" },
   denied: { text: "Denied", tone: "deny" },
   approved: { text: "Approved by you", tone: "allow" },
+  chat: { text: "Approved in chat", tone: "allow" },
+  chat_denied: { text: "Denied in chat", tone: "deny" },
+  partial: { text: "Partially allowed", tone: "ask" },
   allow: { text: "Allowed by rule", tone: "allow" },
   waiting: { text: "Waiting for you", tone: "ask" },
   expired: { text: "Expired", tone: "ask" },
@@ -237,7 +277,7 @@ export function headline(entry: AuditEntry, names?: ChatNames): string {
     return `Warden accepted a change to ${what} automatically (trusted)`;
   }
   const noun = source(entry);
-  const denied = auditKind(entry) === "denials";
+  const denied = blocked(entry);
   const n = delivered(entry);
   const notion = NOTION_SENTENCE[entry.tool];
   if (notion) {
@@ -404,13 +444,16 @@ const OUTCOME: Record<string, string> = {
   not_relevant: "Not needed for the request",
   operation_failed: "It did not work",
 };
-export const outcomeText = (outcome: string) => OUTCOME[outcome] ?? humanize(outcome);
+/** `weak`: the answer came from the chat (weakChat), so the text does not name the owner. */
+export const outcomeText = (outcome: string, weak = false) => weak && outcome === "approved" ? "Approved in the chat" : OUTCOME[outcome] ?? humanize(outcome);
 
 const DECISION = { allow: "Your rules allow it", ask: "Your rules say to ask you", deny: "Your rules block it" } as const;
 /** A recorded answer wins over the decision field: some connectors write "deny" there for the owner's own answer. */
-export const itemDecisionText = (item: AuditItem) => {
-  if (item.approval !== "deny") return DECISION[item.decision];
-  return { owner: "You denied it", rule: DECISION.deny, unknown: "It is no longer available" }[itemDenial(item) as "owner" | "rule" | "unknown"];
+export const itemDecisionText = (item: AuditItem, weak = false) => {
+  if (item.approval !== "deny" && item.rule !== "resource unavailable") return DECISION[item.decision];
+  const by = itemDenial(item);
+  if (by === null) return DECISION[item.decision];
+  return { owner: weak ? "Denied in the chat" : "You denied it", rule: DECISION.deny, unknown: "It is no longer available" }[by];
 };
 
 export const APPROVAL_PATH: Record<AuditEntry["approval_path"], string> = {
@@ -459,7 +502,7 @@ export const BURST_MIN_SIZE = 2;
 
 /**
  * what must match for two entries to share a burst. The agent, the tool, the kind (so a blocked call never joins
- * an allowed one), waiting or not, the status and the source. Then the target, where the entry has one: the memory
+ * an allowed one, or one that was allowed in part), waiting or not, the status and the source. Then the target, where the entry has one: the memory
  * tool of a capture, the action of a rule change, the upstream of a trust or tool change. Never a per-entry detail.
  */
 export function burstKey(entry: AuditEntry): string {
@@ -468,7 +511,7 @@ export function burstKey(entry: AuditEntry): string {
     : entry.trust ? [entry.trust.upstream, entry.trust.trusted]
     : entry.tool_change ? [entry.tool_change.upstream, entry.tool_change.auto_accepted]
     : null;
-  return JSON.stringify([entry.agent, entry.tool, auditKind(entry), waiting(entry), entry.status, entry.source ?? null, target]);
+  return JSON.stringify([entry.agent, entry.tool, auditKind(entry), partlyAllowed(entry), waiting(entry), entry.status, entry.source ?? null, target]);
 }
 
 export type ActivityGroup<T> = { kind: "id" | "burst" | "single"; rows: T[] };
@@ -564,7 +607,7 @@ export function burstSummary(entries: AuditEntry[]): string {
   const who = entry.tool === "memory_capture" ? "GAIA" : agentName(entry.agent);
   const p = pluralOf(entry);
   if (!p) return `${who}: ${n} ${toolName(entry.tool)} calls`;
-  if (auditKind(entry) === "denials") return `${who} was blocked ${n} times trying to ${p.verb} ${p.one}`;
+  if (blocked(entry)) return `${who} was blocked ${n} times trying to ${p.verb} ${p.one}`;
   if (waiting(entry)) return `${who} asked ${n} times to ${p.verb} ${p.one}`;
   if (entry.status !== "ok" && !entry.rule) return `${who} tried ${n} times to ${p.verb} ${p.one}`;
   return p.times ? `${who} ${p.past} ${p.one} ${n} times` : `${who} ${p.past} ${n} ${p.many}`;

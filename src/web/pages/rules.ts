@@ -1,11 +1,12 @@
 import { ALL_CALENDARS, EVENT_URI } from "../../calendar/uri.js";
 import { DrivePolicy, type DriveTarget } from "../../drive/policy.js";
 import { ALL_DRIVE, FILE_URI, fileUri, FOLDER_URI, folderUri } from "../../drive/uri.js";
+import { GranolaPolicy } from "../../granola/policy.js";
 import { ALL_GRANOLA } from "../../granola/types.js";
-import { ALL_EMAIL } from "../../messages/email/uri.js";
+import { ALL_EMAIL, domainOf, domainUri, EMAIL_ADDR_URI, EMAIL_DOMAIN_URI } from "../../messages/email/uri.js";
 import { ALL_CHATS, type DriveOperationName, type RuleOperation } from "../../messages/types.js";
 import { ALL_NOTION, WRITE_OPS, type NotionOp } from "../../notion/types.js";
-import type { RuleRow } from "../../rules.js";
+import type { RuleRow, RuleStore } from "../../rules.js";
 import { glyph, html, raw, type Raw } from "../html-core.js";
 import { CONNECTOR_IDS, CONNECTOR_NAME, SERVICE_NAME, type ConnectorId, type ServiceId } from "../services.js";
 import { kindOf, TARGET_FORM, takesOperation, type TargetKind } from "../targets.js";
@@ -72,10 +73,27 @@ const ANY_KIND: Record<ConnectorId, readonly Op[]> = { gmail: ["search", "read",
   granola: ["search", "read", "transcript"], whatsapp: ["search", "read", "digest"] };
 /** A target with nothing inside it. A rule on one of them never applies to another one. */
 const LEAF: ReadonlySet<string> = new Set(["Drive file rule", "Google calendar rule", "Google calendar event rule", "email address rule", "WhatsApp chat rule", "Granola meeting rule"]);
+/** The target types that decide about a whole search in Gmail and WhatsApp. */
+const WIDE_KINDS: ReadonlySet<TargetKind> = new Set<TargetKind>(["email-all", "email-account", "whatsapp-all"]);
 const RULE_NOUN: Partial<Record<TargetKind, string>> = { "email-address": "email address rule", "email-domain": "email domain rule", "email-account": "email account rule", "whatsapp-chat": "WhatsApp chat rule",
   "granola-folder": "Granola folder rule", "granola-meeting": "Granola meeting rule", "notion-page": "Notion page rule", "notion-database": "Notion database rule", "gcal-calendar": "Google calendar rule",
-  "gdrive-folder": "Drive folder rule", "gdrive-file": "Drive file rule" };
+  "gdrive-folder": "Drive folder rule", "gdrive-file": "Drive file rule", label: "label rule" };
 const nounOf = (r: RuleRow, id: ConnectorId): string => EVENT_URI.test(r.resource) ? "Google calendar event rule" : RULE_NOUN[kindOf(r.resource)] ?? `${r.operation === "*" ? "general" : "operation"} rule for all of ${CONNECTOR_NAME[id]}`;
+
+/** The integrations that read the label rules (EmailPolicy, MessagePolicy). The page does not know which chats and addresses have a label. */
+const LABEL_READERS: readonly ConnectorId[] = ["gmail", "whatsapp"];
+/** The integrations whose policy reads a rule. A policy reads only the owner rules on a label. */
+const readersOf = (r: RuleRow): readonly ConnectorId[] => {
+  const id = connectorOf(r.resource);
+  return id ? [id] : r.source === "owner" && kindOf(r.resource) === "label" ? LABEL_READERS : [];
+};
+/** The domain of an email address rule. No other domain rule applies to that address. */
+const domainOfRule = (r: RuleRow | undefined): string | undefined => {
+  const address = r && EMAIL_ADDR_URI.exec(r.resource)?.[1];
+  return address ? domainUri(domainOf(address)) : undefined;
+};
+/** A rule on one Granola folder or meeting. */
+const insideGranola = (r: RuleRow): boolean => connectorOf(r.resource) === "granola" && r.resource !== ALL_GRANOLA;
 
 /**
  * The kinds of request that an Allow rule can let pass without a question. An Allow for a change counts only on an exact
@@ -83,6 +101,8 @@ const nounOf = (r: RuleRow, id: ConnectorId): string => EVENT_URI.test(r.resourc
  */
 function passes(r: RuleRow, id: ConnectorId): readonly Op[] {
   if (r.operation === "*") return ANY_KIND[id];
+  // A label rule can name a kind of request that its integrations do not have.
+  if (kindOf(r.resource) === "label") return ANY_KIND[id].filter((op) => op === r.operation);
   const write = WRITE_OPS.has(r.operation as NotionOp);
   return write && (r.resource === ALL_OF[id] || FILE_URI.test(r.resource)) ? [] : [r.operation];
 }
@@ -101,6 +121,8 @@ const isFileRule = (noun: string): boolean => noun === RULE_NOUN["gdrive-file"];
 const givesAccess = (r: RuleRow): boolean => r.decision !== "deny" && (r.resource === ALL_DRIVE || FOLDER_URI.test(r.resource));
 /** An Ask rule hides this Allow rule on the same target. The agent's own rule, and a rule for the exact kind of request, come first. */
 const hides = (ask: RuleRow, r: RuleRow): boolean => (r.agent === ask.agent && r.source === ask.source ? r.operation === "*" : ask.agent !== "*");
+/** The Ask rules on one type of target that a new rule for one kind of request replaces. */
+interface Replaced { count: number; named: string[] }
 /** No text names more agents or targets than this, so its length does not grow with the number of rules. */
 const NAMED = 3;
 
@@ -115,6 +137,14 @@ class RuleIndex {
   private readonly answers = new Map<string, DriveByOperation>();
   /** The Allow rules by integration and agent. The agent "" has the rules of every agent. */
   private readonly allowed = new Map<string, Map<string, Tally>>();
+  /** The Allow rules on one email domain, by domain and agent. */
+  private readonly byDomain = new Map<string, Map<string, Tally>>();
+  /** The Ask rules for any kind of request in Gmail and WhatsApp, by target type, agent and kind of request without a rule of its own. */
+  private readonly asks = new Map<string, Replaced>();
+  /** The kinds of request that an Allow rule opens on all of Gmail, an email account or all of WhatsApp, by integration and agent. */
+  private readonly wideAllows = new Set<string>();
+  /** How many Deny rules on one Granola folder or meeting each agent has. */
+  private readonly granolaDenials = new Map<string, number>();
   /** The agents with an Ask rule on a Drive folder, and how many each has. */
   private readonly askFolders = new Map<string, number>();
   private askFolderCount = 0;
@@ -134,10 +164,11 @@ class RuleIndex {
     const used: Array<[RuleRow, ConnectorId]> = [];
     const agents = new Set<string>();
     for (const r of all) {
-      const id = connectorOf(r.resource);
+      const readers = readersOf(r);
+      const id = readers[0];
       // The policies of Drive and Calendar read the owner rules only.
       if (!id || (r.source !== "owner" && (id === "google-drive" || id === "google-calendar"))) continue;
-      used.push([r, id]);
+      for (const reader of readers) used.push([r, reader]);
       push(this.rows, `${r.agent} ${r.resource}`, r);
       push(this.byResource, r.resource, r);
       if (id === "google-drive") agents.add(r.agent);
@@ -148,23 +179,41 @@ class RuleIndex {
       if (r.agent === "*" && r.decision !== "deny" && FILE_URI.test(r.resource)) this.sharedFileRule = true;
       if (givesAccess(r)) for (const who of [r.agent, ""]) this.grants.set(who, (this.grants.get(who) ?? 0) + 1);
       if (r.decision === "allow") {
-        this.count(`${id} ${r.agent}`, r, this.open(r, id));
-        this.count(`${id} `, r, this.open(r, id, true));
+        for (const [who, ops] of [[r.agent, this.open(r, id)], ["", this.open(r, id, true)]] as const) {
+          this.count(this.allowed, `${id} ${who}`, r, id, ops);
+          if (EMAIL_DOMAIN_URI.test(r.resource)) this.count(this.byDomain, `${r.resource} ${who}`, r, id, ops);
+          if (r.source === "owner" && WIDE_KINDS.has(kindOf(r.resource))) for (const op of ops) this.wideAllows.add(`${id} ${who} ${op}`);
+        }
       } else if (r.decision === "ask" && FOLDER_URI.test(r.resource)) {
         this.askFolders.set(r.agent, (this.askFolders.get(r.agent) ?? 0) + 1);
         this.askFolderCount++;
       } else if (r.decision === "deny") {
         const key = `${kindOf(r.resource)} ${r.agent}`;
         this.denials.set(key, (this.denials.get(key) ?? new Set<RuleOperation>()).add(r.operation));
+        if (insideGranola(r)) this.granolaDenials.set(r.agent, (this.granolaDenials.get(r.agent) ?? 0) + 1);
       }
+      // A label has two integrations, but its rule counts one time.
+      if (r.decision === "ask" && r.operation === "*" && r.source === "owner" && id === readersOf(r)[0] && LABEL_READERS.includes(id)) this.countAsk(r, id);
     }
   }
 
-  private count(where: string, r: RuleRow, ops: readonly Op[]): void {
+  private countAsk(r: RuleRow, id: ConnectorId): void {
+    const own = new Set(this.rowsOf(r.agent, r.resource).filter((x) => x.source === "owner").map((x) => x.operation));
+    for (const op of ANY_KIND[id]) {
+      if (own.has(op)) continue;
+      const key = `${kindOf(r.resource)} ${r.agent} ${op}`;
+      let found = this.asks.get(key);
+      if (!found) this.asks.set(key, found = { count: 0, named: [] });
+      found.count++;
+      if (found.named.length < NAMED) found.named.push(r.resource);
+    }
+  }
+
+  private count(into: Map<string, Map<string, Tally>>, where: string, r: RuleRow, id: ConnectorId, ops: readonly Op[]): void {
     if (!ops.length) return;
-    let tallies = this.allowed.get(where);
-    if (!tallies) this.allowed.set(where, tallies = new Map());
-    const noun = nounOf(r, connectorOf(r.resource)!);
+    let tallies = into.get(where);
+    if (!tallies) into.set(where, tallies = new Map());
+    const noun = nounOf(r, id);
     const key = `${noun} ${r.source} ${ops.join(",")}`;
     let t = tallies.get(key);
     if (!t) tallies.set(key, t = { noun, source: r.source, ops, count: 0, agents: new Map(), named: [] });
@@ -267,7 +316,13 @@ class RuleIndex {
       for (const uri of named) if (!found.named.includes(uri)) found.named.push(uri);
     };
     for (const r of local) if (counts(r)) add({ noun: nounOf(r, id), source: r.source, ops: this.open(r, id, anyone, drop) }, 1, [r.agent], this.names?.has(r.resource) ? [r.resource] : []);
-    for (const where of anyone ? [""] : [agent, "*"]) for (const [key, t] of this.allowed.get(`${id} ${where}`) ?? []) {
+    // For a rule on one email address, only the rules on its own domain count.
+    const domain = domainOfRule(drop);
+    const tallies = (anyone ? [""] : [agent, "*"]).flatMap((where) => [
+      ...[...this.allowed.get(`${id} ${where}`) ?? []].filter(([, t]) => !domain || t.noun !== RULE_NOUN["email-domain"]),
+      ...(domain ? this.byDomain.get(`${domain} ${where}`) ?? [] : []),
+    ]);
+    for (const [key, t] of tallies) {
       if (t.noun === leaf) continue;
       if (needsAccess && anyone && isFileRule(t.noun)) {
         const { count, agents } = this.reached(t, needsAccess);
@@ -303,6 +358,37 @@ class RuleIndex {
       if (any && (any.decision === "deny" || ANY_KIND[id].includes(op))) return operation !== "*" && any.decision === "deny";
       return (operation !== "*" && denies(agent, "*")) || (agent !== "*" && (denies("*", "*") || denies("*", op)));
     });
+  }
+
+  /**
+   * The Ask rules that a new Allow or Deny for one kind of request can replace, on one type of target in Gmail or WhatsApp.
+   * An Ask on one target makes Warden ask about each search of all of the integration (requiresQueryApproval), so without
+   * it other results can pass too. That needs an Allow rule on all of the integration or on an account.
+   */
+  replacedAsks(kind: TargetKind, agent: string, op: Op, decision: Decision): Replaced | undefined {
+    const ids = kind === "label" ? LABEL_READERS : CONNECTOR_IDS.filter((id) => connectorOfKind(kind) === id);
+    const wide = (decision === "allow" && WIDE_KINDS.has(kind)) || ids.some((id) => (agent === "*" ? [""] : [agent, "*"]).some((who) => this.wideAllows.has(`${id} ${who} ${op}`)));
+    return wide ? this.asks.get(`${kind} ${agent} ${op}`) : undefined;
+  }
+
+  /**
+   * The digest Allow rules that a Deny on one Granola folder or meeting blocks alone. Granola answers a question from all the
+   * meetings, so one Deny on any of them blocks the answer (granola_ask in GranolaFlow). GranolaPolicy decides about the digest.
+   */
+  digestsAfter(r: RuleRow): AllowRules | null {
+    if (r.decision !== "deny" || !insideGranola(r)) return null;
+    const denials = (who: string) => (this.granolaDenials.get(who) ?? 0) - (who === r.agent ? 1 : 0);
+    if (denials("*") > 0) return null;
+    const find = (who: string, resource: string, source: string, operation = "*") => this.rowsOf(who, resource).find((x) => x.source === source && x.operation === operation);
+    const policy = new GranolaPolicy({ find } as unknown as RuleStore);
+    const passes = (who: string) => (who === "*" || denials(who) <= 0) && policy.digest(who).kind === "allow";
+    // Only the last Deny for any agent comes here, so one page reads this list one time.
+    const agents = r.agent !== "*" ? [r.agent] : [...new Set(["*", ...(this.byResource.get(ALL_GRANOLA) ?? []).map((x) => x.agent)])];
+    const open = agents.filter(passes);
+    if (!open.length) return null;
+    const exact = (who: string) => find(who, ALL_GRANOLA, "owner", "digest") ?? find(who, ALL_GRANOLA, "grant", "digest") ?? find("*", ALL_GRANOLA, "owner", "digest");
+    const rules = new Set(open.map((who) => exact(who)!));
+    return { count: rules.size, nouns: new Map([[nounOf([...rules][0]!, "granola"), rules.size]]), ops: ["digest"], agents: open, named: [] };
   }
 
   /** Another Drive folder has an Ask rule that can apply to this agent ("*": to any agent), without the rule `r`. */
@@ -433,7 +519,11 @@ function removalOf(rules: RuleIndex, r: RuleRow, names?: ChatNames): Removal {
   // Only a Drive rule for one kind of request that is not a Deny also closes the other kinds (DrivePolicy).
   // An Ask for any kind of request never applies to a change in Notion (NotionPolicy), so its removal opens no change.
   const ops = id === "notion" && r.decision === "ask" && r.operation === "*" ? ANY_KIND.notion : r.operation === "*" || (id === "google-drive" && r.decision !== "deny") ? undefined : [r.operation];
-  const warning = mayAllow(rules.allows(id, r.agent, { drop: r, removed: true, ops }), id, r.agent, names);
+  // A digest needs its own check: a Deny on one folder or meeting for any kind of request blocks it.
+  const inner = r.decision === "deny" && insideGranola(r);
+  const wanted = inner ? (ops ?? OP_ORDER).filter((op) => op !== "digest") : ops;
+  const warning = [mayAllow(rules.allows(id, r.agent, { drop: r, removed: true, ops: wanted }), id, r.agent, names),
+    inner ? mayAllow(rules.digestsAfter(r), id, r.agent, names) : ""].filter(Boolean).join(" ");
   if (id !== "google-drive") return { off: false, text: r.decision !== "allow" ? warning : "" };
   const folder = FOLDER_URI.exec(r.resource)?.[1];
   const file = FILE_URI.exec(r.resource)?.[1];
@@ -571,10 +661,8 @@ export interface DriveForm { agent: string; folder: string }
 
 /** the connector of a rule target, for the Rules page filter. Labels and vault items belong to no connector. */
 const CONNECTOR_OF_KIND: Array<[string, ConnectorId]> = [["email-", "gmail"], ["gcal-", "google-calendar"], ["gdrive-", "google-drive"], ["notion-", "notion"], ["granola-", "granola"], ["whatsapp-", "whatsapp"]];
-export const connectorOf = (resource: string): ConnectorId | null => {
-  const kind = kindOf(resource);
-  return CONNECTOR_OF_KIND.find(([prefix]) => kind.startsWith(prefix))?.[1] ?? null;
-};
+const connectorOfKind = (kind: string): ConnectorId | null => CONNECTOR_OF_KIND.find(([prefix]) => kind.startsWith(prefix))?.[1] ?? null;
+export const connectorOf = (resource: string): ConnectorId | null => connectorOfKind(kindOf(resource));
 /** The first target type in the rule form when the page shows one connector. */
 const FIRST_KIND: Record<ConnectorId, string> = { gmail: "email-address", "google-calendar": "gcal-calendar", "google-drive": "gdrive-folder", notion: "notion-page", granola: "granola-folder", whatsapp: "whatsapp-chat" };
 
@@ -666,9 +754,17 @@ const SERVICE_OF_KIND = (kind: string): ServiceId => CONNECTOR_OF_KIND.find(([pr
 
 /**
  * The warnings of the add form: by target type, then by agent, then by kind of request. `on`: the decisions that need the
- * warning. The first one with a text for the fields of the form applies.
+ * warning. The first one with a text for the fields of the form applies. `also`: this one comes after it, not in its place.
  */
-type AddWarnings = Record<string, Array<{ on: Decision[]; agents: Record<string, Record<string, string>> }>>;
+type AddWarnings = Record<string, Array<{ on: Decision[]; also?: true; agents: Record<string, Record<string, string>> }>>;
+
+/** The warning about the Ask rules that a new rule for one kind of request replaces. The form does not know the exact target. */
+function replacesAsk(found: Replaced | undefined, kind: TargetKind, agent: string, op: Op, services: string, names?: ChatNames): string {
+  if (!found) return "";
+  const targets = [...new Set(found.named.map((uri) => targetPhrase(uri, names)))];
+  const rules = found.count === 1 ? "1 Ask rule" : `${found.count} Ask rules`;
+  return `You have ${rules} for ${agentName(agent)}${found.count > targets.length ? ", such as" : ":"} ${inWords(targets)}. ${WIDE_KINDS.has(kind) && kind !== "email-account" ? "This rule" : "On the same target, this rule"} replaces the Ask rule for ${OP_WORD[op]}. Then ${services} requests that need your approval now can pass without it.`;
+}
 
 /**
  * The narrower rules that a Deny on one target type can block in Gmail, Granola and WhatsApp. In Gmail and WhatsApp each type
@@ -714,11 +810,23 @@ function addWarnings(index: RuleIndex, agents: string[], ids: readonly Connector
     }));
     if (Object.keys(warnings).length) (found[kind] ??= []).push({ on: ["ask", "allow"], agents: warnings });
   }
+  const readers = LABEL_READERS.filter((id) => ids.includes(id));
+  for (const kind of ["email-address", "email-domain", "email-account", "email-all", "whatsapp-chat", "whatsapp-all", "label"] as const) {
+    const services = readers.filter((id) => kind === "label" || connectorOfKind(kind) === id);
+    if (!services.length) continue;
+    for (const decision of ["allow", "deny"] as const) {
+      const warnings = each((agent) => ANY_KIND[services[0]!].map((op) => [op, replacesAsk(index.replacedAsks(kind, agent, op, decision), kind, agent, op, inWords(services.map((id) => CONNECTOR_NAME[id])), names)]));
+      if (Object.keys(warnings).length) (found[kind] ??= []).push({ on: [decision], also: true, agents: warnings });
+    }
+  }
   return found;
 }
 
 function addRuleForm(f: RuleFormValues & { kind: string; target: string }, agents: string[], csrf: string, ids: readonly ConnectorId[], index: RuleIndex, names?: ChatNames): Raw {
   const warnings = addWarnings(index, [...new Set(["*", ...agents, f.agent || "*"])], ids, names);
+  const entries = Object.values(warnings).flat();
+  const hint = [entries.some((w) => !w.also) ? "A new Ask or Allow rule can let your other Allow rules take effect without your approval." : "",
+    entries.some((w) => w.also) ? "A new Allow or Deny rule for one kind of request can replace an Ask rule on the same target, and then other requests can pass without your approval." : ""].filter(Boolean).join(" ");
   const service = SERVICE_OF_KIND(f.kind);
   const services: ServiceId[] = [...ids, "vault", "label"];
   const kinds = Object.entries(TARGET_FORM).filter(([k]) => services.includes(SERVICE_OF_KIND(k)));
@@ -736,7 +844,7 @@ function addRuleForm(f: RuleFormValues & { kind: string; target: string }, agent
 <label id="target-field">Scope <input name="target" value="${f.target}" placeholder="${TARGET_FORM[f.kind as keyof typeof TARGET_FORM]?.placeholder ?? ""}" autocomplete="off"></label>
 </div>
 <label><span>Note <span class="optional">(optional)</span></span><input name="note" value="${f.note}" maxlength="200" placeholder="A reminder for yourself, such as Bank"></label>
-${Object.keys(warnings).length ? html`<p class="hint" id="add-warning" role="status">A new Ask or Allow rule can let your other Allow rules take effect without your approval.</p>` : ""}
+${hint ? html`<p class="hint" id="add-warning" role="status">${hint}</p>` : ""}
 <div class="actions"><button type="button" data-dismiss>Cancel</button><button class="gold">Save rule</button></div>
 </form>`;
 }

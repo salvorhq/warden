@@ -20,7 +20,10 @@ const addWarning = (form) => {
   const value = (name) => form.elements.namedItem(name).value;
   const own = (from, key) => (from && Object.hasOwn(from, key) ? from[key] : undefined);
   const found = own(JSON.parse(text), value("kind")) || [];
-  return found.filter((entry) => entry.on.includes(value("decision"))).map((entry) => own(own(entry.agents, value("agent")), value("operation"))).find(Boolean) || "";
+  // The first warning applies. A warning with "also" comes after it.
+  const first = (also) => found.filter((entry) => Boolean(entry.also) === also && entry.on.includes(value("decision")))
+    .map((entry) => own(own(entry.agents, value("agent")), value("operation"))).find(Boolean);
+  return [first(false), first(true)].filter(Boolean).join(" ");
 };
 document.addEventListener("submit", (e) => {
   const decision = e.target.elements.namedItem("decision")?.value;

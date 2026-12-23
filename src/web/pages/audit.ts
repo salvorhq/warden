@@ -1,5 +1,5 @@
 import type { AuditEntry } from "../../audit.js";
-import { activityDecisions, activityGroups, activityGroupTag, activityTag, APPROVAL_PATH, askedOwner, auditKind, burstSummary, eventTime, headline, itemDecisionText, outcomeText, statusText, toolName, weakChat, type EntryKind, type WaitLookup } from "../activity.js";
+import { activityDecisions, activityGroups, activityGroupTag, activityTag, APPROVAL_PATH, askedOwner, auditKind, burstSummary, eventTime, headline, itemDecisionText, outcomeText, statusText, partlyApproved, toolName, weakChat, type EntryKind, type WaitLookup } from "../activity.js";
 import { glyph, html, raw, type Raw } from "../html-core.js";
 import { ACTIVITY_SERVICES, SERVICE_NAME, serviceOfEntry, type ServiceId } from "../services.js";
 import { agentName, fullTime, relativeTime, ruleSentence, targetPhrase, when, type ChatNames } from "../words.js";
@@ -7,11 +7,15 @@ import { facts, flow, pill, selected } from "./shared.js";
 
 /* ---------- Activity ---------- */
 
-export const AUDIT_KINDS = { all: "Everything", requests: "Requests", approvals: "Approvals", denials: "Blocked", rules: "Rule changes" } as const;
+export const AUDIT_KINDS = { all: "Everything", requests: "Requests", approvals: "Approvals", denials: "Blocked", partial: "Partially allowed", rules: "Rule changes" } as const;
 export type AuditKind = keyof typeof AUDIT_KINDS;
 export { auditKind };
 
-/** The "Decision or status" filter. Each key is an ActivityDecision, the value behind the label of an entry. "ask" is wider: every entry that asked the owner. A partial delivery also matches the decisions of its items. */
+/** The "Kind" filter. An answer that approved one item and denied another is an approval and a denial. */
+export const matchesKind = (entry: AuditEntry, kind: AuditKind, wait?: WaitLookup): boolean =>
+  kind === "all" || auditKind(entry, wait) === kind || ((kind === "approvals" || kind === "denials") && partlyApproved(entry));
+
+/** The "Decision or status" filter. Each key is an ActivityDecision, the value behind the label of an entry. "ask" is wider: every entry that asked the owner. An entry with more than one result also matches the decisions of its items. */
 export const AUDIT_DECISIONS = { allow: "Allowed by a rule", ask: "Asked you", deny: "Denied by a rule", approved: "Approved by you", refused: "Denied by you", chat: "Approved in chat", chat_denied: "Denied in chat", partial: "Partially allowed", waiting: "Waiting", expired: "Expired", rule: "Rule changes" } as const;
 export type AuditDecision = keyof typeof AUDIT_DECISIONS;
 export const isAuditDecision = (value: string): value is AuditDecision => Object.hasOwn(AUDIT_DECISIONS, value);
@@ -19,7 +23,7 @@ export const isAuditDecision = (value: string): value is AuditDecision => Object
 export const matchesDecision = (entry: AuditEntry, decision: AuditDecision, wait?: WaitLookup): boolean =>
   decision === "ask" ? askedOwner(entry) : activityDecisions(entry, wait).includes(decision);
 
-const TONE: Record<EntryKind, string> = { requests: "", approvals: "allow", denials: "deny", rules: "ask" };
+const TONE: Record<EntryKind, string> = { requests: "", approvals: "allow", denials: "deny", partial: "ask", rules: "ask" };
 const tagOf = (entry: AuditEntry, wait?: WaitLookup) => {
   const tag = activityTag(entry, wait);
   return tag ? pill(tag.tone, tag.text) : "";
@@ -31,7 +35,7 @@ export type AuditSort = "newest" | "oldest";
 export type AuditFilter = { kind: AuditKind; agent: string; limit: number; decision?: string; integration?: ServiceId | ""; sort?: AuditSort; view: AuditView };
 
 const entryRow = ({ seq, entry }: { seq: number; entry: AuditEntry }, now: number, names?: ChatNames, wait?: WaitLookup) => html`<li class="entry"><a href="/audit/${seq}">
-<span class="dot ${TONE[auditKind(entry)]}" aria-hidden="true"></span>
+<span class="dot ${TONE[auditKind(entry, wait)]}" aria-hidden="true"></span>
 ${flow(entry.agent, serviceOfEntry(entry))}
 <span class="what">${headline(entry, names)}</span>
 <span class="meta">${tagOf(entry, wait)}${when(eventTime(entry), now)}</span>${glyph("right")}</a></li>`;

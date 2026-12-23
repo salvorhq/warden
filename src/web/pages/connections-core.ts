@@ -195,8 +195,8 @@ function googleState(list: GoogleAccount[], pick: (a: GoogleAccount) => Access):
 }
 
 const SCOPE_WORDS: Array<[string, (a: GoogleAccount) => string]> = [
-  ["Calendar", (a) => a.calendar === "full" ? "See events, and add events (each one asks you)" : a.calendar === "read" ? "See events only" : "Off"],
-  ["Drive", (a) => a.drive === "full" ? "Read files, and change files (each change asks you)" : a.drive === "read" ? "Read files only" : "Off"],
+  ["Calendar", (a) => a.calendar === "full" ? "See events, and add events (each one asks you, unless a custom rule allows it)" : a.calendar === "read" ? "See events only" : "Off"],
+  ["Drive", (a) => a.drive === "full" ? "Read files, and change files (each change asks you, unless a custom rule allows it)" : a.drive === "read" ? "Read files only" : "Off"],
 ];
 
 function accountLine(a: GoogleAccount, now: number, hosted: boolean): Raw {
@@ -239,8 +239,8 @@ function googleServices(list: GoogleAccount[], now: number): ServiceRow[] {
   };
   return [
     row("gmail", "Search and read email. Warden never sends email.", (a) => a.gmail ? "full" : "none", "Read only", "Read only"),
-    row("google-calendar", "See events. Each new event asks you first.", (a) => a.calendar, "Read events, add with approval", "Read events only"),
-    row("google-drive", "Read files. Each change asks you, unless a folder rule allows it.", (a) => a.drive, "Read files, change with approval", "Read files only"),
+    row("google-calendar", "See events. Each new event asks you, unless a custom rule allows it.", (a) => a.calendar, "Read events, add with approval unless a custom rule allows it", "Read events only"),
+    row("google-drive", "Read files. Each change asks you, unless a folder rule allows it.", (a) => a.drive, "Read files, change with approval unless a custom rule allows it", "Read files only"),
   ];
 }
 
@@ -263,8 +263,8 @@ const NOTION_PROBLEM: Record<Exclude<NotionStatus["state"], "ok" | "not_connecte
 };
 
 function notionService(n: NotionStatus, now: number): ServiceRow {
-  const base = { id: "notion" as const, iconFile: CONNECTOR_ICON["notion"], about: "Read pages. Every change asks you first.", connect: upstreamConnect("notion"), disconnect: upstreamDisconnect("notion"),
-    access: "Read pages, change with approval", account: n.state === "not_connected" ? null : n.workspace };
+  const base = { id: "notion" as const, iconFile: CONNECTOR_ICON["notion"], about: "Read pages. Every change asks you, unless a custom rule allows it.", connect: upstreamConnect("notion"), disconnect: upstreamDisconnect("notion"),
+    access: "Read pages, change with approval unless a custom rule allows it", account: n.state === "not_connected" ? null : n.workspace };
   if (n.state === "not_connected") return { ...base, state: "new", count: null, problems: [] };
   const review = n.hidden.length ? `${plural(n.hidden.length, "new tool is", "new tools are")} hidden until you review ${n.hidden.length === 1 ? "it" : "them"}` : "No new tools";
   const details = facts([["Workspace", n.workspace ?? "not named"], ["Tools that agents can use", n.tools], ["Tool review", review],

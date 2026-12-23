@@ -24,7 +24,7 @@ import { hostedAction, type HostedWebOptions } from "../web/hosted.js";
 import { overviewPage } from "../web/overview-page.js";
 import { agentsPage, harnessOf, harnessOfAgent, isApprovalMode, type AgentForm, type CreatedAgent } from "../web/pages/agents.js";
 import { approvalPage, approvalsPage, type ApprovalSort } from "../web/pages/approvals.js";
-import { AUDIT_KINDS, auditEntryPage, auditKind, auditPage, auditUrl, type AuditFilter, type AuditKind, type AuditView } from "../web/pages/audit.js";
+import { AUDIT_KINDS, auditEntryPage, auditPage, auditUrl, matchesKind, type AuditFilter, type AuditKind, type AuditView } from "../web/pages/audit.js";
 import { attentionItems, connectionsPage, connectors, isConnectorId, type ConnectionsView } from "../web/pages/connections-core.js";
 import { loginPage } from "../web/pages/login.js";
 import { driveAccess, editRulePage, rulesPage } from "../web/pages/rules.js";
@@ -76,6 +76,7 @@ const FLASH: Readonly<Record<string, string>> = Object.freeze({
 const APPROVAL_FLASH: Readonly<Record<string, string>> = Object.freeze({
   approved: "The request is approved one time.",
   denied: "The request is denied.",
+  mixed: "Warden approved a part of the request one time, and denied the other part. A deny rule applies to the denied part, or it is no longer available.",
   "deny-rule": "A deny rule applies. The request is denied.",
   withdrawn: "The approval is withdrawn. The request is denied.",
   "bulk-decided": "Warden processed the selected requests. A request that was already answered or expired did not change. A deny rule still applies.",
@@ -392,7 +393,8 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     const cursor = (name: string) => /^[1-9][0-9]{0,15}$/.test(params.get(name) ?? "") ? Number(params.get(name)) : undefined;
     const before = cursor("before");
     const scan = await admin.audit.page({ ...(window ?? (before !== undefined ? { beforeSeq: before } : {})), limit: AUDIT_SCAN });
-    const matches = scan.filter(({ entry }) => (!agent || entry.agent === agent) && (kind === "all" || auditKind(entry) === kind));
+    const wait = waitFor(scan);
+    const matches = scan.filter(({ entry }) => (!agent || entry.agent === agent) && matchesKind(entry, kind, wait));
     const rows = matches.slice(0, limit);
     // the agent filter lists only agents that have activity.
     const agents = [...new Set(scan.map(({ entry }) => entry.agent))].sort();
@@ -625,7 +627,9 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     try {
       await c.current();
       const result = await admin.approvals.decide(id!, decision, { ...(resource ? { resource } : {}), by: { surface: "web", user: c.session.user } });
-      return redirect(c.res, approvalsUrl(decision === "deny" ? "denied" : result.denied ? "deny-rule" : "approved", sortOf(c.form)));
+      // `changed` counts the items that took the answer, and `denied` counts the denied ones of these.
+      const outcome = decision === "deny" ? "denied" : !result.denied ? "approved" : result.denied < result.changed ? "mixed" : "deny-rule";
+      return redirect(c.res, approvalsUrl(outcome, sortOf(c.form)));
     } catch (error) {
       // A refusal changed nothing. The second answer for a request gets this refusal.
       if (!(error instanceof OwnerDecisionError)) throw error;

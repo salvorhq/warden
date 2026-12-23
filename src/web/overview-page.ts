@@ -1,6 +1,6 @@
 import type { OwnerSummary } from "../application/connector.js";
 import type { AuditEntry } from "../audit.js";
-import { activityTag, eventTime, headline, type WaitLookup } from "./activity.js";
+import { activityTag, entryAgents, eventTime, headline, type WaitLookup } from "./activity.js";
 import type { AssetUrls } from "./asset-urls.js";
 import { glyph, html, type Raw } from "./html-core.js";
 import { HOSTED_TOKENS, hostedConnect } from "./hosted.js";
@@ -8,7 +8,7 @@ import { heroCard } from "./pages/approvals.js";
 import { CONNECTOR_ICON, icon, type AttentionItem, type State } from "./pages/connections-core.js";
 import { flow, pill, plural, status } from "./pages/shared.js";
 import { CONNECTOR_NAME, serviceOfEntry, type ConnectorId } from "./services.js";
-import { when } from "./words.js";
+import { agentNames, when } from "./words.js";
 
 /** The Dashboard reads Approvals, Activity and Integrations without applying expiry. */
 
@@ -31,6 +31,8 @@ export interface OverviewView {
   approvals: OwnerSummary[];
   clientPending: number;
   agents: number;
+  /** The agent IDs of this Warden, for the names. */
+  agentIds?: readonly string[];
   /** The CSRF token of the session, for the answer forms of the approval card. */
   csrf: string;
   /** true: the hosted links. Default: the self-hosted links. */
@@ -85,6 +87,8 @@ ${body}</section>`;
 /** `assets` gives the URL of each icon. src/web/overview.ts keeps the old call with the package files as the default. */
 export function overviewPage(v: OverviewView, now: number, assets: AssetUrls): Raw {
   const waiting = v.approvals.length;
+  const recent = v.audit.slice(-RECENT).reverse();
+  const nameOf = agentNames([...v.agentIds ?? [], ...v.approvals.map((r) => r.agent), ...recent.flatMap(({ entry }) => entryAgents(entry))]);
   // The same order as the Approvals page: the newest request is the large card.
   const first = [...v.approvals].sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at))[0];
   const warning = v.chain && !v.chain.ok ? `The audit log changed${v.chain.brokenAt ? ` near entry ${v.chain.brokenAt}` : ""}.`
@@ -92,17 +96,17 @@ export function overviewPage(v: OverviewView, now: number, assets: AssetUrls): R
   return html`<div class="heading between"><h1>Dashboard</h1></div>
 ${warning ? html`<p class="flash ${v.chain?.ok ? "warn" : "error"}" role="alert">${warning} <a href="/settings#audit-log">Check integrity</a></p>` : ""}
 ${gettingStarted(v, assets)}
-${first ? heroCard(first, v.csrf, now, { total: waiting }) : html`<p class="needs-none">${status("allow", "Nothing waits for you.")}</p>`}
+${first ? heroCard(first, v.csrf, now, { total: waiting, nameOf }) : html`<p class="needs-none">${status("allow", "Nothing waits for you.")}</p>`}
 ${v.clientPending ? html`<p class="panel-note">${plural(v.clientPending, "request awaits", "requests await")} approval in the client. <a href="/audit">View Activity</a></p>` : ""}
 <div class="snapshot">
 <section class="panel recent" aria-labelledby="recent-title">
 <div class="between"><h2 id="recent-title">${glyph("activity")}Recent activity</h2><a href="/audit">View all activity ${glyph("arrow")}</a></div>
-${v.audit.length ? html`<ul class="recent-list">${v.audit.slice(-RECENT).reverse().map(({ seq, entry }) => {
+${v.audit.length ? html`<ul class="recent-list">${recent.map(({ seq, entry }) => {
     const tag = activityTag(entry, v.wait);
     // A client request waits in the client, not here.
     const label = tag?.text === "Waiting for you" && !v.approvals.some((r) => r.id === entry.request_id) ? "Pending" : tag?.text;
-    return html`<li>${flow(entry.agent, serviceOfEntry(entry))}<span class="recent-tag">${tag ? pill(tag.tone, label!) : ""}</span>
-<a class="recent-text" href="/audit/${seq}">${headline(entry)}</a>${when(eventTime(entry), now)}</li>`;
+    return html`<li>${flow(entry.agent, serviceOfEntry(entry), nameOf)}<span class="recent-tag">${tag ? pill(tag.tone, label!) : ""}</span>
+<a class="recent-text" href="/audit/${seq}">${headline(entry, undefined, nameOf)}</a>${when(eventTime(entry), now)}</li>`;
   })}</ul>` : html`<p class="empty">No activity yet.</p>`}
 </section>
 ${attentionPanel(v, assets)}

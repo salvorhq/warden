@@ -8,6 +8,8 @@ const ruleQuestion = (form, decision) => {
   const agent = form.elements.namedItem("agent").value;
   const operation = form.elements.namedItem("operation").value;
   if (agent === rule.agent && operation === rule.operation && decision === rule.decision) return "";
+  // A vault item has one decision for each agent, so only another agent can let another rule decide.
+  if (rule.agentOnly && agent === rule.agent) return "";
   // A Deny for any kind of request, for the same agent, closes its own target. But without an Ask rule, a query can lose its approval.
   if (decision === "deny" && operation === "*" && agent === rule.agent) return rule.denied ? `Change this rule? ${rule.denied}` : "";
   // A Deny for a new agent opens nothing on its own target. But it can replace the Ask rule of that agent, and then a query can lose its approval.
@@ -52,8 +54,8 @@ for (const form of document.querySelectorAll(".default-cell")) {
   const first = field.className;
   const sync = () => {
     form.classList.toggle("changed", !field.selectedOptions[0]?.defaultSelected);
-    // the color follows the choice at once. "Folders only" and "No default" have no value and keep the first color.
-    field.className = field.value ? "decision " + field.value : first;
+    // the color follows the choice at once. "Folders only", "No default" and "Inherited" are no decision and keep the first color.
+    field.className = ["ask", "allow", "deny"].includes(field.value) ? "decision " + field.value : first;
   };
   form.addEventListener("change", sync);
   window.addEventListener("pageshow", sync);

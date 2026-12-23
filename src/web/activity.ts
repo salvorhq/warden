@@ -1,6 +1,6 @@
 import type { AuditEntry, AuditItem } from "../audit.js";
 import type { PendingStore, RequestWaitState } from "../pending.js";
-import { agentName, ruleSentence, targetPhrase, type ChatNames } from "./words.js";
+import { agentName, ruleSentence, targetPhrase, type AgentNamer, type ChatNames } from "./words.js";
 
 /** turn an audit entry into plain sentences. The raw entry stays in the "Details" part of the entry page. */
 
@@ -320,14 +320,18 @@ const driveFolder = (entry: AuditEntry, key: "folder" | "to") => typeof entry.ar
 const written = (entry: AuditEntry) => entry.args?.written === true;
 const fromWho = (entry: AuditEntry) => (typeof entry.args?.from === "string" && entry.args.from ? ` from ${entry.args.from}` : "");
 
-/** One sentence: who did what. "Claude Code read 3 emails from x@y.example". */
-export function headline(entry: AuditEntry, names?: ChatNames): string {
-  const who = agentName(entry.agent);
+/** The agents that the text of an entry can name: who did it, and the agent of a changed rule. */
+export const entryAgents = (entry: AuditEntry): string[] =>
+  [entry.agent, entry.rule?.before?.agent, entry.rule?.after?.agent].filter((id): id is string => id !== undefined);
+
+/** One sentence: who did what. "Claude Code read 3 emails from x@y.example". `nameOf`: the names on a page with more than one agent (agentNames). */
+export function headline(entry: AuditEntry, names?: ChatNames, nameOf: AgentNamer = agentName): string {
+  const who = nameOf(entry.agent);
   const r = entry.rule;
   if (r) {
-    if (r.action === "create") return `Rule added: ${ruleSentence(r.after!, names)}`;
-    if (r.action === "update") return `Rule changed: ${ruleSentence(r.after!, names)}`;
-    return `Rule removed: ${ruleSentence(r.before!, names)}`;
+    if (r.action === "create") return `Rule added: ${ruleSentence(r.after!, names, nameOf)}`;
+    if (r.action === "update") return `Rule changed: ${ruleSentence(r.after!, names, nameOf)}`;
+    return `Rule removed: ${ruleSentence(r.before!, names, nameOf)}`;
   }
   if (entry.trust) {
     const name = { granola: "Granola", notion: "Notion", gmail: "Gmail" }[entry.trust.upstream];
@@ -676,10 +680,10 @@ function pluralOf(entry: AuditEntry): Plural | undefined {
  * detail: no sender, title, path, calendar name or text. All entries of a burst share burstKey, so the newest speaks
  * for them all. "Grokbot read 24 Granola transcripts".
  */
-export function burstSummary(entries: AuditEntry[]): string {
+export function burstSummary(entries: AuditEntry[], nameOf: AgentNamer = agentName): string {
   const entry = entries[0]!;
   const n = entries.length;
-  const who = entry.tool === "memory_capture" ? "GAIA" : agentName(entry.agent);
+  const who = entry.tool === "memory_capture" ? "GAIA" : nameOf(entry.agent);
   const p = pluralOf(entry);
   if (!p) return `${who}: ${n} ${toolName(entry.tool)} calls`;
   if (blocked(entry)) return `${who} was blocked ${n} times trying to ${p.verb} ${p.one}`;

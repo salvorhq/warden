@@ -1,7 +1,7 @@
 import type { AgentRow, ApprovalMode } from "../../agents.js";
 import type { RuleRow } from "../../rules.js";
 import { html, raw, glyph, type Raw } from "../html-core.js";
-import { agentName, when } from "../words.js";
+import { agentNames, when, type AgentNamer } from "../words.js";
 import { addButton, agentIcon, csrfField, dialogHeading, pill, selected, who } from "./shared.js";
 
 /* ---------- Agents ---------- */
@@ -58,8 +58,8 @@ const addressHint = (url: string) => url === MCP_URL
   ? html`<p class="hint">Replace <code>${MCP_URL}</code> with the MCP address of your Warden. For a Warden on this computer, the default is <code>http://127.0.0.1:7410/mcp</code>. With <code>mcp.socket_path</code> in config.yaml, Warden has no such address: use the address of the proxy in front of the socket.</p>` : "";
 
 /** The token is in its own block, one time. The setup text names it only with a placeholder. */
-const createdCard = (created: CreatedAgent, url: string) => html`<section class="card" id="new-token">
-<h2>${glyph("key")}Token of ${agentName(created.id)}</h2>
+const createdCard = (created: CreatedAgent, url: string, nameOf: AgentNamer) => html`<section class="card" id="new-token">
+<h2>${glyph("key")}Token of ${nameOf(created.id)}</h2>
 <p>This is the token of <code>${created.id}</code>. Warden shows it one time. Copy it now.</p>
 ${copyBox("Token", created.token)}
 </section>
@@ -78,10 +78,10 @@ const suggestions: Readonly<Record<Harness, string>> = Object.freeze({ claude: "
 const where = (harness: Harness) => harness === "claude" ? "Add the configuration to the file .mcp.json in your project."
   : harness === "codex" ? "Run the configuration command in a terminal." : `Add the configuration to the MCP settings of ${harness === "custom" ? "your client" : HARNESS_LABEL[harness]}.`;
 
-function agentRow(a: AgentRow, rules: number, csrf: string, now: number, url: string): Raw {
+function agentRow(a: AgentRow, rules: number, csrf: string, now: number, url: string, nameOf: AgentNamer): Raw {
   const action = (name: string, body: Raw, confirm: string) => html`<form method="post" action="/agents/${name}" class="inline" data-confirm="${confirm}">${csrfField(csrf)}<input type="hidden" name="agent" value="${a.id}">${body}</form>`;
   return html`<li class="agent-row">
-<div class="agent-id">${who(a.id)}${pill("allow", "Active")}<p>Added ${when(a.created_at, now)}</p></div>
+<div class="agent-id">${who(a.id, nameOf)}${pill("allow", "Active")}<p>Added ${when(a.created_at, now)}</p></div>
 <div class="agent-endpoint copy-box"><div><code>${url}</code><p><code class="masked">wdn_********</code> · ID <span class="mono">${a.id}</span> · <a href="/rules">${rules === 1 ? "1 rule" : `${rules} rules`}</a>${a.chat_approval ? " · can also ask in the chat" : ""}</p></div></div>
 <form method="post" action="/agents/mode" class="inline agent-mode">${csrfField(csrf)}<input type="hidden" name="agent" value="${a.id}">
 <select name="mode" aria-label="Approval mode of ${a.id}">${modeOptions(a.approval_mode)}</select><button>Update</button></form>
@@ -93,15 +93,17 @@ ${action("remove", html`<button class="danger" aria-label="Revoke ${a.id}">Revok
 /** `agents` is null when the list cannot be read after an agent was added. The page must still show the token. */
 export function agentsPage(agents: AgentRow[] | null, rules: RuleRow[], csrf: string, now: number, created?: CreatedAgent, input?: AgentForm, mcpUrl?: string): Raw {
   const url = mcpUrl ?? MCP_URL;
+  // The rules of a removed agent stay, so its name counts here too, as on the Rules page.
+  const nameOf = agentNames([...(agents ?? []).map((a) => a.id), ...rules.map((r) => r.agent), ...(created ? [created.id] : [])]);
   const form = input ?? { id: "", mode: "client", harness: "claude" };
   // A form that failed keeps its client, also one that is not offered.
   const offered = OFFERED.includes(form.harness) ? OFFERED : [...OFFERED, form.harness];
   const own = (id: string) => rules.filter((rule) => rule.agent === id).length;
   return html`<div class="heading between"><h1>Agents</h1>${addButton("agent")}</div>
-${created ? createdCard(created, url) : ""}
+${created ? createdCard(created, url, nameOf) : ""}
 <section class="panel" aria-labelledby="agents-title"><div class="panel-head"><h2 id="agents-title">Connected agents &amp; MCP endpoints</h2></div>
 ${agents === null ? html`<p class="muted empty">The list cannot be read now. Copy the token first. Then open the <a href="/agents">Agents</a> page again.</p>`
-    : agents.length ? html`<ul class="agent-list">${agents.map((a) => agentRow(a, own(a.id), csrf, now, url))}</ul>`
+    : agents.length ? html`<ul class="agent-list">${agents.map((a) => agentRow(a, own(a.id), csrf, now, url, nameOf))}</ul>`
     : html`<p class="muted empty">No agent is connected yet.</p>`}</section>
 ${agents?.length ? addressHint(url) : ""}
 <p class="hint">Reconnect the client after you change its approval mode. The rules of a removed agent stay on the <a href="/rules">Rules</a> page. A new agent with the same ID gets them.</p>

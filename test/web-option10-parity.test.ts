@@ -176,6 +176,85 @@ describe("the Approvals page", () => {
   });
 });
 
+describe("two agents with the same name show their agent ID on each page (round 12, M1)", () => {
+  const BARE = /Work Bot(?! \(work[-_]bot\))/;
+  function pair() {
+    const { app, tick } = clocked();
+    const ids = ["work-bot", "work_bot", "codex"].map((agent) => { const id = ask(app, `Question of ${agent}?`, agent); tick(); return id; });
+    return { app, ids, t: open(app) };
+  }
+
+  it("Approvals: the large card, the list, the undelivered list and the detail page", async () => {
+    const { app, ids, t } = pair();
+    const hero = (page: string) => between(page, '<section class="panel feature"', "</section>");
+    const oldest = await t.text("/approvals?sort=oldest");
+    expect(hero(oldest)).toContain("Work Bot (work-bot)");
+    expect(between(oldest, '<table class="data">', "</table>")).toContain("Work Bot (work_bot)");
+    expect(oldest).toContain("Codex</span>");
+    expect(oldest).not.toMatch(BARE);
+    for (const [n, name] of ["Work Bot (work-bot)", "Work Bot (work_bot)", "Codex"].entries()) {
+      const detail = await t.text(`/approvals/${ids[n]}`);
+      expect(between(detail, '<div class="detail-flow">', "</div>")).toContain(`${name}</span>`);
+      expect(detail).toContain(`<dt>Agent</dt><dd>${name}</dd>`);
+      expect(detail).not.toMatch(BARE);
+    }
+    // The fictional item is not in the catalog, so the test approves it in the store.
+    app.pending.answer(ids[0]!, { "vault://pref/flowers": "allow_once" });
+    const undelivered = await t.text("/approvals");
+    expect(between(undelivered, "Approved, not delivered yet", "</section>")).toContain("Work Bot (work-bot) · ");
+    expect(undelivered).not.toMatch(BARE);
+    expect(app.agents.list()).toHaveLength(3);
+  });
+
+  it("one waiting request is enough: the other agent has none", async () => {
+    const app = makeApp();
+    app.agents.add("work_bot");
+    const id = ask(app, "Which flowers?", "work-bot");
+    const t = open(app);
+    for (const path of ["/", "/approvals", `/approvals/${id}`]) {
+      const page = await t.text(path);
+      expect(page, path).toContain("Work Bot (work-bot)");
+      expect(page, path).not.toMatch(BARE);
+    }
+  });
+
+  it("Dashboard: the large card and the recent activity", async () => {
+    const app = makeApp();
+    ask(app, "Which flowers?", "work-bot");
+    for (const agent of ["work-bot", "work_bot"]) app.audit.append(entry({ agent }));
+    const page = await open(app).text("/");
+    expect(between(page, '<section class="panel feature"', "</section>")).toContain("Work Bot (work-bot)</span>");
+    const recent = between(page, '<ul class="recent-list">', "</ul>");
+    for (const id of ["work-bot", "work_bot"]) {
+      expect(recent).toContain(`Work Bot (${id})</span>`);
+      expect(recent).toContain(`Work Bot (${id}) asked for`);
+    }
+    expect(page).not.toMatch(BARE);
+  });
+
+  it("Agents and Activity: the rows, the filter, the groups and the entry page", async () => {
+    const { app, t } = pair();
+    for (const agent of ["work-bot", "work-bot", "work-bot", "work-bot", "work_bot"]) app.audit.append(entry({ agent, tool: "get_messages", source: "gmail" }));
+    for (const path of ["/agents", "/audit", "/audit?view=flat", "/audit?sort=oldest", "/audit/1"]) expect(await t.text(path), path).not.toMatch(BARE);
+    const agents = await t.text("/agents");
+    const activity = await t.text("/audit");
+    for (const id of ["work-bot", "work_bot"]) {
+      expect(agents).toContain(`Work Bot (${id})</span>`);
+      expect(activity).toContain(`<option value="${id}">Work Bot (${id})</option>`);
+    }
+    expect(await t.text("/audit/1")).toMatch(/<dt>Who<\/dt><dd>Work Bot \(work[-_]bot\)<\/dd>/);
+    expect(await (await t.post("/agents/rotate", { agent: "work-bot", harness: "custom" })).text()).toContain("Token of Work Bot (work-bot)");
+  });
+
+  it("a name that one agent has stays short", async () => {
+    const app = makeApp();
+    ask(app, "Which flowers?", "work-bot");
+    app.audit.append(entry({ agent: "work-bot" }));
+    const t = open(app);
+    for (const path of ["/", "/approvals", "/agents", "/audit"]) expect(await t.text(path), path).not.toContain("(work-bot)");
+  });
+});
+
 describe("the default rules", () => {
   const cell = (page: string, label: string) => new RegExp(`<select name="decision" class="decision ([a-z]+)" aria-label="${label}"`).exec(page)?.[1];
 
@@ -196,6 +275,20 @@ describe("the default rules", () => {
     expect(cell(page, "Gmail for Codex")).toBe("allow");
     expect(cell(page, "Google Calendar for Codex")).toBe("deny");
     expect(page).toContain('<p class="inherited">From any agent</p>');
+  });
+
+  it("an agent can save its own Ask next to the same shared default, and the inherited option saves nothing", async () => {
+    const app = makeApp();
+    app.agents.add("codex");
+    app.rules.setOwnerRule("*", "email:*", "ask");
+    const t = open(app);
+    expect(await t.text("/rules")).toContain('<option value="inherited" selected>Inherited (Ask me)</option>');
+    const fields = { kind: "email-all", target: "", agent: "codex", operation: "*", note: "" };
+    expect((await t.post("/rules", { ...fields, decision: "inherited" })).status).toBe(400);
+    expect(await t.admin.rules.list()).toHaveLength(1);
+    expect((await t.post("/rules", { ...fields, decision: "ask" })).status).toBe(303);
+    expect((await t.admin.rules.list()).map((r) => [r.agent, r.decision])).toEqual([["*", "ask"], ["codex", "ask"]]);
+    expect(await t.text("/rules")).not.toContain("Inherited");
   });
 
   it("a cell saves a rule and changes it, with no second rule", async () => {

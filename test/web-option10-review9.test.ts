@@ -6,9 +6,10 @@ import { GranolaPolicy } from "../src/granola/policy.js";
 import { EmailPolicy } from "../src/messages/email/policy.js";
 import { MessagePolicy } from "../src/messages/policy.js";
 import type { RuleRow, RuleStore } from "../src/rules.js";
+import { SqlitePolicy } from "../src/policy.js";
 import { editRulePage, rulesPage } from "../src/web/pages/rules.js";
 
-/** Review rounds 9 to 11 of the Option 10 v2 pages. Fictional data only. */
+/** Review rounds 9 to 12 of the Option 10 v2 pages. Fictional data only. */
 
 const CSRF = "c".repeat(43);
 const FOLDER = "granola:folder:team";
@@ -515,8 +516,8 @@ describe("a default without a rule is not a saved Ask (round 11, M2)", () => {
       expect(chosen(saved)).toBe("ask");
       expect(saved).not.toContain("No default");
     }
-    // The default for any agent is a saved rule too.
-    expect(chosen(cellOf([["*", all, "ask"]], service))).toBe("ask");
+    // The default for any agent is a saved rule too, but not a rule of this agent (round 12, M2).
+    expect(chosen(cellOf([["*", all, "ask"]], service))).toBe("inherited");
   });
 
   it("the saved Ask restores the approval of a Gmail query", () => {
@@ -592,6 +593,141 @@ describe("another WhatsApp label Ask rule keeps the query approval (round 11, m1
 
   it("still asks in Gmail, where the label can have no email address", () => {
     expect(edit([["codex", ADDRESS, "ask"], ["codex", LABEL, "ask"], ["codex", "email:*", "allow"]], { decision: "deny" })).toBe(`Change this rule? ${general("Gmail")}`);
+  });
+});
+
+describe("an inherited default has an option of its own (round 12, M2)", () => {
+  const cellOf = (rules: Rule[], service: string) => page(rows(rules), ["codex"]).split("<td>").find((part) => part.includes(`aria-label="${service} for `))!.split("</td>")[0]!;
+  const options = (cell: string) => [...cell.matchAll(/<option value="([a-z]*)"( selected)?[^>]*>([^<]*)</g)].map((m) => ({ value: m[1]!, defaultSelected: Boolean(m[2]), text: m[3]! }));
+  /** Runs app.js on the select of a cell. The answer tells if Save shows after this choice. */
+  const saves = (cell: string, value: string): boolean => {
+    const all = options(cell);
+    const field = { value: all.find((o) => o.defaultSelected)!.value, className: /class="(decision [a-z]+)"/.exec(cell)![1]!, get selectedOptions() { return [all.find((o) => o.value === this.value)!]; } };
+    const first = field.className;
+    let change!: () => void;
+    let changed = false;
+    const form = { elements: { namedItem: () => field }, classList: { toggle: (_: string, on: boolean) => { changed = on; } }, addEventListener: (_: string, run: () => void) => { change = run; } };
+    const document = { addEventListener: () => undefined, getElementById: () => null, querySelectorAll: (query: string) => (query === ".default-cell" ? [form] : []), querySelector: () => null };
+    runInNewContext(readFileSync(new URL("../web/assets/app.js", import.meta.url), "utf8"), { document, window: { addEventListener: () => undefined }, location: { pathname: "/rules", search: "" }, URLSearchParams });
+    field.value = value;
+    change();
+    expect(field.className).toBe(value === "inherited" ? first : `decision ${value}`);
+    return changed;
+  };
+
+  it.each([["ask", "Ask me"], ["allow", "Allow"], ["deny", "Deny"]] as const)("a shared %s default: each explicit decision shows Save", (decision, label) => {
+    const cell = cellOf([["*", "email:*", decision]], "Gmail");
+    expect(options(cell).filter((o) => o.defaultSelected)).toEqual([{ value: "inherited", defaultSelected: true, text: `Inherited (${label})` }]);
+    expect(cell).toContain(`class="decision ${decision}"`);
+    for (const choice of ["ask", "allow", "deny"]) expect(saves(cell, choice), choice).toBe(true);
+    expect(saves(cell, "inherited")).toBe(false);
+  });
+
+  it("a shared Deny that wins over the agent's own rule is inherited too", () => {
+    const cell = cellOf([["*", "gcal:*", "deny"], ["codex", "gcal:*", "allow"]], "Google Calendar");
+    expect(cell).toContain('<option value="inherited" selected>Inherited (Deny)</option>');
+    for (const choice of ["ask", "allow", "deny"]) expect(saves(cell, choice), choice).toBe(true);
+  });
+
+  it("the agent's own rule is not inherited", () => {
+    const cell = cellOf([["*", "email:*", "ask"], ["codex", "email:*", "ask"]], "Gmail");
+    expect(cell).not.toContain("Inherited");
+    expect(saves(cell, "ask")).toBe(false);
+    expect(saves(cell, "deny")).toBe(true);
+  });
+});
+
+describe("a vault rule warns about the Allow rule that it hides (round 12, M3)", () => {
+  const ITEM = "vault://person/dob";
+  const text = "This can let 1 Allow rule take effect for Codex without your approval: 1 Vault item rule.";
+  const decide = (rules: Rule[], agent = "codex") => new SqlitePolicy(store(rows(rules)), { low: "ask", medium: "ask", high: "ask" }, 0)
+    .decide({ agent, purpose: "", taskId: null, resources: [{ resource: { uri: ITEM, sensitivity: "high" }, purposeFit: 1 }] } as unknown as Parameters<SqlitePolicy["decide"]>[0])[0]!.kind;
+
+  it.each(["deny", "ask"] as const)("the removal and the transfer of the agent's own %s rule", (decision) => {
+    const shared: Rule = ["*", ITEM, "allow"];
+    const rules: Rule[] = [["codex", ITEM, decision], shared];
+    expect([decide(rules), decide([shared])]).toEqual([decision, "allow"]);
+    // warned() also checks that the question has the text of the row.
+    expect(warned(rules)).toBe(text);
+    for (const next of ["allow", "ask", "deny"]) expect(edit(rules, { agent: "claude-code", decision: next }), next).toBe(`Change this rule? ${text}`);
+    const list = rows(rules);
+    expect(editRulePage(list[0]!, ["codex", "claude-code"], CSRF, undefined, undefined, list).html).toContain(`<p class="hint">If you change the agent: ${text}</p>`);
+  });
+
+  it("stays quiet when no Allow rule can decide for the agent", () => {
+    // With the same agent, the changed rule still decides.
+    for (const decision of ["ask", "allow"]) expect(edit([["codex", ITEM, "deny"], ["*", ITEM, "allow"]], { decision })).toBe("");
+    const quiet: Rule[][] = [
+      [["codex", ITEM, "deny"]],
+      [["codex", ITEM, "deny"], ["*", ITEM, "ask"]],
+      [["codex", ITEM, "deny"], ["*", "vault://home/address", "allow"]],
+      [["codex", ITEM, "deny"], ["claude-code", ITEM, "allow"]],
+      [["*", ITEM, "deny"], ["codex", ITEM, "allow"]],
+      [["codex", ITEM, "allow"], ["*", ITEM, "allow"]],
+    ];
+    for (const rules of quiet) {
+      expect(warned(rules), JSON.stringify(rules)).toBe("");
+      expect(edit(rules, { agent: "grok" }), JSON.stringify(rules)).toBe("");
+    }
+  });
+
+  it("warns exactly when the real policy opens the item after the removal", () => {
+    const pick = picker(17);
+    let opened = 0;
+    for (let round = 0; round < 1500; round++) {
+      const rules = unique(Array.from({ length: 4 }, (): Rule => {
+        const grant = pick([false, false, true]);
+        return [grant ? "codex" : pick(["codex", "*"]), pick([ITEM, "vault://home/address"]), grant ? "allow" : pick(["allow", "ask", "deny"] as const), "*", grant ? "grant" : "owner"];
+      }));
+      if (rules[0]![0] !== "codex" || rules[0]![1] !== ITEM || rules[0]![4] !== "owner") continue;
+      const opens = decide(rules) !== "allow" && decide(rules.slice(1)) === "allow";
+      if (opens) opened++;
+      expect(warned(rules), JSON.stringify(rules)).toBe(opens ? text : "");
+    }
+    expect(opened).toBeGreaterThan(20);
+  });
+});
+
+describe("the add form counts the other WhatsApp Ask rules (round 12, m1)", () => {
+  const all: Rule = ["codex", "whatsapp:*", "allow"];
+  const add = (rules: Rule[], added: Rule) => open(page(rows(rules), ["codex"]))({ kind: added[1] === CHAT ? "whatsapp-chat" : "label", agent: added[0], decision: added[2], operation: added[3]! });
+
+  it("asks nothing while another label Ask rule keeps the approval", () => {
+    for (const decision of ["allow", "deny"] as const) for (const other of ["codex", "*"]) {
+      const rules: Rule[] = [["codex", CHAT, "ask"], [other, OTHER_LABEL, "ask"], all];
+      const added: Rule = ["codex", CHAT, decision, "read"];
+      expect(dropped("whatsapp", rules, [...rules, added])).toBe(false);
+      expect(add(rules, added)).toBe("");
+    }
+  });
+
+  it("still asks when the other label rule is for another kind of request or another agent", () => {
+    for (const other of [["codex", OTHER_LABEL, "ask", "search"], ["claude-code", OTHER_LABEL, "ask"]] as Rule[]) {
+      const rules: Rule[] = [["codex", CHAT, "ask"], other, all];
+      const added: Rule = ["codex", CHAT, "deny", "read"];
+      expect(dropped("whatsapp", rules, [...rules, added])).toBe(true);
+      expect(add(rules, added)).toContain("Then WhatsApp requests that need your approval now can pass without it.");
+    }
+    // The other Ask rule of one agent does not keep the approval of every agent.
+    expect(add([["*", CHAT, "ask"], ["codex", OTHER_LABEL, "ask"], ["*", "whatsapp:*", "allow"]], ["*", CHAT, "deny", "read"])).toContain("replaces the Ask rule for reading");
+  });
+
+  it("a label rule names only Gmail then", () => {
+    const text = add([["codex", LABEL, "ask"], ["codex", OTHER_LABEL, "ask"], all, ["codex", "email:*", "allow"]], ["codex", LABEL, "deny", "read"]);
+    expect(text).toContain("Then Gmail requests that need your approval now");
+  });
+
+  it("never stays silent when the real policy drops the approval", () => {
+    const pick = picker(71);
+    let lost = 0;
+    for (let round = 0; round < 3000; round++) {
+      const added: Rule = [pick(["codex", "*"]), pick([CHAT, LABEL]), pick(["allow", "deny"] as const), pick(["search", "read", "digest"] as const)];
+      const rules = unique([[pick(["codex", "*"]), "whatsapp:*", "allow"], ...Array.from({ length: 3 }, (): Rule => [pick(["codex", "*"]), pick([CHAT, LABEL, OTHER_LABEL]), pick(["ask", "ask", "deny"] as const), pick(["*", "*", "read"] as const)])]).filter((r) => keyOf(r) !== keyOf(added));
+      if (!dropped("whatsapp", rules, [...rules, added])) continue;
+      lost++;
+      expect(add(rules, added), JSON.stringify([added, ...rules])).toContain("replaces the Ask rule");
+    }
+    expect(lost).toBeGreaterThan(20);
   });
 });
 

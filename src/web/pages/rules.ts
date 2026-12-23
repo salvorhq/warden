@@ -89,6 +89,7 @@ const readersOf = (r: RuleRow): readonly ConnectorId[] => {
   const id = connectorOf(r.resource);
   return id ? [id] : r.source === "owner" && kindOf(r.resource) === "label" ? LABEL_READERS : [];
 };
+const isVault = (r: RuleRow): boolean => kindOf(r.resource) === "vault";
 /** An Ask rule on this target makes each query ask. WhatsApp counts every label (MessagePolicy). Gmail does not (EmailPolicy). */
 const countsAsAsk = (r: RuleRow, id: ConnectorId): boolean => id === "whatsapp" || kindOf(r.resource) !== "label";
 /** The domain of an email address rule. No other domain rule applies to that address. */
@@ -185,6 +186,11 @@ class RuleIndex {
     for (const r of all) {
       const readers = readersOf(r);
       const id = readers[0];
+      // A vault rule belongs to no integration. Only its own item needs it (vaultAllow).
+      if (isVault(r)) {
+        push(this.rows, `${r.agent} ${r.resource}`, r);
+        continue;
+      }
       // The policies of Drive and Calendar read the owner rules only.
       if (!id || (r.source !== "owner" && (id === "google-drive" || id === "google-calendar"))) continue;
       for (const reader of readers) used.push([r, reader]);
@@ -494,10 +500,13 @@ class RuleIndex {
   /**
    * The Ask rules that a new Allow or Deny for one kind of request can replace, on one type of target in Gmail or WhatsApp.
    * An Ask on one target makes Warden ask about each search of all of the integration (requiresQueryApproval), so without
-   * it other results can pass too. That needs an Allow rule on all of the integration or on an account.
+   * it other results can pass too. That needs an Allow rule on all of the integration or on an account. The new rule replaces
+   * one Ask rule. In WhatsApp each other Ask rule for the agent, also on a label, keeps the approval (MessagePolicy).
    */
   replacedAsks(id: ConnectorId, kind: TargetKind, agent: string, op: Op, decision: Decision): Replaced | undefined {
     const wide = (decision === "allow" && WIDE_KINDS.has(kind)) || (agent === "*" ? [""] : [agent, "*"]).some((who) => this.wideAllows.has(`${id} ${who} ${op}`));
+    const asks = (who: string) => this.queryAsks.get(`${id} ${who} ${op}`) ?? 0;
+    if (id === "whatsapp" && asks("*") + (agent === "*" ? 0 : asks(agent)) > 1) return undefined;
     return wide ? this.asks.get(`${kind} ${agent} ${op}`) : undefined;
   }
 
@@ -519,6 +528,17 @@ class RuleIndex {
     const exact = (who: string) => find(who, ALL_GRANOLA, "owner", "digest") ?? find(who, ALL_GRANOLA, "grant", "digest") ?? find("*", ALL_GRANOLA, "owner", "digest");
     const rules = new Set(open.map((who) => exact(who)!));
     return { count: rules.size, nouns: new Map([[nounOf([...rules][0]!, "granola"), rules.size]]), ops: ["digest"], agents: open, named: [], nameOf: this.nameOf };
+  }
+
+  /**
+   * The Allow rule on the same vault item that decides for the agent of the rule `r` when `r` goes away or gets another agent.
+   * The order is the one of SqlitePolicy: the agent's own rule, its older permission, the rule for any agent. A rule for any
+   * agent comes last, so it hides no Allow rule.
+   */
+  vaultAllow(r: RuleRow): AllowRules | null {
+    if (r.agent === "*" || r.source !== "owner" || r.decision === "allow") return null;
+    const next = this.find(r.agent, r.resource, "grant") ?? this.find("*", r.resource, "owner");
+    return next?.decision === "allow" ? { count: 1, nouns: new Map([["Vault item rule", 1]]), ops: [], agents: [r.agent], named: [], nameOf: this.nameOf } : null;
   }
 
   /** Another Drive folder has an Ask rule that can apply to this agent ("*": to any agent), without the rule `r`. */
@@ -568,19 +588,22 @@ const nounsOf = (found: AllowRules): string => inWords([...found.nouns].map(([no
 
 /**
  * The warning about the Allow rules that can apply after a change. "": no Allow rule can apply.
+ * A vault rule has no kinds of request, so its text names none.
  * `already`: some of them can apply before the change too, so the text does not say that the change is the cause.
  */
-function mayAllow(found: AllowRules | null, id: ConnectorId, agent: string, names?: ChatNames, already = false): string {
+function mayAllow(found: AllowRules | null, id: ConnectorId | "vault", agent: string, names?: ChatNames, already = false): string {
   if (!found) return "";
   const who = agent !== "*" ? found.nameOf(agent) : found.agents.includes("*") ? "any agent" : found.agents.length > NAMED ? "several agents" : inWords(found.agents.map(found.nameOf));
   const named = found.named.slice(0, NAMED).map((uri) => targetPhrase(uri, names));
   const ops = id === "google-drive" ? driveWords(found.ops as DriveOperationName[]) : inWords(found.ops.map((op) => OP_WORD[op]));
   const rules = found.count === 1 ? "1 Allow rule" : `${found.count} Allow rules`;
-  return `${already ? `${rules} can` : `This can let ${rules}`} take effect for ${who} without your approval: ${nounsOf(found)}${named.length ? `, such as ${inWords(named)}` : ""}. Without a question: ${ops}.`;
+  return `${already ? `${rules} can` : `This can let ${rules}`} take effect for ${who} without your approval: ${nounsOf(found)}${named.length ? `, such as ${inWords(named)}` : ""}.${ops ? ` Without a question: ${ops}.` : ""}`;
 }
 
-/** The warning about each Allow rule that can apply without the rule `r` (mayAllow), in every integration that reads `r`. */
+/** The warning about each Allow rule that can apply without the rule `r` (mayAllow), in every integration that reads `r`, or on its vault item. */
 function uncovered(rules: RuleIndex, r: RuleRow, agent: string, names?: ChatNames, query: Pick<AllowQuery, "removed" | "ops"> = {}): string {
+  // On another agent, the moved vault rule comes before every other rule on the item, so it hides them.
+  if (isVault(r)) return agent === r.agent ? mayAllow(rules.vaultAllow(r), "vault", agent, names) : "";
   return readersOf(r).map((id, n) => {
     // Each integration reads the label rules, but the text names them one time.
     const found = rules.allows(id, agent, { ...query, drop: r, noun: n ? (noun) => noun !== RULE_NOUN.label : undefined });
@@ -833,6 +856,8 @@ function ruleDefaults(query?: URLSearchParams, connector?: ConnectorId) {
 
 const ALL_KIND: Record<ConnectorId, TargetKind> = { gmail: "email-all", "google-calendar": "gcal-all", "google-drive": "gdrive-all", notion: "notion-all", granola: "granola-all", whatsapp: "whatsapp-all" };
 const DECISION_LABEL: Record<Decision, string> = { ask: "Ask me", allow: "Allow", deny: "Deny" };
+/** The value of the option for an inherited default. It is no decision, so the server refuses it. */
+const INHERITED = "inherited";
 
 /** The integration of a default rule: an owner rule on all of one integration, for any kind of request. */
 function defaultOf(rule: RuleRow): ConnectorId | null {
@@ -861,7 +886,8 @@ function defaultCell(id: ConnectorId, agent: string, defaults: Map<string, RuleR
   const closed = now === null && !index.hasDriveOperationRule(agent) ? "Folders only" : "No default";
   // Without a rule, Warden asks about the integration itself, but only a saved Ask keeps the approval next to a narrower Allow rule.
   const unset = !own && !any;
-  const empty = unset ? html`<option value="" selected disabled>${closed}</option>` : "";
+  // An inherited decision is not a saved rule of this agent. It has an option of its own, so each decision is a new choice and shows Save.
+  const empty = unset ? html`<option value="" selected disabled>${closed}</option>` : inherited ? html`<option value="${INHERITED}" selected>Inherited (${DECISION_LABEL[now!]})</option>` : "";
   // A Deny default can hide a custom Allow rule. The cell and the question say what a new default can open.
   // Without a rule, Drive hides only the file rules: a file rule needs access from another rule.
   const opens = now === "deny" || now === null ? mayAllow(index.allows(id, agent, { drop: own, noun: now === null ? isFileRule : undefined }), id, agent, names) : "";
@@ -871,7 +897,7 @@ function defaultCell(id: ConnectorId, agent: string, defaults: Map<string, RuleR
   const denied = own ? mayAllow(index.freedByDeny(id, own), id, agent, names) : "";
   return html`<td><form method="post" action="${own ? `/rules/${own.id}` : "/rules"}" class="default-cell" data-confirm-allow="Let ${name.replace(/^Any/, "any")} use all of ${CONNECTOR_NAME[id]} without a question to you?${opens || allowed ? ` ${opens || allowed}` : ""}"${opens ? html` data-confirm-ask="Change this default to Ask me? ${opens}"` : ""}${denied ? html` data-confirm-deny="Change this default to Deny? ${denied}"` : ""}>${csrfField(csrf)}
 ${own ? "" : html`<input type="hidden" name="kind" value="${ALL_KIND[id]}">`}<input type="hidden" name="agent" value="${agent}"><input type="hidden" name="operation" value="*"><input type="hidden" name="note" value="${own?.note ?? ""}">
-<select name="decision" class="decision ${now ?? "deny"}" aria-label="${CONNECTOR_NAME[id]} for ${name}" required>${empty}${(["ask", "allow", "deny"] as const).map((d) => html`<option value="${d}"${selected(!unset && d === now)}>${DECISION_LABEL[d]}</option>`)}</select><button class="cell-save">Save</button></form>${inherited ? html`<p class="inherited">From any agent</p>` : ""}${opens ? html`<p class="inherited">If you choose Ask me or Allow: ${opens}</p>` : ""}${allowed ? html`<p class="inherited">If you choose Allow: ${allowed}</p>` : ""}${denied ? html`<p class="inherited">If you choose Deny: ${denied}</p>` : ""}</td>`;
+<select name="decision" class="decision ${now ?? "deny"}" aria-label="${CONNECTOR_NAME[id]} for ${name}" required>${empty}${(["ask", "allow", "deny"] as const).map((d) => html`<option value="${d}"${selected(!unset && !inherited && d === now)}>${DECISION_LABEL[d]}</option>`)}</select><button class="cell-save">Save</button></form>${inherited ? html`<p class="inherited">From any agent</p>` : ""}${opens ? html`<p class="inherited">If you choose Ask me or Allow: ${opens}</p>` : ""}${allowed ? html`<p class="inherited">If you choose Allow: ${allowed}</p>` : ""}${denied ? html`<p class="inherited">If you choose Deny: ${denied}</p>` : ""}</td>`;
 }
 
 function defaultRules(rules: RuleRow[], agents: string[], csrf: string, ids: readonly ConnectorId[], index: RuleIndex, names?: ChatNames): Raw {
@@ -1054,7 +1080,7 @@ export function editRulePage(rule: RuleRow, agents: string[], csrf: string, inpu
     const texts = OP_ORDER.map((op) => [op, readersOf(ask).map((id) => mayAllow(index.freedByDeny(id, ask, op), id, agent, names)).filter(Boolean).join(" ")] as const).filter(([, text]) => text);
     if (texts.length) replaced[agent] = Object.fromEntries(texts);
   }
-  const facts = JSON.stringify({ agent: rule.agent, operation: rule.operation, decision: rule.decision, warnings, denied, replaced });
+  const facts = JSON.stringify({ agent: rule.agent, operation: rule.operation, decision: rule.decision, warnings, denied, replaced, ...(isVault(rule) ? { agentOnly: true } : {}) });
   return html`<p class="back"><a href="/rules">← Back to rules</a></p>
 <h1>Change a rule</h1>
 <p class="lead">Now: ${ruleSentence(rule, names, index.nameOf)}.</p>
@@ -1066,7 +1092,7 @@ ${verbGlue(v.decision, v.operation, !withOperation, verbSourceOf(rule.resource))
 <span class="phrase">${targetPhrase(rule.resource, names)}</span>
 </div>
 ${extraFields(v, withOperation)}
-${own ? html`<p class="hint">If you change the decision, the agent or the kind of request: ${own}</p>` : ""}${others ? html`<p class="hint">If you choose another agent, the Allow rules of that agent can take effect without your approval.</p>` : ""}
+${own ? html`<p class="hint">If you change ${isVault(rule) ? "the agent" : "the decision, the agent or the kind of request"}: ${own}</p>` : ""}${others ? html`<p class="hint">If you choose another agent, the Allow rules of that agent can take effect without your approval.</p>` : ""}
 <p class="hint">To cover something else, add a new rule and delete this one.</p>
 <div class="form-actions"><button class="gold">Save</button> <a class="button quiet" href="/rules">Cancel</a></div>
 </form>`;

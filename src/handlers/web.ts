@@ -415,7 +415,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
       const list = await auditRows(params);
       const filter: AuditFilter = { ...list.filter, ...extra };
       const end = list.scan.length === AUDIT_SCAN ? list.scan.at(-1)!.seq : 0;
-      return auditPage(list.matches, filter, list.agents, await admin.audit.chain(), now(), await chatNames(), waitFor(list.scan), end > 1 ? auditUrl(filter, filter.view, end) : undefined, list.scan);
+      return auditPage(list.matches, filter, list.agents, await admin.audit.chain(), now(), await chatNames(), waitFor(list.scan), end > 1 ? auditUrl(filter, filter.view, end) : undefined, list.scan, await agentIds());
     }
     const after = /^[1-9][0-9]{0,15}$/.test(params.get("after") ?? "") ? Number(params.get("after")) : 0;
     const window = new URLSearchParams(params);
@@ -424,7 +424,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     const filter: AuditFilter = { ...list.filter, ...extra, sort: "oldest" };
     const end = after + AUDIT_SCAN;
     const more = (await admin.audit.head()).seq > end;
-    return auditPage([...list.matches].reverse(), filter, list.agents, await admin.audit.chain(), now(), await chatNames(), waitFor(list.scan), more ? auditUrl(filter, filter.view, end) : undefined, list.scan);
+    return auditPage([...list.matches].reverse(), filter, list.agents, await admin.audit.chain(), now(), await chatNames(), waitFor(list.scan), more ? auditUrl(filter, filter.view, end) : undefined, list.scan, await agentIds());
   }
 
   /** The number in the menu. Read only. A failed read gives no number: it must not lose the page, which can hold a new token. */
@@ -444,7 +444,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
   const ruleRefusal = (error: unknown): error is Error => error instanceof TargetError || error instanceof RuleInputError || error instanceof RuleConflictError;
   const approvalsList = async (c: OwnerContext, status: number, flash: Page["flash"], title = status === 200 ? "Approvals" : "Not found", sort: ApprovalSort = "newest") => {
     const waiting = await admin.approvals.list();
-    return c.show(status, title, "approvals", approvalsPage(waiting, now(), await admin.approvals.approved(), c.csrf, MAX_BULK, sort), flash, waiting.length);
+    return c.show(status, title, "approvals", approvalsPage(waiting, now(), await admin.approvals.approved(), c.csrf, MAX_BULK, sort, await agentIds()), flash, waiting.length);
   };
 
   /** The order of the Approvals page, from its query or from an answer form. */
@@ -534,7 +534,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     return c.show(200, "Dashboard", "overview", overviewPage({
       connectors: connectors(view, now()).map((x) => ({ id: x.id, state: x.state })), attention: attentionItems(view, now(), hosted),
       approvals, clientPending: app.pending.countClientPending(), csrf: c.csrf, hosted,
-      audit, chain: await admin.audit.chain(), wait: waitFor(audit), agents: view.agents.length,
+      audit, chain: await admin.audit.chain(), wait: waitFor(audit), agents: view.agents.length, agentIds: view.agents.map((a) => a.id),
     }, now(), assets), null, approvals.length);
   });
   add("connections", "GET", "/connections", "owner", async (c) => {
@@ -572,7 +572,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     const head = (await admin.audit.head()).seq;
     const history = seq > head - AUDIT_SCAN ? await admin.audit.tail(AUDIT_SCAN)
       : await admin.audit.page({ afterSeq: seq - 1, beforeSeq: seq + AUDIT_SCAN, limit: AUDIT_SCAN });
-    return c.show(200, "Activity", "audit", auditEntryPage(seq, found.entry, now(), await chatNames(), waitFor(history)));
+    return c.show(200, "Activity", "audit", auditEntryPage(seq, found.entry, now(), await chatNames(), waitFor(history), await agentIds()));
   });
   // the requests that wait for the owner. The answer goes through the lifecycle: the first answer wins.
   // A GET makes no decision. The read applies an expiry that is due and writes its audit entry, as the local command does.
@@ -586,7 +586,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
       // Hosted: the stored request holds IDs only (review B1). The names come from the upstream now, for this page only.
       // A failed or slow read shows the IDs only. Self-hosted: no read, the page as before.
       const details = app.profile.hosted ? await displayWithin((signal) => app.owner.display(id!, signal)) : null;
-      return c.show(200, "Approval request", "approvals", approvalPage(request, c.csrf, now(), details, sortOf(c.url.searchParams)));
+      return c.show(200, "Approval request", "approvals", approvalPage(request, c.csrf, now(), details, sortOf(c.url.searchParams), await agentIds()));
     } catch (error) {
       if (!(error instanceof OwnerDecisionError)) throw error;
       await c.current();

@@ -3,7 +3,7 @@ import { EVENT_URI } from "../../calendar/uri.js";
 import { checkRuleInput, RuleInputError } from "../rule-changes.js";
 import { glyph, html, type Raw } from "../html-core.js";
 import { SERVICE_NAME, serviceOfRequest } from "../services.js";
-import { agentName, fullTime, when } from "../words.js";
+import { agentName, agentNames, fullTime, when, type AgentNamer } from "../words.js";
 import { csrfField, facts, flow, plural, selected, serviceIcon, status, who } from "./shared.js";
 
 /* ---------- Approvals ---------- */
@@ -49,8 +49,8 @@ const sortField = (sort: ApprovalSort) => sort === "oldest" ? html`<input type="
 const sortQuery = (sort: ApprovalSort) => sort === "oldest" ? "?sort=oldest" : "";
 
 /** The question in plain words, or the name of the call when the request has no question. */
-export const requestTitle = (request: Pick<OwnerSummary, "question" | "operation" | "agent">): string =>
-  headline(request)[0] || (request.operation ? request.operation.op.replaceAll("_", " ").replace(/^./, (c) => c.toUpperCase()) : `Access request from ${agentName(request.agent)}`);
+export const requestTitle = (request: Pick<OwnerSummary, "question" | "operation" | "agent">, nameOf: AgentNamer = agentName): string =>
+  headline(request)[0] || (request.operation ? request.operation.op.replaceAll("_", " ").replace(/^./, (c) => c.toUpperCase()) : `Access request from ${nameOf(request.agent)}`);
 
 /**
  * The real answer forms: one POST with the CSRF token of the session. "Always allow" is never an answer. It opens the
@@ -84,14 +84,14 @@ const waves = html`<svg class="contours" aria-hidden="true" viewBox="0 0 660 320
 ${Array.from({ length: 34 }, (_, n) => html`<path d="M0 ${200 + n * 3.4} C130 ${268 + n * 1.6} 210 ${36 + n * 7} 330 ${96 + n * 3.6} S500 ${268 - n * 5.6} 580 ${120 + n * 1.2} S640 ${150 - n * 3} 662 ${60 + n * 3.4}"/>`)}
 </svg>`;
 
-/** The first request that waits, large. The Dashboard and the Approvals page show the same card. */
-export function heroCard(request: OwnerSummary, csrf: string, now: number, options: { total?: number; select?: boolean; sort?: ApprovalSort } = {}): Raw {
+/** The first request that waits, large. The Dashboard and the Approvals page show the same card. `nameOf`: the agent names of that page. */
+export function heroCard(request: OwnerSummary, csrf: string, now: number, options: { total?: number; select?: boolean; sort?: ApprovalSort; nameOf?: AgentNamer } = {}): Raw {
   const sort = options.sort ?? "newest";
   const items = waits(request);
   return html`<section class="panel feature" data-request aria-label="Pending approval">
 ${waves}
-<div class="hero-top">${options.select ? pickBox(request) : ""}${flow(request.agent, serviceOfRequest(request))}<span class="hero-time">${when(request.created_at, now)}</span></div>
-<h2>${requestTitle(request)}</h2>
+<div class="hero-top">${options.select ? pickBox(request) : ""}${flow(request.agent, serviceOfRequest(request), options.nameOf)}<span class="hero-time">${when(request.created_at, now)}</span></div>
+<h2>${requestTitle(request, options.nameOf)}</h2>
 ${moreLines(request)}
 ${request.purpose ? html`<p class="purpose">${request.purpose}</p>` : ""}
 ${items > 1 ? html`<p class="purpose">This approval covers ${items} items.</p>` : ""}
@@ -104,31 +104,32 @@ ${options.total ? html`<a class="view-all" href="/approvals">${options.total ===
 const withdraw = (id: string, csrf: string, sort: ApprovalSort) => html`<form method="post" action="/approvals/${id}/withdraw" class="inline">
 ${csrfField(csrf)}${sortField(sort)}<button class="danger">Withdraw approval</button></form>`;
 
-const subject = (request: OwnerSummary, sort: ApprovalSort) => html`<a class="subject" href="/approvals/${request.id}${sortQuery(sort)}">${requestTitle(request)}</a>`;
+const subject = (request: OwnerSummary, sort: ApprovalSort, nameOf: AgentNamer) => html`<a class="subject" href="/approvals/${request.id}${sortQuery(sort)}">${requestTitle(request, nameOf)}</a>`;
 
-function requestRow(r: OwnerSummary, now: number, csrf: string, sort: ApprovalSort): Raw {
+function requestRow(r: OwnerSummary, now: number, csrf: string, sort: ApprovalSort, nameOf: AgentNamer): Raw {
   const service = serviceOfRequest(r);
   const note = [r.unreadable ? "You can only deny this request." : waits(r) > 1 ? plural(waits(r), "item", "items") : "", r.purpose].filter(Boolean).join(" · ");
   return html`<tr data-request>
 <td>${pickBox(r)}</td>
-<td><div class="request">${serviceIcon(service)}<div><span class="request-title">${SERVICE_NAME[service]} · ${subject(r, sort)}</span>${moreLines(r)}${note ? html`<p>${note}</p>` : ""}</div></div></td>
-<td>${who(r.agent)}</td><td>${when(r.created_at, now)}</td><td><div class="row-actions">${detailsLink(r, sort)}${answers(r, csrf, sort)}</div></td>
+<td><div class="request">${serviceIcon(service)}<div><span class="request-title">${SERVICE_NAME[service]} · ${subject(r, sort, nameOf)}</span>${moreLines(r)}${note ? html`<p>${note}</p>` : ""}</div></div></td>
+<td>${who(r.agent, nameOf)}</td><td>${when(r.created_at, now)}</td><td><div class="row-actions">${detailsLink(r, sort)}${answers(r, csrf, sort)}</div></td>
 </tr>`;
 }
 
-/** The first request is the large card. The table has the others, and its header selects all of them, also the card. */
-export function approvalsPage(requests: OwnerSummary[], now: number, undelivered: OwnerSummary[], csrf: string, maxBulk: number, sort: ApprovalSort = "newest"): Raw {
+/** The first request is the large card. The table has the others, and its header selects all of them, also the card. `known`: the agent IDs of this Warden, for the names. */
+export function approvalsPage(requests: OwnerSummary[], now: number, undelivered: OwnerSummary[], csrf: string, maxBulk: number, sort: ApprovalSort = "newest", known: readonly string[] = []): Raw {
+  const nameOf = agentNames([...known, ...requests.map((r) => r.agent), ...undelivered.map((r) => r.agent)]);
   const time = (r: OwnerSummary) => Date.parse(r.created_at) || 0;
   const ordered = [...requests].sort((a, b) => sort === "oldest" ? time(a) - time(b) : time(b) - time(a));
   const [first, ...rest] = ordered;
   return html`<div class="heading between"><h1>Approvals</h1>
 <form method="get" action="/approvals" class="inline sort"><select name="sort" aria-label="Sort approvals" data-autosubmit>
 <option value="newest"${selected(sort === "newest")}>Newest first</option><option value="oldest"${selected(sort === "oldest")}>Oldest first</option></select><button class="no-script">Sort</button></form></div>
-${first ? heroCard(first, csrf, now, { select: true, sort }) : html`<section class="panel"><div class="empty">${glyph("verified")}<p>No request waits for you.</p></div></section>`}
+${first ? heroCard(first, csrf, now, { select: true, sort, nameOf }) : html`<section class="panel"><div class="empty">${glyph("verified")}<p>No request waits for you.</p></div></section>`}
 ${rest.length ? html`<section class="panel queue"><table class="data"><thead><tr>
 <th><input id="all" type="checkbox" aria-label="Select all approvals"></th>
 <th><label for="all">Integration and request</label></th><th>Agent</th><th>Time</th><th>Actions</th></tr></thead>
-<tbody>${rest.map((r) => requestRow(r, now, csrf, sort))}</tbody></table></section>` : ""}
+<tbody>${rest.map((r) => requestRow(r, now, csrf, sort, nameOf))}</tbody></table></section>` : ""}
 ${first ? html`<form method="post" action="/approvals/bulk" id="selection" data-limit="${maxBulk}" hidden>
 ${csrfField(csrf)}${sortField(sort)}<strong id="total" aria-live="polite"></strong>
 <button class="gold" name="decision" value="allow_once">Allow once</button>
@@ -138,7 +139,7 @@ ${csrfField(csrf)}${sortField(sort)}<strong id="total" aria-live="polite"></stro
 <p class="hint">An answer applies once. Warden checks your rules again before it sends data.</p>
 ${undelivered.length ? html`<section class="card"><h2>Approved, not delivered yet</h2>
 <p class="hint">You can withdraw an approval until delivery starts.</p>
-<ul class="rules">${undelivered.map((r) => html`<li class="between"><div>${subject(r, sort)}${moreLines(r)}<p>${agentName(r.agent)} · ${when(r.created_at, now)}</p></div>${withdraw(r.id, csrf, sort)}</li>`)}</ul></section>` : ""}`;
+<ul class="rules">${undelivered.map((r) => html`<li class="between"><div>${subject(r, sort, nameOf)}${moreLines(r)}<p>${nameOf(r.agent)} · ${when(r.created_at, now)}</p></div>${withdraw(r.id, csrf, sort)}</li>`)}</ul></section>` : ""}`;
 }
 
 /**
@@ -146,17 +147,18 @@ ${undelivered.length ? html`<section class="card"><h2>Approved, not delivered ye
  * A request that no connector can read shows only "Deny".
  * A request with an approved item that was not delivered shows "Withdraw approval". That form posts to its own address.
  */
-export function approvalPage(request: OwnerSummary, csrf: string, now: number, details: string | null = null, sort: ApprovalSort = "newest"): Raw {
+export function approvalPage(request: OwnerSummary, csrf: string, now: number, details: string | null = null, sort: ApprovalSort = "newest", known: readonly string[] = []): Raw {
+  const nameOf = agentNames([...known, request.agent]);
   const open = waits(request);
   const canWithdraw = approved(request);
   return html`<p class="back"><a href="/approvals${sortQuery(sort)}">All approvals</a></p>
 <h1>Approval request</h1>
 <section class="card" data-request>
-<div class="detail-flow">${flow(request.agent, serviceOfRequest(request))}</div>
+<div class="detail-flow">${flow(request.agent, serviceOfRequest(request), nameOf)}</div>
 <p>${status(open ? "ask" : "", open ? `${plural(open, "item waits", "items wait")} for your answer.` : "No item waits for an answer.")}</p>
 ${canWithdraw ? html`<p>${status("allow", `${plural(canWithdraw, "item is", "items are")} approved and not delivered yet.`)}</p>` : ""}
 ${facts([
-    ["Agent", agentName(request.agent)],
+    ["Agent", nameOf(request.agent)],
     ["Question", request.question],
     // Hosted only: the names read again from the upstream for this page. They are not stored.
     ["Details", details],

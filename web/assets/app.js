@@ -1,7 +1,22 @@
 // Keep form submission and all access decisions on the server.
+// A changed rule can stop hiding other Allow rules. The question names those of the old agent, and those of the new agent.
+const ruleQuestion = (form, decision) => {
+  const text = form.getAttribute("data-rule");
+  if (!text) return "";
+  const rule = JSON.parse(text);
+  const agent = form.elements.namedItem("agent").value;
+  const operation = form.elements.namedItem("operation").value;
+  if (agent === rule.agent && operation === rule.operation && decision === rule.decision) return "";
+  // A Deny for any kind of request, for the same agent, only closes more.
+  if (decision === "deny" && operation === "*" && agent === rule.agent) return "";
+  const agents = [rule.agent, ...(agent !== rule.agent && decision !== "deny" ? [agent] : [])];
+  const found = agents.filter((who) => Object.hasOwn(rule.warnings, who)).map((who) => rule.warnings[who]);
+  return found.length ? `Change this rule? ${found.join(" ")}` : "";
+};
 document.addEventListener("submit", (e) => {
   const decision = e.target.elements.namedItem("decision")?.value;
-  const msg = e.target.getAttribute("data-confirm") || ((decision === "allow" || decision === "ask") && e.target.getAttribute("data-confirm-" + decision));
+  const msg = e.target.getAttribute("data-confirm") || ((decision === "allow" || decision === "ask") && e.target.getAttribute("data-confirm-" + decision))
+    || ruleQuestion(e.target, decision);
   if (msg && !window.confirm(msg)) e.preventDefault();
 });
 // a button with aria-expanded opens and closes the panel that aria-controls names. A button gets Enter and Space from the browser.

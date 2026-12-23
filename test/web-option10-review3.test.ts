@@ -97,17 +97,17 @@ describe("the effect of the removal of a Drive rule (M1)", () => {
 
   it("a Deny on all of Drive names the folder that opens", async () => {
     const { custom, drive } = await rows(["*", ALL, "deny"], ["codex", FINANCE, "allow"]);
-    for (const row of [custom, drive]) warns(row, "This gives Codex more access to a Google Drive folder that has a rule of its own.");
+    for (const row of [custom, drive]) warns(row, "This can let 1 Allow rule take effect for Codex without your approval: 1 Drive folder rule.");
   });
 
   it("a folder rule names the other folders, because the page does not know which folder is inside which", async () => {
     const { custom, drive } = await rows(["codex", TAX, "deny"], ["codex", FINANCE, "allow"]);
-    for (const row of [custom, drive]) warns(row, "If this folder is above or below another folder with a rule, this can give Codex more access.");
+    for (const row of [custom, drive]) warns(row, "This can let 1 Allow rule take effect for Codex without your approval: 1 Drive folder rule.");
   });
 
   it("the Custom rules list warns for a file rule", async () => {
     warns((await rows(["codex", FILE, "ask"], ["codex", ALL, "allow"])).custom, "This gives Codex more access: access to this file without a question, from another rule.");
-    warns((await rows(["codex", FILE, "deny"], ["codex", FINANCE, "allow"])).custom, "If the file is inside a folder that another rule opens, this can give Codex more access.");
+    warns((await rows(["codex", FILE, "deny"], ["codex", FINANCE, "allow"])).custom, "This can let 1 Allow rule take effect for Codex without your approval: 1 Drive folder rule.");
   });
 
   it("the filter of one connector does not hide the rule that opens Drive", async () => {

@@ -41,12 +41,15 @@ export function homeTimeZone(env: Record<string, string | undefined> = process.e
 // Shared by every context in one isolate (hosted plan v3, section 6.1). It holds no tenant value: the zone comes from
 // the process environment, and an Intl.DateTimeFormat cannot be changed after it is made.
 // module-state-ok: a formatter cache keyed by the process time zone, the same for every tenant.
-let full: { zone: string; format: Intl.DateTimeFormat } | undefined;
-/** the full date and time formatter for the current home time zone. */
+let full: { setting: string; format: Intl.DateTimeFormat } | undefined;
+/**
+ * the full date and time formatter for the current home time zone. The check of a zone is slow, and a page shows one time
+ * for each row, so the check runs again only when a setting that decides the zone changes.
+ */
 function fullFormat(): Intl.DateTimeFormat {
-  const zone = homeTimeZone();
-  if (full?.zone !== zone) {
-    full = { zone, format: new Intl.DateTimeFormat("en-GB", { weekday: "short", day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit", timeZone: zone }) };
+  const setting = JSON.stringify([process.env.WARDEN_TIME_ZONE, process.env.TZ]);
+  if (full?.setting !== setting) {
+    full = { setting, format: new Intl.DateTimeFormat("en-GB", { weekday: "short", day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit", timeZone: homeTimeZone() }) };
   }
   return full.format;
 }

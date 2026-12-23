@@ -55,14 +55,15 @@ describe("a new Drive default that opens a folder with no question (M1)", () => 
   }
   const cell = (page: string) => /<td><form(?:(?!<\/td>)[\s\S])*aria-label="Google Drive for Codex"[\s\S]*?<\/td>/.exec(page)![0].split("<td>").at(-1)!;
   const attr = (part: string, name: string) => new RegExp(`${name}="([^"]*)"`).exec(part)?.[1];
-  const OPENS = "This gives Codex more access without a question, because another rule allows it: a Drive folder. Without a question: searching and reading.";
+  const warnings = (page: string) => (JSON.parse(attr(page, "data-rule")!.replaceAll("&#34;", '"')) as { warnings: Record<string, string> }).warnings;
+  const OPENS = "This can let 1 Allow rule take effect for Codex without your approval: 1 Drive folder rule. Without a question: searching and reading.";
 
   it("the cell and its question warn before Deny becomes Ask me", async () => {
     const { app, text, id } = setup(["codex", ALL, "deny"], ["codex", FINANCE, "allow"]);
     const part = cell(await text("/rules"));
     expect(attr(part, "data-confirm-ask")).toBe(`Change this default to Ask me? ${OPENS}`);
     expect(attr(part, "data-confirm-allow")).toContain(OPENS);
-    expect(part).toContain(`If you choose Ask me: ${OPENS}`);
+    expect(part).toContain(`If you choose Ask me or Allow: ${OPENS}`);
     // The warning is true: the policy of a real call lets the folder pass after the change.
     const read = () => new DrivePolicy(app.rules, 0).decide({ agent: "codex", operation: "read", target: { levels: [["fldFinance"]] }, purposeFit: 1 }).kind;
     expect(read()).toBe("deny");
@@ -74,7 +75,7 @@ describe("a new Drive default that opens a folder with no question (M1)", () => 
   it("counts a folder rule for any agent, a rule for one exact change, and a file rule", async () => {
     expect(cell(await setup(["codex", ALL, "deny"], ["*", FINANCE, "allow"]).text("/rules"))).toContain(OPENS);
     expect(cell(await setup(["codex", ALL, "deny"], ["codex", FINANCE, "allow", "update"]).text("/rules"))).toContain("Without a question: changing files.");
-    expect(cell(await setup(["codex", ALL, "deny"], ["codex", "gdrive:file:docBudget", "allow"]).text("/rules"))).toContain("a file in your Google Drive");
+    expect(cell(await setup(["codex", ALL, "deny"], ["codex", "gdrive:file:docBudget", "allow"]).text("/rules"))).toContain("1 Drive file rule");
   });
 
   it("does not warn when Ask me opens nothing", async () => {
@@ -93,18 +94,17 @@ describe("a new Drive default that opens a folder with no question (M1)", () => 
   it("the edit page of the default warns too, also for the default of any agent", async () => {
     const own = setup(["codex", ALL, "deny"], ["codex", FINANCE, "allow"]);
     const page = await own.text(`/rules/${own.id}/edit`);
-    expect(attr(page, "data-confirm-ask")).toBe(`Change this rule to Ask me? ${OPENS}`);
-    expect(attr(page, "data-confirm-allow")).toBe(`Change this rule to Allow? ${OPENS}`);
-    expect(page).toContain(`If you choose Ask me: ${OPENS}`);
+    expect(warnings(page)).toEqual({ codex: OPENS });
+    expect(page).toContain(`If you change the decision, the agent or the kind of request: ${OPENS}`);
     const any = setup(["*", ALL, "deny"], ["codex", FINANCE, "allow"]);
-    expect(attr(await any.text(`/rules/${any.id}/edit`), "data-confirm-ask")).toContain(OPENS);
+    expect(warnings(await any.text(`/rules/${any.id}/edit`))["*"]).toBe(OPENS);
   });
 
   it("names the folders that it knows", () => {
     const row = (id: number, resource: string, decision: RuleRow["decision"]): RuleRow => ({ id, agent: "codex", resource, operation: "*", decision, source: "owner", created_at: "2026-11-11T12:00:00.000Z", created_by_request: null, note: null });
     const rules = [row(1, ALL, "deny"), row(2, FINANCE, "allow"), row(3, "gdrive:folder:fldTax", "allow")];
     expect(cell(rulesPage(rules, ["codex"], CSRF, 0, undefined, new Map([[FINANCE, { name: "Finance", kind: "folder" }]])).html))
-      .toContain("because other rules allow it: the Drive folder “Finance”, 1 other Drive folder.");
+      .toContain("2 Drive folder rules, such as the Drive folder “Finance”.");
   });
 
   it("the script asks the question of the chosen decision, and a No stops the form", () => {

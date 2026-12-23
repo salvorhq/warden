@@ -259,15 +259,19 @@ function itemResult(seen: Array<{ entry: AuditEntry; item: AuditItem }>, lookup?
 
 /**
  * The label of a group, entries newest first, in the words of activityTag(). It reads the final result of every item of the
- * request, so an item that was denied first does not hide an item that the agent got later.
+ * request, so an item that was denied first does not hide an item that the agent got later. Only one request_id joins the
+ * entries of an item. Calls that share only a task_id are separate, so an allowed call never hides an earlier denied call.
  */
 export function activityGroupTag(entries: AuditEntry[], lookup?: WaitLookup): ActivityTag | null {
   const items = new Map<string, Array<{ entry: AuditEntry; item: AuditItem }>>();
-  for (const entry of entries) for (const item of entry.items) {
-    const seen = items.get(item.resource);
-    if (seen) seen.push({ entry, item });
-    else items.set(item.resource, [{ entry, item }]);
-  }
+  entries.forEach((entry, call) => {
+    for (const item of entry.items) {
+      const key = JSON.stringify([entry.request_id ?? call, item.resource]);
+      const seen = items.get(key);
+      if (seen) seen.push({ entry, item });
+      else items.set(key, [{ entry, item }]);
+    }
+  });
   const results = [...items.values()].map((seen) => itemResult(seen, lookup));
   const found = new Set(results.map((r) => r.decision));
   const first = (...order: Array<Exclude<ActivityDecision, "rule">>) => order.find((d) => found.has(d));

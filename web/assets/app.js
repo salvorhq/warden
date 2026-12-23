@@ -1,4 +1,5 @@
 // Keep form submission and all access decisions on the server.
+const own = (from, key) => (from && Object.hasOwn(from, key) ? from[key] : undefined);
 // A changed rule can stop hiding other Allow rules. The question names those of the old agent, and those of the new agent.
 const ruleQuestion = (form, decision) => {
   const text = form.getAttribute("data-rule");
@@ -9,8 +10,9 @@ const ruleQuestion = (form, decision) => {
   if (agent === rule.agent && operation === rule.operation && decision === rule.decision) return "";
   // A Deny for any kind of request, for the same agent, closes its own target. But without an Ask rule, a query can lose its approval.
   if (decision === "deny" && operation === "*" && agent === rule.agent) return rule.denied ? `Change this rule? ${rule.denied}` : "";
-  const agents = [rule.agent, ...(agent !== rule.agent && decision !== "deny" ? [agent] : [])];
-  const found = agents.filter((who) => Object.hasOwn(rule.warnings, who)).map((who) => rule.warnings[who]);
+  // A Deny for a new agent opens nothing on its own target. But it can replace the Ask rule of that agent, and then a query can lose its approval.
+  const next = agent === rule.agent ? undefined : decision === "deny" ? own(own(rule.replaced, agent), operation) : own(rule.warnings, agent);
+  const found = [...new Set([own(rule.warnings, rule.agent), next].filter(Boolean))];
   return found.length ? `Change this rule? ${found.join(" ")}` : "";
 };
 // A new rule can let other Allow rules take effect. The server gives the text for each target type, agent and kind of request.
@@ -18,7 +20,6 @@ const addWarning = (form) => {
   const text = form.getAttribute("data-add-warnings");
   if (!text) return "";
   const value = (name) => form.elements.namedItem(name).value;
-  const own = (from, key) => (from && Object.hasOwn(from, key) ? from[key] : undefined);
   const found = own(JSON.parse(text), value("kind")) || [];
   // The first warning applies. A warning with "also" comes after it.
   const first = (also) => found.filter((entry) => Boolean(entry.also) === also && entry.on.includes(value("decision")))
@@ -27,7 +28,7 @@ const addWarning = (form) => {
 };
 document.addEventListener("submit", (e) => {
   const decision = e.target.elements.namedItem("decision")?.value;
-  const msg = e.target.getAttribute("data-confirm") || ((decision === "allow" || decision === "ask") && e.target.getAttribute("data-confirm-" + decision))
+  const msg = e.target.getAttribute("data-confirm") || (["allow", "ask", "deny"].includes(decision) && e.target.getAttribute("data-confirm-" + decision))
     || ruleQuestion(e.target, decision) || (addWarning(e.target) && `Save this rule? ${addWarning(e.target)}`);
   if (msg && !window.confirm(msg)) e.preventDefault();
 });

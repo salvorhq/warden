@@ -380,12 +380,20 @@ class RuleIndex {
     return found.count ? found : null;
   }
 
-  /** The Allow rules that let a query pass without an approval when a Deny on the same target replaces an Ask rule. */
-  freedByDeny(id: ConnectorId, ask: RuleRow): AllowRules | null {
+  /**
+   * The Allow rules that let a query pass without an approval when a Deny on the same target replaces an Ask rule. `only`: the
+   * Deny is for this kind of request, so the Ask rule stays for the other kinds.
+   */
+  freedByDeny(id: ConnectorId, ask: RuleRow, only?: Op): AllowRules | null {
     const wide = new Set([...WIDE_KINDS].map((kind) => RULE_NOUN[kind]));
     const noun = (name: string, source: RuleRow["source"]) => source === "owner" && (wide.has(name) || name.endsWith(` for all of ${CONNECTOR_NAME[id]}`));
-    const ops = this.freed(ask, id, ask.agent);
+    const ops = this.freed(ask, id, ask.agent).filter((op) => !only || op === only);
     return ops.length ? this.allows(id, ask.agent, { drop: ask, denied: true, ops, noun }) : null;
+  }
+
+  /** The owner's Ask rule of one agent for any kind of request on one resource. A rule for one kind of request comes before it. */
+  askOn(agent: string, resource: string): RuleRow | undefined {
+    return this.rowsOf(agent, resource).find((r) => r.source === "owner" && r.operation === "*" && r.decision === "ask");
   }
 
   /**
@@ -795,9 +803,11 @@ function defaultCell(id: ConnectorId, agent: string, defaults: Map<string, RuleR
   const opens = now === "deny" || now === null ? mayAllow(index.allows(id, agent, { drop: own, noun: now === null ? isFileRule : undefined }), id, agent, names) : "";
   // An Ask default can hide an Allow rule for any agent. An Allow default does not, so its question names the custom Allow rules too.
   const allowed = now === "ask" ? mayAllow(index.allows(id, agent, { drop: own }), id, agent, names, true) : "";
-  return html`<td><form method="post" action="${own ? `/rules/${own.id}` : "/rules"}" class="default-cell" data-confirm-allow="Let ${name.replace(/^Any/, "any")} use all of ${CONNECTOR_NAME[id]} without a question to you?${opens || allowed ? ` ${opens || allowed}` : ""}"${opens ? html` data-confirm-ask="Change this default to Ask me? ${opens}"` : ""}>${csrfField(csrf)}
+  // A Deny default in place of an Ask default can remove the query approval of the narrower Allow rules.
+  const denied = own ? mayAllow(index.freedByDeny(id, own), id, agent, names) : "";
+  return html`<td><form method="post" action="${own ? `/rules/${own.id}` : "/rules"}" class="default-cell" data-confirm-allow="Let ${name.replace(/^Any/, "any")} use all of ${CONNECTOR_NAME[id]} without a question to you?${opens || allowed ? ` ${opens || allowed}` : ""}"${opens ? html` data-confirm-ask="Change this default to Ask me? ${opens}"` : ""}${denied ? html` data-confirm-deny="Change this default to Deny? ${denied}"` : ""}>${csrfField(csrf)}
 ${own ? "" : html`<input type="hidden" name="kind" value="${ALL_KIND[id]}">`}<input type="hidden" name="agent" value="${agent}"><input type="hidden" name="operation" value="*"><input type="hidden" name="note" value="${own?.note ?? ""}">
-<select name="decision" class="decision ${now ?? "deny"}" aria-label="${CONNECTOR_NAME[id]} for ${name}" required>${closed}${(["ask", "allow", "deny"] as const).map((d) => html`<option value="${d}"${selected(d === now)}>${DECISION_LABEL[d]}</option>`)}</select><button class="cell-save">Save</button></form>${inherited ? html`<p class="inherited">From any agent</p>` : ""}${opens ? html`<p class="inherited">If you choose Ask me or Allow: ${opens}</p>` : ""}${allowed ? html`<p class="inherited">If you choose Allow: ${allowed}</p>` : ""}</td>`;
+<select name="decision" class="decision ${now ?? "deny"}" aria-label="${CONNECTOR_NAME[id]} for ${name}" required>${closed}${(["ask", "allow", "deny"] as const).map((d) => html`<option value="${d}"${selected(d === now)}>${DECISION_LABEL[d]}</option>`)}</select><button class="cell-save">Save</button></form>${inherited ? html`<p class="inherited">From any agent</p>` : ""}${opens ? html`<p class="inherited">If you choose Ask me or Allow: ${opens}</p>` : ""}${allowed ? html`<p class="inherited">If you choose Allow: ${allowed}</p>` : ""}${denied ? html`<p class="inherited">If you choose Deny: ${denied}</p>` : ""}</td>`;
 }
 
 function defaultRules(rules: RuleRow[], agents: string[], csrf: string, ids: readonly ConnectorId[], index: RuleIndex, names?: ChatNames): Raw {
@@ -972,7 +982,15 @@ export function editRulePage(rule: RuleRow, agents: string[], csrf: string, inpu
   const others = Object.keys(warnings).some((agent) => agent !== rule.agent);
   // A Deny closes its own target, but the query approval of an Ask rule goes away.
   const denied = readersOf(rule).map((id) => mayAllow(index.freedByDeny(id, rule), id, rule.agent, names)).filter(Boolean).join(" ");
-  const facts = JSON.stringify({ agent: rule.agent, operation: rule.operation, decision: rule.decision, warnings, denied });
+  // For another agent, a Deny for one kind of request can replace the Ask rule of that agent on the same target.
+  const replaced: Record<string, Record<string, string>> = {};
+  for (const agent of new Set(["*", v.agent || "*", ...agents])) {
+    const ask = agent === rule.agent ? undefined : index.askOn(agent, rule.resource);
+    if (!ask) continue;
+    const texts = OP_ORDER.map((op) => [op, readersOf(ask).map((id) => mayAllow(index.freedByDeny(id, ask, op), id, agent, names)).filter(Boolean).join(" ")] as const).filter(([, text]) => text);
+    if (texts.length) replaced[agent] = Object.fromEntries(texts);
+  }
+  const facts = JSON.stringify({ agent: rule.agent, operation: rule.operation, decision: rule.decision, warnings, denied, replaced });
   return html`<p class="back"><a href="/rules">← Back to rules</a></p>
 <h1>Change a rule</h1>
 <p class="lead">Now: ${ruleSentence(rule, names)}.</p>

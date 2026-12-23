@@ -7,7 +7,7 @@ import { MessagePolicy } from "../src/messages/policy.js";
 import type { RuleRow, RuleStore } from "../src/rules.js";
 import { editRulePage, rulesPage } from "../src/web/pages/rules.js";
 
-/** Review round 9 of the Option 10 v2 pages. Fictional data only. */
+/** Review rounds 9 and 10 of the Option 10 v2 pages. Fictional data only. */
 
 const CSRF = "c".repeat(43);
 const FOLDER = "granola:folder:team";
@@ -329,6 +329,98 @@ describe("a warning about a Granola read includes the private notes (m2)", () =>
       expect(warned(rules), JSON.stringify(rules)).toContain("reading private notes");
     }
     expect(opened).toBeGreaterThan(50);
+  });
+});
+
+/** Sends the form of one default through app.js. The answer is the question, or "" when there is none. */
+function saveDefault(rules: Rule[], service: string, decision: string, agents = ["codex"]): { question: string; note: string } {
+  const label = `aria-label="${service} for ${agents.length ? "Codex" : "Any agent"}"`;
+  const cell = page(rows(rules), agents).split("<td>").find((part) => part.includes(label))!.split("</td>")[0]!;
+  const attributes = new Map([...cell.matchAll(/ (data-confirm[a-z-]*)="([^"]*)"/g)].map((m) => [m[1]!, m[2]!]));
+  let submit!: (e: object) => void;
+  const confirm = vi.fn((_: string) => false);
+  const preventDefault = vi.fn();
+  const document = { addEventListener: (type: string, run: (e: object) => void) => { if (type === "submit") submit = run; }, getElementById: () => null, querySelectorAll: () => [], querySelector: () => null };
+  runInNewContext(readFileSync(new URL("../web/assets/app.js", import.meta.url), "utf8"), { document, window: { confirm, addEventListener: () => undefined }, location: { pathname: "/rules", search: "" }, URLSearchParams });
+  submit({ preventDefault, target: { elements: { namedItem: () => ({ value: decision }) }, getAttribute: (name: string) => attributes.get(name) ?? null } });
+  expect(preventDefault).toHaveBeenCalledTimes(confirm.mock.calls.length);
+  return { question: confirm.mock.calls[0]?.[0] ?? "", note: /<p class="inherited">If you choose Deny: ([^<]*)<\/p>/.exec(cell)?.[1] ?? "" };
+}
+
+describe("a default asks before Ask becomes Deny (round 10, M1)", () => {
+  it("Gmail: an Allow rule on one account loses the query approval", () => {
+    const account: Rule = ["codex", ACCOUNT, "allow"];
+    const rules: Rule[] = [["codex", "email:*", "ask"], account];
+    expect(dropped("gmail", rules, [["codex", "email:*", "deny"], account])).toBe(true);
+    const text = `This can let 1 Allow rule take effect for Codex without your approval: 1 email account rule. ${ALL_KINDS}`;
+    expect(saveDefault(rules, "Gmail", "deny")).toEqual({ question: `Change this default to Deny? ${text}`, note: text });
+  });
+
+  it.each(MESSAGES)("%s: the default for any agent", (name, all, _, service) => {
+    const own: Rule = ["codex", all, "allow"];
+    const rules: Rule[] = [["*", all, "ask"], own];
+    expect(dropped(name, rules, [["*", all, "deny"], own])).toBe(true);
+    expect(saveDefault(rules, service, "deny", [])).toEqual({ question: `Change this default to Deny? ${general(service)}`, note: general(service) });
+  });
+
+  it("asks nothing when a query keeps its approval, or needs none now", () => {
+    const quiet: Rule[][] = [
+      [],
+      [["codex", ACCOUNT, "allow"]],
+      [["codex", "email:*", "ask"]],
+      [["codex", "email:*", "allow"], ["codex", ACCOUNT, "allow"]],
+      [["codex", "email:*", "ask"], ["codex", ACCOUNT, "allow"], ["codex", ADDRESS, "ask"]],
+      [["*", "email:*", "ask"], ["codex", ACCOUNT, "allow"]],
+    ];
+    for (const rules of quiet) expect(saveDefault(rules, "Gmail", "deny"), JSON.stringify(rules)).toEqual({ question: "", note: "" });
+  });
+});
+
+describe("the edit form asks before a Deny replaces the Ask rule of another agent (round 10, M2)", () => {
+  it.each(MESSAGES)("%s", (name, all, target, service) => {
+    for (const resource of [target, LABEL]) for (const agent of ["codex", "*"]) for (const operation of ["search", "read"] as const) for (const decision of ["allow", "ask", "deny"] as const) {
+      const rest: Rule[] = [[agent, resource, "ask"], ["codex", all, "allow"]];
+      const rules: Rule[] = [["claude-code", resource, decision, operation], ...rest];
+      expect(dropped(name, rules, [[agent, resource, "deny", operation], ...rest])).toBe(true);
+      expect(edit(rules, { agent, decision: "deny" }), JSON.stringify([agent, ...rules])).toBe(`Change this rule? ${general(service, `Without a question: ${operation === "read" ? "reading" : "searching"}.`)}`);
+    }
+    // The form can change the kind of request at the same time.
+    const rules: Rule[] = [["claude-code", target, "deny", "search"], ["codex", target, "ask"], ["codex", all, "allow"]];
+    expect(edit(rules, { agent: "codex", operation: "read", decision: "deny" })).toBe(`Change this rule? ${general(service, "Without a question: reading.")}`);
+  });
+
+  it.each(MESSAGES)("%s: names the Allow rules of the old agent too", (_, all, target, service) => {
+    const question = edit([["claude-code", target, "ask", "read"], ["claude-code", all, "allow"], ["codex", target, "ask"], ["codex", all, "allow"]], { agent: "codex", decision: "deny" });
+    expect(question).toContain("take effect for Claude Code without your approval");
+    expect(question).toContain(general(service, "Without a question: reading."));
+  });
+
+  it.each(MESSAGES)("%s: asks nothing when the new agent keeps its approval", (_, all, target) => {
+    const moved: Rule = ["claude-code", target, "allow", "read"];
+    const quiet: Rule[][] = [
+      [moved, ["codex", all, "allow"]],
+      [moved, ["codex", target, "ask"]],
+      [moved, ["codex", target, "ask"], ["codex", all, "allow", "digest"]],
+      [moved, ["codex", target, "ask"], ["codex", all, "allow"], ["*", target, "ask"]],
+      [moved, ["codex", target, "ask", "search"], ["codex", all, "allow"]],
+    ];
+    for (const rules of quiet) expect(edit(rules, { agent: "codex", decision: "deny" }), JSON.stringify(rules)).toBe("");
+  });
+
+  it.each(MESSAGES)("%s: never stays silent when the real policy drops the query approval", (name, all, target) => {
+    const pick = picker(73);
+    const targets = [all, ...(name === "gmail" ? [ACCOUNT, DOMAIN] : []), target, LABEL];
+    let lost = 0;
+    for (let round = 0; round < 8000; round++) {
+      const resource = pick(targets);
+      const [first, ...rest] = unique([[pick(["claude-code", "codex", "*"]), resource, pick(["allow", "ask", "deny"] as const), pick(["search", "read"] as const)],
+        [pick(["codex", "*"]), resource, "ask"], ...Array.from({ length: 2 }, (): Rule => [pick(["codex", "*"]), pick(targets), pick(["allow", "allow", "ask", "deny"] as const), pick(["*", "*", "read"] as const)])]) as [Rule, ...Rule[]];
+      const denied: Rule = [pick(["codex", "*"]), resource, "deny", pick(["search", "read"] as const)];
+      if (denied[0] === first[0] || rest.some((r) => keyOf(r) === keyOf(denied)) || !dropped(name, [first, ...rest], [denied, ...rest])) continue;
+      lost++;
+      expect(edit([first, ...rest], { agent: denied[0], operation: denied[3]!, decision: "deny" }), JSON.stringify([denied, first, ...rest])).toContain("without your approval");
+    }
+    expect(lost).toBeGreaterThan(50);
   });
 });
 

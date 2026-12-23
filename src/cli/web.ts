@@ -1,10 +1,14 @@
 /** warden web serve: the owner web app in the foreground. The launchd web service runs this. */
 import { parseArgs } from "node:util";
-import { loadConfig } from "../config.js";
+import { loadConfig, type Config } from "../config.js";
 import { ensureWebToken } from "../web/auth.js";
 import { startWeb, validateWebHosts, WEB_PORT } from "../web/server.js";
 import { tailscaleDnsName, tailscaleIp, UNKNOWN, type Command } from "./shared.js";
 import { paths } from "../setup/paths.js";
+
+/** The TCP address of the MCP listener. undefined with mcp.socket_path: Warden then listens only on the Unix socket. */
+export const localMcpUrl = (config: Pick<Config, "port" | "mcp">): string | undefined =>
+  config.mcp.socket_path ? undefined : `http://127.0.0.1:${config.port}/mcp`;
 
 export const web: Command = async (sub, rest, { io, openManaged }) => {
   if (sub !== "serve") return UNKNOWN;
@@ -32,7 +36,8 @@ export const web: Command = async (sub, rest, { io, openManaged }) => {
   const names = values.name?.flatMap((h) => h.split(",")).map((h) => h.trim()).filter(Boolean) ?? webConfig.names
     ?? (hosts.some((h) => h !== "127.0.0.1") ? [tailscaleDnsName()].filter((n): n is string => Boolean(n)) : []);
   const origins = values["public-origin"] ?? webConfig.public_origins;
-  const web = await startWeb(app, { hosts, hostNames: names, publicOrigins: origins, port, mcpUrl: `http://127.0.0.1:${config.port}/mcp` });
+  const mcpUrl = localMcpUrl(config);
+  const web = await startWeb(app, { hosts, hostNames: names, publicOrigins: origins, port, ...(mcpUrl ? { mcpUrl } : {}) });
   for (const o of origins) io.out(`The Warden web app is served at ${o}/ through the local HTTPS proxy`);
   for (const u of web.urls) io.out(`The Warden web app listens on ${u}`);
   io.out("Run warden token show web to show the access token.");

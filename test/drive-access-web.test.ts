@@ -117,6 +117,21 @@ describe("Google Drive access on the Rules page", () => {
     expect((await s.read("txtNotes")).content).toBeNull();
   });
 
+  it("an ask rule or a deny rule on all of Drive never shows as Off", async () => {
+    const s = await start();
+    s.app.rules.setOwnerRule("claude-code", "gdrive:*", "ask");
+    const ask = (await s.page()).body;
+    expect(ask).toMatch(/Full Drive access <span class="tag ask">Ask me<\/span>/);
+    expect(ask).toContain("Full Drive access needs your approval each time for claude code.");
+    expect(ask).toContain("An agent can use your Google Drive only when you approve the request.");
+    expect(ask).not.toMatch(/No agent can use your Google Drive|Agents have no access|class="tag ok">Off/);
+    s.app.rules.setOwnerRule("claude-code", "gdrive:*", "deny");
+    const deny = (await s.page()).body;
+    expect(deny).toMatch(/Full Drive access <span class="tag ok">Blocked<\/span>/);
+    expect(deny).toContain("All of Google Drive is blocked for claude code.");
+    expect(deny).toContain("No folder is allowed. Your rules block Google Drive.");
+  });
+
   it("needs the login and the form token", async () => {
     const s = await start();
     const anonymous = await send("POST", "/drive/access/full", { form: { agent: "*" } });

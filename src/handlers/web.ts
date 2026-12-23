@@ -300,6 +300,9 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
   /** The sign-in form, the sign-out and the redirect to the form exist only with the local owner token. */
   const local = opts.signIn ?? null;
   const hosted = opts.hosted?.enabled === true;
+  /** Where the sign-out form posts: the local route, or the route that the hosted root owns. null: no control. */
+  const signOut = local ? "/logout" : (hosted && opts.hosted?.signOutAction) || null;
+  const googleDisconnect = hosted ? opts.hosted?.googleDisconnectAction : undefined;
   const cache = opts.cacheNames === true;
   const chatNamesOnly = cache ? chatNameCache(app.messageSource, now) : () => lookupChatNames(app.messageSource);
   const names = (list: Parameters<typeof listWithin>[0]) => cache ? targetCache(list, now) : () => listWithin(list);
@@ -330,9 +333,9 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
   }
   const text = (res: Reply, status: number, body: string, headers: Record<string, string | string[]> = {}) =>
     send(res, status, body, "text/plain; charset=utf-8", headers);
-  // The sign-out control shows only when this handler has the route behind it (the local sign-in).
+  // The sign-out control shows only when a route is behind it: the local sign-in, or the hosted signOutAction.
   const page = (res: Reply, status: number, p: Page, headers: Record<string, string | string[]> = {}) =>
-    send(res, status, layout(local ? p : { ...p, logout: false }, assets), "text/html; charset=utf-8", headers);
+    send(res, status, layout(signOut ? { ...p, logoutAction: signOut } : { ...p, logout: false }, assets), "text/html; charset=utf-8", headers);
   const redirect = (res: Reply, location: string, headers: Record<string, string | string[]> = {}) =>
     text(res, 303, "", { Location: location, ...headers });
   const json = (res: Reply, status: number, value: unknown) => send(res, status, JSON.stringify(value), "application/json; charset=utf-8");
@@ -439,6 +442,10 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     return c.show(status, title, "approvals", approvalsPage(waiting, now(), await admin.approvals.approved(), c.csrf, MAX_BULK, sort), flash, waiting.length);
   };
 
+  /** The order of the Approvals page, from its query or from an answer form. */
+  const sortOf = (values: URLSearchParams | null): ApprovalSort => values?.get("sort") === "oldest" ? "oldest" : "newest";
+  const approvalsUrl = (ok: string, sort: ApprovalSort) => `/approvals?ok=${ok}${sort === "oldest" ? "&sort=oldest" : ""}`;
+
   const agentsList = async (c: OwnerContext, status: number, flash: Page["flash"], extra: { created?: CreatedAgent; form?: AgentForm } = {}) =>
     c.show(status, "Agents", "agents", agentsPage(await admin.agents.list(), await admin.rules.list(), c.csrf, now(), extra.created, extra.form, opts.mcpUrl), flash);
   /** A refusal of an agent command. The owner is checked again before the page reads its data. */
@@ -466,7 +473,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
   /** `live` is the result of a full check in this request. It replaces the kept status, which can be older and say the opposite. */
   const settingsView = async (c: OwnerContext, flash: Page["flash"] = null, live?: Pick<ChainStatus, "ok" | "brokenAt" | "verifiedThrough" | "complete">) =>
     c.show(200, "Settings", "settings", settingsPage({ chain: live ?? await admin.audit.chain(), head: await admin.audit.head(), modes: await admin.trust.modes(), trust: await admin.trust.state(),
-      user: c.session.user, signOut: local !== null, hosted }, c.csrf), flash);
+      user: c.session.user, signOut, hosted }, c.csrf), flash);
 
   type Context = PublicContext & OwnerContext;
   const table = new RouteTable<PublicContext, OwnerContext>();
@@ -530,7 +537,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
       ? { kind: "ok" as const, text: hosted ? "Saved." : "Saved. Strict works at once. Auto-accept works after warden service restart." } : null;
     const view = await connections();
     const drive = driveAccess(await admin.rules.list(), view.agents.map((a) => a.id), c.csrf, await chatNames());
-    return c.show(200, "Integrations", "connections", connectionsPage(view, now(), c.csrf, assets, drive, hosted), notice);
+    return c.show(200, "Integrations", "connections", connectionsPage(view, now(), c.csrf, assets, drive, hosted, googleDisconnect), notice);
   });
   add("tool-changes", "POST", "/tool-changes", "owner", async (c) => {
     const { res, form } = c;
@@ -566,7 +573,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
   // A GET makes no decision. The read applies an expiry that is due and writes its audit entry, as the local command does.
   add("approvals", "GET", "/approvals", "owner", (c) => {
     const flash = APPROVAL_FLASH[c.url.searchParams.get("ok") ?? ""];
-    return approvalsList(c, 200, flash ? { kind: "ok", text: flash } : null, "Approvals", c.url.searchParams.get("sort") === "oldest" ? "oldest" : "newest");
+    return approvalsList(c, 200, flash ? { kind: "ok", text: flash } : null, "Approvals", sortOf(c.url.searchParams));
   });
   add("approvals.show", "GET", "/approvals/:request", "owner", async (c, [id]) => {
     try {
@@ -574,11 +581,11 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
       // Hosted: the stored request holds IDs only (review B1). The names come from the upstream now, for this page only.
       // A failed or slow read shows the IDs only. Self-hosted: no read, the page as before.
       const details = app.profile.hosted ? await displayWithin((signal) => app.owner.display(id!, signal)) : null;
-      return c.show(200, "Approval request", "approvals", approvalPage(request, c.csrf, now(), details));
+      return c.show(200, "Approval request", "approvals", approvalPage(request, c.csrf, now(), details, sortOf(c.url.searchParams)));
     } catch (error) {
       if (!(error instanceof OwnerDecisionError)) throw error;
       await c.current();
-      return approvalsList(c, 404, { kind: "error", text: "This request does not exist." });
+      return approvalsList(c, 404, { kind: "error", text: "This request does not exist." }, undefined, sortOf(c.url.searchParams));
     }
   });
   // One answer for many requests. Each request is its own command, with the same rules as the answer to one request.
@@ -602,11 +609,11 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
         if (error.reason === "refused") refused++;
       }
     }
-    if (changed) return redirect(c.res, `/approvals?ok=${refused ? "bulk-partial" : "bulk-decided"}`);
+    if (changed) return redirect(c.res, approvalsUrl(refused ? "bulk-partial" : "bulk-decided", sortOf(c.form)));
     await c.current();
     return approvalsList(c, 409, { kind: "error", text: refused
       ? "No request changed. Warden refused this answer. Open each request that still waits."
-      : "No request changed. The selected requests are already answered or expired, or they do not exist." }, "Approvals");
+      : "No request changed. The selected requests are already answered or expired, or they do not exist." }, "Approvals", sortOf(c.form));
   });
   add("approvals.decide", "POST", "/approvals/:request", "owner", async (c, [id]) => {
     const decision = c.form!.get("decision") ?? "";
@@ -615,13 +622,13 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     try {
       await c.current();
       const result = await admin.approvals.decide(id!, decision, { ...(resource ? { resource } : {}), by: { surface: "web", user: c.session.user } });
-      return redirect(c.res, `/approvals?ok=${decision === "deny" ? "denied" : result.denied ? "deny-rule" : "approved"}`);
+      return redirect(c.res, approvalsUrl(decision === "deny" ? "denied" : result.denied ? "deny-rule" : "approved", sortOf(c.form)));
     } catch (error) {
       // A refusal changed nothing. The second answer for a request gets this refusal.
       if (!(error instanceof OwnerDecisionError)) throw error;
       await c.current();
-      if (error.reason === "not_found") return approvalsList(c, 404, { kind: "error", text: "This request does not exist." });
-      return approvalsList(c, 409, { kind: "error", text: error.message });
+      if (error.reason === "not_found") return approvalsList(c, 404, { kind: "error", text: "This request does not exist." }, undefined, sortOf(c.form));
+      return approvalsList(c, 409, { kind: "error", text: error.message }, undefined, sortOf(c.form));
     }
   });
   // The owner withdraws an approval before the delivery. The same checks as an answer: the owner session, the origin and the CSRF token.
@@ -631,12 +638,12 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     try {
       await c.current();
       await admin.approvals.withdraw(id!, { ...(resource ? { resource } : {}), by: { surface: "web", user: c.session.user } });
-      return redirect(c.res, "/approvals?ok=withdrawn");
+      return redirect(c.res, approvalsUrl("withdrawn", sortOf(c.form)));
     } catch (error) {
       if (!(error instanceof OwnerDecisionError)) throw error;
       await c.current();
-      if (error.reason === "not_found") return approvalsList(c, 404, { kind: "error", text: "This request does not exist." });
-      return approvalsList(c, 409, { kind: "error", text: error.message });
+      if (error.reason === "not_found") return approvalsList(c, 404, { kind: "error", text: "This request does not exist." }, undefined, sortOf(c.form));
+      return approvalsList(c, 409, { kind: "error", text: error.message }, undefined, sortOf(c.form));
     }
   });
   add("agents", "GET", "/agents", "owner", (c) => {
@@ -683,13 +690,14 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     if (!isAgentId(id)) return agentRefusal(c, 400, "Choose an agent.");
     if (!(await agentIds()).includes(id)) return agentRefusal(c, 404, "This agent does not exist.");
     await c.current();
+    const chosen = c.form!.get("harness");
     let token: string;
     try {
       token = await admin.agents.rotate(id);
     } catch (error) {
       return agentFailure(c, error);
     }
-    return showToken(c, { id, token, harness: harnessOfAgent(id) }, "The agent has a new token. The old token does not work now.");
+    return showToken(c, { id, token, harness: chosen ? harnessOf(chosen) : harnessOfAgent(id) }, "The agent has a new token. The old token does not work now.");
   });
   add("agents.remove", "POST", "/agents/remove", "owner", async (c) => {
     const id = c.form!.get("agent") ?? "";

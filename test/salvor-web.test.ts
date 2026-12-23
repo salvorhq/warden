@@ -159,7 +159,7 @@ describe("Warden dashboard", () => {
       expect(body).not.toContain(tagline);
     }
     // The request that waits, with its real answers. No KPI row and no counts of the last 7 days.
-    expect(body).toMatch(/<section class="panel feature"[^>]*>[\s\S]*action="\/approvals\/req_[\w-]+"[\s\S]*View all 1 approval /);
+    expect(body).toMatch(/<section class="panel feature"[^>]*>[\s\S]*action="\/approvals\/req_[\w-]+"[\s\S]*href="\/approvals">View approval /);
     expect(body).toContain("Recent activity");
     for (const old of ['class="stats"', "stat-label", "Last 7 days", "Audit activity", "0 Blocked"]) expect(body, old).not.toContain(old);
     expect(body).toContain('id="attention-title"');

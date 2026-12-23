@@ -173,9 +173,9 @@ describe("waiting count and tags", () => {
     const approvals = store.listOwner({ readOnly: true }).map((r): OwnerSummary => ({ ...r, operation: null }));
     const body = overview(audit, wait, approvals);
     // The recent audit entry with no request ID cannot be answered.
-    expect(body).toContain("View all 1 approval ");
+    expect(body).toContain("View approval ");
     expect(body).toContain(`action="/approvals/${open.id}"`);
-    expect(overview([], wait, approvals)).toContain("View all 1 approval ");
+    expect(overview([], wait, approvals)).toContain("View approval ");
   });
 
   it("an expired request alone says Nothing waits", () => {
@@ -336,7 +336,7 @@ describe("expired requests in the web app and the owner queue", () => {
 
     const { port, cookie } = await login(app);
     let home = await send(port, "GET", "/", { cookie });
-    expect(home.body).toContain("View all 1 approval ");
+    expect(home.body).toContain("View approval ");
     expect(home.body).toContain('<span class="badge">1<');
     // The pages are read only: no expiry entry yet.
     expect(app.audit.tail(50).some(({ entry }) => entry.tool === "request_expired")).toBe(false);
@@ -353,7 +353,7 @@ describe("expired requests in the web app and the owner queue", () => {
     expect(app.audit.verify()).toEqual({ ok: true });
 
     home = await send(port, "GET", "/", { cookie });
-    expect(home.body).toContain("View all 1 approval ");
+    expect(home.body).toContain("View approval ");
     activity = await send(port, "GET", "/audit", { cookie });
     expect(activity.body).toContain("A request from");
     expect(activity.body).toContain("expired with no answer");

@@ -1,5 +1,7 @@
 import { EVENT_URI } from "../../calendar/uri.js";
+import { DrivePolicy } from "../../drive/policy.js";
 import { ALL_DRIVE, FOLDER_URI } from "../../drive/uri.js";
+import type { DriveOperationName } from "../../messages/types.js";
 import { WRITE_OPS, type NotionOp } from "../../notion/types.js";
 import type { RuleRow } from "../../rules.js";
 import { glyph, html, raw, type Raw } from "../html-core.js";
@@ -36,6 +38,35 @@ function deleteForm(r: RuleRow, csrf: string, names?: ChatNames): Raw {
   return html`<form method="post" action="/rules/${r.id}/delete" class="inline" data-confirm="Delete this rule? ${sentence}.">${csrfField(csrf)}${trash(`Delete rule: ${sentence}`)}</form>`;
 }
 
+const DRIVE_OPS: readonly DriveOperationName[] = ["search", "read", "create", "update", "move"];
+
+/**
+ * What an agent gets in all of Drive, or in one folder, by the rules that apply now. DrivePolicy decides, as for a real
+ * call, so the page cannot say something else than Warden does. "allow": at least one kind of request passes without a
+ * question. "ask": it passes only with an approval. "deny": a deny rule blocks it. null: no rule, so it is closed.
+ */
+export function driveDecision(rules: RuleRow[], agent: string, folder?: string): Decision | null {
+  const owner = rules.filter((r) => r.source === "owner");
+  const allFor = (who: string, resource: string) => owner.filter((r) => r.agent === who && r.resource === resource);
+  const policy = new DrivePolicy({ list: () => owner, allFor, find: (who, resource, _source, operation = "*") => allFor(who, resource).find((r) => r.operation === operation) }, 0);
+  const levels = folder ? [[folder.slice("gdrive:folder:".length)]] : [];
+  const found = DRIVE_OPS.map((operation) => policy.decide({ agent, operation, target: { levels }, purposeFit: 1 }));
+  return (["allow", "ask"] as const).find((kind) => found.some((d) => d.kind === kind)) ?? (found.some((d) => d.ruleSource !== "default") ? "deny" : null);
+}
+
+/** The widest access to all of Drive that any agent has. */
+export function fullDriveAccess(rules: RuleRow[], agents: string[]): Decision | null {
+  const found = [...new Set(["*", ...agents, ...rules.map((r) => r.agent)])].map((agent) => driveDecision(rules, agent));
+  return (["allow", "ask", "deny"] as const).find((kind) => found.includes(kind)) ?? null;
+}
+
+const FULL_DRIVE: Record<Decision | "off", { tag: string; tone: string; noFolder: string }> = {
+  allow: { tag: "On", tone: "deny", noFolder: "No folder has its own rule. Full Drive access is on, so an agent can use your Google Drive without a question." },
+  ask: { tag: "Ask me", tone: "ask", noFolder: "No folder has its own rule. An agent can use your Google Drive only when you approve the request." },
+  deny: { tag: "Blocked", tone: "ok", noFolder: "No folder is allowed. Your rules block Google Drive." },
+  off: { tag: "Off", tone: "ok", noFolder: "No folder is allowed. No agent can use your Google Drive." },
+};
+
 /**
  * the Google Drive access section. Without a rule an agent has no access to Drive.
  * "Allow a folder" makes an allow rule for the folder (any kind of request). It covers the folder and every subfolder.
@@ -43,12 +74,38 @@ function deleteForm(r: RuleRow, csrf: string, names?: ChatNames): Raw {
  */
 export function driveAccess(rules: RuleRow[], agents: string[], csrf: string, names: ChatNames = new Map(), state: DriveForm = { agent: "*", folder: "" }): Raw {
   const owner = rules.filter((r) => r.source === "owner");
-  const folders = owner.filter((r) => FOLDER_URI.test(r.resource) && r.operation === "*" && r.decision === "allow");
-  const full = owner.filter((r) => r.resource === ALL_DRIVE && r.operation === "*" && r.decision === "allow");
+  const folders = owner.filter((r) => FOLDER_URI.test(r.resource));
+  const full = owner.filter((r) => r.resource === ALL_DRIVE);
+  const access = FULL_DRIVE[fullDriveAccess(rules, agents) ?? "off"];
   const known = [...names].filter(([resource, v]) => FOLDER_URI.test(resource) && v.kind === "folder").map(([, v]) => v.name);
   const driveAgent = (r: RuleRow) => (r.agent === "*" ? "Any agent" : agentName(r.agent));
+  // A rule with one kind of request keeps its own sentence. Another deny rule can block what this rule opens.
+  const sentence = (r: RuleRow, now: Decision, words: Record<Decision, string>) => html`${r.operation === "*" ? words[r.decision] : ruleSentence(r, names)}.${now === "deny" && r.decision !== "deny" ? " Another rule blocks this now." : ""}`;
+  const ruleItemOf = (r: RuleRow, text: Raw, now: Decision, action: Raw) => html`<li class="rule">
+<span class="dot ${now}" aria-hidden="true"></span>
+<div class="rule-text"><p class="sentence-line">${text}</p></div>
+<div class="actions">${action}</div></li>`;
+  const folderItem = (r: RuleRow) => {
+    const now = driveDecision(rules, r.agent, r.resource) === "deny" ? "deny" : r.decision;
+    const what = targetPhrase(r.resource, names);
+    return ruleItemOf(r, sentence(r, now, {
+      allow: `${driveAgent(r)} can use ${what}, and the folders inside it`,
+      ask: `${driveAgent(r)} can use ${what}, and the folders inside it, only when you approve the request`,
+      deny: `${driveAgent(r)} can never use ${what}, or the folders inside it`,
+    }), now, deleteForm(r, csrf, names));
+  };
+  const fullItem = (r: RuleRow) => {
+    const now = driveDecision(rules, r.agent) === "deny" ? "deny" : r.decision;
+    const agent = driveAgent(r).toLowerCase();
+    const off = r.decision !== "deny" && r.operation === "*";
+    return ruleItemOf(r, sentence(r, now, {
+      allow: `Full Drive access is on for ${agent}`,
+      ask: `Full Drive access needs your approval each time for ${agent}`,
+      deny: `All of Google Drive is blocked for ${agent}`,
+    }), now, off ? html`<form method="post" action="/rules/${r.id}/delete" class="inline" data-confirm="Turn off full Drive access for ${driveAgent(r)}?">${csrfField(csrf)}<button>Turn off</button></form>` : deleteForm(r, csrf, names));
+  };
   return html`<h2 class="section">Google Drive access</h2>
-<p class="lead">Agents have no access to your Google Drive until you allow a folder here. An allowed folder includes every folder inside it.
+<p class="lead">${folders.length || full.length ? "An agent can use only what your rules open." : "Agents have no access to your Google Drive until you allow a folder here."} An allowed folder includes every folder inside it.
 A folder that you do not allow stays closed, and so do its subfolders, unless you allow a subfolder too. Changes to files still ask you.</p>
 <form method="post" action="/drive/access/folder" class="card builder">${csrfField(csrf)}
 <h3>Allow a folder</h3>
@@ -59,19 +116,12 @@ ${agentSelect(state.agent, agents)}
 </div>
 <div class="form-actions"><button>Allow this folder</button></div>
 </form>
-${folders.length ? html`<ul class="rules">${folders.map((r) => html`<li class="rule">
-<span class="dot allow" aria-hidden="true"></span>
-<div class="rule-text"><p class="sentence-line">${driveAgent(r)} can use ${targetPhrase(r.resource, names)}, and the folders inside it.</p></div>
-<div class="actions">${deleteForm(r, csrf, names)}</div></li>`)}</ul>`
-    : html`<p class="muted empty">No folder is allowed. No agent can use your Google Drive.</p>`}
+${folders.length ? html`<ul class="rules">${folders.map(folderItem)}</ul>` : html`<p class="muted empty">${access.noFolder}</p>`}
 <section class="card" id="drive-full">
-<h3>Full Drive access <span class="tag ${full.length ? "deny" : "ok"}">${full.length ? "On" : "Off"}</span></h3>
+<h3>Full Drive access <span class="tag ${access.tone}">${access.tag}</span></h3>
 <p class="hint">This is an option. It is off by default. When it is on, the agent can reach every file and folder in your Google Drive, including shared drives and files that others shared with you.
 Folders that you block with a “never” rule stay blocked. Changes to files still ask you.</p>
-${full.length ? html`<ul class="rules">${full.map((r) => html`<li class="rule">
-<span class="dot allow" aria-hidden="true"></span>
-<div class="rule-text"><p class="sentence-line">Full Drive access is on for ${driveAgent(r).toLowerCase()}.</p></div>
-<div class="actions"><form method="post" action="/rules/${r.id}/delete" class="inline" data-confirm="Turn off full Drive access for ${driveAgent(r)}?">${csrfField(csrf)}<button>Turn off</button></form></div></li>`)}</ul>` : ""}
+${full.length ? html`<ul class="rules">${full.map(fullItem)}</ul>` : ""}
 <form method="post" action="/drive/access/full" class="inline-form" data-confirm="Give this agent access to all of your Google Drive?">${csrfField(csrf)}
 ${agentSelect(state.agent, agents)}
 <button class="danger">Turn on full Drive access</button>

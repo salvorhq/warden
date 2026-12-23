@@ -38,6 +38,8 @@ export interface Page {
   flash?: { kind: "ok" | "error"; text: string } | null;
   /** false: no sign-out control, because no sign-out route exists (a hosted root without the local sign-in). Default: shown. */
   logout?: boolean;
+  /** The address of the sign-out form. Default: /logout. */
+  logoutAction?: string;
   /** How many requests wait for the owner. The menu shows the number when it is above 0. */
   pending?: number;
 }
@@ -100,7 +102,7 @@ ${link("connections", "/connections", "Integrations", "integrations")}
 ${link("audit", "/audit", "Activity", "activity")}
 <div class="nav-foot">${link("settings", "/settings", "Settings", "settings")}</div>
 </nav>
-${page.logout === false ? "" : html`<form method="post" action="/logout" class="logout"><input type="hidden" name="csrf" value="${page.csrf}"><button class="page-control">${glyph("logout")}<span class="sr">Log out</span></button></form>`}`;
+${page.logout === false ? "" : html`<form method="post" action="${page.logoutAction ?? "/logout"}" class="logout"><input type="hidden" name="csrf" value="${page.csrf}"><button class="page-control">${glyph("logout")}<span class="sr">Log out</span></button></form>`}`;
 }
 
 export function layout(page: Page, assets: AssetUrls): string {

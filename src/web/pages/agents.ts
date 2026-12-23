@@ -17,6 +17,7 @@ const HARNESS_LABEL = Object.freeze({
   claude: "Claude Code", codex: "Codex", cursor: "Cursor", grok: "Grok Bot", muse: "Muse Code", vscode: "VS Code", custom: "Custom MCP",
 });
 export type Harness = keyof typeof HARNESS_LABEL;
+const HARNESSES = Object.keys(HARNESS_LABEL) as Harness[];
 /** The clients that the form offers. The setup text for VS Code stays available to a form that names it. */
 const OFFERED: readonly Harness[] = ["claude", "codex", "grok", "muse", "cursor", "custom"];
 /** The harness selects only the setup text. An unknown value gives the general text. */
@@ -24,7 +25,10 @@ export const harnessOf = (value: string): Harness => Object.hasOwn(HARNESS_LABEL
 
 /** An agent with its new token. Only the answer of the create form or the rotate form has it. The store keeps only the hash of the token. */
 export interface CreatedAgent { id: string; token: string; harness: Harness }
-/** The client that an agent ID names, such as "claude-code". It chooses the setup text after a rotation. */
+/**
+ * The client that an agent ID names, such as "claude-code". It chooses the setup text after a rotation. The store keeps
+ * no client, so for any other ID the rotate form asks for it.
+ */
 export const harnessOfAgent = (id: string): Harness => harnessOf(id.split(/[-_]/)[0]!);
 export interface AgentForm { id: string; mode: string; harness: Harness }
 
@@ -51,7 +55,7 @@ const tokenHint = (harness: Harness) =>
 const copyBox = (label: string, text: string, button = "Copy") => html`<div class="field"><strong>${label}</strong><div class="copy-box"><pre><code>${text}</code></pre>
 <button type="button" data-copy>${glyph("copy")}${button}</button></div></div>`;
 const addressHint = (url: string) => url === MCP_URL
-  ? html`<p class="hint">Replace <code>${MCP_URL}</code> with the MCP address of your Warden. For a Warden on this computer, the default is <code>http://127.0.0.1:7410/mcp</code>.</p>` : "";
+  ? html`<p class="hint">Replace <code>${MCP_URL}</code> with the MCP address of your Warden. For a Warden on this computer, the default is <code>http://127.0.0.1:7410/mcp</code>. With <code>mcp.socket_path</code> in config.yaml, Warden has no such address: use the address of the proxy in front of the socket.</p>` : "";
 
 /** The token is in its own block, one time. The setup text names it only with a placeholder. */
 const createdCard = (created: CreatedAgent, url: string) => html`<section class="card" id="new-token">
@@ -82,7 +86,7 @@ function agentRow(a: AgentRow, rules: number, csrf: string, now: number, url: st
 <form method="post" action="/agents/mode" class="inline agent-mode">${csrfField(csrf)}<input type="hidden" name="agent" value="${a.id}">
 <select name="mode" aria-label="Approval mode of ${a.id}">${modeOptions(a.approval_mode)}</select><button>Update</button></form>
 <div class="actions"><button type="button" data-copy="${url}" aria-label="Copy the MCP endpoint of ${a.id}">${glyph("copy")}Copy</button>
-${action("rotate", html`<button aria-label="Rotate the token of ${a.id}">Rotate</button>`, `Make a new token for ${a.id}? The old token stops at once.`)}
+${action("rotate", html`${harnessOfAgent(a.id) === "custom" ? html`<select name="harness" aria-label="Client of ${a.id}">${HARNESSES.map((key) => html`<option value="${key}"${selected(key === "custom")}>${HARNESS_LABEL[key]}</option>`)}</select>` : ""}<button aria-label="Rotate the token of ${a.id}">Rotate</button>`, `Make a new token for ${a.id}? The old token stops at once.`)}
 ${action("remove", html`<button class="danger" aria-label="Revoke ${a.id}">Revoke</button>`, `Remove the agent ${a.id}? Its token stops at once.`)}</div></li>`;
 }
 

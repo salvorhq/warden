@@ -108,23 +108,68 @@ const GIVEN = new Set(["returned", "delivered", "already_delivered", "written", 
 export type ActivityTag = { text: string; tone: ResultTag["tone"] | "info" };
 
 /**
+ * Who refused an item. "unknown": the entry does not say. null: nobody refused it.
+ * `approval` is the final decision, not always the owner's answer: a deny rule turns an "allow_once" into "deny". The
+ * connectors record that in three ways: the ignored answer, the rule text "rule: deny ...", or an item that is gone.
+ * With a deny rule in place the rule decides, whatever the owner answered, so the item then never says "by you".
+ */
+export function itemDenial(item: AuditItem): "owner" | "rule" | "unknown" | null {
+  if (item.approval === "deny") {
+    if ((item.ignored_answer !== undefined && item.ignored_answer !== "deny") || item.rule.startsWith("rule: deny")) return "rule";
+    return item.rule === "resource unavailable" ? "unknown" : "owner";
+  }
+  if (item.decision === "deny") return "rule";
+  return item.outcome === "denied" ? "unknown" : null;
+}
+
+/** Who refused an entry. The owner's own answer comes first, then a rule. */
+export function entryDenial(entry: AuditEntry): ReturnType<typeof itemDenial> {
+  const found = entry.items.map(itemDenial);
+  return (["owner", "rule", "unknown"] as const).find((by) => found.includes(by)) ?? null;
+}
+
+export type ActivityDecision = "rule" | "withdrawn" | "refused" | "deny" | "denied" | "approved" | "allow" | "waiting" | "expired";
+
+/**
+ * The one decision of an entry. The labels (activityTag) and the "Decision or status" filter both read it, so a filter
+ * always gives the entries that show its label. null: a result with no decision.
+ * "refused": the owner denied it. "deny": a rule denied it. "denied": the entry does not say who denied it.
+ */
+export function activityDecision(entry: AuditEntry, lookup?: WaitLookup): ActivityDecision | null {
+  if (entry.rule) return "rule";
+  if (entry.withdrawal) return "withdrawn";
+  switch (resultTag(entry, lookup)?.text) {
+    case "Blocked": return ({ owner: "refused", rule: "deny", unknown: "denied" } as const)[entryDenial(entry) ?? "unknown"];
+    case "Approved": return "approved";
+    case "Expired": return "expired";
+    case "Waiting for you": return "waiting";
+  }
+  const byRule = entry.items.every((i) => i.decision === "allow" && i.approval === undefined) && entry.items.some((i) => GIVEN.has(i.outcome));
+  return byRule ? "allow" : null;
+}
+
+/** The entry asked the owner, whatever came of it. */
+export const askedOwner = (entry: AuditEntry): boolean => entry.items.some((i) => i.decision === "ask" || i.approval !== undefined);
+
+const ACTIVITY_TAG: Record<Exclude<ActivityDecision, "rule">, ActivityTag> = {
+  withdrawn: { text: "Withdrawn by you", tone: "deny" },
+  refused: { text: "Denied by you", tone: "deny" },
+  deny: { text: "Denied by rule", tone: "deny" },
+  denied: { text: "Denied", tone: "deny" },
+  approved: { text: "Approved by you", tone: "allow" },
+  allow: { text: "Allowed by rule", tone: "allow" },
+  waiting: { text: "Waiting for you", tone: "ask" },
+  expired: { text: "Expired", tone: "ask" },
+};
+
+/**
  * The label of an entry on the Dashboard and in Activity: who decided, in plain words. It starts from resultTag(), so
  * the state of a request that waited is the same everywhere. A result with no decision keeps no label.
  */
 export function activityTag(entry: AuditEntry, lookup?: WaitLookup): ActivityTag | null {
   if (entry.rule) return { text: { create: "Rule added", update: "Rule changed", delete: "Rule removed" }[entry.rule.action], tone: "info" };
-  if (entry.withdrawal) return { text: "Withdrawn by you", tone: "deny" };
-  const tag = resultTag(entry, lookup);
-  if (tag?.text === "Blocked") {
-    // An entry that names neither the owner's answer nor a deny rule does not say who refused.
-    const by = entry.items.some((i) => i.approval === "deny") ? " by you" : entry.items.some((i) => i.decision === "deny") ? " by rule" : "";
-    return { text: `Denied${by}`, tone: "deny" };
-  }
-  if (tag?.text === "Approved") return { text: "Approved by you", tone: "allow" };
-  if (tag?.text === "Expired") return { text: "Expired", tone: "ask" };
-  if (tag) return tag;
-  const byRule = entry.items.every((i) => i.decision === "allow" && i.approval === undefined) && entry.items.some((i) => GIVEN.has(i.outcome));
-  return byRule ? { text: "Allowed by rule", tone: "allow" } : null;
+  const decision = activityDecision(entry, lookup);
+  return decision && decision !== "rule" ? ACTIVITY_TAG[decision] : null;
 }
 
 /** The label of a group, entries newest first, in the words of activityTag(). A block wins, then the newest decision. */
@@ -302,8 +347,12 @@ export function headline(entry: AuditEntry, names?: ChatNames): string {
     case "owner_decision": {
       const about = entry.source === "gcal" ? " about your calendar" : entry.source === "gdrive" ? " about your Google Drive" : entry.source ? ` about ${noun[0]}` : "";
       if (entry.withdrawal) return `You withdrew your approval of a request from ${who}${about}`;
-      const lead = entry.items.some((i) => i.approval === "deny") && !entry.items.some((i) => i.approval === "allow_once") ? "You denied" : "You approved";
-      return `${lead} a request from ${who}${entry.source === "gcal" ? " about your calendar" : entry.source === "gdrive" ? " about your Google Drive" : entry.source ? ` about ${noun[0]}` : ""}`;
+      const refused = entry.items.some((i) => i.approval === "deny") && !entry.items.some((i) => i.approval === "allow_once");
+      const by = entryDenial(entry);
+      // The rule or a missing item decided here. The entry does not prove that the owner chose Deny.
+      if (refused && by === "rule") return `Your rules denied a request from ${who}${about}`;
+      if (refused && by === "unknown") return `A request from ${who}${about} was denied`;
+      return `${refused ? "You denied" : "You approved"} a request from ${who}${about}`;
     }
     case "get_attachment": return `${who} opened an attachment`;
     case "submit_feedback": return `${who} sent feedback`;
@@ -358,7 +407,11 @@ const OUTCOME: Record<string, string> = {
 export const outcomeText = (outcome: string) => OUTCOME[outcome] ?? humanize(outcome);
 
 const DECISION = { allow: "Your rules allow it", ask: "Your rules say to ask you", deny: "Your rules block it" } as const;
-export const itemDecisionText = (item: AuditItem) => DECISION[item.decision];
+/** A recorded answer wins over the decision field: some connectors write "deny" there for the owner's own answer. */
+export const itemDecisionText = (item: AuditItem) => {
+  if (item.approval !== "deny") return DECISION[item.decision];
+  return { owner: "You denied it", rule: DECISION.deny, unknown: "It is no longer available" }[itemDenial(item) as "owner" | "rule" | "unknown"];
+};
 
 export const APPROVAL_PATH: Record<AuditEntry["approval_path"], string> = {
   none: "No approval was needed.",

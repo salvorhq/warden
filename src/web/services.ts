@@ -30,12 +30,14 @@ export function serviceOf(resource: string): ServiceId | null {
 
 type RequestFacts = Partial<Pick<OwnerSummary, "operation" | "items">>;
 
-/** The service of a request. A message query names its source only in the item text, such as "Email query". */
+/** The source of a message query. Only the item text names it, such as "Email query". */
+const messageService = (text: string): ServiceId | null => /^email\b/i.test(text) ? "gmail" : /^whatsapp\b/i.test(text) ? "whatsapp" : null;
+
+/** The service of a request. A message query with an unknown source belongs to Warden, never to a guessed service. */
 export function serviceOfRequest({ items = [] }: RequestFacts): ServiceId {
   for (const item of items) {
-    const found = serviceOf(item.resource);
+    const found = serviceOf(item.resource) ?? (item.resource === "warden://request/messages" ? messageService(item.description) : null);
     if (found) return found;
-    if (item.resource === "warden://request/messages") return /^email/i.test(item.description) ? "gmail" : "whatsapp";
   }
   // A vault item can have a plain key as its resource.
   return items.some((item) => !item.resource.includes(":")) || !items.length ? "vault" : "warden";
@@ -53,5 +55,7 @@ export function serviceOfEntry(entry: AuditEntry): ServiceId {
     const found = serviceOf(item.resource);
     if (found) return found;
   }
-  return entry.items.length || entry.tool === "ask" || entry.tool === "request_data" ? "vault" : "warden";
+  // A generic item of Warden itself, such as the message query of an expired request, does not name its source.
+  if (entry.items.length) return entry.items.every((item) => item.resource.startsWith("warden://")) ? "warden" : "vault";
+  return entry.tool === "ask" || entry.tool === "request_data" ? "vault" : "warden";
 }

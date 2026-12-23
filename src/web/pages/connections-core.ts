@@ -66,6 +66,8 @@ export interface ServiceRow {
   /** The steps to disconnect. */
   disconnect?: Raw;
   problems: Problem[];
+  /** true: a new sign-in does not repair every problem. The Google rows set it, because their problems show once, on the account. */
+  review?: boolean;
   /** The facts behind the count. The count becomes the toggle button. */
   details?: Raw;
 }
@@ -87,23 +89,27 @@ const rulesLink = (id: ConnectorId) =>
   html`<a class="rules-link" href="/rules?connector=${id}" aria-label="${`Rules for ${CONNECTOR_NAME[id]}`}">Rules</a>`;
 
 /** What the table needs to know of the page around it. */
-interface TableContext { assets: AssetUrls; hosted: boolean; csrf: string | undefined }
+interface TableContext { assets: AssetUrls; hosted: boolean; csrf: string | undefined; googleDisconnect?: string | undefined }
 
 const connectLink = (id: ConnectorId, label: string, tone = "gold") => html`<a class="button small ${tone}" href="${hostedConnect(id)}">${label}</a>`;
 
-/** The hosted page has no server commands, so a new sign-in is the repair of each problem. */
+/** The hosted page has no server commands. A lost sign-in starts again. For a changed tool the owner opens the tool settings, and for another failure the account facts. */
+const hostedFix = (s: ConnectorId, p: Problem) => p.reauth ? connectLink(s, "Reauthenticate")
+  : p.action === "Review" ? html`<a class="button small" href="/settings#tool-changes">Review</a>`
+    : html`<a class="button small" href="${s === "gmail" ? "#google" : `#${s}`}">Manage</a>`;
+
 function problemList(s: ServiceRow["id"], problems: Problem[], hosted: boolean): Raw | "" {
   return problems.length ? html`<ul class="problems">${problems.map((p) => html`<li>
 <span class="dot error" aria-hidden="true"></span>
 <p><span class="problem-name">${p.name}</span> <span class="problem-text">${p.text}</span></p>
-${hosted ? connectLink(s, "Reauthenticate") : popover(p.reauth ? "Reauthenticate" : p.action, p.reauth ? " gold" : "", p.fix)}
+${hosted ? hostedFix(s, p) : popover(p.reauth ? "Reauthenticate" : p.action, p.reauth ? " gold" : "", p.fix)}
 </li>`)}</ul>` : "";
 }
 
 function statePill(s: ServiceRow, macOnly: boolean): Raw {
   if (macOnly) return pill("", "Self-hosted macOS only");
   const [tone, text]: [PillTone, string] = s.state === "ok" ? ["allow", "Active"]
-    : s.state === "error" ? ["ask", s.problems.some((p) => !p.reauth) ? "Needs attention" : "Needs reauth"] : ["", "Not connected"];
+    : s.state === "error" ? ["ask", s.review || s.problems.some((p) => !p.reauth) ? "Needs attention" : "Needs reauth"] : ["", "Not connected"];
   return pill(tone, text);
 }
 
@@ -112,8 +118,12 @@ function disconnectControls(s: ServiceRow, c: TableContext): Raw | "" {
   const name = CONNECTOR_NAME[s.id];
   const label = `Remove ${name}`;
   if (!c.hosted) return s.disconnect ? html`${popover("Disconnect", "", s.disconnect, `Disconnect ${name}`)}${popover(glyph("trash"), " icon-only", s.disconnect, label)}` : "";
-  const action = hostedDisconnect(s.id);
-  return action && c.csrf ? html`<form method="post" action="${action}" class="inline" data-confirm="Disconnect ${name}? Your agents lose access at once.">${csrfField(c.csrf)}<button>Disconnect</button><button class="trash-button" aria-label="${label}" title="${label}">${glyph("trash")}</button></form>` : "";
+  // Gmail, Calendar and Drive share one Google sign-in, so one address disconnects all three.
+  const google = s.id === "gmail" || s.id === "google-calendar" || s.id === "google-drive";
+  const action = google ? c.googleDisconnect : hostedDisconnect(s.id);
+  const question = google ? "Disconnect Google? Gmail, Google Calendar and Google Drive share one sign-in. Your agents lose access to all three at once."
+    : `Disconnect ${name}? Your agents lose access at once.`;
+  return action && c.csrf ? html`<form method="post" action="${action}" class="inline" data-confirm="${question}">${csrfField(c.csrf)}<button>Disconnect</button><button class="trash-button" aria-label="${label}" title="${label}">${glyph("trash")}</button></form>` : "";
 }
 
 function serviceRow(s: ServiceRow, c: TableContext): Raw {
@@ -221,9 +231,10 @@ function googleServices(list: GoogleAccount[], now: number): ServiceRow[] {
   // The account exists, but the owner did not tick this service on the Google page.
   const consent = list.filter((a) => !a.problem).map((a) => html`<p>${command(`warden google reconsent ${a.row.id}`)}</p>`);
   const connect = consent.length ? html`<p>Run this on the server. Then tick the boxes on the Google page:</p>${consent}` : GMAIL_CONNECT;
+  const review = list.some((a) => a.problem && !a.problem.reauth);
   const row = (id: ConnectorId, about: string, pick: (a: GoogleAccount) => Access, full: string, read: string): ServiceRow => {
     const { full: all, ...state } = googleState(list, pick);
-    return { id, iconFile: CONNECTOR_ICON[id], about, ...state, access: all ? full : read, connect, problems: [],
+    return { id, iconFile: CONNECTOR_ICON[id], about, ...state, access: all ? full : read, connect, problems: [], review,
       ...(last ? { checked: last } : {}), ...(disconnect ? { disconnect } : {}) };
   };
   return [
@@ -349,10 +360,10 @@ function addMenu(rows: ServiceRow[], hosted: boolean): Raw {
 
 /** One table with the six integrations. Below it: the Google accounts, Drive access and the tool changes. */
 /** `assets` gives the URL of each icon. ./connections.ts keeps the old call with the package files as the default. */
-export function connectionsPage(view: ConnectionsView, now: number, csrf: string | undefined, assets: AssetUrls, drive?: Raw, hosted = false): Raw {
+export function connectionsPage(view: ConnectionsView, now: number, csrf: string | undefined, assets: AssetUrls, drive?: Raw, hosted = false, googleDisconnect?: string): Raw {
   const google = googleAccounts(view);
   const rows = connectors(view, now);
-  const context: TableContext = { assets, hosted, csrf };
+  const context: TableContext = { assets, hosted, csrf, googleDisconnect };
   const broken = google.flatMap((a) => a.problem ? [a.problem] : []);
   return html`<div class="heading between"><h1>Integrations</h1>${addMenu(rows, hosted)}</div>
 <section class="panel integrations"><table class="data svcs"><thead><tr><th>Integration</th><th>Access</th><th>Status</th><th>Actions</th></tr></thead>

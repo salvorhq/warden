@@ -101,6 +101,16 @@ it("opens the split menu above the button, closes on outside click and restores 
   expect(button.focus).toHaveBeenCalledOnce();
 });
 
+it("a default rule takes the color of the new choice at once", () => {
+  const field = { value: "ask", className: "decision ask", selectedOptions: [{ defaultSelected: true }] };
+  const form = { ...events(), elements: { namedItem: () => field }, classList: { toggle: vi.fn() } };
+  load({}, { ".default-cell": [form] });
+  Object.assign(field, { value: "deny", selectedOptions: [{ defaultSelected: false }] });
+  form.fire("change");
+  expect(field.className).toBe("decision deny");
+  expect(form.classList.toggle).toHaveBeenLastCalledWith("changed", true);
+});
+
 it.each(["add-agent", "add-rule"])("opens %s and closes it on dismiss or a backdrop click", (id) => {
   const opener = { ...events(), dataset: { open: id } };
   const dismiss = events();

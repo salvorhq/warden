@@ -6,6 +6,10 @@ import type { ConnectorId } from "./services.js";
  */
 export interface HostedWebOptions {
   enabled: boolean;
+  /** The hosted sign-out, a path on this origin. It gets a POST with the `csrf` field. Absent: the pages show no sign-out control. */
+  signOutAction?: string;
+  /** The hosted disconnect of the Google sign-in (Gmail, Calendar and Drive), a path on this origin. It gets a POST with the `csrf` field. Absent: no control. */
+  googleDisconnectAction?: string;
 }
 
 export const HOSTED_TOKENS = "/account/tokens";

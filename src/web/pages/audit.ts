@@ -1,5 +1,5 @@
 import type { AuditEntry } from "../../audit.js";
-import { activityGroups, activityGroupTag, activityTag, APPROVAL_PATH, auditKind, burstSummary, eventTime, headline, itemDecisionText, outcomeText, statusText, toolName, type EntryKind, type WaitLookup } from "../activity.js";
+import { activityDecision, activityGroups, activityGroupTag, activityTag, APPROVAL_PATH, askedOwner, auditKind, burstSummary, eventTime, headline, itemDecisionText, outcomeText, statusText, toolName, type EntryKind, type WaitLookup } from "../activity.js";
 import { glyph, html, raw, type Raw } from "../html-core.js";
 import { ACTIVITY_SERVICES, SERVICE_NAME, serviceOfEntry, type ServiceId } from "../services.js";
 import { agentName, fullTime, relativeTime, ruleSentence, targetPhrase, when, type ChatNames } from "../words.js";
@@ -11,17 +11,13 @@ export const AUDIT_KINDS = { all: "Everything", requests: "Requests", approvals:
 export type AuditKind = keyof typeof AUDIT_KINDS;
 export { auditKind };
 
-/** The "Decision or status" filter. The first three look at the rule decision of the items, the others at the result. */
+/** The "Decision or status" filter. Each key is an ActivityDecision, the value behind the label of an entry. Only "ask" is wider: every entry that asked the owner. */
 export const AUDIT_DECISIONS = { allow: "Allowed by a rule", ask: "Asked you", deny: "Denied by a rule", approved: "Approved by you", refused: "Denied by you", waiting: "Waiting", expired: "Expired", rule: "Rule changes" } as const;
 export type AuditDecision = keyof typeof AUDIT_DECISIONS;
 export const isAuditDecision = (value: string): value is AuditDecision => Object.hasOwn(AUDIT_DECISIONS, value);
-const RESULT_TEXT: Partial<Record<AuditDecision, string>> = { approved: "Approved by you", refused: "Denied by you", waiting: "Waiting for you", expired: "Expired" };
 
-function matchesDecision(entry: AuditEntry, decision: AuditDecision, wait?: WaitLookup): boolean {
-  if (decision === "rule") return entry.rule !== undefined;
-  const text = RESULT_TEXT[decision];
-  return text ? activityTag(entry, wait)?.text === text : entry.items.some((item) => item.decision === decision);
-}
+export const matchesDecision = (entry: AuditEntry, decision: AuditDecision, wait?: WaitLookup): boolean =>
+  decision === "ask" ? askedOwner(entry) : activityDecision(entry, wait) === decision;
 
 const TONE: Record<EntryKind, string> = { requests: "", approvals: "allow", denials: "deny", rules: "ask" };
 const tagOf = (entry: AuditEntry, wait?: WaitLookup) => {

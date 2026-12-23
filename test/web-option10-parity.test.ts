@@ -158,7 +158,7 @@ describe("the Approvals page", () => {
     const { app, tick } = clocked();
     const ids = ["One?", "Two?", "Three?"].map((q) => { const id = ask(app, q); tick(); return id; });
     const t = open(app);
-    const order = async (path: string) => [...(await t.text(path)).matchAll(/class="details-link" href="\/approvals\/([^"]+)"/g)].map((m) => m[1]);
+    const order = async (path: string) => [...(await t.text(path)).matchAll(/class="details-link" href="\/approvals\/([^"?]+)[^"]*"/g)].map((m) => m[1]);
     expect(await order("/approvals")).toEqual([...ids].reverse());
     expect(await order("/approvals?sort=oldest")).toEqual(ids);
     expect(await order("/approvals?sort=nope")).toEqual([...ids].reverse());

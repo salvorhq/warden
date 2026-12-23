@@ -62,7 +62,7 @@ ${step(1, connected, "Connect your first integration", html`<p>Choose where your
 <div class="connect-links">${links}</div>${v.hosted ? html`<p class="hint">WhatsApp works only with self-hosted Warden on macOS.</p>` : ""}`)}
 ${step(2, v.agents > 0, "Connect your first AI agent", html`<p>Give Claude Code, Codex or another MCP client its own token.</p>
 <a class="button gold" href="${v.hosted ? HOSTED_TOKENS : "/agents"}">Connect an agent</a>`)}
-${step(3, called, "See your first protected call", html`<p>Ask your agent to check your inbox or calendar. Warden will pause here for your approval.</p>`)}
+${step(3, called, "See your first protected call", html`<p>Ask your agent to check your inbox or calendar. Warden pauses the call until you approve it. The request shows on this Dashboard or in the client, as the approval mode of the agent says.</p>`)}
 </ol></section>`;
 }
 
@@ -72,7 +72,7 @@ function attentionPanel(v: OverviewView, assets: AssetUrls): Raw {
   const manage = html`<a class="panel-foot" href="/connections">Manage integrations ${glyph("arrow")}</a>`;
   const body = v.attention.length ? html`<ul class="attention">${v.attention.map((a) => html`<li>${icon(CONNECTOR_ICON[a.id], assets)}
 <div class="attention-text"><strong>${a.name}</strong><p>${a.account ? html`<span class="attention-account">${a.account}</span> ` : ""}${a.text}</p></div>
-<a class="button gold small" href="${(v.hosted && hostedConnect(a.id)) || `/connections#${a.anchor}`}">${a.reauth || v.hosted ? "Reauthenticate" : "Review"}</a></li>`)}</ul>${manage}`
+<a class="button gold small" href="${(v.hosted && a.reauth && hostedConnect(a.id)) || `/connections#${a.anchor}`}">${a.reauth ? "Reauthenticate" : "Review"}</a></li>`)}</ul>${manage}`
     : offered(v).some((c) => c.state === "ok") ? html`<div class="calm">${glyph("verified")}<p>All connected integrations are healthy</p></div>${manage}`
       : html`<div class="calm">${glyph("integrations")}<p>Connect your first integration. Then your agents can ask for its data.</p><a class="button gold" href="/connections">Connect integration</a></div>`;
   return html`<section class="panel needs-attention" aria-labelledby="attention-title">

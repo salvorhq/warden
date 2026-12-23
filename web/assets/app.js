@@ -49,10 +49,11 @@ for (const field of document.querySelectorAll("[data-autosubmit]")) {
 // a default rule is saved only with its Save button. The button shows when the choice is new.
 for (const form of document.querySelectorAll(".default-cell")) {
   const field = form.elements.namedItem("decision");
+  const first = field.className;
   const sync = () => {
     form.classList.toggle("changed", !field.selectedOptions[0]?.defaultSelected);
-    // the color follows the choice at once. "Folders only" and "No default" have no value and keep the closed color.
-    field.className = "decision " + (field.value || "deny");
+    // the color follows the choice at once. "Folders only" and "No default" have no value and keep the first color.
+    field.className = field.value ? "decision " + field.value : first;
   };
   form.addEventListener("change", sync);
   window.addEventListener("pageshow", sync);

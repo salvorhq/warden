@@ -1,5 +1,5 @@
 /** Small HTML helpers that more than one page uses. */
-import { agentName } from "../words.js";
+import { agentName, type AgentNamer } from "../words.js";
 import { glyph, html, raw, type Raw } from "../html-core.js";
 import { SERVICE_NAME, type ServiceId } from "../services.js";
 
@@ -20,7 +20,8 @@ export function agentIcon(id: string) {
   return html`<span class="tile" data-harness="${key}">${icon}</span>`;
 }
 
-export const who = (id: string) => html`<span class="who">${agentIcon(id)}${id === "*" ? "Any agent" : agentName(id)}</span>`;
+/** `nameOf`: the names on a page with a list of agents, where two agents can have the same name (agentNames). */
+export const who = (id: string, nameOf: AgentNamer = agentName) => html`<span class="who">${agentIcon(id)}${id === "*" ? "Any agent" : nameOf(id)}</span>`;
 
 /** The mark of a service. Its name stands next to it, so the mark itself says nothing. */
 export const serviceIcon = (service: ServiceId) =>
@@ -28,8 +29,8 @@ export const serviceIcon = (service: ServiceId) =>
 export const serviceChip = (service: ServiceId) => html`<span class="who">${serviceIcon(service)}${SERVICE_NAME[service]}</span>`;
 
 /** Who asks for what: the agent, an arrow, the service. */
-export const flow = (agent: string, service: ServiceId): Raw =>
-  html`<span class="flow">${who(agent)}<span class="flow-arrow">${glyph("arrow")}<span class="sr"> to </span></span>${serviceChip(service)}</span>`;
+export const flow = (agent: string, service: ServiceId, nameOf: AgentNamer = agentName): Raw =>
+  html`<span class="flow">${who(agent, nameOf)}<span class="flow-arrow">${glyph("arrow")}<span class="sr"> to </span></span>${serviceChip(service)}</span>`;
 
 export type PillTone = "allow" | "ask" | "deny" | "info" | "";
 export const pill = (tone: PillTone, text: string) => html`<span class="pill ${tone}">${text}</span>`;

@@ -1,13 +1,14 @@
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 import { describe, expect, it, vi } from "vitest";
+import { CalendarPolicy } from "../src/calendar/policy.js";
 import { GranolaPolicy } from "../src/granola/policy.js";
 import { EmailPolicy } from "../src/messages/email/policy.js";
 import { MessagePolicy } from "../src/messages/policy.js";
 import type { RuleRow, RuleStore } from "../src/rules.js";
 import { editRulePage, rulesPage } from "../src/web/pages/rules.js";
 
-/** Review rounds 9 and 10 of the Option 10 v2 pages. Fictional data only. */
+/** Review rounds 9 to 11 of the Option 10 v2 pages. Fictional data only. */
 
 const CSRF = "c".repeat(43);
 const FOLDER = "granola:folder:team";
@@ -421,6 +422,176 @@ describe("the edit form asks before a Deny replaces the Ask rule of another agen
       expect(edit([first, ...rest], { agent: denied[0], operation: denied[3]!, decision: "deny" }), JSON.stringify([denied, first, ...rest])).toContain("without your approval");
     }
     expect(lost).toBeGreaterThan(50);
+  });
+});
+
+describe("a calendar query never loses its approval without a question (round 11, M1)", () => {
+  const FAMILY = "gcal:calendar:family@group.calendar.google.com";
+  const WORK = "gcal:calendar:work@group.calendar.google.com";
+  const EVENT = "gcal:event:family@group.calendar.google.com:dentist";
+  const EVENT_2 = "gcal:event:family@group.calendar.google.com:school";
+  const WORK_EVENT = "gcal:event:work@group.calendar.google.com:review";
+  const CALENDAR_OPERATIONS = ["search", "read", "create"] as const;
+  /** The queries that need an approval, by agent, calendar and kind of request. "cursor" has no rule of its own. */
+  const approvals = (rules: Rule[]) => {
+    const policy = new CalendarPolicy(store(rows(rules)), 0);
+    return ["codex", "claude-code", "cursor"].flatMap((agent) => [FAMILY, WORK].flatMap((uri) => CALENDAR_OPERATIONS
+      .filter((operation) => policy.requiresApproval({ agent, operation, calendar: uri.slice("gcal:calendar:".length), purposeFit: 1 })).map((operation) => `${agent} ${uri} ${operation}`)));
+  };
+  const loses = (before: Rule[], after: Rule[]) => { const left = approvals(after); return approvals(before).some((x) => !left.includes(x)); };
+  const text = (ops: string, rule = "Google calendar rule", who = "Codex") => `This can let 1 Allow rule take effect for ${who} without your approval: 1 ${rule}. Without a question: ${ops}.`;
+
+  it("Ask becomes Deny on one event", () => {
+    for (const agent of ["codex", "*"]) {
+      const allow: Rule = ["codex", FAMILY, "allow"];
+      expect(loses([[agent, EVENT, "ask"], allow], [[agent, EVENT, "deny"], allow])).toBe(true);
+      expect(edit([[agent, EVENT, "ask"], allow], { decision: "deny" })).toBe(`Change this rule? ${text("searching and reading")}`);
+    }
+    expect(edit([["codex", EVENT, "ask"], ["*", "gcal:*", "allow", "read"]], { decision: "deny" })).toBe(`Change this rule? ${text("reading", "operation rule for all of Google Calendar")}`);
+    expect(edit([["codex", EVENT, "ask"], ["codex", FAMILY, "allow", "create"]], { decision: "deny" })).toBe(`Change this rule? ${text("adding")}`);
+    expect(edit([["*", EVENT, "ask"], ["*", FAMILY, "allow"]], { decision: "deny" })).toBe(`Change this rule? ${text("searching and reading", "Google calendar rule", "any agent")}`);
+  });
+
+  it("a Deny for one kind of request replaces the Ask rule of another agent", () => {
+    for (const agent of ["codex", "*"]) for (const operation of ["search", "read"] as const) {
+      const rest: Rule[] = [[agent, EVENT, "ask"], ["codex", FAMILY, "allow"]];
+      const rules: Rule[] = [["claude-code", EVENT, "deny", operation], ...rest];
+      expect(loses(rules, [[agent, EVENT, "deny", operation], ...rest])).toBe(true);
+      expect(edit(rules, { agent })).toBe(`Change this rule? ${text(operation === "read" ? "reading" : "searching")}`);
+    }
+  });
+
+  it("asks nothing when each query keeps its approval", () => {
+    const allow: Rule = ["codex", FAMILY, "allow"];
+    for (const rules of [
+      [["codex", EVENT, "ask"]],
+      [["codex", EVENT, "ask"], ["codex", WORK, "allow"]],
+      [["codex", EVENT, "ask"], ["claude-code", FAMILY, "allow"]],
+      [["codex", EVENT, "ask"], allow, ["codex", EVENT_2, "ask"]],
+      [["codex", EVENT, "ask"], allow, ["*", EVENT, "ask"]],
+      [["codex", EVENT, "ask"], ["codex", "gcal:*", "allow"], ["codex", FAMILY, "ask"]],
+      [["codex", EVENT, "ask"], allow, ["*", "gcal:*", "deny"]],
+    ] as Rule[][]) {
+      expect(loses(rules, [["codex", EVENT, "deny"], ...rules.slice(1)]), JSON.stringify(rules)).toBe(false);
+      expect(edit(rules, { decision: "deny" }), JSON.stringify(rules)).toBe("");
+    }
+  });
+
+  it("never stays silent when CalendarPolicy drops an approval after an edit, a transfer, a removal or a new default", () => {
+    const pick = picker(79);
+    const targets = ["gcal:*", FAMILY, FAMILY, WORK, EVENT, EVENT, EVENT_2, WORK_EVENT];
+    const lost = { edit: 0, transfer: 0, removal: 0, fallback: 0 };
+    for (let round = 0; round < 12000; round++) {
+      const rules = unique([[pick(["codex", "claude-code", "*"]), pick(targets), pick(["ask", "ask", "allow", "deny"] as const), pick(["*", "*", "read", "create"] as const)],
+        ...Array.from({ length: 4 }, (): Rule => [pick(["codex", "codex", "claude-code", "*"]), pick(targets), pick(["allow", "allow", "ask", "deny"] as const), pick(["*", "*", "read", "create"] as const)])]);
+      const [first, ...rest] = rules as [Rule, ...Rule[]];
+      if (loses(rules, rest)) { lost.removal++; expect(warned(rules), JSON.stringify(rules)).toContain("without your approval"); }
+      // A change to Allow opens the target of the rule itself, and the form shows that.
+      const next: Rule = [pick(["codex", "claude-code", "*"]), first[1], pick(["deny", "deny", "ask"] as const), pick(["*", "read", "create"] as const)];
+      if (!rest.some((r) => keyOf(r) === keyOf(next)) && loses(rules, [next, ...rest])) {
+        lost[next[0] === first[0] ? "edit" : "transfer"]++;
+        expect(edit(rules, { agent: next[0], operation: next[3]!, decision: next[2] }), JSON.stringify([next, ...rules])).toContain("without your approval");
+      }
+      // A Deny default closes each calendar, so it never drops an approval of an open one.
+      const others = rules.filter((r) => keyOf(r) !== "codex gcal:* * owner");
+      if (loses([...others, ["codex", "gcal:*", "ask"]], [...others, ["codex", "gcal:*", "deny"]])) lost.fallback++;
+    }
+    expect(lost.fallback).toBe(0);
+    for (const n of [lost.edit, lost.transfer, lost.removal]) expect(n).toBeGreaterThan(50);
+  });
+});
+
+describe("a default without a rule is not a saved Ask (round 11, M2)", () => {
+  const cellOf = (rules: Rule[], service: string, agents = ["codex"]) => page(rows(rules), agents).split("<td>").find((part) => part.includes(`aria-label="${service} for `))!.split("</td>")[0]!;
+  const chosen = (cell: string) => /<option value="([a-z]*)" selected/.exec(cell)?.[1];
+
+  it.each<[string, string, string]>([["Gmail", ACCOUNT, "email:*"], ["WhatsApp", CHAT, "whatsapp:*"], ["Google Calendar", "gcal:calendar:a@b.example", "gcal:*"], ["Notion", "notion:page:0123456789abcdef0123456789abcdef", "notion:*"], ["Granola", FOLDER, "granola:*"]])("%s", (service, narrow, all) => {
+    for (const agents of [["codex"], []]) {
+      const agent = agents[0] ?? "*";
+      const none = cellOf([[agent, narrow, "allow"]], service, agents);
+      expect(none).toContain('<option value="" selected disabled>No default</option><option value="ask">Ask me</option>');
+      expect(none).toContain('class="decision ask"');
+      const saved = cellOf([[agent, narrow, "allow"], [agent, all, "ask"]], service, agents);
+      expect(chosen(saved)).toBe("ask");
+      expect(saved).not.toContain("No default");
+    }
+    // The default for any agent is a saved rule too.
+    expect(chosen(cellOf([["*", all, "ask"]], service))).toBe("ask");
+  });
+
+  it("the saved Ask restores the approval of a Gmail query", () => {
+    const account: Rule = ["codex", ACCOUNT, "allow"];
+    expect(queryPolicy.gmail!(rows([account]), "search")).toBe(false);
+    expect(queryPolicy.gmail!(rows([account, ["codex", "email:*", "ask"]]), "search")).toBe(true);
+  });
+
+  it("app.js shows Save when the owner chooses Ask, and keeps the first color without a choice", () => {
+    const field = { value: "", className: "decision ask", selectedOptions: [{ defaultSelected: true }] };
+    let change = () => undefined as void;
+    const toggle = vi.fn();
+    const form = { elements: { namedItem: () => field }, classList: { toggle }, addEventListener: (_: string, run: () => void) => { change = run; } };
+    const document = { addEventListener: () => undefined, getElementById: () => null, querySelectorAll: (query: string) => (query === ".default-cell" ? [form] : []), querySelector: () => null };
+    runInNewContext(readFileSync(new URL("../web/assets/app.js", import.meta.url), "utf8"), { document, window: { addEventListener: () => undefined }, location: { pathname: "/rules", search: "" }, URLSearchParams });
+    change();
+    expect(toggle).toHaveBeenLastCalledWith("changed", false);
+    expect(field.className).toBe("decision ask");
+    Object.assign(field, { value: "ask", selectedOptions: [{ defaultSelected: false }] });
+    change();
+    expect(toggle).toHaveBeenLastCalledWith("changed", true);
+  });
+});
+
+describe("two agents with the same name show their agent ID (round 11, M3)", () => {
+  const agents = ["work-bot", "work_bot", "codex"];
+
+  it("in the headers, the labels, the lists and the questions of the Rules page", () => {
+    const html = page(rows([["work-bot", "email:*", "deny"], ["work-bot", ACCOUNT, "allow"], ["work_bot", "email:*", "ask"], ["work_bot", ACCOUNT, "allow"]]), agents);
+    const headers = [.../<thead>(.*?)<\/thead>/s.exec(html)![1]!.matchAll(/<\/span>([^<]+)<\/span><\/th>/g)].map((m) => m[1]);
+    expect(headers).toEqual(["Work Bot (work-bot)", "Work Bot (work_bot)", "Codex"]);
+    for (const id of ["work-bot", "work_bot"]) {
+      expect(html).toContain(`aria-label="Gmail for Work Bot (${id})"`);
+      expect(html).toContain(`Let Work Bot (${id}) use all of Gmail without a question to you?`);
+      expect(html).toContain(`<option value="${id}">Work Bot (${id})</option>`);
+      expect(html).toContain(`Delete this rule? Always allow Work Bot (${id}) to read email in your work account.`);
+    }
+    expect(html).toContain("take effect for Work Bot (work-bot) without your approval");
+    expect(html).toContain("take effect for Work Bot (work_bot) without your approval");
+    expect(html).not.toMatch(/Work Bot(?! \(work[-_]bot\))/);
+    expect(html).not.toContain("(codex)");
+  });
+
+  it("on the edit page, and for an agent that only a rule names", () => {
+    const list = rows([["work-bot", ADDRESS, "ask"], ["work-bot", "email:*", "allow"]]);
+    const html = editRulePage(list[0]!, agents, CSRF, undefined, undefined, list).html;
+    expect(html).toContain("Now: Always ask before Work Bot (work-bot) reads");
+    expect(html).not.toMatch(/Work Bot(?! \(work[-_]bot\))/);
+    expect(page(list, ["work_bot"])).toContain('aria-label="Gmail for Work Bot (work_bot)"');
+  });
+
+  it("not for a name that one agent has, and not mixed up with any agent", () => {
+    expect(page([], ["work-bot"])).not.toContain("(work-bot)");
+    expect(page([], ["any-agent"])).toContain("Any Agent (any-agent)");
+  });
+});
+
+describe("another WhatsApp label Ask rule keeps the query approval (round 11, m1)", () => {
+  const all: Rule = ["codex", "whatsapp:*", "allow"];
+  it("asks nothing in WhatsApp", () => {
+    for (const target of [CHAT, LABEL]) for (const other of ["codex", "*"]) {
+      const rest: Rule[] = [[other, OTHER_LABEL, "ask"], all];
+      expect(dropped("whatsapp", [["codex", target, "ask"], ...rest], [["codex", target, "deny"], ...rest])).toBe(false);
+      expect(edit([["codex", target, "ask"], ...rest], { decision: "deny" })).toBe("");
+    }
+    expect(saveDefault([["*", "whatsapp:*", "ask"], all, ["codex", LABEL, "ask"]], "WhatsApp", "deny", [])).toEqual({ question: "", note: "" });
+  });
+
+  it("still asks when the other label rule is for another kind of request or another agent", () => {
+    expect(edit([["codex", CHAT, "ask"], ["codex", LABEL, "ask", "read"], all], { decision: "deny" })).toBe(`Change this rule? ${general("WhatsApp", "Without a question: searching and getting a digest.")}`);
+    expect(edit([["codex", CHAT, "ask"], ["claude-code", LABEL, "ask"], all], { decision: "deny" })).toBe(`Change this rule? ${general("WhatsApp")}`);
+  });
+
+  it("still asks in Gmail, where the label can have no email address", () => {
+    expect(edit([["codex", ADDRESS, "ask"], ["codex", LABEL, "ask"], ["codex", "email:*", "allow"]], { decision: "deny" })).toBe(`Change this rule? ${general("Gmail")}`);
   });
 });
 

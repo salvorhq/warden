@@ -16,6 +16,21 @@ export function agentName(id: string): string {
   return id.split(/[-_]+/).filter(Boolean).map((w) => w[0]!.toUpperCase() + w.slice(1)).join(" ") || id;
 }
 
+export type AgentNamer = (id: string) => string;
+/** The names for a list of agents. "work-bot" and "work_bot" are both "Work Bot", so each one gets its agent ID too: "Work Bot (work-bot)". */
+export function agentNames(ids: Iterable<string>): AgentNamer {
+  const used = new Map<string, number>();
+  // An agent can have the ID "any-agent", so "any agent" counts as a used name.
+  for (const id of new Set(["*", ...ids])) {
+    const name = agentName(id).toLowerCase();
+    used.set(name, (used.get(name) ?? 0) + 1);
+  }
+  return (id) => {
+    const name = agentName(id);
+    return id !== "*" && (used.get(name.toLowerCase()) ?? 0) > 1 ? `${name} (${id})` : name;
+  };
+}
+
 const DAY = 86_400_000;
 /** true when `zone` is an IANA time zone that this Node.js knows. */
 function knownTimeZone(zone: string): boolean {
@@ -220,8 +235,8 @@ export function targetPhrase(resource: string, names: ChatNames = NO_NAMES, exac
 export interface RuleLike { agent: string; resource: string; operation: string; decision: Decision }
 
 /** "Always allow any agent to read emails from x@y.example". No full stop, so it fits in a longer line. */
-export function ruleSentence(rule: RuleLike, names: ChatNames = NO_NAMES): string {
+export function ruleSentence(rule: RuleLike, names: ChatNames = NO_NAMES, nameOf: AgentNamer = agentName): string {
   const vault = !takesOperation(rule.resource);
   const exact = WRITE_OPS.has(rule.operation as NotionOp);
-  return `${DECISION_PHRASE[rule.decision]} ${agentName(rule.agent)} ${verbPhrase(rule.decision, vault ? "*" : rule.operation, vault, verbSourceOf(rule.resource))} ${targetPhrase(rule.resource, names, exact)}`;
+  return `${DECISION_PHRASE[rule.decision]} ${nameOf(rule.agent)} ${verbPhrase(rule.decision, vault ? "*" : rule.operation, vault, verbSourceOf(rule.resource))} ${targetPhrase(rule.resource, names, exact)}`;
 }

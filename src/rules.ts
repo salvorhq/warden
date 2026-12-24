@@ -39,6 +39,13 @@ export class RuleChangedError extends Error {
 export const ruleVersion = (r: RuleRow): string =>
   createHash("sha256").update(JSON.stringify([r.id, r.agent, r.resource, r.operation, r.decision, r.source, r.note])).digest("hex");
 
+/**
+ * What one rule does, as a number. The sum of these numbers stands for a set of rules in any order, and a rule can leave the
+ * sum again. So the version of a removal covers each rule that it affects, without a list of them for each question.
+ */
+export const ruleDigest = (r: RuleRow): bigint =>
+  BigInt(`0x${createHash("sha256").update(JSON.stringify([r.agent, r.resource, r.operation, r.decision, r.source])).digest("hex")}`);
+
 /** The version of a removal: the rule, and what its removal does next to the other rules. Another rule can change the effect alone. */
 export const removalVersion = (r: RuleRow, effect: string): string => `${ruleVersion(r)}.${createHash("sha256").update(effect).digest("hex")}`;
 /** The rule is still the one of this removal version. Then only the effect can be different. */

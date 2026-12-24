@@ -414,17 +414,22 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
   /** A refusal before a route answers: a page for a browser, and the plain text for every other caller. */
   function refuse(input: WebInput, res: Reply, status: number, message: string, headers: Record<string, string | string[]> = {}): void {
     if (!wantsHtml(input)) return text(res, status, message, headers);
-    const expired = message === FORM_EXPIRED;
-    const heading = expired ? "The form expired" : REFUSAL_TITLE[status] ?? "Request refused";
-    const isForm = input.method === "POST" && status !== 421;
-    const links: NoticeLink[] = [];
-    // On a wrong address, each link of this app goes to the same wrong address.
-    if (isForm) links.push({ href: originPage(input), label: "Open the page again", primary: true });
-    if (status !== 421) links.push({ ...DASHBOARD, primary: !isForm });
-    const words = expired ? "Nothing changed. Open the page again and repeat the action."
-      : status === 421 ? `${message} Open Warden at its usual address.`
-        : isForm ? `${message} Nothing changed.` : message;
-    page(res, status, { title: heading, ...(res.csrf ? { csrf: res.csrf } : {}), body: noticePage(heading, words, links) }, headers);
+    try {
+      const expired = message === FORM_EXPIRED;
+      const heading = expired ? "The form expired" : REFUSAL_TITLE[status] ?? "Request refused";
+      const isForm = input.method === "POST" && status !== 421;
+      const links: NoticeLink[] = [];
+      // On a wrong address, each link of this app goes to the same wrong address.
+      if (isForm) links.push({ href: originPage(input), label: "Open the page again", primary: true });
+      if (status !== 421) links.push({ ...DASHBOARD, primary: !isForm });
+      const words = expired ? "Nothing changed. Open the page again and repeat the action."
+        : status === 421 ? `${message} Open Warden at its usual address.`
+          : isForm ? `${message} Nothing changed.` : message;
+      page(res, status, { title: heading, ...(res.csrf ? { csrf: res.csrf } : {}), body: noticePage(heading, words, links) }, headers);
+    } catch {
+      // The page itself can fail. The plain text needs nothing, and it keeps the status and the headers.
+      text(res, status, message, headers);
+    }
   }
 
   /** The fixed 500. The page says nothing about the error. */
@@ -1229,8 +1234,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
       await route(input, res);
     } catch (error) {
       if (error instanceof HttpError) {
-        // The page itself can fail. The plain text needs nothing.
-        try { refuse(input, res, error.status, error.message); } catch { text(res, error.status, error.message); }
+        refuse(input, res, error.status, error.message);
         return res.response!;
       }
       // Only a fixed word and the error class reach the log, never the message: it can hold a token or a query.

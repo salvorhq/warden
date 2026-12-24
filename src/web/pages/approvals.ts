@@ -122,11 +122,12 @@ ${options.total ? html`<a class="view-all" href="/approvals">${options.total ===
 
 /** No request name in a question is longer than this. */
 const NAME_CHARS = 200;
-/** The name of one item in a question. Two items can have the same description. Then the address tells them apart. */
+/** The name of one item in a question. Two items can show the same name, also when only their cut parts differ. Then the address tells them apart. */
 function itemName(request: OwnerSummary, item: OwnerSummary["items"][number]): string {
   const name = item.description || item.resource;
-  const same = request.items.some((other) => other !== item && (other.description || other.resource) === name);
-  return `"${fullLine(name, NAME_CHARS)}"${same && name !== item.resource ? ` (${fullLine(item.resource, NAME_CHARS)})` : ""}`;
+  const shown = fullLine(name, NAME_CHARS);
+  const same = request.items.some((other) => other !== item && fullLine(other.description || other.resource, NAME_CHARS) === shown);
+  return `"${shown}"${same && name !== item.resource ? ` (${fullLine(item.resource, NAME_CHARS)})` : ""}`;
 }
 /** What a withdrawal of the whole request does. When only some items are approved, it denies only these, so the text names them. */
 function withdrawEffect(request: OwnerSummary): string {

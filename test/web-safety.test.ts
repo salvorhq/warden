@@ -293,6 +293,59 @@ describe("a destructive form without the confirmation", () => {
     expect((await t.post(next.action, next.fields)).location).toBe("/rules?ok=deleted");
   });
 
+  it("the version covers every rule that can take effect, not only the targets that the question names", async () => {
+    const t = open();
+    t.app.agents.add("codex");
+    const { id } = await t.admin.rules.create("gdrive:*", { ...rule, decision: "deny" });
+    const folder = (name: string) => t.admin.rules.create(`gdrive:folder:${name}`, { ...rule, decision: "allow" });
+    for (const name of ["folderA", "folderB", "folderC"]) await folder(name);
+    const fourth = await folder("folderD");
+    const form = confirmForm((await t.post(`/rules/${id}/delete`)).body);
+    expect(form.question).toContain("4 Allow rules");
+    // The count and the words stay the same. Only the fourth target is another one.
+    await t.admin.rules.remove(fourth.id);
+    const fifth = await folder("folderE");
+    const again = await t.post(form.action, form.fields);
+    expect(again.status).toBe(409);
+    expect(await t.admin.rules.get(id)).toBeDefined();
+    const fresh = confirmForm(again.body);
+    expect(fresh.question).toBe(form.question);
+    expect(fresh.fields.version).not.toBe(form.fields.version);
+    // With the first set of rules again, the version is the first one again.
+    await t.admin.rules.remove(fifth.id);
+    await folder("folderD");
+    expect(versionNow(t, id)).toBe(form.fields.version);
+  });
+
+  it("the version covers every agent and every Ask folder that the question does not name", async () => {
+    const t = open();
+    const swap = async (id: number, resource: string, decision: string, from: string, to: string) => {
+      const before = versionNow(t, id);
+      const old = t.app.rules.list().find((r) => r.resource === resource && r.agent === from)!;
+      await t.admin.rules.remove(old.id);
+      await t.admin.rules.create(resource, { ...rule, agent: to, decision });
+      return versionNow(t, id) !== before;
+    };
+    const all = async (resource: string, decision: string, count: number) => {
+      for (let n = 0; n < count; n++) await t.admin.rules.create(resource, { ...rule, agent: `agent-${n}`, decision });
+    };
+    // More agents than the text names, each with a rule for a digest of all of Granola.
+    const meeting = await t.admin.rules.create("granola:meeting:m1", { ...rule, agent: "*" });
+    await all("granola:*", "allow", 5);
+    expect(await swap(meeting.id, "granola:*", "allow", "agent-4", "agent-x")).toBe(true);
+    // More agents with a rule on all of Drive than the text looks at.
+    const folder = await t.admin.rules.create("gdrive:folder:shared", { ...rule, agent: "*" });
+    await all("gdrive:*", "ask", 12);
+    expect(await swap(folder.id, "gdrive:*", "ask", "agent-11", "agent-x")).toBe(true);
+    // The text says "a folder that has an Ask rule", without its name.
+    const deny = await t.admin.rules.create("gdrive:folder:closed", { ...rule, agent: "solo" });
+    const ask = await t.admin.rules.create("gdrive:folder:askA", { ...rule, agent: "solo", decision: "ask" });
+    const before = versionNow(t, deny.id);
+    await t.admin.rules.remove(ask.id);
+    await t.admin.rules.create("gdrive:folder:askB", { ...rule, agent: "solo", decision: "ask" });
+    expect(versionNow(t, deny.id)).not.toBe(before);
+  });
+
   it("a new name of a target or an agent is no change of the effect", async () => {
     const t = open();
     t.app.agents.add("codex");
@@ -305,6 +358,21 @@ describe("a destructive form without the confirmation", () => {
     expect(renamed.question).toContain("Desk robot");
     expect(renamed.fields.version).toBe(form.fields.version);
     expect((await t.post(form.action, form.fields)).location).toBe("/rules?ok=deleted");
+  });
+
+  it("a full Drive rule: the Custom rules form, the Drive access form and the confirmation page ask the same question", async () => {
+    const t = open();
+    for (const agent of ["codex", "work-bot"]) t.app.agents.add(agent);
+    const ids: number[] = [];
+    for (const [agent, decision, note] of [["codex", "allow", "Trial"], ["work-bot", "ask", ""], ["*", "allow", ""]] as const) {
+      ids.push((await t.admin.rules.create("gdrive:*", { agent, decision, operation: "*", note })).id);
+    }
+    const page = (await t.get("/rules")).body;
+    for (const id of ids) {
+      const modals = [...page.matchAll(new RegExp(`action="/rules/${id}/delete"[^>]*data-confirm="([^"]*)"`, "g"))].map((m) => text(m[1]!));
+      const { question } = confirmForm((await t.post(`/rules/${id}/delete`)).body);
+      expect(modals).toEqual([question, question]);
+    }
   });
 
   it("a rule that another change removed first gives 404, not a success", async () => {
@@ -530,6 +598,18 @@ describe("Withdraw approval", () => {
     const question = async (resource: string) => confirmForm((await t.post(`/approvals/${id}/withdraw`, { resource })).body).question;
     for (const uri of uris.slice(0, 2)) expect(await question(uri)).toContain(`Withdraw the approval for "Address" (${uri}) in the request`);
     expect(await question(uris[2]!)).toContain('Withdraw the approval for "Shoe size" in the request');
+  });
+
+  it("tells apart two items whose descriptions differ only after the part that the question shows", async () => {
+    const t = open();
+    t.app.agents.add("codex");
+    const uris = t.app.vault.all().filter((item) => item.hasValue).slice(0, 2).map((item) => item.uri);
+    const { id } = t.app.pending.create({ agent: "codex", approvalMode: "owner", question: "Which gift?", purpose: "Buy a gift", taskId: null,
+      items: ["one", "two"].map((end, n) => ({ uri: uris[n]!, description: `${"a".repeat(200)} ${end}`, reason: "ask" })) }, 24);
+    await t.admin.approvals.decide(id, "allow_once");
+    const asked = await Promise.all(uris.map(async (resource) => confirmForm((await t.post(`/approvals/${id}/withdraw`, { resource })).body).question));
+    expect(asked[0]).not.toBe(asked[1]);
+    for (const [n, uri] of uris.entries()) expect(asked[n]).toContain(`(${uri}) in the request`);
   });
 
   it("asks nothing when the request has no approval to withdraw", async () => {
@@ -761,6 +841,18 @@ describe("error pages for a browser", () => {
       const r = await t.send("POST", "/rules", headers, "csrf=wrong");
       expect([r.status, r.type, r.body]).toEqual([status, "text/plain; charset=utf-8", plain]);
     }
+  });
+
+  it.each([
+    [400, "Bad request.", "GET", "//evil.example/rules", {}, null],
+    [405, "Method not allowed.", "PUT", "/rules", {}, "GET, HEAD, POST"],
+    [421, "Host not allowed.", "GET", "/rules", { host: "evil.example" }, null],
+  ] as const)("a %i refusal whose page fails keeps its status and its headers", async (status, plain, method, path, headers, allow) => {
+    const broken = new DiskAssetManifest();
+    vi.spyOn(broken, "url").mockImplementation(() => { throw new Error("asset-secret"); });
+    const t = open(makeApp(), { assets: broken });
+    const r = await t.send(method, path, { ...BROWSER, ...headers });
+    expect([r.status, r.type, r.body, r.headers.get("allow")]).toEqual([status, "text/plain; charset=utf-8", plain, allow]);
   });
 
   it("a caller that refuses HTML with q=0 gets the plain text", async () => {

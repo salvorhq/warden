@@ -8,7 +8,7 @@ import { ALL_GRANOLA } from "../../granola/types.js";
 import { ALL_EMAIL, domainOf, domainUri, EMAIL_ADDR_URI, EMAIL_DOMAIN_URI } from "../../messages/email/uri.js";
 import { ALL_CHATS, type CalendarOperationName, type DriveOperationName, type RuleOperation } from "../../messages/types.js";
 import { ALL_NOTION, WRITE_OPS, type NotionOp } from "../../notion/types.js";
-import { removalVersion, type RuleRow, type RuleStore } from "../../rules.js";
+import { removalVersion, ruleDigest, type RuleRow, type RuleStore } from "../../rules.js";
 import type { Sensitivity } from "../../types.js";
 import { glyph, html, raw, type Raw } from "../html-core.js";
 import { CONNECTOR_IDS, CONNECTOR_NAME, SERVICE_NAME, type ConnectorId, type ServiceId } from "../services.js";
@@ -66,10 +66,10 @@ const removalQuestion = (r: RuleRow, nameOf: AgentNamer, names?: ChatNames, afte
   `Delete this rule? ${ruleSentence(r, names, nameOf)}.${targetId(r, names)}${noteText(r)}${after ? ` ${after}` : ""}`;
 /** The rule and the effect that the question shows. When one of them changes before the answer, the server asks again. */
 const versionField = (r: RuleRow, index: RuleIndex) => html`<input type="hidden" name="version" value="${index.versionOf(r)}">`;
-function deleteForm(r: RuleRow, csrf: string, index: RuleIndex, names?: ChatNames, after = ""): Raw {
+function deleteForm(r: RuleRow, csrf: string, index: RuleIndex, names: ChatNames | undefined, after: Removal): Raw {
   const { nameOf } = index;
   const sentence = ruleSentence(r, names, nameOf);
-  return html`<form method="post" action="/rules/${r.id}/delete" class="inline" data-confirm-style="danger" data-confirm="${removalQuestion(r, nameOf, names, after)}">${csrfField(csrf)}${versionField(r, index)}${trash(`Delete rule: ${sentence}`)}</form>`;
+  return html`<form method="post" action="/rules/${r.id}/delete" class="inline" data-confirm-style="danger" data-confirm="${removalAsk(r, after, nameOf, names).question}">${csrfField(csrf)}${versionField(r, index)}${trash(`Delete rule: ${sentence}`)}</form>`;
 }
 
 /** A rule on all of Drive that the owner turned on, for any kind of request. Its removal turns the access off. */
@@ -79,6 +79,10 @@ const fullDriveRemoval = (r: RuleRow, after: Removal, nameOf: AgentNamer) => ({
   question: `${after.off ? `Turn off full Drive access for ${r.agent === "*" ? "Any agent" : nameOf(r.agent)}?` : `Remove this rule? ${ruleSentence(r, undefined, nameOf)}.`}${noteText(r)}${after.text ? ` ${after.text}` : ""}`,
   label: after.off ? "Turn off" : "Remove rule",
 });
+
+/** The question and the button of each removal: on the Custom rules form, on the Drive access form and on the confirmation page. */
+const removalAsk = (r: RuleRow, after: Removal, nameOf: AgentNamer, names?: ChatNames): { question: string; label: string } =>
+  fullDriveSwitch(r) ? fullDriveRemoval(r, after, nameOf) : { question: removalQuestion(r, nameOf, names, after.text), label: "Delete rule" };
 
 /** The question before full Drive access, for the modal and for the confirmation page. */
 export const fullDriveQuestion = (agent: string, nameOf: AgentNamer): string => `Give ${agent === "*" ? "any agent" : nameOf(agent)} access to all of your Google Drive?`;
@@ -90,19 +94,20 @@ export function ruleRemoval(rule: RuleRow, rules: RuleRow[], names?: ChatNames, 
   const index = new RuleIndex(rules.map((r) => r.id === rule.id ? rule : r), names, [...known, rule.agent], vaultDefault);
   const after = afterRemoval(index, rule, names);
   const now = `${ruleSentence(rule, names, index.nameOf)}.${noteText(rule)}`;
-  return { now, version: index.versionOf(rule), ...(fullDriveSwitch(rule) ? fullDriveRemoval(rule, after, index.nameOf) : { question: removalQuestion(rule, index.nameOf, names, after.text), label: "Delete rule" }) };
+  return { now, version: index.versionOf(rule), ...removalAsk(rule, after, index.nameOf, names) };
 }
 
 /**
  * The versions of the removals of these rules (removalVersion), for the forms and for the commit. The effect is the text of
  * afterRemoval with the ID of each agent and the address of each target: a new name or a failed name lookup is no change.
+ * The text names only a few rules, so `affected` is in it too: every rule that the removal affects.
  */
 export function removalVersions(rules: RuleRow[], vaultDefault?: VaultDefaultOf): (rule: RuleRow) => string {
   const names: ChatNames = new Map(rules.map((r) => [r.resource, { name: r.resource, kind: "folder" }]));
   const index = new RuleIndex(rules, names, [], vaultDefault, (agent) => agent);
   return (rule) => {
-    const { off, text } = afterRemoval(index, rule, names);
-    return removalVersion(rule, JSON.stringify([off, text]));
+    const { off, text, affected } = afterRemoval(index, rule, names);
+    return removalVersion(rule, JSON.stringify([off, text, affected]));
   };
 }
 
@@ -122,7 +127,9 @@ type DriveSummary = Decision | "mixed" | null;
 /** One file, or the folders above a place, the nearest first. No level: all of Drive. */
 type DrivePlace = Pick<DriveTarget, "file" | "levels">;
 
-interface Removal { off: boolean; text: string }
+/** `affected`: every rule and agent behind `text`, for the version. The text names only the first ones. */
+interface Removal { off: boolean; text: string; affected: string[] }
+const NO_EFFECT: Removal = { off: false, text: "", affected: [] };
 
 type Op = Exclude<RuleOperation, "*">;
 const OP_WORD: Record<Op, string> = { search: "searching", read: "reading", digest: "getting a digest", transcript: "reading transcripts", private_notes: "reading private notes",
@@ -175,10 +182,10 @@ function passes(r: RuleRow, id: ConnectorId): readonly Op[] {
   return write && (r.resource === ALL_OF[id] || FILE_URI.test(r.resource)) ? [] : [r.operation];
 }
 
-/** Rules of one kind that open the same kinds of request. */
-interface Tally { noun: string; source: RuleRow["source"]; ops: readonly Op[]; count: number; agents: Map<string, number>; named: string[] }
-/** `nameOf`: the names of the agents on this page. */
-interface AllowRules { count: number; nouns: Map<string, number>; ops: Op[]; agents: string[]; named: string[]; nameOf: AgentNamer }
+/** Rules of one kind that open the same kinds of request. `digests`: the sum of ruleDigest for each agent. `digest`: the sum of all of them. */
+interface Tally { noun: string; source: RuleRow["source"]; ops: readonly Op[]; count: number; agents: Map<string, number>; named: string[]; digest: bigint; digests: Map<string, bigint> }
+/** `nameOf`: the names of the agents on this page. `agents` and `named` can stop early. `affected` covers every rule in the count. */
+interface AllowRules { affected: string[]; count: number; nouns: Map<string, number>; ops: Op[]; agents: string[]; named: string[]; nameOf: AgentNamer }
 /**
  * `drop`: a rule that goes away or changes. `removed`: nothing replaces it, so an Allow rule that it does not hide, or that
  * needs its access, is not in the answer. `beside`: a rule that stays and decides before the rules for any agent on its
@@ -228,11 +235,16 @@ class RuleIndex {
   /** The agents with an Ask rule on a Drive folder, and how many each has. */
   private readonly askFolders = new Map<string, number>();
   private askFolderCount = 0;
+  /** The sum of ruleDigest of these Ask rules, by agent. The agent "" has the rules of every agent. */
+  private readonly askFolderDigests = new Map<string, bigint>();
+  private readonly digests = new Map<RuleRow, bigint>();
+  /** allDriveDigest, computed one time. */
+  private allDrive: string | undefined;
   /** How many rules give access to Drive, by agent. The agent "" has the rules of every agent. */
   private readonly grants = new Map<string, number>();
   /** The kinds of request that the Deny rules name, by target type and agent. */
   private readonly denials = new Map<string, Set<RuleOperation>>();
-  private readonly reachable = new Map<Tally, Pick<Tally, "count" | "agents">>();
+  private readonly reachable = new Map<Tally, Pick<Tally, "count" | "agents" | "digest">>();
   /** A Drive file has a rule for any agent that is not a Deny. */
   sharedFileRule = false;
   /** The effect of each removal (afterRemoval). Both rule lists of the page show it. */
@@ -286,6 +298,7 @@ class RuleIndex {
       } else if (r.decision === "ask" && FOLDER_URI.test(r.resource)) {
         this.askFolders.set(r.agent, (this.askFolders.get(r.agent) ?? 0) + 1);
         this.askFolderCount++;
+        for (const who of [r.agent, ""]) this.askFolderDigests.set(who, (this.askFolderDigests.get(who) ?? 0n) + this.digestOf(r));
       } else if (r.decision === "deny") {
         const key = `${kindOf(r.resource)} ${r.agent}`;
         this.denials.set(key, (this.denials.get(key) ?? new Set<RuleOperation>()).add(r.operation));
@@ -303,6 +316,12 @@ class RuleIndex {
   /** The version of the removal of one rule (removalVersions). One index serves every form of the page. */
   versionOf(r: RuleRow): string {
     return (this.versions ??= removalVersions(this.all, this.defaultOf))(r);
+  }
+
+  private digestOf(r: RuleRow): bigint {
+    let found = this.digests.get(r);
+    if (found === undefined) this.digests.set(r, found = ruleDigest(r));
+    return found;
   }
 
   private countAsk(r: RuleRow, id: ConnectorId): void {
@@ -342,8 +361,10 @@ class RuleIndex {
     const noun = nounOf(r, id);
     const key = `${noun} ${r.source} ${ops.join(",")}`;
     let t = tallies.get(key);
-    if (!t) tallies.set(key, t = { noun, source: r.source, ops, count: 0, agents: new Map(), named: [] });
+    if (!t) tallies.set(key, t = { noun, source: r.source, ops, count: 0, agents: new Map(), named: [], digest: 0n, digests: new Map() });
     t.count++;
+    t.digest += this.digestOf(r);
+    t.digests.set(r.agent, (t.digests.get(r.agent) ?? 0n) + this.digestOf(r));
     t.agents.set(r.agent, (t.agents.get(r.agent) ?? 0) + 1);
     if (t.named.length <= NAMED && this.names?.has(r.resource) && !t.named.includes(r.resource)) t.named.push(r.resource);
   }
@@ -377,12 +398,12 @@ class RuleIndex {
    * The agents whose Drive file rules can still apply without `drop`, a rule for any agent: a file rule needs access from a
    * folder rule or from a rule on all of Drive. Without a rule for any agent the answer does not depend on `drop`, so it is computed once.
    */
-  private reached(t: Tally, drop: RuleRow): Pick<Tally, "count" | "agents"> {
+  private reached(t: Tally, drop: RuleRow): Pick<Tally, "count" | "agents" | "digest"> {
     if (this.keepsAccess("*", drop)) return t;
     let found = this.reachable.get(t);
     if (!found) {
       const agents = new Map([...t.agents].filter(([who]) => this.keepsAccess(who === "*" ? "" : who, drop)));
-      this.reachable.set(t, found = { count: [...agents.values()].reduce((sum, n) => sum + n, 0), agents });
+      this.reachable.set(t, found = { count: [...agents.values()].reduce((sum, n) => sum + n, 0), agents, digest: [...agents.keys()].reduce((sum, who) => sum + (t.digests.get(who) ?? 0n), 0n) });
     }
     return found;
   }
@@ -426,15 +447,19 @@ class RuleIndex {
       ? this.freed(drop, id, r.agent).filter((op) => r.operation === op || !this.rowsOf(r.agent, r.resource).some((x) => x.source === "owner" && x.operation === op)) : []);
     const local = on ? this.rowsFor(agent, on.resource).filter((r) => r.decision === "allow") : [];
     const gone = new Map<string, Map<string, number>>();
+    const goneDigests = new Map<string, Map<string, bigint>>();
     for (const r of local) {
       const key = `${nounOf(r, id)} ${r.source} ${this.open(r, id, anyone).join(",")}`;
       const by = gone.get(key) ?? new Map<string, number>();
       gone.set(key, by.set(r.agent, (by.get(r.agent) ?? 0) + 1));
+      const digests = goneDigests.get(key) ?? new Map<string, bigint>();
+      goneDigests.set(key, digests.set(r.agent, (digests.get(r.agent) ?? 0n) + this.digestOf(r)));
     }
-    const found: AllowRules = { count: 0, nouns: new Map(), ops: [], agents: [], named: [], nameOf: this.nameOf };
-    const add = (t: Pick<Tally, "noun" | "source" | "ops">, count: number, agents: Iterable<string>, named: string[]) => {
+    const found: AllowRules = { affected: [], count: 0, nouns: new Map(), ops: [], agents: [], named: [], nameOf: this.nameOf };
+    const add = (t: Pick<Tally, "noun" | "source" | "ops">, count: number, digest: bigint, agents: Iterable<string>, named: string[]) => {
       const ops = through(t.ops, walls).filter((op) => !wanted || wanted.includes(op));
       if (!ops.length || count <= 0 || (noun && !noun(t.noun, t.source)) || (noFiles && isFileRule(t.noun))) return;
+      found.affected.push(`${t.noun} ${t.source} ${ops.join(",")} ${digest}`);
       found.count += count;
       found.nouns.set(t.noun, (found.nouns.get(t.noun) ?? 0) + count);
       found.ops = OP_ORDER.filter((op) => found.ops.includes(op) || ops.includes(op));
@@ -446,7 +471,7 @@ class RuleIndex {
     };
     for (const r of local) {
       const open = this.open(r, id, anyone, drop);
-      add({ noun: nounOf(r, id), source: r.source, ops: counts(r) ? open : through(asked(r), [new Set(OP_ORDER.filter((op) => !open.includes(op)))]) }, 1, [r.agent], this.names?.has(r.resource) ? [r.resource] : []);
+      add({ noun: nounOf(r, id), source: r.source, ops: counts(r) ? open : through(asked(r), [new Set(OP_ORDER.filter((op) => !open.includes(op)))]) }, 1, this.digestOf(r), [r.agent], this.names?.has(r.resource) ? [r.resource] : []);
     }
     // For a rule on one email address, only the rules on its own domain count.
     const domain = domainOfRule(drop);
@@ -460,19 +485,20 @@ class RuleIndex {
     for (const [key, t] of tallies) {
       if (t.noun === leaf) continue;
       if (needsAccess && anyone && isFileRule(t.noun)) {
-        const { count, agents } = this.reached(t, needsAccess);
-        add(t, count, agents.has("*") ? ["*"] : agents.keys(), t.named);
+        const { count, agents, digest } = this.reached(t, needsAccess);
+        add(t, count, digest, agents.has("*") ? ["*"] : agents.keys(), t.named);
         continue;
       }
       const less = gone.get(key);
       const left = (who: string) => (t.agents.get(who) ?? 0) - (less?.get(who) ?? 0);
       const minus = [...(less ?? [])].reduce((sum, [who, n]) => sum + (t.agents.has(who) ? n : 0), 0);
+      const minusDigest = [...(goneDigests.get(key) ?? [])].reduce((sum, [who, n]) => sum + (t.agents.has(who) ? n : 0n), 0n);
       const agents = left("*") > 0 ? ["*"] : [];
       if (!agents.length) for (const who of t.agents.keys()) {
         if (agents.length > NAMED) break;
         if (left(who) > 0) agents.push(who);
       }
-      add(t, t.count - minus, agents, t.named.filter((uri) => uri !== drop?.resource));
+      add(t, t.count - minus, t.digest - minusDigest, agents, t.named.filter((uri) => uri !== drop?.resource));
     }
     return found.count ? found : null;
   }
@@ -511,7 +537,7 @@ class RuleIndex {
     };
     // An agent without a rule on the calendar gets the same result as "any agent".
     const agents = ask.agent !== "*" ? [ask.agent] : [...new Set(["*", ...targets.flatMap((resource) => (this.byResource.get(resource) ?? []).map((r) => r.agent))])];
-    const found: AllowRules = { count: 0, nouns: new Map(), ops: [], agents: [], named: [], nameOf: this.nameOf };
+    const found: AllowRules = { affected: [], count: 0, nouns: new Map(), ops: [], agents: [], named: [], nameOf: this.nameOf };
     const rules = new Set<RuleRow>();
     for (const agent of agents) {
       const [before, then] = [policyOf(agent, false), policyOf(agent, true)];
@@ -528,6 +554,7 @@ class RuleIndex {
     }
     for (const r of rules) {
       const noun = nounOf(r, "google-calendar");
+      found.affected.push(`${this.digestOf(r)}`);
       found.count++;
       found.nouns.set(noun, (found.nouns.get(noun) ?? 0) + 1);
       if (this.names?.has(r.resource) && !found.named.includes(r.resource)) found.named.push(r.resource);
@@ -615,7 +642,7 @@ class RuleIndex {
     if (!open.length) return null;
     const exact = (who: string) => find(who, ALL_GRANOLA, "owner", "digest") ?? find(who, ALL_GRANOLA, "grant", "digest") ?? find("*", ALL_GRANOLA, "owner", "digest");
     const rules = new Set(open.map((who) => exact(who)!));
-    return { count: rules.size, nouns: new Map([[nounOf([...rules][0]!, "granola"), rules.size]]), ops: ["digest"], agents: open, named: [], nameOf: this.nameOf };
+    return { affected: [...open, ...[...rules].map((rule) => `${this.digestOf(rule)}`)], count: rules.size, nouns: new Map([[nounOf([...rules][0]!, "granola"), rules.size]]), ops: ["digest"], agents: open, named: [], nameOf: this.nameOf };
   }
 
   /**
@@ -626,7 +653,7 @@ class RuleIndex {
   vaultAllow(r: RuleRow): AllowRules | null {
     if (r.agent === "*" || r.source !== "owner" || r.decision === "allow") return null;
     const next = this.find(r.agent, r.resource, "grant") ?? this.find("*", r.resource, "owner");
-    return next?.decision === "allow" ? { count: 1, nouns: new Map([["Vault item rule", 1]]), ops: [], agents: [r.agent], named: [], nameOf: this.nameOf } : null;
+    return next?.decision === "allow" ? { affected: [`${this.digestOf(next)}`], count: 1, nouns: new Map([["Vault item rule", 1]]), ops: [], agents: [r.agent], named: [], nameOf: this.nameOf } : null;
   }
 
   /**
@@ -644,6 +671,17 @@ class RuleIndex {
   asksInFolder(agent: string, r: RuleRow): boolean {
     const here = FOLDER_URI.test(r.resource) ? this.rowsFor(agent, r.resource).filter((x) => x.decision === "ask").length : 0;
     return (agent === "*" ? this.askFolderCount : (this.askFolders.get(agent) ?? 0) + (this.askFolders.get("*") ?? 0)) > here;
+  }
+
+  /** Every Ask rule on a Drive folder that asksInFolder counts, as the sum of ruleDigest. */
+  asksInFolderDigest(agent: string, r: RuleRow): string {
+    const sum = (who: string) => this.askFolderDigests.get(who) ?? 0n;
+    const here = FOLDER_URI.test(r.resource) ? this.rowsFor(agent, r.resource).filter((x) => x.decision === "ask") : [];
+    return `${here.reduce((left, x) => left - this.digestOf(x), agent === "*" ? sum("") : sum(agent) + sum("*"))}`;
+  }
+  /** Every rule on all of Drive, as the sum of ruleDigest. nearAgents stops after some agents, and the version must not. */
+  allDriveDigest(): string {
+    return this.allDrive ??= `${(this.byResource.get(ALL_DRIVE) ?? []).reduce((sum, r) => sum + this.digestOf(r), 0n)}`;
   }
 
   /** The decisions on one resource for one agent: its own rules, then the rules for any agent. */
@@ -705,14 +743,20 @@ function defaultAllows(rules: RuleIndex, r: RuleRow): string {
   return found ? `This can let the default for ${found.sensitivity} sensitivity details take effect for ${r.agent === "*" ? "any agent without its own rule" : rules.nameOf(r.agent)} without your approval: ${DECISION_LABEL[found.decision]}.` : "";
 }
 
-/** The warning about each Allow rule that can apply without the rule `r` (mayAllow), in every integration that reads `r`, or on its vault item. */
-function uncovered(rules: RuleIndex, r: RuleRow, agent: string, names?: ChatNames, query: Pick<AllowQuery, "removed" | "ops"> = {}): string {
+/** The warning about each Allow rule that can apply without the rule `r` (mayAllow), in every integration that reads `r`, or on its vault item. `affected` gets all of these rules. */
+function uncovered(rules: RuleIndex, r: RuleRow, agent: string, names?: ChatNames, query: Pick<AllowQuery, "removed" | "ops"> = {}, affected: string[] = []): string {
   // On another agent, the moved vault rule comes before every other rule on the item, so it hides them.
-  if (isVault(r)) return agent === r.agent ? mayAllow(rules.vaultAllow(r), "vault", agent, names) || defaultAllows(rules, r) : "";
+  if (isVault(r)) {
+    if (agent !== r.agent) return "";
+    const found = rules.vaultAllow(r);
+    affected.push(...found?.affected ?? []);
+    return mayAllow(found, "vault", agent, names) || defaultAllows(rules, r);
+  }
   return readersOf(r).map((id, n) => {
     // Each integration reads the label rules, but the text names them one time.
     const found = rules.allows(id, agent, { ...query, drop: r, noun: n ? (noun) => noun !== RULE_NOUN.label : undefined });
     const notes = id === "granola" && found?.ops.includes("read") && query.ops && !query.ops.includes("private_notes") ? rules.notes(agent, r.resource, r) : null;
+    affected.push(...found?.affected ?? [], ...notes?.affected ?? []);
     return [mayAllow(found, id, agent, names), mayAllow(notes, id, agent, names)];
   }).flat().filter(Boolean).join(" ");
 }
@@ -783,7 +827,7 @@ function afterRemoval(rules: RuleIndex, r: RuleRow, names?: ChatNames): Removal 
 }
 function removalOf(rules: RuleIndex, r: RuleRow, names?: ChatNames): Removal {
   const id = connectorOf(r.resource);
-  if (r.source !== "owner") return { off: false, text: "" };
+  if (r.source !== "owner") return NO_EFFECT;
   // Only a Drive rule for one kind of request that is not a Deny also closes the other kinds (DrivePolicy).
   // An Ask for any kind of request never applies to a change in Notion (NotionPolicy), so its removal opens no change.
   // It never applies to private notes in Granola either (GranolaPolicy), so they count only next to a read.
@@ -792,8 +836,11 @@ function removalOf(rules: RuleIndex, r: RuleRow, names?: ChatNames): Removal {
   // A digest needs its own check: a Deny on one folder or meeting for any kind of request blocks it.
   const inner = r.decision === "deny" && insideGranola(r);
   const wanted = inner ? (ops ?? OP_ORDER).filter((op) => op !== "digest") : ops;
-  const warning = [uncovered(rules, r, r.agent, names, { removed: true, ops: wanted }), inner ? mayAllow(rules.digestsAfter(r), "granola", r.agent, names) : ""].filter(Boolean).join(" ");
-  if (id !== "google-drive") return { off: false, text: r.decision !== "allow" ? warning : "" };
+  const affected: string[] = [];
+  const digests = inner ? rules.digestsAfter(r) : null;
+  const warning = [uncovered(rules, r, r.agent, names, { removed: true, ops: wanted }, affected), mayAllow(digests, "granola", r.agent, names)].filter(Boolean).join(" ");
+  affected.push(...digests?.affected ?? []);
+  if (id !== "google-drive") return r.decision !== "allow" ? { off: false, text: warning, affected: affected.sort() } : NO_EFFECT;
   const folder = FOLDER_URI.exec(r.resource)?.[1];
   const file = FILE_URI.exec(r.resource)?.[1];
   const place: DrivePlace = { levels: folder ? [[folder]] : [], ...(file ? { file } : {}) };
@@ -827,6 +874,7 @@ function removalOf(rules: RuleIndex, r: RuleRow, names?: ChatNames): Removal {
   const text: string[] = [];
   const more = new Map(near.agents.filter(gains).map((agent) => [agent, accessOf(agent)]));
   for (const [agent, a] of more) {
+    affected.push(`${agent} ${a.what}${a.detail}`);
     // An agent that gets the same as any agent needs no sentence of its own.
     const any = agent === "*" ? undefined : more.get("*");
     if (any?.what === a.what && any.detail === a.detail) continue;
@@ -837,11 +885,16 @@ function removalOf(rules: RuleIndex, r: RuleRow, names?: ChatNames): Removal {
     // The rule for any agent is gone. An agent with a rule of its own does not lose its access.
     else for (const agent of near.agents) if (agent !== "*" && !accessOf(agent).closed) text.push(`${nameOf(agent)} keeps its access from its own rule.`);
   }
-  if (near.more) text.push("Other agents with a rule for all of Google Drive can get more access too.");
-  if (warning) text.push(warning);
+  if (near.more) {
+    text.push("Other agents with a rule for all of Google Drive can get more access too.");
+    affected.push(rules.allDriveDigest());
+  }
   // An Ask rule of a folder gives access too. Only a Deny, or a rule for one kind of request, can hide it.
-  else if ((r.decision === "deny" || r.operation !== "*") && rules.asksInFolder(r.agent, r)) text.push(`This can give ${r.agent === "*" ? "an agent" : rules.nameOf(r.agent)} more access to a Google Drive folder that has an Ask rule.`);
-  return { off: own.closed, text: text.join(" ") };
+  const asksToo = (r.decision === "deny" || r.operation !== "*") && rules.asksInFolder(r.agent, r);
+  if (asksToo) affected.push(rules.asksInFolderDigest(r.agent, r));
+  if (warning) text.push(warning);
+  else if (asksToo) text.push(`This can give ${r.agent === "*" ? "an agent" : rules.nameOf(r.agent)} more access to a Google Drive folder that has an Ask rule.`);
+  return { off: own.closed, text: text.join(" "), affected: affected.sort() };
 }
 /** The effect of a removal, in the row. It shows without a script too. */
 const removalNote = (after: string): Raw | "" => (after ? html`<span class="muted">If you remove this rule: ${after}</span>` : "");
@@ -885,24 +938,24 @@ ${readOnly ? "" : html`<td><div class="actions">${action}</div></td>`}</tr>`;
   const folderItem = (r: RuleRow) => {
     const effect = driveEffect(drive, r, r.resource);
     const what = targetPhrase(r.resource, names);
-    const after = afterRemoval(drive, r, names).text;
+    const after = afterRemoval(drive, r, names);
     return ruleItemOf(r, withRemoval(sentence(r, effect, {
       allow: `${driveAgent(r)} can use ${what}, and the folders inside it`,
       ask: `${driveAgent(r)} can use ${what}, and the folders inside it, only when you approve the request`,
       deny: `${driveAgent(r)} can never use ${what}, or the folders inside it`,
-    }), after), effect.now, deleteForm(r, csrf, drive, names, after));
+    }), after.text), effect.now, deleteForm(r, csrf, drive, names, after));
   };
   const fullItem = (r: RuleRow) => {
     const effect = driveEffect(drive, r);
     const agent = driveAgent(r).toLowerCase();
     const after = afterRemoval(drive, r, names);
-    const removal = fullDriveRemoval(r, after, drive.nameOf);
+    const removal = removalAsk(r, after, drive.nameOf, names);
     const text = sentence(r, effect, {
       allow: `Full Drive access is on for ${agent}`,
       ask: `Full Drive access needs your approval each time for ${agent}`,
       deny: `All of Google Drive is blocked for ${agent}`,
     });
-    return ruleItemOf(r, withRemoval(text, after.text), effect.now, fullDriveSwitch(r) ? html`<form method="post" action="/rules/${r.id}/delete" class="inline" data-confirm-style="danger" data-confirm="${removal.question}">${csrfField(csrf)}${versionField(r, drive)}<button>${removal.label}</button></form>` : deleteForm(r, csrf, drive, names, after.text));
+    return ruleItemOf(r, withRemoval(text, after.text), effect.now, fullDriveSwitch(r) ? html`<form method="post" action="/rules/${r.id}/delete" class="inline" data-confirm-style="danger" data-confirm="${removal.question}">${csrfField(csrf)}${versionField(r, drive)}<button>${removal.label}</button></form>` : deleteForm(r, csrf, drive, names, after));
   };
   return html`<section class="panel drive-access" aria-labelledby="drive-title">
 <div class="panel-head"><div class="info-title"><h2 id="drive-title">Google Drive access</h2>
@@ -1035,10 +1088,10 @@ const ruleService = (resource: string): ServiceId => connectorOf(resource) ?? (k
 const operationLabel = (operation: string) => OPERATIONS.find(([op]) => op === operation)?.[1] ?? operation.replaceAll("_", " ");
 
 /** `after`: what the removal changes (afterRemoval). */
-function ruleItem(r: RuleRow, csrf: string, now: number, index: RuleIndex, names: ChatNames | undefined, after: string, readOnly = false): Raw {
+function ruleItem(r: RuleRow, csrf: string, now: number, index: RuleIndex, names: ChatNames | undefined, after: Removal, readOnly = false): Raw {
   return html`<li class="rule-row"><div class="rule-main"><div class="rule-flow">${flow(r.agent, ruleService(r.resource), index.nameOf)}${pill(r.decision, DECISION_LABEL[r.decision])}</div>
 <p class="rule-scope">${operationLabel(r.operation)} · ${targetPhrase(r.resource, names, WRITE_OPS.has(r.operation as NotionOp))}</p>
-<p>${r.note ? html`${r.note} · ` : ""}Added ${when(r.created_at, now)}</p>${after && !readOnly ? html`<p>${removalNote(after)}</p>` : ""}</div>
+<p>${r.note ? html`${r.note} · ` : ""}Added ${when(r.created_at, now)}</p>${after.text && !readOnly ? html`<p>${removalNote(after.text)}</p>` : ""}</div>
 ${readOnly ? "" : html`<div class="actions">${r.source === "owner" ? html`<a class="button quiet" href="/rules/${r.id}/edit">Edit</a>` : ""}${deleteForm(r, csrf, index, names, after)}</div>`}</li>`;
 }
 
@@ -1181,7 +1234,7 @@ export function rulesPage(rules: RuleRow[], agents: string[], csrf: string, now:
   const only = (list: readonly ConnectorId[]) => (connector ? list.filter((id) => id === connector) : list);
   // The effect of a removal depends on every rule, not only on the rules that show.
   const index = new RuleIndex(rules, names, [...known, ...agents, f.agent, drive.agent], vaultDefault);
-  const list = (rows: RuleRow[]) => html`<ul class="rule-list">${rows.map((r) => ruleItem(r, csrf, now, index, names, readOnly ? "" : afterRemoval(index, r, names).text, readOnly))}</ul>`;
+  const list = (rows: RuleRow[]) => html`<ul class="rule-list">${rows.map((r) => ruleItem(r, csrf, now, index, names, readOnly ? NO_EFFECT : afterRemoval(index, r, names), readOnly))}</ul>`;
   return html`<div class="heading between"><h1>Rules</h1></div>
 ${connector ? html`<p class="filter-note" role="status">${status("ask", "")}Only the rules for <strong>${CONNECTOR_NAME[connector]}</strong>. <a href="/rules">Show all rules</a></p>` : ""}
 ${defaultRules(rules, agents, csrf, only(ids), index, connected, names, readOnly, only(CONNECTOR_IDS.filter((id) => !ids.includes(id))), connector ? `/rules?connector=${connector}` : "/rules")}

@@ -43,8 +43,18 @@ ${withOperation ? html`<details class="more options"${rule.operation !== "*" ? r
     : html`<input type="hidden" name="operation" value="*">`}`;
 }
 
-/** `after`: what the removal changes (afterRemoval), for the question. */
-const removalQuestion = (r: RuleRow, nameOf: AgentNamer, names?: ChatNames, after = "") => `Delete this rule? ${ruleSentence(r, names, nameOf)}.${after ? ` ${after}` : ""}`;
+const noteText = (r: RuleRow) => r.note ? ` Note: ${r.note}.` : "";
+/** The ID of the target, when the sentence does not show it already, such as the ID of a Drive folder. Never the whole address. */
+function targetId(r: RuleRow, sentence: string): string {
+  const id = r.resource.replace(/^[a-z]+:(?:\/\/[a-z]+\/|[a-z]+:)?/, "").replace(/@s\.whatsapp\.net$|:\*$/, "");
+  // The sentence always names a private detail, in words.
+  return id === "*" || isVault(r) || sentence.includes(id) ? "" : ` Target ID: ${id}.`;
+}
+/** `after`: what the removal changes (afterRemoval), for the question. The target and the note tell apart two rules with the same sentence, such as two folders without a name. */
+const removalQuestion = (r: RuleRow, nameOf: AgentNamer, names?: ChatNames, after = "") => {
+  const sentence = ruleSentence(r, names, nameOf);
+  return `Delete this rule? ${sentence}.${targetId(r, sentence)}${noteText(r)}${after ? ` ${after}` : ""}`;
+};
 /** The rule that the question shows. When the rule changes before the answer, the server asks again. */
 const versionField = (r: RuleRow) => html`<input type="hidden" name="version" value="${ruleVersion(r)}">`;
 function deleteForm(r: RuleRow, csrf: string, nameOf: AgentNamer, names?: ChatNames, after = ""): Raw {
@@ -56,7 +66,7 @@ function deleteForm(r: RuleRow, csrf: string, nameOf: AgentNamer, names?: ChatNa
 const fullDriveSwitch = (r: RuleRow) => r.source === "owner" && r.resource === ALL_DRIVE && r.decision !== "deny" && r.operation === "*";
 /** The question and the button of that removal. */
 const fullDriveRemoval = (r: RuleRow, after: Removal, nameOf: AgentNamer) => ({
-  question: `${after.off ? `Turn off full Drive access for ${r.agent === "*" ? "Any agent" : nameOf(r.agent)}?` : "Remove this rule?"}${after.text ? ` ${after.text}` : ""}`,
+  question: `${after.off ? `Turn off full Drive access for ${r.agent === "*" ? "Any agent" : nameOf(r.agent)}?` : `Remove this rule? ${ruleSentence(r, undefined, nameOf)}.`}${noteText(r)}${after.text ? ` ${after.text}` : ""}`,
   label: after.off ? "Turn off" : "Remove rule",
 });
 
@@ -69,7 +79,7 @@ export function ruleRemoval(rule: RuleRow, rules: RuleRow[], names?: ChatNames, 
   // The index finds a rule by its object, so this object takes the place of its copy in the list.
   const index = new RuleIndex(rules.map((r) => r.id === rule.id ? rule : r), names, [...known, rule.agent], vaultDefault);
   const after = afterRemoval(index, rule, names);
-  const now = `${ruleSentence(rule, names, index.nameOf)}.${rule.note ? ` Note: ${rule.note}.` : ""}`;
+  const now = `${ruleSentence(rule, names, index.nameOf)}.${noteText(rule)}`;
   return { now, version: ruleVersion(rule), ...(fullDriveSwitch(rule) ? fullDriveRemoval(rule, after, index.nameOf) : { question: removalQuestion(rule, index.nameOf, names, after.text), label: "Delete rule" }) };
 }
 

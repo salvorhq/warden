@@ -129,6 +129,33 @@ describe("a destructive form without the confirmation", () => {
     expect(confirmForm((await t.post(`/rules/${id}/delete`)).body).question).toBe(modal);
   });
 
+  it("two Drive folder rules without a name have different questions, with the target and the note", async () => {
+    const t = open();
+    t.app.agents.add("codex");
+    const rules = [["gdrive:folder:abc123DEF", "Taxes"], ["gdrive:folder:xyz789GHI", "Photos"], ["gdrive:folder:noNote456", ""]] as const;
+    const page = async (path: string) => (await t.get(path)).body;
+    const asked: string[] = [];
+    for (const [resource, note] of rules) {
+      const { id } = await t.admin.rules.create(resource, { agent: "codex", decision: "allow", operation: "*", note });
+      const { question } = confirmForm((await t.post(`/rules/${id}/delete`)).body);
+      expect(question).toContain(`a Drive folder. Target ID: ${resource.split(":").at(-1)}.${note ? ` Note: ${note}.` : ""}`);
+      expect(question.includes("Note:")).toBe(note !== "");
+      expect(text(new RegExp(`action="/rules/${id}/delete"[^>]*data-confirm="([^"]*)"`).exec(await page("/rules"))![1]!)).toBe(question);
+      asked.push(question);
+    }
+    expect(new Set(asked).size).toBe(rules.length);
+    // A target that the sentence names already is not named again.
+    for (const [resource, words] of [["email://domain/bank.example", "emails from anyone at bank.example."], ["email:work2:*", "email in your work2 account."], ["vault://person/home_address", "“person home address”."]] as const) {
+      const { id } = await t.admin.rules.create(resource, { agent: "codex", decision: "deny", operation: "*", note: "" });
+      const { question } = confirmForm((await t.post(`/rules/${id}/delete`)).body);
+      expect(question).toContain(words);
+      expect(question).not.toContain("Target ID");
+    }
+    // The full Drive switch has its own question. It names the note too.
+    const { id } = await t.admin.rules.create("gdrive:*", { agent: "codex", decision: "allow", operation: "*", note: "Trial" });
+    expect(confirmForm((await t.post(`/rules/${id}/delete`)).body).question).toContain("Turn off full Drive access for Codex? Note: Trial.");
+  });
+
   it("a new token: the old token works until the confirmation, and the client choice stays", async () => {
     const t = open();
     const { token } = t.app.agents.add("work-laptop");
@@ -331,6 +358,54 @@ describe("Withdraw approval", () => {
     expect(question).not.toContain("other items");
   });
 
+  it("a request with only some approved items: both confirmations name the items that the withdrawal denies", async () => {
+    const t = open();
+    t.app.agents.add("codex");
+    // An approval needs an item that the vault has. The descriptions are free words.
+    const uris = t.app.vault.all().filter((item) => item.hasValue).slice(0, 8).map((item) => item.uri);
+    expect(uris).toHaveLength(8);
+    const make = (names: string[]) => t.app.pending.create({ agent: "codex", approvalMode: "owner", question: "Which gift?", purpose: "Buy a gift", taskId: null,
+      items: names.map((description, n) => ({ uri: uris[n]!, description, reason: "ask" })) }, 24).id;
+    const states = async (id: string) => (await t.admin.approvals.show(id)).items.map((item) => item.state);
+    /** The modal attribute and the confirmation page have the same question. The list has only a request without a pending item. */
+    const question = async (id: string, paths = [`/approvals/${id}`]) => {
+      const asked = [confirmForm((await t.post(`/approvals/${id}/withdraw`)).body).question];
+      for (const path of paths) asked.push(text(new RegExp(`action="/approvals/${id}/withdraw"[^>]*data-confirm="([^"]*)"`).exec((await t.get(path)).body)![1]!));
+      expect(new Set(asked).size).toBe(1);
+      return asked[0]!;
+    };
+    const allow = (id: string, n: number) => t.admin.approvals.decide(id, "allow_once", { resource: uris[n]! });
+    const START = 'Withdraw the approval for "Which gift?" from Codex? ';
+    const END = " It works only before the delivery starts.";
+
+    const one = make(["Date of birth", "Favorite wines"]);
+    await allow(one, 0);
+    expect(await question(one)).toBe(`${START}This denies only the approved item "Date of birth". 1 pending item stays pending.${END}`);
+    const form = confirmForm((await t.post(`/approvals/${one}/withdraw`)).body);
+    expect((await t.post(form.action, form.fields)).status).toBe(303);
+    expect(await states(one)).toEqual(["denied", "pending"]);
+
+    const two = make(["Date of birth", "Favorite wines", "Home address", "Shoe size"]);
+    await allow(two, 0);
+    await allow(two, 2);
+    expect(await question(two)).toBe(`${START}This denies only the approved items "Date of birth" and "Home address". 2 pending items stay pending.${END}`);
+
+    // No item waits: the other one is denied already.
+    const answered = make(["Date of birth", "Favorite wines"]);
+    await allow(answered, 0);
+    await t.admin.approvals.decide(answered, "deny", { resource: uris[1]! });
+    expect(await question(answered, ["/approvals", `/approvals/${answered}`])).toBe(`${START}This denies only the approved item "Date of birth". The other items in the request do not change.${END}`);
+
+    // The same description two times: the address says which one.
+    const same = make(["Address", "Address"]);
+    await allow(same, 1);
+    expect(await question(same)).toContain(`the approved item "Address" (${uris[1]}). 1 pending item stays pending.`);
+
+    const many = make(Array.from({ length: 8 }, (_, n) => `Item ${n}`));
+    for (let n = 0; n < 7; n++) await allow(many, n);
+    expect(await question(many)).toContain('"Item 3", "Item 4" and 2 more items. 1 pending item stays pending.');
+  });
+
   it("asks nothing when the request has no approval to withdraw", async () => {
     const world = await openWorld("vault");
     const { request_id: id } = (await world.read(contextFor(world, new FakeApprover("none"), "owner")) as { pending: { request_id: string } }).pending;
@@ -426,6 +501,38 @@ describe("hosted rules and Drive access", () => {
     expect(rows.at(-1)).toMatch(/class="unavailable" aria-disabled="true"[\s\S]*WhatsApp[\s\S]*Self-hosted macOS only/);
     expect(rows.at(-1)).not.toMatch(/<a |<button|<select/);
     expect((await (await filled({})).get("/rules")).body).not.toContain("Self-hosted macOS only");
+  });
+
+  const refusals = () => [new HostedAdminRefusedError("secret-detail"), Object.assign(new Error("secret-detail"), { name: "HostedAdminRefusedError" })];
+  it.each([
+    ["one answer", "decide", "/approvals/req_a", { decision: "allow_once", sort: "oldest" }, "change", "/approvals?sort=oldest"],
+    ["a bulk answer", "decide", "/approvals/bulk", { decision: "deny", request: "req_a" }, "change", "/approvals"],
+    ["a withdrawal", "withdraw", "/approvals/req_a/withdraw", { confirmed: "1" }, "change", "/approvals"],
+    ["the check of the log", "verify", "/settings/verify-audit", {}, "check", "/settings"],
+  ] as Array<[string, "decide" | "withdraw" | "verify", string, Record<string, string>, string, string]>)("a refusal of the AdminApi is a 403 page in the shell, for %s", async (_, command, path, fields, what, back) => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    for (const error of refusals()) {
+      const t = await filled();
+      const refuse = command === "verify" ? vi.spyOn(t.admin.audit, "verify") : vi.spyOn(t.admin.approvals, command);
+      refuse.mockRejectedValue(error);
+      const r = await t.post(path, fields);
+      expect(refuse).toHaveBeenCalledTimes(1);
+      expect([r.status, r.type, shell(r.body), r.body.includes("secret-detail")]).toEqual([403, "text/html; charset=utf-8", true, false]);
+      expect(r.body).toContain(`This Warden does not allow this ${what} here. Nothing changed.`);
+      expect(r.body).toContain(`href="${back}">Back to `);
+      // A session that ended meanwhile gets no refusal page.
+      refuse.mockImplementation(async () => { t.owner.on = false; throw error; });
+      expect((await t.post(path, fields)).status).toBe(401);
+    }
+    expect(log).not.toHaveBeenCalled();
+  });
+
+  it("a bulk answer that the AdminApi refused in part does not say that nothing changed", async () => {
+    const t = await filled();
+    const decide = vi.spyOn(t.admin.approvals, "decide").mockResolvedValueOnce({ changed: 1, denied: 1 } as never).mockRejectedValueOnce(refusals()[0]);
+    const r = await t.send("POST", "/approvals/bulk", { ...BROWSER, origin: ORIGIN, "content-type": "application/x-www-form-urlencoded" }, `csrf=${CSRF}&decision=deny&request=req_a&request=req_b`);
+    expect(decide).toHaveBeenCalledTimes(2);
+    expect([r.status, r.location]).toEqual([303, "/approvals?ok=bulk-partial"]);
   });
 
   it("a refusal of the AdminApi is a 403 page in the shell, for each rule and Drive form", async () => {
@@ -540,6 +647,20 @@ describe("error pages for a browser", () => {
     expect(r.body).toContain('href="/audit?kind=rules">Retry</a>');
     expect(r.body).not.toContain("db-secret");
     expect(log.mock.calls).toEqual([["[warden-web] error: TypeError"]]);
+  });
+
+  it.each(["text/plain, text/html;q=0", "application/json", "*/*"])("a failed read of the log is plain text for Accept: %s", async (accept) => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const t = open();
+    vi.spyOn(t.admin.audit, "page").mockRejectedValue(new TypeError("db-secret"));
+    const r = await t.get("/audit?kind=rules", { accept });
+    expect([r.status, r.type, r.body]).toEqual([503, "text/plain; charset=utf-8", "Warden cannot read the activity now."]);
+    const browser = await t.get("/audit?kind=rules");
+    expect([browser.status, browser.type, shell(browser.body)]).toEqual([503, "text/html; charset=utf-8", true]);
+    expect(log.mock.calls.flat()).toEqual(Array(2).fill("[warden-web] error: TypeError"));
+    // A session that ended during the read gets no answer about the log.
+    vi.spyOn(t.admin.audit, "page").mockImplementation(async () => { t.owner.on = false; throw new TypeError("db-secret"); });
+    expect((await t.get("/audit", { accept })).status).toBe(401);
   });
 
   it("a failure of the Activity page itself is the 500 page, not a failed read", async () => {

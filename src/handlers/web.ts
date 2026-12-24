@@ -562,12 +562,15 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     c.show(status, status === 404 ? "Not found" : "Rules", "rules",
       rulesPage(await admin.rules.list(), await agentIds(), c.csrf, now(), form.values, form.names, form.drive, form.connector, form.query, hosted, vaultDefault, await knownAgents(),
         await connectedForRules()), flash);
-  /** The host refused a change of a rule or of the Drive access. Nothing changed. */
-  const ruleChangeRefused = async (c: OwnerContext) => {
+  /** The 403 page for a command that the AdminApi refused (isRefusal). `what`: the command in one word. */
+  const commandRefused = async (c: OwnerContext, nav: Page["nav"], back: NoticeLink, what: "change" | "check" = "change") => {
     await c.current();
-    return c.show(403, "Change refused", "rules", noticePage("Change refused", "This Warden does not allow this change here. Nothing changed.",
-      [{ href: "/rules", label: "Back to Rules", primary: true }, DASHBOARD]));
+    const title = what === "check" ? "Check refused" : "Change refused";
+    return c.show(403, title, nav, noticePage(title, `This Warden does not allow this ${what} here. Nothing changed.`, [{ ...back, primary: true }, DASHBOARD]));
   };
+  /** The host refused a change of a rule or of the Drive access. Nothing changed. */
+  const ruleChangeRefused = (c: OwnerContext) => commandRefused(c, "rules", { href: "/rules", label: "Back to Rules" });
+  const approvalRefused = (c: OwnerContext) => commandRefused(c, "approvals", { href: `/approvals${sortOf(c.form) === "oldest" ? "?sort=oldest" : ""}`, label: "Back to Approvals" });
   /** The confirmation modal of app.js adds this field. Without it, a destructive form changes nothing. */
   const isConfirmed = (c: OwnerContext) => c.form?.get("confirmed") === "1";
   /**
@@ -745,8 +748,10 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     } catch (error) {
       // The read of the log failed. Only the class goes to the log of the server, as for the fixed 500.
       console.error(`[warden-web] error: ${errorClass(error)}`);
+      const message = "Warden cannot read the activity now.";
+      if (!wantsHtml(c.input)) return text(c.res, 503, message);
       const query = c.url.searchParams.toString();
-      return c.show(503, "Activity", "audit", noticePage("Activity", "Warden cannot read the activity now.", [{ href: `/audit${query ? `?${query}` : ""}`, label: "Retry", primary: true }, DASHBOARD]));
+      return c.show(503, "Activity", "audit", noticePage("Activity", message, [{ href: `/audit${query ? `?${query}` : ""}`, label: "Retry", primary: true }, DASHBOARD]));
     }
     return c.show(200, "Activity", "audit", render());
   });
@@ -800,12 +805,15 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     if (!ids.length || ids.length > MAX_BULK || !ids.every((id) => REQUEST_ID.test(id))) return badAnswer(c, `Choose 1 to ${MAX_BULK} requests.`);
     let changed = 0;
     let refused = 0;
+    let notAllowed = false;
     for (const id of new Set(ids)) {
       await c.current();
       try {
         const result = await admin.approvals.decide(id, decision, { by: { surface: "web", user: c.session.user } });
         if (result.changed) changed++;
       } catch (error) {
+        // The AdminApi refused the command. An earlier request of this form can have its answer already, so the result counts both.
+        if (isRefusal(error)) { notAllowed = true; refused++; continue; }
         if (!(error instanceof OwnerDecisionError)) throw error;
         // Nothing changed. "answered" and "not_found": no answer is possible now. "refused": the request can still wait
         // for an answer, for example when no connector can read it and the owner can only deny it.
@@ -813,6 +821,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
       }
     }
     if (changed) return redirect(c.res, approvalsUrl(refused ? "bulk-partial" : "bulk-decided", sortOf(c.form)));
+    if (notAllowed) return approvalRefused(c);
     await c.current();
     return approvalsList(c, 409, { kind: "error", text: refused
       ? "No request changed. Warden refused this answer. Open each request that still waits."
@@ -829,6 +838,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
       const outcome = decision === "deny" ? "denied" : !result.denied ? "approved" : result.denied < result.changed ? "mixed" : "deny-rule";
       return redirect(c.res, answeredUrl(outcome, c.form));
     } catch (error) {
+      if (isRefusal(error)) return approvalRefused(c);
       // A refusal changed nothing. The second answer for a request gets this refusal.
       if (!(error instanceof OwnerDecisionError)) throw error;
       await c.current();
@@ -851,6 +861,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
       await admin.approvals.withdraw(id!, { ...(resource ? { resource } : {}), by: { surface: "web", user: c.session.user } });
       return redirect(c.res, approvalsUrl("withdrawn", sortOf(c.form)));
     } catch (error) {
+      if (isRefusal(error)) return approvalRefused(c);
       if (!(error instanceof OwnerDecisionError)) throw error;
       await c.current();
       if (error.reason === "not_found") return approvalsList(c, 404, { kind: "error", text: "This request does not exist." }, undefined, sortOf(c.form));
@@ -942,7 +953,14 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
   add("settings", "GET", "/settings", "owner", (c) => settingsView(c, toolChangeFlash(c.url.searchParams)));
   // The full check changes nothing. It is a POST because it can take long on a long log.
   add("settings.verify-audit", "POST", "/settings/verify-audit", "owner", async (c) => {
-    const { ok, brokenAt, lastVerifiedSeq } = await admin.audit.verify();
+    let verified: Awaited<ReturnType<typeof admin.audit.verify>>;
+    try {
+      verified = await admin.audit.verify();
+    } catch (error) {
+      if (isRefusal(error)) return commandRefused(c, "settings", { href: "/settings", label: "Back to Settings" }, "check");
+      throw error;
+    }
+    const { ok, brokenAt, lastVerifiedSeq } = verified;
     // The check can take long. The owner must still be the same owner before the page reads its data.
     await c.current();
     const result = ok ? "The full check passed." : brokenAt === undefined ? "The log was changed." : `The log was changed near entry ${brokenAt}.`;

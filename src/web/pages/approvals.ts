@@ -14,7 +14,8 @@ const ITEM_STATE: Record<string, string> = {
   pending: "Waits for you", approved_once: "Approved one time", denied: "Denied", expired: "Expired", delivered: "Delivered",
 };
 const itemState = (state: string) => ITEM_STATE[state] ?? state;
-const approved = (request: OwnerSummary) => request.items.filter((item) => item.state === "approved_once" || item.state === "approved_always").length;
+const isApproved = (item: OwnerSummary["items"][number]) => item.state === "approved_once" || item.state === "approved_always";
+const approved = (request: OwnerSummary) => request.items.filter(isApproved).length;
 const waits = (request: OwnerSummary) => request.items.filter((item) => item.state === "pending").length;
 
 /** Only link to targets the form can reproduce. A query placeholder never grants access to a service. */
@@ -120,13 +121,28 @@ ${options.total ? html`<a class="view-all" href="/approvals">${options.total ===
 
 /** No request name in a question is longer than this. */
 const NAME_CHARS = 200;
+/** What a withdrawal of the whole request does. When only some items are approved, it denies only these, so the text names them. */
+function withdrawEffect(request: OwnerSummary): string {
+  const items = request.items.filter(isApproved);
+  if (items.length === request.items.length) return "This denies the request.";
+  // Two items can have the same description. Then the address tells them apart.
+  const names = items.slice(0, SHOWN_ITEMS).map((item) => {
+    const name = item.description || item.resource;
+    const same = request.items.some((other) => other !== item && (other.description || other.resource) === name);
+    return `"${fullLine(name, NAME_CHARS)}"${same && name !== item.resource ? ` (${fullLine(item.resource, NAME_CHARS)})` : ""}`;
+  });
+  if (items.length > SHOWN_ITEMS) names.push(plural(items.length - SHOWN_ITEMS, "more item", "more items"));
+  const list = names.length > 1 ? `${names.slice(0, -1).join(", ")} and ${names.at(-1)}` : names[0];
+  const pending = waits(request);
+  return `This denies only the approved ${items.length === 1 ? "item" : "items"} ${list}. ${pending ? `${plural(pending, "pending item stays", "pending items stay")} pending.` : "The other items in the request do not change."}`;
+}
 /** The question before a withdrawal: which request, and what the withdrawal does. `resource`: the withdrawal is only for this item of the request. */
 export function withdrawQuestion(request: OwnerSummary, nameOf: AgentNamer = agentName, resource?: string): string {
   // Without a question or a call, the title has the name of the agent already.
   const title = `"${fullLine(requestTitle(request, nameOf), NAME_CHARS)}"${headline(request)[0] || request.operation ? ` from ${nameOf(request.agent)}` : ""}`;
   const item = resource ? request.items.find((i) => i.resource === resource) : undefined;
   const what = item ? `"${fullLine(item.description || item.resource, NAME_CHARS)}" in the request ${title}` : title;
-  const effect = !item ? "This denies the request." : `This denies only this item.${request.items.length > 1 ? " The other items in the request do not change." : ""}`;
+  const effect = !item ? withdrawEffect(request) : `This denies only this item.${request.items.length > 1 ? " The other items in the request do not change." : ""}`;
   return `Withdraw the approval for ${what}? ${effect} It works only before the delivery starts.`;
 }
 const withdraw = (request: OwnerSummary, csrf: string, sort: ApprovalSort, nameOf: AgentNamer) => html`<form method="post" action="/approvals/${request.id}/withdraw" class="inline" data-confirm-style="danger" data-confirm="${withdrawQuestion(request, nameOf)}">

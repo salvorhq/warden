@@ -549,7 +549,7 @@ describe("the hosted option", () => {
     const app = makeApp();
     vi.spyOn(app, "notionStatus").mockReturnValue({ state: "ok", workspace: "Example Co", tools: 3, hidden: [], changed: [], reviewedAt: null });
     const form = between(await open(app, hosted).text("/connections"), '<form method="post" action="/connect/notion/disconnect"', "</form>");
-    expect(form).toContain('data-confirm-style="danger"');
+    expect(form).toContain('<button class="danger">Disconnect</button>');
     expect(form).toContain(`name="csrf" value="${CSRF}"`);
   });
 
@@ -777,7 +777,7 @@ describe("core web UI", () => {
     }
     const connections = await t.text("/connections");
     const row = between(connections, '<tr class="svc" id="notion">', "</tr>");
-    expect(row).toMatch(/class="svc-actions"><a class="rules-link"/);
+    expect(row).toMatch(/class="svc-menu"[^]*href="\/rules\?connector=notion"/);
     expect(connections).toContain('class="info-panel" tabindex="0" id="trust-info" hidden>');
     const menu = between(connections, '<ul class="add-list">', "</ul>");
     expect(menu).toContain('data-open="connect-gmail" aria-haspopup="dialog" href="#connect-gmail"');

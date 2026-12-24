@@ -179,7 +179,7 @@ describe("Connections page Notion row", () => {
     expect(html).toContain("Example Co");
     expect(html).toContain("2 new tools are hidden until you review them");
     expect(html).toContain("Read pages, change with approval");
-    expect(html).toContain(">12 tools</button>");
+    expect(html).toContain(">12 tools</span>");
   });
   it("tells the owner how to connect or review", () => {
     expect(render({ state: "not_connected", workspace: null, tools: 0, hidden: [], changed: [], reviewedAt: null })).toContain("warden notion connect");

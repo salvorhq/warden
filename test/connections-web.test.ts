@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -32,11 +32,11 @@ function googleApp(accounts: Array<{ id: string; scope: string; status?: "ok" | 
 const viewOf = (app: ReturnType<typeof makeApp>, over: Partial<ConnectionsView> = {}): ConnectionsView => ({
   ...EMPTY, accounts: app.emailAccounts.list(), calendar: calendarAccess(app.emailAccounts, app.googleTokens), drive: driveAccess(app.emailAccounts, app.googleTokens), ...over,
 });
-/** The markup of one connector row, with its details row, up to the next connector. */
+/** The markup of one connector row, without its dialogs. */
 const rowOf = (page: string, id: string) => {
   const start = page.indexOf(`<tr class="svc" id="${id}">`);
   expect(start, id).toBeGreaterThan(-1);
-  return page.slice(start + 1).split('<tr class="svc"')[0]!.split('<tr class="svc-more" id="google-problems"')[0]!.split("</tbody>")[0]!;
+  return page.slice(start, page.indexOf("</tr>", start));
 };
 const stateOf = (page: string, id: string) => /<span class="pill[^"]*">([^<]+)<\/span>/.exec(rowOf(page, id))?.[1];
 const countOf = (page: string, id: string) => /(?:class="count">|aria-controls="[^"]+">)([^<]+)</.exec(rowOf(page, id))?.[1] ?? null;
@@ -55,7 +55,7 @@ describe("Connections page connectors", () => {
 
   it("shows a fresh install as not connected, with Connect, and never as needing attention", () => {
     const page = connectionsPage(EMPTY, NOW).html;
-    for (const id of CONNECTOR_IDS) expect(stateOf(page, id), id).toBe("Not connected");
+    for (const id of CONNECTOR_IDS) expect(stateOf(page, id), id).toBeUndefined();
     expect(rowOf(page, "whatsapp")).toContain('aria-label="Connect WhatsApp">Connect</a>');
     for (const id of CONNECTOR_IDS) {
       expect(rowOf(page, id)).toContain(`data-open="connect-${id}"`);
@@ -77,7 +77,7 @@ describe("Connections page connectors", () => {
     const view: ConnectionsView = { ...EMPTY, whatsapp: { ok: false, cause: "reader_unavailable", detail: "no answer" } };
     const page = connectionsPage(view, NOW).html;
     expect(stateOf(page, "whatsapp")).toBe("Needs attention");
-    expect(rowOf(page, "whatsapp")).toContain("Warden’s WhatsApp reader is not running.");
+    expect(page).toContain("Warden’s WhatsApp reader is not running.");
     expect(rowOf(page, "whatsapp")).not.toContain(">Connect</a>");
     expect(needAttention(view, NOW)).toBe(1);
   });
@@ -91,13 +91,13 @@ describe("Connections page connectors", () => {
       expect(countOf(page, id), id).toBe("2 accounts");
     }
     expect(countOf(page, "gmail")).toBe("3 accounts");
-    expect(rowOf(page, "gmail")).toContain('<div class="svc-title"><h3>Gmail</h3><span class="count">3 accounts</span></div>');
+    expect(rowOf(page, "gmail")).toContain('<h3>Gmail</h3><p><span class="count">3 accounts</span></p>');
     expect(page).toContain('<li>Calendar <span class="note">read only</span></li><li>Drive <span class="note">read only</span></li>');
     expect(page).not.toMatch(/Partly on|Needs attention|need attention/);
     expect(activeCount(page)).toBe(3);
     // Without read access, both services say the same thing.
     const off = connectionsPage(viewOf(googleApp([{ id: "mail", scope: GMAIL_READONLY }])), NOW).html;
-    expect([stateOf(off, "google-calendar"), stateOf(off, "google-drive")]).toEqual(["Not connected", "Not connected"]);
+    expect([stateOf(off, "google-calendar"), stateOf(off, "google-drive")]).toEqual([undefined, undefined]);
     expect(activeCount(off)).toBe(1);
     // Read only alone still counts.
     const read = connectionsPage(viewOf(googleApp([{ id: "read", scope: READ }])), NOW).html;
@@ -108,8 +108,8 @@ describe("Connections page connectors", () => {
     const cases = [
       { scope: `${GMAIL_READONLY} ${CALENDAR_READONLY} ${CALENDAR_EVENTS}`, state: "Active", readOnly: false, read: true, write: true },
       { scope: `${GMAIL_READONLY} ${CALENDAR_READONLY}`, state: "Active", readOnly: true, read: true, write: false },
-      { scope: `${GMAIL_READONLY} ${CALENDAR_EVENTS}`, state: "Not connected", readOnly: false, read: false, write: false },
-      { scope: GMAIL_READONLY, state: "Not connected", readOnly: false, read: false, write: false },
+      { scope: `${GMAIL_READONLY} ${CALENDAR_EVENTS}`, state: undefined, readOnly: false, read: false, write: false },
+      { scope: GMAIL_READONLY, state: undefined, readOnly: false, read: false, write: false },
     ];
     for (const c of cases) {
       const app = googleApp([{ id: "home", scope: c.scope }]);
@@ -149,17 +149,30 @@ describe("Connections page connectors", () => {
     expect(countOf(page, "whatsapp")).toBe("7 chats");
   });
 
-  it("collapses the accounts behind a button with aria-expanded", () => {
-    const app = googleApp([{ id: "home", scope: ALL }, { id: "studio", scope: READ }]);
-    const page = connectionsPage(viewOf(app, { notion: { state: "ok", workspace: "Example Co", tools: 12, hidden: [], changed: [], reviewedAt: null } }), NOW).html;
-    expect(page).toContain('<button type="button" class="toggle" aria-expanded="false" aria-controls="google-accounts">2 accounts</button>');
-    expect(page).toContain('<ul class="accounts" id="google-accounts" hidden>');
-    expect(rowOf(page, "notion")).toContain('<button type="button" class="toggle" aria-expanded="false" aria-controls="notion-details">12 tools</button>');
-    expect(rowOf(page, "notion")).toContain('<div class="svc-panel" id="notion-details" hidden>');
-    // The page script opens and closes the panel that the button names.
-    const script = readFileSync(join(import.meta.dirname, "../web/assets/app.js"), "utf8");
-    expect(script).toContain('button.toggle[aria-controls]');
-    expect(script).toContain('setAttribute("aria-expanded"');
+  it("puts details and secondary actions in a menu and connected services first", () => {
+    const page = connectionsPage({ ...EMPTY, granola: { state: "ok" },
+      notion: { state: "ok", workspace: "Example Co", tools: 12, hidden: [], changed: [], reviewedAt: null } }, NOW).html;
+    expect([...page.matchAll(/<tr class="svc" id="([^"]+)"/g)].map((m) => m[1]))
+      .toEqual(["notion", "granola", "gmail", "google-calendar", "google-drive", "whatsapp"]);
+    const row = rowOf(page, "notion");
+    expect(row).toContain('<h3>Notion</h3><p>Example Co · <span class="count">12 tools</span></p>');
+    expect(row).toContain('aria-label="Actions for Notion"');
+    expect(row).toContain('data-open="notion-details"');
+    expect(row).toContain('data-open="disconnect-notion"');
+    expect(page).toContain('<dialog id="notion-details"');
+    expect(page).not.toMatch(/trash-button|Not connected|svc-more|small gold" data-open="connect/);
+  });
+
+  it("keeps a repairable service above Connect and leaves hosted WhatsApp last", () => {
+    const page = connectionsPage({ ...EMPTY, granola: { state: "unreadable" } }, NOW, "csrf", undefined, true).html;
+    const table = page.split("</table>")[0]!;
+    expect(table.indexOf('id="granola"')).toBeLessThan(table.indexOf('id="gmail"'));
+    expect(table.indexOf('id="whatsapp"')).toBeGreaterThan(table.indexOf('id="notion"'));
+    expect(rowOf(page, "granola")).toContain(">Repair</a>");
+    expect(table.slice(table.indexOf('id="whatsapp"'))).not.toMatch(/<button|<a |<form/);
+    expect(page).not.toMatch(/Each new event|Each change asks|Every change asks|Read and write/);
+    expect(table.match(/class="button small gold"/g)).toHaveLength(1);
+    expect(table).not.toContain("cannot read");
   });
 
   it("shows a broken account once under Google, with Reauthenticate, and keeps the services connected", () => {
@@ -169,14 +182,15 @@ describe("Connections page connectors", () => {
     expect(rowOf(page, "gmail")).toContain("<p>sam@home.example</p>");
     const problems = page.slice(page.indexOf('<ul class="problems">'), page.indexOf('<ul class="accounts"'));
     expect(problems).toContain('<span class="problem-name">sam@old.example</span>');
-    expect(problems).toContain('<summary class="button small gold">Reauthenticate</summary>');
+    expect(problems).toContain('<summary class="button small">Reauthenticate</summary>');
     expect(problems).toContain("warden google reconsent old");
     expect(needAttention(viewOf(app), NOW)).toBe(1);
   });
 
-  it("gives each connector a quiet link to its rules", () => {
-    const page = connectionsPage(EMPTY, NOW).html;
-    for (const id of CONNECTOR_IDS) expect(rowOf(page, id), id).toContain(`<a class="rules-link" href="/rules?connector=${id}"`);
+  it("puts Rules inside the menu of a connected service", () => {
+    const page = connectionsPage({ ...EMPTY, granola: { state: "ok" } }, NOW).html;
+    expect(rowOf(page, "granola")).toMatch(/<details class="svc-menu"[^]*href="\/rules\?connector=granola"[^]*<\/details>/);
+    expect(rowOf(page, "notion")).not.toContain("rules-link");
   });
 
   it("keeps raw IDs and commands inside details or a dialog", () => {
@@ -295,7 +309,7 @@ describe("GET /connections", () => {
   it("shows WhatsApp on a fresh install as not set up, and a set-up reader that fails as needing attention", async () => {
     const fresh = await login();
     const page = (await send("GET", "/connections", { cookie: fresh.cookie })).body;
-    expect(stateOf(page, "whatsapp")).toBe("Not connected");
+    expect(stateOf(page, "whatsapp")).toBeUndefined();
     expect(rowOf(page, "whatsapp")).toContain(">Connect</a>");
     fresh.app.close();
     await web!.close(); web = undefined;
@@ -303,7 +317,7 @@ describe("GET /connections", () => {
     const broken = await login({ whatsappSetUp: () => true });
     const after = (await send("GET", "/connections", { cookie: broken.cookie })).body;
     expect(stateOf(after, "whatsapp")).toBe("Needs attention");
-    expect(rowOf(after, "whatsapp")).toContain("Warden’s WhatsApp reader is not running.");
+    expect(after).toContain("Warden’s WhatsApp reader is not running.");
     broken.app.close();
   });
 

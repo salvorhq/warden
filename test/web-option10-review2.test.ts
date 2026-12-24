@@ -243,5 +243,6 @@ it("the Google disconnect form shows its effect without a script (m2)", async ()
   const at = page.indexOf('<form method="post" action="/connect/google/disconnect"');
   expect(at).toBeGreaterThan(-1);
   const visible = page.slice(at, page.indexOf("</form>", at)).replace(/<[^>]*>/g, " ");
-  expect(visible).toContain("Disconnects Gmail, Google Calendar and Google Drive together.");
+  expect(visible).toContain("Gmail, Google Calendar and Google Drive share one sign-in.");
+  expect(page.slice(0, page.indexOf("</table>"))).not.toContain("share one sign-in");
 });

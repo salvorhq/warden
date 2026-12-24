@@ -224,7 +224,7 @@ describe("the hosted pages (m8, sign-out, Google disconnect)", () => {
     google(lost, "needs_reconnect");
     const signIn = open(lost, { hosted: { enabled: true } });
     const signInPage = await signIn.text("/connections");
-    expect(between(signInPage, 'id="google-problems"', "</tr>")).toContain(">Reauthenticate</a>");
+    expect(between(signInPage, 'id="google-details"', "</dialog>")).toContain(">Reauthenticate</a>");
     expect(between(signInPage, 'id="gmail"', "</tr>")).toContain("Needs reauth");
 
     const app = makeApp();
@@ -234,7 +234,7 @@ describe("the hosted pages (m8, sign-out, Google disconnect)", () => {
     const page = await t.text("/connections");
     expect(page).not.toMatch(/Reauthenticate|Needs reauth/);
     expect(between(page, 'id="gmail"', "</tr>")).toContain("Needs attention");
-    expect(between(page, 'id="google-problems"', "</tr>")).toContain('href="#google">Manage</a>');
+    expect(between(page, 'id="google-details"', "</dialog>")).toContain('href="#google">Manage</a>');
     expect(page).toContain('href="/settings#tool-changes">Review</a>');
     const panel = between(await t.text("/"), '<section class="panel needs-attention"', "</section>");
     expect(panel).not.toContain("Reauthenticate");

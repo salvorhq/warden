@@ -8,7 +8,7 @@ import { ALL_GRANOLA } from "../../granola/types.js";
 import { ALL_EMAIL, domainOf, domainUri, EMAIL_ADDR_URI, EMAIL_DOMAIN_URI } from "../../messages/email/uri.js";
 import { ALL_CHATS, type CalendarOperationName, type DriveOperationName, type RuleOperation } from "../../messages/types.js";
 import { ALL_NOTION, WRITE_OPS, type NotionOp } from "../../notion/types.js";
-import type { RuleRow, RuleStore } from "../../rules.js";
+import { ruleVersion, type RuleRow, type RuleStore } from "../../rules.js";
 import type { Sensitivity } from "../../types.js";
 import { glyph, html, raw, type Raw } from "../html-core.js";
 import { CONNECTOR_IDS, CONNECTOR_NAME, SERVICE_NAME, type ConnectorId, type ServiceId } from "../services.js";
@@ -45,9 +45,11 @@ ${withOperation ? html`<details class="more options"${rule.operation !== "*" ? r
 
 /** `after`: what the removal changes (afterRemoval), for the question. */
 const removalQuestion = (r: RuleRow, nameOf: AgentNamer, names?: ChatNames, after = "") => `Delete this rule? ${ruleSentence(r, names, nameOf)}.${after ? ` ${after}` : ""}`;
+/** The rule that the question shows. When the rule changes before the answer, the server asks again. */
+const versionField = (r: RuleRow) => html`<input type="hidden" name="version" value="${ruleVersion(r)}">`;
 function deleteForm(r: RuleRow, csrf: string, nameOf: AgentNamer, names?: ChatNames, after = ""): Raw {
   const sentence = ruleSentence(r, names, nameOf);
-  return html`<form method="post" action="/rules/${r.id}/delete" class="inline" data-confirm-style="danger" data-confirm="${removalQuestion(r, nameOf, names, after)}">${csrfField(csrf)}${trash(`Delete rule: ${sentence}`)}</form>`;
+  return html`<form method="post" action="/rules/${r.id}/delete" class="inline" data-confirm-style="danger" data-confirm="${removalQuestion(r, nameOf, names, after)}">${csrfField(csrf)}${versionField(r)}${trash(`Delete rule: ${sentence}`)}</form>`;
 }
 
 /** A rule on all of Drive that the owner turned on, for any kind of request. Its removal turns the access off. */
@@ -58,13 +60,17 @@ const fullDriveRemoval = (r: RuleRow, after: Removal, nameOf: AgentNamer) => ({
   label: after.off ? "Turn off" : "Remove rule",
 });
 
-/** The question before a rule goes away, for the confirmation page. The forms of the Rules page ask the same one. */
-export function ruleRemoval(rule: RuleRow, rules: RuleRow[], names?: ChatNames, vaultDefault?: VaultDefaultOf, known: readonly (string | AgentIdentity)[] = []): { question: string; label: string } {
+/** The question before full Drive access, for the modal and for the confirmation page. */
+export const fullDriveQuestion = (agent: string, nameOf: AgentNamer): string => `Give ${agent === "*" ? "any agent" : nameOf(agent)} access to all of your Google Drive?`;
+
+/** The question before a rule goes away, for the confirmation page. The forms of the Rules page ask the same one. `now`: the rule in words, with its note. */
+export function ruleRemoval(rule: RuleRow, rules: RuleRow[], names?: ChatNames, vaultDefault?: VaultDefaultOf, known: readonly (string | AgentIdentity)[] = []): { question: string; label: string; now: string } {
   const index = new RuleIndex(rules, names, [...known, rule.agent], vaultDefault);
   // The index finds a rule by its object, so the row comes from the same list.
   const row = rules.find((r) => r.id === rule.id) ?? rule;
   const after = afterRemoval(index, row, names);
-  return fullDriveSwitch(row) ? fullDriveRemoval(row, after, index.nameOf) : { question: removalQuestion(row, index.nameOf, names, after.text), label: "Delete rule" };
+  const now = `${ruleSentence(row, names, index.nameOf)}.${row.note ? ` Note: ${row.note}.` : ""}`;
+  return { now, ...(fullDriveSwitch(row) ? fullDriveRemoval(row, after, index.nameOf) : { question: removalQuestion(row, index.nameOf, names, after.text), label: "Delete rule" }) };
 }
 
 const DRIVE_OPS: readonly DriveOperationName[] = ["search", "read", "create", "update", "move"];
@@ -856,7 +862,7 @@ ${readOnly ? "" : html`<td><div class="actions">${action}</div></td>`}</tr>`;
       ask: `Full Drive access needs your approval each time for ${agent}`,
       deny: `All of Google Drive is blocked for ${agent}`,
     });
-    return ruleItemOf(r, withRemoval(text, after.text), effect.now, fullDriveSwitch(r) ? html`<form method="post" action="/rules/${r.id}/delete" class="inline" data-confirm-style="danger" data-confirm="${removal.question}">${csrfField(csrf)}<button>${removal.label}</button></form>` : deleteForm(r, csrf, drive.nameOf, names, after.text));
+    return ruleItemOf(r, withRemoval(text, after.text), effect.now, fullDriveSwitch(r) ? html`<form method="post" action="/rules/${r.id}/delete" class="inline" data-confirm-style="danger" data-confirm="${removal.question}">${csrfField(csrf)}${versionField(r)}<button>${removal.label}</button></form>` : deleteForm(r, csrf, drive.nameOf, names, after.text));
   };
   return html`<section class="panel drive-access" aria-labelledby="drive-title">
 <div class="panel-head"><div class="info-title"><h2 id="drive-title">Google Drive access</h2>
@@ -878,7 +884,7 @@ ${folders.length ? accessTable("Folder access", folders.map(folderItem)) : html`
 ${info("drive-full-info", "Full Drive access", html`<p>This is an option. It is off by default. When it is on, the agent can reach every file and folder in your Google Drive, including shared drives and files that others shared with you.
 Folders that you block with a “never” rule stay blocked. Changes to files still ask you, unless a custom rule allows that exact change in a folder.</p>`)}</div></div>
 ${full.length ? accessTable("Full Drive access", full.map(fullItem)) : ""}
-${readOnly ? "" : html`<form method="post" action="/drive/access/full" class="inline-form" data-confirm="Give this agent access to all of your Google Drive?">${csrfField(csrf)}
+${readOnly ? "" : html`<form method="post" action="/drive/access/full" class="inline-form" data-confirm-agents="${JSON.stringify(Object.fromEntries(["*", ...agents, state.agent].filter(Boolean).map((a) => [a, fullDriveQuestion(a, drive.nameOf)])))}">${csrfField(csrf)}
 ${agentSelect(state.agent, agents, drive.nameOf)}
 <button class="danger">Turn on full Drive access</button>
 </form>`}
@@ -973,7 +979,8 @@ function defaultRules(rules: RuleRow[], agents: string[], csrf: string, ids: rea
   const columns = agents.length ? agents : ["*"];
   const defaults = new Map(rules.flatMap((r): Array<[string, RuleRow]> => { const id = defaultOf(r); return id ? [[`${id} ${r.agent}`, r]] : []; }));
   return html`<section class="panel" aria-labelledby="defaults-title"><div class="panel-head"><div class="info-title"><h2 id="defaults-title">Default rules</h2>
-${info("defaults-info", "Default rules", html`<p>Choose the default access for each agent and integration. A change to your data still asks you, unless a custom rule allows that exact change. With “No default”, Warden asks you, but a custom rule can open a part without a question. Google Drive stays closed without a rule.</p>${readOnly ? READ_ONLY : ""}`)}</div></div>
+${info("defaults-info", "Default rules", readOnly ? html`<p>This table shows the default access of each agent and integration. A change to your data still asks you, unless a custom rule allows that exact change. With “No default”, Warden asks you, but a custom rule can open a part without a question. Google Drive stays closed without a rule.</p>${READ_ONLY}`
+    : html`<p>Choose the default access for each agent and integration. A change to your data still asks you, unless a custom rule allows that exact change. With “No default”, Warden asks you, but a custom rule can open a part without a question. Google Drive stays closed without a rule.</p>`)}</div></div>
 ${connected === null ? notice("Warden cannot check your integrations now.", [{ href: retry, label: "Retry" }]) : html`<div class="scroll-x" tabindex="0" role="group" aria-label="Default rules table"><table class="matrix"><thead><tr><th>Integration</th>${columns.map((a) => html`<th>${who(a, index.nameOf)}</th>`)}</tr></thead>
 <tbody>${ids.filter((id) => connected.has(id)).map((id) => html`<tr><th scope="row">${serviceChip(id)}</th>${columns.map((a) => defaultCell(id, a, defaults, csrf, index, names, readOnly))}</tr>`)}
 ${ids.filter((id) => !connected.has(id)).map((id) => html`<tr><th scope="row">${serviceChip(id)}</th>

@@ -4,7 +4,7 @@ import type { RuleOperation, WriteRuleOperation } from "../messages/types.js";
 import type { RuleRow, RuleStore } from "../rules.js";
 import type { RuleDecision } from "../types.js";
 import { takesOperation } from "./targets.js";
-import { RULE_OPERATIONS } from "../rules.js";
+import { RULE_OPERATIONS, RuleChangedError, ruleVersion } from "../rules.js";
 
 export const AGENT_PATTERN = /^(?:\*|[a-z0-9][a-z0-9_-]{0,63})$/;
 const DECISIONS = new Set<string>(["allow", "ask", "deny"]);
@@ -133,10 +133,11 @@ export class RuleChanges {
     }).immediate();
   }
 
-  /** Owner rules and old grants can both go. */
-  remove(id: number): boolean {
+  /** Owner rules and old grants can both go. `version`: the rule must still have it, in this same transaction. */
+  remove(id: number, version?: string): boolean {
     return this.db.transaction(() => {
       const before = this.rules.get(id);
+      if (before && version !== undefined && ruleVersion(before) !== version) throw new RuleChangedError();
       if (!before || !this.rules.remove(id)) return false;
       this.log("delete", id, before, undefined);
       return true;

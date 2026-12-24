@@ -1,12 +1,14 @@
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { runInNewContext } from "node:vm";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { App } from "../src/app.js";
 import { createWebFetchHandler, type LocalSignIn, type WebFetchOptions } from "../src/handlers/web.js";
-import type { AdminApi } from "../src/ports/admin.js";
+import { SettingRefusedError, type AdminApi } from "../src/ports/admin.js";
 import { LOCAL_TENANT, type OwnerAuth } from "../src/ports/auth.js";
 import { LocalConfigProvider } from "../src/ports/config.js";
+import { ruleVersion } from "../src/rules.js";
 import { localAdmin } from "../src/runtime/local-admin.js";
 import { WebOriginPolicy } from "../src/transports/origin.js";
 import { DiskAssetManifest } from "../src/web/assets.js";
@@ -14,6 +16,7 @@ import { ensureWebToken } from "../src/web/auth.js";
 import { LocalOwnerAuth } from "../src/web/owner-auth.js";
 import { contextFor, itemStates, openWorld } from "./golden/worlds.js";
 import { FakeApprover, makeApp } from "./helpers.js";
+import { confirmationDialog } from "./web-confirmation.js";
 
 /** Stage A of the web audit: read-only hosted rules, the confirmation without a script, and the error pages. */
 const HOST = "owner.warden.example";
@@ -46,16 +49,34 @@ function open(app: App = makeApp(), extra: Partial<WebFetchOptions> = {}) {
 }
 type Harness = ReturnType<typeof open>;
 
+const text = (value: string) => value.replace(/&#(\d+);/g, (_, code: string) => String.fromCharCode(Number(code)));
 /** The hidden fields of the form on the confirmation page, as a browser sends them. */
 function confirmForm(page: string) {
   const step = /<section class="card" id="confirm-step">([\s\S]*?)<\/section>/.exec(page)?.[1] ?? "";
-  const text = (value: string) => value.replace(/&#(\d+);/g, (_, code: string) => String.fromCharCode(Number(code)));
   return {
     question: text(/<p>([\s\S]*?)<\/p>/.exec(step)?.[1] ?? ""),
     action: /action="([^"]+)"/.exec(step)?.[1] ?? "",
     cancel: text(/<a class="button" href="([^"]+)">Cancel<\/a>/.exec(step)?.[1] ?? ""),
     fields: Object.fromEntries([...step.matchAll(/type="hidden" name="([^"]+)" value="([^"]*)"/g)].map((m) => [m[1]!, text(m[2]!)])),
   };
+}
+/** The question that the shipped script shows in the modal for a form of a page, with the chosen agent. */
+function modalQuestion(page: string, action: string, agent: string): string {
+  const tag = new RegExp(`<form method="post" action="${action}"[^>]*>`).exec(page)![0];
+  const attributes = new Map([...tag.matchAll(/ (data-[\w-]+)="([^"]*)"/g)].map((m) => [m[1]!, text(m[2]!)]));
+  const asked: string[] = [];
+  const submits: Array<(event: object) => void> = [];
+  const document = {
+    addEventListener: (type: string, handler: (event: object) => void) => { if (type === "submit") submits.push(handler); },
+    getElementById: (id: string) => id === "confirmation" ? confirmationDialog((question) => asked.push(question)) : null,
+    querySelector: () => null, querySelectorAll: () => [],
+  };
+  runInNewContext(readFileSync(new URL("../web/assets/app.js", import.meta.url), "utf8"),
+    { document, window: { addEventListener() {} }, location: { pathname: "/rules", search: "" }, URLSearchParams });
+  const target = { getAttribute: (name: string) => attributes.get(name) ?? null, elements: { namedItem: (name: string) => name === "agent" ? { value: agent } : null } };
+  for (const submit of submits) submit({ target, submitter: { textContent: "Go" }, preventDefault() {} });
+  expect(asked).toHaveLength(1);
+  return asked[0]!;
 }
 const shell = (page: string) => page.includes('class="side-nav"');
 
@@ -128,6 +149,70 @@ describe("a destructive form without the confirmation", () => {
     expect(await t.admin.rules.list()).toHaveLength(1);
   });
 
+  it("a rule that changed after the question stays, and the owner gets the question about the new rule", async () => {
+    const t = open();
+    for (const id of ["codex", "claude-code"]) t.app.agents.add(id);
+    const { id } = await t.admin.rules.create("email:*", { ...rule, note: "Old note" });
+    const stale = confirmForm((await t.post(`/rules/${id}/delete`)).body);
+    const modal = new RegExp(`action="/rules/${id}/delete"[^>]*>.*?name="version" value="([^"]+)"`).exec((await t.get("/rules")).body)![1];
+    expect(modal).toBe(stale.fields.version);
+    // Another tab changes the rule: first what it does, then only its note.
+    for (const [change, shown] of [[{ agent: "claude-code", decision: "ask", operation: "read", note: "Old note" }, "Always ask before Claude Code"], [{ agent: "claude-code", decision: "ask", operation: "read", note: "New <note>" }, "Note: New <note>."]] as const) {
+      const before = confirmForm((await t.post(`/rules/${id}/delete`)).body);
+      await t.admin.rules.update(id, change);
+      const log = t.app.audit.tail(100).length;
+      for (const form of [stale, before]) {
+        const again = await t.post(form.action, form.fields);
+        expect([again.status, again.location, shell(again.body)]).toEqual([409, null, true]);
+        expect(text(again.body)).toContain("This rule changed after you opened the confirmation. Nothing was deleted.");
+        expect(text(again.body)).toContain(shown);
+        expect(confirmForm(again.body).fields.version).toBe(ruleVersion((await t.admin.rules.get(id))!));
+      }
+      expect(await t.admin.rules.get(id)).toMatchObject(change);
+      expect(t.app.audit.tail(100)).toHaveLength(log);
+    }
+    const fresh = confirmForm((await t.post(stale.action, stale.fields)).body);
+    expect((await t.post(fresh.action, fresh.fields)).location).toBe("/rules?ok=deleted");
+    expect(await t.admin.rules.list()).toEqual([]);
+  });
+
+  it("the commit checks the version, so a change during the last owner check does not lose the new rule", async () => {
+    const t = open();
+    const { id } = await t.admin.rules.create("vault://person/dob", rule);
+    const form = confirmForm((await t.post(`/rules/${id}/delete`)).body);
+    const remove = t.admin.rules.remove.bind(t.admin.rules);
+    vi.spyOn(t.admin.rules, "remove").mockImplementationOnce(async (n, options) => {
+      await t.admin.rules.update(id, { ...rule, decision: "allow" });
+      return remove(n, options);
+    });
+    expect((await t.post(form.action, form.fields)).status).toBe(409);
+    expect(await t.admin.rules.get(id)).toMatchObject({ decision: "allow" });
+  });
+
+  it("a confirmation without a version asks again, and a rule that is gone gives 404", async () => {
+    const t = open();
+    const { id } = await t.admin.rules.create("vault://person/dob", rule);
+    const asked = await t.post(`/rules/${id}/delete`, { confirmed: "1" });
+    expect(asked.status).toBe(200);
+    expect(asked.body).not.toContain("This rule changed");
+    expect(await t.admin.rules.list()).toHaveLength(1);
+    const form = confirmForm(asked.body);
+    await t.admin.rules.remove(id);
+    expect((await t.post(form.action, form.fields)).status).toBe(404);
+  });
+
+  it("full Drive access: the modal and the confirmation page ask the same question for each agent", async () => {
+    const t = open();
+    for (const id of ["codex", "work-bot"]) t.app.agents.add(id);
+    // An agent without a token that still has a rule has the same name, so the pages add the ID.
+    await t.admin.rules.create("email:*", { ...rule, agent: "work_bot" });
+    for (const [agent, name] of [["*", "any agent"], ["codex", "Codex"], ["work-bot", "Work Bot (work-bot)"]] as const) {
+      const question = `Give ${name} access to all of your Google Drive?`;
+      expect(confirmForm((await t.post("/drive/access/full", { agent })).body).question).toBe(question);
+      for (const path of ["/rules", "/connections"]) expect(modalQuestion((await t.get(path)).body, "/drive/access/full", agent), path).toBe(question);
+    }
+  });
+
   it("Cancel goes only to a page of this app", async () => {
     const t = open();
     const { id } = await t.admin.rules.create("vault://person/dob", rule);
@@ -181,6 +266,51 @@ describe("Withdraw approval", () => {
     expect([done.status, done.location]).toEqual([303, "/approvals?ok=withdrawn&sort=oldest"]);
     expect(itemStates(world, id)).toEqual(["denied"]);
   });
+
+  it("asks nothing when the request has no approval to withdraw", async () => {
+    const world = await openWorld("vault");
+    const { request_id: id } = (await world.read(contextFor(world, new FakeApprover("none"), "owner")) as { pending: { request_id: string } }).pending;
+    const t = open(world.app);
+    const refused = async (reason: string, fields: Record<string, string> = {}) => {
+      // The confirmed form gets the same answer, from the check at the commit.
+      for (const confirmed of [{}, { confirmed: "1" }]) {
+        const r = await t.post(`/approvals/${id}/withdraw`, { ...fields, ...confirmed } as Record<string, string>);
+        expect([r.status, r.body.includes(reason), r.body.includes('id="confirm-step"')]).toEqual([409, true, false]);
+      }
+    };
+    await refused("The request is not approved. Deny it instead.");
+    expect(itemStates(world, id)).toEqual(["pending"]);
+    await t.admin.approvals.decide(id, "allow_once");
+    await refused("The request has no such item.", { resource: "vault://person/other" });
+    // The approval goes away between the question and the answer.
+    const form = confirmForm((await t.post(`/approvals/${id}/withdraw`)).body);
+    await t.admin.approvals.withdraw(id);
+    expect((await t.post(form.action, form.fields)).status).toBe(409);
+    await refused("No approval remains to withdraw.");
+  });
+});
+
+describe("Always allow", () => {
+  async function pages(extra: Partial<WebFetchOptions>) {
+    const world = await openWorld("vault");
+    const { request_id: id } = (await world.read(contextFor(world, new FakeApprover("none"), "owner")) as { pending: { request_id: string } }).pending;
+    const t = open(world.app, extra);
+    // A second request, so the Approvals page has the card and a table row.
+    const [request] = await t.admin.approvals.list();
+    vi.spyOn(t.admin.approvals, "list").mockResolvedValue([request!, { ...request!, id: "req_second" }]);
+    return Promise.all(["/", "/approvals", `/approvals/${id}`].map(async (path) => [path, (await t.get(path)).body] as const));
+  }
+
+  it("shows on the Dashboard, the Approvals page and the details page only when Warden has a rule form", async () => {
+    for (const [path, body] of await pages({})) expect(body.split("Always allow").length - 1, path).toBe(path === "/approvals" ? 2 : 1);
+    for (const [path, body] of await pages({ hosted: { enabled: true } })) {
+      expect(body, path).not.toContain("Always allow");
+      expect(body, path).not.toContain("/rules?");
+      expect(body, path).not.toContain("data-options");
+      expect(body, path).toMatch(/<button class="gold" data-choice="once" name="decision" value="allow_once">[\s\S]*?Allow once<\/button>/);
+      expect(body, path).toContain('name="decision" value="deny">Deny</button>');
+    }
+  });
 });
 
 it("the page without a script hides only the checkboxes of the bulk selection", () => {
@@ -214,10 +344,14 @@ describe("hosted rules and Drive access", () => {
     const rules = (await t.get("/rules")).body;
     expect(rules).toContain("bank.example");
     expect(rules).toContain("Rules are read-only in hosted Warden.");
+    const help = (page: string) => /id="defaults-info" hidden>([\s\S]*?)<\/div>/.exec(page)![1]!;
+    expect(help(rules)).toContain("This table shows the default access of each agent and integration.");
+    expect(help(rules)).not.toContain("Choose");
     expect((await t.get("/connections")).body).toContain("Google Drive access");
     // The self-hosted pages keep every control.
     const self = await filled({});
     for (const path of ["/rules", "/connections"]) for (const action of ["/drive/access/folder", "/drive/access/full", "/rules/1/delete"]) expect((await self.get(path)).body, path).toContain(`action="${action}"`);
+    expect(help((await self.get("/rules")).body)).toContain("Choose the default access for each agent and integration.");
     expect((await self.get("/rules")).body).toMatch(/id="add-rule"[\s\S]*action="\/rules"/);
   });
 
@@ -240,7 +374,7 @@ describe("hosted rules and Drive access", () => {
       for (const [path, fields] of [
         ["/rules", { kind: "vault", target: "vault://person/dob", agent: "codex", decision: "deny" }],
         ["/rules/1", { agent: "codex", decision: "deny", operation: "*", note: "" }],
-        ["/rules/1/delete", { confirmed: "1" }], ["/drive/access/full", { agent: "codex", confirmed: "1" }],
+        ["/rules/1/delete", { confirmed: "1", version: "any" }], ["/drive/access/full", { agent: "codex", confirmed: "1" }],
         ["/drive/access/folder", { agent: "codex", folder: "https://drive.google.com/drive/folders/abc123DEF" }],
       ] as Array<[string, Record<string, string>]>) {
         const r = await t.post(path, fields);
@@ -332,6 +466,17 @@ describe("error pages for a browser", () => {
     expect(log.mock.calls).toEqual([["[warden-web] error: TypeError"]]);
   });
 
+  it("a failure of the Activity page itself is the 500 page, not a failed read", async () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const t = open();
+    vi.spyOn(t.admin.audit, "chain").mockResolvedValue({ get ok(): boolean { throw new RangeError("render-secret"); } } as never);
+    for (const path of ["/audit", "/audit?sort=oldest"]) {
+      const r = await t.get(path);
+      expect([r.status, r.body.includes("<h1>Something went wrong</h1>"), r.body.includes("cannot read the activity")]).toEqual([500, true, false]);
+    }
+    expect(log.mock.calls.flat()).toEqual(Array(2).fill("[warden-web] error: RangeError"));
+  });
+
   it("a bad answer form shows the Approvals queue with the reason", async () => {
     const t = open();
     const decide = vi.spyOn(t.admin.approvals, "decide");
@@ -341,6 +486,10 @@ describe("error pages for a browser", () => {
       expect(r.status).toBe(400);
       expect(r.body).toContain(`<p class="flash error" role="status">${reason}</p>`);
       expect(r.body).toContain("<h1>Approvals</h1>");
+      for (const accept of ["application/json", "text/plain", "*/*"]) {
+        const plain = await t.post(path, fields, { accept });
+        expect([plain.status, plain.type, plain.body]).toEqual([400, "text/plain; charset=utf-8", reason]);
+      }
     }
     expect(decide).not.toHaveBeenCalled();
   });
@@ -351,9 +500,9 @@ describe("the sign-in card after a refusal", () => {
     const dir = mkdtempSync(join(tmpdir(), "warden-web-safety-login-"));
     cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
     const path = join(dir, "web-token");
-    ensureWebToken(path);
+    const { token } = ensureWebToken(path);
     const auth: LocalSignIn & OwnerAuth = new LocalOwnerAuth(path);
-    return { auth, t: open(makeApp(), { ownerAuth: auth, signIn: auth }) };
+    return { auth, token, t: open(makeApp(), { ownerAuth: auth, signIn: auth }) };
   }
   const card = (body: string) => body.includes('action="/login" class="card login"');
 
@@ -378,6 +527,22 @@ describe("the sign-in card after a refusal", () => {
     expect(r.body).toContain("Too many failed logins. Wait 5 minutes, then log in again.");
     expect((await t.post("/login", {}, { accept: "*/*" })).body).toBe("Too many failed logins. Try again later.");
   });
+
+  it("too many attempts keep the request of the approval link for the next try", async () => {
+    const { auth, token, t } = signIn();
+    const blocked = vi.spyOn(auth, "blocked").mockReturnValue(60);
+    const wait = await t.post("/login", { token: "x", request: "req_abc" });
+    expect(wait.status).toBe(429);
+    const fields = Object.fromEntries([...wait.body.matchAll(/type="hidden" name="([^"]+)" value="([^"]*)"/g)].map((m) => [m[1]!, m[2]!]));
+    expect(fields.request).toBe("req_abc");
+    // Only a request ID comes back, and a form that cannot be read is still a 429.
+    expect((await t.post("/login", { request: "https://evil.example" })).body).not.toContain('name="request"');
+    expect((await t.post("/login", {}, { "content-type": "text/plain" })).status).toBe(429);
+    blocked.mockReturnValue(0);
+    const cookie = wait.headers.get("set-cookie")!.split(";")[0]!;
+    const done = await t.post("/login", { ...fields, token }, { cookie });
+    expect([done.status, done.location]).toEqual([303, "/approvals/req_abc"]);
+  });
 });
 
 describe("a tool change setting", () => {
@@ -394,5 +559,36 @@ describe("a tool change setting", () => {
     expect((await t.get("/settings?ok=tool-changes")).body).toContain("Saved.");
     const bad = await t.post("/tool-changes", { target: "x", mode: "y", return_to: "/settings" });
     expect([bad.status, bad.body.includes("Choose a connector and a setting."), bad.body.includes("<h1>Settings</h1>")]).toEqual([400, true, true]);
+  });
+
+  it("a refusal is a 403 page where the owner saved it, for each refusal class, and plain text for each other caller", async () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    class HostedAdminRefusedError extends Error {}
+    const SETTING = "The setting could not be saved. Check config.yaml on the server.";
+    const HOSTED = "This Warden does not allow this change here. Nothing changed.";
+    for (const [error, message, plainStatus] of [[new SettingRefusedError("secret-detail"), SETTING, 400], [new HostedAdminRefusedError("secret-detail"), HOSTED, 403],
+      [Object.assign(new Error("secret-detail"), { name: "HostedAdminRefusedError" }), HOSTED, 403]] as const) {
+      const t = open();
+      vi.spyOn(t.admin.trust, "setMode").mockRejectedValue(error);
+      for (const [extra, heading] of [[{ return_to: "/settings" }, "Settings"], [{}, "Integrations"]] as Array<[Record<string, string>, string]>) {
+        const fields = { target: "notion", mode: "strict", ...extra };
+        const r = await t.post("/tool-changes", fields);
+        expect([r.status, r.type, shell(r.body)]).toEqual([403, "text/html; charset=utf-8", true]);
+        expect(r.body).toContain(`<h1>${heading}</h1>`);
+        expect(r.body).toContain(`<p class="flash error" role="status">${message}</p>`);
+        expect(r.body).not.toContain("secret-detail");
+        const plain = await t.post("/tool-changes", fields, { accept: "application/json" });
+        expect([plain.status, plain.type, plain.body]).toEqual([plainStatus, "text/plain; charset=utf-8", message]);
+      }
+    }
+    expect(log).not.toHaveBeenCalled();
+  });
+
+  it("a bad form gives plain text to a caller that is no browser", async () => {
+    const t = open();
+    for (const accept of ["application/json", "text/plain", "*/*"]) for (const extra of [{}, { return_to: "/settings" }]) {
+      const r = await t.post("/tool-changes", { target: "x", mode: "y", ...extra } as Record<string, string>, { accept });
+      expect([r.status, r.type, r.body]).toEqual([400, "text/plain; charset=utf-8", "Choose a connector and a setting."]);
+    }
   });
 });

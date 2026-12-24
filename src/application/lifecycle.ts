@@ -431,6 +431,20 @@ export class OwnerDecisionError extends Error {
 /** The refusal of a withdrawal that came after the delivery, or that lost the race with it. */
 const WITHDRAW_TOO_LATE = "The delivery already happened or started. The approval cannot be withdrawn.";
 
+/**
+ * The approved items that a withdrawal changes, or the refusal. The commit uses it on the current rows, and the web page
+ * uses it before it asks the owner to confirm.
+ */
+export function withdrawableItems<T extends { resource: string; state: string }>(all: readonly T[], resource?: string): T[] {
+  const items = all.filter((item) => !resource || item.resource === resource);
+  if (!items.length) throw new OwnerDecisionError("refused", "The request has no such item.");
+  const approved = items.filter((item) => item.state === "approved_once" || item.state === "approved_always");
+  if (approved.length) return approved;
+  if (items.some((item) => item.state === "delivered")) throw new OwnerDecisionError("refused", WITHDRAW_TOO_LATE);
+  if (items.some((item) => item.state === "pending")) throw new OwnerDecisionError("refused", "The request is not approved. Deny it instead.");
+  throw new OwnerDecisionError("answered", "No approval remains to withdraw. The request is denied or expired already.");
+}
+
 /** A connector refuses an answer with a plain Error (such as a `resource` that the request cannot answer alone). */
 function ownerRefusal<T>(review: () => T): T {
   try { return review(); } catch (error) {
@@ -679,14 +693,7 @@ export class Lifecycle {
     this.deps.pending.get(id);
     return this.deps.transaction(() => {
       const request = this.ownerRequest(id);
-      const items = request.items.filter((item) => !resource || item.resource === resource);
-      if (!items.length) throw new OwnerDecisionError("refused", "The request has no such item.");
-      const approved = items.filter((item) => item.state === "approved_once" || item.state === "approved_always");
-      if (!approved.length) {
-        if (items.some((item) => item.state === "delivered")) throw new OwnerDecisionError("refused", WITHDRAW_TOO_LATE);
-        if (items.some((item) => item.state === "pending")) throw new OwnerDecisionError("refused", "The request is not approved. Deny it instead.");
-        throw new OwnerDecisionError("answered", "No approval remains to withdraw. The request is denied or expired already.");
-      }
+      const approved = withdrawableItems(request.items, resource);
       const changed = this.deps.pending.withdraw(id, approved.map((item) => item.resource));
       // The rows were read in this transaction, so each one changes. A row that did not change means a delivery won.
       if (changed.length !== approved.length) throw new OwnerDecisionError("refused", WITHDRAW_TOO_LATE);

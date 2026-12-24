@@ -10,11 +10,11 @@
 import { isAgentLabel, type AgentIdentity } from "../agent-clients.js";
 import type { AuditEntry } from "../audit.js";
 import type { ChainStatus } from "../application/audit-chain.js";
-import { OwnerDecisionError } from "../application/lifecycle.js";
+import { OwnerDecisionError, withdrawableItems } from "../application/lifecycle.js";
 import { SettingRefusedError, type AdminApi } from "../ports/admin.js";
 import type { AssetManifest } from "../ports/assets.js";
 import type { OwnerAuth, OwnerRequest, OwnerSession } from "../ports/auth.js";
-import { RuleConflictError } from "../rules.js";
+import { RuleChangedError, RuleConflictError, ruleVersion, type RuleRow } from "../rules.js";
 import type { AnyTenantContext } from "../tenant-context.js";
 import type { OriginPolicy } from "../transports/origin.js";
 import { isToolChangeMode, isToolChangeTarget } from "../upstream/trust.js";
@@ -29,7 +29,7 @@ import { AUDIT_KINDS, auditEntryPage, auditPage, auditUrl, matchesKind, type Aud
 import { attentionItems, connectionsPage, connectors, isConnectorId, type ConnectionsView } from "../web/pages/connections-core.js";
 import { loginPage } from "../web/pages/login.js";
 import { confirmPage, DASHBOARD, noticePage, type Confirmation, type NoticeLink } from "../web/pages/notice.js";
-import { driveAccess, editRulePage, ruleRemoval, rulesPage, type VaultDefaultOf } from "../web/pages/rules.js";
+import { driveAccess, editRulePage, fullDriveQuestion, ruleRemoval, rulesPage, type VaultDefaultOf } from "../web/pages/rules.js";
 import { settingsPage } from "../web/pages/settings.js";
 import { listWithin, TARGET_WAIT_MS, targetCache } from "../web/pickers.js";
 import { AGENT_PATTERN, checkRuleInput, RuleInputError } from "../web/rule-changes.js";
@@ -158,7 +158,9 @@ export interface WebFetchOptions {
   cacheNames?: boolean;
   /**
    * The pages of the hosted service: its connect, export and account links, and no server command. Absent or not
-   * enabled: the self-hosted pages. It changes only the pages. It opens no route and changes no check.
+   * enabled: the self-hosted pages. The pages then have no form that changes a rule. The rule edit page, and a rule
+   * removal or a full Drive access form without a confirmation, answer 403. It opens no route, and the checks of the
+   * owner, the origin and the CSRF token do not change.
    */
   hosted?: HostedWebOptions;
   /** The MCP address that the Agents page shows. Absent: the page shows a placeholder. */
@@ -505,15 +507,17 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
   /**
    * The Activity page. The page gets every match in one bounded scan, so it can filter by decision and integration before
    * the display limit. The newest first reads down from `before`. The oldest first reads up from `after`.
+   * The result makes the page. So a caller can tell a failed read from a failed page.
    */
-  async function activity(params: URLSearchParams) {
+  async function activity(params: URLSearchParams): Promise<() => Page["body"]> {
     const integration = params.get("integration") ?? "";
     const extra = { decision: params.get("decision") ?? "", integration: isServiceId(integration) ? integration : "" as const };
     if (params.get("sort") !== "oldest") {
       const list = await auditRows(params);
       const filter: AuditFilter = { ...list.filter, ...extra };
       const end = list.scan.length === AUDIT_SCAN ? list.scan.at(-1)!.seq : 0;
-      return auditPage(list.matches, filter, list.agents, await admin.audit.chain(), now(), await chatNames(), waitFor(list.scan), end > 1 ? auditUrl(filter, filter.view, end) : undefined, list.scan, await knownAgents());
+      const [chain, names, known] = [await admin.audit.chain(), await chatNames(), await knownAgents()];
+      return () => auditPage(list.matches, filter, list.agents, chain, now(), names, waitFor(list.scan), end > 1 ? auditUrl(filter, filter.view, end) : undefined, list.scan, known);
     }
     const after = /^[1-9][0-9]{0,15}$/.test(params.get("after") ?? "") ? Number(params.get("after")) : 0;
     const window = new URLSearchParams(params);
@@ -522,7 +526,8 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     const filter: AuditFilter = { ...list.filter, ...extra, sort: "oldest" };
     const end = after + AUDIT_SCAN;
     const more = (await admin.audit.head()).seq > end;
-    return auditPage([...list.matches].reverse(), filter, list.agents, await admin.audit.chain(), now(), await chatNames(), waitFor(list.scan), more ? auditUrl(filter, filter.view, end) : undefined, list.scan, await knownAgents());
+    const [chain, names, known] = [await admin.audit.chain(), await chatNames(), await knownAgents()];
+    return () => auditPage([...list.matches].reverse(), filter, list.agents, chain, now(), names, waitFor(list.scan), more ? auditUrl(filter, filter.view, end) : undefined, list.scan, known);
   }
 
   /** The number in the menu. Read only. A failed read gives no number: it must not lose the page, which can hold a new token. */
@@ -563,14 +568,14 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
    * The confirmation page: a destructive form came without `confirmed`, such as from a browser without a script. The
    * caller asks the owner again before it reads the data of the question.
    */
-  const askFirst = (c: Context, nav: Page["nav"], ask: Omit<Confirmation, "action" | "cancel">) =>
-    c.show(200, "Confirm action", nav, confirmPage({ ...ask, action: c.path, cancel: originPage(c.input) }, c.csrf));
+  const askFirst = (c: Context, nav: Page["nav"], ask: Omit<Confirmation, "action" | "cancel">, status = 200, flash: Page["flash"] = null) =>
+    c.show(status, "Confirm action", nav, confirmPage({ ...ask, action: c.path, cancel: originPage(c.input) }, c.csrf), flash);
   /** The fields of the first form that the confirmed form must send again. */
   const keep = (c: OwnerContext, ...fields: string[]) => fields.flatMap((name): Array<[string, string]> => { const value = c.form?.get(name); return value ? [[name, value]] : []; });
   const ruleRefusal = (error: unknown): error is Error => error instanceof TargetError || error instanceof RuleInputError || error instanceof RuleConflictError;
   const approvalsList = async (c: OwnerContext, status: number, flash: Page["flash"], title = status === 200 ? "Approvals" : "Not found", sort: ApprovalSort = "newest") => {
     const waiting = await admin.approvals.list();
-    return c.show(status, title, "approvals", approvalsPage(waiting, now(), await admin.approvals.approved(), c.csrf, MAX_BULK, sort, await knownAgents()), flash, waiting.length);
+    return c.show(status, title, "approvals", approvalsPage(waiting, now(), await admin.approvals.approved(), c.csrf, MAX_BULK, sort, await knownAgents(), hosted), flash, waiting.length);
   };
 
   /** The order of the Approvals page, from its query or from an answer form. */
@@ -648,8 +653,10 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
       if (wait) {
         const headers = { "Retry-After": String(wait) };
         const minutes = Math.ceil(wait / 60);
-        return wantsHtml(input) ? card(429, `Too many failed logins. Wait ${minutes} ${minutes === 1 ? "minute" : "minutes"}, then log in again.`, null, headers)
-          : text(res, 429, "Too many failed logins. Try again later.", headers);
+        if (!wantsHtml(input)) return text(res, 429, "Too many failed logins. Try again later.", headers);
+        // The next try still opens the request of the approval link. A form that cannot be read names no request.
+        const request = await readForm(input).then(requestOf, () => null);
+        return card(429, `Too many failed logins. Wait ${minutes} ${minutes === 1 ? "minute" : "minutes"}, then log in again.`, request, headers);
       }
       let form: URLSearchParams;
       try {
@@ -706,40 +713,43 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     const mode = form!.get("mode") ?? "";
     // Only the exact value "/settings" goes back to Settings, so the form cannot name an address.
     const settings = form!.get("return_to") === "/settings";
-    const refused = async (message: string) => {
+    /** A page for a browser. Every other caller gets the plain text. */
+    const refused = async (status: number, message: string, plainStatus = status) => {
+      if (!wantsHtml(c.input)) return text(res, plainStatus, message);
       await c.current();
       const flash = { kind: "error" as const, text: message };
-      return settings ? settingsView(c, flash, undefined, 400) : connectionsView(c, 400, flash);
+      return settings ? settingsView(c, flash, undefined, status) : connectionsView(c, status, flash);
     };
-    if (!isToolChangeTarget(target) || !isToolChangeMode(mode)) return refused("Choose a connector and a setting.");
+    if (!isToolChangeTarget(target) || !isToolChangeMode(mode)) return refused(400, "Choose a connector and a setting.");
     try {
       await c.current();
       await admin.trust.setMode(target, mode, "web");
     } catch (error) {
-      if (!(error instanceof SettingRefusedError)) throw error;
-      return refused("The setting could not be saved. Check config.yaml on the server.");
+      if (!isRefusal(error)) throw error;
+      // A caller that is no browser keeps the 400 of a refused setting, as before.
+      return error instanceof SettingRefusedError ? refused(403, "The setting could not be saved. Check config.yaml on the server.", 400)
+        : refused(403, "This Warden does not allow this change here. Nothing changed.");
     }
     return redirect(res, settings ? "/settings?ok=tool-changes#tool-changes" : "/connections?ok=tool-changes");
   });
   add("audit", "GET", "/audit", "owner", async (c) => {
-    let body: Page["body"];
+    let render: () => Page["body"];
     try {
-      body = await activity(c.url.searchParams);
+      render = await activity(c.url.searchParams);
     } catch (error) {
       // The read of the log failed. Only the class goes to the log of the server, as for the fixed 500.
       console.error(`[warden-web] error: ${errorClass(error)}`);
       const query = c.url.searchParams.toString();
-      body = noticePage("Activity", "Warden cannot read the activity now.", [{ href: `/audit${query ? `?${query}` : ""}`, label: "Retry", primary: true }, DASHBOARD]);
-      return c.show(503, "Activity", "audit", body);
+      return c.show(503, "Activity", "audit", noticePage("Activity", "Warden cannot read the activity now.", [{ href: `/audit${query ? `?${query}` : ""}`, label: "Retry", primary: true }, DASHBOARD]));
     }
-    return c.show(200, "Activity", "audit", body);
+    return c.show(200, "Activity", "audit", render());
   });
   add("audit.entry", "GET", "/audit/:id", "owner", async (c, [id]) => {
     const seq = Number(id);
     const found = await admin.audit.get(seq);
     if (!found) {
       await c.current();
-      return c.show(404, "Not found", "audit", await activity(new URLSearchParams()), { kind: "error", text: "This entry does not exist." });
+      return c.show(404, "Not found", "audit", (await activity(new URLSearchParams()))(), { kind: "error", text: "This entry does not exist." });
     }
     // The later entries of the same request decide its state. A new entry reads the newest window, as before.
     // An old entry reads the window that starts at the entry.
@@ -762,15 +772,16 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
       // Hosted: the stored request holds IDs only (review B1). The names come from the upstream now, for this page only.
       // A failed or slow read shows the IDs only. Self-hosted: no read, the page as before.
       const details = app.profile.hosted ? await displayWithin((signal) => app.owner.display(id!, signal)) : null;
-      return c.show(200, "Approval request", "approvals", approvalPage(request, c.csrf, now(), details, sortOf(c.url.searchParams), await knownAgents()));
+      return c.show(200, "Approval request", "approvals", approvalPage(request, c.csrf, now(), details, sortOf(c.url.searchParams), await knownAgents(), hosted));
     } catch (error) {
       if (!(error instanceof OwnerDecisionError)) throw error;
       await c.current();
       return approvalsList(c, 404, { kind: "error", text: "This request does not exist." }, undefined, sortOf(c.url.searchParams));
     }
   });
-  /** An answer form with a bad value. Nothing changed, and the queue shows again. */
-  const badAnswer = async (c: OwnerContext, message: string) => {
+  /** An answer form with a bad value. Nothing changed. A browser gets the queue again, and every other caller the plain text. */
+  const badAnswer = async (c: Context, message: string) => {
+    if (!wantsHtml(c.input)) return text(c.res, 400, message);
     await c.current();
     return approvalsList(c, 400, { kind: "error", text: message }, "Approvals", sortOf(c.form));
   };
@@ -827,6 +838,8 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
       await c.current();
       if (!isConfirmed(c)) {
         const request = await admin.approvals.show(id!);
+        // The same check as the withdrawal itself, so the page never asks about a withdrawal that cannot work.
+        withdrawableItems(request.items, resource);
         return askFirst(c, "approvals", { question: withdrawQuestion(request, agentNames([...await knownAgents(), request.agent])), label: "Withdraw approval", fields: keep(c, "sort", "resource") });
       }
       await admin.approvals.withdraw(id!, { ...(resource ? { resource } : {}), by: { surface: "web", user: c.session.user } });
@@ -992,8 +1005,9 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
           // The hosted pages offer no such form, so there is nothing to confirm.
           if (hosted) return await ruleChangeRefused(c);
           const valid = checkRuleInput("gdrive:*", input).agent;
-          const name = valid === "*" ? "any agent" : agentNames([...await knownAgents(), valid])(valid);
-          return await askFirst(c, "rules", { question: `Give ${name} access to all of your Google Drive?`, label: "Turn on full Drive access", fields: keep(c, "agent") });
+          // The same agents as on the page, so two agents with one name get the same words here.
+          const nameOf = agentNames([...await knownAgents(), ...await agentIds(), ...(await admin.rules.list()).map((r) => r.agent), valid]);
+          return await askFirst(c, "rules", { question: fullDriveQuestion(valid, nameOf), label: "Turn on full Drive access", fields: keep(c, "agent") });
         }
         await admin.rules.create("gdrive:*", input);
       }
@@ -1017,20 +1031,28 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     }
     return rule;
   };
+  /** The confirmation page of a removal. `changed`: the rule is not the one that the owner confirmed, so the page shows the rule of now. */
+  const askRemoval = async (c: Context, rule: RuleRow, changed = false) => {
+    const { now: words, ...ask } = ruleRemoval(rule, await admin.rules.list(), await chatNames(), vaultDefault, [...await knownAgents(), ...await agentIds()]);
+    return askFirst(c, "rules", { ...ask, fields: [["version", ruleVersion(rule)]] }, changed ? 409 : 200,
+      changed ? { kind: "error", text: `This rule changed after you opened the confirmation. Nothing was deleted. The rule is now: ${words}` } : null);
+  };
   add("rules.delete", "POST", "/rules/:id/delete", "owner", async (c, [id]) => {
     const rule = await ruleOf(c, id!);
     if (!rule) return;
     await c.current();
-    if (!isConfirmed(c)) {
-      if (hosted) return ruleChangeRefused(c);
-      const known = [...await knownAgents(), ...await agentIds()];
-      return askFirst(c, "rules", { ...ruleRemoval(rule, await admin.rules.list(), await chatNames(), vaultDefault, known), fields: [] });
-    }
+    // Without a version, nothing says which rule the owner confirmed.
+    const version = c.form!.get("version");
+    if (!isConfirmed(c) || !version) return hosted ? ruleChangeRefused(c) : askRemoval(c, rule);
     try {
-      await admin.rules.remove(Number(id));
+      await admin.rules.remove(Number(id), { version });
     } catch (error) {
       if (isRefusal(error)) return ruleChangeRefused(c);
-      throw error;
+      if (!(error instanceof RuleChangedError)) throw error;
+      const changed = await ruleOf(c, id!);
+      if (!changed) return;
+      await c.current();
+      return askRemoval(c, changed, true);
     }
     return redirect(c.res, "/rules?ok=deleted");
   });

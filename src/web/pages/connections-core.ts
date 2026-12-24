@@ -328,8 +328,10 @@ export function connectors(view: Omit<ConnectionsView, "agents">, now: number): 
 
 const UPSTREAM_NAME: Record<ToolChange["upstream"], string> = { granola: "Granola", notion: "Notion", gmail: "Gmail (MCP)" };
 
-/** `returnTo`: the page that a saved setting goes back to. Absent: the Integrations page. */
-/** the tool change settings. A form writes config.yaml (POST /tool-changes, CSRF-checked). Strict by default. */
+/**
+ * the tool change settings. A form writes config.yaml (POST /tool-changes, CSRF-checked). Strict by default.
+ * `returnTo`: the page that a saved setting goes back to. Absent: the Integrations page.
+ */
 export function trustControls(t: Omit<NonNullable<ConnectionsView["trust"]>, "accepted">, csrf?: string, hosted = false, compact = false, returnTo?: "/settings"): Raw {
   const choice = (target: string, options: Array<[string, string]>, current: string) => csrf ? html`<form method="post" action="/tool-changes" class="inline">
 <input type="hidden" name="csrf" value="${csrf}"><input type="hidden" name="target" value="${target}">${returnTo ? html`<input type="hidden" name="return_to" value="${returnTo}">` : ""}

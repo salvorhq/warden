@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { statement } from "./store/sqlite/statements.js";
 import type { SqlDatabase } from "./ports/sql.js";
 import type { RuleOperation } from "./messages/types.js";
@@ -22,6 +23,21 @@ export class RuleConflictError extends Error {
     this.name = "RuleConflictError";
   }
 }
+
+/** The rule is not the one that the owner confirmed. Nothing changed. */
+export class RuleChangedError extends Error {
+  constructor() {
+    super("The rule changed after the confirmation.");
+    this.name = "RuleChangedError";
+  }
+}
+
+/**
+ * The version of a rule for a confirmation: a hash of what the rule does and of its note. The time is not in it, so a
+ * save without a change keeps the version. The ID can come back for a new rule, so the other fields are in it too.
+ */
+export const ruleVersion = (r: RuleRow): string =>
+  createHash("sha256").update(JSON.stringify([r.id, r.agent, r.resource, r.operation, r.decision, r.source, r.note])).digest("hex");
 
 /**
  * The shared connector prep: the one list of rule operations. The rules table CHECK list and its rebuild in db.ts

@@ -134,7 +134,7 @@ export function overviewPage(v: OverviewView, now: number, assets: AssetUrls): R
   return html`<div class="heading between"><h1>Dashboard</h1></div>
 ${warning ? html`<p class="flash ${v.chain?.ok ? "warn" : "error"}" role="alert">${warning} <a href="/settings#audit-log">Check integrity</a></p>` : ""}
 ${gettingStarted(v, assets)}
-${first ? heroCard(first, v.csrf, now, { total: waiting, nameOf, returnTo: "/" })
+${first ? heroCard(first, v.csrf, now, { total: waiting, nameOf, returnTo: "/", hosted: v.hosted })
     : setupDone ? html`<section class="panel"><div class="empty">${glyph("verified")}<p>Nothing waits for you.</p></div></section>` : ""}
 ${v.clientPending ? html`<p class="panel-note">${plural(v.clientPending, "request awaits", "requests await")} approval in the client. <a href="/audit">View Activity</a></p>` : ""}
 ${statsPanel(v.audit, now, (v.audit[0]?.seq ?? 0) > 1 ? v.audit.length : 0)}

@@ -48,7 +48,8 @@ export interface RulesAdmin {
   create(resource: string, input: RuleInput): Promise<RuleRow>;
   /** undefined: no owner rule has this id. */
   update(id: number, input: RuleInput): Promise<RuleRow | undefined>;
-  remove(id: number): Promise<boolean>;
+  /** `version` (ruleVersion): the rule that the owner confirmed. The commit checks it: another version throws RuleChangedError and removes nothing. */
+  remove(id: number, options?: { version?: string }): Promise<boolean>;
 }
 
 export interface ApprovalsAdmin {

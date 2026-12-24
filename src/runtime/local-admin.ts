@@ -60,7 +60,7 @@ export function localAdmin(app: App, options: LocalAdminOptions): LocalAdmin {
       get: async (id) => app.rules.get(id),
       create: async (resource, input) => changes.create(resource, input),
       update: async (id, input) => changes.update(id, input),
-      remove: async (id) => changes.remove(id),
+      remove: async (id, opts) => changes.remove(id, opts?.version),
     },
     approvals: {
       list: async (options) => app.owner.list(options),

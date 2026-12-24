@@ -71,10 +71,11 @@ export const requestTitle = (request: Pick<OwnerSummary, "question" | "operation
 /**
  * The real answer forms: one POST with the CSRF token of the session. "Always allow" is never an answer. It opens the
  * rule form with the agent, the target and the operation filled in. It shows only when a rule can cover the request.
+ * `hosted`: the hosted Warden has no rule form, so the link does not show.
  */
-function answers(request: OwnerSummary, csrf: string, sort: ApprovalSort, allow = "Allow", returnTo: AnswerReturn = "/approvals"): Raw {
+function answers(request: OwnerSummary, csrf: string, sort: ApprovalSort, allow = "Allow", returnTo: AnswerReturn = "/approvals", hosted = false): Raw {
   const pending = request.items.filter((item) => item.state === "pending");
-  const links = pending.flatMap((item) => {
+  const links = hosted ? [] : pending.flatMap((item) => {
     const href = allowRule(request, item.resource);
     return href ? [html`<a href="${href}">Always allow${pending.length > 1 ? ` ${item.description || item.resource}` : ""}</a>`] : [];
   });
@@ -101,7 +102,7 @@ ${Array.from({ length: 34 }, (_, n) => html`<path d="M0 ${200 + n * 3.4} C130 ${
 </svg>`;
 
 /** The first request that waits, large. The Dashboard and the Approvals page show the same card. `nameOf`: the agent names of that page. */
-export function heroCard(request: OwnerSummary, csrf: string, now: number, options: { total?: number; select?: boolean; sort?: ApprovalSort; nameOf?: AgentNamer; returnTo?: AnswerReturn } = {}): Raw {
+export function heroCard(request: OwnerSummary, csrf: string, now: number, options: { total?: number; select?: boolean; sort?: ApprovalSort; nameOf?: AgentNamer; returnTo?: AnswerReturn; hosted?: boolean } = {}): Raw {
   const sort = options.sort ?? "newest";
   const items = waits(request);
   return html`<section class="panel feature" data-request aria-label="Pending approval">
@@ -112,7 +113,7 @@ ${moreLines(request)}${pendingItems(request)}
 ${request.purpose ? html`<p class="purpose">${request.purpose}</p>` : ""}
 ${items > 1 ? html`<p class="purpose">This approval covers ${items} items.</p>` : ""}
 ${request.unreadable ? html`<p class="purpose">This Warden cannot read the request. You can only deny it.</p>` : ""}
-<div class="hero-foot">${answers(request, csrf, sort, undefined, options.returnTo)}${detailsLink(request, sort)}
+<div class="hero-foot">${answers(request, csrf, sort, undefined, options.returnTo, options.hosted)}${detailsLink(request, sort)}
 ${options.total ? html`<a class="view-all" href="/approvals">${options.total === 1 ? "View approval" : `View all ${options.total} approvals`} ${glyph("arrow")}</a>` : ""}</div>
 </section>`;
 }
@@ -128,18 +129,18 @@ ${csrfField(csrf)}${sortField(sort)}<button class="danger">Withdraw approval</bu
 
 const subject = (request: OwnerSummary, sort: ApprovalSort, nameOf: AgentNamer) => html`<a class="subject" href="/approvals/${request.id}${sortQuery(sort)}">${requestTitle(request, nameOf)}</a>`;
 
-function requestRow(r: OwnerSummary, now: number, csrf: string, sort: ApprovalSort, nameOf: AgentNamer): Raw {
+function requestRow(r: OwnerSummary, now: number, csrf: string, sort: ApprovalSort, nameOf: AgentNamer, hosted: boolean): Raw {
   const service = serviceOfRequest(r);
   const note = [r.unreadable ? "You can only deny this request." : waits(r) > 1 ? plural(waits(r), "item", "items") : "", r.purpose].filter(Boolean).join(" · ");
   return html`<tr data-request>
 <td>${pickBox(r)}</td>
 <td><div class="request">${serviceIcon(service)}<div><span class="request-title">${SERVICE_NAME[service]} · ${subject(r, sort, nameOf)}</span>${moreLines(r)}${pendingItems(r)}${note ? html`<p>${note}</p>` : ""}</div></div></td>
-<td>${who(r.agent, nameOf)}</td><td>${when(r.created_at, now)}</td><td><div class="row-actions">${detailsLink(r, sort)}${answers(r, csrf, sort)}</div></td>
+<td>${who(r.agent, nameOf)}</td><td>${when(r.created_at, now)}</td><td><div class="row-actions">${detailsLink(r, sort)}${answers(r, csrf, sort, undefined, undefined, hosted)}</div></td>
 </tr>`;
 }
 
 /** The first request is the large card. The table has the others, and its header selects all of them, also the card. `known`: the agents of this Warden, for the names. */
-export function approvalsPage(requests: OwnerSummary[], now: number, undelivered: OwnerSummary[], csrf: string, maxBulk: number, sort: ApprovalSort = "newest", known: readonly (string | AgentIdentity)[] = []): Raw {
+export function approvalsPage(requests: OwnerSummary[], now: number, undelivered: OwnerSummary[], csrf: string, maxBulk: number, sort: ApprovalSort = "newest", known: readonly (string | AgentIdentity)[] = [], hosted = false): Raw {
   const nameOf = agentNames([...known, ...requests.map((r) => r.agent), ...undelivered.map((r) => r.agent)]);
   const time = (r: OwnerSummary) => Date.parse(r.created_at) || 0;
   const ordered = [...requests].sort((a, b) => sort === "oldest" ? time(a) - time(b) : time(b) - time(a));
@@ -147,11 +148,11 @@ export function approvalsPage(requests: OwnerSummary[], now: number, undelivered
   return html`<div class="heading between"><h1>Approvals</h1>
 <form method="get" action="/approvals" class="inline sort"><select name="sort" aria-label="Sort approvals" data-autosubmit>
 <option value="newest"${selected(sort === "newest")}>Newest first</option><option value="oldest"${selected(sort === "oldest")}>Oldest first</option></select><button class="no-script">Sort</button></form></div>
-${first ? heroCard(first, csrf, now, { select: true, sort, nameOf }) : html`<section class="panel"><div class="empty">${glyph("verified")}<p>No pending requests.</p></div></section>`}
+${first ? heroCard(first, csrf, now, { select: true, sort, nameOf, hosted }) : html`<section class="panel"><div class="empty">${glyph("verified")}<p>No pending requests.</p></div></section>`}
 ${rest.length ? html`<section class="panel queue"><table class="data"><thead><tr>
 <th><input id="all" type="checkbox" aria-label="Select all approvals"></th>
 <th><label for="all">Integration and request</label></th><th>Agent</th><th>Time</th><th>Actions</th></tr></thead>
-<tbody>${rest.map((r) => requestRow(r, now, csrf, sort, nameOf))}</tbody></table></section>` : ""}
+<tbody>${rest.map((r) => requestRow(r, now, csrf, sort, nameOf, hosted))}</tbody></table></section>` : ""}
 ${first ? html`<form method="post" action="/approvals/bulk" id="selection" data-limit="${maxBulk}" hidden>
 ${csrfField(csrf)}${sortField(sort)}<strong id="total" aria-live="polite"></strong>
 <button class="gold" name="decision" value="allow_once">Allow once</button>
@@ -168,7 +169,7 @@ ${undelivered.length ? html`<section class="card"><h2>Approved, not delivered ye
  * A request that no connector can read shows only "Deny".
  * A request with an approved item that was not delivered shows "Withdraw approval". That form posts to its own address.
  */
-export function approvalPage(request: OwnerSummary, csrf: string, now: number, details: string | null = null, sort: ApprovalSort = "newest", known: readonly (string | AgentIdentity)[] = []): Raw {
+export function approvalPage(request: OwnerSummary, csrf: string, now: number, details: string | null = null, sort: ApprovalSort = "newest", known: readonly (string | AgentIdentity)[] = [], hosted = false): Raw {
   const nameOf = agentNames([...known, request.agent]);
   const open = waits(request);
   const canWithdraw = approved(request);
@@ -195,7 +196,7 @@ ${request.unreadable ? html`<p class="flash error">This Warden cannot read the r
 <h2>What it covers</h2>
 <ul class="rules">${request.items.map((item) => html`<li><span class="rule-text">${item.description || item.resource}${item.count !== null ? ` (${item.count})` : ""}</span>
 <span class="meta">${item.resource} · ${itemState(item.state)}${item.reason ? ` · ${item.reason}` : ""}</span></li>`)}</ul>
-${open ? answers(request, csrf, sort, "Allow once") : ""}
+${open ? answers(request, csrf, sort, "Allow once", undefined, hosted) : ""}
 ${canWithdraw ? html`<div class="form-actions">${withdraw(request, csrf, sort, nameOf)}</div>` : ""}
 </section>`;
 }

@@ -19,6 +19,11 @@ const ruleQuestion = (form, decision) => {
   const found = [...new Set([own(rule.warnings, rule.agent), next].filter(Boolean))];
   return found.length ? `Change this rule? ${found.join(" ")}` : "";
 };
+// The question about full Drive access names the chosen agent, as the confirmation page of the server does.
+const agentQuestion = (form) => {
+  const text = form.getAttribute("data-confirm-agents");
+  return text ? own(JSON.parse(text), form.elements.namedItem("agent").value) : "";
+};
 // A new rule can let other Allow rules take effect. The server gives the text for each target type, agent and kind of request.
 const addWarning = (form) => {
   const text = form.getAttribute("data-add-warnings");
@@ -56,7 +61,7 @@ document.addEventListener("submit", (e) => {
   if (confirmedForm === e.target) return;
   const decision = e.target.elements.namedItem("decision")?.value;
   const msg = e.target.getAttribute("data-confirm") || (["allow", "ask", "deny"].includes(decision) && e.target.getAttribute("data-confirm-" + decision))
-    || ruleQuestion(e.target, decision) || (addWarning(e.target) && `Save this rule? ${addWarning(e.target)}`);
+    || agentQuestion(e.target) || ruleQuestion(e.target, decision) || (addWarning(e.target) && `Save this rule? ${addWarning(e.target)}`);
   if (!msg) return;
   e.preventDefault();
   pendingAction = { form: e.target, submitter: e.submitter };

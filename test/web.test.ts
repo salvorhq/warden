@@ -634,6 +634,7 @@ describe("plain-language pages", () => {
 
   it("filters by kind, agent and limit, and lists only agents with activity", async () => {
     const { cookie } = await login();
+    expect((await send("GET", "/audit", { cookie })).body).toContain("Nothing here yet.");
     app.audit.append(entry({ items: [{ resource: "email:*", rule: "r", decision: "allow", outcome: "returned", delivered_count: 1 }], source: "email" }));
     app.audit.append(entry({ agent: "busy-bee", items: [{ resource: "email:*", rule: "r", decision: "deny", outcome: "denied" }], source: "email" }));
     const page = (await send("GET", "/audit", { cookie })).body;
@@ -647,7 +648,9 @@ describe("plain-language pages", () => {
     expect(denials).not.toContain("Claude Code read");
     expect(denials).toContain('<option value="busy-bee" selected>');
     const limited = (await send("GET", "/audit?limit=50&kind=approvals", { cookie })).body;
-    expect(limited).toContain("Nothing here yet.");
+    expect(limited).toContain("No entry on this page matches the filters.");
+    expect((await send("GET", "/audit?kind=rules", { cookie })).body).toContain("No entry on this page matches the filters.");
+    expect((await send("GET", "/audit?agent=quiet-agent", { cookie })).body).toContain("No entry on this page matches the filters.");
   });
 
   describe("grouped activity", () => {

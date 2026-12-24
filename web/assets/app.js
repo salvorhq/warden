@@ -100,9 +100,11 @@ document.addEventListener("click", (e) => {
 });
 const moreFilters = document.querySelector(".more-filters");
 if (moreFilters) {
-  document.addEventListener("click", (e) => {
+  const closeIfOutside = (e) => {
     if (moreFilters.open && !moreFilters.contains(e.target)) moreFilters.open = false;
-  });
+  };
+  document.addEventListener("click", closeIfOutside);
+  document.addEventListener("focusin", closeIfOutside);
   document.addEventListener("keydown", (e) => {
     if (e.key !== "Escape" || !moreFilters.open) return;
     if (moreFilters.contains(document.activeElement)) moreFilters.querySelector("summary").focus();

@@ -124,7 +124,7 @@ export function auditPage(rows: Array<{ seq: number; entry: AuditEntry }>, filte
   if (oldest) groups.reverse();
   // `scan` holds the entries before the filters, so the label of a group tells the result of its whole request.
   const whole = new Map(flat ? [] : groupActivity([...scan].sort((a, b) => b.seq - a.seq)).map((group) => [groupKey(group[0]!.entry), group]));
-  const narrowed = Boolean(choice || filter.integration);
+  const narrowed = Boolean(filter.kind !== "all" || filter.agent || choice || filter.integration);
   const more = Number(filter.kind !== "all") + Number(filter.limit !== 100);
   return html`<div class="heading between"><h1>Activity</h1>
 <nav class="view-switch" aria-label="Activity view">${viewLink(filter, "grouped", "Grouped")}${viewLink(filter, "flat", "Every entry")}</nav></div>
@@ -141,7 +141,7 @@ ${chain.ok ? "" : html`<p class="flash error" role="alert">${warning}</p>`}
 ${flat ? html`<input type="hidden" name="view" value="flat">` : ""}<button class="no-script">Show</button>
 </form>
 ${groups.length ? html`<section class="panel"><ol class="feed log">${groups.map((g) => g.kind === "burst" ? burstRow(g.rows, now, nameOf, names, wait) : groupRow(g.rows, now, nameOf, names, wait, whole.get(groupKey(g.rows[0]!.entry))))}</ol></section>`
-    : html`<p class="panel empty">${narrowed && rows.length ? "No entry on this page matches the filters." : "Nothing here yet."}</p>`}
+    : html`<p class="panel empty">${narrowed && scan.length ? "No entry on this page matches the filters." : "Nothing here yet."}</p>`}
 ${next ? html`<p class="hint"><a href="${next}">${oldest ? "Newer" : "Older"} entries</a></p>` : ""}`;
 }
 

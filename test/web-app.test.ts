@@ -30,7 +30,7 @@ function load(ids: Record<string, object>, selectors: Record<string, object[]>, 
   return { document, window };
 }
 
-it("closes More filters on an outside click and returns focus on Escape inside the menu", () => {
+it("closes More filters on an outside click or focus change and returns focus on Escape inside the menu", () => {
   const field = { closest: () => null };
   const summary = { focus: vi.fn() };
   const menu = { open: true, contains: (target: object) => target === field, querySelector: (selector: string) => selector === "summary" ? summary : null };
@@ -38,6 +38,11 @@ it("closes More filters on an outside click and returns focus on Escape inside t
   document.fire("click", { target: field });
   expect(menu.open).toBe(true);
   document.fire("click", { target: { closest: () => null } });
+  expect(menu.open).toBe(false);
+  menu.open = true;
+  document.fire("focusin", { target: field });
+  expect(menu.open).toBe(true);
+  document.fire("focusin", { target: {} });
   expect(menu.open).toBe(false);
   expect(summary.focus).not.toHaveBeenCalled();
   menu.open = true;

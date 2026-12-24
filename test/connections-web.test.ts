@@ -38,6 +38,11 @@ const rowOf = (page: string, id: string) => {
   expect(start, id).toBeGreaterThan(-1);
   return page.slice(start, page.indexOf("</tr>", start));
 };
+const dialogOf = (page: string, id: string) => {
+  const start = page.indexOf(`<dialog id="${id}"`);
+  expect(start, id).toBeGreaterThan(-1);
+  return page.slice(start, page.indexOf("</dialog>", start));
+};
 const stateOf = (page: string, id: string) => /<span class="pill[^"]*">([^<]+)<\/span>/.exec(rowOf(page, id))?.[1];
 const countOf = (page: string, id: string) => /(?:class="count">|aria-controls="[^"]+">)([^<]+)</.exec(rowOf(page, id))?.[1] ?? null;
 const activeCount = (page: string) => CONNECTOR_IDS.filter((id) => stateOf(page, id) === "Active").length;
@@ -170,21 +175,73 @@ describe("Connections page connectors", () => {
     expect(table.indexOf('id="whatsapp"')).toBeGreaterThan(table.indexOf('id="notion"'));
     expect(rowOf(page, "granola")).toContain(">Repair</a>");
     expect(table.slice(table.indexOf('id="whatsapp"'))).not.toMatch(/<button|<a |<form/);
-    expect(page).not.toMatch(/Each new event|Each change asks|Every change asks|Read and write/);
     expect(table.match(/class="button small gold"/g)).toHaveLength(1);
     expect(table).not.toContain("cannot read");
   });
 
-  it("shows a broken account once under Google, with Reauthenticate, and keeps the services connected", () => {
+  it("does not promise read-only access before hosted sign-in", () => {
+    const page = connectionsPage(EMPTY, NOW, "csrf", undefined, true).html;
+    for (const id of ["google-calendar", "google-drive", "notion"]) {
+      expect(rowOf(page, id), id).toContain("Read and write");
+      expect(dialogOf(page, `connect-${id}`), id).not.toMatch(/read[- ]only/i);
+    }
+  });
+
+  it("shows hosted write access for full Google scopes and Notion, and read access for Gmail", () => {
+    const app = googleApp([{ id: "home", scope: ALL }]);
+    const page = connectionsPage(viewOf(app, {
+      notion: { state: "ok", workspace: "Example Co", tools: 12, hidden: [], changed: [], reviewedAt: null },
+    }), NOW, "csrf", undefined, true).html;
+    for (const id of ["google-calendar", "google-drive", "notion"]) {
+      expect(rowOf(page, id), id).toContain("Read and write");
+    }
+    expect(rowOf(page, "gmail")).toContain("Read only");
+    app.close();
+  });
+
+  it("keeps hosted Calendar and Drive read only with read scopes", () => {
+    const app = googleApp([{ id: "home", scope: READ }]);
+    const page = connectionsPage(viewOf(app), NOW, "csrf", undefined, true).html;
+    for (const id of ["google-calendar", "google-drive"]) {
+      expect(rowOf(page, id), id).toContain("Read only");
+    }
+    app.close();
+  });
+
+  it("offers Add account in the hosted Google dialog when all three services are on", () => {
+    const app = googleApp([{ id: "home", scope: ALL }]);
+    const page = connectionsPage(viewOf(app), NOW, "csrf", undefined, true).html;
+    expect(dialogOf(page, "google-details")).toContain('href="/connect/google/start?connector=gmail">Add account</a>');
+    app.close();
+  });
+
+  it("offers Repair for a signed-out Google account and keeps the other account connected", () => {
     const app = googleApp([{ id: "home", scope: ALL }, { id: "old", scope: ALL, status: "needs_reconnect" }]);
-    const page = connectionsPage(viewOf(app), NOW).html;
-    expect(stateOf(page, "gmail")).toBe("Active");
+    const view = viewOf(app);
+    const page = connectionsPage(view, NOW).html;
+    for (const id of ["gmail", "google-calendar", "google-drive"]) {
+      expect(stateOf(page, id), id).toBe("Needs reauth");
+      expect(rowOf(page, id), id).toContain('href="#google-details">Repair</a>');
+    }
+    expect(connectors(view, NOW).filter((s) => s.state === "ok").map((s) => s.id)).toEqual(["gmail", "google-calendar", "google-drive"]);
     expect(rowOf(page, "gmail")).toContain("<p>sam@home.example</p>");
     const problems = page.slice(page.indexOf('<ul class="problems">'), page.indexOf('<ul class="accounts"'));
     expect(problems).toContain('<span class="problem-name">sam@old.example</span>');
     expect(problems).toContain('<summary class="button small">Reauthenticate</summary>');
     expect(problems).toContain("warden google reconsent old");
-    expect(needAttention(viewOf(app), NOW)).toBe(1);
+    expect(needAttention(view, NOW)).toBe(1);
+    app.close();
+  });
+
+  it("shows Needs attention on hosted Google rows when one account works and another is unavailable", () => {
+    const app = googleApp([{ id: "home", scope: ALL }, { id: "old", scope: ALL }]);
+    app.emailAccounts.setStatus("old", "unavailable");
+    const page = connectionsPage(viewOf(app), NOW, "csrf", undefined, true).html;
+    for (const id of ["gmail", "google-calendar", "google-drive"]) {
+      expect(stateOf(page, id), id).toBe("Needs attention");
+      expect(rowOf(page, id), id).toContain('href="#google-details">Repair</a>');
+    }
+    app.close();
   });
 
   it("puts Rules inside the menu of a connected service", () => {

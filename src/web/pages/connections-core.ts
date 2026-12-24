@@ -67,6 +67,8 @@ export interface ServiceRow {
   /** The steps to disconnect. */
   disconnect?: Raw;
   problems: Problem[];
+  /** One Google account can need repair while another keeps the service connected. */
+  hasAccountProblem?: boolean;
   /** true: a new sign-in does not repair every problem. The Google rows set it, because their problems show once, on the account. */
   review?: boolean;
   /** The facts in the Details dialog. */
@@ -105,6 +107,7 @@ ${hosted ? hostedFix(s, p) : popover(p.reauth ? "Reauthenticate" : p.action, "",
 }
 
 const idle = (s: ServiceRow) => s.state === "new" || s.state === "off";
+const needsRepair = (s: ServiceRow) => s.state === "error" || s.hasAccountProblem === true;
 const googleService = (s: ServiceRow) => s.id === "gmail" || s.id === "google-calendar" || s.id === "google-drive";
 const rank = (s: ServiceRow, hosted: boolean) => hosted && s.id === "whatsapp" ? 2 : Number(idle(s));
 
@@ -115,7 +118,7 @@ const resource: Record<ConnectorId, string> = {
 
 function statePill(s: ServiceRow): Raw | "" {
   if (idle(s)) return "";
-  const [tone, text]: [PillTone, string] = s.state === "ok" ? ["allow", "Active"]
+  const [tone, text]: [PillTone, string] = !needsRepair(s) ? ["allow", "Active"]
     : ["ask", s.review || s.problems.some((p) => !p.reauth) ? "Needs attention" : "Needs reauth"];
   return pill(tone, text);
 }
@@ -136,7 +139,7 @@ function serviceDialogs(s: ServiceRow, c: TableContext): Raw | "" {
   if (rank(s, c.hosted) === 2) return "";
   const name = CONNECTOR_NAME[s.id];
   if (idle(s)) return dialog(`connect-${s.id}`, `Connect ${name}`, c.hosted
-    ? html`<p>Warden asks for read-only access to ${resource[s.id].toLowerCase()}.</p>
+    ? html`<p>Review the permissions for ${resource[s.id].toLowerCase()} before you connect.</p>
 <div class="actions"><button type="button" data-dismiss>Cancel</button>${connectLink(s.id, "Continue", "gold")}</div>` : html`<p>${s.about}</p>${s.connect}`);
   const google = googleService(s);
   if (google && s.id !== "gmail") return "";
@@ -154,7 +157,7 @@ function serviceRow(s: ServiceRow, c: TableContext): Raw {
   const name = CONNECTOR_NAME[s.id];
   const count = s.count ? html`<span class="count">${s.count}</span>` : "";
   const meta = macOnly ? "Self-hosted macOS only" : s.account ? html`${s.account}${count ? html` · ${count}` : ""}` : count || resource[s.id];
-  const write = !c.hosted && (idle(s) ? ["google-drive", "google-calendar", "notion"].includes(s.id) : s.write);
+  const write = idle(s) ? ["google-drive", "google-calendar", "notion"].includes(s.id) : s.write;
   const access = write ? html`<div class="info-title">Read and write${info(`access-${s.id}`, name, html`<p>${idle(s) ? s.about : s.access}</p>`)}</div>` : "Read only";
   const disconnectId = googleService(s) ? "disconnect-google" : `disconnect-${s.id}`;
   const canDisconnect = c.hosted ? c.csrf && disconnectAction(s, c) : s.disconnect;
@@ -162,7 +165,7 @@ function serviceRow(s: ServiceRow, c: TableContext): Raw {
     ? html`<a class="button small" ${connectAttributes(s.id, c.hosted)} aria-label="Connect ${name}">Connect</a>`
     : html`<details class="svc-menu" name="services"><summary class="button" aria-label="Actions for ${name}"><span aria-hidden="true">•••</span></summary>
 <div class="svc-options">
-<a data-open="${panel}" aria-haspopup="dialog" href="#${panel}">${s.state === "error" ? "Repair" : "Details"}</a>
+<a data-open="${panel}" aria-haspopup="dialog" href="#${panel}">${needsRepair(s) ? "Repair" : "Details"}</a>
 ${rulesLink(s.id)}
 ${canDisconnect ? html`<a class="danger" data-open="${disconnectId}" aria-haspopup="dialog" href="#${disconnectId}">Disconnect</a>` : ""}
 </div></details>`;
@@ -264,10 +267,11 @@ function googleServices(list: GoogleAccount[], now: number): ServiceRow[] {
   // The account exists, but the owner did not tick this service on the Google page.
   const consent = list.filter((a) => !a.problem).map((a) => html`<p>${command(`warden google reconsent ${a.row.id}`)}</p>`);
   const connect = consent.length ? html`<p>Run this on the server. Then tick the boxes on the Google page:</p>${consent}` : GMAIL_CONNECT;
+  const hasAccountProblem = list.some((a) => a.problem !== null);
   const review = list.some((a) => a.problem && !a.problem.reauth);
   const row = (id: ConnectorId, about: string, pick: (a: GoogleAccount) => Access, full: string, read: string): ServiceRow => {
     const { full: all, ...state } = googleState(list, pick);
-    return { id, iconFile: CONNECTOR_ICON[id], about, ...state, write: all && id !== "gmail", access: all ? full : read, connect, problems: [], review,
+    return { id, iconFile: CONNECTOR_ICON[id], about, ...state, write: all && id !== "gmail", access: all ? full : read, connect, problems: [], hasAccountProblem, review,
       ...(last ? { checked: last } : {}), ...(disconnect ? { disconnect } : {}) };
   };
   return [
@@ -284,7 +288,7 @@ function googleDetails(list: GoogleAccount[], now: number, hosted: boolean): Raw
   return dialog("google-details", "Google accounts", html`<div id="google">
 ${problemList("gmail", broken, hosted)}
 <ul class="accounts" id="google-accounts">${list.map((a) => accountLine(a, now, hosted))}</ul>
-${hosted ? "" : popover("Add account", "", GMAIL_CONNECT, "Add a Google account")}</div>`);
+${hosted ? connectLink("gmail", "Add account") : popover("Add account", "", GMAIL_CONNECT, "Add a Google account")}</div>`);
 }
 
 /* Notion, Granola and WhatsApp: one connection each. */

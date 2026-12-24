@@ -46,6 +46,8 @@ export interface NotionSource {
 export class NotionMcpSource implements NotionSource {
   private readonly cache = new Map<string, { at: number; value: unknown }>();
   private checkedAt: number | null = null;
+  /** Goes up when a tool check starts and when a kept result is ended. Only the check that holds the latest number keeps its result. */
+  private checkSeq = 0;
   /** The check in flight, in the retained mode only. Concurrent calls share it; it is cleared when it settles. */
   private checking: Promise<void> | null = null;
   /**
@@ -131,20 +133,31 @@ export class NotionMcpSource implements NotionSource {
    * The pin of this moment is the one that the check expects.
    */
   private startCheck(): (current: Fingerprint) => Promise<void> {
-    this.checkedAt = null;
+    const seq = this.clearCheck();
     const expected = this.pinned();
-    return (current) => this.verify(current, expected);
+    return async (current) => {
+      try { return await this.verify(current, expected, seq); }
+      // A check that is still in flight can hold an older tool list, so it must not keep its result either.
+      catch (error) { this.clearCheck(); throw error; }
+    };
+  }
+
+  /** End the kept result. A check that started before this moment can still pass, but it does not keep its result. */
+  private clearCheck(): number {
+    this.checkedAt = null;
+    return ++this.checkSeq;
   }
 
   /** Compare the tools of a session with the pin. It throws when a call must not be sent. */
-  private async verify(current: Fingerprint, expected: Fingerprint): Promise<void> {
+  private async verify(current: Fingerprint, expected: Fingerprint, seq: number): Promise<void> {
     // A kept result is no longer valid if this check fails.
     this.checkedAt = null;
     const stored = this.pinned();
     // Another check or the owner accepted new tools after this one started. This tool list can be older than that pin.
     if (!sameFingerprint(stored, expected)) throw new NotionBlockedError("The accepted Notion tools changed during the check. Try again.");
     // Hosted keeps no check result: `blocked` is set only in the retained mode. The error blocks the operation itself.
-    const block = (value: boolean) => { if (this.retain) this.blocked = value; };
+    // Only the latest check clears it.
+    const block = (value: boolean) => { if (this.retain && (value || this.checkSeq === seq)) this.blocked = value; };
     const { blocked } = compareFingerprint(stored, current, NOTION_ALLOWLIST);
     const change = blocked.length && this.o.audit && this.o.trusted?.()
       ? autoAcceptable("notion", stored, current, NOTION_ALLOWLIST, this.o.upstream.url, this.o.publisher) : null;
@@ -158,8 +171,10 @@ export class NotionMcpSource implements NotionSource {
       try { this.o.audit!.append(toolChangeEntry(change, new Date(this.now()).toISOString())); }
       catch (error) { block(true); throw error; }
       await this.o.vault.acceptTools({ fingerprint: current, review: review(current, current, this.now()) }, { fingerprint: stored });
+      // The pin is new now. A result that a newer check kept during the write belongs to the old pin.
+      if (this.checkSeq !== seq) this.clearCheck();
     }
-    if (this.retain) this.checkedAt = this.now();
+    if (this.retain && this.checkSeq === seq) this.checkedAt = this.now();
   }
 
   async prepare(tool: NotionTool): Promise<void> {

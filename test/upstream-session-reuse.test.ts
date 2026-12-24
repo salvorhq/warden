@@ -18,13 +18,20 @@ function wire() {
   const seen: Step[] = [];
   const fail: Partial<Record<Step, number[]>> = {};
   /** Runs when a request gets a fictional failure, so a test can change the server between two attempts. */
-  const hooks: { onFail: () => void; holdList: Promise<void> | null } = { onFail: () => {}, holdList: null };
+  const hooks: { onFail: () => void; holdList: Promise<void> | null; delayList: Promise<void> | null } = { onFail: () => {}, holdList: null, delayList: null };
   const fetchImpl: typeof fetch = async (input, init) => {
     const method = typeof init?.body === "string" ? (JSON.parse(init.body) as { method?: string }).method : undefined;
     if (method && STEPS.includes(method)) {
       seen.push(method as Step);
       const status = fail[method as Step]?.shift();
       if (status) { hooks.onFail(); return new Response("fictional failure", { status, headers: { "retry-after": "0" } }); }
+    }
+    if (method === "tools/list" && hooks.delayList) {
+      // The request arrives late, so the server answers with its tools of that later time.
+      const delayed = hooks.delayList;
+      hooks.delayList = null;
+      await delayed;
+      return fetch(input, init);
     }
     if (method === "tools/list" && hooks.holdList) {
       // The server answers now, and the answer arrives late.
@@ -245,6 +252,39 @@ describe.each([["Granola", granola], ["Notion", notion]] as const)("%s: one MCP 
     expect(accepted).toEqual([newer]);
     expect(audit.append).toHaveBeenCalledTimes(1);
     expect(fake.mcpCalls).toHaveLength(before);
+  });
+
+  it.each(["older", "newer"])("the %s of two checks passes late with an old tool list after the other one failed: no result is kept", async (late) => {
+    const { fake, net, source, read, Blocked } = await make(true);
+    const gate = () => { let open = () => {}; const wait = new Promise<void>((resolve) => { open = resolve; }); return { open, wait }; };
+    const [older, newer] = [gate(), gate()];
+    const lists = (count: number) => vi.waitFor(() => expect(net.seen.filter((m) => m === "tools/list")).toHaveLength(count));
+    await read();
+    net.seen.length = 0;
+    // The older check belongs to a replacement session, so the next operation does not share it.
+    net.fail["tools/call"] = [429];
+    net.hooks.onFail = () => { net.hooks[late === "older" ? "holdList" : "delayList"] = older.wait; net.hooks.onFail = () => {}; };
+    const first = read().catch((e: unknown) => e);
+    await lists(1);
+    if (late === "newer") net.hooks.holdList = newer.wait;
+    // A held answer holds the old schema: give the server time to make it before the schema changes.
+    else await new Promise((resolve) => setTimeout(resolve, 50));
+    const change = () => { fake.state.schema = "v2"; };
+    if (late === "older") change();
+    const second = read().catch((e: unknown) => e);
+    await lists(2);
+    if (late === "newer") { await new Promise((resolve) => setTimeout(resolve, 50)); change(); older.open(); }
+    expect(await (late === "older" ? second : first)).toBeInstanceOf(Blocked);
+    if (source instanceof NotionMcpSource) expect(source.blocked).toBe(true);
+    (late === "older" ? older : newer).open();
+    // The late check itself passes: its tool list agrees with the pin.
+    expect(await (late === "older" ? first : second)).not.toBeInstanceOf(Error);
+    if (source instanceof NotionMcpSource) expect(source.blocked).toBe(true);
+    net.seen.length = 0;
+    await expect(read()).rejects.toBeInstanceOf(Blocked);
+    expect(net.seen).toEqual(["initialize", "tools/list"]);
+    if (source instanceof NotionMcpSource) expect(source.blocked).toBe(true);
+    expectClosed(5);
   });
 
   it.each([false, true])("concurrent operations (retainToolCheck %s)", async (retain) => {

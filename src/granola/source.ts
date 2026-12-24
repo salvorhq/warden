@@ -51,6 +51,8 @@ type Call = (tool: string, args: Record<string, unknown>) => Promise<Record<stri
 export class GranolaMcpSource implements GranolaSource {
   private readonly cache = new Map<string, { at: number; value: unknown }>();
   private checkedAt: number | null = null;
+  /** Goes up when a tool check starts and when a kept result is ended. Only the check that holds the latest number keeps its result. */
+  private checkSeq = 0;
   /** The check in flight, in the retained mode only. Concurrent calls share it; it is cleared when it settles. */
   private checking: Promise<Set<string>> | null = null;
   /** the upstream tool names at the last check. A tool outside this set fails closed for its own Warden tool only. */
@@ -95,8 +97,9 @@ export class GranolaMcpSource implements GranolaSource {
     this.pinned();
     let present: Set<string> | null;
     if (this.retain) {
-      if (this.checkedAt === null || this.now() - this.checkedAt >= 3_600_000) await (this.checking ??= this.check(op.session).finally(() => { this.checking = null; }));
-      present = this.present;
+      // A check that did not keep its result still gives its own tool names to the operations that waited for it.
+      if (this.checkedAt === null || this.now() - this.checkedAt >= 3_600_000) present = await (this.checking ??= this.check(op.session).finally(() => { this.checking = null; }));
+      else present = this.present;
     } else {
       // Hosted: one check for each operation, on its own session. Concurrent operations never share it.
       // The names live in `op`, which ends with the operation.
@@ -127,13 +130,23 @@ export class GranolaMcpSource implements GranolaSource {
    * The pin of this moment is the one that the check expects.
    */
   private startCheck(): (current: Fingerprint) => Promise<Set<string>> {
-    this.checkedAt = null;
+    const seq = this.clearCheck();
     const expected = this.pinned();
-    return (current) => this.verify(current, expected);
+    return async (current) => {
+      try { return await this.verify(current, expected, seq); }
+      // A check that is still in flight can hold an older tool list, so it must not keep its result either.
+      catch (error) { this.clearCheck(); throw error; }
+    };
+  }
+
+  /** End the kept result. A check that started before this moment can still pass, but it does not keep its result. */
+  private clearCheck(): number {
+    this.checkedAt = null;
+    return ++this.checkSeq;
   }
 
   /** Compare the tools of a session with the pin. It throws when a call must not be sent. */
-  private async verify(current: Fingerprint, expected: Fingerprint): Promise<Set<string>> {
+  private async verify(current: Fingerprint, expected: Fingerprint, seq: number): Promise<Set<string>> {
     // A kept result is no longer valid if this check fails.
     this.checkedAt = null;
     const stored = this.pinned();
@@ -149,9 +162,11 @@ export class GranolaMcpSource implements GranolaSource {
       // check finds the change again: an extra accept entry is possible, a pin without an entry is not.
       this.o.audit!.append(toolChangeEntry(change, new Date(this.now()).toISOString()));
       await this.o.vault.acceptTools({ fingerprint: current }, { fingerprint: stored });
+      // The pin is new now. A result that a newer check kept during the write belongs to the old pin.
+      if (this.checkSeq !== seq) this.clearCheck();
     }
     const present = new Set(Object.keys(current.tools));
-    if (this.retain) {
+    if (this.retain && this.checkSeq === seq) {
       this.present = present;
       this.checkedAt = this.now();
     }

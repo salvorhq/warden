@@ -48,7 +48,7 @@ export class NotionMcpSource implements NotionSource {
   private checkedAt: number | null = null;
   /** Goes up when a tool check starts and when a kept result is ended. Only the check that holds the latest number keeps its result. */
   private checkSeq = 0;
-  /** The check in flight, in the retained mode only. Concurrent calls share it; it is cleared when it settles. */
+  /** The check in flight, in the retained mode only. Concurrent calls share it; it is cleared when it settles or when clearCheck() runs. */
   private checking: Promise<void> | null = null;
   /**
    * True after the hourly check found a changed tool. The Connections page shows it. With retainToolCheck false it
@@ -113,7 +113,14 @@ export class NotionMcpSource implements NotionSource {
     // Hosted: each operation checks the tools on its own session. Concurrent operations never share a check.
     if (!this.retain) return this.check(session);
     if (this.checkedAt !== null && this.now() - this.checkedAt < 3_600_000) return;
-    return this.checking ??= this.check(session).finally(() => { this.checking = null; });
+    return this.sharedCheck(session);
+  }
+
+  /** Join the check in flight, or start one. clearCheck() can already have replaced it when it settles, so it clears only itself. */
+  private sharedCheck(session: UpstreamSession): Promise<void> {
+    if (this.checking) return this.checking;
+    const run: Promise<void> = this.check(session).finally(() => { if (this.checking === run) this.checking = null; });
+    return this.checking = run;
   }
 
   private pinned(): Fingerprint {
@@ -142,16 +149,18 @@ export class NotionMcpSource implements NotionSource {
     };
   }
 
-  /** End the kept result. A check that started before this moment can still pass, but it does not keep its result. */
+  /**
+   * End the kept result. A check that started before this moment can still pass, but it does not keep its result, and no
+   * new operation joins it.
+   */
   private clearCheck(): number {
     this.checkedAt = null;
+    this.checking = null;
     return ++this.checkSeq;
   }
 
   /** Compare the tools of a session with the pin. It throws when a call must not be sent. */
   private async verify(current: Fingerprint, expected: Fingerprint, seq: number): Promise<void> {
-    // A kept result is no longer valid if this check fails.
-    this.checkedAt = null;
     const stored = this.pinned();
     // Another check or the owner accepted new tools after this one started. This tool list can be older than that pin.
     if (!sameFingerprint(stored, expected)) throw new NotionBlockedError("The accepted Notion tools changed during the check. Try again.");
@@ -164,6 +173,8 @@ export class NotionMcpSource implements NotionSource {
     block(blocked.length > 0 && !change);
     if (blocked.length > 0 && !change) throw new NotionBlockedError("A Notion tool changed. Run warden notion check, then --accept.");
     if (change) {
+      // The tools changed, so a result that a newer check kept must not serve calls during the pin write.
+      this.checkedAt = null;
       // The same write as warden notion check --accept. The review lists new tools as hidden; offered() never shows them.
       // Audit first, then the pin (review RR-MAJ-1). A pin is never saved without its accept entry. If the entry
       // cannot be written, the old pin stays and the call blocks. If the pin write fails, the call blocks and the next

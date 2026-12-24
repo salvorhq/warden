@@ -53,7 +53,7 @@ export class GranolaMcpSource implements GranolaSource {
   private checkedAt: number | null = null;
   /** Goes up when a tool check starts and when a kept result is ended. Only the check that holds the latest number keeps its result. */
   private checkSeq = 0;
-  /** The check in flight, in the retained mode only. Concurrent calls share it; it is cleared when it settles. */
+  /** The check in flight, in the retained mode only. Concurrent calls share it; it is cleared when it settles or when clearCheck() runs. */
   private checking: Promise<Set<string>> | null = null;
   /** the upstream tool names at the last check. A tool outside this set fails closed for its own Warden tool only. */
   private present: Set<string> | null = null;
@@ -98,7 +98,7 @@ export class GranolaMcpSource implements GranolaSource {
     let present: Set<string> | null;
     if (this.retain) {
       // A check that did not keep its result still gives its own tool names to the operations that waited for it.
-      if (this.checkedAt === null || this.now() - this.checkedAt >= 3_600_000) present = await (this.checking ??= this.check(op.session).finally(() => { this.checking = null; }));
+      if (this.checkedAt === null || this.now() - this.checkedAt >= 3_600_000) present = await this.sharedCheck(op.session);
       else present = this.present;
     } else {
       // Hosted: one check for each operation, on its own session. Concurrent operations never share it.
@@ -106,6 +106,13 @@ export class GranolaMcpSource implements GranolaSource {
       present = op.present ??= await this.check(op.session);
     }
     this.offers(tool, present);
+  }
+
+  /** Join the check in flight, or start one. clearCheck() can already have replaced it when it settles, so it clears only itself. */
+  private sharedCheck(session: UpstreamSession): Promise<Set<string>> {
+    if (this.checking) return this.checking;
+    const run: Promise<Set<string>> = this.check(session).finally(() => { if (this.checking === run) this.checking = null; });
+    return this.checking = run;
   }
 
   private pinned(): Fingerprint {
@@ -139,16 +146,18 @@ export class GranolaMcpSource implements GranolaSource {
     };
   }
 
-  /** End the kept result. A check that started before this moment can still pass, but it does not keep its result. */
+  /**
+   * End the kept result. A check that started before this moment can still pass, but it does not keep its result, and no
+   * new operation joins it.
+   */
   private clearCheck(): number {
     this.checkedAt = null;
+    this.checking = null;
     return ++this.checkSeq;
   }
 
   /** Compare the tools of a session with the pin. It throws when a call must not be sent. */
   private async verify(current: Fingerprint, expected: Fingerprint, seq: number): Promise<Set<string>> {
-    // A kept result is no longer valid if this check fails.
-    this.checkedAt = null;
     const stored = this.pinned();
     // Another check or the owner accepted new tools after this one started. This tool list can be older than that pin.
     if (!sameFingerprint(stored, expected)) throw new GranolaBlockedError("The accepted Granola tools changed during the check. Try again.");
@@ -157,6 +166,8 @@ export class GranolaMcpSource implements GranolaSource {
       const change = this.o.audit && this.o.trusted?.()
         ? autoAcceptable("granola", stored, current, GRANOLA_ALLOWLIST, this.o.upstream.url, this.o.publisher, true) : null;
       if (!change) throw new GranolaBlockedError("A Granola tool changed. Run warden granola check, then --accept.");
+      // The tools changed, so a result that a newer check kept must not serve calls during the pin write.
+      this.checkedAt = null;
       // Audit first, then the pin (review RR-MAJ-1). A pin is never saved without its accept entry. If the entry
       // cannot be written, the old pin stays and the call blocks. If the pin write fails, the call blocks and the next
       // check finds the change again: an extra accept entry is possible, a pin without an entry is not.

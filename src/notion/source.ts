@@ -1,5 +1,5 @@
 import type { AuditLog } from "../audit.js";
-import { compareFingerprint, UpstreamError, type UpstreamMcp } from "../upstream/mcp.js";
+import { compareFingerprint, UpstreamError, type UpstreamMcp, type UpstreamSession } from "../upstream/mcp.js";
 import { autoAcceptable, toolChangeEntry } from "../upstream/trust.js";
 import { review } from "./connect.js";
 import type { NotionCredentialSource } from "../ports/connector-credentials.js";
@@ -106,7 +106,7 @@ export class NotionMcpSource implements NotionSource {
    * a changed allowlisted tool blocks every call until the owner accepts it. Unknown new tools stay hidden. Checked hourly.
    * on a trusted upstream Warden accepts the change itself, unless an allowlisted tool is missing.
    */
-  private async ready(): Promise<void> {
+  private async ready(session: UpstreamSession): Promise<void> {
     const credentials = this.o.vault.load();
     if (!credentials) throw new NotionBlockedError("Notion is not connected.");
     if (!credentials.fingerprint) throw new NotionBlockedError("Notion tools are not checked yet. Run warden notion check --accept.");
@@ -115,7 +115,7 @@ export class NotionMcpSource implements NotionSource {
     // Hosted keeps no check result: `blocked` is set only in the retained mode. The error blocks the operation itself.
     const block = (value: boolean) => { if (this.retain) this.blocked = value; };
     this.checking ??= (async () => {
-      const current = await this.o.upstream.fingerprint();
+      const current = await session.fingerprint();
       const { blocked } = compareFingerprint(stored, current, NOTION_ALLOWLIST);
       const change = blocked.length && this.o.audit && this.o.trusted?.()
         ? autoAcceptable("notion", stored, current, NOTION_ALLOWLIST, this.o.upstream.url, this.o.publisher) : null;
@@ -136,21 +136,24 @@ export class NotionMcpSource implements NotionSource {
   }
 
   async prepare(tool: NotionTool): Promise<void> {
-    await this.ready();
+    await this.o.upstream.session((session) => this.ready(session));
     if (!upstreamFor(tool, this.offered())) throw new NotionBlockedError("Notion does not offer this tool.");
   }
 
   /** The tool check and the upstream name of a call. It sends nothing that changes Notion. */
-  private async upstreamName(tool: NotionTool): Promise<string> {
-    await this.ready();
+  private async upstreamName(tool: NotionTool, session: UpstreamSession): Promise<string> {
+    await this.ready(session);
     const name = upstreamFor(tool, this.offered());
     if (!name) throw new NotionBlockedError("Notion does not offer this tool.");
     return name;
   }
 
+  /** The tool check, then the call, on one MCP session. */
   private async call(call: NotionCall): Promise<Record<string, unknown>> {
-    const name = await this.upstreamName(call.tool);
-    return this.o.upstream.call(name, upstreamArgs(call, name));
+    return this.o.upstream.session(async (session) => {
+      const name = await this.upstreamName(call.tool, session);
+      return session.call(name, upstreamArgs(call, name));
+    });
   }
 
   async search(query: string): Promise<SearchHit[]> {
@@ -181,10 +184,12 @@ export class NotionMcpSource implements NotionSource {
     try {
       // The tool check runs again here when the source keeps no check result (hosted). A failure of it comes before the write
       // request, so it is a refusal and not an unknown outcome. A failure of the write request itself stays unknown.
-      let name: string;
-      try { name = await this.upstreamName(call.tool); }
-      catch (error) { throw refusedBeforeWrite(error) ? error : new NotionToolCheckError(error); }
-      return parseWrite(await this.o.upstream.call(name, upstreamArgs(call, name)));
+      return parseWrite(await this.o.upstream.session(async (session) => {
+        let name: string;
+        try { name = await this.upstreamName(call.tool, session); }
+        catch (error) { throw refusedBeforeWrite(error) ? error : new NotionToolCheckError(error); }
+        return session.call(name, upstreamArgs(call, name));
+      }));
     }
     // A write can move a page or change a title. The next decision must read the new facts.
     finally { this.cache.clear(); }

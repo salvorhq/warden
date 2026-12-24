@@ -1,6 +1,7 @@
 import { WARDEN_VERSION } from "../version.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport, StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { CallToolResultSchema } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import { createHash } from "node:crypto";
 import { canonicalJson } from "../audit.js";
@@ -46,6 +47,14 @@ export interface UpstreamOptions {
   textResult?: boolean;
 }
 
+/** The requests of one operation. They share one MCP session, so the tool check and the tool call need one initialize. */
+export interface UpstreamSession {
+  fingerprint(): Promise<Fingerprint>;
+  call(name: string, args: Record<string, unknown>): Promise<Record<string, unknown>>;
+}
+/** The open client of a session. null before the first request and after a failed one. */
+interface Held { client: Client | null }
+
 const sha = (value: unknown) => createHash("sha256").update(canonicalJson(value)).digest("hex");
 
 /** names and schemas only. Descriptions are long prompt text that changes often. */
@@ -69,7 +78,35 @@ export class UpstreamMcp {
   /** the URL that Warden calls. Trust compares its origin with the publisher. */
   get url(): string { return this.o.url; }
 
-  private async withClient<T>(work: (client: Client) => Promise<T>): Promise<T> {
+  /**
+   * Run one operation on one MCP session. The session opens at the first request and closes when `work` settles.
+   * The caller checks the fingerprint before it calls a tool: this class does not hold the pin.
+   */
+  async session<T>(work: (session: UpstreamSession) => Promise<T>): Promise<T> {
+    return this.holding((held) => work({
+      fingerprint: async () => fingerprintTools(await this.listOn(held)),
+      call: (name, args) => this.callOn(held, name, args),
+    }));
+  }
+
+  private async holding<T>(work: (held: Held) => Promise<T>): Promise<T> {
+    const held: Held = { client: null };
+    try { return await work(held); }
+    finally { await this.release(held); }
+  }
+
+  private async release(held: Held): Promise<void> {
+    const client = held.client;
+    held.client = null;
+    await client?.close().catch(() => undefined);
+  }
+
+  /** Send requests on the held client, or open one first. A failure closes it, so a retry starts on a new session. */
+  private async withClient<T>(held: Held, work: (client: Client) => Promise<T>): Promise<T> {
+    if (held.client) {
+      try { return await work(held.client); }
+      catch (error) { await this.release(held); throw error; }
+    }
     const doFetch = this.o.fetchImpl ?? fetch;
     const transport = new StreamableHTTPClientTransport(new URL(this.o.url), {
       // No authProvider: the SDK would ask Google for every advertised scope, including send.
@@ -86,11 +123,13 @@ export class UpstreamMcp {
       },
     });
     const client = new Client({ name: "warden", version: WARDEN_VERSION }, { capabilities: {} });
+    held.client = client;
     try {
       await client.connect(transport, { timeout: this.o.timeoutMs ?? 30_000 });
       return await work(client);
-    } finally {
-      await client.close().catch(() => undefined);
+    } catch (error) {
+      await this.release(held);
+      throw error;
     }
   }
 
@@ -108,7 +147,11 @@ export class UpstreamMcp {
   }
 
   async listTools(): Promise<Array<{ name: string; inputSchema: unknown; outputSchema?: unknown }>> {
-    return this.retrying(() => this.withClient(async (client) => {
+    return this.holding((held) => this.listOn(held));
+  }
+
+  private async listOn(held: Held): Promise<Array<{ name: string; inputSchema: unknown; outputSchema?: unknown }>> {
+    return this.retrying(() => this.withClient(held, async (client) => {
       const tools: Array<{ name: string; inputSchema: unknown; outputSchema?: unknown }> = [];
       const cursors = new Set<string>();
       let cursor: string | undefined;
@@ -132,9 +175,15 @@ export class UpstreamMcp {
   }
 
   async call(name: string, args: Record<string, unknown>): Promise<Record<string, unknown>> {
+    return this.holding((held) => this.callOn(held, name, args));
+  }
+
+  private async callOn(held: Held, name: string, args: Record<string, unknown>): Promise<Record<string, unknown>> {
     if (!this.o.allowlist.includes(name)) throw new UpstreamError(`Warden does not call the upstream tool "${name}".`);
-    return this.retrying(() => this.withClient(async (client) => {
-      const result = await client.callTool({ name, arguments: args }, undefined, { timeout: this.o.timeoutMs ?? 30_000 });
+    return this.retrying(() => this.withClient(held, async (client) => {
+      // Not client.callTool(): after tools/list on the same client it also checks the output schema and the task support,
+      // and it would refuse results that Warden accepts when the call has a session of its own.
+      const result = await client.request({ method: "tools/call", params: { name, arguments: args } }, CallToolResultSchema, { timeout: this.o.timeoutMs ?? 30_000 });
       const text = Array.isArray(result.content)
         ? result.content.filter((c): c is { type: "text"; text: string } => c?.type === "text").map((c) => c.text).join("\n") : "";
       if (result.isError) {

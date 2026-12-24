@@ -1,5 +1,5 @@
 import type { AuditLog } from "../audit.js";
-import { compareFingerprint, UpstreamError, UpstreamMcp, type Fingerprint } from "../upstream/mcp.js";
+import { compareFingerprint, UpstreamError, UpstreamMcp, type Fingerprint, type UpstreamSession } from "../upstream/mcp.js";
 import { autoAcceptable, toolChangeEntry } from "../upstream/trust.js";
 import type { GranolaCredentialSource } from "../ports/connector-credentials.js";
 import { GranolaFormatError, parseAnswer, parseFolders, parseMeetings, parseTranscript } from "./parse.js";
@@ -43,8 +43,9 @@ export function nextTranscriptOffset(result: Record<string, unknown>): number | 
 
 const day = (iso: string | null) => (iso ? iso.slice(0, 10) : null);
 
-/** The tool check of one operation: the upstream tool names that its calls share. */
-interface Operation { present: Set<string> | null }
+/** What the calls of one operation share: the MCP session, and the upstream tool names of the tool check. */
+interface Operation { session: UpstreamSession; present: Set<string> | null }
+type Call = (tool: string, args: Record<string, unknown>) => Promise<Record<string, unknown>>;
 
 /** caches the list calls for a few minutes. The cache holds metadata only and never skips a policy check. */
 export class GranolaMcpSource implements GranolaSource {
@@ -96,19 +97,19 @@ export class GranolaMcpSource implements GranolaSource {
     if (!credentials.fingerprint) throw new GranolaBlockedError("Granola tools are not checked yet. Run warden granola check --accept.");
     let present: Set<string> | null;
     if (this.retain) {
-      if (this.checkedAt === null || this.now() - this.checkedAt >= 3_600_000) await this.check(credentials.fingerprint);
+      if (this.checkedAt === null || this.now() - this.checkedAt >= 3_600_000) await this.check(credentials.fingerprint, op.session);
       present = this.present;
     } else {
       // Hosted: one check for each operation. The names live in `op`, which ends with the operation.
-      present = op.present ??= await this.check(credentials.fingerprint);
+      present = op.present ??= await this.check(credentials.fingerprint, op.session);
     }
     // a tool that Granola removed blocks only the Warden tool that needs it.
     if (present && !present.has(tool)) throw new GranolaBlockedError(`Granola no longer offers the tool that this call needs (${tool}).`);
   }
 
-  private check(stored: Fingerprint): Promise<Set<string>> {
+  private check(stored: Fingerprint, session: UpstreamSession): Promise<Set<string>> {
     return this.checking ??= (async () => {
-      const current = await this.o.upstream.fingerprint();
+      const current = await session.fingerprint();
       const { blocked } = compareFingerprint(stored, current, GRANOLA_ALLOWLIST);
       if (blocked.length) {
         const change = this.o.audit && this.o.trusted?.()
@@ -129,18 +130,22 @@ export class GranolaMcpSource implements GranolaSource {
     })().finally(() => { this.checking = null; });
   }
 
-  /** The upstream call of one operation. Each public method makes one Operation, so its pages share one tool check. */
-  private operation(): (tool: string, args: Record<string, unknown>) => Promise<Record<string, unknown>> {
-    const op: Operation = { present: null };
-    return async (tool, args) => {
-      await this.ready(tool, op);
-      return this.o.upstream.call(tool, args);
-    };
+  /**
+   * Run one operation. Each public method makes one Operation, so its pages share one tool check and one MCP session.
+   * Each call passes the tool check first, on the same session.
+   */
+  private operation<T>(work: (call: Call) => Promise<T>): Promise<T> {
+    return this.o.upstream.session((session) => {
+      const op: Operation = { session, present: null };
+      return work(async (tool, args) => {
+        await this.ready(tool, op);
+        return session.call(tool, args);
+      });
+    });
   }
 
   async listMeetings(range: { since: string | null; until: string | null }): Promise<MeetingMeta[]> {
-    const call = this.operation();
-    return this.cached(`list:${range.since}:${range.until}`, async () => {
+    return this.cached(`list:${range.since}:${range.until}`, () => this.operation(async (call) => {
       // search_meetings replaces list_meetings. No range means the last 30 days, as before.
       const args: Record<string, unknown> = range.since || range.until
         ? { from_date: day(range.since) ?? "2000-01-01", to_date: day(range.until) ?? day(new Date(this.now()).toISOString()) }
@@ -155,18 +160,19 @@ export class GranolaMcpSource implements GranolaSource {
         cursor = next;
       }
       return out;
-    });
+    }));
   }
 
   async getMeetings(ids: string[]): Promise<MeetingDetail[]> {
-    const call = this.operation();
-    const out: MeetingDetail[] = [];
-    // get_meetings takes at most 10 IDs in one call.
-    for (let n = 0; n < ids.length; n += 10) {
-      const chunk = ids.slice(n, n + 10);
-      out.push(...parseMeetings(await call("get_meetings", { meeting_ids: chunk })).filter((m) => chunk.includes(m.id)));
-    }
-    return out;
+    return this.operation(async (call) => {
+      const out: MeetingDetail[] = [];
+      // get_meetings takes at most 10 IDs in one call.
+      for (let n = 0; n < ids.length; n += 10) {
+        const chunk = ids.slice(n, n + 10);
+        out.push(...parseMeetings(await call("get_meetings", { meeting_ids: chunk })).filter((m) => chunk.includes(m.id)));
+      }
+      return out;
+    });
   }
 
   async metadata(ids: string[]): Promise<MeetingMeta[]> {
@@ -178,25 +184,25 @@ export class GranolaMcpSource implements GranolaSource {
    * with truncated and next_offset on the result. Follow every page so a long meeting is never cut short.
    */
   async transcript(id: string): Promise<string> {
-    const call = this.operation();
-    const parts: string[] = [];
-    let offset: number | null = null;
-    for (let page = 0; page < TRANSCRIPT_MAX_PAGES; page++) {
-      const args: Record<string, unknown> = { meeting_id: id, max_chars: TRANSCRIPT_PAGE_CHARS };
-      if (offset !== null) args.offset = offset;
-      const result = await call("get_meeting_transcript", args);
-      parts.push(parseTranscript(result));
-      const next = nextTranscriptOffset(result);
-      if (next === null) return parts.join("");
-      if (offset !== null && next <= offset) break;
-      offset = next;
-    }
-    return `${parts.join("")}\n\n[Warden: transcript cut short after ${TRANSCRIPT_MAX_PAGES} pages]`;
+    return this.operation(async (call) => {
+      const parts: string[] = [];
+      let offset: number | null = null;
+      for (let page = 0; page < TRANSCRIPT_MAX_PAGES; page++) {
+        const args: Record<string, unknown> = { meeting_id: id, max_chars: TRANSCRIPT_PAGE_CHARS };
+        if (offset !== null) args.offset = offset;
+        const result = await call("get_meeting_transcript", args);
+        parts.push(parseTranscript(result));
+        const next = nextTranscriptOffset(result);
+        if (next === null) return parts.join("");
+        if (offset !== null && next <= offset) break;
+        offset = next;
+      }
+      return `${parts.join("")}\n\n[Warden: transcript cut short after ${TRANSCRIPT_MAX_PAGES} pages]`;
+    });
   }
 
   async folders(): Promise<FolderInfo[]> {
-    const call = this.operation();
-    return this.cached("folders", async () => {
+    return this.cached("folders", () => this.operation(async (call) => {
       const out: FolderInfo[] = [];
       let offset: number | null = null;
       for (let page = 0; page < LIST_MAX_PAGES; page++) {
@@ -207,12 +213,11 @@ export class GranolaMcpSource implements GranolaSource {
         offset = next;
       }
       return out;
-    });
+    }));
   }
 
   async ask(question: string): Promise<string> {
-    const call = this.operation();
-    return parseAnswer(await call("query_granola_meetings", { query: question }));
+    return parseAnswer(await this.operation((call) => call("query_granola_meetings", { query: question })));
   }
 }
 

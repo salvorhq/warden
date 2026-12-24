@@ -91,8 +91,8 @@ ${csrfField(csrf)}${sortField(sort)}${returnField(returnTo)}
 ${row?.review ? detailsLink(request, sort) : request.unreadable ? "" : once}${options}${row ? "" : deny}</form>`;
 }
 
-const pickBox = (r: OwnerSummary) =>
-  html`<input type="checkbox" name="request" form="selection" value="${r.id}" aria-label="Select ${r.id}"${r.unreadable || isWriteOperation(r.operation?.op) ? html` data-deny-only` : ""}>`;
+const pickBox = (r: OwnerSummary, review: boolean) =>
+  html`<input type="checkbox" name="request" form="selection" value="${r.id}" aria-label="Select ${r.id}"${r.unreadable || review ? html` data-deny-only` : ""}>`;
 const detailsLink = (r: OwnerSummary, sort: ApprovalSort) => html`<a class="details-link" href="/approvals/${r.id}${sortQuery(sort)}">Details ${glyph("right")}</a>`;
 
 /** Decoration only: gold lines that cross. Static SVG paths, so the CSP needs no change. */
@@ -106,7 +106,7 @@ export function heroCard(request: OwnerSummary, csrf: string, now: number, optio
   const items = waits(request);
   return html`<section class="panel feature" data-request aria-label="Pending approval">
 ${waves}
-<div class="hero-top">${options.select ? pickBox(request) : ""}${flow(request.agent, serviceOfRequest(request), options.nameOf)}<span class="hero-time">${when(request.created_at, now)}</span></div>
+<div class="hero-top">${options.select ? pickBox(request, queuePreview(request, options.nameOf).review) : ""}${flow(request.agent, serviceOfRequest(request), options.nameOf)}<span class="hero-time">${when(request.created_at, now)}</span></div>
 <h2>${requestTitle(request, options.nameOf)}</h2>
 ${moreLines(request)}${pendingItems(request)}
 ${request.purpose ? html`<p class="purpose">${request.purpose}</p>` : ""}
@@ -150,23 +150,33 @@ ${csrfField(csrf)}${sortField(sort)}<input type="hidden" name="version" value="$
 
 const subject = (request: OwnerSummary, sort: ApprovalSort, nameOf: AgentNamer) => html`<a class="subject" href="/approvals/${request.id}${sortQuery(sort)}">${requestTitle(request, nameOf)}</a>`;
 
+/** Count the normalized text so that joining whitespace alone does not require review. */
+function queueLine(value: string, limit: number) {
+  const full = oneLine(value, Number.MAX_SAFE_INTEGER);
+  const cut = full.length > limit;
+  return { text: cut ? oneLine(full, limit) : full, cut };
+}
+
+/** The queue and the bulk handler must agree on what the owner can see before allowing a request. */
+export function queuePreview(r: OwnerSummary, nameOf: AgentNamer = agentName) {
+  const first = r.items.find((item) => item.state === "pending");
+  const [question, details] = headline(r);
+  const title = queueLine(requestTitle(r, nameOf), 100);
+  const summary = queueLine([details, first?.description || first?.resource, r.purpose].filter(Boolean).join(" · "), 160);
+  const review = isWriteOperation(r.operation?.op) || r.items.length > 1 || title.cut || summary.cut;
+  const label = question || r.operation ? `${title.text.replace(/\.$/, "")} from ${nameOf(r.agent)}` : title.text;
+  return { title: title.text, summary: summary.text, review, label };
+}
+
 function requestRow(r: OwnerSummary, now: number, csrf: string, sort: ApprovalSort, nameOf: AgentNamer, hosted: boolean): Raw {
   const service = serviceOfRequest(r);
   const pending = r.items.filter((item) => item.state === "pending");
-  const first = pending[0];
-  const title = oneLine(requestTitle(r, nameOf), 100);
-  const [question, details] = headline(r);
-  const label = question || r.operation ? `${title.replace(/\.$/, "")} from ${nameOf(r.agent)}` : title;
-  // Even a short summary can be clipped on a narrow screen. Review the full write before allowing it.
-  const review = isWriteOperation(r.operation?.op);
-  // A Notion write names its target in the item description, not in the question.
-  const writeDetails = review && details ? [details, r.purpose].filter(Boolean).join(" · ") : details;
-  const summary = writeDetails || first?.description || first?.resource || r.purpose || "";
+  const { title, summary, review, label } = queuePreview(r, nameOf);
   const count = r.unreadable ? "Deny only" : pending.length > 1 ? plural(pending.length, "item", "items") : "";
   return html`<tr data-request>
-<td>${pickBox(r)}</td>
+<td>${pickBox(r, review)}</td>
 <td><div class="request">${serviceIcon(service)}<div><span class="request-title">${SERVICE_NAME[service]} · <a class="subject" href="/approvals/${r.id}${sortQuery(sort)}">${title}</a></span>
-${count ? html`<span class="count">${count}</span>` : ""}<p class="lines">${oneLine(summary, 160)}</p></div></div></td>
+${count ? html`<span class="count">${count}</span>` : ""}<p class="lines">${summary}</p></div></div></td>
 <td>${who(r.agent, nameOf)}</td><td>${when(r.created_at, now)}</td><td><div class="row-actions">${answers(r, csrf, sort, { label, review }, undefined, hosted)}</div></td>
 </tr>`;
 }

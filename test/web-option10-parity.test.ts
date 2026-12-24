@@ -876,25 +876,58 @@ describe("page titles and return links", () => {
 
 it("keeps a short queue row with one direct answer and a menu for the other actions", async () => {
   const { app, tick } = clocked();
-  app.agents.add("codex", { approvalMode: "owner" });
-  const long = "x".repeat(2000);
-  const id = app.pending.create({
-    agent: "codex", approvalMode: "owner", question: `Read this?\n${long}`, purpose: long, taskId: null,
-    items: Array.from({ length: 5 }, (_, i) => ({ uri: `vault://pref/item${i}`, description: `Item ${i} ${long}`, reason: "ask" })),
-  }, 24).id;
+  ask(app, "Which flowers?");
   tick();
   ask(app, "Newer");
-  const t = open(app);
-  const page = await t.text("/approvals");
+  const page = await open(app).text("/approvals");
   const row = between(page, "<tbody>", "</tbody>");
-  expect(row).toContain("5 items");
-  expect(row).toContain("Item 0");
-  expect(row).not.toContain("x".repeat(161));
+  expect(row).toContain("Flowers · Send flowers");
+  expect(row).not.toContain("data-deny-only");
   expect(row).not.toContain("gold");
   expect(row.match(/Allow once/g)).toHaveLength(1);
   expect(row).toMatch(/Allow once<\/button><details class="overflow">[^]*>Details [^]*Always allow[^]*>Deny<\/button><\/div><\/details>/);
   expect(page).toMatch(/id="selection"[^]*class="gold" name="decision" value="allow_once"/);
-  expect(await t.text(`/approvals/${id}`)).toContain(`Item 4 ${long}`);
+});
+
+it.each([
+  { reason: "several vault items", descriptions: ["Favorite flowers", "Passport number", "Tax number"] },
+  { reason: "a cut title", question: "x".repeat(101) },
+  { reason: "a cut description", descriptions: ["x".repeat(161)] },
+  { reason: "a cut purpose", purpose: "x".repeat(151) },
+  { reason: "a long request", question: "Read this?\n" + "x".repeat(2000), purpose: "x".repeat(2000),
+    descriptions: Array.from({ length: 5 }, (_, i) => `Item ${i} ${"x".repeat(2000)}`) },
+])("requires Details and refuses bulk Allow once for $reason", async ({ question = "Read this?", purpose = "Send flowers", descriptions = ["Flowers"] }) => {
+  const { app, tick } = clocked();
+  app.agents.add("codex", { approvalMode: "owner" });
+  const id = app.pending.create({
+    agent: "codex", approvalMode: "owner", question, purpose, taskId: null,
+    items: descriptions.map((description, i) => ({ uri: `vault://pref/item${i}`, description, reason: "ask" })),
+  }, 24).id;
+  tick();
+  ask(app, "Newer");
+  const t = open(app);
+  const row = between(await t.text("/approvals"), "<tbody>", "</tbody>");
+  expect(row).toContain(`value="${id}" aria-label="Select ${id}" data-deny-only`);
+  expect(between(row, '<form method="post"', '<details class="overflow">')).toContain(`class="details-link" href="/approvals/${id}">Details`);
+  expect(row).not.toContain('value="allow_once"');
+  expect(row).toContain('value="deny"');
+  expect(row).not.toContain("x".repeat(161));
+  if (descriptions.length > 1) {
+    expect(row).toContain(`${descriptions.length} items`);
+    expect(row).toContain(descriptions.length === 3 ? "Favorite flowers · Send flowers" : "Item 0");
+  } else {
+    expect(row).toContain("…");
+  }
+  const card = between(await t.text("/approvals?sort=oldest"), '<section class="panel feature"', "</section>");
+  expect(card).toContain(`value="${id}" aria-label="Select ${id}" data-deny-only`);
+  const result = await t.post("/approvals/bulk", { decision: "allow_once", request: id });
+  expect(result.status).toBe(409);
+  expect(await result.text()).toContain("Open Details");
+  expect((await t.admin.approvals.show(id)).items.map((item) => item.state)).toEqual(descriptions.map(() => "pending"));
+  const detail = await t.text(`/approvals/${id}`);
+  for (const description of descriptions) expect(detail).toContain(description);
+  expect(detail).toContain(purpose);
+  expect(detail).toContain('value="allow_once"');
 });
 
 it("gives a legacy approval a plain label", async () => {

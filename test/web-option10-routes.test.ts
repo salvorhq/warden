@@ -133,7 +133,7 @@ describe("POST /approvals/bulk", () => {
     const decide = vi.spyOn(t.admin.approvals, "decide");
     const alone = await t.post("/approvals/bulk", [["decision", "allow_once"], ...requests(write)]);
     expect(alone.status).toBe(409);
-    expect(await alone.text()).toContain("Open Details for each write request");
+    expect(await alone.text()).toContain("Open Details for each request");
     expect(decide).not.toHaveBeenCalled();
     const read = (await world.read(ctx)).pending!.request_id;
     const mixed = await t.post("/approvals/bulk", [["decision", "allow_once"], ...requests(read, write)]);
@@ -708,6 +708,14 @@ it("keeps the connector filter in the new rule form, after an error and after a 
   expect(saved.headers.get("location")).toBe("/rules?ok=created&connector=notion");
 });
 
+it("drops the Notion filter when the new rule belongs to Gmail", async () => {
+  const t = open();
+  const target = "flowers@example.com";
+  const saved = await t.post("/rules", { connector: "notion", kind: "email-address", target, agent: "*", operation: "read", decision: "ask" });
+  expect(saved.headers.get("location")).toBe("/rules?ok=created");
+  expect(await (await t.get(saved.headers.get("location")!)).text()).toContain(target);
+});
+
 it("opens the rule form with the exact Notion write and saves a rule that covers it", async () => {
   const world = await openWorld("notion");
   const ctx = contextFor(world, new FakeApprover("none"), "owner");
@@ -801,10 +809,11 @@ describe("the Dashboard and Approvals describe each item before the answers (rou
       .filter((row) => row.includes(`action="/approvals/${id}"`));
     expect(rows).toHaveLength(1);
     for (const page of pages) {
-      expect(before(page, id)).toContain(shown);
+      expect(before(page, id)).toContain(`<p class="lines">${text}`);
       expect(before(page, id)).toContain(`value="${id}" aria-label="Select ${id}" data-deny-only`);
     }
     const [row] = rows;
+    expect(row).toContain(`<p class="lines">${text} · ${PURPOSE}</p>`);
     expect(row).toContain(`class="details-link" href="/approvals/${id}`);
     expect(row).not.toContain('value="allow_once"');
     expect(row).toContain('value="deny"');

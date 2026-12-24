@@ -24,15 +24,15 @@ import { layout, type Page } from "../web/html-core.js";
 import { hostedAction, type HostedWebOptions } from "../web/hosted.js";
 import { overviewPage } from "../web/overview-page.js";
 import { agentsPage, harnessOf, harnessOfAgent, isApprovalMode, revokeQuestion, rotateQuestion, type AgentForm, type CreatedAgent } from "../web/pages/agents.js";
-import { approvalPage, approvalsPage, withdrawQuestion, type ApprovalSort } from "../web/pages/approvals.js";
+import { approvalPage, approvalsPage, queuePreview, withdrawQuestion, type ApprovalSort } from "../web/pages/approvals.js";
 import { AUDIT_KINDS, auditEntryPage, auditPage, auditUrl, matchesKind, type AuditFilter, type AuditKind, type AuditView } from "../web/pages/audit.js";
 import { attentionItems, connectionsPage, connectors, isConnectorId, type ConnectionsView } from "../web/pages/connections-core.js";
 import { loginPage } from "../web/pages/login.js";
 import { confirmPage, DASHBOARD, noticePage, type Confirmation, type NoticeLink } from "../web/pages/notice.js";
-import { driveAccess, editRulePage, fullDriveQuestion, ruleRemoval, ruleReturn, rulesPage, vaultDefaultOf, type RuleSource } from "../web/pages/rules.js";
+import { connectorOf, driveAccess, editRulePage, fullDriveQuestion, ruleRemoval, ruleReturn, rulesPage, vaultDefaultOf, type RuleSource } from "../web/pages/rules.js";
 import { settingsPage } from "../web/pages/settings.js";
 import { listWithin, TARGET_WAIT_MS, targetCache } from "../web/pickers.js";
-import { AGENT_PATTERN, checkRuleInput, isWriteOperation, RuleInputError } from "../web/rule-changes.js";
+import { AGENT_PATTERN, checkRuleInput, RuleInputError } from "../web/rule-changes.js";
 import { PASS, RouteTable, type RouteInfo, type RouteResult } from "../web/routes.js";
 import { isServiceId } from "../web/services.js";
 import { sameSecret } from "../web/same-secret.js";
@@ -823,12 +823,13 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     let reviewRequired = false;
     let blocked = false;
     let notAllowed = false;
+    const nameOf = decision === "allow_once" ? agentNames(await knownAgents()) : agentName;
     for (const id of new Set(ids)) {
       await c.current();
       try {
         if (decision === "allow_once") {
           const request = await admin.approvals.show(id);
-          if (isWriteOperation(request.operation?.op) && request.items.some((item) => item.state === "pending")) {
+          if (queuePreview(request, nameOf).review && request.items.some((item) => item.state === "pending")) {
             reviewRequired = true;
             refused++;
             continue;
@@ -850,7 +851,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     if (changed) return redirect(c.res, approvalsUrl(refused ? "bulk-partial" : blocked ? "bulk-denied" : "bulk-decided", sortOf(c.form)));
     if (notAllowed) return approvalRefused(c);
     await c.current();
-    const message = reviewRequired ? "Open Details for each write request before you allow it."
+    const message = reviewRequired ? "Open Details for each request before you allow it."
       : refused ? "Warden refused this answer. Open each request that still waits."
       : "The selected requests are already answered or expired, or they do not exist.";
     return approvalsList(c, 409, { kind: "error", text: `No request changed. ${message}` }, "Approvals", sortOf(c.form));
@@ -1043,7 +1044,8 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
       const resource = await resolveTarget(app, kind, values.target, { calendars: () => app.calendar.ownerCalendars(), driveFolders: folderReport });
       // The lookup can take seconds. The owner must still be the same owner when the rule is saved.
       await c.current();
-      await admin.rules.create(resource, ruleInput(form));
+      const saved = await admin.rules.create(resource, ruleInput(form));
+      return redirect(c.res, ruleReturn(connector === connectorOf(saved.resource) ? connector : undefined, "created"));
     } catch (error) {
       if (isRefusal(error)) return ruleChangeRefused(c);
       if (!ruleRefusal(error)) throw error;
@@ -1051,7 +1053,6 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
       await c.current();
       return rulesList(c, 400, { kind: "error", text: error.message }, { values, names: await chatNames(), connector });
     }
-    return redirect(c.res, ruleReturn(connector, "created"));
   });
   // Only a known filter can return with the form, including the confirmation without JavaScript.
   const sourceConnector = (c: Context) => {

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { selfHostedWording, type Wording } from "../approvals/wording.js";
 import { noApprovalNotifier, type ApprovalNotifier } from "../ports/approval-notify.js";
 import type { AgentStore } from "../agents.js";
@@ -423,7 +424,7 @@ export class Call {
  * does not fit the request. The message is the text that the local command printed before. Nothing changed when it is thrown.
  */
 export class OwnerDecisionError extends Error {
-  constructor(readonly reason: "not_found" | "answered" | "refused", message: string) {
+  constructor(readonly reason: "not_found" | "answered" | "refused" | "changed", message: string) {
     super(message);
   }
 }
@@ -444,6 +445,10 @@ export function withdrawableItems<T extends { resource: string; state: string }>
   if (items.some((item) => item.state === "pending")) throw new OwnerDecisionError("refused", "The request is not approved. Deny it instead.");
   throw new OwnerDecisionError("answered", "No approval remains to withdraw. The request is denied or expired already.");
 }
+
+/** The version of a withdrawal for a confirmation: a hash of the exact set of approved items that it denies. The order does not count. */
+export const withdrawalVersion = (approved: ReadonlyArray<{ resource: string }>): string =>
+  createHash("sha256").update(JSON.stringify(approved.map((item) => item.resource).sort())).digest("hex");
 
 /** A connector refuses an answer with a plain Error (such as a `resource` that the request cannot answer alone). */
 function ownerRefusal<T>(review: () => T): T {
@@ -685,15 +690,17 @@ export class Lifecycle {
    * It refuses, and changes nothing, when:
    *  - the delivery already happened or started (an item is delivered, or a write claimed it);
    *  - the request still waits for its first answer (the owner denies it instead);
-   *  - no approval remains (denied, expired, or withdrawn before).
+   *  - no approval remains (denied, expired, or withdrawn before);
+   *  - the approved items are not the ones that the owner confirmed (`version`, from withdrawalVersion).
    * It needs no rules and no connector: a denial gives nothing. So it also works for a request that no connector can read.
    */
-  ownerWithdraw(id: string, resource?: string, by?: ApprovedBy): { changed: number } {
+  ownerWithdraw(id: string, resource?: string, by?: ApprovedBy, version?: string): { changed: number } {
     // Apply a due expiry first, outside the transaction, so its audit entry stays when the withdrawal is refused.
     this.deps.pending.get(id);
     return this.deps.transaction(() => {
       const request = this.ownerRequest(id);
       const approved = withdrawableItems(request.items, resource);
+      if (version !== undefined && withdrawalVersion(approved) !== version) throw new OwnerDecisionError("changed", "The approved items changed after the confirmation. Nothing was withdrawn.");
       const changed = this.deps.pending.withdraw(id, approved.map((item) => item.resource));
       // The rows were read in this transaction, so each one changes. A row that did not change means a delivery won.
       if (changed.length !== approved.length) throw new OwnerDecisionError("refused", WITHDRAW_TOO_LATE);

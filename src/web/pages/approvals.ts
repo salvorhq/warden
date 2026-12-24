@@ -1,4 +1,5 @@
 import type { AgentIdentity } from "../../agent-clients.js";
+import { withdrawalVersion } from "../../application/lifecycle.js";
 import { NO_EXACT_RULE, type OwnerSummary } from "../../application/connector.js";
 import { EVENT_URI } from "../../calendar/uri.js";
 import { fullLine } from "../../text.js";
@@ -121,16 +122,17 @@ ${options.total ? html`<a class="view-all" href="/approvals">${options.total ===
 
 /** No request name in a question is longer than this. */
 const NAME_CHARS = 200;
+/** The name of one item in a question. Two items can have the same description. Then the address tells them apart. */
+function itemName(request: OwnerSummary, item: OwnerSummary["items"][number]): string {
+  const name = item.description || item.resource;
+  const same = request.items.some((other) => other !== item && (other.description || other.resource) === name);
+  return `"${fullLine(name, NAME_CHARS)}"${same && name !== item.resource ? ` (${fullLine(item.resource, NAME_CHARS)})` : ""}`;
+}
 /** What a withdrawal of the whole request does. When only some items are approved, it denies only these, so the text names them. */
 function withdrawEffect(request: OwnerSummary): string {
   const items = request.items.filter(isApproved);
   if (items.length === request.items.length) return "This denies the request.";
-  // Two items can have the same description. Then the address tells them apart.
-  const names = items.slice(0, SHOWN_ITEMS).map((item) => {
-    const name = item.description || item.resource;
-    const same = request.items.some((other) => other !== item && (other.description || other.resource) === name);
-    return `"${fullLine(name, NAME_CHARS)}"${same && name !== item.resource ? ` (${fullLine(item.resource, NAME_CHARS)})` : ""}`;
-  });
+  const names = items.slice(0, SHOWN_ITEMS).map((item) => itemName(request, item));
   if (items.length > SHOWN_ITEMS) names.push(plural(items.length - SHOWN_ITEMS, "more item", "more items"));
   const list = names.length > 1 ? `${names.slice(0, -1).join(", ")} and ${names.at(-1)}` : names[0];
   const pending = waits(request);
@@ -141,12 +143,12 @@ export function withdrawQuestion(request: OwnerSummary, nameOf: AgentNamer = age
   // Without a question or a call, the title has the name of the agent already.
   const title = `"${fullLine(requestTitle(request, nameOf), NAME_CHARS)}"${headline(request)[0] || request.operation ? ` from ${nameOf(request.agent)}` : ""}`;
   const item = resource ? request.items.find((i) => i.resource === resource) : undefined;
-  const what = item ? `"${fullLine(item.description || item.resource, NAME_CHARS)}" in the request ${title}` : title;
+  const what = item ? `${itemName(request, item)} in the request ${title}` : title;
   const effect = !item ? withdrawEffect(request) : `This denies only this item.${request.items.length > 1 ? " The other items in the request do not change." : ""}`;
   return `Withdraw the approval for ${what}? ${effect} It works only before the delivery starts.`;
 }
 const withdraw = (request: OwnerSummary, csrf: string, sort: ApprovalSort, nameOf: AgentNamer) => html`<form method="post" action="/approvals/${request.id}/withdraw" class="inline" data-confirm-style="danger" data-confirm="${withdrawQuestion(request, nameOf)}">
-${csrfField(csrf)}${sortField(sort)}<button class="danger">Withdraw approval</button></form>`;
+${csrfField(csrf)}${sortField(sort)}<input type="hidden" name="version" value="${withdrawalVersion(request.items.filter(isApproved))}"><button class="danger">Withdraw approval</button></form>`;
 
 const subject = (request: OwnerSummary, sort: ApprovalSort, nameOf: AgentNamer) => html`<a class="subject" href="/approvals/${request.id}${sortQuery(sort)}">${requestTitle(request, nameOf)}</a>`;
 

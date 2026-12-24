@@ -8,7 +8,7 @@ import type { App } from "../src/app.js";
 import { relativeTime } from "../src/web/words.js";
 import { ensureWebToken, LoginLimiter, rotateWebToken } from "../src/web/auth.js";
 import { startWeb, validatePublicOrigins, validateWebHostNames, validateWebHosts } from "../src/web/server.js";
-import { ruleVersion } from "../src/rules.js";
+import { removalVersions } from "../src/web/pages/rules.js";
 import { CHATS } from "./fixtures/whatsapp.js";
 import { FakeApprover, makeApp, makeMessagesApp } from "./helpers.js";
 
@@ -440,7 +440,7 @@ describe("rule management", () => {
     expect(update.headers.location).toBe("/rules?ok=updated");
     expect(app.rules.get(bank.id)).toMatchObject({ agent: "claude-code", decision: "ask", operation: "search", resource: "email://domain/bank.example" });
 
-    const del = await send("POST", `/rules/${bank.id}/delete`, { cookie, form: { csrf, confirmed: "1", version: ruleVersion(app.rules.get(bank.id)!) } });
+    const del = await send("POST", `/rules/${bank.id}/delete`, { cookie, form: { csrf, confirmed: "1", version: removalVersions(app.rules.list())(app.rules.get(bank.id)!) } });
     expect(del.headers.location).toBe("/rules?ok=deleted");
     expect(app.rules.get(bank.id)).toBeUndefined();
 

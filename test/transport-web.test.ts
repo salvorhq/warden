@@ -17,7 +17,7 @@ import { WebOriginPolicy } from "../src/transports/origin.js";
 import { approvedRequest, contextFor, itemStates, openWorld, type World } from "./golden/worlds.js";
 import { FakeApprover, makeApp, noGoogleFetch, testConfig } from "./helpers.js";
 import type { CallContext } from "../src/core.js";
-import { ruleVersion } from "../src/rules.js";
+import { removalVersions } from "../src/web/pages/rules.js";
 
 type Reply = { status: number; headers: Record<string, string | string[] | undefined>; body: string };
 type Send = { cookie?: string; form?: Record<string, string>; headers?: Record<string, string> };
@@ -263,7 +263,7 @@ describe("the route table", () => {
       "drive.access.folder": async () => { expect((await post("/drive/access/folder", { agent: "*", folder: "" })).status).toBe(400); },
       "drive.access.full": async () => { expect((await post("/drive/access/full", { agent: "*", confirmed: "1" })).headers.location).toBe("/rules?ok=drive-full"); },
       "rules.delete": async () => {
-        expect((await post("/rules/1/delete", { confirmed: "1", version: ruleVersion(app.rules.get(1)!) })).headers.location).toBe("/rules?ok=deleted");
+        expect((await post("/rules/1/delete", { confirmed: "1", version: removalVersions(app.rules.list())(app.rules.get(1)!) })).headers.location).toBe("/rules?ok=deleted");
         expect(app.rules.get(1)).toBeUndefined();
       },
       "logout": async () => {
@@ -575,7 +575,9 @@ describe("the approval page", () => {
       const post = (path: string, form: Record<string, string> = {}) => send("POST", path, { cookie: s.cookie, form: { csrf: s.csrf, ...form } });
       expect((await post(`/approvals/${requestId}`, { decision: "allow_once" })).status).toBe(303);
       expect(itemStates(world, requestId)).toEqual(["approved_once"]);
-      return { world, ctx, requestId, s, post, withdraw: () => post(`/approvals/${requestId}/withdraw`, { confirmed: "1" }) };
+      // The form that the page has now, as the confirmation modal sends it.
+      const version = /name="version" value="([^"]+)"/.exec((await send("GET", `/approvals/${requestId}`, { cookie: s.cookie })).body)![1]!;
+      return { world, ctx, requestId, s, post, withdraw: () => post(`/approvals/${requestId}/withdraw`, { confirmed: "1", version }) };
     }
 
     it("before the delivery: the request is denied, the agent gets nothing, and one audit entry records it", async () => {

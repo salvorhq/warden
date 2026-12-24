@@ -8,12 +8,12 @@ import { createWebFetchHandler, type LocalSignIn, type WebFetchOptions } from ".
 import { SettingRefusedError, type AdminApi } from "../src/ports/admin.js";
 import { LOCAL_TENANT, type OwnerAuth } from "../src/ports/auth.js";
 import { LocalConfigProvider } from "../src/ports/config.js";
-import { ruleVersion } from "../src/rules.js";
 import { localAdmin } from "../src/runtime/local-admin.js";
 import { WebOriginPolicy } from "../src/transports/origin.js";
 import { DiskAssetManifest } from "../src/web/assets.js";
 import { ensureWebToken } from "../src/web/auth.js";
 import { LocalOwnerAuth } from "../src/web/owner-auth.js";
+import { removalVersions, vaultDefaultOf } from "../src/web/pages/rules.js";
 import { contextFor, itemStates, openWorld } from "./golden/worlds.js";
 import { FakeApprover, makeApp } from "./helpers.js";
 import { confirmationDialog } from "./web-confirmation.js";
@@ -78,6 +78,8 @@ function modalQuestion(page: string, action: string, agent: string): string {
   expect(asked).toHaveLength(1);
   return asked[0]!;
 }
+/** The version of the removal of one rule, as the commit computes it now. */
+const versionNow = (t: Harness, id: number) => removalVersions(t.app.rules.list(), vaultDefaultOf(t.app))(t.app.rules.get(id)!);
 const shell = (page: string) => page.includes('class="side-nav"');
 
 describe("a destructive form without the confirmation", () => {
@@ -151,6 +153,11 @@ describe("a destructive form without the confirmation", () => {
       expect(question).toContain(words);
       expect(question).not.toContain("Target ID");
     }
+    // An ID that is also a word of the sentence still shows.
+    for (const word of ["Drive", "folder"]) {
+      const { id } = await t.admin.rules.create(`gdrive:folder:${word}`, { agent: "codex", decision: "allow", operation: "*", note: "" });
+      expect(confirmForm((await t.post(`/rules/${id}/delete`)).body).question).toContain(`a Drive folder. Target ID: ${word}.`);
+    }
     // The full Drive switch has its own question. It names the note too.
     const { id } = await t.admin.rules.create("gdrive:*", { agent: "codex", decision: "allow", operation: "*", note: "Trial" });
     expect(confirmForm((await t.post(`/rules/${id}/delete`)).body).question).toContain("Turn off full Drive access for Codex? Note: Trial.");
@@ -172,7 +179,7 @@ describe("a destructive form without the confirmation", () => {
     const t = open();
     const { id } = await t.admin.rules.create("vault://person/dob", rule);
     // The version is right in each form, so only the field under test can stop the removal.
-    const version = ruleVersion((await t.admin.rules.get(id))!);
+    const version = versionNow(t, id);
     expect((await t.post(`/rules/${id}/delete`, { version })).status).toBe(200);
     for (const confirmed of ["", "0", "true", "11"]) expect((await t.post(`/rules/${id}/delete`, { version, confirmed })).status, confirmed).toBe(200);
     expect((await t.post(`/rules/${id}/delete`, { version, confirmed: "1", csrf: "wrong" })).status).toBe(403);
@@ -198,7 +205,7 @@ describe("a destructive form without the confirmation", () => {
         expect([again.status, again.location, shell(again.body)]).toEqual([409, null, true]);
         expect(text(again.body)).toContain("This rule changed after you opened the confirmation. Nothing was deleted.");
         expect(text(again.body)).toContain(shown);
-        expect(confirmForm(again.body).fields.version).toBe(ruleVersion((await t.admin.rules.get(id))!));
+        expect(confirmForm(again.body).fields.version).toBe(versionNow(t, id));
       }
       expect(await t.admin.rules.get(id)).toMatchObject(change);
       expect(t.app.audit.tail(100)).toHaveLength(log);
@@ -225,7 +232,7 @@ describe("a destructive form without the confirmation", () => {
     const t = open();
     for (const id of ["codex", "claude-code"]) t.app.agents.add(id);
     const { id } = await t.admin.rules.create("vault://person/dob", rule);
-    const old = (await t.admin.rules.get(id))!;
+    const old = versionNow(t, id);
     const question = confirmForm((await t.post(`/rules/${id}/delete`)).body).question;
     // Another tab changes the rule after the page read it, and before the page reads the list for the effect.
     const list = t.admin.rules.list.bind(t.admin.rules);
@@ -235,12 +242,69 @@ describe("a destructive form without the confirmation", () => {
     });
     const form = confirmForm((await t.post(`/rules/${id}/delete`)).body);
     expect(form.question).toBe(question);
-    expect(form.fields.version).toBe(ruleVersion(old));
+    expect(form.fields.version).toBe(old);
     // The owner confirmed the old rule, so the new one stays.
     const again = await t.post(form.action, form.fields);
     expect(again.status).toBe(409);
     expect(confirmForm(again.body).question).toContain("Claude Code");
     expect(await t.admin.rules.get(id)).toMatchObject({ agent: "claude-code", decision: "allow" });
+  });
+
+  it("another rule that changes the effect of a removal stops it, and the owner gets the question about the new effect", async () => {
+    const t = open();
+    t.app.agents.add("codex");
+    const { id } = await t.admin.rules.create("gdrive:*", { ...rule, decision: "allow" });
+    const form = confirmForm((await t.post(`/rules/${id}/delete`)).body);
+    expect(form.question).toBe("Turn off full Drive access for Codex?");
+    // The modal of the Rules page has the same version, so it gets the same check.
+    const modal = new RegExp(`action="/rules/${id}/delete"[^>]*>.*?name="version" value="([^"]+)"`).exec((await t.get("/rules")).body)![1];
+    expect(modal).toBe(form.fields.version);
+    // This rule keeps the access on, so the owner did not confirm what the removal does now.
+    const other = await t.admin.rules.create("gdrive:*", { ...rule, agent: "*", decision: "allow" });
+    const log = t.app.audit.tail(100).length;
+    const again = await t.post(form.action, form.fields);
+    expect([again.status, again.location, shell(again.body)]).toEqual([409, null, true]);
+    expect(text(again.body)).toContain("The effect of this removal changed after you opened the confirmation. Nothing was deleted.");
+    expect(again.body).not.toContain("This rule changed");
+    expect(await t.admin.rules.get(id)).toBeDefined();
+    expect(t.app.audit.tail(100)).toHaveLength(log);
+    const fresh = confirmForm(again.body);
+    expect(fresh.question).toContain("Codex keeps full Drive access without a question from another rule.");
+    expect((await t.post(fresh.action, fresh.fields)).location).toBe("/rules?ok=deleted");
+    expect((await t.admin.rules.list()).map((r) => r.id)).toEqual([other.id]);
+  });
+
+  it("the commit checks the effect too, and a rule that does not change the effect stops nothing", async () => {
+    const t = open();
+    t.app.agents.add("codex");
+    const { id } = await t.admin.rules.create("gdrive:*", { ...rule, decision: "allow" });
+    const form = confirmForm((await t.post(`/rules/${id}/delete`)).body);
+    // The other rule comes after every check of the handler, right before the transaction.
+    const remove = t.admin.rules.remove.bind(t.admin.rules);
+    vi.spyOn(t.admin.rules, "remove").mockImplementationOnce(async (n, options) => {
+      await t.admin.rules.create("gdrive:*", { ...rule, agent: "*", decision: "allow" });
+      return remove(n, options);
+    });
+    const raced = await t.post(form.action, form.fields);
+    expect(raced.status).toBe(409);
+    expect(await t.admin.rules.get(id)).toBeDefined();
+    await t.admin.rules.create("email:*", rule);
+    const next = confirmForm(raced.body);
+    expect((await t.post(next.action, next.fields)).location).toBe("/rules?ok=deleted");
+  });
+
+  it("a new name of a target or an agent is no change of the effect", async () => {
+    const t = open();
+    t.app.agents.add("codex");
+    const { id } = await t.admin.rules.create("gdrive:*", { ...rule, decision: "ask" });
+    await t.admin.rules.create("gdrive:folder:abc123DEF", { ...rule, decision: "allow" });
+    const form = confirmForm((await t.post(`/rules/${id}/delete`)).body);
+    vi.spyOn(t.app.drive, "ownerFolders").mockResolvedValue({ folders: [{ resource: "gdrive:folder:abc123DEF", name: "Taxes" }], failed: [], truncated: [], accounts: [] } as never);
+    vi.spyOn(t.admin.agents, "list").mockResolvedValue([{ ...t.app.agents.get("codex")!, label: "Desk robot" }]);
+    const renamed = confirmForm((await t.post(`/rules/${id}/delete`)).body);
+    expect(renamed.question).toContain("Desk robot");
+    expect(renamed.fields.version).toBe(form.fields.version);
+    expect((await t.post(form.action, form.fields)).location).toBe("/rules?ok=deleted");
   });
 
   it("a rule that another change removed first gives 404, not a success", async () => {
@@ -406,6 +470,68 @@ describe("Withdraw approval", () => {
     expect(await question(many)).toContain('"Item 3", "Item 4" and 2 more items. 1 pending item stays pending.');
   });
 
+  it("an item approved after the question stays: the withdrawal gives 409 and asks about the items of now", async () => {
+    const t = open();
+    t.app.agents.add("codex");
+    const [a, b] = t.app.vault.all().filter((item) => item.hasValue).map((item) => item.uri) as [string, string];
+    const states = async (id: string) => (await t.admin.approvals.show(id)).items.map((item) => item.state);
+    const make = async () => {
+      const { id } = t.app.pending.create({ agent: "codex", approvalMode: "owner", question: "Which gift?", purpose: "Buy a gift", taskId: null,
+        items: [{ uri: a, description: "Item A", reason: "ask" }, { uri: b, description: "Item B", reason: "ask" }] }, 24);
+      await t.admin.approvals.decide(id, "allow_once", { resource: a });
+      return id;
+    };
+    const id = await make();
+    const form = confirmForm((await t.post(`/approvals/${id}/withdraw`, { sort: "oldest" })).body);
+    expect(form.question).toContain('only the approved item "Item A"');
+    // The modal of the details page has the same version, so it gets the same check.
+    const modal = new RegExp(`action="/approvals/${id}/withdraw"[^>]*>[^]*?name="version" value="([^"]+)"`).exec((await t.get(`/approvals/${id}`)).body)![1];
+    expect(modal).toBe(form.fields.version);
+    await t.admin.approvals.decide(id, "allow_once", { resource: b });
+    const log = t.app.audit.tail(100).length;
+    const again = await t.post(form.action, form.fields);
+    expect([again.status, again.location, shell(again.body)]).toEqual([409, null, true]);
+    expect(again.body).toContain("The approved items changed after you opened the confirmation. Nothing was withdrawn.");
+    expect(await states(id)).toEqual(["approved_once", "approved_once"]);
+    expect(t.app.audit.tail(100)).toHaveLength(log);
+    const fresh = confirmForm(again.body);
+    expect(fresh.question).toContain("This denies the request.");
+    expect(fresh.fields.sort).toBe("oldest");
+    expect((await t.post(fresh.action, fresh.fields)).location).toBe("/approvals?ok=withdrawn&sort=oldest");
+    expect(await states(id)).toEqual(["denied", "denied"]);
+
+    // The commit has the check, so an approval after every check of the handler stays too.
+    const raced = await make();
+    const first = confirmForm((await t.post(`/approvals/${raced}/withdraw`)).body);
+    const withdraw = t.admin.approvals.withdraw.bind(t.admin.approvals);
+    vi.spyOn(t.admin.approvals, "withdraw").mockImplementationOnce(async (n, options) => {
+      await t.admin.approvals.decide(raced, "allow_once", { resource: b });
+      return withdraw(n, options);
+    });
+    expect((await t.post(first.action, first.fields)).status).toBe(409);
+    expect(await states(raced)).toEqual(["approved_once", "approved_once"]);
+    // A withdrawal of one item does not depend on the other items. Without a version, the server asks.
+    const single = await make();
+    const one = confirmForm((await t.post(`/approvals/${single}/withdraw`, { resource: a })).body);
+    await t.admin.approvals.decide(single, "allow_once", { resource: b });
+    expect((await t.post(one.action, { resource: a, confirmed: "1" })).status).toBe(200);
+    expect(await states(single)).toEqual(["approved_once", "approved_once"]);
+    expect((await t.post(one.action, one.fields)).status).toBe(303);
+    expect(await states(single)).toEqual(["denied", "approved_once"]);
+  });
+
+  it("the question about one item tells apart two items with the same description", async () => {
+    const t = open();
+    t.app.agents.add("codex");
+    const uris = t.app.vault.all().filter((item) => item.hasValue).slice(0, 3).map((item) => item.uri);
+    const { id } = t.app.pending.create({ agent: "codex", approvalMode: "owner", question: "Which gift?", purpose: "Buy a gift", taskId: null,
+      items: ["Address", "Address", "Shoe size"].map((description, n) => ({ uri: uris[n]!, description, reason: "ask" })) }, 24);
+    await t.admin.approvals.decide(id, "allow_once");
+    const question = async (resource: string) => confirmForm((await t.post(`/approvals/${id}/withdraw`, { resource })).body).question;
+    for (const uri of uris.slice(0, 2)) expect(await question(uri)).toContain(`Withdraw the approval for "Address" (${uri}) in the request`);
+    expect(await question(uris[2]!)).toContain('Withdraw the approval for "Shoe size" in the request');
+  });
+
   it("asks nothing when the request has no approval to withdraw", async () => {
     const world = await openWorld("vault");
     const { request_id: id } = (await world.read(contextFor(world, new FakeApprover("none"), "owner")) as { pending: { request_id: string } }).pending;
@@ -507,7 +633,7 @@ describe("hosted rules and Drive access", () => {
   it.each([
     ["one answer", "decide", "/approvals/req_a", { decision: "allow_once", sort: "oldest" }, "change", "/approvals?sort=oldest"],
     ["a bulk answer", "decide", "/approvals/bulk", { decision: "deny", request: "req_a" }, "change", "/approvals"],
-    ["a withdrawal", "withdraw", "/approvals/req_a/withdraw", { confirmed: "1" }, "change", "/approvals"],
+    ["a withdrawal", "withdraw", "/approvals/req_a/withdraw", { confirmed: "1", version: "any" }, "change", "/approvals"],
     ["the check of the log", "verify", "/settings/verify-audit", {}, "check", "/settings"],
   ] as Array<[string, "decide" | "withdraw" | "verify", string, Record<string, string>, string, string]>)("a refusal of the AdminApi is a 403 page in the shell, for %s", async (_, command, path, fields, what, back) => {
     const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
@@ -555,6 +681,24 @@ describe("hosted rules and Drive access", () => {
       expect(await t.admin.rules.list()).toHaveLength(4);
     }
     expect(log).not.toHaveBeenCalled();
+  });
+
+  it("an update that changes no rule, or that has a bad value, gives the 403 page and no edit form", async () => {
+    const t = await filled();
+    const update = vi.spyOn(t.admin.rules, "update").mockResolvedValueOnce(undefined);
+    for (const decision of ["deny", "maybe"]) {
+      const r = await t.post("/rules/1", { agent: "codex", decision, operation: "*", note: "" });
+      expect([r.status, shell(r.body)]).toEqual([403, true]);
+      expect(r.body).toContain("This Warden does not allow this change here.");
+      expect(r.body).not.toMatch(MUTATION);
+      expect(r.body).not.toMatch(/<form/);
+    }
+    expect(update).toHaveBeenCalledTimes(2);
+    // The self-hosted page keeps the form with the reason.
+    const self = await filled({});
+    vi.spyOn(self.admin.rules, "update").mockResolvedValue(undefined);
+    const r = await self.post("/rules/1", { agent: "codex", decision: "deny", operation: "*", note: "" });
+    expect([r.status, r.body.includes("Only owner rules can change.")]).toEqual([400, true]);
   });
 
   it("offers no confirmation and no edit form, and calls no command without a confirmation", async () => {
@@ -606,6 +750,17 @@ describe("error pages for a browser", () => {
     expect(shell((await t.send("GET", "/rules", { ...BROWSER, host: "evil.example" })).body)).toBe(false);
     expect(shell((await t.post("/rules", { csrf: "wrong" })).body)).toBe(true);
     expect((await t.send("PUT", "/api/rules", BROWSER)).body).toBe("Method not allowed.");
+  });
+
+  it("a refusal whose page fails is the plain text with the same status", async () => {
+    const broken = new DiskAssetManifest();
+    vi.spyOn(broken, "url").mockImplementation(() => { throw new Error("asset-secret"); });
+    const t = open(makeApp(), { assets: broken });
+    const form = { ...BROWSER, origin: ORIGIN, "content-type": "application/x-www-form-urlencoded" };
+    for (const [status, plain, headers] of [[403, "The form expired. Reload the page and try again.", form], [403, "Cross-origin request refused.", { ...form, origin: "https://evil.example" }], [415, "Send a form.", { ...form, "content-type": "text/plain" }]] as const) {
+      const r = await t.send("POST", "/rules", headers, "csrf=wrong");
+      expect([r.status, r.type, r.body]).toEqual([status, "text/plain; charset=utf-8", plain]);
+    }
   });
 
   it("a caller that refuses HTML with q=0 gets the plain text", async () => {

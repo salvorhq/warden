@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { DRIVE, DRIVE_READONLY, GMAIL_READONLY } from "../src/google/oauth.js";
 import { ensureWebToken } from "../src/web/auth.js";
 import { startWeb } from "../src/web/server.js";
-import { ruleVersion } from "../src/rules.js";
+import { removalVersions } from "../src/web/pages/rules.js";
 import { FakeApprover, makeApp } from "./helpers.js";
 import { FakeDriveApi } from "./helpers/fake-drive.js";
 
@@ -97,7 +97,7 @@ describe("Google Drive access on the Rules page", () => {
     await s.post("/drive/access/folder", { agent: "*", folder: "Finance" });
     expect((await s.read("docBudget")).content).not.toBeNull();
     const id = s.app.rules.list()[0]!.id;
-    expect((await s.post(`/rules/${id}/delete`, { confirmed: "1", version: ruleVersion(s.app.rules.get(id)!) })).status).toBe(303);
+    expect((await s.post(`/rules/${id}/delete`, { confirmed: "1", version: removalVersions(s.app.rules.list())(s.app.rules.get(id)!) })).status).toBe(303);
     expect((await s.read("docBudget")).content).toBeNull();
   });
 
@@ -113,7 +113,7 @@ describe("Google Drive access on the Rules page", () => {
     // A second click is not a second rule.
     expect((await s.post("/drive/access/full", { agent: "claude-code", confirmed: "1" })).status).toBe(400);
     const id = s.app.rules.list()[0]!.id;
-    await s.post(`/rules/${id}/delete`, { confirmed: "1", version: ruleVersion(s.app.rules.get(id)!) });
+    await s.post(`/rules/${id}/delete`, { confirmed: "1", version: removalVersions(s.app.rules.list())(s.app.rules.get(id)!) });
     expect(s.app.rules.list()).toEqual([]);
     expect((await s.read("txtNotes")).content).toBeNull();
   });

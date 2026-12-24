@@ -178,7 +178,8 @@ describe("the Approvals pages (m2, m3, m4, n2)", () => {
     expect([refused.status, (await refused.text()).includes('<option value="oldest" selected>')]).toEqual([409, true]);
     app.pending.answer(ids[3]!, { [FLOWERS.uri]: "allow_once" });
     expect(await t.text("/approvals?sort=oldest")).toMatch(new RegExp(`/approvals/${ids[3]}/withdraw"[^>]*>[\\s\\S]*?${field}`));
-    expect(await go(`/approvals/${ids[3]}/withdraw`, { sort, confirmed: "1" })).toBe("/approvals?ok=withdrawn&sort=oldest");
+    const version = /name="version" value="([^"]+)"/.exec(await t.text(`/approvals/${ids[3]}`))![1]!;
+    expect(await go(`/approvals/${ids[3]}/withdraw`, { sort, confirmed: "1", version })).toBe("/approvals?ok=withdrawn&sort=oldest");
   });
 
   it("the large card counts the items of the request, and one request has no View all", async () => {

@@ -37,9 +37,10 @@ export class OwnerQueue {
 
   /**
    * The owner withdraws an approval before the delivery. The approved items become denied. One "owner_decision" audit
-   * entry with the status "approval_withdrawn" records it. It refuses when the delivery already happened or started.
+   * entry with the status "approval_withdrawn" records it. It refuses when the delivery already happened or started,
+   * and when the approved items are not the ones of `version` (withdrawalVersion).
    */
-  withdraw(id: string, resource?: string, by?: ApprovedBy): { changed: number } {
-    return this.lifecycle.ownerWithdraw(id, resource, by);
+  withdraw(id: string, resource?: string, by?: ApprovedBy, version?: string): { changed: number } {
+    return this.lifecycle.ownerWithdraw(id, resource, by, version);
   }
 }

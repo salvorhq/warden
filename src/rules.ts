@@ -24,10 +24,10 @@ export class RuleConflictError extends Error {
   }
 }
 
-/** The rule is not the one that the owner confirmed. Nothing changed. */
+/** The rule, or the effect of its removal, is not the one that the owner confirmed. Nothing changed. */
 export class RuleChangedError extends Error {
   constructor() {
-    super("The rule changed after the confirmation.");
+    super("The rule or the effect of its removal changed after the confirmation.");
     this.name = "RuleChangedError";
   }
 }
@@ -38,6 +38,11 @@ export class RuleChangedError extends Error {
  */
 export const ruleVersion = (r: RuleRow): string =>
   createHash("sha256").update(JSON.stringify([r.id, r.agent, r.resource, r.operation, r.decision, r.source, r.note])).digest("hex");
+
+/** The version of a removal: the rule, and what its removal does next to the other rules. Another rule can change the effect alone. */
+export const removalVersion = (r: RuleRow, effect: string): string => `${ruleVersion(r)}.${createHash("sha256").update(effect).digest("hex")}`;
+/** The rule is still the one of this removal version. Then only the effect can be different. */
+export const isRuleOf = (version: string, r: RuleRow): boolean => version.startsWith(`${ruleVersion(r)}.`);
 
 /**
  * The shared connector prep: the one list of rule operations. The rules table CHECK list and its rebuild in db.ts

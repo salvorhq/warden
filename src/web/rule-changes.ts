@@ -4,7 +4,8 @@ import type { RuleOperation, WriteRuleOperation } from "../messages/types.js";
 import type { RuleRow, RuleStore } from "../rules.js";
 import type { RuleDecision } from "../types.js";
 import { takesOperation } from "./targets.js";
-import { RULE_OPERATIONS, RuleChangedError, ruleVersion } from "../rules.js";
+import { RULE_OPERATIONS, RuleChangedError } from "../rules.js";
+import { removalVersions, type VaultDefaultOf } from "./pages/rules.js";
 
 export const AGENT_PATTERN = /^(?:\*|[a-z0-9][a-z0-9_-]{0,63})$/;
 const DECISIONS = new Set<string>(["allow", "ask", "deny"]);
@@ -112,7 +113,7 @@ export function checkRuleInput(resource: string, input: RuleInput): { agent: str
  */
 export class RuleChanges {
   constructor(private readonly db: SqlDatabase, private readonly rules: RuleStore, private readonly audit: AuditLog,
-    private readonly now: () => Date = () => new Date()) {}
+    private readonly now: () => Date = () => new Date(), private readonly vaultDefault?: VaultDefaultOf) {}
 
   create(resource: string, input: RuleInput): RuleRow {
     const value = checkRuleInput(resource, input);
@@ -133,11 +134,11 @@ export class RuleChanges {
     }).immediate();
   }
 
-  /** Owner rules and old grants can both go. `version`: the rule must still have it, in this same transaction. */
+  /** Owner rules and old grants can both go. `version` (removalVersions): the rule and the effect of its removal must still have it, in this same transaction. */
   remove(id: number, version?: string): boolean {
     return this.db.transaction(() => {
       const before = this.rules.get(id);
-      if (before && version !== undefined && ruleVersion(before) !== version) throw new RuleChangedError();
+      if (before && version !== undefined && removalVersions(this.rules.list(), this.vaultDefault)(before) !== version) throw new RuleChangedError();
       if (!before || !this.rules.remove(id)) return false;
       this.log("delete", id, before, undefined);
       return true;

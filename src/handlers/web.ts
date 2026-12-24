@@ -10,11 +10,11 @@
 import { isAgentLabel, type AgentIdentity } from "../agent-clients.js";
 import type { AuditEntry } from "../audit.js";
 import type { ChainStatus } from "../application/audit-chain.js";
-import { OwnerDecisionError, withdrawableItems } from "../application/lifecycle.js";
+import { OwnerDecisionError, withdrawableItems, withdrawalVersion } from "../application/lifecycle.js";
 import { SettingRefusedError, type AdminApi } from "../ports/admin.js";
 import type { AssetManifest } from "../ports/assets.js";
 import type { OwnerAuth, OwnerRequest, OwnerSession } from "../ports/auth.js";
-import { RuleChangedError, RuleConflictError, type RuleRow } from "../rules.js";
+import { isRuleOf, RuleChangedError, RuleConflictError, type RuleRow } from "../rules.js";
 import type { AnyTenantContext } from "../tenant-context.js";
 import type { OriginPolicy } from "../transports/origin.js";
 import { isToolChangeMode, isToolChangeTarget } from "../upstream/trust.js";
@@ -29,7 +29,7 @@ import { AUDIT_KINDS, auditEntryPage, auditPage, auditUrl, matchesKind, type Aud
 import { attentionItems, connectionsPage, connectors, isConnectorId, type ConnectionsView } from "../web/pages/connections-core.js";
 import { loginPage } from "../web/pages/login.js";
 import { confirmPage, DASHBOARD, noticePage, type Confirmation, type NoticeLink } from "../web/pages/notice.js";
-import { driveAccess, editRulePage, fullDriveQuestion, ruleRemoval, rulesPage, type VaultDefaultOf } from "../web/pages/rules.js";
+import { driveAccess, editRulePage, fullDriveQuestion, ruleRemoval, rulesPage, vaultDefaultOf } from "../web/pages/rules.js";
 import { settingsPage } from "../web/pages/settings.js";
 import { listWithin, TARGET_WAIT_MS, targetCache } from "../web/pickers.js";
 import { AGENT_PATTERN, checkRuleInput, RuleInputError } from "../web/rule-changes.js";
@@ -467,10 +467,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
   const knownAgents = async (): Promise<readonly AgentIdentity[]> => admin.agents.known ? admin.agents.known() : admin.agents.list();
 
   /** The default that decides about a vault item without a rule, as SqlitePolicy reads it. */
-  const vaultDefault: VaultDefaultOf = (uri) => {
-    const sensitivity = app.vault.getMeta(uri)?.sensitivity;
-    return sensitivity && { sensitivity, decision: app.vaultDefaults[sensitivity] };
-  };
+  const vaultDefault = vaultDefaultOf(app);
 
   function ruleInput(form: URLSearchParams) {
     return { agent: form.get("agent") ?? "", decision: form.get("decision") ?? "", operation: form.get("operation") ?? "*", note: form.get("note") ?? "" };
@@ -846,19 +843,30 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
       return approvalsList(c, 409, { kind: "error", text: error.message }, undefined, sortOf(c.form));
     }
   });
+  /** The confirmation page of a withdrawal. `changed`: the approved items are not the ones that the owner confirmed, so the page asks about the items of now. */
+  const askWithdrawal = async (c: Context, id: string, resource: string | undefined, changed = false) => {
+    const request = await admin.approvals.show(id);
+    // The same check as the withdrawal itself, so the page never asks about a withdrawal that cannot work.
+    const version = withdrawalVersion(withdrawableItems(request.items, resource));
+    return askFirst(c, "approvals", { question: withdrawQuestion(request, agentNames([...await knownAgents(), request.agent]), resource), label: "Withdraw approval", fields: [...keep(c, "sort", "resource"), ["version", version]] },
+      changed ? 409 : 200, changed ? { kind: "error", text: "The approved items changed after you opened the confirmation. Nothing was withdrawn. Check the question again." } : null);
+  };
   // The owner withdraws an approval before the delivery. The same checks as an answer: the owner session, the origin and the CSRF token.
   // The withdrawal and the delivery race on one guarded change. A withdrawal that came too late gets 409 and changes nothing.
   add("approvals.withdraw", "POST", "/approvals/:request/withdraw", "owner", async (c, [id]) => {
     const resource = c.form!.get("resource") || undefined;
     try {
       await c.current();
-      if (!isConfirmed(c)) {
-        const request = await admin.approvals.show(id!);
-        // The same check as the withdrawal itself, so the page never asks about a withdrawal that cannot work.
-        withdrawableItems(request.items, resource);
-        return askFirst(c, "approvals", { question: withdrawQuestion(request, agentNames([...await knownAgents(), request.agent]), resource), label: "Withdraw approval", fields: keep(c, "sort", "resource") });
+      // Without a version, nothing says which items the owner confirmed.
+      const version = c.form!.get("version");
+      if (!isConfirmed(c) || !version) return await askWithdrawal(c, id!, resource);
+      try {
+        await admin.approvals.withdraw(id!, { ...(resource ? { resource } : {}), by: { surface: "web", user: c.session.user }, version });
+      } catch (error) {
+        if (!(error instanceof OwnerDecisionError) || error.reason !== "changed") throw error;
+        await c.current();
+        return await askWithdrawal(c, id!, resource, true);
       }
-      await admin.approvals.withdraw(id!, { ...(resource ? { resource } : {}), by: { surface: "web", user: c.session.user } });
       return redirect(c.res, approvalsUrl("withdrawn", sortOf(c.form)));
     } catch (error) {
       if (isRefusal(error)) return approvalRefused(c);
@@ -1056,11 +1064,12 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     if (!rule) await ruleMissing(c);
     return rule;
   };
-  /** The confirmation page of a removal. `changed`: the rule is not the one that the owner confirmed, so the page shows the rule of now. */
-  const askRemoval = async (c: Context, rule: RuleRow, changed = false) => {
+  /** The confirmation page of a removal. `confirmed`: the version that the owner confirmed, when the rule or the effect is another one now. The page shows the ones of now. */
+  const askRemoval = async (c: Context, rule: RuleRow, confirmed?: string) => {
     const { now: words, version, ...ask } = ruleRemoval(rule, await admin.rules.list(), await chatNames(), vaultDefault, [...await knownAgents(), ...await agentIds()]);
-    return askFirst(c, "rules", { ...ask, fields: [["version", version]] }, changed ? 409 : 200,
-      changed ? { kind: "error", text: `This rule changed after you opened the confirmation. Nothing was deleted. The rule is now: ${words}` } : null);
+    return askFirst(c, "rules", { ...ask, fields: [["version", version]] }, confirmed ? 409 : 200,
+      confirmed ? { kind: "error", text: isRuleOf(confirmed, rule) ? "The effect of this removal changed after you opened the confirmation. Nothing was deleted. Check the question again."
+        : `This rule changed after you opened the confirmation. Nothing was deleted. The rule is now: ${words}` } : null);
   };
   add("rules.delete", "POST", "/rules/:id/delete", "owner", async (c, [id]) => {
     const rule = await ruleOf(c, id!);
@@ -1078,7 +1087,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
       const changed = await ruleOf(c, id!);
       if (!changed) return;
       await c.current();
-      return askRemoval(c, changed, true);
+      return askRemoval(c, changed, version);
     }
     // Another change removed the rule after the read above. This request deleted nothing.
     return removed ? redirect(c.res, "/rules?ok=deleted") : ruleMissing(c);
@@ -1101,6 +1110,8 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     } catch (error) {
       if (isRefusal(error)) return ruleChangeRefused(c);
       if (!(error instanceof RuleInputError || error instanceof RuleConflictError)) throw error;
+      // The hosted pages have no form for a rule, also when the AdminApi gives no refusal.
+      if (hosted) return ruleChangeRefused(c);
       await c.current();
       return c.show(400, `Edit rule ${id}`, "rules", editRulePage(rule, await agentIds(), c.csrf, input, await chatNames(), await admin.rules.list(), vaultDefault, await knownAgents()), { kind: "error", text: error.message });
     }
@@ -1217,7 +1228,11 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     try {
       await route(input, res);
     } catch (error) {
-      if (error instanceof HttpError) { refuse(input, res, error.status, error.message); return res.response!; }
+      if (error instanceof HttpError) {
+        // The page itself can fail. The plain text needs nothing.
+        try { refuse(input, res, error.status, error.message); } catch { text(res, error.status, error.message); }
+        return res.response!;
+      }
       // Only a fixed word and the error class reach the log, never the message: it can hold a token or a query.
       try { console.error(`[warden-web] error: ${errorClass(error)}`); } catch { /* Diagnostics must not change a request. */ }
       failure(input, res);

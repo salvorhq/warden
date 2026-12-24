@@ -413,7 +413,7 @@ main a.subject:hover { color: var(--light) }
 .row-actions { display: flex; align-items: center; justify-content: flex-end; gap: 14px }
 .answers { justify-content: flex-start; margin: 0 }
 .request > div { flex: 1; display: grid; grid-template-columns: minmax(0,1fr) auto; align-items: center; column-gap: 8px }
-.request :is(.request-title,.lines) { overflow: hidden; white-space: nowrap; text-overflow: ellipsis }
+.request.review-required :is(.request-title,.lines) { overflow: hidden; white-space: nowrap; text-overflow: ellipsis }
 .request .lines { grid-column: 1/-1 }
 .queue .subject:focus-visible { outline-offset: -2px }
 .queue .request { max-width: 38vw }

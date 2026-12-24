@@ -1250,7 +1250,7 @@ ${connector ? html`<p class="filter-note" role="status">${status("ask", "")}Only
 ${defaultRules(rules, agents, csrf, only(ids), index, connected, names, readOnly, only(CONNECTOR_IDS.filter((id) => !ids.includes(id))), connector ? `/rules?connector=${connector}` : "/rules")}
 <section class="panel" aria-labelledby="custom-title"><div class="panel-head"><div class="info-title"><h2 id="custom-title">Custom rules</h2>
 ${info("custom-info", "Custom rules", html`<p>These rules override the defaults for a specific action and scope. A saved default is in this list too.</p>${readOnly ? READ_ONLY : ""}`)}</div>${readOnly ? "" : addButton("rule")}</div>
-${owner.length ? list(owner) : html`<p class="empty">No custom rules yet.</p>`}</section>
+${owner.length ? list(owner) : html`<p class="empty">No custom rules${connector ? ` for ${CONNECTOR_NAME[connector]}` : ""} yet.</p>`}</section>
 ${grants.length ? html`<section class="panel" aria-labelledby="grants-title"><div class="panel-head"><div><h2 id="grants-title">Older permissions</h2>
 <p>Earlier versions of Warden saved these when you chose “Always allow”.${readOnly ? "" : " You can remove them."}</p></div></div>${list(grants)}</section>` : ""}
 ${readOnly ? "" : html`<dialog id="add-rule" aria-labelledby="modal-title"${form ? raw(" data-retry") : ""}>

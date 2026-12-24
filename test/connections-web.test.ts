@@ -212,7 +212,7 @@ describe("Rules page connector filter", () => {
     const calendar = rulesPage(rules as never, [], "csrf", NOW, undefined, undefined, undefined, "google-calendar").html;
     expect(calendar).toContain('<option value="gcal-calendar" data-ask="Calendar name" data-placeholder="Family" selected>');
     const empty = rulesPage([], [], "csrf", NOW, undefined, undefined, undefined, "notion").html;
-    expect(empty).toContain("No custom rules yet.");
+    expect(empty).toContain("No custom rules for Notion yet.");
   });
 });
 

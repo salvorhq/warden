@@ -889,6 +889,27 @@ it("keeps a short queue row with one direct answer and a menu for the other acti
   expect(page).toMatch(/id="selection"[^]*class="gold" name="decision" value="allow_once"/);
 });
 
+it("clips queue text only when the owner must open Details", async () => {
+  const { app, tick } = clocked();
+  ask(app, "X".repeat(101));
+  tick();
+  ask(app, "X".repeat(100) + "\n" + "Y".repeat(135));
+  tick();
+  ask(app, "Newer");
+  const rows = between(await open(app).text("/approvals"), "<tbody>", "</tbody>");
+  const [direct, gated] = rows.split("</tr>");
+  expect(direct).toContain("Allow once");
+  expect(direct).toContain("Y".repeat(135) + " · Flowers · Send flowers");
+  expect(direct).not.toContain("review-required");
+  expect(gated).toContain('class="request review-required"');
+  expect(gated).toContain("data-deny-only");
+  expect(gated).not.toContain("Allow once");
+
+  const css = readFileSync(join(import.meta.dirname, "../web/assets/app.css"), "utf8");
+  expect(css).toMatch(/\.request\.review-required :is\(\.request-title,\.lines\) \{[^}]*text-overflow: ellipsis/);
+  expect(css).not.toMatch(/\.request :is\(\.request-title,\.lines\) \{[^}]*(nowrap|hidden|ellipsis)/);
+});
+
 it.each([
   { reason: "several vault items", descriptions: ["Favorite flowers", "Passport number", "Tax number"] },
   { reason: "a cut title", question: "x".repeat(101) },

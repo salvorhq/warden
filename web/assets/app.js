@@ -39,8 +39,17 @@ confirmation?.querySelector("[data-accept]").addEventListener("click", () => {
   const { form, submitter } = pendingAction;
   confirmation.close();
   confirmedForm = form;
+  // The server asks again for a destructive form without this field. It stays only for this one submit.
+  const field = document.createElement("input");
+  field.type = "hidden";
+  field.name = "confirmed";
+  field.value = "1";
+  form.append(field);
   try { form.requestSubmit(submitter ?? undefined); }
-  finally { confirmedForm = undefined; }
+  finally {
+    confirmedForm = undefined;
+    field.remove();
+  }
 });
 confirmation?.addEventListener("close", () => { if (!confirmation.open) pendingAction = undefined; });
 document.addEventListener("submit", (e) => {

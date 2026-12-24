@@ -96,23 +96,23 @@ describe("Google Drive access on the Rules page", () => {
     await s.post("/drive/access/folder", { agent: "*", folder: "Finance" });
     expect((await s.read("docBudget")).content).not.toBeNull();
     const id = s.app.rules.list()[0]!.id;
-    expect((await s.post(`/rules/${id}/delete`, {})).status).toBe(303);
+    expect((await s.post(`/rules/${id}/delete`, { confirmed: "1" })).status).toBe(303);
     expect((await s.read("docBudget")).content).toBeNull();
   });
 
   it("Full Drive access is an opt-in: on makes one allow rule for all of Drive, off removes it", async () => {
     const s = await start();
     expect((await s.read("txtNotes")).content).toBeNull();
-    expect((await s.post("/drive/access/full", { agent: "claude-code" })).status).toBe(303);
+    expect((await s.post("/drive/access/full", { agent: "claude-code", confirmed: "1" })).status).toBe(303);
     expect(s.app.rules.list().map((r) => [r.agent, r.resource, r.operation, r.decision])).toEqual([["claude-code", "gdrive:*", "*", "allow"]]);
     const page = (await s.page()).body;
     expect(page).toMatch(/Full Drive access <span class="tag deny">On<\/span>/);
     expect(page).toContain("Full Drive access is on for claude code.");
     expect((await s.read("txtNotes")).content).not.toBeNull();
     // A second click is not a second rule.
-    expect((await s.post("/drive/access/full", { agent: "claude-code" })).status).toBe(400);
+    expect((await s.post("/drive/access/full", { agent: "claude-code", confirmed: "1" })).status).toBe(400);
     const id = s.app.rules.list()[0]!.id;
-    await s.post(`/rules/${id}/delete`, {});
+    await s.post(`/rules/${id}/delete`, { confirmed: "1" });
     expect(s.app.rules.list()).toEqual([]);
     expect((await s.read("txtNotes")).content).toBeNull();
   });

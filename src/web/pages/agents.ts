@@ -113,6 +113,10 @@ const modeOptions = (current: string) => Object.entries(MODE_LABEL).map(([value,
 
 const suggestions: Readonly<Record<Harness, string>> = Object.freeze({ claude: "claude-code", "claude-desktop": "claude-desktop", codex: "codex", chatgpt: "chatgpt", cursor: "cursor", grok: "grok-bot", muse: "muse-code", vscode: "vscode", custom: "custom-mcp" });
 
+/** The questions before a token stops. The confirmation page asks the same ones. */
+export const rotateQuestion = (name: string) => `Make a new token for ${name}? The old token stops at once.`;
+export const revokeQuestion = (name: string) => `Revoke ${name}? Its token stops at once.`;
+
 /** One line for each agent. Manage has the parts that the owner needs less often. */
 function agentRow(a: AgentRow, rules: number, csrf: string, now: number, url: string, nameOf: AgentNamer): Raw {
   const name = nameOf(a.id);
@@ -129,9 +133,9 @@ function agentRow(a: AgentRow, rules: number, csrf: string, now: number, url: st
 <label>Approvals <select name="mode">${modeOptions(a.approval_mode)}</select></label>
 <p class="hint">Reconnect the agent after a change.</p>
 <button>Save</button></form>
-${action("rotate", html`${!clientOf(a) ? html`<select name="harness" aria-label="Client of ${name}">${HARNESSES.map((key) => html`<option value="${key}"${selected(key === "custom")}>${HARNESS_LABEL[key]}</option>`)}</select>` : ""}<button>New token</button>`, `Make a new token for ${name}? The old token stops at once.`)}
+${action("rotate", html`${!clientOf(a) ? html`<select name="harness" aria-label="Client of ${name}">${HARNESSES.map((key) => html`<option value="${key}"${selected(key === "custom")}>${HARNESS_LABEL[key]}</option>`)}</select>` : ""}<button>New token</button>`, rotateQuestion(name))}
 </div></details>
-${action("remove", html`<button class="danger" aria-label="Revoke ${name}">Revoke</button>`, `Revoke ${name}? Its token stops at once.`)}</div></li>`;
+${action("remove", html`<button class="danger" aria-label="Revoke ${name}">Revoke</button>`, revokeQuestion(name))}</div></li>`;
 }
 
 /** `agents` is null when the list cannot be read after an agent was added. The page must still show the token. */

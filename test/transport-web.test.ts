@@ -253,16 +253,16 @@ describe("the route table", () => {
       "agents": async () => { expect((await get("/agents")).status).toBe(200); },
       "agents.create": async () => { expect((await post("/agents", { id: "new-agent" })).status).toBe(200); },
       "agents.mode": async () => { expect((await post("/agents/mode", { agent: "new-agent", mode: "owner" })).headers.location).toBe("/agents?ok=agent-updated"); },
-      "agents.rotate": async () => { expect((await post("/agents/rotate", { agent: "new-agent" })).status).toBe(200); },
-      "agents.remove": async () => { expect((await post("/agents/remove", { agent: "new-agent" })).headers.location).toBe("/agents?ok=agent-removed"); },
+      "agents.rotate": async () => { expect((await post("/agents/rotate", { agent: "new-agent", confirmed: "1" })).body).toContain("Token for"); },
+      "agents.remove": async () => { expect((await post("/agents/remove", { agent: "new-agent", confirmed: "1" })).headers.location).toBe("/agents?ok=agent-removed"); },
       "settings": async () => { expect((await get("/settings")).status).toBe(200); },
       "settings.verify-audit": async () => { expect((await post("/settings/verify-audit")).status).toBe(200); },
       "settings.audit-export": async () => { expect((await get("/settings/audit-export")).headers["content-disposition"]).toContain("warden-audit.json"); },
       "approvals.withdraw": async () => { expect((await post("/approvals/req_AAAAAAAAAAAA/withdraw")).status).toBe(404); },
       "drive.access.folder": async () => { expect((await post("/drive/access/folder", { agent: "*", folder: "" })).status).toBe(400); },
-      "drive.access.full": async () => { expect((await post("/drive/access/full", { agent: "*" })).headers.location).toBe("/rules?ok=drive-full"); },
+      "drive.access.full": async () => { expect((await post("/drive/access/full", { agent: "*", confirmed: "1" })).headers.location).toBe("/rules?ok=drive-full"); },
       "rules.delete": async () => {
-        expect((await post("/rules/1/delete")).headers.location).toBe("/rules?ok=deleted");
+        expect((await post("/rules/1/delete", { confirmed: "1" })).headers.location).toBe("/rules?ok=deleted");
         expect(app.rules.get(1)).toBeUndefined();
       },
       "logout": async () => {
@@ -329,7 +329,7 @@ describe("the owner sign-in seam", () => {
     const owner = { headers: { "x-test-owner": "yes" } };
     expect((await send("GET", "/rules", owner)).status).toBe(200);
     expect((await send("POST", "/drive/access/full", { ...owner, form: { agent: "*" } })).status).toBe(403);
-    expect((await send("POST", "/drive/access/full", { ...owner, form: { agent: "*", csrf: "c".repeat(43) } })).status).toBe(303);
+    expect((await send("POST", "/drive/access/full", { ...owner, form: { agent: "*", csrf: "c".repeat(43), confirmed: "1" } })).status).toBe(303);
   });
 
   it("the hosted profile refuses to start the web app without a hosted sign-in adapter", async () => {
@@ -350,7 +350,7 @@ describe("the web origin policy", () => {
     await serve(app);
     const s = await login();
     const port = web!.port;
-    const post = (headers: Record<string, string>) => send("POST", "/drive/access/full", { cookie: s.cookie, form: { csrf: s.csrf, agent: "*" }, headers });
+    const post = (headers: Record<string, string>) => send("POST", "/drive/access/full", { cookie: s.cookie, form: { csrf: s.csrf, agent: "*", confirmed: "1" }, headers });
     expect((await send("GET", "/login", { headers: { Host: "evil.example" } })).status).toBe(421);
     expect((await send("GET", "/login", { headers: { Host: `127.0.0.1:${port + 1}` } })).status).toBe(421);
     expect((await post({ Origin: "http://evil.example" })).status).toBe(403);
@@ -390,7 +390,7 @@ describe("the web app on a Unix socket", () => {
     expect((await send("GET", "/login", { headers: { Host: "127.0.0.1:7420" } })).status).toBe(421);
     const s = await login();
     expect((await send("GET", "/rules", { cookie: s.cookie })).status).toBe(200);
-    expect((await send("POST", "/drive/access/full", { cookie: s.cookie, form: { csrf: s.csrf, agent: "*" }, headers: { Origin: "http://evil.example" } })).status).toBe(403);
+    expect((await send("POST", "/drive/access/full", { cookie: s.cookie, form: { csrf: s.csrf, agent: "*", confirmed: "1" }, headers: { Origin: "http://evil.example" } })).status).toBe(403);
     await server.close();
     web = undefined;
     expect(existsSync(socketPath)).toBe(false);
@@ -574,7 +574,7 @@ describe("the approval page", () => {
       const post = (path: string, form: Record<string, string> = {}) => send("POST", path, { cookie: s.cookie, form: { csrf: s.csrf, ...form } });
       expect((await post(`/approvals/${requestId}`, { decision: "allow_once" })).status).toBe(303);
       expect(itemStates(world, requestId)).toEqual(["approved_once"]);
-      return { world, ctx, requestId, s, post, withdraw: () => post(`/approvals/${requestId}/withdraw`) };
+      return { world, ctx, requestId, s, post, withdraw: () => post(`/approvals/${requestId}/withdraw`, { confirmed: "1" }) };
     }
 
     it("before the delivery: the request is denied, the agent gets nothing, and one audit entry records it", async () => {
@@ -682,7 +682,7 @@ describe("the approval page", () => {
       await serve(world.app);
       const s = await login();
       expect((await send("GET", `/approvals/${requestId}`, { cookie: s.cookie })).body).not.toContain("Withdraw approval");
-      const reply = await send("POST", `/approvals/${requestId}/withdraw`, { cookie: s.cookie, form: { csrf: s.csrf } });
+      const reply = await send("POST", `/approvals/${requestId}/withdraw`, { cookie: s.cookie, form: { csrf: s.csrf, confirmed: "1" } });
       expect(reply.status).toBe(409);
       expect(reply.body).toContain("The request is not approved. Deny it instead.");
       expect(itemStates(world, requestId)).toEqual(["pending"]);
@@ -700,10 +700,10 @@ describe("the approval page", () => {
         expect([reply.status, reply.headers.location]).toEqual([303, "/login"]);
       }
       // The owner session with no CSRF token, and with a wrong one.
-      expect((await send("POST", path, { cookie: s.cookie, form: {} })).status).toBe(403);
-      expect((await send("POST", path, { cookie: s.cookie, form: { csrf: "wrong" } })).status).toBe(403);
+      expect((await send("POST", path, { cookie: s.cookie, form: { confirmed: "1" } })).status).toBe(403);
+      expect((await send("POST", path, { cookie: s.cookie, form: { csrf: "wrong", confirmed: "1" } })).status).toBe(403);
       // The owner session and its CSRF token, from another origin.
-      expect((await send("POST", path, { cookie: s.cookie, form: { csrf: s.csrf }, headers: { Origin: "https://evil.example" } })).status).toBe(403);
+      expect((await send("POST", path, { cookie: s.cookie, form: { csrf: s.csrf, confirmed: "1" }, headers: { Origin: "https://evil.example" } })).status).toBe(403);
       // A GET never withdraws.
       expect((await send("GET", path, { cookie: s.cookie })).status).toBe(404);
       expect(itemStates(world, requestId)).toEqual(["approved_once"]);
@@ -716,7 +716,7 @@ describe("the approval page", () => {
       const first = await world.read(contextFor(world, new FakeApprover("none"), "client")) as { pending?: { request_id: string } };
       await serve(world.app);
       const s = await login();
-      const post = (id: string) => send("POST", `/approvals/${id}/withdraw`, { cookie: s.cookie, form: { csrf: s.csrf } });
+      const post = (id: string) => send("POST", `/approvals/${id}/withdraw`, { cookie: s.cookie, form: { csrf: s.csrf, confirmed: "1" } });
       expect((await post("req_AAAAAAAAAAAA")).status).toBe(404);
       if (first.pending) expect((await post(first.pending.request_id)).status).toBe(404);
     });

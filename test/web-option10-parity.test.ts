@@ -247,7 +247,7 @@ describe("two agents with the same name show their agent ID on each page (round 
       expect(activity).toContain(`<option value="${id}">Work Bot (${id})</option>`);
     }
     expect(await t.text("/audit/1")).toMatch(/<dt>Who<\/dt><dd>Work Bot \(work[-_]bot\)<\/dd>/);
-    expect(await (await t.post("/agents/rotate", { agent: "work-bot", harness: "custom" })).text()).toContain("Token for Work Bot (work-bot)");
+    expect(await (await t.post("/agents/rotate", { agent: "work-bot", harness: "custom", confirmed: "1" })).text()).toContain("Token for Work Bot (work-bot)");
   });
 
   it("the entry page keeps the agent IDs of removed agents apart", async () => {
@@ -306,16 +306,17 @@ describe("the default rules", () => {
     expect(table).not.toContain('aria-label="Connect Notion"');
   });
 
-  it.each([["GET", 200], ["POST", 400]] as const)("shows all default rules on %s /rules if the status check fails", async (method, status) => {
+  it.each([["GET", 200], ["POST", 400]] as const)("claims no integration state on %s /rules if the status check fails", async (method, status) => {
     const t = open();
     t.app.agents.add("codex");
     const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
     vi.spyOn(t.admin.connections, "status").mockRejectedValue(new TypeError("private detail"));
     const response = method === "GET" ? await t.get("/rules") : await t.post("/rules", { kind: "invalid" });
     expect(response.status).toBe(status);
-    const table = between(await response.text(), '<table class="matrix">', "</table>");
-    expect(table.match(/<select name="decision"/g)).toHaveLength(6);
-    expect(table).not.toContain(">Connect</a>");
+    const section = between(await response.text(), 'aria-labelledby="defaults-title"', "</section>");
+    expect(section).toContain("Warden cannot check your integrations now.");
+    expect(section).toContain('href="/rules">Retry</a>');
+    expect(section).not.toMatch(/<table|<select|>Connect<\/a>/);
     expect(log.mock.calls).toEqual([["[warden-web] error: TypeError"]]);
   });
 
@@ -443,7 +444,7 @@ describe("the Agents page", () => {
     const app = makeApp();
     const { token } = app.agents.add("codex", { approvalMode: "owner" });
     const t = open(app);
-    const r = await t.post("/agents/rotate", { agent: "codex" });
+    const r = await t.post("/agents/rotate", { agent: "codex", confirmed: "1" });
     const body = await r.text();
     expect([r.status, r.headers.get("cache-control")]).toEqual([200, "no-store"]);
     expect(body.match(new RegExp(TOKEN, "g"))).toHaveLength(1);

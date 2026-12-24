@@ -23,20 +23,21 @@ import { chatNameCache, lookupChatNames } from "../web/chat-names.js";
 import { layout, type Page } from "../web/html-core.js";
 import { hostedAction, type HostedWebOptions } from "../web/hosted.js";
 import { overviewPage } from "../web/overview-page.js";
-import { agentsPage, harnessOf, harnessOfAgent, isApprovalMode, type AgentForm, type CreatedAgent } from "../web/pages/agents.js";
-import { approvalPage, approvalsPage, type ApprovalSort } from "../web/pages/approvals.js";
+import { agentsPage, harnessOf, harnessOfAgent, isApprovalMode, revokeQuestion, rotateQuestion, type AgentForm, type CreatedAgent } from "../web/pages/agents.js";
+import { approvalPage, approvalsPage, withdrawQuestion, type ApprovalSort } from "../web/pages/approvals.js";
 import { AUDIT_KINDS, auditEntryPage, auditPage, auditUrl, matchesKind, type AuditFilter, type AuditKind, type AuditView } from "../web/pages/audit.js";
 import { attentionItems, connectionsPage, connectors, isConnectorId, type ConnectionsView } from "../web/pages/connections-core.js";
 import { loginPage } from "../web/pages/login.js";
-import { driveAccess, editRulePage, rulesPage, type VaultDefaultOf } from "../web/pages/rules.js";
+import { confirmPage, DASHBOARD, noticePage, type Confirmation, type NoticeLink } from "../web/pages/notice.js";
+import { driveAccess, editRulePage, ruleRemoval, rulesPage, type VaultDefaultOf } from "../web/pages/rules.js";
 import { settingsPage } from "../web/pages/settings.js";
 import { listWithin, TARGET_WAIT_MS, targetCache } from "../web/pickers.js";
-import { AGENT_PATTERN, RuleInputError } from "../web/rule-changes.js";
+import { AGENT_PATTERN, checkRuleInput, RuleInputError } from "../web/rule-changes.js";
 import { PASS, RouteTable, type RouteInfo, type RouteResult } from "../web/routes.js";
 import { isServiceId } from "../web/services.js";
 import { sameSecret } from "../web/same-secret.js";
 import { isTargetKind, resolveTarget, TargetError } from "../web/targets.js";
-import { agentName, type ChatNames } from "../web/words.js";
+import { agentName, agentNames, type ChatNames } from "../web/words.js";
 import { BodyError, readBodyLimited, utf8 } from "./body.js";
 
 /** The form body limit, as in src/web/server.ts before this file. */
@@ -206,7 +207,11 @@ export interface WebFetchHandler {
 }
 
 /** The slot where a route handler puts its answer. One slot for each request. */
-interface Reply { response?: Response }
+interface Reply {
+  response?: Response;
+  /** The CSRF token of the owner session, after the first owner check. An error page then has the menu. */
+  csrf?: string;
+}
 
 /** What a handler of a public route can use. */
 interface PublicContext {
@@ -234,6 +239,8 @@ interface OwnerContext {
   show(status: number, title: string, nav: Page["nav"], body: Page["body"], flash?: Page["flash"], pending?: number): Promise<void>;
 }
 
+type Context = PublicContext & OwnerContext;
+
 const first = (value: string | string[] | undefined): string | undefined => Array.isArray(value) ? value[0] : value;
 
 /** A status that a Response may not carry a body with. */
@@ -251,6 +258,48 @@ export function ambiguousPath(path: string): boolean {
   if (!path.startsWith("/") || path.startsWith("//")) return true;
   return /%2f|%5c|\\/i.test(path);
 }
+
+/** The path of the request target, also of a target that the routes refuse. */
+const rawPath = (input: WebInput): string => input.target?.pathname ?? (input.url || "/").split("?")[0]!;
+
+/**
+ * A browser that opens a page or sends a form: its Accept header names text/html. It gets each refusal as a page.
+ * Every other caller, and each /api/ and /static/ address, gets the plain text as before.
+ */
+const wantsHtml = (input: WebInput): boolean =>
+  /\btext\/html\b/i.test(first(input.headers.accept) ?? "") && !/^\/(?:api|static)\//.test(rawPath(input));
+
+/** The pages of this app that a form can come from. Each one answers a GET. */
+const ORIGIN_PAGE = /^\/(?:|rules|rules\/[1-9][0-9]{0,15}\/edit|approvals|approvals\/req_[A-Za-z0-9_-]{1,64}|agents|connections|settings|audit|login)$/;
+/** The page of a form address, when the browser does not say where the form was. */
+const parentPage = (path: string): string => {
+  const area = path.split("/")[1] ?? "";
+  if (area === "drive") return "/rules";
+  if (area === "tool-changes") return "/settings";
+  return ["rules", "approvals", "agents", "connections", "settings", "audit", "login"].includes(area) ? `/${area}` : "/";
+};
+/**
+ * The page that a form came from, for Cancel and for a new try. The Referer gives only a path of the list above, on
+ * this host, so it cannot name another address. The result message of an earlier change (`ok`) does not come back.
+ */
+function originPage(input: WebInput): string {
+  const fallback = parentPage(rawPath(input));
+  try {
+    const from = new URL(first(input.headers.referer) ?? "");
+    if (from.host !== (first(input.headers.host) ?? "").toLowerCase() || !ORIGIN_PAGE.test(from.pathname)) return fallback;
+    from.searchParams.delete("ok");
+    return `${from.pathname}${from.search}`;
+  } catch {
+    return fallback;
+  }
+}
+
+/** The heading of a refusal page. */
+const REFUSAL_TITLE: Readonly<Record<number, string>> = Object.freeze({
+  400: "Bad request", 403: "Request refused", 405: "Method not allowed", 408: "The form was not sent", 413: "The form was not sent",
+  415: "The form was not sent", 421: "Wrong address",
+});
+const FORM_EXPIRED = "The form expired. Reload the page and try again.";
 
 /** The name of an error class when it is a plain identifier, for the log. Never the message. */
 function errorClass(error: unknown): string {
@@ -290,7 +339,11 @@ const OWNER_NAMES: readonly string[] = ["owner", "you"];
  * The AdminApi refused the command: this owner or this host cannot run it. The hosted adapter is outside this
  * repository, so its error class is known only by name.
  */
-const isRefusal = (error: unknown) => error instanceof SettingRefusedError || errorClass(error) === "HostedAdminRefusedError";
+const isRefusal = (error: unknown): boolean => {
+  if (error instanceof SettingRefusedError || errorClass(error) === "HostedAdminRefusedError") return true;
+  // A bundler can rename a class. The name on the error object stays.
+  try { return (error as { name?: unknown } | null)?.name === "HostedAdminRefusedError"; } catch { return false; }
+};
 
 export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptions): WebFetchHandler {
   const { tenant, ownerAuth, admin, assets, originPolicy } = opts;
@@ -350,6 +403,37 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     text(res, 303, "", { Location: location, ...headers });
   const json = (res: Reply, status: number, value: unknown) => send(res, status, JSON.stringify(value), "application/json; charset=utf-8");
 
+  /** A refusal before a route answers: a page for a browser, and the plain text for every other caller. */
+  function refuse(input: WebInput, res: Reply, status: number, message: string, headers: Record<string, string | string[]> = {}): void {
+    if (!wantsHtml(input)) return text(res, status, message, headers);
+    const expired = message === FORM_EXPIRED;
+    const heading = expired ? "The form expired" : REFUSAL_TITLE[status] ?? "Request refused";
+    const isForm = input.method === "POST" && status !== 421;
+    const links: NoticeLink[] = [];
+    // On a wrong address, each link of this app goes to the same wrong address.
+    if (isForm) links.push({ href: originPage(input), label: "Open the page again", primary: true });
+    if (status !== 421) links.push({ ...DASHBOARD, primary: !isForm });
+    const words = expired ? "Nothing changed. Open the page again and repeat the action."
+      : status === 421 ? `${message} Open Warden at its usual address.`
+        : isForm ? `${message} Nothing changed.` : message;
+    page(res, status, { title: heading, ...(res.csrf ? { csrf: res.csrf } : {}), body: noticePage(heading, words, links) }, headers);
+  }
+
+  /** The fixed 500. The page says nothing about the error. */
+  function failure(input: WebInput, res: Reply): void {
+    if (wantsHtml(input)) {
+      try {
+        const get = input.method !== "POST";
+        const search = input.target?.search ?? (/\?.*$/s.exec(input.url)?.[0] ?? "");
+        const again = ambiguousPath(rawPath(input)) ? "/" : `${rawPath(input)}${search}`;
+        return page(res, 500, { title: "Something went wrong", ...(res.csrf ? { csrf: res.csrf } : {}), body: noticePage("Something went wrong",
+          get ? "Warden could not show this page." : "Warden could not finish this action. Check the page before you try again.",
+          [{ href: get ? again : originPage(input), label: "Retry", primary: true }, DASHBOARD]) });
+      } catch { /* The page itself failed. The plain text below needs nothing. */ }
+    }
+    text(res, 500, "Internal error.");
+  }
+
   async function readForm(input: WebInput): Promise<URLSearchParams> {
     const type = (first(input.headers["content-type"]) ?? "").split(";")[0]!.trim().toLowerCase();
     if (type !== "application/x-www-form-urlencoded") throw new HttpError(415, "Send a form.");
@@ -367,7 +451,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
 
   function checkCsrf(form: URLSearchParams, expected: string): void {
     const given = form.get("csrf") ?? "";
-    if (!given || !sameSecret(given, expected)) throw new HttpError(403, "The form expired. Reload the page and try again.");
+    if (!given || !sameSecret(given, expected)) throw new HttpError(403, FORM_EXPIRED);
   }
 
   const agentIds = async (): Promise<string[]> => (await admin.agents.list()).map((a) => a.id);
@@ -457,16 +541,32 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
       status = await admin.connections.status();
     } catch (error) {
       console.error(`[warden-web] error: ${errorClass(error)}`);
-      return undefined; // rulesPage shows all default rules when the status is unknown.
+      return null; // rulesPage then claims no state of an integration.
     }
     return new Set(connectors(status, now()).filter((row) => row.state === "ok" || row.state === "error").map((row) => row.id));
   };
 
-  /** The Rules page as an answer: the list, with a message. `nav: null` marks no page in the menu (the common 404 page). */
-  const rulesList = async (c: OwnerContext, status: number, flash: Page["flash"], form: { values?: Parameters<typeof rulesPage>[4]; names?: ChatNames; drive?: Parameters<typeof rulesPage>[6]; connector?: Parameters<typeof rulesPage>[7]; query?: URLSearchParams; nav?: null } = {}) =>
-    c.show(status, status === 404 ? "Not found" : "Rules", form.nav === null ? undefined : "rules",
+  /** The Rules page as an answer: the list, with a message. */
+  const rulesList = async (c: OwnerContext, status: number, flash: Page["flash"], form: { values?: Parameters<typeof rulesPage>[4]; names?: ChatNames; drive?: Parameters<typeof rulesPage>[6]; connector?: Parameters<typeof rulesPage>[7]; query?: URLSearchParams } = {}) =>
+    c.show(status, status === 404 ? "Not found" : "Rules", "rules",
       rulesPage(await admin.rules.list(), await agentIds(), c.csrf, now(), form.values, form.names, form.drive, form.connector, form.query, hosted, vaultDefault, await knownAgents(),
         await connectedForRules()), flash);
+  /** The host refused a change of a rule or of the Drive access. Nothing changed. */
+  const ruleChangeRefused = async (c: OwnerContext) => {
+    await c.current();
+    return c.show(403, "Change refused", "rules", noticePage("Change refused", "This Warden does not allow this change here. Nothing changed.",
+      [{ href: "/rules", label: "Back to Rules", primary: true }, DASHBOARD]));
+  };
+  /** The confirmation modal of app.js adds this field. Without it, a destructive form changes nothing. */
+  const isConfirmed = (c: OwnerContext) => c.form?.get("confirmed") === "1";
+  /**
+   * The confirmation page: a destructive form came without `confirmed`, such as from a browser without a script. The
+   * caller asks the owner again before it reads the data of the question.
+   */
+  const askFirst = (c: Context, nav: Page["nav"], ask: Omit<Confirmation, "action" | "cancel">) =>
+    c.show(200, "Confirm action", nav, confirmPage({ ...ask, action: c.path, cancel: originPage(c.input) }, c.csrf));
+  /** The fields of the first form that the confirmed form must send again. */
+  const keep = (c: OwnerContext, ...fields: string[]) => fields.flatMap((name): Array<[string, string]> => { const value = c.form?.get(name); return value ? [[name, value]] : []; });
   const ruleRefusal = (error: unknown): error is Error => error instanceof TargetError || error instanceof RuleInputError || error instanceof RuleConflictError;
   const approvalsList = async (c: OwnerContext, status: number, flash: Page["flash"], title = status === 200 ? "Approvals" : "Not found", sort: ApprovalSort = "newest") => {
     const waiting = await admin.approvals.list();
@@ -504,11 +604,10 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     }
   };
   /** `live` is the result of a full check in this request. It replaces the kept status, which can be older and say the opposite. */
-  const settingsView = async (c: OwnerContext, flash: Page["flash"] = null, live?: Pick<ChainStatus, "ok" | "brokenAt" | "verifiedThrough" | "complete">) =>
-    c.show(200, "Settings", "settings", settingsPage({ chain: live ?? await admin.audit.chain(), head: await admin.audit.head(), modes: await admin.trust.modes(), trust: await admin.trust.state(),
+  const settingsView = async (c: OwnerContext, flash: Page["flash"] = null, live?: Pick<ChainStatus, "ok" | "brokenAt" | "verifiedThrough" | "complete">, status = 200) =>
+    c.show(status, "Settings", "settings", settingsPage({ chain: live ?? await admin.audit.chain(), head: await admin.audit.head(), modes: await admin.trust.modes(), trust: await admin.trust.state(),
       user: c.session.user, signOut, hosted }, c.csrf), flash);
 
-  type Context = PublicContext & OwnerContext;
   const table = new RouteTable<PublicContext, OwnerContext>();
   const add = (name: string, method: RouteInfo["method"], path: string, access: RouteInfo["access"],
     handle: (c: Context, params: string[]) => RouteResult | Promise<RouteResult>) => table.add({ name, method, path, access, handle });
@@ -541,10 +640,29 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     add("login.submit", "POST", "/login", "public", async ({ input, res, facts }) => {
       const client = input.client;
       const wait = local.blocked(client);
-      if (wait) return text(res, 429, "Too many failed logins. Try again later.", { "Retry-After": String(wait) });
-      const form = await readForm(input);
-      if (!local.loginCsrfOk(facts, form.get("csrf") ?? "")) throw new HttpError(403, "The form expired. Reload the page and try again.");
+      /** The sign-in card with a message, for a browser. */
+      const card = (status: number, message: string, request: string | null = null, headers: Record<string, string> = {}, fresh = false) => {
+        const made = local.loginForm(facts, fresh);
+        return page(res, status, loginPage(made.csrf, message, request), { ...headers, "Set-Cookie": made.setCookie });
+      };
+      if (wait) {
+        const headers = { "Retry-After": String(wait) };
+        const minutes = Math.ceil(wait / 60);
+        return wantsHtml(input) ? card(429, `Too many failed logins. Wait ${minutes} ${minutes === 1 ? "minute" : "minutes"}, then log in again.`, null, headers)
+          : text(res, 429, "Too many failed logins. Try again later.", headers);
+      }
+      let form: URLSearchParams;
+      try {
+        form = await readForm(input);
+      } catch (error) {
+        if (!(error instanceof HttpError) || !wantsHtml(input)) throw error;
+        return card(error.status, `${error.message} Enter the access token again.`);
+      }
       const request = requestOf(form);
+      if (!local.loginCsrfOk(facts, form.get("csrf") ?? "")) {
+        if (!wantsHtml(input)) throw new HttpError(403, FORM_EXPIRED);
+        return card(403, "The form expired. Enter the access token again.", request, {}, true);
+      }
       const signedIn = local.signIn(facts, client, form.get("token") ?? "");
       if (!signedIn) {
         const fresh = local.loginForm(facts, true);
@@ -573,29 +691,49 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
       audit, chain: await admin.audit.chain(), agents: view.agents.length, known: await knownAgents(),
     }, now(), assets), approvalFlash(c.url.searchParams), approvals.length);
   });
-  add("connections", "GET", "/connections", "owner", async (c) => {
-    const notice = c.url.searchParams.get("ok") === "tool-changes"
-      ? { kind: "ok" as const, text: hosted ? "Saved." : "Saved. Strict works at once. Auto-accept works after warden service restart." } : null;
+  const toolChangeFlash = (values: URLSearchParams): Page["flash"] => values.get("ok") === "tool-changes"
+    ? { kind: "ok", text: hosted ? "Saved." : "Saved. Strict works at once. Auto-accept works after warden service restart." } : null;
+  const connectionsView = async (c: OwnerContext, status: number, flash: Page["flash"]) => {
     const view = await connections();
-    const drive = driveAccess(await admin.rules.list(), view.agents.map((a) => a.id), c.csrf, await chatNames(), undefined, undefined, await knownAgents());
-    return c.show(200, "Integrations", "connections", connectionsPage(view, now(), c.csrf, assets, drive, hosted, googleDisconnect), notice);
-  });
+    const drive = driveAccess(await admin.rules.list(), view.agents.map((a) => a.id), c.csrf, await chatNames(), undefined, undefined, await knownAgents(), hosted);
+    return c.show(status, "Integrations", "connections", connectionsPage(view, now(), c.csrf, assets, drive, hosted, googleDisconnect), flash);
+  };
+  add("connections", "GET", "/connections", "owner", (c) => connectionsView(c, 200, toolChangeFlash(c.url.searchParams)));
   add("tool-changes", "POST", "/tool-changes", "owner", async (c) => {
     const { res, form } = c;
     // the owner's session and the CSRF token are checked before this handler. The value is validated before config.yaml changes.
     const target = form!.get("target") ?? "";
     const mode = form!.get("mode") ?? "";
-    if (!isToolChangeTarget(target) || !isToolChangeMode(mode)) return text(res, 400, "Choose a connector and a setting.");
+    // Only the exact value "/settings" goes back to Settings, so the form cannot name an address.
+    const settings = form!.get("return_to") === "/settings";
+    const refused = async (message: string) => {
+      await c.current();
+      const flash = { kind: "error" as const, text: message };
+      return settings ? settingsView(c, flash, undefined, 400) : connectionsView(c, 400, flash);
+    };
+    if (!isToolChangeTarget(target) || !isToolChangeMode(mode)) return refused("Choose a connector and a setting.");
     try {
       await c.current();
       await admin.trust.setMode(target, mode, "web");
     } catch (error) {
       if (!(error instanceof SettingRefusedError)) throw error;
-      return text(res, 400, "The setting could not be saved. Check config.yaml on the server.");
+      return refused("The setting could not be saved. Check config.yaml on the server.");
     }
-    return redirect(res, "/connections?ok=tool-changes");
+    return redirect(res, settings ? "/settings?ok=tool-changes#tool-changes" : "/connections?ok=tool-changes");
   });
-  add("audit", "GET", "/audit", "owner", async (c) => c.show(200, "Activity", "audit", await activity(c.url.searchParams)));
+  add("audit", "GET", "/audit", "owner", async (c) => {
+    let body: Page["body"];
+    try {
+      body = await activity(c.url.searchParams);
+    } catch (error) {
+      // The read of the log failed. Only the class goes to the log of the server, as for the fixed 500.
+      console.error(`[warden-web] error: ${errorClass(error)}`);
+      const query = c.url.searchParams.toString();
+      body = noticePage("Activity", "Warden cannot read the activity now.", [{ href: `/audit${query ? `?${query}` : ""}`, label: "Retry", primary: true }, DASHBOARD]);
+      return c.show(503, "Activity", "audit", body);
+    }
+    return c.show(200, "Activity", "audit", body);
+  });
   add("audit.entry", "GET", "/audit/:id", "owner", async (c, [id]) => {
     const seq = Number(id);
     const found = await admin.audit.get(seq);
@@ -631,13 +769,18 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
       return approvalsList(c, 404, { kind: "error", text: "This request does not exist." }, undefined, sortOf(c.url.searchParams));
     }
   });
+  /** An answer form with a bad value. Nothing changed, and the queue shows again. */
+  const badAnswer = async (c: OwnerContext, message: string) => {
+    await c.current();
+    return approvalsList(c, 400, { kind: "error", text: message }, "Approvals", sortOf(c.form));
+  };
   // One answer for many requests. Each request is its own command, with the same rules as the answer to one request.
   add("approvals.bulk", "POST", "/approvals/bulk", "owner", async (c) => {
     const decision = c.form!.get("decision") ?? "";
     // "allow_always" is no owner answer: the lifecycle refuses it, and the route for one request does too.
-    if (decision !== "allow_once" && decision !== "deny") return text(c.res, 400, "Choose an answer.");
+    if (decision !== "allow_once" && decision !== "deny") return badAnswer(c, "Choose an answer.");
     const ids = c.form!.getAll("request");
-    if (!ids.length || ids.length > MAX_BULK || !ids.every((id) => REQUEST_ID.test(id))) return text(c.res, 400, `Choose 1 to ${MAX_BULK} requests.`);
+    if (!ids.length || ids.length > MAX_BULK || !ids.every((id) => REQUEST_ID.test(id))) return badAnswer(c, `Choose 1 to ${MAX_BULK} requests.`);
     let changed = 0;
     let refused = 0;
     for (const id of new Set(ids)) {
@@ -660,7 +803,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
   });
   add("approvals.decide", "POST", "/approvals/:request", "owner", async (c, [id]) => {
     const decision = c.form!.get("decision") ?? "";
-    if (decision !== "allow_once" && decision !== "deny") return text(c.res, 400, "Choose an answer.");
+    if (decision !== "allow_once" && decision !== "deny") return badAnswer(c, "Choose an answer.");
     const resource = c.form!.get("resource") || undefined;
     try {
       await c.current();
@@ -682,6 +825,10 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     const resource = c.form!.get("resource") || undefined;
     try {
       await c.current();
+      if (!isConfirmed(c)) {
+        const request = await admin.approvals.show(id!);
+        return askFirst(c, "approvals", { question: withdrawQuestion(request, agentNames([...await knownAgents(), request.agent])), label: "Withdraw approval", fields: keep(c, "sort", "resource") });
+      }
       await admin.approvals.withdraw(id!, { ...(resource ? { resource } : {}), by: { surface: "web", user: c.session.user } });
       return redirect(c.res, approvalsUrl("withdrawn", sortOf(c.form)));
     } catch (error) {
@@ -733,6 +880,8 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     }
     return redirect(c.res, "/agents?ok=agent-updated");
   });
+  /** The name of an agent in a question, as the Agents page shows it. */
+  const nameInQuestion = async (agent: AgentIdentity) => agentNames([...await knownAgents(), agent])(agent.id);
   // The old token stops at once. The new token goes only into this no-store page, as for a new agent.
   add("agents.rotate", "POST", "/agents/rotate", "owner", async (c) => {
     const id = c.form!.get("agent") ?? "";
@@ -740,6 +889,10 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     if (!(await agentIds()).includes(id)) return agentRefusal(c, 404, "This agent does not exist.");
     const chosen = c.form!.get("harness");
     const agent: AgentIdentity = await admin.agents.get(id) ?? { id };
+    if (!isConfirmed(c)) {
+      await c.current();
+      return askFirst(c, "agents", { question: rotateQuestion(await nameInQuestion(agent)), label: "New token", fields: keep(c, "agent", "harness"), danger: false });
+    }
     // The last await before the change: a session that ended during the reads above makes no new token.
     await c.current();
     let token: string;
@@ -754,6 +907,11 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     const id = c.form!.get("agent") ?? "";
     if (!isAgentId(id)) return agentRefusal(c, 400, "Choose an agent.");
     await c.current();
+    if (!isConfirmed(c)) {
+      const agent = await admin.agents.get(id);
+      if (!agent) return agentRefusal(c, 404, "This agent does not exist.");
+      return askFirst(c, "agents", { question: revokeQuestion(await nameInQuestion(agent)), label: "Revoke", fields: keep(c, "agent") });
+    }
     let removed: boolean;
     try {
       removed = await admin.agents.remove(id);
@@ -762,7 +920,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     }
     return removed ? redirect(c.res, "/agents?ok=agent-removed") : agentRefusal(c, 404, "This agent does not exist.");
   });
-  add("settings", "GET", "/settings", "owner", (c) => settingsView(c));
+  add("settings", "GET", "/settings", "owner", (c) => settingsView(c, toolChangeFlash(c.url.searchParams)));
   // The full check changes nothing. It is a POST because it can take long on a long log.
   add("settings.verify-audit", "POST", "/settings/verify-audit", "owner", async (c) => {
     const { ok, brokenAt, lastVerifiedSeq } = await admin.audit.verify();
@@ -810,6 +968,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
       await c.current();
       await admin.rules.create(resource, ruleInput(form));
     } catch (error) {
+      if (isRefusal(error)) return ruleChangeRefused(c);
       if (!ruleRefusal(error)) throw error;
       // The lookup can take seconds. The refusal page shows the rules: the owner must still be the same owner.
       await c.current();
@@ -827,10 +986,19 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
         await c.current();
         await admin.rules.create(resource, { agent, decision: "allow", operation: "*", note: "" });
       } else {
+        const input = { agent, decision: "allow", operation: "*", note: "Full Drive access" };
         await c.current();
-        await admin.rules.create("gdrive:*", { agent, decision: "allow", operation: "*", note: "Full Drive access" });
+        if (!isConfirmed(c)) {
+          // The hosted pages offer no such form, so there is nothing to confirm.
+          if (hosted) return await ruleChangeRefused(c);
+          const valid = checkRuleInput("gdrive:*", input).agent;
+          const name = valid === "*" ? "any agent" : agentNames([...await knownAgents(), valid])(valid);
+          return await askFirst(c, "rules", { question: `Give ${name} access to all of your Google Drive?`, label: "Turn on full Drive access", fields: keep(c, "agent") });
+        }
+        await admin.rules.create("gdrive:*", input);
       }
     } catch (error) {
+      if (isRefusal(error)) return ruleChangeRefused(c);
       if (!ruleRefusal(error)) throw error;
       await c.current();
       return rulesList(c, 400, { kind: "error", text: error.message }, { names: await chatNames(), drive: { agent: agent || "*", folder } });
@@ -850,15 +1018,28 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     return rule;
   };
   add("rules.delete", "POST", "/rules/:id/delete", "owner", async (c, [id]) => {
-    if (!await ruleOf(c, id!)) return;
+    const rule = await ruleOf(c, id!);
+    if (!rule) return;
     await c.current();
-    await admin.rules.remove(Number(id));
+    if (!isConfirmed(c)) {
+      if (hosted) return ruleChangeRefused(c);
+      const known = [...await knownAgents(), ...await agentIds()];
+      return askFirst(c, "rules", { ...ruleRemoval(rule, await admin.rules.list(), await chatNames(), vaultDefault, known), fields: [] });
+    }
+    try {
+      await admin.rules.remove(Number(id));
+    } catch (error) {
+      if (isRefusal(error)) return ruleChangeRefused(c);
+      throw error;
+    }
     return redirect(c.res, "/rules?ok=deleted");
   });
   add("rules.edit", "GET", "/rules/:id/edit", "owner", async (c, [id]) => {
     const rule = await ruleOf(c, id!);
     if (!rule) return;
     if (rule.source !== "owner") return redirect(c.res, "/rules");
+    // The hosted AdminApi refuses each change of a rule, so the hosted pages have no form for one.
+    if (hosted) return ruleChangeRefused(c);
     return c.show(200, `Edit rule ${id}`, "rules", editRulePage(rule, await agentIds(), c.csrf, undefined, await chatNames(), await admin.rules.list(), vaultDefault, await knownAgents()));
   });
   add("rules.update", "POST", "/rules/:id", "owner", async (c, [id]) => {
@@ -869,6 +1050,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
       await c.current();
       if (!await admin.rules.update(Number(id), input)) throw new RuleInputError("Only owner rules can change.");
     } catch (error) {
+      if (isRefusal(error)) return ruleChangeRefused(c);
       if (!(error instanceof RuleInputError || error instanceof RuleConflictError)) throw error;
       await c.current();
       return c.show(400, `Edit rule ${id}`, "rules", editRulePage(rule, await agentIds(), c.csrf, input, await chatNames(), await admin.rules.list(), vaultDefault, await knownAgents()), { kind: "error", text: error.message });
@@ -885,21 +1067,21 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     const host = first(input.headers.host);
     const headerFacts = { host, origin: first(input.headers.origin), fetchSite: first(input.headers["sec-fetch-site"]) };
     const hostVerdict = originPolicy.checkHost(headerFacts);
-    if (!hostVerdict.ok) return text(res, hostVerdict.status, hostVerdict.message);
+    if (!hostVerdict.ok) return refuse(input, res, hostVerdict.status, hostVerdict.message);
     // An HTTPS origin is reachable only through the local TLS proxy.
-    if (httpsHosts.has((host ?? "").toLowerCase()) && !input.secure) return text(res, 421, "Use the HTTPS address.");
+    if (httpsHosts.has((host ?? "").toLowerCase()) && !input.secure) return refuse(input, res, 421, "Use the HTTPS address.");
     // One parse of the target. An ambiguous path gets 400 before the routes and before the owner check. The Node
     // bridge gives the raw target, so the rule runs on it first. The rule runs on the parsed path too, on both paths:
     // a dot segment can make "//" ("/a/..//rules" is "//rules" after the parse), and the fetch path sees only that.
     const raw = input.target ? input.target.pathname : (input.url || "/").split("?")[0]!;
-    if (ambiguousPath(raw)) return text(res, 400, "Bad request.");
+    if (ambiguousPath(raw)) return refuse(input, res, 400, "Bad request.");
     const target = input.target ?? new URL(input.url || "/", "http://localhost");
-    if (ambiguousPath(target.pathname)) return text(res, 400, "Bad request.");
+    if (ambiguousPath(target.pathname)) return refuse(input, res, 400, "Bad request.");
     const url = { pathname: target.pathname, searchParams: new URLSearchParams(target.search) };
     const path = url.pathname;
     const method = input.method;
     const isPost = method === "POST";
-    if (method !== "GET" && method !== "HEAD" && !isPost) return text(res, 405, "Method not allowed.", { Allow: "GET, HEAD, POST" });
+    if (method !== "GET" && method !== "HEAD" && !isPost) return refuse(input, res, 405, "Method not allowed.", { Allow: "GET, HEAD, POST" });
     // A state change must come from this origin. Browsers send Origin on every POST.
     if (isPost) {
       const originVerdict = originPolicy.checkOrigin({ ...headerFacts, secure: input.secure });
@@ -937,6 +1119,8 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     const firstSession = await owner();
     if (!firstSession) return noSession();
     const original = Object.freeze(firstSession);
+    // From here an error page has the menu. The menu has no data of the owner.
+    res.csrf = original.csrf;
     const same = (again: { tenant: string; user: string; csrf: string } | null) =>
       again !== null && again.tenant === original.tenant && again.user === original.user && sameSecret(again.csrf, original.csrf);
     const form = isPost ? await readForm(input) : null;
@@ -962,9 +1146,9 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
         if (path.startsWith("/api/")) {
           json(res, 404, { error: "Not found." });
         } else {
-          // The fallback page shows the rules, after the asynchronous route lookups: check the owner first.
+          // The page shows the number of waiting requests, after the asynchronous route lookups: check the owner first.
           await current();
-          await rulesList(context, 404, { kind: "error", text: "This page does not exist." }, { nav: null });
+          await context.show(404, "Page not found", undefined, noticePage("Page not found", "This page does not exist.", [{ ...DASHBOARD, primary: true }]));
         }
       }
       // The last check, right before the answer leaves, for every owner answer: pages, data, the 404 answers and
@@ -984,16 +1168,16 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     try {
       await route(input, res);
     } catch (error) {
-      if (error instanceof HttpError) { text(res, error.status, error.message); return res.response!; }
+      if (error instanceof HttpError) { refuse(input, res, error.status, error.message); return res.response!; }
       // Only a fixed word and the error class reach the log, never the message: it can hold a token or a query.
       try { console.error(`[warden-web] error: ${errorClass(error)}`); } catch { /* Diagnostics must not change a request. */ }
-      text(res, 500, "Internal error.");
+      failure(input, res);
       return res.response!;
     }
     if (!res.response) {
       // A route that gave no answer is a defect. It must not fall through to a blank 200.
       console.error("[warden-web] error: a route gave no answer");
-      text(res, 500, "Internal error.");
+      failure(input, res);
     }
     return res.response!;
   }

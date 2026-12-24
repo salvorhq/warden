@@ -117,7 +117,13 @@ ${options.total ? html`<a class="view-all" href="/approvals">${options.total ===
 </section>`;
 }
 
-const withdraw = (id: string, csrf: string, sort: ApprovalSort) => html`<form method="post" action="/approvals/${id}/withdraw" class="inline">
+/** No request name in a question is longer than this. */
+const NAME_CHARS = 200;
+/** The question before a withdrawal: which request, and what the withdrawal does. */
+export const withdrawQuestion = (request: OwnerSummary, nameOf: AgentNamer = agentName): string =>
+  // Without a question or a call, the title has the name of the agent already.
+  `Withdraw the approval for "${fullLine(requestTitle(request, nameOf), NAME_CHARS)}"${headline(request)[0] || request.operation ? ` from ${nameOf(request.agent)}` : ""}? This denies the request. It works only before the delivery starts.`;
+const withdraw = (request: OwnerSummary, csrf: string, sort: ApprovalSort, nameOf: AgentNamer) => html`<form method="post" action="/approvals/${request.id}/withdraw" class="inline" data-confirm-style="danger" data-confirm="${withdrawQuestion(request, nameOf)}">
 ${csrfField(csrf)}${sortField(sort)}<button class="danger">Withdraw approval</button></form>`;
 
 const subject = (request: OwnerSummary, sort: ApprovalSort, nameOf: AgentNamer) => html`<a class="subject" href="/approvals/${request.id}${sortQuery(sort)}">${requestTitle(request, nameOf)}</a>`;
@@ -154,7 +160,7 @@ ${csrfField(csrf)}${sortField(sort)}<strong id="total" aria-live="polite"></stro
 </form>` : ""}
 ${undelivered.length ? html`<section class="card"><h2>Approved, not delivered yet</h2>
 <p class="hint">You can withdraw an approval until delivery starts.</p>
-<ul class="rules">${undelivered.map((r) => html`<li class="between"><div>${subject(r, sort, nameOf)}${moreLines(r)}<p>${nameOf(r.agent)} · ${when(r.created_at, now)}</p></div>${withdraw(r.id, csrf, sort)}</li>`)}</ul></section>` : ""}`;
+<ul class="rules">${undelivered.map((r) => html`<li class="between"><div>${subject(r, sort, nameOf)}${moreLines(r)}<p>${nameOf(r.agent)} · ${when(r.created_at, now)}</p></div>${withdraw(r, csrf, sort, nameOf)}</li>`)}</ul></section>` : ""}`;
 }
 
 /**
@@ -190,7 +196,6 @@ ${request.unreadable ? html`<p class="flash error">This Warden cannot read the r
 <ul class="rules">${request.items.map((item) => html`<li><span class="rule-text">${item.description || item.resource}${item.count !== null ? ` (${item.count})` : ""}</span>
 <span class="meta">${item.resource} · ${itemState(item.state)}${item.reason ? ` · ${item.reason}` : ""}</span></li>`)}</ul>
 ${open ? answers(request, csrf, sort, "Allow once") : ""}
-${canWithdraw ? html`<div class="form-actions">${withdraw(request.id, csrf, sort)}</div>
-<p class="hint">A withdrawal denies the request. It works only before the delivery starts.</p>` : ""}
+${canWithdraw ? html`<div class="form-actions">${withdraw(request, csrf, sort, nameOf)}</div>` : ""}
 </section>`;
 }

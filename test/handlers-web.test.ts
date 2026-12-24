@@ -394,7 +394,7 @@ describe("review fixes of the web fetch handler", () => {
     // The same handler with a session of its own tenant works.
     const ok = hostedWith(() => ({ tenant: "tenant-b" }));
     expect((await ok.call("GET", "/api/rules")).status).toBe(200);
-    expect((await ok.call("POST", "/drive/access/full", ok.form({ csrf: CSRF, agent: "codex" }))).status).toBe(303);
+    expect((await ok.call("POST", "/drive/access/full", ok.form({ csrf: CSRF, agent: "codex", confirmed: "1" }))).status).toBe(303);
     expect(ok.app.rules.list()).toHaveLength(1);
   });
 

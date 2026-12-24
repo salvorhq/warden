@@ -439,7 +439,7 @@ describe("rule management", () => {
     expect(update.headers.location).toBe("/rules?ok=updated");
     expect(app.rules.get(bank.id)).toMatchObject({ agent: "claude-code", decision: "ask", operation: "search", resource: "email://domain/bank.example" });
 
-    const del = await send("POST", `/rules/${bank.id}/delete`, { cookie, form: { csrf } });
+    const del = await send("POST", `/rules/${bank.id}/delete`, { cookie, form: { csrf, confirmed: "1" } });
     expect(del.headers.location).toBe("/rules?ok=deleted");
     expect(app.rules.get(bank.id)).toBeUndefined();
 

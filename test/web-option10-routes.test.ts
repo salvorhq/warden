@@ -376,7 +376,7 @@ describe("the Agents page", () => {
   it("POST /agents/remove removes the agent, and its token stops", async () => {
     const t = open();
     const { token } = t.app.agents.add("codex");
-    const r = await t.post("/agents/remove", { agent: "codex" });
+    const r = await t.post("/agents/remove", { agent: "codex", confirmed: "1" });
     expect([r.status, r.headers.get("location")]).toEqual([303, "/agents?ok=agent-removed"]);
     expect(t.app.agents.verify(token)).toBeUndefined();
     const page = await (await t.get("/agents?ok=agent-removed")).text();
@@ -403,7 +403,7 @@ describe("the Agents page", () => {
   describe("a command that fails", () => {
     /** The refusal class of a hosted AdminApi. It lives outside this repository, so the handler knows it by name. */
     class HostedAdminRefusedError extends Error {}
-    const calls = [["add", "/agents", { id: "new-agent" }], ["setApprovalMode", "/agents/mode", { agent: "codex", mode: "owner" }], ["remove", "/agents/remove", { agent: "codex" }]] as const;
+    const calls = [["add", "/agents", { id: "new-agent" }], ["setApprovalMode", "/agents/mode", { agent: "codex", mode: "owner" }], ["remove", "/agents/remove", { agent: "codex", confirmed: "1" }]] as const;
 
     it("refused: 403 with a message. Other failure: 400. The error text never shows", async () => {
       const t = open();

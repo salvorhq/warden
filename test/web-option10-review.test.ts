@@ -178,7 +178,7 @@ describe("the Approvals pages (m2, m3, m4, n2)", () => {
     expect([refused.status, (await refused.text()).includes('<option value="oldest" selected>')]).toEqual([409, true]);
     app.pending.answer(ids[3]!, { [FLOWERS.uri]: "allow_once" });
     expect(await t.text("/approvals?sort=oldest")).toMatch(new RegExp(`/approvals/${ids[3]}/withdraw"[^>]*>[\\s\\S]*?${field}`));
-    expect(await go(`/approvals/${ids[3]}/withdraw`, { sort })).toBe("/approvals?ok=withdrawn&sort=oldest");
+    expect(await go(`/approvals/${ids[3]}/withdraw`, { sort, confirmed: "1" })).toBe("/approvals?ok=withdrawn&sort=oldest");
   });
 
   it("the large card counts the items of the request, and one request has no View all", async () => {
@@ -205,7 +205,7 @@ it("a rotation keeps the client that the owner chooses for a custom agent ID (m5
   const page = await t.text("/agents");
   expect(page).toContain('aria-label="Client of Work Laptop"');
   expect(page).not.toContain('aria-label="Client of Codex"');
-  const setup = async (fields: Record<string, string>) => / checked><label for="tab-\w+">([^<]+)</.exec(await (await t.post("/agents/rotate", fields)).text())?.[1];
+  const setup = async (fields: Record<string, string>) => / checked><label for="tab-\w+">([^<]+)</.exec(await (await t.post("/agents/rotate", { ...fields, confirmed: "1" })).text())?.[1];
   expect(await setup({ agent: "work-laptop", harness: "claude" })).toBe("Claude Code");
   expect(await setup({ agent: "work-laptop" })).toBe("Custom");
   expect(await setup({ agent: "work-laptop", harness: "nope" })).toBe("Custom");

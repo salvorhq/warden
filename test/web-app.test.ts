@@ -228,8 +228,12 @@ it("cancels or confirms the original form with its submitter exactly once", () =
   const form = {
     elements: { namedItem: () => null },
     getAttribute: (name: string) => ({ "data-confirm": "Revoke <agent>?", "data-confirm-style": "danger" })[name] ?? null,
-    requestSubmit: vi.fn(() => submit()),
+    fields: [] as Array<{ type?: string; name?: string; value?: string }>,
+    append(field: { type?: string; name?: string; value?: string; remove?: () => void }) { form.fields.push(field); field.remove = () => { form.fields.splice(form.fields.indexOf(field), 1); }; },
+    requestSubmit: vi.fn(() => { sent.push(form.fields.map(({ type, name, value }) => [type, name, value])); submit(); }),
   };
+  const sent: unknown[] = [];
+  Object.assign(document, { createElement: () => ({}) });
   function submit() { document.fire("submit", { target: form, submitter, preventDefault }); }
   submit();
   expect(message.textContent).toBe("Revoke <agent>?");
@@ -241,6 +245,9 @@ it("cancels or confirms the original form with its submitter exactly once", () =
   expect(confirmation.showModal).toHaveBeenCalledTimes(2);
   expect(preventDefault).toHaveBeenCalledTimes(2);
   expect(form.requestSubmit).toHaveBeenCalledExactlyOnceWith(submitter);
+  // The field goes with the confirmed submit only. A page from the back button asks again.
+  expect(sent).toEqual([[["hidden", "confirmed", "1"]]]);
+  expect(form.fields).toEqual([]);
   const rotate = { ...form, getAttribute: (name: string) => name === "data-confirm" ? "Make a new token?" : null };
   document.fire("submit", { target: rotate, submitter: { textContent: "New token" }, preventDefault });
   expect(accept.className).toBe("gold");

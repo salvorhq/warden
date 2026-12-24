@@ -142,3 +142,41 @@ describe("Google Drive access on the Rules page", () => {
     expect(s.app.rules.list()).toEqual([]);
   });
 });
+
+it("restores the original Drive section and the fields after a folder error", async () => {
+  const s = await start();
+  const fields = { agent: "claude-code", folder: "Missing folder" };
+  const page = await send("GET", "/connections", { cookie: s.cookie });
+  expect(page.body).toContain('name="drive_from" value="/connections"');
+  const retry = await s.post("/drive/access/folder", { ...fields, drive_from: "/connections" });
+  expect(retry.status).toBe(400);
+  expect(retry.body).toMatch(/<h1>Integrations<\/h1>[^]*flash error[^]*<details class="card drive" open>/);
+  expect(retry.body).toContain('name="folder" value="Missing folder"');
+  expect(retry.body).toContain('value="claude-code" selected');
+  const filtered = await s.post("/drive/access/folder", { ...fields, connector: "google-drive" });
+  expect(filtered.body).toContain("Only the rules for <strong>Google Drive</strong>");
+  expect(filtered.body).toContain('name="folder" value="Missing folder"');
+  expect(s.app.rules.list()).toEqual([]);
+});
+
+it("retains the Drive filter through both menus and the server confirmation", async () => {
+  const s = await start();
+  await s.post("/drive/access/folder", { agent: "*", folder: "Finance" });
+  const path = `/rules/${s.app.rules.list()[0]!.id}/delete`;
+  const page = (await send("GET", "/rules?connector=google-drive", { cookie: s.cookie })).body;
+  expect(page).toContain('action="/drive/access/full" class="inline-form" data-confirm-style="danger"');
+  const menus = page.match(/<details class="overflow">[^]*?<\/details>/g)!;
+  expect(menus).toHaveLength(2);
+  for (const menu of menus) {
+    expect(menu).toContain('name="connector" value="google-drive"');
+    expect(menu).toContain(`action="${path}"`);
+    expect(menu).toContain(">Edit</a>");
+    expect(menu).toContain(">Delete</button>");
+    expect(menu).not.toContain("trash-button");
+  }
+  const confirm = await s.post(path, { connector: "google-drive" });
+  expect(confirm.body).toContain('name="connector" value="google-drive"');
+  const version = /name="version" value="([^"]+)"/.exec(confirm.body)![1]!;
+  const done = await s.post(path, { connector: "google-drive", version, confirmed: "1" });
+  expect(done.headers.location).toBe("/rules?ok=deleted&connector=google-drive");
+});

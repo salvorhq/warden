@@ -32,7 +32,16 @@ export async function redirectRegistered(authUrl: string, clientId: string, redi
   } catch { return null; }
 }
 
-const DONE_PAGE = "<!doctype html><meta charset=utf-8><title>Warden</title><p>Warden received the sign-in. You can close this tab and go back to the terminal.</p>";
+const DONE_PAGE = `<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>Google sign-in · Warden</title>
+<style>
+body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #07080a; color: #f3f3f5; font: 16px/1.5 system-ui,sans-serif }
+main { margin: 1rem; max-width: 24rem; padding: clamp(1rem,5vw,2rem); background: #0d0f13; border: 1px solid #ffffff1f; border-radius: 17px }
+strong { color: #d6ba82 }
+h1 { margin: .5rem 0; font-size: 1.875rem; line-height: 1.25 }
+p { margin: 0; color: #ccced6 }
+</style></head><body><main><strong>Warden</strong><h1>Warden received the sign-in.</h1>
+<p>You can close this tab and go back to the terminal.</p></main></body></html>`;
 
 /**
  * A one-use listener on 127.0.0.1 for the loopback redirect. It resolves with the full callback address

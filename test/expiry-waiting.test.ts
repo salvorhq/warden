@@ -179,10 +179,10 @@ describe("waiting count and tags", () => {
     expect(overview([], wait, approvals)).toContain("View approval ");
   });
 
-  it("an expired request alone says Nothing waits", () => {
+  it("an expired request alone leaves the queue empty", () => {
     const { audit, wait } = setup();
     const body = overview([audit[0]!], wait);
-    expect(body).toContain("Nothing waits for you.");
+    expect(body).toContain("No pending requests.");
     expect(body).not.toContain("data-request");
   });
 
@@ -243,7 +243,7 @@ describe("inner tags in a decided request", () => {
     const group = groupActivity([...history].reverse());
     expect(group).toHaveLength(1);
     expect(groupTag(group[0]!.map((r) => r.entry), wait)?.text).toBe("Approved");
-    expect(overview(history, wait)).toContain("Nothing waits for you.");
+    expect(overview(history, wait)).toContain("No pending requests.");
     // The rows of the opened group carry no "Waiting for you" tag.
     const page = auditPage([...history].reverse(), { kind: "all", agent: "", limit: 100, view: "grouped" }, ["demo-agent"], { ok: true }, now, undefined, wait).html;
     expect(page).not.toContain("Waiting for you");
@@ -262,7 +262,7 @@ describe("inner tags in a decided request", () => {
     expect(resultTag(history[0]!.entry, wait)?.text).toBe("Expired");
     expect(resultTag(history[1]!.entry, wait)?.text).toBe("Expired");
     expect(groupTag([...history].reverse().map((r) => r.entry), wait)?.text).toBe("Expired");
-    expect(overview(history, wait)).toContain("Nothing waits for you.");
+    expect(overview(history, wait)).toContain("No pending requests.");
   });
 
   it("a genuinely open request with no pending row still waits by the TTL, and the pending store comes first", () => {
@@ -380,7 +380,7 @@ describe("expired requests in the web app and the owner queue", () => {
     expect(entry.status).toBe(200);
     expect(entry.body).not.toContain("Waiting for you</span>");
     const home = await send(port, "GET", "/", { cookie });
-    expect(home.body).toContain("Nothing waits for you.");
+    expect(home.body).toContain("No pending requests.");
     // Read only: the pages wrote no request entry and no expiry entry.
     expect(app.audit.tail(50).map((r) => r.entry.tool).filter((t) => t !== "trust")).toEqual(["ask", "check_request", "owner_decision", "check_request"]);
   });

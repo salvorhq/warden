@@ -65,7 +65,7 @@ function gettingStarted(v: OverviewView, assets: AssetUrls): Raw | "" {
 ${step(1, connected, "Connect your first integration", html`<p>Choose where your private data is. Your agents get nothing until you allow it.</p>
 <div class="connect-links">${links}</div>${v.hosted ? html`<p class="hint">WhatsApp works only with self-hosted Warden on macOS.</p>` : ""}`)}
 ${step(2, v.agents > 0, "Connect your first AI agent", html`<p>Give Claude Code, Codex or another MCP client its own token.</p>
-<a class="button gold" href="/agents">Connect an agent</a>`)}
+<a class="button${!v.approvals.length && (connected || v.attention.length) ? " gold" : ""}" href="/agents">Connect an agent</a>`)}
 ${step(3, called, "See your first protected call", html`<p>Ask your agent to check your inbox or calendar. Warden pauses the call until you approve it. The request shows on this Dashboard or in the client, as the approval mode of the agent says.</p>`)}
 </ol></section>`;
 }
@@ -75,9 +75,9 @@ ${step(3, called, "See your first protected call", html`<p>Ask your agent to che
 function attentionPanel(v: OverviewView, assets: AssetUrls): Raw {
   const body = v.attention.length ? html`<ul class="attention">${v.attention.map((a) => html`<li>${icon(CONNECTOR_ICON[a.id], assets)}
 <div class="attention-text"><strong>${a.name}</strong><p>${a.account ? html`<span class="attention-account">${a.account}</span> ` : ""}${a.text}</p></div>
-<a class="button gold small" href="${(v.hosted && a.reauth && hostedConnect(a.id)) || `/connections#${a.anchor}`}">${a.reauth ? "Reauthenticate" : "Review"}</a></li>`)}</ul>`
+<a class="button small" href="${(v.hosted && a.reauth && hostedConnect(a.id)) || `/connections#${a.anchor}`}">${a.reauth ? "Reauthenticate" : "Review"}</a></li>`)}</ul>`
     : hasConnectedIntegration(v) ? html`<div class="calm">${glyph("verified")}<p>All connected integrations are healthy</p></div>`
-      : html`<div class="calm">${glyph("integrations")}<p>Connect your first integration. Then your agents can ask for its data.</p><a class="button gold" href="/connections">Connect integration</a></div>`;
+      : html`<div class="calm">${glyph("integrations")}<p>Connect your first integration. Then your agents can ask for its data.</p><a class="button${v.approvals.length ? "" : " gold"}" href="/connections">Connect integration</a></div>`;
   return html`<section class="panel needs-attention" aria-labelledby="attention-title">
 <h2 id="attention-title">${glyph(v.attention.length ? "alert" : "clock")}Needs attention</h2>
 ${body}</section>`;
@@ -135,7 +135,7 @@ export function overviewPage(v: OverviewView, now: number, assets: AssetUrls): R
 ${warning ? html`<p class="flash ${v.chain?.ok ? "warn" : "error"}" role="alert">${warning} <a href="/settings#audit-log">Check integrity</a></p>` : ""}
 ${gettingStarted(v, assets)}
 ${first ? heroCard(first, v.csrf, now, { total: waiting, nameOf, returnTo: "/", hosted: v.hosted })
-    : setupDone ? html`<section class="panel"><div class="empty">${glyph("verified")}<p>Nothing waits for you.</p></div></section>` : ""}
+    : setupDone ? html`<section class="panel"><div class="empty">${glyph("verified")}<p>No pending requests.</p></div></section>` : ""}
 ${v.clientPending ? html`<p class="panel-note">${plural(v.clientPending, "request awaits", "requests await")} approval in the client. <a href="/audit">View Activity</a></p>` : ""}
 ${statsPanel(v.audit, now, (v.audit[0]?.seq ?? 0) > 1 ? v.audit.length : 0)}
 <div class="snapshot">

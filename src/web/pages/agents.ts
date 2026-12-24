@@ -3,7 +3,7 @@ import type { RuleRow } from "../../rules.js";
 import { html, raw, glyph, type Raw } from "../html-core.js";
 import { agentNames, when, type AgentNamer } from "../words.js";
 import { CLIENT_NAME, clientOf, isAgentClient, type AgentClient, type AgentIdentity } from "../../agent-clients.js";
-import { addButton, agentIcon, csrfField, dialogHeading, pill, plural, selected } from "./shared.js";
+import { addButton, agentIcon, csrfField, dialogHeading, info, overflow, pill, plural, selected } from "./shared.js";
 
 /* ---------- Agents ---------- */
 
@@ -86,8 +86,8 @@ function setupParts(harness: Harness, url: string): readonly SetupPart[] {
     text: json(harness === "vscode" ? "servers" : "mcpServers", http("Bearer <token>")), hint: replace }];
 }
 
-const copyBox = (label: string, text: string, button = "Copy") => html`<div class="field"><strong>${label}</strong><div class="copy-box"><pre><code>${text}</code></pre>
-<button type="button" data-copy>${glyph("copy")}${button}</button></div></div>`;
+const copyBox = (label: string, text: string, button = "Copy", primary = false) => html`<div class="field"><strong>${label}</strong><div class="copy-box"><pre><code>${text}</code></pre>
+<button type="button"${primary ? raw(' class="gold"') : ""} data-copy>${glyph("copy")}${button}</button></div></div>`;
 const addressHint = (url: string) => url === MCP_URL
   ? html`<p class="hint">Replace <code>${MCP_URL}</code> with the MCP address of your Warden. For a Warden on this computer, the default is <code>http://127.0.0.1:7410/mcp</code>. With <code>mcp.socket_path</code> in config.yaml, Warden has no such address: use the address of the proxy in front of the socket.</p>` : "";
 
@@ -95,7 +95,7 @@ const addressHint = (url: string) => url === MCP_URL
 const createdCard = (created: CreatedAgent, url: string, nameOf: AgentNamer) => html`<section class="card" id="new-token">
 <h2>${glyph("key")}Token for ${nameOf(created.id)}</h2>
 <p>Copy the token now. Warden shows it only once.</p>
-${copyBox("Token", created.token, "Copy token")}
+${copyBox("Token", created.token, "Copy token", true)}
 </section>
 <section class="card harness" id="new-agent" aria-labelledby="client-title">
 <h2 id="client-title">Set up your client</h2>
@@ -125,8 +125,8 @@ function agentRow(a: AgentRow, rules: number, csrf: string, now: number, url: st
 <div class="agent-id"><span class="who">${agentIcon(a.id, nameOf.client?.(a.id))}${name}</span>${pill("allow", "Active")}</div>
 <a class="agent-rules" href="/rules">${plural(rules, "rule", "rules")}</a>
 <div class="actions"><button type="button" data-copy="${url}" aria-label="Copy the MCP URL for ${name}">${glyph("copy")}Copy MCP URL</button>
-<details class="connect"><summary class="button" aria-label="Manage ${name}">Manage</summary>
-<div class="connect-panel agent-manage">
+${overflow(name, html`<details><summary class="button" aria-label="Manage ${name}">Manage</summary>
+<div class="agent-manage">
 <p class="agent-meta"><span class="mono">${a.id}</span> · Added ${when(a.created_at, now)}${a.chat_approval ? " · Chat enabled" : ""}</p>
 <div class="copy-box"><code>${url}</code></div>
 <form method="post" action="/agents/mode">${csrfField(csrf)}<input type="hidden" name="agent" value="${a.id}">
@@ -135,7 +135,7 @@ function agentRow(a: AgentRow, rules: number, csrf: string, now: number, url: st
 <button>Save</button></form>
 ${action("rotate", html`${!clientOf(a) ? html`<select name="harness" aria-label="Client of ${name}">${HARNESSES.map((key) => html`<option value="${key}"${selected(key === "custom")}>${HARNESS_LABEL[key]}</option>`)}</select>` : ""}<button>New token</button>`, rotateQuestion(name))}
 </div></details>
-${action("remove", html`<button class="danger" aria-label="Revoke ${name}">Revoke</button>`, revokeQuestion(name))}</div></li>`;
+${action("remove", html`<button class="danger" aria-label="Revoke ${name}">Revoke</button>`, revokeQuestion(name))}`)}</div></li>`;
 }
 
 /** `agents` is null when the list cannot be read after an agent was added. The page must still show the token. */
@@ -151,16 +151,16 @@ export function agentsPage(agents: AgentRow[] | null, rules: RuleRow[], csrf: st
   // In hosted mode, edge supplies the inactive list and the tenant can see only one page of active agents.
   const inactive = !hosted && agents ? known.filter((a) => !active.has(a.id)) : [];
   const own = (id: string) => rules.filter((rule) => rule.agent === id).length;
-  return html`<div class="heading between"><h1>Agents</h1>${addButton("agent")}</div>
+  return html`<div class="heading between"><h1>Agents</h1>${addButton("agent", !created)}</div>
 ${created ? createdCard(created, url, nameOf) : ""}
-<section class="panel" aria-labelledby="agents-title"><div class="panel-head"><h2 id="agents-title">Connected agents</h2></div>
+<section class="panel" aria-labelledby="agents-title"><div class="panel-head"><div class="info-title"><h2 id="agents-title">Connected agents</h2>
+${info("agent-rules-info", "agent rules", html`<p>When you revoke an agent, its rules stay on the <a href="/rules">Rules</a> page. A new agent with the same ID gets them.</p>`)}</div></div>
 ${agents === null ? html`<p class="muted empty">The list cannot be read now. Copy the token first. Then open the <a href="/agents">Agents</a> page again.</p>`
     : agents.length ? html`<ul class="agent-list">${agents.map((a) => agentRow(a, own(a.id), csrf, now, url, nameOf))}</ul>`
     : html`<p class="muted empty">No agents yet. Add your first one.</p>`}</section>
 ${inactive.length ? html`<details class="panel inactive"><summary>Expired and revoked <span class="count">${inactive.length}</span></summary>
 <ul>${inactive.map((a) => html`<li class="agent-row"><span class="who">${agentIcon(a.id, nameOf.client?.(a.id))}${nameOf(a.id)}</span>${pill("", "Inactive")}</li>`)}</ul></details>` : ""}
 ${agents?.length ? addressHint(url) : ""}
-<p class="hint">When you revoke an agent, its rules stay on the <a href="/rules">Rules</a> page. A new agent with the same ID gets them.</p>
 <dialog id="add-agent" aria-labelledby="modal-title"${input ? raw(" data-retry") : ""}>
 ${dialogHeading("agent")}
 <form method="post" action="/agents">${csrfField(csrf)}

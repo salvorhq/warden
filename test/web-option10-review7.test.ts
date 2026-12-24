@@ -173,8 +173,7 @@ describe("the removal of a specific rule warns in every integration (M2)", () =>
     const warning = `This can let 1 Allow rule take effect for Codex without your approval: ${text}`;
     expect(removals(html)).toHaveLength(1);
     expect(removals(html)[0]).toContain(warning);
-    expect(html).toMatch(/<span class="muted">If you remove this rule: /);
-    expect(html.split('<span class="muted">If you remove this rule: ')[1]).toContain(warning);
+    expect(html.replace(/<[^>]*>/g, "")).not.toContain(warning);
   });
 
   it("does not warn when the removal opens nothing", () => {

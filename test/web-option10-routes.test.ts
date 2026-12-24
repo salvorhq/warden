@@ -623,8 +623,8 @@ it("filters audit items by their rule decision and keeps the selected decision i
   }
   const page = await (await t.get("/audit?limit=50&decision=deny")).text();
   expect(page).toContain('<option value="deny" selected>');
-  expect(page).toContain('href="/audit/2"');
-  expect(page).not.toContain('href="/audit/1"');
+  expect(page).toContain('href="/audit/2?limit=50&#38;decision=deny"');
+  expect(page).not.toContain('href="/audit/1?');
   expect(page.match(/href="\/audit\?[^"]*decision=deny/g)).toHaveLength(2);
 });
 
@@ -642,7 +642,7 @@ it("links only owner requests to Approvals and sends client and native requests 
   const client = add("client");
   const native = add("native");
   const page = await (await t.get("/")).text();
-  expect(page).toContain("Nothing waits for you.");
+  expect(page).toContain("No pending requests.");
   expect(page).not.toContain('class="badge"');
   expect(page).not.toContain("data-request");
   expect(page).not.toContain("Waiting for you");
@@ -668,7 +668,7 @@ it("skips expired requests on the Dashboard without changing the audit log or th
   const head = await t.admin.audit.head();
   now = new Date("2026-10-02T12:00:00Z");
   const page = await (await t.get("/")).text();
-  expect(page).toContain("Nothing waits for you.");
+  expect(page).toContain("No pending requests.");
   expect(page).not.toContain("approval in the client");
   expect(await t.admin.audit.head()).toEqual(head);
   for (const request of requests) expect(t.app.pending.peek(request.id)).toEqual(request);

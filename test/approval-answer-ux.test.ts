@@ -74,8 +74,8 @@ describe("the message after an answer", () => {
 
   it("a partial answer keeps its full text, and an unknown word shows nothing", async () => {
     const { get } = serve();
-    expect(await get("/?ok=mixed")).toContain('class="flash ok"');
-    for (const ok of ["constructor", "<b>", "toString"]) expect(await get(`/?ok=${encodeURIComponent(ok)}`)).not.toMatch(/data-toast|class="flash ok"/);
+    expect(await get("/?ok=mixed")).toMatch(/class="flash warn"[^>]*>Warden approved a part of the request/);
+    for (const ok of ["constructor", "<b>", "toString"]) expect(await get(`/?ok=${encodeURIComponent(ok)}`)).not.toMatch(/data-toast|class="flash (ok|warn)"/);
   });
 
   it("app.js moves the status to the toast and clears it after 2.5 seconds", () => {

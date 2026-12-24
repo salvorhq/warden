@@ -343,7 +343,7 @@ export function trustControls(t: Omit<NonNullable<ConnectionsView["trust"]>, "ac
   const intro = html`<p class="hint">When a trusted service changes one of its tools, Warden accepts the change and writes it to the audit log. A missing tool pauses the service, except for Granola, where only the tools that need it pause. New tools stay hidden.</p>`;
   const details = hosted ? "" : html`<p class="hint">Tool changes are strict by default: a changed tool blocks until you accept it with <code>warden &lt;connector&gt; check --accept</code>. Choose auto-accept for all connectors or for one. The same settings are <code>tool_changes.auto_accept</code> and <code>&lt;connector&gt;.trusted</code> in config.yaml, or <code>warden trust set</code>. Strict works at once. Auto-accept works after <code>warden service restart</code>. Auto-accept applies only to the publisher's own server address.</p>`;
   return html`${compact ? html`<div class="info-title"><h2 id="trust-title">Tool changes</h2>
-${info("trust-info", "Tool changes", html`${intro}${details}`)}</div>` : ""}
+${info("trust-info", "Tool changes", html`${intro}${details}${returnTo ? html`<p>Each agent has its own approval mode on the <a href="/agents">Agents</a> page.</p>` : ""}`)}</div>` : ""}
 <section class="trust">
 ${compact ? "" : intro}
 ${t.modes ? html`<dl class="facts"><dt>Default for all connectors</dt><dd>${choice("all", [["strict", "Strict"], ["auto", "Auto-accept"]], t.modes.auto ? "auto" : "strict")}</dd></dl>` : ""}
@@ -379,7 +379,7 @@ function addMenu(rows: ServiceRow[], hosted: boolean): Raw {
 
 /** One table with the six integrations. Below it: the Google accounts, Drive access and the tool changes. */
 /** `assets` gives the URL of each icon. ./connections.ts keeps the old call with the package files as the default. */
-export function connectionsPage(view: ConnectionsView, now: number, csrf: string | undefined, assets: AssetUrls, drive?: Raw, hosted = false, googleDisconnect?: string): Raw {
+export function connectionsPage(view: ConnectionsView, now: number, csrf: string | undefined, assets: AssetUrls, drive?: Raw, hosted = false, googleDisconnect?: string, openDrive = false): Raw {
   const google = googleAccounts(view);
   const rows = connectors(view, now);
   const context: TableContext = { assets, hosted, csrf, googleDisconnect };
@@ -390,7 +390,7 @@ export function connectionsPage(view: ConnectionsView, now: number, csrf: string
     ? html`<tr class="svc-more" id="google-problems"><td colspan="4">${problemList("gmail", broken, hosted)}</td></tr>` : ""}`)}</tbody></table></section>
 ${rows.map((row) => connectDialog(row, hosted))}
 ${googleCard(google, now, hosted)}
-${drive ? html`<details class="card drive"><summary>Manage Google Drive access</summary>${drive}</details>` : ""}
+${drive ? html`<details class="card drive"${openDrive ? html` open` : ""}><summary>Manage Google Drive access</summary>${drive}</details>` : ""}
 ${view.trust ? html`<section class="card" aria-labelledby="trust-title">
 ${trustControls(view.trust, csrf, hosted, true)}${trustHistory(view.trust, now)}</section>` : ""}`;
 }

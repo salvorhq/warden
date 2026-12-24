@@ -79,6 +79,7 @@ const APPROVAL_FLASH: Readonly<Record<string, string>> = Object.freeze({
   mixed: "Warden approved a part of the request one time, and denied the other part. A deny rule applies to the denied part, or it is no longer available.",
   "deny-rule": "A deny rule applies. The request is denied.",
   "bulk-decided": "Warden processed the selected requests. A request that was already answered or expired did not change. A deny rule still applies.",
+  "bulk-denied": "Warden could not approve all the items. A rule blocked some items, or they are no longer available.",
   "bulk-partial": "Warden recorded some answers, but refused others. A refused request did not change. Open each request that still waits.",
 });
 /** The short messages. They go away after a moment, so a result that needs an explanation stays in APPROVAL_FLASH. */
@@ -88,7 +89,7 @@ const APPROVAL_TOAST: Readonly<Record<string, string>> = Object.freeze({
 const approvalFlash = (values: URLSearchParams): Page["flash"] => {
   const ok = values.get("ok") ?? "";
   if (Object.hasOwn(APPROVAL_TOAST, ok)) return { kind: "ok", text: APPROVAL_TOAST[ok]!, brief: true };
-  return Object.hasOwn(APPROVAL_FLASH, ok) ? { kind: "ok", text: APPROVAL_FLASH[ok]! } : null;
+  return Object.hasOwn(APPROVAL_FLASH, ok) ? { kind: ok === "bulk-decided" ? "ok" : "warn", text: APPROVAL_FLASH[ok]! } : null;
 };
 const AGENT_FLASH: Readonly<Record<string, string>> = Object.freeze({
   "agent-updated": "The approval mode is changed. Reconnect the client.",
@@ -512,6 +513,12 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     return { rows, matches, filter: { kind, agent, limit, view }, agents, scan, next };
   }
 
+  function activityQuery(params: URLSearchParams) {
+    const fields = ["kind", "agent", "limit", "decision", "integration", "sort", "view", "before", "after"];
+    const query = new URLSearchParams([...params].filter(([key]) => fields.includes(key)));
+    return query.size ? `?${query}` : "";
+  }
+
   /**
    * The Activity page. The page gets every match in one bounded scan, so it can filter by decision and integration before
    * the display limit. The newest first reads down from `before`. The oldest first reads up from `after`.
@@ -519,7 +526,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
    */
   async function activity(params: URLSearchParams): Promise<() => Page["body"]> {
     const integration = params.get("integration") ?? "";
-    const extra = { decision: params.get("decision") ?? "", integration: isServiceId(integration) ? integration : "" as const };
+    const extra = { query: activityQuery(params), decision: params.get("decision") ?? "", integration: isServiceId(integration) ? integration : "" as const };
     if (params.get("sort") !== "oldest") {
       const list = await auditRows(params);
       const filter: AuditFilter = { ...list.filter, ...extra };
@@ -711,10 +718,10 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
   });
   const toolChangeFlash = (values: URLSearchParams): Page["flash"] => values.get("ok") === "tool-changes"
     ? { kind: "ok", text: hosted ? "Saved." : "Saved. Strict works at once. Auto-accept works after warden service restart." } : null;
-  const connectionsView = async (c: OwnerContext, status: number, flash: Page["flash"]) => {
+  const connectionsView = async (c: OwnerContext, status: number, flash: Page["flash"], retry?: Parameters<typeof driveAccess>[4]) => {
     const view = await connections();
-    const drive = driveAccess(await admin.rules.list(), view.agents.map((a) => a.id), c.csrf, await chatNames(), undefined, undefined, await knownAgents(), hosted);
-    return c.show(status, "Integrations", "connections", connectionsPage(view, now(), c.csrf, assets, drive, hosted, googleDisconnect), flash);
+    const drive = driveAccess(await admin.rules.list(), view.agents.map((a) => a.id), c.csrf, await chatNames(), retry, undefined, await knownAgents(), hosted, "connections");
+    return c.show(status, "Integrations", "connections", connectionsPage(view, now(), c.csrf, assets, drive, hosted, googleDisconnect, !!retry), flash);
   };
   add("connections", "GET", "/connections", "owner", (c) => connectionsView(c, 200, toolChangeFlash(c.url.searchParams)));
   add("tool-changes", "POST", "/tool-changes", "owner", async (c) => {
@@ -772,7 +779,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     // A removed agent can have the same name as the agent of this entry. The log near the entry still has its ID.
     const near = [...history, ...await admin.audit.page({ beforeSeq: seq, limit: AUDIT_SCAN })];
     const known = [...await knownAgents(), ...new Set(near.flatMap((row) => entryAgents(row.entry)))];
-    return c.show(200, "Activity", "audit", auditEntryPage(seq, found.entry, now(), await chatNames(), waitFor(history), known));
+    return c.show(200, "Activity", "audit", auditEntryPage(seq, found.entry, now(), await chatNames(), waitFor(history), known, activityQuery(c.url.searchParams)));
   });
   // the requests that wait for the owner. The answer goes through the lifecycle: the first answer wins.
   // A GET makes no decision. The read applies an expiry that is due and writes its audit entry, as the local command does.
@@ -807,12 +814,14 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     if (!ids.length || ids.length > MAX_BULK || !ids.every((id) => REQUEST_ID.test(id))) return badAnswer(c, `Choose 1 to ${MAX_BULK} requests.`);
     let changed = 0;
     let refused = 0;
+    let blocked = false;
     let notAllowed = false;
     for (const id of new Set(ids)) {
       await c.current();
       try {
         const result = await admin.approvals.decide(id, decision, { by: { surface: "web", user: c.session.user } });
         if (result.changed) changed++;
+        if (decision === "allow_once" && result.denied) blocked = true;
       } catch (error) {
         // The AdminApi refused the command. An earlier request of this form can have its answer already, so the result counts both.
         if (isRefusal(error)) { notAllowed = true; refused++; continue; }
@@ -822,7 +831,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
         if (error.reason === "refused") refused++;
       }
     }
-    if (changed) return redirect(c.res, approvalsUrl(refused ? "bulk-partial" : "bulk-decided", sortOf(c.form)));
+    if (changed) return redirect(c.res, approvalsUrl(refused ? "bulk-partial" : blocked ? "bulk-denied" : "bulk-decided", sortOf(c.form)));
     if (notAllowed) return approvalRefused(c);
     await c.current();
     return approvalsList(c, 409, { kind: "error", text: refused
@@ -1026,6 +1035,13 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     }
     return redirect(c.res, "/rules?ok=created");
   });
+  // Only a known filter can return with the form, including the confirmation without JavaScript.
+  const sourceConnector = (c: Context) => {
+    const source = originPage(c.input);
+    const filter = source.startsWith("/rules?") ? new URLSearchParams(source.slice("/rules".length)).get("connector") : null;
+    const id = c.form?.get("connector") ?? filter ?? "";
+    return isConnectorId(id) ? id : undefined;
+  };
   // the Google Drive section of the Rules page. Both routes make an ordinary owner rule, and the change goes to the audit log.
   const driveAccessRoute = (full: boolean) => async (c: Context) => {
     const agent = c.form!.get("agent") ?? "";
@@ -1052,7 +1068,12 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
       if (isRefusal(error)) return ruleChangeRefused(c);
       if (!ruleRefusal(error)) throw error;
       await c.current();
-      return rulesList(c, 400, { kind: "error", text: error.message }, { names: await chatNames(), drive: { agent: agent || "*", folder } });
+      const drive = { agent: agent || "*", folder };
+      const flash = { kind: "error" as const, text: error.message };
+      if (!full && (c.form!.get("drive_from") === "/connections" || originPage(c.input).split("?")[0] === "/connections")) {
+        return connectionsView(c, 400, flash, drive);
+      }
+      return rulesList(c, 400, flash, { names: await chatNames(), drive, connector: sourceConnector(c) === "google-drive" ? "google-drive" : undefined });
     }
     return redirect(c.res, full ? "/rules?ok=drive-full" : "/rules?ok=drive-folder");
   };
@@ -1072,7 +1093,10 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
   /** The confirmation page of a removal. `confirmed`: the version that the owner confirmed, when the rule or the effect is another one now. The page shows the ones of now. */
   const askRemoval = async (c: Context, rule: RuleRow, confirmed?: string) => {
     const { now: words, version, ...ask } = ruleRemoval(rule, await admin.rules.list(), await chatNames(), vaultDefault, [...await knownAgents(), ...await agentIds()]);
-    return askFirst(c, "rules", { ...ask, fields: [["version", version]] }, confirmed ? 409 : 200,
+    const connector = sourceConnector(c);
+    const fields: [string, string][] = [["version", version]];
+    if (connector) fields.push(["connector", connector]);
+    return askFirst(c, "rules", { ...ask, fields }, confirmed ? 409 : 200,
       confirmed ? { kind: "error", text: isRuleOf(confirmed, rule) ? "The effect of this removal changed after you opened the confirmation. Nothing was deleted. Check the question again."
         : `This rule changed after you opened the confirmation. Nothing was deleted. The rule is now: ${words}` } : null);
   };
@@ -1095,7 +1119,8 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
       return askRemoval(c, changed, version);
     }
     // Another change removed the rule after the read above. This request deleted nothing.
-    return removed ? redirect(c.res, "/rules?ok=deleted") : ruleMissing(c);
+    const connector = sourceConnector(c);
+    return removed ? redirect(c.res, `/rules?ok=deleted${connector ? `&connector=${connector}` : ""}`) : ruleMissing(c);
   });
   add("rules.edit", "GET", "/rules/:id/edit", "owner", async (c, [id]) => {
     const rule = await ruleOf(c, id!);

@@ -4,7 +4,7 @@ import { activityDecisions, activityGroups, activityGroupTag, activityTag, APPRO
 import { glyph, html, raw, type Raw } from "../html-core.js";
 import { ACTIVITY_SERVICES, SERVICE_NAME, serviceOfEntry, type ServiceId } from "../services.js";
 import { agentNames, fullTime, ruleSentence, targetPhrase, when, type AgentNamer, type ChatNames } from "../words.js";
-import { facts, flow, pill, selected } from "./shared.js";
+import { detailHeading, facts, flow, pill, selected } from "./shared.js";
 
 /* ---------- Activity ---------- */
 
@@ -33,17 +33,17 @@ const tagOf = (entry: AuditEntry, wait?: WaitLookup) => {
 /** grouped is the default view. flat lists every entry on its own row, as before. */
 export type AuditView = "grouped" | "flat";
 export type AuditSort = "newest" | "oldest";
-export type AuditFilter = { kind: AuditKind; agent: string; limit: number; decision?: string; integration?: ServiceId | ""; sort?: AuditSort; view: AuditView };
+export type AuditFilter = { query?: string; kind: AuditKind; agent: string; limit: number; decision?: string; integration?: ServiceId | ""; sort?: AuditSort; view: AuditView };
 
-const entryRow = ({ seq, entry }: { seq: number; entry: AuditEntry }, now: number, nameOf: AgentNamer, names?: ChatNames, wait?: WaitLookup) => html`<li class="entry"><a href="/audit/${seq}">
+const entryRow = (query: string, { seq, entry }: { seq: number; entry: AuditEntry }, now: number, nameOf: AgentNamer, names?: ChatNames, wait?: WaitLookup) => html`<li class="entry"><a href="/audit/${seq}${query}">
 <span class="dot ${TONE[auditKind(entry, wait)]}" aria-hidden="true"></span>
 ${flow(entry.agent, serviceOfEntry(entry), nameOf)}
 <span class="what">${headline(entry, names, nameOf)}</span>
 <span class="meta">${tagOf(entry, wait)}${when(eventTime(entry), now)}</span>${glyph("right")}</a></li>`;
 
 /** related entries behind one summary row. `all`: every entry of the request, also the ones that a filter hides, for the label. A native details element opens it, so it needs no script. */
-function groupRow(rows: Array<{ seq: number; entry: AuditEntry }>, now: number, nameOf: AgentNamer, names?: ChatNames, wait?: WaitLookup, all = rows): Raw {
-  if (rows.length === 1) return entryRow(rows[0]!, now, nameOf, names, wait);
+function groupRow(query: string, rows: Array<{ seq: number; entry: AuditEntry }>, now: number, nameOf: AgentNamer, names?: ChatNames, wait?: WaitLookup, all = rows): Raw {
+  if (rows.length === 1) return entryRow(query, rows[0]!, now, nameOf, names, wait);
   const newest = rows[0]!.entry;
   const oldest = rows[rows.length - 1]!.entry;
   const tag = activityGroupTag(all.map((r) => r.entry), wait);
@@ -54,7 +54,7 @@ ${flow(newest.agent, serviceOfEntry(oldest), nameOf)}
 <span class="meta">${tag ? pill(tag.tone, tag.text) : ""}${when(eventTime(newest), now)}</span>${glyph("right")}
 <span class="meta sub"><span class="count">${rows.length} entries</span></span>
 </summary>
-<ol class="feed">${rows.map((r) => entryRow(r, now, nameOf, names, wait))}</ol>
+<ol class="feed">${rows.map((r) => entryRow(query, r, now, nameOf, names, wait))}</ol>
 </details></li>`;
 }
 
@@ -76,7 +76,7 @@ export function spanText(rows: Array<{ entry: AuditEntry }>): string {
  * a burst of repeat entries behind one summary row. The line names only the agent, the action and the source
  * type. The row shows only the count below the summary.
  */
-function burstRow(rows: Array<{ seq: number; entry: AuditEntry }>, now: number, nameOf: AgentNamer, names?: ChatNames, wait?: WaitLookup): Raw {
+function burstRow(query: string, rows: Array<{ seq: number; entry: AuditEntry }>, now: number, nameOf: AgentNamer, names?: ChatNames, wait?: WaitLookup): Raw {
   const newest = rows[0]!.entry;
   const tag = activityGroupTag(rows.map((r) => r.entry), wait);
   return html`<li class="entry thread burst"><details><summary>
@@ -86,7 +86,7 @@ ${flow(newest.agent, serviceOfEntry(newest), nameOf)}
 <span class="meta">${tag ? pill(tag.tone, tag.text) : ""}${when(eventTime(newest), now)}</span>${glyph("right")}
 <span class="meta sub"><span class="count">${rows.length} entries</span></span>
 </summary>
-<ol class="feed">${rows.map((r) => entryRow(r, now, nameOf, names, wait))}</ol>
+<ol class="feed">${rows.map((r) => entryRow(query, r, now, nameOf, names, wait))}</ol>
 </details></li>`;
 }
 
@@ -140,7 +140,7 @@ ${chain.ok ? "" : html`<p class="flash error" role="alert">${warning}</p>`}
 </div></details>
 ${flat ? html`<input type="hidden" name="view" value="flat">` : ""}<button class="no-script">Show</button>
 </form>
-${groups.length ? html`<section class="panel"><ol class="feed log">${groups.map((g) => g.kind === "burst" ? burstRow(g.rows, now, nameOf, names, wait) : groupRow(g.rows, now, nameOf, names, wait, whole.get(groupKey(g.rows[0]!.entry))))}</ol></section>`
+${groups.length ? html`<section class="panel"><ol class="feed log">${groups.map((g) => g.kind === "burst" ? burstRow(filter.query ?? "", g.rows, now, nameOf, names, wait) : groupRow(filter.query ?? "", g.rows, now, nameOf, names, wait, whole.get(groupKey(g.rows[0]!.entry))))}</ol></section>`
     : html`<p class="panel empty">${narrowed && scan.length ? "No entry on this page matches the filters." : "Nothing here yet."}</p>`}
 ${next ? html`<p class="hint"><a href="${next}">${oldest ? "Newer" : "Older"} entries</a></p>` : ""}`;
 }
@@ -165,14 +165,13 @@ function entryNote(entry: AuditEntry): Raw | string {
   return html`<p class="muted">${entry.note}</p>`;
 }
 
-export function auditEntryPage(seq: number, entry: AuditEntry, now: number, names?: ChatNames, wait?: WaitLookup, known: readonly (string | AgentIdentity)[] = []): Raw {
+export function auditEntryPage(seq: number, entry: AuditEntry, now: number, names?: ChatNames, wait?: WaitLookup, known: readonly (string | AgentIdentity)[] = [], query = ""): Raw {
   const nameOf = agentNames([...known, ...entryAgents(entry)]);
   const r = entry.rule;
   const args = entry.args ?? {};
   const search = typeof args.query === "string" && args.query ? args.query : null;
   const from = typeof args.from === "string" && args.from ? args.from : null;
-  return html`<p class="back"><a href="/audit">← Back to activity</a></p>
-<h1 class="sentence-title">${headline(entry, names, nameOf)}</h1>
+  return html`${detailHeading(headline(entry, names, nameOf), `/audit${query}`, "Back to activity")}
 <p class="meta-line">${when(eventTime(entry), now)}${tagOf(entry, wait)}</p>
 <section class="card">
 <dl class="facts wide">

@@ -112,6 +112,30 @@ document.addEventListener("click", (e) => {
   button.setAttribute("aria-expanded", String(open));
   panel.hidden = !open;
 });
+// Keep native disclosures usable without scripts. Close a row menu on exit.
+const openMenu = () => document.querySelector("details.overflow[open]");
+function closeOutside(event) {
+  const menu = openMenu();
+  if (menu && !menu.contains(event.target) && !confirmation?.open) menu.open = false;
+}
+document.addEventListener("click", closeOutside);
+document.addEventListener("focusin", closeOutside);
+document.addEventListener("keydown", (event) => {
+  if (event.key !== "Escape" || confirmation?.open) return;
+  const menu = openMenu();
+  if (!menu) return;
+  menu.open = false;
+  menu.querySelector("summary").focus();
+});
+// Recheck available space when Manage expands inside an agent menu.
+document.addEventListener("toggle", (event) => {
+  const menu = event.target.closest("details.overflow[open]");
+  if (!menu) return;
+  const panel = menu.querySelector(".overflow-panel");
+  panel.classList.remove("above");
+  const rect = panel.getBoundingClientRect();
+  panel.classList.toggle("above", rect.bottom > innerHeight && rect.top > rect.height + 50);
+}, true);
 const moreFilters = document.querySelector(".more-filters");
 if (moreFilters) {
   const closeIfOutside = (e) => {
@@ -223,7 +247,8 @@ if (verb) {
 for (const t of document.querySelectorAll("time[datetime]")) {
   const date = new Date(t.getAttribute("datetime"));
   if (Number.isNaN(date.getTime())) continue;
-  const local = date.toLocaleString(undefined, { weekday: "short", day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" });
+  const day = date.toLocaleDateString(undefined, { weekday: "short", day: "numeric", month: "short", year: "numeric" });
+  const local = day + ", " + date.toLocaleTimeString("en-US", { hour12: true, hour: "numeric", minute: "2-digit" });
   t.title = local;
   if (t.hasAttribute("data-full")) t.textContent = local;
 }
@@ -326,10 +351,10 @@ for (const modal of modals) {
     if (e.clientX < rect.left || e.clientX > rect.right || e.clientY < rect.top || e.clientY > rect.bottom) modal.close();
   });
   if (modal.hasAttribute("data-retry")) {
-    const error = document.querySelector("main > .flash.error");
+    const error = document.querySelector("main .flash.error");
     if (error) modal.querySelector("form").before(error.cloneNode(true));
     modal.showModal();
-  } else if (modal.id === "add-rule" && location.pathname === "/rules" && new URLSearchParams(location.search).get("open") === "add") {
+  } else if (modal.id === "add-rule" && location.pathname.replace(/^\/app\//, "/") === "/rules" && new URLSearchParams(location.search).get("open") === "add") {
     modal.showModal();
   }
 }
@@ -348,6 +373,7 @@ if (bulk) {
       all.indeterminate = count > 0 && !all.checked;
     }
     bulk.hidden = !count;
+    document.querySelector('.feature [data-choice="once"]')?.classList.toggle("gold", !count);
     document.getElementById("total").textContent = count + " selected" +
       (count > limit ? " · Select up to " + limit : denyOnly ? " · Deny only" : "");
     for (const button of bulk.querySelectorAll('[name="decision"]')) {
@@ -420,7 +446,7 @@ for (const button of document.querySelectorAll("[data-copy]")) {
       showToast("Copied");
     } catch {
       // The text can be inside a closed Manage panel. The owner must see what is selected.
-      if (content.closest("details")) content.closest("details").open = true;
+      for (let panel = content.closest("details"); panel; panel = panel.parentElement.closest("details")) panel.open = true;
       const range = document.createRange();
       range.selectNodeContents(content);
       const selection = window.getSelection();
@@ -448,7 +474,7 @@ document.addEventListener("keydown", (e) => {
     const at = requests.indexOf(current);
     const next = requests[at < 0 ? 0 : Math.min(requests.length - 1, Math.max(0, at + (key === "j" ? 1 : -1)))];
     if (!next) return;
-    next.querySelector(".details-link").focus();
+    next.querySelector(".subject, .details-link").focus();
     next.scrollIntoView({ block: "nearest" });
   } else if (current && key === "x") {
     current.querySelector('input[name="request"]')?.click();

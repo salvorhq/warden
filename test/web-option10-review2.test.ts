@@ -95,8 +95,8 @@ describe("a partial delivery (M4)", () => {
     expect(filters(e)).toEqual(["allow", "deny", "partial"]);
     expect(headline(e)).not.toContain("was blocked");
     const text = open(app);
-    for (const decision of ["allow", "deny", "partial"]) expect(await text(`/audit?view=flat&decision=${decision}`)).toContain(`href="/audit/${seq}"`);
-    expect(await text("/audit?view=flat&decision=approved")).not.toContain(`href="/audit/${seq}"`);
+    for (const decision of ["allow", "deny", "partial"]) expect(await text(`/audit?view=flat&decision=${decision}`)).toContain(`href="/audit/${seq}?`);
+    expect(await text("/audit?view=flat&decision=approved")).not.toContain(`href="/audit/${seq}?`);
   });
 
   it("keeps who approved and who denied in the filters", () => {
@@ -196,8 +196,8 @@ describe("Google Drive rules by kind of request (M1, M2)", () => {
     const row = section.slice(section.indexOf("Full Drive access needs your approval each time for codex"));
     const item = row.slice(0, row.indexOf("</li>"));
     const warning = "This gives Codex more access: full Drive access without a question, from another rule.";
-    // Visible without a script, and in the question before the removal.
-    expect(item.split(warning)).toHaveLength(3);
+    expect(/data-confirm="([^"]*)"/.exec(item)?.[1]).toContain(warning);
+    expect(item.replace(/<[^>]*>/g, "")).not.toContain(warning);
     expect(item).toContain("<button>Remove rule</button>");
     expect(item).not.toMatch(/Turn off/);
   });

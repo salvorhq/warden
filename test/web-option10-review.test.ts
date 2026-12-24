@@ -89,7 +89,7 @@ describe("who decided (M1, M2)", () => {
     const t = open(app);
     expect((await t.post(`/approvals/${id}`, { decision: "allow_once" })).headers.get("location")).toBe("/approvals?ok=deny-rule");
     const seq = app.audit.tail(1)[0]!.seq;
-    const listed = async (decision: string) => (await t.text(`/audit?view=flat&decision=${decision}`)).includes(`href="/audit/${seq}"`);
+    const listed = async (decision: string) => (await t.text(`/audit?view=flat&decision=${decision}`)).includes(`href="/audit/${seq}?view=flat&#38;decision=${decision}"`);
     expect([await listed("deny"), await listed("refused")]).toEqual([true, false]);
     const page = await t.text(`/audit/${seq}`);
     expect(page).toContain("Denied by rule");
@@ -166,7 +166,7 @@ describe("the Approvals pages (m2, m3, m4, n2)", () => {
     expect(list).toContain(`href="/approvals/${ids[0]}?sort=oldest"`);
     const details = await t.text(`/approvals/${ids[0]}?sort=oldest`);
     expect(details).toContain(field);
-    expect(details).toContain('href="/approvals?sort=oldest">All approvals');
+    expect(details).toContain('href="/approvals?sort=oldest">← All approvals');
     for (const path of ["/approvals", `/approvals/${ids[0]}`]) expect(await t.text(path)).not.toContain(field);
     const go = async (path: string, fields: Record<string, string>) => (await t.post(path, fields)).headers.get("location");
     const sort = "oldest";

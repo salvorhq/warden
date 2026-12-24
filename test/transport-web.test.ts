@@ -819,18 +819,19 @@ describe("audit paging", () => {
     for (let n = 0; n < 5010; n++) app.audit.append({ ts: new Date(1_700_000_000_000 + n).toISOString(), agent: "agent-a", tool: "ask", question: null, purpose: "test", task_id: null, jev: null, items: [], approval_path: "none", weak: false, status: "not_available", request_id: null });
   };
 
-  it("the web app verifies the full log one time at startup, and the Activity page shows when and the result", async () => {
+  it("the web app verifies the full log one time at startup, and omits the success message from Activity", async () => {
     const app = makeApp();
     longLog(app);
     const at = Date.parse("2026-10-14T08:00:00Z");
     await serve(app, { now: () => at });
     const s = await login();
-    // The first view already has the result of a full check. Without the check at startup it says "The check of the full log runs now."
+    const settings = (await send("GET", "/settings", { cookie: s.cookie })).body;
+    expect(settings).toContain("No change found");
     const page = (await send("GET", "/audit", { cookie: s.cookie })).body;
-    expect(page).toContain("Nobody has changed the log.");
+    expect(page).not.toContain("Nobody has changed the log.");
     expect(page).not.toContain("runs now");
-    expect(page).toContain('Last verified at <time datetime="2026-10-14T08:00:00.000Z"');
-    expect(page).toContain("Result: no change found.");
+    expect(page).not.toContain("Last verified at");
+    expect(page).not.toContain("Result: no change found.");
   });
 
   it("a failed check at startup fails closed as each other check: the break is reported and stays reported", async () => {
@@ -848,8 +849,8 @@ describe("audit paging", () => {
       const page = (await send("GET", "/audit", { cookie: s.cookie })).body;
       expect(page).toContain("Warning: the log was changed near entry 5.");
       expect(page).not.toContain("Nobody has changed the log.");
-      expect(page).toContain("Last verified at <time");
-      expect(page).toContain("Result: the log was changed.");
+      expect(page).not.toContain("Last verified at <time");
+      expect(page).not.toContain("Result: the log was changed.");
     }
   });
 
@@ -867,11 +868,11 @@ describe("audit paging", () => {
     await serve(app);
     const s = await login();
     const whole = (await send("GET", "/audit", { cookie: s.cookie })).body;
-    expect(whole).toContain("Nobody has changed the log.");
-    expect(whole).toContain("Result: no change found.");
+    expect(whole).not.toContain("Nobody has changed the log.");
+    expect(whole).not.toContain("Result: no change found.");
     app.db.prepare("UPDATE audit SET entry = replace(entry, 'site2', 'site9') WHERE seq = 3").run();
     const changed = (await send("GET", "/audit", { cookie: s.cookie })).body;
     expect(changed).toContain("Warning: the log was changed near entry 3.");
-    expect(changed).toContain("Result: the log was changed.");
+    expect(changed).not.toContain("Result: the log was changed.");
   });
 });

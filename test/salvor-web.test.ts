@@ -113,9 +113,8 @@ describe("Warden dashboard", () => {
         expect(nav.match(/aria-current="page"/g), path).toHaveLength(1);
         expect(nav, path).toContain(`<a href="${current}" aria-current="page">`);
       }
-      // Log out stays a POST form with the CSRF field, in the shared rail.
-      const logouts = page.match(/<form method="post" action="\/logout" class="logout"><input type="hidden" name="csrf" value="[^"]+"><button class="page-control">/g);
-      expect(logouts, path).toHaveLength(1);
+      expect(page.match(/<aside[\s\S]*?<\/aside>/)?.[0]).not.toContain("/logout");
+      expect(page.match(/action="\/logout"/g) ?? []).toHaveLength(path === "/settings" ? 1 : 0);
       // The old top navigation is gone.
       expect(page, path).not.toContain('<header class="top">');
       expect(page, path).not.toContain("nav-links");
@@ -125,10 +124,10 @@ describe("Warden dashboard", () => {
     }
   });
 
-  it("logs out with the CSRF field from the sidebar form", async () => {
+  it("logs out with the CSRF field from the Settings form", async () => {
     const cookie = await serve(fictionalApp());
-    const page = (await send("GET", "/", { cookie })).body;
-    const csrf = /action="\/logout" class="logout"><input type="hidden" name="csrf" value="([^"]+)"/.exec(page)![1]!;
+    const page = (await send("GET", "/settings", { cookie })).body;
+    const csrf = /action="\/logout" class="inline"><input type="hidden" name="csrf" value="([^"]+)"/.exec(page)![1]!;
     expect((await send("POST", "/logout", { cookie, form: { csrf: "wrong" } })).status).not.toBe(303);
     const out = await send("POST", "/logout", { cookie, form: { csrf } });
     expect(out.status).toBe(303);
@@ -159,10 +158,11 @@ describe("Warden dashboard", () => {
     for (const tagline of ["AI agents get your private data only through requests you approve.", "The memory your AI coding tools wrote or loaded"]) {
       expect(body).not.toContain(tagline);
     }
-    // The request that waits, with its real answers. No KPI row and no counts of the last 7 days.
+    // The request that waits, with its real answers. The statistics use audit entries.
     expect(body).toMatch(/<section class="panel feature"[^>]*>[\s\S]*action="\/approvals\/req_[\w-]+"[\s\S]*href="\/approvals">View approval /);
     expect(body).toContain("Recent activity");
-    for (const old of ['class="stats"', "stat-label", "Last 7 days", "Audit activity", "0 Blocked"]) expect(body, old).not.toContain(old);
+    expect(body).toContain('<section class="panel stats"');
+    for (const old of [ "Last 7 days", "Audit activity", "0 Blocked"]) expect(body, old).not.toContain(old);
     expect(body).toContain('id="attention-title"');
     expect(body).toContain('id="getting-started"');
     expect(body).not.toContain("GAIA");
@@ -190,7 +190,7 @@ describe("Warden dashboard", () => {
     app.agents.add("demo-agent", { approvalMode: "owner" });
     const cookie = await serve(app);
     const body = (await send("GET", "/", { cookie })).body;
-    expect(body).toContain('<p class="needs-none">');
+    expect(body).toContain('<section class="panel"><div class="empty"><svg aria-hidden="true" class="icon verified"');
     expect(body).toContain("Nothing waits for you.");
     expect(body).not.toContain('<section class="needs"');
     expect(body).not.toContain("No scan yet.");

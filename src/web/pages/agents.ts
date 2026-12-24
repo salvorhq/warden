@@ -3,7 +3,7 @@ import type { RuleRow } from "../../rules.js";
 import { html, raw, glyph, type Raw } from "../html-core.js";
 import { agentNames, when, type AgentNamer } from "../words.js";
 import { CLIENT_NAME, clientOf, isAgentClient, type AgentClient, type AgentIdentity } from "../../agent-clients.js";
-import { addButton, agentIcon, csrfField, dialogHeading, facts, pill, plural, selected } from "./shared.js";
+import { addButton, agentIcon, csrfField, dialogHeading, pill, plural, selected } from "./shared.js";
 
 /* ---------- Agents ---------- */
 
@@ -116,14 +116,14 @@ const suggestions: Readonly<Record<Harness, string>> = Object.freeze({ claude: "
 /** One line for each agent. Manage has the parts that the owner needs less often. */
 function agentRow(a: AgentRow, rules: number, csrf: string, now: number, url: string, nameOf: AgentNamer): Raw {
   const name = nameOf(a.id);
-  const action = (path: string, body: Raw, confirm: string) => html`<form method="post" action="/agents/${path}" class="inline" data-confirm="${confirm}">${csrfField(csrf)}<input type="hidden" name="agent" value="${a.id}">${body}</form>`;
+  const action = (path: string, body: Raw, confirm: string) => html`<form method="post" action="/agents/${path}" class="inline"${path === "remove" ? html` data-confirm-style="danger"` : ""} data-confirm="${confirm}">${csrfField(csrf)}<input type="hidden" name="agent" value="${a.id}">${body}</form>`;
   return html`<li class="agent-row">
 <div class="agent-id"><span class="who">${agentIcon(a.id, nameOf.client?.(a.id))}${name}</span>${pill("allow", "Active")}</div>
 <a class="agent-rules" href="/rules">${plural(rules, "rule", "rules")}</a>
 <div class="actions"><button type="button" data-copy="${url}" aria-label="Copy the MCP URL for ${name}">${glyph("copy")}Copy MCP URL</button>
 <details class="connect"><summary class="button" aria-label="Manage ${name}">Manage</summary>
 <div class="connect-panel agent-manage">
-${facts([["Agent ID", html`<span class="mono">${a.id}</span>`], ["Added", when(a.created_at, now)], ["Token", html`<code class="masked">wdn_********</code>`], ["Chat", a.chat_approval ? "Can also ask in the chat" : null]])}
+<p class="agent-meta"><span class="mono">${a.id}</span> · Added ${when(a.created_at, now)}${a.chat_approval ? " · Chat enabled" : ""}</p>
 <div class="copy-box"><code>${url}</code></div>
 <form method="post" action="/agents/mode">${csrfField(csrf)}<input type="hidden" name="agent" value="${a.id}">
 <label>Approvals <select name="mode">${modeOptions(a.approval_mode)}</select></label>
@@ -142,6 +142,9 @@ export function agentsPage(agents: AgentRow[] | null, rules: RuleRow[], csrf: st
   const form = input ?? { id: "", name: "", mode: "client", harness: "codex" };
   // A form that failed keeps its client, also one that is not offered.
   const offered = offeredWith(form.harness);
+  // Hosts can retain names after revocation. A failed list gives no evidence of inactivity.
+  const active = new Set(agents?.map((a) => a.id));
+  const inactive = agents ? known.filter((a) => !active.has(a.id)) : [];
   const own = (id: string) => rules.filter((rule) => rule.agent === id).length;
   return html`<div class="heading between"><h1>Agents</h1>${addButton("agent")}</div>
 ${created ? createdCard(created, url, nameOf) : ""}
@@ -149,6 +152,8 @@ ${created ? createdCard(created, url, nameOf) : ""}
 ${agents === null ? html`<p class="muted empty">The list cannot be read now. Copy the token first. Then open the <a href="/agents">Agents</a> page again.</p>`
     : agents.length ? html`<ul class="agent-list">${agents.map((a) => agentRow(a, own(a.id), csrf, now, url, nameOf))}</ul>`
     : html`<p class="muted empty">No agents yet. Add your first one.</p>`}</section>
+${inactive.length ? html`<details class="panel inactive"><summary>Expired and revoked <span class="count">${inactive.length}</span></summary>
+<ul>${inactive.map((a) => html`<li class="agent-row"><span class="who">${agentIcon(a.id, nameOf.client?.(a.id))}${nameOf(a.id)}</span>${pill("", "Inactive")}</li>`)}</ul></details>` : ""}
 ${agents?.length ? addressHint(url) : ""}
 <p class="hint">When you revoke an agent, its rules stay on the <a href="/rules">Rules</a> page. A new agent with the same ID gets them.</p>
 <dialog id="add-agent" aria-labelledby="modal-title"${input ? raw(" data-retry") : ""}>

@@ -43,6 +43,10 @@ export const popover = (label: unknown, tone: "" | " quiet" | " gold" | " icon-o
 <div class="connect-panel">${steps}</div>
 </details>`;
 
+export const info = (id: string, label: string, body: Raw) => html`<div class="info-wrap">
+<button type="button" class="info-button" aria-label="About ${label}" aria-expanded="false" aria-controls="${id}">i</button>
+<div class="info-panel" tabindex="0" id="${id}" hidden>${body}</div></div>`;
+
 export const addButton = (name: "agent" | "rule") =>
   html`<button class="gold" type="button" data-open="add-${name}">${glyph("plus")}Add ${name === "rule" ? "new rule" : name}</button>`;
 

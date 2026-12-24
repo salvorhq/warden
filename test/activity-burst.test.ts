@@ -188,7 +188,7 @@ describe("Activity page with bursts", () => {
   ];
   const render = (view: "grouped" | "flat") => auditPage(rows(list), { kind: "all", agent: "", limit: 100, view }, ["grokbot"], { ok: true }, NOW).html;
 
-  it("shows the count, the span and the summary in the burst header, behind a details element", () => {
+  it("shows the count and the summary in the burst header, behind a details element", () => {
     const page = render("grouped");
     const bursts = page.match(/<li class="entry thread burst">[\s\S]*?<\/details><\/li>/g) ?? [];
     expect(bursts).toHaveLength(1);
@@ -196,23 +196,22 @@ describe("Activity page with bursts", () => {
     expect(burst).toContain("<details><summary>");
     expect(burst).toContain('<span class="what">Grokbot read 24 Granola transcripts</span>');
     expect(burst).toContain('<span class="count">24 entries</span>');
-    expect(burst).toMatch(/<span class="span"><time datetime="2026-11-12T11:37:00.000Z"[^>]*>23 min ago<\/time> to <time datetime="2026-11-12T12:00:00.000Z"[^>]*>just now<\/time><\/span><span>23 min<\/span>/);
+    expect(burst).toContain('<span class="meta sub"><span class="count">24 entries</span></span>');
     expect(burst.match(/<li class="entry"><a href="\/audit\/\d+">/g)).toHaveLength(24);
     expect(burst).not.toContain("Fictional standup");
     // The id entry and the capture stay single rows: one entry each.
     expect(page.match(/<li class="entry"><a href="\/audit\/\d+">/g)).toHaveLength(26);
-    expect(page).toContain('<p class="view-switch"><span>View</span>');
+    expect(page).toContain('<nav class="view-switch" aria-label="Activity view">');
   });
 
-  it("says under 1 min without over, and shows one label when both ends read the same", () => {
+  it("keeps the count alone for short and old bursts", () => {
     // A short burst just now, then a burst whose ends both read "2h ago". Hours do not depend on the time zone.
     const short = [transcript(0), transcript(20_000)];
     const old = [transcript(120 * MIN), transcript(123 * MIN)];
     const page = auditPage(rows([...short, ...old]), { kind: "all", agent: "", limit: 100, view: "grouped" }, ["grokbot"], { ok: true }, NOW).html;
     const bursts = page.match(/<li class="entry thread burst">[\s\S]*?<\/details><\/li>/g) ?? [];
     expect(bursts).toHaveLength(2);
-    expect(bursts[0]).toMatch(/<span class="span"><time [^>]*>just now<\/time><\/span><span>under 1 min<\/span>/);
-    expect(bursts[1]).toMatch(/<span class="span"><time datetime="2026-11-12T10:00:00.000Z"[^>]*>2h ago<\/time><\/span><span>3 min<\/span>/);
+    for (const burst of bursts) expect(burst).toContain('<span class="meta sub"><span class="count">2 entries</span></span>');
     expect(page).not.toContain("over under");
     expect(page).not.toMatch(/2h ago<\/time> to /);
   });

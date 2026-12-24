@@ -1,3 +1,4 @@
+import { confirmationDialog } from "./web-confirmation.js";
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 import { describe, expect, it, vi } from "vitest";
@@ -47,8 +48,8 @@ function open(html: string) {
   const icon = { dataset: { harness: "custom" }, cloneNode: () => element() };
   const byId: Record<string, object | null> = { kind, "add-warning": html.includes('id="add-warning"') ? warning : null, "agent-icons": { content: { children: [icon], querySelector: () => icon } },
     "agent-preview": element(), "service-preview": element(), "decision-preview": element() };
-  const document = { addEventListener: (type: string, run: (e: object) => void) => { if (type === "submit") submit = run; }, getElementById: (id: string) => byId[id] ?? null, querySelectorAll: () => [], querySelector: () => null, createElement: element };
-  runInNewContext(readFileSync(new URL("../web/assets/app.js", import.meta.url), "utf8"), { document, window: { confirm, addEventListener: () => undefined }, location: { pathname: "/rules", search: "" }, URLSearchParams });
+  const document = { addEventListener: (type: string, run: (e: object) => void) => { if (type === "submit") submit = run; }, getElementById: (id: string) => id === "confirmation" ? confirmationDialog(confirm) : byId[id] ?? null, querySelectorAll: () => [], querySelector: () => null, createElement: element };
+  runInNewContext(readFileSync(new URL("../web/assets/app.js", import.meta.url), "utf8"), { document, window: { addEventListener: () => undefined }, location: { pathname: "/rules", search: "" }, URLSearchParams });
   /** The text in the form. The question before the save must have the same text. */
   return (change: Record<string, string>): string => {
     Object.assign(values, { agent: "codex", decision: "ask", operation: "*" }, change);

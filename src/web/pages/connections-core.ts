@@ -10,7 +10,7 @@ import { glyph, html, type Raw } from "../html-core.js";
 import { hostedConnect, hostedDisconnect } from "../hosted.js";
 import { CONNECTOR_NAME, type ConnectorId } from "../services.js";
 import { when } from "../words.js";
-import { command, csrfField, facts, pill, plural, popover, status, type PillTone } from "./shared.js";
+import { command, csrfField, facts, info, pill, plural, popover, status, type PillTone } from "./shared.js";
 
 /* ---------- Connections ---------- */
 // The page with the asset URLs as an argument. No disk read. ./connections.ts keeps the old import path and calls.
@@ -123,21 +123,33 @@ function disconnectControls(s: ServiceRow, c: TableContext): Raw | "" {
   const action = google ? c.googleDisconnect : hostedDisconnect(s.id);
   const question = google ? "Disconnect Google? Gmail, Google Calendar and Google Drive share one sign-in. Your agents lose access to all three at once."
     : `Disconnect ${name}? Your agents lose access at once.`;
-  return action && c.csrf ? html`<form method="post" action="${action}" class="inline" data-confirm="${question}">${csrfField(c.csrf)}${google ? html`<p class="disconnect-note">Disconnects Gmail, Google Calendar and Google Drive together.</p>` : ""}<button>Disconnect</button><button class="trash-button" aria-label="${label}" title="${label}">${glyph("trash")}</button></form>` : "";
+  return action && c.csrf ? html`<form method="post" action="${action}" class="inline" data-confirm-style="danger" data-confirm="${question}">${csrfField(c.csrf)}${google ? html`<p class="disconnect-note">Disconnects Gmail, Google Calendar and Google Drive together.</p>` : ""}<button>Disconnect</button><button class="trash-button" aria-label="${label}" title="${label}">${glyph("trash")}</button></form>` : "";
 }
+
+function connectDialog(s: ServiceRow, hosted: boolean): Raw | "" {
+  if ((s.state !== "new" && s.state !== "off") || (hosted && !hostedConnect(s.id))) return "";
+  return html`<dialog id="connect-${s.id}" aria-labelledby="title-${s.id}">
+<div class="between"><h2 id="title-${s.id}">Connect ${CONNECTOR_NAME[s.id]}</h2>
+<button class="plain" type="button" data-dismiss aria-label="Close">${glyph("close")}</button></div>
+${hosted ? html`<p>${s.about}</p><div class="actions"><button type="button" data-dismiss>Cancel</button>${connectLink(s.id, "Continue")}</div>` : s.connect}
+</dialog>`;
+}
+
+const connectAttributes = (id: ConnectorId, hosted: boolean) =>
+  html`data-open="connect-${id}" aria-haspopup="dialog" href="${hosted ? hostedConnect(id) : `#connect-${id}`}"`;
 
 function serviceRow(s: ServiceRow, c: TableContext): Raw {
   const panel = `${s.id}-details`;
   const macOnly = c.hosted && s.id === "whatsapp";
   const idle = s.state === "new" || s.state === "off";
-  const connect = macOnly || !idle ? "" : c.hosted ? connectLink(s.id, "Connect")
-    : s.connect ? popover("Connect", " gold", s.connect, `Connect ${CONNECTOR_NAME[s.id]}`) : "";
+  const connect = macOnly || !idle ? "" : html`<a class="button small gold" ${connectAttributes(s.id, c.hosted)} aria-label="Connect ${CONNECTOR_NAME[s.id]}">Connect</a>`;
   const count = !macOnly && s.count ? (s.details ? toggle(s.count, panel) : html`<span class="count">${s.count}</span>`) : "";
   return html`<tr class="svc${macOnly ? " unavailable" : ""}" id="${s.id}"${macOnly ? html` aria-disabled="true"` : ""}>
-<td><div class="svc-name">${icon(s.iconFile, c.assets)}<div><h3>${CONNECTOR_NAME[s.id]}</h3>${s.account && !macOnly ? html`<p>${s.account}</p>` : ""}${count}</div></div></td>
-<td><p class="access">${s.state === "ok" && s.access ? s.access : s.about}</p><p>${macOnly ? "Needs the WhatsApp app on your own Mac." : html`${s.state === "ok" && s.checked ? html`${s.checked} · ` : ""}${rulesLink(s.id)}`}</p></td>
+<td><div class="svc-name">${icon(s.iconFile, c.assets)}<div><div class="svc-title"><h3>${CONNECTOR_NAME[s.id]}</h3>${count}</div>${s.account && !macOnly ? html`<p>${s.account}</p>` : ""}</div></div></td>
+<td><p class="access">${s.state === "ok" && s.access ? s.access : s.about}</p>
+${macOnly ? html`<p>Needs the WhatsApp app on your own Mac.</p>` : s.state === "ok" && s.checked ? html`<p>${s.checked}</p>` : ""}</td>
 <td>${statePill(s, macOnly)}</td>
-<td><div class="svc-actions">${connect}${macOnly || idle ? "" : disconnectControls(s, c)}</div></td>
+<td><div class="svc-actions">${macOnly ? "" : rulesLink(s.id)}${connect}${macOnly || idle ? "" : disconnectControls(s, c)}</div></td>
 </tr>${!macOnly && (s.problems.length || s.details) ? html`<tr class="svc-more"><td colspan="4">${problemList(s.id, s.problems, c.hosted)}${s.details ? html`<div class="svc-panel" id="${panel}" hidden>${s.details}</div>` : ""}</td></tr>` : ""}`;
 }
 
@@ -174,7 +186,7 @@ function accountProblem(a: EmailAccountRow, tokenMissing: boolean): Problem | nu
   return null;
 }
 
-function googleAccounts(view: ConnectionsView): GoogleAccount[] {
+function googleAccounts(view: Omit<ConnectionsView, "agents">): GoogleAccount[] {
   return view.accounts.map((row) => {
     const calendar = calendarAccessLevel(view.calendar.find((c) => c.account.id === row.id));
     const drive = driveAccessLevel(view.drive.find((d) => d.account.id === row.id));
@@ -310,14 +322,14 @@ function whatsappService(wa: ConnectionsView["whatsapp"], now: number): ServiceR
 }
 
 /** the six connectors, in a fixed order. */
-export function connectors(view: ConnectionsView, now: number): ServiceRow[] {
+export function connectors(view: Omit<ConnectionsView, "agents">, now: number): ServiceRow[] {
   return [...googleServices(googleAccounts(view), now), notionService(view.notion, now), granolaService(view.granola ?? { state: "not_connected" }), whatsappService(view.whatsapp, now)];
 }
 
 const UPSTREAM_NAME: Record<ToolChange["upstream"], string> = { granola: "Granola", notion: "Notion", gmail: "Gmail (MCP)" };
 
 /** the tool change settings. A form writes config.yaml (POST /tool-changes, CSRF-checked). Strict by default. */
-export function trustControls(t: Omit<NonNullable<ConnectionsView["trust"]>, "accepted">, csrf?: string, hosted = false): Raw {
+export function trustControls(t: Omit<NonNullable<ConnectionsView["trust"]>, "accepted">, csrf?: string, hosted = false, compact = false): Raw {
   const choice = (target: string, options: Array<[string, string]>, current: string) => csrf ? html`<form method="post" action="/tool-changes" class="inline">
 <input type="hidden" name="csrf" value="${csrf}"><input type="hidden" name="target" value="${target}">
 <select name="mode" aria-label="Tool changes for ${target}">${options.map(([v, label]) => v === current ? html`<option value="${v}" selected>${label}</option>` : html`<option value="${v}">${label}</option>`)}</select>
@@ -325,11 +337,15 @@ export function trustControls(t: Omit<NonNullable<ConnectionsView["trust"]>, "ac
   const own = (value: boolean | undefined) => value === undefined ? "default" : value ? "auto" : "strict";
   const row = (upstream: ToolChange["upstream"], trusted: boolean) => html`<dt>${UPSTREAM_NAME[upstream]}</dt><dd>${trusted
     ? status("allow", "Trusted: changes auto-accepted") : status("ask", "Strict pinning")}${t.modes ? choice(upstream, [["default", "Use the default"], ["auto", "Auto-accept"], ["strict", "Strict"]], own(t.modes[upstream])) : ""}</dd>`;
-  return html`<section class="trust">
-<p class="hint">When a trusted service changes one of its tools, Warden accepts the change and writes it to the audit log. A missing tool pauses the service, except for Granola, where only the tools that need it pause. New tools stay hidden.</p>
+  const intro = html`<p class="hint">When a trusted service changes one of its tools, Warden accepts the change and writes it to the audit log. A missing tool pauses the service, except for Granola, where only the tools that need it pause. New tools stay hidden.</p>`;
+  const details = hosted ? "" : html`<p class="hint">Tool changes are strict by default: a changed tool blocks until you accept it with <code>warden &lt;connector&gt; check --accept</code>. Choose auto-accept for all connectors or for one. The same settings are <code>tool_changes.auto_accept</code> and <code>&lt;connector&gt;.trusted</code> in config.yaml, or <code>warden trust set</code>. Strict works at once. Auto-accept works after <code>warden service restart</code>. Auto-accept applies only to the publisher's own server address.</p>`;
+  return html`${compact ? html`<div class="info-title"><h2 id="trust-title">Tool changes</h2>
+${info("trust-info", "Tool changes", html`${intro}${details}`)}</div>` : ""}
+<section class="trust">
+${compact ? "" : intro}
 ${t.modes ? html`<dl class="facts"><dt>Default for all connectors</dt><dd>${choice("all", [["strict", "Strict"], ["auto", "Auto-accept"]], t.modes.auto ? "auto" : "strict")}</dd></dl>` : ""}
 <dl class="facts">${row("granola", t.granola)}${row("notion", t.notion)}${row("gmail", t.gmail)}</dl>
-${hosted ? "" : html`<p class="hint">Tool changes are strict by default: a changed tool blocks until you accept it with <code>warden &lt;connector&gt; check --accept</code>. Choose auto-accept for all connectors or for one. The same settings are <code>tool_changes.auto_accept</code> and <code>&lt;connector&gt;.trusted</code> in config.yaml, or <code>warden trust set</code>. Strict works at once. Auto-accept works after <code>warden service restart</code>. Auto-accept applies only to the publisher's own server address.</p>`}
+${compact ? "" : details}
 </section>`;
 }
 
@@ -354,7 +370,7 @@ export const needAttention = (view: ConnectionsView, now: number): number => att
 function addMenu(rows: ServiceRow[], hosted: boolean): Raw {
   const open = rows.filter((s) => (s.state === "new" || s.state === "off") && !(hosted && s.id === "whatsapp"));
   return popover(html`${glyph("plus")}Add integration`, " gold", open.length
-    ? html`<ul class="add-list">${open.map((s) => html`<li><a href="${hosted ? hostedConnect(s.id) : `#${s.id}`}">${CONNECTOR_NAME[s.id]}</a></li>`)}</ul>`
+    ? html`<ul class="add-list">${open.map((s) => html`<li><a ${connectAttributes(s.id, hosted)}>${CONNECTOR_NAME[s.id]}</a></li>`)}</ul>`
     : html`<p>Every integration is connected.</p>`);
 }
 
@@ -369,8 +385,9 @@ export function connectionsPage(view: ConnectionsView, now: number, csrf: string
 <section class="panel integrations"><table class="data svcs"><thead><tr><th>Integration</th><th>Access</th><th>Status</th><th>Actions</th></tr></thead>
 <tbody>${rows.map((row) => html`${serviceRow(row, context)}${row.id === "google-drive" && broken.length
     ? html`<tr class="svc-more" id="google-problems"><td colspan="4">${problemList("gmail", broken, hosted)}</td></tr>` : ""}`)}</tbody></table></section>
+${rows.map((row) => connectDialog(row, hosted))}
 ${googleCard(google, now, hosted)}
 ${drive ? html`<details class="card drive"><summary>Manage Google Drive access</summary>${drive}</details>` : ""}
-${view.trust ? html`<section class="card" aria-labelledby="trust-title"><h2 id="trust-title">Tool changes</h2>
-${trustControls(view.trust, csrf, hosted)}${trustHistory(view.trust, now)}</section>` : ""}`;
+${view.trust ? html`<section class="card" aria-labelledby="trust-title">
+${trustControls(view.trust, csrf, hosted, true)}${trustHistory(view.trust, now)}</section>` : ""}`;
 }

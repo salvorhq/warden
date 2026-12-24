@@ -344,9 +344,8 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
   }
   const text = (res: Reply, status: number, body: string, headers: Record<string, string | string[]> = {}) =>
     send(res, status, body, "text/plain; charset=utf-8", headers);
-  // The sign-out control shows only when a route is behind it: the local sign-in, or the hosted signOutAction.
   const page = (res: Reply, status: number, p: Page, headers: Record<string, string | string[]> = {}) =>
-    send(res, status, layout(signOut ? { ...p, logoutAction: signOut } : { ...p, logout: false }, assets), "text/html; charset=utf-8", headers);
+    send(res, status, layout(p, assets), "text/html; charset=utf-8", headers);
   const redirect = (res: Reply, location: string, headers: Record<string, string | string[]> = {}) =>
     text(res, 303, "", { Location: location, ...headers });
   const json = (res: Reply, status: number, value: unknown) => send(res, status, JSON.stringify(value), "application/json; charset=utf-8");
@@ -452,10 +451,22 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     }
   };
 
+  const connectedForRules = async () => {
+    let status;
+    try {
+      status = await admin.connections.status();
+    } catch (error) {
+      console.error(`[warden-web] error: ${errorClass(error)}`);
+      return undefined; // rulesPage shows all default rules when the status is unknown.
+    }
+    return new Set(connectors(status, now()).filter((row) => row.state === "ok" || row.state === "error").map((row) => row.id));
+  };
+
   /** The Rules page as an answer: the list, with a message. `nav: null` marks no page in the menu (the common 404 page). */
   const rulesList = async (c: OwnerContext, status: number, flash: Page["flash"], form: { values?: Parameters<typeof rulesPage>[4]; names?: ChatNames; drive?: Parameters<typeof rulesPage>[6]; connector?: Parameters<typeof rulesPage>[7]; query?: URLSearchParams; nav?: null } = {}) =>
     c.show(status, status === 404 ? "Not found" : "Rules", form.nav === null ? undefined : "rules",
-      rulesPage(await admin.rules.list(), await agentIds(), c.csrf, now(), form.values, form.names, form.drive, form.connector, form.query, hosted, vaultDefault, await knownAgents()), flash);
+      rulesPage(await admin.rules.list(), await agentIds(), c.csrf, now(), form.values, form.names, form.drive, form.connector, form.query, hosted, vaultDefault, await knownAgents(),
+        await connectedForRules()), flash);
   const ruleRefusal = (error: unknown): error is Error => error instanceof TargetError || error instanceof RuleInputError || error instanceof RuleConflictError;
   const approvalsList = async (c: OwnerContext, status: number, flash: Page["flash"], title = status === 200 ? "Approvals" : "Not found", sort: ApprovalSort = "newest") => {
     const waiting = await admin.approvals.list();
@@ -559,7 +570,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     return c.show(200, "Dashboard", "overview", overviewPage({
       connectors: connectors(view, now()).map((x) => ({ id: x.id, state: x.state })), attention: attentionItems(view, now(), hosted),
       approvals, clientPending: app.pending.countClientPending(), csrf: c.csrf, hosted,
-      audit, chain: await admin.audit.chain(), wait: waitFor(audit), agents: view.agents.length, known: await knownAgents(),
+      audit, chain: await admin.audit.chain(), agents: view.agents.length, known: await knownAgents(),
     }, now(), assets), approvalFlash(c.url.searchParams), approvals.length);
   });
   add("connections", "GET", "/connections", "owner", async (c) => {
@@ -682,7 +693,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
   });
   add("agents", "GET", "/agents", "owner", (c) => {
     const ok = c.url.searchParams.get("ok") ?? "";
-    return agentsList(c, 200, Object.hasOwn(AGENT_FLASH, ok) ? { kind: "ok", text: AGENT_FLASH[ok]! } : null);
+    return agentsList(c, 200, Object.hasOwn(AGENT_FLASH, ok) ? { kind: "ok", text: AGENT_FLASH[ok]!, brief: ok === "agent-removed" } : null);
   });
   add("agents.create", "POST", "/agents", "owner", async (c) => {
     const id = c.form!.get("id") ?? "";

@@ -83,6 +83,9 @@ describe("the names of agents", () => {
     const world = await openWorld("granola");
     await world.read(contextFor(world, new FakeApprover("none"), "owner", GENERATED));
     await world.read(contextFor(world, new FakeApprover("none"), "owner", GONE));
+    // A completed decision puts the active agent on the Dashboard even when the newest request still waits.
+    world.app.audit.append({ ...world.app.audit.tail(1)[0]!.entry, agent: GENERATED, tool: "owner_decision", status: "decision_recorded",
+      items: [{ resource: "granola:*", rule: "default", decision: "ask", approval: "allow_once", outcome: "approved" }] });
     world.app.rules.createOwnerRule(GENERATED, "granola:*", "ask", "*", "");
     world.app.rules.createOwnerRule(GONE, "granola:*", "ask", "read", "");
     const label = (a: AgentRow): AgentRow => ({ ...a, label: a.id === GENERATED ? "Codex on Mac" : "Old Cursor", client: a.id === GENERATED ? "codex" : "cursor" });
@@ -95,6 +98,7 @@ describe("the names of agents", () => {
       expect([path, body.includes('data-harness="codex"')]).toEqual([path, true]);
       expect([path, new RegExp(`>[^<]*${GENERATED}[^<]*</(?!span|dd)`).test(body)]).toEqual([path, false]);
     }
+    expect(await get("/agents")).toContain("Old Cursor");
     expect(await get("/approvals")).toContain("Old Cursor");
     expect(await get("/audit")).toContain("Old Cursor");
     expect(await get("/rules")).toContain("Old Cursor");

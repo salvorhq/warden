@@ -140,7 +140,7 @@ describe("the client picker (review m4)", () => {
   });
 });
 
-it.each(["add-agent", "add-rule"])("opens %s and closes it on dismiss or a backdrop click", (id) => {
+it.each(["add-agent", "add-rule", "connect-gmail"])("opens %s and closes it on dismiss or a backdrop click", (id) => {
   const opener = { ...events(), dataset: { open: id } };
   const dismiss = events();
   const modal = {
@@ -151,14 +151,76 @@ it.each(["add-agent", "add-rule"])("opens %s and closes it on dismiss or a backd
   load({ [id]: modal }, { "[data-open]": [opener] }, "?open=add");
   expect(modal.showModal).toHaveBeenCalledTimes(id === "add-rule" ? 1 : 0);
   if (id === "add-rule") dismiss.fire("click");
-  opener.fire("click");
+  opener.fire("click", { preventDefault: vi.fn() });
   expect(modal.showModal).toHaveBeenCalledTimes(id === "add-rule" ? 2 : 1);
   modal.close.mockClear();
   modal.fire("click", { target: modal, clientX: 100, clientY: 100 });
   expect(modal.close).not.toHaveBeenCalled();
   dismiss.fire("click");
   expect(modal.close).toHaveBeenCalledOnce();
-  opener.fire("click");
+  opener.fire("click", { preventDefault: vi.fn() });
   modal.fire("click", { target: modal, clientX: 10, clientY: 100 });
   expect(modal.close).toHaveBeenCalledTimes(2);
+});
+
+it.each(["metaKey", "ctrlKey"])("leaves a [data-open] click with %s to the browser", (key) => {
+  const opener = { ...events(), dataset: { open: "add-rule" } };
+  const modal = { ...events(), id: "add-rule", showModal: vi.fn(), hasAttribute: () => false, querySelectorAll: () => [] };
+  load({ "add-rule": modal }, { "[data-open]": [opener] });
+  const preventDefault = vi.fn();
+  opener.fire("click", { [key]: true, preventDefault });
+  expect(preventDefault).not.toHaveBeenCalled();
+  expect(modal.showModal).not.toHaveBeenCalled();
+});
+
+it("opens info on a button click, closes outside and restores focus on Escape", () => {
+  const panel = { hidden: true, classList: { remove: vi.fn(), toggle: vi.fn() },
+    getBoundingClientRect: () => ({ top: 100, bottom: 200, height: 100 }) };
+  const button = {
+    closest: (name: string) => name === ".info-button" ? button : null,
+    getAttribute: () => "help", setAttribute: vi.fn(), focus: vi.fn(),
+  };
+  const { document } = load({ help: panel }, {});
+  const click = () => document.fire("click", { target: button });
+  click();
+  expect(panel.hidden).toBe(false);
+  expect(button.setAttribute).toHaveBeenLastCalledWith("aria-expanded", "true");
+  document.fire("click", { target: { closest: () => null } });
+  expect(panel.hidden).toBe(true);
+  click();
+  document.fire("keydown", { key: "Escape" });
+  expect(button.setAttribute).toHaveBeenLastCalledWith("aria-expanded", "false");
+  expect(button.focus).toHaveBeenCalledOnce();
+  expect(panel.hidden).toBe(true);
+});
+
+it("cancels or confirms the original form with its submitter exactly once", () => {
+  const accept = { ...events(), className: "gold" }, cancel = events(), message = { textContent: "" };
+  const confirmation = {
+    ...events(), showModal: vi.fn(), close: () => confirmation.fire("close"),
+    querySelector: (key: string) => key === "[data-accept]" ? accept : key === "[data-cancel]" ? cancel : message,
+  };
+  const { document } = load({ confirmation }, {});
+  const submitter = { textContent: "Revoke" };
+  const preventDefault = vi.fn();
+  const form = {
+    elements: { namedItem: () => null },
+    getAttribute: (name: string) => ({ "data-confirm": "Revoke <agent>?", "data-confirm-style": "danger" })[name] ?? null,
+    requestSubmit: vi.fn(() => submit()),
+  };
+  function submit() { document.fire("submit", { target: form, submitter, preventDefault }); }
+  submit();
+  expect(message.textContent).toBe("Revoke <agent>?");
+  expect(accept.className).toBe("danger");
+  cancel.fire("click");
+  expect(form.requestSubmit).not.toHaveBeenCalled();
+  submit();
+  accept.fire("click");
+  expect(confirmation.showModal).toHaveBeenCalledTimes(2);
+  expect(preventDefault).toHaveBeenCalledTimes(2);
+  expect(form.requestSubmit).toHaveBeenCalledExactlyOnceWith(submitter);
+  const rotate = { ...form, getAttribute: (name: string) => name === "data-confirm" ? "Make a new token?" : null };
+  document.fire("submit", { target: rotate, submitter: { textContent: "New token" }, preventDefault });
+  expect(accept.className).toBe("gold");
+  expect(script).not.toMatch(/\b(?:confirm|alert)\s*\(/);
 });

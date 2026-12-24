@@ -67,7 +67,7 @@ const entry = (over: Partial<AuditEntry> = {}): AuditEntry => ({
 function google(app: App, id: string, status: "ok" | "needs_reconnect" = "ok") {
   app.emailAccounts.add(id, `sam@${id}.example`, "api");
   app.emailAccounts.setStatus(id, status);
-  app.googleTokens.save(id, { access_token: "at-fictional", refresh_token: "rt-fictional", expires_at: Date.now() + 86_400_000, scope: "https://www.googleapis.com/auth/gmail.readonly" });
+  app.googleTokens.save(id, { access_token: "at-fictional", refresh_token: "rt-fictional", expires_at: Date.now() + 86_400_000, scope: "https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/calendar.readonly https://www.googleapis.com/auth/drive.readonly" });
 }
 const between = (page: string, start: string, end: string) => { const at = page.indexOf(start); expect(at, start).toBeGreaterThan(-1); return page.slice(at, page.indexOf(end, at)); };
 
@@ -101,7 +101,7 @@ describe("the shell", () => {
 });
 
 describe("the Dashboard", () => {
-  it("shows the newest request large, with the real answers, and no KPI row", async () => {
+  it("shows the newest request large, with the real answers, and the Stats pane", async () => {
     const { app, tick } = clocked();
     ask(app, "Which vase?");
     tick();
@@ -116,7 +116,7 @@ describe("the Dashboard", () => {
     expect(hero).toContain('value="deny">Deny</button>');
     expect(hero).toContain("View all 2 approvals ");
     expect(hero).toContain('class="contours" aria-hidden="true"');
-    expect(page).not.toMatch(/class="stats"|stat-label|Last 7 days/);
+    expect(page).toContain('class="panel stats"');
   });
 
   it("Needs attention: no integration, all healthy, and a broken account", async () => {
@@ -126,7 +126,7 @@ describe("the Dashboard", () => {
     expect(await panel()).toMatch(/<a class="button gold" href="\/connections">Connect integration<\/a>/);
     google(app, "home");
     expect(await panel()).toContain("All connected integrations are healthy");
-    expect(await panel()).toContain("Manage integrations");
+    expect(await panel()).not.toContain("Manage integrations");
     google(app, "old", "needs_reconnect");
     const broken = await panel();
     expect(broken).toContain("sam@old.example");
@@ -224,7 +224,7 @@ describe("two agents with the same name show their agent ID on each page (round 
   it("Dashboard: the large card and the recent activity", async () => {
     const app = makeApp();
     ask(app, "Which flowers?", "work-bot");
-    for (const agent of ["work-bot", "work_bot"]) app.audit.append(entry({ agent }));
+    for (const agent of ["work-bot", "work_bot"]) app.audit.append(entry({ agent, items: [{ resource: "vault://pref/flowers", decision: "ask", rule: "owner", outcome: "approved" }] }));
     const page = await open(app).text("/");
     expect(between(page, '<section class="panel feature"', "</section>")).toContain("Work Bot (work-bot)</span>");
     const recent = between(page, '<ul class="recent-list">', "</ul>");
@@ -283,8 +283,44 @@ describe("two agents with the same name show their agent ID on each page (round 
 describe("the default rules", () => {
   const cell = (page: string, label: string) => new RegExp(`<select name="decision" class="decision ([a-z]+)" aria-label="${label}"`).exec(page)?.[1];
 
+  it("keeps the saved default in the dropdown when Gmail is unavailable", async () => {
+    const t = open();
+    google(t.app, "work");
+    t.app.agents.add("codex");
+    t.app.rules.setOwnerRule("codex", "email:*", "allow");
+    t.app.emailAccounts.setStatus("work", "unavailable");
+    const table = between(await t.text("/rules"), '<table class="matrix">', "</table>");
+    expect(cell(table, "Gmail for Codex")).toBe("allow");
+    expect(table).not.toContain('aria-label="Connect Gmail"');
+  });
+
+  it("keeps the Notion dropdowns when the connector has an error", async () => {
+    const t = open();
+    t.app.agents.add("codex");
+    t.app.agents.add("cursor");
+    vi.spyOn(t.app, "notionStatus").mockReturnValue({ state: "blocked", workspace: "Demo", tools: 1, hidden: [], changed: ["notion-fetch"], reviewedAt: null });
+    const table = between(await t.text("/rules"), '<table class="matrix">', "</table>");
+    expect(cell(table, "Notion for Codex")).toBeDefined();
+    expect(cell(table, "Notion for Cursor")).toBeDefined();
+    expect(table).not.toContain('aria-label="Connect Notion"');
+  });
+
+  it.each([["GET", 200], ["POST", 400]] as const)("shows all default rules on %s /rules if the status check fails", async (method, status) => {
+    const t = open();
+    t.app.agents.add("codex");
+    const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    vi.spyOn(t.admin.connections, "status").mockRejectedValue(new TypeError("private detail"));
+    const response = method === "GET" ? await t.get("/rules") : await t.post("/rules", { kind: "invalid" });
+    expect(response.status).toBe(status);
+    const table = between(await response.text(), '<table class="matrix">', "</table>");
+    expect(table.match(/<select name="decision"/g)).toHaveLength(6);
+    expect(table).not.toContain(">Connect</a>");
+    expect(log.mock.calls).toEqual([["[warden-web] error: TypeError"]]);
+  });
+
   it("show the decision that Warden applies", async () => {
     const app = makeApp();
+    google(app, "home");
     app.agents.add("codex");
     const t = open(app);
     let page = await t.text("/rules");
@@ -304,6 +340,7 @@ describe("the default rules", () => {
 
   it("an agent can save its own Ask next to the same shared default, and the inherited option saves nothing", async () => {
     const app = makeApp();
+    google(app, "home");
     app.agents.add("codex");
     app.rules.setOwnerRule("*", "email:*", "ask");
     const t = open(app);
@@ -318,6 +355,7 @@ describe("the default rules", () => {
 
   it("a cell saves a rule and changes it, with no second rule", async () => {
     const app = makeApp();
+    google(app, "home");
     app.agents.add("codex");
     const t = open(app);
     const fields = { kind: "email-all", target: "", agent: "codex", operation: "*", note: "" };
@@ -358,6 +396,8 @@ describe("the Agents page", () => {
     expect(line).toMatch(/<button type="button" data-copy="[^"]+" aria-label="Copy the MCP URL for Codex">.*Copy MCP URL<\/button>/);
     expect(line).toContain('<summary class="button" aria-label="Manage Codex">Manage</summary>');
     expect(line).toContain('data-confirm="Revoke Codex? Its token stops at once."');
+    expect(between(line, 'action="/agents/remove"', "</form>")).toContain('data-confirm-style="danger"');
+    expect(between(line, 'action="/agents/rotate"', "</form>")).not.toContain('data-confirm-style="danger"');
     // The script selects this text when the browser refuses the clipboard.
     expect(line).toContain(`<div class="copy-box"><code>${MCP}</code></div>`);
     expect(rows([row({})], [rule("codex"), rule("codex")])).toContain(">2 rules</a>");
@@ -383,13 +423,16 @@ describe("the Agents page", () => {
     for (const key of ["claude", "claude-desktop", "codex", "chatgpt", "grok", "muse", "cursor", "vscode", "custom"]) expect(css).toContain(`.harness:has(#tab-${key}:checked) [data-tab="${key}"]`);
   });
 
-  it("lists each agent with the MCP URL and a masked token", async () => {
+  it("lists each agent with the MCP URL and no token prefix", async () => {
     const app = makeApp();
     const { token } = app.agents.add("codex");
     const page = await open(app, { mcpUrl: MCP }).text("/agents");
     expect(page).toContain('<h2 id="agents-title">Connected agents</h2>');
     expect(page).toContain(`data-copy="${MCP}"`);
-    expect(page).toContain("wdn_********");
+    expect(page).not.toContain("wdn_");
+    const revoke = between(page, '<form method="post" action="/agents/remove"', "</form>");
+    expect(revoke).toContain(`name="csrf" value="${CSRF}"`);
+    expect(revoke).toContain('name="agent" value="codex"');
     expect(page).not.toContain(token);
     for (const action of ["rotate", "remove"]) expect(page).toContain(`action="/agents/${action}"`);
     expect(page.match(/class="setup-steps"/g)).toHaveLength(8);
@@ -489,6 +532,8 @@ describe("the hosted option", () => {
 
   it("Integrations: each service starts at its hosted address, and WhatsApp has no Connect", async () => {
     const page = await open(makeApp(), hosted).text("/connections");
+    const menu = between(page, '<ul class="add-list">', "</ul>");
+    expect(menu).toContain('data-open="connect-gmail" aria-haspopup="dialog" href="/connect/google/start?connector=gmail"');
     for (const link of ["/connect/google/start?connector=gmail", "/connect/google/start?connector=calendar", "/connect/google/start?connector=drive", "/connect/notion/start", "/connect/granola/start"]) {
       expect(page).toContain(`href="${link}"`);
     }
@@ -503,6 +548,7 @@ describe("the hosted option", () => {
     const app = makeApp();
     vi.spyOn(app, "notionStatus").mockReturnValue({ state: "ok", workspace: "Example Co", tools: 3, hidden: [], changed: [], reviewedAt: null });
     const form = between(await open(app, hosted).text("/connections"), '<form method="post" action="/connect/notion/disconnect"', "</form>");
+    expect(form).toContain('data-confirm-style="danger"');
     expect(form).toContain(`name="csrf" value="${CSRF}"`);
   });
 
@@ -562,6 +608,7 @@ describe("the configured default of a vault item (round 13, M1)", () => {
     const page = await t.text("/rules");
     expect(page).toContain(`If you remove this rule: ${text}</span>`);
     expect(/data-confirm="(Delete this rule[^"]*)"/.exec(page)![1]).toContain(text);
+    expect(between(page, `action="/rules/${id}/delete"`, "</form>")).toContain('data-confirm-style="danger"');
     expect(await t.text(`/rules/${id}/edit`)).toContain(`If you change the agent: ${text}</p>`);
   });
 
@@ -571,5 +618,189 @@ describe("the configured default of a vault item (round 13, M1)", () => {
     expect(await t.text("/rules")).not.toContain("If you remove this rule");
     await save(t, "codex", "deny", "vault://person/phone");
     expect(await t.text("/rules")).toContain("the default for medium sensitivity details take effect for Codex without your approval: Allow.");
+  });
+});
+
+describe("core web UI", () => {
+  it("uses the same desktop offset and height for the brand and page titles", async () => {
+    const css = readFileSync(join(import.meta.dirname, "../web/assets/app.css"), "utf8");
+    expect(css).toMatch(/#rail \{[^}]*padding: var\(--top\)/);
+    expect(css).toMatch(/\.signed-in main \{[^}]*padding: var\(--top\)/);
+    expect(css).toContain("#brand-row,.heading { min-height: var(--heading-height)");
+    const t = open();
+    for (const path of PAGES) {
+      const page = await t.text(path);
+      expect(page).toContain('<div class="heading between"><h1>');
+      expect(between(page, '<aside id="rail">', "</aside>")).not.toMatch(/logout|sign-out|Sign out/);
+    }
+  });
+
+  it("keeps decisions on the Dashboard and polls and pending requests in Activity", async () => {
+    const t = open();
+    const item = { resource: "email:*", rule: "default", decision: "ask" as const };
+    const approved = entry({ tool: "owner_decision", items: [{ ...item, outcome: "approved", approval: "allow_once" }] });
+    t.app.audit.append({ ...approved, ts: "2020-01-01T12:00:00Z" });
+    t.app.audit.append(approved);
+    t.app.audit.append(entry({ tool: "owner_decision", items: [{ ...item, outcome: "denied", approval: "deny" }] }));
+    t.app.audit.append(entry({ tool: "owner_decision", withdrawal: { items: 1 }, items: [{ ...item, outcome: "denied" }] }));
+    t.app.audit.append(entry({ tool: "trust", trust: { upstream: "gmail", trusted: false, by: "web" } }));
+    t.app.audit.append(entry({ tool: "get_messages", source: "email", items: [{ ...item, outcome: "pending" }] }));
+    for (const phase of ["intent", "receipt"] as const) t.app.audit.append({ ...approved, write: { command_id: "cmd_demo", phase } });
+    for (let i = 0; i < 6; i++) t.app.audit.append({ ...approved, tool: "check_request" });
+    const page = await t.text("/");
+    expect(page).toContain("Approved today (UTC)</dt><dd>1");
+    expect(page).toContain("Denied</dt><dd>1");
+    expect(page).toContain("Total approved</dt><dd>2");
+    const recent = between(page, 'class="recent-list"', "</ul>");
+    expect(recent.match(/href="\/audit\/\d+"/g)).toHaveLength(5);
+    expect(recent).toContain("Trust revoked");
+    expect(recent).toContain("You withdrew");
+    expect(recent).not.toMatch(/checked on an earlier request|wants to read/);
+    const audit = await t.text("/audit?view=flat");
+    expect(audit).toContain("checked on an earlier request");
+    expect(audit).toContain("wants to read");
+  });
+
+  it("shows a client answer from check_request in Recent activity and Stats", async () => {
+    const t = open();
+    const { seq } = t.app.audit.append(entry({ tool: "check_request", approval_path: "elicitation",
+      items: [{ resource: "email:*", rule: "default", decision: "ask", outcome: "returned", approval: "allow_once" }] }));
+    const page = await t.text("/");
+    expect(between(page, 'class="recent-list"', "</ul>")).toContain(`href="/audit/${seq}"`);
+    expect(page).toContain("Approved today (UTC)</dt><dd>1");
+    expect(page).toContain("Total approved</dt><dd>1");
+  });
+
+  it("excludes owner checks and polls without a new answer from Recent activity and Stats", async () => {
+    const t = open();
+    const item = { resource: "email:*", rule: "default", decision: "ask" as const };
+    t.app.audit.append(entry({ tool: "check_request", approval_path: "owner",
+      items: [{ ...item, outcome: "approved", approval: "allow_once" }] }));
+    t.app.audit.append(entry({ tool: "check_request", approval_path: "elicitation", items: [{ ...item, outcome: "denied" }] }));
+    t.app.audit.append(entry({ tool: "check_request", items: [{ ...item, outcome: "approved" }] }));
+    const page = await t.text("/");
+    expect(page).toContain("No major events yet.");
+    expect(page).toContain("Approved today (UTC)</dt><dd>0");
+    expect(page).toContain("Total approved</dt><dd>0");
+    expect(page).toContain("Denied</dt><dd>0");
+  });
+
+  it("counts a rule denial while another vault item waits for the owner", async () => {
+    const t = open();
+    const request_id = "req_mixed";
+    const item = { resource: "vault://pref/flowers", rule: "default", decision: "ask" as const };
+    const { seq } = t.app.audit.append(entry({ request_id, status: "pending", approval_path: "owner", items: [
+      { resource: "vault://person/phone", rule: "rule: deny", decision: "deny", outcome: "denied" },
+      { ...item, outcome: "pending" },
+    ] }));
+    const page = await t.text("/");
+    expect(page).toContain("Denied</dt><dd>1</dd>");
+    expect(page).toContain("Total approved</dt><dd>0</dd>");
+    expect(page).not.toContain(`href="/audit/${seq}"`);
+    t.app.audit.append(entry({ request_id, tool: "owner_decision", approval_path: "owner",
+      items: [{ ...item, outcome: "approved", approval: "allow_once" }] }));
+    const answered = await t.text("/");
+    expect(answered).toContain("Denied</dt><dd>1</dd>");
+    expect(answered).toContain("Total approved</dt><dd>1</dd>");
+  });
+
+  it("excludes only the withdrawn resource of the same request on the original UTC day", async () => {
+    const t = open();
+    const approved = { resource: "vault://pref/flowers", rule: "default", decision: "ask", outcome: "approved", approval: "allow_once" } as const;
+    const answer = entry({ tool: "owner_decision", approval_path: "owner", request_id: "req_first", items: [approved] });
+    t.app.audit.append({ ...answer, ts: "2020-01-01T12:00:00Z", items: [approved, { ...approved, resource: "vault://person/phone" }] });
+    t.app.audit.append({ ...answer, request_id: "req_second" });
+    const withdraw = (request_id: string) => t.app.audit.append({ ...answer, request_id, status: "approval_withdrawn",
+      withdrawal: { items: 1 }, items: [{ ...approved, rule: "approval withdrawn", decision: "deny", approval: "deny", outcome: "denied" }] });
+    withdraw("req_first");
+    const page = await t.text("/");
+    expect(page).toContain("Approved today (UTC)</dt><dd>1</dd>");
+    expect(page).toContain("Total approved</dt><dd>2</dd>");
+    withdraw("req_second");
+    const after = await t.text("/");
+    expect(after).toContain("Approved today (UTC)</dt><dd>0</dd>");
+    expect(after).toContain("Total approved</dt><dd>1</dd>");
+    expect(after).toContain("Denied</dt><dd>0</dd>");
+  });
+
+  it("counts each approval and denial in a partial answer", async () => {
+    const t = open();
+    const item = { rule: "default", decision: "ask" as const };
+    t.app.audit.append(entry({ tool: "owner_decision", approval_path: "owner", items: [
+      { ...item, resource: "email:*", outcome: "approved", approval: "allow_once" },
+      { ...item, resource: "gcal:*", outcome: "approved", approval: "allow_once" },
+      { ...item, resource: "gdrive:*", outcome: "denied", approval: "deny" },
+    ] }));
+    const page = await t.text("/");
+    expect(page).toContain("Approved today (UTC)</dt><dd>2");
+    expect(page).toContain("Total approved</dt><dd>2");
+    expect(page).toContain("Denied</dt><dd>1");
+  });
+
+  it("counts items in full and partial answers in Stats", async () => {
+    const t = open();
+    const resources = ["email:*", "gcal:*", "gdrive:*"];
+    const answer = (approved: number) => t.app.audit.append(entry({
+      tool: "owner_decision", approval_path: "owner",
+      items: resources.map((resource, index) => ({
+        resource, rule: "default", decision: "ask",
+        outcome: index < approved ? "approved" : "denied", approval: index < approved ? "allow_once" : "deny",
+      })),
+    }));
+    answer(3);
+    answer(2);
+    const page = await t.text("/");
+    expect(page).toContain("Approved today (UTC)</dt><dd>5</dd>");
+    expect(page).toContain("Total approved</dt><dd>5</dd>");
+    expect(page).toContain("Denied</dt><dd>1</dd>");
+    answer(0);
+    expect(await t.text("/")).toContain("Denied</dt><dd>4</dd>");
+  });
+
+  it("lists connected defaults first and gives each other service one Connect link", async () => {
+    const t = open();
+    t.app.agents.add("codex");
+    t.app.agents.add("cursor");
+    vi.spyOn(t.app, "notionStatus").mockReturnValue({ state: "ok", workspace: "Demo", tools: 1, hidden: [], changed: [], reviewedAt: null });
+    t.app.rules.setOwnerRule("codex", "gdrive:folder:fldFinance", "allow");
+    const page = await t.text("/rules");
+    const table = between(page, '<table class="matrix">', "</table>");
+    expect(table.indexOf("Notion")).toBeLessThan(table.indexOf("Gmail"));
+    expect(table.match(/class="default-cell"/g)).toHaveLength(2);
+    expect(table.match(/<td colspan="2"><a [^>]+>Connect<\/a>/g)).toHaveLength(5);
+    expect(table).not.toContain("Gmail for Codex");
+    expect(page).toContain('<table class="matrix drive-table">');
+    for (const id of ["defaults", "custom", "drive", "drive-full"]) {
+      expect(page).toContain(`aria-expanded="false" aria-controls="${id}-info">i</button>`);
+      expect(page).toContain(`class="info-panel" tabindex="0" id="${id}-info" hidden>`);
+    }
+    const connections = await t.text("/connections");
+    const row = between(connections, '<tr class="svc" id="notion">', "</tr>");
+    expect(row).toMatch(/class="svc-actions"><a class="rules-link"/);
+    expect(connections).toContain('class="info-panel" tabindex="0" id="trust-info" hidden>');
+    const menu = between(connections, '<ul class="add-list">', "</ul>");
+    expect(menu).toContain('data-open="connect-gmail" aria-haspopup="dialog" href="#connect-gmail"');
+  });
+
+  it("shows inactive names only when the host still knows them", () => {
+    const inactive = [{ id: "old", label: "Old <agent>" }];
+    const page = agentsPage([], [], CSRF, 0, undefined, undefined, MCP, inactive).html;
+    expect(page).toContain("Expired and revoked");
+    expect(page).toContain("Old &#60;agent&#62;");
+    expect(page).not.toMatch(/wdn_|\/agents\/remove|<agent>/);
+    expect(agentsPage(null, [], CSRF, 0, undefined, undefined, MCP, inactive).html).not.toContain("Expired and revoked");
+  });
+
+  it("names all Activity filters, marks the active view and omits the verification footer", async () => {
+    const t = open();
+    for (const [path, label] of [["/audit", "Grouped"], ["/audit?view=flat", "Every entry"]] as const) {
+      const page = await t.text(path);
+      const filters = between(page, 'class="filters">', "</form>");
+      expect(filters.match(/<select [^>]*aria-label=/g)).toHaveLength(6);
+      expect(filters).not.toMatch(/<label>(Agent|Integration|Decision or status|Sort by)/);
+      expect(filters).toContain('<summary class="button">More filters');
+      expect(between(page, '<nav class="view-switch"', "</nav>")).toContain(`aria-current="page">${label}</a>`);
+      expect(page).not.toMatch(/Everything your agents did|Last verified at/);
+    }
   });
 });

@@ -1,13 +1,13 @@
 import type { AgentIdentity } from "../agent-clients.js";
 import type { OwnerSummary } from "../application/connector.js";
 import type { AuditEntry } from "../audit.js";
-import { activityTag, entryAgents, eventTime, headline, type WaitLookup } from "./activity.js";
+import { accessChange, activityTag, approvedItem, entryAgents, eventTime, headline, itemDenial, majorEvent, type WaitLookup } from "./activity.js";
 import type { AssetUrls } from "./asset-urls.js";
 import { glyph, html, type Raw } from "./html-core.js";
 import { hostedConnect } from "./hosted.js";
 import { heroCard } from "./pages/approvals.js";
 import { CONNECTOR_ICON, icon, type AttentionItem, type State } from "./pages/connections-core.js";
-import { flow, pill, plural, status } from "./pages/shared.js";
+import { flow, pill, plural } from "./pages/shared.js";
 import { CONNECTOR_NAME, serviceOfEntry, type ConnectorId } from "./services.js";
 import { agentNames, when } from "./words.js";
 
@@ -73,15 +73,49 @@ ${step(3, called, "See your first protected call", html`<p>Ask your agent to che
 /* ---------- Needs attention ---------- */
 
 function attentionPanel(v: OverviewView, assets: AssetUrls): Raw {
-  const manage = html`<a class="panel-foot" href="/connections">Manage integrations ${glyph("arrow")}</a>`;
   const body = v.attention.length ? html`<ul class="attention">${v.attention.map((a) => html`<li>${icon(CONNECTOR_ICON[a.id], assets)}
 <div class="attention-text"><strong>${a.name}</strong><p>${a.account ? html`<span class="attention-account">${a.account}</span> ` : ""}${a.text}</p></div>
-<a class="button gold small" href="${(v.hosted && a.reauth && hostedConnect(a.id)) || `/connections#${a.anchor}`}">${a.reauth ? "Reauthenticate" : "Review"}</a></li>`)}</ul>${manage}`
-    : hasConnectedIntegration(v) ? html`<div class="calm">${glyph("verified")}<p>All connected integrations are healthy</p></div>${manage}`
+<a class="button gold small" href="${(v.hosted && a.reauth && hostedConnect(a.id)) || `/connections#${a.anchor}`}">${a.reauth ? "Reauthenticate" : "Review"}</a></li>`)}</ul>`
+    : hasConnectedIntegration(v) ? html`<div class="calm">${glyph("verified")}<p>All connected integrations are healthy</p></div>`
       : html`<div class="calm">${glyph("integrations")}<p>Connect your first integration. Then your agents can ask for its data.</p><a class="button gold" href="/connections">Connect integration</a></div>`;
   return html`<section class="panel needs-attention" aria-labelledby="attention-title">
 <h2 id="attention-title">${glyph(v.attention.length ? "alert" : "clock")}Needs attention</h2>
 ${body}</section>`;
+}
+
+function statsPanel(audit: OverviewView["audit"], now: number, windowSize: number): Raw {
+  const day = 86_400_000;
+  const today = Math.floor(now / day);
+  let approved = 0, approvedToday = 0, denied = 0;
+  // Read withdrawals before their approvals. An owner can withdraw just one resource.
+  const withdrawn = new Map<string, Set<string>>();
+  for (const { entry } of audit.toReversed()) {
+    if (entry.tool === "rule_change" || entry.write?.phase === "intent" || entry.write?.phase === "receipt") continue;
+    if (entry.tool === "check_request" && !(entry.approval_path === "elicitation" && entry.items.some((i) => i.approval !== undefined))) continue;
+    if (entry.withdrawal) {
+      if (entry.request_id) {
+        const resources = withdrawn.get(entry.request_id) ?? new Set<string>();
+        for (const item of entry.items) resources.add(item.resource);
+        withdrawn.set(entry.request_id, resources);
+      }
+      continue;
+    }
+    const revoked = entry.request_id ? withdrawn.get(entry.request_id) : undefined;
+    let approvals = 0;
+    for (const item of entry.items) {
+      if (item.outcome === "pending") continue;
+      if (itemDenial(item) !== null) denied++;
+      else if (approvedItem(item) && !revoked?.has(item.resource)) approvals++;
+    }
+    approved += approvals;
+    if (approvals && Math.floor(Date.parse(entry.ts) / day) === today) approvedToday += approvals;
+  }
+  return html`<section class="panel stats" aria-labelledby="stats-title">
+<div><h2 id="stats-title">Stats</h2>${windowSize ? html`<p>Last ${windowSize} audit entries</p>` : ""}</div>
+<dl><div><dt>Approved today (UTC)</dt><dd>${approvedToday}</dd></div>
+<div><dt>Denied</dt><dd>${denied}</dd></div>
+<div><dt>Total approved</dt><dd>${approved}</dd></div></dl>
+</section>`;
 }
 
 /* ---------- The page ---------- */
@@ -90,7 +124,8 @@ ${body}</section>`;
 export function overviewPage(v: OverviewView, now: number, assets: AssetUrls): Raw {
   const waiting = v.approvals.length;
   const setupDone = v.agents > 0 && hasConnectedIntegration(v);
-  const recent = v.audit.slice(-RECENT).reverse();
+  const major = v.audit.filter(({ entry }) => majorEvent(entry));
+  const recent = major.slice(-RECENT).reverse();
   const nameOf = agentNames([...v.known ?? [], ...v.approvals.map((r) => r.agent), ...recent.flatMap(({ entry }) => entryAgents(entry))]);
   // The same order as the Approvals page: the newest request is the large card.
   const first = [...v.approvals].sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at))[0];
@@ -100,18 +135,17 @@ export function overviewPage(v: OverviewView, now: number, assets: AssetUrls): R
 ${warning ? html`<p class="flash ${v.chain?.ok ? "warn" : "error"}" role="alert">${warning} <a href="/settings#audit-log">Check integrity</a></p>` : ""}
 ${gettingStarted(v, assets)}
 ${first ? heroCard(first, v.csrf, now, { total: waiting, nameOf, returnTo: "/" })
-    : setupDone ? html`<p class="needs-none">${status("allow", "Nothing waits for you.")}</p>` : ""}
+    : setupDone ? html`<section class="panel"><div class="empty">${glyph("verified")}<p>Nothing waits for you.</p></div></section>` : ""}
 ${v.clientPending ? html`<p class="panel-note">${plural(v.clientPending, "request awaits", "requests await")} approval in the client. <a href="/audit">View Activity</a></p>` : ""}
+${statsPanel(v.audit, now, (v.audit[0]?.seq ?? 0) > 1 ? v.audit.length : 0)}
 <div class="snapshot">
 <section class="panel recent" aria-labelledby="recent-title">
 <div class="between"><h2 id="recent-title">${glyph("activity")}Recent activity</h2><a href="/audit">View all activity ${glyph("arrow")}</a></div>
-${v.audit.length ? html`<ul class="recent-list">${recent.map(({ seq, entry }) => {
+${recent.length ? html`<ul class="recent-list">${recent.map(({ seq, entry }) => {
     const tag = activityTag(entry, v.wait);
-    // A client request waits in the client, not here.
-    const label = tag?.text === "Waiting for you" && !v.approvals.some((r) => r.id === entry.request_id) ? "Pending" : tag?.text;
-    return html`<li>${flow(entry.agent, serviceOfEntry(entry), nameOf)}<span class="recent-tag">${tag ? pill(tag.tone, label!) : ""}</span>
-<a class="recent-text" href="/audit/${seq}">${headline(entry, undefined, nameOf)}</a>${when(eventTime(entry), now)}</li>`;
-  })}</ul>` : html`<p class="empty">No activity yet.</p>`}
+    return html`<li>${flow(entry.agent, serviceOfEntry(entry), nameOf)}<span class="recent-tag">${tag ? pill(tag.tone, tag.text) : ""}</span>
+<a class="recent-text" href="/audit/${seq}">${accessChange(entry) ?? headline(entry, undefined, nameOf)}</a>${when(eventTime(entry), now)}</li>`;
+  })}</ul>` : html`<p class="empty">${v.audit.length ? "No major events yet." : "No activity yet."}</p>`}
 </section>
 ${attentionPanel(v, assets)}
 </div>`;

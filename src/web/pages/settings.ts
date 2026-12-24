@@ -38,7 +38,7 @@ export function settingsPage({ chain, head, modes, trust, user, signOut, hosted 
   return html`<div class="heading between"><h1>Settings</h1></div>
 <section class="card" id="account">
 <div class="between"><h2>Account &amp; Profile</h2>
-<div class="actions">${hosted ? html`<a class="button" href="${HOSTED_PASSKEYS}">Passkeys</a><a class="button" href="/agents">Agents</a>` : ""}${signOut ? html`<form method="post" action="${signOut}" class="inline">${csrfField(csrf)}<button>Sign out</button></form>` : ""}</div></div>
+<div class="actions">${hosted ? html`<a class="button" href="${HOSTED_PASSKEYS}">Passkeys</a><a class="button" href="/agents">Agents</a>` : ""}${signOut ? html`<form method="post" action="${signOut}" class="inline">${csrfField(csrf)}<button type="submit">${glyph("logout")}Sign out</button></form>` : ""}</div></div>
 <dl class="profile"><div><dt>Owner</dt><dd>${user === "owner" ? "You" : user}</dd></div><div><dt>Mode</dt><dd>${hosted ? "Hosted Warden" : "Self-hosted"}</dd></div>
 <div><dt>Sign-in</dt><dd>${hosted ? "Warden account" : signOut ? "Access token" : "External sign-in"}</dd></div></dl>
 </section>

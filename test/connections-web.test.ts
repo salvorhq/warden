@@ -56,12 +56,15 @@ describe("Connections page connectors", () => {
   it("shows a fresh install as not connected, with Connect, and never as needing attention", () => {
     const page = connectionsPage(EMPTY, NOW).html;
     for (const id of CONNECTOR_IDS) expect(stateOf(page, id), id).toBe("Not connected");
-    expect(rowOf(page, "whatsapp")).toContain('aria-label="Connect WhatsApp">Connect</summary>');
-    expect(rowOf(page, "whatsapp")).toContain("warden setup");
-    expect(rowOf(page, "notion")).toContain("warden notion connect");
-    expect(rowOf(page, "granola")).toContain("warden granola connect");
+    expect(rowOf(page, "whatsapp")).toContain('aria-label="Connect WhatsApp">Connect</a>');
+    for (const id of CONNECTOR_IDS) {
+      expect(rowOf(page, id)).toContain(`data-open="connect-${id}"`);
+      expect(rowOf(page, id)).toContain(`href="#connect-${id}"`);
+      expect(page).toContain(`<dialog id="connect-${id}"`);
+    }
+    for (const command of ["warden setup", "warden notion connect", "warden granola connect"]) expect(page).toContain(command);
     // Gmail, Calendar and Drive share one sign-in, so each row shows the same command.
-    for (const name of ["Gmail", "Google Calendar", "Google Drive"]) expect(page).toContain(`aria-label="Connect ${name}">Connect</summary>`);
+    for (const name of ["Gmail", "Google Calendar", "Google Drive"]) expect(page).toContain(`aria-label="Connect ${name}">Connect</a>`);
     expect(page).toContain("warden google connect &#60;address&#62; --id &#60;name&#62;");
     expect(page).not.toContain("Needs attention");
     expect(page).not.toContain("need attention");
@@ -75,7 +78,7 @@ describe("Connections page connectors", () => {
     const page = connectionsPage(view, NOW).html;
     expect(stateOf(page, "whatsapp")).toBe("Needs attention");
     expect(rowOf(page, "whatsapp")).toContain("Warden’s WhatsApp reader is not running.");
-    expect(rowOf(page, "whatsapp")).not.toContain(">Connect</summary>");
+    expect(rowOf(page, "whatsapp")).not.toContain(">Connect</a>");
     expect(needAttention(view, NOW)).toBe(1);
   });
 
@@ -88,6 +91,7 @@ describe("Connections page connectors", () => {
       expect(countOf(page, id), id).toBe("2 accounts");
     }
     expect(countOf(page, "gmail")).toBe("3 accounts");
+    expect(rowOf(page, "gmail")).toContain('<div class="svc-title"><h3>Gmail</h3><span class="count">3 accounts</span></div>');
     expect(page).toContain('<li>Calendar <span class="note">read only</span></li><li>Drive <span class="note">read only</span></li>');
     expect(page).not.toMatch(/Partly on|Needs attention|need attention/);
     expect(activeCount(page)).toBe(3);
@@ -175,14 +179,14 @@ describe("Connections page connectors", () => {
     for (const id of CONNECTOR_IDS) expect(rowOf(page, id), id).toContain(`<a class="rules-link" href="/rules?connector=${id}"`);
   });
 
-  it("shows raw IDs and commands with IDs only inside a toggle", () => {
+  it("keeps raw IDs and commands inside details or a dialog", () => {
     const app = googleApp([{ id: "studio", scope: GMAIL_READONLY }]);
     app.agents.add("busy-bee");
     const page = connectionsPage(viewOf(app, { agents: app.agents.list() }), NOW).html;
     expect(page).toContain("warden google reconsent studio");
     // The agents have their own page.
     expect(page).not.toContain("busy-bee");
-    const outside = page.replace(/<details[\s\S]*?<\/details>/g, "");
+    const outside = page.replace(/<details[\s\S]*?<\/details>|<dialog[\s\S]*?<\/dialog>/g, "");
     for (const raw of ["studio<", "reconsent studio", "busy-bee"]) expect(outside, raw).not.toContain(raw);
   });
 });
@@ -283,7 +287,7 @@ describe("GET /connections", () => {
     expect(page.body).toContain("<title>Integrations · Warden</title>");
     expect(page.body).toMatch(/<a href="\/connections" aria-current="page"><svg[^>]*>.*?<\/svg>Integrations<\/a>/);
     expect(stateOf(page.body, "granola")).toBe("Active");
-    expect(rowOf(page.body, "notion")).toContain(">Connect</summary>");
+    expect(rowOf(page.body, "notion")).toContain(">Connect</a>");
     expect(page.body).not.toContain("fictional-access");
     app.close();
   });
@@ -292,7 +296,7 @@ describe("GET /connections", () => {
     const fresh = await login();
     const page = (await send("GET", "/connections", { cookie: fresh.cookie })).body;
     expect(stateOf(page, "whatsapp")).toBe("Not connected");
-    expect(rowOf(page, "whatsapp")).toContain(">Connect</summary>");
+    expect(rowOf(page, "whatsapp")).toContain(">Connect</a>");
     fresh.app.close();
     await web!.close(); web = undefined;
 

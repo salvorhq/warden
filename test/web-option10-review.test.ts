@@ -251,8 +251,9 @@ describe("the hosted pages (m8, sign-out, Google disconnect)", () => {
     expect(form).toContain(`name="csrf" value="${CSRF}"`);
     expect(form).toContain("share one sign-in");
     const settings = await on.text("/settings");
-    // The menu and the account card.
-    expect(settings.split(`action="${actions.signOutAction}"`)).toHaveLength(3);
+    // Only the account card.
+    expect(settings.split(`action="${actions.signOutAction}"`)).toHaveLength(2);
+    expect(settings).toContain(`method="post" action="${actions.signOutAction}" class="inline"><input type="hidden" name="csrf" value="${CSRF}"`);
     expect(settings).not.toContain('action="/logout"');
     for (const t of [open(app, { hosted: { enabled: true } }), open(app, { hosted: { enabled: false, ...actions } })]) {
       for (const path of ["/connections", "/settings"]) expect(await t.text(path)).not.toMatch(/sign-out"|google\/disconnect|action="\/logout"/);

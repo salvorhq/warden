@@ -379,7 +379,12 @@ describe("the Agents page", () => {
     const r = await t.post("/agents/remove", { agent: "codex" });
     expect([r.status, r.headers.get("location")]).toEqual([303, "/agents?ok=agent-removed"]);
     expect(t.app.agents.verify(token)).toBeUndefined();
-    expect(await (await t.get("/agents?ok=agent-removed")).text()).toContain('class="flash ok"');
+    const page = await (await t.get("/agents?ok=agent-removed")).text();
+    expect(page).toContain("<h1>Agents</h1>");
+    expect(page).toContain('role="status" data-toast>The agent is removed.');
+    expect(page).toContain('<dialog id="confirmation"');
+    const unknown = await (await t.get("/agents?ok=%3Cimg%3E")).text();
+    expect(unknown).not.toMatch(/data-toast|<img>/);
   });
 
   it("a bad value gets 400 and an unknown agent gets 404, for a mode change and a removal", async () => {

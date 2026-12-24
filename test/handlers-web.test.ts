@@ -483,15 +483,15 @@ describe("review fixes of the web fetch handler", () => {
     expect((await t.node("GET", "/rules/", { cookie })).status).toBe(404);
   });
 
-  it("m5: the hosted pages show no sign-out control; the local sign-in pages keep it", async () => {
+  it("m5: the local Settings page has the sign-out control", async () => {
     const t = hostedWith(() => ({ tenant: "tenant-b" }));
     const body = await (await t.call("GET", "/rules")).text();
     expect(body).toContain('class="side-nav"');
     expect(body).not.toContain('action="/logout"');
     const local = await both();
     const { cookie } = await signedIn(local);
-    expect((await local.node("GET", "/rules", { cookie })).body).toContain('action="/logout"');
-    expect((await local.fetched("GET", "/rules", { cookie })).body).toContain('action="/logout"');
+    expect((await local.node("GET", "/settings", { cookie })).body).toContain('action="/logout"');
+    expect((await local.fetched("GET", "/settings", { cookie })).body).toContain('action="/logout"');
   });
 
   it("m8: every answer that is not a hashed static file carries Cache-Control: no-store", async () => {
@@ -595,7 +595,7 @@ describe("old renderer calls keep working (review m6)", () => {
     const css = new DiskAssetManifest().url("app.css");
     const page = layout({ title: "T", nav: "rules", csrf: "x".repeat(43), body: raw("<p>b</p>") });
     expect(page).toContain(`href="${css}"`);
-    expect(page).toContain('action="/logout"');
+    expect(page).not.toContain('action="/logout"');
     const view = { whatsapp: { ok: false, cause: "not_configured", detail: "x" }, accounts: [], calendar: [], drive: [], notion: { state: "not_connected" }, agents: [] } as never;
     const icon = new DiskAssetManifest().url("v3-gmail.svg");
     expect(connectionsPage(view, NOW).html).toContain(`src="${icon}"`);

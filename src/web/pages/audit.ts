@@ -1,9 +1,9 @@
 import type { AgentIdentity } from "../../agent-clients.js";
 import type { AuditEntry } from "../../audit.js";
-import { activityDecisions, activityGroups, activityGroupTag, activityTag, APPROVAL_PATH, askedOwner, auditKind, burstSummary, entryAgents, eventTime, groupActivity, groupKey, headline, itemDecisionText, outcomeText, statusText, partlyAllowed, partlyApproved, toolName, weakChat, type EntryKind, type WaitLookup } from "../activity.js";
+import { activityDecisions, activityGroups, activityGroupTag, activityTag, APPROVAL_PATH, askedOwner, auditKind, burstSummary, entryAgents, eventTime, groupActivity, groupKey, headline, itemDecisionText, outcomeText, statusText, partlyAllowed, partlyApproved, weakChat, type EntryKind, type WaitLookup } from "../activity.js";
 import { glyph, html, raw, type Raw } from "../html-core.js";
 import { ACTIVITY_SERVICES, SERVICE_NAME, serviceOfEntry, type ServiceId } from "../services.js";
-import { agentNames, fullTime, relativeTime, ruleSentence, targetPhrase, when, type AgentNamer, type ChatNames } from "../words.js";
+import { agentNames, fullTime, ruleSentence, targetPhrase, when, type AgentNamer, type ChatNames } from "../words.js";
 import { facts, flow, pill, selected } from "./shared.js";
 
 /* ---------- Activity ---------- */
@@ -47,14 +47,12 @@ function groupRow(rows: Array<{ seq: number; entry: AuditEntry }>, now: number, 
   const newest = rows[0]!.entry;
   const oldest = rows[rows.length - 1]!.entry;
   const tag = activityGroupTag(all.map((r) => r.entry), wait);
-  const tools = [...new Set(rows.map((r) => toolName(r.entry.tool)).reverse())].join(", ");
-  const started = relativeTime(eventTime(oldest), now) !== relativeTime(eventTime(newest), now) ? html`<span>started ${when(eventTime(oldest), now)}</span>` : "";
   return html`<li class="entry thread"><details><summary>
 <span class="dot ${tag?.tone ?? ""}" aria-hidden="true"></span>
 ${flow(newest.agent, serviceOfEntry(oldest), nameOf)}
 <span class="what">${headline(oldest, names, nameOf)}</span>
 <span class="meta">${tag ? pill(tag.tone, tag.text) : ""}${when(eventTime(newest), now)}</span>${glyph("right")}
-<span class="meta sub"><span class="count">${rows.length} entries</span><span>${nameOf(newest.agent)}</span><span>${tools}</span>${started}</span>
+<span class="meta sub"><span class="count">${rows.length} entries</span></span>
 </summary>
 <ol class="feed">${rows.map((r) => entryRow(r, now, nameOf, names, wait))}</ol>
 </details></li>`;
@@ -76,22 +74,17 @@ export function spanText(rows: Array<{ entry: AuditEntry }>): string {
 
 /**
  * a burst of repeat entries behind one summary row. The line names only the agent, the action and the source
- * type. The row shows the count and the span from the oldest to the newest entry. The details element is as.
+ * type. The row shows only the count below the summary.
  */
 function burstRow(rows: Array<{ seq: number; entry: AuditEntry }>, now: number, nameOf: AgentNamer, names?: ChatNames, wait?: WaitLookup): Raw {
   const newest = rows[0]!.entry;
-  const oldest = rows[rows.length - 1]!.entry;
   const tag = activityGroupTag(rows.map((r) => r.entry), wait);
-  // One label when both ends read the same, such as "4 days ago".
-  const range = relativeTime(eventTime(oldest), now) === relativeTime(eventTime(newest), now)
-    ? when(eventTime(newest), now)
-    : html`${when(eventTime(oldest), now)} to ${when(eventTime(newest), now)}`;
   return html`<li class="entry thread burst"><details><summary>
 <span class="dot ${tag?.tone ?? ""}" aria-hidden="true"></span>
 ${flow(newest.agent, serviceOfEntry(newest), nameOf)}
 <span class="what">${burstSummary(rows.map((r) => r.entry), nameOf)}</span>
 <span class="meta">${tag ? pill(tag.tone, tag.text) : ""}${when(eventTime(newest), now)}</span>${glyph("right")}
-<span class="meta sub"><span class="count">${rows.length} entries</span><span class="span">${range}</span><span>${spanText(rows)}</span></span>
+<span class="meta sub"><span class="count">${rows.length} entries</span></span>
 </summary>
 <ol class="feed">${rows.map((r) => entryRow(r, now, nameOf, names, wait))}</ol>
 </details></li>`;
@@ -118,15 +111,7 @@ function viewLink(filter: AuditFilter, view: AuditView, label: string): Raw {
 export function auditPage(rows: Array<{ seq: number; entry: AuditEntry }>, filter: AuditFilter,
   agents: string[], chain: { ok: boolean; brokenAt?: number; complete?: boolean; lastCheck?: { at: number; ok: boolean } }, now: number, names?: ChatNames, wait?: WaitLookup, older?: string, scan = rows, known: readonly (string | AgentIdentity)[] = []): Raw {
   const nameOf = agentNames([...known, ...agents, ...scan.flatMap(({ entry }) => entryAgents(entry))]);
-  // A long log is checked in parts. Until the first full check ends, the page says so and claims no more.
-  const chainText = !chain.ok ? (chain.brokenAt === undefined ? "Warning: the log was changed." : `Warning: the log was changed near entry ${chain.brokenAt}.`)
-    : chain.complete === false ? "Everything your agents did is listed here. The newest entries passed the check. The check of the full log runs now."
-      : "Everything your agents did is listed here. Nobody has changed the log.";
-  // When the log was last verified, and the result of that check.
-  const at = chain.lastCheck ? new Date(chain.lastCheck.at) : null;
-  const checked = chain.lastCheck
-    ? html`Last verified at ${at && !Number.isNaN(at.getTime()) ? fullTime(at.toISOString()) : "unknown"}. Result: ${chain.lastCheck.ok ? "no change found" : "the log was changed"}.`
-    : "Last verified at: no full check has ended yet.";
+  const warning = chain.brokenAt === undefined ? "Warning: the log was changed." : `Warning: the log was changed near entry ${chain.brokenAt}.`;
   const flat = filter.view === "flat";
   const oldest = filter.sort === "oldest";
   const choice = filter.decision && isAuditDecision(filter.decision) ? filter.decision : "";
@@ -140,25 +125,23 @@ export function auditPage(rows: Array<{ seq: number; entry: AuditEntry }>, filte
   // `scan` holds the entries before the filters, so the label of a group tells the result of its whole request.
   const whole = new Map(flat ? [] : groupActivity([...scan].sort((a, b) => b.seq - a.seq)).map((group) => [groupKey(group[0]!.entry), group]));
   const narrowed = Boolean(choice || filter.integration);
-  return html`<div class="heading between"><h1>Activity</h1></div>
-${chain.ok ? "" : html`<p class="flash error" role="alert">${chainText}</p>`}
+  return html`<div class="heading between"><h1>Activity</h1>
+<nav class="view-switch" aria-label="Activity view">${viewLink(filter, "grouped", "Grouped")}${viewLink(filter, "flat", "Every entry")}</nav></div>
+${chain.ok ? "" : html`<p class="flash error" role="alert">${warning}</p>`}
 <form method="get" action="/audit" class="filters">
-<label>Agent <select name="agent" data-autosubmit><option value="">All agents</option>${agents.map((a) => html`<option value="${a}"${selected(filter.agent === a)}>${nameOf(a)}</option>`)}</select></label>
-<label>Integration <select name="integration" data-autosubmit><option value="">All integrations</option>${ACTIVITY_SERVICES.map((id) => html`<option value="${id}"${selected(filter.integration === id)}>${SERVICE_NAME[id]}</option>`)}</select></label>
-<label>Decision or status <select name="decision" data-autosubmit><option value="">All decisions</option>${Object.entries(AUDIT_DECISIONS).map(([d, label]) => html`<option value="${d}"${selected(choice === d)}>${label}</option>`)}</select></label>
-<label>Sort by <select name="sort" data-autosubmit><option value="newest"${selected(!oldest)}>Newest first</option><option value="oldest"${selected(oldest)}>Oldest first</option></select></label>
-<details class="more-filters"${filter.kind !== "all" || filter.limit !== 100 ? raw(" open") : ""}><summary>More filters</summary><div>
-<label>Kind <select name="kind">${Object.entries(AUDIT_KINDS).map(([k, label]) => html`<option value="${k}"${selected(filter.kind === k)}>${label}</option>`)}</select></label>
-<label>Entries <select name="limit">${[50, 100, 200, 500].map((n) => html`<option${selected(filter.limit === n)}>${n}</option>`)}</select></label>
+<select name="agent" aria-label="Agent" data-autosubmit><option value="">All agents</option>${agents.map((a) => html`<option value="${a}"${selected(filter.agent === a)}>${nameOf(a)}</option>`)}</select>
+<select name="integration" aria-label="Integration" data-autosubmit><option value="">All integrations</option>${ACTIVITY_SERVICES.map((id) => html`<option value="${id}"${selected(filter.integration === id)}>${SERVICE_NAME[id]}</option>`)}</select>
+<select name="decision" aria-label="Decision or status" data-autosubmit><option value="">All decisions</option>${Object.entries(AUDIT_DECISIONS).map(([d, label]) => html`<option value="${d}"${selected(choice === d)}>${label}</option>`)}</select>
+<select name="sort" aria-label="Sort by" data-autosubmit><option value="newest"${selected(!oldest)}>Newest first</option><option value="oldest"${selected(oldest)}>Oldest first</option></select>
+<details class="more-filters"${filter.kind !== "all" || filter.limit !== 100 ? raw(" open") : ""}><summary class="button">More filters ${glyph("down")}</summary><div>
+<label>Kind <select name="kind" aria-label="Kind">${Object.entries(AUDIT_KINDS).map(([k, label]) => html`<option value="${k}"${selected(filter.kind === k)}>${label}</option>`)}</select></label>
+<label>Entries <select name="limit" aria-label="Entries">${[50, 100, 200, 500].map((n) => html`<option${selected(filter.limit === n)}>${n}</option>`)}</select></label>
 <button>Show</button></div></details>
 ${flat ? html`<input type="hidden" name="view" value="flat">` : ""}<button class="no-script">Show</button>
 </form>
-<p class="view-switch"><span>View</span>${viewLink(filter, "grouped", "Grouped")}${viewLink(filter, "flat", "Every entry")}</p>
 ${groups.length ? html`<section class="panel"><ol class="feed log">${groups.map((g) => g.kind === "burst" ? burstRow(g.rows, now, nameOf, names, wait) : groupRow(g.rows, now, nameOf, names, wait, whole.get(groupKey(g.rows[0]!.entry))))}</ol></section>`
     : html`<p class="panel empty">${narrowed && rows.length ? "No entry on this page matches the filters." : "Nothing here yet."}</p>`}
-${next ? html`<p class="hint"><a href="${next}">${oldest ? "Newer" : "Older"} entries</a></p>` : ""}
-${chain.ok ? html`<p class="hint">${chainText}</p>` : ""}
-<p class="hint chain-check">${checked}</p>`;
+${next ? html`<p class="hint"><a href="${next}">${oldest ? "Newer" : "Older"} entries</a></p>` : ""}`;
 }
 
 function snapshotLine(label: string, s: { agent: string; resource: string; operation: string; decision: "allow" | "ask" | "deny"; note: string | null }, nameOf: AgentNamer, names?: ChatNames): Raw {

@@ -30,12 +30,64 @@ const addWarning = (form) => {
     .map((entry) => own(own(entry.agents, value("agent")), value("operation"))).find(Boolean);
   return [first(false), first(true)].filter(Boolean).join(" ");
 };
+// Retain the form and submitter so the browser sends every original field after confirmation.
+const confirmation = document.getElementById("confirmation");
+let confirmedForm;
+let pendingAction;
+confirmation?.querySelector("[data-cancel]").addEventListener("click", () => confirmation.close());
+confirmation?.querySelector("[data-accept]").addEventListener("click", () => {
+  const { form, submitter } = pendingAction;
+  confirmation.close();
+  confirmedForm = form;
+  try { form.requestSubmit(submitter ?? undefined); }
+  finally { confirmedForm = undefined; }
+});
+confirmation?.addEventListener("close", () => { if (!confirmation.open) pendingAction = undefined; });
 document.addEventListener("submit", (e) => {
+  if (confirmedForm === e.target) return;
   const decision = e.target.elements.namedItem("decision")?.value;
   const msg = e.target.getAttribute("data-confirm") || (["allow", "ask", "deny"].includes(decision) && e.target.getAttribute("data-confirm-" + decision))
     || ruleQuestion(e.target, decision) || (addWarning(e.target) && `Save this rule? ${addWarning(e.target)}`);
-  if (msg && !window.confirm(msg)) e.preventDefault();
+  if (!msg) return;
+  e.preventDefault();
+  pendingAction = { form: e.target, submitter: e.submitter };
+  confirmation.querySelector("#confirm-message").textContent = msg;
+  const accept = confirmation.querySelector("[data-accept]");
+  accept.className = e.target.getAttribute("data-confirm-style") === "danger" ? "danger" : "gold";
+  accept.textContent = e.submitter?.textContent.trim() || "Confirm";
+  confirmation.showModal();
 });
+// A native button handles Enter and Space. Keep links and text inside the panel usable.
+let activeInfo;
+function closeInfo(restoreFocus) {
+  if (!activeInfo) return;
+  const { button, panel } = activeInfo;
+  activeInfo = undefined;
+  button.setAttribute("aria-expanded", "false");
+  panel.hidden = true;
+  if (restoreFocus) button.focus();
+}
+document.addEventListener("click", (e) => {
+  if (e.target.closest(".info-panel")) return;
+  const button = e.target.closest(".info-button");
+  const open = button && button !== activeInfo?.button;
+  closeInfo(false);
+  if (!open) return;
+  const panel = document.getElementById(button.getAttribute("aria-controls"));
+  button.setAttribute("aria-expanded", "true");
+  panel.hidden = false;
+  panel.classList.remove("above");
+  const rect = panel.getBoundingClientRect();
+  panel.classList.toggle("above", rect.bottom > innerHeight && rect.top > rect.height + 50);
+  activeInfo = { button, panel };
+});
+document.addEventListener("focusin", (e) => {
+  if (activeInfo && e.target !== activeInfo.button && !activeInfo.panel.contains(e.target)) closeInfo(false);
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") closeInfo(true);
+});
+
 // a button with aria-expanded opens and closes the panel that aria-controls names. A button gets Enter and Space from the browser.
 document.addEventListener("click", (e) => {
   const button = e.target.closest("button.toggle[aria-controls]");
@@ -226,9 +278,18 @@ if (kind) {
   preview();
 }
 
+const modals = new Set();
 for (const opener of document.querySelectorAll("[data-open]")) {
   const modal = document.getElementById(opener.dataset.open);
-  opener.addEventListener("click", () => modal.showModal());
+  if (!modal?.showModal) continue;
+  opener.addEventListener("click", (e) => {
+    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || (e.button != null && e.button !== 0)) return;
+    e.preventDefault();
+    modal.showModal();
+  });
+  modals.add(modal);
+}
+for (const modal of modals) {
   for (const close of modal.querySelectorAll("[data-dismiss]")) {
     close.addEventListener("click", () => modal.close());
   }
@@ -305,20 +366,31 @@ document.addEventListener("keydown", (e) => {
 
 // the short message after an answer: the toast shows it and then goes away.
 let toastTimer;
+function showToast(message, duration = 3000) {
+  const toast = document.getElementById("toast");
+  const dismiss = document.createElement("button");
+  dismiss.type = "button";
+  dismiss.className = "plain";
+  dismiss.setAttribute("aria-label", "Dismiss notification");
+  dismiss.textContent = "×";
+  const hide = () => toast.replaceChildren();
+  clearTimeout(toastTimer);
+  dismiss.addEventListener("click", hide);
+  toast.replaceChildren(message, dismiss);
+  toastTimer = setTimeout(hide, duration);
+}
 const answered = document.querySelector("[data-toast]");
 if (answered) {
-  document.getElementById("toast").textContent = answered.textContent;
+  showToast(answered.textContent, 2500);
   answered.remove();
-  toastTimer = setTimeout(() => { document.getElementById("toast").textContent = ""; }, 2500);
 }
 // each Copy button copies the text next to it.
 for (const button of document.querySelectorAll("[data-copy]")) {
   button.addEventListener("click", async () => {
-    const toast = document.getElementById("toast");
     const content = (button.closest(".copy-box") || button.closest("li").querySelector(".copy-box")).querySelector("code");
     try {
       await navigator.clipboard.writeText(button.dataset.copy || content.textContent);
-      toast.textContent = "Copied";
+      showToast("Copied");
     } catch {
       // The text can be inside a closed Manage panel. The owner must see what is selected.
       if (content.closest("details")) content.closest("details").open = true;
@@ -327,10 +399,8 @@ for (const button of document.querySelectorAll("[data-copy]")) {
       const selection = window.getSelection();
       selection.removeAllRanges();
       selection.addRange(range);
-      toast.textContent = "Use Copy to copy the selected text.";
+      showToast("Use Copy to copy the selected text.");
     }
-    clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => { toast.textContent = ""; }, 3000);
   });
 }
 

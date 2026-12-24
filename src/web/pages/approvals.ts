@@ -152,7 +152,6 @@ ${csrfField(csrf)}${sortField(sort)}<strong id="total" aria-live="polite"></stro
 <button class="danger" name="decision" value="deny">Deny</button>
 <button type="button" id="clear" class="plain" aria-label="Clear the selection">${glyph("close")}</button>
 </form>` : ""}
-<p class="hint">An answer applies once. Warden checks your rules again before it sends data.</p>
 ${undelivered.length ? html`<section class="card"><h2>Approved, not delivered yet</h2>
 <p class="hint">You can withdraw an approval until delivery starts.</p>
 <ul class="rules">${undelivered.map((r) => html`<li class="between"><div>${subject(r, sort, nameOf)}${moreLines(r)}<p>${nameOf(r.agent)} · ${when(r.created_at, now)}</p></div>${withdraw(r.id, csrf, sort)}</li>`)}</ul></section>` : ""}`;

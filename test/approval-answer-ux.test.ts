@@ -84,11 +84,17 @@ describe("the message after an answer", () => {
     const code = script.slice(start, script.indexOf("\n// ", start + 5));
     vi.useFakeTimers();
     try {
-      const toast = { textContent: "" };
+      const toast = { textContent: "", replaceChildren(text = "") { this.textContent = text; } };
+      let dismiss!: () => void;
+      const button = { setAttribute: vi.fn(), addEventListener: (_: string, handler: () => void) => { dismiss = handler; } };
       const notice = { textContent: "Approved once", removed: false, remove() { this.removed = true; } };
-      const document = { getElementById: (id: string) => id === "toast" ? toast : null, querySelector: (s: string) => s === "[data-toast]" ? notice : null };
+      const document = { createElement: () => button, getElementById: (id: string) => id === "toast" ? toast : null, querySelector: (s: string) => s === "[data-toast]" ? notice : null };
       new Function("document", code)(document);
       expect([toast.textContent, notice.removed]).toEqual(["Approved once", true]);
+      expect(button.setAttribute).toHaveBeenCalledWith("aria-label", "Dismiss notification");
+      dismiss();
+      expect(toast.textContent).toBe("");
+      new Function("document", code)(document);
       vi.advanceTimersByTime(2400);
       expect(toast.textContent).toBe("Approved once");
       vi.advanceTimersByTime(200);
@@ -99,6 +105,7 @@ describe("the message after an answer", () => {
   it("an empty queue says No pending requests.", async () => {
     const body = await serve().get("/approvals");
     expect(body).toContain("No pending requests.");
+    expect(body).not.toContain("An answer applies once.");
     expect(body).not.toContain("No request waits for you.");
   });
 });

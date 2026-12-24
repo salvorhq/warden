@@ -681,12 +681,12 @@ describe("plain-language pages", () => {
       // The request group: the summary, then each entry behind a native details element.
       expect(request).toMatch(/<details><summary>\n<span class="dot allow" aria-hidden="true"><\/span>\n<span class="flow">[\s\S]*?<\/span>\n<span class="what">Claude Code wants your private detail “home address”<\/span>/);
       expect(request).toContain('<span class="pill allow">Approved by you</span>');
-      expect(request).toContain('<span class="count">3 entries</span><span>Claude Code</span><span>Ask, Check request, Owner decision</span><span>started <time');
+      expect(request).toContain('<span class="meta sub"><span class="count">3 entries</span></span>');
       expect(request.match(/<li class="entry"><a href="\/audit\/\d+">/g)).toHaveLength(3);
       expect(request).toContain(`href="/audit/${asked.seq}"`);
       expect(request).toContain("You approved a request from Claude Code");
       expect(request).not.toContain("Busy Bee");
-      expect(task).toContain('<span class="count">2 entries</span><span>Claude Code</span><span>Search messages, Message digest</span>');
+      expect(task).toContain('<span class="meta sub"><span class="count">2 entries</span></span>');
       // Another agent with the same request id, and entries with no key, stay single rows outside every group.
       const outside = page.replace(/<li class="entry thread">[\s\S]*?<\/details><\/li>/g, "");
       expect(outside).toContain(`<li class="entry"><a href="/audit/${other.seq}">`);
@@ -722,15 +722,15 @@ describe("plain-language pages", () => {
       expect(page.match(/<li class="entry"><a href="\/audit\/\d+">/g)).toHaveLength(50);
     });
 
-    it("keeps the CSP and the CSRF token of the session in both views", async () => {
+    it("keeps the CSP and omits the CSRF token from both read-only views", async () => {
       const { cookie, csrf } = await login();
       seed();
       const csp = (await send("GET", "/connections", { cookie })).headers["content-security-policy"];
       for (const path of ["/audit", "/audit?view=flat"]) {
         const r = await send("GET", path, { cookie });
         expect(r.headers["content-security-policy"]).toBe(csp);
-        expect(csrfOf(r.body)).toBe(csrf);
-        expect(r.body).not.toMatch(/<form method="post"(?! action="\/logout")/);
+        expect(r.body).not.toContain(csrf);
+        expect(r.body).not.toContain('<form method="post"');
       }
     });
   });

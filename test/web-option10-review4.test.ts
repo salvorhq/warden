@@ -1,3 +1,4 @@
+import { confirmationDialog } from "./web-confirmation.js";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -50,6 +51,9 @@ describe("a new Drive default that opens a folder with no question (M1)", () => 
   function setup(...rules: Rule[]) {
     const app = makeApp();
     app.agents.add("codex");
+    app.emailAccounts.add("demo", "demo@example.com", "api");
+    app.emailAccounts.setStatus("demo", "ok");
+    app.googleTokens.save("demo", { access_token: "fictional", refresh_token: "fictional", expires_at: Date.now() + 86400000, scope: "https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/drive.readonly" });
     const [first] = rules.map((rule) => app.rules.setOwnerRule(...rule));
     return { app, text: open(app), id: first!.id };
   }
@@ -110,8 +114,8 @@ describe("a new Drive default that opens a folder with no question (M1)", () => 
   it("the script asks the question of the chosen decision, and a No stops the form", () => {
     let submit!: (e: object) => void;
     const confirm = vi.fn((_: string) => false);
-    const document = { addEventListener: (type: string, handler: (e: object) => void) => { if (type === "submit") submit = handler; }, getElementById: () => null, querySelectorAll: () => [], querySelector: () => null };
-    runInNewContext(readFileSync(new URL("../web/assets/app.js", import.meta.url), "utf8"), { document, window: { confirm, addEventListener: () => undefined }, location: { pathname: "/rules", search: "" }, URLSearchParams });
+    const document = { addEventListener: (type: string, handler: (e: object) => void) => { if (type === "submit") submit = handler; }, getElementById: (id: string) => id === "confirmation" ? confirmationDialog(confirm) : null, querySelectorAll: () => [], querySelector: () => null };
+    runInNewContext(readFileSync(new URL("../web/assets/app.js", import.meta.url), "utf8"), { document, window: { addEventListener: () => undefined }, location: { pathname: "/rules", search: "" }, URLSearchParams });
     const send = (decision: string) => {
       const preventDefault = vi.fn();
       submit({ preventDefault, target: { elements: { namedItem: () => ({ value: decision }) }, getAttribute: (name: string) => ({ "data-confirm-ask": "ask?", "data-confirm-allow": "allow?" })[name] ?? null } });

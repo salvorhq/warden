@@ -1,3 +1,4 @@
+import { confirmationDialog } from "./web-confirmation.js";
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -143,8 +144,8 @@ describe("the edit page and a change of the agent, the decision or the kind of r
   function ask(html: string, change: Partial<Record<"agent" | "operation" | "decision", string>>, original = { agent: "codex", operation: "*", decision: "deny" }) {
     let submit!: (e: object) => void;
     const confirm = vi.fn((_: string) => false);
-    const document = { addEventListener: (type: string, handler: (e: object) => void) => { if (type === "submit") submit = handler; }, getElementById: () => null, querySelectorAll: () => [], querySelector: () => null };
-    runInNewContext(readFileSync(new URL("../web/assets/app.js", import.meta.url), "utf8"), { document, window: { confirm, addEventListener: () => undefined }, location: { pathname: "/rules/1/edit", search: "" }, URLSearchParams });
+    const document = { addEventListener: (type: string, handler: (e: object) => void) => { if (type === "submit") submit = handler; }, getElementById: (id: string) => id === "confirmation" ? confirmationDialog(confirm) : null, querySelectorAll: () => [], querySelector: () => null };
+    runInNewContext(readFileSync(new URL("../web/assets/app.js", import.meta.url), "utf8"), { document, window: { addEventListener: () => undefined }, location: { pathname: "/rules/1/edit", search: "" }, URLSearchParams });
     const fields: Record<string, string> = { ...original, ...change };
     const form = /<form[^>]*>/.exec(html)![0];
     const value = attr(form, "data-rule");

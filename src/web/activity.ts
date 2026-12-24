@@ -20,6 +20,21 @@ export function auditKind(entry: AuditEntry, lookup?: WaitLookup): EntryKind {
   return "requests";
 }
 
+export const accessChange = (entry: AuditEntry): string | null =>
+  ["connected", "disconnected", "revoked"].includes(entry.status) ? `Access ${entry.status}` : null;
+
+/** Only completed decisions and administrative changes belong on the Dashboard. */
+export function majorEvent(entry: AuditEntry): boolean {
+  if (waiting(entry) || entry.status === "pending") return false;
+  if (entry.write?.phase === "intent" || entry.write?.phase === "receipt") return false;
+  // Only a new client answer belongs here. The owner path records its answer in owner_decision.
+  if (entry.tool === "check_request") return entry.approval_path === "elicitation" && entry.items.some((i) => i.approval !== undefined);
+  if (entry.rule || entry.tool_change || entry.trust || entry.withdrawal) return true;
+  if (["rule_change", "request_expired", "write_reconcile", "owner_decision"].includes(entry.tool)) return true;
+  if (accessChange(entry)) return true;
+  return auditKind(entry) !== "requests";
+}
+
 const waiting = (entry: AuditEntry) => entry.items.some((i) => i.outcome === "pending");
 
 /**
@@ -138,7 +153,7 @@ export function entryDenial(entry: AuditEntry): ReturnType<typeof itemDenial> {
 export const weakChat = (entry: AuditEntry): boolean => entry.weak || entry.approval_path === "chat";
 
 /** The entry records an approval of this item. A delivery alone does not prove one: a rule can allow the item. */
-const approvedItem = (item: AuditItem): boolean => item.approval === "allow_once" || (item.approval as string) === "always_allow" || item.outcome === "approved";
+export const approvedItem = (item: AuditItem): boolean => item.approval === "allow_once" || (item.approval as string) === "always_allow" || item.outcome === "approved";
 
 /** This call gave the agent one item and denied another. An item that an earlier call delivered does not count. */
 export const partlyAllowed = (entry: AuditEntry): boolean => {

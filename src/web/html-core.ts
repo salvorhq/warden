@@ -37,10 +37,6 @@ export interface Page {
   body: Raw;
   /** `brief`: a short result. app.js shows it for a moment. Without a script it stays as a small text. */
   flash?: { kind: "ok" | "error"; text: string; brief?: boolean } | null;
-  /** false: no sign-out control, because no sign-out route exists (a hosted root without the local sign-in). Default: shown. */
-  logout?: boolean;
-  /** The address of the sign-out form. Default: /logout. */
-  logoutAction?: string;
   /** How many requests wait for the owner. The menu shows the number when it is above 0. */
   pending?: number;
 }
@@ -102,8 +98,7 @@ ${link("agents", "/agents", "Agents", "agents")}
 ${link("connections", "/connections", "Integrations", "integrations")}
 ${link("audit", "/audit", "Activity", "activity")}
 <div class="nav-foot">${link("settings", "/settings", "Settings", "settings")}</div>
-</nav>
-${page.logout === false ? "" : html`<form method="post" action="${page.logoutAction ?? "/logout"}" class="logout"><input type="hidden" name="csrf" value="${page.csrf}"><button class="page-control">${glyph("logout")}<span class="sr">Log out</span></button></form>`}`;
+</nav>`;
 }
 
 export function layout(page: Page, assets: AssetUrls): string {
@@ -126,6 +121,11 @@ ${sideNav(page)}</aside>` : ""}
 ${page.flash?.brief ? html`<p class="notice" role="status" data-toast>${page.flash.text}</p>` : page.flash ? html`<p class="flash ${page.flash.kind}" role="status">${page.flash.text}</p>` : ""}
 ${page.body}
 </main>
-<div role="status" id="toast"></div>
+${page.csrf ? html`<dialog id="confirmation" aria-labelledby="confirm-title" aria-describedby="confirm-message">
+<h2 id="confirm-title">Confirm action</h2>
+<p id="confirm-message"></p>
+<div class="actions"><button type="button" autofocus data-cancel>Cancel</button><button type="button" class="gold" data-accept>Confirm</button></div>
+</dialog>
+` : ""}<div role="status" id="toast"></div>
 </body></html>`.html;
 }

@@ -61,7 +61,7 @@ describe("the effect of the removal of a Drive rule (M1)", () => {
     const [id] = rules.map(([agent, resource, decision, operation]) => app.rules.setOwnerRule(agent, resource, decision, operation).id);
     const page = await open(app).text("/rules");
     const at = page.indexOf("Google Drive access</h2>");
-    const row = (part: string) => part.split("<li").find((li) => li.includes(`action="/rules/${id}/delete"`))?.split("</li>")[0] ?? "";
+    const row = (part: string) => part.split(/<(?:li|tr)\b/).find((li) => li.includes(`action="/rules/${id}/delete"`))?.split(/<\/(?:li|tr)>/)[0] ?? "";
     return { custom: row(page.slice(0, at)), drive: row(page.slice(at)) };
   }
   /** The text shows in the row, for a browser without scripts, and in the question before the removal. */
@@ -172,7 +172,7 @@ describe("a request with a denied item and a waiting item (M3)", () => {
     const t = open(app);
     expect(await t.listed("decision=waiting", seq)).toBe(true);
     expect([await t.listed("kind=denials", seq), await t.listed("kind=requests", seq)]).toEqual([false, true]);
-    expect(await t.text("/")).toContain("Waiting for you");
+    expect(await t.text("/")).not.toContain("Waiting for you");
   });
 
   it("shows the denial when nothing waits any more", async () => {

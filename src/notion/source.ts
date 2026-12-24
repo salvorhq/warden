@@ -1,5 +1,5 @@
 import type { AuditLog } from "../audit.js";
-import { compareFingerprint, UpstreamError, type UpstreamMcp, type UpstreamSession } from "../upstream/mcp.js";
+import { compareFingerprint, UpstreamError, type Fingerprint, type UpstreamMcp, type UpstreamSession } from "../upstream/mcp.js";
 import { autoAcceptable, toolChangeEntry } from "../upstream/trust.js";
 import { review } from "./connect.js";
 import type { NotionCredentialSource } from "../ports/connector-credentials.js";
@@ -46,7 +46,7 @@ export interface NotionSource {
 export class NotionMcpSource implements NotionSource {
   private readonly cache = new Map<string, { at: number; value: unknown }>();
   private checkedAt: number | null = null;
-  /** The check in flight. Concurrent calls share it; it is cleared when it settles. */
+  /** The check in flight, in the retained mode only. Concurrent calls share it; it is cleared when it settles. */
   private checking: Promise<void> | null = null;
   /**
    * True after the hourly check found a changed tool. The Connections page shows it. With retainToolCheck false it
@@ -107,32 +107,46 @@ export class NotionMcpSource implements NotionSource {
    * on a trusted upstream Warden accepts the change itself, unless an allowlisted tool is missing.
    */
   private async ready(session: UpstreamSession): Promise<void> {
+    this.pinned();
+    // Hosted: each operation checks the tools on its own session. Concurrent operations never share a check.
+    if (!this.retain) return this.check(session);
+    if (this.checkedAt !== null && this.now() - this.checkedAt < 3_600_000) return;
+    return this.checking ??= this.check(session).finally(() => { this.checking = null; });
+  }
+
+  private pinned(): Fingerprint {
     const credentials = this.o.vault.load();
     if (!credentials) throw new NotionBlockedError("Notion is not connected.");
     if (!credentials.fingerprint) throw new NotionBlockedError("Notion tools are not checked yet. Run warden notion check --accept.");
-    if (this.retain && this.checkedAt !== null && this.now() - this.checkedAt < 3_600_000) return;
-    const stored = credentials.fingerprint;
+    return credentials.fingerprint;
+  }
+
+  private async check(session: UpstreamSession): Promise<void> {
+    return this.verify(await session.fingerprint());
+  }
+
+  /** Compare the tools of a session with the pin. It throws when a call must not be sent. */
+  private async verify(current: Fingerprint): Promise<void> {
+    const stored = this.pinned();
+    // A kept result is no longer valid if this check fails.
+    this.checkedAt = null;
     // Hosted keeps no check result: `blocked` is set only in the retained mode. The error blocks the operation itself.
     const block = (value: boolean) => { if (this.retain) this.blocked = value; };
-    this.checking ??= (async () => {
-      const current = await session.fingerprint();
-      const { blocked } = compareFingerprint(stored, current, NOTION_ALLOWLIST);
-      const change = blocked.length && this.o.audit && this.o.trusted?.()
-        ? autoAcceptable("notion", stored, current, NOTION_ALLOWLIST, this.o.upstream.url, this.o.publisher) : null;
-      block(blocked.length > 0 && !change);
-      if (blocked.length > 0 && !change) throw new NotionBlockedError("A Notion tool changed. Run warden notion check, then --accept.");
-      if (change) {
-        // The same write as warden notion check --accept. The review lists new tools as hidden; offered() never shows them.
-        // Audit first, then the pin (review RR-MAJ-1). A pin is never saved without its accept entry. If the entry
-        // cannot be written, the old pin stays and the call blocks. If the pin write fails, the call blocks and the next
-        // check finds the change again: an extra accept entry is possible, a pin without an entry is not.
-        try { this.o.audit!.append(toolChangeEntry(change, new Date(this.now()).toISOString())); }
-        catch (error) { block(true); throw error; }
-        await this.o.vault.acceptTools({ fingerprint: current, review: review(current, current, this.now()) }, { fingerprint: stored });
-      }
-      if (this.retain) this.checkedAt = this.now();
-    })().finally(() => { this.checking = null; });
-    return this.checking;
+    const { blocked } = compareFingerprint(stored, current, NOTION_ALLOWLIST);
+    const change = blocked.length && this.o.audit && this.o.trusted?.()
+      ? autoAcceptable("notion", stored, current, NOTION_ALLOWLIST, this.o.upstream.url, this.o.publisher) : null;
+    block(blocked.length > 0 && !change);
+    if (blocked.length > 0 && !change) throw new NotionBlockedError("A Notion tool changed. Run warden notion check, then --accept.");
+    if (change) {
+      // The same write as warden notion check --accept. The review lists new tools as hidden; offered() never shows them.
+      // Audit first, then the pin (review RR-MAJ-1). A pin is never saved without its accept entry. If the entry
+      // cannot be written, the old pin stays and the call blocks. If the pin write fails, the call blocks and the next
+      // check finds the change again: an extra accept entry is possible, a pin without an entry is not.
+      try { this.o.audit!.append(toolChangeEntry(change, new Date(this.now()).toISOString())); }
+      catch (error) { block(true); throw error; }
+      await this.o.vault.acceptTools({ fingerprint: current, review: review(current, current, this.now()) }, { fingerprint: stored });
+    }
+    if (this.retain) this.checkedAt = this.now();
   }
 
   async prepare(tool: NotionTool): Promise<void> {
@@ -148,11 +162,19 @@ export class NotionMcpSource implements NotionSource {
     return name;
   }
 
+  /** Send a checked call. A retry on a new MCP session checks the tools of that session first. */
+  private send(session: UpstreamSession, name: string, call: NotionCall): Promise<Record<string, unknown>> {
+    return session.call(name, upstreamArgs(call, name), async (current) => {
+      await this.verify(current);
+      if (!(name in current.tools)) throw new NotionBlockedError("Notion does not offer this tool.");
+    });
+  }
+
   /** The tool check, then the call, on one MCP session. */
   private async call(call: NotionCall): Promise<Record<string, unknown>> {
     return this.o.upstream.session(async (session) => {
       const name = await this.upstreamName(call.tool, session);
-      return session.call(name, upstreamArgs(call, name));
+      return this.send(session, name, call);
     });
   }
 
@@ -188,7 +210,7 @@ export class NotionMcpSource implements NotionSource {
         let name: string;
         try { name = await this.upstreamName(call.tool, session); }
         catch (error) { throw refusedBeforeWrite(error) ? error : new NotionToolCheckError(error); }
-        return session.call(name, upstreamArgs(call, name));
+        return this.send(session, name, call);
       }));
     }
     // A write can move a page or change a title. The next decision must read the new facts.

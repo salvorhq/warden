@@ -51,7 +51,7 @@ type Call = (tool: string, args: Record<string, unknown>) => Promise<Record<stri
 export class GranolaMcpSource implements GranolaSource {
   private readonly cache = new Map<string, { at: number; value: unknown }>();
   private checkedAt: number | null = null;
-  /** The check in flight. Concurrent calls share it; it is cleared when it settles. */
+  /** The check in flight, in the retained mode only. Concurrent calls share it; it is cleared when it settles. */
   private checking: Promise<Set<string>> | null = null;
   /** the upstream tool names at the last check. A tool outside this set fails closed for its own Warden tool only. */
   private present: Set<string> | null = null;
@@ -92,54 +92,72 @@ export class GranolaMcpSource implements GranolaSource {
    * a removed tool does not block the source. It fails closed only for the call that needs it. A new tool is never offered.
    */
   private async ready(tool: string, op: Operation): Promise<void> {
+    this.pinned();
+    let present: Set<string> | null;
+    if (this.retain) {
+      if (this.checkedAt === null || this.now() - this.checkedAt >= 3_600_000) await (this.checking ??= this.check(op.session).finally(() => { this.checking = null; }));
+      present = this.present;
+    } else {
+      // Hosted: one check for each operation, on its own session. Concurrent operations never share it.
+      // The names live in `op`, which ends with the operation.
+      present = op.present ??= await this.check(op.session);
+    }
+    this.offers(tool, present);
+  }
+
+  private pinned(): Fingerprint {
     const credentials = this.o.vault.load();
     if (!credentials) throw new GranolaBlockedError("Granola is not connected.");
     if (!credentials.fingerprint) throw new GranolaBlockedError("Granola tools are not checked yet. Run warden granola check --accept.");
-    let present: Set<string> | null;
-    if (this.retain) {
-      if (this.checkedAt === null || this.now() - this.checkedAt >= 3_600_000) await this.check(credentials.fingerprint, op.session);
-      present = this.present;
-    } else {
-      // Hosted: one check for each operation. The names live in `op`, which ends with the operation.
-      present = op.present ??= await this.check(credentials.fingerprint, op.session);
-    }
+    return credentials.fingerprint;
+  }
+
+  private offers(tool: string, present: Set<string> | null): void {
     // a tool that Granola removed blocks only the Warden tool that needs it.
     if (present && !present.has(tool)) throw new GranolaBlockedError(`Granola no longer offers the tool that this call needs (${tool}).`);
   }
 
-  private check(stored: Fingerprint, session: UpstreamSession): Promise<Set<string>> {
-    return this.checking ??= (async () => {
-      const current = await session.fingerprint();
-      const { blocked } = compareFingerprint(stored, current, GRANOLA_ALLOWLIST);
-      if (blocked.length) {
-        const change = this.o.audit && this.o.trusted?.()
-          ? autoAcceptable("granola", stored, current, GRANOLA_ALLOWLIST, this.o.upstream.url, this.o.publisher, true) : null;
-        if (!change) throw new GranolaBlockedError("A Granola tool changed. Run warden granola check, then --accept.");
-        // Audit first, then the pin (review RR-MAJ-1). A pin is never saved without its accept entry. If the entry
-        // cannot be written, the old pin stays and the call blocks. If the pin write fails, the call blocks and the next
-        // check finds the change again: an extra accept entry is possible, a pin without an entry is not.
-        this.o.audit!.append(toolChangeEntry(change, new Date(this.now()).toISOString()));
-        await this.o.vault.acceptTools({ fingerprint: current }, { fingerprint: stored });
-      }
-      const present = new Set(Object.keys(current.tools));
-      if (this.retain) {
-        this.present = present;
-        this.checkedAt = this.now();
-      }
-      return present;
-    })().finally(() => { this.checking = null; });
+  private async check(session: UpstreamSession): Promise<Set<string>> {
+    return this.verify(await session.fingerprint());
+  }
+
+  /** Compare the tools of a session with the pin. It throws when a call must not be sent. */
+  private async verify(current: Fingerprint): Promise<Set<string>> {
+    const stored = this.pinned();
+    // A kept result is no longer valid if this check fails.
+    this.checkedAt = null;
+    const { blocked } = compareFingerprint(stored, current, GRANOLA_ALLOWLIST);
+    if (blocked.length) {
+      const change = this.o.audit && this.o.trusted?.()
+        ? autoAcceptable("granola", stored, current, GRANOLA_ALLOWLIST, this.o.upstream.url, this.o.publisher, true) : null;
+      if (!change) throw new GranolaBlockedError("A Granola tool changed. Run warden granola check, then --accept.");
+      // Audit first, then the pin (review RR-MAJ-1). A pin is never saved without its accept entry. If the entry
+      // cannot be written, the old pin stays and the call blocks. If the pin write fails, the call blocks and the next
+      // check finds the change again: an extra accept entry is possible, a pin without an entry is not.
+      this.o.audit!.append(toolChangeEntry(change, new Date(this.now()).toISOString()));
+      await this.o.vault.acceptTools({ fingerprint: current }, { fingerprint: stored });
+    }
+    const present = new Set(Object.keys(current.tools));
+    if (this.retain) {
+      this.present = present;
+      this.checkedAt = this.now();
+    }
+    return present;
   }
 
   /**
    * Run one operation. Each public method makes one Operation, so its pages share one tool check and one MCP session.
-   * Each call passes the tool check first, on the same session.
+   * Each call passes the tool check first, on the same session. A retry on a new session checks the tools of that one.
    */
   private operation<T>(work: (call: Call) => Promise<T>): Promise<T> {
     return this.o.upstream.session((session) => {
       const op: Operation = { session, present: null };
       return work(async (tool, args) => {
         await this.ready(tool, op);
-        return session.call(tool, args);
+        return session.call(tool, args, async (current) => {
+          op.present = await this.verify(current);
+          this.offers(tool, op.present);
+        });
       });
     });
   }

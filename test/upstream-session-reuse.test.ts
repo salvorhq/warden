@@ -17,16 +17,18 @@ const STEPS: readonly string[] = ["initialize", "tools/list", "tools/call"];
 function wire() {
   const seen: Step[] = [];
   const fail: Partial<Record<Step, number[]>> = {};
+  /** Runs when a request gets a fictional failure, so a test can change the server between two attempts. */
+  const hooks = { onFail: () => {} };
   const fetchImpl: typeof fetch = async (input, init) => {
     const method = typeof init?.body === "string" ? (JSON.parse(init.body) as { method?: string }).method : undefined;
     if (method && STEPS.includes(method)) {
       seen.push(method as Step);
       const status = fail[method as Step]?.shift();
-      if (status) return new Response("fictional failure", { status, headers: { "retry-after": "0" } });
+      if (status) { hooks.onFail(); return new Response("fictional failure", { status, headers: { "retry-after": "0" } }); }
     }
     return fetch(input, init);
   };
-  return { seen, fail, fetchImpl };
+  return { seen, fail, hooks, fetchImpl };
 }
 
 const closers: Array<() => Promise<void>> = [];
@@ -137,12 +139,12 @@ describe.each([["Granola", granola], ["Notion", notion]] as const)("%s: one MCP 
     expectClosed(1);
   });
 
-  it("a 401 on tools/call refreshes the token once and retries the call on a new session", async () => {
+  it("a 401 on tools/call refreshes the token once and checks the tools of the new session before it retries the call", async () => {
     const { net, refresh, read } = await make();
     net.fail["tools/call"] = [401];
     await read();
     expect(refresh).toHaveBeenCalledTimes(1);
-    expect(net.seen).toEqual(["initialize", "tools/list", "tools/call", "initialize", "tools/call"]);
+    expect(net.seen).toEqual(["initialize", "tools/list", "tools/call", "initialize", "tools/list", "tools/call"]);
     expectClosed(2);
   });
 
@@ -152,7 +154,63 @@ describe.each([["Granola", granola], ["Notion", notion]] as const)("%s: one MCP 
     net.fail["tools/call"] = [429];
     await read();
     expect(refresh).toHaveBeenCalledTimes(1);
-    expect(net.seen).toEqual(["initialize", "tools/list", "initialize", "tools/list", "tools/call", "initialize", "tools/call"]);
+    expect(net.seen).toEqual(["initialize", "tools/list", "initialize", "tools/list", "tools/call", "initialize", "tools/list", "tools/call"]);
+    expectClosed(3);
+  });
+
+  it.each([[401, false], [429, false], [401, true], [429, true]])("a tool that changes before the retry of a %i: no tools/call on the new session (retainToolCheck %s)", async (status, retain) => {
+    const { fake, net, read, Blocked } = await make(retain);
+    // The retained mode starts from a kept check, so the first session lists no tools.
+    if (retain) { await read(); net.seen.length = 0; }
+    const before = fake.mcpCalls.length;
+    net.fail["tools/call"] = [status];
+    net.hooks.onFail = () => { fake.state.schema = "v2"; };
+    const error = await read().catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(Blocked);
+    expect((error as Error).message).toMatch(/^A (Granola|Notion) tool changed\./);
+    expect(net.seen).toEqual(["initialize", ...(retain ? [] : ["tools/list"]), "tools/call", "initialize", "tools/list"]);
+    expect(fake.mcpCalls).toHaveLength(before);
+    // The failed check also ends a kept result: the next read does not trust it.
+    net.seen.length = 0;
+    await expect(read()).rejects.toBeInstanceOf(Blocked);
+    expect(net.seen).toEqual(["initialize", "tools/list"]);
+    expectClosed(retain ? 4 : 3);
+  });
+
+  it("the check on the new session gets no retry of its own, so one call refreshes the token once", async () => {
+    const { net, refresh, read } = await make();
+    net.fail["tools/call"] = [401];
+    net.hooks.onFail = () => { net.fail["tools/list"] = [401]; net.hooks.onFail = () => {}; };
+    await expect(read()).rejects.toMatchObject({ name: "UpstreamError", status: 401 });
+    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(net.seen).toEqual(["initialize", "tools/list", "tools/call", "initialize", "tools/list"]);
+    expectClosed(2);
+  });
+
+  it.each([false, true])("concurrent operations (retainToolCheck %s)", async (retain) => {
+    const { net, o } = await make(retain);
+    // Give each session an ID, and record the steps of each session apart.
+    const steps = new Map<string, string[]>();
+    const upstream = new UpstreamMcp({ url: o.upstream.url, allowlist: [...GRANOLA_ALLOWLIST, ...NOTION_ALLOWLIST], textResult: true,
+      bearer: async () => "fictional-access", refresh: async () => undefined,
+      fetchImpl: async (input, init) => {
+        if (init?.method === "DELETE") return new Response(null, { status: 200 });
+        const { method } = JSON.parse(typeof init?.body === "string" ? init.body : "{}") as { method?: string };
+        const id = method === "initialize" ? `s-${steps.size + 1}` : new Headers(init?.headers).get("mcp-session-id")!;
+        if (method === "initialize") steps.set(id, []);
+        if (method && STEPS.includes(method)) steps.get(id)!.push(method);
+        const response = await net.fetchImpl(input, init);
+        if (method !== "initialize") return response;
+        return new Response(await response.text(), { status: response.status, headers: { "content-type": response.headers.get("content-type")!, "mcp-session-id": id } });
+      } });
+    const read = _name === "Granola"
+      ? ((source) => () => source.folders() as Promise<unknown>)(new GranolaMcpSource({ ...o, upstream }))
+      : ((source) => () => source.fetch(WIKI) as Promise<unknown>)(new NotionMcpSource({ ...o, upstream }));
+    await Promise.all([read(), read(), read()]);
+    const full = ["initialize", "tools/list", "tools/call"];
+    // Hosted: each session checks its own tools. Retained: the operations share one check, as before.
+    expect([...steps.values()].sort((a, b) => b.length - a.length))
+      .toEqual(retain ? [full, ["initialize", "tools/call"], ["initialize", "tools/call"]] : [full, full, full]);
     expectClosed(3);
   });
 });
@@ -204,11 +262,188 @@ it("tools/list on the session does not make the tool call stricter: a result wit
     } });
   const result = await upstream.session(async (session) => {
     await session.fingerprint();
-    return session.call("read_it", { id: "a" });
+    return session.call("read_it", { id: "a" }, () => undefined);
   });
   expect(result).toEqual({ value: "a" });
   expect(net.seen).toEqual(["initialize", "tools/list", "tools/call"]);
   // The allowlist also holds inside a session.
-  await expect(upstream.session((session) => session.call("delete_it", {}))).rejects.toBeInstanceOf(UpstreamError);
+  await expect(upstream.session((session) => session.call("delete_it", {}, () => undefined))).rejects.toBeInstanceOf(UpstreamError);
   expectClosed(1);
+});
+
+describe("a server with MCP sessions", () => {
+  interface Sent { http: string; method?: string; id?: number; session: string | null; auth: string | null; signal?: AbortSignal | null }
+  /** An in-memory server. `answer` can replace the response of one request, or return undefined for the normal one. */
+  function server(opts: { sse?: boolean; ids?: boolean; timeoutMs?: number; answer?: (sent: Sent) => Response | Promise<Response> | undefined } = {}) {
+    const sent: Sent[] = [];
+    let sessions = 0;
+    let token = "token-1";
+    const refresh = vi.fn(async () => { token = "token-2"; });
+    const upstream = new UpstreamMcp({ url: "https://mcp.example/mcp", allowlist: ["read_it"], bearer: async () => token, refresh,
+      ...(opts.timeoutMs ? { timeoutMs: opts.timeoutMs } : {}),
+      fetchImpl: async (_input, init) => {
+        const headers = new Headers(init?.headers);
+        const body = JSON.parse(typeof init?.body === "string" ? init.body : "{}") as { method?: string; id?: number };
+        const request: Sent = { http: init?.method ?? "GET", session: headers.get("mcp-session-id"), auth: headers.get("authorization"), signal: init?.signal,
+          ...(body.method ? { method: body.method } : {}), ...(body.id === undefined ? {} : { id: body.id }) };
+        sent.push(request);
+        const special = await opts.answer?.(request);
+        if (special) return special;
+        if (request.http === "GET") return new Response(null, { status: 405 });
+        if (request.http === "DELETE") return new Response(null, { status: 200 });
+        if (body.id === undefined) return new Response(null, { status: 202 });
+        const result = body.method === "initialize" ? { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "fake", version: "1" } }
+          : body.method === "tools/list" ? { tools: [{ name: "read_it", inputSchema: { type: "object" } }] }
+          : { content: [{ type: "text", text: "{\"value\":\"a\"}" }] };
+        const id: Record<string, string> = body.method === "initialize" && opts.ids !== false ? { "mcp-session-id": `s-${++sessions}` } : {};
+        const message = JSON.stringify({ jsonrpc: "2.0", id: body.id, result });
+        return opts.sse ? new Response(`event: message\ndata: ${message}\n\n`, { headers: { "content-type": "text/event-stream", ...id } })
+          : new Response(message, { headers: { "content-type": "application/json", ...id } });
+      } });
+    const posts = () => sent.filter((r) => r.http === "POST");
+    const methods = () => posts().map((r) => r.method);
+    const deletes = () => sent.filter((r) => r.http === "DELETE").map((r) => r.session);
+    return { upstream, sent, posts, methods, deletes, refresh };
+  }
+  const ok = () => undefined;
+  const checkAndCall = (upstream: UpstreamMcp, calls = 1) => upstream.session(async (session) => {
+    await session.fingerprint();
+    let result: unknown;
+    for (let n = 0; n < calls; n++) result = await session.call("read_it", {}, ok);
+    return result;
+  });
+  /** A response that never comes. It ends only when the request is aborted. */
+  const stalled = (sent: Sent) => new Promise<Response>((_, reject) => sent.signal?.addEventListener("abort", () => reject(new Error("aborted"))));
+
+  it.each([false, true])("one session ID, unique request IDs, and one DELETE before the client closes (SSE %s)", async (sse) => {
+    const fake = server({ sse });
+    expect(await checkAndCall(fake.upstream, 3)).toEqual({ value: "a" });
+    expect(fake.methods()).toEqual(["initialize", "notifications/initialized", "tools/list", "tools/call", "tools/call", "tools/call"]);
+    expect(fake.posts().map((r) => r.session)).toEqual([null, "s-1", "s-1", "s-1", "s-1", "s-1"]);
+    const ids = fake.posts().filter((r) => r.id !== undefined).map((r) => r.id);
+    expect(ids).toHaveLength(5);
+    expect(new Set(ids).size).toBe(5);
+    expect(fake.deletes()).toEqual(["s-1"]);
+    expect(fake.sent.at(-1)!.http).toBe("DELETE");
+    expectClosed(1);
+  });
+
+  it("without a session ID no DELETE is sent", async () => {
+    const fake = server({ ids: false });
+    await checkAndCall(fake.upstream);
+    expect(fake.deletes()).toEqual([]);
+    expectClosed(1);
+  });
+
+  it("a 401 retry uses the refreshed token on a new session, and both sessions end", async () => {
+    let refused = false;
+    const fake = server({ answer: (r) => {
+      if (r.method !== "tools/call" || refused) return undefined;
+      refused = true;
+      return new Response(null, { status: 401 });
+    } });
+    await checkAndCall(fake.upstream);
+    expect(fake.refresh).toHaveBeenCalledTimes(1);
+    expect(fake.posts().filter((r) => r.method !== "notifications/initialized").map((r) => [r.method, r.session, r.auth])).toEqual([
+      ["initialize", null, "Bearer token-1"], ["tools/list", "s-1", "Bearer token-1"], ["tools/call", "s-1", "Bearer token-1"],
+      ["initialize", null, "Bearer token-2"], ["tools/list", "s-2", "Bearer token-2"], ["tools/call", "s-2", "Bearer token-2"]]);
+    expect(fake.deletes()).toEqual(["s-1", "s-2"]);
+    expectClosed(2);
+  });
+
+  it("a failed DELETE does not hide the result or the original error", async () => {
+    const answer = (r: Sent) => (r.http === "DELETE" ? new Response(null, { status: 500 }) : undefined);
+    expect(await checkAndCall(server({ answer }).upstream)).toEqual({ value: "a" });
+    const original = new Error("fictional original");
+    await expect(server({ answer }).upstream.session(async (session) => { await session.fingerprint(); throw original; })).rejects.toBe(original);
+    expectClosed(2);
+  });
+
+  it("a stalled DELETE is aborted after the time limit, and the client still closes", async () => {
+    const fake = server({ answer: (r) => (r.http === "DELETE" ? stalled(r) : undefined) });
+    const started = Date.now();
+    expect(await checkAndCall(fake.upstream)).toEqual({ value: "a" });
+    expect(Date.now() - started).toBeLessThan(4000);
+    expect(fake.sent.at(-1)!.signal?.aborted).toBe(true);
+    expectClosed(1);
+  });
+
+  it.each(["notifications/initialized", "tools/list"])("a changed Mcp-Session-Id on %s: tools/call is not sent", async (method) => {
+    const fake = server({ answer: (r) => {
+      if (r.method !== method) return undefined;
+      const headers = { "mcp-session-id": "s-other", "content-type": "application/json" };
+      return r.id === undefined ? new Response(null, { status: 202, headers })
+        : new Response(JSON.stringify({ jsonrpc: "2.0", id: r.id, result: { tools: [{ name: "read_it", inputSchema: { type: "object" } }] } }), { headers });
+    } });
+    await expect(checkAndCall(fake.upstream)).rejects.toMatchObject({ name: "UpstreamError", message: "The upstream server changed the MCP session." });
+    expect(fake.methods()).not.toContain("tools/call");
+    expectClosed(1);
+  });
+
+  it("a session ID that first appears on tools/list is refused too", async () => {
+    const fake = server({ ids: false, answer: (r) => (r.method === "tools/list"
+      ? new Response(JSON.stringify({ jsonrpc: "2.0", id: r.id, result: { tools: [] } }), { headers: { "mcp-session-id": "s-late", "content-type": "application/json" } }) : undefined) });
+    await expect(checkAndCall(fake.upstream)).rejects.toBeInstanceOf(UpstreamError);
+    expect(fake.methods()).not.toContain("tools/call");
+  });
+
+  it("a changed Mcp-Session-Id on tools/call keeps that result, and the next call is not sent", async () => {
+    const fake = server({ answer: (r) => (r.method === "tools/call"
+      ? new Response(JSON.stringify({ jsonrpc: "2.0", id: r.id, result: { content: [{ type: "text", text: "{\"value\":\"b\"}" }] } }),
+        { headers: { "mcp-session-id": "s-other", "content-type": "application/json" } }) : undefined) });
+    await fake.upstream.session(async (session) => {
+      await session.fingerprint();
+      expect(await session.call("read_it", {}, ok)).toEqual({ value: "b" });
+      await expect(session.call("read_it", {}, ok)).rejects.toBeInstanceOf(UpstreamError);
+    });
+    expect(fake.methods().filter((m) => m === "tools/call")).toHaveLength(1);
+  });
+
+  it.each(["initialize", "notifications/initialized", "tools/list", "tools/call"])("a stalled %s ends at the timeout, and the request is aborted", async (method) => {
+    const fake = server({ timeoutMs: 100, answer: (r) => (r.method === method ? stalled(r) : undefined) });
+    await expect(checkAndCall(fake.upstream)).rejects.toBeInstanceOf(UpstreamError);
+    expect(fake.methods().at(-1)).toBe(method === "tools/list" || method === "tools/call" ? "notifications/cancelled" : method);
+    expect(fake.posts().find((r) => r.method === method)!.signal?.aborted).toBe(true);
+    expect(fake.deletes()).toEqual(method === "initialize" ? [] : ["s-1"]);
+    expectClosed(1);
+  });
+
+  it("a refused notifications/initialized still ends the remote session", async () => {
+    const fake = server({ answer: (r) => (r.method === "notifications/initialized" ? new Response(null, { status: 500 }) : undefined) });
+    await expect(checkAndCall(fake.upstream)).rejects.toMatchObject({ name: "UpstreamError", status: 500 });
+    expect(fake.deletes()).toEqual(["s-1"]);
+    expect(fake.sent.at(-1)!.signal).toBeDefined();
+    expectClosed(1);
+  });
+
+  it("the session object throws after its operation ends, and opens nothing", async () => {
+    const fake = server();
+    const kept = await fake.upstream.session(async (session) => { await session.fingerprint(); return session; });
+    const count = fake.sent.length;
+    await expect(kept.fingerprint()).rejects.toThrow("The upstream session has ended with its operation.");
+    await expect(kept.call("read_it", {}, ok)).rejects.toThrow("The upstream session has ended with its operation.");
+    expect(fake.sent).toHaveLength(count);
+    expectClosed(1);
+  });
+
+  it("a request that still waits for its retry when the operation ends opens no new session", async () => {
+    const fake = server({ answer: (r) => (r.method === "tools/call" ? new Response(null, { status: 429, headers: { "retry-after": "0.05" } }) : undefined) });
+    let late: Promise<unknown> | undefined;
+    await fake.upstream.session(async (session) => {
+      await session.fingerprint();
+      late = session.call("read_it", {}, ok).catch((e: unknown) => e);
+      await vi.waitFor(() => expect(fake.deletes()).toEqual(["s-1"]));
+    });
+    expect(await late).toMatchObject({ name: "SessionEndedError" });
+    expect(fake.methods().filter((m) => m === "initialize")).toHaveLength(1);
+    expectClosed(1);
+  });
+
+  it("concurrent requests in one operation share one connection", async () => {
+    const fake = server();
+    await fake.upstream.session((session) => Promise.all([session.fingerprint(), session.call("read_it", {}, ok), session.call("read_it", {}, ok)]));
+    expect(fake.methods()).toEqual(["initialize", "notifications/initialized", "tools/list", "tools/call", "tools/call"]);
+    expect(fake.deletes()).toEqual(["s-1"]);
+    expectClosed(1);
+  });
 });

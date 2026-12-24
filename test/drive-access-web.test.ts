@@ -180,3 +180,50 @@ it("retains the Drive filter through both menus and the server confirmation", as
   const done = await s.post(path, { connector: "google-drive", version, confirmed: "1" });
   expect(done.headers.location).toBe("/rules?ok=deleted&connector=google-drive");
 });
+
+describe.each([
+  { page: "/rules?connector=google-drive", field: "connector", value: "google-drive", query: "?connector=google-drive", result: "/rules?ok=RESULT&connector=google-drive" },
+  { page: "/connections", field: "drive_from", value: "/connections", query: "?drive_from=/connections", result: "/connections?ok=RESULT" },
+])("Drive access from $page", ({ page, field, value, query, result }) => {
+  const hidden = `name="${field}" value="${value}"`;
+  const fields = { agent: "claude-code", [field]: value };
+  const get = async (cookie: string, url: string) => (await send("GET", url, { cookie })).body;
+  it("returns to the same page after a folder save, Edit, Back, Cancel and an edit retry", async () => {
+    const s = await start();
+    const saved = await s.post("/drive/access/folder", { ...fields, folder: "Finance" });
+    expect(saved.headers.location).toBe(result.replace("RESULT", "drive-folder"));
+    const list = await get(s.cookie, String(saved.headers.location));
+    expect(list).toContain("The folder is allowed.");
+    if (page === "/connections") expect(list).toContain('<details class="card drive" open>');
+    const path = `/rules/${s.app.rules.list()[0]!.id}`;
+    const edit = `${path}/edit${query}`;
+    expect(list).toContain(`href="${edit}">Edit</a>`);
+    const retry = await s.post(path, { ...fields, decision: "invalid" });
+    expect(retry.status).toBe(400);
+    for (const html of [await get(s.cookie, edit), retry.body]) {
+      expect(html).toContain(`href="${page}">← Back to`);
+      expect(html).toContain(`href="${page}">Cancel</a>`);
+      expect(html).toContain(hidden);
+    }
+    const updated = await s.post(path, { ...fields, decision: "ask", operation: "*" });
+    expect(updated.headers.location).toBe(result.replace("RESULT", "updated"));
+    expect(await get(s.cookie, String(updated.headers.location))).toContain("The rule is changed.");
+  });
+
+  it("keeps the source through full access confirmation without a referrer", async () => {
+    const s = await start();
+    const path = "/drive/access/full";
+    const form = (await get(s.cookie, page)).split(`action="${path}"`)[1]!.split("</form>")[0]!;
+    expect(form).toContain(hidden);
+    const ask = await s.post(path, fields);
+    expect(ask.body).toContain(hidden);
+    expect(ask.body).toContain(`href="${page}">Cancel</a>`);
+    const saved = await s.post(path, { ...fields, confirmed: "1" });
+    expect(saved.headers.location).toBe(result.replace("RESULT", "drive-full"));
+    const html = await get(s.cookie, String(saved.headers.location));
+    expect(html).toContain("Full Drive access is on.");
+    const table = html.split('<section id="drive-full">')[1]!.split("</table>")[0]!;
+    expect(table).not.toContain('class="scroll-x" tabindex');
+    expect(table).toMatch(/<details class="overflow">[^]*?<button class="danger">Turn off<\/button>[^]*?<\/details>/);
+  });
+});

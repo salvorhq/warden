@@ -968,7 +968,7 @@ describe("the sign-in card after a refusal", () => {
     vi.spyOn(auth, "blocked").mockReturnValue(241);
     const r = await t.post("/login", { token: "x" });
     expect([r.status, r.headers.get("retry-after"), card(r.body)]).toEqual([429, "241", true]);
-    expect(r.body).toContain("Too many failed logins. Wait 5 minutes, then log in again.");
+    expect(r.body).toContain("Too many failed logins. Wait 5 minutes, then sign in again.");
     expect((await t.post("/login", {}, { accept: "*/*" })).body).toBe("Too many failed logins. Try again later.");
   });
 

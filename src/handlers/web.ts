@@ -29,7 +29,7 @@ import { AUDIT_KINDS, auditEntryPage, auditPage, auditUrl, matchesKind, type Aud
 import { attentionItems, connectionsPage, connectors, isConnectorId, type ConnectionsView } from "../web/pages/connections-core.js";
 import { loginPage } from "../web/pages/login.js";
 import { confirmPage, DASHBOARD, noticePage, type Confirmation, type NoticeLink } from "../web/pages/notice.js";
-import { driveAccess, editRulePage, fullDriveQuestion, ruleRemoval, rulesPage, vaultDefaultOf } from "../web/pages/rules.js";
+import { driveAccess, editRulePage, fullDriveQuestion, ruleRemoval, ruleReturn, rulesPage, vaultDefaultOf, type RuleSource } from "../web/pages/rules.js";
 import { settingsPage } from "../web/pages/settings.js";
 import { listWithin, TARGET_WAIT_MS, targetCache } from "../web/pickers.js";
 import { AGENT_PATTERN, checkRuleInput, RuleInputError } from "../web/rule-changes.js";
@@ -586,8 +586,8 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
    * The confirmation page: a destructive form came without `confirmed`, such as from a browser without a script. The
    * caller asks the owner again before it reads the data of the question.
    */
-  const askFirst = (c: Context, nav: Page["nav"], ask: Omit<Confirmation, "action" | "cancel">, status = 200, flash: Page["flash"] = null) =>
-    c.show(status, "Confirm action", nav, confirmPage({ ...ask, action: c.path, cancel: originPage(c.input) }, c.csrf), flash);
+  const askFirst = (c: Context, nav: Page["nav"], ask: Omit<Confirmation, "action" | "cancel"> & { cancel?: string }, status = 200, flash: Page["flash"] = null) =>
+    c.show(status, "Confirm action", nav, confirmPage({ ...ask, action: c.path, cancel: ask.cancel ?? originPage(c.input) }, c.csrf), flash);
   /** The fields of the first form that the confirmed form must send again. */
   const keep = (c: OwnerContext, ...fields: string[]) => fields.flatMap((name): Array<[string, string]> => { const value = c.form?.get(name); return value ? [[name, value]] : []; });
   const ruleRefusal = (error: unknown): error is Error => error instanceof TargetError || error instanceof RuleInputError || error instanceof RuleConflictError;
@@ -674,7 +674,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
         if (!wantsHtml(input)) return text(res, 429, "Too many failed logins. Try again later.", headers);
         // The next try still opens the request of the approval link. A form that cannot be read names no request.
         const request = await readForm(input).then(requestOf, () => null);
-        return card(429, `Too many failed logins. Wait ${minutes} ${minutes === 1 ? "minute" : "minutes"}, then log in again.`, request, headers);
+        return card(429, `Too many failed logins. Wait ${minutes} ${minutes === 1 ? "minute" : "minutes"}, then sign in again.`, request, headers);
       }
       let form: URLSearchParams;
       try {
@@ -723,7 +723,13 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     const drive = driveAccess(await admin.rules.list(), view.agents.map((a) => a.id), c.csrf, await chatNames(), retry, undefined, await knownAgents(), hosted, "connections");
     return c.show(status, "Integrations", "connections", connectionsPage(view, now(), c.csrf, assets, drive, hosted, googleDisconnect, !!retry), flash);
   };
-  add("connections", "GET", "/connections", "owner", (c) => connectionsView(c, 200, toolChangeFlash(c.url.searchParams)));
+  add("connections", "GET", "/connections", "owner", (c) => {
+    const ok = c.url.searchParams.get("ok");
+    if (ok === "drive-folder" || ok === "drive-full" || ok === "updated") {
+      return connectionsView(c, 200, { kind: "ok", text: FLASH[ok]! }, { agent: "*", folder: "" });
+    }
+    return connectionsView(c, 200, toolChangeFlash(c.url.searchParams));
+  });
   add("tool-changes", "POST", "/tool-changes", "owner", async (c) => {
     const { res, form } = c;
     // the owner's session and the CSRF token are checked before this handler. The value is validated before config.yaml changes.
@@ -1039,13 +1045,20 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
   const sourceConnector = (c: Context) => {
     const source = originPage(c.input);
     const filter = source.startsWith("/rules?") ? new URLSearchParams(source.slice("/rules".length)).get("connector") : null;
-    const id = c.form?.get("connector") ?? filter ?? "";
+    const id = (c.form ?? c.url.searchParams).get("connector") ?? filter ?? "";
     return isConnectorId(id) ? id : undefined;
+  };
+  // Accept only a known filter or the fixed Integrations page, never a return URL from the form.
+  const ruleSource = (c: Context): RuleSource | undefined => {
+    const fields = c.form ?? c.url.searchParams;
+    if (fields.get("drive_from") === "/connections") return "connections";
+    return sourceConnector(c) ?? (originPage(c.input).split("?")[0] === "/connections" ? "connections" : undefined);
   };
   // the Google Drive section of the Rules page. Both routes make an ordinary owner rule, and the change goes to the audit log.
   const driveAccessRoute = (full: boolean) => async (c: Context) => {
     const agent = c.form!.get("agent") ?? "";
     const folder = (c.form!.get("folder") ?? "").trim();
+    const source = ruleSource(c);
     try {
       if (!full) {
         const resource = await resolveTarget(app, "gdrive-folder", folder, { driveFolders: folderReport });
@@ -1060,7 +1073,10 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
           const valid = checkRuleInput("gdrive:*", input).agent;
           // The same agents as on the page, so two agents with one name get the same words here.
           const nameOf = agentNames([...await knownAgents(), ...await agentIds(), ...(await admin.rules.list()).map((r) => r.agent), valid]);
-          return await askFirst(c, "rules", { question: fullDriveQuestion(valid, nameOf), label: "Turn on full Drive access", fields: keep(c, "agent") });
+          const fields = keep(c, "agent");
+          if (source === "connections") fields.push(["drive_from", "/connections"]);
+          else if (source) fields.push(["connector", source]);
+          return await askFirst(c, "rules", { question: fullDriveQuestion(valid, nameOf), label: "Turn on full Drive access", fields, cancel: source ? ruleReturn(source) : originPage(c.input) });
         }
         await admin.rules.create("gdrive:*", input);
       }
@@ -1070,12 +1086,12 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
       await c.current();
       const drive = { agent: agent || "*", folder };
       const flash = { kind: "error" as const, text: error.message };
-      if (!full && (c.form!.get("drive_from") === "/connections" || originPage(c.input).split("?")[0] === "/connections")) {
+      if (source === "connections") {
         return connectionsView(c, 400, flash, drive);
       }
-      return rulesList(c, 400, flash, { names: await chatNames(), drive, connector: sourceConnector(c) === "google-drive" ? "google-drive" : undefined });
+      return rulesList(c, 400, flash, { names: await chatNames(), drive, connector: source === "google-drive" ? "google-drive" : undefined });
     }
-    return redirect(c.res, full ? "/rules?ok=drive-full" : "/rules?ok=drive-folder");
+    return redirect(c.res, ruleReturn(source, full ? "drive-full" : "drive-folder"));
   };
   add("drive.access.folder", "POST", "/drive/access/folder", "owner", driveAccessRoute(false));
   add("drive.access.full", "POST", "/drive/access/full", "owner", driveAccessRoute(true));
@@ -1128,7 +1144,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     if (rule.source !== "owner") return redirect(c.res, "/rules");
     // The hosted AdminApi refuses each change of a rule, so the hosted pages have no form for one.
     if (hosted) return ruleChangeRefused(c);
-    return c.show(200, `Edit rule ${id}`, "rules", editRulePage(rule, await agentIds(), c.csrf, undefined, await chatNames(), await admin.rules.list(), vaultDefault, await knownAgents()));
+    return c.show(200, `Edit rule ${id}`, "rules", editRulePage(rule, await agentIds(), c.csrf, undefined, await chatNames(), await admin.rules.list(), vaultDefault, await knownAgents(), ruleSource(c)));
   });
   add("rules.update", "POST", "/rules/:id", "owner", async (c, [id]) => {
     const rule = await ruleOf(c, id!);
@@ -1143,9 +1159,9 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
       // The hosted pages have no form for a rule, also when the AdminApi gives no refusal.
       if (hosted) return ruleChangeRefused(c);
       await c.current();
-      return c.show(400, `Edit rule ${id}`, "rules", editRulePage(rule, await agentIds(), c.csrf, input, await chatNames(), await admin.rules.list(), vaultDefault, await knownAgents()), { kind: "error", text: error.message });
+      return c.show(400, `Edit rule ${id}`, "rules", editRulePage(rule, await agentIds(), c.csrf, input, await chatNames(), await admin.rules.list(), vaultDefault, await knownAgents(), ruleSource(c)), { kind: "error", text: error.message });
     }
-    return redirect(c.res, "/rules?ok=updated");
+    return redirect(c.res, ruleReturn(ruleSource(c), "updated"));
   });
   // Every other method on a rule address: "This rule does not exist." for a missing rule, and the common 404 page for a rule that exists.
   const ruleFallback = async (c: Context, [id]: string[]) => (await ruleOf(c, id!)) ? PASS : undefined;
@@ -1199,7 +1215,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     };
     const noSession = () => {
       res.response = undefined;
-      if (path.startsWith("/api/")) return json(res, 401, { error: "Log in first." });
+      if (path.startsWith("/api/")) return json(res, 401, { error: "Sign in first." });
       // After the sign-in, an approval link still opens its own request.
       const asked = input.method === "GET" && path.startsWith("/approvals/") ? path.slice("/approvals/".length) : "";
       return local ? redirect(res, REQUEST_ID.test(asked) ? `/login?request=${asked}` : "/login") : text(res, 401, "Sign in first.");

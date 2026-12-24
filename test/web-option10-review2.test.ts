@@ -194,11 +194,11 @@ describe("Google Drive rules by kind of request (M1, M2)", () => {
   it("warns before the removal of an ask rule that would give more access", async () => {
     const section = await drive(["codex", ALL, "ask"], ["*", ALL, "allow"]);
     const row = section.slice(section.indexOf("Full Drive access needs your approval each time for codex"));
-    const item = row.slice(0, row.indexOf("</li>"));
+    const item = row.slice(0, row.indexOf("</tr>"));
     const warning = "This gives Codex more access: full Drive access without a question, from another rule.";
     expect(/data-confirm="([^"]*)"/.exec(item)?.[1]).toContain(warning);
     expect(item.replace(/<[^>]*>/g, "")).not.toContain(warning);
-    expect(item).toContain("<button>Remove rule</button>");
+    expect(item).toMatch(/<details class="overflow">[^]*?<button class="danger">Remove rule<\/button><\/form><\/div><\/details>/);
     expect(item).not.toMatch(/Turn off/);
   });
 
@@ -215,7 +215,7 @@ describe("Google Drive rules by kind of request (M1, M2)", () => {
   it("keeps Turn off when the removal closes Drive", async () => {
     const section = await drive(["codex", ALL, "allow"]);
     expect(section).toContain('data-confirm="Turn off full Drive access for Codex?"');
-    expect(section).toContain("<button>Turn off</button>");
+    expect(section).toMatch(/<details class="overflow">[^]*?<button class="danger">Turn off<\/button><\/form><\/div><\/details>/);
   });
 });
 

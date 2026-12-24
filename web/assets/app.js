@@ -116,7 +116,8 @@ document.addEventListener("click", (e) => {
 const openMenu = () => document.querySelector("details.overflow[open]");
 function closeOutside(event) {
   const menu = openMenu();
-  if (menu && !menu.contains(event.target) && !confirmation?.open) menu.open = false;
+  // Cancel closes the dialog and restores focus before its click reaches the document.
+  if (menu && !menu.contains(event.target) && !confirmation?.open && !confirmation?.contains(event.target)) menu.open = false;
 }
 document.addEventListener("click", closeOutside);
 document.addEventListener("focusin", closeOutside);

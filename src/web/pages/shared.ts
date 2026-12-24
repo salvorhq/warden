@@ -12,8 +12,6 @@ export const facts = (rows: Array<[string, unknown]>) => html`<dl class="facts">
 export const command = (cmd: string) => html`<code>${cmd}</code>`;
 export const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
 
-export const trash = (label: string) => html`<button class="trash-button" aria-label="${label}" title="${label}">${glyph("trash")}</button>`;
-
 /** The mark of the client of an agent. An agent of an unknown client gets the general mark. */
 export function agentIcon(id: string, client: AgentClient | undefined = clientOf({ id })) {
   const key = id === "owner" || id === "*" ? id : client ?? "custom";

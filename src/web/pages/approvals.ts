@@ -75,7 +75,7 @@ export const requestTitle = (request: Pick<OwnerSummary, "question" | "operation
  * rule form with the agent, the target and the operation filled in. It shows only when a rule can cover the request.
  * `hosted`: the hosted Warden has no rule form, so the link does not show.
  */
-function answers(request: OwnerSummary, csrf: string, sort: ApprovalSort, row = false, returnTo: AnswerReturn = "/approvals", hosted = false): Raw {
+function answers(request: OwnerSummary, csrf: string, sort: ApprovalSort, row?: { label: string; review: boolean }, returnTo: AnswerReturn = "/approvals", hosted = false): Raw {
   const pending = request.items.filter((item) => item.state === "pending");
   const links = hosted || request.unreadable ? [] : pending.flatMap((item) => {
     const href = allowRule(request, item.resource);
@@ -83,12 +83,12 @@ function answers(request: OwnerSummary, csrf: string, sort: ApprovalSort, row = 
   });
   const once = html`<button class="${row ? "small" : "gold"}" data-choice="once" name="decision" value="allow_once">${glyph("check")}Allow once</button>`;
   const deny = html`<button class="danger" data-choice="deny" name="decision" value="deny">Deny</button>`;
-  const options = row ? overflow(request.id, html`${detailsLink(request, sort)}${links}${deny}`) : !links.length ? "" : html`
+  const options = row ? overflow(row.label, html`${row.review ? "" : detailsLink(request, sort)}${links}${deny}`) : !links.length ? "" : html`
 <button type="button" class="small" data-options aria-controls="options-${request.id}" aria-expanded="false" aria-label="More allow options">${glyph("down")}</button>
 <div class="choices" id="options-${request.id}" hidden>${links}</div>`;
   return html`<form method="post" action="/approvals/${request.id}" class="actions answers">
 ${csrfField(csrf)}${sortField(sort)}${returnField(returnTo)}
-${request.unreadable ? "" : once}${options}${row ? "" : deny}</form>`;
+${row?.review ? detailsLink(request, sort) : request.unreadable ? "" : once}${options}${row ? "" : deny}</form>`;
 }
 
 const pickBox = (r: OwnerSummary) =>
@@ -112,7 +112,7 @@ ${moreLines(request)}${pendingItems(request)}
 ${request.purpose ? html`<p class="purpose">${request.purpose}</p>` : ""}
 ${items > 1 ? html`<p class="purpose">This approval covers ${items} items.</p>` : ""}
 ${request.unreadable ? html`<p class="purpose">This Warden cannot read the request. You can only deny it.</p>` : ""}
-<div class="hero-foot">${answers(request, csrf, sort, false, options.returnTo, options.hosted)}${detailsLink(request, sort)}
+<div class="hero-foot">${answers(request, csrf, sort, undefined, options.returnTo, options.hosted)}${detailsLink(request, sort)}
 ${options.total ? html`<a class="view-all" href="/approvals">${options.total === 1 ? "View approval" : `View all ${options.total} approvals`} ${glyph("arrow")}</a>` : ""}</div>
 </section>`;
 }
@@ -154,13 +154,19 @@ function requestRow(r: OwnerSummary, now: number, csrf: string, sort: ApprovalSo
   const service = serviceOfRequest(r);
   const pending = r.items.filter((item) => item.state === "pending");
   const first = pending[0];
-  const summary = first?.description || first?.resource || headline(r)[1] || r.purpose || "";
+  const title = oneLine(requestTitle(r, nameOf), 100);
+  const [question, details] = headline(r);
+  const label = question || r.operation ? `${title.replace(/\.$/, "")} from ${nameOf(r.agent)}` : title;
+  // Even a short summary can be clipped on a narrow screen. Review the full write before allowing it.
+  const review = (service === "google-calendar" || service === "google-drive") && ["create", "update", "move"].includes(r.operation?.op ?? "");
+  const facts = review ? [details, r.purpose].filter(Boolean).join(" · ") : details;
+  const summary = facts || first?.description || first?.resource || r.purpose || "";
   const count = r.unreadable ? "Deny only" : pending.length > 1 ? plural(pending.length, "item", "items") : "";
   return html`<tr data-request>
 <td>${pickBox(r)}</td>
-<td><div class="request">${serviceIcon(service)}<div><span class="request-title">${SERVICE_NAME[service]} · <a class="subject" href="/approvals/${r.id}${sortQuery(sort)}">${oneLine(requestTitle(r, nameOf), 100)}</a></span>
+<td><div class="request">${serviceIcon(service)}<div><span class="request-title">${SERVICE_NAME[service]} · <a class="subject" href="/approvals/${r.id}${sortQuery(sort)}">${title}</a></span>
 ${count ? html`<span class="count">${count}</span>` : ""}<p class="lines">${oneLine(summary, 160)}</p></div></div></td>
-<td>${who(r.agent, nameOf)}</td><td>${when(r.created_at, now)}</td><td><div class="row-actions">${answers(r, csrf, sort, true, undefined, hosted)}</div></td>
+<td>${who(r.agent, nameOf)}</td><td>${when(r.created_at, now)}</td><td><div class="row-actions">${answers(r, csrf, sort, { label, review }, undefined, hosted)}</div></td>
 </tr>`;
 }
 
@@ -220,7 +226,7 @@ ${request.unreadable ? html`<p class="flash error">This Warden cannot read the r
 <h2>What it covers</h2>
 <ul class="rules">${request.items.map((item) => html`<li><span class="rule-text">${item.description || item.resource}${item.count !== null ? ` (${item.count})` : ""}</span>
 <span class="meta">${item.resource} · ${itemState(item.state)}${item.reason ? ` · ${item.reason}` : ""}</span></li>`)}</ul>
-${open ? answers(request, csrf, sort, false, undefined, hosted) : ""}
+${open ? answers(request, csrf, sort, undefined, undefined, hosted) : ""}
 ${canWithdraw ? html`<div class="form-actions">${withdraw(request, csrf, sort, nameOf)}</div>` : ""}
 </section>`;
 }

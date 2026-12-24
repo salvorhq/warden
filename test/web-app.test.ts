@@ -220,12 +220,13 @@ it("opens info on a button click, closes outside and restores focus on Escape", 
 });
 
 it("cancels or confirms the original form with its submitter exactly once", () => {
-  const accept = { ...events(), className: "gold" }, cancel = events(), message = { textContent: "" };
+  const accept = { ...events(), className: "gold" }, cancel = { ...events(), closest: () => null }, message = { textContent: "" };
   const confirmation = {
-    ...events(), showModal: vi.fn(), close: () => confirmation.fire("close"),
+    ...events(), showModal: vi.fn(), close: () => confirmation.fire("close"), contains: (target: object) => target === cancel,
     querySelector: (key: string) => key === "[data-accept]" ? accept : key === "[data-cancel]" ? cancel : message,
   };
-  const { document } = load({ confirmation }, {});
+  const menu = { open: true, contains: (target: object) => target === submitter };
+  const { document } = load({ confirmation }, { "details.overflow[open]": [menu] });
   const submitter = { textContent: "Revoke" };
   const preventDefault = vi.fn();
   const form = {
@@ -242,6 +243,9 @@ it("cancels or confirms the original form with its submitter exactly once", () =
   expect(message.textContent).toBe("Revoke <agent>?");
   expect(accept.className).toBe("danger");
   cancel.fire("click");
+  document.fire("focusin", { target: submitter });
+  document.fire("click", { target: cancel });
+  expect(menu.open).toBe(true);
   expect(form.requestSubmit).not.toHaveBeenCalled();
   submit();
   accept.fire("click");

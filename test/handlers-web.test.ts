@@ -310,7 +310,7 @@ describe("createWebFetchHandler for a hosted root (no Node, no disk, no sign-in 
     expect([r.status, await r.text()]).toEqual([401, "Sign in first."]);
     expect((await call("GET", "/login")).status).toBe(401);
     const api = await call("GET", "/api/rules");
-    expect([api.status, await api.json()]).toEqual([401, { error: "Log in first." }]);
+    expect([api.status, await api.json()]).toEqual([401, { error: "Sign in first." }]);
   });
 
   it("serves the static files of its manifest and renders the pages with its URLs", async () => {
@@ -383,7 +383,7 @@ describe("review fixes of the web fetch handler", () => {
     const page = await t.call("GET", "/rules");
     expect([page.status, await page.text()]).toEqual([401, "Sign in first."]);
     const api = await t.call("GET", "/api/audit");
-    expect([api.status, await api.json()]).toEqual([401, { error: "Log in first." }]);
+    expect([api.status, await api.json()]).toEqual([401, { error: "Sign in first." }]);
     const post = await t.call("POST", "/drive/access/full", t.form({ csrf: CSRF, agent: "codex" }));
     expect([post.status, await post.text()]).toEqual([401, "Sign in first."]);
     const rule = await t.call("POST", "/rules", t.form({ csrf: CSRF, kind: "vault", target: "vault://person/dob", agent: "codex", decision: "deny" }));
@@ -924,7 +924,7 @@ describe("review round 2 of the web fetch handler: the owner again before each c
     }
     signedIn = true;
     const api = await t.get("/api/rules");
-    expect([api.status, await api.json()]).toEqual([401, { error: "Log in first." }]);
+    expect([api.status, await api.json()]).toEqual([401, { error: "Sign in first." }]);
     // With the session intact the pages show.
     const ok = hosted(() => ({ tenant: "tenant-b" }));
     expect((await ok.get("/rules")).status).toBe(200);
@@ -1056,7 +1056,7 @@ describe("review round 2 of the web fetch handler: the owner again before each c
     // The first check passes, the last one (right before the answer leaves) fails.
     const t = hosted(() => (++calls >= 2 ? null : { tenant: "tenant-b" }));
     const r = await t.get("/api/nothing-here");
-    expect([r.status, await r.json()]).toEqual([401, { error: "Log in first." }]);
+    expect([r.status, await r.json()]).toEqual([401, { error: "Sign in first." }]);
     const ok = hosted(() => ({ tenant: "tenant-b" }));
     const found = await ok.get("/api/nothing-here");
     expect([found.status, await found.json()]).toEqual([404, { error: "Not found." }]);

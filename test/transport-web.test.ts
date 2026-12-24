@@ -161,7 +161,7 @@ describe("the route table", () => {
       for (const method of route.method === "ANY" ? ["GET", "POST"] : [route.method]) {
         for (const attempt of attempts) {
           const reply = await send(method, samplePath(route), { ...attempt, ...(method === "POST" ? { form: { csrf: "x", decision: "allow_once", agent: "*", kind: "email-all" } } : {}) });
-          if (route.path.startsWith("/api/")) expect([route.name, reply.status, reply.body]).toEqual([route.name, 401, '{"error":"Log in first."}']);
+          if (route.path.startsWith("/api/")) expect([route.name, reply.status, reply.body]).toEqual([route.name, 401, '{"error":"Sign in first."}']);
           else expect([route.name, reply.status, reply.headers.location]).toEqual([route.name, 303,
             // The page of one request keeps its ID for the time after the sign-in.
             route.name === "approvals.show" ? `/login?request=${samplePath(route).slice("/approvals/".length)}` : "/login"]);

@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -166,6 +166,14 @@ describe("Connections page connectors", () => {
     expect(row).toContain('data-open="disconnect-notion"');
     expect(page).toContain('<dialog id="notion-details"');
     expect(page).not.toMatch(/trash-button|Not connected|svc-more|small gold" data-open="connect/);
+  });
+
+  it("lets dialogs grow to fit the repair steps and Add account panel on desktop", () => {
+    const css = readFileSync(new URL("../web/assets/app.css", import.meta.url), "utf8");
+    const panel = /dialog \.connect-panel\s*\{([^}]*)\}/.exec(css)?.[1];
+    expect(panel).toMatch(/position:\s*static\b/);
+    expect(panel).toMatch(/width:\s*100%/);
+    expect(css).toMatch(/dialog \.connect\[open\]\s*\{[^}]*flex-basis:\s*100%/);
   });
 
   it("keeps a repairable service above Connect and leaves hosted WhatsApp last", () => {

@@ -525,6 +525,8 @@ summary.button { gap: 9px }
 .toggle,.chips li { min-height: 28px; padding: 3px 10px; border-radius: 8px; font-size: 12px; background: #ffffff05; color: var(--soft) }
 .connect { position: relative }
 .connect-panel { position: absolute; top: calc(100% + 6px); right: 0; z-index: 2; width: min(360px,78vw); padding: 16px; border-radius: 12px; text-align: left; background: #1c1f26; border: 1px solid var(--edge); box-shadow: 0 15px 32px #0006 }
+dialog .connect[open] { width: 100%; flex-basis: 100% }
+dialog .connect-panel { position: static; margin-top: 8px; width: 100% }
 .connect-panel code { color: var(--light) }
 .connect-panel p:first-child { margin-top: 0 }
 .add-list a { display: flex; padding: 9px 10px; border-radius: 8px }

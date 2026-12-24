@@ -135,7 +135,7 @@ ${action("remove", html`<button class="danger" aria-label="Revoke ${name}">Revok
 }
 
 /** `agents` is null when the list cannot be read after an agent was added. The page must still show the token. */
-export function agentsPage(agents: AgentRow[] | null, rules: RuleRow[], csrf: string, now: number, created?: CreatedAgent, input?: AgentForm, mcpUrl?: string, known: readonly AgentIdentity[] = []): Raw {
+export function agentsPage(agents: AgentRow[] | null, rules: RuleRow[], csrf: string, now: number, created?: CreatedAgent, input?: AgentForm, mcpUrl?: string, known: readonly AgentIdentity[] = [], hosted = false): Raw {
   const url = mcpUrl ?? MCP_URL;
   // The rules of a removed agent stay, so its name counts here too, as on the Rules page.
   const nameOf = agentNames([...known, ...agents ?? [], ...rules.map((r) => r.agent), ...created ? [{ id: created.id, ...(created.label ? { label: created.label } : {}) }] : []]);
@@ -144,7 +144,8 @@ export function agentsPage(agents: AgentRow[] | null, rules: RuleRow[], csrf: st
   const offered = offeredWith(form.harness);
   // Hosts can retain names after revocation. A failed list gives no evidence of inactivity.
   const active = new Set(agents?.map((a) => a.id));
-  const inactive = agents ? known.filter((a) => !active.has(a.id)) : [];
+  // In hosted mode, edge supplies the inactive list and the tenant can see only one page of active agents.
+  const inactive = !hosted && agents ? known.filter((a) => !active.has(a.id)) : [];
   const own = (id: string) => rules.filter((rule) => rule.agent === id).length;
   return html`<div class="heading between"><h1>Agents</h1>${addButton("agent")}</div>
 ${created ? createdCard(created, url, nameOf) : ""}

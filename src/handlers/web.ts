@@ -480,7 +480,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
   const answeredUrl = (ok: string, form: URLSearchParams | null) => form?.get("return_to") === "/" ? `/?ok=${ok}` : approvalsUrl(ok, sortOf(form));
 
   const agentsList = async (c: OwnerContext, status: number, flash: Page["flash"], extra: { created?: CreatedAgent; form?: AgentForm } = {}) =>
-    c.show(status, "Agents", "agents", agentsPage(await admin.agents.list(), await admin.rules.list(), c.csrf, now(), extra.created, extra.form, opts.mcpUrl, await knownAgents()), flash);
+    c.show(status, "Agents", "agents", agentsPage(await admin.agents.list(), await admin.rules.list(), c.csrf, now(), extra.created, extra.form, opts.mcpUrl, await knownAgents(), hosted), flash);
   /** A refusal of an agent command. The owner is checked again before the page reads its data. */
   const agentRefusal = async (c: OwnerContext, status: number, message: string, form?: AgentForm) => {
     await c.current();
@@ -500,7 +500,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     } catch (error) {
       // The store keeps only the hash, so only this answer has the token. A failed read of a list must not lose it.
       console.error(`[warden-web] error: ${errorClass(error)}`);
-      return c.show(200, "Agents", "agents", agentsPage(null, [], c.csrf, now(), created, undefined, opts.mcpUrl), flash);
+      return c.show(200, "Agents", "agents", agentsPage(null, [], c.csrf, now(), created, undefined, opts.mcpUrl, [], hosted), flash);
     }
   };
   /** `live` is the result of a full check in this request. It replaces the kept status, which can be older and say the opposite. */

@@ -30,12 +30,12 @@ const RAW_NAME = /Ag [0-9A-Fa-f]{8} /;
 const cleanups: Array<() => void> = [];
 afterEach(() => { for (const cleanup of cleanups.splice(0).reverse()) cleanup(); vi.restoreAllMocks(); });
 
-function open(app = makeApp(), wrap: (admin: ReturnType<typeof localAdmin>["admin"]) => ReturnType<typeof localAdmin>["admin"] = (admin) => admin, signedIn = () => true) {
+function open(app = makeApp(), wrap: (admin: ReturnType<typeof localAdmin>["admin"]) => ReturnType<typeof localAdmin>["admin"] = (admin) => admin, signedIn = () => true, hosted = false) {
   const dir = mkdtempSync(join(tmpdir(), "warden-identity-"));
   cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
   const own = localAdmin(app, { settings: new LocalConfigProvider(join(dir, "config.yaml")), webTokenPath: join(dir, "web-token") });
   cleanups.push(() => own.close());
-  const handler = createWebFetchHandler(app, { tenant: LOCAL_TENANT, admin: wrap(own.admin), assets: new DiskAssetManifest(), originPolicy: new WebOriginPolicy(new Set([HOST])),
+  const handler = createWebFetchHandler(app, { tenant: LOCAL_TENANT, admin: wrap(own.admin), hosted: { enabled: hosted }, assets: new DiskAssetManifest(), originPolicy: new WebOriginPolicy(new Set([HOST])),
     ownerAuth: { authenticate: async () => (signedIn() ? { tenant: LOCAL_TENANT, user: "sam", csrf: CSRF } : null) } });
   const get = async (path: string) => (await handler(new Request(`https://${HOST}${path}`, { headers: { host: HOST } }))).text();
   const post = (path: string, fields: Record<string, string>) => handler(new Request(`https://${HOST}${path}`, {
@@ -77,6 +77,20 @@ describe("the names of agents", () => {
     expect(["x", "any-agent", "owner", "*"].map(agentNames(lists[4]!))).toEqual(["You (x)", "Any Agent (any-agent)", "You", "any agent"]);
     // An agent that is not in the list does not get a name of the list.
     expect(agentNames([{ id: "work-bot", label: "Codex" }])("codex")).toBe("Codex (codex)");
+  });
+
+  it("only self-hosted Warden lists inactive agents when the current list is empty", async () => {
+    const known = [{ id: "desk", label: "Desk helper" }, { id: "home", label: "Home helper" }, { id: "work", label: "Work helper" }];
+    const page = (hosted: boolean) => open(makeApp(), (admin) => ({ ...admin, agents: { ...admin.agents,
+      list: async () => [], known: async () => known } }), undefined, hosted).get("/agents");
+
+    const hosted = await page(true);
+    const local = await page(false);
+    expect(hosted).toContain("Connected agents");
+    for (const text of ["Expired and revoked", "Inactive", ...known.map((a) => a.label)]) {
+      expect(hosted).not.toContain(text);
+      expect(local).toContain(text);
+    }
   });
 
   it("a host with made IDs shows the labels on every page, also of a removed agent", async () => {

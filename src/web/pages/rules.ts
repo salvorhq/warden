@@ -63,14 +63,14 @@ const fullDriveRemoval = (r: RuleRow, after: Removal, nameOf: AgentNamer) => ({
 /** The question before full Drive access, for the modal and for the confirmation page. */
 export const fullDriveQuestion = (agent: string, nameOf: AgentNamer): string => `Give ${agent === "*" ? "any agent" : nameOf(agent)} access to all of your Google Drive?`;
 
-/** The question before a rule goes away, for the confirmation page. The forms of the Rules page ask the same one. `now`: the rule in words, with its note. */
-export function ruleRemoval(rule: RuleRow, rules: RuleRow[], names?: ChatNames, vaultDefault?: VaultDefaultOf, known: readonly (string | AgentIdentity)[] = []): { question: string; label: string; now: string } {
-  const index = new RuleIndex(rules, names, [...known, rule.agent], vaultDefault);
-  // The index finds a rule by its object, so the row comes from the same list.
-  const row = rules.find((r) => r.id === rule.id) ?? rule;
-  const after = afterRemoval(index, row, names);
-  const now = `${ruleSentence(row, names, index.nameOf)}.${row.note ? ` Note: ${row.note}.` : ""}`;
-  return { now, ...(fullDriveSwitch(row) ? fullDriveRemoval(row, after, index.nameOf) : { question: removalQuestion(row, index.nameOf, names, after.text), label: "Delete rule" }) };
+/** The question before a rule goes away, for the confirmation page. The forms of the Rules page ask the same one. `now`: the rule in words, with its note.
+ *  The words and `version` both come from `rule`. A newer copy of it in `rules` is not used: the owner confirms exactly the rule in the question. */
+export function ruleRemoval(rule: RuleRow, rules: RuleRow[], names?: ChatNames, vaultDefault?: VaultDefaultOf, known: readonly (string | AgentIdentity)[] = []): { question: string; label: string; now: string; version: string } {
+  // The index finds a rule by its object, so this object takes the place of its copy in the list.
+  const index = new RuleIndex(rules.map((r) => r.id === rule.id ? rule : r), names, [...known, rule.agent], vaultDefault);
+  const after = afterRemoval(index, rule, names);
+  const now = `${ruleSentence(rule, names, index.nameOf)}.${rule.note ? ` Note: ${rule.note}.` : ""}`;
+  return { now, version: ruleVersion(rule), ...(fullDriveSwitch(rule) ? fullDriveRemoval(rule, after, index.nameOf) : { question: removalQuestion(rule, index.nameOf, names, after.text), label: "Delete rule" }) };
 }
 
 const DRIVE_OPS: readonly DriveOperationName[] = ["search", "read", "create", "update", "move"];

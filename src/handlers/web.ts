@@ -14,7 +14,7 @@ import { OwnerDecisionError, withdrawableItems } from "../application/lifecycle.
 import { SettingRefusedError, type AdminApi } from "../ports/admin.js";
 import type { AssetManifest } from "../ports/assets.js";
 import type { OwnerAuth, OwnerRequest, OwnerSession } from "../ports/auth.js";
-import { RuleChangedError, RuleConflictError, ruleVersion, type RuleRow } from "../rules.js";
+import { RuleChangedError, RuleConflictError, type RuleRow } from "../rules.js";
 import type { AnyTenantContext } from "../tenant-context.js";
 import type { OriginPolicy } from "../transports/origin.js";
 import { isToolChangeMode, isToolChangeTarget } from "../upstream/trust.js";
@@ -264,12 +264,18 @@ export function ambiguousPath(path: string): boolean {
 /** The path of the request target, also of a target that the routes refuse. */
 const rawPath = (input: WebInput): string => input.target?.pathname ?? (input.url || "/").split("?")[0]!;
 
+/** The Accept header names text/html, and not with the quality value 0, which refuses it. */
+const acceptsHtml = (accept: string): boolean => accept.split(",").some((range) => {
+  const [type, ...parameters] = range.split(";").map((part) => part.trim());
+  return type!.toLowerCase() === "text/html" && !parameters.some((parameter) => /^q\s*=\s*0(?:\.0*)?$/i.test(parameter));
+});
+
 /**
- * A browser that opens a page or sends a form: its Accept header names text/html. It gets each refusal as a page.
+ * A browser that opens a page or sends a form: its Accept header accepts text/html by name. It gets each refusal as a page.
  * Every other caller, and each /api/ and /static/ address, gets the plain text as before.
  */
 const wantsHtml = (input: WebInput): boolean =>
-  /\btext\/html\b/i.test(first(input.headers.accept) ?? "") && !/^\/(?:api|static)\//.test(rawPath(input));
+  acceptsHtml(first(input.headers.accept) ?? "") && !/^\/(?:api|static)\//.test(rawPath(input));
 
 /** The pages of this app that a form can come from. Each one answers a GET. */
 const ORIGIN_PAGE = /^\/(?:|rules|rules\/[1-9][0-9]{0,15}\/edit|approvals|approvals\/req_[A-Za-z0-9_-]{1,64}|agents|connections|settings|audit|login)$/;
@@ -840,7 +846,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
         const request = await admin.approvals.show(id!);
         // The same check as the withdrawal itself, so the page never asks about a withdrawal that cannot work.
         withdrawableItems(request.items, resource);
-        return askFirst(c, "approvals", { question: withdrawQuestion(request, agentNames([...await knownAgents(), request.agent])), label: "Withdraw approval", fields: keep(c, "sort", "resource") });
+        return askFirst(c, "approvals", { question: withdrawQuestion(request, agentNames([...await knownAgents(), request.agent]), resource), label: "Withdraw approval", fields: keep(c, "sort", "resource") });
       }
       await admin.approvals.withdraw(id!, { ...(resource ? { resource } : {}), by: { surface: "web", user: c.session.user } });
       return redirect(c.res, approvalsUrl("withdrawn", sortOf(c.form)));
@@ -1022,19 +1028,20 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
   add("drive.access.folder", "POST", "/drive/access/folder", "owner", driveAccessRoute(false));
   add("drive.access.full", "POST", "/drive/access/full", "owner", driveAccessRoute(true));
 
+  const ruleMissing = async (c: Context) => {
+    await c.current();
+    return rulesList(c, 404, { kind: "error", text: "This rule does not exist." });
+  };
   /** The rule of a /rules/:id route. A missing rule answers 404 here, for each method, as before. */
   const ruleOf = async (c: Context, id: string) => {
     const rule = await admin.rules.get(Number(id));
-    if (!rule) {
-      await c.current();
-      await rulesList(c, 404, { kind: "error", text: "This rule does not exist." });
-    }
+    if (!rule) await ruleMissing(c);
     return rule;
   };
   /** The confirmation page of a removal. `changed`: the rule is not the one that the owner confirmed, so the page shows the rule of now. */
   const askRemoval = async (c: Context, rule: RuleRow, changed = false) => {
-    const { now: words, ...ask } = ruleRemoval(rule, await admin.rules.list(), await chatNames(), vaultDefault, [...await knownAgents(), ...await agentIds()]);
-    return askFirst(c, "rules", { ...ask, fields: [["version", ruleVersion(rule)]] }, changed ? 409 : 200,
+    const { now: words, version, ...ask } = ruleRemoval(rule, await admin.rules.list(), await chatNames(), vaultDefault, [...await knownAgents(), ...await agentIds()]);
+    return askFirst(c, "rules", { ...ask, fields: [["version", version]] }, changed ? 409 : 200,
       changed ? { kind: "error", text: `This rule changed after you opened the confirmation. Nothing was deleted. The rule is now: ${words}` } : null);
   };
   add("rules.delete", "POST", "/rules/:id/delete", "owner", async (c, [id]) => {
@@ -1044,8 +1051,9 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     // Without a version, nothing says which rule the owner confirmed.
     const version = c.form!.get("version");
     if (!isConfirmed(c) || !version) return hosted ? ruleChangeRefused(c) : askRemoval(c, rule);
+    let removed: boolean;
     try {
-      await admin.rules.remove(Number(id), { version });
+      removed = await admin.rules.remove(Number(id), { version });
     } catch (error) {
       if (isRefusal(error)) return ruleChangeRefused(c);
       if (!(error instanceof RuleChangedError)) throw error;
@@ -1054,7 +1062,8 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
       await c.current();
       return askRemoval(c, changed, true);
     }
-    return redirect(c.res, "/rules?ok=deleted");
+    // Another change removed the rule after the read above. This request deleted nothing.
+    return removed ? redirect(c.res, "/rules?ok=deleted") : ruleMissing(c);
   });
   add("rules.edit", "GET", "/rules/:id/edit", "owner", async (c, [id]) => {
     const rule = await ruleOf(c, id!);

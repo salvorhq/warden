@@ -144,9 +144,14 @@ describe("a destructive form without the confirmation", () => {
   it("only the exact value 1 confirms, and the CSRF token is still necessary", async () => {
     const t = open();
     const { id } = await t.admin.rules.create("vault://person/dob", rule);
-    for (const confirmed of ["", "0", "true", "11"]) expect((await t.post(`/rules/${id}/delete`, { confirmed })).status).toBe(200);
-    expect((await t.post(`/rules/${id}/delete`, { confirmed: "1", csrf: "wrong" })).status).toBe(403);
+    // The version is right in each form, so only the field under test can stop the removal.
+    const version = ruleVersion((await t.admin.rules.get(id))!);
+    expect((await t.post(`/rules/${id}/delete`, { version })).status).toBe(200);
+    for (const confirmed of ["", "0", "true", "11"]) expect((await t.post(`/rules/${id}/delete`, { version, confirmed })).status, confirmed).toBe(200);
+    expect((await t.post(`/rules/${id}/delete`, { version, confirmed: "1", csrf: "wrong" })).status).toBe(403);
     expect(await t.admin.rules.list()).toHaveLength(1);
+    expect((await t.post(`/rules/${id}/delete`, { version, confirmed: "1" })).location).toBe("/rules?ok=deleted");
+    expect(await t.admin.rules.list()).toEqual([]);
   });
 
   it("a rule that changed after the question stays, and the owner gets the question about the new rule", async () => {
@@ -187,6 +192,43 @@ describe("a destructive form without the confirmation", () => {
     });
     expect((await t.post(form.action, form.fields)).status).toBe(409);
     expect(await t.admin.rules.get(id)).toMatchObject({ decision: "allow" });
+  });
+
+  it("the question and the version come from one read, so a change between the reads cannot confirm another rule", async () => {
+    const t = open();
+    for (const id of ["codex", "claude-code"]) t.app.agents.add(id);
+    const { id } = await t.admin.rules.create("vault://person/dob", rule);
+    const old = (await t.admin.rules.get(id))!;
+    const question = confirmForm((await t.post(`/rules/${id}/delete`)).body).question;
+    // Another tab changes the rule after the page read it, and before the page reads the list for the effect.
+    const list = t.admin.rules.list.bind(t.admin.rules);
+    vi.spyOn(t.admin.rules, "list").mockImplementationOnce(async () => {
+      await t.admin.rules.update(id, { ...rule, agent: "claude-code", decision: "allow" });
+      return list();
+    });
+    const form = confirmForm((await t.post(`/rules/${id}/delete`)).body);
+    expect(form.question).toBe(question);
+    expect(form.fields.version).toBe(ruleVersion(old));
+    // The owner confirmed the old rule, so the new one stays.
+    const again = await t.post(form.action, form.fields);
+    expect(again.status).toBe(409);
+    expect(confirmForm(again.body).question).toContain("Claude Code");
+    expect(await t.admin.rules.get(id)).toMatchObject({ agent: "claude-code", decision: "allow" });
+  });
+
+  it("a rule that another change removed first gives 404, not a success", async () => {
+    const t = open();
+    const { id } = await t.admin.rules.create("vault://person/dob", rule);
+    const form = confirmForm((await t.post(`/rules/${id}/delete`)).body);
+    const remove = t.admin.rules.remove.bind(t.admin.rules);
+    vi.spyOn(t.admin.rules, "remove").mockImplementationOnce(async (n, options) => {
+      await remove(n);
+      return remove(n, options);
+    });
+    const r = await t.post(form.action, form.fields);
+    expect([r.status, r.location, shell(r.body)]).toEqual([404, null, true]);
+    expect(r.body).toContain("This rule does not exist.");
+    expect(t.app.audit.tail(100).filter((row) => row.entry.status === "rule_deleted")).toHaveLength(1);
   });
 
   it("a confirmation without a version asks again, and a rule that is gone gives 404", async () => {
@@ -265,6 +307,28 @@ describe("Withdraw approval", () => {
     const done = await t.post(form.action, form.fields);
     expect([done.status, done.location]).toEqual([303, "/approvals?ok=withdrawn&sort=oldest"]);
     expect(itemStates(world, id)).toEqual(["denied"]);
+  });
+
+  it("names the selected item, and withdraws only that item", async () => {
+    const t = open();
+    t.app.agents.add("codex");
+    const items = [["vault://person/dob", "Date of birth"], ["vault://preferences/wines", "Favorite wines"]].map(([uri, description]) => ({ uri: uri!, description: description!, reason: "ask" }));
+    const make = (some: typeof items) => t.app.pending.create({ agent: "codex", approvalMode: "owner", question: "Which gift?", purpose: "Buy a gift", taskId: null, items: some }, 24).id;
+    const id = make(items);
+    await t.admin.approvals.decide(id, "allow_once");
+    const form = confirmForm((await t.post(`/approvals/${id}/withdraw`, { resource: items[1]!.uri })).body);
+    expect(form.question).toBe('Withdraw the approval for "Favorite wines" in the request "Which gift?" from Codex? This denies only this item. The other items in the request do not change. It works only before the delivery starts.');
+    expect(form.fields.resource).toBe(items[1]!.uri);
+    // Without an item, the question is about the whole request, as before.
+    expect(confirmForm((await t.post(`/approvals/${id}/withdraw`)).body).question).toBe('Withdraw the approval for "Which gift?" from Codex? This denies the request. It works only before the delivery starts.');
+    expect((await t.post(form.action, form.fields)).status).toBe(303);
+    expect((await t.admin.approvals.show(id)).items.map((item) => [item.resource, item.state])).toEqual([[items[0]!.uri, "approved_once"], [items[1]!.uri, "denied"]]);
+    // The only item of a request: there are no other items to speak of.
+    const single = make(items.slice(0, 1));
+    await t.admin.approvals.decide(single, "allow_once");
+    const { question } = confirmForm((await t.post(`/approvals/${single}/withdraw`, { resource: items[0]!.uri })).body);
+    expect(question).toContain('Withdraw the approval for "Date of birth" in the request');
+    expect(question).not.toContain("other items");
   });
 
   it("asks nothing when the request has no approval to withdraw", async () => {
@@ -435,6 +499,18 @@ describe("error pages for a browser", () => {
     expect(shell((await t.send("GET", "/rules", { ...BROWSER, host: "evil.example" })).body)).toBe(false);
     expect(shell((await t.post("/rules", { csrf: "wrong" })).body)).toBe(true);
     expect((await t.send("PUT", "/api/rules", BROWSER)).body).toBe("Method not allowed.");
+  });
+
+  it("a caller that refuses HTML with q=0 gets the plain text", async () => {
+    const t = open();
+    for (const [accept, page] of [
+      ["text/plain, text/html;q=0", false], ["text/html; q=0.000, */*", false], ["TEXT/HTML;level=1;Q=0", false], ["application/json, text/html-sandboxed", false],
+      ["text/html", true], ["text/html;q=0.001", true], ["text/plain, Text/HTML ; q=0.9", true], [BROWSER.accept, true],
+    ] as const) {
+      const r = await t.send("PUT", "/rules", { accept });
+      expect([accept, r.status, r.type]).toEqual([accept, 405, `text/${page ? "html" : "plain"}; charset=utf-8`]);
+      if (!page) expect(r.body).toBe("Method not allowed.");
+    }
   });
 
   it("an unexpected error is a neutral page with Retry, and never shows its message", async () => {

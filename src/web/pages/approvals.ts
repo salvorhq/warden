@@ -120,10 +120,15 @@ ${options.total ? html`<a class="view-all" href="/approvals">${options.total ===
 
 /** No request name in a question is longer than this. */
 const NAME_CHARS = 200;
-/** The question before a withdrawal: which request, and what the withdrawal does. */
-export const withdrawQuestion = (request: OwnerSummary, nameOf: AgentNamer = agentName): string =>
+/** The question before a withdrawal: which request, and what the withdrawal does. `resource`: the withdrawal is only for this item of the request. */
+export function withdrawQuestion(request: OwnerSummary, nameOf: AgentNamer = agentName, resource?: string): string {
   // Without a question or a call, the title has the name of the agent already.
-  `Withdraw the approval for "${fullLine(requestTitle(request, nameOf), NAME_CHARS)}"${headline(request)[0] || request.operation ? ` from ${nameOf(request.agent)}` : ""}? This denies the request. It works only before the delivery starts.`;
+  const title = `"${fullLine(requestTitle(request, nameOf), NAME_CHARS)}"${headline(request)[0] || request.operation ? ` from ${nameOf(request.agent)}` : ""}`;
+  const item = resource ? request.items.find((i) => i.resource === resource) : undefined;
+  const what = item ? `"${fullLine(item.description || item.resource, NAME_CHARS)}" in the request ${title}` : title;
+  const effect = !item ? "This denies the request." : `This denies only this item.${request.items.length > 1 ? " The other items in the request do not change." : ""}`;
+  return `Withdraw the approval for ${what}? ${effect} It works only before the delivery starts.`;
+}
 const withdraw = (request: OwnerSummary, csrf: string, sort: ApprovalSort, nameOf: AgentNamer) => html`<form method="post" action="/approvals/${request.id}/withdraw" class="inline" data-confirm-style="danger" data-confirm="${withdrawQuestion(request, nameOf)}">
 ${csrfField(csrf)}${sortField(sort)}<button class="danger">Withdraw approval</button></form>`;
 

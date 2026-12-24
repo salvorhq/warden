@@ -1,5 +1,5 @@
 import type { AuditLog } from "../audit.js";
-import { compareFingerprint, UpstreamError, UpstreamMcp, type Fingerprint, type UpstreamSession } from "../upstream/mcp.js";
+import { compareFingerprint, sameFingerprint, UpstreamError, UpstreamMcp, type Fingerprint, type UpstreamSession } from "../upstream/mcp.js";
 import { autoAcceptable, toolChangeEntry } from "../upstream/trust.js";
 import type { GranolaCredentialSource } from "../ports/connector-credentials.js";
 import { GranolaFormatError, parseAnswer, parseFolders, parseMeetings, parseTranscript } from "./parse.js";
@@ -118,14 +118,27 @@ export class GranolaMcpSource implements GranolaSource {
   }
 
   private async check(session: UpstreamSession): Promise<Set<string>> {
-    return this.verify(await session.fingerprint());
+    const verify = this.startCheck();
+    return verify(await session.fingerprint());
+  }
+
+  /**
+   * Start a tool check, before tools/list is sent. A kept result ends here, so it does not outlive a check that fails.
+   * The pin of this moment is the one that the check expects.
+   */
+  private startCheck(): (current: Fingerprint) => Promise<Set<string>> {
+    this.checkedAt = null;
+    const expected = this.pinned();
+    return (current) => this.verify(current, expected);
   }
 
   /** Compare the tools of a session with the pin. It throws when a call must not be sent. */
-  private async verify(current: Fingerprint): Promise<Set<string>> {
-    const stored = this.pinned();
+  private async verify(current: Fingerprint, expected: Fingerprint): Promise<Set<string>> {
     // A kept result is no longer valid if this check fails.
     this.checkedAt = null;
+    const stored = this.pinned();
+    // Another check or the owner accepted new tools after this one started. This tool list can be older than that pin.
+    if (!sameFingerprint(stored, expected)) throw new GranolaBlockedError("The accepted Granola tools changed during the check. Try again.");
     const { blocked } = compareFingerprint(stored, current, GRANOLA_ALLOWLIST);
     if (blocked.length) {
       const change = this.o.audit && this.o.trusted?.()
@@ -154,9 +167,12 @@ export class GranolaMcpSource implements GranolaSource {
       const op: Operation = { session, present: null };
       return work(async (tool, args) => {
         await this.ready(tool, op);
-        return session.call(tool, args, async (current) => {
-          op.present = await this.verify(current);
-          this.offers(tool, op.present);
+        return session.call(tool, args, () => {
+          const verify = this.startCheck();
+          return async (current) => {
+            op.present = await verify(current);
+            this.offers(tool, op.present);
+          };
         });
       });
     });

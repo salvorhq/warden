@@ -1,5 +1,5 @@
 import type { AuditLog } from "../audit.js";
-import { compareFingerprint, UpstreamError, type Fingerprint, type UpstreamMcp, type UpstreamSession } from "../upstream/mcp.js";
+import { compareFingerprint, sameFingerprint, UpstreamError, type Fingerprint, type UpstreamMcp, type UpstreamSession } from "../upstream/mcp.js";
 import { autoAcceptable, toolChangeEntry } from "../upstream/trust.js";
 import { review } from "./connect.js";
 import type { NotionCredentialSource } from "../ports/connector-credentials.js";
@@ -122,14 +122,27 @@ export class NotionMcpSource implements NotionSource {
   }
 
   private async check(session: UpstreamSession): Promise<void> {
-    return this.verify(await session.fingerprint());
+    const verify = this.startCheck();
+    return verify(await session.fingerprint());
+  }
+
+  /**
+   * Start a tool check, before tools/list is sent. A kept result ends here, so it does not outlive a check that fails.
+   * The pin of this moment is the one that the check expects.
+   */
+  private startCheck(): (current: Fingerprint) => Promise<void> {
+    this.checkedAt = null;
+    const expected = this.pinned();
+    return (current) => this.verify(current, expected);
   }
 
   /** Compare the tools of a session with the pin. It throws when a call must not be sent. */
-  private async verify(current: Fingerprint): Promise<void> {
-    const stored = this.pinned();
+  private async verify(current: Fingerprint, expected: Fingerprint): Promise<void> {
     // A kept result is no longer valid if this check fails.
     this.checkedAt = null;
+    const stored = this.pinned();
+    // Another check or the owner accepted new tools after this one started. This tool list can be older than that pin.
+    if (!sameFingerprint(stored, expected)) throw new NotionBlockedError("The accepted Notion tools changed during the check. Try again.");
     // Hosted keeps no check result: `blocked` is set only in the retained mode. The error blocks the operation itself.
     const block = (value: boolean) => { if (this.retain) this.blocked = value; };
     const { blocked } = compareFingerprint(stored, current, NOTION_ALLOWLIST);
@@ -162,11 +175,19 @@ export class NotionMcpSource implements NotionSource {
     return name;
   }
 
-  /** Send a checked call. A retry on a new MCP session checks the tools of that session first. */
-  private send(session: UpstreamSession, name: string, call: NotionCall): Promise<Record<string, unknown>> {
-    return session.call(name, upstreamArgs(call, name), async (current) => {
-      await this.verify(current);
-      if (!(name in current.tools)) throw new NotionBlockedError("Notion does not offer this tool.");
+  /**
+   * Send a checked call. A retry on a new MCP session checks the tools of that session first. `rechecking` gets true when
+   * that check starts and false when it passed, so a write can tell a failed check from a failure of the call itself.
+   */
+  private send(session: UpstreamSession, name: string, call: NotionCall, rechecking: (now: boolean) => void = () => {}): Promise<Record<string, unknown>> {
+    return session.call(name, upstreamArgs(call, name), () => {
+      rechecking(true);
+      const verify = this.startCheck();
+      return async (current) => {
+        await verify(current);
+        if (!(name in current.tools)) throw new NotionBlockedError("Notion does not offer this tool.");
+        rechecking(false);
+      };
     });
   }
 
@@ -210,7 +231,11 @@ export class NotionMcpSource implements NotionSource {
         let name: string;
         try { name = await this.upstreamName(call.tool, session); }
         catch (error) { throw refusedBeforeWrite(error) ? error : new NotionToolCheckError(error); }
-        return this.send(session, name, call);
+        // A retry starts only after Notion refused the first request with a 401 or a 429. While the new session is not checked,
+        // no second request was sent, so a failure is a refusal too.
+        let rechecking = false;
+        try { return await this.send(session, name, call, (now) => { rechecking = now; }); }
+        catch (error) { throw rechecking ? new NotionToolCheckError(error) : error; }
       }));
     }
     // A write can move a page or change a title. The next decision must read the new facts.

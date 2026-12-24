@@ -18,13 +18,22 @@ function wire() {
   const seen: Step[] = [];
   const fail: Partial<Record<Step, number[]>> = {};
   /** Runs when a request gets a fictional failure, so a test can change the server between two attempts. */
-  const hooks = { onFail: () => {} };
+  const hooks: { onFail: () => void; holdList: Promise<void> | null } = { onFail: () => {}, holdList: null };
   const fetchImpl: typeof fetch = async (input, init) => {
     const method = typeof init?.body === "string" ? (JSON.parse(init.body) as { method?: string }).method : undefined;
     if (method && STEPS.includes(method)) {
       seen.push(method as Step);
       const status = fail[method as Step]?.shift();
       if (status) { hooks.onFail(); return new Response("fictional failure", { status, headers: { "retry-after": "0" } }); }
+    }
+    if (method === "tools/list" && hooks.holdList) {
+      // The server answers now, and the answer arrives late.
+      const held = hooks.holdList;
+      hooks.holdList = null;
+      const response = await fetch(input, init);
+      const body = await response.text();
+      await held;
+      return new Response(body, { status: response.status, headers: { "content-type": response.headers.get("content-type")! } });
     }
     return fetch(input, init);
   };
@@ -187,6 +196,57 @@ describe.each([["Granola", granola], ["Notion", notion]] as const)("%s: one MCP 
     expectClosed(2);
   });
 
+  it.each(["initialize", "tools/list"] as const)("a kept tool check ends when %s of the replacement session fails", async (step) => {
+    const { net, read } = await make(true);
+    await read();
+    net.seen.length = 0;
+    net.fail["tools/call"] = [429];
+    net.hooks.onFail = () => { net.fail[step] = [500]; net.hooks.onFail = () => {}; };
+    await expect(read()).rejects.toMatchObject({ name: "UpstreamError", status: 500 });
+    expect(net.seen).toEqual(["initialize", "tools/call", "initialize", ...(step === "tools/list" ? ["tools/list"] : [])]);
+    net.seen.length = 0;
+    await read();
+    expect(net.seen).toEqual(["initialize", "tools/list", "tools/call"]);
+    expectClosed(4);
+  });
+
+  it.each(["first check", "check on a replacement session"])("a slow old tool list does not replace a newer accepted pin (%s)", async (when) => {
+    const { fake, net, pin, o, Blocked } = await make();
+    const accepted: Fingerprint[] = [];
+    const audit = { append: vi.fn() };
+    const trusting = { ...o, trusted: () => true, audit: audit as never, publisher: new URL(o.upstream.url).origin,
+      vault: { load: () => pin, acceptTools: async ({ fingerprint }: { fingerprint: Fingerprint }) => { accepted.push(fingerprint); pin.fingerprint = fingerprint; } } as never };
+    const read = _name === "Granola"
+      ? ((source) => () => source.folders() as Promise<unknown>)(new GranolaMcpSource(trusting))
+      : ((source) => () => source.fetch(WIKI) as Promise<unknown>)(new NotionMcpSource(trusting));
+    const old = pin.fingerprint;
+    let release = () => {};
+    const hold = () => { net.hooks.holdList = new Promise<void>((resolve) => { release = resolve; }); };
+    if (when === "first check") hold();
+    else {
+      net.fail["tools/call"] = [429];
+      net.hooks.onFail = () => { hold(); net.hooks.onFail = () => {}; };
+    }
+    const lists = when === "first check" ? 1 : 2;
+    const slow = read().catch((e: unknown) => e);
+    await vi.waitFor(() => { expect(net.seen.filter((m) => m === "tools/list")).toHaveLength(lists); expect(fake.state.schema).toBe("v1"); });
+    // The held answer holds the old schema: give the server time to make it before the schema changes.
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    fake.state.schema = "v2";
+    await read();
+    const newer = pin.fingerprint;
+    expect(newer).not.toEqual(old);
+    const before = fake.mcpCalls.length;
+    release();
+    const error = await slow;
+    expect(error).toBeInstanceOf(Blocked);
+    expect((error as Error).message).toMatch(/changed during the check/);
+    expect(pin.fingerprint).toBe(newer);
+    expect(accepted).toEqual([newer]);
+    expect(audit.append).toHaveBeenCalledTimes(1);
+    expect(fake.mcpCalls).toHaveLength(before);
+  });
+
   it.each([false, true])("concurrent operations (retainToolCheck %s)", async (retain) => {
     const { net, o } = await make(retain);
     // Give each session an ID, and record the steps of each session apart.
@@ -242,6 +302,36 @@ describe("Notion write", () => {
     await expect(source.write(update)).rejects.toBeInstanceOf(UpstreamError);
     expectClosed(2);
   });
+
+  it.each([
+    ["initialize", 429, false], ["tools/list", 429, false], ["tools/list", 401, false], ["tools/list", 429, true],
+  ] as const)("a failed %s of the replacement session after a %i is a failure before the send (retainToolCheck %s)", async (step, status, retain) => {
+    const { net, source } = await notion(retain);
+    if (retain) await source.prepare(update.tool);
+    net.fail["tools/call"] = [status];
+    net.hooks.onFail = () => { net.fail[step] = [500]; net.hooks.onFail = () => {}; };
+    const error = await source.write(update).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(NotionToolCheckError);
+    expect((error as Error).cause).toMatchObject({ name: "UpstreamError", status: 500 });
+    expect(net.seen.filter((m) => m === "tools/call")).toHaveLength(1);
+  });
+
+  it("a changed tool on the replacement session is a failure before the send", async () => {
+    const { fake, net, source } = await notion();
+    net.fail["tools/call"] = [429];
+    net.hooks.onFail = () => { fake.state.schema = "v2"; };
+    const error = await source.write(update).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(NotionToolCheckError);
+    expect((error as Error).cause).toBeInstanceOf(NotionBlockedError);
+    expect(net.seen.filter((m) => m === "tools/call")).toHaveLength(1);
+  });
+
+  it("a failure of the second write itself stays an unknown outcome", async () => {
+    const { net, source } = await notion();
+    net.fail["tools/call"] = [429, 500];
+    await expect(source.write(update)).rejects.toMatchObject({ name: "UpstreamError", status: 500 });
+    expect(net.seen.filter((m) => m === "tools/call")).toHaveLength(2);
+  });
 });
 
 it("tools/list on the session does not make the tool call stricter: a result without structured content still parses", async () => {
@@ -262,12 +352,12 @@ it("tools/list on the session does not make the tool call stricter: a result wit
     } });
   const result = await upstream.session(async (session) => {
     await session.fingerprint();
-    return session.call("read_it", { id: "a" }, () => undefined);
+    return session.call("read_it", { id: "a" }, () => () => undefined);
   });
   expect(result).toEqual({ value: "a" });
   expect(net.seen).toEqual(["initialize", "tools/list", "tools/call"]);
   // The allowlist also holds inside a session.
-  await expect(upstream.session((session) => session.call("delete_it", {}, () => undefined))).rejects.toBeInstanceOf(UpstreamError);
+  await expect(upstream.session((session) => session.call("delete_it", {}, () => () => undefined))).rejects.toBeInstanceOf(UpstreamError);
   expectClosed(1);
 });
 
@@ -305,7 +395,7 @@ describe("a server with MCP sessions", () => {
     const deletes = () => sent.filter((r) => r.http === "DELETE").map((r) => r.session);
     return { upstream, sent, posts, methods, deletes, refresh };
   }
-  const ok = () => undefined;
+  const ok = () => () => undefined;
   const checkAndCall = (upstream: UpstreamMcp, calls = 1) => upstream.session(async (session) => {
     await session.fingerprint();
     let result: unknown;
@@ -377,6 +467,8 @@ describe("a server with MCP sessions", () => {
     } });
     await expect(checkAndCall(fake.upstream)).rejects.toMatchObject({ name: "UpstreamError", message: "The upstream server changed the MCP session." });
     expect(fake.methods()).not.toContain("tools/call");
+    // Only the session of the initialize response ends. Warden did not open s-other.
+    expect(fake.deletes()).toEqual(["s-1"]);
     expectClosed(1);
   });
 
@@ -385,6 +477,7 @@ describe("a server with MCP sessions", () => {
       ? new Response(JSON.stringify({ jsonrpc: "2.0", id: r.id, result: { tools: [] } }), { headers: { "mcp-session-id": "s-late", "content-type": "application/json" } }) : undefined) });
     await expect(checkAndCall(fake.upstream)).rejects.toBeInstanceOf(UpstreamError);
     expect(fake.methods()).not.toContain("tools/call");
+    expect(fake.deletes()).toEqual([]);
   });
 
   it("a changed Mcp-Session-Id on tools/call keeps that result, and the next call is not sent", async () => {
@@ -397,6 +490,7 @@ describe("a server with MCP sessions", () => {
       await expect(session.call("read_it", {}, ok)).rejects.toBeInstanceOf(UpstreamError);
     });
     expect(fake.methods().filter((m) => m === "tools/call")).toHaveLength(1);
+    expect(fake.deletes()).toEqual(["s-1"]);
   });
 
   it.each(["initialize", "notifications/initialized", "tools/list", "tools/call"])("a stalled %s ends at the timeout, and the request is aborted", async (method) => {

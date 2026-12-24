@@ -53,13 +53,18 @@ export interface UpstreamOptions {
  */
 export type VerifyTools = (current: Fingerprint) => Promise<void> | void;
 /**
+ * Starts the tool check of a replacement session. It runs before that session opens, so the caller can end a kept check
+ * result and read the pin before the tools are listed. An error reaches the caller unchanged, and nothing is sent.
+ */
+export type StartToolCheck = () => VerifyTools;
+/**
  * The requests of one operation. They share one MCP session, so the tool check and the tool call need one initialize.
  * The requests run one after the other. After the operation ends every request throws.
  */
 export interface UpstreamSession {
   fingerprint(): Promise<Fingerprint>;
-  /** `verify` runs before tools/call when a new MCP session replaced the one that the caller checked. */
-  call(name: string, args: Record<string, unknown>, verify: VerifyTools): Promise<Record<string, unknown>>;
+  /** `startCheck` runs when a new MCP session must replace the one that the caller checked. Its result runs before tools/call. */
+  call(name: string, args: Record<string, unknown>, startCheck: StartToolCheck): Promise<Record<string, unknown>>;
 }
 interface Connection {
   client: Client;
@@ -74,14 +79,12 @@ interface Held {
   open: Connection | null;
   /** A connection was opened before, so the next one is a replacement. */
   opened: boolean;
-  /** The open connection is a replacement, and its tools were not listed for the caller yet. */
-  unchecked: boolean;
   ended: boolean;
 }
 class SessionEndedError extends Error {
   constructor() { super("The upstream session has ended with its operation."); this.name = "SessionEndedError"; }
 }
-/** Carries the error of a VerifyTools function past the retry and the error mapping. */
+/** Carries the error of a StartToolCheck or VerifyTools function past the retry and the error mapping. */
 class ToolsRefused extends Error { constructor(readonly reason: unknown) { super("The tool check refused the call."); } }
 const TERMINATE_TIMEOUT_MS = 2000;
 const sessionChanged = () => new UpstreamError("The upstream server changed the MCP session.");
@@ -94,6 +97,9 @@ async function within<T>(ms: number, work: Promise<T>, late: () => Error): Promi
 }
 
 const sha = (value: unknown) => createHash("sha256").update(canonicalJson(value)).digest("hex");
+
+/** The same tools with the same schemas. */
+export const sameFingerprint = (a: Fingerprint, b: Fingerprint): boolean => canonicalJson(a) === canonicalJson(b);
 
 /** names and schemas only. Descriptions are long prompt text that changes often. */
 export function fingerprintTools(tools: Array<{ name: string; inputSchema: unknown; outputSchema?: unknown }>): Fingerprint {
@@ -121,7 +127,7 @@ export class UpstreamMcp {
   /**
    * Run one operation on one MCP session. The session opens at the first request and closes when `work` settles.
    * The caller checks the fingerprint before it calls a tool: this class does not hold the pin. When a failure replaces
-   * the session, call() lists the tools again and asks the caller's `verify` before it sends tools/call.
+   * the session, call() starts a new check with the caller's `startCheck`, and lists the tools again before it sends tools/call.
    */
   async session<T>(work: (session: UpstreamSession) => Promise<T>): Promise<T> {
     return this.holding((held) => {
@@ -133,18 +139,14 @@ export class UpstreamMcp {
         return run;
       };
       return work({
-        fingerprint: () => inOrder(async () => {
-          const current = fingerprintTools(await this.listOn(held));
-          held.unchecked = false;
-          return current;
-        }),
-        call: (name, args, verify) => inOrder(() => this.callOn(held, name, args, verify)),
+        fingerprint: () => inOrder(async () => fingerprintTools(await this.listOn(held))),
+        call: (name, args, startCheck) => inOrder(() => this.callOn(held, name, args, startCheck)),
       });
     });
   }
 
   private async holding<T>(work: (held: Held) => Promise<T>): Promise<T> {
-    const held: Held = { open: null, opened: false, unchecked: false, ended: false };
+    const held: Held = { open: null, opened: false, ended: false };
     try { return await work(held); }
     finally {
       held.ended = true;
@@ -152,13 +154,14 @@ export class UpstreamMcp {
     }
   }
 
-  /** Ends the remote session if the server gave it an ID, then closes the client. It never throws and never hangs. */
+  /** Ends the remote session if initialize gave it an ID, then closes the client. It never throws and never hangs. */
   private async release(held: Held): Promise<void> {
     const open = held.open;
     if (!open) return;
     held.open = null;
     try {
-      if (open.transport.sessionId) await within(TERMINATE_TIMEOUT_MS, open.transport.terminateSession(), () => new Error("The session end timed out."));
+      // Only the ID of the initialize response. The SDK can hold another one, from a later response.
+      if (open.assigned && open.transport.sessionId) await within(TERMINATE_TIMEOUT_MS, open.transport.terminateSession(), () => new Error("The session end timed out."));
     } catch { /* best effort: the server also drops an idle session */ }
     finally {
       open.ending.abort();
@@ -181,6 +184,8 @@ export class UpstreamMcp {
         const ending = init?.method === "DELETE";
         // The SDK takes over a new session ID from any response. A request must not go to a session that was not checked.
         if (!ending && open.assigned !== undefined && headers.get("mcp-session-id") !== open.assigned) throw sessionChanged();
+        // The DELETE ends the session that initialize opened, never one that a later response named.
+        if (ending && open.assigned) headers.set("mcp-session-id", open.assigned);
         headers.set("Authorization", `Bearer ${await this.o.bearer()}`);
         // The SDK aborts its own signal when the handshake fails. The DELETE must still go out then.
         const response = await doFetch(url, { ...init, headers, ...(ending ? { signal: open.ending.signal } : {}) });
@@ -197,7 +202,6 @@ export class UpstreamMcp {
     const client = new Client({ name: "warden", version: WARDEN_VERSION }, { capabilities: {} });
     const open: Connection = { client, transport, assigned: undefined, ending: new AbortController() };
     held.open = open;
-    held.unchecked = held.opened;
     held.opened = true;
     try {
       // The SDK timeout covers initialize only, not notifications/initialized.
@@ -264,31 +268,40 @@ export class UpstreamMcp {
     return this.holding((held) => this.callOn(held, name, args));
   }
 
-  private async callOn(held: Held, name: string, args: Record<string, unknown>, verify?: VerifyTools): Promise<Record<string, unknown>> {
+  private async callOn(held: Held, name: string, args: Record<string, unknown>, startCheck?: StartToolCheck): Promise<Record<string, unknown>> {
     if (!this.o.allowlist.includes(name)) throw new UpstreamError(`Warden does not call the upstream tool "${name}".`);
-    return this.retrying(() => this.withClient(held, async (open) => {
-      if (verify && held.unchecked) {
-        // Part of this attempt, so it gets no retry of its own.
-        const current = fingerprintTools(await this.listPages(open));
-        try { await verify(current); }
+    return this.retrying(async () => {
+      let verify: VerifyTools | undefined;
+      if (startCheck && held.opened && !held.open && !held.ended) {
+        try { verify = startCheck(); }
         catch (error) { throw new ToolsRefused(error); }
-        held.unchecked = false;
       }
-      // Not client.callTool(): after tools/list on the same client it also checks the output schema and the task support,
-      // and it would refuse results that Warden accepts when the call has a session of its own.
-      const result = await open.client.request({ method: "tools/call", params: { name, arguments: args } }, CallToolResultSchema, { timeout: this.timeoutMs });
-      const text = Array.isArray(result.content)
-        ? result.content.filter((c): c is { type: "text"; text: string } => c?.type === "text").map((c) => c.text).join("\n") : "";
-      if (result.isError) {
-        // Prose and transport status cannot prove that the requested resource was deleted.
-        throw toolNotFound(name, result.structuredContent) ?? new UpstreamError("The upstream tool failed.");
-      }
-      const parsed: unknown = result.structuredContent ?? (() => {
-        try { return JSON.parse(text); }
-        catch { if (this.o.textResult) return { text }; throw new UpstreamError("The upstream tool returned invalid JSON."); }
-      })();
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new UpstreamError("The upstream tool returned an invalid object.");
-      return parsed as Record<string, unknown>;
-    }));
+      return this.withClient(held, (open) => this.callOnce(open, name, args, verify));
+    });
+  }
+
+  /** One attempt of a tool call. With `verify`, the tools of this connection are checked first. */
+  private async callOnce(open: Connection, name: string, args: Record<string, unknown>, verify?: VerifyTools): Promise<Record<string, unknown>> {
+    if (verify) {
+      // Part of this attempt, so it gets no retry of its own.
+      const current = fingerprintTools(await this.listPages(open));
+      try { await verify(current); }
+      catch (error) { throw new ToolsRefused(error); }
+    }
+    // Not client.callTool(): after tools/list on the same client it also checks the output schema and the task support,
+    // and it would refuse results that Warden accepts when the call has a session of its own.
+    const result = await open.client.request({ method: "tools/call", params: { name, arguments: args } }, CallToolResultSchema, { timeout: this.timeoutMs });
+    const text = Array.isArray(result.content)
+      ? result.content.filter((c): c is { type: "text"; text: string } => c?.type === "text").map((c) => c.text).join("\n") : "";
+    if (result.isError) {
+      // Prose and transport status cannot prove that the requested resource was deleted.
+      throw toolNotFound(name, result.structuredContent) ?? new UpstreamError("The upstream tool failed.");
+    }
+    const parsed: unknown = result.structuredContent ?? (() => {
+      try { return JSON.parse(text); }
+      catch { if (this.o.textResult) return { text }; throw new UpstreamError("The upstream tool returned invalid JSON."); }
+    })();
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new UpstreamError("The upstream tool returned an invalid object.");
+    return parsed as Record<string, unknown>;
   }
 }

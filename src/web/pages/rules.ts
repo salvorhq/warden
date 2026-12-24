@@ -80,9 +80,8 @@ function ruleActions(r: RuleRow, csrf: string, index: RuleIndex, names: ChatName
   const sentence = ruleSentence(r, names, index.nameOf);
   const ask = removalAsk(r, after, index.nameOf, names);
   const query = source === "connections" ? "?drive_from=/connections" : source ? `?connector=${source}` : "";
-  const connector = source === "connections" ? undefined : source;
   return overflow(sentence, html`${!switchOnly && r.source === "owner" ? html`<a href="/rules/${r.id}/edit${query}">Edit</a>` : ""}
-<form method="post" action="/rules/${r.id}/delete" class="inline" data-confirm-style="danger" data-confirm="${ask.question}">${csrfField(csrf)}${versionField(r, index)}${sourceField(connector)}
+<form method="post" action="/rules/${r.id}/delete" class="inline" data-confirm-style="danger" data-confirm="${ask.question}">${csrfField(csrf)}${versionField(r, index)}${sourceField(source)}
 ${switchOnly ? html`<button class="danger">${ask.label}</button>` : html`<button class="danger" aria-label="Delete rule: ${sentence}">Delete</button>`}</form>`);
 }
 
@@ -910,7 +909,7 @@ function removalOf(rules: RuleIndex, r: RuleRow, names?: ChatNames): Removal {
   else if (asksToo) text.push(`This can give ${r.agent === "*" ? "an agent" : rules.nameOf(r.agent)} more access to a Google Drive folder that has an Ask rule.`);
   return { off: own.closed, text: text.join(" "), affected: affected.sort() };
 }
-/** The effect of a removal, in the row. It shows without a script too. */
+/** Full Drive status and the text for an empty folder list. */
 const FULL_DRIVE: Record<Decision | "mixed" | "off", { tag: string; tone: string; noFolder: string }> = {
   allow: { tag: "On", tone: "deny", noFolder: "No folder has its own rule. Full Drive access is on, so an agent can use your Google Drive without a question." },
   mixed: { tag: "Partly on", tone: "ask", noFolder: "No folder has its own rule. Your rules open only some kinds of request, or treat them differently. See the rules for all of Google Drive below." },
@@ -1201,7 +1200,7 @@ function addWarnings(index: RuleIndex, agents: string[], ids: readonly Connector
   return found;
 }
 
-function addRuleForm(f: RuleFormValues & { kind: string; target: string }, agents: string[], csrf: string, ids: readonly ConnectorId[], index: RuleIndex, names?: ChatNames): Raw {
+function addRuleForm(f: RuleFormValues & { kind: string; target: string }, agents: string[], csrf: string, ids: readonly ConnectorId[], index: RuleIndex, names?: ChatNames, connector?: ConnectorId): Raw {
   const warnings = addWarnings(index, [...new Set(["*", ...agents, f.agent || "*"])], ids, names);
   const entries = Object.values(warnings).flat();
   const hint = [entries.some((w) => !w.also) ? "A new Ask or Allow rule can let your other Allow rules take effect without your approval." : "",
@@ -1209,7 +1208,7 @@ function addRuleForm(f: RuleFormValues & { kind: string; target: string }, agent
   const service = SERVICE_OF_KIND(f.kind);
   const services: ServiceId[] = [...ids, "vault", "label"];
   const kinds = Object.entries(TARGET_FORM).filter(([k]) => services.includes(SERVICE_OF_KIND(k)));
-  return html`<form method="post" action="/rules" class="builder"${Object.keys(warnings).length ? html` data-add-warnings="${JSON.stringify(warnings)}"` : ""}>${csrfField(csrf)}
+  return html`<form method="post" action="/rules" class="builder"${Object.keys(warnings).length ? html` data-add-warnings="${JSON.stringify(warnings)}"` : ""}>${csrfField(csrf)}${sourceField(connector)}
 <div class="rule-preview" aria-live="polite">
 <span class="who" id="agent-preview"></span><span class="flow-arrow">${glyph("arrow")}</span>
 <span class="who" id="service-preview"></span><span class="pill allow" id="decision-preview"></span></div>
@@ -1257,7 +1256,7 @@ ${grants.length ? html`<section class="panel" aria-labelledby="grants-title"><di
 ${readOnly ? "" : html`<dialog id="add-rule" aria-labelledby="modal-title"${form ? raw(" data-retry") : ""}>
 ${dialogHeading("rule")}
 ${query?.get("open") === "add" && query.has("resource") ? html`<p class="rule-hint">Check the agent, target and operation. This rule also applies to future requests.</p>` : ""}
-${addRuleForm(f, agents, csrf, ids, index, names)}</dialog>`}
+${addRuleForm(f, agents, csrf, ids, index, names, connector)}</dialog>`}
 ${!connector || connector === "google-drive" ? driveAccess(rules, agents, csrf, names, drive, index, [], readOnly, connector) : ""}`;
 }
 

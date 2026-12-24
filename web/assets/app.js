@@ -368,6 +368,7 @@ if (bulk) {
   const sync = () => {
     const selected = boxes.filter((box) => box.checked);
     const count = selected.length;
+    // Unreadable requests and writes allow only Deny in a bulk selection.
     const denyOnly = selected.some((box) => box.hasAttribute("data-deny-only"));
     if (all) {
       all.checked = count === boxes.length;
@@ -458,8 +459,8 @@ for (const button of document.querySelectorAll("[data-copy]")) {
   });
 }
 
-// the keyboard shortcuts of the Settings page. J and K move the focus to the Details link of an approval, so Enter opens
-// it. A, D and X act only on the approval that has the focus.
+// J and K focus the subject in a row or the Details link on the card. Enter opens the request.
+// A, D and X act only on the approval that has the focus.
 document.addEventListener("keydown", (e) => {
   if (!/^[1-7adjkx]$/i.test(e.key)) return;
   if (e.defaultPrevented || e.repeat || e.ctrlKey || e.metaKey || e.altKey || document.querySelector("dialog[open]") || document.body.classList.contains("drawer")) return;

@@ -125,6 +125,25 @@ describe("POST /approvals/bulk", () => {
     expect(await (await t.get("/approvals?ok=bulk-decided")).text()).toContain("already answered or expired did not change");
   });
 
+  it("refuses bulk Allow once for a write, warns on a mixed answer and still accepts Deny", async () => {
+    const world = await openWorld("notion");
+    const ctx = contextFor(world, new FakeApprover("none"), "owner");
+    const write = (await world.write!.request(ctx)).pending!.request_id;
+    const t = open(world.app);
+    const decide = vi.spyOn(t.admin.approvals, "decide");
+    const alone = await t.post("/approvals/bulk", [["decision", "allow_once"], ...requests(write)]);
+    expect(alone.status).toBe(409);
+    expect(await alone.text()).toContain("Open Details for each write request");
+    expect(decide).not.toHaveBeenCalled();
+    const read = (await world.read(ctx)).pending!.request_id;
+    const mixed = await t.post("/approvals/bulk", [["decision", "allow_once"], ...requests(read, write)]);
+    expect([mixed.status, mixed.headers.get("location")]).toEqual([303, "/approvals?ok=bulk-partial"]);
+    expect(itemStates(world, read)).toEqual(["approved_once"]);
+    expect(itemStates(world, write)).toEqual(["pending"]);
+    expect((await t.post("/approvals/bulk", { decision: "deny", request: write })).status).toBe(303);
+    expect(itemStates(world, write)).toEqual(["denied"]);
+  });
+
   it("denies each request", async () => {
     const { world, ids, t } = await waiting(2);
     expect((await t.post("/approvals/bulk", [["decision", "deny"], ...requests(...ids)])).status).toBe(303);
@@ -192,9 +211,9 @@ describe("POST /approvals/bulk", () => {
   });
 
   it("stops when the session ends in the middle", async () => {
-    const t = open();
+    const { ids, t } = await waiting(2);
     const decide = vi.spyOn(t.admin.approvals, "decide").mockImplementation(async () => { t.owner.on = false; return { changed: 1, denied: 0 }; });
-    const r = await t.post("/approvals/bulk", [["decision", "allow_once"], ...requests("req_a", "req_b")]);
+    const r = await t.post("/approvals/bulk", [["decision", "allow_once"], ...requests(...ids)]);
     expect([r.status, r.headers.get("location")]).toEqual([401, null]);
     expect(decide).toHaveBeenCalledTimes(1);
   });
@@ -451,7 +470,8 @@ describe("the Settings page", () => {
     const t = open();
     vi.spyOn(t.admin.trust, "modes").mockResolvedValue(undefined);
     const r = await t.get("/settings");
-    expect([r.status, (await r.text()).includes("The settings cannot be read.")]).toEqual([200, true]);
+    expect(r.status).toBe(200);
+    expect(await r.text()).toMatch(/Tool changes<\/h2>[^]*The settings cannot be read\./);
   });
 
   it("POST /settings/verify-audit shows a good result and a broken one", async () => {
@@ -674,6 +694,20 @@ it("skips expired requests on the Dashboard without changing the audit log or th
   for (const request of requests) expect(t.app.pending.peek(request.id)).toEqual(request);
 });
 
+it("keeps the connector filter in the new rule form, after an error and after a save", async () => {
+  const t = open();
+  const fields = { connector: "notion", kind: "notion-page", target: `notion:page:${Q4}`, agent: "*", operation: "read", decision: "ask" };
+  const error = await t.post("/rules", { ...fields, decision: "invalid" });
+  expect(error.status).toBe(400);
+  for (const page of [await (await t.get("/rules?connector=notion")).text(), await error.text()]) {
+    expect(page).toContain("Only the rules for <strong>Notion</strong>");
+    const form = page.split('action="/rules" class="builder"')[1]!.split("</form>")[0]!;
+    expect(form).toContain('name="connector" value="notion"');
+  }
+  const saved = await t.post("/rules", fields);
+  expect(saved.headers.get("location")).toBe("/rules?ok=created&connector=notion");
+});
+
 it("opens the rule form with the exact Notion write and saves a rule that covers it", async () => {
   const world = await openWorld("notion");
   const ctx = contextFor(world, new FakeApprover("none"), "owner");
@@ -763,8 +797,17 @@ describe("the Dashboard and Approvals describe each item before the answers (rou
     Object.assign(world.app.pending, { now: () => new Date(NOW.getTime() + 60_000) });
     request(world.app, [{ uri: "vault://pref/flowers", description: "Flowers" }]);
     const pages = await Promise.all(["newest", "oldest"].map(async (sort) => (await t.get(`/approvals?sort=${sort}`)).text()));
-    expect(pages.filter((page) => page.slice(page.indexOf("<tbody>")).includes(`action="/approvals/${id}"`))).toHaveLength(1);
-    for (const page of pages) expect(before(page, id)).toContain(shown);
+    const rows = pages.map((page) => page.split("<tbody>")[1]!.split("</tbody>")[0]!)
+      .filter((row) => row.includes(`action="/approvals/${id}"`));
+    expect(rows).toHaveLength(1);
+    for (const page of pages) {
+      expect(before(page, id)).toContain(shown);
+      expect(before(page, id)).toContain(`value="${id}" aria-label="Select ${id}" data-deny-only`);
+    }
+    const [row] = rows;
+    expect(row).toContain(`class="details-link" href="/approvals/${id}`);
+    expect(row).not.toContain('value="allow_once"');
+    expect(row).toContain('value="deny"');
   });
 
   it("escapes a description and cuts a very long one with a note", async () => {

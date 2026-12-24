@@ -210,6 +210,34 @@ describe.each([
     expect(await get(s.cookie, String(updated.headers.location))).toContain("The rule is changed.");
   });
 
+  it.each(["Delete", "Turn off"])("keeps the source for %s, Cancel and a stale confirmation", async (label) => {
+    const s = await start();
+    if (label === "Delete") await s.post("/drive/access/folder", { ...fields, folder: "Finance" });
+    else await s.post("/drive/access/full", { ...fields, confirmed: "1" });
+    const path = `/rules/${s.app.rules.list()[0]!.id}`;
+    const action = `${path}/delete`;
+    const list = await get(s.cookie, page);
+    const menu = list.split(`action="${action}"`).slice(1).map((part) => part.split("</form>")[0]!)
+      .find((form) => form.includes(`>${label}</button>`));
+    expect(menu).toContain(hidden);
+    const ask = await s.post(action, { [field]: value });
+    const version = (html: string) => /name="version" value="([^"]+)"/.exec(html)![1]!;
+    expect(ask.status).toBe(200);
+    const update = await s.post(path, { ...fields, decision: "allow", operation: "*", note: "Updated" });
+    expect(update.status).toBe(303);
+    const retry = await s.post(action, { [field]: value, confirmed: "1", version: version(ask.body) });
+    expect(retry.status).toBe(409);
+    for (const html of [ask.body, retry.body]) {
+      expect(html).toContain(hidden);
+      expect(html).toContain(`href="${page}">Cancel</a>`);
+    }
+    const done = await s.post(action, { [field]: value, confirmed: "1", version: version(retry.body) });
+    expect(done.headers.location).toBe(result.replace("RESULT", "deleted"));
+    const returned = await get(s.cookie, String(done.headers.location));
+    expect(returned).toContain("The rule is deleted.");
+    if (page === "/connections") expect(returned).toContain('<details class="card drive" open>');
+  });
+
   it("keeps the source through full access confirmation without a referrer", async () => {
     const s = await start();
     const path = "/drive/access/full";

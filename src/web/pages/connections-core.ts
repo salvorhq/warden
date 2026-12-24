@@ -345,6 +345,7 @@ export function trustControls(t: Omit<NonNullable<ConnectionsView["trust"]>, "ac
   return html`${compact ? html`<div class="info-title"><h2 id="trust-title">Tool changes</h2>
 ${info("trust-info", "Tool changes", html`${intro}${details}${returnTo ? html`<p>Each agent has its own approval mode on the <a href="/agents">Agents</a> page.</p>` : ""}`)}</div>` : ""}
 <section class="trust">
+${returnTo === "/settings" && !t.modes ? html`<p class="hint">The settings cannot be read.</p>` : ""}
 ${compact ? "" : intro}
 ${t.modes ? html`<dl class="facts"><dt>Default for all connectors</dt><dd>${choice("all", [["strict", "Strict"], ["auto", "Auto-accept"]], t.modes.auto ? "auto" : "strict")}</dd></dl>` : ""}
 <dl class="facts">${row("granola", t.granola)}${row("notion", t.notion)}${row("gmail", t.gmail)}</dl>

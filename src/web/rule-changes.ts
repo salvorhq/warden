@@ -50,6 +50,7 @@ export const SOURCE_WRITES: Readonly<Record<string, SourceWrites>> = Object.free
 
 /** Every write operation that some source has. */
 const WRITES = new Set<string>(Object.values(SOURCE_WRITES).flatMap((s) => [...s.writes]));
+export const isWriteOperation = (op?: string): boolean => op !== undefined && WRITES.has(op);
 
 /** The map entry for a resource, or null. Own keys only, so "constructor:" or "__proto__:" finds nothing. */
 export function sourceWritesOf(resource: string): SourceWrites | null {
@@ -65,7 +66,7 @@ export function writeOperationsOf(resource: string): ReadonlySet<WriteRuleOperat
 export function checkWriteRule(resource: string, operation: string, decision: string): void {
   const entry = sourceWritesOf(resource);
   if (operation === "digest" && entry && !entry.digest) throw new RuleInputError(`${entry.label} has no digest. Choose another kind of request.`);
-  if (!WRITES.has(operation)) return;
+  if (!isWriteOperation(operation)) return;
   if (!entry?.writes.has(operation as WriteRuleOperation)) {
     const owners = Object.values(SOURCE_WRITES).filter((s) => s.writes.has(operation as WriteRuleOperation)).map((s) => s.label);
     const names = owners.length > 1 ? `${owners.slice(0, -1).join(", ")} and ${owners.at(-1)}` : owners[0];

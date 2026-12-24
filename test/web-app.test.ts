@@ -1,6 +1,8 @@
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 import { describe, expect, it, vi } from "vitest";
+import type { OwnerSummary } from "../src/application/connector.js";
+import { approvalsPage } from "../src/web/pages/approvals.js";
 
 const script = readFileSync(new URL("../web/assets/app.js", import.meta.url), "utf8");
 
@@ -85,6 +87,22 @@ it("selects all, restricts a mixed selection to Deny and clears the bulk bar", (
   expect([q.normal.checked, q.all.indeterminate, q.selection.hidden]).toEqual([false, false, true]);
   expect(q.all.focus).toHaveBeenCalledOnce();
   expect(q.hero.classList.toggle).toHaveBeenLastCalledWith("gold", true);
+});
+
+it.each(["create", "update", "move", "comment", "delete"])("disables bulk Allow once for a selected Notion %s", (op) => {
+  const request: OwnerSummary = {
+    id: "req_write", agent: "codex", approval_mode: "owner", question: "Change Notion", purpose: "Revise the plan", task_id: null,
+    created_at: "2026-10-14T00:00:00Z", expires_at: "2026-10-15T00:00:00Z", operation: { op, args: {} },
+    items: [{ resource: "notion:page:abc", description: "Plan", reason: "ask", state: "pending", count: null }],
+  };
+  const page = approvalsPage([request], Date.parse(request.created_at), [], "csrf", 2).html;
+  const checkbox = /<input [^>]*form="selection"[^>]*>/.exec(page)![0];
+  const q = queue(2);
+  q.normal.hasAttribute = (name) => checkbox.includes(` ${name}`);
+  q.normal.checked = true;
+  q.normal.fire("change");
+  expect([q.allow.disabled, q.deny.disabled]).toEqual([true, false]);
+  expect(q.total.textContent).toBe("1 selected · Deny only");
 });
 
 it("checks the bulk limit again when the browser restores the page", () => {

@@ -32,7 +32,7 @@ import { confirmPage, DASHBOARD, noticePage, type Confirmation, type NoticeLink 
 import { driveAccess, editRulePage, fullDriveQuestion, ruleRemoval, ruleReturn, rulesPage, vaultDefaultOf, type RuleSource } from "../web/pages/rules.js";
 import { settingsPage } from "../web/pages/settings.js";
 import { listWithin, TARGET_WAIT_MS, targetCache } from "../web/pickers.js";
-import { AGENT_PATTERN, checkRuleInput, RuleInputError } from "../web/rule-changes.js";
+import { AGENT_PATTERN, checkRuleInput, isWriteOperation, RuleInputError } from "../web/rule-changes.js";
 import { PASS, RouteTable, type RouteInfo, type RouteResult } from "../web/routes.js";
 import { isServiceId } from "../web/services.js";
 import { sameSecret } from "../web/same-secret.js";
@@ -725,7 +725,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
   };
   add("connections", "GET", "/connections", "owner", (c) => {
     const ok = c.url.searchParams.get("ok");
-    if (ok === "drive-folder" || ok === "drive-full" || ok === "updated") {
+    if (ok === "drive-folder" || ok === "drive-full" || ok === "updated" || ok === "deleted") {
       return connectionsView(c, 200, { kind: "ok", text: FLASH[ok]! }, { agent: "*", folder: "" });
     }
     return connectionsView(c, 200, toolChangeFlash(c.url.searchParams));
@@ -820,11 +820,21 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     if (!ids.length || ids.length > MAX_BULK || !ids.every((id) => REQUEST_ID.test(id))) return badAnswer(c, `Choose 1 to ${MAX_BULK} requests.`);
     let changed = 0;
     let refused = 0;
+    let reviewRequired = false;
     let blocked = false;
     let notAllowed = false;
     for (const id of new Set(ids)) {
       await c.current();
       try {
+        if (decision === "allow_once") {
+          const request = await admin.approvals.show(id);
+          if (isWriteOperation(request.operation?.op) && request.items.some((item) => item.state === "pending")) {
+            reviewRequired = true;
+            refused++;
+            continue;
+          }
+          await c.current();
+        }
         const result = await admin.approvals.decide(id, decision, { by: { surface: "web", user: c.session.user } });
         if (result.changed) changed++;
         if (decision === "allow_once" && result.denied) blocked = true;
@@ -840,9 +850,10 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     if (changed) return redirect(c.res, approvalsUrl(refused ? "bulk-partial" : blocked ? "bulk-denied" : "bulk-decided", sortOf(c.form)));
     if (notAllowed) return approvalRefused(c);
     await c.current();
-    return approvalsList(c, 409, { kind: "error", text: refused
-      ? "No request changed. Warden refused this answer. Open each request that still waits."
-      : "No request changed. The selected requests are already answered or expired, or they do not exist." }, "Approvals", sortOf(c.form));
+    const message = reviewRequired ? "Open Details for each write request before you allow it."
+      : refused ? "Warden refused this answer. Open each request that still waits."
+      : "The selected requests are already answered or expired, or they do not exist.";
+    return approvalsList(c, 409, { kind: "error", text: `No request changed. ${message}` }, "Approvals", sortOf(c.form));
   });
   add("approvals.decide", "POST", "/approvals/:request", "owner", async (c, [id]) => {
     const decision = c.form!.get("decision") ?? "";
@@ -1024,6 +1035,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
   add("rules.create", "POST", "/rules", "owner", async (c) => {
     const form = c.form!;
     const kind = form.get("kind") ?? "";
+    const connector = sourceConnector(c);
     const values = { kind, target: form.get("target") ?? "", ...ruleInput(form) };
     try {
       if (!isTargetKind(kind)) throw new TargetError("Choose a target type.");
@@ -1037,9 +1049,9 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
       if (!ruleRefusal(error)) throw error;
       // The lookup can take seconds. The refusal page shows the rules: the owner must still be the same owner.
       await c.current();
-      return rulesList(c, 400, { kind: "error", text: error.message }, { values, names: await chatNames() });
+      return rulesList(c, 400, { kind: "error", text: error.message }, { values, names: await chatNames(), connector });
     }
-    return redirect(c.res, "/rules?ok=created");
+    return redirect(c.res, ruleReturn(connector, "created"));
   });
   // Only a known filter can return with the form, including the confirmation without JavaScript.
   const sourceConnector = (c: Context) => {
@@ -1054,6 +1066,8 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     if (fields.get("drive_from") === "/connections") return "connections";
     return sourceConnector(c) ?? (originPage(c.input).split("?")[0] === "/connections" ? "connections" : undefined);
   };
+  const ruleSourceFields = (source?: RuleSource): [string, string][] =>
+    source === "connections" ? [["drive_from", "/connections"]] : source ? [["connector", source]] : [];
   // the Google Drive section of the Rules page. Both routes make an ordinary owner rule, and the change goes to the audit log.
   const driveAccessRoute = (full: boolean) => async (c: Context) => {
     const agent = c.form!.get("agent") ?? "";
@@ -1073,9 +1087,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
           const valid = checkRuleInput("gdrive:*", input).agent;
           // The same agents as on the page, so two agents with one name get the same words here.
           const nameOf = agentNames([...await knownAgents(), ...await agentIds(), ...(await admin.rules.list()).map((r) => r.agent), valid]);
-          const fields = keep(c, "agent");
-          if (source === "connections") fields.push(["drive_from", "/connections"]);
-          else if (source) fields.push(["connector", source]);
+          const fields = [...keep(c, "agent"), ...ruleSourceFields(source)];
           return await askFirst(c, "rules", { question: fullDriveQuestion(valid, nameOf), label: "Turn on full Drive access", fields, cancel: source ? ruleReturn(source) : originPage(c.input) });
         }
         await admin.rules.create("gdrive:*", input);
@@ -1109,10 +1121,10 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
   /** The confirmation page of a removal. `confirmed`: the version that the owner confirmed, when the rule or the effect is another one now. The page shows the ones of now. */
   const askRemoval = async (c: Context, rule: RuleRow, confirmed?: string) => {
     const { now: words, version, ...ask } = ruleRemoval(rule, await admin.rules.list(), await chatNames(), vaultDefault, [...await knownAgents(), ...await agentIds()]);
-    const connector = sourceConnector(c);
-    const fields: [string, string][] = [["version", version]];
-    if (connector) fields.push(["connector", connector]);
-    return askFirst(c, "rules", { ...ask, fields }, confirmed ? 409 : 200,
+    const source = ruleSource(c);
+    const fields: [string, string][] = [["version", version], ...ruleSourceFields(source)];
+    const cancel = source ? ruleReturn(source) : originPage(c.input);
+    return askFirst(c, "rules", { ...ask, fields, cancel }, confirmed ? 409 : 200,
       confirmed ? { kind: "error", text: isRuleOf(confirmed, rule) ? "The effect of this removal changed after you opened the confirmation. Nothing was deleted. Check the question again."
         : `This rule changed after you opened the confirmation. Nothing was deleted. The rule is now: ${words}` } : null);
   };
@@ -1135,8 +1147,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
       return askRemoval(c, changed, version);
     }
     // Another change removed the rule after the read above. This request deleted nothing.
-    const connector = sourceConnector(c);
-    return removed ? redirect(c.res, `/rules?ok=deleted${connector ? `&connector=${connector}` : ""}`) : ruleMissing(c);
+    return removed ? redirect(c.res, ruleReturn(ruleSource(c), "deleted")) : ruleMissing(c);
   });
   add("rules.edit", "GET", "/rules/:id/edit", "owner", async (c, [id]) => {
     const rule = await ruleOf(c, id!);

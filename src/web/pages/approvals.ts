@@ -3,7 +3,7 @@ import { withdrawalVersion } from "../../application/lifecycle.js";
 import { NO_EXACT_RULE, type OwnerSummary } from "../../application/connector.js";
 import { EVENT_URI } from "../../calendar/uri.js";
 import { fullLine, oneLine } from "../../text.js";
-import { checkRuleInput, RuleInputError } from "../rule-changes.js";
+import { checkRuleInput, isWriteOperation, RuleInputError } from "../rule-changes.js";
 import { glyph, html, type Raw } from "../html-core.js";
 import { SERVICE_NAME, serviceOfRequest } from "../services.js";
 import { agentName, agentNames, fullTime, sentenceCase, when, type AgentNamer } from "../words.js";
@@ -92,7 +92,7 @@ ${row?.review ? detailsLink(request, sort) : request.unreadable ? "" : once}${op
 }
 
 const pickBox = (r: OwnerSummary) =>
-  html`<input type="checkbox" name="request" form="selection" value="${r.id}" aria-label="Select ${r.id}"${r.unreadable ? html` data-deny-only` : ""}>`;
+  html`<input type="checkbox" name="request" form="selection" value="${r.id}" aria-label="Select ${r.id}"${r.unreadable || isWriteOperation(r.operation?.op) ? html` data-deny-only` : ""}>`;
 const detailsLink = (r: OwnerSummary, sort: ApprovalSort) => html`<a class="details-link" href="/approvals/${r.id}${sortQuery(sort)}">Details ${glyph("right")}</a>`;
 
 /** Decoration only: gold lines that cross. Static SVG paths, so the CSP needs no change. */
@@ -158,9 +158,10 @@ function requestRow(r: OwnerSummary, now: number, csrf: string, sort: ApprovalSo
   const [question, details] = headline(r);
   const label = question || r.operation ? `${title.replace(/\.$/, "")} from ${nameOf(r.agent)}` : title;
   // Even a short summary can be clipped on a narrow screen. Review the full write before allowing it.
-  const review = (service === "google-calendar" || service === "google-drive") && ["create", "update", "move"].includes(r.operation?.op ?? "");
-  const facts = review ? [details, r.purpose].filter(Boolean).join(" · ") : details;
-  const summary = facts || first?.description || first?.resource || r.purpose || "";
+  const review = isWriteOperation(r.operation?.op);
+  // A Notion write names its target in the item description, not in the question.
+  const writeDetails = review && details ? [details, r.purpose].filter(Boolean).join(" · ") : details;
+  const summary = writeDetails || first?.description || first?.resource || r.purpose || "";
   const count = r.unreadable ? "Deny only" : pending.length > 1 ? plural(pending.length, "item", "items") : "";
   return html`<tr data-request>
 <td>${pickBox(r)}</td>

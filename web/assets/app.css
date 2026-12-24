@@ -215,7 +215,7 @@ body:not(.signed-in) .notice-panel { width: min(100%,560px) }
 .hero-foot .view-all { margin-left: auto }
 .details-link { color: var(--soft); white-space: nowrap }
 .details-link .icon { width: 14px }
-[data-request]:has(.details-link:focus-visible) { box-shadow: inset 0 0 0 2px var(--light) }
+[data-request]:has(.subject:focus-visible, .details-link:focus-visible) { box-shadow: inset 0 0 0 2px var(--light) }
 .flow { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 6px 11px }
 .flow-arrow { display: inline-flex; color: var(--muted) }
 .flow-arrow .icon { width: 17px }

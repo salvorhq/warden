@@ -43,7 +43,6 @@ export function settingsPage({ chain, head, modes, trust, user, signOut, hosted 
 <div><dt>Sign-in</dt><dd>${hosted ? "Warden account" : signOut ? "Access token" : "External sign-in"}</dd></div></dl>
 </section>
 <section class="card" id="tool-changes">
-${modes ? "" : html`<p class="hint">The settings cannot be read.</p>`}
 ${trustControls({ ...trust, modes }, csrf, hosted, true, "/settings")}
 </section>
 <section class="card" id="audit-log">

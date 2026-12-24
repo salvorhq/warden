@@ -13,6 +13,7 @@ import { localAdmin } from "../src/runtime/local-admin.js";
 import { WebOriginPolicy } from "../src/transports/origin.js";
 import { DiskAssetManifest } from "../src/web/assets.js";
 import type { HostedWebOptions } from "../src/web/hosted.js";
+import { glyph } from "../src/web/html-core.js";
 import { agentsPage } from "../src/web/pages/agents.js";
 import { makeApp, StubResolver, tempDb, testConfig } from "./helpers.js";
 
@@ -795,12 +796,29 @@ describe("core web UI", () => {
     const t = open();
     for (const [path, label] of [["/audit", "Grouped"], ["/audit?view=flat", "Every entry"]] as const) {
       const page = await t.text(path);
-      const filters = between(page, 'class="filters">', "</form>");
+      const filters = between(page, '<form method="get" action="/audit" class="filters">', "</form>");
       expect(filters.match(/<select [^>]*aria-label=/g)).toHaveLength(6);
       expect(filters).not.toMatch(/<label>(Agent|Integration|Decision or status|Sort by)/);
-      expect(filters).toContain('<summary class="button">More filters');
+      const row = filters.slice(0, filters.indexOf("<details"));
+      expect([...row.matchAll(/<select name="([^"]+)"[^>]*data-autosubmit>/g)].map((m) => m[1])).toEqual(["agent", "integration", "decision", "sort"]);
+      expect(filters).toContain(`<details class="more-filters"><summary class="button">${glyph("rules").html}More filters</summary><div class="menu-panel">`);
+      const menu = between(filters, '<div class="menu-panel">', "</details>");
+      expect(menu).toContain('<label>Kind of entry <select name="kind" aria-label="Kind of entry" data-autosubmit>');
+      expect(menu).toContain('<label>Entries on a page <select name="limit" aria-label="Entries on a page" data-autosubmit>');
+      expect(filters).toContain('<button class="no-script">Show</button>');
       expect(between(page, '<nav class="view-switch"', "</nav>")).toContain(`aria-current="page">${label}</a>`);
       expect(page).not.toMatch(/Everything your agents did|Last verified at/);
+    }
+  });
+
+  it("counts active filters in the closed Activity menu", async () => {
+    const t = open();
+    for (const [query, count] of [["kind=rules", 1], ["limit=50", 1], ["kind=rules&limit=50", 2]] as const) {
+      const page = await t.text(`/audit?view=flat&${query}`);
+      const menu = between(page, '<details class="more-filters">', "</details>");
+      expect(menu).toContain(`More filters<span class="badge">${count}<span class="sr"> on</span></span></summary>`);
+      if (query.includes("kind=")) expect(menu).toContain('<option value="rules" selected>Rule changes</option>');
+      if (query.includes("limit=")) expect(menu).toContain("<option selected>50</option>");
     }
   });
 });

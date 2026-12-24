@@ -98,6 +98,17 @@ document.addEventListener("click", (e) => {
   button.setAttribute("aria-expanded", String(open));
   panel.hidden = !open;
 });
+const moreFilters = document.querySelector(".more-filters");
+if (moreFilters) {
+  document.addEventListener("click", (e) => {
+    if (moreFilters.open && !moreFilters.contains(e.target)) moreFilters.open = false;
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape" || !moreFilters.open) return;
+    if (moreFilters.contains(document.activeElement)) moreFilters.querySelector("summary").focus();
+    moreFilters.open = false;
+  });
+}
 // a sort or filter select shows its result at once. Without a script, the form has a button.
 for (const field of document.querySelectorAll("[data-autosubmit]")) {
   field.addEventListener("change", () => field.form.requestSubmit());

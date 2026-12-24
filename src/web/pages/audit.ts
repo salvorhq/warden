@@ -125,6 +125,7 @@ export function auditPage(rows: Array<{ seq: number; entry: AuditEntry }>, filte
   // `scan` holds the entries before the filters, so the label of a group tells the result of its whole request.
   const whole = new Map(flat ? [] : groupActivity([...scan].sort((a, b) => b.seq - a.seq)).map((group) => [groupKey(group[0]!.entry), group]));
   const narrowed = Boolean(choice || filter.integration);
+  const more = Number(filter.kind !== "all") + Number(filter.limit !== 100);
   return html`<div class="heading between"><h1>Activity</h1>
 <nav class="view-switch" aria-label="Activity view">${viewLink(filter, "grouped", "Grouped")}${viewLink(filter, "flat", "Every entry")}</nav></div>
 ${chain.ok ? "" : html`<p class="flash error" role="alert">${warning}</p>`}
@@ -133,10 +134,10 @@ ${chain.ok ? "" : html`<p class="flash error" role="alert">${warning}</p>`}
 <select name="integration" aria-label="Integration" data-autosubmit><option value="">All integrations</option>${ACTIVITY_SERVICES.map((id) => html`<option value="${id}"${selected(filter.integration === id)}>${SERVICE_NAME[id]}</option>`)}</select>
 <select name="decision" aria-label="Decision or status" data-autosubmit><option value="">All decisions</option>${Object.entries(AUDIT_DECISIONS).map(([d, label]) => html`<option value="${d}"${selected(choice === d)}>${label}</option>`)}</select>
 <select name="sort" aria-label="Sort by" data-autosubmit><option value="newest"${selected(!oldest)}>Newest first</option><option value="oldest"${selected(oldest)}>Oldest first</option></select>
-<details class="more-filters"${filter.kind !== "all" || filter.limit !== 100 ? raw(" open") : ""}><summary class="button">More filters ${glyph("down")}</summary><div>
-<label>Kind <select name="kind" aria-label="Kind">${Object.entries(AUDIT_KINDS).map(([k, label]) => html`<option value="${k}"${selected(filter.kind === k)}>${label}</option>`)}</select></label>
-<label>Entries <select name="limit" aria-label="Entries">${[50, 100, 200, 500].map((n) => html`<option${selected(filter.limit === n)}>${n}</option>`)}</select></label>
-<button>Show</button></div></details>
+<details class="more-filters"><summary class="button">${glyph("rules")}More filters${more ? html`<span class="badge">${more}<span class="sr"> on</span></span>` : ""}</summary><div class="menu-panel">
+<label>Kind of entry <select name="kind" aria-label="Kind of entry" data-autosubmit>${Object.entries(AUDIT_KINDS).map(([k, label]) => html`<option value="${k}"${selected(filter.kind === k)}>${label}</option>`)}</select></label>
+<label>Entries on a page <select name="limit" aria-label="Entries on a page" data-autosubmit>${[50, 100, 200, 500].map((n) => html`<option${selected(filter.limit === n)}>${n}</option>`)}</select></label>
+</div></details>
 ${flat ? html`<input type="hidden" name="view" value="flat">` : ""}<button class="no-script">Show</button>
 </form>
 ${groups.length ? html`<section class="panel"><ol class="feed log">${groups.map((g) => g.kind === "burst" ? burstRow(g.rows, now, nameOf, names, wait) : groupRow(g.rows, now, nameOf, names, wait, whole.get(groupKey(g.rows[0]!.entry))))}</ol></section>`

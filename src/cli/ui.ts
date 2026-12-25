@@ -8,6 +8,7 @@
  *   - rich: the layout for a person (glyphs, groups, cards), including forced color previews.
  */
 import { stripVTControlCharacters } from "node:util";
+import { STATUS_TEXT, type Health } from "../doctor.js";
 
 /** 0: no escape codes. 1: 16 colors. 2: 256 colors. 3: 24-bit color. */
 export type ColorLevel = 0 | 1 | 2 | 3;
@@ -139,6 +140,17 @@ export function cells(text: string): number {
   let n = 0;
   for (const char of stripVTControlCharacters(text)) n += /\p{M}|\u200d/u.test(char) ? 0 : WIDE.test(char) ? 2 : 1;
   return n;
+}
+
+// Keep labels on forced-color pipes and color TTYs with ASCII glyphs. Both glyph sets use "!".
+export const iconOnly = (ui: Ui) => ui.tty && ui.level > 0 && ui.glyphs === UNICODE;
+
+export function statusBadge(ui: Ui, status: Health["status"]) {
+  const tone: Tone = status === "info" ? "dim" : status;
+  const glyph = ui.glyphs[status];
+  const label = iconOnly(ui) ? glyph : `${glyph} ${STATUS_TEXT[status]}`;
+  const prefix = "  " + ui.tone(tone, label) + " ";
+  return { prefix, indent: " ".repeat(cells(prefix)), tone };
 }
 
 export const pad = (text: string, width: number): string => text + " ".repeat(Math.max(0, width - cells(text)));

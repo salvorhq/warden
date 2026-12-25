@@ -173,7 +173,7 @@ describe("doctor guide", () => {
     ]);
     expect(report.checks.map(row => row.source)).toEqual(["warden", "linger", "google", "granola", "notion", "whatsapp"]);
     const guide = await doctor("--fix");
-    expect(stripVTControlCharacters(guide.text)).toContain("FAIL google");
+    expect(stripVTControlCharacters(guide.text)).toContain("  ✗ google\n");
     expect(guide.text).toContain("warden notion connect");
   });
 
@@ -232,7 +232,13 @@ describe("doctor guide", () => {
       const ui = createUi({ stream: { isTTY, write }, env });
       expect(await runCli(argv, { out: write, err: write, ui })).toBe(argv[0] === "doctor" ? 1 : 0);
       expect(lines.join("\n")).not.toContain("\x1b");
-      if (!isTTY && argv[1] === "service") expect(lines[1]?.trim()).toBe("fix: warden service start");
+      if (argv[0] !== "doctor") continue;
+      if (!isTTY && argv[1] === "service") {
+        expect(lines[0]).toBe("FAIL  warden  the server does not run");
+        expect(lines[1]).toBe("              fix: warden service start");
+      } else {
+        expect(lines.join("\n")).toMatch(/^  [✗x] FAIL warden/m);
+      }
     }
   });
 });

@@ -47,13 +47,35 @@ describe("terminal lists", () => {
     const output = strip(views.flat().join("\n"));
     expect(output).toContain(resource);
     expect(output).toContain(id);
-    expect(output).toContain("✗ FAIL work");
-    expect(output).toContain("· info codex");
+    expect(output).toContain("  · granola  Auto-accept changes");
+    expect(output).toContain("✗ work");
+    expect(output).toContain("· codex");
     expect(output).toContain("warden approval show req_a3WT69mgVtZ1");
     expect(output).toContain("warden google check work");
-    expect(output).toMatch(/✓ ok +Server +running/);
-    expect(output).toMatch(/! warn WhatsApp reader +stopped/);
+    expect(output).toMatch(/✓ Server +running/);
+    expect(output).toMatch(/! WhatsApp reader +stopped/);
     expect(output).toContain("warden service start");
+  });
+
+  it.each([
+    [true, { NO_COLOR: "1" }], [true, { LC_ALL: "C", FORCE_COLOR: "3" }],
+    [false, {}], [false, { FORCE_COLOR: "3" }],
+  ] as const)("retains list labels with tty=%s and %o", (isTTY, env) => {
+    const ui = createUi({ stream: { isTTY, write() {} }, env });
+    const { ok, fail, info, dot, rail } = ui.glyphs;
+    const lines = [
+      ...renderGoogle(ui, [{ id: "work", path: "api", address: "alex@example.com", status: "unavailable",
+        status_detail: null, checked_at: null, calendar: "off", drive: "off" }]),
+      ...renderApprovals(ui, [{ id: "req", agent: "codex", question: "Question?", purpose: "Task" }]),
+      ...renderTrust(ui, { granola: true, notion: false, gmail: false }),
+      ...renderServices(ui, [{ source: "Server", status: "ok", detail: "running" },
+        { source: "Dashboard", status: "warn", detail: "stopped" }]),
+    ].map(strip);
+    expect(lines).toContain(`  ${fail} FAIL work  alex@example.com ${dot} Gmail API ${dot} unavailable`);
+    expect(lines).toContain(`  ${info} info codex  ${rail} Question?`);
+    expect(lines).toContain(`  ${info} info granola  Auto-accept changes`);
+    expect(lines).toContain(`  ${ok} ok   Server     running`);
+    expect(lines).toContain("  ! warn Dashboard  stopped");
   });
 
   it("collapses newlines in approval questions and purposes before wrapping", () => {
@@ -122,13 +144,28 @@ describe("terminal lists", () => {
     expect(body.map(line => strip(line).split("│ ")[1]).join("")).toBe(purpose);
   });
 
-  it("keeps a long email and command argument intact on a narrow terminal", () => {
+  it.each([{ FORCE_COLOR: "3" }, { NO_COLOR: "1" }])("keeps a long email and command argument intact on a narrow terminal with %o", env => {
     const address = "alex.long.address@example.com";
-    const lines = renderGoogle(terminal(25), [{ id, address, path: "api", status: "unavailable",
+    const ui = createUi({ stream: { isTTY: true, write() {} }, env, columns: 25 });
+    const lines = renderGoogle(ui, [{ id, address, path: "api", status: "unavailable",
       status_detail: null, checked_at: null, calendar: "off", drive: "off" }]);
     const output = strip(lines.join("\n"));
     expect(output).toContain(address);
     expect(output.split(id)).toHaveLength(3);
+  });
+
+  it.each([[60, "alex-example-work"], [80, "a".repeat(26)]] as const)(
+    "keeps the arrow and command on one line from the left margin at %i columns", (columns, account) => {
+      const lines = renderGoogle(terminal(columns), [{ id: account, address: "alex@example.com", path: "api",
+        status: "needs_reconnect", status_detail: null, checked_at: null, calendar: "off", drive: "off" }]);
+      expect(lines.map(strip)).toContain(`    → warden google reconsent ${account}`);
+    });
+
+  it("keeps the approval command and arrow on one line at 60 columns", () => {
+    const lines = renderApprovals(terminal(60), [{
+      id: "req_a3WT69mgVtZ1", agent: "claude-code-desktop", question: "Office address?", purpose: "Prepare a label.",
+    }]);
+    expect(lines.map(strip)).toContain("    → warden approval show req_a3WT69mgVtZ1");
   });
 
   it("explains trust changes in a dim footer without suggesting --accept", () => {

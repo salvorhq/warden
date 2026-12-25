@@ -1,10 +1,10 @@
 /** Terminal views for owner decisions, the audit timeline and agent changes. */
 import type { OwnerSummary } from "../application/connector.js";
 import type { AuditEntry } from "../audit.js";
-import { STATUS_TEXT, type Health } from "../doctor.js";
+import type { Health } from "../doctor.js";
 import { CALENDAR_REQUEST_ITEM } from "../messages/types.js";
 import { agentCells, count, fitAgentText, join, text } from "./list-views.js";
-import { cells, clean, isCommand, pad, type Tone, type Ui } from "./ui.js";
+import { cells, clean, isCommand, pad, statusBadge, type Tone, type Ui } from "./ui.js";
 
 type Status = Health["status"];
 
@@ -34,10 +34,6 @@ function block(ui: Ui, value: string | string[], prefix = "  ", tone?: Tone, quo
 function header(ui: Ui, command: string, summary?: string | string[]): string[] {
   return ["", `  ${ui.bold(ui.tone("gold", "warden " + command))}`,
     ...(summary ? block(ui, summary, "  ", "dim") : []), ""];
-}
-
-function badge(ui: Ui, status: Status): string {
-  return "  " + ui.tone(status === "info" ? "dim" : status, `${ui.glyphs[status]} ${STATUS_TEXT[status]}`) + " ";
 }
 
 function next(ui: Ui, command: string): string[] {
@@ -86,7 +82,7 @@ export function approvalDetailParts(ui: Ui, request: OwnerSummary, interactive =
     fixed.push(...field("Agent", agent), ...field("Request", id));
   }
   if (request.unreadable) {
-    const warning = block(ui, "Cannot read this request. You can only deny it.", badge(ui, "fail"));
+    const warning = block(ui, "Cannot read this request. You can only deny it.", statusBadge(ui, "fail").prefix);
     return interactive ? { fixed, body: warning }
       : { fixed, body: [...warning, "", ...next(ui, `warden approval deny ${id}`), ""] };
   }
@@ -112,9 +108,10 @@ export function approvalDetailParts(ui: Ui, request: OwnerSummary, interactive =
   if (items.length) lines.push("", "  " + ui.tone("gold", "Items"));
   for (const item of items) {
     const detail = [item.resource, item.state.replaceAll("_", " "), item.count == null ? "" : count(item.count, "item")];
-    lines.push(...block(ui, detail, badge(ui, itemStatus(item.state))));
+    const { prefix, indent } = statusBadge(ui, itemStatus(item.state));
+    lines.push(...block(ui, detail, prefix));
     for (const value of [item.description, item.reason]) {
-      if (text(value)) lines.push(...block(ui, value, "         ", "dim", "approval"));
+      if (text(value)) lines.push(...block(ui, value, indent, "dim", "approval"));
     }
   }
   if (interactive) return { fixed, body: lines };
@@ -141,9 +138,10 @@ export function renderApprovalDecision(ui: Ui, info: {
     : warning && changed === denied ? `Nothing allowed: ${items} denied by rule`
     : warning ? `Decision saved: ${items}, ${denied} denied by rule`
     : `${allow ? "Allowed" : "Denied"} ${items}`;
+  const { prefix, indent } = statusBadge(ui, changed === 0 ? "info" : warning ? "warn" : "ok");
   return [...header(ui, allow ? "approval allow" : "approval deny", [id, resource ?? ""]),
-    ...block(ui, message, badge(ui, changed === 0 ? "info" : warning ? "warn" : "ok")),
-    ...block(ui, "The client can call check_request.", "         ", "dim"), ""];
+    ...block(ui, message, prefix),
+    ...block(ui, "The client can call check_request.", indent, "dim"), ""];
 }
 
 function auditStatus({ status, items }: AuditEntry): Status {
@@ -209,9 +207,9 @@ export function renderAuditTail(ui: Ui, entries: TailRows, clock = auditClock(),
 export function renderAuditRows(ui: Ui, entries: TailRows, clock: ReturnType<typeof auditClock>, headerZone: string): string[] {
   const lines: string[] = [];
   const column = entries.reduce((max, row) => Math.max(max, String(row.seq).length + 1), 0);
-  const indent = " ".repeat(9 + column + 2);
   for (const { seq, entry } of entries) {
-    const prefix = badge(ui, auditStatus(entry)) + ui.bold(pad(`#${seq}`, column)) + "  ";
+    const prefix = statusBadge(ui, auditStatus(entry)).prefix + ui.bold(pad(`#${seq}`, column)) + "  ";
+    const indent = " ".repeat(cells(prefix));
     const result = (entry.status === "ok" || entry.status === "decision_recorded") && entry.items.length
       ? [...new Set(entry.items.map(i => i.outcome))].join(", ") : entry.status;
     const detail = [clock.timestamp(entry.ts, headerZone), entry.agent, entry.tool, entry.source ?? "", result.replaceAll("_", " ")];
@@ -226,7 +224,7 @@ export function renderAuditRows(ui: Ui, entries: TailRows, clock: ReturnType<typ
 
 export function renderAuditVerify(ui: Ui, result: { ok: boolean; brokenAt?: number }): string[] {
   const message = result.ok ? "Audit chain is intact." : `Audit chain is broken at entry ${result.brokenAt}.`;
-  return [...header(ui, "audit verify"), ...block(ui, message, badge(ui, result.ok ? "ok" : "fail")), ""];
+  return [...header(ui, "audit verify"), ...block(ui, message, statusBadge(ui, result.ok ? "ok" : "fail").prefix), ""];
 }
 
 export function renderAgentCreated(ui: Ui, info: {
@@ -235,9 +233,10 @@ export function renderAgentCreated(ui: Ui, info: {
   const { id, approvalMode, chatApproval, promptWaitS, savedPath, token } = info;
   const detail = [`${approvalMode} approval`, `chat ${chatApproval ? "on" : "off"}`,
     promptWaitS == null ? "default wait" : `wait ${promptWaitS}s`];
-  const lines = [...header(ui, "agent add", id), ...block(ui, `Created agent ${id}`, badge(ui, "ok")),
-    ...block(ui, detail, "         ", "dim")];
-  if (savedPath) lines.push(...block(ui, `Token saved to ${savedPath}`, "         ", "dim"));
+  const { prefix, indent } = statusBadge(ui, "ok");
+  const lines = [...header(ui, "agent add", id), ...block(ui, `Created agent ${id}`, prefix),
+    ...block(ui, detail, indent, "dim")];
+  if (savedPath) lines.push(...block(ui, `Token saved to ${savedPath}`, indent, "dim"));
   else if (token) lines.push("", ...block(ui, "Token (shown once, store it now):", "  ", "dim"), token);
   return [...lines, "", ...next(ui, "warden agent list"), ""];
 }
@@ -245,7 +244,8 @@ export function renderAgentCreated(ui: Ui, info: {
 export function renderAgentUpdated(ui: Ui, info: {
   command: "approval" | "rename"; id: string; detail: string; next?: string;
 }): string[] {
-  const lines = [...header(ui, "agent " + info.command, info.id), ...block(ui, info.detail, badge(ui, "ok"))];
-  if (info.next) lines.push(...(isCommand(info.next) ? next(ui, info.next) : block(ui, info.next, "         ", "dim")));
+  const { prefix, indent } = statusBadge(ui, "ok");
+  const lines = [...header(ui, "agent " + info.command, info.id), ...block(ui, info.detail, prefix)];
+  if (info.next) lines.push(...(isCommand(info.next) ? next(ui, info.next) : block(ui, info.next, indent, "dim")));
   return [...lines, ""];
 }

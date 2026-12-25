@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { stripVTControlCharacters } from "node:util";
-import { healthColumn, healthRow, renderFixGuide } from "../src/cli/health-view.js";
+import { healthColumn, healthRow, renderFixGuide, renderHealth } from "../src/cli/health-view.js";
+import { richView } from "../src/setup/wizard-view.js";
 import { FDA_STEPS, type Health } from "../src/doctor.js";
 import { card, cells, clean, clip, colorLevel, createUi, rail, spinner, wrap, type Ui } from "../src/cli/ui.js";
 
@@ -105,15 +106,96 @@ describe("doctor rows", () => {
   ];
   const render = (ui: Ui) => rows.flatMap((r) => healthRow(ui, r, healthColumn(rows)));
 
-  it("shows a status word beside each glyph and keeps the details in one column", () => {
-    expect(render(make({}, { columns: 70 }).ui)).toEqual([
-      "  ✓ ok   warden      the server runs",
-      "  ! warn drive work  read only",
-      "                     -> warden google reconsent",
-      "  ✗ FAIL notion      a Notion tool changed and this text is long",
-      "                     enough to need a second line at this width",
-      "  · info whatsapp    not checked",
-    ]);
+  it.each(["1", "2", "3"])("shows only colored icons at color level %s", FORCE_COLOR => {
+    const { ui } = make({ FORCE_COLOR }, { isTTY: true, columns: 70 });
+    const output = render(ui);
+    for (const [tone, icon] of [["ok", "✓"], ["warn", "!"], ["fail", "✗"], ["dim", "·"]] as const) {
+      expect(output.join("\n")).toContain("  " + ui.tone(tone, icon) + " ");
+    }
+    expect(output.map(stripVTControlCharacters)).toMatchInlineSnapshot(`
+      [
+        "  ✓ warden      the server runs",
+        "  ! drive work  read only",
+        "                → warden google reconsent",
+        "  ✗ notion      a Notion tool changed and this text is long enough to",
+        "                need a second line at this width",
+        "  · whatsapp    not checked",
+      ]
+    `);
+    expect(renderFixGuide(ui, rows).map(stripVTControlCharacters)).toContain("  ! drive work");
+    expect(stripVTControlCharacters(renderHealth(ui, rows.slice(0, 2)).join("\n"))).toContain("rows marked !");
+  });
+
+  it.each([
+    [true, { NO_COLOR: "1" }, "✓", "✗", "·"],
+    [true, { TERM: "dumb" }, "+", "x", "-"],
+    [true, { TERM: "linux" }, "+", "x", "-"],
+    [true, { LC_ALL: "C" }, "+", "x", "-"],
+    [false, {}, "✓", "✗", "·"],
+    [false, { FORCE_COLOR: "3" }, "✓", "✗", "·"],
+  ] as const)("retains labels in doctor, the fix guide and setup with tty=%s and %o", (isTTY, env, ok, fail, info) => {
+    const { ui, text } = make(env, { isTTY });
+    const output = render(ui).map(stripVTControlCharacters);
+    expect(output[0]).toBe(`  ${ok} ok   warden      the server runs`);
+    expect(output[1]).toBe("  ! warn drive work  read only");
+    expect(output[3]).toContain(`  ${fail} FAIL notion      a Notion tool`);
+    expect(output.at(-1)).toBe(`  ${info} info whatsapp    not checked`);
+    expect(renderFixGuide(ui, rows).map(stripVTControlCharacters)).toContain("  ! warn drive work");
+    richView(ui).health(rows);
+    expect(stripVTControlCharacters(text())).toContain(ui.glyphs.rail + "  ! warn drive work  read only");
+  });
+
+  it.each([40, 60, 80, 96])("aligns doctor and setup details and fixes at %i columns", columns => {
+    const { ui, text } = make({}, { isTTY: true, columns });
+    const path = "/tmp/" + "a".repeat(90);
+    const checks: Health[] = [
+      { source: "whatsapp access", status: "fail", detail: "No access ".repeat(12), fix: FDA_STEPS(path) },
+      { source: "drive", status: "warn", detail: "Read only", fix: "warden google reconsent" },
+    ];
+    const doctor = checks.flatMap(r => healthRow(ui, r, healthColumn(checks)));
+    richView(ui).health(checks);
+    const setup = stripVTControlCharacters(text()).trimEnd().split("\n");
+    const guide = renderFixGuide(ui, checks).map(stripVTControlCharacters);
+    expect(guide).toContain("    " + path);
+    for (const line of [...doctor, ...setup, ...guide, ...renderHealth(ui, rows)]) {
+      if (line === "    " + path) continue;
+      expect(cells(line)).toBeLessThanOrEqual(columns);
+    }
+    for (const [view, width] of [[doctor.map(stripVTControlCharacters), columns], [setup.map(s => s.slice(1)), columns - 1]] as const) {
+      expect(view.some(line => line.endsWith("→ warden doctor --fix"))).toBe(true);
+      for (const line of view) {
+        if (columns === 40 && line.trim() === "Steps → warden doctor --fix") expect(cells(line)).toBe(width);
+        else if (/^  [!✗]/.test(line)) expect(line.slice(21)).toMatch(/^(No access|Read only)/);
+        else expect(line.search(/\S/)).toBe(line.trim() === "reconsent" ? 23 : 21);
+      }
+    }
+  });
+
+  it.each([60, 80])("keeps long sources, URLs and command arguments intact at %i columns", columns => {
+    const { ui } = make({}, { isTTY: true, columns });
+    const source = "a".repeat(columns);
+    const url = "https://example.com/" + source;
+    const path = "/tmp/" + source;
+    const row: Health = { source, status: "warn", detail: url, fix: "warden google check " + path };
+    for (const lines of [healthRow(ui, row, healthColumn([row])), renderFixGuide(ui, [row])]) {
+      const output = lines.map(stripVTControlCharacters).join("\n");
+      expect(output).toContain("  ! " + source);
+      expect(output).toContain(url);
+      expect(output).toContain(path);
+    }
+  });
+
+  it("keeps the original pipe layout", () => {
+    expect(render(make({}, { columns: 70 }).ui)).toMatchInlineSnapshot(`
+      [
+        "  ✓ ok   warden      the server runs",
+        "  ! warn drive work  read only",
+        "                     -> warden google reconsent",
+        "  ✗ FAIL notion      a Notion tool changed and this text is long",
+        "                     enough to need a second line at this width",
+        "  · info whatsapp    not checked",
+      ]
+    `);
   });
   it.each([
     [{ LC_ALL: "en_US.UTF-8", NO_COLOR: "1" }, true, "→"],

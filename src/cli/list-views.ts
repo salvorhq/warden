@@ -1,11 +1,11 @@
 /** Terminal views for the read-only commands. Pipes keep the original command output. */
 import type { AgentRow } from "../agents.js";
 import type { OwnerSummary } from "../application/connector.js";
-import { STATUS_TEXT, type Health } from "../doctor.js";
+import type { Health } from "../doctor.js";
 import type { EmailAccountRow } from "../messages/email/accounts.js";
 import type { RuleRow } from "../rules.js";
 import { TRUSTED_UPSTREAMS, type TrustState } from "../upstream/trust.js";
-import { cells, clean, pad, wrap, type Ui } from "./ui.js";
+import { cells, clean, pad, statusBadge, wrap, type Ui } from "./ui.js";
 
 type Row = {
   status?: Health["status"];
@@ -66,21 +66,20 @@ function view(ui: Ui, title: string, summary: string, rows: Row[], empty?: [stri
     lines.push(...fit(empty[0], width - 2).map(s => `  ${s}`));
     if (empty[1]) lines.push(...fit(empty[1], width - 2).map(s => `  ${ui.tone("goldLight", s)}`));
   }
-  const start = rows.some(r => r.status) ? 9 : 2;
+  const firstStatus = rows.find(r => r.status)?.status;
+  const start = firstStatus ? statusBadge(ui, firstStatus).indent.length : 2;
   const column = rows.reduce((max, r) => Math.max(max, cells(text(r.name))), 0);
   // A long ID gets the full line. Keep details aligned across all rows in that case.
   const stacked = width - start - column - 2 < 26;
   const indent = " ".repeat(start + (stacked ? 2 : column + 2));
   const room = width - indent.length;
   for (const row of rows) {
-    const status = row.status;
-    const tone = status && status !== "info" ? status : "dim";
-    const badge = status ? ui.tone(tone, `${ui.glyphs[status]} ${STATUS_TEXT[status]}`) + " " : "";
+    const { prefix, tone } = row.status ? statusBadge(ui, row.status) : { prefix: "  ", tone: "dim" as const };
     const name = text(row.name);
     if (stacked) {
-      lines.push(...fit(name, width - start).map((s, i) => (i ? " ".repeat(start) : "  " + badge) + ui.bold(s)));
+      lines.push(...fit(name, width - start).map((s, i) => (i ? " ".repeat(start) : prefix) + ui.bold(s)));
     }
-    const first = stacked ? indent : `  ${badge}${pad(ui.bold(name), column)}  `;
+    const first = stacked ? indent : `${prefix}${pad(ui.bold(name), column)}  `;
     const rail = row.agentText ? ui.tone("rail", ui.glyphs.rail) + " " : "";
     const bodyWidth = row.agentText ? width - agentCells(clean(first + rail)) : room;
     const fitBody = (line: string) => row.agentText ? fitAgentText(line, bodyWidth) : fit(line, room);

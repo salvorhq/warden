@@ -208,14 +208,20 @@ if (scene === "audit" || scene === "all") {
     ts: `2026-03-12T${time}:00Z`, agent, tool, status, question: null, purpose: null, task_id: null, jev: null,
     items: [], approval_path: "none", weak: false, request_id: null, ...details,
   } });
+  const address = outcome => ({ resource: "vault://work/address", rule: "owner", decision: "ask", outcome });
   show(renderAuditTail(ui, [
-    row(98, "13:25", "owner", "trust", "ok", { trust: { upstream: "gmail", trusted: false, by: "cli" } }),
-    row(99, "13:28", "owner", "rule_change", "completed", { rule: { action: "create", id: 12 } }),
-    row(100, "13:30", "codex", "ask", "needs_approval", { question: "What is the office address?", approval_path: "owner",
-      items: [{ resource: "vault://work/address", rule: "owner", decision: "ask", outcome: "pending" }] }),
-    row(101, "13:31", "codex", "check_request", "returned", {
-      items: [{ resource: "vault://work/address", rule: "owner", decision: "ask", outcome: "returned" }] }),
-    row(102, "13:33", "claude-code", "search_messages", "denied", { source: "email", purpose: "Find the courier receipt." }),
+    row(98, "13:25", "warden", "trust", "trust_revoked", { trust: { upstream: "gmail", trusted: false, by: "cli" } }),
+    row(99, "13:28", "owner", "rule_change", "rule_created", { rule: { action: "create", id: 12 } }),
+    row(100, "13:30", "codex", "ask", "ok", { question: "What is the office address?", approval_path: "owner",
+      items: [address("pending")] }),
+    row(101, "13:31", "codex", "owner_decision", "owner_decision", { approval_path: "owner", items: [address("approved")] }),
+    row(102, "13:32", "codex", "check_request", "ok", { items: [address("returned")] }),
+    row(103, "13:33", "claude-code", "search_messages", "not_available", { source: "email", purpose: "Find the courier receipt." }),
+    row(104, "13:34", "codex", "granola_ask", "upstream_error", { source: "granola" }),
+    row(105, "13:35", "codex", "granola_ask", "rate_limited", { source: "granola" }),
+    row(106, "13:36", "codex", "request_expired", "expired", { items: [address("expired")] }),
+    row(107, "13:37", "codex", "owner_decision", "approval_withdrawn", { approval_path: "owner", withdrawal: { items: 1 },
+      items: [{ ...address("denied"), decision: "deny", approval: "deny" }] }),
   ]));
   show(renderAuditTail(ui, []));
   show(renderAuditVerify(ui, { ok: true }));

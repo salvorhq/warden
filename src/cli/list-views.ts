@@ -18,7 +18,7 @@ type Row = {
 
 export const count = (n: number, noun: string) => `${n} ${noun}${n === 1 ? "" : "s"}`;
 export const join = (ui: Ui, ...parts: string[]) => parts.filter(Boolean).join(` ${ui.glyphs.dot} `);
-export const text = (value: string) => clean(value).replace(/\s+/g, " ").trim();
+export const text = (value: string) => clean(value).replace(/[\p{Cf}\p{Zl}\p{Zp}]/gu, " ").replace(/\s+/g, " ").trim();
 
 const fit = (value: string, width: number) => wrap(text(value), width);
 

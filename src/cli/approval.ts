@@ -29,7 +29,7 @@ export const approval: Command = async (sub, rest, { io, openManaged }) => {
       return 0;
     }
     io.out(JSON.stringify(request, null, 2));
-    if (request.operation) io.out(request.items.some((i) => i.resource === CALENDAR_REQUEST_ITEM)
+    if (!values.json && request.operation) io.out(request.items.some((i) => i.resource === CALENDAR_REQUEST_ITEM)
       ? "Read the question above in full. Use allow or deny for this one calendar request." : "Use allow or deny for one response to this message query.");
     return 0;
   }

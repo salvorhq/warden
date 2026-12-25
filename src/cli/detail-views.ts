@@ -75,15 +75,17 @@ export function renderApprovalDetail(ui: Ui, request: OwnerSummary): string[] {
   if (operation) {
     field("Operation", operation.op);
     if (operation.args != null) {
+      // Clean values before JSON escaping. The field also cleans the serialized keys without merging equal keys.
       const args = JSON.stringify(operation.args, (_, v) => typeof v === "string" ? text(v) : v);
       if (args && args !== "{}" && args !== "[]") field("Arguments", args, true);
     }
   }
   field("Task", request.task_id, true);
-  field("Question", request.question, true);
+  const question = request.question?.split(/\r?\n/).map(text).filter(Boolean) ?? [];
+  question.forEach((line, i) => field(i === 0 ? "Question" : "", line, true));
   field("Purpose", request.purpose, true);
 
-  lines.push("", "  " + ui.tone("gold", "Items"));
+  if (items.length) lines.push("", "  " + ui.tone("gold", "Items"));
   for (const item of items) {
     const detail = [item.resource, item.state.replaceAll("_", " "), item.count == null ? "" : count(item.count, "item")];
     lines.push(...block(ui, detail, badge(ui, itemStatus(item.state))));
@@ -91,6 +93,7 @@ export function renderApprovalDetail(ui: Ui, request: OwnerSummary): string[] {
       if (text(value)) lines.push(...block(ui, value, "         ", "dim", true));
     }
   }
+  if (!items.some(i => i.state === "pending")) return [...lines, ""];
   if (operation) {
     const guidance = items.some(i => i.resource === CALENDAR_REQUEST_ITEM)
       ? "Read the question above in full. Use allow or deny for this one calendar request."
@@ -109,23 +112,25 @@ export function renderApprovalDecision(ui: Ui, info: {
   const allow = decision === "allow_once";
   const warning = allow && denied > 0;
   const items = count(changed, "item");
-  const message = warning ? `Decision saved: ${items}, ${denied} denied by rule`
-    : changed === 0 ? "No pending items changed" : `${allow ? "Allowed" : "Denied"} ${items}`;
+  const message = changed === 0 ? "No pending items changed"
+    : warning && changed === denied ? `Nothing allowed: ${items} denied by rule`
+    : warning ? `Decision saved: ${items}, ${denied} denied by rule`
+    : `${allow ? "Allowed" : "Denied"} ${items}`;
   return [...header(ui, allow ? "approval allow" : "approval deny", [id, resource ?? ""]),
-    ...block(ui, message, badge(ui, warning ? "warn" : "ok")),
+    ...block(ui, message, badge(ui, changed === 0 ? "info" : warning ? "warn" : "ok")),
     ...block(ui, "The client can call check_request.", "         ", "dim"), ""];
 }
 
-function auditStatus(entry: AuditEntry): Status {
-  if (entry.withdrawal || entry.status === "approval_withdrawn") return "warn";
-  if (entry.status === "owner_decision" || entry.tool === "owner_decision") {
-    if (entry.items.length && entry.items.every(i => i.outcome === "denied" || i.approval === "deny" || i.decision === "deny")) return "fail";
-    if (entry.status === "decision_recorded" || entry.status === "owner_decision") return "ok";
-  }
-  switch (entry.status) {
-    case "returned": case "allowed": case "completed": case "written": case "accepted": case "ok": return "ok";
-    case "pending": case "needs_approval": case "waiting": case "request_expired": case "borderline": return "warn";
+function auditStatus({ status, items }: AuditEntry): Status {
+  if (status === "approval_withdrawn") return "warn";
+  if (items.length && items.every(i => i.outcome === "denied")) return "fail";
+  switch (status) {
+    case "not_available": case "upstream_error": case "rate_limited":
     case "denied": case "blocked": case "error": case "failed": case "rejected": return "fail";
+    case "pending": case "needs_approval": case "waiting": case "expired": case "borderline": return "warn";
+    case "ok":
+      return items.some(i => ["pending", "borderline", "expired"].includes(i.outcome)) ? "warn" : "ok";
+    case "returned": case "allowed": case "completed": case "written": case "accepted": case "owner_decision": return "ok";
     default: return "info";
   }
 }
@@ -145,13 +150,15 @@ function auditContext(entry: AuditEntry): string {
 export function renderAuditTail(ui: Ui, entries: readonly { seq: number; hash?: string; entry: AuditEntry }[]): string[] {
   const n = entries.length;
   const lines = header(ui, "audit tail", [n === 1 ? "1 entry" : `${n} entries`,
-    n ? `#${entries[0]!.seq} to #${entries[n - 1]!.seq}` : ""]);
+    n === 1 ? `#${entries[0]!.seq}` : n ? `#${entries[0]!.seq} to #${entries[n - 1]!.seq}` : "", "UTC"]);
   if (!n) return [...lines, "  No audit entries yet.", ""];
   const column = entries.reduce((max, row) => Math.max(max, String(row.seq).length + 1), 0);
   const indent = " ".repeat(9 + column + 2);
   for (const { seq, entry } of entries) {
     const prefix = badge(ui, auditStatus(entry)) + ui.bold(pad(`#${seq}`, column)) + "  ";
-    const detail = [timestamp(entry.ts), entry.agent, entry.tool, entry.source ?? "", entry.status.replaceAll("_", " ")];
+    const result = entry.status === "ok" && entry.items.length
+      ? [...new Set(entry.items.map(i => i.outcome))].join(", ") : entry.status;
+    const detail = [timestamp(entry.ts), entry.agent, entry.tool, entry.source ?? "", result.replaceAll("_", " ")];
     lines.push(...block(ui, detail, prefix));
     const context = auditContext(entry);
     if (context) lines.push(...block(ui, context, indent, "dim"));

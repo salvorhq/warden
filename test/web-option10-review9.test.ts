@@ -71,14 +71,13 @@ const queryPolicy: Record<string, (rules: RuleRow[], operation: "search" | "read
   whatsapp: (rules, operation) => new MessagePolicy(store(rules), { labelsOf: () => [] }, 0).requiresQueryApproval({ agent: "codex", operation, purpose: "", taskId: null, need: "", purposeFit: 1 }),
 };
 
-/** The text in the row and the question before the removal of the first rule. */
+/** The warning in the question before removal of the first rule. */
 const warned = (rules: Rule[], vaultDefault?: VaultDefaultOf): string => {
   const html = page(rows(rules), undefined, vaultDefault);
   const [question] = removals(html);
-  const row = html.split('<li class="rule-row">').find((part) => part.includes('action="/rules/1/delete"'))!;
-  const note = /<span class="muted">If you remove this rule: ([^<]*)<\/span>/.exec(row)?.[1] ?? "";
-  if (note) expect(question).toContain(note);
-  else expect(question).not.toContain("without your approval");
+  expect(question).toBeDefined();
+  const note = question!.match(/This can let .+$/)?.[0] ?? "";
+  if (!note) expect(question).not.toContain("without your approval");
   return note;
 };
 
@@ -648,7 +647,6 @@ describe("a vault rule warns about the Allow rule that it hides (round 12, M3)",
     const shared: Rule = ["*", ITEM, "allow"];
     const rules: Rule[] = [["codex", ITEM, decision], shared];
     expect([decide(rules), decide([shared])]).toEqual([decision, "allow"]);
-    // warned() also checks that the question has the text of the row.
     expect(warned(rules)).toBe(text);
     for (const next of ["allow", "ask", "deny"]) expect(edit(rules, { agent: "claude-code", decision: next }), next).toBe(`Change this rule? ${text}`);
     const list = rows(rules);
@@ -746,7 +744,6 @@ describe("a vault rule warns when the default of the item is Allow (round 13, M1
     const rules: Rule[] = [[agent, WINES, decision]];
     const expected = text(agent === "*" ? "any agent without its own rule" : "Codex");
     expect([decide(rules, "codex"), decide([], "codex")]).toEqual([decision, "allow"]);
-    // warned() also checks that the question has the text of the row.
     expect(warned(rules, vaultDefault)).toBe(expected);
     for (const next of ["allow", "ask", "deny"]) expect(edit(rules, { agent: "claude-code", decision: next }, vaultDefault), next).toBe(`Change this rule? ${expected}`);
     const list = rows(rules);

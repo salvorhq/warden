@@ -4,7 +4,8 @@ import type { RuleOperation, WriteRuleOperation } from "../messages/types.js";
 import type { RuleRow, RuleStore } from "../rules.js";
 import type { RuleDecision } from "../types.js";
 import { takesOperation } from "./targets.js";
-import { RULE_OPERATIONS } from "../rules.js";
+import { RULE_OPERATIONS, RuleChangedError } from "../rules.js";
+import { removalVersions, type VaultDefaultOf } from "./pages/rules.js";
 
 export const AGENT_PATTERN = /^(?:\*|[a-z0-9][a-z0-9_-]{0,63})$/;
 const DECISIONS = new Set<string>(["allow", "ask", "deny"]);
@@ -49,6 +50,7 @@ export const SOURCE_WRITES: Readonly<Record<string, SourceWrites>> = Object.free
 
 /** Every write operation that some source has. */
 const WRITES = new Set<string>(Object.values(SOURCE_WRITES).flatMap((s) => [...s.writes]));
+export const isWriteOperation = (op?: string): boolean => op !== undefined && WRITES.has(op);
 
 /** The map entry for a resource, or null. Own keys only, so "constructor:" or "__proto__:" finds nothing. */
 export function sourceWritesOf(resource: string): SourceWrites | null {
@@ -64,7 +66,7 @@ export function writeOperationsOf(resource: string): ReadonlySet<WriteRuleOperat
 export function checkWriteRule(resource: string, operation: string, decision: string): void {
   const entry = sourceWritesOf(resource);
   if (operation === "digest" && entry && !entry.digest) throw new RuleInputError(`${entry.label} has no digest. Choose another kind of request.`);
-  if (!WRITES.has(operation)) return;
+  if (!isWriteOperation(operation)) return;
   if (!entry?.writes.has(operation as WriteRuleOperation)) {
     const owners = Object.values(SOURCE_WRITES).filter((s) => s.writes.has(operation as WriteRuleOperation)).map((s) => s.label);
     const names = owners.length > 1 ? `${owners.slice(0, -1).join(", ")} and ${owners.at(-1)}` : owners[0];
@@ -112,7 +114,7 @@ export function checkRuleInput(resource: string, input: RuleInput): { agent: str
  */
 export class RuleChanges {
   constructor(private readonly db: SqlDatabase, private readonly rules: RuleStore, private readonly audit: AuditLog,
-    private readonly now: () => Date = () => new Date()) {}
+    private readonly now: () => Date = () => new Date(), private readonly vaultDefault?: VaultDefaultOf) {}
 
   create(resource: string, input: RuleInput): RuleRow {
     const value = checkRuleInput(resource, input);
@@ -133,10 +135,11 @@ export class RuleChanges {
     }).immediate();
   }
 
-  /** Owner rules and old grants can both go. */
-  remove(id: number): boolean {
+  /** Owner rules and old grants can both go. `version` (removalVersions): the rule and the effect of its removal must still have it, in this same transaction. */
+  remove(id: number, version?: string): boolean {
     return this.db.transaction(() => {
       const before = this.rules.get(id);
+      if (before && version !== undefined && removalVersions(this.rules.list(), this.vaultDefault)(before) !== version) throw new RuleChangedError();
       if (!before || !this.rules.remove(id)) return false;
       this.log("delete", id, before, undefined);
       return true;

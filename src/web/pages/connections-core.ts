@@ -355,10 +355,13 @@ export function connectors(view: Omit<ConnectionsView, "agents">, now: number): 
 
 const UPSTREAM_NAME: Record<ToolChange["upstream"], string> = { granola: "Granola", notion: "Notion", gmail: "Gmail (MCP)" };
 
-/** the tool change settings. A form writes config.yaml (POST /tool-changes, CSRF-checked). Strict by default. */
-export function trustControls(t: Omit<NonNullable<ConnectionsView["trust"]>, "accepted">, csrf?: string, hosted = false, compact = false): Raw {
+/**
+ * the tool change settings. A form writes config.yaml (POST /tool-changes, CSRF-checked). Strict by default.
+ * `returnTo`: the page that a saved setting goes back to. Absent: the Integrations page.
+ */
+export function trustControls(t: Omit<NonNullable<ConnectionsView["trust"]>, "accepted">, csrf?: string, hosted = false, compact = false, returnTo?: "/settings"): Raw {
   const choice = (target: string, options: Array<[string, string]>, current: string) => csrf ? html`<form method="post" action="/tool-changes" class="inline">
-<input type="hidden" name="csrf" value="${csrf}"><input type="hidden" name="target" value="${target}">
+<input type="hidden" name="csrf" value="${csrf}"><input type="hidden" name="target" value="${target}">${returnTo ? html`<input type="hidden" name="return_to" value="${returnTo}">` : ""}
 <select name="mode" aria-label="Tool changes for ${target}">${options.map(([v, label]) => v === current ? html`<option value="${v}" selected>${label}</option>` : html`<option value="${v}">${label}</option>`)}</select>
 <button>Save</button></form>` : html``;
   const own = (value: boolean | undefined) => value === undefined ? "default" : value ? "auto" : "strict";
@@ -367,8 +370,9 @@ export function trustControls(t: Omit<NonNullable<ConnectionsView["trust"]>, "ac
   const intro = html`<p class="hint">When a trusted service changes one of its tools, Warden accepts the change and writes it to the audit log. A missing tool pauses the service, except for Granola, where only the tools that need it pause. New tools stay hidden.</p>`;
   const details = hosted ? "" : html`<p class="hint">Tool changes are strict by default: a changed tool blocks until you accept it with <code>warden &lt;connector&gt; check --accept</code>. Choose auto-accept for all connectors or for one. The same settings are <code>tool_changes.auto_accept</code> and <code>&lt;connector&gt;.trusted</code> in config.yaml, or <code>warden trust set</code>. Strict works at once. Auto-accept works after <code>warden service restart</code>. Auto-accept applies only to the publisher's own server address.</p>`;
   return html`${compact ? html`<div class="info-title"><h2 id="trust-title">Tool changes</h2>
-${info("trust-info", "Tool changes", html`${intro}${details}`)}</div>` : ""}
+${info("trust-info", "Tool changes", html`${intro}${details}${returnTo ? html`<p>Each agent has its own approval mode on the <a href="/agents">Agents</a> page.</p>` : ""}`)}</div>` : ""}
 <section class="trust">
+${returnTo === "/settings" && !t.modes ? html`<p class="hint">The settings cannot be read.</p>` : ""}
 ${compact ? "" : intro}
 ${t.modes ? html`<dl class="facts"><dt>Default for all connectors</dt><dd>${choice("all", [["strict", "Strict"], ["auto", "Auto-accept"]], t.modes.auto ? "auto" : "strict")}</dd></dl>` : ""}
 <dl class="facts">${row("granola", t.granola)}${row("notion", t.notion)}${row("gmail", t.gmail)}</dl>
@@ -402,7 +406,7 @@ function addMenu(rows: ServiceRow[], hosted: boolean): Raw {
 
 /** One table with the six integrations. Below it: the Google accounts, Drive access and the tool changes. */
 /** `assets` gives the URL of each icon. ./connections.ts keeps the old call with the package files as the default. */
-export function connectionsPage(view: ConnectionsView, now: number, csrf: string | undefined, assets: AssetUrls, drive?: Raw, hosted = false, googleDisconnect?: string): Raw {
+export function connectionsPage(view: ConnectionsView, now: number, csrf: string | undefined, assets: AssetUrls, drive?: Raw, hosted = false, googleDisconnect?: string, openDrive = false): Raw {
   const google = googleAccounts(view);
   const rows = connectors(view, now).sort((a, b) => rank(a, hosted) - rank(b, hosted));
   const context: TableContext = { assets, hosted, csrf, googleDisconnect };
@@ -411,7 +415,7 @@ export function connectionsPage(view: ConnectionsView, now: number, csrf: string
 <tbody>${rows.map((row) => serviceRow(row, context))}</tbody></table></section>
 ${rows.map((row) => serviceDialogs(row, context))}
 ${googleDetails(google, now, hosted)}
-${drive ? html`<details class="card drive"><summary>Manage Google Drive access</summary>${drive}</details>` : ""}
+${drive ? html`<details class="card drive"${openDrive ? html` open` : ""}><summary>Manage Google Drive access</summary>${drive}</details>` : ""}
 ${view.trust ? html`<section class="card" aria-labelledby="trust-title">
 ${trustControls(view.trust, csrf, hosted, true)}${trustHistory(view.trust, now)}</section>` : ""}`;
 }

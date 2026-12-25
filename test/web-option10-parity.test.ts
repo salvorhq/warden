@@ -113,7 +113,8 @@ describe("the Dashboard", () => {
     expect(hero).toContain('<p class="lines">For: Alex</p>');
     expect(hero).toContain('<p class="purpose">Send flowers</p>');
     expect(hero).toContain(`action="/approvals/${id}"`);
-    expect(hero).toMatch(/data-options[\s\S]*Allow once<\/button>\s*<a href="\/rules\?open=add[^"]*">Always allow<\/a>/);
+    expect(hero.match(/Allow once/g)).toHaveLength(1);
+    expect(hero).toMatch(/Allow once<\/button>[^]*data-options[^]*<a href="\/rules\?open=add[^"]*">Always allow<\/a>/);
     expect(hero).toContain('value="deny">Deny</button>');
     expect(hero).toContain("View all 2 approvals ");
     expect(hero).toContain('class="contours" aria-hidden="true"');
@@ -132,14 +133,18 @@ describe("the Dashboard", () => {
     const broken = await panel();
     expect(broken).toContain("sam@old.example");
     expect(broken).not.toContain("sam@home.example");
-    expect(broken).toContain('<a class="button gold small" href="/connections#google-problems">Reauthenticate</a>');
+    expect(broken).toContain('<a class="button small" href="/connections#google-problems">Reauthenticate</a>');
     expect(broken).not.toContain("healthy");
+    expect(broken).not.toContain("gold");
+    ask(app, "May I read this?");
+    expect(between(await t.text("/"), "<main", "</main>").match(/class="(?:button )?gold"/g)).toHaveLength(1);
   });
 
   it("Getting started marks each finished step and goes away after the third", async () => {
     const app = makeApp();
     const t = open(app);
     const card = async () => /<section class="panel onboarding"[\s\S]*?<\/section>/.exec(await t.text("/"))?.[0];
+    expect((await t.text("/")).match(/class="button gold"/g)).toHaveLength(1);
     const first = (await card())!;
     expect(first).toContain("0 of 3 steps done");
     expect(first).toContain('href="/agents">Connect an agent</a>');
@@ -247,7 +252,7 @@ describe("two agents with the same name show their agent ID on each page (round 
       expect(activity).toContain(`<option value="${id}">Work Bot (${id})</option>`);
     }
     expect(await t.text("/audit/1")).toMatch(/<dt>Who<\/dt><dd>Work Bot \(work[-_]bot\)<\/dd>/);
-    expect(await (await t.post("/agents/rotate", { agent: "work-bot", harness: "custom" })).text()).toContain("Token for Work Bot (work-bot)");
+    expect(await (await t.post("/agents/rotate", { agent: "work-bot", harness: "custom", confirmed: "1" })).text()).toContain("Token for Work Bot (work-bot)");
   });
 
   it("the entry page keeps the agent IDs of removed agents apart", async () => {
@@ -306,16 +311,17 @@ describe("the default rules", () => {
     expect(table).not.toContain('aria-label="Connect Notion"');
   });
 
-  it.each([["GET", 200], ["POST", 400]] as const)("shows all default rules on %s /rules if the status check fails", async (method, status) => {
+  it.each([["GET", 200], ["POST", 400]] as const)("claims no integration state on %s /rules if the status check fails", async (method, status) => {
     const t = open();
     t.app.agents.add("codex");
     const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
     vi.spyOn(t.admin.connections, "status").mockRejectedValue(new TypeError("private detail"));
     const response = method === "GET" ? await t.get("/rules") : await t.post("/rules", { kind: "invalid" });
     expect(response.status).toBe(status);
-    const table = between(await response.text(), '<table class="matrix">', "</table>");
-    expect(table.match(/<select name="decision"/g)).toHaveLength(6);
-    expect(table).not.toContain(">Connect</a>");
+    const section = between(await response.text(), 'aria-labelledby="defaults-title"', "</section>");
+    expect(section).toContain("Warden cannot check your integrations now.");
+    expect(section).toContain('href="/rules">Retry</a>');
+    expect(section).not.toMatch(/<table|<select|>Connect<\/a>/);
     expect(log.mock.calls).toEqual([["[warden-web] error: TypeError"]]);
   });
 
@@ -395,6 +401,8 @@ describe("the Agents page", () => {
     expect(line).toContain('<span class="pill allow">Active</span>');
     expect(line).toContain('<a class="agent-rules" href="/rules">1 rule</a>');
     expect(line).toMatch(/<button type="button" data-copy="[^"]+" aria-label="Copy the MCP URL for Codex">.*Copy MCP URL<\/button>/);
+    expect(line).toMatch(/Copy MCP URL<\/button>[^]*<details class="overflow">[^]*More actions for Codex[^]*>Manage<\/summary>[^]*>Revoke<\/button>[^]*<\/details>/);
+    expect(between(page, 'id="agent-rules-info" hidden>', "</div>")).toContain("When you revoke an agent, its rules stay");
     expect(line).toContain('<summary class="button" aria-label="Manage Codex">Manage</summary>');
     expect(line).toContain('data-confirm="Revoke Codex? Its token stops at once."');
     expect(between(line, 'action="/agents/remove"', "</form>")).toContain('data-confirm-style="danger"');
@@ -414,6 +422,9 @@ describe("the Agents page", () => {
     expect(page).toContain('<dialog id="add-agent"');
     expect(page).not.toContain("/account/tokens");
     const created = await (await t.post("/agents", { id: "work-laptop", harness: "cursor" })).text();
+    expect(page).toContain('class="gold" type="button" data-open="add-agent"');
+    expect(created).toContain('class="quiet" type="button" data-open="add-agent"');
+    expect(created).toMatch(/class="gold" data-copy>.*Copy token<\/button>/);
     expect(created).toContain("Token for Work Laptop</h2>");
     expect(created).toContain("Set up your client");
     expect([...created.matchAll(/data-tab="([\w-]+)"/g)].map((m) => m[1])).toEqual(["codex", "claude", "claude-desktop", "chatgpt", "cursor", "grok", "muse", "custom"]);
@@ -443,10 +454,12 @@ describe("the Agents page", () => {
     const app = makeApp();
     const { token } = app.agents.add("codex", { approvalMode: "owner" });
     const t = open(app);
-    const r = await t.post("/agents/rotate", { agent: "codex" });
+    const r = await t.post("/agents/rotate", { agent: "codex", confirmed: "1" });
     const body = await r.text();
     expect([r.status, r.headers.get("cache-control")]).toEqual([200, "no-store"]);
     expect(body.match(new RegExp(TOKEN, "g"))).toHaveLength(1);
+    expect(body).toContain('class="quiet" type="button" data-open="add-agent"');
+    expect(body).toMatch(/class="gold" data-copy>.*Copy token<\/button>/);
     const next = TOKEN.exec(body)![0];
     expect(app.agents.verify(token)).toBeUndefined();
     expect(app.agents.verify(next)).toMatchObject({ id: "codex", approval_mode: "owner" });
@@ -470,7 +483,7 @@ describe("the Activity page", () => {
     const mail = app.audit.append(entry({ tool: "search_messages", source: "email", items: [{ resource: "email:*", rule: "r", decision: "allow", outcome: "returned", delivered_count: 2 }] })).seq;
     const vault = app.audit.append(entry()).seq;
     const t = open(app);
-    const seqs = async (query: string) => [...(await t.text(`/audit?view=flat${query}`)).matchAll(/href="\/audit\/(\d+)"/g)].map((m) => Number(m[1]));
+    const seqs = async (query: string) => [...(await t.text(`/audit?view=flat${query}`)).matchAll(/href="\/audit\/(\d+)\?view=flat[^"]*"/g)].map((m) => Number(m[1]));
     expect(await seqs("")).toEqual([vault, mail]);
     expect(await seqs("&sort=oldest")).toEqual([mail, vault]);
     expect(await seqs("&integration=gmail")).toEqual([mail]);
@@ -487,7 +500,7 @@ describe("the Activity page", () => {
     let path: string | undefined = "/audit?view=flat&limit=50&sort=oldest";
     for (let n = 0; path && n < 5; n++) {
       const page: string = await t.text(path);
-      seen.push(...[...page.matchAll(/href="\/audit\/(\d+)"/g)].map((m) => Number(m[1])));
+      seen.push(...[...page.matchAll(/href="\/audit\/(\d+)\?[^"]*view=flat[^"]*"/g)].map((m) => Number(m[1])));
       path = /href="(\/audit\?[^"]*after=\d+[^"]*)"/.exec(page)?.[1]!.replaceAll("&#38;", "&");
     }
     expect(seen).toEqual(app.audit.tail(1000).map((row) => row.seq));
@@ -497,7 +510,12 @@ describe("the Activity page", () => {
 describe("the Settings page", () => {
   it("has the account, preferences, export and shortcut cards", async () => {
     const page = await open().text("/settings");
-    for (const title of ["Account &amp; Profile", "Approval &amp; Notification Preferences", "Audit Log Export", "Keyboard Shortcuts"]) expect(page).toContain(`<h2>${title}</h2>`);
+    for (const title of ["Account &amp; Profile", "Audit Log Export", "Keyboard Shortcuts"]) expect(page).toContain(`<h2>${title}</h2>`);
+    expect(page).toContain('<h2 id="trust-title">Tool changes</h2>');
+    expect(page).not.toContain("Notification Preferences");
+    const info = between(page, 'id="trust-info" hidden>', "</div>");
+    expect(info).toContain("When a trusted service changes");
+    expect(info).toContain("Each agent has its own approval mode");
     expect(page).toContain("The log has 0 entries.");
     for (const key of ["J", "K", "X", "Enter", "A", "D", "1", "7"]) expect(page).toContain(`<kbd>${key}</kbd>`);
     expect(page).toContain('href="/settings/audit-export?format=csv"');
@@ -607,7 +625,7 @@ describe("the configured default of a vault item (round 13, M1)", () => {
     const { id } = await save(t, agent, decision);
     const text = `This can let the default for low sensitivity details take effect for ${who} without your approval: Allow.`;
     const page = await t.text("/rules");
-    expect(page).toContain(`If you remove this rule: ${text}</span>`);
+    expect(page).not.toContain("If you remove this rule");
     expect(/data-confirm="(Delete this rule[^"]*)"/.exec(page)![1]).toContain(text);
     expect(between(page, `action="/rules/${id}/delete"`, "</form>")).toContain('data-confirm-style="danger"');
     expect(await t.text(`/rules/${id}/edit`)).toContain(`If you change the agent: ${text}</p>`);
@@ -616,7 +634,7 @@ describe("the configured default of a vault item (round 13, M1)", () => {
   it("follows the settings of the owner", async () => {
     const t = open(buildApp(testConfig("defaults: { low: ask, medium: allow, high: ask }"), tempDb(), new StubResolver({})));
     await save(t, "codex", "deny");
-    expect(await t.text("/rules")).not.toContain("If you remove this rule");
+    expect(await t.text("/rules")).not.toContain("This can let the default for low sensitivity details");
     await save(t, "codex", "deny", "vault://person/phone");
     expect(await t.text("/rules")).toContain("the default for medium sensitivity details take effect for Codex without your approval: Allow.");
   });
@@ -821,4 +839,135 @@ describe("core web UI", () => {
       if (query.includes("limit=")) expect(menu).toContain("<option selected>50</option>");
     }
   });
+});
+
+describe("page titles and return links", () => {
+  it("places notices after the title and puts the Back link in the detail header", async () => {
+    const t = open();
+    const id = ask(t.app, "Which vase?");
+    const seq = t.app.audit.append(entry()).seq;
+    const rule = t.app.rules.setOwnerRule("codex", "email:*", "ask");
+    expect(await (await t.post("/settings/verify-audit", {})).text()).toMatch(/<h1>Settings<\/h1>[^]*class="flash ok"/);
+    expect(await t.text("/approvals?ok=approved")).toMatch(/<h1>Approvals<\/h1>[^]*data-toast/);
+    for (const path of [`/approvals/${id}`, `/audit/${seq}`, `/rules/${rule.id}/edit`]) {
+      expect(await t.text(path)).toMatch(/class="heading between detail-heading"><h1>[^<]+<\/h1><a href="/);
+    }
+  });
+
+  it.each(["view=flat&sort=oldest&after=1", "view=grouped&before=4"])("preserves the Activity page with %s", async (cursor) => {
+    const t = open();
+    t.app.audit.append(entry());
+    const seq = t.app.audit.append(entry()).seq;
+    const query = `agent=codex&integration=vault&decision=allow&kind=all&limit=50&${cursor}`;
+    const encoded = query.replaceAll("&", "&#38;");
+    expect(await t.text(`/audit?${query}`)).toContain(`href="/audit/${seq}?${encoded}"`);
+    expect(await t.text(`/audit/${seq}?${query}`)).toContain(`href="/audit?${encoded}">← Back to activity`);
+  });
+
+  it("uses the heading scale, small controls and one row of filters at desktop widths", () => {
+    const css = readFileSync(join(import.meta.dirname, "../web/assets/app.css"), "utf8");
+    for (const [level, size, weight] of [[1, 30, 740], [2, 20, 700], [3, 16, 680]]) {
+      expect(css).toMatch(new RegExp(`h${level} \\{ font-size: ${size}px;[^}]*font-weight: ${weight}`));
+    }
+    expect(css).toContain(".button.small { min-height: 31px; font-size: 12px");
+    expect(css).toMatch(/@media \(min-width: 900px\) and \(max-width: 1240px\) \{\s*form.filters \{ grid-template-columns: (minmax\([^)]+\) ){4}auto/);
+  });
+});
+
+it("keeps a short queue row with one direct answer and a menu for the other actions", async () => {
+  const { app, tick } = clocked();
+  ask(app, "Which flowers?");
+  tick();
+  ask(app, "Newer");
+  const page = await open(app).text("/approvals");
+  const row = between(page, "<tbody>", "</tbody>");
+  expect(row).toContain("Flowers · Send flowers");
+  expect(row).not.toContain("data-deny-only");
+  expect(row).not.toContain("gold");
+  expect(row.match(/Allow once/g)).toHaveLength(1);
+  expect(row).toMatch(/Allow once<\/button><details class="overflow">[^]*>Details [^]*Always allow[^]*>Deny<\/button><\/div><\/details>/);
+  expect(page).toMatch(/id="selection"[^]*class="gold" name="decision" value="allow_once"/);
+});
+
+it("clips queue text only when the owner must open Details", async () => {
+  const { app, tick } = clocked();
+  ask(app, "X".repeat(101));
+  tick();
+  ask(app, "X".repeat(100) + "\n" + "Y".repeat(135));
+  tick();
+  ask(app, "Newer");
+  const rows = between(await open(app).text("/approvals"), "<tbody>", "</tbody>");
+  const [direct, gated] = rows.split("</tr>");
+  expect(direct).toContain("Allow once");
+  expect(direct).toContain("Y".repeat(135) + " · Flowers · Send flowers");
+  expect(direct).not.toContain("review-required");
+  expect(gated).toContain('class="request review-required"');
+  expect(gated).toContain("data-deny-only");
+  expect(gated).not.toContain("Allow once");
+
+  const css = readFileSync(join(import.meta.dirname, "../web/assets/app.css"), "utf8");
+  expect(css).toMatch(/\.request\.review-required :is\(\.request-title,\.lines\) \{[^}]*text-overflow: ellipsis/);
+  expect(css).not.toMatch(/\.request :is\(\.request-title,\.lines\) \{[^}]*(nowrap|hidden|ellipsis)/);
+});
+
+it.each([
+  { reason: "several vault items", descriptions: ["Favorite flowers", "Passport number", "Tax number"] },
+  { reason: "a cut title", question: "x".repeat(101) },
+  { reason: "a cut description", descriptions: ["x".repeat(161)] },
+  { reason: "a cut purpose", purpose: "x".repeat(151) },
+  { reason: "a long request", question: "Read this?\n" + "x".repeat(2000), purpose: "x".repeat(2000),
+    descriptions: Array.from({ length: 5 }, (_, i) => `Item ${i} ${"x".repeat(2000)}`) },
+])("requires Details and refuses bulk Allow once for $reason", async ({ question = "Read this?", purpose = "Send flowers", descriptions = ["Flowers"] }) => {
+  const { app, tick } = clocked();
+  app.agents.add("codex", { approvalMode: "owner" });
+  const id = app.pending.create({
+    agent: "codex", approvalMode: "owner", question, purpose, taskId: null,
+    items: descriptions.map((description, i) => ({ uri: `vault://pref/item${i}`, description, reason: "ask" })),
+  }, 24).id;
+  tick();
+  ask(app, "Newer");
+  const t = open(app);
+  const row = between(await t.text("/approvals"), "<tbody>", "</tbody>");
+  expect(row).toContain(`value="${id}" aria-label="Select ${id}" data-deny-only`);
+  expect(between(row, '<form method="post"', '<details class="overflow">')).toContain(`class="details-link" href="/approvals/${id}">Details`);
+  expect(row).not.toContain('value="allow_once"');
+  expect(row).toContain('value="deny"');
+  expect(row).not.toContain("x".repeat(161));
+  if (descriptions.length > 1) {
+    expect(row).toContain(`${descriptions.length} items`);
+    expect(row).toContain(descriptions.length === 3 ? "Favorite flowers · Send flowers" : "Item 0");
+  } else {
+    expect(row).toContain("…");
+  }
+  const card = between(await t.text("/approvals?sort=oldest"), '<section class="panel feature"', "</section>");
+  expect(card).toContain(`value="${id}" aria-label="Select ${id}" data-deny-only`);
+  const result = await t.post("/approvals/bulk", { decision: "allow_once", request: id });
+  expect(result.status).toBe(409);
+  expect(await result.text()).toContain("Open Details");
+  expect((await t.admin.approvals.show(id)).items.map((item) => item.state)).toEqual(descriptions.map(() => "pending"));
+  const detail = await t.text(`/approvals/${id}`);
+  for (const description of descriptions) expect(detail).toContain(description);
+  expect(detail).toContain(purpose);
+  expect(detail).toContain('value="allow_once"');
+});
+
+it("gives a legacy approval a plain label", async () => {
+  const t = open();
+  const id = ask(t.app, "Which vase?");
+  t.app.db.prepare("UPDATE pending_items SET state = 'approved_always' WHERE request_id = ?").run(id);
+  const detail = await t.text(`/approvals/${id}`);
+  expect(detail).toContain("Always approved");
+  expect(detail).not.toContain("approved_always");
+});
+
+it("uses warning banners after a partial answer or a denial by a rule", async () => {
+  const t = open();
+  const id = ask(t.app, "Which vase?");
+  t.app.rules.setOwnerRule("codex", "vault://pref/flowers", "deny");
+  const result = await t.post("/approvals/bulk", { decision: "allow_once", request: id });
+  expect(result.headers.get("location")).toBe("/approvals?ok=bulk-denied");
+  for (const outcome of ["mixed", "deny-rule", "bulk-partial", "bulk-denied"]) {
+    expect(await t.text(`/approvals?ok=${outcome}`)).toContain('class="flash warn"');
+  }
+  expect(await t.text("/approvals?ok=bulk-decided")).toContain('class="flash ok"');
 });

@@ -38,7 +38,7 @@ function open(app: App = makeApp()) {
     method: "POST", headers: { host: HOST, origin: `https://${HOST}`, "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ csrf: CSRF, ...fields }).toString(),
   }));
   /** The entry is in the list of Activity with this query. */
-  const listed = async (query: string, seq: number) => (await text(`/audit?view=flat&${query}`)).includes(`href="/audit/${seq}"`);
+  const listed = async (query: string, seq: number) => (await text(`/audit?view=flat&${query}`)).includes(`href="/audit/${seq}?view=flat&#38;`);
   return { text, post, listed };
 }
 const filters = (e: AuditEntry) => (Object.keys(AUDIT_DECISIONS) as AuditDecision[]).filter((d) => matchesDecision(e, d));
@@ -64,10 +64,10 @@ describe("the effect of the removal of a Drive rule (M1)", () => {
     const row = (part: string) => part.split(/<(?:li|tr)\b/).find((li) => li.includes(`action="/rules/${id}/delete"`))?.split(/<\/(?:li|tr)>/)[0] ?? "";
     return { custom: row(page.slice(0, at)), drive: row(page.slice(at)) };
   }
-  /** The text shows in the row, for a browser without scripts, and in the question before the removal. */
+  /** Only the confirmation shows the effect of removal. */
   const warns = (row: string, text: string) => {
     expect(/data-confirm="([^"]*)"/.exec(row)?.[1]).toContain(text);
-    expect(row.replace(/<[^>]*>/g, " ")).toContain(text);
+    expect(row.replace(/<[^>]*>/g, " ")).not.toContain(text);
   };
 
   it("both lists warn when an Ask rule of one agent hides an Allow rule for any agent", async () => {
@@ -115,7 +115,7 @@ describe("the effect of the removal of a Drive rule (M1)", () => {
     app.agents.add("codex");
     app.rules.setOwnerRule("codex", ALL, "ask");
     app.rules.setOwnerRule("*", ALL, "allow");
-    expect((await open(app).text("/rules?connector=google-drive")).split("This gives Codex more access")).toHaveLength(5);
+    expect((await open(app).text("/rules?connector=google-drive")).split("This gives Codex more access")).toHaveLength(3);
   });
 
   it("does not warn when the removal opens nothing, or for a rule of another service", async () => {

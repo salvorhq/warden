@@ -12,8 +12,6 @@ export const facts = (rows: Array<[string, unknown]>) => html`<dl class="facts">
 export const command = (cmd: string) => html`<code>${cmd}</code>`;
 export const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
 
-export const trash = (label: string) => html`<button class="trash-button" aria-label="${label}" title="${label}">${glyph("trash")}</button>`;
-
 /** The mark of the client of an agent. An agent of an unknown client gets the general mark. */
 export function agentIcon(id: string, client: AgentClient | undefined = clientOf({ id })) {
   const key = id === "owner" || id === "*" ? id : client ?? "custom";
@@ -47,8 +45,16 @@ export const info = (id: string, label: string, body: Raw) => html`<div class="i
 <button type="button" class="info-button" aria-label="About ${label}" aria-expanded="false" aria-controls="${id}">i</button>
 <div class="info-panel" tabindex="0" id="${id}" hidden>${body}</div></div>`;
 
-export const addButton = (name: "agent" | "rule") =>
-  html`<button class="gold" type="button" data-open="add-${name}">${glyph("plus")}Add ${name === "rule" ? "new rule" : name}</button>`;
+export const detailHeading = (title: string, href: string, back: string) =>
+  html`<div class="heading between detail-heading"><h1>${title}</h1><a href="${href}">← ${back}</a></div>`;
+
+/** Native disclosure keeps the actions available with no script. */
+export const overflow = (label: string, actions: Raw) => html`<details class="overflow">
+<summary class="button small" aria-label="More actions for ${label}">...</summary>
+<div class="overflow-panel">${actions}</div></details>`;
+
+export const addButton = (name: "agent" | "rule", primary = true) =>
+  html`<button class="${primary ? "gold" : "quiet"}" type="button" data-open="add-${name}">${glyph("plus")}Add ${name === "rule" ? "new rule" : name}</button>`;
 
 export const dialogHeading = (name: "agent" | "rule") =>
   html`<div class="between"><h2 id="modal-title">${glyph(name === "rule" ? "rules" : "agents")}Add ${name === "rule" ? "new rule" : name}</h2>

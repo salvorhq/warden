@@ -52,6 +52,9 @@ describe("the loopback listener", () => {
     const ok = await get(`http://127.0.0.1:${port}/oauth/google/callback?state=st-1&code=good-code`);
     expect(ok.status).toBe(200);
     expect(ok.body).toContain("You can close this tab");
+    expect(ok.body).toContain('<meta name="viewport" content="width=device-width, initial-scale=1">');
+    expect(ok.body).toMatch(/<style>[^]*max-width:[^]*<main>[^]*<h1>Warden received the sign-in/);
+    expect(ok.body).not.toContain("good-code");
     const url = await done;
     expect(url.searchParams.get("code")).toBe("good-code");
     await expect(get(`http://127.0.0.1:${port}/oauth/google/callback?state=st-1`)).rejects.toThrow();

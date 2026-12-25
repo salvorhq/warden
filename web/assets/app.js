@@ -19,6 +19,11 @@ const ruleQuestion = (form, decision) => {
   const found = [...new Set([own(rule.warnings, rule.agent), next].filter(Boolean))];
   return found.length ? `Change this rule? ${found.join(" ")}` : "";
 };
+// The question about full Drive access names the chosen agent, as the confirmation page of the server does.
+const agentQuestion = (form) => {
+  const text = form.getAttribute("data-confirm-agents");
+  return text ? own(JSON.parse(text), form.elements.namedItem("agent").value) : "";
+};
 // A new rule can let other Allow rules take effect. The server gives the text for each target type, agent and kind of request.
 const addWarning = (form) => {
   const text = form.getAttribute("data-add-warnings");
@@ -39,15 +44,24 @@ confirmation?.querySelector("[data-accept]").addEventListener("click", () => {
   const { form, submitter } = pendingAction;
   confirmation.close();
   confirmedForm = form;
+  // The server asks again for a destructive form without this field. It stays only for this one submit.
+  const field = document.createElement("input");
+  field.type = "hidden";
+  field.name = "confirmed";
+  field.value = "1";
+  form.append(field);
   try { form.requestSubmit(submitter ?? undefined); }
-  finally { confirmedForm = undefined; }
+  finally {
+    confirmedForm = undefined;
+    field.remove();
+  }
 });
 confirmation?.addEventListener("close", () => { if (!confirmation.open) pendingAction = undefined; });
 document.addEventListener("submit", (e) => {
   if (confirmedForm === e.target) return;
   const decision = e.target.elements.namedItem("decision")?.value;
   const msg = e.target.getAttribute("data-confirm") || (["allow", "ask", "deny"].includes(decision) && e.target.getAttribute("data-confirm-" + decision))
-    || ruleQuestion(e.target, decision) || (addWarning(e.target) && `Save this rule? ${addWarning(e.target)}`);
+    || agentQuestion(e.target) || ruleQuestion(e.target, decision) || (addWarning(e.target) && `Save this rule? ${addWarning(e.target)}`);
   if (!msg) return;
   e.preventDefault();
   pendingAction = { form: e.target, submitter: e.submitter };
@@ -98,6 +112,31 @@ document.addEventListener("click", (e) => {
   button.setAttribute("aria-expanded", String(open));
   panel.hidden = !open;
 });
+// Keep native disclosures usable without scripts. Close a row menu on exit.
+const openMenu = () => document.querySelector("details.overflow[open]");
+function closeOutside(event) {
+  const menu = openMenu();
+  // Cancel closes the dialog and restores focus before its click reaches the document.
+  if (menu && !menu.contains(event.target) && !confirmation?.open && !confirmation?.contains(event.target)) menu.open = false;
+}
+document.addEventListener("click", closeOutside);
+document.addEventListener("focusin", closeOutside);
+document.addEventListener("keydown", (event) => {
+  if (event.key !== "Escape" || confirmation?.open) return;
+  const menu = openMenu();
+  if (!menu) return;
+  menu.open = false;
+  menu.querySelector("summary").focus();
+});
+// Recheck available space when Manage expands inside an agent menu.
+document.addEventListener("toggle", (event) => {
+  const menu = event.target.closest("details.overflow[open]");
+  if (!menu) return;
+  const panel = menu.querySelector(".overflow-panel");
+  panel.classList.remove("above");
+  const rect = panel.getBoundingClientRect();
+  panel.classList.toggle("above", rect.bottom > innerHeight && rect.top > rect.height + 50);
+}, true);
 const moreFilters = document.querySelector(".more-filters");
 if (moreFilters) {
   const closeIfOutside = (e) => {
@@ -209,7 +248,8 @@ if (verb) {
 for (const t of document.querySelectorAll("time[datetime]")) {
   const date = new Date(t.getAttribute("datetime"));
   if (Number.isNaN(date.getTime())) continue;
-  const local = date.toLocaleString(undefined, { weekday: "short", day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" });
+  const day = date.toLocaleDateString(undefined, { weekday: "short", day: "numeric", month: "short", year: "numeric" });
+  const local = day + ", " + date.toLocaleTimeString("en-US", { hour12: true, hour: "numeric", minute: "2-digit" });
   t.title = local;
   if (t.hasAttribute("data-full")) t.textContent = local;
 }
@@ -312,10 +352,10 @@ for (const modal of modals) {
     if (e.clientX < rect.left || e.clientX > rect.right || e.clientY < rect.top || e.clientY > rect.bottom) modal.close();
   });
   if (modal.hasAttribute("data-retry")) {
-    const error = document.querySelector("main > .flash.error");
+    const error = document.querySelector("main .flash.error");
     if (error) modal.querySelector("form").before(error.cloneNode(true));
     modal.showModal();
-  } else if (modal.id === "add-rule" && location.pathname === "/rules" && new URLSearchParams(location.search).get("open") === "add") {
+  } else if (modal.id === "add-rule" && location.pathname.replace(/^\/app\//, "/") === "/rules" && new URLSearchParams(location.search).get("open") === "add") {
     modal.showModal();
   }
 }
@@ -328,12 +368,14 @@ if (bulk) {
   const sync = () => {
     const selected = boxes.filter((box) => box.checked);
     const count = selected.length;
+    // Unreadable requests and writes allow only Deny in a bulk selection.
     const denyOnly = selected.some((box) => box.hasAttribute("data-deny-only"));
     if (all) {
       all.checked = count === boxes.length;
       all.indeterminate = count > 0 && !all.checked;
     }
     bulk.hidden = !count;
+    document.querySelector('.feature [data-choice="once"]')?.classList.toggle("gold", !count);
     document.getElementById("total").textContent = count + " selected" +
       (count > limit ? " · Select up to " + limit : denyOnly ? " · Deny only" : "");
     for (const button of bulk.querySelectorAll('[name="decision"]')) {
@@ -406,7 +448,7 @@ for (const button of document.querySelectorAll("[data-copy]")) {
       showToast("Copied");
     } catch {
       // The text can be inside a closed Manage panel. The owner must see what is selected.
-      if (content.closest("details")) content.closest("details").open = true;
+      for (let panel = content.closest("details"); panel; panel = panel.parentElement.closest("details")) panel.open = true;
       const range = document.createRange();
       range.selectNodeContents(content);
       const selection = window.getSelection();
@@ -417,8 +459,8 @@ for (const button of document.querySelectorAll("[data-copy]")) {
   });
 }
 
-// the keyboard shortcuts of the Settings page. J and K move the focus to the Details link of an approval, so Enter opens
-// it. A, D and X act only on the approval that has the focus.
+// J and K focus the subject in a row or the Details link on the card. Enter opens the request.
+// A, D and X act only on the approval that has the focus.
 document.addEventListener("keydown", (e) => {
   if (!/^[1-7adjkx]$/i.test(e.key)) return;
   if (e.defaultPrevented || e.repeat || e.ctrlKey || e.metaKey || e.altKey || document.querySelector("dialog[open]") || document.body.classList.contains("drawer")) return;
@@ -434,7 +476,7 @@ document.addEventListener("keydown", (e) => {
     const at = requests.indexOf(current);
     const next = requests[at < 0 ? 0 : Math.min(requests.length - 1, Math.max(0, at + (key === "j" ? 1 : -1)))];
     if (!next) return;
-    next.querySelector(".details-link").focus();
+    next.querySelector(".subject, .details-link").focus();
     next.scrollIntoView({ block: "nearest" });
   } else if (current && key === "x") {
     current.querySelector('input[name="request"]')?.click();

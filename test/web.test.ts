@@ -8,6 +8,7 @@ import type { App } from "../src/app.js";
 import { relativeTime } from "../src/web/words.js";
 import { ensureWebToken, LoginLimiter, rotateWebToken } from "../src/web/auth.js";
 import { startWeb, validatePublicOrigins, validateWebHostNames, validateWebHosts } from "../src/web/server.js";
+import { removalVersions } from "../src/web/pages/rules.js";
 import { CHATS } from "./fixtures/whatsapp.js";
 import { FakeApprover, makeApp, makeMessagesApp } from "./helpers.js";
 
@@ -439,7 +440,7 @@ describe("rule management", () => {
     expect(update.headers.location).toBe("/rules?ok=updated");
     expect(app.rules.get(bank.id)).toMatchObject({ agent: "claude-code", decision: "ask", operation: "search", resource: "email://domain/bank.example" });
 
-    const del = await send("POST", `/rules/${bank.id}/delete`, { cookie, form: { csrf } });
+    const del = await send("POST", `/rules/${bank.id}/delete`, { cookie, form: { csrf, confirmed: "1", version: removalVersions(app.rules.list())(app.rules.get(bank.id)!) } });
     expect(del.headers.location).toBe("/rules?ok=deleted");
     expect(app.rules.get(bank.id)).toBeUndefined();
 
@@ -705,7 +706,7 @@ describe("plain-language pages", () => {
       seed();
       const flat = (await send("GET", "/audit?view=flat&agent=claude-code&limit=50", { cookie })).body;
       expect(groups(flat)).toHaveLength(0);
-      expect(flat.match(/<li class="entry"><a href="\/audit\/\d+">/g)).toHaveLength(7);
+      expect(flat.match(/<li class="entry"><a href="\/audit\/\d+\?view=flat&#38;agent=claude-code&#38;limit=50">/g)).toHaveLength(7);
       expect(flat).toContain('<input type="hidden" name="view" value="flat">');
       expect(flat).toContain('<a href="/audit?kind=all&#38;agent=claude-code&#38;limit=50">Grouped</a>');
       expect(flat).toContain('<a href="/audit?kind=all&#38;agent=claude-code&#38;limit=50&#38;view=flat" aria-current="page">Every entry</a>');
@@ -722,7 +723,7 @@ describe("plain-language pages", () => {
       const page = (await send("GET", "/audit?limit=50", { cookie })).body;
       expect(groups(page)).toHaveLength(1);
       expect(page).toContain('<span class="count">50 entries</span>');
-      expect(page.match(/<li class="entry"><a href="\/audit\/\d+">/g)).toHaveLength(50);
+      expect(page.match(/<li class="entry"><a href="\/audit\/\d+\?limit=50">/g)).toHaveLength(50);
     });
 
     it("keeps the CSP and omits the CSRF token from both read-only views", async () => {
@@ -767,14 +768,14 @@ describe("plain-language pages", () => {
     expect(page).toContain(">any agent</option>");
     expect(page).toContain('<option value="claude-code">Claude Code</option>');
     expect(page).toContain(">emails from</option>");
-    expect(page).toContain("No rules yet.");
+    expect(page).toContain("No custom rules yet.");
 
     await send("POST", "/rules", { cookie, form: { csrf, kind: "email-address", target: "x@y.example", agent: "*", decision: "deny", operation: "*", note: "Spam" } });
     const list = (await send("GET", "/rules?ok=created", { cookie })).body;
     expect(list).toContain("The rule is saved.");
     expect(list).toContain("Never let any agent read emails from x@y.example.");
-    expect(list).toMatch(/<a class="button quiet" href="\/rules\/\d+\/edit">Edit<\/a>/);
-    expect(list).toMatch(/<button class="trash-button" aria-label="Delete rule: Never let any agent read emails from x@y\.example"[^>]*><svg/);
+    expect(list).toMatch(/<details class="overflow">[^]*?<a href="\/rules\/\d+\/edit">Edit<\/a>/);
+    expect(list).toMatch(/<button class="danger" aria-label="Delete rule: Never let any agent read emails from x@y\.example">Delete<\/button>/);
     const id = app.rules.list()[0]!.id;
     const edit = (await send("GET", `/rules/${id}/edit`, { cookie })).body;
     expect(edit).toContain("Now: Never let any agent read emails from x@y.example.");

@@ -8,7 +8,8 @@ import { LOCAL_TENANT } from "../src/ports/auth.js";
 import { localAdmin } from "../src/runtime/local-admin.js";
 import { WebOriginPolicy } from "../src/transports/origin.js";
 import { DiskAssetManifest } from "../src/web/assets.js";
-import { contextFor, openWorld } from "./golden/worlds.js";
+import { approvalsPage } from "../src/web/pages/approvals.js";
+import { contextFor, DINNER, NOW, openWorld } from "./golden/worlds.js";
 import { FakeApprover, makeApp } from "./helpers.js";
 
 /** Task: where an owner answer goes back to, and the short message after it. */
@@ -74,8 +75,8 @@ describe("the message after an answer", () => {
 
   it("a partial answer keeps its full text, and an unknown word shows nothing", async () => {
     const { get } = serve();
-    expect(await get("/?ok=mixed")).toContain('class="flash ok"');
-    for (const ok of ["constructor", "<b>", "toString"]) expect(await get(`/?ok=${encodeURIComponent(ok)}`)).not.toMatch(/data-toast|class="flash ok"/);
+    expect(await get("/?ok=mixed")).toMatch(/class="flash warn"[^>]*>Warden approved a part of the request/);
+    for (const ok of ["constructor", "<b>", "toString"]) expect(await get(`/?ok=${encodeURIComponent(ok)}`)).not.toMatch(/data-toast|class="flash (ok|warn)"/);
   });
 
   it("app.js moves the status to the toast and clears it after 2.5 seconds", () => {
@@ -117,4 +118,43 @@ it("the row of an undelivered approval has the name of the agent and the title i
   const row = (await get("/approvals")).split("Approved, not delivered yet")[1]!;
   expect(row).toMatch(/class="subject"[^>]*>[A-Z][a-z_]+ Granola meetings<\/a>/);
   expect(row).toContain("<p>Desk helper · ");
+});
+
+describe("writes in the approval queue", () => {
+  function queueRow(app: ReturnType<typeof makeApp>, id: string) {
+    const request = app.owner.show(id);
+    const first = { ...request, id: "req_first", created_at: new Date(NOW.getTime() - 1000).toISOString() };
+    const page = approvalsPage([first, request], NOW.getTime(), [], CSRF, 10, "oldest").html;
+    const row = page.split("<tbody>")[1]!.split("</tbody>")[0]!;
+    expect(row).toContain(`class="details-link" href="/approvals/${id}?sort=oldest">Details `);
+    expect(row.indexOf('class="details-link"')).toBeLessThan(row.indexOf('<details class="overflow">'));
+    expect(row).not.toContain("Allow once");
+    expect(row).not.toContain(`More actions for ${id}`);
+    return row;
+  }
+
+  it("shows the event title, time and guest before the owner opens Details", async () => {
+    const world = await openWorld("calendar");
+    const ctx = contextFor(world, new FakeApprover("none"), "owner", "codex");
+    const result = await world.app.calendar.createEvent(ctx, DINNER);
+    const row = queueRow(world.app, result.pending!.request_id);
+    expect(row).toContain('<p class="lines">Title: “Dinner with Sam” When:');
+    expect(row).toContain("19:00 to 21:00");
+    expect(row).toContain("Guests: sam@partner.example");
+    expect(row).toContain('aria-label="More actions for Add an event to your calendar “Family” from Codex"');
+    const page = await serve(world.app).get(`/approvals/${result.pending!.request_id}`);
+    expect(page).toContain("Google sends no invitation email.");
+    expect(page).toContain("Allow once");
+  });
+
+  it("shows a Drive rename, content replacement and purpose", async () => {
+    const world = await openWorld("drive");
+    const ctx = contextFor(world, new FakeApprover("none"), "owner", "codex");
+    const result = await world.app.drive.updateFile(ctx, { file: "docBudget", name: "Budget v2", content: "new", purpose: "Revise the budget" });
+    const row = queueRow(world.app, result.pending!.request_id);
+    expect(row).toContain('<p class="lines">New name: “Budget v2” New content:');
+    expect(row).toContain("It replaces the current content.");
+    expect(row).toContain("Revise the budget");
+    expect(row).toMatch(/aria-label="More actions for Change the file [^"]+ from Codex"/);
+  });
 });

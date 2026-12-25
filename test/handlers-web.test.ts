@@ -121,7 +121,7 @@ const LOGIN_HTML = [
   "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">",
   "<meta name=\"referrer\" content=\"same-origin\">",
   "<meta name=\"theme-color\" content=\"#07080a\">",
-  "<title>Log in \u00b7 Warden</title>",
+  "<title>Sign in \u00b7 Warden</title>",
   "<link rel=\"icon\" href=\"/static/favicon.svg?v=<hash>\" type=\"image/svg+xml\">",
   "<link rel=\"preload\" href=\"/static/manrope-latin.woff2?v=<hash>\" as=\"font\" type=\"font/woff2\" crossorigin>",
   "<link rel=\"stylesheet\" href=\"/static/app.css?v=<hash>\">",
@@ -129,15 +129,14 @@ const LOGIN_HTML = [
   "</head><body>",
   "",
   "<main id=\"main\" tabindex=\"-1\">",
-  "",
   "<div class=\"login-wrap\">",
   "<form method=\"post\" action=\"/login\" class=\"card login\">",
   "<div class=\"login-brand\" role=\"img\" aria-label=\"Warden\"></div>",
-  "<h1>Log in to Warden</h1>",
+  "<h1>Sign in to Warden</h1>",
   "<p class=\"hint\">Run <code>warden token show web</code> on the server to show the access token. Paste it here.</p>",
   "<input type=\"hidden\" name=\"csrf\" value=\"<csrf>\">",
   "<label>Access token <input type=\"password\" name=\"token\" autocomplete=\"current-password\" required autofocus></label>",
-  "<button class=\"gold\">Log in</button>",
+  "<button class=\"gold\">Sign in</button>",
   "</form>",
   "</div>",
   "</main>",
@@ -311,7 +310,7 @@ describe("createWebFetchHandler for a hosted root (no Node, no disk, no sign-in 
     expect([r.status, await r.text()]).toEqual([401, "Sign in first."]);
     expect((await call("GET", "/login")).status).toBe(401);
     const api = await call("GET", "/api/rules");
-    expect([api.status, await api.json()]).toEqual([401, { error: "Log in first." }]);
+    expect([api.status, await api.json()]).toEqual([401, { error: "Sign in first." }]);
   });
 
   it("serves the static files of its manifest and renders the pages with its URLs", async () => {
@@ -384,7 +383,7 @@ describe("review fixes of the web fetch handler", () => {
     const page = await t.call("GET", "/rules");
     expect([page.status, await page.text()]).toEqual([401, "Sign in first."]);
     const api = await t.call("GET", "/api/audit");
-    expect([api.status, await api.json()]).toEqual([401, { error: "Log in first." }]);
+    expect([api.status, await api.json()]).toEqual([401, { error: "Sign in first." }]);
     const post = await t.call("POST", "/drive/access/full", t.form({ csrf: CSRF, agent: "codex" }));
     expect([post.status, await post.text()]).toEqual([401, "Sign in first."]);
     const rule = await t.call("POST", "/rules", t.form({ csrf: CSRF, kind: "vault", target: "vault://person/dob", agent: "codex", decision: "deny" }));
@@ -394,7 +393,7 @@ describe("review fixes of the web fetch handler", () => {
     // The same handler with a session of its own tenant works.
     const ok = hostedWith(() => ({ tenant: "tenant-b" }));
     expect((await ok.call("GET", "/api/rules")).status).toBe(200);
-    expect((await ok.call("POST", "/drive/access/full", ok.form({ csrf: CSRF, agent: "codex" }))).status).toBe(303);
+    expect((await ok.call("POST", "/drive/access/full", ok.form({ csrf: CSRF, agent: "codex", confirmed: "1" }))).status).toBe(303);
     expect(ok.app.rules.list()).toHaveLength(1);
   });
 
@@ -925,7 +924,7 @@ describe("review round 2 of the web fetch handler: the owner again before each c
     }
     signedIn = true;
     const api = await t.get("/api/rules");
-    expect([api.status, await api.json()]).toEqual([401, { error: "Log in first." }]);
+    expect([api.status, await api.json()]).toEqual([401, { error: "Sign in first." }]);
     // With the session intact the pages show.
     const ok = hosted(() => ({ tenant: "tenant-b" }));
     expect((await ok.get("/rules")).status).toBe(200);
@@ -1057,7 +1056,7 @@ describe("review round 2 of the web fetch handler: the owner again before each c
     // The first check passes, the last one (right before the answer leaves) fails.
     const t = hosted(() => (++calls >= 2 ? null : { tenant: "tenant-b" }));
     const r = await t.get("/api/nothing-here");
-    expect([r.status, await r.json()]).toEqual([401, { error: "Log in first." }]);
+    expect([r.status, await r.json()]).toEqual([401, { error: "Sign in first." }]);
     const ok = hosted(() => ({ tenant: "tenant-b" }));
     const found = await ok.get("/api/nothing-here");
     expect([found.status, await found.json()]).toEqual([404, { error: "Not found." }]);

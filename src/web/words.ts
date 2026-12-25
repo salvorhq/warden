@@ -114,10 +114,13 @@ let full: { setting: string; format: Intl.DateTimeFormat } | undefined;
 function fullFormat(): Intl.DateTimeFormat {
   const setting = JSON.stringify([process.env.WARDEN_TIME_ZONE, process.env.TZ]);
   if (full?.setting !== setting) {
-    full = { setting, format: new Intl.DateTimeFormat("en-GB", { weekday: "short", day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit", timeZone: homeTimeZone() }) };
+    full = { setting, format: new Intl.DateTimeFormat("en-GB", { weekday: "short", day: "numeric", month: "short", year: "numeric", hour12: true, hour: "numeric", minute: "2-digit", timeZone: homeTimeZone() }) };
   }
   return full.format;
 }
+// Keep the day before the month and capitalize the English day period.
+const fullText = (t: number) => fullFormat().format(t).replace(/(am|pm)$/, (period) => period.toUpperCase());
+
 // module-state-ok: an Intl.DateTimeFormat has no state that a call can change. It is the same for every tenant.
 const SHORT = new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "short" });
 // module-state-ok: an Intl.DateTimeFormat has no state that a call can change. It is the same for every tenant.
@@ -143,7 +146,7 @@ export function relativeTime(iso: string, now: number): string {
 /** The full time as plain text, for the detail page where a tooltip is not enough on a phone. app.js shows it in the browser's time zone. */
 export function fullTime(iso: string): Raw | string {
   const t = Date.parse(iso);
-  return Number.isNaN(t) ? "unknown" : html`<time datetime="${iso}" data-full>${fullFormat().format(new Date(t))}</time>`;
+  return Number.isNaN(t) ? "unknown" : html`<time datetime="${iso}" data-full>${fullText(t)}</time>`;
 }
 
 /** A time element: relative text, with the full time in the tooltip. app.js sets the tooltip in the browser's time zone. */
@@ -151,7 +154,7 @@ export function when(iso: string | null | undefined, now: number): Raw | string 
   if (!iso) return "never";
   const t = Date.parse(iso);
   if (Number.isNaN(t)) return "unknown";
-  return html`<time datetime="${iso}" title="${fullFormat().format(new Date(t))}">${relativeTime(iso, now)}</time>`;
+  return html`<time datetime="${iso}" title="${fullText(t)}">${relativeTime(iso, now)}</time>`;
 }
 
 /** the words before the agent in a rule sentence. */

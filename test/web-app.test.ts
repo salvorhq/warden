@@ -1,6 +1,8 @@
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 import { describe, expect, it, vi } from "vitest";
+import type { OwnerSummary } from "../src/application/connector.js";
+import { approvalsPage } from "../src/web/pages/approvals.js";
 
 const script = readFileSync(new URL("../web/assets/app.js", import.meta.url), "utf8");
 
@@ -18,7 +20,7 @@ function events() {
   };
 }
 
-function load(ids: Record<string, object>, selectors: Record<string, object[]>, search = "") {
+function load(ids: Record<string, object>, selectors: Record<string, object[]>, search = "", pathname = "/rules") {
   const document = {
     ...events(),
     getElementById: (id: string) => ids[id] ?? null,
@@ -26,7 +28,7 @@ function load(ids: Record<string, object>, selectors: Record<string, object[]>, 
     querySelector: (selector: string) => selectors[selector]?.[0] ?? null,
   };
   const window = events();
-  runInNewContext(script, { document, window, innerHeight: 600, location: { pathname: "/rules", search }, URLSearchParams });
+  runInNewContext(script, { document, window, innerHeight: 600, location: { pathname, search }, URLSearchParams });
   return { document, window };
 }
 
@@ -63,8 +65,9 @@ function queue(limit: number) {
   const box = (denyOnly: boolean) => ({ ...events(), checked: false, hasAttribute: (name: string) => denyOnly && name === "data-deny-only" });
   const normal = box(false);
   const unreadable = box(true);
-  const { window } = load({ all, clear, total, selection }, { 'input[form="selection"]': [normal, unreadable] });
-  return { all, clear, total, selection, allow, deny, normal, unreadable, window };
+  const hero = { classList: { toggle: vi.fn() } };
+  const { window } = load({ all, clear, total, selection }, { 'input[form="selection"]': [normal, unreadable], '.feature [data-choice="once"]': [hero] });
+  return { hero, all, clear, total, selection, allow, deny, normal, unreadable, window };
 }
 
 it("selects all, restricts a mixed selection to Deny and clears the bulk bar", () => {
@@ -79,9 +82,27 @@ it("selects all, restricts a mixed selection to Deny and clears the bulk bar", (
   q.unreadable.fire("change");
   expect([q.all.checked, q.all.indeterminate, q.allow.disabled]).toEqual([false, true, false]);
   expect(q.total.textContent).toBe("1 selected");
+  expect(q.hero.classList.toggle).toHaveBeenLastCalledWith("gold", false);
   q.clear.fire("click");
   expect([q.normal.checked, q.all.indeterminate, q.selection.hidden]).toEqual([false, false, true]);
   expect(q.all.focus).toHaveBeenCalledOnce();
+  expect(q.hero.classList.toggle).toHaveBeenLastCalledWith("gold", true);
+});
+
+it.each(["create", "update", "move", "comment", "delete"])("disables bulk Allow once for a selected Notion %s", (op) => {
+  const request: OwnerSummary = {
+    id: "req_write", agent: "codex", approval_mode: "owner", question: "Change Notion", purpose: "Revise the plan", task_id: null,
+    created_at: "2026-10-14T00:00:00Z", expires_at: "2026-10-15T00:00:00Z", operation: { op, args: {} },
+    items: [{ resource: "notion:page:abc", description: "Plan", reason: "ask", state: "pending", count: null }],
+  };
+  const page = approvalsPage([request], Date.parse(request.created_at), [], "csrf", 2).html;
+  const checkbox = /<input [^>]*form="selection"[^>]*>/.exec(page)![0];
+  const q = queue(2);
+  q.normal.hasAttribute = (name) => checkbox.includes(` ${name}`);
+  q.normal.checked = true;
+  q.normal.fire("change");
+  expect([q.allow.disabled, q.deny.disabled]).toEqual([true, false]);
+  expect(q.total.textContent).toBe("1 selected · Deny only");
 });
 
 it("checks the bulk limit again when the browser restores the page", () => {
@@ -217,32 +238,78 @@ it("opens info on a button click, closes outside and restores focus on Escape", 
 });
 
 it("cancels or confirms the original form with its submitter exactly once", () => {
-  const accept = { ...events(), className: "gold" }, cancel = events(), message = { textContent: "" };
+  const accept = { ...events(), className: "gold" }, cancel = { ...events(), closest: () => null }, message = { textContent: "" };
   const confirmation = {
-    ...events(), showModal: vi.fn(), close: () => confirmation.fire("close"),
+    ...events(), showModal: vi.fn(), close: () => confirmation.fire("close"), contains: (target: object) => target === cancel,
     querySelector: (key: string) => key === "[data-accept]" ? accept : key === "[data-cancel]" ? cancel : message,
   };
-  const { document } = load({ confirmation }, {});
+  const menu = { open: true, contains: (target: object) => target === submitter };
+  const { document } = load({ confirmation }, { "details.overflow[open]": [menu] });
   const submitter = { textContent: "Revoke" };
   const preventDefault = vi.fn();
   const form = {
     elements: { namedItem: () => null },
     getAttribute: (name: string) => ({ "data-confirm": "Revoke <agent>?", "data-confirm-style": "danger" })[name] ?? null,
-    requestSubmit: vi.fn(() => submit()),
+    fields: [] as Array<{ type?: string; name?: string; value?: string }>,
+    append(field: { type?: string; name?: string; value?: string; remove?: () => void }) { form.fields.push(field); field.remove = () => { form.fields.splice(form.fields.indexOf(field), 1); }; },
+    requestSubmit: vi.fn(() => { sent.push(form.fields.map(({ type, name, value }) => [type, name, value])); submit(); }),
   };
+  const sent: unknown[] = [];
+  Object.assign(document, { createElement: () => ({}) });
   function submit() { document.fire("submit", { target: form, submitter, preventDefault }); }
   submit();
   expect(message.textContent).toBe("Revoke <agent>?");
   expect(accept.className).toBe("danger");
   cancel.fire("click");
+  document.fire("focusin", { target: submitter });
+  document.fire("click", { target: cancel });
+  expect(menu.open).toBe(true);
   expect(form.requestSubmit).not.toHaveBeenCalled();
   submit();
   accept.fire("click");
   expect(confirmation.showModal).toHaveBeenCalledTimes(2);
   expect(preventDefault).toHaveBeenCalledTimes(2);
   expect(form.requestSubmit).toHaveBeenCalledExactlyOnceWith(submitter);
+  // The field goes with the confirmed submit only. A page from the back button asks again.
+  expect(sent).toEqual([[["hidden", "confirmed", "1"]]]);
+  expect(form.fields).toEqual([]);
   const rotate = { ...form, getAttribute: (name: string) => name === "data-confirm" ? "Make a new token?" : null };
   document.fire("submit", { target: rotate, submitter: { textContent: "New token" }, preventDefault });
   expect(accept.className).toBe("gold");
   expect(script).not.toMatch(/\b(?:confirm|alert)\s*\(/);
+});
+
+it("opens the rule form on the app alias only for open=add", () => {
+  const opener = { ...events(), dataset: { open: "add-rule" } };
+  const modal = { ...events(), id: "add-rule", showModal: vi.fn(), hasAttribute: () => false, querySelectorAll: () => [] };
+  const visit = (path: string, search: string) => load({ "add-rule": modal }, { "[data-open]": [opener] }, search, path);
+  visit("/app/rules", "?open=edit");
+  visit("/other/rules", "?open=add");
+  expect(modal.showModal).not.toHaveBeenCalled();
+  visit("/app/rules", "?open=add");
+  expect(modal.showModal).toHaveBeenCalledOnce();
+});
+
+it("closes row actions on Escape or exit and restores focus on Escape", () => {
+  const summary = { focus: vi.fn() };
+  const menu = { open: true, contains: (target: object) => target === summary, querySelector: () => summary };
+  const { document } = load({}, { "details.overflow[open]": [menu] });
+  document.fire("focusin", { target: summary });
+  expect(menu.open).toBe(true);
+  document.fire("keydown", { key: "Escape" });
+  expect(menu.open).toBe(false);
+  expect(summary.focus).toHaveBeenCalledOnce();
+  menu.open = true;
+  document.fire("focusin", { target: {} });
+  expect(menu.open).toBe(false);
+});
+
+it("uses the browser time zone and AM or PM for full dates and tooltips", () => {
+  const date = new Date(2026, 6, 1, 15, 20);
+  const time = { getAttribute: () => date.toISOString(), hasAttribute: () => true, title: "", textContent: "" };
+  const relative = { ...time, hasAttribute: () => false, textContent: "1h ago" };
+  load({}, { "time[datetime]": [time, relative] });
+  expect(time.textContent).toContain("3:20 PM");
+  expect(relative.title).toBe(time.textContent);
+  expect(relative.textContent).toBe("1h ago");
 });

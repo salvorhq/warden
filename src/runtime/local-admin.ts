@@ -11,6 +11,7 @@ import { SettingRefusedError, type AdminApi, type ConnectionsStatus } from "../p
 import type { ConfigProvider } from "../ports/config.js";
 import { recentAutoAccepts, toolChangePatch } from "../upstream/trust.js";
 import { ensureWebToken, rotateWebToken } from "../web/auth.js";
+import { vaultDefaultOf } from "../web/pages/rules.js";
 import { RuleChanges } from "../web/rule-changes.js";
 
 export interface LocalAdminOptions {
@@ -32,7 +33,7 @@ export interface LocalAdmin {
 
 export function localAdmin(app: App, options: LocalAdminOptions): LocalAdmin {
   const now = options.now ?? Date.now;
-  const changes = new RuleChanges(app.db, app.rules, app.audit, () => new Date(now()));
+  const changes = new RuleChanges(app.db, app.rules, app.audit, () => new Date(now()), vaultDefaultOf(app));
   const chain = new AuditChainMonitor(app.audit, { now, ...options.chain });
   const tokenPath = options.webTokenPath ?? app.paths.web.token;
 
@@ -60,14 +61,14 @@ export function localAdmin(app: App, options: LocalAdminOptions): LocalAdmin {
       get: async (id) => app.rules.get(id),
       create: async (resource, input) => changes.create(resource, input),
       update: async (id, input) => changes.update(id, input),
-      remove: async (id) => changes.remove(id),
+      remove: async (id, opts) => changes.remove(id, opts?.version),
     },
     approvals: {
       list: async (options) => app.owner.list(options),
       show: async (id) => app.owner.show(id),
       decide: async (id, answer, opts) => app.owner.decide(id, answer, opts?.resource, opts?.by),
       approved: async () => app.owner.approved(),
-      withdraw: async (id, opts) => app.owner.withdraw(id, opts?.resource, opts?.by),
+      withdraw: async (id, opts) => app.owner.withdraw(id, opts?.resource, opts?.by, opts?.version),
       waitState: async (id, at) => app.pending.waitState(id, at),
     },
     connections: {

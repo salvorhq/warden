@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { DRIVE, DRIVE_READONLY, GMAIL_READONLY } from "../src/google/oauth.js";
 import { ensureWebToken } from "../src/web/auth.js";
 import { startWeb } from "../src/web/server.js";
+import { removalVersions } from "../src/web/pages/rules.js";
 import { FakeApprover, makeApp } from "./helpers.js";
 import { FakeDriveApi } from "./helpers/fake-drive.js";
 
@@ -96,23 +97,23 @@ describe("Google Drive access on the Rules page", () => {
     await s.post("/drive/access/folder", { agent: "*", folder: "Finance" });
     expect((await s.read("docBudget")).content).not.toBeNull();
     const id = s.app.rules.list()[0]!.id;
-    expect((await s.post(`/rules/${id}/delete`, {})).status).toBe(303);
+    expect((await s.post(`/rules/${id}/delete`, { confirmed: "1", version: removalVersions(s.app.rules.list())(s.app.rules.get(id)!) })).status).toBe(303);
     expect((await s.read("docBudget")).content).toBeNull();
   });
 
   it("Full Drive access is an opt-in: on makes one allow rule for all of Drive, off removes it", async () => {
     const s = await start();
     expect((await s.read("txtNotes")).content).toBeNull();
-    expect((await s.post("/drive/access/full", { agent: "claude-code" })).status).toBe(303);
+    expect((await s.post("/drive/access/full", { agent: "claude-code", confirmed: "1" })).status).toBe(303);
     expect(s.app.rules.list().map((r) => [r.agent, r.resource, r.operation, r.decision])).toEqual([["claude-code", "gdrive:*", "*", "allow"]]);
     const page = (await s.page()).body;
     expect(page).toMatch(/Full Drive access <span class="tag deny">On<\/span>/);
     expect(page).toContain("Full Drive access is on for claude code.");
     expect((await s.read("txtNotes")).content).not.toBeNull();
     // A second click is not a second rule.
-    expect((await s.post("/drive/access/full", { agent: "claude-code" })).status).toBe(400);
+    expect((await s.post("/drive/access/full", { agent: "claude-code", confirmed: "1" })).status).toBe(400);
     const id = s.app.rules.list()[0]!.id;
-    await s.post(`/rules/${id}/delete`, {});
+    await s.post(`/rules/${id}/delete`, { confirmed: "1", version: removalVersions(s.app.rules.list())(s.app.rules.get(id)!) });
     expect(s.app.rules.list()).toEqual([]);
     expect((await s.read("txtNotes")).content).toBeNull();
   });
@@ -139,5 +140,118 @@ describe("Google Drive access on the Rules page", () => {
     const noToken = await send("POST", "/drive/access/full", { cookie: s.cookie, form: { agent: "*" } });
     expect(noToken.headers.location ?? "").not.toMatch(/ok=drive-full/);
     expect(s.app.rules.list()).toEqual([]);
+  });
+});
+
+it("restores the original Drive section and the fields after a folder error", async () => {
+  const s = await start();
+  const fields = { agent: "claude-code", folder: "Missing folder" };
+  const page = await send("GET", "/connections", { cookie: s.cookie });
+  expect(page.body).toContain('name="drive_from" value="/connections"');
+  const retry = await s.post("/drive/access/folder", { ...fields, drive_from: "/connections" });
+  expect(retry.status).toBe(400);
+  expect(retry.body).toMatch(/<h1>Integrations<\/h1>[^]*flash error[^]*<details class="card drive" open>/);
+  expect(retry.body).toContain('name="folder" value="Missing folder"');
+  expect(retry.body).toContain('value="claude-code" selected');
+  const filtered = await s.post("/drive/access/folder", { ...fields, connector: "google-drive" });
+  expect(filtered.body).toContain("Only the rules for <strong>Google Drive</strong>");
+  expect(filtered.body).toContain('name="folder" value="Missing folder"');
+  expect(s.app.rules.list()).toEqual([]);
+});
+
+it("retains the Drive filter through both menus and the server confirmation", async () => {
+  const s = await start();
+  await s.post("/drive/access/folder", { agent: "*", folder: "Finance" });
+  const path = `/rules/${s.app.rules.list()[0]!.id}/delete`;
+  const page = (await send("GET", "/rules?connector=google-drive", { cookie: s.cookie })).body;
+  expect(page).toContain('action="/drive/access/full" class="inline-form" data-confirm-style="danger"');
+  const menus = page.match(/<details class="overflow">[^]*?<\/details>/g)!;
+  expect(menus).toHaveLength(2);
+  for (const menu of menus) {
+    expect(menu).toContain('name="connector" value="google-drive"');
+    expect(menu).toContain(`action="${path}"`);
+    expect(menu).toContain(">Edit</a>");
+    expect(menu).toContain(">Delete</button>");
+    expect(menu).not.toContain("trash-button");
+  }
+  const confirm = await s.post(path, { connector: "google-drive" });
+  expect(confirm.body).toContain('name="connector" value="google-drive"');
+  const version = /name="version" value="([^"]+)"/.exec(confirm.body)![1]!;
+  const done = await s.post(path, { connector: "google-drive", version, confirmed: "1" });
+  expect(done.headers.location).toBe("/rules?ok=deleted&connector=google-drive");
+});
+
+describe.each([
+  { page: "/rules?connector=google-drive", field: "connector", value: "google-drive", query: "?connector=google-drive", result: "/rules?ok=RESULT&connector=google-drive" },
+  { page: "/connections", field: "drive_from", value: "/connections", query: "?drive_from=/connections", result: "/connections?ok=RESULT" },
+])("Drive access from $page", ({ page, field, value, query, result }) => {
+  const hidden = `name="${field}" value="${value}"`;
+  const fields = { agent: "claude-code", [field]: value };
+  const get = async (cookie: string, url: string) => (await send("GET", url, { cookie })).body;
+  it("returns to the same page after a folder save, Edit, Back, Cancel and an edit retry", async () => {
+    const s = await start();
+    const saved = await s.post("/drive/access/folder", { ...fields, folder: "Finance" });
+    expect(saved.headers.location).toBe(result.replace("RESULT", "drive-folder"));
+    const list = await get(s.cookie, String(saved.headers.location));
+    expect(list).toContain("The folder is allowed.");
+    if (page === "/connections") expect(list).toContain('<details class="card drive" open>');
+    const path = `/rules/${s.app.rules.list()[0]!.id}`;
+    const edit = `${path}/edit${query}`;
+    expect(list).toContain(`href="${edit}">Edit</a>`);
+    const retry = await s.post(path, { ...fields, decision: "invalid" });
+    expect(retry.status).toBe(400);
+    for (const html of [await get(s.cookie, edit), retry.body]) {
+      expect(html).toContain(`href="${page}">← Back to`);
+      expect(html).toContain(`href="${page}">Cancel</a>`);
+      expect(html).toContain(hidden);
+    }
+    const updated = await s.post(path, { ...fields, decision: "ask", operation: "*" });
+    expect(updated.headers.location).toBe(result.replace("RESULT", "updated"));
+    expect(await get(s.cookie, String(updated.headers.location))).toContain("The rule is changed.");
+  });
+
+  it.each(["Delete", "Turn off"])("keeps the source for %s, Cancel and a stale confirmation", async (label) => {
+    const s = await start();
+    if (label === "Delete") await s.post("/drive/access/folder", { ...fields, folder: "Finance" });
+    else await s.post("/drive/access/full", { ...fields, confirmed: "1" });
+    const path = `/rules/${s.app.rules.list()[0]!.id}`;
+    const action = `${path}/delete`;
+    const list = await get(s.cookie, page);
+    const menu = list.split(`action="${action}"`).slice(1).map((part) => part.split("</form>")[0]!)
+      .find((form) => form.includes(`>${label}</button>`));
+    expect(menu).toContain(hidden);
+    const ask = await s.post(action, { [field]: value });
+    const version = (html: string) => /name="version" value="([^"]+)"/.exec(html)![1]!;
+    expect(ask.status).toBe(200);
+    const update = await s.post(path, { ...fields, decision: "allow", operation: "*", note: "Updated" });
+    expect(update.status).toBe(303);
+    const retry = await s.post(action, { [field]: value, confirmed: "1", version: version(ask.body) });
+    expect(retry.status).toBe(409);
+    for (const html of [ask.body, retry.body]) {
+      expect(html).toContain(hidden);
+      expect(html).toContain(`href="${page}">Cancel</a>`);
+    }
+    const done = await s.post(action, { [field]: value, confirmed: "1", version: version(retry.body) });
+    expect(done.headers.location).toBe(result.replace("RESULT", "deleted"));
+    const returned = await get(s.cookie, String(done.headers.location));
+    expect(returned).toContain("The rule is deleted.");
+    if (page === "/connections") expect(returned).toContain('<details class="card drive" open>');
+  });
+
+  it("keeps the source through full access confirmation without a referrer", async () => {
+    const s = await start();
+    const path = "/drive/access/full";
+    const form = (await get(s.cookie, page)).split(`action="${path}"`)[1]!.split("</form>")[0]!;
+    expect(form).toContain(hidden);
+    const ask = await s.post(path, fields);
+    expect(ask.body).toContain(hidden);
+    expect(ask.body).toContain(`href="${page}">Cancel</a>`);
+    const saved = await s.post(path, { ...fields, confirmed: "1" });
+    expect(saved.headers.location).toBe(result.replace("RESULT", "drive-full"));
+    const html = await get(s.cookie, String(saved.headers.location));
+    expect(html).toContain("Full Drive access is on.");
+    const table = html.split('<section id="drive-full">')[1]!.split("</table>")[0]!;
+    expect(table).not.toContain('class="scroll-x" tabindex');
+    expect(table).toMatch(/<details class="overflow">[^]*?<button class="danger">Turn off<\/button>[^]*?<\/details>/);
   });
 });

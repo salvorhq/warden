@@ -36,7 +36,7 @@ export interface Page {
   csrf?: string;
   body: Raw;
   /** `brief`: a short result. app.js shows it for a moment. Without a script it stays as a small text. */
-  flash?: { kind: "ok" | "error"; text: string; brief?: boolean } | null;
+  flash?: { kind: "ok" | "warn" | "error"; text: string; brief?: boolean } | null;
   /** How many requests wait for the owner. The menu shows the number when it is above 0. */
   pending?: number;
 }
@@ -102,6 +102,13 @@ ${link("audit", "/audit", "Activity", "activity")}
 }
 
 export function layout(page: Page, assets: AssetUrls): string {
+  const message = page.flash;
+  const flash = !message ? "" : message.brief ? html`<p class="notice" role="status" data-toast>${message.text}</p>`
+    : html`<p class="flash ${message.kind}" role="status">${message.text}</p>`;
+  // Every page owns its title and controls. Insert the escaped message after the title, even without CSS.
+  const end = page.body.html.indexOf("</h1>");
+  const at = end < 0 ? 0 : end + "</h1>".length;
+  const body = flash ? html`${raw(page.body.html.slice(0, at))}${flash}${raw(page.body.html.slice(at))}` : page.body;
   return "<!doctype html>" + html`<html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="same-origin">
@@ -118,8 +125,7 @@ ${page.csrf ? html`<a class="skip" href="#main">Skip to main content</a>
 <aside id="rail"><div class="between" id="brand-row">${brand(assets)}<button id="close-rail" aria-label="Hide navigation">${glyph("close")}</button></div>
 ${sideNav(page)}</aside>` : ""}
 <main id="main" tabindex="-1">
-${page.flash?.brief ? html`<p class="notice" role="status" data-toast>${page.flash.text}</p>` : page.flash ? html`<p class="flash ${page.flash.kind}" role="status">${page.flash.text}</p>` : ""}
-${page.body}
+${body}
 </main>
 ${page.csrf ? html`<dialog id="confirmation" aria-labelledby="confirm-title" aria-describedby="confirm-message">
 <h2 id="confirm-title">Confirm action</h2>

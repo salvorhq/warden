@@ -76,7 +76,7 @@ describe("Warden dashboard", () => {
     web = await startWeb(makeApp(), { hosts: ["127.0.0.1"], port: 0, tokenPath });
     port = web.port;
     const page = (await send("GET", "/login")).body;
-    expect(page).toContain("<title>Log in · Warden</title>");
+    expect(page).toContain("<title>Sign in · Warden</title>");
     expect(page).toContain('<div class="login-brand" role="img" aria-label="Warden">');
     expect(page).toContain("<code>warden token show web</code>");
     expect(page).not.toContain("· Salvor</title>");
@@ -191,7 +191,7 @@ describe("Warden dashboard", () => {
     const cookie = await serve(app);
     const body = (await send("GET", "/", { cookie })).body;
     expect(body).toContain('<section class="panel"><div class="empty"><svg aria-hidden="true" class="icon verified"');
-    expect(body).toContain("Nothing waits for you.");
+    expect(body).toContain("No pending requests.");
     expect(body).not.toContain('<section class="needs"');
     expect(body).not.toContain("No scan yet.");
   });
@@ -270,6 +270,6 @@ describe("Warden dashboard", () => {
     expect(body).toContain("<h2>Which wine 1?</h2>");
     expect(body).not.toContain("Which wine 0?");
     expect(body).toContain("View all 2 approvals ");
-    expect(body).not.toContain("Nothing waits for you.");
+    expect(body).not.toContain("No pending requests.");
   });
 });

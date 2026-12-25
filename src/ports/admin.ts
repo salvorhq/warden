@@ -48,7 +48,8 @@ export interface RulesAdmin {
   create(resource: string, input: RuleInput): Promise<RuleRow>;
   /** undefined: no owner rule has this id. */
   update(id: number, input: RuleInput): Promise<RuleRow | undefined>;
-  remove(id: number): Promise<boolean>;
+  /** `version` (removalVersions): the rule and the effect of its removal that the owner confirmed. The commit checks it: another version throws RuleChangedError and removes nothing. */
+  remove(id: number, options?: { version?: string }): Promise<boolean>;
 }
 
 export interface ApprovalsAdmin {
@@ -67,9 +68,11 @@ export interface ApprovalsAdmin {
    * Withdraws an approval before the delivery: the approved items become denied, as for a deny. It only tightens.
    * The withdrawal and the delivery race on one guarded change, so exactly one wins. It throws OwnerDecisionError and
    * changes nothing when the delivery already happened or started, when the request is not approved, or when no approval remains.
+   * `version` (withdrawalVersion): the approved items that the owner confirmed. The commit checks it: for another set of items it
+   * throws OwnerDecisionError with the reason "changed" and changes nothing.
    * The change and its audit entry commit together.
    */
-  withdraw(id: string, options?: { resource?: string; by?: ApprovedBy }): Promise<{ changed: number }>;
+  withdraw(id: string, options?: { resource?: string; by?: ApprovedBy; version?: string }): Promise<{ changed: number }>;
   /** Read only. It applies no expiry and writes no audit entry. */
   waitState(id: string, at: Date): Promise<RequestWaitState | undefined>;
 }

@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { overviewPage, type OverviewView } from "../src/web/overview.js";
 
 const now = Date.parse("2026-11-11T12:00:00Z");
-const banner = "Nothing waits for you.";
+const banner = "No pending requests.";
 const granola: OverviewView["connectors"] = [{ id: "granola", state: "ok" }];
 
 function dashboard(view: Partial<OverviewView>) {

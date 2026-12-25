@@ -142,17 +142,17 @@ describe("times", () => {
 
   it("puts the ISO time in datetime and a Lisbon time in the fallback title", () => {
     const html = (when(ISO, Date.parse("2026-07-01T00:00:00.000Z")) as { html: string }).html;
-    expect(html).toBe('<time datetime="2026-06-30T23:30:00.000Z" title="Wed, 1 Jul 2026, 00:30">30 min ago</time>');
+    expect(html).toBe('<time datetime="2026-06-30T23:30:00.000Z" title="Wed, 1 Jul 2026, 12:30 AM">30 min ago</time>');
   });
 
   it("shows the full time in Lisbon time, marked for the script", () => {
-    expect((fullTime(ISO) as { html: string }).html).toBe('<time datetime="2026-06-30T23:30:00.000Z" data-full>Wed, 1 Jul 2026, 00:30</time>');
+    expect((fullTime(ISO) as { html: string }).html).toBe('<time datetime="2026-06-30T23:30:00.000Z" data-full>Wed, 1 Jul 2026, 12:30 AM</time>');
     expect(fullTime("not a time")).toBe("unknown");
   });
 
   it("follows WARDEN_TIME_ZONE when it changes", () => {
     process.env.WARDEN_TIME_ZONE = "Asia/Tokyo";
-    expect((fullTime(ISO) as { html: string }).html).toBe('<time datetime="2026-06-30T23:30:00.000Z" data-full>Wed, 1 Jul 2026, 08:30</time>');
+    expect((fullTime(ISO) as { html: string }).html).toBe('<time datetime="2026-06-30T23:30:00.000Z" data-full>Wed, 1 Jul 2026, 8:30 AM</time>');
   });
 });
 

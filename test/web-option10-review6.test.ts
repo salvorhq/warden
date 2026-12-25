@@ -106,7 +106,7 @@ describe("the removal of a specific Calendar or Notion rule names the Allow rule
     const warning = `This can let 1 Allow rule take effect for Codex without your approval: ${text}`;
     expect(removals(html)).toHaveLength(1);
     expect(removals(html)[0]).toContain(warning);
-    expect(html).toContain(`If you remove this rule: ${warning}`);
+    expect(html.replace(/<[^>]*>/g, "")).not.toContain(warning);
   });
 
   it("does not warn when the removal opens nothing", () => {

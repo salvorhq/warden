@@ -43,11 +43,7 @@ export function settingsPage({ chain, head, modes, trust, user, signOut, hosted 
 <div><dt>Sign-in</dt><dd>${hosted ? "Warden account" : signOut ? "Access token" : "External sign-in"}</dd></div></dl>
 </section>
 <section class="card" id="tool-changes">
-<h2>Approval &amp; Notification Preferences</h2>
-<h3>Tool changes</h3>
-${modes ? "" : html`<p class="hint">The settings cannot be read.</p>`}
-${trustControls({ ...trust, modes }, csrf, hosted)}
-<p class="hint">Each agent has its own approval mode on the <a href="/agents">Agents</a> page.</p>
+${trustControls({ ...trust, modes }, csrf, hosted, true, "/settings")}
 </section>
 <section class="card" id="audit-log">
 <div class="between"><h2>Audit Log Export</h2>

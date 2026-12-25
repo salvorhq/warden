@@ -131,14 +131,13 @@ describe("the add form warns when a new rule replaces an Ask rule (M1)", () => {
   });
 });
 
-/** The text in the row and the question before the removal of the first rule. */
+/** The warning in the question before removal of the first rule. */
 const warned = (rules: Rule[]): string => {
   const html = page(rows(rules));
   const [question] = removals(html);
-  const row = html.split('<li class="rule-row">').find((part) => part.includes('action="/rules/1/delete"'))!;
-  const note = /<span class="muted">If you remove this rule: ([^<]*)<\/span>/.exec(row)?.[1] ?? "";
-  if (note) expect(question).toContain(note);
-  else expect(question).not.toContain("without your approval");
+  expect(question).toBeDefined();
+  const note = question!.match(/This can let .+$/)?.[0] ?? "";
+  if (!note) expect(question).not.toContain("without your approval");
   return note;
 };
 

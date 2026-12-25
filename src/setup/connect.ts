@@ -118,7 +118,8 @@ function commandIo(d: ConnectDeps, view: RichView): { io: IO; problems: string[]
 
 /**
  * Make sure that .env has the Google client. The background service reads only that file, so a client that is only in the shell of the
- * owner is not enough: the sign-in would work, and the service could not renew it. False when the owner has no client yet.
+ * owner is not enough: the sign-in would work, and the service could not renew it. False when the owner has no client yet,
+ * or when nobody can answer and the client is only in the shell.
  */
 async function googleClientReady(d: ConnectDeps): Promise<boolean> {
   const secrets = loadEnv(d.home);
@@ -127,7 +128,10 @@ async function googleClientReady(d: ConnectDeps): Promise<boolean> {
   if (secrets.peekFile("GOOGLE_CLIENT_ID") && secrets.peekFile("GOOGLE_CLIENT_SECRET")) return useSaved();
   const shell = { id: secrets.peek("GOOGLE_CLIENT_ID")?.trim(), secret: secrets.peek("GOOGLE_CLIENT_SECRET")?.trim() };
   if (!d.prompter || !d.view.rich) {
-    if (shell.id && shell.secret) d.view.say(`Your Google client is only in your shell. The background service cannot read it. Add GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET to ${paths.env(d.home)}, then restart Warden.`);
+    if (shell.id && shell.secret) {
+      d.view.say(`Your Google client is only in your shell. The background service cannot read it, so it could not renew the sign-in. Add GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET to ${paths.env(d.home)}, or run warden setup in a terminal to save them.`);
+      return false;
+    }
     // Without a client, the command itself names what is missing.
     return true;
   }
@@ -165,7 +169,7 @@ async function commandFor(source: Source, d: ConnectDeps): Promise<string[] | { 
     return { fail: `no browser can open here. In a terminal, run warden setup --connect ${source.id}` };
   const paste = d.remote && d.prompter ? ["--paste"] : [];
   if (source.id !== "google") return [source.id, "connect", ...paste];
-  if (!await googleClientReady(d)) return { skip: "no Google client yet" };
+  if (!await googleClientReady(d)) return d.prompter ? { skip: "no Google client yet" } : { fail: "the Google client is not saved in .env" };
   const typed = d.googleAddress ?? (d.prompter ? await d.prompter.text({ message: "Google address", empty: "skip Google for now",
     validate: (value) => normalizeAddress(value) ? undefined : "Enter a full address, such as you@example.com." }) : await d.ask?.("  Google address: "));
   if (!typed) return d.prompter ? { skip: "no address given" } : { fail: "no address given. Add --google-address you@example.com" };

@@ -478,7 +478,9 @@ async function setupFlow(opts: InteractiveOptions, stage: Stage): Promise<number
     const first = serverExpected ? failedRow(rows) : undefined;
     if (!first) return undefined;
     await new Promise((resolve) => setTimeout(resolve, host.settleMs));
-    const again = await health("service");
+    let again: Health[];
+    // A second look that breaks does not undo the failure of the first look.
+    try { again = await health("service"); } catch { return first; }
     return again.some((r) => r.source === "warden") ? failedRow(again) : first;
   };
   let serverDown: boolean;
@@ -794,21 +796,27 @@ async function richSummary(opts: InteractiveOptions, rich: RichView, s: { failed
   let rows: Health[] = [];
   let serverDown = false;
   try {
-    rows = await s.health();
+    try { rows = await s.health(); }
+    catch (error) {
+      rows = [{ source: "doctor", status: "fail", detail: (error as Error).message, fix: "warden doctor" }];
+      // One check that breaks, such as WhatsApp, says nothing about the server. Look at the server alone.
+      try { rows.unshift(...(await s.health("service")).filter((r) => r.source === "warden")); } catch { /* the doctor row already says that the check broke */ }
+    }
     if (rows.some((r) => r.source === "warden" && r.status === "fail")) {
       const problem = await s.serverProblem(rows);
       serverDown = problem !== undefined;
       // The server runs at the second look.
       if (!problem) rows = rows.map((r) => r.source === "warden" && r.status === "fail" ? { source: "warden", status: "ok", detail: "the server runs" } : r);
     }
-  } catch (error) { rows = [{ source: "doctor", status: "fail", detail: (error as Error).message, fix: "warden doctor" }]; } finally { busy.stop(); }
+  } finally { busy.stop(); }
   // Sources that the owner did not connect are a choice, not a problem. Without the services, the server is not expected to run.
   const seen = rows.filter((r) => !r.unset && r.status !== "info" && !(r.source === "warden" && (!hasKey || !s.services.installed)));
   if (!hasKey) seen.unshift({ source: "warden", status: "warn", detail: "waits for your OpenRouter API key", fix: "warden setup" });
-  const connected = connectedSources(rows, s.sources);
   const dashboardOn = s.services.webRunning && config.web.service;
   const [url, ...tailnet] = dashboardUrls(config);
   const failedSources = s.results.filter((r) => r.state === "failed");
+  // A source that failed in this run shows only under Failed, also when an older sign-in still works.
+  const connected = connectedSources(rows, s.sources.filter((source) => !failedSources.some((r) => r.id === source.id)));
   const card: (CardRow | string | null)[] = [
     { label: "Dashboard", value: dashboardOn ? [url!, ...tailnet] : `${url} (start it with: warden web serve)`, ...(dashboardOn ? { tone: "goldLight" as const } : {}) },
     { label: "Sign in", value: "warden token show web" },

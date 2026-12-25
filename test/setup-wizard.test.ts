@@ -318,6 +318,16 @@ describe("setup wizard", { timeout: 4000 }, () => {
     expect(text).not.toMatch(/Setup complete|Warden is ready/);
   });
 
+  it("never lists a failed source as connected, also when its check is not a failure", async () => {
+    connected.add("granola");
+    const { code, text } = await wizard([], { defaults: true, connect: ["granola", "notion"] }, {
+      run: async ([id], io) => { if (id === "granola") { io.err("Granola refused the sign-in."); return 1; } connected.add(id!); return 0; } });
+    expect(code).toBe(1);
+    expect(text).toMatch(/Failed +Granola: Granola refused the sign-in\./);
+    expect(text).toMatch(/Sources +Notion /);
+    expect(text).not.toMatch(/Sources +[^\n]*Granola/);
+  });
+
   it.each([false, true])("never waits for the Google address on an open pipe (--defaults: %s)", async (defaults) => {
     const keyFile = join(userHome, "key");
     writeFileSync(keyFile, "sk-or-not-real\n");
@@ -387,6 +397,34 @@ describe("setup wizard", { timeout: 4000 }, () => {
       expect(text + lines.join("\n")).toContain("Warden is ready.");
     });
 
+    it.each(["the first look", "the second look"])("is not ready when another check throws at %s", async (when) => {
+      let full = 0;
+      let service = 0;
+      const { code, text } = await wizard([], withKey(), { services, health: async (only) => {
+        if (!only) { full++; if (when === "the first look") throw new Error("whatsapp check broke"); return [down]; }
+        if (only !== "service") return rowsOf(only);
+        service++;
+        if (when === "the second look") throw new Error("the retry broke");
+        return [down];
+      } });
+      expect(code).toBe(1);
+      expect(full).toBe(1);
+      expect(service).toBe(when === "the first look" ? 2 : 1);
+      expect(text).toContain("The Warden server does not run.");
+      expect(text).toContain("warden service start");
+      if (when === "the first look") expect(text).toContain("whatsapp check broke");
+      expect(text).not.toMatch(/Setup complete|Warden is ready/);
+    });
+
+    it("keeps the failed server on a pipe when the second look throws", async () => {
+      const lines: string[] = [];
+      let looks = 0;
+      const { code } = await wizard([], { ...withKey(), out: (l) => lines.push(l) }, { services, health: async () => { if (looks++) throw new Error("the retry broke"); return [down]; } });
+      expect(code).toBe(1);
+      expect(looks).toBe(2);
+      expect(lines.join("\n")).toContain("the Warden server does not run");
+    });
+
     it("is not ready on a pipe when the server waits for the API key, and gives 0", async () => {
       const lines: string[] = [];
       const { code } = await wizard([], { defaults: true, out: (l) => lines.push(l) }, { services, health: async () => [down] });
@@ -427,6 +465,23 @@ describe("setup wizard", { timeout: 4000 }, () => {
     expect(installed).toEqual(["dev.warden.server", "dev.warden.web", "dev.warden.server"]);
     expect(commands).toHaveLength(1);
     expect(terminal.written).not.toContain("shell-secret");
+  });
+
+  it.each(["terminal", "pipe"])("fails Google without a person on a %s when its client is only in the shell", async (where) => {
+    vi.stubEnv("GOOGLE_CLIENT_ID", "shell-id"); vi.stubEnv("GOOGLE_CLIENT_SECRET", "shell-secret");
+    const lines: string[] = [];
+    const run = () => wizard([], { defaults: true, connect: ["google"], googleAddress: "alex@example.com", ...(where === "pipe" ? { out: (l: string) => lines.push(l) } : {}) });
+    const { code, text } = await run();
+    const shown = text + lines.join("\n");
+    expect(code).toBe(1);
+    expect(commands).toEqual([]);
+    expect(shown.replace(/[\s│]+/g, " ")).toMatch(/only in your shell.*Add GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET to .*\.env, or run warden setup in a terminal/);
+    expect(shown).toMatch(/Google: the Google client is not saved in \.env/);
+    expect(shown).not.toMatch(/shell-id|shell-secret|Setup complete|Warden is ready/);
+    // The same run works when .env has the client.
+    writeFileSync(join(home, ".env"), "GOOGLE_CLIENT_ID=file-id\nGOOGLE_CLIENT_SECRET=file-secret\n");
+    expect((await run()).code).toBe(0);
+    expect(commands).toHaveLength(1);
   });
 
   it("saves nothing from the shell after a no, and signs in with the client that it saved", async () => {

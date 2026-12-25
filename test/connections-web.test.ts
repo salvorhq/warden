@@ -8,8 +8,10 @@ import { driveAccess } from "../src/drive/accounts.js";
 import { CALENDAR_EVENTS, CALENDAR_READONLY, DRIVE, DRIVE_READONLY, GMAIL_READONLY } from "../src/google/oauth.js";
 import { GranolaVault, type GranolaCredentials } from "../src/granola/credentials.js";
 import type { AppOptions } from "../src/app.js";
+import { packageAssetUrls } from "../src/web/assets.js";
 import { ensureWebToken } from "../src/web/auth.js";
 import { CONNECTOR_IDS, connectionsPage, connectorOf, connectors, needAttention, rulesPage, type ConnectionsView } from "../src/web/pages.js";
+import { connectionsPage as connectionsPageWith } from "../src/web/pages/connections-core.js";
 import { startWeb } from "../src/web/server.js";
 import { makeApp } from "./helpers.js";
 
@@ -213,6 +215,21 @@ describe("Connections page connectors", () => {
     for (const id of ["google-calendar", "google-drive"]) {
       expect(rowOf(page, id), id).toContain("Read only");
     }
+    app.close();
+  });
+
+  it("shows the same Google disconnect warning before the hosted actions or the server command", () => {
+    const app = googleApp([{ id: "home", scope: ALL }]);
+    const view = viewOf(app);
+    const hosted = dialogOf(connectionsPageWith(view, NOW, "csrf", packageAssetUrls, undefined, true, "/connect/google/disconnect").html, "disconnect-google");
+    const local = dialogOf(connectionsPage(view, NOW).html, "disconnect-google");
+    for (const modal of [hosted, local]) {
+      expect(modal).toContain('class="svc-dialog"');
+      expect(modal).toContain("Disconnect Google?</h2>");
+      expect(modal).toContain("<p>Gmail, Google Calendar and Google Drive share one sign-in. Your agents lose access to all three at once.</p>");
+    }
+    expect(hosted).toContain('<button type="button" data-dismiss>Cancel</button><button class="danger">Disconnect</button>');
+    expect(local).toContain("<p>Run this on the server:</p><p><code>warden google disconnect home</code></p>");
     app.close();
   });
 

@@ -123,9 +123,11 @@ function statePill(s: ServiceRow): Raw | "" {
   return pill(tone, text);
 }
 
-const dialog = (id: string, title: string, body: unknown) => html`<dialog id="${id}" aria-labelledby="title-${id}">
+const GOOGLE_DISCONNECT_WARNING = "Gmail, Google Calendar and Google Drive share one sign-in. Your agents lose access to all three at once.";
+
+const dialog = (id: string, title: string, body: unknown, className = "") => html`<dialog id="${id}"${className ? html` class="${className}"` : ""} aria-labelledby="title-${id}">
 <div class="between"><h2 id="title-${id}">${title}</h2>
-<button class="plain" type="button" data-dismiss aria-label="Close">${glyph("close")}</button></div>
+<button class="plain svc-close" type="button" data-dismiss aria-label="Close">${glyph("close")}</button></div>
 ${body}</dialog>`;
 
 const connectAttributes = (id: ConnectorId, hosted: boolean) =>
@@ -145,10 +147,10 @@ function serviceDialogs(s: ServiceRow, c: TableContext): Raw | "" {
   if (google && s.id !== "gmail") return "";
   const action = disconnectAction(s, c);
   const disconnect = !c.hosted ? s.disconnect : action && c.csrf ? html`<form method="post" action="${action}">
-${csrfField(c.csrf)}<p>${google ? "Gmail, Google Calendar and Google Drive share one sign-in. Your agents lose access to all three at once." : `Your agents lose access to ${name} at once.`}</p>
+${csrfField(c.csrf)}<p>${google ? GOOGLE_DISCONNECT_WARNING : `Your agents lose access to ${name} at once.`}</p>
 <div class="actions"><button type="button" data-dismiss>Cancel</button><button class="danger">Disconnect</button></div></form>` : "";
   return html`${!google ? dialog(`${s.id}-details`, name, html`${problemList(s.id, s.problems, c.hosted)}${s.details}${s.checked ? html`<p>${s.checked}</p>` : ""}`) : ""}
-${disconnect ? dialog(`disconnect-${google ? "google" : s.id}`, `Disconnect ${google ? "Google" : name}?`, disconnect) : ""}`;
+${disconnect ? dialog(`disconnect-${google ? "google" : s.id}`, `Disconnect ${google ? "Google" : name}?`, disconnect, google ? "svc-dialog" : "") : ""}`;
 }
 
 function serviceRow(s: ServiceRow, c: TableContext): Raw {
@@ -263,7 +265,7 @@ const upstreamDisconnect = (id: string) => html`<p>Run this on the server:</p><p
 function googleServices(list: GoogleAccount[], now: number): ServiceRow[] {
   const checked = list.map((a) => a.row.checked_at).filter((at) => at !== null).sort().at(-1);
   const last = checked ? html`Last checked ${when(checked, now)}` : undefined;
-  const disconnect = list.length ? html`<p>Gmail, Calendar and Drive share one Google sign-in. This disconnects all three. Run this on the server:</p>${list.map((a) => html`<p>${command(`warden google disconnect ${a.row.id}`)}</p>`)}` : undefined;
+  const disconnect = list.length ? html`<p>${GOOGLE_DISCONNECT_WARNING}</p><p>Run this on the server:</p>${list.map((a) => html`<p>${command(`warden google disconnect ${a.row.id}`)}</p>`)}` : undefined;
   // The account exists, but the owner did not tick this service on the Google page.
   const consent = list.filter((a) => !a.problem).map((a) => html`<p>${command(`warden google reconsent ${a.row.id}`)}</p>`);
   const connect = consent.length ? html`<p>Run this on the server. Then tick the boxes on the Google page:</p>${consent}` : GMAIL_CONNECT;

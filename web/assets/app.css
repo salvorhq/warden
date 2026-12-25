@@ -512,6 +512,14 @@ body:not(.signed-in) main { min-height: 100dvh; display: grid; align-content: ce
 .svc-name .tile { width: 40px; border-radius: 11px }
 .svc-name h3 { font-size: 14.5px }
 .svc-name p { margin-top: 1px }
+button.svc-close { width: 32px; height: 32px; min-width: 32px; min-height: 32px; padding: 0; flex-shrink: 0 }
+.svc-dialog { width: min(500px,94vw) }
+.svc-dialog code { color: var(--light) }
+.svc-dialog p { line-height: 1.65; color: var(--soft) }
+.svc-dialog > form { gap: 18px }
+.svc-dialog form p { margin-top: 0 }
+.svc-dialog button.danger { color: var(--red); background-color: #fb90991f; border-color: #fb909959 }
+.svc-dialog button.danger:hover { background-color: #fb909933; border-color: #fb9099a6; color: #ffc4c9 }
 dialog[id^=connect-] code { color: var(--light) }
 .access { color: var(--soft); margin-top: 0 }
 main a.rules-link { font-size: 13px }

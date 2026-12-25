@@ -1,4 +1,5 @@
 /** The google noun (connect, reconsent, setup, list, check, path, disconnect): one Google sign-in for Gmail, Google Calendar and Google Drive. */
+import { renderGoogle, type GoogleRow } from "./list-views.js";
 import { parseArgs } from "node:util";
 import type { App } from "../app.js";
 import { loadEnv, type Config } from "../config.js";
@@ -247,18 +248,21 @@ export const google: Command = async (sub, rest, { io, openManaged }) => {
     return await checkSelected(accounts.get(account.id)!);
   }
   if (sub === "list" && !rest.length) {
+    const rows: GoogleRow[] = [];
     for (const a of accounts.list()) {
-      let calendar = "calendar:off";
-      let drive = "drive:off";
+      let calendar: GoogleRow["calendar"] = "off";
+      let drive: GoogleRow["drive"] = "off";
       try {
         const saved = tokens.load(a.id);
         const calendarScopes = saved ? calendarAccessOf(saved.scope) : null;
-        if (calendarScopes?.read) calendar = calendarScopes.write ? "calendar:on" : "calendar:read";
+        if (calendarScopes?.read) calendar = calendarScopes.write ? "on" : "read";
         const access = saved ? driveAccessOf(saved.scope) : null;
-        if (access?.read) drive = access.write ? "drive:on" : "drive:read";
+        if (access?.read) drive = access.write ? "on" : "read";
       } catch { /* the status shows it */ }
-      io.out(`${a.id}\t${a.address}\t${a.path}\t${a.status}${a.status_detail ? ` (${a.status_detail})` : ""}\t${a.checked_at ?? "-"}\t${calendar}\t${drive}`);
+      if (io.ui?.rich) rows.push({ ...a, calendar, drive });
+      else io.out(`${a.id}\t${a.address}\t${a.path}\t${a.status}${a.status_detail ? ` (${a.status_detail})` : ""}\t${a.checked_at ?? "-"}\tcalendar:${calendar}\tdrive:${drive}`);
     }
+    if (io.ui?.rich) for (const line of renderGoogle(io.ui, rows)) io.out(line);
     return 0;
   }
   if (sub === "path") {

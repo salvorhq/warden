@@ -11,6 +11,7 @@ import { JevResolver } from "../resolver/jev.js";
 import { paths } from "../setup/paths.js";
 import { launchdPlistPath, systemdOwnership } from "../setup/services.js";
 import { TRUSTED_UPSTREAMS } from "../upstream/trust.js";
+import { renderServices, type ServiceRow } from "./list-views.js";
 import { liveTrust, tailscaleIp, UNKNOWN, type Command, type Ctx, type IO } from "./shared.js";
 
 export function serveConfig(config: Config, currentIp: string | null, io: IO): Config {
@@ -42,34 +43,59 @@ export const service: Command = async (sub, rest, ctx) => {
 
 type ServiceAction = "start" | "stop" | "restart" | "status";
 
+function serviceRow(source: string, state: string, pid?: string, fix = "warden service start"): ServiceRow {
+  if (state === "running") return { source, status: "ok", detail: pid ? `running (pid ${pid})` : "running" };
+  if (["activating", "deactivating", "reloading"].includes(state)) return { source, status: "info", detail: state };
+  return { source, status: state === "failed" ? "fail" : "warn", detail: state, fix };
+}
+
+const missingServer: ServiceRow = { source: "Server", status: "fail", detail: "not installed", fix: "warden setup" };
+
 /** Setup always writes the server unit. The dashboard unit is optional. */
 function systemd(cmd: ServiceAction, io: IO): number {
-  const units: string[] = [];
+  const ui = cmd === "status" && io.ui?.rich ? io.ui : undefined;
+  const rows: ServiceRow[] = [];
+  const units: { unit: string; source: string }[] = [];
   for (const name of ["server", "web"]) {
     const label = paths.serviceLabel(name);
+    const source = name === "server" ? "Server" : "Dashboard";
     const owner = systemdOwnership(label, paths.home());
     if (owner === "other") {
-      io.err(`${label} belongs to another Warden install. Check WARDEN_HOME and WARDEN_SERVICE_PREFIX.`);
+      const detail = `${label} belongs to another Warden install. Check WARDEN_HOME and WARDEN_SERVICE_PREFIX.`;
+      if (ui) io.out(renderServices(ui, [{ source, status: "fail", detail }]).join("\n"));
+      else io.err(detail);
       return 1;
     }
-    if (owner === "ours") units.push(label + ".service");
+    if (owner === "ours") units.push({ unit: label + ".service", source });
     else if (name === "server") {
-      io.err("Run warden setup first.");
+      if (ui) io.out(renderServices(ui, [missingServer]).join("\n"));
+      else io.err("Run warden setup first.");
       return 1;
     }
   }
   // Keep the journal out of status output. Check each unit so one failure cannot hide another unit's state.
   const options = cmd === "status" ? ["--no-pager", "--lines=0"] : [];
   let failed = false;
-  for (const unit of cmd === "stop" ? units.toReversed() : units) {
-    const result = spawnSync("systemctl", ["--user", cmd, ...options, unit], { encoding: "utf8" });
-    if (result.stdout) io.out(result.stdout.trimEnd());
-    if (result.status === 0) continue;
-    // An inactive unit has exit code 3 and a complete status report on stdout. Like launchd status, a stopped unit is not an error.
-    if (cmd === "status" && result.status === 3 && result.stdout && !result.stderr) continue;
-    failed = true;
-    io.err(result.error?.message ?? (result.stderr?.trim() || `systemctl --user ${cmd} ${unit} failed.`));
+  for (const { unit, source } of cmd === "stop" ? units.toReversed() : units) {
+    const result = spawnSync("systemctl", ["--user", cmd, ...options, unit], {
+      encoding: "utf8", ...(ui ? { env: { ...process.env, LC_ALL: "C", SYSTEMD_COLORS: "0" } } : {}),
+    });
+    if (!ui && result.stdout) io.out(result.stdout.trimEnd());
+    // Exit 3 with a report means inactive. A stopped service is not a command error.
+    const inactive = cmd === "status" && result.status === 3 && result.stdout && !result.stderr;
+    if (result.status !== 0 && !inactive) {
+      failed = true;
+      const detail = result.error?.message ?? (result.stderr?.trim() || `systemctl --user ${cmd} ${unit} failed.`);
+      if (ui) rows.push({ source, status: "fail", detail, fix: result.status === 4 ? "warden setup" : "warden doctor service" });
+      else io.err(detail);
+    } else if (ui) {
+      const pid = result.stdout?.match(/Main PID:\s+(\d+)/)?.[1];
+      const active = result.stdout?.match(/Active:\s+(\w+)(?:\s+\(([^)]+)\))?/);
+      const state = active?.[1] === "active" ? active[2] ?? "running" : active?.[1];
+      rows.push(serviceRow(source, state === "inactive" ? "stopped" : state ?? (inactive ? "stopped" : "running"), pid));
+    }
   }
+  if (ui) io.out(renderServices(ui, rows).join("\n"));
   return failed ? 1 : 0;
 }
 
@@ -80,12 +106,24 @@ async function launchd(cmd: ServiceAction, rest: string[], { io }: Ctx): Promise
   const withReader = !(cmd === "restart" && rest.includes("--no-reader"));
   const readerLabel = paths.serviceLabel("whatsapp");
   const serverLabel = paths.serviceLabel("server");
-  const labels = [readerLabel, serverLabel, paths.serviceLabel("proxy"), paths.serviceLabel("funnel")]
-    .filter((l) => withReader || l !== readerLabel);
+  const ui = cmd === "status" && io.ui?.rich ? io.ui : undefined;
+  const rows: ServiceRow[] = [];
+  const server = { label: serverLabel, source: "Server" };
+  const reader = { label: readerLabel, source: "WhatsApp reader" };
+  // Only the terminal status includes the optional dashboard. Keep the legacy service order for all other calls.
+  const labels = ui ? [server, { label: paths.serviceLabel("web"), source: "Dashboard" }, reader] : withReader ? [reader, server] : [server];
+  labels.push({ label: paths.serviceLabel("proxy"), source: "Proxy" }, { label: paths.serviceLabel("funnel"), source: "Funnel" });
   let failed = false;
-  for (const label of cmd === "stop" ? labels.toReversed() : labels) {
+  for (const { label, source } of cmd === "stop" ? labels.toReversed() : labels) {
     const path = launchdPlistPath(label);
-    if (!existsSync(path)) { if (label === serverLabel) { io.err("Run warden setup first."); failed = true; } continue; }
+    if (!existsSync(path)) {
+      if (label === serverLabel) {
+        if (ui) rows.push(missingServer);
+        else io.err("Run warden setup first.");
+        failed = true;
+      }
+      continue;
+    }
     // setup writes the server plist with RunAtLoad false while it waits for the API key. Starting it turns that back on.
     if (cmd !== "status" && cmd !== "stop" && readFileSync(path, "utf8").includes("<key>RunAtLoad</key><false/>")) {
       writeFileSync(path, readFileSync(path, "utf8").replace("<key>RunAtLoad</key><false/>", "<key>RunAtLoad</key><true/>"), { mode: 0o600 });
@@ -94,7 +132,9 @@ async function launchd(cmd: ServiceAction, rest: string[], { io }: Ctx): Promise
     if (cmd === "status") {
       const state = current.stdout?.match(/state = ([^\n]+)/)?.[1] ?? "not loaded";
       const pid = current.stdout?.match(/pid = (\d+)/)?.[1];
-      io.out(`${label}: ${state}${pid ? ` (pid ${pid})` : ""}`);
+      if (ui && current.error) rows.push({ source, status: "fail", detail: current.error.message, fix: "warden doctor service" });
+      else if (ui) rows.push(serviceRow(source, state.trim(), pid, label === paths.serviceLabel("web") ? "warden setup --dashboard" : undefined));
+      else io.out(`${label}: ${state}${pid ? ` (pid ${pid})` : ""}`);
       continue;
     }
     // A loaded service restarts in place: no unload, no new launchd registration.
@@ -122,14 +162,19 @@ async function launchd(cmd: ServiceAction, rest: string[], { io }: Ctx): Promise
   }
   if (cmd === "status" && existsSync(paths.funnelFile())) {
     const result = spawnSync("tailscale", ["funnel", "status"], { encoding: "utf8" });
-    io.out(result.stdout.trim());
+    if (ui) rows.push({ source: "Tailscale Funnel", status: result.status === 0 ? "info" : "fail",
+      detail: result.stdout?.trim() || result.stderr?.trim() || "No status available." });
+    else io.out(result.stdout.trim());
     if (result.status !== 0) failed = true;
     // the shared Funnel token is legacy. Never print a token.
     try {
       const retired = (JSON.parse(readFileSync(paths.funnelFile(), "utf8")) as { legacyToken?: unknown }).legacyToken === false;
-      io.out(`Shared Funnel token: legacy, ${retired ? "retired" : "enabled"}. Use one token per agent (see "Public access through Funnel" in docs/reference.md).`);
+      const detail = `Shared Funnel token: legacy, ${retired ? "retired" : "enabled"}. Use one token per agent (see "Public access through Funnel" in docs/reference.md).`;
+      if (ui) rows.push({ source: "Funnel token", status: "info", detail });
+      else io.out(detail);
     } catch { /* funnel.json is unreadable: skip the line */ }
   }
+  if (ui) io.out(renderServices(ui, rows).join("\n"));
   return failed ? 1 : 0;
 }
 

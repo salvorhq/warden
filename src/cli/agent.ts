@@ -1,4 +1,5 @@
 /** warden agent: the MCP clients and their approval paths. Tokens are under warden token. */
+import { renderAgents } from "./list-views.js";
 import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { parseArgs } from "node:util";
 import { privateWrite } from "../token-files.js";
@@ -35,7 +36,12 @@ export const agent: Command = async (sub, rest, { io, openManaged }) => {
     return 0;
   }
   if (sub === "list") {
-    for (const a of app.agents.list())
+    const agents = app.agents.list();
+    if (io.ui?.rich) {
+      for (const line of renderAgents(io.ui, agents)) io.out(line);
+      return 0;
+    }
+    for (const a of agents)
       io.out(`${a.id}\tapproval=${a.approval_mode}\tchat_approval=${a.chat_approval}\tprompt_wait=${a.prompt_wait_s ?? "default"}\t${a.created_at}`);
     return 0;
   }

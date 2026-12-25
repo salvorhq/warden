@@ -6,10 +6,10 @@
 #
 # What it does:
 #   1. Checks the OS (macOS or Linux) and shows what will happen. Then it starts. Ctrl-C stops it.
-#   2. [1/5] Finds a Node.js 24 or later, or offers to install one.
-#   3. [2/5] Installs Warden with "npm install -g". From a checkout it first builds a package of the checkout
+#   2. Finds a Node.js 24 or later, or offers to install one.
+#   3. Installs Warden with "npm install -g". From a checkout it first builds a package of the checkout
 #      (npm ci, npm pack). Without a checkout it installs @salvorhq/warden. The npm output goes to a log file.
-#   4. Starts "warden setup", which does steps 3 to 5: the data folder, the background service and the agent token.
+#   4. Starts "warden setup", which sets up the data folder, the background service and the agent token.
 #
 # It never uses sudo on macOS. On Linux it asks before it runs sudo.
 # It never installs Homebrew. Run with --help for the options.
@@ -27,6 +27,7 @@ NODE_CHOICE=""     # 24 | latest | current, empty: keep a suitable Node, else 24
 ASSUME_YES=0
 RUN_SETUP=1
 DRY_RUN=0
+VERBOSE=0
 PREFIX="${npm_config_prefix:-}"
 SETUP_ARGS=()      # flags for "warden setup"
 HOME_ARG=""        # --home DIR
@@ -36,8 +37,34 @@ NO_DASHBOARD=0
 LINUX_NOTE="Warden on Linux is new. Please report problems at https://github.com/salvorhq/warden/issues."
 
 say() { printf '%s\n' "$*"; }
-warn() { printf 'warning: %s\n' "$*" >&2; }
-die() { printf 'error: %s\n' "$*" >&2; exit 1; }
+# Match the setup palette even before Node.js is available.
+GOLD="" DIM="" OK="" WARN="" FAIL="" RESET=""
+if [ -z "${NO_COLOR+x}" ] && [ "${FORCE_COLOR:-}" != 0 ] && [ "${FORCE_COLOR:-}" != false ] &&
+   { [ -n "${FORCE_COLOR+x}" ] || { [ -t 1 ] && [ -z "${CI:-}" ] && [ "${TERM:-}" != dumb ]; }; }; then
+  RESET=$'\033[0m'
+  color() {
+    case "${FORCE_COLOR:-}:${COLORTERM:-}:${TERM:-}" in
+      2:*) printf '\033[38;5;%sm' "$2" ;;
+      3:*|*:truecolor:*|*:24bit:*) printf '\033[38;2;%sm' "$3" ;;
+      *:*:*256color) printf '\033[38;5;%sm' "$2" ;;
+      *) printf '\033[%sm' "$1" ;;
+    esac
+  }
+  GOLD="$(color 33 179 '212;162;89')"
+  DIM="$(color 90 245 '138;141;150')"
+  OK="$(color 32 108 '127;176;135')"
+  WARN="$(color 93 214 '229;169;60')"
+  FAIL="$(color 31 167 '229;96;84')"
+fi
+
+warn() { printf '%swarning:%s %s\n' "$WARN" "$RESET" "$*" >&2; }
+die() { printf '%serror:%s %s\n' "$FAIL" "$RESET" "$*" >&2; exit 1; }
+step() {
+  if [ -n "$GOLD" ]; then printf '  %s◆%s  %s\n' "$GOLD" "$RESET" "$*"; else say "$*"; fi
+}
+done_step() {
+  if [ -n "$OK" ]; then printf '  %s✓%s  %s\n' "$OK" "$RESET" "$*"; else say "$*"; fi
+}
 
 usage() {
   cat <<'EOF'
@@ -57,6 +84,7 @@ Install:
                             folder, or ~/.local when npm cannot write that folder without sudo.
   --yes                     Do not ask. Take the default for every question (also in setup).
   --no-setup                Stop after the install. Run "warden setup" later.
+  --verbose                 Show command output during install and setup.
   --dry-run                 Show what the installer would do. Change nothing.
   -h, --help                Show this text.
 
@@ -87,7 +115,7 @@ EOF
 
 root_warning() {
   if [ "$1" = 0 ]; then
-    warn "Warden is designed for a regular user account. Running the installer as root can cause permission or user service problems on a normal Mac or Linux machine. Switch to a non-root user, unless you are installing on purpose in a root-only container or VPS."
+    warn "Warden needs a regular user account for file permissions and background services. Unless you use a root-only container or VPS, switch to a non-root user."
   fi
 }
 
@@ -206,6 +234,7 @@ while [ $# -gt 0 ]; do
     --node=*) NODE_CHOICE="${1#--node=}"; shift ;;
     --yes|-y) ASSUME_YES=1; shift ;;
     --no-setup) RUN_SETUP=0; shift ;;
+    --verbose) VERBOSE=1; SETUP_ARGS+=(--verbose); shift ;;
     --dry-run) DRY_RUN=1; shift ;;
     --prefix) need_value "$1" $#; PREFIX="$2"; shift 2 ;;
     --prefix=*) PREFIX="${1#--prefix=}"; shift ;;
@@ -261,30 +290,29 @@ confirm() {
   esac
 }
 
-# pacman_node: install nodejs and npm with pacman. The output is kept and printed indented under the step.
-# It is printed in full on success and on failure, so no error is hidden. --noprogressbar keeps the download bars out.
-pacman_node() {
-  if [ "$DRY_RUN" = 1 ]; then
-    say "      [dry-run] sudo pacman -S --needed --noconfirm --noprogressbar nodejs npm"
-    return 0
-  fi
-  PACMAN_LOG="$(mktemp "${TMPDIR:-/tmp}/warden-pacman-XXXXXX")"
-  PACMAN_STATUS=0
-  # The redirect is done by this shell, into a file that this user owns.
-  # shellcheck disable=SC2024
-  sudo pacman -S --needed --noconfirm --noprogressbar nodejs npm >"$PACMAN_LOG" 2>&1 || PACMAN_STATUS=$?
-  sed 's/^/      /' "$PACMAN_LOG"
-  rm -f "$PACMAN_LOG"
-  return "$PACMAN_STATUS"
+LOG=""
+PACK_DIR=""
+cleanup() {
+  if [ -n "$LOG" ]; then rm -f "$LOG"; fi
+  if [ -n "$PACK_DIR" ]; then rm -rf "$PACK_DIR"; fi
 }
+trap cleanup EXIT
 
-
-# run COMMAND...: runs it, or only prints it with --dry-run.
-run() {
+# Keep only the current step in the log. Leave questions and the wizard on the terminal.
+run_step() {
+  local name="$1"
+  shift
   if [ "$DRY_RUN" = 1 ]; then
     say "      [dry-run] $*"
+  elif [ "$VERBOSE" = 1 ]; then
+    if [ -n "$GOLD" ]; then "$@"; else NO_COLOR=1 FORCE_COLOR=0 "$@"; fi || die "$name failed."
   else
-    "$@"
+    [ -n "$LOG" ] || LOG="$(mktemp "${TMPDIR:-/tmp}/warden-install-XXXXXX")"
+    if ! NO_COLOR=1 FORCE_COLOR=0 "$@" >"$LOG" 2>&1; then
+      printf '%serror:%s %s failed.\n' "$FAIL" "$RESET" "$name" >&2
+      tail -n 30 "$LOG" | LC_ALL=C sed -E $'s/\033\\[[0-?]*[ -/]*[@-~]//g; s/\033//g' >&2
+      die "Run the installer again with --verbose to see all output."
+    fi
   fi
 }
 
@@ -323,7 +351,7 @@ if [ -z "${WARDEN_INSTALL_PACKAGE:-}" ] && [ -n "${BASH_SOURCE[0]:-}" ] && [ -f 
 fi
 
 OS="$(detect_os "$(uname -s)")"
-say "Warden installer"
+[ -n "$GOLD" ] && printf '\n  %s\033[1mWarden installer%s\n' "$GOLD" "$RESET" || say "Warden installer"
 if [ "$(id -u 2>/dev/null || true)" = 0 ]; then
   root_warning 0
 fi
@@ -338,10 +366,8 @@ NODE_FORMULA=""
 FOUND="$(find_node)"
 FOUND_VERSION=""
 [ -n "$FOUND" ] && FOUND_VERSION="$(version_of "$FOUND")"
-MACHINE="this computer"
 case "$OS" in
   macos)
-    MACHINE="this Mac"
     CHOICE="$(resolve_node_choice "$NODE_CHOICE" "$FOUND_VERSION")" || exit 1
     if [ "$CHOICE" = current ]; then
       NODE_BIN="$(dirname "$FOUND")"
@@ -397,63 +423,45 @@ AGENT_ID="${AGENT_ARG:-claude-code}"
 AGENT_NAME="agent \"$AGENT_ID\""
 [ "$AGENT_ID" = claude-code ] && AGENT_NAME="Claude Code"
 
-# --- the overview and the one question ---
-
-[ "$OS" = linux ] && say "Note: $LINUX_NOTE" && say ""
+# Show what setup will change before the first command runs.
+[ "$OS" = linux ] && say "${DIM}$LINUX_NOTE$RESET"
 if [ "$RUN_SETUP" = 1 ]; then
-  say "This installs Warden and sets it up on $MACHINE:"
-else
-  say "This installs Warden on $MACHINE:"
-fi
-WHAT="Warden"
-[ -n "$CHECKOUT" ] && WHAT="Warden, built from the checkout in $(tilde "$CHECKOUT")"
-case "$NODE_PLAN" in
-  keep) say "  - $WHAT, with the Node.js $(version_of "$NODE_BIN/node") that you already have" ;;
-  brew) say "  - Node.js from Homebrew (\"brew install $NODE_FORMULA\", asks first), then $WHAT" ;;
-  pacman) say "  - Node.js 24 or later, from pacman (asks before it uses sudo), then $WHAT" ;;
-esac
-if [ "$RUN_SETUP" = 1 ]; then
-  say "  - Your data in $(tilde "$DATA_DIR") (private to your user)"
+  say "  Install Warden on this computer and start setup."
+  say "  ${DIM}Data folder          $(tilde "$DATA_DIR")$RESET"
   if [ "$SKIP_SERVICES" = 0 ]; then
-    SERVICE_LINE="  - A background service"
-    [ "$OS" = linux ] && SERVICE_LINE="$SERVICE_LINE (systemd user service)"
-    SERVICE_LINE="$SERVICE_LINE that keeps Warden running"
-    # a new config runs the dashboard as a service. An existing config keeps its own setting.
-    [ "$NO_DASHBOARD" = 0 ] && [ ! -e "$DATA_DIR/config.yaml" ] && SERVICE_LINE="$SERVICE_LINE, and the dashboard"
-    say "$SERVICE_LINE"
+    SERVICES="Warden server"
+    [ "$NO_DASHBOARD" = 0 ] && [ ! -e "$DATA_DIR/config.yaml" ] && SERVICES="$SERVICES and dashboard"
+    say "  ${DIM}Background services  $SERVICES$RESET"
   fi
-  say "  - An access token for $AGENT_NAME"
+  say "  ${DIM}Agent token          $AGENT_NAME$RESET"
+else
+  say "  Install Warden on this computer."
 fi
 say ""
-say "Press Enter to accept the answer in [brackets]. Press Ctrl-C to stop at any time."
-[ "$RUN_SETUP" = 1 ] && say "You can run \"warden setup\" again later. It keeps your data."
-say ""
-
-# --- [1/5] Node.js ---
 
 case "$NODE_PLAN" in
   keep)
-    say "[1/5] Checking Node.js... found $(version_of "$NODE_BIN/node")"
+    done_step "Node.js $(version_of "$NODE_BIN/node")"
     ;;
   brew)
-    say "[1/5] Checking Node.js... not found"
+    step "Install Node.js"
     if confirm "      Warden needs Node.js $MIN_NODE or later. Install it with Homebrew (\"brew install $NODE_FORMULA\")?" y; then
-      run "$BREW" install "$NODE_FORMULA"
-      [ "$DRY_RUN" = 1 ] || node_suitable "$(version_of "$NODE_BIN/node")" || die "Node is still missing after brew. Check the brew output."
-      [ "$DRY_RUN" = 1 ] || say "      found $(version_of "$NODE_BIN/node")"
+      run_step "brew install $NODE_FORMULA" "$BREW" install "$NODE_FORMULA"
+      [ "$DRY_RUN" = 1 ] || node_suitable "$(version_of "$NODE_BIN/node")" || die "Node is still missing after brew. Run brew doctor."
+      [ "$DRY_RUN" = 1 ] || done_step "Node.js $(version_of "$NODE_BIN/node")"
     else
       die "Warden needs Node $MIN_NODE or later. Install it, then run the installer again."
     fi
     ;;
   pacman)
-    say "[1/5] Checking Node.js... not found"
+    step "Install Node.js"
     say "      Warden needs Node.js $MIN_NODE or later. Install it with pacman?"
     if confirm "      This runs \"sudo pacman -S --needed --noconfirm nodejs npm\" and asks for your password." y; then
-      pacman_node || die "pacman could not install Node.js. See the pacman output above."
+      run_step "pacman install" sudo pacman -S --needed --noconfirm --noprogressbar nodejs npm
       FOUND="$(find_node)"
-      [ -n "$FOUND" ] || [ "$DRY_RUN" = 1 ] || die "Node is still missing after pacman. Check the pacman output."
+      [ -n "$FOUND" ] || [ "$DRY_RUN" = 1 ] || die "Node is still missing after pacman. Check your PATH."
       NODE_BIN="$(dirname "${FOUND:-/usr/bin/node}")"
-      [ "$DRY_RUN" = 1 ] || say "      found $(version_of "$FOUND")"
+      [ "$DRY_RUN" = 1 ] || done_step "Node.js $(version_of "$FOUND")"
     else
       die "Install Node $MIN_NODE or later (sudo pacman -S nodejs npm), then run the installer again."
     fi
@@ -470,16 +478,12 @@ fi
 ORIGINAL_PATH="$PATH"
 export PATH="$NODE_BIN:$PATH"
 
-# --- [2/5] the package ---
+# --- the package ---
 
 # A global prefix that this user cannot write (for example /usr) would need sudo. Offer ~/.local instead.
-STEP2="[2/5] Installing Warden..."
-STEP2_OPEN=0
 if [ -z "$PREFIX" ] && [ -x "$NPM" ]; then
   GLOBAL="$("$NPM" prefix -g 2>/dev/null || true)"
   if [ -n "$GLOBAL" ] && [ ! -w "$GLOBAL/lib" ] && [ ! -w "$GLOBAL" ]; then
-    say "$STEP2"
-    STEP2_OPEN=1
     say "      npm cannot write to $GLOBAL without sudo. Warden goes in ~/.local instead (no sudo)."
     say "      To use another folder, run the installer with --prefix DIR."
     PREFIX="$HOME/.local"
@@ -488,44 +492,28 @@ fi
 
 INSTALL=("$NPM" install -g --no-fund --no-audit)
 [ -n "$PREFIX" ] && INSTALL+=(--prefix "$PREFIX")
-if [ "$STEP2_OPEN" = 0 ]; then
-  if [ -n "$CHECKOUT" ]; then say "$STEP2"; STEP2_OPEN=1; else printf '%s ' "$STEP2"; fi
-fi
-if [ "$DRY_RUN" = 1 ]; then
-  [ "$STEP2_OPEN" = 1 ] || say ""
-  if [ -n "$CHECKOUT" ]; then
+if [ -n "$CHECKOUT" ]; then
+  step "Build Warden from $(tilde "$CHECKOUT")"
+  if [ "$DRY_RUN" = 1 ]; then
     say "      [dry-run] cd $CHECKOUT && $NPM ci && $NPM pack --pack-destination TEMP"
-    INSTALL+=("TEMP/salvorhq-warden-VERSION.tgz")
+    WARDEN_PACKAGE="TEMP/salvorhq-warden-VERSION.tgz"
   else
-    INSTALL+=("$WARDEN_PACKAGE")
-  fi
-  say "      [dry-run] ${INSTALL[*]}"
-else
-  # npm notices and progress go to a log. The log path shows only when npm fails.
-  LOG="$(mktemp "${TMPDIR:-/tmp}/warden-install-XXXXXX")"
-  step_failed() {
-    if [ "$STEP2_OPEN" = 1 ]; then say "      failed"; else say "failed"; fi
-    die "$1 The npm output is in $LOG"
-  }
-  if [ -n "$CHECKOUT" ]; then
-    # npm pack runs "prepack", which compiles dist/. The tarball holds what npm publish would ship.
-    say "      Building a package from $(tilde "$CHECKOUT"). This takes a minute or two."
+    # npm pack runs prepack, which builds dist/.
     PACK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/warden-pack-XXXXXX")"
-    (cd "$CHECKOUT" && npm_config_update_notifier=false "$NPM" ci --no-fund --no-audit &&
-      npm_config_update_notifier=false "$NPM" pack --pack-destination "$PACK_DIR") >"$LOG" 2>&1 ||
-      step_failed "npm could not build Warden from $CHECKOUT."
+    ORIGINAL_DIR="$PWD"
+    cd "$CHECKOUT"
+    npm_config_update_notifier=false run_step "npm ci" "$NPM" ci --no-fund --no-audit
+    npm_config_update_notifier=false run_step "npm pack (build Warden)" "$NPM" pack --pack-destination "$PACK_DIR"
+    cd "$ORIGINAL_DIR"
     WARDEN_PACKAGE="$(find "$PACK_DIR" -maxdepth 1 -name 'salvorhq-warden-*.tgz' | head -n 1)"
-    [ -n "$WARDEN_PACKAGE" ] || step_failed "npm pack made no package in $PACK_DIR."
-  fi
-  INSTALL+=("$WARDEN_PACKAGE")
-  if npm_config_update_notifier=false "${INSTALL[@]}" >>"$LOG" 2>&1; then
-    rm -f "$LOG"
-    [ -n "$CHECKOUT" ] && rm -rf "$PACK_DIR"
-    if [ "$STEP2_OPEN" = 1 ]; then say "      done"; else say "done"; fi
-  else
-    step_failed "npm could not install $WARDEN_PACKAGE."
+    [ -n "$WARDEN_PACKAGE" ] || die "npm pack made no package. Run the installer again with --verbose."
   fi
 fi
+step "Install Warden"
+npm_config_update_notifier=false run_step "npm install -g" "${INSTALL[@]}" "$WARDEN_PACKAGE"
+# exec replaces the shell without an EXIT trap.
+cleanup
+trap - EXIT
 
 if [ -n "$PREFIX" ]; then
   BIN_DIR="$PREFIX/bin"
@@ -571,7 +559,7 @@ SETUP=("$NODE" "$WARDEN" setup --interactive --after-install)
 
 if [ "$RUN_SETUP" = 0 ]; then
   say ""
-  say "Warden is installed. Run \"warden setup\" to set it up."
+  [ "$DRY_RUN" = 1 ] || done_step 'Warden is installed. Run "warden setup" to set it up.'
   print_profile
   exit 0
 fi
@@ -580,6 +568,13 @@ if [ "$DRY_RUN" = 1 ]; then
   exit 0
 fi
 export WARDEN_INSTALL_PROFILE="$PROFILE"
+# Keep setup plain too when CI supplies a terminal.
+[ -n "$GOLD" ] || export FORCE_COLOR=0
+if [ "$HAVE_TTY" != 0 ] || [ "$ASSUME_YES" = 1 ]; then
+  done_step "Warden is installed."
+  say ""
+  say "  ${DIM}Next  ${GOLD}warden setup${RESET}"
+fi
 # --yes needs no answers, so setup runs also without a terminal. It reads nothing.
 if [ "$HAVE_TTY" = 0 ] && [ "$ASSUME_YES" = 1 ]; then
   exec "${SETUP[@]}" </dev/null

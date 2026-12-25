@@ -1,4 +1,5 @@
 /** warden trust show, log, set and revoke: how each upstream handles a changed tool. */
+import { renderTrust } from "./list-views.js";
 import { loadConfig, type Config } from "../config.js";
 import { localPorts } from "../ports/local.js";
 import { isToolChangeMode, isToolChangeTarget, recentAutoAccepts, toolChangePatch, TRUST_KEYS, TRUSTED_UPSTREAMS, trustOf, type TrustedUpstream } from "../upstream/trust.js";
@@ -26,6 +27,10 @@ export const trust: Command = async (sub, rest, { io, openManaged }) => {
   if (sub === "show") {
     if (rest.length) return UNKNOWN;
     const config = loadConfig();
+    if (io.ui?.rich) {
+      for (const line of renderTrust(io.ui, trustOf(config))) io.out(line);
+      return 0;
+    }
     for (const line of trustLines(config)) io.out(line);
     io.out("Tool changes are strict by default: a changed tool blocks until check --accept. Use warden trust set <granola|notion|google|all> <auto|strict|default>, the Connections page of the web app, or tool_changes.auto_accept and <connector>.trusted in config.yaml. Strict works at once. Auto-accept works after warden service restart.");
     return 0;

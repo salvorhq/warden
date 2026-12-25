@@ -1,4 +1,5 @@
 /** warden approval: the requests that wait for the owner. */
+import { renderApprovals } from "./list-views.js";
 import { parseArgs } from "node:util";
 import { CALENDAR_REQUEST_ITEM } from "../messages/types.js";
 import { UNKNOWN, type Command } from "./shared.js";
@@ -8,6 +9,10 @@ export const approval: Command = async (sub, rest, { io, openManaged }) => {
   const { app } = openManaged();
   if (sub === "list" && !rest.length) {
     const requests = app.owner.list();
+    if (io.ui?.rich) {
+      for (const line of renderApprovals(io.ui, requests)) io.out(line);
+      return 0;
+    }
     for (const request of requests) io.out(JSON.stringify(request));
     if (!requests.length) io.out("No request awaits owner approval.");
     return 0;

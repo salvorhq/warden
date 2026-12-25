@@ -3,7 +3,7 @@
 //
 //   npm run build
 //   FORCE_COLOR=1 COLORTERM=truecolor node scripts/preview-cli.mjs setup --columns 80
-//   node scripts/preview-cli.mjs <setup|doctor|help|all> [--columns 80] [--linux] [--rerun] [--plain]
+//   node scripts/preview-cli.mjs <setup|doctor|help|lists|status|all> [--columns 80] [--linux] [--rerun] [--plain]
 //
 // The setup screen is the real wizard: this script plays the terminal and the owner, in a temporary home folder. The services, the
 // sign-ins and the health checks are fakes. It never reads the real home, never calls launchctl or systemctl and opens no browser.
@@ -18,8 +18,8 @@ const { values, positionals } = parseArgs({ allowPositionals: true, options: {
 } });
 const scene = positionals[0] ?? "all";
 const columns = Number(values.columns);
-if (!["setup", "doctor", "help", "all"].includes(scene) || !Number.isInteger(columns) || columns < 40) {
-  console.error("Usage: node scripts/preview-cli.mjs <setup|doctor|help|all> [--columns 80] [--linux] [--rerun] [--plain]");
+if (!["setup", "doctor", "help", "lists", "status", "all"].includes(scene) || !Number.isInteger(columns) || columns < 40) {
+  console.error("Usage: node scripts/preview-cli.mjs <setup|doctor|help|lists|status|all> [--columns 80] [--linux] [--rerun] [--plain]");
   process.exit(1);
 }
 
@@ -33,6 +33,7 @@ mkdirSync(process.env.HOME, { recursive: true });
 
 const { createUi } = await import("../dist/cli/ui.js");
 const { renderHealth } = await import("../dist/cli/health-view.js");
+const { renderAgents, renderGoogle, renderApprovals, renderRules, renderTrust, renderServices } = await import("../dist/cli/list-views.js");
 const { usageText } = await import("../dist/cli/help.js");
 const { WARDEN_VERSION } = await import("../dist/version.js");
 
@@ -155,4 +156,34 @@ async function previewSetup() {
 
 if (scene === "help" || scene === "all") print(usageText(ui) + "\n");
 if (scene === "doctor" || scene === "all") print(renderHealth(ui, DOCTOR, { version: WARDEN_VERSION }).join("\n") + "\n");
+const show = lines => print(lines.join("\n") + "\n");
+if (scene === "lists" || scene === "all") {
+  show(renderAgents(ui, [
+    { id: "claude-code", approval_mode: "client", chat_approval: true, prompt_wait_s: null, created_at: "2026-03-04T10:00:00Z" },
+    { id: "codex", approval_mode: "owner", chat_approval: false, prompt_wait_s: 150, created_at: "2026-03-08T11:00:00Z" },
+  ]));
+  show(renderGoogle(ui, [
+    { id: "work", address: "alex@example.com", path: "api", status: "ok", checked_at: "2026-03-12T10:30:00Z", calendar: "on", drive: "read" },
+    { id: "home", address: "alex.home@example.com", path: "mcp", status: "needs_reconnect", checked_at: null, calendar: "off", drive: "off" },
+  ]));
+  show(renderApprovals(ui, [
+    { agent: "codex", id: "req_7B4Lr9fXbZq2", question: "What is Alex's office address?", purpose: "Prepare the courier label." },
+    { agent: "claude-code", id: "req_a3WT69mgVtZ1", question: "When is the next project review?", purpose: "Plan the release." },
+  ]));
+  show(renderRules(ui, [
+    { id: 12, source: "owner", agent: "codex", operation: "read", decision: "ask", resource: "vault://work/address" },
+    { id: 18, source: "grant", agent: "claude-code", operation: "search", decision: "allow", resource: "email://work", created_by_request: "req_hD2Z7gX6Knq4" },
+  ]));
+  show(renderTrust(ui, { granola: false, notion: true, gmail: false }));
+  show(renderApprovals(ui, []));
+}
+if (scene === "status" || scene === "all") {
+  const running = [
+    { source: "Server", status: "ok", detail: "running (pid 4242)" },
+    { source: "Dashboard", status: "ok", detail: "running (pid 4243)" },
+    ...(values.linux ? [] : [{ source: "WhatsApp reader", status: "ok", detail: "running (pid 4251)" }]),
+  ];
+  show(renderServices(ui, running));
+  show(renderServices(ui, [{ source: "Server", status: "warn", detail: "stopped", fix: "warden service start" }, ...running.slice(1)]));
+}
 if (scene === "setup" || scene === "all") await previewSetup();

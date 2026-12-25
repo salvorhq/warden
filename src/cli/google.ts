@@ -32,7 +32,10 @@ async function googleSignIn(io: IO, config: Config, accounts: App["emailAccounts
   const state = newState();
   accounts.createSession({ state, account_id: o.accountId, address: o.address.toLowerCase(), path: o.path, redirect_uri: redirectUri, code_verifier: verifier });
   io.out(`Open this link and sign in as ${o.address}:`);
-  io.out(authorizationUrl(client, { redirectUri, state, challenge, loginHint: o.address, reconsent: o.reconsent }));
+  const link = authorizationUrl(client, { redirectUri, state, challenge, loginHint: o.address, reconsent: o.reconsent });
+  io.out(link);
+  // The setup wizard opens the page. The command alone only prints it.
+  if (!o.paste) await io.openUrl?.(link);
   let code: string | null = null;
   if (!tailnet) {
     const pasted = await loopbackCallback(io, config.email.paste_port, state, o.paste);
@@ -94,7 +97,7 @@ async function loopbackCallback(io: IO, port: number, state: string, pasteOnly: 
   const stop = new AbortController();
   const timer = setTimeout(() => stop.abort(), SESSION_MS);
   try {
-    io.out("Signing in on this Mac? The browser comes back to Warden by itself.");
+    io.out("Signing in on this computer? The browser comes back to Warden by itself.");
     io.out("Signing in on another computer? The browser shows an error page. Copy its full address and paste it here.");
     const listener = listenLoopback(port, state, stop.signal).catch((error: Error) => {
       if (!stop.signal.aborted) io.err(`The loopback listener could not start on port ${port} (${error.message}). Paste the address instead.`);

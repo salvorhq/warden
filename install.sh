@@ -43,8 +43,8 @@ usage() {
   cat <<'EOF'
 Usage: install.sh [options]
 
-The installer shows what it will do, then starts. Press Ctrl-C to stop. It asks only before
-it installs Node.js, and for the OpenRouter API key (hidden, press Enter to add it later).
+The installer shows what it will do, then starts. Press Ctrl-C to stop. It asks before it
+installs Node.js. Then "warden setup" asks for your settings, sources and agents.
 Each default below can be changed with a flag.
 
 Run from a git checkout, it builds and installs that checkout.
@@ -67,7 +67,7 @@ Setup (passed to "warden setup"):
   --use-shell-key           Save OPENROUTER_API_KEY from the shell without the question.
   --agent ID                First agent (default: claude-code).
   --connect LIST            Connect sources at the end: google, granola, notion, whatsapp (macOS).
-                            Separate them with commas. Default: connect none.
+                            Separate them with commas. Without it, setup asks.
   --google-address ADDRESS  The Google address for --connect google.
   --linger, --no-linger     Linux: keep Warden running after you log out, or not (default: on).
                             Linger tries loginctl, then sudo. sudo may ask for your password.

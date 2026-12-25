@@ -40,7 +40,7 @@ The SQLite library (better-sqlite3) ships prebuilt binaries for macOS and Linux 
 
 The installer first shows what it will do. Then it starts at once. Press Ctrl-C to stop it.
 
-It asks only these questions:
+It asks these questions:
 
 | Question | When | Default | Flag |
 | --- | --- | --- | --- |
@@ -48,13 +48,18 @@ It asks only these questions:
 | `This runs "sudo pacman -S --needed --noconfirm nodejs npm" and asks for your password. [Y/n]` | Arch based Linux, no Node 24 or later | yes | `--yes` |
 | `OpenRouter API key (hidden, press Enter to add it later):` | no key saved yet | add it later | `--api-key-file FILE` |
 | `Use the key from your shell? [Y/n]` | `OPENROUTER_API_KEY` is set in your shell | yes | `--use-shell-key` |
+| `Use these settings?` | a terminal | yes. Select `Change something` to change the data folder, the owner name or the background services | `--defaults` |
+| `Which sources do you want to connect?` | a terminal | none | `--connect LIST`, or `--skip connect` |
+| `Which agents do you use?` | a terminal | Claude Code on the first run | `--agent ID`, or `--skip agent` |
 | `Use this folder anyway? [y/N]` | the data folder holds other files and no Warden config | no | `--home DIR` |
 
 The API key input is hidden. Setup never prints the key. When your shell has a key, setup shows only its last 4 characters, such as `****abcd`, and saves it only after a yes.
 
-So on a new Mac with Node 24, you answer one question: the API key. Press Enter to add it later.
+Without a terminal, or with `--defaults`, setup asks nothing about the settings, sources and agents. It connects no source, creates the token for `claude-code`, and prints plain lines without colors. `NO_COLOR` turns colors off on a terminal too. Setup then takes numbers in place of the arrow keys.
 
-Setup does not ask these. It uses the default and prints the result:
+For each source that you select, setup runs the sign-in, checks the result and goes on when one fails. Google needs your own OAuth client, and setup shows the steps and asks for the client ID and secret. It uses the Gmail API path. For each agent, setup shows the config to copy. It changes no config file of an agent.
+
+These have a default:
 
 | Item | Default | Flag |
 | --- | --- | --- |
@@ -63,7 +68,7 @@ Setup does not ask these. It uses the default and prints the result:
 | Install folder | the npm global folder. When npm cannot write it without sudo (for example `/usr` on Linux), `~/.local`. | `--prefix DIR` |
 | PATH | when the `warden` folder is not on your PATH, setup adds one line to your shell profile and tells you | `--no-path-edit` |
 | Linux: keep running after you log out | on (linger) | `--no-linger` |
-| Connect sources (Google, Granola, Notion, WhatsApp) | none. The summary shows the command for later. | `--connect LIST` |
+| Connect sources (Google, Granola, Notion, WhatsApp) | none | `--connect LIST` |
 | First agent | `claude-code` | `--agent ID` |
 | Dashboard service | on for a new config | `--no-dashboard` |
 | Background services | installed | `--skip services` |
@@ -121,7 +126,9 @@ The npm output goes to a log file. The script shows the log path only when npm f
 
 ## What setup does
 
-Setup shows five numbered steps. Steps 1 and 2 come from `install.sh`:
+In a terminal, setup guides you through the settings, the data folder, the background service, your sources and your agents. A card at the end shows the dashboard address and the health of each part.
+
+Without a terminal, setup shows five numbered steps. Steps 1 and 2 come from `install.sh`:
 
 1. `[1/5] Checking Node.js`
 2. `[2/5] Installing Warden`
@@ -257,7 +264,7 @@ Give each client its own agent and token. The audit log then shows which client 
 
 ## Connect sources
 
-Setup does not connect sources unless you give `--connect`. Connect them when you want:
+In a terminal, `warden setup` asks which sources to connect. Run it again to add one. You can also name them:
 
 ```sh
 warden setup --connect google --google-address you@example.com

@@ -1,0 +1,84 @@
+import { describe, expect, it } from "vitest";
+import { stripVTControlCharacters } from "node:util";
+import { card, cells, clean, clip, colorLevel, createUi, rail, spinner, wrap, type Ui } from "../src/cli/ui.js";
+
+const make = (env: Record<string, string>, o: { isTTY?: boolean; columns?: number } = {}): { ui: Ui; text: () => string } => {
+  let text = "";
+  return { ui: createUi({ stream: { write: (s) => { text += s; }, isTTY: o.isTTY ?? false }, env, columns: o.columns }), text: () => text };
+};
+
+describe("color level", () => {
+  it.each([
+    ["a pipe", {}, false, 0],
+    ["a pipe with COLORTERM", { COLORTERM: "truecolor" }, false, 0],
+    ["truecolor", { COLORTERM: "truecolor", TERM: "xterm-256color" }, true, 3],
+    ["24bit", { COLORTERM: "24bit" }, true, 3],
+    ["256 colors", { TERM: "xterm-256color" }, true, 2],
+    ["16 colors", { TERM: "xterm" }, true, 1],
+    ["a dumb terminal", { TERM: "dumb", COLORTERM: "truecolor" }, true, 0],
+    ["NO_COLOR", { NO_COLOR: "1", COLORTERM: "truecolor" }, true, 0],
+    ["NO_COLOR over FORCE_COLOR", { NO_COLOR: "1", FORCE_COLOR: "3" }, true, 0],
+    ["an empty NO_COLOR", { NO_COLOR: "", TERM: "xterm-256color" }, true, 2],
+    ["FORCE_COLOR on a pipe", { FORCE_COLOR: "1" }, false, 1],
+    ["FORCE_COLOR with COLORTERM", { FORCE_COLOR: "1", COLORTERM: "truecolor" }, false, 3],
+    ["FORCE_COLOR=2", { FORCE_COLOR: "2", COLORTERM: "truecolor" }, false, 2],
+    ["FORCE_COLOR=0", { FORCE_COLOR: "0", COLORTERM: "truecolor" }, true, 0],
+  ] as const)("%s", (_name, env, isTTY, level) => expect(colorLevel(env, isTTY)).toBe(level));
+
+  it("writes the Salvor gold in each depth", () => {
+    expect(make({ FORCE_COLOR: "3" }).ui.tone("gold", "x")).toBe("\x1b[38;2;212;162;89mx\x1b[39m");
+    expect(make({ FORCE_COLOR: "2" }).ui.tone("gold", "x")).toBe("\x1b[38;5;179mx\x1b[39m");
+    expect(make({ FORCE_COLOR: "1" }).ui.tone("gold", "x")).toBe("\x1b[33mx\x1b[39m");
+    expect(make({}).ui.tone("gold", "x")).toBe("x");
+  });
+
+  it("moves no cursor when colors are off, and uses ASCII on a dumb terminal", () => {
+    const { ui, text } = make({ NO_COLOR: "1" }, { isTTY: true });
+    expect(ui).toMatchObject({ rich: true, animate: false });
+    const busy = spinner(ui, "Working");
+    busy.update("Still working");
+    busy.stop();
+    expect(text()).toBe("");
+    expect(make({ TERM: "dumb" }, { isTTY: true }).ui.glyphs.rail).toBe("|");
+  });
+});
+
+describe("word wrap", () => {
+  it("never breaks a word or a URL", () => {
+    const url = "https://github.com/salvorhq/warden/issues";
+    const text = `Building a package. This takes a minute or two. Please report problems at ${url}.`;
+    for (let width = 5; width < 100; width++) expect(wrap(text, width).join(" ")).toBe(text);
+    expect(wrap(`See ${url} now`, 12)).toEqual(["See", url, "now"]);
+  });
+  it("counts wide characters and skips escape codes", () => {
+    expect(cells("\x1b[31m山田\x1b[39m é")).toBe(6);
+    expect(clip("abcdef", 4)).toBe("abc…");
+  });
+  it("caps the width at 96 and takes 80 without a terminal", () => {
+    expect(make({}, { columns: 200 }).ui.width).toBe(96);
+    expect(make({}).ui.width).toBe(80);
+  });
+  it("removes escape codes and control characters from foreign text", () => {
+    expect(clean("bad\x1b]0;title\x07\x1b[2Jname\r\nnext")).not.toMatch(/[\x00-\x09\x0b-\x1f]/);
+  });
+});
+
+describe("cards and rail", () => {
+  it.each([60, 80, 100])("keeps the borders aligned at %i columns", (columns) => {
+    for (const env of [{}, { FORCE_COLOR: "3" }] as Record<string, string>[]) {
+      const lines = card(make(env, { columns }).ui, "Setup complete", [{ label: "Dashboard", value: "http://127.0.0.1:7420/" }, null,
+        { label: "Sources", value: "Google, Granola, Notion and a long list of words that has to wrap inside the card at every width" }]);
+      const widths = new Set(lines.map(cells));
+      expect(widths.size).toBe(1);
+      expect([...widths][0]).toBeLessThanOrEqual(Math.min(columns, 96));
+    }
+  });
+  it("keeps a long URL whole in a card", () => {
+    const url = `https://example.com/${"x".repeat(120)}`;
+    expect(card(make({}).ui, "Link", [{ label: "Open", value: url }]).some((l) => l.includes(url))).toBe(true);
+  });
+  it("prints the same text with and without colors", () => {
+    const steps = (ui: Ui) => { const r = rail(ui); return [...r.intro("warden setup", "v1"), ...r.step("done", "Data folder", "~/x"), ...r.text("a note"), r.section("Google"), ...r.outro("Ready.")].join("\n"); };
+    expect(stripVTControlCharacters(steps(make({ FORCE_COLOR: "3" }).ui))).toBe(steps(make({}).ui));
+  });
+});

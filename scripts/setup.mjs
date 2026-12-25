@@ -17,12 +17,14 @@ const { values } = parseArgs({ options: {
   "no-prompt": { type: "boolean" }, "replace-command": { type: "boolean" },
   "owner-approval": { type: "boolean" },
   "bin-dir": { type: "string" }, "client-rules": { type: "boolean" }, port: { type: "string" },
-  interactive: { type: "boolean" }, "no-interactive": { type: "boolean" }, skip: { type: "string", multiple: true },
+  interactive: { type: "boolean" }, "no-interactive": { type: "boolean" }, "non-interactive": { type: "boolean" }, verbose: { type: "boolean" }, skip: { type: "string", multiple: true },
   defaults: { type: "boolean" },
   "use-shell-key": { type: "boolean" }, "api-key-from-env": { type: "boolean" }, connect: { type: "string", multiple: true }, "google-address": { type: "string" },
   linger: { type: "boolean" }, "no-linger": { type: "boolean" }, dashboard: { type: "boolean" }, "no-dashboard": { type: "boolean" },
   "after-install": { type: "boolean" }, "no-path-edit": { type: "boolean" },
 } });
+// --non-interactive is another spelling of --no-interactive.
+if (values["non-interactive"]) values["no-interactive"] = true;
 // an npm install ships dist/ and no src/. It needs no npm ci and no build. (Bootstrap: this runs before dist/ exists.)
 const packaged = existsSync(join(repo, "dist", "cli.js")) && !existsSync(join(repo, "src"));
 /** Set in main() from dist/setup/paths.js: the data folder (--home, WARDEN_HOME or the default) and the path module. */
@@ -32,9 +34,13 @@ const prefix = process.env.WARDEN_SERVICE_PREFIX?.trim() || "";
 let node = process.execPath;
 const quote = s => "'" + s.replaceAll("'", "'\\''") + "'";
 const privateWrite = (path, content) => { writeFileSync(path, content, { mode: 0o600 }); chmodSync(path, 0o600); };
+/** Run a build command. Its output shows only with --verbose, or when it fails. */
 const run = (command, args) => {
-  const result = spawnSync(command, args, { cwd: repo, env: process.env, stdio: "inherit" });
-  if (result.status !== 0) throw new Error(`${command} failed.`);
+  const result = spawnSync(command, args, { cwd: repo, env: process.env, encoding: "utf8", maxBuffer: 256 * 1024 * 1024,
+    stdio: values.verbose ? "inherit" : ["ignore", "pipe", "pipe"] });
+  if (result.status === 0) return;
+  if (!values.verbose) process.stderr.write(`${result.stdout ?? ""}${result.stderr ?? ""}`);
+  throw new Error(`${command} ${args.join(" ")} failed.${result.error ? ` ${result.error.message}` : ""}`);
 };
 
 async function prompt(question, secret = false) {
@@ -47,7 +53,7 @@ async function prompt(question, secret = false) {
 }
 
 /** Write the warden command file. It pins a data folder that is not the default, so the command finds this install. */
-function installCommand(dataHome = home) {
+function installCommand(dataHome = home, say = console.log) {
   const bin = paths.commandFile(values["bin-dir"]);
   const cli = paths.cli();
   mkdirSync(dirname(bin), { recursive: true });
@@ -62,15 +68,15 @@ function installCommand(dataHome = home) {
       if (!values["replace-command"]) throw new Error("Another command owns ~/.local/bin/warden. Use --replace-command to preserve it as warden-map.");
       if (existsSync(bin + "-map")) throw new Error("warden-map already exists. Resolve the command conflict first.");
       renameSync(bin, bin + "-map");
-      console.log("Preserved the previous command as warden-map.");
+      say("Preserved the previous command as warden-map.");
     } else if (linked) renameSync(bin, bin + ".previous-link");
   }
   // pin a custom WARDEN_HOME and service prefix, so the command never falls back to the default install.
   const pins = [dataHome !== paths.defaultHome() ? `export WARDEN_HOME=${quote(dataHome)}\n` : "", prefix ? `export WARDEN_SERVICE_PREFIX=${quote(prefix)}\n` : ""].join("");
   writeFileSync(bin, `#!/bin/sh\n# Warden MCP command\n${pins}exec ${quote(node)} ${quote(cli)} "$@"\n`, { mode: 0o755 });
   chmodSync(bin, 0o755);
-  console.log(`Installed ${bin}`);
-  if (!(process.env.PATH ?? "").split(":").includes(dirname(bin))) console.log(`Add ${dirname(bin)} to PATH: export PATH=${quote(dirname(bin))}:"$PATH"`);
+  say(`Installed ${bin}`);
+  if (!(process.env.PATH ?? "").split(":").includes(dirname(bin))) say(`Add ${dirname(bin)} to PATH: export PATH=${quote(dirname(bin))}:"$PATH"`);
 }
 
 function installClientRules() {
@@ -95,6 +101,7 @@ async function installService(label, args, keepAlive, interval) {
 /** A checkout builds dist/ once, before setup reads any compiled module. A package install ships dist/ and skips this. */
 function build() {
   if (packaged) return;
+  console.log("Building Warden from this checkout. The first time takes a minute or two.");
   if (!values["no-install"]) run("npm", ["ci"]);
   run("npm", ["run", "build"]);
 }
@@ -103,11 +110,12 @@ async function main() {
   if (values.help) {
     console.log(`Usage: warden setup [flags] (in a checkout: npm run setup -- [flags])
 
-In a terminal, setup shows what it will do and starts. It asks one question: the OpenRouter API key
-(hidden, press Enter to add it later). Everything else has a default and a flag. Press Ctrl-C to stop.
-Run it again at any time. Existing config, tokens and data stay as they are.
+In a terminal, setup shows its defaults and asks you to confirm them. Then it asks for the OpenRouter API
+key (hidden, press Enter to add it later), connects the sources that you pick, and gives each agent that you
+pick a token and its config to copy. Press Ctrl-C to stop. Without a terminal, or with --defaults, it asks
+nothing about sources and agents. Run it again at any time. Existing config, tokens and data stay as they are.
 
-Flags for the questions that setup does not ask:
+Flags that answer the questions, or change a default:
   --home DIR           Data folder (default: WARDEN_HOME or ~/.config/warden)
   --name NAME          Owner name (default: the full name of your account, else the user name).
                        With an existing config, --interactive --name NAME changes the name.
@@ -115,8 +123,8 @@ Flags for the questions that setup does not ask:
   --use-shell-key      Save OPENROUTER_API_KEY from the shell without the question
   --api-key-from-env   The same as --use-shell-key
   --agent ID           First agent (default claude-code)
-  --connect LIST       Connect these sources at the end: google, granola, notion, whatsapp (macOS).
-                       Separate them with commas. Repeat for more. Default: connect none.
+  --connect LIST       Connect these sources: google, granola, notion, whatsapp (macOS). Setup then does not
+                       ask which ones. Separate them with commas. Repeat for more.
   --google-address A   The Google address for --connect google
   --linger, --no-linger  Linux: keep Warden running after you log out, or not (default: on). Linger
                        tries loginctl, then sudo. sudo may ask for your password
@@ -126,7 +134,8 @@ Flags for the questions that setup does not ask:
   --skip STEP          Skip a part: home, services, agent, connect, dashboard (repeat, or use commas)
   --defaults           Take the default answer for every question and read nothing
   --interactive        Use the interactive setup, also without a terminal
-  --no-interactive     Use the scripted setup
+  --no-interactive     Use the scripted setup (--non-interactive is the same)
+  --verbose            Show the output of builds and sign-ins. Without it, a build shows output only when it fails
   --after-install      Used by install.sh: skip the overview and steps 1 and 2
   --name, --agent and --api-key-file alone select the scripted setup, as before. Add --interactive to use
   them with the interactive setup. install.sh does this for you.
@@ -164,7 +173,7 @@ The services bind 127.0.0.1, and the Tailscale address when Tailscale runs. Setu
     process.env.WARDEN_HOME = home;
     const { runInteractiveSetup } = await import("../dist/setup/interactive.js");
     node = (await import("../dist/node-path.js")).stableNodePath();
-    process.exitCode = await runInteractiveSetup({ repo, home, homeFromFlag: values.home !== undefined, packaged, skip, defaults: Boolean(values.defaults),
+    process.exitCode = await runInteractiveSetup({ repo, home, homeFromFlag: values.home !== undefined, packaged, skip, defaults: Boolean(values.defaults), verbose: Boolean(values.verbose),
       ...(!packaged || values["bin-dir"] ? { installCommand } : {}),
       name: values.name, aliases: values.alias, noTailscale: values["no-tailscale"], agent: values.agent, apiKeyFile: values["api-key-file"] && resolve(values["api-key-file"]), port: values.port,
       useShellKey: Boolean(values["use-shell-key"] || values["api-key-from-env"]), googleAddress: values["google-address"], afterInstall: Boolean(values["after-install"]), noPathEdit: Boolean(values["no-path-edit"]),

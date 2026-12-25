@@ -120,19 +120,12 @@ describe("a partial delivery (M4)", () => {
 });
 
 describe("the Asked you filter (M5)", () => {
-  it("leaves out a request that had no approval path", async () => {
-    const app = makeApp({ [DOB]: fits });
-    await app.warden.ask(ctx(app, new FakeApprover("none")), { question: "DOB?", purpose: "Tax form" });
-    expect(last(app).entry).toMatchObject({ approval_path: "none", items: [{ decision: "ask", outcome: "no_approval_path" }] });
-    expect(filters(last(app).entry)).toEqual([]);
-  });
-
   it("leaves out a Drive or Calendar call that ended before a request existed", () => {
     expect(filters(entry([{ outcome: "not_returned" }], { tool: "gdrive_read_file", source: "gdrive", status: "not_available", note: "no_approval_path" }))).toEqual([]);
   });
 
   it("keeps each entry of a request that did reach the owner", () => {
-    // A native request and an expiry have the path "none". The request itself proves that Warden asked.
+    // A chat request and an expiry have the path "none". The request itself proves that Warden asked.
     expect(filters(entry([{ outcome: "pending" }], { request_id: "req-1" }))).toContain("ask");
     expect(filters(entry([{ outcome: "expired" }], { tool: "request_expired", request_id: "req-1" }))).toContain("ask");
     expect(filters(entry([{ outcome: "returned" }], { tool: "check_request", request_id: "req-1" }))).toContain("ask");

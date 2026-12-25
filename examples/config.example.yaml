@@ -10,7 +10,8 @@ thresholds:
   purpose_fit_min: 0.7
 defaults: { low: allow, medium: ask, high: ask }
 approval_ttl_hours: 24
-prompt_wait_seconds: 45
+prompt_wait_seconds: 45               # how long a form of the client stays open
+sync_wait_seconds: 120                # how long a call waits for your answer in total. 0: no wait after the form.
 jev:
   model: typesafe/jev-1.13
   base_url: https://openrouter.ai/api/v1

@@ -101,6 +101,8 @@ const GOOGLE_ERRORS = (name: string) => ({
 /** How a world gets its app. The default is a new database in memory. A pair shares one database file. */
 type Make = (options: AppOptions) => TestApp;
 const inMemory: Make = (options) => makeApp({}, () => NOW, options);
+/** The same with more lines in the test config, such as sync_wait_seconds. */
+const withConfig = (config?: string): Make => (options) => makeApp({}, () => NOW, options, config);
 
 const closers: Array<() => Promise<void>> = [];
 afterEach(async () => { for (const close of closers.splice(0)) await close().catch(() => {}); });
@@ -122,9 +124,9 @@ export const NEW_FILE = { name: "Plan", folder: "gdrive:folder:fldFinance", type
 export const NOTION_FETCH: NotionCall = { tool: "notion_fetch", id: ROADMAP };
 export const NOTION_UPDATE: NotionCall = { tool: "notion_update_page", id: ROADMAP, command: "replace_content", properties: null, new_str: "New fictional text.", selection: null };
 
-const BUILDERS: Record<ConnectorId, () => Promise<World>> = {
-  async vault() {
-    const app = makeApp({ [DOB]: FITS, [WINES]: FITS }, () => NOW);
+const BUILDERS: Record<ConnectorId, (config?: string) => Promise<World>> = {
+  async vault(config) {
+    const app = makeApp({ [DOB]: FITS, [WINES]: FITS }, () => NOW, {}, config);
     return {
       id: "vault", app, needsPurpose: true, providerCalls: () => [],
       read: (ctx) => app.warden.requestData(ctx, { resource: DOB, purpose: PURPOSE }) as Promise<never>,
@@ -133,9 +135,9 @@ const BUILDERS: Record<ConnectorId, () => Promise<World>> = {
     };
   },
 
-  async whatsapp() {
+  async whatsapp(config) {
     const reader = await startTestReader(buildWhatsAppFixture({ now: NOW }).path);
-    const app = makeApp({}, () => NOW, { messageSource: reader.source });
+    const app = makeApp({}, () => NOW, { messageSource: reader.source }, config);
     const calls: string[] = [];
     for (const method of ["listChats", "resolveChat", "search", "countMatches", "read", "since"] as const) {
       const real = (app.messageSource[method] as (...args: never[]) => unknown).bind(app.messageSource);
@@ -149,7 +151,7 @@ const BUILDERS: Record<ConnectorId, () => Promise<World>> = {
     };
   },
 
-  async gmail() {
+  async gmail(config) {
     const fake = await startFakeGmail({});
     closers.push(() => fake.close());
     const app: TestApp = makeApp({}, () => NOW, {
@@ -185,13 +187,13 @@ const BUILDERS: Record<ConnectorId, () => Promise<World>> = {
     };
   },
 
-  calendar: () => calendarWorld(),
-  drive: () => driveWorld(),
-  notion: () => notionWorld(),
+  calendar: (config) => calendarWorld(withConfig(config)),
+  drive: (config) => driveWorld(withConfig(config)),
+  notion: (config) => notionWorld(withConfig(config)),
 
-  async granola() {
+  async granola(config) {
     const source = new MemorySource();
-    const app = makeApp({}, () => NOW, { granolaSource: source });
+    const app = makeApp({}, () => NOW, { granolaSource: source }, config);
     return {
       id: "granola", app, needsPurpose: false, providerCalls: () => [...source.calls],
       read: (ctx) => app.granola.getMeeting(ctx, { ids: ["m-team-1"], purpose: PURPOSE }) as Promise<never>,
@@ -299,11 +301,12 @@ export async function openWorldPair(id: typeof WRITE_CONNECTORS[number]): Promis
   return [await notionWorld(make, source), await notionWorld(make, source)];
 }
 
-export function openWorld(id: ConnectorId): Promise<World> {
-  return BUILDERS[id]();
+/** `config` adds lines to the test config, such as sync_wait_seconds. */
+export function openWorld(id: ConnectorId, config?: string): Promise<World> {
+  return BUILDERS[id](config);
 }
 
-export type ApprovalMode = "client" | "owner" | "native";
+export type ApprovalMode = "client" | "owner";
 
 /** Adds the agent on first use. The context checks the token, as the MCP server does. */
 export function contextFor(world: World, approver: Approver = new FakeApprover("elicitation"), mode: ApprovalMode = "client", agentId = AGENT): CallContext {

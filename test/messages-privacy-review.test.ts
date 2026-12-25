@@ -25,8 +25,8 @@ describe("independent privacy boundary review", () => {
       }
       const reader = await startTestReader(fixture.path);
       const app = makeApp({}, () => now, { messageSource: reader.source });
-      const agent = app.agents.add("empty-inventory", { approvalMode: "native" }).agent;
-      const ctx = { agent, approver: new FakeApprover("none") };
+      const agent = app.agents.add("empty-inventory", { chatApproval: true }).agent;
+      const ctx = { agent, approver: new FakeApprover("chat") };
       const check = vi.spyOn(reader.source, "check");
       const count = vi.spyOn(reader.source, "countMatches");
       const search = vi.spyOn(reader.source, "search");
@@ -64,8 +64,8 @@ describe("independent privacy boundary review", () => {
       if (state === "matches") fixture.addMessage({ chat: "family", id: "PRIVATE_MATCH", minutesAgo: 1, text: "A fictional boundary-probe-token." });
       const reader = await startTestReader(fixture.path);
       const app = makeApp({}, () => now, { messageSource: reader.source });
-      const agent = app.agents.add("privacy-review", { approvalMode: "native" }).agent;
-      const ctx = { agent, approver: new FakeApprover("none") };
+      const agent = app.agents.add("privacy-review", { chatApproval: true }).agent;
+      const ctx = { agent, approver: new FakeApprover("chat") };
       app.rules.setOwnerRule(agent.id, "whatsapp:*", "allow", operation);
       app.rules.setOwnerRule(agent.id, "label:restricted", "ask", operation);
       app.labels.add(CHATS.family, "restricted");
@@ -109,12 +109,12 @@ describe("independent privacy boundary review", () => {
     const fixture = buildWhatsAppFixture({ now });
     const reader = await startTestReader(fixture.path);
     const app = makeApp({}, () => now, { messageSource: reader.source });
-    const agent = app.agents.add("partial-grant", { approvalMode: "native" }).agent;
+    const agent = app.agents.add("partial-grant", { chatApproval: true }).agent;
     legacyGrant(app.rules, agent.id, CHATS.family, "fictional-prior-approval", "search");
     const check = vi.spyOn(reader.source, "check");
     const count = vi.spyOn(reader.source, "countMatches");
     const search = vi.spyOn(reader.source, "search");
-    const reply = await app.messages.search({ agent, approver: new FakeApprover("none") }, { query: "house", purpose, limit: 50 });
+    const reply = await app.messages.search({ agent, approver: new FakeApprover("chat") }, { query: "house", purpose, limit: 50 });
     expect(reply.chats.map((chat) => chat.chat)).toEqual([CHATS.family]);
     expect(reply.pending).not.toBeNull();
     expect(search).toHaveBeenCalledTimes(1);
@@ -156,7 +156,7 @@ describe("independent privacy boundary review", () => {
     const reader = await startTestReader(fixture.path);
     const app = makeApp({}, () => now, { messageSource: reader.source });
     const agent = app.agents.add("legacy-review", { chatApproval: true }).agent;
-    const ctx = { agent, approver: new FakeApprover("none") };
+    const ctx = { agent, approver: new FakeApprover("chat") };
     const request = oldShapeRequest(app.db, app.pending, {
       agent: agent.id, approvalMode: agent.approval_mode, question: "A private legacy chat description", purpose, taskId: null,
       operation: { op: "search", query: "house", chat: null, from: null, since: null, until: null, limit: 50 },
@@ -192,8 +192,8 @@ describe("independent privacy boundary review", () => {
     let clock = new Date(now);
     let authorized = true;
     const app = makeApp({}, () => clock, { messageSource: reader.source });
-    const agent = app.agents.add("metadata-race", { approvalMode: "native" }).agent;
-    const ctx = { agent, approver: new FakeApprover("none"), isAuthorized: () => authorized };
+    const agent = app.agents.add("metadata-race", { chatApproval: true }).agent;
+    const ctx = { agent, approver: new FakeApprover("chat"), isAuthorized: () => authorized };
     const first = await app.messages.read(ctx, { chat: CHATS.family, purpose });
     const originalList = reader.source.listChats.bind(reader.source);
     vi.spyOn(reader.source, "listChats").mockImplementationOnce(async (options) => {
@@ -214,8 +214,8 @@ describe("independent privacy boundary review", () => {
       const fixture = buildWhatsAppFixture({ now });
       const reader = await startTestReader(fixture.path);
       const app = makeApp({}, () => now, { messageSource: reader.source });
-      const agent = app.agents.add("name-race", { approvalMode: "native" }).agent;
-      const ctx = { agent, approver: new FakeApprover("none") };
+      const agent = app.agents.add("name-race", { chatApproval: true }).agent;
+      const ctx = { agent, approver: new FakeApprover("chat") };
       app.rules.setOwnerRule(agent.id, "whatsapp:*", "allow", "read");
       for (const uri of [CHATS.family, CHATS.marta, CHATS.martaSilva]) {
         legacyGrant(app.rules, agent.id, uri, "fictional-exact-grant", "read");

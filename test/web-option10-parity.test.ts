@@ -412,7 +412,7 @@ describe("the Agents page", () => {
     expect(rows([row({})], [rule("codex"), rule("codex")])).toContain(">2 rules</a>");
     expect(rows([row({})])).toContain(">0 rules</a>");
     expect(page).not.toMatch(/You answer in this app|Agent tokens page|>Copy<\/button><\/div><\/li>/);
-    expect(page).toContain("Ask me in Warden");
+    expect(page).not.toMatch(/Ask me in Warden|Approval mode|name="mode"/);
   });
 
   it("Add agent opens the dialog on this page, and the answer has the token and the setup on this page", async () => {
@@ -515,7 +515,7 @@ describe("the Settings page", () => {
     expect(page).not.toContain("Notification Preferences");
     const info = between(page, 'id="trust-info" hidden>', "</div>");
     expect(info).toContain("When a trusted service changes");
-    expect(info).toContain("Each agent has its own approval mode");
+    expect(info).not.toContain("approval mode");
     expect(page).toContain("The log has 0 entries.");
     for (const key of ["J", "K", "X", "Enter", "A", "D", "1", "7"]) expect(page).toContain(`<kbd>${key}</kbd>`);
     expect(page).toContain('href="/settings/audit-export?format=csv"');

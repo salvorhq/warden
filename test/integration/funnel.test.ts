@@ -116,7 +116,7 @@ it("preserves separate public identities, approvals, sessions, and audit entries
   app.resolver.table[dob] = { relevance: 0.95, purposeFit: 0.95 };
   const grok = app.agents.add("grok-bot", { approvalMode: "owner" });
   const claude = app.agents.add("claude-code", { approvalMode: "owner" });
-  const one = await connectNative(grok.token, true);
+  const one = await connectNative(grok.token);
   const two = await connectNative(claude.token);
   expect((await one.client.listTools()).tools.map(tool => tool.name)).not.toContain("approve_request");
   const reply = (await one.client.callTool({ name: "ask", arguments: { question: "When was Alex born?", purpose: "Test a fictional tax form" } })).structuredContent as Record<string, unknown>;

@@ -39,7 +39,7 @@ async function exercise() {
 }
 
 describe("absence and metadata privacy", () => {
-  it.each(["form", "chat", "native", "owner"] as const)("keeps all four query replies equal before %s approval", async (mode) => {
+  it.each(["form", "chat", "owner"] as const)("keeps all four query replies equal before %s approval", async (mode) => {
     for (const operation of ["read", "scoped-search", "search", "digest"] as const) {
       const replies: unknown[] = [];
       const forms: unknown[] = [];

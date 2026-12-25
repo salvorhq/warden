@@ -12,12 +12,12 @@ export const agent: Command = async (sub, rest, { io, openManaged }) => {
     const { values, positionals } = parseArgs({
       args: rest,
       allowPositionals: true,
-      options: { "chat-approval": { type: "boolean" }, "owner-approval": { type: "boolean" }, "native-approval": { type: "boolean" }, "save-token": { type: "boolean" }, "prompt-wait": { type: "string" } },
+      options: { "chat-approval": { type: "boolean" }, "owner-approval": { type: "boolean" }, "save-token": { type: "boolean" }, "prompt-wait": { type: "string" } },
     });
     const id = positionals[0];
     if (!id || positionals.length !== 1) throw new Error("agent add needs one <id>");
-    if ([values["owner-approval"], values["native-approval"], values["chat-approval"]].filter(Boolean).length > 1) {
-      throw new Error("Select one approval mode.");
+    if (values["owner-approval"] && values["chat-approval"]) {
+      throw new Error("Use --owner-approval or --chat-approval, not both.");
     }
     const wait = values["prompt-wait"] ? Number(values["prompt-wait"]) : undefined;
     if (wait !== undefined && (!Number.isFinite(wait) || wait <= 0)) throw new Error("--prompt-wait must be a positive number");
@@ -25,7 +25,7 @@ export const agent: Command = async (sub, rest, { io, openManaged }) => {
       if (values["save-token"] && existsSync(paths.agentToken(id))) throw new Error("The saved token file already exists.");
       const created = app.agents.add(id, {
         chatApproval: values["chat-approval"] ?? false, promptWaitS: wait,
-        approvalMode: values["owner-approval"] ? "owner" : values["native-approval"] ? "native" : "client",
+        approvalMode: values["owner-approval"] ? "owner" : "client",
       });
       if (values["save-token"]) privateWrite(paths.agentToken(id), created.token + "\n");
       return created;
@@ -41,7 +41,7 @@ export const agent: Command = async (sub, rest, { io, openManaged }) => {
   }
   if (sub === "approval" && rest.length === 2) {
     const [id, mode] = rest as [string, string];
-    if (mode !== "owner" && mode !== "client" && mode !== "native") throw new Error("Use owner, client, or native for the approval mode.");
+    if (mode !== "owner" && mode !== "client") throw new Error("Use owner or client for the approval mode.");
     app.agents.setApprovalMode(id, mode);
     io.out(`Agent "${id}" uses ${mode} approval. Reconnect the client.`);
     return 0;

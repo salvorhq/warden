@@ -18,7 +18,6 @@ beforeEach(async () => {
   app = makeApp({}, undefined, { notionSource: source });
   tokens.bot = app.agents.add("bot").token;
   tokens.owner = app.agents.add("owner-bot", { approvalMode: "owner" }).token;
-  tokens.native = app.agents.add("native-bot", { approvalMode: "native", chatApproval: true }).token;
   tokens.chat = app.agents.add("chat-bot", { approvalMode: "client", chatApproval: true }).token;
   http = await startHttp(app, testConfig(), { port: 0 });
 });
@@ -115,21 +114,21 @@ it("a declined form changes nothing", async () => {
   expect(source.writes).toHaveLength(0);
 });
 
-it("a native agent approves a change with approve_request after its own prompt", async () => {
-  const client = await connect("native");
+it("the owner approves a change in Warden, and check_request makes it once", async () => {
+  const client = await connect("owner");
   const first = await call(client, "notion_create_comment", { id: ROADMAP, text: "Fictional comment", purpose: "A fictional update" });
-  expect(first.pending.message).toContain("native question tool");
+  expect(first.pending.approval_url).toContain(first.pending.request_id);
   expect(source.writes).toHaveLength(0);
-  const done = await call(client, "approve_request", { request_id: first.pending.request_id, decision: "allow_once" });
-  expect(done).toMatchObject({ status: "ok", write: { done: true } });
+  app.owner.decide(first.pending.request_id, "allow_once");
+  expect(await call(client, "check_request", { request_id: first.pending.request_id })).toMatchObject({ status: "ok", write: { done: true } });
   expect(source.writes).toHaveLength(1);
-  const replay = await call(client, "approve_request", { request_id: first.pending.request_id, decision: "allow_once" });
+  const replay = await call(client, "check_request", { request_id: first.pending.request_id });
   expect(replay.write ?? null).toBeNull();
   expect(source.writes).toHaveLength(1);
 });
 
-it("a native deny changes nothing", async () => {
-  const client = await connect("native");
+it("a deny through approve_request changes nothing", async () => {
+  const client = await connect("chat");
   const first = await call(client, "notion_update_page", { id: ROADMAP, command: "replace_content", new_str: "x", purpose: "A fictional update" });
   const denied = await call(client, "approve_request", { request_id: first.pending.request_id, decision: "deny" });
   expect(denied.write ?? null).toBeNull();
@@ -139,7 +138,8 @@ it("a native deny changes nothing", async () => {
 it("chat approval cannot approve a change in client mode", async () => {
   const client = await connect("chat");
   const first = await call(client, "notion_create_comment", { id: ROADMAP, text: "Fictional comment", purpose: "A fictional update" });
-  expect(first.pending.message).toContain("Chat approval cannot approve it");
+  expect(first.pending.message).toContain("check_request");
+  expect(first.pending.message).not.toContain("approve_request");
   const answer = await call(client, "approve_request", { request_id: first.pending.request_id, decision: "allow_once" });
   expect(answer.message).toContain("needs the owner's own answer");
   expect(source.writes).toHaveLength(0);

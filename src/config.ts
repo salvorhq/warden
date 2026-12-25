@@ -47,6 +47,8 @@ const ConfigSchema = z
       .default({ low: "allow", medium: "ask", high: "ask" }),
     approval_ttl_hours: z.number().positive().default(24),
     prompt_wait_seconds: z.number().positive().default(45),
+    /** How long a tool call stays open for the owner's answer, from the creation of the request. 0: no wait after the form. */
+    sync_wait_seconds: z.number().min(0).max(3600).default(120),
     form_probe_until: z.iso.datetime().optional(),
     jev: z
       .object({

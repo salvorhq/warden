@@ -7,7 +7,7 @@ import { glyph, html, type Raw } from "./html-core.js";
 import { hostedConnect } from "./hosted.js";
 import { heroCard } from "./pages/approvals.js";
 import { CONNECTOR_ICON, icon, type AttentionItem, type State } from "./pages/connections-core.js";
-import { flow, pill, plural } from "./pages/shared.js";
+import { flow, pill } from "./pages/shared.js";
 import { CONNECTOR_NAME, serviceOfEntry, type ConnectorId } from "./services.js";
 import { agentNames, when } from "./words.js";
 
@@ -30,7 +30,6 @@ export interface OverviewView {
   chain?: { ok: boolean; complete?: boolean; brokenAt?: number };
   /** The requests that wait for the owner. */
   approvals: OwnerSummary[];
-  clientPending: number;
   agents: number;
   /** The agents of this Warden, for the names and the icons. */
   known?: readonly AgentIdentity[];
@@ -66,7 +65,7 @@ ${step(1, connected, "Connect your first integration", html`<p>Choose where your
 <div class="connect-links">${links}</div>${v.hosted ? html`<p class="hint">WhatsApp works only with self-hosted Warden on macOS.</p>` : ""}`)}
 ${step(2, v.agents > 0, "Connect your first AI agent", html`<p>Give Claude Code, Codex or another MCP client its own token.</p>
 <a class="button${!v.approvals.length && (connected || v.attention.length) ? " gold" : ""}" href="/agents">Connect an agent</a>`)}
-${step(3, called, "See your first protected call", html`<p>Ask your agent to check your inbox or calendar. Warden pauses the call until you approve it. The request shows on this Dashboard or in the client, as the approval mode of the agent says.</p>`)}
+${step(3, called, "See your first protected call", html`<p>Ask your agent to check your inbox or calendar. Warden pauses the call until you approve it. The request shows on this Dashboard. A client that supports forms also asks you there.</p>`)}
 </ol></section>`;
 }
 
@@ -136,7 +135,6 @@ ${warning ? html`<p class="flash ${v.chain?.ok ? "warn" : "error"}" role="alert"
 ${gettingStarted(v, assets)}
 ${first ? heroCard(first, v.csrf, now, { total: waiting, nameOf, returnTo: "/", hosted: v.hosted })
     : setupDone ? html`<section class="panel"><div class="empty">${glyph("verified")}<p>No pending requests.</p></div></section>` : ""}
-${v.clientPending ? html`<p class="panel-note">${plural(v.clientPending, "request awaits", "requests await")} approval in the client. <a href="/audit">View Activity</a></p>` : ""}
 ${statsPanel(v.audit, now, (v.audit[0]?.seq ?? 0) > 1 ? v.audit.length : 0)}
 <div class="snapshot">
 <section class="panel recent" aria-labelledby="recent-title">

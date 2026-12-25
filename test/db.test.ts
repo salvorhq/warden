@@ -52,20 +52,29 @@ it("migrates existing identities and requests without changing credentials or st
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-it("keeps native mode on agents and requests after a restart", () => {
+it("loads a legacy native agent and request as plain client rows with no chat approval", () => {
   const dir = mkdtempSync(join(tmpdir(), "warden-native-migration-"));
   const path = join(dir, "warden.db");
   let db = openDb(path);
   try {
-    const { token } = new AgentStore(db).add("native-bot", { approvalMode: "native" });
-    const req = new PendingStore(db).create({ agent: "native-bot", approvalMode: "native", question: "Fictional DOB?",
-      purpose: "Test native approval", taskId: null, items: [{ uri: "vault://person/dob", description: "A fictional date", reason: "ask" }] }, 24);
+    // The rows that an older version wrote for an agent with native approval.
+    const { token } = new AgentStore(db).add("old-bot");
+    db.prepare("UPDATE agents SET native_approval = 1, chat_approval = 1 WHERE id = 'old-bot'").run();
+    const req = new PendingStore(db).create({ agent: "old-bot", question: "Fictional DOB?", purpose: "Test an old row", taskId: null,
+      items: [{ uri: "vault://person/dob", description: "A fictional date", reason: "ask" }] }, 24);
+    db.prepare("UPDATE pending_requests SET native_approval = 1 WHERE id = ?").run(req.id);
     db.close();
     db = openDb(path);
-    expect(new AgentStore(db).verify(token)).toMatchObject({ approval_mode: "native", chat_approval: true });
-    expect(new PendingStore(db).get(req.id)).toMatchObject({ approval_mode: "native", items: [{ state: "pending" }] });
+    const agents = new AgentStore(db);
+    expect(agents.verify(token)).toMatchObject({ approval_mode: "client", chat_approval: false });
+    expect(agents.list()[0]).not.toHaveProperty("native_approval");
+    expect(new PendingStore(db).get(req.id)).toMatchObject({ approval_mode: "client", items: [{ state: "pending" }] });
     expect(new PendingStore(db).get(req.id)).not.toHaveProperty("native_approval");
-    expect(new PendingStore(db).listOwner()).toEqual([]);
+    // The owner sees the old request.
+    expect(new PendingStore(db).listOwner().map((r) => r.id)).toEqual([req.id]);
+    // A mode change clears the old flag, and it does not turn chat approval on.
+    expect(agents.setApprovalMode("old-bot", "client")).toMatchObject({ approval_mode: "client", chat_approval: false });
+    expect(db.prepare("SELECT native_approval, chat_approval FROM agents WHERE id = 'old-bot'").get()).toEqual({ native_approval: 0, chat_approval: 0 });
   } finally { db.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 

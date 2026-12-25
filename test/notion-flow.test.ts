@@ -15,7 +15,7 @@ const db = (id: string) => `notion:database:${id}`;
 function setup() {
   const source = new MemoryNotionSource();
   const app: App = buildApp(testConfig(), tempDb(), new StubResolver(), undefined, { notionSource: source });
-  const ctxFor = (agentId: string, mode: "client" | "owner" | "native" = "client", approver?: FakeApprover, chat = false): CallContext & { approver: FakeApprover } => {
+  const ctxFor = (agentId: string, mode: "client" | "owner" = "client", approver?: FakeApprover, chat = false): CallContext & { approver: FakeApprover } => {
     const { agent, token } = app.agents.add(agentId, { approvalMode: mode, chatApproval: chat });
     return { agent, approver: approver ?? new FakeApprover("elicitation"), isAuthorized: () => app.agents.verify(token)?.id === agentId } as never;
   };
@@ -317,7 +317,8 @@ describe("writes", () => {
     const { app, source, ctxFor, run } = setup();
     const ctx = ctxFor("bot", "client", new FakeApprover("chat"), true);
     const r = await run(ctx, update(ROADMAP));
-    expect(r.pending?.message).toContain("Chat approval cannot approve it");
+    expect(r.pending?.message).toContain("check_request");
+    expect(r.pending?.message).not.toContain("approve_request");
     const answer = await app.notion.resume(ctx, r.pending!.request_id, "allow_once");
     expect(answer.message).toContain("needs the owner's own answer");
     expect(source.writes).toHaveLength(0);
@@ -466,16 +467,6 @@ describe("database rules", () => {
 });
 
 describe("more paths", () => {
-  it("native mode approves a write with the agent's native prompt", async () => {
-    const { app, source, ctxFor, run } = setup();
-    const ctx = ctxFor("nat", "native");
-    const r = await run(ctx, update(ROADMAP));
-    expect(r.pending?.message).toContain("native question tool");
-    const done = await app.notion.resume(ctx, r.pending!.request_id, "allow_once");
-    expect(done.write?.done).toBe(true);
-    expect(source.writes).toHaveLength(1);
-  });
-
   it("refuses a resume by another agent, after a deny, and after expiry", async () => {
     let clock = Date.parse("2026-10-16T10:00:00Z");
     const source = new MemoryNotionSource();

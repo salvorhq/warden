@@ -91,7 +91,7 @@ export function hostedPorts(tokens: GoogleTokenSource = new MemoryTokens(), extr
 }
 
 export interface HostedOptions {
-  scope?: string | null; approvalMode?: "owner" | "client" | "native"; chat?: boolean; attachments?: AttachmentHandleStore; google?: FakeGoogle;
+  scope?: string | null; approvalMode?: "owner" | "client"; chat?: boolean; attachments?: AttachmentHandleStore; google?: FakeGoogle;
   /**
    * The connection ID of the account "work". Default "g1": the hosted profile requires one (review round 2, finding 5).
    * null: the port gives none.

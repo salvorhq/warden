@@ -6,6 +6,8 @@ export interface CallContext {
   agent: AgentRow;
   approver: Approver;
   signal?: AbortSignal;
+  /** false: the transport cannot keep a call open for the owner's answer, such as one stateless HTTP request. */
+  hold?: boolean;
   isAuthorized?: () => boolean;
 }
 
@@ -13,11 +15,13 @@ export function assertAuthorized(ctx: CallContext): void {
   if (ctx.signal?.aborted || ctx.isAuthorized?.() === false) throw new Error("The call is no longer authorized");
 }
 
-/** The approval path of this call. The agent's approval mode decides first, then the client. */
-export function approvalPath(ctx: CallContext): Approver["path"] {
-  if (ctx.agent.approval_mode === "owner") return "owner";
-  if (ctx.agent.approval_mode === "native") return ctx.agent.chat_approval ? "chat" : "none";
-  return ctx.approver.path === "chat" && !ctx.agent.chat_approval ? "none" : ctx.approver.path;
+/**
+ * The approval path of this call. Every request is in the owner's queue, so a path always exists. The client adds a form when it
+ * supports forms. Without a form, an agent with chat approval (an explicit choice of the owner) asks in its chat.
+ */
+export function approvalPath(ctx: CallContext): "elicitation" | "chat" | "owner" {
+  if (ctx.approver.path === "elicitation") return "elicitation";
+  return ctx.approver.path === "chat" && ctx.agent.chat_approval ? "chat" : "owner";
 }
 
 /** True for an approval that can still deliver. "approved_always" stays valid for old rows. No code writes it. */

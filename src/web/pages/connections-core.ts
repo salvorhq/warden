@@ -370,7 +370,7 @@ export function trustControls(t: Omit<NonNullable<ConnectionsView["trust"]>, "ac
   const intro = html`<p class="hint">When a trusted service changes one of its tools, Warden accepts the change and writes it to the audit log. A missing tool pauses the service, except for Granola, where only the tools that need it pause. New tools stay hidden.</p>`;
   const details = hosted ? "" : html`<p class="hint">Tool changes are strict by default: a changed tool blocks until you accept it with <code>warden &lt;connector&gt; check --accept</code>. Choose auto-accept for all connectors or for one. The same settings are <code>tool_changes.auto_accept</code> and <code>&lt;connector&gt;.trusted</code> in config.yaml, or <code>warden trust set</code>. Strict works at once. Auto-accept works after <code>warden service restart</code>. Auto-accept applies only to the publisher's own server address.</p>`;
   return html`${compact ? html`<div class="info-title"><h2 id="trust-title">Tool changes</h2>
-${info("trust-info", "Tool changes", html`${intro}${details}${returnTo ? html`<p>Each agent has its own approval mode on the <a href="/agents">Agents</a> page.</p>` : ""}`)}</div>` : ""}
+${info("trust-info", "Tool changes", html`${intro}${details}`)}</div>` : ""}
 <section class="trust">
 ${returnTo === "/settings" && !t.modes ? html`<p class="hint">The settings cannot be read.</p>` : ""}
 ${compact ? "" : intro}

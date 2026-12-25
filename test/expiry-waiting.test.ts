@@ -166,7 +166,7 @@ describe("waiting count and tags", () => {
   }
   const overview = (audit: Array<{ seq: number; entry: AuditEntry }>, wait: ReturnType<typeof waitLookup>, approvals: OwnerSummary[] = []) => overviewPage({
     connectors: (["gmail", "google-calendar", "google-drive", "notion", "granola", "whatsapp"] as const).map((id) => ({ id, state: id === "granola" ? "ok" : "off" })),
-    attention: [], audit, wait, approvals, clientPending: 0, agents: 1, csrf: "c",
+    attention: [], audit, wait, approvals, agents: 1, csrf: "c",
   }, now).html;
 
   it("counts a still-open request older than 7 days, and never an expired one", () => {
@@ -223,7 +223,7 @@ describe("inner tags in a decided request", () => {
   const store = { waitState: () => undefined };
   const rows = (entries: AuditEntry[]) => entries.map((entry, n) => ({ seq: n + 1, entry }));
   const overview = (audit: Array<{ seq: number; entry: AuditEntry }>, wait: ReturnType<typeof waitLookup>) => overviewPage({
-    connectors: [{ id: "granola", state: "ok" }], attention: [], audit, wait, approvals: [], clientPending: 0, agents: 1, csrf: "c",
+    connectors: [{ id: "granola", state: "ok" }], attention: [], audit, wait, approvals: [], agents: 1, csrf: "c",
   }, now).html;
 
   it("an approved request: the early pending entries are not tagged Waiting for you", () => {

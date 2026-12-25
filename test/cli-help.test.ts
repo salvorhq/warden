@@ -7,8 +7,8 @@ import { runCli } from "../src/cli.js";
 // Every command of the new grammar: warden <noun> <action>. Each command, flag and argument must be in the usage text,
 // and the usage text must name no other command.
 const NEW_SYNTAX = `
-  agent add <id> [--owner-approval | --native-approval | --chat-approval] [--save-token] [--prompt-wait <seconds>]
-  agent approval <id> <owner|client|native>
+  agent add <id> [--owner-approval | --chat-approval] [--save-token] [--prompt-wait <seconds>]
+  agent approval <id> <owner|client>
   agent list | remove <id> | rename <old-id> <new-id>
   approval <allow|deny> <request-id> [--resource <uri>]
   approval list | show <request-id>

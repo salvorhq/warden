@@ -160,8 +160,8 @@ describe("PendingStore for query approvals", () => {
   ])("stores one item for $name", ({ scope, output }) => {
     const store = new PendingStore(tempDb());
     const op = { ...operation, scope, output };
-    const request = store.create({ ...queryInput, payload: payloadOf(op), approvalMode: "native" }, 24);
-    expect(request).toMatchObject({ approval_mode: "native", payload: payloadOf(op),
+    const request = store.create({ ...queryInput, payload: payloadOf(op) }, 24);
+    expect(request).toMatchObject({ approval_mode: "client", payload: payloadOf(op),
       items: [{ resource: MESSAGE_QUERY_ITEM, description: "WhatsApp query", count: null, state: "pending" }],
     });
     expect(request.items).toHaveLength(1);

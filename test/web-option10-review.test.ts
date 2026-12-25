@@ -193,8 +193,8 @@ describe("the Approvals pages (m2, m3, m4, n2)", () => {
     for (const path of ["/", "/approvals"]) expect(await open(two).text(path)).toContain("This approval covers 2 items.");
   });
 
-  it("Getting started names both places where an approval can show", async () => {
-    expect(await open().text("/")).toContain("The request shows on this Dashboard or in the client");
+  it("Getting started says where an approval shows", async () => {
+    expect(await open().text("/")).toContain("The request shows on this Dashboard. A client that supports forms also asks you there.");
   });
 });
 

@@ -376,7 +376,7 @@ describe("the wording profile and the approval link", () => {
     expect(owner.pending).not.toBeNull();
     expect(owner.pending!.approval_url).toBe(`https://box.ts.net:7443/approvals/${owner.pending!.request_id}`);
     const client = await ask(linked, "client");
-    if (client.pending) expect(client.pending).not.toHaveProperty("approval_url");
+    expect(client.pending!.approval_url).toBe(`https://box.ts.net:7443/approvals/${client.pending!.request_id}`);
     // The default: no public address, so the link is the path in the web app.
     const plain = await ask(make(""), "owner");
     expect(plain.pending).not.toBeNull();

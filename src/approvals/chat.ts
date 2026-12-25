@@ -8,7 +8,7 @@ export class ChatApprover implements Approver {
   }
 }
 
-/** No elicitation and no chat approval: items that need approval are denied (spec §9.4 step 1). */
+/** The client shows no form and the agent has no chat approval. The request waits in the owner's queue. */
 export class NoApprover implements Approver {
   readonly path = "none" as const;
   async request(_prompt: ApprovalPrompt): Promise<ApprovalResult> {

@@ -48,7 +48,6 @@ const GETS = ["/agents", "/settings", "/settings/audit-export"];
 const POSTS: Array<[path: string, fields: Record<string, string>]> = [
   ["/approvals/bulk", { decision: "deny", request: "req_AAAAAAAAAAAA" }],
   ["/agents", { id: "new-agent" }],
-  ["/agents/mode", { agent: "codex", mode: "owner" }],
   ["/agents/rotate", { agent: "codex" }],
   ["/agents/remove", { agent: "codex" }],
   ["/settings/verify-audit", {}],
@@ -228,7 +227,7 @@ describe("POST /approvals/bulk", () => {
 });
 
 describe("the Agents page", () => {
-  it("GET /agents lists the agents with their approval mode, and shows no token", async () => {
+  it("GET /agents lists the agents with no approval mode control, and shows no token", async () => {
     const t = open();
     const { token } = t.app.agents.add("codex", { approvalMode: "owner" });
     const r = await t.get("/agents");
@@ -236,17 +235,17 @@ describe("the Agents page", () => {
     expect(r.status).toBe(200);
     expect(body).toContain("<title>Agents");
     expect(body).toContain('name="agent" value="codex"');
-    expect(body).toContain('<option value="owner" selected>');
+    expect(body).not.toMatch(/Approval mode|name="approval_mode"|name="mode"|\/agents\/mode|Reconnect the agent after a change/);
     expect(body).not.toContain(token);
   });
 
   it("POST /agents shows the token one time, with 200 and no-store, and never in a header", async () => {
     const t = open();
-    const r = await t.post("/agents", { id: "claude-code", approval_mode: "owner", harness: "claude" });
+    const r = await t.post("/agents", { id: "claude-code", harness: "claude" });
     const body = await r.text();
     expect([r.status, r.headers.get("cache-control"), r.headers.get("location")]).toEqual([200, "no-store", null]);
     const token = TOKEN.exec(body)![0];
-    expect(t.app.agents.verify(token)).toMatchObject({ id: "claude-code", approval_mode: "owner" });
+    expect(t.app.agents.verify(token)).toMatchObject({ id: "claude-code", approval_mode: "client", chat_approval: false });
     expect(JSON.stringify([...r.headers])).not.toMatch(TOKEN);
     expect(body).toContain("<code>.mcp.json</code>");
     // The token is in this one answer only.
@@ -361,20 +360,19 @@ describe("the Agents page", () => {
     for (const id of ["you-2", "youtube", "owners"]) expect([id, (await t.post("/agents", { id })).status]).toEqual([id, 200]);
   });
 
-  it("no approval mode gives the default of the store", async () => {
+  it("a sent approval mode has no effect: the agent gets the default of the store", async () => {
     const t = open();
-    expect((await t.post("/agents", { id: "codex", approval_mode: "" })).status).toBe(200);
-    expect(t.app.agents.get("codex")!.approval_mode).toBe("client");
+    expect((await t.post("/agents", { id: "codex", approval_mode: "owner", chat_approval: "1" })).status).toBe(200);
+    expect(t.app.agents.get("codex")).toMatchObject({ approval_mode: "client", chat_approval: false });
   });
 
-  it("a bad ID, a bad mode and a second agent with the same ID get 400 with a message", async () => {
+  it("a bad ID and a second agent with the same ID get 400 with a message", async () => {
     const t = open();
     t.app.agents.add("codex");
     for (const [fields, message] of [
       [{ id: "" }, "Use a-z, 0-9, - and _ for the agent ID."],
       [{ id: "*" }, "Use a-z, 0-9, - and _ for the agent ID."],
       [{ id: "Bad Id" }, "Use a-z, 0-9, - and _ for the agent ID."],
-      [{ id: "ok", approval_mode: "auto" }, "Choose an approval mode."],
       [{ id: "codex" }, "An agent with this ID exists."],
     ] as Array<[Record<string, string>, string]>) {
       const r = await t.post("/agents", fields);
@@ -383,13 +381,11 @@ describe("the Agents page", () => {
     expect(t.app.agents.list().map((a) => a.id)).toEqual(["codex"]);
   });
 
-  it("POST /agents/mode changes the mode", async () => {
+  it("POST /agents/mode does not exist: 404, and nothing changes", async () => {
     const t = open();
     t.app.agents.add("codex");
-    const r = await t.post("/agents/mode", { agent: "codex", mode: "native" });
-    expect([r.status, r.headers.get("location")]).toEqual([303, "/agents?ok=agent-updated"]);
-    expect(t.app.agents.get("codex")!.approval_mode).toBe("native");
-    expect(await (await t.get("/agents?ok=agent-updated")).text()).toContain('class="flash ok"');
+    expect((await t.post("/agents/mode", { agent: "codex", mode: "owner" })).status).toBe(404);
+    expect(t.app.agents.get("codex")!.approval_mode).toBe("client");
   });
 
   it("POST /agents/remove removes the agent, and its token stops", async () => {
@@ -406,14 +402,10 @@ describe("the Agents page", () => {
     expect(unknown).not.toMatch(/data-toast|<img>/);
   });
 
-  it("a bad value gets 400 and an unknown agent gets 404, for a mode change and a removal", async () => {
+  it("a bad value gets 400 and an unknown agent gets 404, for a removal", async () => {
     const t = open();
     t.app.agents.add("codex");
     const status = async (path: string, fields: Record<string, string>) => (await t.post(path, fields)).status;
-    expect(await status("/agents/mode", { agent: "codex", mode: "auto" })).toBe(400);
-    expect(await status("/agents/mode", { agent: "codex", mode: "constructor" })).toBe(400);
-    expect(await status("/agents/mode", { agent: "../x", mode: "owner" })).toBe(400);
-    expect(await status("/agents/mode", { agent: "nobody", mode: "owner" })).toBe(404);
     expect(await status("/agents/remove", { agent: "" })).toBe(400);
     expect(await status("/agents/remove", { agent: "nobody" })).toBe(404);
     expect(t.app.agents.list().map((a) => [a.id, a.approval_mode])).toEqual([["codex", "client"]]);
@@ -422,7 +414,7 @@ describe("the Agents page", () => {
   describe("a command that fails", () => {
     /** The refusal class of a hosted AdminApi. It lives outside this repository, so the handler knows it by name. */
     class HostedAdminRefusedError extends Error {}
-    const calls = [["add", "/agents", { id: "new-agent" }], ["setApprovalMode", "/agents/mode", { agent: "codex", mode: "owner" }], ["remove", "/agents/remove", { agent: "codex", confirmed: "1" }]] as const;
+    const calls = [["add", "/agents", { id: "new-agent" }], ["remove", "/agents/remove", { agent: "codex", confirmed: "1" }]] as const;
 
     it("refused: 403 with a message. Other failure: 400. The error text never shows", async () => {
       const t = open();
@@ -648,39 +640,30 @@ it("filters audit items by their rule decision and keeps the selected decision i
   expect(page.match(/href="\/audit\?[^"]*decision=deny/g)).toHaveLength(2);
 });
 
-it("links only owner requests to Approvals and sends client and native requests to Activity", async () => {
+it("shows the request of every agent in Approvals, and no note about the client", async () => {
   const t = open(makeApp({}, undefined, { granolaSource: new MemorySource() }));
-  const add = (mode: "client" | "native" | "owner") => {
+  const add = (mode: "client" | "owner") => {
     const { agent } = t.app.agents.add(mode + "-agent", { approvalMode: mode });
-    const request = t.app.pending.create({ agent: agent.id, approvalMode: mode, question: "Which flowers?", purpose: "Send flowers", taskId: null,
-      items: [{ uri: "vault://pref/flowers", description: "Flowers", reason: "ask" }] }, 24);
-    t.app.audit.append({ ts: request.created_at, agent: agent.id, tool: "ask", question: request.question, purpose: request.purpose,
-      task_id: null, jev: null, approval_path: "none", weak: false, status: "pending", request_id: request.id,
-      items: [{ resource: request.items[0]!.resource, rule: "default", decision: "ask", outcome: "pending" }] });
-    return request.id;
+    return t.app.pending.create({ agent: agent.id, approvalMode: mode, question: "Which flowers?", purpose: "Send flowers", taskId: null,
+      items: [{ uri: "vault://pref/flowers", description: "Flowers", reason: "ask" }] }, 24).id;
   };
   const client = add("client");
-  const native = add("native");
   const page = await (await t.get("/")).text();
-  expect(page).toContain("No pending requests.");
-  expect(page).not.toContain('class="badge"');
-  expect(page).not.toContain("data-request");
-  expect(page).not.toContain("Waiting for you");
-  expect(page).toContain('2 requests await approval in the client. <a href="/audit">View Activity</a>');
+  expect(page).toContain('<span class="badge">1<');
+  expect(page).toContain(`<a class="details-link" href="/approvals/${client}">Details `);
+  expect((await t.get(`/approvals/${client}`)).status).toBe(200);
+  expect(page).not.toMatch(/await approval in the client|awaits approval in the client/);
 
-  const owner = add("owner");
-  const mixed = await (await t.get("/")).text();
-  expect(mixed).toContain('<span class="badge">1<');
-  expect(mixed).toContain(`<a class="details-link" href="/approvals/${owner}">Details `);
-  expect((await t.get(`/approvals/${owner}`)).status).toBe(200);
-  expect(mixed).toContain("2 requests await approval in the client.");
-  for (const id of [client, native]) expect(mixed).not.toContain(`/approvals/${id}`);
+  add("owner");
+  const both = await (await t.get("/")).text();
+  expect(both).toContain('<span class="badge">2<');
+  expect(both).not.toContain("approval in the client");
 });
 
 it("skips expired requests on the Dashboard without changing the audit log or the requests", async () => {
   let now = new Date("2026-10-01T12:00:00Z");
   const t = open(makeApp({}, () => now, { granolaSource: new MemorySource() }));
-  const requests = (["owner", "client", "native"] as const).map((mode) => {
+  const requests = (["owner", "client"] as const).map((mode) => {
     const { agent } = t.app.agents.add(mode + "-agent", { approvalMode: mode });
     return t.app.pending.create({ agent: agent.id, approvalMode: mode, question: "Which flowers?", purpose: "Send flowers", taskId: null,
       items: [{ uri: "vault://pref/flowers", description: "Flowers", reason: "ask" }] }, 24);

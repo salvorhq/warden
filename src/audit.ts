@@ -216,6 +216,11 @@ export interface AuditLog {
   /** The agent names of the entries in a bounded sequence window, sorted. It reads no entry outside the window. */
   agents(window: { afterSeq: number; beforeSeq?: number }): string[];
   tail(n: number): Array<{ seq: number; hash: string; entry: AuditEntry }>;
+  /**
+   * True when the log has an owner answer for the request. `since`: the creation time of the request.
+   * Optional: without it, an entry keeps the path of its own call.
+   */
+  ownerDecided?(requestId: string, since: string): boolean;
 }
 
 /**
@@ -286,6 +291,12 @@ export class SqliteAuditLog implements AuditLog, AuditCheckpointReader {
   }
 
   /** Newest first. Pass the last sequence as beforeSeq for the next page. Time bounds are inclusive. */
+  ownerDecided(requestId: string, since: string): boolean {
+    // `ts` stands before the entry in the row, so the scan reads the text of the recent rows only.
+    return statement(this.db, `SELECT 1 FROM audit WHERE ts >= ? AND instr(entry, ?) > 0
+      AND json_extract(entry, '$.tool') = 'owner_decision' AND json_extract(entry, '$.request_id') = ? LIMIT 1`).get(since, requestId, requestId) !== undefined;
+  }
+
   page({ beforeSeq, afterSeq, limit, filter = {} }: AuditPageOptions): AuditRow[] {
     positiveInteger(limit, "page limit", 10_000);
     if (beforeSeq !== undefined) positiveInteger(beforeSeq, "cursor");

@@ -108,8 +108,7 @@ describe("message tools over MCP", () => {
     expect(app.rules.list().filter((rule) => rule.source === "grant")).toEqual([]);
   });
 
-  it.each(["claude-code", "codex", "grok-bot", "native"])("hides empty and nonempty results before approval for %s", async (agent) => {
-    if (agent === "native") tokens.native = app.agents.add("native", { approvalMode: "native" }).token;
+  it.each(["claude-code", "codex", "grok-bot"])("hides empty and nonempty results before approval for %s", async (agent) => {
     const forms: Form[] = [];
     const client = await connect(agent, agent === "claude-code" ? async (form) => {
       forms.push(form);
@@ -209,8 +208,7 @@ describe("message tools over MCP", () => {
     expect(forms.every((form) => Object.keys(form.requestedSchema.properties).join() === "query")).toBe(true);
   });
 
-  it.each(["codex", "grok-bot", "native"])("redacts legacy check_request metadata for %s", async (agent) => {
-    if (agent === "native") tokens.native = app.agents.add("native", { approvalMode: "native" }).token;
+  it.each(["codex", "grok-bot"])("redacts legacy check_request metadata for %s", async (agent) => {
     const request = oldShapeRequest(app.db, app.pending, { agent, approvalMode: app.agents.get(agent)!.approval_mode,
       question: `search "house" in ${CHATS.family}`, purpose, taskId: null,
       operation: { op: "search", query: "house", chat: CHATS.family, from: null, since: null, until: null, limit: 20 },
@@ -362,45 +360,22 @@ describe("message input and delivery contracts", () => {
   });
 });
 
-describe("native approval for messages", () => {
-  beforeEach(() => { tokens.native = app.agents.add("native", { approvalMode: "native" }).token; });
-
-  it("uses the native question path despite form support and delivers once without a grant", async () => {
-    const onElicit = vi.fn(async (): Promise<Answer> => ({ action: "accept", content: { query: "always_allow" } }));
-    const client = await connect("native", onElicit);
-    const first = await call(client, "get_messages", { chat: CHATS.family, purpose });
-    expect(first.chats).toEqual([]);
-    expect(first.pending!.message).toContain("native question");
-    expect(onElicit).not.toHaveBeenCalled();
-    const id = first.pending!.request_id;
-    expect(app.pending.get(id)!.approval_mode).toBe("native");
-    const result = await call(client, "approve_request", { request_id: id, decision: "allow_once" });
-    expect(result.chats.map((chat) => chat.chat)).toEqual([CHATS.family]);
-    expect(app.audit.tail(1)[0]!.entry).toMatchObject({ approval_path: "chat", weak: true });
-    expect((await call(client, "check_request", { request_id: id })).chats).toEqual([]);
-    expect(app.rules.list().filter((rule) => rule.source === "grant")).toEqual([]);
-  });
-
-  it("denies messages without a form or a permanent grant", async () => {
-    const onElicit = vi.fn(async (): Promise<Answer> => ({ action: "decline" }));
-    const client = await connect("native", onElicit);
+describe("chat approval for messages", () => {
+  it("denies messages without a permanent grant", async () => {
+    const client = await connect("codex");
     const first = await call(client, "get_messages", { chat: CHATS.family, purpose });
     const result = await call(client, "approve_request", { request_id: first.pending!.request_id, decision: "deny" });
     expect(result).toMatchObject({ status: "not_available", chats: [] });
-    expect(onElicit).not.toHaveBeenCalled();
     expect(app.rules.list().filter((rule) => rule.source === "grant")).toEqual([]);
   });
 
-  it("cannot use native approval for an older client or owner request", async () => {
-    for (const id of ["codex", "grok-bot"]) {
-      const previous = await connect(id);
-      const first = await call(previous, "get_messages", { chat: CHATS.family, purpose });
-      app.agents.setApprovalMode(id, "native");
-      const client = await connect(id);
-      const result = await call(client, "approve_request", { request_id: first.pending!.request_id, decision: "allow_once" });
-      expect(result.status).toBe("not_available");
-      expect(result.chats ?? []).toEqual([]);
-      expect(app.pending.get(first.pending!.request_id)!.items[0]!.state).toBe("pending");
-    }
+  it("cannot approve a request of the owner mode after the agent leaves it", async () => {
+    const first = await call(await connect("grok-bot"), "get_messages", { chat: CHATS.family, purpose });
+    const id = first.pending!.request_id;
+    app.db.prepare("UPDATE agents SET approval_mode = 'client', chat_approval = 1 WHERE id = 'grok-bot'").run();
+    const result = await call(await connect("grok-bot"), "approve_request", { request_id: id, decision: "allow_once" });
+    expect(result.status).toBe("not_available");
+    expect(result.chats ?? []).toEqual([]);
+    expect(app.pending.get(id)!.items[0]!.state).toBe("pending");
   });
 });

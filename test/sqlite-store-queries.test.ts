@@ -69,13 +69,14 @@ function queue() {
 describe("indexed owner queue", () => {
   it("matches the old result, item order, expiry state, and audit bytes", () => {
     const old = queue(), next = queue();
-    const ids = old.db.prepare("SELECT id FROM pending_requests WHERE approval_mode = 'owner' ORDER BY created_at, id").all() as { id: string }[];
+    const ids = old.db.prepare("SELECT id FROM pending_requests ORDER BY created_at, id").all() as { id: string }[];
     const expected = ids.map(({ id }) => old.pending.get(id)!).filter((r) => r.items.some((i) => i.state === "pending"));
     expect(next.pending.listOwner()).toEqual(expected);
     expect(next.db.prepare("SELECT * FROM pending_items ORDER BY rowid").all()).toEqual(old.db.prepare("SELECT * FROM pending_items ORDER BY rowid").all());
     expect(next.db.prepare("SELECT * FROM audit ORDER BY seq").all()).toEqual(old.db.prepare("SELECT * FROM audit ORDER BY seq").all());
     expect(next.pending.listOwner()).toEqual(expected);
-    expect(next.audit.tail(100)).toHaveLength(2);
+    // Every expired request is recorded, in each approval mode.
+    expect(next.audit.tail(100)).toHaveLength(4);
   });
 
   it("uses indexes and does not fetch each request by id", () => {
@@ -86,8 +87,9 @@ describe("indexed owner queue", () => {
     expect(get).not.toHaveBeenCalled();
     const query = prepare.mock.calls.map(([sql]) => sql).find((sql) => sql.startsWith("SELECT r.* FROM pending_requests"))!;
     const plan = JSON.stringify(db.prepare("EXPLAIN QUERY PLAN " + query).all());
-    expect(plan).toContain("pending_owner");
-    expect(plan).toContain("pending_request_state");
+    expect(plan).toContain("pending_state");
+    expect(plan).toContain("SEARCH r USING INDEX sqlite_autoindex_pending_requests_1");
+    expect(plan).not.toContain("SCAN");
     expect(JSON.stringify(db.prepare("EXPLAIN QUERY PLAN SELECT id FROM pending_requests WHERE expires_at <= ?").all("2026-02-01"))).toContain("pending_expiry");
     expect(JSON.stringify(db.prepare("EXPLAIN QUERY PLAN SELECT request_id FROM pending_items WHERE state = 'pending'").all())).toContain("pending_state");
   });

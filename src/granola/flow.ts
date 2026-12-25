@@ -19,7 +19,7 @@ import {
   folderUri, isGranolaId, isGranolaOperation, meetingUri, TOOL_OP, type FolderInfo, type GranolaMeetingOut, type GranolaOp,
   type GranolaOperation, type GranolaResponse, type GranolaTool, type MeetingDetail, type MeetingMeta,
 } from "./types.js";
-import { chatApprovalText, nativeApprovalText } from "../approvals/wording.js";
+import { chatApprovalText } from "../approvals/wording.js";
 
 const BULK_MEETINGS = "granola:meetings";
 const BULK_FOLDERS = "granola:folders";
@@ -186,7 +186,7 @@ export class GranolaFlow {
       const entry = call.entry;
       const request = call.stored(requestId);
       const op = call.payloadOf<GranolaOperation>(request);
-      if (!request || !op || request.agent !== ctx.agent.id || request.approval_mode !== ctx.agent.approval_mode) {
+      if (!request || !op || request.agent !== ctx.agent.id) {
         entry.note = "invalid_request";
         return done(call, this.reply({}));
       }
@@ -196,7 +196,6 @@ export class GranolaFlow {
       }
       call.adopt(request);
       Object.assign(entry, { purpose: request.purpose, task_id: request.task_id, args: op.args });
-      if (request.approval_mode === "owner") entry.approval_path = "owner";
       const limited = this.limited(call);
       if (limited) return { ...limited, items: [] as [] };
       const answers = isChat ? Object.fromEntries(request.items.map((i) => [i.resource, answer])) : {};
@@ -333,13 +332,11 @@ export class GranolaFlow {
     for (const row of rows) if (row.decision.kind === "ask" && !askItems.has(row.item)) askItems.set(row.item, { uri: row.item, description: row.describe, reason: row.decision.reason });
     const path = approvalPath(ctx);
 
-    if (!request && askItems.size && path !== "none") {
+    if (!request && askItems.size) {
       request = call.ask({ question: null, items: [...askItems.values()], payload: op });
     }
     if (request) {
-      // Native and owner modes answer outside this call. Client mode asks the form here.
-      if (request.approval_mode === "owner") entry.approval_path = "owner";
-      else if (path !== "none" && request.approval_mode === "client" && prompt) {
+      if (prompt) {
         const open = call.request()!.items.filter((i) => i.state === "pending" && askItems.has(i.resource));
         if (open.length) {
           entry.approval_path = path;
@@ -430,13 +427,7 @@ export class GranolaFlow {
   /** The same instructions as a vault request, so every client behaves in one way. */
   private pendingText(ctx: CallContext, request: PendingRequest, items: Array<{ description: string; reason: string; state: string }>): string {
     if (items.every((i) => approved(i.state))) return "Approval is saved. Call check_request again to complete delivery.";
-    const action = request.approval_mode === "owner"
-      ? this.d.lifecycle.ownerText("ownerReview", request)
-      : request.approval_mode === "native"
-      ? nativeApprovalText(request.id)
-      : approvalPath(ctx) === "chat"
-      ? chatApprovalText()
-      : "Call check_request to request approval again.";
+    const action = approvalPath(ctx) === "chat" ? chatApprovalText() : this.d.lifecycle.ownerText("ownerReview", request);
     return ["Warden needs the owner's approval.", `Request: ${request.id}`, `Agent: ${request.agent}`, `Purpose: ${request.purpose}`,
       ...items.map((i) => `- ${i.description}: ${i.reason}`), action].join("\n");
   }

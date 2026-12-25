@@ -39,15 +39,19 @@ export interface MeetingMeta {
   /** ISO 8601 UTC, or null when Granola gave no usable date. */
   at: string | null;
   attendees: Person[];
-  /** null means the upstream response did not say which folders hold the meeting. */
+  /** null means unknown: the upstream response did not name the folders, or did not confirm that it named them all. */
   folders: FolderRef[] | null;
+  /** Folder IDs that Granola named while `folders` is null. They are for the rules only, and no output has them. */
+  partialFolders?: string[];
+  /** Granola gave copies of this meeting that disagree. The flow denies it. */
+  conflict?: true;
 }
 export interface MeetingDetail extends MeetingMeta { notes: string | null; privateNotes: string | null }
 export interface FolderInfo { id: string; name: string; count: number | null }
 
 /** The request that a pending row stores. It holds no meeting text. */
 export interface GranolaOperation {
-  version: 3;
+  version: 4;
   source: "granola";
   tool: GranolaTool;
   op: GranolaOp;
@@ -55,10 +59,13 @@ export interface GranolaOperation {
   args: AuditArgs;
   /** The agent's free-text query. Warden needs it to repeat the call after approval. */
   query: string | null;
-  /** Meeting IDs of a read or transcript request. */
+  /** Meeting IDs of a read or transcript request. A stored request has only the meetings that its question names. */
   ids: string[];
-  /** Folder IDs of each meeting at request time, so the owner queue can re-check rules. */
-  folders: Record<string, string[]>;
+  /**
+   * The rows that the question covers, by resource, and no other row. For a list it is the scope of the approval.
+   * A meeting has its folder IDs at request time, so the owner queue can check the rules again. null: unknown. A folder has [].
+   */
+  folders: Record<string, string[] | null>;
 }
 export function isGranolaOperation(op: { op: string } | null | undefined): op is GranolaOperation {
   return !!op && (op as { source?: string }).source === "granola";

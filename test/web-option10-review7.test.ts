@@ -100,8 +100,6 @@ function open(html: string) {
 
 describe("the add form warns for every integration where a new rule can hide a Deny (M1)", () => {
   it.each<[string, Rule[], string, string]>([
-    ["Granola, all", [["*", "granola:*", "deny"], ["codex", MEETING, "allow"]], "granola-all", "1 Granola meeting rule. Without a question: searching, reading and reading transcripts."],
-    ["Granola, one folder", [["*", FOLDER, "deny"], ["codex", MEETING, "allow"]], "granola-folder", "1 Granola meeting rule. Without a question: searching, reading and reading transcripts."],
     ["Gmail, all", [["*", "email:*", "deny"], ["codex", ADDRESS, "allow"]], "email-all", "1 email address rule. Without a question: searching, reading and getting a digest."],
     ["Gmail, one domain", [["*", DOMAIN, "deny"], ["codex", ADDRESS, "allow"]], "email-domain", "1 email address rule. Without a question: searching, reading and getting a digest."],
     ["WhatsApp, all", [["*", "whatsapp:*", "deny"], ["codex", CHAT, "allow"]], "whatsapp-all", "1 WhatsApp chat rule. Without a question: searching, reading and getting a digest."],
@@ -120,10 +118,10 @@ describe("the add form warns for every integration where a new rule can hide a D
     expect(html).toContain("A new Ask or Allow rule can let your other Allow rules take effect without your approval.");
   });
 
-  it("the Granola policy lets the meeting pass after the new Ask default", () => {
+  it("the Granola policy keeps the Deny for all agents after the new Ask default", () => {
     const old: Rule[] = [["*", "granola:*", "deny"], ["codex", MEETING, "allow"]];
     expect(PASSED.granola!(rows(old))).toEqual([]);
-    expect(PASSED.granola!(rows([...old, ["codex", "granola:*", "ask"]]))).toContain("m1 team read");
+    expect(PASSED.granola!(rows([...old, ["codex", "granola:*", "ask"]]))).toEqual([]);
   });
 
   it("does not warn when the new rule opens nothing", () => {
@@ -137,6 +135,8 @@ describe("the add form warns for every integration where a new rule can hide a D
       // In these integrations a Deny wins over every other rule.
       [[["*", "gcal:*", "deny"], ["codex", CALENDAR, "allow"]], "gcal-all"],
       [[["*", "notion:*", "deny"], ["codex", PAGE, "allow"]], "notion-all"],
+      [[["*", "granola:*", "deny"], ["codex", MEETING, "allow"]], "granola-all"],
+      [[["*", FOLDER, "deny"], ["codex", MEETING, "allow"]], "granola-folder"],
     ];
     for (const [rules, kind] of quiet) expect(open(page(rows(rules)))({ kind }), JSON.stringify(rules)).toBe("");
   });
@@ -152,7 +152,7 @@ describe("the add form warns for every integration where a new rule can hide a D
       opened++;
       expect(open(page(rows(old), ["codex"]))({ kind: kindOf(added[1]), agent: added[0], operation: added[3]! }), JSON.stringify([added, ...old])).toContain("without your approval");
     }
-    if (name === "calendar" || name === "notion") expect(opened).toBe(0);
+    if (name === "calendar" || name === "notion" || name === "granola") expect(opened).toBe(0);
     else expect(opened).toBeGreaterThan(20);
   });
 });

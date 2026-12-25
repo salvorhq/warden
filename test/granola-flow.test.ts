@@ -1,11 +1,12 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { buildApp, type App } from "../src/app.js";
 import type { CallContext } from "../src/core.js";
-import { GranolaBlockedError } from "../src/granola/source.js";
+import { GranolaBlockedError, GranolaPageError } from "../src/granola/source.js";
+import type { GranolaOperation, MeetingDetail, MeetingMeta } from "../src/granola/types.js";
 import { UpstreamError } from "../src/upstream/mcp.js";
 import type { ApprovalPrompt, ApprovalResult } from "../src/types.js";
 import { FakeApprover, StubResolver, tempDb, testConfig } from "./helpers.js";
-import { MemorySource } from "./helpers/fake-granola.js";
+import { MEETINGS, MemorySource } from "./helpers/fake-granola.js";
 import { legacyGrant } from "./legacy-grant.js";
 
 const TEAM = "granola:folder:f-team";
@@ -408,4 +409,312 @@ describe("a list that does not name the folders", () => {
     expect(transcript.meetings).toEqual([]);
     expect(source.calls.filter((c) => c.startsWith("transcript:"))).toEqual([]);
   });
+});
+
+type World = ReturnType<typeof setup>;
+/** The fictional meetings, with a change to one of them. */
+const changed = (id: string, change: Partial<MeetingDetail>) => MEETINGS.map((m) => (m.id === id ? { ...m, ...change } : m));
+const board = { folders: [{ id: "f-board", name: "Board" }] };
+/** Runs `act` when this read returned its value. */
+function after(source: MemorySource, method: "listMeetings" | "metadata" | "getMeetings" | "transcript", act: () => void) {
+  const real = (source[method] as (...args: unknown[]) => Promise<unknown>).bind(source);
+  Object.assign(source, { [method]: async (...args: unknown[]) => { const value = await real(...args); act(); return value; } });
+}
+const listGives = (source: MemorySource, rows: MeetingMeta[]) => { source.listMeetings = async () => { source.calls.push("list"); return rows; }; };
+const payloadOf = ({ app }: World, id: string) => app.pending.get(id)!.payload!.payload as GranolaOperation;
+const statesOf = ({ app }: World, id: string) => Object.fromEntries(app.pending.get(id)!.items.map((i) => [i.resource, i.state]));
+const last = ({ app }: World) => app.audit.tail(1)[0]!.entry;
+
+describe("every folder set of a call counts", () => {
+  it.each(["getMeeting", "getTranscript"] as const)("denies when only the list names a denied folder (%s)", async (tool) => {
+    const w = setup();
+    listGives(w.source, changed("m-team-1", board));
+    w.app.rules.setOwnerRule("bot", "granola:*", "allow");
+    w.app.rules.setOwnerRule("bot", BOARD, "deny");
+    expect((await w.app.granola[tool](w.ctxFor("bot"), { id: "m-team-1", ids: ["m-team-1"], purpose: PURPOSE })).meetings).toEqual([]);
+    expect(w.source.calls.filter((c) => /^(get|transcript):/.test(c))).toEqual([]);
+  });
+
+  it("counts a folder that the list named while its folders were unknown", async () => {
+    const w = setup();
+    listGives(w.source, changed("m-team-1", { folders: null, partialFolders: ["f-board"] }));
+    w.app.rules.setOwnerRule("bot", "granola:*", "allow");
+    w.app.rules.setOwnerRule("bot", BOARD, "deny");
+    expect((await w.app.granola.getMeeting(w.ctxFor("bot"), { ids: ["m-team-1"], purpose: PURPOSE })).meetings).toEqual([]);
+  });
+
+  it.each(["deny", "ask"] as const)("stops a meeting with unknown folders under a folder %s rule", async (decision) => {
+    const w = setup();
+    w.source.meetings = changed("m-team-1", { folders: null });
+    w.app.rules.setOwnerRule("bot", "granola:*", "allow");
+    w.app.rules.setOwnerRule("bot", BOARD, decision);
+    const approver = new FakeApprover("elicitation", deny);
+    const r = await w.app.granola.getMeeting(w.ctxFor("bot", "client", approver), { ids: ["m-team-1"], purpose: PURPOSE });
+    expect(r.meetings).toEqual([]);
+    expect(approver.prompts).toHaveLength(decision === "ask" ? 1 : 0);
+  });
+
+  it("hides a listed meeting with unknown folders under a folder deny, and shows it without one", async () => {
+    const w = setup();
+    w.source.meetings = changed("m-team-1", { folders: null });
+    w.app.rules.setOwnerRule("bot", "granola:*", "allow");
+    const ctx = w.ctxFor("bot");
+    expect((await w.app.granola.listMeetings(ctx, list)).meetings).toHaveLength(3);
+    w.app.rules.setOwnerRule("bot", BOARD, "deny");
+    expect((await w.app.granola.listMeetings(ctx, list)).meetings.map((m) => m.id)).toEqual(["m-none-2"]);
+  });
+
+  it("denies copies that disagree, also when a later read gives one clean copy", async () => {
+    const w = setup();
+    listGives(w.source, changed("m-team-1", { folders: null, conflict: true }));
+    w.app.rules.setOwnerRule("bot", "granola:*", "allow");
+    const ctx = w.ctxFor("bot");
+    expect((await w.app.granola.getMeeting(ctx, { ids: ["m-team-1"], purpose: PURPOSE })).meetings).toEqual([]);
+    expect(last(w).items[0]).toMatchObject({ resource: M_TEAM, decision: "deny", outcome: "denied", rule: expect.stringContaining("different copies") });
+    expect((await w.app.granola.listMeetings(ctx, list)).meetings.map((m) => m.id)).not.toContain("m-team-1");
+  });
+});
+
+describe("the check at delivery", () => {
+  it.each([["getMeeting", "metadata"], ["getTranscript", "transcript"]] as const)("denies a meeting that moved to a denied folder during the read (%s)", async (tool, read) => {
+    const w = setup();
+    w.app.rules.setOwnerRule("grok", BOARD, "deny");
+    const ctx = w.ctxFor("grok", "owner");
+    const id = (await w.app.granola[tool](ctx, { id: "m-team-1", ids: ["m-team-1"], purpose: PURPOSE })).pending!.request_id;
+    w.app.owner.decide(id, "allow_once");
+    after(w.source, read, () => { w.source.meetings = changed("m-team-1", board); });
+    expect(await w.app.granola.resume(ctx, id)).toMatchObject({ meetings: [], pending: null });
+    expect(statesOf(w, id)).toEqual({ [M_TEAM]: "denied" });
+  });
+
+  it("does not take back a denied folder when the notes name another one", async () => {
+    const w = setup();
+    w.app.rules.setOwnerRule("bot", "granola:*", "allow");
+    after(w.source, "getMeetings", () => { w.app.rules.setOwnerRule("bot", TEAM, "deny"); });
+    after(w.source, "metadata", () => { w.source.meetings = changed("m-team-1", board); });
+    expect((await w.app.granola.getMeeting(w.ctxFor("bot"), { ids: ["m-team-1"], purpose: PURPOSE })).meetings).toEqual([]);
+  });
+
+  it("strips the private notes when their rule changes during the read, and hashes what leaves", async () => {
+    const run = async (change: boolean) => {
+      const w = setup();
+      w.app.rules.setOwnerRule("bot", "granola:*", "allow");
+      if (change) {
+        w.app.rules.setOwnerRule("bot", TEAM, "allow", "private_notes");
+        after(w.source, "getMeetings", () => { w.app.rules.setOwnerRule("bot", TEAM, "deny", "private_notes"); });
+      }
+      const [m] = (await w.app.granola.getMeeting(w.ctxFor("bot"), { ids: ["m-team-1"], purpose: PURPOSE })).meetings;
+      expect(m).toMatchObject({ notes: "Roadmap agreed for Q3." });
+      expect(m).not.toHaveProperty("private_notes");
+      return last(w).items[0]!.content_sha256;
+    };
+    expect(await run(true)).toBe(await run(false));
+  });
+
+  it("needs a private_notes allow for every folder set, and one that was there before the read", async () => {
+    const moved = setup();
+    moved.app.rules.setOwnerRule("bot", "granola:*", "allow");
+    moved.app.rules.setOwnerRule("bot", TEAM, "allow", "private_notes");
+    after(moved.source, "metadata", () => { moved.source.meetings = changed("m-team-1", board); });
+    expect((await moved.app.granola.getMeeting(moved.ctxFor("bot"), { ids: ["m-team-1"], purpose: PURPOSE })).meetings[0]).not.toHaveProperty("private_notes");
+    const late = setup();
+    late.app.rules.setOwnerRule("bot", "granola:*", "allow");
+    after(late.source, "getMeetings", () => { late.app.rules.setOwnerRule("bot", TEAM, "allow", "private_notes"); });
+    expect((await late.app.granola.getMeeting(late.ctxFor("bot"), { ids: ["m-team-1"], purpose: PURPOSE })).meetings[0]).not.toHaveProperty("private_notes");
+  });
+
+  it.each([["getMeeting", "metadata"], ["getTranscript", "transcript"]] as const)("keeps the approval when Granola does not give the meeting at the end (%s)", async (tool, read) => {
+    const w = setup();
+    const ctx = w.ctxFor("grok", "owner");
+    const id = (await w.app.granola[tool](ctx, { id: "m-team-1", ids: ["m-team-1"], purpose: PURPOSE })).pending!.request_id;
+    w.app.owner.decide(id, "allow_once");
+    let gone = true;
+    after(w.source, read, () => { if (gone) w.source.meetings = []; });
+    const r = await w.app.granola.resume(ctx, id);
+    expect(r).toMatchObject({ meetings: [], pending: { request_id: id }, message: "Granola did not find some meetings." });
+    expect(last(w).items.at(-1)).toMatchObject({ outcome: "not_returned" });
+    // Also when the first lookup does not find it.
+    expect((await w.app.granola.resume(ctx, id)).meetings).toEqual([]);
+    expect(statesOf(w, id)).toEqual({ [M_TEAM]: "approved_once" });
+    gone = false;
+    w.source.meetings = MEETINGS;
+    expect((await w.app.granola.resume(ctx, id)).meetings).toHaveLength(1);
+    expect(statesOf(w, id)).toEqual({ [M_TEAM]: "delivered" });
+  });
+});
+
+describe("denied meetings are not looked up", () => {
+  it("skips a meeting that a rule denies without its folders", async () => {
+    const w = setup();
+    w.app.rules.setOwnerRule("bot", "granola:*", "allow");
+    w.app.rules.setOwnerRule("bot", M_TEAM, "deny");
+    const ctx = w.ctxFor("bot");
+    expect((await w.app.granola.getMeeting(ctx, { ids: ["m-team-1", "m-none-2"], purpose: PURPOSE })).meetings.map((m) => m.id)).toEqual(["m-none-2"]);
+    expect(w.source.calls).toEqual(["list", "meta:m-none-2", "get:m-none-2"]);
+    w.source.calls = [];
+    expect(await w.app.granola.getMeeting(ctx, { ids: ["m-team-1"], purpose: PURPOSE })).toMatchObject({ status: "not_available", meetings: [] });
+    expect(w.source.calls).toEqual([]);
+    expect(last(w).items).toEqual([expect.objectContaining({ resource: M_TEAM, decision: "deny", outcome: "denied" })]);
+  });
+
+  it("skips a meeting that the owner denied, also after a rule allows it", async () => {
+    const w = setup();
+    const ctx = w.ctxFor("grok", "owner");
+    const id = (await w.app.granola.getMeeting(ctx, { ids: ["m-team-1", "m-none-2"], purpose: PURPOSE })).pending!.request_id;
+    w.app.owner.decide(id, "deny", M_TEAM);
+    w.app.owner.decide(id, "allow_once", M_NONE);
+    w.app.rules.setOwnerRule("grok", TEAM, "allow");
+    w.source.calls = [];
+    expect((await w.app.granola.resume(ctx, id)).meetings.map((m) => m.id)).toEqual(["m-none-2"]);
+    expect(w.source.calls).toEqual(["list", "meta:m-none-2", "get:m-none-2"]);
+  });
+});
+
+describe("a failed read", () => {
+  it.each(["listMeetings", "metadata"] as const)("opens no form, makes no request and tries no single meeting (%s)", async (read) => {
+    for (const [error, status, note] of [[new UpstreamError("bad", 500), "upstream_error", "operation_failed"], [new UpstreamError("quota", 429, undefined, 2000), "rate_limited", "rate_limited_upstream"],
+      [new GranolaPageError(), "upstream_error", "unreadable_response"]] as const) {
+      const w = setup();
+      w.app.rules.setOwnerRule("bot", M_NONE, "allow");
+      const failing = vi.fn(async () => { throw error; });
+      Object.assign(w.source, { [read]: failing });
+      const approver = new FakeApprover("elicitation", allow());
+      expect(await w.app.granola.getMeeting(w.ctxFor("bot", "client", approver), { ids: ["m-team-1", "m-none-2"], purpose: PURPOSE })).toMatchObject({ status, meetings: [], pending: null });
+      expect(failing).toHaveBeenCalledTimes(1);
+      expect(approver.prompts).toEqual([]);
+      expect(last(w)).toMatchObject({ note, request_id: null });
+    }
+  });
+
+  it("of the notes delivers nothing, tries no single meeting and keeps the approval", async () => {
+    const w = setup();
+    const ctx = w.ctxFor("grok", "owner");
+    const id = (await w.app.granola.getMeeting(ctx, { ids: ["m-team-1", "m-none-2"], purpose: PURPOSE })).pending!.request_id;
+    w.app.owner.decide(id, "allow_once");
+    const real = w.source.getMeetings.bind(w.source);
+    const failing = vi.fn(async () => { throw new UpstreamError("bad", 500); });
+    w.source.getMeetings = failing;
+    expect(await w.app.granola.resume(ctx, id)).toMatchObject({ status: "upstream_error", meetings: [] });
+    expect(failing).toHaveBeenCalledTimes(1);
+    w.source.getMeetings = real;
+    expect((await w.app.granola.resume(ctx, id)).meetings).toHaveLength(2);
+  });
+});
+
+describe("one request for one set of meetings", () => {
+  it("stores only the meetings of the question, never changes them, and gives another set another ID", async () => {
+    const w = setup();
+    w.app.rules.setOwnerRule("grok", TEAM, "allow");
+    const ctx = w.ctxFor("grok", "owner");
+    const first = await w.app.granola.getMeeting(ctx, { ids: ["m-team-1", "m-none-2"], purpose: PURPOSE });
+    expect(first.meetings.map((m) => m.id)).toEqual(["m-team-1"]);
+    const id = first.pending!.request_id, stored = payloadOf(w, id);
+    expect(stored).toMatchObject({ version: 4, ids: ["m-none-2"], folders: { [M_NONE]: [] } });
+    expect(Object.keys(stored.folders)).toEqual([M_NONE]);
+    w.source.meetings = changed("m-none-2", board);
+    await w.app.granola.resume(ctx, id);
+    expect(payloadOf(w, id)).toEqual(stored);
+    const other = await w.app.granola.getMeeting(ctx, { ids: ["m-board-3"], purpose: PURPOSE });
+    expect(other.pending!.request_id).not.toBe(id);
+  });
+
+  it("delivers under a list approval only the meetings that the owner was asked about", async () => {
+    const w = setup();
+    w.source.meetings = MEETINGS.slice(0, 2);
+    const ctx = w.ctxFor("grok", "owner");
+    const id = (await w.app.granola.listMeetings(ctx, list)).pending!.request_id;
+    w.app.owner.decide(id, "allow_once");
+    w.source.meetings = MEETINGS;
+    expect((await w.app.granola.resume(ctx, id)).meetings.map((m) => m.id)).toEqual(["m-none-2", "m-team-1"]);
+  });
+
+  it("closes a list approval when none of its meetings is there", async () => {
+    const w = setup();
+    w.source.meetings = MEETINGS.slice(0, 1);
+    const ctx = w.ctxFor("grok", "owner");
+    const id = (await w.app.granola.listMeetings(ctx, list)).pending!.request_id;
+    w.app.owner.decide(id, "allow_once");
+    w.source.meetings = MEETINGS.slice(1);
+    expect(await w.app.granola.resume(ctx, id)).toMatchObject({ meetings: [], pending: null });
+  });
+});
+
+describe("the folder names of a question", () => {
+  it("are the ones of now in the form of a later check", async () => {
+    const w = setup();
+    const approver = new FakeApprover("elicitation");
+    const ctx = w.ctxFor("bot", "client", approver);
+    const id = (await w.app.granola.getMeeting(ctx, { ids: ["m-team-1"], purpose: PURPOSE })).pending!.request_id;
+    w.source.meetings = changed("m-team-1", board);
+    await w.app.granola.resume(ctx, id);
+    expect(approver.prompts.map((p) => /folder \w+$/.exec(p.items[0]!.description)?.[0])).toEqual(["folder Team", "folder Board"]);
+  });
+
+  it("are the ones of now in the text for a native client", async () => {
+    const w = setup();
+    const ctx = w.ctxFor("native-bot", "native");
+    const id = (await w.app.granola.getMeeting(ctx, { ids: ["m-team-1"], purpose: PURPOSE })).pending!.request_id;
+    w.source.meetings = changed("m-team-1", board);
+    const pending = (await w.app.granola.resume(ctx, id)).pending!;
+    for (const text of [pending.items[0], pending.message]) { expect(text).toContain("folder Board"); expect(text).not.toContain("folder Team"); }
+  });
+
+  it("come from the list when the metadata does not name the folders", async () => {
+    const w = setup();
+    listGives(w.source, MEETINGS);
+    w.source.meetings = changed("m-team-1", { folders: null });
+    const approver = new FakeApprover("elicitation", deny);
+    await w.app.granola.getMeeting(w.ctxFor("bot", "client", approver), { ids: ["m-team-1"], purpose: PURPOSE });
+    expect(approver.prompts[0]!.items[0]!.description).toContain("folder Team");
+  });
+});
+
+describe("the owner queue", () => {
+  it("lets a new folder deny defeat an approval of a meeting with unknown folders", async () => {
+    const w = setup();
+    w.source.meetings = changed("m-team-1", { folders: null });
+    const id = (await w.app.granola.getMeeting(w.ctxFor("grok", "owner"), { ids: ["m-team-1"], purpose: PURPOSE })).pending!.request_id;
+    expect(payloadOf(w, id).folders).toEqual({ [M_TEAM]: null });
+    w.app.rules.setOwnerRule("grok", BOARD, "deny");
+    expect(w.app.owner.decide(id, "allow_once")).toEqual({ changed: 1, denied: 1 });
+  });
+
+  /** The request as the version before stored it: every row in `folders`, and [] for unknown folders. */
+  function old(w: World, id: string) {
+    w.app.db.prepare("UPDATE pending_requests SET operation = ? WHERE id = ?")
+      .run(JSON.stringify({ warden_payload: 1, connector: "granola", version: 3, payload: { ...payloadOf(w, id), version: 3, folders: { [M_TEAM]: [] } } }), id);
+  }
+
+  it("reads an empty folder list of an old request as unknown", async () => {
+    const w = setup();
+    const ctx = w.ctxFor("grok", "owner");
+    const ids = [];
+    for (let n = 0; n < 2; n++) ids.push((await w.app.granola.getMeeting(ctx, { ids: ["m-team-1"], purpose: PURPOSE })).pending!.request_id);
+    for (const id of ids) old(w, id);
+    w.app.owner.decide(ids[0]!, "allow_once");
+    expect((await w.app.granola.resume(ctx, ids[0]!)).meetings).toHaveLength(1);
+    w.app.rules.setOwnerRule("grok", BOARD, "deny");
+    expect(w.app.owner.decide(ids[1]!, "allow_once")).toEqual({ changed: 1, denied: 1 });
+  });
+
+  it("can only deny an old list request, because its approval has no exact scope", async () => {
+    const w = setup();
+    const id = (await w.app.granola.listMeetings(w.ctxFor("grok", "owner"), list)).pending!.request_id;
+    old(w, id);
+    expect(() => w.app.owner.decide(id, "allow_once")).toThrow("The owner can only deny it");
+    expect(w.app.owner.decide(id, "deny")).toMatchObject({ denied: 1 });
+  });
+});
+
+it("reads the rules a fixed number of times for any number of meetings", async () => {
+  const count = async (meetings: number) => {
+    const w = setup();
+    w.source.meetings = Array.from({ length: meetings }, (_, n) => ({ ...MEETINGS[0]!, id: `m${n}`, folders: null }));
+    w.app.rules.setOwnerRule("bot", "granola:*", "allow");
+    const lists = vi.spyOn(w.app.rules, "list"), finds = vi.spyOn(w.app.rules, "find");
+    await w.app.granola.listMeetings(w.ctxFor("bot"), { ...list, limit: 500 });
+    return [lists.mock.calls.length, finds.mock.calls.length];
+  };
+  expect(await count(5)).toEqual(await count(300));
+  expect((await count(5))[1]).toBe(0);
 });

@@ -571,6 +571,8 @@ Stable audit bytes matter more than one generic driver. The lifecycle still enfo
 Each pending request stores the payload of its connector in the `operation` column.
 New rows use an envelope: `{"warden_payload":1,"connector":"<id>","version":<n>,"payload":{...}}`.
 Rows from an older version have no envelope. Each connector still reads its own old rows.
+One exception: Granola does not read a list request (meetings or folders) from before payload version 4, because its approval has no exact scope. The owner can only deny it, and the agent must ask again.
+Before version 4, Granola stored unknown folders as an empty list. Warden reads such an empty list as unknown, so a deny rule on any folder also refuses the old request.
 A vault request stores no payload (NULL), as before.
 
 `check_request`, `approve_request` and `warden approval` find the connector of a request by this payload.
@@ -1107,12 +1109,13 @@ Create the rules on the Rules page of the [web app](#web-app).
 | One Granola meeting (`granola:meeting:<id>`) | One meeting. |
 
 The default is ask. A meeting outside any folder also asks.
-A deny rule at any level wins.
+A deny rule at any level wins, also a deny rule for all agents over a rule of one agent.
+If Granola does not name the folders of a meeting, a deny rule on any folder denies it, and an ask rule on any folder asks.
 Then the meeting rule applies, then the folder rule, then the rule for all meetings.
 The kind of request (More options) can be:
 
 - `search` for the lists, `read` for notes.
-- `transcript` for transcripts. Your own rule for any kind of request also covers transcripts. A rule from an approved request does not. A rule for `transcript` wins over a rule for any kind of request on the same target.
+- `transcript` for transcripts. Your own rule for any kind of request also covers transcripts. A rule from an approved request does not. On the same target, a deny rule for any kind of request always wins. Without such a deny rule, a rule for `transcript` wins over a rule for any kind of request.
 - `private_notes` for your private notes. Without an allow rule for `private_notes`, Warden removes them.
 - `digest` for `granola_ask`. The tool is off until you add an allow or ask rule for `digest`. It also stops if the agent has a deny rule on a folder or meeting.
 

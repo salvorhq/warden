@@ -31,7 +31,8 @@
         ]
       ],
       "provider_calls": [
-        "list"
+        "list",
+        "meta:m-team-1"
       ]
     },
     {
@@ -82,6 +83,7 @@
       ],
       "provider_calls": [
         "list",
+        "meta:m-team-1",
         "get:m-team-1"
       ]
     },
@@ -102,7 +104,8 @@
       },
       "owner_prompts": [],
       "provider_calls": [
-        "list"
+        "list",
+        "meta:m-team-1"
       ]
     },
     {
@@ -127,7 +130,8 @@
         ]
       ],
       "provider_calls": [
-        "list"
+        "list",
+        "meta:m-team-1"
       ]
     },
     {
@@ -169,6 +173,7 @@
       "owner_prompts": [],
       "provider_calls": [
         "list",
+        "meta:m-team-1",
         "get:m-team-1"
       ]
     },
@@ -187,7 +192,8 @@
       },
       "owner_prompts": [],
       "provider_calls": [
-        "list"
+        "list",
+        "meta:m-team-1"
       ]
     },
     {
@@ -236,6 +242,7 @@
       ],
       "provider_calls": [
         "list",
+        "meta:m-team-1",
         "get:m-team-1"
       ]
     },
@@ -361,7 +368,9 @@
       ],
       "provider_calls": [
         "list",
-        "transcript:m-team-1"
+        "meta:m-team-1",
+        "transcript:m-team-1",
+        "meta:m-team-1"
       ]
     },
     {
@@ -423,7 +432,8 @@
       },
       "owner_prompts": [],
       "provider_calls": [
-        "list"
+        "list",
+        "meta:m-team-1"
       ]
     },
     {
@@ -509,6 +519,7 @@
       "owner_prompts": [],
       "provider_calls": [
         "list",
+        "meta:m-team-1",
         "get:m-team-1"
       ]
     },
@@ -529,7 +540,8 @@
       },
       "owner_prompts": [],
       "provider_calls": [
-        "list"
+        "list",
+        "meta:m-team-1"
       ]
     }
   ],

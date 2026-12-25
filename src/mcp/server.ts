@@ -117,17 +117,25 @@ function buildTracked(app: App, config: Config, agent: AgentRow, session: McpSes
       return typeof code === "number" && Number.isSafeInteger(code) ? { code } : {};
     };
     report("approval_started");
-    if (!firstPing) {
-      const ping: Promise<unknown> = server.server.request({ method: "ping" }, EmptyResultSchema, {
-        timeout: Math.min(options.timeout, 3000), signal, relatedRequestId: extra.requestId,
-      });
-      firstPing = ping;
-      // A failed ping must not stop the next form, also when this form ended before the ping did.
-      ping.catch(() => { if (firstPing === ping) firstPing = undefined; });
+    // Several forms can share the first ping, so an answer to one of them does not cancel it. The ping goes over the stream of
+    // the call that sent it and ends with that call. A form that shared the ping of another call then sends its own ping.
+    for (;;) {
+      const left = options.timeout - (Date.now() - started);
+      if (left <= 0) break;
+      const own = !firstPing;
+      if (!firstPing) {
+        const ping: Promise<unknown> = server.server.request({ method: "ping" }, EmptyResultSchema, {
+          timeout: Math.min(left, 3000), signal, relatedRequestId: extra.requestId,
+        });
+        firstPing = ping;
+        // A failed ping must not stop the next form, also when this form ended before the ping did.
+        ping.catch(() => { if (firstPing === ping) firstPing = undefined; });
+      }
+      try { await untilAborted([options.signal, signal], { work: firstPing, ms: left }); break; }
+      catch (error) {
+        if (own || signal.aborted) { report("ping_failed", errorFields(error)); throw error; }
+      }
     }
-    // Several forms can share the first ping, so an answer to one of them does not cancel it.
-    try { await untilAborted([options.signal], { work: firstPing }); }
-    catch (error) { report("ping_failed", errorFields(error)); throw error; }
     if (options.signal?.aborted) { report("form_cancelled"); throw new Error("The request has an answer."); }
     const timeout = options.timeout - (Date.now() - started);
     if (timeout <= 0) { report("timeout_before_form"); throw new Error("The prompt timed out."); }

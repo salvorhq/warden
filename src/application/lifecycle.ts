@@ -257,6 +257,8 @@ export class Call {
    *  - the form answers: the result holds the answers of the form;
    *  - somebody else answers, all items or some: the open form is cancelled, and the result is "pending". The caller then reads
    *    the stored items, delivers what is approved and reports what still waits;
+   *  - the call ends first: syncWaitMs also limits the form, so a form never holds one call longer than syncWaitMs or past
+   *    the expiry of the request. A syncWaitMs of 0 sets no limit: the form then has its own time, and no wait follows it.
    *  - nobody answers: the call stays open until syncWaitMs after the creation of the request, then the result is "pending".
    * It throws when the caller is gone. Nothing is claimed then, and the request stays in the queue.
    */
@@ -270,10 +272,15 @@ export class Call {
     // The agent asks in its chat, so it needs the pending answer now. Chat cannot approve a change, so a change waits as usual.
     if (path === "chat" && !(prompt.notion?.write || prompt.calendar?.create || prompt.drive?.write)) return pending;
     const { signal } = this.ctx;
+    const { syncWaitMs = 0, hosted } = this.deps;
+    const now = () => (this.deps.now ?? (() => new Date()))().getTime();
+    const expiry = Date.parse(request.expires_at);
+    // The form counts from the start of this call. A check_request long after the creation of the request can then still show one.
+    const formMs = syncWaitMs > 0 ? Math.min(syncWaitMs, expiry - now()) : undefined;
     const watch = this.life.watch(request.id);
     try {
-      if (path === "elicitation") {
-        const asked = this.ctx.approver.request({ requestId: request.id, agent: this.agent, ...prompt }, { signal: watch.signal });
+      if (path === "elicitation" && (formMs === undefined || formMs > 0)) {
+        const asked = this.ctx.approver.request({ requestId: request.id, agent: this.agent, ...prompt }, { signal: watch.signal, ...(formMs === undefined ? {} : { timeoutMs: formMs }) });
         const form = await untilAborted([watch.signal, signal], { work: asked });
         if (!form) void asked.then((late) => { if (late.kind === "answered") logLateElicitation(); }, () => undefined);
         else if (form.value.kind === "answered") {
@@ -285,11 +292,9 @@ export class Call {
           logLateElicitation();
         }
       }
-      const { syncWaitMs = 0, hosted } = this.deps;
       // Without a signal, nobody can end the wait early, so the call does not wait.
       if (!hosted && syncWaitMs > 0 && signal && this.ctx.hold !== false) {
-        const end = Math.min(Date.parse(request.created_at) + syncWaitMs, Date.parse(request.expires_at));
-        const ms = end - (this.deps.now ?? (() => new Date()))().getTime();
+        const ms = Math.min(Date.parse(request.created_at) + syncWaitMs, expiry) - now();
         if (ms > 0 && !watch.check()) await untilAborted([watch.signal, signal], { ms });
       }
     } finally { watch.close(); }

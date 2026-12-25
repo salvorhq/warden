@@ -15,7 +15,7 @@ import { DiskAssetManifest } from "../src/web/assets.js";
 import type { HostedWebOptions } from "../src/web/hosted.js";
 import { glyph } from "../src/web/html-core.js";
 import { agentsPage } from "../src/web/pages/agents.js";
-import { makeApp, StubResolver, tempDb, testConfig } from "./helpers.js";
+import { FakeApprover, makeApp, StubResolver, tempDb, testConfig } from "./helpers.js";
 
 const HOST = "owner.warden.example";
 const CSRF = "c".repeat(43);
@@ -740,6 +740,37 @@ describe("core web UI", () => {
     expect(after).toContain("Approved today (UTC)</dt><dd>0</dd>");
     expect(after).toContain("Total approved</dt><dd>1</dd>");
     expect(after).toContain("Denied</dt><dd>0</dd>");
+  });
+
+  it.each([
+    ["deny", 1], ["deny", 2], ["allow_once", 1],
+  ] as const)("counts one owner answer (%s, %i resources) during a held call once for each resource", async (answer, count) => {
+    const fits = { relevance: 0.95, purposeFit: 0.95 };
+    const resources = ["vault://person/dob", "vault://home/address"].slice(0, count);
+    const app = makeApp(Object.fromEntries(resources.map((resource) => [resource, fits])), undefined, {}, "sync_wait_seconds: 20");
+    app.agents.add("codex");
+    const t = open(app);
+    const reply = app.warden.ask({ agent: app.agents.get("codex")!, approver: new FakeApprover("none"), signal: new AbortController().signal },
+      { question: "Birthday and address?", purpose: "Fill in a fictional form" });
+    const id = await vi.waitFor(() => { const found = app.owner.list()[0]?.id; expect(found).toBeDefined(); return found!; });
+    app.owner.decide(id, answer);
+    await reply;
+    const entries = app.audit.tail(10).map((row) => row.entry).filter((e) => e.request_id === id);
+    expect(entries.map((e) => [e.tool, e.items.length])).toEqual([["owner_decision", count], ["ask", count]]);
+    const page = await t.text("/");
+    expect(page).toContain(`Denied</dt><dd>${answer === "deny" ? count : 0}</dd>`);
+    expect(page).toContain(`Total approved</dt><dd>${answer === "deny" ? 0 : count}</dd>`);
+  });
+
+  it("counts an approval once, on the day of the answer, when the call did not deliver it", async () => {
+    const t = open();
+    const item = { resource: "email:*", rule: "default", decision: "ask", outcome: "approved" } as const;
+    const answer = entry({ tool: "owner_decision", approval_path: "owner", request_id: "req_held", items: [{ ...item, approval: "allow_once" }] });
+    t.app.audit.append({ ...answer, ts: "2020-01-01T23:59:59Z" });
+    t.app.audit.append({ ...answer, tool: "search_messages", items: [item] });
+    const page = await t.text("/");
+    expect(page).toContain("Approved today (UTC)</dt><dd>0</dd>");
+    expect(page).toContain("Total approved</dt><dd>1</dd>");
   });
 
   it("counts each approval and denial in a partial answer", async () => {

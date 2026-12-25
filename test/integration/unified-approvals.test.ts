@@ -287,6 +287,74 @@ describe("the call stays open for the owner", () => {
     expect(Date.now() - started).toBeLessThan(250);
   });
 
+  it("sync_wait_seconds is shorter than prompt_wait_seconds: the form closes at the end of the call, and the request waits", async () => {
+    const { app, url } = await serve("sync_wait_seconds: 0.6\nprompt_wait_seconds: 20");
+    const c = await connect(url, app.agents.add("forms").token);
+    const started = Date.now();
+    const reply = await c.dob();
+    expect(Date.now() - started).toBeGreaterThanOrEqual(500);
+    expect(Date.now() - started).toBeLessThan(5_000);
+    expect(c.forms).toHaveLength(1);
+    await vi.waitFor(() => expect(c.forms[0]!.signal.aborted).toBe(true));
+    const id = reply.pending!.request_id;
+    expect(reply).toMatchObject({ status: "ok", items: [], pending: { approval_url: `/approvals/${id}` } });
+    expect(states(app, id)).toEqual(["pending"]);
+    await idle(app);
+    // The wait since the creation of the request is over. A later check_request still shows a form.
+    const rest = c.call("check_request", { request_id: id });
+    (await openForm(c.forms, 2)).answer({ action: "accept", content: { person_dob: "allow_once" } });
+    expect((await rest).items).toHaveLength(1);
+  });
+
+  it("sync_wait_seconds: 0 does not limit the form, and no wait follows it", async () => {
+    const { app, url } = await serve("sync_wait_seconds: 0\nprompt_wait_seconds: 0.6");
+    const c = await connect(url, app.agents.add("forms").token);
+    const started = Date.now();
+    const reply = await c.dob();
+    expect(Date.now() - started).toBeGreaterThanOrEqual(500);
+    expect(Date.now() - started).toBeLessThan(5_000);
+    expect(c.forms).toHaveLength(1);
+    expect(states(app, reply.pending!.request_id)).toEqual(["pending"]);
+  });
+
+  it("the request ends before the form does: the form closes at the expiry", async () => {
+    const { app, url } = await serve(LONG);
+    const c = await connect(url, app.agents.add("forms").token);
+    const create = app.pending.create.bind(app.pending);
+    vi.spyOn(app.pending, "create").mockImplementation((input) => create(input, 0.6 / 3600));
+    const started = Date.now();
+    expect(await c.dob()).toMatchObject({ status: "not_available", items: [], pending: null });
+    expect(Date.now() - started).toBeLessThan(10_000);
+    expect(c.forms).toHaveLength(1);
+    await vi.waitFor(() => expect(c.forms[0]!.signal.aborted).toBe(true));
+  });
+
+  it("a cancel of one call during the first ping does not stop the form of another call", async () => {
+    const { app, url } = await serve(LONG);
+    const c = await connect(url, app.agents.add("forms").token);
+    // The client does not answer the first ping, so both calls wait for it when the first call ends.
+    let pings = 0;
+    const receive = c.transport.onmessage!;
+    c.transport.onmessage = (message) => {
+      if ((message as { method?: string }).method === "ping" && ++pings === 1) return;
+      receive(message);
+    };
+    const abort = new AbortController();
+    const first = expect(c.call("request_data", { resource: DOB, purpose: PURPOSE }, abort.signal)).rejects.toThrow();
+    await vi.waitFor(() => expect(pings).toBe(1), { timeout: 5_000 });
+    const second = c.call("request_data", { resource: ADDRESS, purpose: PURPOSE });
+    await vi.waitFor(() => expect(app.lifecycle.waiters.size).toBe(2), { timeout: 5_000 });
+    abort.abort();
+    await first;
+    const form = await openForm(c.forms);
+    expect(form.properties).toEqual(["home_address"]);
+    expect(pings).toBe(2);
+    form.answer({ action: "accept", content: { home_address: "allow_once" } });
+    expect((await second).items).toMatchObject([{ resource: ADDRESS }]);
+    expect(c.forms).toHaveLength(1);
+    await idle(app);
+  });
+
   it("the request ends before the wait does: the call ends at the expiry", async () => {
     const { app, url } = await serve(LONG);
     const c = await connect(url, app.agents.add("plain").token, {});

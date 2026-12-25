@@ -405,7 +405,7 @@ The owner can answer in three places: the web app, the local command, and a form
 You do not select one of them. The first answer wins.
 
 1. Warden saves the request. It shows at once in **Approvals** and in `warden approval list`.
-2. When the client supports forms, Warden opens a form for `prompt_wait_seconds` (default 45).
+2. When the client supports forms, Warden opens a form for `prompt_wait_seconds` (default 45). `sync_wait_seconds` also limits the form, unless it is 0.
 3. The tool call stays open for `sync_wait_seconds` (default 120), counted from the creation of the request.
 4. After your answer, the same call returns the data. An open form closes.
 5. Without an answer, the call returns `pending` with a request ID and a link. The client calls `check_request` later.
@@ -659,7 +659,6 @@ Empty and nonempty queries follow the same approval path.
 A raw chat name needs approval unless existing source authority covers the whole name query.
 An exact chat URI can use its existing rule or grant directly.
 New query approvals create no permanent grant. Existing grants retain their scope.
-Native mode uses the agent's own form. It permits Allow once or Deny and records `weak: true`.
 
 Warden reads current text after approval and checks the current rules before delivery.
 It excludes chats that became hidden or removed.

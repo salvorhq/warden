@@ -13,10 +13,10 @@ class PromptOnce implements Approver {
   private used = false;
   constructor(private readonly inner: Approver) {}
   get path() { return this.inner.path; }
-  async request(prompt: ApprovalPrompt): Promise<ApprovalResult> {
+  async request(prompt: ApprovalPrompt, options?: Parameters<Approver["request"]>[1]): Promise<ApprovalResult> {
     if (this.used) return { kind: "pending" };
     this.used = true;
-    return this.inner.request(prompt);
+    return this.inner.request(prompt, options);
   }
 }
 

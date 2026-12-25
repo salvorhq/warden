@@ -144,8 +144,11 @@ export type ApprovalResult =
 
 export interface Approver {
   readonly path: "elicitation" | "chat" | "owner" | "none";
-  /** `signal` aborts when another surface answered the request. The approver then closes what it shows. */
-  request(prompt: ApprovalPrompt, options?: { signal?: AbortSignal }): Promise<ApprovalResult>;
+  /**
+   * `signal` aborts when another surface answered the request. The approver then closes what it shows.
+   * `timeoutMs`: the time that the call has left. The approver closes what it shows at the end of it, or earlier.
+   */
+  request(prompt: ApprovalPrompt, options?: { signal?: AbortSignal; timeoutMs?: number }): Promise<ApprovalResult>;
 }
 
 export interface Item {

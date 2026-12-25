@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import type { CallContext } from "../src/application/context.js";
 import { mergeResponses, MessageRouter } from "../src/messages/router.js";
 import type { MessageResponse } from "../src/messages/types.js";
 import { FakeApprover } from "./helpers.js";
@@ -30,6 +31,16 @@ describe("MessageRouter", () => {
     expect(f.calls).toEqual(["whatsapp", "email"]);
     expect(approver.prompts).toHaveLength(1);
     expect(r).toMatchObject({ source: "mixed", status: "ok", pending: { request_id: "req_whatsapp" }, more_pending: [{ request_id: "req_email" }] });
+  });
+
+  it("passes the time limit and the cancel signal of the call to the approver in a mixed request", async () => {
+    const options = { signal: new AbortController().signal, timeoutMs: 5 };
+    const source = { search: async (ctx: CallContext) => { await ctx.approver.request({} as never, options); return empty("x"); } };
+    const router = new MessageRouter({ whatsapp: source as never, email: source as never, emailEnabled: () => true, whatsappEnabled: () => true });
+    const approver = new FakeApprover("elicitation");
+    const request = vi.spyOn(approver, "request");
+    await router.search({ agent: { id: "a" } as never, approver }, { query: "x", purpose: "p" });
+    expect(request.mock.calls).toEqual([[{}, options]]);
   });
 
   it("picks the source from the arguments", async () => {

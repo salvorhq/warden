@@ -85,10 +85,13 @@ ${body}</section>`;
 function statsPanel(audit: OverviewView["audit"], now: number, windowSize: number): Raw {
   const day = 86_400_000;
   const today = Math.floor(now / day);
-  let approved = 0, approvedToday = 0, denied = 0;
+  // One decision can be in two entries: the owner's answer, and the call that waited for it. Count it once for each request
+  // and resource. An entry without a request counts by itself.
+  const approved = new Map<string, string>();
+  const denied = new Set<string>();
   // Read withdrawals before their approvals. An owner can withdraw just one resource.
   const withdrawn = new Map<string, Set<string>>();
-  for (const { entry } of audit.toReversed()) {
+  for (const { seq, entry } of audit.toReversed()) {
     if (entry.tool === "rule_change" || entry.write?.phase === "intent" || entry.write?.phase === "receipt") continue;
     if (entry.tool === "check_request" && !(entry.approval_path === "elicitation" && entry.items.some((i) => i.approval !== undefined))) continue;
     if (entry.withdrawal) {
@@ -100,20 +103,20 @@ function statsPanel(audit: OverviewView["audit"], now: number, windowSize: numbe
       continue;
     }
     const revoked = entry.request_id ? withdrawn.get(entry.request_id) : undefined;
-    let approvals = 0;
-    for (const item of entry.items) {
+    for (const [index, item] of entry.items.entries()) {
       if (item.outcome === "pending") continue;
-      if (itemDenial(item) !== null) denied++;
-      else if (approvedItem(item) && !revoked?.has(item.resource)) approvals++;
+      const key = JSON.stringify(entry.request_id ? [entry.request_id, item.resource] : [seq, index]);
+      if (itemDenial(item) !== null) denied.add(key);
+      // The oldest entry comes last. Its time is the time of the decision.
+      else if (approvedItem(item) && !revoked?.has(item.resource)) approved.set(key, entry.ts);
     }
-    approved += approvals;
-    if (approvals && Math.floor(Date.parse(entry.ts) / day) === today) approvedToday += approvals;
   }
+  const approvedToday = [...approved.values()].filter((ts) => Math.floor(Date.parse(ts) / day) === today).length;
   return html`<section class="panel stats" aria-labelledby="stats-title">
 <div><h2 id="stats-title">Stats</h2>${windowSize ? html`<p>Last ${windowSize} audit entries</p>` : ""}</div>
 <dl><div><dt>Approved today (UTC)</dt><dd>${approvedToday}</dd></div>
-<div><dt>Denied</dt><dd>${denied}</dd></div>
-<div><dt>Total approved</dt><dd>${approved}</dd></div></dl>
+<div><dt>Denied</dt><dd>${denied.size}</dd></div>
+<div><dt>Total approved</dt><dd>${approved.size}</dd></div></dl>
 </section>`;
 }
 

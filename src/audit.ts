@@ -1,4 +1,5 @@
 import { statement } from "./store/sqlite/statements.js";
+import { OWNER_DECISION_REQUEST } from "./store/sqlite/migrations/005-owner-decision-index.js";
 import type { SqlDatabase } from "./ports/sql.js";
 import { createHash } from "node:crypto";
 import type { WriteAudit } from "./executions.js";
@@ -253,6 +254,9 @@ export function canonicalJson(value: unknown): string {
   return json;
 }
 
+/** It runs inside the closing transaction of a call, so it must use the index audit_owner_decision (migration 005). */
+export const OWNER_DECIDED_SQL = `SELECT 1 FROM audit WHERE ${OWNER_DECISION_REQUEST} = ? AND ts >= ? LIMIT 1`;
+
 const hashOf = (prevHash: string, entryJson: string) =>
   createHash("sha256").update(prevHash).update(entryJson).digest("hex");
 
@@ -290,13 +294,11 @@ export class SqliteAuditLog implements AuditLog, AuditCheckpointReader {
     return (statement(this.db, "SELECT hash FROM audit WHERE seq = ?").get(seq) as { hash: string } | undefined)?.hash;
   }
 
-  /** Newest first. Pass the last sequence as beforeSeq for the next page. Time bounds are inclusive. */
   ownerDecided(requestId: string, since: string): boolean {
-    // `ts` stands before the entry in the row, so the scan reads the text of the recent rows only.
-    return statement(this.db, `SELECT 1 FROM audit WHERE ts >= ? AND instr(entry, ?) > 0
-      AND json_extract(entry, '$.tool') = 'owner_decision' AND json_extract(entry, '$.request_id') = ? LIMIT 1`).get(since, requestId, requestId) !== undefined;
+    return statement(this.db, OWNER_DECIDED_SQL).get(requestId, since) !== undefined;
   }
 
+  /** Newest first. Pass the last sequence as beforeSeq for the next page. Time bounds are inclusive. */
   page({ beforeSeq, afterSeq, limit, filter = {} }: AuditPageOptions): AuditRow[] {
     positiveInteger(limit, "page limit", 10_000);
     if (beforeSeq !== undefined) positiveInteger(beforeSeq, "cursor");

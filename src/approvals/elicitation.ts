@@ -72,6 +72,7 @@ export function drivePromptText(p: ApprovalPrompt): string {
 /**
  * Spec §9.3. One field per item. Timeout or disconnect → pending; decline/cancel → deny all.
  * `signal`: another surface answered. The form is then cancelled, and the result is pending, never a denial.
+ * `timeoutMs`: the time that the call has left. It can only shorten the time of the form.
  */
 export class ElicitationApprover implements Approver {
   readonly path = "elicitation" as const;
@@ -82,8 +83,9 @@ export class ElicitationApprover implements Approver {
     private readonly keyOf: (uri: string) => string,
   ) {}
 
-  async request(prompt: ApprovalPrompt, { signal }: { signal?: AbortSignal } = {}): Promise<ApprovalResult> {
-    if (prompt.messages || prompt.calendar || prompt.drive) return this.requestQuery(prompt, signal);
+  async request(prompt: ApprovalPrompt, { signal, timeoutMs = this.waitMs }: { signal?: AbortSignal; timeoutMs?: number } = {}): Promise<ApprovalResult> {
+    const timeout = Math.min(this.waitMs, timeoutMs);
+    if (prompt.messages || prompt.calendar || prompt.drive) return this.requestQuery(prompt, timeout, signal);
     const properties: Record<string, object> = {};
     const uriOf: Record<string, string> = {};
     for (const item of prompt.items) {
@@ -100,7 +102,7 @@ export class ElicitationApprover implements Approver {
     try {
       result = await this.elicit(
         { message: prompt.notion ? notionPromptText(prompt) : promptText(prompt), requestedSchema: { type: "object", properties, required: Object.keys(properties) } },
-        { timeout: this.waitMs, ...(signal ? { signal } : {}) },
+        { timeout, ...(signal ? { signal } : {}) },
       );
     } catch {
       return { kind: "pending" };
@@ -115,7 +117,7 @@ export class ElicitationApprover implements Approver {
     return { kind: "answered", answers };
   }
 
-  private async requestQuery(prompt: ApprovalPrompt, signal: AbortSignal | undefined): Promise<ApprovalResult> {
+  private async requestQuery(prompt: ApprovalPrompt, timeout: number, signal: AbortSignal | undefined): Promise<ApprovalResult> {
     const properties = {
       query: prompt.calendar
         ? { type: "string", title: "Google Calendar request", description: "Allow this one request.", oneOf: CHOICES }
@@ -131,7 +133,7 @@ export class ElicitationApprover implements Approver {
     try {
       result = await this.elicit(
         { message: prompt.calendar ? calendarPromptText(prompt) : prompt.drive ? drivePromptText(prompt) : chatPromptText(prompt), requestedSchema: { type: "object", properties, required: ["query"] } },
-        { timeout: this.waitMs, ...(signal ? { signal } : {}) },
+        { timeout, ...(signal ? { signal } : {}) },
       );
     } catch {
       return { kind: "pending" };

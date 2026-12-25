@@ -22,25 +22,42 @@ const text = (value: string) => clean(value).replace(/\s+/g, " ").trim();
 
 const fit = (value: string, width: number) => wrap(text(value), width);
 
-// Split oversized words here so the terminal cannot wrap them onto a line without a rail.
+// Terminals disagree on Unicode widths. Reserve two cells per non-ASCII code point.
+const agentCharWidth = (char: string) => char.codePointAt(0)! > 0x7f ? 2 : 1;
+
+function agentCells(value: string): number {
+  let width = 0;
+  for (const char of value) width += agentCharWidth(char);
+  return width;
+}
+
+// Wrap at spaces and split oversized words so every line keeps its rail.
 function fitAgentText(value: string, width: number): string[] {
-  return fit(value, width).flatMap(line => {
-    if (cells(line) <= width) return [line];
-    const parts: string[] = [];
-    let part = "";
-    let used = 0;
-    for (const char of line) {
-      const size = cells(char);
+  const lines: string[] = [];
+  let line = "";
+  let used = 0;
+  for (const word of text(value).split(" ")) {
+    if (line && used + 1 + agentCells(word) > width) {
+      lines.push(line);
+      line = "";
+      used = 0;
+    }
+    if (line) {
+      line += " ";
+      used++;
+    }
+    for (const char of word) {
+      const size = agentCharWidth(char);
       if (used + size > width) {
-        parts.push(part);
-        part = "";
+        lines.push(line);
+        line = "";
         used = 0;
       }
-      part += char;
+      line += char;
       used += size;
     }
-    return [...parts, part];
-  });
+  }
+  return [...lines, line];
 }
 
 function view(ui: Ui, title: string, summary: string, rows: Row[], empty?: [string, string?]): string[] {
@@ -67,7 +84,8 @@ function view(ui: Ui, title: string, summary: string, rows: Row[], empty?: [stri
     }
     const first = stacked ? indent : `  ${badge}${pad(ui.bold(name), column)}  `;
     const rail = row.agentText ? ui.tone("rail", ui.glyphs.rail) + " " : "";
-    const fitBody = (line: string) => row.agentText ? fitAgentText(line, room - cells(rail)) : fit(line, room);
+    const bodyWidth = row.agentText ? width - agentCells(clean(first + rail)) : room;
+    const fitBody = (line: string) => row.agentText ? fitAgentText(line, bodyWidth) : fit(line, room);
     const details = Array.isArray(row.detail) ? row.detail : [row.detail];
     lines.push(...details.flatMap(fitBody).map((s, i) => (i ? indent : first) + rail + s));
     if (row.note) lines.push(...fitBody(row.note).map(s => indent + rail + ui.tone("dim", s)));

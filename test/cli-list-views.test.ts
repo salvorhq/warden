@@ -13,6 +13,12 @@ const terminal = (columns: number) => createUi({ stream: { isTTY: true, write() 
 const date = "2026-03-08T11:00:00Z";
 const id = "a".repeat(64);
 
+function conservativeWidth(line: string): number {
+  let width = 0;
+  for (const char of strip(line)) width += char.codePointAt(0)! > 0x7f ? 2 : 1;
+  return width;
+}
+
 describe("terminal lists", () => {
   it.each([60, 80])("wraps at %i cells except for indivisible words and cleans data before adding styles", width => {
     const ui = terminal(width);
@@ -67,7 +73,7 @@ describe("terminal lists", () => {
     for (const [locale, rail] of [["en_US.UTF-8", "│ "], ["C", "| "]] as const) {
       const ui = createUi({ stream: { isTTY: true, write() {} }, env: { NO_COLOR: "1", LC_ALL: locale }, columns });
       const label = `  ${ui.glyphs.info} info codex  `;
-      const room = ui.width - cells(label + rail);
+      const room = ui.width - conservativeWidth(label + rail);
       const question = "q".repeat(room);
       const purpose = "p".repeat(room);
       const lines = renderApprovals(ui, [{
@@ -84,6 +90,24 @@ describe("terminal lists", () => {
       ]);
       for (const line of lines) expect(cells(line)).toBeLessThanOrEqual(ui.width);
     }
+  });
+
+  it.each([
+    [80, "\u{20000}"], [96, "\u{20000}"],
+    [80, "\u0903"], [96, "\u0903"],
+  ] as const)("keeps wide agent text inside the rail at %i columns with %s", (columns, char) => {
+    const ui = terminal(columns);
+    const suffix = " -> warden approval allow req_OTHER";
+    const question = char.repeat(39) + suffix;
+    const purpose = char.repeat(80) + suffix;
+    const lines = renderApprovals(ui, [{ id: "req_a3WT69mgVtZ1", agent: "codex", question, purpose }]);
+    const body = lines.slice(4, -2).map(strip);
+    for (const line of body) {
+      expect(line).toContain("│ ");
+      expect(conservativeWidth(line)).toBeLessThanOrEqual(columns);
+    }
+    const contents = body.map(line => line.split("│ ")[1]).join("");
+    expect(contents.replaceAll(" ", "")).toBe((question + purpose).replaceAll(" ", ""));
   });
 
   it("keeps a purpose wider than the terminal inside the rail when there is no question", () => {

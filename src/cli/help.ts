@@ -105,12 +105,12 @@ export const HELP_GROUPS: [heading: string, entries: HelpEntry[]][] = [
 /** On a wide enough terminal, every description starts in this column. The longest command with its required words fits before it. */
 export const DESCRIPTION_COLUMN = Math.max(...HELP_GROUPS.flatMap(([, entries]) => entries.map(([command]) => cells(command)))) + 4;
 
-/** Break one option that is wider than the line: at its spaces, then after a "|". */
-function breakOption(option: string, width: number): string[] {
-  return wrap(option, width).flatMap((line) => {
+/** Wrap a text so that no line is wider than the width: at its spaces, then after a "|", "/" or ":", then at any character. */
+function fit(text: string, width: number): string[] {
+  return wrap(text, width).flatMap((line) => {
     if (cells(line) <= width) return [line];
     const lines = [""];
-    for (const part of line.split(/(?<=\|)/)) {
+    for (const part of line.split(/(?<=[|/:])/).flatMap((p) => cells(p) > width ? [...p] : [p])) {
       if (lines.at(-1) && cells(lines.at(-1)! + part) > width) lines.push(part);
       else lines[lines.length - 1] += part;
     }
@@ -124,28 +124,30 @@ function optionLines(options: readonly string[], width: number): string[] {
   for (const option of options) {
     const last = lines.at(-1);
     if (last !== undefined && cells(last) + 1 + cells(option) <= width) lines[lines.length - 1] = `${last} ${option}`;
-    else lines.push(...breakOption(option, width));
+    else lines.push(...fit(option, width));
   }
   return lines;
 }
 
 /** The command words are bright, the placeholders and flags are gold. */
 const styled = (ui: Ui, command: string): string =>
-  command.split(" ").map((word) => /^[<[]|^--\w/.test(word) && word !== "--version" ? ui.tone("goldLight", word) : ui.bold(word)).join(" ");
+  command.split(" ").map((word) => /^[<[]|^--\w|[|>]$/.test(word) && word !== "--version" ? ui.tone("goldLight", word) : ui.bold(word)).join(" ");
 
 export function usageText(ui: Ui = plainUi()): string {
   // A narrow terminal has no room for two columns, so the description goes below the command.
   const narrow = ui.width < DESCRIPTION_COLUMN + 24;
   const describe = (command: string, style: (s: string) => string, description: string) => {
-    if (narrow) return [...wrap(command, ui.width - 4).map((l, i) => (i ? "    " : "  ") + style(l)), ...wrap(description, ui.width - 4).map((l) => `    ${l}`)];
+    if (narrow) return [...fit(command, ui.width - 4).map((l, i) => (i ? "    " : "  ") + style(l)), ...fit(description, ui.width - 4).map((l) => `    ${l}`)];
     const [first = "", ...more] = wrap(description, ui.width - DESCRIPTION_COLUMN);
     return [`  ${style(command)}${" ".repeat(Math.max(2, DESCRIPTION_COLUMN - cells(command) - 2))}${first}`, ...more.map((l) => " ".repeat(DESCRIPTION_COLUMN) + l)];
   };
-  const lines = [`${ui.bold(ui.tone("gold", "warden"))} ${ui.tone("dim", `v${WARDEN_VERSION}`)}`, ...wrap(HELP_TAGLINE, ui.width), "",
-    `${ui.tone("dim", "Usage:")} warden ${ui.tone("goldLight", "<command>")} ${ui.tone("dim", "[options]")}`, "", ui.tone("gold", "Start here")];
+  const title = (heading: string) => fit(heading, ui.width).map((l) => ui.tone("gold", l));
+  const usage = (word: string) => word === "<command>" ? ui.tone("goldLight", word) : word === "warden" ? word : ui.tone("dim", word);
+  const lines = [`${ui.bold(ui.tone("gold", "warden"))} ${ui.tone("dim", `v${WARDEN_VERSION}`)}`, ...fit(HELP_TAGLINE, ui.width), "",
+    ...fit("Usage: warden <command> [options]", ui.width).map((l) => l.split(" ").map(usage).join(" ")), "", ...title("Start here")];
   for (const [command, description] of QUICKSTART) lines.push(...describe(command, ui.bold, description));
   for (const [heading, entries] of HELP_GROUPS) {
-    lines.push("", ui.tone("gold", heading));
+    lines.push("", ...title(heading));
     for (const [command, description, ...options] of entries) {
       lines.push(...describe(command, (s) => styled(ui, s), description));
       lines.push(...optionLines(options, ui.width - 6).map((l) => `      ${ui.tone("dim", l)}`));

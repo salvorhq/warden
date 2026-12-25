@@ -24,7 +24,7 @@ export interface ConnectDeps {
   prompter?: Prompter;
   /** Where a command writes without the wizard. It never asks: without the wizard, a sign-in waits only for the browser. */
   plainIo: IO;
-  /** One line from a pipe or a plain terminal, or "" when no answer can come. Only for the Google address. */
+  /** One line from a person at the keyboard when the output is plain. Unset when nobody can answer: an open pipe would wait forever. */
   ask?: (question: string) => Promise<string>;
   googleAddress?: string;
   /** Run a warden command in this process. */
@@ -64,7 +64,11 @@ export function freeAccountId(address: string, accounts: readonly { id: string }
   if (ACCOUNT_ID.test(short) && !taken.has(short)) return short;
   const long = address.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 32) || "google";
   if (!taken.has(long)) return long;
-  for (let i = 2; ; i++) { const id = `${long.slice(0, 29)}-${i}`; if (!taken.has(id)) return id; }
+  for (let i = 2; ; i++) {
+    const suffix = `-${i}`;
+    const id = long.slice(0, 32 - suffix.length) + suffix;
+    if (!taken.has(id)) return id;
+  }
 }
 
 /** Run a script without its output on the screen. The caller shows the output when the script fails. */
@@ -208,11 +212,11 @@ async function signIn(source: Source, d: ConnectDeps): Promise<SourceResult> {
     const busy = rich.busy(`Checking ${source.label}...`);
     let rows: Health[];
     try { rows = await d.health(source.id); } finally { busy.stop(); }
-    // The rows cover every Google account. Only the account of this sign-in counts. A new account that Warden stored is connected,
-    // also when its first check found something to fix.
+    // The rows cover every Google account. Only the account of this sign-in counts. A command that fails is never a success, also
+    // when it stored a new account: the plain path reports the same.
     const account = source.id !== "google" ? undefined : argv[1] === "connect" ? argv[argv.indexOf("--id") + 1] : argv[2];
     const mine = account === undefined ? rows : rows.filter((r) => r.source.endsWith(` ${account}`));
-    if (connected(mine) && (code === 0 || argv[1] === "connect" && account !== undefined)) {
+    if (code === 0 && connected(mine)) {
       rich.step("done", `${source.label} is connected`);
       rich.health(mine);
       return { id: source.id, state: "connected" };

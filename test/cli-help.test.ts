@@ -127,6 +127,15 @@ describe("usage text", () => {
     expect(words(text)).toEqual(words(usageText(createUi({ stream: { write: () => {} }, env: {}, columns: 400 }))));
   });
 
+  it("has no line over the width from 20 to 39 columns, and loses no text", () => {
+    const at = (columns: number) => usageText(createUi({ stream: { write: () => {} }, env: {}, columns }));
+    const words = (s: string) => s.replace(/\s+/g, "");
+    for (let columns = 20; columns < 40; columns++) {
+      expect(at(columns).split("\n").filter((l) => l.length > columns), `${columns} columns`).toEqual([]);
+      expect(words(at(columns))).toBe(words(at(400)));
+    }
+  });
+
   it("has the same text with colors, and no escape code without them", async () => {
     const colored = usageText(createUi({ stream: { write: () => {} }, env: { FORCE_COLOR: "3" } }));
     expect(colored).toContain("\x1b[38;2;212;162;89m");

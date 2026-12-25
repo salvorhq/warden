@@ -8,15 +8,25 @@ import { calendarAccessOf, driveAccessOf, googleClient, type TokenSet } from "..
 import { staleCallbackUrl } from "../google/redirect.js";
 import { TokenStore } from "../google/tokens.js";
 import { WhatsAppSource, socketTransport } from "../messages/whatsapp.js";
+import { countHealth, renderHealth, worst } from "./health-view.js";
 import { UNKNOWN, type Command } from "./shared.js";
+import { plainUi, spinner } from "./ui.js";
+import { WARDEN_VERSION } from "../version.js";
 import { paths } from "../setup/paths.js";
 import { lingerEnabled, systemdActivity, systemdOwnership } from "../setup/services.js";
 
-export const doctor: Command = async (sub, rest, { io, openManaged }) => {
+export const doctor: Command = async (first, more, { io, openManaged }) => {
+  const words = [...(first === undefined ? [] : [first]), ...more];
+  const json = words.includes("--json");
+  const [sub, ...rest] = words.filter((w) => w !== "--json");
   if (sub && !["service", "google", "granola", "notion", "whatsapp"].includes(sub) || rest.length) return UNKNOWN;
   loadEnv();
-  const rows = await doctorRows(sub, loadConfig(), openManaged);
-  for (const line of formatHealth(rows)) io.out(line);
+  const ui = io.ui ?? plainUi();
+  const busy = json ? undefined : spinner(ui, "Checking Warden...");
+  let rows: Health[];
+  try { rows = await doctorRows(sub, loadConfig(), openManaged); } finally { busy?.stop(); }
+  if (json) io.out(JSON.stringify({ status: worst(rows), counts: countHealth(rows), checks: rows.map(({ source, status, detail, fix }) => ({ source, status, detail, ...(fix ? { fix } : {}) })) }, null, 2));
+  else for (const line of ui.rich ? renderHealth(ui, rows, { version: WARDEN_VERSION }) : formatHealth(rows)) io.out(line);
   return rows.some((r) => r.status === "fail") ? 1 : 0;
 };
 
@@ -48,7 +58,8 @@ function lingerHealth(): Health {
   return { source: "linger", status: "warn", detail: "off, services can stop after logout", fix: `sudo loginctl enable-linger ${user}` };
 }
 
-async function doctorRows(only: string | undefined, config: Config, openApp: () => { app: App }): Promise<Health[]> {
+/** Every check, or the checks of one source. The setup wizard uses the same rows after it connects a source. */
+export async function doctorRows(only: string | undefined, config: Config, openApp: () => { app: App }): Promise<Health[]> {
   const rows: Health[] = [];
   const want = (s: string) => !only || only === s;
   if (want("service")) {
@@ -60,7 +71,7 @@ async function doctorRows(only: string | undefined, config: Config, openApp: () 
     if (want("google")) {
       const accounts = app.emailAccounts.list();
       const tokens = new TokenStore(paths.googleDir(), () => googleClient(config, loadEnv()));
-      if (!accounts.length) rows.push({ source: "google", status: "warn", detail: "no Google account", fix: "warden google connect <address> --id <id>" });
+      if (!accounts.length) rows.push({ source: "google", status: "warn", detail: "no Google account", fix: "warden google connect <address> --id <id>", unset: true });
       const one = accounts.length === 1;
       for (const a of accounts) {
         // One command signs in again and adds missing scopes.
@@ -86,7 +97,7 @@ async function doctorRows(only: string | undefined, config: Config, openApp: () 
       const g = app.granolaStatus().state;
       rows.push(g === "ok" ? { source: "granola", status: "ok", detail: "connected" }
         : g === "not_checked" ? { source: "granola", status: "warn", detail: "connected, tools not checked", fix: "warden granola check" }
-        : g === "not_connected" ? { source: "granola", status: "warn", detail: "not connected", fix: "warden granola connect" }
+        : g === "not_connected" ? { source: "granola", status: "warn", detail: "not connected", fix: "warden granola connect", unset: true }
         : { source: "granola", status: "fail", detail: "the stored sign-in cannot be read", fix: "warden granola connect" });
     }
     if (want("notion")) {
@@ -94,7 +105,7 @@ async function doctorRows(only: string | undefined, config: Config, openApp: () 
       rows.push(n === "ok" ? { source: "notion", status: "ok", detail: "connected" }
         : n === "blocked" ? { source: "notion", status: "fail", detail: "a Notion tool changed", fix: "warden notion check" }
         : n === "not_checked" ? { source: "notion", status: "warn", detail: "connected, tools not checked", fix: "warden notion check" }
-        : n === "not_connected" ? { source: "notion", status: "warn", detail: "not connected", fix: "warden notion connect" }
+        : n === "not_connected" ? { source: "notion", status: "warn", detail: "not connected", fix: "warden notion connect", unset: true }
         : { source: "notion", status: "fail", detail: "the stored sign-in cannot be read", fix: "warden notion connect" });
     }
   }
@@ -104,7 +115,7 @@ async function doctorRows(only: string | undefined, config: Config, openApp: () 
     const reader = paths.reader();
     const socket = paths.whatsappSocket(config);
     if (!existsSync(reader) && !existsSync(socket)) {
-      rows.push({ source: "whatsapp", status: "warn", detail: "not set up", fix: "npm run build:reader, then npm run setup" });
+      rows.push({ source: "whatsapp", status: "warn", detail: "not set up", fix: "npm run build:reader, then npm run setup", unset: true });
     } else {
       const check = await checkReader(() => new WhatsAppSource(socketTransport(socket, READER_CHECK_TIMEOUT_MS)).check());
       const pid = servicePid(serviceLabel("whatsapp"));

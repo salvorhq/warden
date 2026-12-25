@@ -1,8 +1,15 @@
 /** Read the disk facts about a candidate data folder. judgeHome in plan.ts decides what they mean. */
 import { accessSync, constants, existsSync, readdirSync, statSync } from "node:fs";
+import { homedir } from "node:os";
 import { dirname } from "node:path";
 import { paths } from "./paths.js";
 import type { HomeFacts } from "./plan.js";
+
+/** "~/.config/warden" for a path in the home folder. */
+export function tilde(path: string): string {
+  const home = homedir();
+  return path === home ? "~" : path.startsWith(home + "/") ? "~" + path.slice(home.length) : path;
+}
 
 function writable(path: string): boolean {
   try { accessSync(path, constants.W_OK | constants.X_OK); return true; } catch { return false; }

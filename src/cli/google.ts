@@ -81,7 +81,7 @@ async function tailnetCallbackProblem(config: Config, client: GoogleClient, fetc
 }
 
 /**
- * The loopback sign-in: a listener on 127.0.0.1 gets the browser's redirect when the sign-in runs on this Mac.
+ * The loopback sign-in: a listener on 127.0.0.1 gets the browser's redirect when the sign-in runs on this computer.
  * From another computer, the browser shows an error page, and the owner pastes its address. Both wait at once.
  */
 async function loopbackCallback(io: IO, port: number, state: string, pasteOnly: boolean): Promise<URL> {
@@ -94,7 +94,7 @@ async function loopbackCallback(io: IO, port: number, state: string, pasteOnly: 
   const stop = new AbortController();
   const timer = setTimeout(() => stop.abort(), SESSION_MS);
   try {
-    io.out("Signing in on this Mac? The browser comes back to Warden by itself.");
+    io.out("Signing in on this computer? The browser comes back to Warden by itself.");
     io.out("Signing in on another computer? The browser shows an error page. Copy its full address and paste it here.");
     const listener = listenLoopback(port, state, stop.signal).catch((error: Error) => {
       if (!stop.signal.aborted) io.err(`The loopback listener could not start on port ${port} (${error.message}). Paste the address instead.`);
@@ -143,7 +143,7 @@ export const google: Command = async (sub, rest, { io, openManaged }) => {
     try { googleClient(config, loadEnv()); io.out("Google client: found in .env."); } catch (e) { credentials = false; io.err((e as Error).message); }
     io.out(`Register these two redirect URIs on the Google "Web application" client:\n  ${callback}\n  ${paste}`);
     io.out("In Google Cloud Console: APIs & Services, then Credentials, then your OAuth client, then Authorized redirect URIs.");
-    io.out("Until the first one is registered, sign-in uses the second one, with a listener on this Mac.");
+    io.out("Until you register the first URI, Warden uses the second URI with a listener on this computer.");
     const route = serveRoute(tailscaleServeStatus(), host, config.port);
     if (route.found && !route.funnel) io.out(`Tailscale route: found on port ${TAILNET_CALLBACK_PORT}, tailnet only.`);
     else {
@@ -159,8 +159,8 @@ export const google: Command = async (sub, rest, { io, openManaged }) => {
     const { values, positionals } = parseArgs({ args: rest, allowPositionals: true,
       options: { id: { type: "string" }, path: { type: "string" }, paste: { type: "boolean" } } });
     const address = normalizeAddress(positionals[0] ?? "");
-    const path = (values.path ?? "mcp") as "mcp" | "api";
-    if (!address || !values.id || positionals.length !== 1) throw new Error("Usage: warden google connect <address> --id <id> [--path mcp|api] [--paste]");
+    const path = (values.path ?? "api") as "mcp" | "api";
+    if (!address || !values.id || positionals.length !== 1) throw new Error("Usage: warden google connect <address> --id <id> [--path api|mcp] [--paste]");
     if (!["mcp", "api"].includes(path)) throw new Error("--path must be mcp or api.");
     if (accounts.get(values.id)) throw new Error(`Account "${values.id}" exists. Run warden google disconnect ${values.id} first.`);
     const { client, set } = await googleSignIn(io, config, accounts, { accountId: values.id, address, path, paste: values.paste ?? false, reconsent: false });

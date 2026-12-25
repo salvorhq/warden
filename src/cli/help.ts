@@ -49,7 +49,7 @@ export const HELP_GROUPS: [heading: string, entries: HelpEntry[]][] = [
   ]],
   ["Google (Gmail, Google Calendar, Google Drive)", [
     ["google check [<id>] [--accept]", "Compare Gmail's tools with the pinned list"],
-    ["google connect <address> --id <id> [--path mcp|api] [--paste]", "Add a Google account"],
+    ["google connect <address> --id <id> [--path api|mcp] [--paste]", "Add a Google account. Warden uses the Gmail API by default"],
     ["google disconnect <id>", "Revoke and remove a Google account"],
     ["google list", "Show the Google accounts and their state"],
     ["google path <id> <mcp|api>", "Select the Gmail access path of an account"],

@@ -809,7 +809,7 @@ Run `warden help` to see the same list. The groups and the commands in each grou
 | Command | Result |
 |---|---|
 | `google check [<id>] [--accept]` | Compare Gmail's tools with the pinned list. `--accept` pins the current tools. |
-| `google connect <address> --id <id> [--path mcp\|api] [--paste]` | Sign in to a new Google account (Gmail, and the Calendar and Drive scopes). |
+| `google connect <address> --id <id> [--path api\|mcp] [--paste]` | Sign in to a new Google account for Gmail, Calendar and Drive. Warden uses the Gmail API by default. |
 | `google disconnect <id>` | Revoke the Google access and remove the account. |
 | `google list` | Show the Google accounts and their state. See [Email (Gmail)](#email-gmail). |
 | `google path <id> <mcp\|api>` | Select the access path of an account, then check it. |
@@ -1019,7 +1019,7 @@ The same sign-in also asks for the two [Google Calendar](#google-calendar) scope
 
 1. Create a project in Google Cloud.
 2. Enable `gmail.googleapis.com`. For Google Calendar, also enable `calendar-json.googleapis.com`. For Google Drive, also enable `drive.googleapis.com`.
-3. For the MCP path, enable `gmailmcp.googleapis.com` and join the Workspace Developer Preview Program.
+3. If you plan to use `--path mcp`, join the Workspace Developer Preview Program. Then enable `gmailmcp.googleapis.com`.
 4. Create an OAuth client with type **Web application**.
 5. Put its credentials in `~/.config/warden/.env`:
 
@@ -1032,7 +1032,7 @@ The same sign-in also asks for the two [Google Calendar](#google-calendar) scope
 7. Register both redirect URIs that the command prints.
    In Google Cloud Console: APIs & Services, then Credentials, then your OAuth client, then Authorized redirect URIs.
 8. Run the printed `tailscale serve` command. It serves the callback on HTTPS port 7444 inside the tailnet only, never through Funnel. `warden data migrate` and `warden google setup --write-config` replace an old port 8443 callback.
-9. Connect an account with `warden google connect you@example.com --id work`.
+9. Connect an account with `warden google connect you@example.com --id work`. Warden uses the Gmail API by default. To use the preview, add `--path mcp`.
 10. Open the printed link. When the tailnet callback is not ready (no route, or Google does not list the address yet), sign-in uses `http://127.0.0.1:7412/oauth/google/callback` instead, with a one-time listener on the server. Open that link in a browser on the server and nothing needs pasting. From another computer, paste the address of the failed page.
 11. `--paste` skips the listener and asks for the address straight away.
 12. To sign in again later, run `warden google reconsent`. It asks for new scopes and replaces a revoked or expired token.

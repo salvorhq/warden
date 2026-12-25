@@ -133,12 +133,40 @@ describe("warden google reconsent", () => {
     expect(await cli("google", "reconsent", "nobody")).toBe(1);
     expect(err.join("\n")).toContain('No Google account "nobody"');
   });
+});
 
-  it("google connect needs --id and prints no deprecation note", async () => {
+describe("warden google connect", () => {
+  it("needs --id and prints no deprecation note", async () => {
     await init();
     expect(await cli("google", "connect", "alex@salvor.example")).toBe(1);
-    expect(err.join("\n")).toContain("Usage: warden google connect <address> --id <id> [--path mcp|api] [--paste]");
+    expect(err.join("\n")).toContain("Usage: warden google connect <address> --id <id> [--path api|mcp] [--paste]");
     expect(err.join("\n")).not.toContain("Note:");
+  });
+
+  it("refuses an invalid path before sign-in", async () => {
+    await init();
+    expect(await cli("google", "connect", "alex@salvor.example", "--id", "salvor", "--path", "ftp")).toBe(1);
+    expect(err.join("\n")).toContain("--path must be mcp or api.");
+    expect(out.join("\n")).not.toContain("/auth?");
+  });
+
+  it.each([
+    { choice: "by default", args: [] },
+    { choice: "with --path api", args: ["--path", "api"] },
+  ])("stores and prints the API path $choice", async ({ args }) => {
+    await init();
+    const run = cli("google", "connect", "alex@salvor.example", "--id", "salvor", ...args);
+    const url = await signInLink();
+    const state = url.searchParams.get("state")!;
+    forceVerifier(state);
+    expect(await get(`http://127.0.0.1:${port}/oauth/google/callback?state=${state}&code=good-code`)).toBe(200);
+    expect(await run).toBe(0);
+    expect(out.join("\n")).toContain("Signing in on this computer?");
+    expect([...out, ...err].join("\n")).not.toContain("this Mac");
+    expect(out).toContain('Connected alex@salvor.example as "salvor" (path api).');
+    const db = openDb(dbPath(loadConfig()));
+    try { expect(new EmailAccountStore(db).get("salvor")?.path).toBe("api"); }
+    finally { db.close(); }
   });
 });
 

@@ -83,7 +83,7 @@ describe("warden google connect --paste", () => {
     expect(JSON.parse(readFileSync(tokenFile, "utf8")).refresh_token).toBe("rt-1");
     out = [];
     await cli("google", "list");
-    expect(out.join("\n")).toMatch(/salvor\s+alex@salvor\.example\s+mcp\s+ok/);
+    expect(out.join("\n")).toMatch(/salvor\s+alex@salvor\.example\s+api\s+ok/);
   });
 
   it("refuses a different signed-in address and revokes the token", async () => {
@@ -188,7 +188,7 @@ describe("strict pasted callbacks", () => {
     vi.spyOn(UpstreamMcp.prototype, "fingerprint").mockImplementation(async function(this: UpstreamMcp) {
       enter(); await released; return fingerprint.call(this);
     });
-    const run = cli("google", "connect", "alex@salvor.example", "--id", "salvor", "--paste");
+    const run = cli("google", "connect", "alex@salvor.example", "--id", "salvor", "--path", "mcp", "--paste");
     await vi.waitFor(() => expect(out.some((l) => l.includes("/auth?"))).toBe(true));
     const state = stateOf(out.find((l) => l.includes("/auth?"))!); forceVerifier(state);
     answers.push(`http://127.0.0.1:7412/oauth/google/callback?state=${state}&code=good-code`);
@@ -199,7 +199,7 @@ describe("strict pasted callbacks", () => {
     expect(accounts.session(state)).toMatchObject({ used: 1, code: null, code_verifier: "" });
     release();
     expect(await run).toBe(0);
-    expect(accounts.get("salvor")!.status).toBe("ok");
+    expect(accounts.get("salvor")).toMatchObject({ path: "mcp", status: "ok" });
     db.close();
   });
 
@@ -226,6 +226,8 @@ describe("Gmail setup route checks", () => {
       "/oauth/google/callback": { Proxy: "http://127.0.0.1:7410/oauth/google/callback" },
     } } } }));
     expect(await cli("google", "setup", "--host", "mac.example.ts.net", "--write-config")).toBe(1);
+    expect(out.join("\n")).toContain("a listener on this computer");
+    expect([...out, ...err].join("\n")).not.toContain("this Mac");
     expect(err.join("\n")).toContain("GOOGLE_CLIENT_ID");
     expect(loadConfig().email.callback_url).toBe("https://mac.example.ts.net:7444/oauth/google/callback");
   });

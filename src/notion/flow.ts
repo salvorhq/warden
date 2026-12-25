@@ -20,7 +20,7 @@ import { NotionBlockedError, NotionToolCheckError, refusedBeforeWrite, type Noti
 import { oneLine } from "../text.js";
 import { quoted, readWords, writeWords } from "./summary.js";
 import {
-  databaseUri, isNotionOperation, normalizeNotionId, pageUri, PEOPLE_ITEM, SEARCH_ITEM, WORKSPACE_ITEM,
+  DATA_SOURCE, databaseUri, isNotionOperation, normalizeNotionId, pageUri, PEOPLE_ITEM, SEARCH_ITEM, WORKSPACE_ITEM,
   type Ancestor, type Chain, type NotionCall, type NotionMeta, type NotionOperation, type NotionResponse, type NotionResultOut,
   type ParentRef, type Person, type SearchHit,
 } from "./types.js";
@@ -449,7 +449,11 @@ export class NotionFlow {
     if (!rows.length) return { hashes };
     switch (call.tool) {
       case "notion_search": {
-        const results = rows.map((r) => ({ id: r.hit!.id, type: r.hit!.kind, title: r.hit!.title, parent: r.hit!.parent, edited: r.hit!.edited }));
+        const results = rows.map((r) => {
+          const hit = r.hit!;
+          return { id: hit.id, type: hit.kind, title: hit.title, parent: hit.parent, edited: hit.edited,
+            ...(hit[DATA_SOURCE] && { [DATA_SOURCE]: true }) };
+        });
         rows.forEach((r, n) => hashes.set(r.key, sha(results[n])));
         return { results, hashes };
       }
@@ -457,7 +461,8 @@ export class NotionFlow {
       case "notion_get_comments": {
         const row = rows[0]!;
         const m = row.meta!;
-        const base = { id: m.id, type: m.kind, title: m.title, parent: m.ancestors?.[0]?.title ?? null };
+        const base = { id: m.id, type: m.kind, title: m.title, parent: m.ancestors?.[0]?.title ?? null,
+          ...(m[DATA_SOURCE] && { [DATA_SOURCE]: true }) };
         const page = call.tool === "notion_fetch" ? { ...base, content: row.content ?? "" } : { ...base, comments: await this.d.source.comments(m.id) };
         hashes.set(row.key, sha(page));
         return { page, hashes };

@@ -321,7 +321,7 @@ export class MessageFlow {
     frame.entry.weak = path === "chat";
     if (request.approval_mode === "owner" || request.approval_mode === "native" || !request.items.some((item) => item.state === "pending")) return;
     const result = await frame.call.prompt({
-      question: describeOperation(op), purpose: request.purpose, items: [GENERIC_ITEM],
+      question: describeOperation(op, "client"), purpose: request.purpose, items: [GENERIC_ITEM],
       messages: { operation: op.op, fieldLimit: 1, query: true } });
     if (result.kind === "answered") {
       const answer = result.answers[MESSAGE_QUERY_ITEM];
@@ -436,7 +436,7 @@ export class MessageFlow {
       : "Call check_request to request approval again.";
     return { request_id: request.id, expires_at: request.expires_at, items: ["WhatsApp query"],
       message: [approved(request.items[0]!.state) ? "This query has approval, but Warden did not deliver it." : "Warden needs the owner's approval for this query.", `Request: ${request.id}`,
-        `Operation: ${describeOperation(op)}`, `Purpose: ${request.purpose}`, action].join("\n"), ...this.deps.lifecycle.pendingFields(request) };
+        `Operation: ${describeOperation(op, "client")}`, `Purpose: ${request.purpose}`, action].join("\n"), ...this.deps.lifecycle.pendingFields(request) };
   }
 
   private finish(frame: Frame): MessageResponse {
@@ -515,7 +515,7 @@ export class MessageFlow {
       chats.sort((a, b) => (b.last_at ?? "").localeCompare(a.last_at ?? ""));
       frame.entry.status = status;
       return { status, source: this.deps.source.name, untrusted: true, chats, ...(candidates.length ? { candidates: candidates.slice(0, 10) } : {}),
-        pending, message: candidates.length ? "Choose one chat URI and submit a new request." : null };
+        pending, message: candidates.length ? "Choose one chat and submit a new request." : null };
     });
   }
 }

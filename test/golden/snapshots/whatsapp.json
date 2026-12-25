@@ -15,7 +15,7 @@
           "items": [
             "WhatsApp query"
           ],
-          "message": "Warden needs the owner's approval for this query.\nRequest: <req-1>\nOperation: read WhatsApp messages; chat=\"whatsapp://chat/120363000000000001@g.us\"; Includes the attachments of returned messages\nPurpose: Prepare a fictional weekly review\nCall check_request to request approval again."
+          "message": "Warden needs the owner's approval for this query.\nRequest: <req-1>\nOperation: read WhatsApp messages; chat=\"chat/120363000000000001@g.us\"; Includes the attachments of returned messages\nPurpose: Prepare a fictional weekly review\nCall check_request to request approval again."
         },
         "message": null
       },
@@ -213,7 +213,7 @@
           "items": [
             "WhatsApp query"
           ],
-          "message": "Warden needs the owner's approval for this query.\nRequest: <req-2>\nOperation: read WhatsApp messages; chat=\"whatsapp://chat/120363000000000001@g.us\"; Includes the attachments of returned messages\nPurpose: Prepare a fictional weekly review\nCall check_request to request approval again."
+          "message": "Warden needs the owner's approval for this query.\nRequest: <req-2>\nOperation: read WhatsApp messages; chat=\"chat/120363000000000001@g.us\"; Includes the attachments of returned messages\nPurpose: Prepare a fictional weekly review\nCall check_request to request approval again."
         },
         "message": null
       },
@@ -242,7 +242,7 @@
           "items": [
             "WhatsApp query"
           ],
-          "message": "Warden needs the owner's approval for this query.\nRequest: <req-3>\nOperation: read WhatsApp messages; chat=\"whatsapp://chat/120363000000000001@g.us\"; Includes the attachments of returned messages\nPurpose: Prepare a fictional weekly review\nCall check_request to request approval again."
+          "message": "Warden needs the owner's approval for this query.\nRequest: <req-3>\nOperation: read WhatsApp messages; chat=\"chat/120363000000000001@g.us\"; Includes the attachments of returned messages\nPurpose: Prepare a fictional weekly review\nCall check_request to request approval again."
         },
         "message": null
       },
@@ -748,7 +748,7 @@
           "items": [
             "WhatsApp query"
           ],
-          "message": "Warden needs the owner's approval for this query.\nRequest: <req-4>\nOperation: read WhatsApp messages; chat=\"whatsapp://chat/120363000000000001@g.us\"; Includes the attachments of returned messages\nPurpose: Prepare a fictional weekly review\nAsk the owner to open /approvals/<req-4> in the Warden web app and answer this request there, or to run warden approval show <req-4>. Then call check_request.",
+          "message": "Warden needs the owner's approval for this query.\nRequest: <req-4>\nOperation: read WhatsApp messages; chat=\"chat/120363000000000001@g.us\"; Includes the attachments of returned messages\nPurpose: Prepare a fictional weekly review\nAsk the owner to open /approvals/<req-4> in the Warden web app and answer this request there, or to run warden approval show <req-4>. Then call check_request.",
           "approval_url": "/approvals/<req-4>"
         },
         "message": null

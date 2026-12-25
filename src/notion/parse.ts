@@ -1,4 +1,4 @@
-import { normalizeNotionId, type Ancestor, type NotionKind, type NotionMeta, type Person, type SearchHit } from "./types.js";
+import { DATA_SOURCE, normalizeNotionId, type Ancestor, type NotionKind, type NotionMeta, type Person, type SearchHit } from "./types.js";
 
 /**
  * Notion publishes no response schema for its MCP tools. These parsers read the JSON and the
@@ -17,12 +17,23 @@ const attr = (tag: string, name: string): string | null => {
   return m ? unxml(m[1]!) : null;
 };
 
+function isDataSource(value: unknown): boolean {
+  return typeof value === "string" && /^(data[-_ ]?source|collection)$/i.test(value);
+}
+
+function linkInfo(raw: Obj, id: string, ...types: unknown[]) {
+  const sourceId = str(raw.data_source_id, 400);
+  const collection = str(raw.url, 400)?.startsWith("collection://");
+  return types.some(isDataSource) || collection || (sourceId && normalizeNotionId(sourceId) === id)
+    ? { [DATA_SOURCE]: true } : {};
+}
+
 function kindOf(value: unknown): NotionKind | null {
   if (typeof value !== "string") return null;
-  const v = value.toLowerCase().replace(/[_ ]/g, "-");
+  const v = value.toLowerCase();
   if (v === "page") return "page";
   // A data source is the table inside a database. Warden treats both as one database.
-  if (v === "database" || v === "data-source" || v === "datasource" || v === "collection") return "database";
+  if (v === "database" || isDataSource(v)) return "database";
   return null;
 }
 
@@ -82,13 +93,14 @@ export function parseFetch(raw: Obj, expected: string): { meta: NotionMeta; cont
   const id = idOf(raw) ?? (top ? normalizeNotionId(attr(top[0], "url") ?? attr(top[0], "id") ?? "") : null);
   // Another object than the one asked for would skip its rules. A result without an ID is the one Warden asked for.
   if (id !== null && id !== expected) throw new NotionFormatError("The fetch result is for another object.");
-  const kind = kindOf(isObj(raw.metadata) ? raw.metadata.type : undefined) ?? kindOf(raw.type) ?? kindOf(top?.[1]) ?? null;
+  const metadataType = isObj(raw.metadata) ? raw.metadata.type : undefined;
+  const kind = kindOf(metadataType) ?? kindOf(raw.type) ?? kindOf(top?.[1]) ?? null;
   if (!kind) throw new NotionFormatError("The fetch result has no type.");
   const fromJson = ancestorsFromJson(raw);
   // A JSON parent without its chain is final: unknown. Only a missing JSON field lets the header decide.
   const ancestors = fromJson !== undefined ? fromJson : ancestorsFromText(header);
   const title = str(raw.title, 500) ?? (top ? attr(top[0], "title") : null) ?? "Untitled";
-  return { meta: { id: expected, kind, title, ancestors }, content: text };
+  return { meta: { id: expected, kind, title, ancestors, ...linkInfo(raw, expected, metadataType, raw.type, top?.[1]) }, content: text };
 }
 
 /** Search results: ID, type, title and date only. Highlights, URLs and results from other apps are dropped. */
@@ -105,7 +117,7 @@ export function parseSearch(raw: Obj): SearchHit[] {
     if (!id) throw new NotionFormatError("A search result has no ID.");
     const edited = str(item.timestamp, 40) ?? str(item.last_edited_time, 40);
     const fromJson = ancestorsFromJson(item);
-    out.push({ id, kind, title: str(item.title, 500) ?? "Untitled", edited: edited && !Number.isNaN(Date.parse(edited)) ? edited : null, ancestors: fromJson ?? null });
+    out.push({ id, kind, ...linkInfo(item, id, item.type, item.object), title: str(item.title, 500) ?? "Untitled", edited: edited && !Number.isNaN(Date.parse(edited)) ? edited : null, ancestors: fromJson ?? null });
   }
   return out;
 }

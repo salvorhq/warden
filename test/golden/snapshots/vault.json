@@ -13,7 +13,7 @@
           "items": [
             "Alex's date of birth"
           ],
-          "message": "Warden needs the owner's approval.\nRequest: <req-1>\nAgent: golden-agent\nPurpose: Prepare a fictional weekly review\n- Alex's date of birth (vault://person/dob): rule: ask (default); purpose fits (0.90)\nCall check_request to request approval again."
+          "message": "Warden needs the owner's approval.\nRequest: <req-1>\nAgent: golden-agent\nPurpose: Prepare a fictional weekly review\n- Alex's date of birth (person/dob): rule: ask (default); purpose fits (0.90)\nCall check_request to request approval again."
         },
         "message": null
       },
@@ -108,7 +108,7 @@
           "items": [
             "Alex's date of birth"
           ],
-          "message": "Warden needs the owner's approval.\nRequest: <req-2>\nAgent: golden-agent\nPurpose: Prepare a fictional weekly review\n- Alex's date of birth (vault://person/dob): rule: allow (owner-agent); purpose check unavailable\nCall check_request to request approval again."
+          "message": "Warden needs the owner's approval.\nRequest: <req-2>\nAgent: golden-agent\nPurpose: Prepare a fictional weekly review\n- Alex's date of birth (person/dob): rule: allow (owner-agent); purpose check unavailable\nCall check_request to request approval again."
         },
         "message": null
       },
@@ -133,7 +133,7 @@
           "items": [
             "Alex's date of birth"
           ],
-          "message": "Warden needs the owner's approval.\nRequest: <req-3>\nAgent: golden-agent\nPurpose: Prepare a fictional weekly review\n- Alex's date of birth (vault://person/dob): rule: allow (owner-agent); purpose does not fit (0.10)\nCall check_request to request approval again."
+          "message": "Warden needs the owner's approval.\nRequest: <req-3>\nAgent: golden-agent\nPurpose: Prepare a fictional weekly review\n- Alex's date of birth (person/dob): rule: allow (owner-agent); purpose does not fit (0.10)\nCall check_request to request approval again."
         },
         "message": null
       },
@@ -202,7 +202,7 @@
           "items": [
             "Alex's date of birth"
           ],
-          "message": "Warden needs the owner's approval.\nRequest: <req-4>\nAgent: golden-agent\nQuestion: Which wines and which birthday?\nPurpose: Prepare a fictional weekly review\n- Alex's date of birth (vault://person/dob): rule: ask (owner-agent); purpose fits (0.90)\nCall check_request to request approval again."
+          "message": "Warden needs the owner's approval.\nRequest: <req-4>\nAgent: golden-agent\nQuestion: Which wines and which birthday?\nPurpose: Prepare a fictional weekly review\n- Alex's date of birth (person/dob): rule: ask (owner-agent); purpose fits (0.90)\nCall check_request to request approval again."
         },
         "message": null
       },
@@ -269,7 +269,7 @@
           "items": [
             "Alex's date of birth"
           ],
-          "message": "Warden needs the owner's approval.\nRequest: <req-5>\nAgent: owner-mode-agent\nPurpose: Prepare a fictional weekly review\n- Alex's date of birth (vault://person/dob): rule: ask (default); purpose fits (0.90)\nAsk the owner to open /approvals/<req-5> in the Warden web app and answer this request there, or to review it with warden approval show <req-5>. Only the owner can approve it on the Warden Mac. Wait for the owner, then call check_request. Do not approve it yourself.",
+          "message": "Warden needs the owner's approval.\nRequest: <req-5>\nAgent: owner-mode-agent\nPurpose: Prepare a fictional weekly review\n- Alex's date of birth (person/dob): rule: ask (default); purpose fits (0.90)\nAsk the owner to open /approvals/<req-5> in the Warden web app and answer this request there, or to review it with warden approval show <req-5>. Only the owner can approve it on the Warden Mac. Wait for the owner, then call check_request. Do not approve it yourself.",
           "approval_url": "/approvals/<req-5>"
         },
         "message": null

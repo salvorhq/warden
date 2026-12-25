@@ -1,21 +1,13 @@
 import type { EventOut } from "../calendar/flow.js";
+import { vaultId } from "../catalog.js";
 import type { FileOut } from "../drive/flow.js";
 import type { EmailAccountStore } from "../messages/email/accounts.js";
-import type { MessageOut, MessageResponse } from "../messages/types.js";
-import type { NotionResponse } from "../notion/types.js";
-import type { Item, PendingInfo } from "../types.js";
+import { plainChat } from "../messages/operation.js";
+import { IS_DRAFT, type MessageOut, type MessageResponse } from "../messages/types.js";
+import { DATA_SOURCE, type NotionResponse } from "../notion/types.js";
+import type { Item } from "../types.js";
 
-// Only Warden's descriptions and identifiers. Never rewrite a provider's text or a vault value.
-function plainText(text: string): string {
-  return text.replace(/\bemail:\/\/addr\//g, "").replace(/\bemail:\/\/domain\//g, "@")
-    .replace(/\b(?:email|whatsapp|vault|warden|gmail|calendar|drive|granola|notion|file):\/\//g, "");
-}
-
-function pending(p: PendingInfo) {
-  return { ...p, items: p.items.map(plainText), message: plainText(p.message) };
-}
-
-function message({ uri, thread, ...fields }: MessageOut, address?: string) {
+function message({ uri, thread, [IS_DRAFT]: draft, ...fields }: MessageOut, address?: string) {
   // Output IDs can contain characters that the stricter around input does not accept.
   const id = /^(?:email:\/\/[^/]+|whatsapp:\/\/chat\/[^/]+)\/msg\/(.+)$/.exec(uri)?.[1];
   const threadId = thread && /^email:\/\/[^/]+\/thread\/(.+)$/.exec(thread)?.[1];
@@ -23,7 +15,7 @@ function message({ uri, thread, ...fields }: MessageOut, address?: string) {
     ...fields,
     ...(id && { message_id: id }),
     ...(threadId && { thread_id: threadId }),
-    ...(address && id && id.isWellFormed() && !id.startsWith("d-") && {
+    ...(address && id && id.isWellFormed() && !draft && fields.folder !== "drafts" && !id.startsWith("d-") && {
       web_url: `https://mail.google.com/mail/?authuser=${encodeURIComponent(address)}#all/${encodeURIComponent(id)}`,
     }),
   };
@@ -33,8 +25,8 @@ function webLink(link: string | null) {
   return link?.startsWith("https://") && URL.canParse(link) ? { web_url: link } : {};
 }
 
-function notionLink<T extends { id: string }>(item: T) {
-  return { ...item, web_url: `https://www.notion.so/${item.id}` };
+function notionLink<T extends { id: string; [DATA_SOURCE]?: boolean }>({ [DATA_SOURCE]: dataSource, ...item }: T) {
+  return { ...item, ...(!dataSource && { web_url: `https://www.notion.so/${item.id}` }) };
 }
 
 type ResponseFields = Pick<MessageResponse, "pending" | "message"> &
@@ -52,12 +44,9 @@ export function toolReply(r: ResponseFields, accounts?: Pick<EmailAccountStore, 
 
   const out = {
     ...r,
-    message: r.message && plainText(r.message).replace(/Choose one (chat|correspondent) URI/g, "Choose one $1"),
-    pending: r.pending && pending(r.pending),
-    ...(r.more_pending && { more_pending: r.more_pending.map(pending) }),
-    ...(r.items && { items: r.items.map(item => ({ ...item, resource: plainText(item.resource) })) }),
-    ...(r.candidates && { candidates: r.candidates.map(c => ({ ...c, chat: plainText(c.chat) })) }),
-    ...(r.chats && { chats: r.chats.map(c => ({ ...c, chat: plainText(c.chat), messages: c.messages.map(renderMessage) })) }),
+    ...(r.items && { items: r.items.map(item => ({ ...item, resource: vaultId(item.resource) })) }),
+    ...(r.candidates && { candidates: r.candidates.map(c => ({ ...c, chat: plainChat(c.chat) })) }),
+    ...(r.chats && { chats: r.chats.map(c => ({ ...c, chat: plainChat(c.chat), messages: c.messages.map(renderMessage) })) }),
     ...(r.events && { events: r.events.map(e => ({ ...e, ...webLink(e.html_link) })) }),
     ...(r.files && { files: r.files.map(f => ({ ...f, ...webLink(f.web_link) })) }),
     ...(r.results && { results: r.results.map(notionLink) }),

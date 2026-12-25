@@ -3,6 +3,7 @@ import { approved, textWithin, type CallContext } from "./application/context.js
 import type { Call, CallOpening, Lifecycle } from "./application/lifecycle.js";
 import { ownerBase, pendingItems } from "./application/owner.js";
 import type { AuditEntry, AuditItem } from "./audit.js";
+import { vaultId } from "./catalog.js";
 import type { Config } from "./config.js";
 import type { PendingRequest } from "./pending.js";
 import { classify } from "./resolver/classify.js";
@@ -325,7 +326,7 @@ export class VaultFlow {
       request_id: request.id, expires_at: request.expires_at, items: items.map((i) => i.description),
       message: [`Warden needs the owner's approval.`, `Request: ${request.id}`, `Agent: ${request.agent}`,
         ...(request.question ? [`Question: ${request.question}`] : []), `Purpose: ${request.purpose}`,
-        ...items.map((i) => `- ${i.description} (${i.resource}): ${i.reason}`), action].join("\n"),
+        ...items.map((i) => `- ${i.description} (${vaultId(i.resource)}): ${i.reason}`), action].join("\n"),
       ...this.deps.lifecycle.pendingFields(request),
     };
   }

@@ -12,7 +12,7 @@ import type { ItemAnswer, PendingInfo, ResourceDecision } from "../../types.js";
 import { auditArgsOf, describeNeed, describeOperation } from "../operation.js";
 import { normalize, parseQuery, QueryValidationError } from "../query.js";
 import { parseTimeArg, parseWindow } from "../time.js";
-import { CATEGORIES, HOSTED_OPERATION_FORMAT, isEmailOperation, MESSAGE_QUERY_ITEM, type StoredOperation, type AuditArgs, type Category, type ChatCandidate, type ChatResult,
+import { CATEGORIES, HOSTED_OPERATION_FORMAT, IS_DRAFT, isEmailOperation, MESSAGE_QUERY_ITEM, type StoredOperation, type AuditArgs, type Category, type ChatCandidate, type ChatResult,
   type EmailOperation, type EmailQuery, type MessageOut, type MessageResponse } from "../types.js";
 import type { EmailAccountRow } from "./accounts.js";
 import { folderOf, type Addr, type MessageBody, type MessageMeta, type ReadBudget, type SnapshotPart } from "./adapter.js";
@@ -342,7 +342,7 @@ export class EmailFlow {
     if (!request || path === "none") return;
     frame.entry.approval_path = path; frame.entry.weak = path === "chat";
     if (request.approval_mode !== "client" || !request.items.some((i) => i.state === "pending")) return;
-    const result = await frame.call.prompt({ question: describeOperation(frame.op!),
+    const result = await frame.call.prompt({ question: describeOperation(frame.op!, "client"),
       purpose: request.purpose, items: [GENERIC_ITEM], messages: { operation: frame.op!.op, fieldLimit: 1, query: true, label: "Email" } });
     if (result.kind === "answered" && result.answers[MESSAGE_QUERY_ITEM] !== undefined) {
       frame.answers = { [MESSAGE_QUERY_ITEM]: result.answers[MESSAGE_QUERY_ITEM] === "allow_once" ? "allow_once" : "deny" };
@@ -534,6 +534,7 @@ export class EmailFlow {
     const display = (a: Addr) => owners.has(a.address) ? "me" : a.name ? `${a.name} <${a.address}>` : a.address;
     return { uri: messageUri(e.accountId, e.meta.id), from: e.meta.from ? display(e.meta.from) : "", at: e.meta.at,
       ...bodyText(body, this.deps.config.email.max_body_chars), subject: body.subject, to: e.meta.to.map(display), cc: e.meta.cc.map(display),
+      ...(e.meta.labelIds.includes("DRAFT") && { [IS_DRAFT]: true }),
       folder: folderOf(e.meta.labelIds, e.spam), account: e.accountId, thread: threadUri(e.accountId, e.meta.threadId), attachments: body.attachments };
   }
   /** a delivered message gets a handle for each supported attachment. A denied message never reaches this method. */
@@ -670,7 +671,7 @@ export class EmailFlow {
         chatApprovalText() :
         "Call check_request to request approval again.";
     return { request_id: request.id, expires_at: request.expires_at, items: ["Email query"],
-      message: [approved(request.items[0]!.state) ? "This query has approval, but Warden did not deliver it." : "Warden needs the owner's approval for this query.", `Request: ${request.id}`, `Operation: ${describeOperation(frame.op!)}`,
+      message: [approved(request.items[0]!.state) ? "This query has approval, but Warden did not deliver it." : "Warden needs the owner's approval for this query.", `Request: ${request.id}`, `Operation: ${describeOperation(frame.op!, "client")}`,
         `Purpose: ${request.purpose}`, action].join("\n"), ...this.deps.lifecycle.pendingFields(request) };
   }
   /**
@@ -805,7 +806,7 @@ export class EmailFlow {
       if (around && chats.some((c) => c.messages.some((m) => m.uri === around))) frame.entry.args!.around = around;
       frame.entry.status = status;
       return { status, source: "email", untrusted: true, chats, ...(candidates.length ? { candidates } : {}), pending,
-        message: candidates.length ? "Choose one correspondent URI and submit a new request." : null };
+        message: candidates.length ? "Choose one correspondent and submit a new request." : null };
     });
   }
   private empty(): MessageResponse { return { status: "not_available", source: "email", untrusted: true, chats: [], pending: null, message: null }; }

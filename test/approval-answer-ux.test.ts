@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -68,7 +68,7 @@ describe("the message after an answer", () => {
     const { get } = serve();
     for (const path of ["/", "/approvals"]) {
       const body = await get(`${path}?ok=${ok}`);
-      expect(body).toContain(`<p class="notice" role="status" data-toast>${text}</p>`);
+      expect(body).toContain(`<p class="notice" role="status" data-toast data-toast-kind="success">${text}</p>`);
       expect(body).not.toContain('class="flash ok"');
     }
   });
@@ -77,30 +77,6 @@ describe("the message after an answer", () => {
     const { get } = serve();
     expect(await get("/?ok=mixed")).toMatch(/class="flash warn"[^>]*>Warden approved a part of the request/);
     for (const ok of ["constructor", "<b>", "toString"]) expect(await get(`/?ok=${encodeURIComponent(ok)}`)).not.toMatch(/data-toast|class="flash (ok|warn)"/);
-  });
-
-  it("app.js moves the status to the toast and clears it after 2.5 seconds", () => {
-    const script = readFileSync(new URL("../web/assets/app.js", import.meta.url), "utf8");
-    const start = script.indexOf("// the short message after an answer");
-    const code = script.slice(start, script.indexOf("\n// ", start + 5));
-    vi.useFakeTimers();
-    try {
-      const toast = { textContent: "", replaceChildren(text = "") { this.textContent = text; } };
-      let dismiss!: () => void;
-      const button = { setAttribute: vi.fn(), addEventListener: (_: string, handler: () => void) => { dismiss = handler; } };
-      const notice = { textContent: "Approved once", removed: false, remove() { this.removed = true; } };
-      const document = { createElement: () => button, getElementById: (id: string) => id === "toast" ? toast : null, querySelector: (s: string) => s === "[data-toast]" ? notice : null };
-      new Function("document", code)(document);
-      expect([toast.textContent, notice.removed]).toEqual(["Approved once", true]);
-      expect(button.setAttribute).toHaveBeenCalledWith("aria-label", "Dismiss notification");
-      dismiss();
-      expect(toast.textContent).toBe("");
-      new Function("document", code)(document);
-      vi.advanceTimersByTime(2400);
-      expect(toast.textContent).toBe("Approved once");
-      vi.advanceTimersByTime(200);
-      expect(toast.textContent).toBe("");
-    } finally { vi.useRealTimers(); }
   });
 
   it("an empty queue says No pending requests.", async () => {

@@ -140,11 +140,55 @@ const LOGIN_HTML = [
   "</form>",
   "</div>",
   "</main>",
-  "<div role=\"status\" id=\"toast\"></div>",
+  "<div class=\"salvor-toasts\"></div>",
   "</body></html>",
 ].join("\n");
 
 describe("createWebFetchHandler and the Node bridge give the same answer (hosted plan S4)", () => {
+  it("renders a brief notice for each confirmation and keeps the Salvor stack empty without JavaScript", async () => {
+    const t = await both();
+    const { cookie } = await signedIn(t);
+    const saved = "Saved. Strict works at once. Auto-accept works after warden service restart.";
+    const drive = {
+      updated: "The rule is changed.",
+      deleted: "The rule is deleted.",
+      "drive-folder": "The folder is allowed. Agents can use it and the folders inside it.",
+      "drive-full": "Full Drive access is on.",
+    };
+    const answers = { approved: "Approved once", denied: "Denied", withdrawn: "Approval withdrawn" };
+    const confirmations = {
+      "/rules": { created: "The rule is saved.", ...drive },
+      "/connections": { ...drive, "tool-changes": saved },
+      "/settings": { "tool-changes": saved },
+      "/approvals": answers,
+      "/": answers,
+      "/agents": { "agent-removed": "The agent is removed. Its token does not work now." },
+    };
+    for (const [page, values] of Object.entries(confirmations)) {
+      for (const [ok, text] of Object.entries(values)) {
+        const path = `${page}?ok=${ok}`;
+        const { body, status } = await t.fetched("GET", path, { cookie });
+        expect(status, path).toBe(200);
+        expect(body, path).toContain(`<p class="notice" role="status" data-toast data-toast-kind="success">${text}</p>`);
+        expect(body, path).toContain('<div class="salvor-toasts"></div>\n</body>');
+        expect(body, path).not.toMatch(/class="flash ok"|<script(?![^>]*\ssrc=)|<style|\sstyle=|\son[a-z]+=/i);
+      }
+    }
+    for (const ok of ["unknown", "constructor", "__proto__"]) {
+      expect((await t.fetched("GET", `/rules?ok=${ok}`, { cookie })).body).not.toMatch(/data-toast|class="flash /);
+    }
+  });
+
+  it("keeps all approval explanations on the page", async () => {
+    const t = await both();
+    const { cookie } = await signedIn(t);
+    for (const ok of ["mixed", "deny-rule", "bulk-denied", "bulk-partial", "bulk-decided"]) {
+      const { body } = await t.fetched("GET", `/approvals?ok=${ok}`, { cookie });
+      expect(body).toContain(`<p class="flash ${ok === "bulk-decided" ? "ok" : "warn"}" role="status">`);
+      expect(body).not.toContain("data-toast");
+    }
+  });
+
   it("every GET page, redirect, API answer, static file and 404 is the same through both paths", async () => {
     const t = await both();
     const { cookie, csrf } = await signedIn(t);
@@ -189,6 +233,8 @@ describe("createWebFetchHandler and the Node bridge give the same answer (hosted
     const csrf = csrfOf(form.body);
     const wrong = [await t.node("POST", "/login", { cookie: login, form: { csrf, token: "wrong" } }), await t.fetched("POST", "/login", { cookie: login, form: { csrf, token: "wrong" } })];
     expect(wrong[0]!.status).toBe(401);
+    expect(wrong[0]!.body).toContain('<p class="flash error" role="status">');
+    expect(wrong[0]!.body).not.toContain("data-toast");
     expect(shape(wrong[1]!)).toEqual(shape(wrong[0]!));
     const fresh = cookieValue(wrong[0]!, "warden_login")!;
     const freshCsrf = csrfOf(wrong[0]!.body);

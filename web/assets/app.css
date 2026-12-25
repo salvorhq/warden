@@ -282,9 +282,74 @@ dialog::backdrop,#shade { background: #06070ac9; backdrop-filter: blur(5px) }
 dialog > .between:first-child { margin-bottom: 15px }
 form:not(.inline,.actions,.inline-form) { display: grid; gap: 16px }
 form .actions { margin-top: 10px }
-body:has(#selection:not([hidden])) #toast { bottom: 140px }
-#toast:not(:empty) { position: fixed; left: 50%; bottom: 26px; z-index: 10; transform: translateX(-50%); display: flex; align-items: center; gap: 12px; padding: 6px 8px 6px 18px; max-width: 92%; width: max-content; color: var(--text); border-radius: 12px; background: #292b31; border: 1px solid #c9a96e54; box-shadow: 0 8px 38px #0009 }
-#toast button { font-size: 20px; width: 36px }
+
+/* Salvor Toast. The drop-in sample includes these rules and their token fallbacks. */
+.salvor-toasts {
+  position: fixed;
+  z-index: 4;
+  right: max(24px, env(safe-area-inset-right));
+  bottom: max(24px, env(safe-area-inset-bottom));
+  width: 360px;
+  display: grid;
+  gap: 10px;
+  pointer-events: none;
+}
+.salvor-toast {
+  box-sizing: border-box;
+  display: grid;
+  grid-template-columns: 28px minmax(0, 1fr) 36px;
+  align-items: center;
+  gap: 12px;
+  padding: 11px 10px 11px 16px;
+  border: 1px solid var(--edge, #ffffff1c);
+  border-radius: 14px;
+  background: var(--surface-elevated, linear-gradient(115deg, #191b20, #16181d 80%));
+  box-shadow: inset 0 1px #ffffff08, 0 8px 26px #0006;
+  color: var(--text, #f3f3f5);
+  font: 650 14px/1.5 Manrope, sans-serif;
+  overflow-wrap: anywhere;
+  pointer-events: auto;
+}
+.salvor-toast > svg {
+  box-sizing: content-box;
+  padding: 5px;
+  border-radius: 50%;
+  color: var(--green, #67d8aa);
+  background: color-mix(in srgb, currentColor 10%, transparent);
+}
+.salvor-toast[data-kind=info] > svg { color: var(--blue, #7ab8ff) }
+.salvor-toast[data-kind=warning] > svg { color: var(--amber, #ebbc72) }
+.salvor-toast[data-kind=error] > svg { color: var(--red, #fb9099) }
+.salvor-toast button[aria-label] {
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  min-height: 36px;
+  padding: 0;
+  background: transparent;
+  box-shadow: none;
+  border: 0;
+  border-radius: 9px;
+  color: var(--muted, #9da2af);
+  cursor: pointer;
+}
+.salvor-toast button[aria-label]:hover { color: var(--text, #f3f3f5); background: #ffffff0f }
+.salvor-toast button:focus-visible { outline: 2px solid var(--gold-light, #e7c98e); outline-offset: 1px }
+@media (max-width: 600px) {
+  .salvor-toasts {
+    left: max(16px, env(safe-area-inset-left));
+    right: max(16px, env(safe-area-inset-right));
+    bottom: max(16px, env(safe-area-inset-bottom));
+    width: auto;
+  }
+}
+@keyframes salvor-toast-in { from { opacity: 0; transform: translateY(6px) } }
+@media (prefers-reduced-motion: no-preference) {
+  .salvor-toasts > .salvor-toast { animation: salvor-toast-in .16s ease-out }
+}
+body:has(#selection:not([hidden])) .salvor-toasts { bottom: 140px }
+
 #confirmation { width: min(440px,94vw) }
 #confirm-message { margin-top: 12px; color: var(--soft); line-height: 1.65 }
 dialog > .actions { margin-top: 22px }

@@ -716,7 +716,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     }, now(), assets), approvalFlash(c.url.searchParams), approvals.length);
   });
   const toolChangeFlash = (values: URLSearchParams): Page["flash"] => values.get("ok") === "tool-changes"
-    ? { kind: "ok", text: hosted ? "Saved." : "Saved. Strict works at once. Auto-accept works after warden service restart." } : null;
+    ? { kind: "ok", brief: true, text: hosted ? "Saved." : "Saved. Strict works at once. Auto-accept works after warden service restart." } : null;
   const connectionsView = async (c: OwnerContext, status: number, flash: Page["flash"], retry?: Parameters<typeof driveAccess>[4]) => {
     const view = await connections();
     const drive = driveAccess(await admin.rules.list(), view.agents.map((a) => a.id), c.csrf, await chatNames(), retry, undefined, await knownAgents(), hosted, "connections");
@@ -725,7 +725,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
   add("connections", "GET", "/connections", "owner", (c) => {
     const ok = c.url.searchParams.get("ok");
     if (ok === "drive-folder" || ok === "drive-full" || ok === "updated" || ok === "deleted") {
-      return connectionsView(c, 200, { kind: "ok", text: FLASH[ok]! }, { agent: "*", folder: "" });
+      return connectionsView(c, 200, { kind: "ok", brief: true, text: FLASH[ok]! }, { agent: "*", folder: "" });
     }
     return connectionsView(c, 200, toolChangeFlash(c.url.searchParams));
   });
@@ -1012,10 +1012,11 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     return json(res, 200, { entries: list.rows, ...(list.next !== undefined ? { next: list.next } : {}) });
   });
   add("rules", "GET", "/rules", "owner", async (c) => {
-    const flash = FLASH[c.url.searchParams.get("ok") ?? ""];
+    const ok = c.url.searchParams.get("ok") ?? "";
+    const flash = Object.hasOwn(FLASH, ok) ? { kind: "ok" as const, brief: true, text: FLASH[ok]! } : null;
     // ?connector=<id> shows only the rules for one connector. An unknown value shows all rules.
     const connector = c.url.searchParams.get("connector") ?? "";
-    return rulesList(c, 200, flash ? { kind: "ok", text: flash } : null, { names: await chatNames(), query: c.url.searchParams, connector: isConnectorId(connector) ? connector : undefined });
+    return rulesList(c, 200, flash, { names: await chatNames(), query: c.url.searchParams, connector: isConnectorId(connector) ? connector : undefined });
   });
   add("rules.create", "POST", "/rules", "owner", async (c) => {
     const form = c.form!;

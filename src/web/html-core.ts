@@ -36,7 +36,7 @@ export interface Page {
   csrf?: string;
   body: Raw;
   /** `brief`: a short result. app.js shows it for a moment. Without a script it stays as a small text. */
-  flash?: { kind: "ok" | "warn" | "error"; text: string; brief?: boolean } | null;
+  flash?: { kind: "ok" | "warn" | "error" | "info"; text: string; brief?: boolean } | null;
   /** How many requests wait for the owner. The menu shows the number when it is above 0. */
   pending?: number;
 }
@@ -101,9 +101,11 @@ ${link("audit", "/audit", "Activity", "activity")}
 </nav>`;
 }
 
+const toastKinds = { ok: "success", warn: "warning", error: "error", info: "info" };
+
 export function layout(page: Page, assets: AssetUrls): string {
   const message = page.flash;
-  const flash = !message ? "" : message.brief ? html`<p class="notice" role="status" data-toast>${message.text}</p>`
+  const flash = !message ? "" : message.brief ? html`<p class="notice" role="status" data-toast data-toast-kind="${toastKinds[message.kind]}">${message.text}</p>`
     : html`<p class="flash ${message.kind}" role="status">${message.text}</p>`;
   // Every page owns its title and controls. Insert the escaped message after the title, even without CSS.
   const end = page.body.html.indexOf("</h1>");
@@ -132,6 +134,6 @@ ${page.csrf ? html`<dialog id="confirmation" aria-labelledby="confirm-title" ari
 <p id="confirm-message"></p>
 <div class="actions"><button type="button" autofocus data-cancel>Cancel</button><button type="button" class="gold" data-accept>Confirm</button></div>
 </dialog>
-` : ""}<div role="status" id="toast"></div>
+` : ""}<div class="salvor-toasts"></div>
 </body></html>`.html;
 }

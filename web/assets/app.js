@@ -419,33 +419,139 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") closeOptions(true);
 });
 
-// the short message after an answer: the toast shows it and then goes away.
-let toastTimer;
-function showToast(message, duration = 3000) {
-  const toast = document.getElementById("toast");
-  const dismiss = document.createElement("button");
-  dismiss.type = "button";
-  dismiss.className = "plain";
-  dismiss.setAttribute("aria-label", "Dismiss notification");
-  dismiss.textContent = "×";
-  const hide = () => toast.replaceChildren();
-  clearTimeout(toastTimer);
-  dismiss.addEventListener("click", hide);
-  toast.replaceChildren(message, dismiss);
-  toastTimer = setTimeout(hide, duration);
+function toastIcon(kind) {
+  const shapes = {
+    success: 'M3 12a9 9 0 1 0 18 0 9 9 0 1 0-18 0m5 0 3 3 5-6',
+    info: 'M3 12a9 9 0 1 0 18 0 9 9 0 1 0-18 0M12 11v5m0-9v.25',
+    warning: 'M10.3 4a2 2 0 0 1 3.4 0l8 14a2 2 0 0 1-1.7 3H4a2 2 0 0 1-1.7-3ZM12 10v4m0 3v.25',
+    error: 'M3 12a9 9 0 1 0 18 0 9 9 0 1 0-18 0M9 9l6 6m0-6-6 6',
+    close: 'm6 6 12 12M6 18 18 6',
+  };
+  return `<svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24"
+    fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"
+    stroke-linejoin="round"><path d="${shapes[kind]}"/></svg>`;
 }
-const answered = document.querySelector("[data-toast]");
-if (answered) {
-  showToast(answered.textContent, 2500);
-  answered.remove();
+
+function toastContent(kind) {
+  return `${toastIcon(kind)}<span></span>
+    <button type="button" aria-label="Dismiss notification">${toastIcon('close')}</button>`;
 }
+
+function showToast(message, kind = 'success') {
+  const stack = document.querySelector('.salvor-toasts');
+  const origin = document.activeElement;
+  const item = document.createElement('div');
+  item.className = 'salvor-toast';
+  item.dataset.kind = kind;
+  item.innerHTML = toastContent(kind);
+  const text = item.querySelector('span');
+  const close = item.querySelector('button');
+  text.setAttribute('role', kind === 'error' ? 'alert' : 'status');
+  text.setAttribute('aria-live', kind === 'error' ? 'assertive' : 'polite');
+
+  let remaining = 4500;
+  let started;
+  let timer;
+  function dismiss(event) {
+    const returnFocus = event?.detail === 0 && document.activeElement === close;
+    document.removeEventListener('visibilitychange', updateTimer);
+    item.remove();
+    clearTimeout(timer);
+    if (returnFocus) (stack.querySelector('button') || origin)?.focus({ preventScroll: true });
+  }
+  function updateTimer() {
+    if (!text.textContent || document.hidden || item.matches('[data-hover], :focus-within')) {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        remaining -= performance.now() - started;
+        timer = undefined;
+      }
+    } else if (timer === undefined) {
+      started = performance.now();
+      timer = setTimeout(dismiss, remaining);
+    }
+  }
+  close.addEventListener('click', dismiss);
+  function hover(event) {
+    if (event.pointerType === 'touch') return;
+    item.toggleAttribute('data-hover', event.type === 'pointerenter');
+    updateTimer();
+  }
+  item.addEventListener('pointerenter', hover);
+  item.addEventListener('pointerleave', hover);
+  item.addEventListener('focusin', updateTimer);
+  item.addEventListener('focusout', updateTimer);
+  document.addEventListener('visibilitychange', updateTimer);
+
+  // Keep the toast under the pointer or keyboard focus available.
+  if (stack.childElementCount >= 3) {
+    stack.querySelector(':scope > :not([data-hover], :focus-within) button').click();
+  }
+  stack.append(item);
+  // Register the empty live region before changing its text.
+  requestAnimationFrame(() => {
+    if (!item.isConnected) return;
+    text.textContent = message;
+    updateTimer();
+  });
+}
+
+// These results in APPROVAL_FLASH must survive a reload.
+const persistentResults = new Set(['mixed', 'deny-rule', 'bulk-denied', 'bulk-partial', 'bulk-decided']);
+
+function showFlash(messages) {
+  const notices = document.querySelectorAll('[data-toast]');
+  for (const el of notices) {
+    showToast(el.textContent, el.dataset.toastKind || 'success');
+    el.remove();
+  }
+
+  const url = new URL(window.location.href);
+  let changed = false;
+  for (const [key, values] of Object.entries(messages)) {
+    const value = url.searchParams.get(key);
+    if (value === null || (key === 'ok' && persistentResults.has(value))) continue;
+    url.searchParams.delete(key);
+    changed = true;
+    if (!notices.length && Object.hasOwn(values, value)) showToast(...values[value]);
+  }
+  if (changed) history.replaceState(history.state, '', url);
+}
+
+const flashMessages = {
+  ok: {
+    created: ['The rule is saved.'],
+    updated: ['The rule is changed.'],
+    deleted: ['The rule is deleted.'],
+    'drive-folder': ['The folder is allowed. Agents can use it and the folders inside it.'],
+    'drive-full': ['Full Drive access is on.'],
+    'tool-changes': ['Saved. Strict works at once. Auto-accept works after warden service restart.'],
+    approved: ['Approved once'],
+    denied: ['Denied'],
+    withdrawn: ['Approval withdrawn'],
+    'agent-removed': ['The agent is removed. Its token does not work now.'],
+  },
+  notice: {
+    revoked: ['Agent token revoked.', 'info'],
+    'app-revoked': ['MCP app revoked.', 'info'],
+  },
+  added: { '1': ['Your new passkey is ready.'] },
+  disconnected: {
+    google: ['Google is disconnected.'],
+    granola: ['Granola is disconnected.'],
+    notion: ['Notion is disconnected.'],
+  },
+};
+
+if (document.querySelector('.salvor-toasts')) showFlash(flashMessages);
+
 // each Copy button copies the text next to it.
 for (const button of document.querySelectorAll("[data-copy]")) {
   button.addEventListener("click", async () => {
     const content = (button.closest(".copy-box") || button.closest("li").querySelector(".copy-box")).querySelector("code");
     try {
       await navigator.clipboard.writeText(button.dataset.copy || content.textContent);
-      showToast("Copied");
+      showToast("Copied", "success");
     } catch {
       // The text can be inside a closed Manage panel. The owner must see what is selected.
       for (let panel = content.closest("details"); panel; panel = panel.parentElement.closest("details")) panel.open = true;
@@ -454,7 +560,7 @@ for (const button of document.querySelectorAll("[data-copy]")) {
       const selection = window.getSelection();
       selection.removeAllRanges();
       selection.addRange(range);
-      showToast("Use Copy to copy the selected text.");
+      showToast("Use Copy to copy the selected text.", "info");
     }
   });
 }

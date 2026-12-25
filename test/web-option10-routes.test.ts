@@ -396,7 +396,7 @@ describe("the Agents page", () => {
     expect(t.app.agents.verify(token)).toBeUndefined();
     const page = await (await t.get("/agents?ok=agent-removed")).text();
     expect(page).toContain("<h1>Agents</h1>");
-    expect(page).toContain('role="status" data-toast>The agent is removed.');
+    expect(page).toContain('role="status" data-toast data-toast-kind="success">The agent is removed.');
     expect(page).toContain('<dialog id="confirmation"');
     const unknown = await (await t.get("/agents?ok=%3Cimg%3E")).text();
     expect(unknown).not.toMatch(/data-toast|<img>/);

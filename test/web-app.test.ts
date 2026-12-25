@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { OwnerSummary } from "../src/application/connector.js";
 import { approvalsPage } from "../src/web/pages/approvals.js";
 
@@ -312,4 +312,133 @@ it("uses the browser time zone and AM or PM for full dates and tooltips", () => 
   expect(time.textContent).toContain("3:20 PM");
   expect(relative.title).toBe(time.textContent);
   expect(relative.textContent).toBe("1h ago");
+});
+
+describe("Salvor Toast", () => {
+  afterEach(() => { vi.useRealTimers(); });
+
+  function visit(path: string, notice?: { textContent: string; dataset: { toastKind?: string }; remove(): void }) {
+    vi.useFakeTimers();
+    const location = new URL(path, "https://box.example");
+    const history = { state: { page: 2 }, replaceState: vi.fn() };
+    const frames: Array<() => void> = [];
+    const items: ReturnType<typeof createElement>[] = [];
+    function createElement() {
+      const text = { textContent: "", setAttribute: vi.fn() };
+      const close = { ...events(), focus: vi.fn(), click: () => close.fire("click", { detail: 0 }) };
+      const item = {
+        ...events(), text, close, dataset: { kind: "" }, innerHTML: "", hover: false,
+        get isConnected(): boolean { return items.includes(item); },
+        querySelector: (selector: string) => selector === "span" ? text : close,
+        matches: () => item.hover || document.activeElement === close,
+        toggleAttribute: (_: string, on: boolean) => { item.hover = on; },
+        remove: () => { items.splice(items.indexOf(item), 1); },
+      };
+      return item;
+    }
+    const stack = {
+      get childElementCount() { return items.length; },
+      append: (item: ReturnType<typeof createElement>) => items.push(item),
+      querySelector: (selector: string) => selector === "button" ? items[0]?.close : items.find(item => !item.matches())?.close,
+    };
+    const document = Object.assign(new EventTarget(), {
+      hidden: false, activeElement: null as object | null, createElement,
+      getElementById: () => null,
+      querySelector: (selector: string) => selector === ".salvor-toasts" ? stack : null,
+      querySelectorAll: (selector: string) => selector === "[data-toast]" && notice ? [notice] : [],
+    });
+    const removed = vi.spyOn(document, "removeEventListener");
+    const frame = () => frames.splice(0).forEach(callback => callback());
+    runInNewContext(script, {
+      document, location, window: { location }, history, URL, URLSearchParams, performance, setTimeout, clearTimeout,
+      requestAnimationFrame: (callback: () => void) => frames.push(callback),
+    });
+    return { items, history, document, frame, removed };
+  }
+
+  it("uses the server text once, preserves state, filters and hash, then starts the timer after the first frame", () => {
+    const notice = { textContent: "Saved.", dataset: { toastKind: "info" }, remove: vi.fn() };
+    const { items, history, frame, removed } = visit("/settings?connector=notion&ok=tool-changes&sort=oldest&limit=5#tool-changes", notice);
+    expect(notice.remove).toHaveBeenCalledOnce();
+    expect(items).toHaveLength(1);
+    expect(history.replaceState).toHaveBeenCalledExactlyOnceWith(history.state, "", new URL("https://box.example/settings?connector=notion&sort=oldest&limit=5#tool-changes"));
+    const item = items[0]!;
+    expect(item.dataset.kind).toBe("info");
+    expect(item.innerHTML).toContain('aria-label="Dismiss notification"');
+    expect(item.innerHTML).not.toMatch(/<script|\sstyle=/);
+    expect(item.text.setAttribute).toHaveBeenCalledWith("role", "status");
+    expect(item.text.setAttribute).toHaveBeenCalledWith("aria-live", "polite");
+    vi.advanceTimersByTime(5000);
+    expect(item.text.textContent).toBe("");
+    frame();
+    expect(item.text.textContent).toBe("Saved.");
+    vi.advanceTimersByTime(4499);
+    expect(items).toHaveLength(1);
+    vi.advanceTimersByTime(1);
+    expect(items).toHaveLength(0);
+    expect(removed).toHaveBeenCalledWith("visibilitychange", expect.any(Function));
+  });
+
+  it.each([
+    ["ok=created", "The rule is saved.", "success"],
+    ["ok=denied", "Denied", "success"],
+    ["notice=revoked", "Agent token revoked.", "info"],
+    ["notice=app-revoked", "MCP app revoked.", "info"],
+    ["added=1", "Your new passkey is ready.", "success"],
+    ["disconnected=google", "Google is disconnected.", "success"],
+    ["disconnected=granola", "Granola is disconnected.", "success"],
+    ["disconnected=notion", "Notion is disconnected.", "success"],
+  ])("recognizes %s without a server notice", (query, text, kind) => {
+    const { items, frame, history } = visit("/rules?" + query);
+    frame();
+    expect(items.map(item => [item.text.textContent, item.dataset.kind])).toEqual([[text, kind]]);
+    expect(history.replaceState.mock.calls[0]![2].href).toBe("https://box.example/rules");
+  });
+
+  it("cleans unknown values without a toast, including inherited names and values for other keys", () => {
+    const { items, history } = visit("/rules?ok=bogus&notice=constructor&added=created&disconnected=__proto__&limit=10");
+    expect(items).toHaveLength(0);
+    expect(history.replaceState.mock.calls[0]![2].search).toBe("?limit=10");
+  });
+
+  it.each(["mixed", "deny-rule", "bulk-denied", "bulk-partial", "bulk-decided"])("leaves ok=%s intact on reload", ok => {
+    const { items, history } = visit("/approvals?ok=" + ok);
+    expect(items).toHaveLength(0);
+    expect(history.replaceState).not.toHaveBeenCalled();
+  });
+
+  it.each([0, 1])("only a keyboard dismissal moves focus (click detail %i)", detail => {
+    const { items, document, frame } = visit("/?ok=approved&notice=revoked");
+    frame();
+    const first = items[0]!;
+    document.activeElement = first.close;
+    first.close.fire("click", { detail });
+    expect(items).toHaveLength(1);
+    expect(items[0]!.close.focus).toHaveBeenCalledTimes(detail === 0 ? 1 : 0);
+    vi.advanceTimersByTime(4500);
+    expect(items).toHaveLength(0);
+  });
+
+  it("ignores touch hover and counts only visible time", () => {
+    const { document, items, frame } = visit("/rules?ok=updated");
+    frame();
+    items[0]!.fire("pointerenter", { type: "pointerenter", pointerType: "touch" });
+    vi.advanceTimersByTime(1000);
+    document.hidden = true;
+    document.dispatchEvent(new Event("visibilitychange"));
+    vi.advanceTimersByTime(6000);
+    document.hidden = false;
+    document.dispatchEvent(new Event("visibilitychange"));
+    vi.advanceTimersByTime(3499);
+    expect(items).toHaveLength(1);
+    vi.advanceTimersByTime(1);
+    expect(items).toHaveLength(0);
+  });
+
+  it("evicts the oldest toast before its frame when four confirmations arrive together", () => {
+    const { items, frame } = visit("/?ok=approved&notice=revoked&added=1&disconnected=google");
+    frame();
+    expect(items.map(item => item.text.textContent)).toEqual(["Agent token revoked.", "Your new passkey is ready.", "Google is disconnected."]);
+    expect(vi.getTimerCount()).toBe(3);
+  });
 });

@@ -37,6 +37,11 @@ interface Row {
   decision: Decision;
   /** The decision by these rules and by every folder set that the row has now. The result can only tighten `decision`. */
   current: (rules: GranolaPolicy) => Decision;
+  /**
+   * Set for a meeting whose content is read: the rules of every phase of this call, the oldest first. The content read can add a folder set, and
+   * `current` decides it by these rules too. An allow that arrives during the call never opens a folder that an earlier phase did not allow.
+   */
+  phases?: GranolaPolicy[];
   /** Set by tighten(): an allow became a question during the call. The row leaves only under an approval. */
   raised?: boolean;
   meeting?: MeetingMeta;
@@ -87,6 +92,7 @@ function observe(row: Row, m: MeetingMeta): void {
 function tighten(rows: Row[], rules: GranolaPolicy): void {
   for (const row of rows) {
     const { decision, raised } = tightenOnly(row.decision, row.current(rules));
+    row.phases?.push(rules);
     row.decision = decision;
     if (raised && decision.kind === "ask") row.raised = true;
   }
@@ -103,9 +109,9 @@ function decideMeeting(rules: GranolaPolicy, agent: string, op: GranolaOp, id: s
 function decideByPhases(phases: GranolaPolicy[], agent: string, op: GranolaOp, id: string, row: Pick<Row, "sets" | "conflict">): Decision {
   return phases.map((rules) => decideMeeting(rules, agent, op, id, row)).reduce((earlier, current) => tightenOnly(earlier, current).decision);
 }
-/** The deny that these folder sets already give, or null. The empty set stands for the rules that need no folder. */
-function denialOf(rules: GranolaPolicy, agent: string, op: GranolaOp, id: string, seen: Pick<Row, "sets" | "conflict">): Decision | null {
-  const decision = decideMeeting(rules, agent, op, id, { ...seen, sets: [[], ...seen.sets] });
+/** The deny that these folder sets already give by the rules of any phase, or null. The empty set stands for the rules that need no folder. */
+function denialOf(phases: GranolaPolicy[], agent: string, op: GranolaOp, id: string, seen: Pick<Row, "sets" | "conflict">): Decision | null {
+  const decision = decideByPhases(phases, agent, op, id, { ...seen, sets: [[], ...seen.sets] });
   return decision.kind === "deny" ? decision : null;
 }
 /** The decision for a meeting by every folder set that its request stored. */
@@ -283,11 +289,12 @@ export class GranolaFlow {
   /**
    * Read metadata only. The notes are dropped at once. The list names the folders of recent meetings, and get_meetings gives each meeting as it is
    * now. Both count for the rules, and so do the folders that the request stored. A meeting that the list denies is not looked up. A read that
-   * fails ends the call: nothing is recovered from it, and no meeting gets a read of its own. `phases`: the rules that this method decided by.
+   * fails ends the call: nothing is recovered from it, and no meeting gets a read of its own. `before`: the rules from before the first read.
+   * `phases`: those rules and the ones that this method read. A deny in any of them counts.
    */
-  private async metas(agent: string, op: GranolaOperation, ids: string[]): Promise<{ found: Map<string, Pick<Row, "sets" | "conflict"> & { meeting: MeetingMeta }>; denied: Map<string, Decision>; phases: GranolaPolicy[] }> {
+  private async metas(agent: string, op: GranolaOperation, ids: string[], before: GranolaPolicy): Promise<{ found: Map<string, Pick<Row, "sets" | "conflict"> & { meeting: MeetingMeta }>; denied: Map<string, Decision>; phases: GranolaPolicy[] }> {
     const found = new Map<string, Pick<Row, "sets" | "conflict"> & { meeting: MeetingMeta }>(), denied = new Map<string, Decision>();
-    const phases: GranolaPolicy[] = [];
+    const phases = [before];
     if (!ids.length) return { found, denied, phases };
     const listed = new Map((await this.d.source.listMeetings({ since: null, until: null })).map((m) => [m.id, m]));
     // A list often leaves out the folders, so only the folders that it names count.
@@ -296,10 +303,9 @@ export class GranolaFlow {
       return [id, { sets: [...(known ? setsOf(known).filter((folders) => folders !== null) : []), ...storedSets(op, meetingUri(id))], conflict: !!known?.conflict }];
     }));
     const deny = (among: string[]) => {
-      const rules = this.d.policy.snapshot();
-      phases.push(rules);
+      phases.push(this.d.policy.snapshot());
       for (const id of among) {
-        const decision = denialOf(rules, agent, op.op, id, seen.get(id)!);
+        const decision = denialOf(phases, agent, op.op, id, seen.get(id)!);
         if (decision) denied.set(id, decision);
       }
     };
@@ -307,10 +313,10 @@ export class GranolaFlow {
     const open = ids.filter((id) => !denied.has(id));
     if (!open.length) return { found, denied, phases };
     for (const m of await this.d.source.metadata(open)) {
-      const known = listed.get(m.id), before = seen.get(m.id);
-      if (before) found.set(m.id, { meeting: { ...m, folders: m.folders ?? known?.folders ?? null }, sets: [...setsOf(m), ...before.sets], conflict: !!(m.conflict || before.conflict) });
+      const known = listed.get(m.id), earlier = seen.get(m.id);
+      if (earlier) found.set(m.id, { meeting: { ...m, folders: m.folders ?? known?.folders ?? null }, sets: [...setsOf(m), ...earlier.sets], conflict: !!(m.conflict || earlier.conflict) });
     }
-    // The metadata can leave out a meeting. What the list and the request said about it still counts by the rules of now.
+    // The metadata can leave out a meeting. What the list and the request said about it still counts by the rules.
     deny(open.filter((id) => !found.has(id)));
     return { found, denied, phases };
   }
@@ -354,17 +360,17 @@ export class GranolaFlow {
         // A denied meeting is not looked up: one that the owner denied in this request, or one that a rule denies in every folder or in a stored one.
         const denied = new Map([...new Set(op.ids)].flatMap((id): Array<[string, Decision]> => {
           if (request?.items.some((i) => i.resource === meetingUri(id) && i.state === "denied")) return [[id, { kind: "deny", ruleSource: "default", reason: "approval: denied" }]];
-          const decision = denialOf(before, agent, op.op, id, { sets: storedSets(op, meetingUri(id)) });
+          const decision = denialOf([before], agent, op.op, id, { sets: storedSets(op, meetingUri(id)) });
           return decision ? [[id, decision]] : [];
         }));
-        const metas = await this.metas(agent, op, [...new Set(op.ids)].filter((id) => !denied.has(id)));
-        const phases = [before, ...metas.phases, policy.snapshot()];
+        const metas = await this.metas(agent, op, [...new Set(op.ids)].filter((id) => !denied.has(id)), before);
+        const phases = [...metas.phases, policy.snapshot()];
         return [...new Set(op.ids)].flatMap((id): Row[] => {
           const base = { key: meetingUri(id), item: meetingUri(id) }, refused = denied.get(id) ?? metas.denied.get(id), found = metas.found.get(id);
           if (refused) return [{ ...base, describe: what, decision: refused, current: () => refused, sets: [] }];
           if (!found) return [];
           const row: Row = { ...base, ...found, describe: describeMeeting(found.meeting, what), decision: decideByPhases(phases, agent, op.op, id, found),
-            current: (now) => decideMeeting(now, agent, op.op, id, row) };
+            phases: [...phases], current: (now) => decideByPhases([...row.phases!, now], agent, op.op, id, row) };
           return [row];
         });
       }
@@ -392,12 +398,12 @@ export class GranolaFlow {
     return { id: m.id, title: m.title, at: m.at, attendees: m.attendees, folders: m.folders ?? [], ...extra };
   }
 
-  /** The private notes may leave only when an exact rule allows them for every folder set of the row. */
+  /** The private notes may leave only when an exact rule allows them for every folder set of the row, in every phase of the call. */
   private withoutPrivateNotes(rules: GranolaPolicy, agent: string, rows: Row[], meetings: GranolaMeetingOut[]): GranolaMeetingOut[] {
     return meetings.map((m) => {
       if (!Object.hasOwn(m, "private_notes")) return m;
       const row = rows.find((r) => r.key === meetingUri(m.id));
-      if (row && row.sets.every((folders) => rules.privateNotesAllowed(agent, m.id, folders))) return m;
+      if (row && [...(row.phases ?? []), rules].every((phase) => row.sets.every((folders) => phase.privateNotesAllowed(agent, m.id, folders)))) return m;
       const { private_notes: _p, ...rest } = m;
       return rest;
     });

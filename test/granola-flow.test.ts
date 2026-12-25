@@ -809,6 +809,19 @@ describe("a folder denial of the list", () => {
     expect(last(w).items).toEqual([expect.objectContaining({ resource: M_TEAM, decision: "deny", outcome: "denied" })]);
   });
 
+  it.each(READS)("closes the approval without a metadata lookup when an allow replaces the deny during the list read (%s)", async (tool) => {
+    const { w, ctx, id } = await approvedTeam(tool);
+    w.app.rules.setOwnerRule("grok", BOARD, "deny", "*");
+    listGives(w.source, changed("m-team-1", board));
+    after(w.source, "listMeetings", () => { w.app.rules.setOwnerRule("grok", BOARD, "allow", "*"); });
+    w.source.meetings = [];
+    w.source.calls = [];
+    expect(await w.app.granola.resume(ctx, id)).toMatchObject({ status: "not_available", meetings: [], pending: null });
+    expect(w.source.calls).toEqual(["list"]);
+    expect(statesOf(w, id)).toEqual({ [M_TEAM]: "denied" });
+    expect(last(w).items).toEqual([expect.objectContaining({ resource: M_TEAM, decision: "deny", outcome: "denied" })]);
+  });
+
   it.each(READS)("keeps the approval when the list does not name the folders and the metadata omits the meeting (%s)", async (tool) => {
     const { w, ctx, id } = await approvedTeam(tool);
     w.app.rules.setOwnerRule("grok", BOARD, "deny");
@@ -864,6 +877,62 @@ describe("an allow that arrives during the metadata lookup", () => {
     after(w.source, "metadata", () => { w.app.rules.setOwnerRule("grok", TEAM, "allow", "*"); });
     expect((await w.app.granola.resume(ctx, id)).meetings).toHaveLength(1);
     expect(statesOf(w, id)).toEqual({ [M_TEAM]: "delivered" });
+  });
+});
+
+describe("a folder that only the last read names", () => {
+  const input = { id: "m-team-1", ids: ["m-team-1"], purpose: PURPOSE };
+  /** Team is allowed. Board has the given rule. */
+  function teamAllowed(boardRule: "allow" | "ask" | "deny") {
+    const w = setup();
+    w.app.rules.setOwnerRule("grok", TEAM, "allow", "*");
+    w.app.rules.setOwnerRule("grok", BOARD, boardRule, "*");
+    return w;
+  }
+  const setBoard = (w: World, decision: "allow" | "ask") => w.app.rules.setOwnerRule("grok", BOARD, decision, "*");
+  const CONTENT_READ = { getMeeting: "getMeetings", getTranscript: "transcript" } as const;
+  /** The meeting is in Board from the end of the first metadata read. */
+  const moveToBoard = (w: World) => after(w.source, "metadata", () => { w.source.meetings = changed("m-team-1", board); });
+
+  describe.each(READS)("%s", (tool) => {
+    it.each(["listMeetings", "metadata", CONTENT_READ[tool]] as const)("is not opened by an allow that arrives during %s", async (read) => {
+      for (const rule of ["ask", "deny"] as const) {
+        const w = teamAllowed(rule);
+        moveToBoard(w);
+        after(w.source, read, () => { setBoard(w, "allow"); });
+        expect(await w.app.granola[tool](w.ctxFor("grok", "owner"), input)).toMatchObject({ status: "not_available", meetings: [] });
+        // The content read ran, so the last read is what stopped the meeting.
+        expect(w.source.calls.some((c) => /^(get|transcript):/.test(c))).toBe(true);
+        expect(last(w).items).toEqual([expect.objectContaining({ resource: M_TEAM, decision: rule, outcome: rule === "ask" ? "not_returned" : "denied" })]);
+      }
+    });
+
+    it("is still withheld when no rule changes, and delivered when Board was always allowed", async () => {
+      const asked = teamAllowed("ask"), open = teamAllowed("allow");
+      for (const w of [asked, open]) moveToBoard(w);
+      expect((await asked.app.granola[tool](asked.ctxFor("grok", "owner"), input)).meetings).toEqual([]);
+      expect((await open.app.granola[tool](open.ctxFor("grok", "owner"), input)).meetings).toHaveLength(1);
+    });
+  });
+
+  it("counts an ask that was there only between the form and the content read", async () => {
+    const w = teamAllowed("allow");
+    moveToBoard(w);
+    const approver = new FakeApprover("elicitation", (p) => { setBoard(w, "ask"); return allow()(p); });
+    after(w.source, "getMeetings", () => { setBoard(w, "allow"); });
+    const r = await w.app.granola.getMeeting(w.ctxFor("grok", "client", approver), { ids: ["m-team-1", "m-none-2"], purpose: PURPOSE });
+    expect(r.meetings.map((m) => m.id)).toEqual(["m-none-2"]);
+  });
+
+  it("keeps its private notes when their allow arrives during the call", async () => {
+    const w = teamAllowed("allow");
+    w.app.rules.setOwnerRule("grok", TEAM, "allow", "private_notes");
+    w.app.rules.setOwnerRule("grok", BOARD, "deny", "private_notes");
+    moveToBoard(w);
+    after(w.source, "listMeetings", () => { w.app.rules.setOwnerRule("grok", BOARD, "allow", "private_notes"); });
+    const r = await w.app.granola.getMeeting(w.ctxFor("grok"), input);
+    expect(r.meetings).toHaveLength(1);
+    expect(r.meetings[0]).not.toHaveProperty("private_notes");
   });
 });
 

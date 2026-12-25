@@ -48,8 +48,10 @@ export function seededVault(db: Database.Database): VaultSource {
   return vault;
 }
 
+/** A call does not wait for the owner after the form, unless the test gives its own sync_wait_seconds. */
 export function testConfig(extra = ""): Config {
-  return parseConfig(`bind: ["127.0.0.1"]\nsubject: { name: "Alex", aliases: ["Alexander Example"] }\n${extra}`);
+  const wait = /^sync_wait_seconds:/m.test(extra) ? "" : "sync_wait_seconds: 0\n";
+  return parseConfig(`bind: ["127.0.0.1"]\nsubject: { name: "Alex", aliases: ["Alexander Example"] }\n${wait}${extra}`);
 }
 
 /**
@@ -115,10 +117,10 @@ export class FakeApprover implements Approver {
 /** A Google transport for a hosted app that makes no Google call. A hosted app needs one (AppOptions.googleFetch). */
 export const noGoogleFetch: typeof fetch = async () => { throw new Error("no Google call in this test"); };
 
-export function makeApp(table: StubResolver["table"] = {}, now?: () => Date, options: AppOptions = {}): App & { resolver: StubResolver } {
+export function makeApp(table: StubResolver["table"] = {}, now?: () => Date, options: AppOptions = {}, config = ""): App & { resolver: StubResolver } {
   const resolver = new StubResolver(table);
   const messageSource = options.messageSource ?? new WhatsAppSource(socketTransport("/nonexistent/warden-test/whatsapp.sock"));
-  const app = buildApp(testConfig(), tempDb(), resolver, now, { ...options, messageSource, whatsappEnabled: options.whatsappEnabled ?? (() => options.messageSource !== undefined) });
+  const app = buildApp(testConfig(config), tempDb(), resolver, now, { ...options, messageSource, whatsappEnabled: options.whatsappEnabled ?? (() => options.messageSource !== undefined) });
   for (const [key, value] of Object.entries(FICTIONAL)) app.vault.set(key, value);
   return { ...app, resolver };
 }

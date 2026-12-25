@@ -13,7 +13,8 @@
           "items": [
             "Alex's date of birth"
           ],
-          "message": "Warden needs the owner's approval.\nRequest: <req-1>\nAgent: golden-agent\nPurpose: Prepare a fictional weekly review\n- Alex's date of birth (person/dob): rule: ask (default); purpose fits (0.90)\nCall check_request to request approval again."
+          "message": "Warden needs the owner's approval.\nRequest: <req-1>\nAgent: golden-agent\nPurpose: Prepare a fictional weekly review\n- Alex's date of birth (person/dob): rule: ask (default); purpose fits (0.90)\nAsk the owner to open /approvals/<req-1> in the Warden web app and answer this request there, or to review it with warden approval show <req-1>. Only the owner can approve it on the Warden Mac. Wait for the owner, then call check_request. Do not approve it yourself.",
+          "approval_url": "/approvals/<req-1>"
         },
         "message": null
       },
@@ -108,7 +109,8 @@
           "items": [
             "Alex's date of birth"
           ],
-          "message": "Warden needs the owner's approval.\nRequest: <req-2>\nAgent: golden-agent\nPurpose: Prepare a fictional weekly review\n- Alex's date of birth (person/dob): rule: allow (owner-agent); purpose check unavailable\nCall check_request to request approval again."
+          "message": "Warden needs the owner's approval.\nRequest: <req-2>\nAgent: golden-agent\nPurpose: Prepare a fictional weekly review\n- Alex's date of birth (person/dob): rule: allow (owner-agent); purpose check unavailable\nAsk the owner to open /approvals/<req-2> in the Warden web app and answer this request there, or to review it with warden approval show <req-2>. Only the owner can approve it on the Warden Mac. Wait for the owner, then call check_request. Do not approve it yourself.",
+          "approval_url": "/approvals/<req-2>"
         },
         "message": null
       },
@@ -133,7 +135,8 @@
           "items": [
             "Alex's date of birth"
           ],
-          "message": "Warden needs the owner's approval.\nRequest: <req-3>\nAgent: golden-agent\nPurpose: Prepare a fictional weekly review\n- Alex's date of birth (person/dob): rule: allow (owner-agent); purpose does not fit (0.10)\nCall check_request to request approval again."
+          "message": "Warden needs the owner's approval.\nRequest: <req-3>\nAgent: golden-agent\nPurpose: Prepare a fictional weekly review\n- Alex's date of birth (person/dob): rule: allow (owner-agent); purpose does not fit (0.10)\nAsk the owner to open /approvals/<req-3> in the Warden web app and answer this request there, or to review it with warden approval show <req-3>. Only the owner can approve it on the Warden Mac. Wait for the owner, then call check_request. Do not approve it yourself.",
+          "approval_url": "/approvals/<req-3>"
         },
         "message": null
       },
@@ -202,7 +205,8 @@
           "items": [
             "Alex's date of birth"
           ],
-          "message": "Warden needs the owner's approval.\nRequest: <req-4>\nAgent: golden-agent\nQuestion: Which wines and which birthday?\nPurpose: Prepare a fictional weekly review\n- Alex's date of birth (person/dob): rule: ask (owner-agent); purpose fits (0.90)\nCall check_request to request approval again."
+          "message": "Warden needs the owner's approval.\nRequest: <req-4>\nAgent: golden-agent\nQuestion: Which wines and which birthday?\nPurpose: Prepare a fictional weekly review\n- Alex's date of birth (person/dob): rule: ask (owner-agent); purpose fits (0.90)\nAsk the owner to open /approvals/<req-4> in the Warden web app and answer this request there, or to review it with warden approval show <req-4>. Only the owner can approve it on the Warden Mac. Wait for the owner, then call check_request. Do not approve it yourself.",
+          "approval_url": "/approvals/<req-4>"
         },
         "message": null
       },
@@ -280,6 +284,72 @@
     {
       "step": "owner mode: the owner list",
       "response": [
+        {
+          "id": "<req-2>",
+          "agent": "golden-agent",
+          "approval_mode": "client",
+          "question": null,
+          "purpose": "Prepare a fictional weekly review",
+          "task_id": null,
+          "created_at": "2026-10-14T00:00:00.000Z",
+          "expires_at": "2026-10-15T00:00:00.000Z",
+          "operation": null,
+          "granola": null,
+          "notion": null,
+          "items": [
+            {
+              "resource": "vault://person/dob",
+              "description": "Alex's date of birth",
+              "reason": "rule: allow (owner-agent); purpose check unavailable",
+              "state": "pending",
+              "count": null
+            }
+          ]
+        },
+        {
+          "id": "<req-3>",
+          "agent": "golden-agent",
+          "approval_mode": "client",
+          "question": null,
+          "purpose": "Prepare a fictional weekly review",
+          "task_id": null,
+          "created_at": "2026-10-14T00:00:00.000Z",
+          "expires_at": "2026-10-15T00:00:00.000Z",
+          "operation": null,
+          "granola": null,
+          "notion": null,
+          "items": [
+            {
+              "resource": "vault://person/dob",
+              "description": "Alex's date of birth",
+              "reason": "rule: allow (owner-agent); purpose does not fit (0.10)",
+              "state": "pending",
+              "count": null
+            }
+          ]
+        },
+        {
+          "id": "<req-4>",
+          "agent": "golden-agent",
+          "approval_mode": "client",
+          "question": "Which wines and which birthday?",
+          "purpose": "Prepare a fictional weekly review",
+          "task_id": null,
+          "created_at": "2026-10-14T00:00:00.000Z",
+          "expires_at": "2026-10-15T00:00:00.000Z",
+          "operation": null,
+          "granola": null,
+          "notion": null,
+          "items": [
+            {
+              "resource": "vault://person/dob",
+              "description": "Alex's date of birth",
+              "reason": "rule: ask (owner-agent); purpose fits (0.90)",
+              "state": "pending",
+              "count": null
+            }
+          ]
+        },
         {
           "id": "<req-5>",
           "agent": "owner-mode-agent",

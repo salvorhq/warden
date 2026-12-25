@@ -204,15 +204,6 @@ describe("EmailFlow approval paths, expiry and the log (spec §10, §13)", () =>
     expect(s.audit.tail(1)[0]!.entry).toMatchObject({ approval_path: "chat", weak: true });
   });
 
-  it("native approval: the message names the native question tool", async () => {
-    const s = await setup();
-    const agent = s.agents.add("grok-native", { approvalMode: "native" }).agent;
-    const ctx = { agent, approver: new ChatApprover() };
-    const first = await s.flow.search(ctx, { query: "Dinner", ...P });
-    expect(first.pending?.message).toContain("native question tool");
-    expect((await s.flow.resume(ctx, first.pending!.request_id, "allow_once")).chats).toHaveLength(1);
-  });
-
   it("an expired request returns nothing", async () => {
     let now = new Date("2026-10-14T00:00:00Z");
     const s = await setup({ now: () => now });
@@ -345,7 +336,7 @@ describe("EmailFlow current rules and authority", () => {
     expect(JSON.stringify(result)).not.toContain("news@shop.example");
   });
 
-  it.each(["token", "expiry", "mode"] as const)("rechecks %s after the body read and stops later batches", async (change) => {
+  it.each(["token", "expiry"] as const)("rechecks %s after the body read and stops later batches", async (change) => {
     let clock = new Date("2026-10-14T00:00:00Z"); const s = await setup({ now: () => clock });
     const issued = s.agents.add("guarded");
     const ctx = { agent: issued.agent, approver: new FakeApprover("elicitation"), isAuthorized: () => s.agents.verify(issued.token)?.id === issued.agent.id };
@@ -355,7 +346,6 @@ describe("EmailFlow current rules and authority", () => {
       const result = await original(...args);
       if (change === "token") s.agents.rotate(issued.agent.id);
       if (change === "expiry") clock = new Date("2026-10-16T00:00:00Z");
-      if (change === "mode") ctx.agent.approval_mode = "owner";
       return result;
     });
     const result = await s.flow.resume({ ...ctx, approver: s.allow() }, first.pending!.request_id);

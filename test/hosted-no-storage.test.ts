@@ -168,12 +168,12 @@ describe("hosted: a Drive request stores no upstream name (review B1)", () => {
     expect(h.owner()).toEqual(["email_accounts.address: owner"]);
   });
 
-  it("a native approval relays the stored summary only", async () => {
-    const h = hosted({ approvalMode: "native", chat: true });
+  it("a chat approval relays the stored summary only", async () => {
+    const h = hosted({ approvalMode: "client", chat: true });
     h.app.rules.setOwnerRule("*", `gdrive:folder:${IDS.folder}`, "ask");
     const r = await h.app.drive.getFile(h.ctx(new FakeApprover("chat")), { file: FILE, purpose: "read the plan" });
     requestIdOf(r);
-    // The native path relays the summary to the agent (the self-hosted text names the file there).
+    // The chat path relays the summary to the agent (the self-hosted text names the file there).
     expect(r.pending!.message).toContain(`See the details of the file ${FILE}`);
     expect(hits([{ table: "answer", column: "pending", value: JSON.stringify(r) }], upstream(h.google.c))).toEqual([]);
     expect(h.store()).toEqual([]);

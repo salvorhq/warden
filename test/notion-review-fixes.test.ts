@@ -22,7 +22,7 @@ const allow = (p: ApprovalPrompt): ApprovalResult => ({ kind: "answered", answer
 
 function setup(source: NotionSource = new MemoryNotionSource()) {
   const app: App = buildApp(testConfig(), tempDb(), new StubResolver(), undefined, { notionSource: source });
-  const ctxFor = (agentId: string, mode: "client" | "owner" | "native" = "client", approver?: FakeApprover, chat = false): CallContext & { approver: FakeApprover } => {
+  const ctxFor = (agentId: string, mode: "client" | "owner" = "client", approver?: FakeApprover, chat = false): CallContext & { approver: FakeApprover } => {
     const { agent, token } = app.agents.add(agentId, { approvalMode: mode, chatApproval: chat });
     return { agent, approver: approver ?? new FakeApprover("elicitation"), isAuthorized: () => app.agents.verify(token)?.id === agentId } as never;
   };
@@ -122,15 +122,12 @@ describe("item 2: page and parent titles stay out of the agent's view before app
     const { ctxFor, run } = setup();
     const w = await run(ctxFor("chatbot", "client", new FakeApprover("chat"), true), update(ROADMAP));
     expect(w.pending!.items).toEqual(["Notion change"]);
-    expect(w.pending!.message).toContain("Chat approval cannot approve it");
+    expect(w.pending!.message).not.toContain("approve_request");
     expect(leaks(JSON.stringify(w))).toBe(false);
   });
 
-  it("native mode and chat mode: the agent must show the request, so it gets the titles", async () => {
+  it("chat approval: the agent must show the request, so it gets the titles", async () => {
     const { ctxFor, run } = setup();
-    const native = await run(ctxFor("nat", "native"), fetchCall(ROADMAP));
-    expect(native.pending!.items[0]).toContain("Roadmap");
-    expect(native.pending!.message).toContain("Team wiki");
     const chat = await run(ctxFor("chatbot", "client", new FakeApprover("chat"), true), fetchCall(ROADMAP));
     expect(chat.pending!.items[0]).toContain("Roadmap");
     expect(chat.pending!.message).toContain("Roadmap");

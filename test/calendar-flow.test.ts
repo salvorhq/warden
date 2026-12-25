@@ -15,7 +15,7 @@ const FAMILY = "family123@group.calendar.google.com";
 const P = { purpose: "Plan the owner's week" };
 const NOW = new Date("2026-10-15T12:00:00Z");
 
-function setup(opts: { scope?: string; approvalMode?: "owner" | "client" | "native"; chat?: boolean } = {}) {
+function setup(opts: { scope?: string; approvalMode?: "owner" | "client"; chat?: boolean } = {}) {
   const api = new FakeCalendarApi();
   const app = makeApp({}, () => NOW, { calendarApiFor: () => api });
   app.emailAccounts.add("work", WORK, "api");
@@ -424,16 +424,6 @@ describe("approval paths", () => {
 });
 
 describe("event creation uses the same approval paths as Drive writes", () => {
-  it("native approval: the agent's own app answers, no owner queue", async () => {
-    const s = setup({ approvalMode: "native" });
-    const r = await s.app.calendar.createEvent(s.ctx(new ChatApprover()), dinner);
-    expect(r.pending?.message).toContain("native question tool");
-    expect(s.api.inserted).toHaveLength(0);
-    const done = await s.app.warden.approveRequest(s.ctx(new ChatApprover()), r.pending!.request_id, "allow_once");
-    expect(done.created).toBe(true);
-    expect(s.api.inserted).toHaveLength(1);
-  });
-
   it("client approval: an approval form in the agent's app creates the event", async () => {
     const s = setup();
     const approver = s.allow();
@@ -451,7 +441,7 @@ describe("event creation uses the same approval paths as Drive writes", () => {
   });
 
   it("an owner rule for one calendar still allows the event without a prompt", async () => {
-    const s = setup({ approvalMode: "native" });
+    const s = setup({ chat: true });
     s.app.rules.setOwnerRule("claude-code", `gcal:calendar:${FAMILY}`, "allow", "create");
     const approver = new FakeApprover("chat");
     const r = await s.app.calendar.createEvent(s.ctx(approver), solo);
@@ -459,14 +449,17 @@ describe("event creation uses the same approval paths as Drive writes", () => {
     expect(approver.prompts).toEqual([]);
   });
 
-  it("chat self-approval cannot create an event: no request, no event", async () => {
+  it("chat self-approval cannot create an event: the request waits for the owner", async () => {
     const s = setup({ chat: true });
     const r = await s.app.calendar.createEvent(s.ctx(new ChatApprover()), dinner);
-    expect(r.status).toBe("not_available");
-    expect(r.pending).toBeNull();
-    expect(r.message).toContain("needs the owner's own answer");
+    const id = r.pending!.request_id;
+    expect(r.pending!.message).not.toContain("approve_request");
+    const refused = await s.app.warden.approveRequest(s.ctx(new ChatApprover()), id, "allow_once");
+    expect(refused.message).toContain("needs the owner's own answer");
     expect(s.api.inserted).toHaveLength(0);
-    expect(s.audits().at(-1)).toMatchObject({ tool: "gcal_create_event", status: "not_available" });
+    s.app.owner.decide(id, "allow_once");
+    expect((await s.app.warden.checkRequest(s.ctx(new ChatApprover()), id)).created).toBe(true);
+    expect(s.api.inserted).toHaveLength(1);
   });
 
   it("an agent cannot approve a pending event itself in chat mode", async () => {
@@ -474,7 +467,6 @@ describe("event creation uses the same approval paths as Drive writes", () => {
     const r = await s.app.calendar.createEvent(s.ctx(new FakeApprover("elicitation")), dinner);
     expect(r.pending).not.toBeNull();
     const refused = await s.app.warden.approveRequest(s.ctx(new ChatApprover()), r.pending!.request_id, "allow_once");
-    expect(refused.pending).toBeNull();
     expect(refused.created).toBe(false);
     expect(refused.message).toContain("needs the owner's own answer");
     expect(s.api.inserted).toHaveLength(0);
@@ -499,14 +491,6 @@ describe("event creation uses the same approval paths as Drive writes", () => {
     expect(denied.created).toBe(false);
     expect(s.app.pending.get(r.pending!.request_id)!.items[0]!.state).toBe("denied");
     expect(s.api.inserted).toHaveLength(0);
-  });
-
-  it("native mode: approve_request still creates the event (unchanged)", async () => {
-    const s = setup({ approvalMode: "native" });
-    const r = await s.app.calendar.createEvent(s.ctx(new FakeApprover("elicitation")), dinner);
-    const done = await s.app.warden.approveRequest(s.ctx(new FakeApprover("elicitation")), r.pending!.request_id, "allow_once");
-    expect(done.created).toBe(true);
-    expect(s.api.inserted).toHaveLength(1);
   });
 
   it("chat approval still works for reads", async () => {
@@ -727,7 +711,7 @@ describe("guests always ask", () => {
   });
 
   it("one guest is enough, and the rules cannot skip it with a broad allow either", async () => {
-    const s = setup({ approvalMode: "native" });
+    const s = setup({ chat: true });
     s.app.rules.setOwnerRule("claude-code", `gcal:calendar:${FAMILY}`, "allow", "create");
     s.app.rules.setOwnerRule("*", `gcal:calendar:${FAMILY}`, "allow", "create");
     const r = await s.app.calendar.createEvent(s.ctx(new FakeApprover("chat")), { ...solo, attendees: ["sam@partner.example"] });
@@ -768,12 +752,7 @@ describe("the approval prompt shows the whole event", () => {
     expect(text).not.toMatch(/Google sends no invitation\.$/m);
   });
 
-  it("native approval and the owner queue show the same full text", async () => {
-    const native = setup({ approvalMode: "native" });
-    const r = await native.app.calendar.createEvent(native.ctx(new FakeApprover("chat")), long);
-    expect(r.pending!.message).toContain(END);
-    expect(r.pending!.message).toContain("Each guest can see this event and its details");
-
+  it("the owner queue shows the same full text", async () => {
     const owner = setup({ approvalMode: "owner" });
     const queued = await owner.app.calendar.createEvent(owner.ctx(new FakeApprover("chat")), long);
     const shown = owner.app.owner.show(queued.pending!.request_id);

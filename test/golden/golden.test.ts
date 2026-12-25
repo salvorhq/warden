@@ -107,7 +107,11 @@ async function script(id: ConnectorId) {
   let ownerRequest = "";
   steps.push(
     ["owner mode read: the request waits for the owner", async () => { const r = await world.read(ownerCtx); ownerRequest = requestIdOf(r); return r; }],
-    ["owner mode: the owner list", async () => app.owner.list()],
+    // The clock of the test stands still, so the list has no fixed order. The script sorts it by creation.
+    ["owner mode: the owner list", async () => {
+      const order = (app.db.prepare("SELECT id FROM pending_requests ORDER BY rowid").all() as Array<{ id: string }>).map((row) => row.id);
+      return app.owner.list().sort((a, b) => order.indexOf(a.id) - order.indexOf(b.id));
+    }],
     ["owner mode: the owner approves", async () => app.owner.decide(ownerRequest, "allow_once")],
     ["owner mode check_request: delivered", () => check(ownerCtx, ownerRequest)],
     ["owner mode check_request again: the approval is used", () => check(ownerCtx, ownerRequest)],

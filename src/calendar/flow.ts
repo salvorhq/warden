@@ -22,7 +22,7 @@ import type { CalendarPolicy } from "./policy.js";
 import { calendarWords, createSummary, formatRange, guestsOf, validTimeZone } from "./summary.js";
 import { oneLine } from "../text.js";
 import { ALL_CALENDARS, CALENDAR_ID, calendarUri, eventUri, parseEventUri } from "./uri.js";
-import { chatApprovalText, nativeApprovalText } from "../approvals/wording.js";
+import { chatApprovalText } from "../approvals/wording.js";
 
 export interface CalendarOut { uri: string; id: string; name: string; primary: boolean; access: string; time_zone: string | null; account: string }
 export interface EventOut {
@@ -116,8 +116,8 @@ const ISO_WITH_ZONE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
 const DRIVE_HOSTS = new Set(["drive.google.com", "docs.google.com"]);
 const DAY = 86_400_000;
-const CHAT_WRITE = "A new Google Calendar event needs the owner's own answer. The chat approval path and approve_request cannot approve it. " +
-  "Ask the owner to answer in an approval form, or to make a rule for this calendar.";
+const CHAT_WRITE = "A new Google Calendar event needs the owner's own answer. approve_request cannot approve it. " +
+  "The request stays open: ask the owner to answer it in Warden, then call check_request.";
 const EVENT_DELETED = "An event with these exact details was added before and then deleted in Google Calendar. " +
   "Warden does not add the same event again. Tell the owner.";
 const PROVIDER = "Google Calendar";
@@ -274,11 +274,11 @@ export class CalendarFlow {
       const request = frame.call.stored(requestId);
       const stored = frame.call.payloadOf<CalendarOperation>(request);
       if (!request || !stored || request.agent !== ctx.agent.id ||
-        request.approval_mode !== ctx.agent.approval_mode || answer !== undefined && request.approval_mode === "owner") throw new Refusal("not_available", "unknown_request", null);
+        answer !== undefined && request.approval_mode === "owner") throw new Refusal("not_available", "unknown_request", null);
       frame.op = stored; frame.call.adopt(request);
       Object.assign(frame.entry, { purpose: request.purpose, task_id: request.task_id, args: stored.publicArgs });
-      // In client mode, approve_request carries the agent's word, not the owner's, on every route (form or chat). It cannot approve a new event.
-      if (stored.op === "create" && (answer === "allow_once" && request.approval_mode === "client" || answer !== undefined && this.selfApproved(ctx))) {
+      // approve_request carries the agent's word, not the owner's. It cannot approve a new event. A deny stays possible.
+      if (stored.op === "create" && answer === "allow_once") {
         throw new Refusal("not_available", "chat_approval_not_for_writes", CHAT_WRITE);
       }
       if (answer !== undefined) {
@@ -483,8 +483,6 @@ export class CalendarFlow {
     // The lifecycle runs the purpose check. The fit goes to the policy, which can only keep a rule result or make it stricter.
     op.purposeFit = await frame.call.purpose(op.need);
     if (!this.needsApproval(agent, op)) return this.execute(frame, false);
-    if (approvalPath(frame.ctx) === "none") return this.finish(frame, "no_approval_path");
-    if (op.op === "create" && this.selfApproved(frame.ctx)) return this.finish(frame, "chat_approval_not_for_writes", CHAT_WRITE);
     const request = frame.call.ask({ question: op.summary, items: [ITEM], payload: op });
     await this.prompt(frame, request);
     return this.complete(frame);
@@ -537,11 +535,12 @@ export class CalendarFlow {
   }
 
   /**
-   * in client mode, chat approval lets the agent pass the answer itself. A new event is a change, and a prompt-injected
-   * agent could approve its own change. Native mode is the owner's explicit choice and stays, like the owner queue (same rule as Drive).
+   * Chat approval lets the agent pass the answer itself. A new event is a change, and a prompt-injected agent could approve
+   * its own change. So chat covers reads only, and a new event waits for the owner's own answer (same rule as Drive).
    */
-  private selfApproved(ctx: CallContext): boolean {
-    return ctx.agent.approval_mode === "client" && approvalPath(ctx) === "chat";
+  private path(frame: Frame): ReturnType<typeof approvalPath> {
+    const path = approvalPath(frame.ctx);
+    return path === "chat" && frame.op!.op === "create" ? "owner" : path;
   }
 
   private request(frame: Frame): PendingRequest | undefined {
@@ -555,10 +554,9 @@ export class CalendarFlow {
     return request;
   }
   private async prompt(frame: Frame, request: PendingRequest): Promise<void> {
-    const path = approvalPath(frame.ctx);
-    if (path === "none") return;
+    const path = this.path(frame);
     frame.entry.approval_path = path; frame.entry.weak = path === "chat";
-    if (request.approval_mode !== "client" || request.items[0]?.state !== "pending") return;
+    if (request.items[0]?.state !== "pending") return;
     const result = await frame.call.prompt({ question: frame.op!.summary,
       purpose: request.purpose, items: [ITEM], calendar: { create: frame.op!.op === "create" } });
     if (result.kind === "answered" && result.answers[CALENDAR_REQUEST_ITEM] !== undefined) {
@@ -812,14 +810,9 @@ export class CalendarFlow {
   private pendingInfo(frame: Frame, request: PendingRequest): PendingInfo | null {
     const state = request.items[0]?.state;
     if (state !== "pending" && !(state && approved(state))) return null;
-    // The chat path cannot approve a new event, so it gets no instruction to call approve_request.
-    if (frame.op!.op === "create" && this.selfApproved(frame.ctx)) return null;
-    // An approved request that failed at the source waits only for a retry, in every approval mode.
+    // An approved request that failed at the source waits only for a retry.
     const action = approved(state!) ? "Call check_request to retry this approved request." :
-      request.approval_mode === "owner" ? this.deps.lifecycle.ownerText("ownerRun", request) :
-      request.approval_mode === "native" ? nativeApprovalText(request.id) : approvalPath(frame.ctx) === "chat" ?
-        chatApprovalText() :
-        "Call check_request to request approval again.";
+      this.path(frame) === "chat" ? chatApprovalText() : this.deps.lifecycle.ownerText("ownerRun", request);
     return { request_id: request.id, expires_at: request.expires_at, items: ["Google Calendar request"],
       message: [approved(state!) ? "This calendar request has approval, but Warden did not finish it." : "Warden needs the owner's approval for this calendar request.", `Request: ${request.id}`, frame.op!.summary,
         `Purpose: ${oneLine(request.purpose, 2000)}`, action].join("\n"), ...this.deps.lifecycle.pendingFields(request) };

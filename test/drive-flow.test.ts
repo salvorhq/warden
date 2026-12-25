@@ -15,7 +15,7 @@ const P = { purpose: "Prepare the owner's budget review" };
 const NOW = new Date("2026-10-15T12:00:00Z");
 
 /** the default is no access. These tests use "Full Drive access, always ask" as their base, which was the old default. */
-function setup(opts: { scope?: string; approvalMode?: "owner" | "client" | "native"; chat?: boolean; config?: string; noAccess?: boolean } = {}) {
+function setup(opts: { scope?: string; approvalMode?: "owner" | "client"; chat?: boolean; config?: string; noAccess?: boolean } = {}) {
   const api = new FakeDriveApi();
   const clock = { now: NOW };
   const app = makeApp({}, () => clock.now, { driveApiFor: () => api });
@@ -624,15 +624,17 @@ describe("review fixes", () => {
     expect(four.files[0]!.id).not.toBe(three.files[0]!.id);
   });
 
-  it("chat approval cannot approve a write; it still works for a read", async () => {
+  it("chat approval cannot approve a write: the request waits for the owner", async () => {
     const s = setup({ chat: true });
     const w = await s.app.drive.updateFile(s.ctx(new ChatApprover()), { file: "docBudget", name: "x", ...P });
-    expect(w).toMatchObject({ status: "not_available", pending: null });
-    expect(w.message).toContain("needs the owner's own answer");
+    const id = w.pending!.request_id;
+    expect(w.pending!.message).not.toContain("approve_request");
+    const refused = await s.app.warden.approveRequest(s.ctx(new ChatApprover()), id, "allow_once");
+    expect(refused.message).toContain("needs the owner's own answer");
     expect(s.writes()).toEqual([]);
-    const native = setup({ chat: true, approvalMode: "native" });
-    const n = await native.app.drive.updateFile(native.ctx(new ChatApprover()), { file: "docBudget", name: "x", ...P });
-    expect(n.pending).not.toBeNull();
+    s.app.owner.decide(id, "allow_once");
+    expect((await s.app.warden.checkRequest(s.ctx(new ChatApprover()), id)).written).toBe(true);
+    expect(s.writes()).toEqual(["update:docBudget"]);
   });
 
   it("a deny on a folder also stops calls on that folder itself and hides what the ID is", async () => {
@@ -844,14 +846,10 @@ describe("an agent cannot approve its own write (client mode)", () => {
     expect(s.app.pending.get(move.pending!.request_id)!.items[0]!.state).toBe("denied");
   });
 
-  it("a read can still be approved through approve_request; native mode is unchanged", async () => {
+  it("a read can still be approved through approve_request", async () => {
     const s = setup({ chat: true, approvalMode: "client" });
     const read = await s.app.drive.readFile(s.ctx(new FakeApprover("elicitation")), { file: "docBudget", ...P });
     const r = await s.app.warden.approveRequest(s.ctx(new FakeApprover("elicitation")), read.pending!.request_id, "allow_once");
     expect(r.content).not.toBeNull();
-    const native = setup({ chat: true, approvalMode: "native" });
-    const w = await native.app.drive.updateFile(native.ctx(new FakeApprover("elicitation")), { file: "docBudget", name: "Budget v2", ...P });
-    expect((await native.app.warden.approveRequest(native.ctx(new FakeApprover("elicitation")), w.pending!.request_id, "allow_once")).written).toBe(true);
-    expect(native.writes()).toEqual(["update:docBudget"]);
   });
 });

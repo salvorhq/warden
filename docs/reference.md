@@ -40,7 +40,7 @@ Use `warden service serve` for a foreground process after `warden service stop`.
 Use `warden setup` to update the build and services after a code change.
 Use `--no-service` to omit launchd.
 Use `--agent <id>` to create another agent during setup.
-Add `--owner-approval` to select the local owner command for that agent.
+Add `--owner-approval` to turn chat approval off for that agent. Each request still shows in the owner queue, and a client that supports forms also shows a form.
 Use `--api-key-file <file> --name <name> --no-prompt` for setup without prompts.
 Use `--home <dir>`, or set `WARDEN_HOME` before setup, to choose a different runtime directory.
 
@@ -350,7 +350,7 @@ For Codex Desktop, add this entry to `~/.codex/config.toml`:
 [mcp_servers.warden]
 url = "http://<tailscale-ip>:7410/mcp"
 http_headers = { Authorization = "Bearer <codex-agent-token>" }
-tool_timeout_sec = 90
+tool_timeout_sec = 150
 ```
 
 An app of macOS does not get the variables of your shell, so do not use `bearer_token_env_var` there.
@@ -369,11 +369,12 @@ For the Codex CLI, you can instead add this entry to `~/.codex/config.toml`:
 [mcp_servers.warden]
 url = "http://<tailscale-ip>:7410/mcp"
 bearer_token_env_var = "WARDEN_TOKEN"
-tool_timeout_sec = 90
+tool_timeout_sec = 150
 ```
 
 The Codex CLI then reads the token from the named environment variable.
-The 90-second tool timeout permits a resolver retry and the 45-second approval wait.
+The 150-second tool timeout permits a resolver retry and the 120-second approval wait.
+When the timeout of your client is shorter, set `sync_wait_seconds` below it. The client then gets the request ID before it stops.
 If you use the command above, add this timeout to the resulting config entry.
 See the [official OpenAI documentation](https://learn.chatgpt.com/docs/extend/mcp#streamable-http-servers).
 
@@ -388,49 +389,35 @@ Each session writes a line with the agent, client, version, and form capability:
 [warden] session: agent=example-client client=example/1 elicitation=true
 ```
 
-In client mode, Warden uses form approval when the client declares form support.
+Each request that needs approval goes to the owner first. See [Approve a request](#approve-a-request).
+When the client also declares form support, Warden shows the same request in a form of that client.
 The legacy `elicitation: {}` capability also means form support.
-A URL-only capability does not mean form support.
+A URL-only capability does not mean form support. Warden then shows no form, and the call waits for the owner.
 See the [MCP elicitation specification](https://modelcontextprotocol.io/specification/2025-11-25/client/elicitation).
 
-For a client without form support, create an agent with explicit chat approval:
-
-```sh
-warden agent add example-chat --chat-approval
-```
-
-Without form support, chat approval, or owner mode, Warden denies items that need approval.
-Only chat agents see `approve_request`.
 Every approval offers only Allow once and Deny. An agent cannot create a permanent rule.
 The owner creates always-allow and always-deny rules in the [web app](#web-app).
 Cloud clients that require OAuth on the MCP endpoint are not supported yet.
 
-## Native approval (agent forms)
+## Approve a request
 
-Select this mode when the agent has its own form tool:
+The owner can answer in three places: the web app, the local command, and a form of the client.
+You do not select one of them. The first answer wins.
 
-```sh
-warden agent approval <agent-id> native
-```
+1. Warden saves the request. It shows at once in **Approvals** and in `warden approval list`.
+2. When the client supports forms, Warden opens a form for `prompt_wait_seconds` (default 45). `sync_wait_seconds` also limits the form, unless it is 0. A form never stays open after the request expires.
+3. The tool call stays open for `sync_wait_seconds` (default 120), counted from the creation of the request. A message call that asks WhatsApp and email has one such time for both.
+4. After your answer, the same call returns the data. An open form closes.
+5. Without an answer, the call returns `pending` with a request ID and a link. The client calls `check_request` later.
 
-Reconnect the client. Warden returns a pending request instead of an MCP form.
-The agent shows its own form with Allow once and Deny, then calls `approve_request` after the answer.
-The form names the listed items in plain words, such as a meeting title and date. The choice covers all of them. A cancel means deny.
-The agent does not show the request ID or the purpose. It passes the request ID only to `approve_request`.
-Approval permits one delivery. This mode cannot create permanent rules.
-Warden trusts the agent to report the answer. It cannot verify the owner's click.
-The audit records `approval_path: chat` and `weak: true`.
+The request stays open until you answer it or it expires. A form that times out is not a denial.
+A decline or a cancel in the form is a denial.
+When you answer only some items of a request, Warden delivers the approved items. The others wait for `check_request`.
+A late form answer changes nothing.
+When the client stops the call, the wait ends. Warden delivers nothing, and the request stays open.
+Set `sync_wait_seconds: 0` to turn the wait after the form off.
 
-## Local owner approval
-
-Use this path when a connector does not show forms:
-
-```sh
-warden agent approval <agent-id> owner
-```
-
-Reconnect the client. New requests that need approval return a request ID immediately.
-The connector does not show a form. On the Warden Mac, review the request:
+To answer on the Warden Mac, review the request:
 
 ```sh
 warden approval list
@@ -446,7 +433,6 @@ warden approval deny <request-id>
 
 For vault requests, add `--resource <uri>` to decide one item.
 Message requests use one query decision.
-Tell the client to call `check_request` with the same ID.
 
 The web app can also answer the request. The pending answer has the link in `pending.approval_url` and in `pending.message`.
 The link opens `/approvals/<request-id>`, the page of that one request. The link does not approve the request.
@@ -454,10 +440,33 @@ The link opens `/approvals/<request-id>`, the page of that one request. The link
 - With `web.approval_origin`, the link starts with that address.
 - Without it, the link starts with the first web address in `web.public_origins`.
 - With no public address, the link is the path `/approvals/<request-id>` in the web app.
+
 Approval permits one delivery. Denial and expiry return no value.
-Changing the mode does not convert old requests or reverse a form decline.
-Agent tokens cannot authorize this local command through MCP or HTTP.
+Agent tokens cannot authorize the local command through MCP or HTTP.
 The local account holds owner authority. An agent with unrestricted shell access has that authority too.
+The audit log records the answer that won in `approval_path`: `owner`, `elicitation` or `chat`.
+
+### Chat approval (off by default)
+
+With chat approval, the agent asks you in its chat and passes your answer to `approve_request`:
+
+```sh
+warden agent add example-chat --chat-approval
+```
+
+Only these agents see `approve_request`. Warden never turns this option on by itself.
+Without form support, such an agent gets the pending answer at once, so it can ask you in the chat.
+Warden trusts the agent to report the answer. It cannot verify it. The audit log records `approval_path: chat` and `weak: true`.
+Chat approval cannot approve a change, such as a new calendar event. Only your own answer can.
+
+To turn chat approval off, run this command. Then reconnect the client:
+
+```sh
+warden agent approval <agent-id> owner
+```
+
+An older version had a native approval mode. It does not exist any more.
+An agent that used it keeps its token, and its requests now wait for you. It has no chat approval.
 
 ## Tools and approval
 
@@ -495,8 +504,8 @@ Use the other IDs as plain text.
 - Both tools still accept chat URIs. The `around` field still accepts a message URI.
 
 The default form timeout is 45 seconds.
-After a timeout, Warden cancels the form and returns a request ID.
-Call `check_request` to show the form again.
+After a timeout, Warden closes the form, and the call waits for your answer in Warden. See [Approve a request](#approve-a-request).
+After that wait, it returns a request ID. Call `check_request` to continue.
 A request expires after 24 hours by default.
 An approval permits one delivery.
 An agent-specific deny rule or expiry prevents delivery.
@@ -596,7 +605,7 @@ Then construct it in `src/app.ts` and add its MCP tools. The lifecycle, `core.ts
 When the user asks to send feedback about Warden, call `submit_feedback` with the user's words.
 Include only the files that the user supplies for that feedback.
 If you cannot attach a file, tell the user.
-The tool works in every approval mode and needs no resolver call.
+The tool needs no approval and no resolver call.
 
 ```json
 {
@@ -661,7 +670,6 @@ Empty and nonempty queries follow the same approval path.
 A raw chat name needs approval unless existing source authority covers the whole name query.
 An exact chat URI can use its existing rule or grant directly.
 New query approvals create no permanent grant. Existing grants retain their scope.
-Native mode uses the agent's own form. It permits Allow once or Deny and records `weak: true`.
 
 Warden reads current text after approval and checks the current rules before delivery.
 It excludes chats that became hidden or removed.
@@ -759,9 +767,8 @@ Run `warden help` to see the same list. The groups and the commands in each grou
 | Command | Result |
 |---|---|
 | `agent add <id> [--chat-approval] [--prompt-wait <seconds>]` | Create an agent and show its token once. |
-| `agent add <id> --native-approval --save-token` | Create an agent that uses its own form tool. |
 | `agent add <id> --owner-approval --save-token` | Create an agent with a private token file. |
-| `agent approval <id> <owner\|client\|native>` | Select the approval path. Reconnect the client. |
+| `agent approval <id> <owner\|client>` | `owner` turns chat approval off. Reconnect the client. |
 | `agent list` | Show agents without tokens. |
 | `agent remove <id>` | Revoke the agent token. |
 | `agent rename <old-id> <new-id>` | Keep the token, rules, and pending requests under a new name. Reconnect the client. |
@@ -1302,9 +1309,9 @@ If you delete an event that an agent added, Warden does not add the same event a
 
 Who can approve a new event (the same paths as Drive changes):
 
-- The agent's own app: an approval form (client mode) or the native question tool (native mode).
-- The owner queue (`warden approval list`, or the web app).
-- Not the agent itself. In client mode, `approve_request` cannot approve a new event, on the chat path or with a form-capable client. The agent needs your answer in a form, the owner queue, or a rule for the calendar.
+- You, in the web app or with `warden approval list`.
+- You, in an approval form of the agent's own app.
+- Not the agent itself. `approve_request` cannot approve a new event, on the chat path or with a form-capable client. The agent needs your answer in a form, the owner queue, or a rule for the calendar.
 
 The audit stores a hash of each new event, not its title, text, place or guests.
 The update adds `'create'` to the rule operations. The first start rebuilds the rules table once and keeps every rule ID.

@@ -240,7 +240,7 @@ describe("Warden dashboard", () => {
         ...(["gmail", "google-calendar", "google-drive"] as const).map((id) => ({ id, state: "error" as const })),
         ...(["notion", "granola", "whatsapp"] as const).map((id) => ({ id, state: "off" as const })),
       ],
-      attention, audit: [], approvals: [], clientPending: 0, agents: 0, csrf: "c",
+      attention, audit: [], approvals: [], agents: 0, csrf: "c",
     }, Date.now()).html;
     const items = (page: string) => /<ul class="attention">([\s\S]*?)<\/ul>/.exec(page)![1]!.split("<li>").length - 1;
     // One broken Google account breaks three services, but it is one item with its address.
@@ -265,7 +265,7 @@ describe("Warden dashboard", () => {
       expires_at: "2026-11-20T12:00:00Z", operation: null, items: [],
     }));
     const body = overviewPage({
-      connectors: [{ id: "granola", state: "ok" }], attention: [], approvals, clientPending: 0, audit: [], agents: 1, csrf: "c",
+      connectors: [{ id: "granola", state: "ok" }], attention: [], approvals, audit: [], agents: 1, csrf: "c",
     }, now).html;
     expect(body).toContain("<h2>Which wine 1?</h2>");
     expect(body).not.toContain("Which wine 0?");

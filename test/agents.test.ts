@@ -28,15 +28,21 @@ describe("AgentStore", () => {
     expect(agent).toMatchObject({ chat_approval: true, prompt_wait_s: 30 });
   });
 
-  it("selects native approval without changing the token or retaining chat approval after exit", () => {
+  it("setApprovalMode keeps the token, and owner mode turns chat approval off", () => {
     const store = new AgentStore(tempDb());
-    const { token } = store.add("native-bot", { approvalMode: "native" });
-    expect(store.verify(token)).toMatchObject({ approval_mode: "native", chat_approval: true });
-    expect(store.list()[0]).not.toHaveProperty("native_approval");
-    expect(store.setApprovalMode("native-bot", "client")).toMatchObject({ approval_mode: "client", chat_approval: false });
-    store.setApprovalMode("native-bot", "native");
-    expect(store.setApprovalMode("native-bot", "owner")).toMatchObject({ approval_mode: "owner", chat_approval: false });
-    expect(store.verify(token)?.id).toBe("native-bot");
+    const { token } = store.add("codex", { chatApproval: true });
+    expect(store.setApprovalMode("codex", "client")).toMatchObject({ approval_mode: "client", chat_approval: true });
+    expect(store.setApprovalMode("codex", "owner")).toMatchObject({ approval_mode: "owner", chat_approval: false });
+    expect(store.setApprovalMode("codex", "client")).toMatchObject({ approval_mode: "client", chat_approval: false });
+    expect(store.verify(token)?.id).toBe("codex");
+  });
+
+  it("refuses the removed native mode", () => {
+    const store = new AgentStore(tempDb());
+    expect(() => store.add("codex", { approvalMode: "native" as never })).toThrow(/approval mode/i);
+    store.add("codex");
+    expect(() => store.setApprovalMode("codex", "native" as never)).toThrow(/approval mode/i);
+    expect(store.get("codex")).toMatchObject({ approval_mode: "client", chat_approval: false });
   });
 
   it("rejects bad ids, '*' and duplicates", () => {

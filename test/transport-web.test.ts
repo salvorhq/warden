@@ -106,7 +106,6 @@ const TABLE: Array<[name: string, method: string, path: string, access: string]>
   ["approvals.withdraw", "POST", "/approvals/:request/withdraw", "owner"],
   ["agents", "GET", "/agents", "owner"],
   ["agents.create", "POST", "/agents", "owner"],
-  ["agents.mode", "POST", "/agents/mode", "owner"],
   ["agents.rotate", "POST", "/agents/rotate", "owner"],
   ["agents.remove", "POST", "/agents/remove", "owner"],
   ["settings", "GET", "/settings", "owner"],
@@ -253,7 +252,6 @@ describe("the route table", () => {
       "approvals.bulk": async () => { expect((await post("/approvals/bulk", { decision: "deny", request: "req_AAAAAAAAAAAA" })).status).toBe(409); },
       "agents": async () => { expect((await get("/agents")).status).toBe(200); },
       "agents.create": async () => { expect((await post("/agents", { id: "new-agent" })).status).toBe(200); },
-      "agents.mode": async () => { expect((await post("/agents/mode", { agent: "new-agent", mode: "owner" })).headers.location).toBe("/agents?ok=agent-updated"); },
       "agents.rotate": async () => { expect((await post("/agents/rotate", { agent: "new-agent", confirmed: "1" })).body).toContain("Token for"); },
       "agents.remove": async () => { expect((await post("/agents/remove", { agent: "new-agent", confirmed: "1" })).headers.location).toBe("/agents?ok=agent-removed"); },
       "settings": async () => { expect((await get("/settings")).status).toBe(200); },
@@ -714,14 +712,11 @@ describe("the approval page", () => {
       expect(withdrawals(world)).toHaveLength(0);
     });
 
-    it("an unknown request and a request of another approval mode get 404", async () => {
+    it("an unknown request gets 404", async () => {
       const world = await openWorld("vault");
-      const first = await world.read(contextFor(world, new FakeApprover("none"), "client")) as { pending?: { request_id: string } };
       await serve(world.app);
       const s = await login();
-      const post = (id: string) => send("POST", `/approvals/${id}/withdraw`, { cookie: s.cookie, form: { csrf: s.csrf, confirmed: "1" } });
-      expect((await post("req_AAAAAAAAAAAA")).status).toBe(404);
-      if (first.pending) expect((await post(first.pending.request_id)).status).toBe(404);
+      expect((await send("POST", "/approvals/req_AAAAAAAAAAAA/withdraw", { cookie: s.cookie, form: { csrf: s.csrf, confirmed: "1" } })).status).toBe(404);
     });
   });
 
@@ -739,19 +734,16 @@ describe("the approval page", () => {
     expect(decisions(world)).toHaveLength(0);
   });
 
-  it("shows only owner requests: a request of the chat approval mode is not on the page and takes no answer", async () => {
+  it("shows a request of a client mode agent, and takes the owner's answer", async () => {
     const world = await openWorld("vault");
-    const ctx = contextFor(world, new FakeApprover("none"), "client");
-    const first = await world.read(ctx) as { pending?: { request_id: string } };
+    const { pending } = await world.read(contextFor(world, new FakeApprover("none"), "client")) as { pending: { request_id: string } };
     await serve(world.app);
     const s = await login();
-    expect((await send("GET", "/approvals", { cookie: s.cookie })).body).toContain("No pending requests.");
-    if (first.pending) {
-      const id = first.pending.request_id;
-      expect((await send("GET", `/approvals/${id}`, { cookie: s.cookie })).status).toBe(404);
-      expect((await send("POST", `/approvals/${id}`, { cookie: s.cookie, form: { csrf: s.csrf, decision: "allow_once" } })).status).toBe(404);
-      expect(itemStates(world, id)).toEqual(["pending"]);
-    }
+    const id = pending.request_id;
+    expect((await send("GET", "/approvals", { cookie: s.cookie })).body).toContain(`/approvals/${id}`);
+    expect((await send("GET", `/approvals/${id}`, { cookie: s.cookie })).status).toBe(200);
+    expect((await send("POST", `/approvals/${id}`, { cookie: s.cookie, form: { csrf: s.csrf, decision: "allow_once" } })).status).toBe(303);
+    expect(itemStates(world, id)).toEqual(["approved_once"]);
   });
 
   it("escapes the text of a request", async () => {

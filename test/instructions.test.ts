@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { chatApprovalText, nativeApprovalText } from "../src/approvals/wording.js";
+import { chatApprovalText } from "../src/approvals/wording.js";
 import { buildInstructions, SOURCES } from "../src/mcp/instructions.js";
 import { makeApp } from "./helpers.js";
 import { MemorySource } from "./helpers/fake-granola.js";
@@ -52,28 +52,21 @@ describe("server instructions", () => {
     expect(text).toContain("Never use another source to bypass an approval or access restriction.");
   });
 
-  it("keeps the private approval words and no request ID or purpose display", () => {
+  it("sends the agent to check_request after the owner answers, and names no approval of its own", () => {
     const text = buildInstructions(["vault"]);
-    expect(text).toContain("Allow once and Deny");
-    expect(text).toContain("Do not show the request ID or the purpose in chat.");
-    expect(text).not.toMatch(/Show (the|this) request/);
+    expect(text).toContain("The owner can answer in Warden, or in a form when your client supports forms. Then call check_request for that request. Never assume approval.");
+    expect(text).not.toMatch(/approve_request|native approval|question tool|Show (the|this) request/);
   });
 });
 
 describe("pending approval words", () => {
-  for (const [name, text] of [["native", nativeApprovalText("req-1")], ["chat", chatApprovalText()]] as const) {
-    it(`${name}: two choices, items only, request ID only for approve_request`, () => {
-      expect(text).toContain("Offer exactly two choices: Allow once and Deny.");
-      expect(text).toContain("Name only the listed items, in plain words");
-      expect(text).toContain("Do not show the request ID or the purpose in chat.");
-      expect(text).toContain("approve_request");
-      expect(text).not.toMatch(/Show (the|this) request|its purpose|request ID, purpose/);
-    });
-  }
-
-  it("native: names the request for approve_request only", () => {
-    expect(nativeApprovalText("req-1")).toContain("call approve_request with request_id=req-1 and decision=allow_once or decision=deny.");
-    expect(nativeApprovalText("req-1")).toContain("native question tool");
+  it("chat: two choices, items only, request ID only for approve_request", () => {
+    const text = chatApprovalText();
+    expect(text).toContain("Offer exactly two choices: Allow once and Deny.");
+    expect(text).toContain("Name only the listed items, in plain words");
+    expect(text).toContain("Do not show the request ID or the purpose in chat.");
+    expect(text).toContain("approve_request");
+    expect(text).not.toMatch(/Show (the|this) request|its purpose|request ID, purpose/);
   });
 });
 

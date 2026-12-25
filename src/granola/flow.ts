@@ -19,7 +19,7 @@ import {
   folderUri, isGranolaId, isGranolaOperation, meetingUri, TOOL_OP, type FolderInfo, type GranolaMeetingOut, type GranolaOp,
   type GranolaOperation, type GranolaResponse, type GranolaTool, type MeetingDetail, type MeetingMeta,
 } from "./types.js";
-import { chatApprovalText, nativeApprovalText } from "../approvals/wording.js";
+import { chatApprovalText } from "../approvals/wording.js";
 
 const BULK_MEETINGS = "granola:meetings";
 const BULK_FOLDERS = "granola:folders";
@@ -148,6 +148,12 @@ export class GranolaFlow {
     return this.reply({ status: "upstream_error", message: "Granola is not available now. Tell the owner." });
   }
 
+  /** The caller is gone. An answer that this call saved still needs its audit entry. Without one, the call leaves no entry, as before. */
+  private gone(call: Call, error: unknown): unknown {
+    if (call.entry.items.some((i) => i.approval !== undefined)) this.commit(call, this.failure(call, error));
+    return error;
+  }
+
   /** The end of every call. A call whose delivery transaction appended its entry passes through. Every other call gets its entry here. */
   private commit(call: Call, response: GranolaResponse): GranolaResponse {
     return call.close(response, () => this.reply({ message: "Granola is not available now." }));
@@ -171,10 +177,10 @@ export class GranolaFlow {
       }
       const limited = this.limited(call);
       if (limited) return limited;
-      return this.commit(call, await this.settle(call, op, undefined, {}, input.purpose, input.task_id ?? null));
+      return this.commit(call, await this.settle(call, op, undefined, input.purpose, input.task_id ?? null));
     }, failure: (call, error) => {
       // A caller that is gone gets the error. No answer goes to it.
-      if (ctx.signal?.aborted) throw error;
+      if (ctx.signal?.aborted) throw this.gone(call, error);
       return this.commit(call, this.failure(call, error));
     }, unavailable: () => this.reply({}) });
   }
@@ -182,11 +188,15 @@ export class GranolaFlow {
   async resume(ctx: CallContext, requestId: string, answer?: "allow_once" | "deny"): Promise<GranolaResponse & { items: [] }> {
     const isChat = answer !== undefined;
     const done = (call: Call, r: GranolaResponse) => ({ ...this.commit(call, r), items: [] as [] });
+    const failed = (call: Call, error: unknown) => {
+      if (ctx.signal?.aborted) throw this.gone(call, error);
+      return done(call, this.failure(call, error));
+    };
     return this.d.lifecycle.run(ctx, this.connector, { tool: isChat ? "approve_request" : "check_request", purpose: null, taskId: null, args: {}, chat: isChat }, { work: async (call) => {
       const entry = call.entry;
       const request = call.stored(requestId);
       const op = call.payloadOf<GranolaOperation>(request);
-      if (!request || !op || request.agent !== ctx.agent.id || request.approval_mode !== ctx.agent.approval_mode) {
+      if (!request || !op || request.agent !== ctx.agent.id) {
         entry.note = "invalid_request";
         return done(call, this.reply({}));
       }
@@ -196,17 +206,16 @@ export class GranolaFlow {
       }
       call.adopt(request);
       Object.assign(entry, { purpose: request.purpose, task_id: request.task_id, args: op.args });
-      if (request.approval_mode === "owner") entry.approval_path = "owner";
       const limited = this.limited(call);
       if (limited) return { ...limited, items: [] as [] };
-      const answers = isChat ? Object.fromEntries(request.items.map((i) => [i.resource, answer])) : {};
       // A check without an answer shows the prompt again, as the vault flow does.
-      const response = await this.settle(call, op, request, answers, request.purpose, request.task_id, !isChat);
-      return { ...this.commit(call, response), items: [] as [] };
-    }, failure: (call, error) => {
-      if (ctx.signal?.aborted) throw error;
-      return done(call, this.failure(call, error));
-    }, unavailable: () => ({ ...this.reply({}), items: [] as [] }) });
+      const settle = async () => done(call, await this.settle(call, op, request, request.purpose, request.task_id, !isChat));
+      if (!isChat) return settle();
+      // First answer wins: the chat answer is saved before the metadata read, so an owner answer during the read cannot replace it.
+      this.save(call, Object.fromEntries(request.items.map((i) => [i.resource, answer])));
+      // The entry of a failed read is written before the next call in the queue continues, so that call finds the chat answer.
+      return call.exclusive(async () => { try { return await settle(); } catch (error) { return failed(call, error); } });
+    }, failure: failed, unavailable: () => ({ ...this.reply({}), items: [] as [] }) });
   }
 
   // ---- decisions ------------------------------------------------------------------------------
@@ -319,10 +328,17 @@ export class GranolaFlow {
     }
   }
 
+  /** Saves the answers and sets their audit items at once. A failed read then still records the answers. */
+  private save(call: Call, answers: Record<string, ItemAnswer>): void {
+    for (const item of call.answer(answers)) {
+      call.entry.items.push({ resource: item, rule: "approval", decision: "ask", approval: answers[item]!, outcome: answers[item] === "deny" ? "denied" : "approved" });
+    }
+  }
+
   /** The center of every call. A first call and a resume both end here. */
   private async settle(
     call: Call, op: GranolaOperation, request: PendingRequest | undefined,
-    answers: Record<string, ItemAnswer>, purpose: string, _taskId: string | null, prompt = true,
+    purpose: string, _taskId: string | null, prompt = true,
   ): Promise<GranolaResponse> {
     const { ctx, entry } = call;
     const agent = ctx.agent.id;
@@ -333,13 +349,12 @@ export class GranolaFlow {
     for (const row of rows) if (row.decision.kind === "ask" && !askItems.has(row.item)) askItems.set(row.item, { uri: row.item, description: row.describe, reason: row.decision.reason });
     const path = approvalPath(ctx);
 
-    if (!request && askItems.size && path !== "none") {
+    if (!request && askItems.size) {
       request = call.ask({ question: null, items: [...askItems.values()], payload: op });
     }
     if (request) {
-      // Native and owner modes answer outside this call. Client mode asks the form here.
-      if (request.approval_mode === "owner") entry.approval_path = "owner";
-      else if (path !== "none" && request.approval_mode === "client" && prompt) {
+      const answers: Record<string, ItemAnswer> = {};
+      if (prompt) {
         const open = call.request()!.items.filter((i) => i.state === "pending" && askItems.has(i.resource));
         if (open.length) {
           entry.approval_path = path;
@@ -349,21 +364,21 @@ export class GranolaFlow {
           if (result.kind === "answered") for (const i of open) if (Object.hasOwn(result.answers, i.resource)) answers[i.resource] = result.answers[i.resource]!;
         }
       }
+      // First answer wins: the answers are saved before the provider read, so an owner answer during the read cannot replace them.
+      if (Object.keys(answers).length) this.save(call, answers);
     }
 
     return call.exclusive(async () => {
       call.assertAuthorized();
       const current = call.request();
       const state = (item: string) => current?.items.find((i) => i.resource === item)?.state;
-      const answerable = (item: string) => state(item) === "pending" && answers[item] === "allow_once";
-      const itemOk = (r: Row) => approved(state(r.item) ?? "") || answerable(r.item);
-      const deliver = rows.filter((r) => r.decision.kind === "allow" || (r.decision.kind === "ask" && itemOk(r)));
+      const deliver = rows.filter((r) => r.decision.kind === "allow" || (r.decision.kind === "ask" && approved(state(r.item) ?? "")));
       const body = await this.content(agent, op, deliver);
       call.assertAuthorized();
 
       // The delivery claim and its audit entry commit in ONE transaction. When the append throws, the claim rolls back:
       // no data goes out, the approval stays usable, and no claim exists without an audit entry.
-      const itemsBefore = entry.items.length;
+      const itemsBefore = [...entry.items];
       // The delivery transaction decides again by the rules of now. They can only tighten: a deny, or a question that has no
       // approval, stops the row. An allow that arrives during the read changes nothing.
       const deliverTransaction = (): GranolaResponse => call.commit(() => rows.map((row) => row.current()), (ledger: Ledger, fresh) => {
@@ -374,14 +389,20 @@ export class GranolaFlow {
         });
         const items = new Map<string, AuditItem>();
         let claimed = new Set<string>();
+        /** The items that this call approved and that a deny rule of now denies. */
+        const overruled = new Set<string>();
         if (request) {
           const stillAsked = (item: string) => rows.some((r) => r.item === item && r.decision.kind !== "deny");
           const denyItems = request.items.map((i) => i.resource).filter((item) => !stillAsked(item));
-          ledger.deny(denyItems);
-          const eligible = Object.fromEntries(Object.entries(answers).filter(([item]) => ledger.request()?.items.some((i) => i.resource === item && i.state === "pending")));
-          const changed = new Set(ledger.answer(eligible));
+          // A deny rule of now defeats an approval of this call. The entry then shows the denial only, and the denied rows
+          // keep the answer as ignored_answer, so another call of the request can name the surface that answered.
+          const defeated = new Set(ledger.deny(denyItems));
+          entry.items = entry.items.filter((i) => {
+            if (i.approval !== "allow_once" || !defeated.has(i.resource)) return true;
+            overruled.add(i.resource);
+            return false;
+          });
           claimed = new Set(ledger.claim([...new Set(deliver.filter((r) => r.decision.kind === "ask").map((r) => r.item))]));
-          for (const item of changed) entry.items.push({ resource: item, rule: "approval", decision: "ask", approval: eligible[item]!, outcome: eligible[item] === "deny" ? "denied" : "approved" });
         }
         const outKeys = new Set<string>();
         for (const row of rows) {
@@ -392,6 +413,7 @@ export class GranolaFlow {
             : request ? (state(row.item) === "delivered" ? "already_delivered" : "pending") : "no_approval_path";
           const audit: AuditItem = { resource: row.key, rule: row.decision.reason, decision: row.decision.kind, rule_source: row.decision.ruleSource, outcome };
           if (delivered && body.hashes.get(row.key)) audit.content_sha256 = body.hashes.get(row.key)!;
+          if (row.decision.kind === "deny" && overruled.has(row.item)) audit.ignored_answer = "allow_once";
           if (delivered) outKeys.add(row.key);
           items.set(row.key, audit);
         }
@@ -420,8 +442,8 @@ export class GranolaFlow {
       // The lifecycle marks the call as audited only after the transaction returned, so a rollback still gets a failure entry.
       try { return deliverTransaction(); }
       catch (error) {
-        // The transaction rolled back. The entry must not keep the answers and claims that it lost.
-        entry.items.length = itemsBefore;
+        // The transaction rolled back. The entry must not keep the results that it lost. The saved answers stay.
+        entry.items = itemsBefore;
         throw error;
       }
     });
@@ -430,13 +452,7 @@ export class GranolaFlow {
   /** The same instructions as a vault request, so every client behaves in one way. */
   private pendingText(ctx: CallContext, request: PendingRequest, items: Array<{ description: string; reason: string; state: string }>): string {
     if (items.every((i) => approved(i.state))) return "Approval is saved. Call check_request again to complete delivery.";
-    const action = request.approval_mode === "owner"
-      ? this.d.lifecycle.ownerText("ownerReview", request)
-      : request.approval_mode === "native"
-      ? nativeApprovalText(request.id)
-      : approvalPath(ctx) === "chat"
-      ? chatApprovalText()
-      : "Call check_request to request approval again.";
+    const action = approvalPath(ctx) === "chat" ? chatApprovalText() : this.d.lifecycle.ownerText("ownerReview", request);
     return ["Warden needs the owner's approval.", `Request: ${request.id}`, `Agent: ${request.agent}`, `Purpose: ${request.purpose}`,
       ...items.map((i) => `- ${i.description}: ${i.reason}`), action].join("\n");
   }

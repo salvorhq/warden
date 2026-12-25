@@ -22,7 +22,7 @@ import { isWrite, type DrivePolicy, type DriveTarget } from "./policy.js";
 import { fileWords, foldersWords, GOOGLE_DOC, GOOGLE_DRAWING, GOOGLE_SHEET, GOOGLE_SLIDES, quoted, sizeWords, typeWords } from "./summary.js";
 import { oneLine } from "../text.js";
 import { ALL_DRIVE, DRIVE_ID, driveIdOf, fileUri, FOLDER_MIME, folderUri, SHORTCUT_MIME } from "./uri.js";
-import { chatApprovalText, nativeApprovalText } from "../approvals/wording.js";
+import { chatApprovalText } from "../approvals/wording.js";
 
 export interface FileOut {
   uri: string; id: string; name: string; type: string; mime_type: string | null; size: number | null;
@@ -98,10 +98,8 @@ class Refusal extends Error {
   constructor(readonly status: Status, readonly note: string, readonly agentMessage: string | null) { super(note); }
 }
 
-const CHAT_WRITE = "A change to Google Drive needs the owner's own answer. The chat approval path cannot approve it. " +
-  "Ask the owner to use a client with approval forms, or a rule for this folder.";
 const SELF_WRITE = "A change to Google Drive needs the owner's own answer. approve_request cannot approve it. " +
-  "The request stays open: call check_request so the owner can answer in the approval form, or ask the owner for a rule for this folder.";
+  "The request stays open: ask the owner to answer it in Warden, then call check_request.";
 const KIND_QUERY: Record<DriveKind, string> = {
   document: `mimeType = '${GOOGLE_DOC}'`, spreadsheet: `mimeType = '${GOOGLE_SHEET}'`, presentation: `mimeType = '${GOOGLE_SLIDES}'`,
   pdf: "mimeType = 'application/pdf'", folder: `mimeType = '${FOLDER_MIME}'`, image: "mimeType contains 'image/'",
@@ -399,12 +397,12 @@ export class DriveFlow {
       const request = frame.call.stored(requestId);
       const stored = frame.call.payloadOf<DriveOperation>(request);
       if (!request || !stored || request.agent !== ctx.agent.id ||
-        request.approval_mode !== ctx.agent.approval_mode || answer !== undefined && request.approval_mode === "owner") throw new Refusal("not_available", "unknown_request", null);
+        answer !== undefined && request.approval_mode === "owner") throw new Refusal("not_available", "unknown_request", null);
       frame.op = stored; frame.call.adopt(request);
       Object.assign(frame.entry, { purpose: request.purpose, task_id: request.task_id, args: stored.publicArgs });
-      // An approve_request answer in client mode is the agent's word, not the owner's. It cannot approve a change on any path,
-      // also when the client can show forms (the Notion guard). A deny stays possible. Native mode is the owner's choice and stays.
-      if (answer === "allow_once" && isWrite(stored.op) && request.approval_mode === "client") {
+      // An approve_request answer is the agent's word, not the owner's. It cannot approve a change on any path,
+      // also when the client can show forms (the Notion guard). A deny stays possible.
+      if (answer === "allow_once" && isWrite(stored.op)) {
         throw new Refusal("not_available", "chat_approval_not_for_writes", SELF_WRITE);
       }
       if (answer !== undefined) {
@@ -707,18 +705,17 @@ export class DriveFlow {
     // The lifecycle runs the purpose check. The fit goes to the policy, which can only keep a rule result or make it stricter.
     op.purposeFit = await frame.call.purpose(op.need);
     if (!this.deps.policy.requiresApproval({ agent, operation: op.op, target, purposeFit: op.purposeFit })) return this.execute(frame, false);
-    if (approvalPath(frame.ctx) === "none") return this.finish(frame, "no_approval_path");
-    if (isWrite(op.op) && this.selfApproved(frame.ctx)) return this.finish(frame, "chat_approval_not_for_writes", CHAT_WRITE);
     const request = frame.call.ask({ question: op.summary, items: [this.itemOf(op)], payload: op });
     await this.prompt(frame, request);
     return this.complete(frame);
   }
   /**
-   * in client mode, chat approval lets the agent pass the answer itself. For a read that is the accepted weak path.
-   * A change is not allowed on it: a prompt-injected agent could approve its own write. Native mode is the owner's explicit choice and stays.
+   * Chat approval lets the agent pass the answer itself. For a read that is the accepted weak path.
+   * A change is not allowed on it: a prompt-injected agent could approve its own write. So a change waits for the owner's own answer.
    */
-  private selfApproved(ctx: CallContext): boolean {
-    return ctx.agent.approval_mode === "client" && approvalPath(ctx) === "chat";
+  private path(frame: Frame): ReturnType<typeof approvalPath> {
+    const path = approvalPath(frame.ctx);
+    return path === "chat" && isWrite(frame.op!.op) ? "owner" : path;
   }
   private itemOf(op: DriveOperation): { uri: string; description: string; reason: string } {
     const write = isWrite(op.op);
@@ -737,10 +734,9 @@ export class DriveFlow {
     return request;
   }
   private async prompt(frame: Frame, request: PendingRequest): Promise<void> {
-    const path = approvalPath(frame.ctx);
-    if (path === "none") return;
+    const path = this.path(frame);
     frame.entry.approval_path = path; frame.entry.weak = path === "chat";
-    if (request.approval_mode !== "client" || request.items[0]?.state !== "pending") return;
+    if (request.items[0]?.state !== "pending") return;
     const op = frame.op!;
     const result = await frame.call.prompt({ question: op.summary,
       purpose: request.purpose, items: [this.itemOf(op)], drive: { write: isWrite(op.op) } });
@@ -1114,14 +1110,11 @@ export class DriveFlow {
   private pendingInfo(frame: Frame, request: PendingRequest): PendingInfo | null {
     const state = request.items[0]?.state;
     if (state !== "pending" && !(state && approved(state))) return null;
-    // An approved request that failed at the source waits only for a retry, in every approval mode.
+    // An approved request that failed at the source waits only for a retry.
     const action = approved(state!) ? "Call check_request to retry this approved request." :
-      request.approval_mode === "owner" ? this.deps.lifecycle.ownerText("ownerRun", request) :
-      request.approval_mode === "native" ? nativeApprovalText(request.id) : approvalPath(frame.ctx) === "chat" ?
-        chatApprovalText() :
-        "Call check_request to request approval again.";
+      this.path(frame) === "chat" ? chatApprovalText() : this.deps.lifecycle.ownerText("ownerRun", request);
     // The summary holds Drive metadata (file, owner and folder names). The agent gets it only when it must show the request itself.
-    const relay = request.approval_mode === "native" || (request.approval_mode === "client" && approvalPath(frame.ctx) === "chat");
+    const relay = this.path(frame) === "chat";
     return { request_id: request.id, expires_at: request.expires_at, items: [this.itemOf(frame.op!).description],
       message: [approved(state!) ? "This Google Drive request has approval, but Warden did not finish it." : "Warden needs the owner's approval for this Google Drive request.", `Request: ${request.id}`,
         ...(relay ? [frame.op!.summary, `Purpose: ${oneLine(request.purpose, 2000)}`] : []), action].join("\n"), ...this.deps.lifecycle.pendingFields(request) };

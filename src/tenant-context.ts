@@ -316,6 +316,8 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
   const origin = approvalOrigin(config.web);
   // One lifecycle for every connector: approvals, the purpose check, the audit log and the write protocol.
   const lifecycle = new Lifecycle({ pending, executions, audit, resolver, agents, approvalTtlHours: config.approval_ttl_hours, now, transaction, hosted: profile.hosted,
+    // Hosted: the host of the context holds the stream, so this context has no timer.
+    syncWaitMs: profile.hosted ? 0 : config.sync_wait_seconds * 1000,
     // The self-hosted text names the local command. Its link is a path when no public address is configured.
     // A hosted agent has no web app next to it, so hosted Warden gives an absolute link or none.
     wording: can.localCommands ? selfHostedWording : hostedWording,
@@ -411,7 +413,7 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
   const whatsappEnabled = !can.whatsapp ? () => false : options.whatsappEnabled ?? (() => givenSource !== undefined);
   const whatsappSetUp = options.whatsappSetUp ?? (() => whatsappEnabled());
   const messages = new MessageRouter({ whatsapp: whatsappMessages, email: emailMessages,
-    whatsappEnabled, emailEnabled: () => emailSource.available() });
+    whatsappEnabled, emailEnabled: () => emailSource.available(), now });
   const drivePolicy = new DrivePolicy(rules, config.thresholds.purpose_fit_min);
   const drive = new DriveFlow({ accounts: emailAccounts, tokens, policy: drivePolicy, config, now, lifecycle, hosted: profile.hosted,
     apiFor: options.driveApiFor ?? ((a) => new GoogleDriveApi({ base: config.email.google.drive_api, upload: config.email.google.drive_upload, account: a.id,

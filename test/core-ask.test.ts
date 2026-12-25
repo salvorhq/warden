@@ -47,11 +47,13 @@ describe("Warden.ask", () => {
     expect(app.audit.tail(1)[0]!.entry.items.find((i) => i.resource === DOB)?.outcome).toBe("denied");
   });
 
-  it("denies 'ask' items when the agent has no approval path", async () => {
+  it("queues 'ask' items for the owner when the client has no form and no chat approval", async () => {
     const app = makeApp({ [DOB]: fits });
     const r = await app.warden.ask(agentCtx(app, new FakeApprover("none")), { question: "DOB?", purpose: "Tax form" });
-    expect(r.status).toBe("not_available");
-    expect(r.pending).toBeNull();
+    expect(r).toMatchObject({ status: "ok", items: [], pending: { request_id: expect.any(String), approval_url: expect.stringContaining("/approvals/req_") } });
+    expect(r.pending!.message).toContain("check_request");
+    expect(r.pending!.message).not.toContain("approve_request");
+    expect(app.owner.list().map((o) => o.id)).toEqual([r.pending!.request_id]);
   });
 
   it("returns approved items when the approver answers", async () => {

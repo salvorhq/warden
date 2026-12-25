@@ -9,9 +9,9 @@ type HelpEntry = [syntax: string | string[], description: string];
 /** Groups and the commands inside each group are in alphabetical order. A test checks the order and the width. */
 export const HELP_GROUPS: [heading: string, entries: HelpEntry[]][] = [
   ["Agent", [
-    [["agent add <id> [--owner-approval | --native-approval | --chat-approval]",
+    [["agent add <id> [--owner-approval | --chat-approval]",
       "[--save-token] [--prompt-wait <seconds>]"], "Create an agent and show its token once"],
-    ["agent approval <id> <owner|client|native>", "Select the approval path of an agent"],
+    ["agent approval <id> <owner|client>", "owner turns chat approval off"],
     ["agent list", "Show agents without tokens"],
     ["agent remove <id>", "Revoke the agent token"],
     ["agent rename <old-id> <new-id>", "Keep the token, rules, and pending requests"],

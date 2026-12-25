@@ -120,11 +120,14 @@ describe("withdraw approval: the AdminApi command", () => {
     close();
   });
 
-  it("a request of another approval mode is no owner request", async () => {
+  it("takes back an approval of a client mode request too", async () => {
     const world = await openWorld("vault");
     const first = await world.read(contextFor(world, new FakeApprover("none"), "client"));
-    if (first.pending) expect(() => world.app.owner.withdraw(first.pending!.request_id)).toThrow("No owner request has this ID.");
-    expect(world.app.owner.approved()).toEqual([]);
+    const id = first.pending!.request_id;
+    world.app.owner.decide(id, "allow_once");
+    expect(world.app.owner.approved().map((r) => r.id)).toEqual([id]);
+    expect(world.app.owner.withdraw(id)).toEqual({ changed: 1 });
+    expect(itemStates(world, id)).toEqual(["denied"]);
   });
 
   it("a failed audit append rolls the withdrawal back: the approval stays, and nothing is half done", async () => {

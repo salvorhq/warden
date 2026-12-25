@@ -7,7 +7,7 @@ const granola: OverviewView["connectors"] = [{ id: "granola", state: "ok" }];
 
 function dashboard(view: Partial<OverviewView>) {
   return overviewPage({
-    agents: 0, connectors: [], attention: [], approvals: [], clientPending: 0, audit: [], csrf: "c", ...view,
+    agents: 0, connectors: [], attention: [], approvals: [], audit: [], csrf: "c", ...view,
   }, now).html;
 }
 

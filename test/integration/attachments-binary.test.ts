@@ -51,10 +51,10 @@ async function serve() {
   app.emailAccounts.add("personal", OWNER.personal, "api");
   const agent = app.agents.add("claude-code");
   const owner = app.agents.add("owner-agent", { approvalMode: "owner" });
-  const native = app.agents.add("native-agent", { approvalMode: "native", chatApproval: true });
+  const chat = app.agents.add("chat-agent", { chatApproval: true });
   const http = await startHttp(app, testConfig(), { port: 0 });
   closers.push(() => http.close());
-  return { app, http, token: agent.token, ownerToken: owner.token, nativeToken: native.token };
+  return { app, http, token: agent.token, ownerToken: owner.token, chatToken: chat.token };
 }
 
 async function connect(url: string, token: string, opts: { elicit?: boolean; origin?: string } = {}) {
@@ -129,9 +129,9 @@ describe("get_attachment returns binary files byte for byte", () => {
     }
   });
 
-  it("WhatsApp and Gmail files after a native approval through approve_request", async () => {
+  it("WhatsApp and Gmail files after a chat approval through approve_request", async () => {
     const s = await serve();
-    const client = await connect(s.http.urls[0]!, s.nativeToken);
+    const client = await connect(s.http.urls[0]!, s.chatToken);
     for (const args of [{ source: "whatsapp", chat: CHATS.marta }, { source: "email", chat: "rita@agency.example" }]) {
       const first = await client.callTool({ name: "get_messages", arguments: { ...args, purpose } });
       const pending = (first.structuredContent as { pending: { request_id: string } | null }).pending;

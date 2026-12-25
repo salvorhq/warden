@@ -40,7 +40,7 @@ Use `warden service serve` for a foreground process after `warden service stop`.
 Use `warden setup` to update the build and services after a code change.
 Use `--no-service` to omit launchd.
 Use `--agent <id>` to create another agent during setup.
-Add `--owner-approval` to select the local owner command for that agent.
+Add `--owner-approval` to turn chat approval off for that agent. Each request still shows in the owner queue, and a client that supports forms also shows a form.
 Use `--api-key-file <file> --name <name> --no-prompt` for setup without prompts.
 Use `--home <dir>`, or set `WARDEN_HOME` before setup, to choose a different runtime directory.
 
@@ -405,8 +405,8 @@ The owner can answer in three places: the web app, the local command, and a form
 You do not select one of them. The first answer wins.
 
 1. Warden saves the request. It shows at once in **Approvals** and in `warden approval list`.
-2. When the client supports forms, Warden opens a form for `prompt_wait_seconds` (default 45). `sync_wait_seconds` also limits the form, unless it is 0.
-3. The tool call stays open for `sync_wait_seconds` (default 120), counted from the creation of the request.
+2. When the client supports forms, Warden opens a form for `prompt_wait_seconds` (default 45). `sync_wait_seconds` also limits the form, unless it is 0. A form never stays open after the request expires.
+3. The tool call stays open for `sync_wait_seconds` (default 120), counted from the creation of the request. A message call that asks WhatsApp and email has one such time for both.
 4. After your answer, the same call returns the data. An open form closes.
 5. Without an answer, the call returns `pending` with a request ID and a link. The client calls `check_request` later.
 

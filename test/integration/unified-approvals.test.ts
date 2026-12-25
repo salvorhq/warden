@@ -306,7 +306,7 @@ describe("the call stays open for the owner", () => {
     expect((await rest).items).toHaveLength(1);
   });
 
-  it("sync_wait_seconds: 0 does not limit the form, and no wait follows it", async () => {
+  it("sync_wait_seconds: 0 keeps the form's own time, and no wait follows it", async () => {
     const { app, url } = await serve("sync_wait_seconds: 0\nprompt_wait_seconds: 0.6");
     const c = await connect(url, app.agents.add("forms").token);
     const started = Date.now();
@@ -317,8 +317,10 @@ describe("the call stays open for the owner", () => {
     expect(states(app, reply.pending!.request_id)).toEqual(["pending"]);
   });
 
-  it("the request ends before the form does: the form closes at the expiry", async () => {
-    const { app, url } = await serve(LONG);
+  it.each([
+    ["a long wait", LONG], ["sync_wait_seconds: 0", "sync_wait_seconds: 0\nprompt_wait_seconds: 20"],
+  ])("the request ends before the form does: the form closes at the expiry (%s)", async (_name, config) => {
+    const { app, url } = await serve(config);
     const c = await connect(url, app.agents.add("forms").token);
     const create = app.pending.create.bind(app.pending);
     vi.spyOn(app.pending, "create").mockImplementation((input) => create(input, 0.6 / 3600));

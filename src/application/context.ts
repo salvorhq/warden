@@ -8,6 +8,11 @@ export interface CallContext {
   signal?: AbortSignal;
   /** false: the transport cannot keep a call open for the owner's answer, such as one stateless HTTP request. */
   hold?: boolean;
+  /**
+   * The start of a call that asks several sources in turn, in milliseconds on the clock of the lifecycle. All sources then share
+   * one sync_wait_seconds. Absent: the call asks one source.
+   */
+  startedAt?: number;
   isAuthorized?: () => boolean;
 }
 

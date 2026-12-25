@@ -762,6 +762,38 @@ describe("core web UI", () => {
     expect(page).toContain(`Total approved</dt><dd>${answer === "deny" ? 0 : count}</dd>`);
   });
 
+  it.each(["in the held call", "in check_request"])("counts an approval that a deny rule stops before the delivery as denied only (%s)", async (where) => {
+    const resource = "vault://person/dob";
+    const held = where === "in the held call";
+    const app = makeApp({ [resource]: { relevance: 0.95, purposeFit: 0.95 } }, undefined, {}, held ? "sync_wait_seconds: 20" : "");
+    app.agents.add("codex");
+    const t = open(app);
+    const ctx = { agent: app.agents.get("codex")!, approver: new FakeApprover("none"), signal: new AbortController().signal };
+    const reply = app.warden.ask(ctx, { question: "Birthday?", purpose: "Fill in a fictional form" });
+    const id = await vi.waitFor(() => { const found = app.owner.list()[0]?.id; expect(found).toBeDefined(); return found!; });
+    if (!held) await reply;
+    app.owner.decide(id, "allow_once");
+    app.rules.setOwnerRule("codex", resource, "deny");
+    const last = held ? await reply : await app.warden.checkRequest(ctx, id);
+    expect(last.items).toEqual([]);
+    const page = await t.text("/");
+    expect(page).toContain("Approved today (UTC)</dt><dd>0</dd>");
+    expect(page).toContain("Total approved</dt><dd>0</dd>");
+    expect(page).toContain("Denied</dt><dd>1</dd>");
+  });
+
+  it("keeps a delivered approval as approved when a later deny rule refuses a new check", async () => {
+    const t = open();
+    const item = { resource: "granola:meeting:m1", rule: "default", decision: "ask" } as const;
+    const request = entry({ request_id: "req_given", approval_path: "owner" });
+    t.app.audit.append({ ...request, tool: "owner_decision", items: [{ ...item, outcome: "approved", approval: "allow_once" }] });
+    t.app.audit.append({ ...request, tool: "check_request", items: [{ ...item, outcome: "returned" }] });
+    t.app.audit.append({ ...request, tool: "check_request", items: [{ ...item, rule: "rule: deny", decision: "deny", outcome: "denied" }] });
+    const page = await t.text("/");
+    expect(page).toContain("Total approved</dt><dd>1</dd>");
+    expect(page).toContain("Denied</dt><dd>0</dd>");
+  });
+
   it("counts an approval once, on the day of the answer, when the call did not deliver it", async () => {
     const t = open();
     const item = { resource: "email:*", rule: "default", decision: "ask", outcome: "approved" } as const;

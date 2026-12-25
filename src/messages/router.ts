@@ -45,6 +45,8 @@ export class MessageRouter {
     email: Flow<EmailSearchInput, EmailReadInput, EmailDigestInput> | EmailFlow;
     whatsappEnabled: () => boolean | Promise<boolean>;
     emailEnabled: () => boolean;
+    /** The clock of the lifecycle. Default: the system clock. */
+    now?: () => Date;
   }) {}
 
   private async sources(extra: Extra, selector?: string): Promise<SourceName[]> {
@@ -61,7 +63,9 @@ export class MessageRouter {
 
   private async run(ctx: CallContext, list: SourceName[], call: (ctx: CallContext, s: SourceName) => Promise<MessageResponse>): Promise<MessageResponse> {
     if (list.length === 1) return call(ctx, list[0]!);
-    const shared: CallContext = { ...ctx, approver: new PromptOnce(ctx.approver) };
+    // One call has one sync_wait_seconds. The next source gets only the time that the source before it left.
+    const startedAt = (this.d.now ?? (() => new Date()))().getTime();
+    const shared: CallContext = { ...ctx, approver: new PromptOnce(ctx.approver), startedAt };
     const parts: MessageResponse[] = [];
     for (const source of list) parts.push(await call(shared, source));
     return mergeResponses(parts);

@@ -1,7 +1,7 @@
 import type { AgentIdentity } from "../agent-clients.js";
 import type { OwnerSummary } from "../application/connector.js";
 import type { AuditEntry } from "../audit.js";
-import { accessChange, activityTag, approvedItem, entryAgents, eventTime, headline, itemDenial, majorEvent, type WaitLookup } from "./activity.js";
+import { accessChange, activityTag, approvedItem, entryAgents, eventTime, GIVEN, headline, itemDenial, majorEvent, type WaitLookup } from "./activity.js";
 import type { AssetUrls } from "./asset-urls.js";
 import { glyph, html, type Raw } from "./html-core.js";
 import { hostedConnect } from "./hosted.js";
@@ -85,15 +85,18 @@ ${body}</section>`;
 function statsPanel(audit: OverviewView["audit"], now: number, windowSize: number): Raw {
   const day = 86_400_000;
   const today = Math.floor(now / day);
-  // One decision can be in two entries: the owner's answer, and the call that waited for it. Count it once for each request
-  // and resource. An entry without a request counts by itself.
+  // One decision can be in two entries: the owner's answer, and the call that waited for it. Each request and resource has one
+  // final result, and the newest one wins: a deny rule can stop an approval before its delivery. An entry without a request
+  // counts by itself.
   const approved = new Map<string, string>();
-  const denied = new Set<string>();
+  const denied = new Map<string, number>();
+  // The denials that only a poll found. Such a denial does not count by itself, but it replaces an older approval.
+  const polled = new Set<string>();
   // Read withdrawals before their approvals. An owner can withdraw just one resource.
   const withdrawn = new Map<string, Set<string>>();
   for (const { seq, entry } of audit.toReversed()) {
     if (entry.tool === "rule_change" || entry.write?.phase === "intent" || entry.write?.phase === "receipt") continue;
-    if (entry.tool === "check_request" && !(entry.approval_path === "elicitation" && entry.items.some((i) => i.approval !== undefined))) continue;
+    const poll = entry.tool === "check_request" && !(entry.approval_path === "elicitation" && entry.items.some((i) => i.approval !== undefined));
     if (entry.withdrawal) {
       if (entry.request_id) {
         const resources = withdrawn.get(entry.request_id) ?? new Set<string>();
@@ -106,9 +109,20 @@ function statsPanel(audit: OverviewView["audit"], now: number, windowSize: numbe
     for (const [index, item] of entry.items.entries()) {
       if (item.outcome === "pending") continue;
       const key = JSON.stringify(entry.request_id ? [entry.request_id, item.resource] : [seq, index]);
-      if (itemDenial(item) !== null) denied.add(key);
-      // The oldest entry comes last. Its time is the time of the decision.
-      else if (approvedItem(item) && !revoked?.has(item.resource)) approved.set(key, entry.ts);
+      if (GIVEN.has(item.outcome)) {
+        // The agent got the item before a newer entry refused it. That denial did not stop this approval.
+        polled.delete(key);
+        if (denied.get(key) !== seq) denied.delete(key);
+      }
+      if (poll) {
+        if (item.outcome === "denied" && itemDenial(item) !== null) polled.add(key);
+      } else if (itemDenial(item) !== null) {
+        if (!approved.has(key)) denied.set(key, seq);
+      } else if (approvedItem(item) && !revoked?.has(item.resource) && !denied.has(key)) {
+        // The oldest entry comes last. Its time is the time of the decision.
+        if (polled.has(key)) denied.set(key, seq);
+        else approved.set(key, entry.ts);
+      }
     }
   }
   const approvedToday = [...approved.values()].filter((ts) => Math.floor(Date.parse(ts) / day) === today).length;

@@ -138,7 +138,8 @@ Scripted setup (any of these selects it, as before):
   --agent ID         First agent (default claude-code)
   --api-key-file FILE  Read the OpenRouter API key from FILE
   --funnel-port PORT Public Funnel port (default 10000)
-  --owner-approval   Require approval through the local owner command
+  --owner-approval   Turn chat approval off for the agent. Requests always show in the owner queue,
+                     and a client that supports forms also shows a form
   --client-rules     Add source priority to local Claude Code and Codex instructions
   --no-install       Skip npm ci; build still runs
   --no-service       Do not install launchd services

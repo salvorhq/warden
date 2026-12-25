@@ -1,4 +1,4 @@
-import type { RuleStore } from "../rules.js";
+import { RuleSnapshot, type RuleReader } from "../rule-snapshot.js";
 import type { Decision, RuleDecision } from "../types.js";
 import { ALL_NOTION, databaseUri, pageUri, type Chain, type NotionOp } from "./types.js";
 
@@ -19,7 +19,10 @@ const strictest = (hits: Array<Hit | null>): Hit | null =>
  *   A `*` rule, a parent rule or `notion:*` can deny a write, but never allow it.
  */
 export class NotionPolicy {
-  constructor(private readonly rules: RuleStore) {}
+  constructor(private readonly rules: RuleReader) {}
+
+  /** This policy with the rules of now, read once. Use it for one synchronous phase, never across an await. */
+  snapshot(): NotionPolicy { return new NotionPolicy(new RuleSnapshot(this.rules)); }
 
   private static readonly STEPS: Array<[string | null, "owner" | "grant", Decision["ruleSource"]]> = [
     [null, "owner", "owner-agent"], [null, "grant", "grant"], ["*", "owner", "owner-all"],

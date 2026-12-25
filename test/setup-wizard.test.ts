@@ -416,6 +416,22 @@ describe("setup wizard", { timeout: 4000 }, () => {
       expect(text).not.toMatch(/Setup complete|Warden is ready/);
     });
 
+    it("is not ready when the full check and the server check both throw", async () => {
+      const looks: string[] = [];
+      const { code, text } = await wizard([], withKey(), { services, health: async (only) => {
+        if (only && only !== "service") return rowsOf(only);
+        looks.push(only ?? "full");
+        throw new Error(only ? "the server check broke" : "whatsapp check broke");
+      } });
+      expect(code).toBe(1);
+      expect(looks).toEqual(["full", "service"]);
+      expect(text).toContain("Setup finished with problems");
+      expect(text).toContain("Setup could not check the Warden server.");
+      expect(text).toContain("whatsapp check broke");
+      expect(text).toContain("the server check broke");
+      expect(text).not.toMatch(/Setup complete|Warden is ready/);
+    });
+
     it("keeps the failed server on a pipe when the second look throws", async () => {
       const lines: string[] = [];
       let looks = 0;

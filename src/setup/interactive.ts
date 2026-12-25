@@ -484,7 +484,7 @@ async function setupFlow(opts: InteractiveOptions, stage: Stage): Promise<number
     return again.some((r) => r.source === "warden") ? failedRow(again) : first;
   };
   let serverDown: boolean;
-  if (rich) serverDown = await richSummary(opts, rich, { failed, connectFailed, results, services, sources, health, serverProblem });
+  if (rich) serverDown = await richSummary(opts, rich, { failed, connectFailed, results, services, sources, health, serverExpected, serverProblem });
   else {
     serverDown = serverExpected && Boolean(await serverProblem(await health("service")));
     plainSummary(opts, out, { failed: failed || connectFailed, serverDown, results, services, agentId, macos, os, host, sources });
@@ -786,23 +786,30 @@ function updateProfile(profile: string[], opts: InteractiveOptions, view: SetupV
   }
 }
 
-/** The card at the end: where the dashboard is, what is connected, which agents have a token, and the health of all of it. True when the server must run and does not. */
+/** The card at the end: where the dashboard is, what is connected, which agents have a token, and the health of all of it. True when the server must run and does not, or when setup could not check it. */
 async function richSummary(opts: InteractiveOptions, rich: RichView, s: { failed: boolean; connectFailed: boolean; results: SourceResult[]; services: ServicesResult; sources: Source[];
-  health: (only?: string) => Promise<Health[]>; serverProblem: (rows: readonly Health[]) => Promise<Health | undefined> }): Promise<boolean> {
+  health: (only?: string) => Promise<Health[]>; serverExpected: boolean; serverProblem: (rows: readonly Health[]) => Promise<Health | undefined> }): Promise<boolean> {
   const config = configOrNull(opts.home);
   if (!config) { rich.outro("Setup did not finish. Fix the problem above, then run warden setup again."); return false; }
   const hasKey = envHasKey(opts.home);
   const busy = rich.busy("Checking Warden...");
   let rows: Health[] = [];
   let serverDown = false;
+  let serverUnchecked = false;
   try {
     try { rows = await s.health(); }
     catch (error) {
       rows = [{ source: "doctor", status: "fail", detail: (error as Error).message, fix: "warden doctor" }];
       // One check that breaks, such as WhatsApp, says nothing about the server. Look at the server alone.
-      try { rows.unshift(...(await s.health("service")).filter((r) => r.source === "warden")); } catch { /* the doctor row already says that the check broke */ }
+      try { rows.unshift(...(await s.health("service")).filter((r) => r.source === "warden")); } catch (serviceError) {
+        // Nothing is known about the server, so a server that must run is not ready.
+        if (s.serverExpected) {
+          serverUnchecked = true;
+          rows.unshift({ source: "warden", status: "fail", detail: `could not check the server: ${(serviceError as Error).message}`, fix: "warden doctor service" });
+        }
+      }
     }
-    if (rows.some((r) => r.source === "warden" && r.status === "fail")) {
+    if (!serverUnchecked && rows.some((r) => r.source === "warden" && r.status === "fail")) {
       const problem = await s.serverProblem(rows);
       serverDown = problem !== undefined;
       // The server runs at the second look.
@@ -827,7 +834,7 @@ async function richSummary(opts: InteractiveOptions, rich: RichView, s: { failed
     { label: "Data", value: tilde(opts.home) },
     { label: "Health", value: seen.length ? rich.healthCounts(seen) : "not checked. Run: warden doctor" },
   ];
-  rich.card(s.failed || s.connectFailed || serverDown || failedSources.length ? "Setup finished with problems" : "Setup complete", card);
+  rich.card(s.failed || s.connectFailed || serverDown || serverUnchecked || failedSources.length ? "Setup finished with problems" : "Setup complete", card);
   const home = otherHome(opts.home);
   if (home !== undefined) {
     rich.say("");
@@ -839,9 +846,10 @@ async function richSummary(opts: InteractiveOptions, rich: RichView, s: { failed
   rich.outro(s.failed ? "Some steps failed. Fix them, then run warden setup again. What is done stays."
     : failedSources.length || s.connectFailed ? `Not connected: ${s.results.filter((r) => r.state !== "connected").map((r) => sourceName(r.id, s.sources)).join(", ") || "the sources in --connect"}. Run warden setup to try again. What is done stays.`
     : serverDown ? "The Warden server does not run. Use the fix above, then run warden doctor."
+    : serverUnchecked ? "Setup could not check the Warden server. Use the fix above, then run warden doctor."
     : !hasKey ? "Almost there. Run warden setup again to add your OpenRouter API key."
     : dashboardOn ? `Warden is ready. Open ${url}` : "Warden is ready.");
-  return serverDown;
+  return serverDown || serverUnchecked;
 }
 
 const SOURCE_ROW: Readonly<Record<Source["id"], RegExp>> = Object.freeze({ google: /^gmail /, granola: /^granola$/, notion: /^notion$/, whatsapp: /^whatsapp$/ });

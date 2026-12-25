@@ -819,6 +819,54 @@ describe("a folder denial of the list", () => {
   });
 });
 
+describe("an allow that arrives during the metadata lookup", () => {
+  const input = { id: "m-team-1", ids: ["m-team-1"], purpose: PURPOSE };
+  const textReads = (source: MemorySource) => source.calls.filter((c) => /^(get|transcript):/.test(c));
+
+  it.each(READS)("leaves a pending approval pending and returns nothing (%s)", async (tool) => {
+    const w = setup();
+    w.app.rules.setOwnerRule("grok", TEAM, "ask", "*");
+    const ctx = w.ctxFor("grok", "owner");
+    const id = (await w.app.granola[tool](ctx, input)).pending!.request_id;
+    after(w.source, "metadata", () => { w.app.rules.setOwnerRule("grok", TEAM, "allow", "*"); });
+    expect(await w.app.granola.resume(ctx, id)).toMatchObject({ meetings: [], pending: { request_id: id } });
+    expect(textReads(w.source)).toEqual([]);
+    expect(statesOf(w, id)).toEqual({ [M_TEAM]: "pending" });
+    expect(last(w).items).toEqual([expect.objectContaining({ resource: M_TEAM, decision: "ask", outcome: "pending" })]);
+    // The next call starts with the new rule.
+    expect((await w.app.granola[tool](ctx, input)).meetings).toHaveLength(1);
+  });
+
+  it.each(READS)("does not open the question of a first call when only the metadata names the folder (%s)", async (tool) => {
+    const w = setup();
+    listGives(w.source, changed("m-team-1", { folders: null }));
+    w.app.rules.setOwnerRule("grok", TEAM, "ask", "*");
+    after(w.source, "metadata", () => { w.app.rules.setOwnerRule("grok", TEAM, "allow", "*"); });
+    expect(await w.app.granola[tool](w.ctxFor("grok", "owner"), input)).toMatchObject({ meetings: [], pending: { request_id: expect.any(String) } });
+    expect(textReads(w.source)).toEqual([]);
+  });
+
+  it.each(READS)("does not replace an ask that arrived during the list read (%s)", async (tool) => {
+    const w = setup();
+    w.app.rules.setOwnerRule("grok", TEAM, "allow", "*");
+    after(w.source, "listMeetings", () => { w.app.rules.setOwnerRule("grok", TEAM, "ask", "*"); });
+    after(w.source, "metadata", () => { w.app.rules.setOwnerRule("grok", TEAM, "allow", "*"); });
+    expect(await w.app.granola[tool](w.ctxFor("grok", "owner"), input)).toMatchObject({ meetings: [], pending: { request_id: expect.any(String) } });
+    expect(textReads(w.source)).toEqual([]);
+  });
+
+  it.each(READS)("still delivers under an approval of the owner (%s)", async (tool) => {
+    const w = setup();
+    w.app.rules.setOwnerRule("grok", TEAM, "ask", "*");
+    const ctx = w.ctxFor("grok", "owner");
+    const id = (await w.app.granola[tool](ctx, input)).pending!.request_id;
+    w.app.owner.decide(id, "allow_once");
+    after(w.source, "metadata", () => { w.app.rules.setOwnerRule("grok", TEAM, "allow", "*"); });
+    expect((await w.app.granola.resume(ctx, id)).meetings).toHaveLength(1);
+    expect(statesOf(w, id)).toEqual({ [M_TEAM]: "delivered" });
+  });
+});
+
 it("reads the rules a fixed number of times for any number of meetings", async () => {
   const count = async (meetings: number) => {
     const w = setup();

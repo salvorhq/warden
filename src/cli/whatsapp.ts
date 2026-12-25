@@ -25,6 +25,7 @@ export async function enableWhatsApp(ctx: Ctx, wizard?: { prompt: Prompter; view
     const plainIo = { out: safe(io.out), err: safe(io.err) };
     const result = await connectWhatsApp({
       view: view ? readerView(view) : plainView(plainIo.out), prompter, plainIo, readerBuilt: readerInstalled,
+      rustHint: "Install Rust from https://rustup.rs. Run warden whatsapp enable again.",
       readerRunning: () => launchdRunning(paths.serviceLabel("whatsapp")),
       startReader: async () => {
         await installLaunchdService(readerSpec({ home: wardenHome() }, config), { start: true, quiet: true });

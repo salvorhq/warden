@@ -1,4 +1,5 @@
 import { platform } from "node:os";
+import { TokenRefusalError } from "../google/oauth.js";
 import { freeAccountId, isRemote } from "../setup/connect.js";
 import type { RichView } from "../setup/wizard-view.js";
 import type { Source } from "../setup/plan.js";
@@ -39,6 +40,15 @@ const sources = { google, granola, notion };
 function localProblem(error: Error): string | undefined {
   const message = error.message;
   if (message.startsWith("GOOGLE_CLIENT_ID")) return "Run warden google setup before you sign in.";
+  const existing = /^Account "([a-z0-9][a-z0-9-]{0,31})" exists\. Run warden google disconnect \1 first\.$/.exec(message);
+  if (existing) return "This account ID already exists. Run warden google disconnect " + existing[1] + " first.";
+  const refusal = error instanceof TokenRefusalError && error.cause instanceof Error ? error.cause.message : message;
+  if (/^You signed in as [^\s@]+@[^\s@]+, not [^\s@]+@[^\s@]+\. Nothing was (?:stored|changed)\.$/.test(refusal)) {
+    if (error instanceof TokenRefusalError) {
+      return "You signed in with the wrong Google account. The new Google grant may still be active. Check Warden's access in that account.";
+    }
+    return "You signed in with the wrong Google account. Try again with the requested account.";
+  }
   if ("code" in error && error.code === "ERR_PARSE_ARGS_UNKNOWN_OPTION") {
     const flag = /^Unknown option '(-{1,2}[\w-]+)'/.exec(message)?.[1];
     return flag ? "Unknown option " + flag + "." : "Unknown option.";
@@ -50,6 +60,7 @@ function localProblem(error: Error): string | undefined {
   if (/^No sign-in arrived in (?:\d+ minutes|time\. Run warden (?:granola|notion) connect again)\.$/.test(message)) return message;
   if ([
     "Usage: warden google connect <address> --id <id> [--path api|mcp] [--paste]",
+    "Google refused the sign-in.",
     "--path must be mcp or api.", "Invalid account ID.", "Use a-z, 0-9 and - for the account ID (at most 32 characters).",
     "No sign-in arrived. Run warden doctor, or add --paste.", "This sign-in expired or was used.",
     "Nothing was pasted.", "Paste the full address from the address bar, not only the code.",

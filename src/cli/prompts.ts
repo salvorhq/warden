@@ -46,6 +46,7 @@ const KEYS: Readonly<Record<string, Key>> = Object.freeze({
 
 const partialEscape = /^\x1b(?:[\[O][0-?]*[ -/]*)?$/;
 const pasteEnd = "\x1b[201~";
+const quietMs = 150;
 
 /** The first key in a buffer, and what is left. */
 function nextKey(buffer: string): { key: Key; rest: string } {
@@ -58,6 +59,8 @@ function nextKey(buffer: string): { key: Key; rest: string } {
 
 export class Prompter {
   private buffer = "";
+  private lastInputAt = -Infinity;
+  private isolatedChunk = false;
   private ended = false;
   /** The input broke. No more answers can come. */
   private failure?: Error;
@@ -72,6 +75,14 @@ export class Prompter {
   private get canRaw(): boolean { return Boolean(this.input.isTTY && this.input.setRawMode); }
   private get live(): boolean { return this.canRaw && this.ui.animate; }
 
+  private append(chunk: string | Buffer): void {
+    const now = performance.now();
+    // Measure arrival times before decoding. A bare Escape can take 90 ms to recognize.
+    this.isolatedChunk = chunk.length === 1 && now - this.lastInputAt >= quietMs;
+    this.lastInputAt = now;
+    this.buffer += typeof chunk === "string" ? chunk : this.decoder.write(chunk);
+  }
+
   /** Wait for more input. False at the end of the input. */
   private more(signal?: AbortSignal, timeoutMs?: number): Promise<boolean> {
     if (this.failure) return Promise.reject(this.failure);
@@ -84,7 +95,7 @@ export class Prompter {
         this.input.pause();
         act();
       };
-      const onData = (chunk: string | Buffer) => { this.buffer += typeof chunk === "string" ? chunk : this.decoder.write(chunk); done(() => resolve(true)); };
+      const onData = (chunk: string | Buffer) => { this.append(chunk); done(() => resolve(true)); };
       const onEnd = () => { this.ended = true; done(() => resolve(false)); };
       const onError = (error: Error) => { this.failure = error; done(() => reject(error)); };
       const onAbort = () => done(() => reject(new Error("aborted")));
@@ -187,23 +198,26 @@ export class Prompter {
   }
 
   /** A new view cannot accept keys queued for the previous view. Keep paste boundaries intact. */
-  private async flushKeys(signal: AbortSignal): Promise<void> {
+  private async flushKeys(signal: AbortSignal): Promise<"cancel" | "escape" | undefined> {
     const { input } = this;
     while (input.readableLength) {
       const chunk = input.read();
       if (chunk === null) break;
-      this.buffer += typeof chunk === "string" ? chunk : this.decoder.write(chunk);
+      this.append(chunk);
     }
     while (this.buffer) {
-      const start = this.buffer.indexOf("\x1b");
+      const start = this.buffer.search(/[\x03\x1b]/);
       if (start < 0) { this.buffer = ""; break; }
       this.buffer = this.buffer.slice(start);
-      if (await this.readKey(signal) === "paste") await this.skipPaste(signal);
+      const key = await this.readKey(signal);
+      if (key === "cancel" || (key === "escape" && !this.buffer)) return key;
+      if (key === "paste") await this.skipPaste(signal);
     }
   }
 
   /** A continuous picker shares the prompt decoder, signal handlers and terminal cleanup. */
-  async keyLoop(frame: () => string[], handle: (key: Key) => "quit" | "flush" | "continue"): Promise<number> {
+  async keyLoop(frame: () => string[], needsIsolation: (char: string) => boolean,
+    handle: (key: Key, isolated: boolean) => "quit" | "flush" | "continue"): Promise<number> {
     const { ui } = this;
     const stop = new AbortController();
     const after = ui.animate ? "\x1b[?2004l\x1b[?1049l\x1b[?25h" : "";
@@ -221,13 +235,31 @@ export class Prompter {
         if (ui.animate) ui.write("\x1b[?1049h\x1b[?25l\x1b[?2004h");
         while (!stop.signal.aborted) {
           draw();
+          // A redraw does not make keys left in the decoder or the input stream fresh.
+          const fresh = !this.buffer && !this.input.readableLength;
           const key = await this.readKey(stop.signal);
           if (key === "eof") return 0;
           if (key === "cancel") return 130;
           if (key === "paste") { await this.skipPaste(stop.signal); continue; }
-          const result = handle(key);
+          const guarded = typeof key === "object" && needsIsolation(key.char);
+          let isolated = fresh && this.isolatedChunk && !this.buffer && !this.input.readableLength;
+          // A terminal can deliver a paste in separate reads, even one byte at a time.
+          if (guarded && isolated) {
+            isolated = !await this.more(stop.signal, quietMs);
+            if (this.ended) return 0;
+          }
+          const result = handle(key, isolated);
           if (result === "quit") return 0;
-          if (result === "flush") await this.flushKeys(stop.signal);
+          if (result === "flush") {
+            do {
+              const interrupt = await this.flushKeys(stop.signal);
+              if (interrupt === "cancel") return 130;
+              if (interrupt === "escape") {
+                if (handle(interrupt, false) === "quit") return 0;
+                break;
+              }
+            } while (guarded && !isolated && await this.more(stop.signal, quietMs));
+          }
         }
       } catch (error) {
         if (!stop.signal.aborted) throw error;

@@ -249,7 +249,7 @@ export function readerSpec(opts: { home: string }, config: Config): ServiceSpec 
 
 /** WhatsApp (macOS): build the reader when it is missing, start its service, give it Full Disk Access, then check it. */
 export async function connectWhatsApp(d: Pick<ConnectDeps, "view" | "prompter" | "readerBuilt" | "readerRunning" | "startReader" | "buildReader" |
-  "hasCargo" | "verbose" | "run" | "plainIo" | "health">): Promise<SourceResult> {
+  "hasCargo" | "verbose" | "run" | "plainIo" | "health"> & { rustHint?: string }): Promise<SourceResult> {
   const { view, prompter } = d;
   const rich = view.rich ? view as RichView : undefined;
   const fail = (title: string, notes: string[] = []): SourceResult => {
@@ -261,7 +261,7 @@ export async function connectWhatsApp(d: Pick<ConnectDeps, "view" | "prompter" |
     if (isNew) {
       if (!(d.hasCargo ?? hasCargo)()) {
         const detail = "WhatsApp needs Rust (cargo) to build its reader";
-        const how = "Install Rust from https://rustup.rs, then run warden setup again.";
+        const how = d.rustHint ?? "Install Rust from https://rustup.rs, then run warden setup again.";
         if (rich) { rich.step("warn", detail); rich.notes([how]); } else view.say(`${detail}. ${how}`);
         return { id: "whatsapp", state: "skipped", detail: "needs Rust" };
       }
@@ -272,11 +272,15 @@ export async function connectWhatsApp(d: Pick<ConnectDeps, "view" | "prompter" |
       try { built = await (d.buildReader ?? (() => quietRun(process.execPath, [paths.script("build-reader.mjs")], d.verbose)))(); } finally { busy?.stop(); }
       if (!built.ok || !d.readerBuilt()) return fail("The reader build failed. The other parts of Warden still work.", clean(built.output).trim().split("\n").slice(-12));
       if (rich) rich.step("done", "The WhatsApp reader is built");
-    }
-    if ((isNew || !d.readerRunning?.()) && !await d.startReader()) {
-      const detail = "the reader needs the background services";
-      if (rich) rich.step("warn", "WhatsApp is not connected", detail); else view.say(`WhatsApp is not connected: ${detail}.`);
-      return { id: "whatsapp", state: "skipped", detail };
+      if (!await d.startReader()) {
+        const detail = "the reader needs the background services";
+        if (rich) rich.step("warn", "WhatsApp is not connected", detail); else view.say(`WhatsApp is not connected: ${detail}.`);
+        return { id: "whatsapp", state: "skipped", detail };
+      }
+    } else if (!d.readerRunning?.()) {
+      // An existing reader can answer the check even without launchd.
+      try { await d.startReader(); }
+      catch (error) { if (error instanceof CancelledError) throw error; }
     }
     if (!rich || !prompter) {
       if (isNew) { view.say(`Give Full Disk Access to ${paths.reader()}, then run warden whatsapp check.`); return { id: "whatsapp", state: "skipped", detail: "needs Full Disk Access" }; }

@@ -3,6 +3,7 @@ import { runCli } from "../src/cli.js";
 import { connect } from "../src/cli/connect.js";
 import type { Command, Ctx, IO } from "../src/cli/shared.js";
 import { createUi } from "../src/cli/ui.js";
+import { RevocationError, TokenRefusalError } from "../src/google/oauth.js";
 import { FakeTerminal, KEY, type Answer } from "./helpers/terminal.js";
 
 const mocks = vi.hoisted(() => ({
@@ -96,6 +97,16 @@ it("delegates WhatsApp to the same reader setup from all three entry points", as
   expect(mocks.reader.mock.calls[1]![0].prompter).toBeUndefined();
 });
 
+it("tells the owner to retry whatsapp enable after they install Rust", async () => {
+  const { connectWhatsApp } = await vi.importActual<typeof import("../src/setup/connect.js")>("../src/setup/connect.js");
+  mocks.reader.mockImplementationOnce(deps =>
+    connectWhatsApp({ ...deps, readerBuilt: () => false, hasCargo: () => false }));
+  const { io, screen } = terminal();
+  expect(await runCli(["whatsapp", "enable"], io)).toBe(1);
+  expect(screen.text).toContain("Install Rust from https://rustup.rs. Run warden whatsapp enable again.");
+  expect(screen.text).not.toContain("warden setup");
+});
+
 it.each([cancel, "\x1b"])("cancels the integration picker with %j", async key => {
   const { io, screen } = terminal(choose(key));
   expect(await runCli(["connect"], io)).toBe(130);
@@ -139,11 +150,48 @@ it("asks again after an empty paste without displaying the callback", async () =
 it.each([
   "No sign-in arrived in 5 minutes.", "No sign-in arrived in time. Run warden granola connect again.",
   "Invalid account ID.", "The pasted address does not match the callback address.", "Invalid sign-in callback.",
+  "Google refused the sign-in.",
 ])("reports the local problem %s", async message => {
   const { io } = terminal();
   mocks.google.mockRejectedValueOnce(new Error(message));
   expect(await runCli(["connect", "google"], io)).toBe(1);
   expect(io.err).toHaveBeenCalledWith(message);
+});
+
+it("shows the disconnect command for an existing Google account ID", async () => {
+  const { io } = terminal();
+  mocks.google.mockRejectedValueOnce(new Error('Account "work-2" exists. Run warden google disconnect work-2 first.'));
+  expect(await runCli(["connect", "google", "alex@example.com", "--id", "work-2"], io)).toBe(1);
+  expect(io.err).toHaveBeenCalledWith("This account ID already exists. Run warden google disconnect work-2 first.");
+});
+
+it.each(["stored", "changed"])("reports a wrong Google account without either address when nothing was %s", async result => {
+  const { io } = terminal();
+  mocks.google.mockRejectedValueOnce(new Error(`You signed in as other@example.com, not alex@example.com. Nothing was ${result}.`));
+  expect(await runCli(["connect", "google"], io)).toBe(1);
+  expect(io.err).toHaveBeenCalledWith("You signed in with the wrong Google account. Try again with the requested account.");
+});
+
+it.each(["stored", "changed"])("warns when Google revocation fails after a wrong account sign-in (%s)", async result => {
+  const { io } = terminal();
+  const refusal = new Error(`You signed in as other@example.com, not alex@example.com. Nothing was ${result}.`);
+  mocks.google.mockRejectedValueOnce(new TokenRefusalError(refusal, new RevocationError("Private provider details")));
+  expect(await runCli(["connect", "google"], io)).toBe(1);
+  expect(vi.mocked(io.err).mock.calls).toEqual([
+    ["You signed in with the wrong Google account. The new Google grant may still be active. Check Warden's access in that account."],
+  ]);
+});
+
+it.each([
+  'Account "work" exists. Run warden google disconnect other first.',
+  'Account "bad;id" exists. Run warden google disconnect bad;id first.',
+  "Google refused the sign-in. Private provider details",
+  "You signed in as other@example.com, not alex@example.com. Nothing was stored. Private details",
+])("hides unrecognized Google errors (%#)", async message => {
+  const { io } = terminal();
+  mocks.google.mockRejectedValueOnce(new Error(message));
+  expect(await runCli(["connect", "google"], io)).toBe(1);
+  expect(vi.mocked(io.err).mock.calls).toEqual([["Could not connect. Run warden doctor google for details."]]);
 });
 
 it("reports an unknown flag without the rest of the diagnostic", async () => {

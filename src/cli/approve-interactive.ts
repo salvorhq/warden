@@ -137,14 +137,16 @@ export async function pickApproval({ input, ui }: Terminal, owner: Queue): Promi
   refresh();
   const prompt = new Prompter(input, ui);
   try {
-    return await prompt.keyLoop(frame, key => {
+    const needsIsolation = (char: string) => char === "a" || char === "d" || (confirming && (char === "y" || char === "Y"));
+    return await prompt.keyLoop(frame, needsIsolation, (key, isolated) => {
       const action = typeof key === "object" ? key.char : key;
       if (confirming && detail) {
         confirming = false;
-        if (action === "y" || action === "Y") decide(detail.id, "allow_once");
+        if (isolated && (action === "y" || action === "Y")) decide(detail.id, "allow_once");
         return "flush";
       }
       if (action === "q" || (action === "escape" && !detail)) return "quit";
+      if (!isolated && (action === "a" || action === "d")) return "flush";
       // A held d can repeat in separate input chunks. Require a different key first.
       if (action === "d" && lastDenied) return "flush";
       const move = ["up", "down", "j", "k", "pageUp", "pageDown"].includes(action);

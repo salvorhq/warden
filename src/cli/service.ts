@@ -45,7 +45,7 @@ type ServiceAction = "start" | "stop" | "restart" | "status";
 
 function serviceRow(source: string, state: string, pid?: string, fix = "warden service start"): ServiceRow {
   if (state === "running") return { source, status: "ok", detail: pid ? `running (pid ${pid})` : "running" };
-  if (["activating", "deactivating", "reloading"].includes(state)) return { source, status: "info", detail: state };
+  if (["starting", "activating", "deactivating", "reloading"].includes(state)) return { source, status: "info", detail: state };
   return { source, status: state === "failed" ? "fail" : "warn", detail: state, fix };
 }
 
@@ -53,7 +53,7 @@ const missingServer: ServiceRow = { source: "Server", status: "fail", detail: "n
 
 /** Setup always writes the server unit. The dashboard unit is optional. */
 function systemd(cmd: ServiceAction, io: IO): number {
-  const ui = cmd === "status" && io.ui?.rich ? io.ui : undefined;
+  const ui = cmd === "status" && io.ui?.tty ? io.ui : undefined;
   const rows: ServiceRow[] = [];
   const units: { unit: string; source: string }[] = [];
   for (const name of ["server", "web"]) {
@@ -90,7 +90,12 @@ function systemd(cmd: ServiceAction, io: IO): number {
       else io.err(detail);
     } else if (ui) {
       const pid = result.stdout?.match(/Main PID:\s+(\d+)/)?.[1];
-      const active = result.stdout?.match(/Active:\s+(\w+)(?:\s+\(([^)]+)\))?/);
+      const active = result.stdout?.match(/Active:\s+(\w+)(?:\s+\(([^)]+)\))?(?:\s+\(Result: ([^)]+)\))?/);
+      if (active?.[1] === "activating" && active[2] === "auto-restart") {
+        const detail = active[3] ? `auto-restart (${active[3]})` : "auto-restart";
+        rows.push({ source, status: "fail", detail, fix: "warden doctor service" });
+        continue;
+      }
       const state = active?.[1] === "active" ? active[2] ?? "running" : active?.[1];
       rows.push(serviceRow(source, state === "inactive" ? "stopped" : state ?? (inactive ? "stopped" : "running"), pid));
     }
@@ -106,7 +111,7 @@ async function launchd(cmd: ServiceAction, rest: string[], { io }: Ctx): Promise
   const withReader = !(cmd === "restart" && rest.includes("--no-reader"));
   const readerLabel = paths.serviceLabel("whatsapp");
   const serverLabel = paths.serviceLabel("server");
-  const ui = cmd === "status" && io.ui?.rich ? io.ui : undefined;
+  const ui = cmd === "status" && io.ui?.tty ? io.ui : undefined;
   const rows: ServiceRow[] = [];
   const server = { label: serverLabel, source: "Server" };
   const reader = { label: readerLabel, source: "WhatsApp reader" };
@@ -133,7 +138,9 @@ async function launchd(cmd: ServiceAction, rest: string[], { io }: Ctx): Promise
       const state = current.stdout?.match(/state = ([^\n]+)/)?.[1] ?? "not loaded";
       const pid = current.stdout?.match(/pid = (\d+)/)?.[1];
       if (ui && current.error) rows.push({ source, status: "fail", detail: current.error.message, fix: "warden doctor service" });
-      else if (ui) rows.push(serviceRow(source, state.trim(), pid, label === paths.serviceLabel("web") ? "warden setup --dashboard" : undefined));
+      else if (ui && label === paths.serviceLabel("funnel") && current.status === 0 && !["running", "starting", "failed"].includes(state.trim())) {
+        rows.push({ source, status: "info", detail: "runs every minute" });
+      } else if (ui) rows.push(serviceRow(source, state.trim(), pid, label === paths.serviceLabel("web") ? "warden setup --dashboard" : undefined));
       else io.out(`${label}: ${state}${pid ? ` (pid ${pid})` : ""}`);
       continue;
     }

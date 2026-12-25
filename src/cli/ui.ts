@@ -2,9 +2,10 @@
  * The Salvor terminal UI kit: colors, glyphs, word wrap, cards, the guide rail and a quiet spinner.
  *
  * Every function takes a Ui value and returns lines, so a test or a preview can render any width and any color level.
- * Two switches decide what a terminal gets:
+ * Three switches decide what a terminal gets:
  *   - level: how many colors. 0 means that no escape code is written at all, also no cursor movement.
- *   - rich: the layout for a person (glyphs, groups, cards). A pipe gets the plain, stable lines instead.
+ *   - tty: use this for commands that must keep their pipe output stable even with FORCE_COLOR.
+ *   - rich: the layout for a person (glyphs, groups, cards), including forced color previews.
  */
 import { stripVTControlCharacters } from "node:util";
 
@@ -42,7 +43,9 @@ export type Glyphs = { readonly [K in keyof typeof UNICODE]: K extends "spin" ? 
 
 export interface Ui {
   readonly level: ColorLevel;
-  /** The layout for a person. False for a pipe, a file or CI. */
+  /** True only when the stream is a terminal, regardless of FORCE_COLOR. */
+  readonly tty: boolean;
+  /** The layout for a person, also available for forced color previews. */
   readonly rich: boolean;
   /** Escape codes that move the cursor are allowed: a real terminal with colors on. */
   readonly animate: boolean;
@@ -83,7 +86,7 @@ function unicodeOk(env: Env): boolean {
 
 export function createUi(o: { stream: OutStream; env?: Env; columns?: number }): Ui {
   const { stream, env = process.env } = o;
-  const isTTY = Boolean(stream.isTTY);
+  const isTTY = stream.isTTY === true;
   const level = colorLevel(env, isTTY);
   const columns = () => {
     const n = o.columns ?? stream.columns;
@@ -91,6 +94,7 @@ export function createUi(o: { stream: OutStream; env?: Env; columns?: number }):
   };
   return {
     level,
+    tty: isTTY,
     rich: isTTY || level > 0,
     animate: isTTY && level > 0,
     glyphs: unicodeOk(env) ? UNICODE : ASCII,

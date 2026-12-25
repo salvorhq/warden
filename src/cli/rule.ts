@@ -7,7 +7,7 @@ export const rule: Command = async (sub, rest, { io, openManaged }) => {
   const { app } = openManaged();
   if (sub === "list" && !rest.length) {
     const rules = app.rules.list();
-    if (io.ui?.rich) {
+    if (io.ui?.tty) {
       for (const line of renderRules(io.ui, rules)) io.out(line);
       return 0;
     }

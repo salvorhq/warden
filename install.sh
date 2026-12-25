@@ -39,8 +39,12 @@ LINUX_NOTE="Warden on Linux is new. Please report problems at https://github.com
 say() { printf '%s\n' "$*"; }
 # Match the setup palette even before Node.js is available.
 GOLD="" DIM="" OK="" WARN="" FAIL="" RESET=""
-if [ -z "${NO_COLOR+x}" ] && [ "${FORCE_COLOR:-}" != 0 ] && [ "${FORCE_COLOR:-}" != false ] &&
-   { [ -n "${FORCE_COLOR+x}" ] || { [ -t 1 ] && [ -z "${CI:-}" ] && [ "${TERM:-}" != dumb ]; }; }; then
+ACTIVE_MARK="◆" OK_MARK="✓"
+case "${TERM:-}:${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in
+  dumb:*|linux:*|*:C|*:POSIX) ACTIVE_MARK="*" OK_MARK="+" ;;
+esac
+if [ "${TERM:-}" != dumb ] && [ -z "${NO_COLOR+x}" ] && [ "${FORCE_COLOR:-}" != 0 ] && [ "${FORCE_COLOR:-}" != false ] &&
+   { [ -n "${FORCE_COLOR+x}" ] || { [ -t 1 ] && [ -z "${CI:-}" ]; }; }; then
   RESET=$'\033[0m'
   color() {
     case "${FORCE_COLOR:-}:${COLORTERM:-}:${TERM:-}" in
@@ -60,10 +64,15 @@ fi
 warn() { printf '%swarning:%s %s\n' "$WARN" "$RESET" "$*" >&2; }
 die() { printf '%serror:%s %s\n' "$FAIL" "$RESET" "$*" >&2; exit 1; }
 step() {
-  if [ -n "$GOLD" ]; then printf '  %s◆%s  %s\n' "$GOLD" "$RESET" "$*"; else say "$*"; fi
+  if [ -n "$GOLD" ]; then printf '  %s%s%s  %s\n' "$GOLD" "$ACTIVE_MARK" "$RESET" "$*"; else say "$*"; fi
 }
 done_step() {
-  if [ -n "$OK" ]; then printf '  %s✓%s  %s\n' "$OK" "$RESET" "$*"; else say "$*"; fi
+  if [ -n "$OK" ]; then printf '  %s%s%s  %s\n' "$OK" "$OK_MARK" "$RESET" "$*"; else say "$*"; fi
+}
+quiet_note() {
+  if [ "$DRY_RUN" = 0 ] && [ "$VERBOSE" = 0 ]; then
+    say "      ${DIM}This can take a minute.$RESET"
+  fi
 }
 
 usage() {
@@ -291,9 +300,10 @@ confirm() {
 }
 
 LOG=""
+KEEP_LOG=0
 PACK_DIR=""
 cleanup() {
-  if [ -n "$LOG" ]; then rm -f "$LOG"; fi
+  if [ -n "$LOG" ] && [ "$KEEP_LOG" = 0 ]; then rm -f "$LOG"; fi
   if [ -n "$PACK_DIR" ]; then rm -rf "$PACK_DIR"; fi
 }
 trap cleanup EXIT
@@ -309,8 +319,10 @@ run_step() {
   else
     [ -n "$LOG" ] || LOG="$(mktemp "${TMPDIR:-/tmp}/warden-install-XXXXXX")"
     if ! NO_COLOR=1 FORCE_COLOR=0 "$@" >"$LOG" 2>&1; then
+      KEEP_LOG=1
       printf '%serror:%s %s failed.\n' "$FAIL" "$RESET" "$name" >&2
       tail -n 30 "$LOG" | LC_ALL=C sed -E $'s/\033\\[[0-?]*[ -/]*[@-~]//g; s/\033//g' >&2
+      printf 'Full log: %s\n' "$LOG" >&2
       die "Run the installer again with --verbose to see all output."
     fi
   fi
@@ -351,7 +363,11 @@ if [ -z "${WARDEN_INSTALL_PACKAGE:-}" ] && [ -n "${BASH_SOURCE[0]:-}" ] && [ -f 
 fi
 
 OS="$(detect_os "$(uname -s)")"
-[ -n "$GOLD" ] && printf '\n  %s\033[1mWarden installer%s\n' "$GOLD" "$RESET" || say "Warden installer"
+if [ -n "$GOLD" ]; then
+  printf '\n  %s\033[1mWarden installer%s\n' "$GOLD" "$RESET"
+else
+  say "Warden installer"
+fi
 if [ "$(id -u 2>/dev/null || true)" = 0 ]; then
   root_warning 0
 fi
@@ -439,13 +455,20 @@ else
 fi
 say ""
 
+if [ "$NODE_PLAN" != keep ]; then
+  if [ -n "$GOLD" ]; then step "Install Node.js"; else say "[1/5] Checking Node.js... not found"; fi
+fi
 case "$NODE_PLAN" in
   keep)
-    done_step "Node.js $(version_of "$NODE_BIN/node")"
+    if [ -n "$GOLD" ]; then
+      done_step "Node.js $(version_of "$NODE_BIN/node")"
+    else
+      say "[1/5] Checking Node.js... found $(version_of "$NODE_BIN/node")"
+    fi
     ;;
   brew)
-    step "Install Node.js"
     if confirm "      Warden needs Node.js $MIN_NODE or later. Install it with Homebrew (\"brew install $NODE_FORMULA\")?" y; then
+      quiet_note
       run_step "brew install $NODE_FORMULA" "$BREW" install "$NODE_FORMULA"
       [ "$DRY_RUN" = 1 ] || node_suitable "$(version_of "$NODE_BIN/node")" || die "Node is still missing after brew. Run brew doctor."
       [ "$DRY_RUN" = 1 ] || done_step "Node.js $(version_of "$NODE_BIN/node")"
@@ -454,9 +477,9 @@ case "$NODE_PLAN" in
     fi
     ;;
   pacman)
-    step "Install Node.js"
     say "      Warden needs Node.js $MIN_NODE or later. Install it with pacman?"
     if confirm "      This runs \"sudo pacman -S --needed --noconfirm nodejs npm\" and asks for your password." y; then
+      quiet_note
       run_step "pacman install" sudo pacman -S --needed --noconfirm --noprogressbar nodejs npm
       FOUND="$(find_node)"
       [ -n "$FOUND" ] || [ "$DRY_RUN" = 1 ] || die "Node is still missing after pacman. Check your PATH."
@@ -479,6 +502,7 @@ ORIGINAL_PATH="$PATH"
 export PATH="$NODE_BIN:$PATH"
 
 # --- the package ---
+if [ -z "$GOLD" ]; then say "[2/5] Installing Warden..."; fi
 
 # A global prefix that this user cannot write (for example /usr) would need sudo. Offer ~/.local instead.
 if [ -z "$PREFIX" ] && [ -x "$NPM" ]; then
@@ -494,6 +518,7 @@ INSTALL=("$NPM" install -g --no-fund --no-audit)
 [ -n "$PREFIX" ] && INSTALL+=(--prefix "$PREFIX")
 if [ -n "$CHECKOUT" ]; then
   step "Build Warden from $(tilde "$CHECKOUT")"
+  quiet_note
   if [ "$DRY_RUN" = 1 ]; then
     say "      [dry-run] cd $CHECKOUT && $NPM ci && $NPM pack --pack-destination TEMP"
     WARDEN_PACKAGE="TEMP/salvorhq-warden-VERSION.tgz"
@@ -509,7 +534,8 @@ if [ -n "$CHECKOUT" ]; then
     [ -n "$WARDEN_PACKAGE" ] || die "npm pack made no package. Run the installer again with --verbose."
   fi
 fi
-step "Install Warden"
+if [ -n "$GOLD" ]; then step "Install Warden"; fi
+if [ -z "$CHECKOUT" ]; then quiet_note; fi
 npm_config_update_notifier=false run_step "npm install -g" "${INSTALL[@]}" "$WARDEN_PACKAGE"
 # exec replaces the shell without an EXIT trap.
 cleanup
@@ -559,7 +585,10 @@ SETUP=("$NODE" "$WARDEN" setup --interactive --after-install)
 
 if [ "$RUN_SETUP" = 0 ]; then
   say ""
-  [ "$DRY_RUN" = 1 ] || done_step 'Warden is installed. Run "warden setup" to set it up.'
+  if [ "$DRY_RUN" = 0 ]; then
+    done_step "Warden is installed."
+    say "  ${DIM}Next: ${RESET}${GOLD}warden setup${RESET}"
+  fi
   print_profile
   exit 0
 fi
@@ -573,7 +602,7 @@ export WARDEN_INSTALL_PROFILE="$PROFILE"
 if [ "$HAVE_TTY" != 0 ] || [ "$ASSUME_YES" = 1 ]; then
   done_step "Warden is installed."
   say ""
-  say "  ${DIM}Next  ${GOLD}warden setup${RESET}"
+  say "  ${DIM}Starting warden setup...${RESET}"
 fi
 # --yes needs no answers, so setup runs also without a terminal. It reads nothing.
 if [ "$HAVE_TTY" = 0 ] && [ "$ASSUME_YES" = 1 ]; then

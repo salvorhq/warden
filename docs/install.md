@@ -103,11 +103,12 @@ The background services do not need this line. They use the full Node path.
 | `--prefix DIR` | Install into this npm prefix. The command is `DIR/bin/warden`. |
 | `--yes` | Take the default for each question, also the Node install and the API key (added later). Without a terminal, setup then still runs. |
 | `--no-setup` | Stop after the install. Run `warden setup` later. |
+| `--verbose` | Show command output during the install and setup. |
 | `--dry-run` | Show each action. Change nothing. |
 
 The script passes these options to `warden setup`: `--home`, `--name`, `--api-key-file`, `--use-shell-key`, `--agent`, `--connect`, `--google-address`, `--linger`, `--no-linger`, `--no-path-edit`, `--dashboard`, `--no-dashboard` and `--skip`. Run `./install.sh --help` and `warden setup --help` for the full lists.
 
-The npm output goes to a log file. The script shows the log path only when npm fails. On macOS the script never uses `sudo` and never installs Homebrew.
+By default, the script saves npm output in a temporary log. If npm fails, the script keeps the log and shows its path and the last 30 lines. On macOS the script never uses `sudo` and never installs Homebrew.
 
 ### macOS
 

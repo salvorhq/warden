@@ -19,26 +19,15 @@ const count = (n: number, noun: string) => `${n} ${noun}${n === 1 ? "" : "s"}`;
 const join = (ui: Ui, ...parts: string[]) => parts.filter(Boolean).join(` ${ui.glyphs.dot} `);
 const text = (value: string) => clean(value).replace(/\s+/g, " ").trim();
 
-// The kit keeps words intact. Split only a word that cannot fit on a line, without losing any cells.
-function fit(value: string, width: number): string[] {
-  return wrap(text(value), width).flatMap(line => {
-    if (cells(line) <= width) return [line];
-    const parts: string[] = [];
-    let part = "";
-    for (const char of line) {
-      if (cells(part + char) > width) { parts.push(part); part = ""; }
-      part += char;
-    }
-    return [...parts, part];
-  });
-}
+const fit = (value: string, width: number) => wrap(clean(value), width);
 
-function view(ui: Ui, title: string, summary: string, rows: Row[], empty?: [string, string]): string[] {
+function view(ui: Ui, title: string, summary: string, rows: Row[], empty?: [string, string?]): string[] {
   const width = Math.max(20, ui.width);
   const lines = ["", ...fit(`warden ${title}`, width - 2).map(s => `  ${ui.bold(ui.tone("gold", s))}`),
     ...fit(summary, width - 2).map(s => `  ${ui.tone("dim", s)}`), ""];
   if (!rows.length && empty) {
-    lines.push(...fit(empty[0], width - 2).map(s => `  ${s}`), ...fit(empty[1], width - 2).map(s => `  ${ui.tone("goldLight", s)}`));
+    lines.push(...fit(empty[0], width - 2).map(s => `  ${s}`));
+    if (empty[1]) lines.push(...fit(empty[1], width - 2).map(s => `  ${ui.tone("goldLight", s)}`));
   }
   const start = rows.some(r => r.status) ? 9 : 2;
   const column = rows.reduce((max, r) => Math.max(max, cells(text(r.name))), 0);
@@ -102,7 +91,7 @@ export function renderApprovals(ui: Ui, requests: readonly Request[]): string[] 
     detail: r.unreadable ? "Cannot read this request. You can only deny it." : r.question || r.purpose,
     note: r.question && !r.unreadable ? r.purpose : undefined,
     command: `warden approval show ${r.id}`,
-  })), ["No requests need your approval. Check again later.", "warden approval list"]);
+  })), ["No requests need your approval."]);
 }
 
 export function renderRules(ui: Ui, rules: readonly RuleRow[]): string[] {
@@ -110,12 +99,12 @@ export function renderRules(ui: Ui, rules: readonly RuleRow[]): string[] {
     name: `#${r.id} ${r.decision}`,
     detail: join(ui, r.agent, r.operation, r.resource),
     note: join(ui, r.source === "owner" ? "Owner rule" : "Grant", r.created_by_request ?? ""),
-  })), ["No rules yet. Manage rules in the dashboard.", "warden web serve"]);
+  })), ["Approve a request or open the Warden dashboard to add a rule."]);
 }
 
 export function renderTrust(ui: Ui, trust: TrustState): string[] {
   const auto = TRUSTED_UPSTREAMS.filter(key => trust[key]).length;
-  return view(ui, "trust show", join(ui, `${TRUSTED_UPSTREAMS.length - auto} strict`, `${auto} auto-accept`),
+  const lines = view(ui, "trust show", join(ui, `${TRUSTED_UPSTREAMS.length - auto} strict`, `${auto} auto-accept`),
     TRUSTED_UPSTREAMS.map(key => {
       const name = key === "gmail" ? "google" : key;
       return {
@@ -123,17 +112,19 @@ export function renderTrust(ui: Ui, trust: TrustState): string[] {
         status: trust[key] ? "info" : "ok",
         detail: join(ui, trust[key] ? "Auto-accept changes" : "Strict, review changes", key === "gmail" ? "Gmail MCP path" : ""),
         note: trust[key] ? "A missing tool still blocks access." : undefined,
-        command: trust[key] ? undefined : `warden ${name} check --accept`,
       };
     }));
+  const footer = "warden trust set <source> <auto|strict|default>\nAuto-accept takes effect after warden service restart.";
+  return [...lines, ...fit(footer, ui.width - 2).map(s => `  ${ui.tone("dim", s)}`), ""];
 }
 
 export type ServiceRow = Pick<Health, "source" | "status" | "detail" | "fix">;
 
 export function renderServices(ui: Ui, rows: readonly ServiceRow[]): string[] {
   const total = (status: ServiceRow["status"]) => rows.filter(r => r.status === status).length;
-  const summary = join(ui, `${total("ok")} running`, total("warn") ? `${total("warn")} stopped` : "",
-    total("fail") ? `${total("fail")} failed` : "");
+  const starting = rows.filter(r => r.status === "info" && ["starting", "activating"].includes(r.detail)).length;
+  const summary = join(ui, `${total("ok")} running`, starting ? `${starting} starting` : "",
+    total("warn") ? `${total("warn")} stopped` : "", total("fail") ? `${total("fail")} failed` : "");
   return view(ui, "service status", summary, rows.map(r => ({
     status: r.status, name: r.source, detail: r.detail, command: r.fix,
   })), ["No background services yet.", "warden setup"]);

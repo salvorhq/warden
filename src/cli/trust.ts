@@ -27,7 +27,7 @@ export const trust: Command = async (sub, rest, { io, openManaged }) => {
   if (sub === "show") {
     if (rest.length) return UNKNOWN;
     const config = loadConfig();
-    if (io.ui?.rich) {
+    if (io.ui?.tty) {
       for (const line of renderTrust(io.ui, trustOf(config))) io.out(line);
       return 0;
     }

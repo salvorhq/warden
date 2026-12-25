@@ -9,13 +9,14 @@ import { open } from "../src/cli/shared.js";
 import { cells, createUi, plainUi, type Ui } from "../src/cli/ui.js";
 import { PendingStore } from "../src/pending.js";
 
-const terminal = (columns: number) => createUi({ stream: { write() {} }, env: { FORCE_COLOR: "3" }, columns });
+const terminal = (columns: number) => createUi({ stream: { isTTY: true, write() {} }, env: { FORCE_COLOR: "3" }, columns });
 const date = "2026-03-08T11:00:00Z";
 const id = "a".repeat(64);
 
 describe("terminal lists", () => {
-  it.each([60, 80])("fits %i cells and cleans data before adding styles", width => {
+  it.each([60, 80])("wraps at %i cells except for indivisible words and cleans data before adding styles", width => {
     const ui = terminal(width);
+    const resource = "vault://" + "文".repeat(90);
     const views = [
       renderAgents(ui, [{ id, approval_mode: "owner", chat_approval: false, prompt_wait_s: 150, created_at: date }]),
       renderGoogle(ui, [{ id: "work", path: "api", address: "alex@example.com", status: "unavailable",
@@ -23,7 +24,7 @@ describe("terminal lists", () => {
       renderApprovals(ui, [{ id: "req_a3WT69mgVtZ1", agent: "codex", question: "\x1b[31mAlex\tasked\nabout the next meeting.",
         purpose: "Prepare the agenda for the next project review with the team." }]),
       renderRules(ui, [{ id: 1, agent: "codex", decision: "ask", operation: "read", source: "owner",
-        resource: "vault://" + "文".repeat(90), created_by_request: null, created_at: date, note: null }]),
+        resource, created_by_request: null, created_at: date, note: null }]),
       renderTrust(ui, { granola: true, notion: false, gmail: false }),
       renderServices(ui, [{ source: "Server", status: "ok", detail: "running (pid 42)" },
         { source: "WhatsApp reader", status: "warn", detail: "stopped", fix: "warden service start" }]),
@@ -33,10 +34,13 @@ describe("terminal lists", () => {
       expect(lines[1]).toContain("\x1b[1m\x1b[38;2;212;162;89mwarden ");
       expect(strip(lines[2]!)).toMatch(/^  \d/);
       expect(lines.join("\n")).not.toMatch(/\t|\x1b\[31m/);
-      for (const line of lines) expect(cells(line), strip(line)).toBeLessThanOrEqual(width);
+      for (const line of lines) {
+        if (cells(line) > width) expect([id, resource]).toContain(strip(line).trim());
+      }
     }
     const output = strip(views.flat().join("\n"));
-    expect(output.match(/文/g)).toHaveLength(90);
+    expect(output).toContain(resource);
+    expect(output).toContain(id);
     expect(output).toContain("✗ FAIL work");
     expect(output).toContain("· info codex");
     expect(output).toContain("warden approval show req_a3WT69mgVtZ1");
@@ -46,14 +50,34 @@ describe("terminal lists", () => {
     expect(output).toContain("warden service start");
   });
 
-  it("shows a real next command in gold for each empty list", () => {
+  it("keeps a long email and command argument intact on a narrow terminal", () => {
+    const address = "alex.long.address@example.com";
+    const lines = renderGoogle(terminal(25), [{ id, address, path: "api", status: "unavailable",
+      status_detail: null, checked_at: null, calendar: "off", drive: "off" }]);
+    const output = strip(lines.join("\n"));
+    expect(output).toContain(address);
+    expect(output.split(id)).toHaveLength(3);
+  });
+
+  it("explains trust changes in a dim footer without suggesting --accept", () => {
+    const ui = terminal(60);
+    const output = renderTrust(ui, { granola: false, notion: false, gmail: false }).join("\n");
+    expect(output).not.toMatch(/--accept|->/);
+    expect(output).toContain(ui.tone("dim", "warden trust set <source> <auto|strict|default>"));
+    expect(output).toContain(ui.tone("dim", "Auto-accept takes effect after warden service restart."));
+  });
+
+  it("shows a next command in gold only when an empty list has one", () => {
     const ui = terminal(60);
     for (const [view, command] of [
       [renderAgents, "warden agent add <id>"], [renderGoogle, "warden google connect <address> --id <id>"],
-      [renderApprovals, "warden approval list"], [renderRules, "warden web serve"], [renderServices, "warden setup"],
+      [renderServices, "warden setup"],
     ] as const) {
       expect(view(ui, []).join("\n")).toContain(ui.tone("goldLight", command));
     }
+    expect(renderApprovals(ui, []).slice(4)).toEqual(["  No requests need your approval.", ""]);
+    expect(renderRules(ui, []).slice(4).join(" ").trim().replace(/\s+/g, " "))
+      .toBe("Approve a request or open the Warden dashboard to add a rule.");
   });
 
   it("keeps the plain records with and without a pipe UI and switches only on a rich terminal", async () => {
@@ -89,6 +113,8 @@ describe("terminal lists", () => {
           expect(plain[3]).toMatch(/^Tool changes are strict by default:/);
         } else expect(plain).toEqual(expected);
         expect(await read(cmd, plainUi())).toEqual(plain);
+        const forcedPipe = createUi({ stream: { isTTY: false, write() {} }, env: { FORCE_COLOR: "1" } });
+        expect(await read(cmd, forcedPipe)).toEqual(plain);
         const rich = await read(cmd, terminal(60));
         expect(strip(rich[1]!)).toBe(`  warden ${cmd}`);
         expect(rich.join("\n")).not.toMatch(/\t|wdn_/);

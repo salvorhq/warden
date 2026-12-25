@@ -259,10 +259,10 @@ export const google: Command = async (sub, rest, { io, openManaged }) => {
         const access = saved ? driveAccessOf(saved.scope) : null;
         if (access?.read) drive = access.write ? "on" : "read";
       } catch { /* the status shows it */ }
-      if (io.ui?.rich) rows.push({ ...a, calendar, drive });
+      if (io.ui?.tty) rows.push({ ...a, calendar, drive });
       else io.out(`${a.id}\t${a.address}\t${a.path}\t${a.status}${a.status_detail ? ` (${a.status_detail})` : ""}\t${a.checked_at ?? "-"}\tcalendar:${calendar}\tdrive:${drive}`);
     }
-    if (io.ui?.rich) for (const line of renderGoogle(io.ui, rows)) io.out(line);
+    if (io.ui?.tty) for (const line of renderGoogle(io.ui, rows)) io.out(line);
     return 0;
   }
   if (sub === "path") {

@@ -37,7 +37,7 @@ export const agent: Command = async (sub, rest, { io, openManaged }) => {
   }
   if (sub === "list") {
     const agents = app.agents.list();
-    if (io.ui?.rich) {
+    if (io.ui?.tty) {
       for (const line of renderAgents(io.ui, agents)) io.out(line);
       return 0;
     }

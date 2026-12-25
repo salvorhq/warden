@@ -7,6 +7,8 @@ import { startHttp } from "../../src/http.js";
 import { MAX_FEEDBACK_BODY, MAX_ATTACHMENT_BYTES, type FeedbackReceipt } from "../../src/feedback.js";
 import { makeApp, testConfig } from "../helpers.js";
 
+const dobId = "person/dob";
+const winesId = "preferences/wines";
 const DOB = "vault://person/dob";
 const WINES = "vault://preferences/wines";
 const fits = { relevance: 0.9, purposeFit: 0.9 };
@@ -111,7 +113,7 @@ describe("native forms over MCP", () => {
     expect(pending.pending!.message).toContain(`approve_request with request_id=${id}`);
     expect(pending.pending!.message).not.toMatch(/Show (the|this) request/);
     expect(pending.pending!.message).toContain(id);
-    expect(pending.pending!.message).toContain(DOB);
+    expect(pending.pending!.message).toContain(dobId);
     expect(pending.pending!.message).toContain("Test a fictional native approval");
     expect(app.pending.get(id)?.approval_mode).toBe("native");
     const stillPending = await ask(client, { request_id: id }, "check_request");
@@ -121,7 +123,7 @@ describe("native forms over MCP", () => {
     expect(invalid.isError).toBe(true);
     expect(app.pending.get(id)?.items[0]?.state).toBe("pending");
     const approved = await ask(client, { request_id: id, decision }, "approve_request");
-    expect(approved.items).toEqual(decision === "allow_once" ? [expect.objectContaining({ resource: DOB, value: "1980-02-29" })] : []);
+    expect(approved.items).toEqual(decision === "allow_once" ? [expect.objectContaining({ resource: dobId, value: "1980-02-29" })] : []);
     expect(approved.pending).toBeNull();
     expect(app.audit.tail(1)[0]!.entry).toMatchObject({ tool: "approve_request", approval_path: "chat", weak: true });
     expect((await ask(client, { request_id: id, decision: "allow_once" }, "approve_request")).items).toEqual([]);
@@ -292,7 +294,7 @@ describe("feedback over MCP", () => {
 describe("ask over MCP", () => {
   it("returns an allowed item", async () => {
     const r = await ask(await connect("plain"), { question: "Wine?", purpose: "Book dinner" });
-    expect(r.items.map((i) => i.resource)).toEqual([WINES]);
+    expect(r.items.map((i) => i.resource)).toEqual([winesId]);
   });
 
   it("rejects empty purpose and oversized question", async () => {
@@ -311,7 +313,7 @@ describe("ask over MCP", () => {
       content: Object.fromEntries(Object.keys(p.requestedSchema.properties).map((k) => [k, "allow_once"])),
     }));
     const r = await ask(c, { question: "DOB?", purpose: "Tax form" });
-    expect(r.items.map((i) => i.resource).sort()).toEqual([DOB, WINES].sort());
+    expect(r.items.map((i) => i.resource).sort()).toEqual([dobId, winesId].sort());
   });
 
   it("allow_once prompts again on the next request and creates no rule", async () => {
@@ -320,7 +322,7 @@ describe("ask over MCP", () => {
     await ask(c, { question: "DOB?", purpose: "Tax form" });
     const r = await ask(c, { question: "DOB?", purpose: "Tax form" });
     expect(prompts).toBe(2);
-    expect(r.items.some((i) => i.resource === DOB)).toBe(true);
+    expect(r.items.some((i) => i.resource === dobId)).toBe(true);
     expect(app.rules.list()).toEqual([]);
   });
 
@@ -335,7 +337,7 @@ describe("ask over MCP", () => {
   it("decline denies the item", async () => {
     const c = await connect("claude-code", async () => ({ action: "decline" }));
     const r = await ask(c, { question: "DOB?", purpose: "Tax form" });
-    expect(r.items.map((i) => i.resource)).toEqual([WINES]);
+    expect(r.items.map((i) => i.resource)).toEqual([winesId]);
     expect(r.pending).toBeNull();
   });
 
@@ -345,7 +347,7 @@ describe("ask over MCP", () => {
     expect(r.pending?.request_id).toMatch(/^req_/);
     const yes = await connect("claude-fast", async () => ({ action: "accept", content: { person_dob: "allow_once" } }));
     const later = await ask(yes, { request_id: r.pending!.request_id }, "check_request");
-    expect(later.items.map((i) => i.resource)).toEqual([DOB]);
+    expect(later.items.map((i) => i.resource)).toEqual([dobId]);
   });
 
   it("chat fallback: pending, then approve_request returns the value", async () => {
@@ -353,13 +355,13 @@ describe("ask over MCP", () => {
     const r = await ask(c, { question: "DOB?", purpose: "Tax form" });
     expect(r.pending?.message).toContain("approve_request");
     const ok = await ask(c, { request_id: r.pending!.request_id, decision: "allow_once" }, "approve_request");
-    expect(ok.items.map((i) => i.resource)).toEqual([DOB]);
+    expect(ok.items.map((i) => i.resource)).toEqual([dobId]);
     expect(app.audit.tail(1)[0]!.entry).toMatchObject({ approval_path: "chat", weak: true });
   });
 
   it("no elicitation and no chat approval: the item is not returned", async () => {
     const r = await ask(await connect("plain"), { question: "DOB?", purpose: "Tax form" });
-    expect(r.items.map((i) => i.resource)).toEqual([WINES]);
+    expect(r.items.map((i) => i.resource)).toEqual([winesId]);
     expect(r.pending).toBeNull();
   });
 
@@ -415,7 +417,7 @@ it("records accepted answer counts without form content", async () => {
 
 it("supports the legacy empty elicitation capability", async () => {
   const client = await connect("claude-code", answerAll, { elicitation: {} });
-  expect((await exact(client)).items.map((item) => item.resource)).toEqual([DOB]);
+  expect((await exact(client)).items.map((item) => item.resource)).toEqual([dobId]);
 });
 
 it("does not treat URL-only elicitation as form support", async () => {
@@ -435,7 +437,7 @@ it("cancels the first timed-out form and resumes it once", async () => {
   await vi.waitFor(() => expect(aborted).toBe(true));
   const resumed = await connect("claude-fast", answerAll);
   const check = () => ask(resumed, { request_id: result.pending!.request_id }, "check_request");
-  expect((await check()).items.map((item) => item.resource)).toEqual([DOB]);
+  expect((await check()).items.map((item) => item.resource)).toEqual([dobId]);
   expect(await check()).toEqual(unavailable);
 });
 
@@ -455,7 +457,7 @@ it("keeps a client-cancelled tool request pending", async () => {
   await cancelled.promise;
   const row = app.db.prepare("SELECT id FROM pending_requests ORDER BY rowid DESC LIMIT 1").get() as { id: string };
   const resumed = await connect("claude-code", answerAll);
-  expect((await ask(resumed, { request_id: row.id }, "check_request")).items.map((item) => item.resource)).toEqual([DOB]);
+  expect((await ask(resumed, { request_id: row.id }, "check_request")).items.map((item) => item.resource)).toEqual([dobId]);
 });
 
 it("returns only allowed items from a mixed approval form", async () => {
@@ -464,7 +466,7 @@ it("returns only allowed items from a mixed approval form", async () => {
     action: "accept", content: { person_dob: "allow_once", home_address: "deny" },
   }));
   const result = await ask(client, { question: "Contact details", purpose: "Tax form" });
-  expect(result.items.map((item) => item.resource).sort()).toEqual([DOB, WINES].sort());
+  expect(result.items.map((item) => item.resource).sort()).toEqual([dobId, winesId].sort());
   expect(result.pending).toBeNull();
 });
 
@@ -560,7 +562,7 @@ it("keeps a disconnected client's request available for resume", async () => {
   await rejected;
   const row = app.db.prepare("SELECT id FROM pending_requests ORDER BY rowid DESC LIMIT 1").get() as { id: string };
   const resumed = await connect("claude-fast", answerAll);
-  expect((await ask(resumed, { request_id: row.id }, "check_request")).items.map((item) => item.resource)).toEqual([DOB]);
+  expect((await ask(resumed, { request_id: row.id }, "check_request")).items.map((item) => item.resource)).toEqual([dobId]);
 });
 
 it("returns one approved value across concurrent HTTP checks", async () => {

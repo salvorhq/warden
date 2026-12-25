@@ -464,7 +464,7 @@ The local account holds owner authority. An agent with unrestricted shell access
 | Tool | Required input | Purpose |
 |---|---|---|
 | `ask` | `question`, `purpose` | Request context in plain words. |
-| `request_data` | `resource`, `purpose` | Request a URI from an earlier answer. |
+| `request_data` | `resource`, `purpose` | Request a resource ID from an earlier answer. |
 | `check_request` | `request_id` | Resume a request that needs approval. |
 | `approve_request` | `request_id`, `decision` | Pass a chat answer: `allow_once` or `deny`. |
 | `submit_feedback` | `message` | Save the user's feedback about Warden, with optional attachments. |
@@ -482,6 +482,17 @@ The local account holds owner authority. An agent with unrestricted shell access
 Each result has the same JSON in `structuredContent` and text.
 Denied and absent resources have the same public result.
 There is no tool that lists the vault.
+Use the returned `resource` ID, such as `person/dob`, with `request_data`.
+The tool also accepts a vault URI.
+
+Use `web_url` for links to Gmail messages, Calendar events, Drive files, and Notion pages or databases.
+Gmail omits the link for drafts and when the account address or the message ID is absent.
+Use the other IDs as plain text.
+
+- Pass the returned `chat` to `search_messages` or `get_messages`. Email uses an address. WhatsApp uses `chat/<id>`.
+- For an email thread, pass `message_id` as `around` with the returned `account` ID. The result also includes `thread_id`.
+- For nearby WhatsApp messages, pass `message_id` as `around` with the returned `chat`.
+- Both tools still accept chat URIs. The `around` field still accepts a message URI.
 
 The default form timeout is 45 seconds.
 After a timeout, Warden cancels the form and returns a request ID.

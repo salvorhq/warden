@@ -89,6 +89,7 @@ async function connect(onElicit?: () => Promise<{ action: "accept" | "decline"; 
 }
 const call = async (client: Client, name: string, args: Record<string, unknown>) => {
   const r = await client.callTool({ name, arguments: args });
+  expect(JSON.stringify(r)).not.toMatch(/email:\/\/|whatsapp:\/\//);
   expect(r.content).toEqual([{ type: "text", text: JSON.stringify(r.structuredContent) }]);
   return r.structuredContent as Record<string, any>;
 };
@@ -120,7 +121,7 @@ describe("email over MCP", () => {
     const { client } = await connect();
     const r = await call(client, "get_messages", { around: "email://salvor/msg/m1", purpose: "Read the thread" });
     expect(r.status).toBe("ok");
-    expect(r.chats.flatMap((c: any) => c.messages).map((m: any) => m.uri)).toContain("email://salvor/msg/m1");
+    expect(r.chats.flatMap((c: any) => c.messages).map((m: any) => m.message_id)).toContain("m1");
   });
 
   it("invalid categories fail validation", async () => {
@@ -190,7 +191,7 @@ describe("HTTP email source and final checks", () => {
     app.rules.setOwnerRule("claude-code", "email:*", "allow");
     const { client } = await connect();
     const result = await call(client, "get_messages", { around: "email://salvor/msg/m5", purpose: "Inspect the spam thread" });
-    expect(result.chats[0].messages[0]).toMatchObject({ uri: "email://salvor/msg/m5", folder: "spam" });
+    expect(result.chats[0].messages[0]).toMatchObject({ message_id: "m5", folder: "spam", web_url: "https://mail.google.com/mail/?authuser=alex%40salvor.example#all/m5" });
     expect(fake.queries.some((q) => q.includes("in:spam"))).toBe(true);
     expect(fake.snippetReads).toEqual([]);
   });

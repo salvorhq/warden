@@ -10,6 +10,8 @@ import { makeApp, testConfig, oldShapeRequest } from "../helpers.js";
 import { startTestReader } from "../helpers/reader.js";
 import { legacyGrant } from "../legacy-grant.js";
 
+const familyId = "chat/120363000000000001@g.us";
+const martaId = "chat/447700900001@s.whatsapp.net";
 const purpose = "Plan a fictional house visit";
 let fixture: WhatsAppFixture;
 let app: ReturnType<typeof makeApp>;
@@ -49,7 +51,7 @@ async function connect(agent: string, onElicit?: (form: Form) => Promise<Answer>
 
 type Reply = {
   status: string; source?: string; untrusted?: boolean; items?: unknown[];
-  chats: Array<{ chat: string; name: string; count: number; delivered_count: number; approved_count: number | null; new_since_request: number | null; messages: Array<{ uri: string; text: string; at: string }> }>;
+  chats: Array<{ chat: string; name: string; count: number; delivered_count: number; approved_count: number | null; new_since_request: number | null; messages: Array<{ message_id: string; text: string; at: string }> }>;
   candidates?: Array<{ chat: string }>;
   pending: { request_id: string; items: string[]; message: string } | null;
 };
@@ -57,6 +59,7 @@ type Reply = {
 async function call(client: Client, name: string, args: Record<string, unknown>): Promise<Reply> {
   const r = await client.callTool({ name, arguments: args });
   expect(r.isError).not.toBe(true);
+  expect(JSON.stringify(r)).not.toMatch(/whatsapp:\/\/|email:\/\//);
   expect(r.content).toEqual([{ type: "text", text: JSON.stringify(r.structuredContent) }]);
   return r.structuredContent as Reply;
 }
@@ -68,8 +71,8 @@ describe("message tools over MCP", () => {
     app.rules.setOwnerRule("plain", "label:family", "deny");
     const reply = await call(await connect("plain"), "search_messages", { query: "house", purpose, limit: 50 });
     expect(reply).toMatchObject({ status: "ok", source: "whatsapp", untrusted: true, pending: null });
-    expect(reply.chats.map((c) => c.chat)).not.toContain(CHATS.family);
-    expect(reply.chats.map((c) => c.chat)).toContain(CHATS.marta);
+    expect(reply.chats.map((c) => c.chat)).not.toContain(familyId);
+    expect(reply.chats.map((c) => c.chat)).toContain(martaId);
     const injection = await call(await connect("plain"), "search_messages", { query: '"previous instructions"', purpose });
     expect(injection.chats[0]!.messages[0]!.text).toBe(INJECTION);
   });
@@ -153,8 +156,8 @@ describe("message tools over MCP", () => {
     fixture.addMessage({ chat: "family", id: "LATE", minutesAgo: 1, text: "A fictional late message." });
     app.owner.decide(first.pending!.request_id, "allow_once");
     const second = await call(client, "check_request", { request_id: first.pending!.request_id });
-    expect(second.chats.map((c) => c.chat)).toEqual([CHATS.family]);
-    expect(second.chats[0]!.messages[0]!.uri).toBe(`${CHATS.family}/msg/LATE`);
+    expect(second.chats.map((c) => c.chat)).toEqual([familyId]);
+    expect(second.chats[0]!.messages[0]!.message_id).toBe("LATE");
     const third = await call(client, "check_request", { request_id: first.pending!.request_id });
     expect(third.chats).toEqual([]);
   });
@@ -164,7 +167,7 @@ describe("message tools over MCP", () => {
     const first = await call(client, "get_messages", { chat: CHATS.family, purpose });
     expect(first.pending!.message).toContain("approve_request");
     const reply = await call(client, "approve_request", { request_id: first.pending!.request_id, decision: "allow_once" });
-    expect(reply.chats.map((c) => c.chat)).toEqual([CHATS.family]);
+    expect(reply.chats.map((c) => c.chat)).toEqual([familyId]);
   });
 
   it("returns clarification only after approval and consumes that response", async () => {
@@ -176,7 +179,7 @@ describe("message tools over MCP", () => {
     const id = first.pending!.request_id;
     const reply = await call(client, "approve_request", { request_id: id, decision: "allow_once" });
     expect(reply.status).toBe("clarify");
-    expect(reply.candidates!.map((c) => c.chat).sort()).toEqual([CHATS.marta, CHATS.martaSilva].sort());
+    expect(reply.candidates!.map((c) => c.chat).sort()).toEqual([martaId, "chat/447700900002@s.whatsapp.net"]);
     const repeated = await call(client, "check_request", { request_id: id });
     expect(repeated.candidates).toBeUndefined();
     expect(repeated).toMatchObject({ status: "not_available", chats: [], pending: null });
@@ -226,7 +229,7 @@ describe("message tools over MCP", () => {
     legacyGrant(app.rules, "plain", CHATS.family, "old-request", "read");
     const reply = await call(await connect("plain"), "get_messages", { chat: CHATS.family, purpose });
     expect(reply.pending).toBeNull();
-    expect(reply.chats.map((chat) => chat.chat)).toEqual([CHATS.family]);
+    expect(reply.chats.map((chat) => chat.chat)).toEqual([familyId]);
     expect(reply.chats[0]!.approved_count).toBeNull();
   });
 
@@ -317,7 +320,7 @@ describe("message input and delivery contracts", () => {
       [at(45), at(45), ["F2"]],
     ] as const) {
       const result = await call(client, "get_messages", { around: `${CHATS.family}/msg/F2`, since, until, purpose });
-      expect(result.chats[0]!.messages.map((message) => message.uri)).toEqual(ids.map((id) => `${CHATS.family}/msg/${id}`));
+      expect(result.chats[0]!.messages.map((message) => message.message_id)).toEqual(ids);
       for (const message of result.chats[0]!.messages) {
         expect(Date.parse(message.at)).toBeGreaterThanOrEqual(Date.parse(since));
         expect(Date.parse(message.at)).toBeLessThanOrEqual(Date.parse(until));
@@ -351,8 +354,8 @@ describe("message input and delivery contracts", () => {
     expect(app.pending.get(id)!.items).toMatchObject([{ resource: MESSAGE_QUERY_ITEM, count: null }]);
     app.owner.decide(id, "allow_once");
     const second = await call(client, "check_request", { request_id: id });
-    const family = second.chats.find((chat) => chat.chat === CHATS.family)!;
-    expect(family).toMatchObject({ chat: CHATS.family, count: 5, delivered_count: 2, approved_count: null });
+    const family = second.chats.find((chat) => chat.chat === familyId)!;
+    expect(family).toMatchObject({ chat: familyId, count: 5, delivered_count: 2, approved_count: null });
     expect(family.messages).toHaveLength(2);
     const delivered = app.audit.tail(1)[0]!.entry.items.find((item) => item.resource === CHATS.family);
     expect(delivered).toMatchObject({ count: 5, delivered_count: 2 });
@@ -375,7 +378,7 @@ describe("native approval for messages", () => {
     const id = first.pending!.request_id;
     expect(app.pending.get(id)!.approval_mode).toBe("native");
     const result = await call(client, "approve_request", { request_id: id, decision: "allow_once" });
-    expect(result.chats.map((chat) => chat.chat)).toEqual([CHATS.family]);
+    expect(result.chats.map((chat) => chat.chat)).toEqual([familyId]);
     expect(app.audit.tail(1)[0]!.entry).toMatchObject({ approval_path: "chat", weak: true });
     expect((await call(client, "check_request", { request_id: id })).chats).toEqual([]);
     expect(app.rules.list().filter((rule) => rule.source === "grant")).toEqual([]);

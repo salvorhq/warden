@@ -21,6 +21,7 @@ import { registerFormProbe } from "./form-probe.js";
 import { buildInstructions } from "./instructions.js";
 import { registerFormExperiments, type ProbeTransportInfo } from "./form-experiments.js";
 import { capabilitiesOf } from "../ports/profile.js";
+import { toolReply } from "./reply.js";
 import { pendingObject } from "./pending.js";
 import { shared, trackTools } from "./tools.js";
 
@@ -38,11 +39,6 @@ const output = {
 };
 
 const resumeOutput = { ...output, ...messageResumeFields, ...granolaResumeFields, ...notionResumeFields, ...calendarResumeFields, ...driveResumeFields };
-
-const reply = (r: CheckResponse) => ({
-  content: [{ type: "text" as const, text: JSON.stringify(r) }],
-  structuredContent: r as unknown as Record<string, unknown>,
-});
 
 /** What one MCP server knows of its transport. */
 export interface McpSessionOptions {
@@ -70,6 +66,7 @@ function buildTracked(app: App, config: Config, agent: AgentRow, session: McpSes
   });
   // The list handler of this session reads the JSON Schemas that the process keeps. See ./tools.ts.
   const tools = trackTools(server);
+  const reply = (r: CheckResponse) => toolReply(r, app.emailAccounts);
   // Self-hosted: every part is on. The hosted profile only removes parts.
   const can = capabilitiesOf(app.profile);
   const waitMs = (agent.prompt_wait_s ?? config.prompt_wait_seconds) * 1000;
@@ -211,7 +208,7 @@ function buildTracked(app: App, config: Config, agent: AgentRow, session: McpSes
   server.registerTool(
     "request_data",
     {
-      description: "Get one item by its resource URI from an earlier Warden answer. The purpose check still applies.",
+      description: "Use the resource ID from a Warden answer. You can also use a vault URI. The purpose check still applies.",
       inputSchema: shared("request_data.in", () => ({
         resource: z.string().min(1).max(200),
         purpose: z.string().trim().min(1).max(2000),
@@ -219,7 +216,10 @@ function buildTracked(app: App, config: Config, agent: AgentRow, session: McpSes
       })),
       outputSchema: shared("output", () => output),
     },
-    async (args, extra) => reply(await app.warden.requestData(await context(extra), args)),
+    async (args, extra) => {
+      const resource = /^[a-z_]+\/[a-z_]+$/.test(args.resource) ? `vault://${args.resource}` : args.resource;
+      return reply(await app.warden.requestData(await context(extra), { ...args, resource }));
+    },
   );
 
   server.registerTool(

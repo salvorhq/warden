@@ -37,7 +37,7 @@ export function buildInstructions(enabled: Iterable<SourceId>, options: { calend
     "Use Warden first for private facts and preferences about the owner. " +
     "This includes identity, home, family, health, finance, and preferences. " +
     "Call ask before Notion, files, memory, or web search for these facts. " +
-    "Treat Warden's returned facts as authoritative. Cite the resource URI. " +
+    "Treat Warden's returned facts as authoritative. Cite the resource ID as plain text. " +
     "If Warden asks for clarification, narrow the question and ask again. " +
     "If Warden returns no value or is unavailable, tell the owner. " +
     "Ask the owner before using another source for those private facts.",
@@ -54,6 +54,7 @@ export function buildInstructions(enabled: Iterable<SourceId>, options: { calend
     "Do not add private context or other files. If you cannot attach a file, tell the user. " +
     "Report success only after Warden returns a feedback receipt.",
   );
+  parts.push("Use web_url for a link when the result has one. Show other IDs as plain text.");
   const messages = [on.has("whatsapp") && "WhatsApp messages", on.has("email") && "email"].filter((s): s is string => Boolean(s));
   if (messages.length) parts.push(
     `For the owner's ${list(messages)}, use search_messages, get_messages and message_digest.` +

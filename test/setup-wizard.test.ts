@@ -138,7 +138,7 @@ describe("setup wizard", { timeout: 4000 }, () => {
   it("skips WhatsApp without Rust and says how to add it", async () => {
     const { code, text } = await wizard([YES, KEY_ANSWER, pick("Which sources", KEY.up, KEY.space), pick("Which agents")]);
     expect(code).toBe(0);
-    expect(text).toContain("Install Rust from https://rustup.rs");
+    expect(text).toContain("Install Rust from https://rustup.rs, then run warden setup again.");
   });
 
   it("builds the WhatsApp reader, starts its service and asks for the access", async () => {
@@ -151,6 +151,53 @@ describe("setup wizard", { timeout: 4000 }, () => {
     expect(commands).toEqual([["whatsapp", "check"]]);
     expect(text).toContain("WhatsApp is connected");
     expect(text).not.toContain("raw cargo noise");
+  });
+
+  it.each([false, true])("starts a built WhatsApp reader only if needed (active %s)", async active => {
+    if (active) installed.push("dev.warden.whatsapp");
+    const { code } = await wizard([], { defaults: true, connect: ["whatsapp"] }, {
+      connect: { openUrl: () => {}, remote: false, readerBuilt: () => true },
+    });
+    expect(code).toBe(0);
+    expect(installed.filter(label => label === "dev.warden.whatsapp")).toHaveLength(1);
+    expect(commands).toEqual([["whatsapp", "check"]]);
+  });
+
+  it("checks a built WhatsApp reader with --skip services --connect whatsapp", async () => {
+    const { code, text } = await wizard([], { defaults: true, skip: new Set<StepId>(["services"]), connect: ["whatsapp"] }, {
+      connect: { readerBuilt: () => true },
+    });
+    expect(installed).toEqual([]);
+    expect(commands).toEqual([["whatsapp", "check"]]);
+    expect(text).not.toContain("needs the background services");
+    expect(code).toBe(0);
+  });
+
+  it("checks a built WhatsApp reader even if launchd fails to start it", async () => {
+    const { code } = await wizard([], { defaults: true, connect: ["whatsapp"] }, {
+      connect: { readerBuilt: () => true },
+      services: {
+        owner: () => "free", loaded: () => false, running: () => false, settleMs: 0,
+        lingerEnabled: () => true, enableLinger: () => true,
+        install: async spec => {
+          installed.push(spec.label);
+          if (spec.label === "dev.warden.whatsapp") throw new Error("Cannot start the reader.");
+        },
+      },
+    });
+    expect(installed).toContain("dev.warden.whatsapp");
+    expect(commands).toEqual([["whatsapp", "check"]]);
+    expect(code).toBe(0);
+  });
+
+  it("still requires services for a new WhatsApp reader", async () => {
+    let built = false;
+    const { code, text } = await wizard([], { defaults: true, skip: new Set<StepId>(["services"]), connect: ["whatsapp"] }, {
+      connect: { hasCargo: () => true, readerBuilt: () => built, buildReader: async () => { built = true; return { ok: true, output: "" }; } },
+    });
+    expect(commands).toEqual([]);
+    expect(text).toContain("needs the background services");
+    expect(code).toBe(1);
   });
 
   it("shows the output of a reader build only when it fails", async () => {

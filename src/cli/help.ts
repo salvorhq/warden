@@ -24,6 +24,7 @@ export const QUICKSTART: readonly (readonly [string, string])[] = [
 export const HELP_GROUPS: [heading: string, entries: HelpEntry[]][] = [
   ["Setup and help", [
     ["--version", "Show the Warden version"],
+    ["connect", "Choose an integration in a terminal", "[google|granola|notion|whatsapp] [args...]"],
     ["doctor", "Check sources. --fix shows steps only", "[service|google|granola|notion|whatsapp]", "[--fix]", "[--json]"],
     ["help", "Show this text"],
     ["setup", "Step by step. --help lists every flag", "[--interactive]", "[--defaults]", "[--home <dir>]", "[--skip <step>]..."],
@@ -48,8 +49,10 @@ export const HELP_GROUPS: [heading: string, entries: HelpEntry[]][] = [
     ["notion connect", "Sign in to Notion (every change asks you)", "[--paste]"],
     ["notion disconnect", "Delete the stored Notion credentials"],
     ["whatsapp check", "Check the reader and its macOS access"],
+    ["whatsapp enable", "Set up the reader on macOS"],
   ]],
   ["Agents and tokens", [
+    ["agent add", "Set up an agent in a terminal"],
     ["agent add <id>", "Create an agent and show its token once", "[--owner-approval | --chat-approval]", "[--save-token]", "[--prompt-wait <seconds>]"],
     ["agent approval <id>", "owner turns chat approval off", "<owner|client>"],
     ["agent list", "Show agents without tokens"],
@@ -60,9 +63,11 @@ export const HELP_GROUPS: [heading: string, entries: HelpEntry[]][] = [
     ["token show web", "Show the web access token"],
   ]],
   ["Approvals, rules and trust", [
+    ["approval", "Open the approval list in a terminal"],
     ["approval <allow|deny> <request-id>", "Record the owner's decision", "[--resource <uri>]"],
     ["approval list", "Show requests that wait for the owner"],
     ["approval show <request-id>", "Show one request without its values"],
+    ["approve", "Inspect and decide requests in a terminal"],
     ["rule list", "Show rules. Change rules in the web app"],
     ["trust log [n]", "Show the tool changes accepted for you"],
     ["trust revoke", "Stop the automatic accepts of a source", "<granola|notion|google>"],

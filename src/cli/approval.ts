@@ -1,4 +1,6 @@
 /** warden approval: the requests that wait for the owner. */
+import { pickApproval } from "./approve-interactive.js";
+import { terminal } from "./interactive.js";
 import { renderApprovals } from "./list-views.js";
 import { renderApprovalDetail, renderApprovalDecision } from "./detail-views.js";
 import { parseArgs } from "node:util";
@@ -6,6 +8,10 @@ import { CALENDAR_REQUEST_ITEM } from "../messages/types.js";
 import { UNKNOWN, type Command } from "./shared.js";
 
 export const approval: Command = async (sub, rest, { io, openManaged }) => {
+  if (sub === undefined) {
+    const tty = terminal(io);
+    return tty ? pickApproval(tty, openManaged().app.owner) : UNKNOWN;
+  }
   if (!["allow", "deny", "list", "show"].includes(sub ?? "")) return UNKNOWN;
   const { app } = openManaged();
   if (sub === "list" && !rest.length) {

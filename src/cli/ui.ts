@@ -13,7 +13,14 @@ import { stripVTControlCharacters } from "node:util";
 export type ColorLevel = 0 | 1 | 2 | 3;
 
 /** The part of a terminal stream that the kit needs. process.stdout fits. */
-export interface OutStream { write(chunk: string): unknown; isTTY?: boolean; columns?: number }
+export interface OutStream {
+  write(chunk: string): unknown;
+  isTTY?: boolean;
+  columns?: number;
+  rows?: number;
+  on?(event: "resize", listener: () => void): unknown;
+  off?(event: "resize", listener: () => void): unknown;
+}
 
 type Env = Record<string, string | undefined>;
 
@@ -55,6 +62,8 @@ export interface Ui {
   readonly width: number;
   /** The full terminal width now. */
   readonly columns: number;
+  readonly rows: number;
+  onResize(redraw: () => void): () => void;
   write(text: string): void;
   tone(tone: Tone, text: string): string;
   bold(text: string): string;
@@ -101,6 +110,11 @@ export function createUi(o: { stream: OutStream; env?: Env; columns?: number }):
     animate: isTTY && level > 0,
     glyphs: unicodeOk(env) ? (isTTY ? UNICODE : PIPE) : ASCII,
     get columns() { return columns(); },
+    get rows() { return Math.max(1, stream.rows ?? 24); },
+    onResize(redraw) {
+      stream.on?.("resize", redraw);
+      return () => { stream.off?.("resize", redraw); };
+    },
     get width() { return Math.min(columns(), MAX_WIDTH); },
     write: (text) => { stream.write(text); },
     tone: (tone, text) => level === 0 || !text ? text : `\x1b[${TONES[tone][3 - level]}m${text}\x1b[39m`,

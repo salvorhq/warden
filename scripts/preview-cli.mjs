@@ -3,7 +3,7 @@
 //
 //   npm run build
 //   node scripts/preview-cli.mjs setup --columns 80
-//   node scripts/preview-cli.mjs <setup|doctor|help|lists|status|details|audit|all> [--columns 80] [--linux] [--rerun] [--plain]
+//   node scripts/preview-cli.mjs <setup|doctor|help|lists|status|details|audit|approve|connect|all> [--columns 80] [--linux] [--rerun] [--plain]
 //
 // The setup screen is the real wizard: this script plays the terminal and the owner, in a temporary home folder. The services, the
 // sign-ins and the health checks are fakes. It never reads the real home, never calls launchctl or systemctl and opens no browser.
@@ -18,8 +18,8 @@ const { values, positionals } = parseArgs({ allowPositionals: true, options: {
 } });
 const scene = positionals[0] ?? "all";
 const columns = Number(values.columns);
-if (!["setup", "doctor", "help", "lists", "status", "details", "audit", "all"].includes(scene) || !Number.isInteger(columns) || columns < 40) {
-  console.error("Usage: node scripts/preview-cli.mjs <setup|doctor|help|lists|status|details|audit|all> [--columns 80] [--linux] [--rerun] [--plain]");
+if (!["setup", "doctor", "help", "lists", "status", "details", "audit", "approve", "connect", "all"].includes(scene) || !Number.isInteger(columns) || columns < 40) {
+  console.error("Usage: node scripts/preview-cli.mjs <setup|doctor|help|lists|status|details|audit|approve|connect|all> [--columns 80] [--linux] [--rerun] [--plain]");
   process.exit(1);
 }
 
@@ -190,7 +190,7 @@ if (scene === "status" || scene === "all") {
   show(renderServices(ui, running));
   show(renderServices(ui, [{ source: "Server", status: "warn", detail: "stopped", fix: "warden service start" }, ...running.slice(1)]));
 }
-if (scene === "details" || scene === "all") {
+if (["details", "approve", "all"].includes(scene)) {
   const request = {
     id: "req_7B4Lr9fXbZq2", agent: "codex", approval_mode: "owner", expires_at: "2026-03-12T14:30:00Z",
     created_at: "2026-03-12T13:30:00Z", task_id: "courier-42", operation: null,
@@ -200,11 +200,50 @@ if (scene === "details" || scene === "all") {
       { resource: "vault://work/phone", state: "pending", description: "Office phone", reason: "The agent needs your approval.", count: null },
     ],
   };
-  show(renderApprovalDetail(ui, request));
-  show(renderApprovalDetail(ui, { ...request, id: "req_a3WT69mgVtZ1", unreadable: true }));
-  show(renderApprovalDecision(ui, { id: request.id, decision: "allow_once", changed: 2, denied: 1 }));
-  show(renderAgentCreated(ui, { id: "codex", approvalMode: "owner", chatApproval: false, promptWaitS: 150,
-    savedPath: "/Users/alex/.config/warden/tokens/codex" }));
+  if (scene !== "details") {
+    const { approvalFrame } = await import("../dist/cli/approve-interactive.js");
+    const requests = [request, { ...request, id: "req_a3WT69mgVtZ1", agent: "claude-code", operation: { op: "calendar" },
+      question: "When is the review?", items: [{ resource: "calendar://work", state: "pending" }] }];
+    show(approvalFrame(ui, requests, 0));
+    show(approvalFrame(ui, requests, 0, request, true));
+    show(renderApprovalDecision(ui, { id: request.id, decision: "allow_once", changed: 2, denied: 0 }));
+  }
+  if (scene !== "approve") {
+    show(renderApprovalDetail(ui, request));
+    show(renderApprovalDetail(ui, { ...request, id: "req_a3WT69mgVtZ1", unreadable: true }));
+    show(renderApprovalDecision(ui, { id: request.id, decision: "allow_once", changed: 2, denied: 1 }));
+    show(renderAgentCreated(ui, { id: "codex", approvalMode: "owner", chatApproval: false, promptWaitS: 150,
+      savedPath: "/Users/alex/.config/warden/tokens/codex" }));
+  }
+}
+if (scene === "connect" || scene === "all") {
+  const { guided } = await import("../dist/cli/interactive.js");
+  const { chooseSource } = await import("../dist/cli/connect.js");
+  const { agentQuestions } = await import("../dist/cli/agent.js");
+  const { agentConfig } = await import("../dist/setup/agent-config.js");
+  const screen = current = new Screen();
+  const input = new Owner(screen, [
+    { see: "Choose an integration", keys: ["\r"], keep: true },
+    { see: "Choose an agent", keys: ["\x1b[B", "\r"], keep: true },
+    { see: "Agent ID", keys: ["\r"] },
+    { see: "Choose the approval mode", keys: ["\r"], keep: true },
+    { see: "Save the token", keys: ["\r"], keep: true },
+  ]);
+  const tty = { input, ui: createUi({ stream: screen, env, columns }) };
+  try {
+    await guided(tty, "warden connect", async prompt => {
+      await chooseSource(prompt, !values.linux);
+      return 0;
+    });
+    await guided(tty, "warden agent add", async (prompt, view) => {
+      const { pick } = await agentQuestions(prompt, new Set(), () => false);
+      view.copy(renderAgentCreated(ui, { id: pick.id, approvalMode: "client", chatApproval: false,
+        savedPath: "/Users/alex/.config/warden/tokens/codex" }));
+      view.config(pick.label, agentConfig(pick, { url: "http://127.0.0.1:7410/mcp", macos: !values.linux }));
+      return 0;
+    });
+    print(screen.lines.join("\n"));
+  } finally { input.stop(); }
 }
 if (scene === "audit" || scene === "all") {
   const row = (seq, time, agent, tool, status, details) => ({ seq, entry: {

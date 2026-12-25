@@ -11,9 +11,13 @@ import { WARDEN_VERSION } from "../src/version.js";
 // Every command of the new grammar: warden <noun> <action>. Each command, flag and argument must be in the usage text,
 // and the usage text must name no other command.
 const NEW_SYNTAX = `
+  agent add
   agent add <id> [--owner-approval | --chat-approval] [--save-token] [--prompt-wait <seconds>]
   agent approval <id> <owner|client>
   agent list | remove <id> | rename <old-id> <new-id>
+  approve
+  approval
+  connect [google|granola|notion|whatsapp] [args...]
   approval <allow|deny> <request-id> [--resource <uri>]
   approval list | show <request-id>
   audit tail [n] [--utc] [-f | --follow] [--json] | verify
@@ -50,7 +54,7 @@ const NEW_SYNTAX = `
   trust set <granola|notion|google|all> <auto|strict|default>
   vault clear <key> | import <file.yaml> | list | set <key> <value>
   web serve [--host <ip>]... [--name <dns-name>]... [--public-origin https://<name>:<port>]... [--port 7420]
-  whatsapp check`;
+  whatsapp check | enable`;
 
 /** Split on " | " outside brackets and parentheses: "[--a | --b]" is one option, not two commands. */
 function splitTop(line: string): string[] {
@@ -143,6 +147,14 @@ describe("usage text", () => {
     expect(await usage()).not.toContain("\x1b");
   });
 
+  it("documents both terminal commands and direct source arguments", async () => {
+    const help = await usage("--help");
+    for (const command of ["approve", "approval", "agent add", "connect"]) {
+      expect(help.split("\n").find(line => line.startsWith("  " + command + "  "))).toContain("terminal");
+    }
+    expect(help).toContain("[google|granola|notion|whatsapp] [args...]");
+  });
+
   it("names every command, flag and argument of the new grammar", async () => {
     const text = await usage();
     const words = new Set(NEW_SYNTAX.match(/--?[a-z][\w-]*(?: -(?=$|\s))?|<[^>]+>|\[n\]|\b[a-z][a-z-]+\b/gm)!);
@@ -161,12 +173,12 @@ describe("usage text", () => {
     }
   });
 
-  it("puts every command under a noun, except setup, uninstall, doctor, help and --version", async () => {
+  it("puts every command under a noun, except the top-level commands", async () => {
     const nouns = new Set(["agent", "approval", "audit", "chat", "label", "data", "email", "feedback", "funnel", "google", "granola",
       "notion", "rule", "service", "token", "trust", "vault", "web", "whatsapp"]);
     for (const line of NEW_SYNTAX.trim().split("\n")) {
       const [first, second] = line.trim().split(" ");
-      if (["setup", "uninstall", "doctor", "help", "--version"].includes(first!)) continue;
+      if (line.trim() === "approval" || ["approve", "connect", "setup", "uninstall", "doctor", "help", "--version"].includes(first!)) continue;
       expect(nouns.has(first!), line).toBe(true);
       // The second word is the action, or a choice of actions such as <allow|deny>.
       expect(second ?? "", line).toMatch(/^(?:[a-z][\w-]*|<[a-z|]+>)$/);
@@ -211,8 +223,7 @@ describe("removed and unknown commands", () => {
     ["agents", "list"], ["agents", "rotate", "claude-code"], ["agents", "copy-token", "claude-code", "--show"],
     ["approvals", "list"], ["chats", "list"], ["labels", "list"], ["rules", "list"], ["rule", "set", "*"],
     ["gmail", "accounts"], ["gmail", "connect", "alex@example.com", "--id", "alex"], ["gmail", "check"], ["google", "accounts"],
-    ["connect", "google"], ["connect", "google", "alex", "--reconsent"], ["connect", "gmail"], ["connect", "granola"],
-    ["connect", "notion"], ["connect", "whatsapp"], ["granola"], ["notion"], ["funnel", "rotate-token"],
+    ["connect", "gmail"], ["approval"], ["approve", "list"], ["granola"], ["notion"], ["funnel", "rotate-token"],
     ["web"], ["web", "token"], ["web", "token", "--rotate"], ["trust"], ["token"], ["token", "show"], ["token", "show", "funnel"],
     ["agent"], ["service"], ["service", "reboot", "now"], ["data"], ["whatsapp"], ["doctor", "gmail"], ["bogus"],
   ];

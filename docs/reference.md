@@ -780,6 +780,7 @@ Run `warden help` to see the same commands in groups by task, from setup to serv
 
 | Command | Result |
 |---|---|
+| `agent add` | On a terminal, open the interactive agent setup without an ID. |
 | `agent add <id> [--chat-approval] [--prompt-wait <seconds>]` | Create an agent and show its token once. |
 | `agent add <id> --owner-approval --save-token` | Create an agent with a private token file. |
 | `agent approval <id> <owner\|client>` | `owner` turns chat approval off. Reconnect the client. |
@@ -791,8 +792,10 @@ Run `warden help` to see the same commands in groups by task, from setup to serv
 
 | Command | Result |
 |---|---|
+| `approval` | On a terminal, open the interactive approval list without an action. |
 | `approval allow <id>` / `deny <id>` `[--resource <uri>]` | Record the owner's decision. |
 | `approval list` / `show <id>` | Review requests without private values. |
+| `approve` | Review requests in a terminal. Allow a request once or deny it. |
 
 **Audit**
 
@@ -891,6 +894,7 @@ JSON and pipe output keep the stored timestamps, even with `--utc`.
 | Command | Result |
 |---|---|
 | `--version` | Show the Warden version. |
+| `connect [google\|granola\|notion\|whatsapp] [args...]` | Choose a source in a terminal or give its name and arguments. |
 | `doctor [service\|google\|granola\|notion\|whatsapp] [--fix] [--json]` | Check each source. `--fix` shows the steps. It does not apply the fixes. `--json` prints the checks for a script. |
 | `help` | Show the commands in groups, one group for each task. A narrow terminal shows each description below its command. |
 | `setup --name <name> [--alias <alias>]... [--no-tailscale] [--port 7410] [--home <dir>] [--funnel-port 10000]` | Scripted setup: create the config and the database, then build Warden and install the launchd services. Without a saved OpenRouter API key, it asks for one in a terminal. Give `--api-key-file <file>` or `--api-key-from-env` to avoid the question. `setup --help` shows all options. |
@@ -936,6 +940,7 @@ JSON and pipe output keep the stored timestamps, even with `--utc`.
 | Command | Result |
 |---|---|
 | `whatsapp check` | Check the reader and schema. Show counts without text. |
+| `whatsapp enable` | Set up the WhatsApp reader on macOS. |
 
 Create, change, and delete rules on the Rules page of the [web app](#web-app).
 Use the agent `*` for a rule for all agents.

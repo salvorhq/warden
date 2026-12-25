@@ -213,6 +213,59 @@ describe("the first answer wins", () => {
   });
 });
 
+describe("an answer of another surface", () => {
+  it.each(["allow_once", "deny"] as const)("the owner answers %s right before the watch starts: no form opens, and the call ends at once", async (answer) => {
+    const { app, url } = await serve(LONG);
+    const c = await connect(url, app.agents.add("forms").token);
+    const watch = app.lifecycle.watch.bind(app.lifecycle);
+    vi.spyOn(app.lifecycle, "watch").mockImplementationOnce((id, ...rest) => {
+      app.owner.decide(id, answer);
+      return watch(id, ...rest);
+    });
+    const started = Date.now();
+    const reply = await c.dob();
+    expect(Date.now() - started).toBeLessThan(5_000);
+    expect(reply).toMatchObject({ status: answer === "deny" ? "not_available" : "ok", pending: null });
+    expect(reply.items).toHaveLength(answer === "deny" ? 0 : 1);
+    expect(c.forms).toEqual([]);
+    expect(lastEntry(app)).toMatchObject({ tool: "request_data", approval_path: "owner", weak: false });
+    await idle(app);
+  });
+
+  it("the request has an answer before the call can prompt: no form opens", async () => {
+    const { app, url } = await serve(LONG);
+    const c = await connect(url, app.agents.add("forms").token);
+    const create = app.pending.create.bind(app.pending);
+    const get = app.pending.get.bind(app.pending);
+    let reads = 0;
+    vi.spyOn(app.pending, "create").mockImplementationOnce((...args) => {
+      const made = create(...args);
+      // The connector reads the request once before the prompt. The answer of another process comes after that read.
+      vi.spyOn(app.pending, "get").mockImplementation((id) => { if (++reads === 2) app.db.prepare("UPDATE pending_items SET state = 'denied' WHERE request_id = ?").run(id); return get(id); });
+      return made;
+    });
+    const started = Date.now();
+    expect(await c.dob()).toMatchObject({ status: "not_available", items: [], pending: null });
+    expect(Date.now() - started).toBeLessThan(5_000);
+    expect(c.forms).toEqual([]);
+  });
+
+  it.each([["vault", false], ["granola", true]] as const)("a chat denial closes the open form, and the entry of the first call names the chat (%s)", async (_name, granola) => {
+    const { app, url } = await serve(LONG, { granola });
+    const c = await connect(url, app.agents.add("chat", { chatApproval: true }).token);
+    const reply = granola ? c.call("granola_get_meeting", { ids: ["m-team-1"], purpose: PURPOSE }) : c.dob();
+    const form = await openForm(c.forms);
+    const id = await waitingId(app);
+    await c.call("approve_request", { request_id: id, decision: "deny" });
+    const first = await reply;
+    expect([first.items ?? [], first.meetings ?? [], first.pending]).toEqual([[], [], null]);
+    await vi.waitFor(() => expect(form.signal.aborted).toBe(true));
+    expect(states(app, id)).toEqual(["denied"]);
+    const entry = app.audit.tail(10).map((row) => row.entry).find((e) => e.tool === (granola ? "granola_get_meeting" : "request_data"))!;
+    expect(entry).toMatchObject({ request_id: id, approval_path: "chat", weak: true });
+  });
+});
+
 describe("a request with several items", () => {
   it("vault: the owner allows one of two, the form closes, that item is delivered and the other one waits", async () => {
     const { app, url } = await serve(LONG);

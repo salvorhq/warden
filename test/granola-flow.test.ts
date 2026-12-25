@@ -328,6 +328,72 @@ describe("approval paths", () => {
   });
 });
 
+describe("a form answer is saved before the provider read", () => {
+  const ids = ["m-team-1", "m-none-2"];
+  const mixed = (): ApprovalResult => ({ kind: "answered", answers: { [M_TEAM]: "allow_once", [M_NONE]: "deny" } });
+  const states = (app: App, id: string) => Object.fromEntries(app.pending.get(id)!.items.map((i) => [i.resource, i.state]));
+
+  it("an owner answer during the read does not replace the denial of the form", async () => {
+    const { app, source, ctxFor } = setup();
+    const approver = new FakeApprover("elicitation", mixed);
+    const ctx = ctxFor("bot", "client", approver);
+    const read = source.getMeetings.bind(source);
+    let refused: unknown;
+    source.getMeetings = async (wanted) => {
+      try { app.owner.decide(approver.prompts[0]!.requestId!, "allow_once"); } catch (error) { refused = error; }
+      return read(wanted);
+    };
+    const first = await app.granola.getMeeting(ctx, { ids, purpose: PURPOSE });
+    const id = approver.prompts[0]!.requestId!;
+    expect(first.meetings.map((m) => m.id)).toEqual(["m-team-1"]);
+    expect(refused).toMatchObject({ reason: "answered" });
+    expect(states(app, id)).toEqual({ [M_TEAM]: "delivered", [M_NONE]: "denied" });
+    expect(await app.warden.checkRequest(ctx, id)).toMatchObject({ meetings: [], pending: null });
+    expect(states(app, id)[M_NONE]).toBe("denied");
+    expect(app.audit.tail(10).some((row) => row.entry.tool === "owner_decision")).toBe(false);
+  });
+
+  it("a failed read keeps the answers and records them, and check_request delivers later", async () => {
+    const { app, source, ctxFor } = setup();
+    const approver = new FakeApprover("elicitation", mixed);
+    const ctx = ctxFor("bot", "client", approver);
+    const read = source.getMeetings.bind(source);
+    source.getMeetings = async () => { throw new Error("fictional failure"); };
+    expect((await app.granola.getMeeting(ctx, { ids, purpose: PURPOSE })).status).toBe("upstream_error");
+    const id = approver.prompts[0]!.requestId!;
+    expect(states(app, id)).toEqual({ [M_TEAM]: "approved_once", [M_NONE]: "denied" });
+    expect(app.audit.tail(1)[0]!.entry).toMatchObject({ request_id: id, approval_path: "elicitation",
+      items: [{ resource: M_TEAM, approval: "allow_once" }, { resource: M_NONE, approval: "deny" }] });
+    source.getMeetings = read;
+    expect((await app.granola.resume(ctx, id)).meetings.map((m) => m.id)).toEqual(["m-team-1"]);
+  });
+
+  it("a caller that leaves during the read gets the error, and the saved answers have an audit entry", async () => {
+    const { app, source, ctxFor } = setup();
+    const approver = new FakeApprover("elicitation", mixed);
+    const abort = new AbortController();
+    const ctx = { ...ctxFor("bot", "client", approver), signal: abort.signal };
+    const read = source.getMeetings.bind(source);
+    source.getMeetings = async (wanted) => { abort.abort(); return read(wanted); };
+    await expect(app.granola.getMeeting(ctx, { ids, purpose: PURPOSE })).rejects.toThrow();
+    const id = approver.prompts[0]!.requestId!;
+    expect(states(app, id)).toEqual({ [M_TEAM]: "approved_once", [M_NONE]: "denied" });
+    expect(app.audit.tail(10).map((row) => row.entry.items.map((i) => i.approval))).toEqual([["allow_once", "deny"]]);
+  });
+
+  it("a deny rule during the read defeats the approval, and the entry shows the denial only", async () => {
+    const { app, source, ctxFor } = setup();
+    const approver = new FakeApprover("elicitation", allow());
+    const ctx = ctxFor("bot", "client", approver);
+    const read = source.getMeetings.bind(source);
+    source.getMeetings = async (wanted) => { app.rules.setOwnerRule("bot", M_TEAM, "deny"); return read(wanted); };
+    expect(await app.granola.getMeeting(ctx, { ids: ["m-team-1"], purpose: PURPOSE })).toMatchObject({ meetings: [], pending: null });
+    expect(states(app, approver.prompts[0]!.requestId!)).toEqual({ [M_TEAM]: "denied" });
+    const { items } = app.audit.tail(1)[0]!.entry;
+    expect(items).toMatchObject([{ resource: M_TEAM, decision: "deny", outcome: "denied" }]);
+  });
+});
+
 describe("audit", () => {
   it("stores hashes and URIs, never meeting text, questions or transcripts", async () => {
     const { app, ctxFor } = setup();

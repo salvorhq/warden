@@ -92,20 +92,30 @@ function statsPanel(audit: OverviewView["audit"], now: number, windowSize: numbe
   const denied = new Map<string, number>();
   // The denials that only a poll found. Such a denial does not count by itself, but it replaces an older approval.
   const polled = new Set<string>();
-  // Read withdrawals before their approvals. An owner can withdraw just one resource.
+  // Read all withdrawals first. An owner can withdraw just one resource. The entry of a held call can come after the
+  // withdrawal and show the item as denied: that is the withdrawal, not one more denial. A calendar entry shows the same
+  // result for the calendar too, as "denied" with no answer and no rule. Each real denial has its own answer or rule.
   const withdrawn = new Map<string, Set<string>>();
+  for (const { entry } of audit) {
+    if (!entry.withdrawal || !entry.request_id) continue;
+    const resources = withdrawn.get(entry.request_id) ?? new Set<string>();
+    for (const item of entry.items) resources.add(item.resource);
+    withdrawn.set(entry.request_id, resources);
+  }
+  // The requests that a rule denied in full after the approval. One approval can cover many items (such as granola:meetings),
+  // and the denials then name the items, not the approval. true: those denials count already.
+  const blocked = new Map<string, boolean>();
   for (const { seq, entry } of audit.toReversed()) {
     if (entry.tool === "rule_change" || entry.write?.phase === "intent" || entry.write?.phase === "receipt") continue;
     const poll = entry.tool === "check_request" && !(entry.approval_path === "elicitation" && entry.items.some((i) => i.approval !== undefined));
-    if (entry.withdrawal) {
-      if (entry.request_id) {
-        const resources = withdrawn.get(entry.request_id) ?? new Set<string>();
-        for (const item of entry.items) resources.add(item.resource);
-        withdrawn.set(entry.request_id, resources);
-      }
-      continue;
-    }
+    if (entry.withdrawal) continue;
     const revoked = entry.request_id ? withdrawn.get(entry.request_id) : undefined;
+    if (entry.request_id && entry.tool !== "owner_decision") {
+      // The agent got an item before the newer denial. That denial did not stop this approval.
+      if (entry.items.some((item) => GIVEN.has(item.outcome))) blocked.delete(entry.request_id);
+      else if (entry.items.length && entry.items.every((item) => itemDenial(item) === "rule")) blocked.set(entry.request_id, !poll || blocked.get(entry.request_id) === true);
+    }
+    const stopped = entry.request_id ? blocked.get(entry.request_id) : undefined;
     for (const [index, item] of entry.items.entries()) {
       if (item.outcome === "pending") continue;
       const key = JSON.stringify(entry.request_id ? [entry.request_id, item.resource] : [seq, index]);
@@ -117,10 +127,12 @@ function statsPanel(audit: OverviewView["audit"], now: number, windowSize: numbe
       if (poll) {
         if (item.outcome === "denied" && itemDenial(item) !== null) polled.add(key);
       } else if (itemDenial(item) !== null) {
-        if (!approved.has(key)) denied.set(key, seq);
+        const echo = revoked && (revoked.has(item.resource) || (item.decision !== "deny" && item.approval === undefined));
+        if (!approved.has(key) && !echo) denied.set(key, seq);
       } else if (approvedItem(item) && !revoked?.has(item.resource) && !denied.has(key)) {
         // The oldest entry comes last. Its time is the time of the decision.
-        if (polled.has(key)) denied.set(key, seq);
+        if (polled.has(key) || stopped === false) denied.set(key, seq);
+        else if (stopped) continue;
         else approved.set(key, entry.ts);
       }
     }

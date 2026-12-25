@@ -148,6 +148,12 @@ export class GranolaFlow {
     return this.reply({ status: "upstream_error", message: "Granola is not available now. Tell the owner." });
   }
 
+  /** The caller is gone. An answer that this call saved still needs its audit entry. Without one, the call leaves no entry, as before. */
+  private gone(call: Call, error: unknown): unknown {
+    if (call.entry.items.some((i) => i.approval !== undefined)) this.commit(call, this.failure(call, error));
+    return error;
+  }
+
   /** The end of every call. A call whose delivery transaction appended its entry passes through. Every other call gets its entry here. */
   private commit(call: Call, response: GranolaResponse): GranolaResponse {
     return call.close(response, () => this.reply({ message: "Granola is not available now." }));
@@ -174,7 +180,7 @@ export class GranolaFlow {
       return this.commit(call, await this.settle(call, op, undefined, {}, input.purpose, input.task_id ?? null));
     }, failure: (call, error) => {
       // A caller that is gone gets the error. No answer goes to it.
-      if (ctx.signal?.aborted) throw error;
+      if (ctx.signal?.aborted) throw this.gone(call, error);
       return this.commit(call, this.failure(call, error));
     }, unavailable: () => this.reply({}) });
   }
@@ -203,7 +209,7 @@ export class GranolaFlow {
       const response = await this.settle(call, op, request, answers, request.purpose, request.task_id, !isChat);
       return { ...this.commit(call, response), items: [] as [] };
     }, failure: (call, error) => {
-      if (ctx.signal?.aborted) throw error;
+      if (ctx.signal?.aborted) throw this.gone(call, error);
       return done(call, this.failure(call, error));
     }, unavailable: () => ({ ...this.reply({}), items: [] as [] }) });
   }
@@ -346,21 +352,24 @@ export class GranolaFlow {
           if (result.kind === "answered") for (const i of open) if (Object.hasOwn(result.answers, i.resource)) answers[i.resource] = result.answers[i.resource]!;
         }
       }
+      // First answer wins: the answers are saved before the provider read, so an owner answer during the read cannot replace
+      // them. The audit items are set now too: a failed read then still records the answers.
+      if (Object.keys(answers).length) for (const item of call.answer(answers)) {
+        entry.items.push({ resource: item, rule: "approval", decision: "ask", approval: answers[item]!, outcome: answers[item] === "deny" ? "denied" : "approved" });
+      }
     }
 
     return call.exclusive(async () => {
       call.assertAuthorized();
       const current = call.request();
       const state = (item: string) => current?.items.find((i) => i.resource === item)?.state;
-      const answerable = (item: string) => state(item) === "pending" && answers[item] === "allow_once";
-      const itemOk = (r: Row) => approved(state(r.item) ?? "") || answerable(r.item);
-      const deliver = rows.filter((r) => r.decision.kind === "allow" || (r.decision.kind === "ask" && itemOk(r)));
+      const deliver = rows.filter((r) => r.decision.kind === "allow" || (r.decision.kind === "ask" && approved(state(r.item) ?? "")));
       const body = await this.content(agent, op, deliver);
       call.assertAuthorized();
 
       // The delivery claim and its audit entry commit in ONE transaction. When the append throws, the claim rolls back:
       // no data goes out, the approval stays usable, and no claim exists without an audit entry.
-      const itemsBefore = entry.items.length;
+      const itemsBefore = [...entry.items];
       // The delivery transaction decides again by the rules of now. They can only tighten: a deny, or a question that has no
       // approval, stops the row. An allow that arrives during the read changes nothing.
       const deliverTransaction = (): GranolaResponse => call.commit(() => rows.map((row) => row.current()), (ledger: Ledger, fresh) => {
@@ -374,11 +383,10 @@ export class GranolaFlow {
         if (request) {
           const stillAsked = (item: string) => rows.some((r) => r.item === item && r.decision.kind !== "deny");
           const denyItems = request.items.map((i) => i.resource).filter((item) => !stillAsked(item));
-          ledger.deny(denyItems);
-          const eligible = Object.fromEntries(Object.entries(answers).filter(([item]) => ledger.request()?.items.some((i) => i.resource === item && i.state === "pending")));
-          const changed = new Set(ledger.answer(eligible));
+          // A deny rule of now defeats an approval of this call. The entry then shows the denial only.
+          const defeated = new Set(ledger.deny(denyItems));
+          entry.items = entry.items.filter((i) => !(i.approval === "allow_once" && defeated.has(i.resource)));
           claimed = new Set(ledger.claim([...new Set(deliver.filter((r) => r.decision.kind === "ask").map((r) => r.item))]));
-          for (const item of changed) entry.items.push({ resource: item, rule: "approval", decision: "ask", approval: eligible[item]!, outcome: eligible[item] === "deny" ? "denied" : "approved" });
         }
         const outKeys = new Set<string>();
         for (const row of rows) {
@@ -417,8 +425,8 @@ export class GranolaFlow {
       // The lifecycle marks the call as audited only after the transaction returned, so a rollback still gets a failure entry.
       try { return deliverTransaction(); }
       catch (error) {
-        // The transaction rolled back. The entry must not keep the answers and claims that it lost.
-        entry.items.length = itemsBefore;
+        // The transaction rolled back. The entry must not keep the results that it lost. The saved answers stay.
+        entry.items = itemsBefore;
         throw error;
       }
     });

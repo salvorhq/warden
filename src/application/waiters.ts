@@ -33,16 +33,18 @@ const ANSWERED = "The request has an answer.";
 /**
  * Watches one request for an answer that this call did not give: from the web page, the local command or another call.
  * `signal` aborts when an item that waited at the start does not wait any more.
+ * `start`: the items that waited when the caller read the request. An answer between that read and this watch is then not lost:
+ * the first check() finds it. Undefined: the items that wait now.
  * `pollMs`: the web service and the local command are other processes, so a check of the database finds their answers.
  * Undefined: no timer (the hosted profile). The registry then reports the answers of this process only.
  */
 export class DecisionWatch {
   private readonly controller = new AbortController();
-  private readonly start: string[];
+  private readonly start: readonly string[];
   private readonly stops: Array<() => void> = [];
 
-  constructor(waiters: RequestWaiters, requestId: string, private readonly waitingItems: () => string[], pollMs: number | undefined) {
-    this.start = waitingItems();
+  constructor(waiters: RequestWaiters, requestId: string, private readonly waitingItems: () => string[], pollMs: number | undefined, start?: readonly string[]) {
+    this.start = start ?? waitingItems();
     this.stops.push(waiters.add(requestId, () => { this.check(); }));
     if (pollMs !== undefined) {
       const timer = setInterval(() => {

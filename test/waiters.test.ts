@@ -39,6 +39,13 @@ describe("DecisionWatch", () => {
     expect(waiters.size).toBe(0);
   });
 
+  it("finds an answer that came between the caller's read and the start of the watch", () => {
+    const watch = new DecisionWatch(new RequestWaiters(), "a", () => ["y"], undefined, ["x", "y"]);
+    expect(watch.check()).toBe(true);
+    expect(watch.signal.aborted).toBe(true);
+    watch.close();
+  });
+
   it("finds an answer of another process with its timer, survives a failed check, and stops the timer", async () => {
     vi.useFakeTimers();
     try {

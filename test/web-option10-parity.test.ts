@@ -16,6 +16,8 @@ import type { HostedWebOptions } from "../src/web/hosted.js";
 import { glyph } from "../src/web/html-core.js";
 import { agentsPage } from "../src/web/pages/agents.js";
 import { FakeApprover, makeApp, StubResolver, tempDb, testConfig } from "./helpers.js";
+import { MemorySource } from "./helpers/fake-granola.js";
+import { CONNECTORS, contextFor, openWorld } from "./golden/worlds.js";
 
 const HOST = "owner.warden.example";
 const CSRF = "c".repeat(43);
@@ -780,6 +782,65 @@ describe("core web UI", () => {
     expect(page).toContain("Approved today (UTC)</dt><dd>0</dd>");
     expect(page).toContain("Total approved</dt><dd>0</dd>");
     expect(page).toContain("Denied</dt><dd>1</dd>");
+  });
+
+  const stat = (page: string, name: string) => Number(new RegExp(`${name}</dt><dd>(\\d+)</dd>`).exec(page)![1]);
+  const heldCtx = (app: App) => ({ agent: app.agents.get("codex")!, approver: new FakeApprover("none"), signal: new AbortController().signal });
+  const waitingRequest = (app: App) => vi.waitFor(() => { const found = app.owner.list()[0]?.id; expect(found).toBeDefined(); return found!; });
+
+  it.each([
+    ["meetings", "in the held call", 3], ["meetings", "in check_request", 1],
+    ["folders", "in the held call", 2], ["folders", "in check_request", 1],
+  ] as const)("Granola %s: an approval of the list that a deny rule stops is not approved (%s)", async (what, where, denials) => {
+    const held = where === "in the held call";
+    const app = makeApp({}, undefined, { granolaSource: new MemorySource() }, held ? "sync_wait_seconds: 20" : "");
+    app.agents.add("codex");
+    const t = open(app);
+    const ctx = heldCtx(app);
+    const reply = what === "meetings" ? app.granola.listMeetings(ctx, { limit: 20, purpose: "Plan" }) : app.granola.listFolders(ctx, { purpose: "Plan" });
+    const id = await waitingRequest(app);
+    if (!held) await reply;
+    // No await between the two: the held call must find the rule at its delivery.
+    app.owner.decide(id, "allow_once");
+    app.rules.setOwnerRule("codex", "granola:*", "deny");
+    const last = held ? await reply : await app.granola.resume(ctx, id);
+    expect([last.meetings, last.folders]).toEqual([[], []]);
+    const page = await t.text("/");
+    expect(stat(page, "Total approved")).toBe(0);
+    expect(page).toContain("Approved today (UTC)</dt><dd>0</dd>");
+    expect(stat(page, "Denied")).toBe(denials);
+  });
+
+  it("Granola: a delivered list stays approved when only some meetings are denied, and after a later deny rule", async () => {
+    const app = makeApp({}, undefined, { granolaSource: new MemorySource() }, "sync_wait_seconds: 20");
+    app.agents.add("codex");
+    app.rules.setOwnerRule("codex", "granola:meeting:m-board-3", "deny");
+    const t = open(app);
+    const ctx = heldCtx(app);
+    const reply = app.granola.listMeetings(ctx, { limit: 20, purpose: "Plan" });
+    const id = await waitingRequest(app);
+    app.owner.decide(id, "allow_once");
+    expect((await reply).meetings).toHaveLength(2);
+    const counts = async () => { const page = await t.text("/"); return [stat(page, "Total approved"), stat(page, "Denied")]; };
+    expect(await counts()).toEqual([1, 1]);
+    app.rules.setOwnerRule("codex", "granola:*", "deny");
+    await app.granola.resume(ctx, id);
+    expect(await counts()).toEqual([1, 1]);
+  });
+
+  it.each(CONNECTORS)("a withdrawal before the held call resumes is no approval and no denial (%s)", async (connector) => {
+    const world = await openWorld(connector, "sync_wait_seconds: 20");
+    const t = open(world.app);
+    const reply = world.read({ ...contextFor(world, new FakeApprover("elicitation", () => new Promise(() => undefined))), signal: new AbortController().signal } as never);
+    const id = await waitingRequest(world.app);
+    world.app.owner.decide(id, "allow_once");
+    world.app.owner.withdraw(id);
+    expect(world.hasData(await reply as never)).toBe(false);
+    expect(world.app.audit.tail(1)[0]!.entry).toMatchObject({ request_id: id });
+    expect(world.app.audit.tail(1)[0]!.entry.tool).not.toBe("owner_decision");
+    const page = await t.text("/");
+    expect(stat(page, "Total approved")).toBe(0);
+    expect(stat(page, "Denied")).toBe(0);
   });
 
   it("keeps a delivered approval as approved when a later deny rule refuses a new check", async () => {

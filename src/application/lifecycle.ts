@@ -157,6 +157,8 @@ export class Call {
   /** The path of the answer that this call holds. `won` is set when that answer changed an item. */
   private answered?: "elicitation" | "chat";
   private won?: "elicitation" | "chat";
+  /** The last audit entry before this call took its request. A later answer of another surface has a higher sequence. */
+  private boundSeq?: number;
   /**
    * open: no entry yet. audited: the entry of this call is committed.
    * closed: the entry could not be written, and the call ends with the fixed answer of result() or close() (it holds no data).
@@ -237,6 +239,7 @@ export class Call {
   private bind(request: PendingRequest): void {
     this.requestId = request.id;
     this.entry.request_id = request.id;
+    this.boundSeq = this.deps.audit.head().seq;
   }
 
   /** Creates the pending request with the connector's payload. The purpose and the task come from the audit entry of this call. */
@@ -270,6 +273,10 @@ export class Call {
     if (!request) return pending;
     // An approval that waits for its delivery goes out first. The next check_request asks for the rest.
     if (request.items.some((item) => item.state === "approved_once" || item.state === "approved_always")) return pending;
+    // The items that this call asks for. One that does not wait any more has an answer already, so no form opens for it.
+    const asked = new Set(prompt.items.map((item) => item.uri));
+    const start = request.items.filter((item) => item.state === "pending" || asked.has(item.resource)).map((item) => item.resource);
+    if (!request.items.some((item) => item.state === "pending")) return pending;
     const path = this.path();
     // The agent asks in its chat, so it needs the pending answer now. Chat cannot approve a change, so a change waits as usual.
     if (path === "chat" && !(prompt.notion?.write || prompt.calendar?.create || prompt.drive?.write)) return pending;
@@ -281,12 +288,12 @@ export class Call {
     // still show a form.
     const callEnd = (this.ctx.startedAt ?? now()) + syncWaitMs;
     const formMs = (syncWaitMs > 0 ? Math.min(callEnd, expiry) : expiry) - now();
-    const watch = this.life.watch(request.id);
+    const watch = this.life.watch(request.id, start);
     try {
-      if (path === "elicitation" && formMs > 0) {
-        const asked = this.ctx.approver.request({ requestId: request.id, agent: this.agent, ...prompt }, { signal: watch.signal, timeoutMs: formMs });
-        const form = await untilAborted([watch.signal, signal], { work: asked });
-        if (!form) void asked.then((late) => { if (late.kind === "answered") logLateElicitation(); }, () => undefined);
+      if (path === "elicitation" && formMs > 0 && !watch.check()) {
+        const shown = this.ctx.approver.request({ requestId: request.id, agent: this.agent, ...prompt }, { signal: watch.signal, timeoutMs: formMs });
+        const form = await untilAborted([watch.signal, signal], { work: shown });
+        if (!form) void shown.then((late) => { if (late.kind === "answered") logLateElicitation(); }, () => undefined);
         else if (form.value.kind === "answered") {
           // The guarded update of the store decides in any case. This check keeps a late answer away from the items that still wait.
           if (!watch.check()) {
@@ -318,7 +325,19 @@ export class Call {
     if (this.won) { entry.approval_path = this.won; entry.weak = this.won === "chat"; return; }
     const request = this.request();
     if (!request?.items.some((item) => item.state !== "pending")) return;
+    const other = this.otherAnswer(request.id);
+    if (other) { entry.approval_path = other.approval_path; entry.weak = other.weak; return; }
     if (this.deps.audit.ownerDecided?.(request.id, request.created_at)) { entry.approval_path = "owner"; entry.weak = false; }
+  }
+
+  /**
+   * The newest entry that records an answer to the request since this call took it: an owner answer, or an answer of another
+   * call (its chat or its form). It reads only the entries after boundSeq, so a long log costs nothing.
+   */
+  private otherAnswer(requestId: string): AuditEntry | undefined {
+    if (this.boundSeq === undefined) return undefined;
+    return this.deps.audit.page({ afterSeq: this.boundSeq, limit: 20, filter: { requestId } })
+      .find(({ entry }) => entry.tool === "owner_decision" || entry.items.some((item) => item.approval !== undefined))?.entry;
   }
 
   private wakeOthers(): void { if (this.requestId) this.life.waiters.notify(this.requestId); }
@@ -562,9 +581,9 @@ export class Lifecycle {
   constructor(deps: LifecycleDeps) { DEPS.set(this, deps); this.now = deps.now ?? (() => new Date()); this.wording = deps.wording ?? selfHostedWording; }
   private get deps(): LifecycleDeps { return depsOf(this); }
 
-  /** Watches a request for an answer that another surface gives. The caller closes the watch. */
-  watch(requestId: string): DecisionWatch {
-    return new DecisionWatch(this.waiters, requestId, () => this.deps.pending.waitingItems(requestId), this.deps.hosted ? undefined : ANSWER_POLL_MS);
+  /** Watches a request for an answer that another surface gives. `start`: the items that waited at the caller's read. The caller closes the watch. */
+  watch(requestId: string, start?: readonly string[]): DecisionWatch {
+    return new DecisionWatch(this.waiters, requestId, () => this.deps.pending.waitingItems(requestId), this.deps.hosted ? undefined : ANSWER_POLL_MS, start);
   }
 
   /**

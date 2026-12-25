@@ -7,6 +7,9 @@ import { checkSecretFile } from "./ports/secret-files.js";
 /** The paths that the agent token files need. The default is for the process edge only (the CLI). */
 type TokenPaths = Pick<Paths, "tokenFile" | "legacyTokenFile">;
 
+/** Names that "warden token" and the token files use for something else. An agent with one of them could not show or replace its token. */
+export const RESERVED_TOKEN_NAMES: readonly string[] = Object.freeze(["web", "funnel", "funnel-upstream"]);
+
 export function tokenPath(id: string, paths: TokenPaths = localPaths()): string {
   return paths.tokenFile(id);
 }

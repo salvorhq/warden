@@ -53,9 +53,8 @@ function readPayload(json: string | null): PendingPayload | null {
   return { connector: null, version: null, payload: value };
 }
 
-type StoredRequest = Omit<PendingRequest, "items" | "approval_mode" | "payload"> & {
-  approval_mode: "client" | "owner"; native_approval: number; operation: string | null;
-};
+/** `native_approval` is a column of an old release. It has no effect. */
+type StoredRequest = Omit<PendingRequest, "items" | "payload"> & { native_approval: number; operation: string | null };
 
 /** what a request is now, for the web pages. Read only: it never applies expiry. */
 export type RequestWaitState = "waiting" | "expired" | "settled";
@@ -85,13 +84,13 @@ export class PendingStore {
     ttlHours: number,
   ): PendingRequest {
     if (!Number.isFinite(ttlHours) || ttlHours <= 0) throw new Error("The approval TTL must be positive");
-    if (input.approvalMode && !["client", "owner", "native"].includes(input.approvalMode)) throw new Error("Invalid approval mode");
+    if (input.approvalMode && !["client", "owner"].includes(input.approvalMode)) throw new Error("Invalid approval mode");
     const id = `req_${randomBytes(9).toString("base64url")}`;
     const created = this.now();
     const expires = new Date(created.getTime() + ttlHours * 3_600_000);
     this.db.transaction(() => {
-      statement(this.db, "INSERT INTO pending_requests (id, agent, approval_mode, native_approval, question, purpose, task_id, created_at, expires_at, operation) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
-        .run(id, input.agent, input.approvalMode === "owner" ? "owner" : "client", input.approvalMode === "native" ? 1 : 0,
+      statement(this.db, "INSERT INTO pending_requests (id, agent, approval_mode, question, purpose, task_id, created_at, expires_at, operation) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
+        .run(id, input.agent, input.approvalMode ?? "client",
           input.question, input.purpose, input.taskId, created.toISOString(), expires.toISOString(),
           input.payload ? JSON.stringify({ [ENVELOPE]: 1, connector: input.payload.connector, version: input.payload.version, payload: input.payload.payload }) : null);
       const stmt = statement(this.db,
@@ -102,22 +101,17 @@ export class PendingStore {
     return this.get(id)!;
   }
 
-  /** Native requests also use the client column value. Count each request once, even with multiple items. */
-  countClientPending(): number {
-    const row = statement(this.db, `SELECT COUNT(*) AS total FROM pending_requests r
-      JOIN agents a ON a.id = r.agent
-      WHERE r.approval_mode = 'client' AND r.expires_at > ?
-      AND EXISTS (SELECT 1 FROM pending_items i WHERE i.request_id = r.id AND i.state = 'pending')`)
-      .get(this.now().toISOString()) as { total: number };
-    return row.total;
+  /** The items that wait for an answer, as stored. Read only: it applies no expiry. A waiting call reads it often. */
+  waitingItems(id: string): string[] {
+    return (statement(this.db, "SELECT resource FROM pending_items WHERE request_id = ? AND state = 'pending'").all(id) as Array<{ resource: string }>)
+      .map((row) => row.resource);
   }
 
+  /** Every request with an item that waits, whatever the approval mode of its agent was. */
   listOwner({ readOnly = false }: { readOnly?: boolean } = {}): PendingRequest[] {
     // Include approved items too: this method has always applied their expiry.
     const rows = statement(this.db, `SELECT r.* FROM pending_requests r
-      WHERE r.approval_mode = 'owner' AND EXISTS (
-        SELECT 1 FROM pending_items i WHERE i.request_id = r.id
-          AND i.state IN ('pending','approved_once','approved_always'))
+      WHERE r.id IN (SELECT request_id FROM pending_items WHERE state IN ('pending','approved_once','approved_always'))
       ORDER BY r.created_at, r.id`).all() as StoredRequest[];
     const now = readOnly ? this.now().toISOString() : null;
     return rows.filter((r) => !now || r.expires_at > now)
@@ -125,14 +119,12 @@ export class PendingStore {
   }
 
   /**
-   * The owner requests with an approved item that was not delivered yet, and no item that still waits.
+   * The requests with an approved item that was not delivered yet, and no item that still waits.
    * The owner can withdraw such an approval. It applies a due expiry, as listOwner does.
    */
   listOwnerApproved(): PendingRequest[] {
     const rows = statement(this.db, `SELECT r.* FROM pending_requests r
-      WHERE r.approval_mode = 'owner' AND EXISTS (
-        SELECT 1 FROM pending_items i WHERE i.request_id = r.id
-          AND i.state IN ('approved_once','approved_always'))
+      WHERE r.id IN (SELECT request_id FROM pending_items WHERE state IN ('approved_once','approved_always'))
       ORDER BY r.created_at, r.id`).all() as StoredRequest[];
     return rows.map((r) => this.readRequest(r))
       .filter((r) => r.items.some((i) => i.state === "approved_once" || i.state === "approved_always") && !r.items.some((i) => i.state === "pending"));
@@ -157,9 +149,8 @@ export class PendingStore {
     if (applyExpiry && this.now().toISOString() >= req.expires_at) this.expire(req);
     const items = statement(this.db, "SELECT resource, description, reason, state, count FROM pending_items WHERE request_id = ? ORDER BY rowid")
       .all(req.id) as PendingItemRow[];
-    const { native_approval, operation, ...stored } = req;
-    return { ...stored, approval_mode: stored.approval_mode === "client" && native_approval === 1 ? "native" : stored.approval_mode,
-      payload: readPayload(operation), items };
+    const { native_approval: _native, operation, ...stored } = req;
+    return { ...stored, payload: readPayload(operation), items };
   }
 
   /**

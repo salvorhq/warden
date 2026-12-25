@@ -1,7 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
+import type { CallContext } from "../src/application/context.js";
 import { mergeResponses, MessageRouter } from "../src/messages/router.js";
 import type { MessageResponse } from "../src/messages/types.js";
-import { FakeApprover } from "./helpers.js";
+import { buildWhatsAppFixture } from "./fixtures/whatsapp.js";
+import { FakeApprover, makeApp } from "./helpers.js";
+import { startTestReader } from "./helpers/reader.js";
 
 const empty = (source: string, extra: Partial<MessageResponse> = {}): MessageResponse =>
   ({ status: "not_available", source, untrusted: true, chats: [], pending: null, message: null, ...extra });
@@ -30,6 +33,39 @@ describe("MessageRouter", () => {
     expect(f.calls).toEqual(["whatsapp", "email"]);
     expect(approver.prompts).toHaveLength(1);
     expect(r).toMatchObject({ source: "mixed", status: "ok", pending: { request_id: "req_whatsapp" }, more_pending: [{ request_id: "req_email" }] });
+  });
+
+  it("passes the time limit and the cancel signal of the call to the approver in a mixed request", async () => {
+    const options = { signal: new AbortController().signal, timeoutMs: 5 };
+    const source = { search: async (ctx: CallContext) => { await ctx.approver.request({} as never, options); return empty("x"); } };
+    const router = new MessageRouter({ whatsapp: source as never, email: source as never, emailEnabled: () => true, whatsappEnabled: () => true });
+    const approver = new FakeApprover("elicitation");
+    const request = vi.spyOn(approver, "request");
+    await router.search({ agent: { id: "a" } as never, approver }, { query: "x", purpose: "p" });
+    expect(request.mock.calls).toEqual([[{}, options]]);
+  });
+
+  it.each(["none", "elicitation"] as const)("keeps a mixed WhatsApp and email call inside one sync_wait_seconds (approver: %s)", async (path) => {
+    const reader = await startTestReader(buildWhatsAppFixture().path);
+    const app = makeApp({}, undefined, { messageSource: reader.source }, "sync_wait_seconds: 1\nprompt_wait_seconds: 20");
+    app.emailAccounts.add("work", "alex@salvor.example", "api");
+    app.emailAccounts.setStatus("work", "ok");
+    const agent = app.agents.add("codex").agent;
+    // The form stays open until its time limit, as a form that nobody answers.
+    const limits: Array<number | undefined> = [];
+    const approver = { path, request: async (_prompt: unknown, options?: { timeoutMs?: number }) => {
+      limits.push(options?.timeoutMs);
+      await new Promise((resolve) => setTimeout(resolve, options?.timeoutMs ?? 20_000));
+      return { kind: "pending" as const };
+    } };
+    const started = Date.now();
+    const reply = await app.messages.search({ agent, approver, signal: new AbortController().signal }, { query: "house", purpose: "Plan a fictional visit" });
+    const elapsed = Date.now() - started;
+    expect(reply).toMatchObject({ source: "mixed", pending: { request_id: expect.any(String) }, more_pending: [{ request_id: expect.any(String) }] });
+    expect(app.owner.list()).toHaveLength(2);
+    expect(elapsed).toBeGreaterThanOrEqual(900);
+    expect(elapsed).toBeLessThan(1_800);
+    expect(limits).toHaveLength(path === "elicitation" ? 1 : 0);
   });
 
   it("picks the source from the arguments", async () => {

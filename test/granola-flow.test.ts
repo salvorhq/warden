@@ -18,8 +18,8 @@ const PURPOSE = "Prepare a fictional status update";
 function setup(config = "", clock?: () => Date) {
   const source = new MemorySource();
   const app: App = buildApp(testConfig(config), tempDb(), new StubResolver(), clock, { granolaSource: source });
-  const ctxFor = (id: string, mode: "client" | "owner" | "native" = "client", approver?: FakeApprover): CallContext & { approver: FakeApprover } => {
-    const { agent, token } = app.agents.add(id, { approvalMode: mode });
+  const ctxFor = (id: string, mode: "client" | "owner" = "client", approver?: FakeApprover, chat = false): CallContext & { approver: FakeApprover } => {
+    const { agent, token } = app.agents.add(id, { approvalMode: mode, chatApproval: chat });
     return { agent, approver: approver ?? new FakeApprover("elicitation"), isAuthorized: () => app.agents.verify(token)?.id === id } as never;
   };
   return { app, source, ctxFor };
@@ -243,7 +243,7 @@ describe("granola_ask", () => {
 describe("approval paths", () => {
   it("queues for the owner, delivers after allow_once, and only once", async () => {
     const { app, ctxFor } = setup();
-    const approver = new FakeApprover("elicitation");
+    const approver = new FakeApprover("none");
     const ctx = ctxFor("grok", "owner", approver);
     const first = await app.granola.getMeeting(ctx, { ids: ["m-team-1"], purpose: PURPOSE });
     expect(first).toMatchObject({ status: "ok", meetings: [], pending: { request_id: expect.stringMatching(/^req_/) } });
@@ -289,9 +289,9 @@ describe("approval paths", () => {
     expect(app.owner.decide(id, "allow_once")).toEqual({ changed: 1, denied: 1 });
   });
 
-  it("works with native approval through approve_request", async () => {
+  it("works with chat approval through approve_request", async () => {
     const { app, ctxFor } = setup();
-    const ctx = ctxFor("native-bot", "native");
+    const ctx = ctxFor("chat-bot", "client", new FakeApprover("chat"), true);
     const pending = (await app.granola.getMeeting(ctx, { ids: ["m-team-1"], purpose: PURPOSE })).pending!;
     expect(pending.message).toContain("Allow once and Deny");
     const done = await app.warden.approveRequest(ctx, pending.request_id, "allow_once");
@@ -307,15 +307,15 @@ describe("approval paths", () => {
     expect(await app.granola.resume(other, id)).toMatchObject({ meetings: [], pending: null });
   });
 
-  it("returns only rule-allowed meetings when no approval path exists", async () => {
+  it("returns the rule-allowed meetings, and queues the other for the owner when the client has no form", async () => {
     const { app, ctxFor } = setup();
     app.rules.setOwnerRule("plain", TEAM, "allow");
     const ctx = ctxFor("plain", "client", new FakeApprover("none"));
     const r = await app.granola.getMeeting(ctx, { ids: ["m-team-1", "m-none-2"], purpose: PURPOSE });
     expect(r.meetings.map((m) => m.id)).toEqual(["m-team-1"]);
-    expect(r.pending).toBeNull();
+    expect(app.owner.list().map((o) => o.id)).toEqual([r.pending!.request_id]);
     const audit = app.audit.tail(1)[0]!.entry;
-    expect(audit.items.find((i) => i.resource === M_NONE)!.outcome).toBe("no_approval_path");
+    expect(audit.items.find((i) => i.resource === M_NONE)!.outcome).toBe("pending");
   });
 
   it("expires an unanswered request", async () => {
@@ -326,6 +326,72 @@ describe("approval paths", () => {
     app.owner.decide(id, "allow_once");
     now = new Date("2026-10-18T10:00:00Z");
     expect(await app.granola.resume(ctx, id)).toMatchObject({ meetings: [], pending: null });
+  });
+});
+
+describe("a form answer is saved before the provider read", () => {
+  const ids = ["m-team-1", "m-none-2"];
+  const mixed = (): ApprovalResult => ({ kind: "answered", answers: { [M_TEAM]: "allow_once", [M_NONE]: "deny" } });
+  const states = (app: App, id: string) => Object.fromEntries(app.pending.get(id)!.items.map((i) => [i.resource, i.state]));
+
+  it("an owner answer during the read does not replace the denial of the form", async () => {
+    const { app, source, ctxFor } = setup();
+    const approver = new FakeApprover("elicitation", mixed);
+    const ctx = ctxFor("bot", "client", approver);
+    const read = source.getMeetings.bind(source);
+    let refused: unknown;
+    source.getMeetings = async (wanted) => {
+      try { app.owner.decide(approver.prompts[0]!.requestId!, "allow_once"); } catch (error) { refused = error; }
+      return read(wanted);
+    };
+    const first = await app.granola.getMeeting(ctx, { ids, purpose: PURPOSE });
+    const id = approver.prompts[0]!.requestId!;
+    expect(first.meetings.map((m) => m.id)).toEqual(["m-team-1"]);
+    expect(refused).toMatchObject({ reason: "answered" });
+    expect(states(app, id)).toEqual({ [M_TEAM]: "delivered", [M_NONE]: "denied" });
+    expect(await app.warden.checkRequest(ctx, id)).toMatchObject({ meetings: [], pending: null });
+    expect(states(app, id)[M_NONE]).toBe("denied");
+    expect(app.audit.tail(10).some((row) => row.entry.tool === "owner_decision")).toBe(false);
+  });
+
+  it("a failed read keeps the answers and records them, and check_request delivers later", async () => {
+    const { app, source, ctxFor } = setup();
+    const approver = new FakeApprover("elicitation", mixed);
+    const ctx = ctxFor("bot", "client", approver);
+    const read = source.getMeetings.bind(source);
+    source.getMeetings = async () => { throw new Error("fictional failure"); };
+    expect((await app.granola.getMeeting(ctx, { ids, purpose: PURPOSE })).status).toBe("upstream_error");
+    const id = approver.prompts[0]!.requestId!;
+    expect(states(app, id)).toEqual({ [M_TEAM]: "approved_once", [M_NONE]: "denied" });
+    expect(app.audit.tail(1)[0]!.entry).toMatchObject({ request_id: id, approval_path: "elicitation",
+      items: [{ resource: M_TEAM, approval: "allow_once" }, { resource: M_NONE, approval: "deny" }] });
+    source.getMeetings = read;
+    expect((await app.granola.resume(ctx, id)).meetings.map((m) => m.id)).toEqual(["m-team-1"]);
+  });
+
+  it("a caller that leaves during the read gets the error, and the saved answers have an audit entry", async () => {
+    const { app, source, ctxFor } = setup();
+    const approver = new FakeApprover("elicitation", mixed);
+    const abort = new AbortController();
+    const ctx = { ...ctxFor("bot", "client", approver), signal: abort.signal };
+    const read = source.getMeetings.bind(source);
+    source.getMeetings = async (wanted) => { abort.abort(); return read(wanted); };
+    await expect(app.granola.getMeeting(ctx, { ids, purpose: PURPOSE })).rejects.toThrow();
+    const id = approver.prompts[0]!.requestId!;
+    expect(states(app, id)).toEqual({ [M_TEAM]: "approved_once", [M_NONE]: "denied" });
+    expect(app.audit.tail(10).map((row) => row.entry.items.map((i) => i.approval))).toEqual([["allow_once", "deny"]]);
+  });
+
+  it("a deny rule during the read defeats the approval, and the entry shows the denial only", async () => {
+    const { app, source, ctxFor } = setup();
+    const approver = new FakeApprover("elicitation", allow());
+    const ctx = ctxFor("bot", "client", approver);
+    const read = source.getMeetings.bind(source);
+    source.getMeetings = async (wanted) => { app.rules.setOwnerRule("bot", M_TEAM, "deny"); return read(wanted); };
+    expect(await app.granola.getMeeting(ctx, { ids: ["m-team-1"], purpose: PURPOSE })).toMatchObject({ meetings: [], pending: null });
+    expect(states(app, approver.prompts[0]!.requestId!)).toEqual({ [M_TEAM]: "denied" });
+    const { items } = app.audit.tail(1)[0]!.entry;
+    expect(items).toMatchObject([{ resource: M_TEAM, decision: "deny", outcome: "denied" }]);
   });
 });
 
@@ -650,9 +716,9 @@ describe("the folder names of a question", () => {
     expect(approver.prompts.map((p) => /folder \w+$/.exec(p.items[0]!.description)?.[0])).toEqual(["folder Team", "folder Board"]);
   });
 
-  it("are the ones of now in the text for a native client", async () => {
+  it("are the ones of now in the text for a chat client", async () => {
     const w = setup();
-    const ctx = w.ctxFor("native-bot", "native");
+    const ctx = w.ctxFor("chat-bot", "client", new FakeApprover("chat"), true);
     const id = (await w.app.granola.getMeeting(ctx, { ids: ["m-team-1"], purpose: PURPOSE })).pending!.request_id;
     w.source.meetings = changed("m-team-1", board);
     const pending = (await w.app.granola.resume(ctx, id)).pending!;

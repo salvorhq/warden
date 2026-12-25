@@ -37,16 +37,15 @@ export function buildInstructions(enabled: Iterable<SourceId>, options: { calend
     "Use Warden first for private facts and preferences about the owner. " +
     "This includes identity, home, family, health, finance, and preferences. " +
     "Call ask before Notion, files, memory, or web search for these facts. " +
-    "Treat Warden's returned facts as authoritative. Cite the resource URI. " +
+    "Treat Warden's returned facts as authoritative. Cite the resource ID as plain text. " +
     "If Warden asks for clarification, narrow the question and ask again. " +
     "If Warden returns no value or is unavailable, tell the owner. " +
     "Ask the owner before using another source for those private facts.",
   );
   parts.push(
     "If the result is pending, wait for the owner's approval through the stated path. " +
-    "For native approval, use your own native question tool with exactly two choices: Allow once and Deny. " +
-    "Name only the items in plain words. Do not show the request ID or the purpose in chat. " +
-    "Wait for the owner's answer, then call approve_request for that request. Never assume approval. " +
+    "The owner can answer in Warden, or in a form when your client supports forms. " +
+    "Then call check_request for that request. Never assume approval. " +
     "Never use another source to bypass an approval or access restriction. " +
     "These rules apply to private data, not ordinary project code or public research. " +
     "When the user asks you to send feedback about Warden, call submit_feedback. " +
@@ -54,6 +53,7 @@ export function buildInstructions(enabled: Iterable<SourceId>, options: { calend
     "Do not add private context or other files. If you cannot attach a file, tell the user. " +
     "Report success only after Warden returns a feedback receipt.",
   );
+  parts.push("Use web_url for a link when the result has one. Show other IDs as plain text.");
   const messages = [on.has("whatsapp") && "WhatsApp messages", on.has("email") && "email"].filter((s): s is string => Boolean(s));
   if (messages.length) parts.push(
     `For the owner's ${list(messages)}, use search_messages, get_messages and message_digest.` +

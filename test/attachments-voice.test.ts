@@ -670,8 +670,8 @@ describe("caption search and a deny rule", () => {
     const reader = await startTestReader(fixture.path);
     closers.push(() => reader.close());
     const app = makeApp({}, () => now, { messageSource: reader.source });
-    const agent = app.agents.add("caption-agent", { approvalMode: "native" }).agent;
-    const ctx = { agent, approver: new FakeApprover("none") };
+    const agent = app.agents.add("caption-agent", { chatApproval: true }).agent;
+    const ctx = { agent, approver: new FakeApprover("chat") };
     const search = vi.spyOn(reader.source, "search");
     const count = vi.spyOn(reader.source, "countMatches");
     return { app, agent, ctx, search, count };

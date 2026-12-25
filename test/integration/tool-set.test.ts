@@ -36,7 +36,7 @@ beforeEach(async () => {
   app = makeApp({}, undefined, { granolaSource: new MemorySource(), granolaHome: dir, toolSetPollMs: 50 });
   tokens.client = app.agents.add("client-bot").token;
   tokens.owner = app.agents.add("owner-bot", { approvalMode: "owner" }).token;
-  tokens.native = app.agents.add("native-bot", { approvalMode: "native" }).token;
+  tokens.chat = app.agents.add("chat-bot", { chatApproval: true }).token;
   http = await startHttp(app, testConfig(), { port: 0 });
 });
 afterEach(async () => {
@@ -115,8 +115,8 @@ it("hides the tools when the credentials cannot be read", async () => {
   expect(await granolaTools(client)).toEqual([]);
 });
 
-it("notifies every agent, not only native agents", async () => {
-  const sessions = await Promise.all(["client", "owner", "native"].map(connect));
+it("notifies every agent, not only one approval path", async () => {
+  const sessions = await Promise.all(["client", "owner", "chat"].map(connect));
   cli.save(creds());
   for (const { client, changes } of sessions) {
     await waitFor(() => changes.count === 1);
@@ -146,7 +146,7 @@ it("keeps one process watcher and stops it when the last session closes", async 
 
 it("stops the watcher when the server shuts down", async () => {
   await connect("client");
-  await connect("native");
+  await connect("chat");
   expect(app.toolSet.stats.listeners).toBe(2);
   await http.close();
   expect(app.toolSet.stats).toEqual({ listeners: 0, watchers: 0, polling: false });

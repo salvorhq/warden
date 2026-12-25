@@ -50,6 +50,7 @@ const b64url = (text: string) => Buffer.from(text, "utf8").toString("base64url")
 /** `partId`: absent gives a part with no part ID. */
 export interface FakePart { partId?: string; filename: string; attachmentId: string; text: string; size?: number | null; contentId?: string }
 export interface FakeMail {
+  labelIds?: string[];
   from: string; to: string[]; cc: string[];
   /** The attachment parts as Google gives them now. A test can change or remove them between delivery and fetch. */
   parts: FakePart[];
@@ -97,7 +98,7 @@ export function fakeGoogle(c: Canaries = canaries(), o: { duplicate?: boolean; m
     { name: "Subject", value: c.subject },
     { name: "Date", value: "Mon, 14 Dec 2026 10:00:00 +0000" },
   ];
-  const meta = (n = 1) => ({ id: mail.otherId ? "m-other" : `m${n}`, threadId: `t${n}`, labelIds: ["INBOX"], ...(mail.internalDate === null ? {} : { internalDate: mail.internalDate }), payload: { headers: headers() } });
+  const meta = (n = 1) => ({ id: mail.otherId ? "m-other" : `m${n}`, threadId: `t${n}`, labelIds: mail.labelIds ?? ["INBOX"], ...(mail.internalDate === null ? {} : { internalDate: mail.internalDate }), payload: { headers: headers() } });
   const full = (n = 1) => ({
     ...meta(n),
     payload: {

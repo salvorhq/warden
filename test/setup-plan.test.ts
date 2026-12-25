@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { detectOs, gecosName, googleAccountId, isPackagedInstall, keyPlan, LINUX_NOTE, maskKey, nodeMajor, nodeSuitable, ownerNameDefault, parseOsRelease, parseSkip, profileLineFor, profileTarget,
-  parseSourcePicks, parseYesNo, progress, questionsHeader, serviceAction, setupMode, sourceList } from "../src/setup/plan.js";
+  parseSourcePicks, parseYesNo, progress, questionsHeader, scriptedNote, serviceAction, setupMode, skippedSteps, sourceList, wardenCommand } from "../src/setup/plan.js";
 
 describe("OS and distro detection", () => {
   it("reads macOS from the platform", () => {
@@ -83,6 +83,27 @@ describe("setup mode", () => {
     expect(setupMode({ flags: { defaults: true }, ...pipe })).toBe("interactive");
     expect(setupMode({ flags: { skip: ["services"] }, ...pipe })).toBe("interactive");
     expect(setupMode({ flags: { skip: [] }, ...pipe })).toBe("scripted");
+  });
+  it("stays scripted with --no-interactive or --non-interactive in every combination", () => {
+    for (const off of ["no-interactive", "non-interactive"]) {
+      for (const more of [{ connect: ["google"] }, { "no-dashboard": true }, { defaults: true }, { skip: ["agent"] }, { interactive: true }, { "no-service": true, connect: ["google"], defaults: true }]) {
+        expect(setupMode({ flags: { [off]: true, ...more }, ...tty })).toBe("scripted");
+      }
+    }
+  });
+  it("skips the services for --no-service with any other flag", () => {
+    for (const more of [{}, { connect: ["google"] }, { "no-dashboard": true }, { defaults: true }]) expect([...skippedSteps({ "no-service": true, ...more })]).toEqual(["services"]);
+    expect([...skippedSteps({ "no-service": true, skip: ["agent"] })].sort()).toEqual(["agent", "services"]);
+    expect([...skippedSteps({ defaults: true })]).toEqual([]);
+  });
+  it("names the flags that the scripted setup does not use", () => {
+    expect(scriptedNote({ "no-service": true, "no-dashboard": true })).toBeUndefined();
+    expect(scriptedNote({ connect: ["google"], "google-address": "a@example.com" })).toContain("--connect, --google-address");
+    expect(scriptedNote({ skip: ["home"] })).toContain("--skip home");
+  });
+  it("quotes the data folder in a command", () => {
+    expect(wardenCommand("doctor")).toBe("warden doctor");
+    expect(wardenCommand("doctor", "/tmp/my  data's")).toBe("WARDEN_HOME='/tmp/my  data'\\''s' warden doctor");
   });
   it("tells a package install from a checkout", () => {
     expect(isPackagedInstall({ src: false, distCli: true })).toBe(true);
@@ -199,6 +220,7 @@ describe("the optional sources", () => {
   });
   it("derives the Google account ID from the address", () => {
     expect(googleAccountId("Ann.Example@example.com")).toBe("ann-example");
+    expect(googleAccountId("_alex@example.com")).toBe("alex");
   });
 });
 

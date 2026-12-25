@@ -6,10 +6,14 @@ import type { CheckResult } from "./messages/types.js";
 
 /** One line of warden doctor: a source, its state, and the one command or step that fixes it.
  * "info" is a neutral fact, such as a source that this platform does not support. It never fails doctor. */
-export interface Health { source: string; status: "ok" | "info" | "warn" | "fail"; detail: string; fix?: string }
+export interface Health { source: string; status: "ok" | "info" | "warn" | "fail"; detail: string; fix?: string;
+  /** True for a source that the owner never connected. It is a choice, so the setup summary leaves it out. */
+  unset?: true }
 
-const STATUS_TEXT: Record<Health["status"], string> = { ok: "ok  ", info: "info", warn: "warn", fail: "FAIL" };
+/** The status word of each row. All have one width, so the next column lines up. */
+export const STATUS_TEXT: Record<Health["status"], string> = { ok: "ok  ", info: "info", warn: "warn", fail: "FAIL" };
 
+/** The plain lines for a pipe: one line per check, and the fix below it. Scripts can read them, so the format stays. */
 export function formatHealth(rows: Health[]): string[] {
   const width = Math.max(...rows.map((r) => r.source.length));
   const lines: string[] = [];

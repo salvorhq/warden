@@ -97,27 +97,13 @@ describe("approve_request (chat path)", () => {
   });
 });
 
-describe("native approval", () => {
-  it("does not let an elicitation approver answer or grant access in native mode", async () => {
-    const app = makeApp({ [DOB]: fits });
-    const agent = app.agents.add("native-bot", { approvalMode: "native" }).agent;
-    const approver = new FakeApprover("elicitation", () => ({ kind: "answered", answers: { [DOB]: "always_allow" as never } }));
-    const context = { agent, approver };
-    const reply = await app.warden.ask(context, { question: "DOB?", purpose: "Test native approval" });
-    expect(reply.items).toEqual([]);
-    expect(reply.pending).not.toBeNull();
-    expect((await app.warden.checkRequest(context, reply.pending!.request_id)).items).toEqual([]);
-    expect(approver.prompts).toEqual([]);
-    expect(app.rules.list()).toEqual([]);
-    expect(app.audit.tail(1)[0]!.entry).toMatchObject({ approval_path: "chat", weak: true });
-  });
-
-  it.each(["deny", "expire"])("rechecks %s before native delivery", async (change) => {
+describe("chat approval", () => {
+  it.each(["deny", "expire"])("rechecks %s before a chat delivery", async (change) => {
     let now = new Date("2026-10-13T00:00:00Z");
     const app = makeApp({ [DOB]: fits }, () => now);
-    const agent = app.agents.add("native-bot", { approvalMode: "native" }).agent;
+    const agent = app.agents.add("chat-bot", { chatApproval: true }).agent;
     const context = { agent, approver: new FakeApprover("chat") };
-    const r = await app.warden.ask(context, { question: "DOB?", purpose: "Test native approval" });
+    const r = await app.warden.ask(context, { question: "DOB?", purpose: "Test chat approval" });
     if (change === "deny") app.rules.setOwnerRule(agent.id, DOB, "deny");
     else now = new Date("2026-10-15T00:00:00Z");
     const answer = await app.warden.approveRequest(context, r.pending!.request_id, "allow_once");

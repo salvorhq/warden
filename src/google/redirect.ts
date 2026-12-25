@@ -46,8 +46,9 @@ p { margin: 0; color: #ccced6 }
 /**
  * A one-use listener on 127.0.0.1 for the loopback redirect. It resolves with the full callback address
  * when a request with this sign-in's state arrives, then closes. Other requests get 404.
+ * onListening runs when the port is open, so the caller can open the browser after that.
  */
-export function listenLoopback(port: number, state: string, signal: AbortSignal): Promise<URL> {
+export function listenLoopback(port: number, state: string, signal: AbortSignal, onListening: () => void = () => {}): Promise<URL> {
   return new Promise((resolve, reject) => {
     const server = createServer((req, res) => {
       const url = new URL(req.url ?? "/", `http://127.0.0.1:${port}`);
@@ -63,7 +64,8 @@ export function listenLoopback(port: number, state: string, signal: AbortSignal)
     signal.addEventListener("abort", () => { finish(); reject(new Error("aborted")); }, { once: true });
     server.once("error", reject);
     server.listen(port, "127.0.0.1", () => {
-      if ((server.address() as AddressInfo).address !== "127.0.0.1") { finish(); reject(new Error("The loopback listener is not on 127.0.0.1.")); }
+      if ((server.address() as AddressInfo).address !== "127.0.0.1") { finish(); reject(new Error("The loopback listener is not on 127.0.0.1.")); return; }
+      onListening();
     });
   });
 }

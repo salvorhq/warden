@@ -116,7 +116,7 @@ it("preserves separate public identities, approvals, sessions, and audit entries
   app.resolver.table[dob] = { relevance: 0.95, purposeFit: 0.95 };
   const grok = app.agents.add("grok-bot", { approvalMode: "owner" });
   const claude = app.agents.add("claude-code", { approvalMode: "owner" });
-  const one = await connectNative(grok.token, true);
+  const one = await connectNative(grok.token);
   const two = await connectNative(claude.token);
   expect((await one.client.listTools()).tools.map(tool => tool.name)).not.toContain("approve_request");
   const reply = (await one.client.callTool({ name: "ask", arguments: { question: "When was Alex born?", purpose: "Test a fictional tax form" } })).structuredContent as Record<string, unknown>;
@@ -134,7 +134,7 @@ it("preserves separate public identities, approvals, sessions, and audit entries
   expect(forged.isError).toBe(true);
   app.owner.decide(pending.request_id, "allow_once");
   const allowed = await one.client.callTool({ name: "check_request", arguments: { request_id: pending.request_id } });
-  expect(allowed.structuredContent).toMatchObject({ items: [{ resource: dob, value: "1980-02-29" }], pending: null });
+  expect(allowed.structuredContent).toMatchObject({ items: [{ resource: "person/dob", value: "1980-02-29" }], pending: null });
   const again = await one.client.callTool({ name: "check_request", arguments: { request_id: pending.request_id } });
   expect(again.structuredContent).toMatchObject({ status: "not_available", items: [], pending: null });
   expect(app.audit.tail(20).map(row => row.entry.agent)).toContain("claude-code");

@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { request } from "node:http";
+import { createServer, request } from "node:http";
 import { execFileSync } from "node:child_process";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TokenStore } from "../src/google/tokens.js";
@@ -76,6 +76,57 @@ beforeEach(() => {
 });
 afterEach(async () => { vi.restoreAllMocks(); await fake?.close(); await gmail?.close(); delete process.env.WARDEN_HOME; rmSync(home, { recursive: true, force: true }); });
 
+describe("the order of a loopback sign-in", () => {
+  const args = ["google", "connect", "alex@salvor.example", "--id", "salvor"];
+  it("listens before the browser opens, and does not wait for a slow browser", async () => {
+    await init();
+    let status: number | undefined;
+    // This browser never returns. The callback arrives while it is still open.
+    const openUrl = async (link: string) => {
+      const state = new URL(link).searchParams.get("state")!;
+      forceVerifier(state);
+      status = await get(`http://127.0.0.1:${port}/oauth/google/callback?state=${state}&code=good-code`);
+      await new Promise(() => {});
+    };
+    expect(await runCli(args, { ...io, openUrl })).toBe(0);
+    expect(status).toBe(200);
+  });
+
+  it("waits only for the browser when nobody can answer", async () => {
+    await init();
+    const prompt = vi.fn(async () => "");
+    const openUrl = (link: string) => { const state = new URL(link).searchParams.get("state")!; forceVerifier(state);
+      setTimeout(() => void get(`http://127.0.0.1:${port}/oauth/google/callback?state=${state}&code=good-code`), 100); };
+    expect(await runCli(args, { ...io, prompt, openUrl, noInput: true })).toBe(0);
+    expect(prompt).not.toHaveBeenCalled();
+    expect(out.join("\n")).not.toMatch(/paste/i);
+  });
+
+  it("does not end the sign-in for an empty line", async () => {
+    await init();
+    const openUrl = (link: string) => { const state = new URL(link).searchParams.get("state")!; forceVerifier(state);
+      setTimeout(() => void get(`http://127.0.0.1:${port}/oauth/google/callback?state=${state}&code=good-code`), 100); };
+    expect(await runCli(args, { ...io, prompt: async () => "", openUrl })).toBe(0);
+  });
+
+  it("fails at once when the port is taken and nobody can answer", async () => {
+    await init();
+    const taken = createServer();
+    await new Promise<void>((resolve) => taken.listen(port, "127.0.0.1", resolve));
+    const openUrl = vi.fn();
+    try { expect(await runCli(args, { ...io, openUrl, noInput: true })).toBe(1); } finally { await new Promise((resolve) => taken.close(resolve)); }
+    expect(openUrl).not.toHaveBeenCalled();
+    expect(err.join("\n")).toContain(`could not start on port ${port}`);
+  });
+
+  it("never repeats a pasted code in an error", async () => {
+    await init();
+    expect(await runCli([...args, "--paste"], { ...io, prompt: async () => "4/0Asecret-code" })).toBe(1);
+    expect(err.join("\n")).toContain("Paste the full address");
+    expect([...out, ...err].join("\n")).not.toContain("secret-code");
+  });
+});
+
 describe("warden google reconsent", () => {
   it("finds the only account and finishes through the loopback listener, without a paste", async () => {
     await init();
@@ -137,7 +188,7 @@ describe("warden google reconsent", () => {
   it("google connect needs --id and prints no deprecation note", async () => {
     await init();
     expect(await cli("google", "connect", "alex@salvor.example")).toBe(1);
-    expect(err.join("\n")).toContain("Usage: warden google connect <address> --id <id> [--path mcp|api] [--paste]");
+    expect(err.join("\n")).toContain("Usage: warden google connect <address> --id <id> [--path api|mcp] [--paste]");
     expect(err.join("\n")).not.toContain("Note:");
   });
 });

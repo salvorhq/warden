@@ -23,7 +23,7 @@ import { chatNameCache, lookupChatNames } from "../web/chat-names.js";
 import { layout, type Page } from "../web/html-core.js";
 import { hostedAction, type HostedWebOptions } from "../web/hosted.js";
 import { overviewPage } from "../web/overview-page.js";
-import { agentsPage, harnessOf, harnessOfAgent, isApprovalMode, revokeQuestion, rotateQuestion, type AgentForm, type CreatedAgent } from "../web/pages/agents.js";
+import { agentsPage, harnessOf, harnessOfAgent, revokeQuestion, rotateQuestion, type AgentForm, type CreatedAgent } from "../web/pages/agents.js";
 import { approvalPage, approvalsPage, queuePreview, withdrawQuestion, type ApprovalSort } from "../web/pages/approvals.js";
 import { AUDIT_KINDS, auditEntryPage, auditPage, auditUrl, matchesKind, type AuditFilter, type AuditKind, type AuditView } from "../web/pages/audit.js";
 import { attentionItems, connectionsPage, connectors, isConnectorId, type ConnectionsView } from "../web/pages/connections-core.js";
@@ -92,7 +92,6 @@ const approvalFlash = (values: URLSearchParams): Page["flash"] => {
   return Object.hasOwn(APPROVAL_FLASH, ok) ? { kind: ok === "bulk-decided" ? "ok" : "warn", text: APPROVAL_FLASH[ok]! } : null;
 };
 const AGENT_FLASH: Readonly<Record<string, string>> = Object.freeze({
-  "agent-updated": "The approval mode is changed. Reconnect the client.",
   "agent-removed": "The agent is removed. Its token does not work now.",
 });
 
@@ -712,7 +711,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     const approvals = await admin.approvals.list({ readOnly: true });
     return c.show(200, "Dashboard", "overview", overviewPage({
       connectors: connectors(view, now()).map((x) => ({ id: x.id, state: x.state })), attention: attentionItems(view, now(), hosted),
-      approvals, clientPending: app.pending.countClientPending(), csrf: c.csrf, hosted,
+      approvals, csrf: c.csrf, hosted,
       audit, chain: await admin.audit.chain(), agents: view.agents.length, known: await knownAgents(),
     }, now(), assets), approvalFlash(c.url.searchParams), approvals.length);
   });
@@ -914,15 +913,13 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
   });
   add("agents.create", "POST", "/agents", "owner", async (c) => {
     const id = c.form!.get("id") ?? "";
-    const mode = c.form!.get("approval_mode") ?? "";
     const harness = harnessOf(c.form!.get("harness") ?? "");
     const name = (c.form!.get("name") ?? "").normalize("NFC").trim();
-    const form: AgentForm = { id, name, mode, harness };
+    const form: AgentForm = { id, name, harness };
     // An agent with a name of the owner looks like the owner in the audit log and in the pages.
     const words = agentWords(id);
     if (OWNER_NAMES.includes(words)) return agentRefusal(c, 400, `The agent ID ${words} is reserved. Choose another ID.`, form);
     if (!isAgentId(id)) return agentRefusal(c, 400, "Use a-z, 0-9, - and _ for the agent ID.", form);
-    if (mode && !isApprovalMode(mode)) return agentRefusal(c, 400, "Choose an approval mode.", form);
     if (name && !isAgentLabel(name)) return agentRefusal(c, 400, "Choose another name. Use 1 to 64 letters, numbers, spaces and . _ ' ( ) & + - only.", form);
     if ((await agentIds()).includes(id)) return agentRefusal(c, 400, "An agent with this ID exists.", form);
     // The pages make the same name from the ID. Without a label, the name still follows the ID after a rename.
@@ -930,25 +927,12 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     await c.current();
     let token: string;
     try {
-      ({ token } = await admin.agents.add(id, { ...(isApprovalMode(mode) ? { approvalMode: mode } : {}), ...label, ...(c.form!.has("harness") ? { client: harness } : {}) }));
+      ({ token } = await admin.agents.add(id, { ...label, ...(c.form!.has("harness") ? { client: harness } : {}) }));
     } catch (error) {
       return agentFailure(c, error, form);
     }
     // The token goes only into this no-store page. Never a redirect: a URL stays in the history and in logs.
     return showToken(c, { id, ...label, token, harness }, "The agent is added.");
-  });
-  add("agents.mode", "POST", "/agents/mode", "owner", async (c) => {
-    const id = c.form!.get("agent") ?? "";
-    const mode = c.form!.get("mode") ?? "";
-    if (!isAgentId(id) || !isApprovalMode(mode)) return agentRefusal(c, 400, "Choose an agent and an approval mode.");
-    if (!(await agentIds()).includes(id)) return agentRefusal(c, 404, "This agent does not exist.");
-    await c.current();
-    try {
-      await admin.agents.setApprovalMode(id, mode);
-    } catch (error) {
-      return agentFailure(c, error);
-    }
-    return redirect(c.res, "/agents?ok=agent-updated");
   });
   /** The name of an agent in a question, as the Agents page shows it. */
   const nameInQuestion = async (agent: AgentIdentity) => agentNames([...await knownAgents(), agent])(agent.id);

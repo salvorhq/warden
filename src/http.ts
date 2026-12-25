@@ -31,6 +31,8 @@ interface Session {
   lastSeen: number;
   lifetime: AbortController;
   getStreams: Set<ServerResponse>;
+  /** The open tool calls by their JSON-RPC ID. A signal aborts when the client closed the stream of the call. */
+  calls: Map<string | number, AbortSignal>;
 }
 
 export interface HttpOptions {
@@ -93,6 +95,12 @@ function readBody(req: IncomingMessage, hasSession: boolean): Promise<unknown> {
       catch { fail("invalid JSON", 400); }
     });
   });
+}
+
+/** The JSON-RPC IDs of the tool calls in one POST body. */
+function toolCallIds(body: unknown): Array<string | number> {
+  return (Array.isArray(body) ? body : [body]).flatMap((message: { method?: unknown; id?: unknown } | null | undefined) =>
+    message?.method === "tools/call" && (typeof message.id === "string" || typeof message.id === "number") ? [message.id] : []);
 }
 
 export async function startHttp(
@@ -177,12 +185,23 @@ export async function startHttp(
           session.getStreams.add(res);
           res.once("close", () => session.getStreams.delete(res));
         }
+        const calls = toolCallIds(body);
+        if (calls.length) {
+          // The answer of a call leaves on this stream only. When the client closes it, the call ends and claims nothing.
+          const stream = new AbortController();
+          for (const id of calls) session.calls.set(id, stream.signal);
+          res.once("close", () => {
+            if (!res.writableEnded) stream.abort();
+            for (const id of calls) if (session.calls.get(id) === stream.signal) session.calls.delete(id);
+          });
+        }
         await session.transport.handleRequest(req, res, body);
         return;
       }
       if (req.method !== "POST" || !isInitializeRequest(body)) return send(res, 400, "no valid session");
       const lifetime = new AbortController();
       const getStreams = new Set<ServerResponse>();
+      const calls = new Map<string | number, AbortSignal>();
       const requestedVersion = /^\d{4}-\d{2}-\d{2}$/.test(body.params.protocolVersion) ? body.params.protocolVersion : "other";
       const negotiatedVersion = SUPPORTED_PROTOCOL_VERSIONS.includes(body.params.protocolVersion) ? body.params.protocolVersion : LATEST_PROTOCOL_VERSION;
       const standaloneStream = () => [...getStreams].some(stream => stream.statusCode === 200 && stream.headersSent &&
@@ -190,6 +209,7 @@ export async function startHttp(
       const server = buildMcpServer(app, config, agent, {
         signal: lifetime.signal,
         standaloneStream,
+        callSignal: (id) => calls.get(id),
         probeTransportInfo: () => ({
           requested_protocol: requestedVersion,
           negotiated_protocol: negotiatedVersion,
@@ -203,7 +223,7 @@ export async function startHttp(
         sessionIdGenerator: randomUUID,
         onsessioninitialized: (id): void => {
           if (closed) return;
-          sessions.add(id, { transport, server, principal, agentId: agent.id, lifetime, getStreams, lastSeen: 0 });
+          sessions.add(id, { transport, server, principal, agentId: agent.id, lifetime, getStreams, calls, lastSeen: 0 });
           sessions.touch(sessions.get(id)!);
         },
         onsessionclosed: (id) => { sessions.delete(id); lifetime.abort(); },

@@ -12,7 +12,7 @@ import type { ItemAnswer, PendingInfo, ResourceDecision } from "../../types.js";
 import { auditArgsOf, describeNeed, describeOperation } from "../operation.js";
 import { normalize, parseQuery, QueryValidationError } from "../query.js";
 import { parseTimeArg, parseWindow } from "../time.js";
-import { CATEGORIES, HOSTED_OPERATION_FORMAT, isEmailOperation, MESSAGE_QUERY_ITEM, type StoredOperation, type AuditArgs, type Category, type ChatCandidate, type ChatResult,
+import { CATEGORIES, HOSTED_OPERATION_FORMAT, IS_DRAFT, isEmailOperation, MESSAGE_QUERY_ITEM, type StoredOperation, type AuditArgs, type Category, type ChatCandidate, type ChatResult,
   type EmailOperation, type EmailQuery, type MessageOut, type MessageResponse } from "../types.js";
 import type { EmailAccountRow } from "./accounts.js";
 import { folderOf, type Addr, type MessageBody, type MessageMeta, type ReadBudget, type SnapshotPart } from "./adapter.js";
@@ -21,7 +21,7 @@ import type { EmailPolicy } from "./policy.js";
 import { buildGmailQuery } from "./query.js";
 import { AccountFailure, type EmailSource } from "./source.js";
 import { ACCOUNT_ID, ACCOUNT_SCOPE, addrUri, ALL_EMAIL, domainOf, normalizeAddress, parseMessageUri, parseSelector, messageUri, threadUri } from "./uri.js";
-import { chatApprovalText, nativeApprovalText } from "../../approvals/wording.js";
+import { chatApprovalText } from "../../approvals/wording.js";
 
 const GENERIC_ITEM = { uri: MESSAGE_QUERY_ITEM, description: "Email query", reason: "Approval required." };
 /**
@@ -246,7 +246,7 @@ export class EmailFlow {
     frame.purposeFit = await frame.call.purpose(describeNeed(op));
     const needsApproval = op.selector ? op.scope.some((id) => this.scopeDecision(frame, id).kind !== "allow") : this.requiresApproval(frame, op.scope);
     frame.direct = !needsApproval;
-    if (needsApproval && approvalPath(frame.ctx) !== "none") {
+    if (needsApproval) {
       frame.call.ask({ question: describeOperation(op), items: [GENERIC_ITEM], payload: op });
       await this.prompt(frame);
     }
@@ -258,7 +258,7 @@ export class EmailFlow {
       const request = frame.call.stored(requestId);
       const stored = frame.call.payloadOf<EmailOperation>(request);
       if (!request || !stored || request.agent !== ctx.agent.id ||
-        request.approval_mode !== ctx.agent.approval_mode || answer !== undefined && request.approval_mode === "owner") return this.finish(frame);
+        answer !== undefined && request.approval_mode === "owner") return this.finish(frame);
       frame.op = stored; frame.call.adopt(request); frame.checkedAccounts = frame.op.scope;
       Object.assign(frame.entry, { purpose: request.purpose, task_id: request.task_id,
         question: frame.op.query.op === "search" ? frame.op.query.query : null, args: auditArgsOf(frame.op) });
@@ -307,7 +307,7 @@ export class EmailFlow {
     if (!frame.call.requestId) return undefined;
     const request = frame.call.request();
     const stored = frame.call.payloadOf<EmailOperation>(request);
-    if (!request || request.agent !== frame.ctx.agent.id || request.approval_mode !== frame.ctx.agent.approval_mode ||
+    if (!request || request.agent !== frame.ctx.agent.id ||
       !stored || JSON.stringify(stored) !== JSON.stringify(frame.op)) {
       throw new Error("The approval authority changed.");
     }
@@ -339,10 +339,10 @@ export class EmailFlow {
   }
   private async prompt(frame: Frame): Promise<void> {
     const request = this.request(frame); const path = approvalPath(frame.ctx);
-    if (!request || path === "none") return;
+    if (!request) return;
     frame.entry.approval_path = path; frame.entry.weak = path === "chat";
-    if (request.approval_mode !== "client" || !request.items.some((i) => i.state === "pending")) return;
-    const result = await frame.call.prompt({ question: describeOperation(frame.op!),
+    if (!request.items.some((i) => i.state === "pending")) return;
+    const result = await frame.call.prompt({ question: describeOperation(frame.op!, "client"),
       purpose: request.purpose, items: [GENERIC_ITEM], messages: { operation: frame.op!.op, fieldLimit: 1, query: true, label: "Email" } });
     if (result.kind === "answered" && result.answers[MESSAGE_QUERY_ITEM] !== undefined) {
       frame.answers = { [MESSAGE_QUERY_ITEM]: result.answers[MESSAGE_QUERY_ITEM] === "allow_once" ? "allow_once" : "deny" };
@@ -534,6 +534,7 @@ export class EmailFlow {
     const display = (a: Addr) => owners.has(a.address) ? "me" : a.name ? `${a.name} <${a.address}>` : a.address;
     return { uri: messageUri(e.accountId, e.meta.id), from: e.meta.from ? display(e.meta.from) : "", at: e.meta.at,
       ...bodyText(body, this.deps.config.email.max_body_chars), subject: body.subject, to: e.meta.to.map(display), cc: e.meta.cc.map(display),
+      ...(e.meta.labelIds.includes("DRAFT") && { [IS_DRAFT]: true }),
       folder: folderOf(e.meta.labelIds, e.spam), account: e.accountId, thread: threadUri(e.accountId, e.meta.threadId), attachments: body.attachments };
   }
   /** a delivered message gets a handle for each supported attachment. A denied message never reaches this method. */
@@ -663,14 +664,11 @@ export class EmailFlow {
   };
   private pendingInfo(frame: Frame, request?: PendingRequest): PendingInfo | null {
     if (!request || !request.items.some((i) => i.state === "pending" || approved(i.state))) return null;
-    // An approved query that failed at the source waits only for a retry, in every approval mode.
+    // An approved query that failed at the source waits only for a retry.
     const action = approved(request.items[0]!.state) ? "Call check_request to retry this approved query." :
-      request.approval_mode === "owner" ? this.deps.lifecycle.ownerText("ownerRun", request) :
-      request.approval_mode === "native" ? nativeApprovalText(request.id) : approvalPath(frame.ctx) === "chat" ?
-        chatApprovalText() :
-        "Call check_request to request approval again.";
+      approvalPath(frame.ctx) === "chat" ? chatApprovalText() : this.deps.lifecycle.ownerText("ownerRun", request);
     return { request_id: request.id, expires_at: request.expires_at, items: ["Email query"],
-      message: [approved(request.items[0]!.state) ? "This query has approval, but Warden did not deliver it." : "Warden needs the owner's approval for this query.", `Request: ${request.id}`, `Operation: ${describeOperation(frame.op!)}`,
+      message: [approved(request.items[0]!.state) ? "This query has approval, but Warden did not deliver it." : "Warden needs the owner's approval for this query.", `Request: ${request.id}`, `Operation: ${describeOperation(frame.op!, "client")}`,
         `Purpose: ${request.purpose}`, action].join("\n"), ...this.deps.lifecycle.pendingFields(request) };
   }
   /**
@@ -805,7 +803,7 @@ export class EmailFlow {
       if (around && chats.some((c) => c.messages.some((m) => m.uri === around))) frame.entry.args!.around = around;
       frame.entry.status = status;
       return { status, source: "email", untrusted: true, chats, ...(candidates.length ? { candidates } : {}), pending,
-        message: candidates.length ? "Choose one correspondent URI and submit a new request." : null };
+        message: candidates.length ? "Choose one correspondent and submit a new request." : null };
     });
   }
   private empty(): MessageResponse { return { status: "not_available", source: "email", untrusted: true, chats: [], pending: null, message: null }; }

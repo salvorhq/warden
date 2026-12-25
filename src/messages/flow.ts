@@ -16,7 +16,7 @@ import {
   type AuditArgs, type ChatCandidate, type ChatRef, type ChatResult, type Message, type MessageResponse,
   type MessageOperation, type MessageSource, type Operation, type QueryOperation, type StoredQuery,
 } from "./types.js";
-import { chatApprovalText, nativeApprovalText } from "../approvals/wording.js";
+import { chatApprovalText } from "../approvals/wording.js";
 
 const GENERIC_ITEM = { uri: MESSAGE_QUERY_ITEM, description: "WhatsApp query", reason: "Approval required." };
 export interface SearchInput {
@@ -239,7 +239,7 @@ export class MessageFlow {
     frame.direct = isName && needsApproval ? [] : selected.filter((chat) => decisions.get(chat.uri)?.kind === "allow").map((chat) => chat.uri);
     if (!needsApproval) frame.directAuthority = exact ?? "source";
     op.scope = needsApproval ? selected.filter((chat) => !frame.direct.includes(chat.uri)).map((chat) => chat.uri) : [];
-    if (needsApproval && approvalPath(frame.ctx) !== "none") {
+    if (needsApproval) {
       frame.call.ask({ question: describeOperation(op), items: [GENERIC_ITEM], payload: op });
       await this.prompt(frame);
     }
@@ -252,7 +252,7 @@ export class MessageFlow {
       const request = frame.call.stored(requestId);
       const stored = frame.call.payloadOf<MessageOperation>(request);
       if (!request || request.agent !== ctx.agent.id || !stored ||
-          request.approval_mode !== ctx.agent.approval_mode || (answer !== undefined && request.approval_mode === "owner")) return this.finish(frame);
+          (answer !== undefined && request.approval_mode === "owner")) return this.finish(frame);
       frame.op = stored;
       frame.call.adopt(request);
       Object.assign(frame.entry, { purpose: request.purpose, task_id: request.task_id,
@@ -316,12 +316,12 @@ export class MessageFlow {
     const request = frame.call.request();
     const op = frame.call.payloadOf<MessageOperation>(request);
     const path = approvalPath(frame.ctx);
-    if (!request || !op || request.agent !== frame.ctx.agent.id || path === "none") return;
+    if (!request || !op || request.agent !== frame.ctx.agent.id) return;
     frame.entry.approval_path = path;
     frame.entry.weak = path === "chat";
-    if (request.approval_mode === "owner" || request.approval_mode === "native" || !request.items.some((item) => item.state === "pending")) return;
+    if (!request.items.some((item) => item.state === "pending")) return;
     const result = await frame.call.prompt({
-      question: describeOperation(op), purpose: request.purpose, items: [GENERIC_ITEM],
+      question: describeOperation(op, "client"), purpose: request.purpose, items: [GENERIC_ITEM],
       messages: { operation: op.op, fieldLimit: 1, query: true } });
     if (result.kind === "answered") {
       const answer = result.answers[MESSAGE_QUERY_ITEM];
@@ -342,7 +342,7 @@ export class MessageFlow {
     frame.call.assertAuthorized();
     const op = frame.op!;
     const request = frame.call.request();
-    if (request && (request.agent !== frame.ctx.agent.id || request.approval_mode !== frame.ctx.agent.approval_mode)) {
+    if (request && request.agent !== frame.ctx.agent.id) {
       throw new Error("The approval authority changed.");
     }
     const eligible = request ? this.eligible(request, frame).filter((uri) => preparedItems.includes(uri)) : [];
@@ -424,19 +424,15 @@ export class MessageFlow {
   private pendingInfo(frame: Frame, request: PendingRequest | undefined): PendingInfo | null {
     const op = frame.op;
     if (!request || !op || !request.items.some((item) => item.state === "pending" || approved(item.state))) return null;
-    // An approved query that failed at the source waits only for a retry, in every approval mode.
+    // An approved query that failed at the source waits only for a retry.
     const action = approved(request.items[0]!.state)
       ? "Call check_request to retry this approved query."
-      : request.approval_mode === "owner"
-      ? this.deps.lifecycle.ownerText("ownerRun", request)
-      : request.approval_mode === "native"
-      ? nativeApprovalText(request.id)
       : approvalPath(frame.ctx) === "chat"
       ? chatApprovalText()
-      : "Call check_request to request approval again.";
+      : this.deps.lifecycle.ownerText("ownerRun", request);
     return { request_id: request.id, expires_at: request.expires_at, items: ["WhatsApp query"],
       message: [approved(request.items[0]!.state) ? "This query has approval, but Warden did not deliver it." : "Warden needs the owner's approval for this query.", `Request: ${request.id}`,
-        `Operation: ${describeOperation(op)}`, `Purpose: ${request.purpose}`, action].join("\n"), ...this.deps.lifecycle.pendingFields(request) };
+        `Operation: ${describeOperation(op, "client")}`, `Purpose: ${request.purpose}`, action].join("\n"), ...this.deps.lifecycle.pendingFields(request) };
   }
 
   private finish(frame: Frame): MessageResponse {
@@ -444,7 +440,7 @@ export class MessageFlow {
     return frame.call.commit(() => undefined, (ledger): MessageResponse => {
       frame.call.assertAuthorized();
       let request = ledger.request();
-      if (request && (request.agent !== frame.ctx.agent.id || request.approval_mode !== frame.ctx.agent.approval_mode)) throw new Error("The approval authority changed.");
+      if (request && request.agent !== frame.ctx.agent.id) throw new Error("The approval authority changed.");
       const op = frame.op;
       const scope = op && isQueryOperation(op) ? op.scope : request?.items.map((item) => item.resource) ?? [];
       const all = [...new Set([...frame.direct, ...scope, ...frame.results.keys()])];
@@ -515,7 +511,7 @@ export class MessageFlow {
       chats.sort((a, b) => (b.last_at ?? "").localeCompare(a.last_at ?? ""));
       frame.entry.status = status;
       return { status, source: this.deps.source.name, untrusted: true, chats, ...(candidates.length ? { candidates: candidates.slice(0, 10) } : {}),
-        pending, message: candidates.length ? "Choose one chat URI and submit a new request." : null };
+        pending, message: candidates.length ? "Choose one chat and submit a new request." : null };
     });
   }
 }

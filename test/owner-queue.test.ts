@@ -10,7 +10,7 @@ const fits = { relevance: 0.95, purposeFit: 0.95 };
 async function setup(now?: () => Date) {
   const app = makeApp({ [DOB]: fits }, now);
   const { agent, token } = app.agents.add("grok-bot", { approvalMode: "owner" });
-  const approver = new FakeApprover("elicitation", () => ({ kind: "answered", answers: { [DOB]: "allow_once" } }));
+  const approver = new FakeApprover("none");
   const ctx = { agent, approver, isAuthorized: () => app.agents.verify(token)?.id === agent.id };
   const reply = await app.warden.ask(ctx, { question: "When was Alex born?", purpose: "Complete a fictional tax form" });
   return { app, ctx, approver, id: reply.pending!.request_id, reply };
@@ -95,12 +95,13 @@ it("isolates owner requests from another agent and from chat authority", async (
   expect(app.pending.get(id)!.items[0]!.state).toBe("pending");
 });
 
-it("rejects local approval of a client form request and keeps explicit declines denied", async () => {
+it("lets the owner answer a request that began with a client form, and keeps explicit declines denied", async () => {
   const app = makeApp({ [DOB]: fits });
   const agent = app.agents.add("forms").agent;
   const pending = app.pending.create({ agent: agent.id, question: null, purpose: "Test", taskId: null,
     items: [{ uri: DOB, description: "Date of birth", reason: "ask" }] }, 24);
-  expect(() => app.owner.decide(pending.id, "allow_once")).toThrow(/No owner request/);
+  expect(app.owner.list().map((r) => r.id)).toEqual([pending.id]);
+  expect(app.owner.decide(pending.id, "allow_once")).toEqual({ changed: 1, denied: 0 });
   const reply = await app.warden.ask({ agent, approver: new FakeApprover("elicitation", () => ({ kind: "answered", answers: { [DOB]: "deny" } })) },
     { question: "When was Alex born?", purpose: "Test" });
   expect(reply).toMatchObject({ status: "not_available", pending: null });
@@ -153,7 +154,7 @@ describe("owner mode for message requests", () => {
   async function messageSetup() {
     const { app, fixture } = await makeMessagesApp();
     const { agent, token } = app.agents.add("grok-bot", { approvalMode: "owner" });
-    const ctx = { agent, approver: new FakeApprover("elicitation"), isAuthorized: () => app.agents.verify(token)?.id === agent.id };
+    const ctx = { agent, approver: new FakeApprover("none"), isAuthorized: () => app.agents.verify(token)?.id === agent.id };
     const reply = await app.messages.search(ctx, { query: "house", purpose, limit: 50 });
     return { app, fixture, ctx, id: reply.pending!.request_id, reply };
   }

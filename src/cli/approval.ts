@@ -1,4 +1,6 @@
 /** warden approval: the requests that wait for the owner. */
+import { renderApprovals } from "./list-views.js";
+import { renderApprovalDetail, renderApprovalDecision } from "./detail-views.js";
 import { parseArgs } from "node:util";
 import { CALENDAR_REQUEST_ITEM } from "../messages/types.js";
 import { UNKNOWN, type Command } from "./shared.js";
@@ -8,14 +10,26 @@ export const approval: Command = async (sub, rest, { io, openManaged }) => {
   const { app } = openManaged();
   if (sub === "list" && !rest.length) {
     const requests = app.owner.list();
+    if (io.ui?.tty) {
+      for (const line of renderApprovals(io.ui, requests)) io.out(line);
+      return 0;
+    }
     for (const request of requests) io.out(JSON.stringify(request));
     if (!requests.length) io.out("No request awaits owner approval.");
     return 0;
   }
-  if (sub === "show" && rest.length === 1) {
-    const request = app.owner.show(rest[0]!);
+  if (sub === "show") {
+    const { values, positionals } = rest.includes("--json")
+      ? parseArgs({ args: rest, allowPositionals: true, options: { json: { type: "boolean" } } })
+      : { values: { json: false }, positionals: rest };
+    if (positionals.length !== 1) return UNKNOWN;
+    const request = app.owner.show(positionals[0]!);
+    if (io.ui?.tty && !values.json) {
+      for (const line of renderApprovalDetail(io.ui, request)) io.out(line);
+      return 0;
+    }
     io.out(JSON.stringify(request, null, 2));
-    if (request.operation) io.out(request.items.some((i) => i.resource === CALENDAR_REQUEST_ITEM)
+    if (!values.json && request.operation) io.out(request.items.some((i) => i.resource === CALENDAR_REQUEST_ITEM)
       ? "Read the question above in full. Use allow or deny for this one calendar request." : "Use allow or deny for one response to this message query.");
     return 0;
   }
@@ -24,7 +38,11 @@ export const approval: Command = async (sub, rest, { io, openManaged }) => {
     if (positionals.length !== 1) throw new Error("Give one request ID.");
     const decision = sub === "allow" ? "allow_once" : "deny";
     const result = app.owner.decide(positionals[0]!, decision, values.resource);
-    io.out(`Decision saved for ${result.changed} item(s). Denied: ${result.denied}. The client can call check_request.`);
+    if (io.ui?.tty) {
+      for (const line of renderApprovalDecision(io.ui, { id: positionals[0]!, decision, resource: values.resource, ...result })) io.out(line);
+    } else {
+      io.out(`Decision saved for ${result.changed} item(s). Denied: ${result.denied}. The client can call check_request.`);
+    }
     return 0;
   }
   return UNKNOWN;

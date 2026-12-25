@@ -603,7 +603,7 @@ describe("old renderer calls keep working (review m6)", () => {
     expect(rows[0]!.icon).toBeInstanceOf(Raw);
     expect(rows[0]!.icon.html).toBe(`<span class="tile"><img src="${icon}" width="20" height="20" alt=""></span>`);
     expect(rows.map((row) => row.id)).toEqual(pages.connectors(view, NOW).map((row) => row.id));
-    const overview = overviewPage({ connectors: [{ id: "gmail", state: "off" }], attention: [], audit: [], approvals: [], clientPending: 0, agents: 0, csrf: "x".repeat(43) }, NOW);
+    const overview = overviewPage({ connectors: [{ id: "gmail", state: "off" }], attention: [], audit: [], approvals: [], agents: 0, csrf: "x".repeat(43) }, NOW);
     expect(overview.html).toContain(`src="${new DiskAssetManifest().url("v3-gmail.svg")}"`);
   });
 });

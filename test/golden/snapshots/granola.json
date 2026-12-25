@@ -17,7 +17,8 @@
           "items": [
             "The notes of: “Q3 planning”, 3 Oct 2026, with Ana Example, Bo Sample, folder Team"
           ],
-          "message": "Warden needs the owner's approval.\nRequest: <req-1>\nAgent: golden-agent\nPurpose: Prepare a fictional weekly review\n- The notes of: “Q3 planning”, 3 Oct 2026, with Ana Example, Bo Sample, folder Team: rule: ask (default)\nCall check_request to request approval again."
+          "message": "Warden needs the owner's approval.\nRequest: <req-1>\nAgent: golden-agent\nPurpose: Prepare a fictional weekly review\n- The notes of: “Q3 planning”, 3 Oct 2026, with Ana Example, Bo Sample, folder Team: rule: ask (default)\nAsk the owner to open /approvals/<req-1> in the Warden web app and answer this request there, or to review it with warden approval show <req-1>. Only the owner can approve it on the Warden Mac. Wait for the owner, then call check_request. Do not approve it yourself.",
+          "approval_url": "/approvals/<req-1>"
         },
         "retry_after_s": null,
         "message": null

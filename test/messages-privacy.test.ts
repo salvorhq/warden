@@ -39,7 +39,7 @@ async function exercise() {
 }
 
 describe("absence and metadata privacy", () => {
-  it.each(["form", "chat", "native", "owner"] as const)("keeps all four query replies equal before %s approval", async (mode) => {
+  it.each(["form", "chat", "owner"] as const)("keeps all four query replies equal before %s approval", async (mode) => {
     for (const operation of ["read", "scoped-search", "search", "digest"] as const) {
       const replies: unknown[] = [];
       const forms: unknown[] = [];
@@ -106,7 +106,9 @@ describe("absence and metadata privacy", () => {
     const reply = await app.messages.read({ agent, approver }, { chat: "Family", around, since: "1h", limit: 3, purpose });
     const publicData = JSON.stringify([reply, approver.prompts]);
     expect(publicData).toContain("Family");
-    expect(publicData).toContain(around);
+    for (const text of [reply.pending!.message, approver.prompts[0]!.question]) {
+      expect(text).toContain(`around="${around.slice("whatsapp://".length)}"`);
+    }
     expect(publicData).toContain("1h");
     expect(publicData).not.toContain("Family group");
     expect(publicData).not.toContain("2026-10-13T11:00:00.000Z");

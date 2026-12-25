@@ -116,6 +116,27 @@ describe("numbered SQLite migrations", () => {
     }
   });
 
+  it("upgrades version four: adds the owner decision index, also when an entry is not valid JSON, and changes no audit byte", () => {
+    const { path } = fixture();
+    const old = openDb(path);
+    const log = new SqliteAuditLog(old);
+    const entry = { ts: "2026-01-01", agent: "fixture", tool: "owner_decision", question: null, purpose: null, task_id: null, jev: null,
+      items: [], approval_path: "owner", weak: false, status: "decision_recorded", request_id: "req_fixture" } as const;
+    log.append({ ...entry, items: [] });
+    log.append({ ...entry, items: [], request_id: "req_broken" });
+    old.exec("DROP INDEX audit_owner_decision; UPDATE audit SET entry = '{not json' WHERE seq = 2; UPDATE schema_version SET version = 4");
+    const before = snapshot(old); old.close();
+    const db = openDb(path);
+    try {
+      expect(snapshot(db)).toEqual(before);
+      expect(db.prepare("SELECT version FROM schema_version").get()).toEqual({ version: SCHEMA_VERSION });
+      expect(db.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'audit_owner_decision'").get()).toBeDefined();
+      expect(new SqliteAuditLog(db).ownerDecided("req_fixture", entry.ts)).toBe(true);
+      expect(new SqliteAuditLog(db).ownerDecided("req_broken", entry.ts)).toBe(false);
+      expect(new SqliteAuditLog(db).verify()).toEqual({ ok: false, brokenAt: 2 });
+    } finally { db.close(); }
+  });
+
   it("rolls back both migrations if an index cannot be created", () => {
     const { path } = fixture();
     const old = new Database(path);

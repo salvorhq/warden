@@ -315,12 +315,13 @@ describe("hidden denial and request context", () => {
 });
 
 describe("failure paths", () => {
-  it("denies a pending item when the resumed session has no approval path", async () => {
+  it("keeps a pending item for the owner when the resumed session has no form", async () => {
     const app = makeApp({ [DOB]: fits });
     const id = await pending(app);
-    expect(await app.warden.checkRequest(context(app, new FakeApprover("none")), id)).toEqual(absent);
-    expect(app.pending.get(id)!.items[0]!.state).toBe("denied");
-    expect(app.audit.tail(1)[0]!.entry.items[0]!.outcome).toBe("denied");
+    expect(await app.warden.checkRequest(context(app, new FakeApprover("none")), id)).toMatchObject({ items: [], pending: { request_id: id } });
+    expect(app.pending.get(id)!.items[0]!.state).toBe("pending");
+    app.owner.decide(id, "allow_once");
+    expect((await app.warden.checkRequest(context(app, new FakeApprover("none")), id)).items).toHaveLength(1);
   });
 
   it.each(["initial", "resume"])("keeps approval state recoverable after a source failure on %s", async (mode) => {

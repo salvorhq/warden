@@ -20,11 +20,11 @@ import { NotionBlockedError, NotionToolCheckError, refusedBeforeWrite, type Noti
 import { oneLine } from "../text.js";
 import { quoted, readWords, writeWords } from "./summary.js";
 import {
-  databaseUri, isNotionOperation, normalizeNotionId, pageUri, PEOPLE_ITEM, SEARCH_ITEM, WORKSPACE_ITEM,
+  DATA_SOURCE, databaseUri, isNotionOperation, normalizeNotionId, pageUri, PEOPLE_ITEM, SEARCH_ITEM, WORKSPACE_ITEM,
   type Ancestor, type Chain, type NotionCall, type NotionMeta, type NotionOperation, type NotionResponse, type NotionResultOut,
   type ParentRef, type Person, type SearchHit,
 } from "./types.js";
-import { chatApprovalText, nativeApprovalText } from "../approvals/wording.js";
+import { chatApprovalText } from "../approvals/wording.js";
 
 export interface NotionInput { purpose: string; task_id?: string | null }
 
@@ -80,12 +80,11 @@ const textLength = (call: NotionCall): number => {
 
 /**
  * Review of PR #14: an item description holds page and parent titles. The agent gets it only when it must show the request
- * to the owner itself: native mode, or a read on the chat path in client mode. Chat cannot approve a change, so a
- * change on that path gets no title. A form (client mode) and the owner queue show the
+ * to the owner itself: a read on the chat path. Chat cannot approve a change, so a
+ * change on that path gets no title. A form and the owner queue show the
  * titles to the owner, and the agent sees only a generic item, as in Drive.
  */
-const relay = (ctx: CallContext, request: PendingRequest, op: NotionOperation) =>
-  request.approval_mode === "native" || (request.approval_mode === "client" && approvalPath(ctx) === "chat" && !op.write);
+const relay = (ctx: CallContext, op: NotionOperation) => approvalPath(ctx) === "chat" && !op.write;
 const genericItem = (op: NotionOperation, item: string) =>
   op.write ? "Notion change" : item === SEARCH_ITEM ? "Notion search results" : item === PEOPLE_ITEM ? "Notion people and teams"
     : item.startsWith("notion:database:") ? "Notion database" : "Notion page";
@@ -174,7 +173,7 @@ export class NotionFlow {
       const entry = handle.entry;
       const request = handle.stored(requestId);
       const op = handle.payloadOf<NotionOperation>(request);
-      if (!request || !op || request.agent !== ctx.agent.id || request.approval_mode !== ctx.agent.approval_mode) {
+      if (!request || !op || request.agent !== ctx.agent.id) {
         entry.note = "invalid_request";
         return done(handle, this.reply({}));
       }
@@ -182,14 +181,13 @@ export class NotionFlow {
         entry.note = "invalid_request";
         return done(handle, this.reply({}));
       }
-      // a chat answer in client mode is the agent's word, not the owner's. It cannot approve a change.
-      if (isChat && op.write && request.approval_mode === "client" && answer === "allow_once") {
+      // a chat answer is the agent's word, not the owner's. It cannot approve a change.
+      if (isChat && op.write && answer === "allow_once") {
         entry.note = "write_needs_owner";
-        return done(handle, this.reply({ message: "A Notion change needs the owner's own answer in a form, or an exact rule. Chat approval cannot approve it." }));
+        return done(handle, this.reply({ message: "A Notion change needs the owner's own answer in Warden or in a form, or an exact rule. Chat approval cannot approve it." }));
       }
       handle.adopt(request);
       Object.assign(entry, { purpose: request.purpose, task_id: request.task_id, args: op.args });
-      if (request.approval_mode === "owner") entry.approval_path = "owner";
       const limited = this.limited(handle);
       if (limited) return { ...limited, items: [] as [] };
       // A retry of a write reads the first result. It does not claim again and it does not call Notion.
@@ -449,7 +447,11 @@ export class NotionFlow {
     if (!rows.length) return { hashes };
     switch (call.tool) {
       case "notion_search": {
-        const results = rows.map((r) => ({ id: r.hit!.id, type: r.hit!.kind, title: r.hit!.title, parent: r.hit!.parent, edited: r.hit!.edited }));
+        const results = rows.map((r) => {
+          const hit = r.hit!;
+          return { id: hit.id, type: hit.kind, title: hit.title, parent: hit.parent, edited: hit.edited,
+            ...(hit[DATA_SOURCE] && { [DATA_SOURCE]: true }) };
+        });
         rows.forEach((r, n) => hashes.set(r.key, sha(results[n])));
         return { results, hashes };
       }
@@ -457,7 +459,8 @@ export class NotionFlow {
       case "notion_get_comments": {
         const row = rows[0]!;
         const m = row.meta!;
-        const base = { id: m.id, type: m.kind, title: m.title, parent: m.ancestors?.[0]?.title ?? null };
+        const base = { id: m.id, type: m.kind, title: m.title, parent: m.ancestors?.[0]?.title ?? null,
+          ...(m[DATA_SOURCE] && { [DATA_SOURCE]: true }) };
         const page = call.tool === "notion_fetch" ? { ...base, content: row.content ?? "" } : { ...base, comments: await this.d.source.comments(m.id) };
         hashes.set(row.key, sha(page));
         return { page, hashes };
@@ -491,16 +494,15 @@ export class NotionFlow {
     for (const row of rows) if (row.decision.kind === "ask") op.chains[row.item] = [...(op.chains[row.item] ?? []), ...row.chains];
     const askItems = new Map<string, ApprovalItem>();
     for (const row of rows) if (row.decision.kind === "ask" && !askItems.has(row.item)) askItems.set(row.item, { uri: row.item, description: row.describe, reason: row.decision.reason });
-    const path = approvalPath(ctx);
+    // The chat path is the agent's own word. It cannot approve a change, so a change waits for the owner's own answer.
+    const path = op.write && approvalPath(ctx) === "chat" ? "owner" : approvalPath(ctx);
 
-    if (!request && askItems.size && path !== "none") {
+    if (!request && askItems.size) {
       if (op.call.tool === "notion_search") op.shown = rows.filter((r) => r.decision.kind === "ask").map((r) => r.key);
       request = handle.ask({ question: null, items: [...askItems.values()], payload: op });
     }
     if (request) {
-      // Native and owner modes answer outside this call. Client mode asks the form here.
-      if (request.approval_mode === "owner") entry.approval_path = "owner";
-      else if (path !== "none" && request.approval_mode === "client" && prompt) {
+      if (prompt) {
         const open = handle.request()!.items.filter((i) => i.state === "pending" && askItems.has(i.resource));
         if (open.length) {
           entry.approval_path = path;
@@ -511,8 +513,6 @@ export class NotionFlow {
         }
       }
     }
-    // in client mode, the chat path is the agent's own word. It cannot approve a change.
-    if (op.write && request?.approval_mode === "client" && path === "chat") for (const [item, a] of Object.entries(answers)) if (a === "allow_once") delete answers[item];
 
     return handle.exclusive(async () => {
       handle.assertAuthorized();
@@ -617,7 +617,7 @@ export class NotionFlow {
         }
 
         const open = after?.items.filter((i) => i.state === "pending" || approved(i.state)) ?? [];
-        const shown = (i: { resource: string; description: string }) => (relay(ctx, after!, op) ? i.description : genericItem(op, i.resource));
+        const shown = (i: { resource: string; description: string }) => (relay(ctx, op) ? i.description : genericItem(op, i.resource));
         const pending = after && open.length ? { request_id: after.id, expires_at: after.expires_at, items: open.map(shown), message: this.pendingText(ctx, after, op, open), ...this.d.lifecycle.pendingFields(after) } : null;
 
         const results = (body.results ?? []).filter((r) => outKeys.has(uriOf({ id: r.id, kind: r.type })));
@@ -657,16 +657,8 @@ export class NotionFlow {
   /** The same instructions as a vault request, so every client behaves in one way. */
   private pendingText(ctx: CallContext, request: PendingRequest, op: NotionOperation, items: Array<{ resource: string; description: string; reason: string; state: string }>): string {
     if (items.every((i) => approved(i.state))) return "Approval is saved. Call check_request again to complete delivery.";
-    const action = request.approval_mode === "owner"
-      ? this.d.lifecycle.ownerText("ownerReview", request)
-      : request.approval_mode === "native"
-      ? nativeApprovalText(request.id)
-      : approvalPath(ctx) === "chat" && op.write
-      ? "A Notion change needs the owner's own answer in a form. Chat approval cannot approve it. Call check_request from a client that shows forms, or ask the owner to add a rule."
-      : approvalPath(ctx) === "chat"
-      ? chatApprovalText()
-      : "Call check_request to request approval again.";
+    const action = approvalPath(ctx) === "chat" && !op.write ? chatApprovalText() : this.d.lifecycle.ownerText("ownerReview", request);
     return ["Warden needs the owner's approval.", `Request: ${request.id}`, `Agent: ${request.agent}`, `Purpose: ${oneLine(request.purpose, 2000)}`,
-      ...items.map((i) => `- ${relay(ctx, request, op) ? i.description : genericItem(op, i.resource)}: ${i.reason}`), action].join("\n");
+      ...items.map((i) => `- ${relay(ctx, op) ? i.description : genericItem(op, i.resource)}: ${i.reason}`), action].join("\n");
   }
 }

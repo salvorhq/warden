@@ -122,7 +122,7 @@ export function resultTag(entry: AuditEntry, lookup?: WaitLookup): ResultTag | n
 }
 
 /** The outcomes that gave the agent something, or made the change that it asked for. */
-const GIVEN = new Set(["returned", "delivered", "already_delivered", "written", "created"]);
+export const GIVEN: ReadonlySet<string> = new Set(["returned", "delivered", "already_delivered", "written", "created"]);
 
 export type ActivityTag = { text: string; tone: ResultTag["tone"] | "info" };
 

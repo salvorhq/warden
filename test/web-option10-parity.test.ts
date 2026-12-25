@@ -15,7 +15,9 @@ import { DiskAssetManifest } from "../src/web/assets.js";
 import type { HostedWebOptions } from "../src/web/hosted.js";
 import { glyph } from "../src/web/html-core.js";
 import { agentsPage } from "../src/web/pages/agents.js";
-import { makeApp, StubResolver, tempDb, testConfig } from "./helpers.js";
+import { FakeApprover, makeApp, StubResolver, tempDb, testConfig } from "./helpers.js";
+import { MemorySource } from "./helpers/fake-granola.js";
+import { CONNECTORS, contextFor, openWorld } from "./golden/worlds.js";
 
 const HOST = "owner.warden.example";
 const CSRF = "c".repeat(43);
@@ -412,7 +414,7 @@ describe("the Agents page", () => {
     expect(rows([row({})], [rule("codex"), rule("codex")])).toContain(">2 rules</a>");
     expect(rows([row({})])).toContain(">0 rules</a>");
     expect(page).not.toMatch(/You answer in this app|Agent tokens page|>Copy<\/button><\/div><\/li>/);
-    expect(page).toContain("Ask me in Warden");
+    expect(page).not.toMatch(/Ask me in Warden|Approval mode|name="mode"/);
   });
 
   it("Add agent opens the dialog on this page, and the answer has the token and the setup on this page", async () => {
@@ -515,7 +517,7 @@ describe("the Settings page", () => {
     expect(page).not.toContain("Notification Preferences");
     const info = between(page, 'id="trust-info" hidden>', "</div>");
     expect(info).toContain("When a trusted service changes");
-    expect(info).toContain("Each agent has its own approval mode");
+    expect(info).not.toContain("approval mode");
     expect(page).toContain("The log has 0 entries.");
     for (const key of ["J", "K", "X", "Enter", "A", "D", "1", "7"]) expect(page).toContain(`<kbd>${key}</kbd>`);
     expect(page).toContain('href="/settings/audit-export?format=csv"');
@@ -567,7 +569,7 @@ describe("the hosted option", () => {
     const app = makeApp();
     vi.spyOn(app, "notionStatus").mockReturnValue({ state: "ok", workspace: "Example Co", tools: 3, hidden: [], changed: [], reviewedAt: null });
     const form = between(await open(app, hosted).text("/connections"), '<form method="post" action="/connect/notion/disconnect"', "</form>");
-    expect(form).toContain('data-confirm-style="danger"');
+    expect(form).toContain('<button class="danger">Disconnect</button>');
     expect(form).toContain(`name="csrf" value="${CSRF}"`);
   });
 
@@ -742,6 +744,128 @@ describe("core web UI", () => {
     expect(after).toContain("Denied</dt><dd>0</dd>");
   });
 
+  it.each([
+    ["deny", 1], ["deny", 2], ["allow_once", 1],
+  ] as const)("counts one owner answer (%s, %i resources) during a held call once for each resource", async (answer, count) => {
+    const fits = { relevance: 0.95, purposeFit: 0.95 };
+    const resources = ["vault://person/dob", "vault://home/address"].slice(0, count);
+    const app = makeApp(Object.fromEntries(resources.map((resource) => [resource, fits])), undefined, {}, "sync_wait_seconds: 20");
+    app.agents.add("codex");
+    const t = open(app);
+    const reply = app.warden.ask({ agent: app.agents.get("codex")!, approver: new FakeApprover("none"), signal: new AbortController().signal },
+      { question: "Birthday and address?", purpose: "Fill in a fictional form" });
+    const id = await vi.waitFor(() => { const found = app.owner.list()[0]?.id; expect(found).toBeDefined(); return found!; });
+    app.owner.decide(id, answer);
+    await reply;
+    const entries = app.audit.tail(10).map((row) => row.entry).filter((e) => e.request_id === id);
+    expect(entries.map((e) => [e.tool, e.items.length])).toEqual([["owner_decision", count], ["ask", count]]);
+    const page = await t.text("/");
+    expect(page).toContain(`Denied</dt><dd>${answer === "deny" ? count : 0}</dd>`);
+    expect(page).toContain(`Total approved</dt><dd>${answer === "deny" ? 0 : count}</dd>`);
+  });
+
+  it.each(["in the held call", "in check_request"])("counts an approval that a deny rule stops before the delivery as denied only (%s)", async (where) => {
+    const resource = "vault://person/dob";
+    const held = where === "in the held call";
+    const app = makeApp({ [resource]: { relevance: 0.95, purposeFit: 0.95 } }, undefined, {}, held ? "sync_wait_seconds: 20" : "");
+    app.agents.add("codex");
+    const t = open(app);
+    const ctx = { agent: app.agents.get("codex")!, approver: new FakeApprover("none"), signal: new AbortController().signal };
+    const reply = app.warden.ask(ctx, { question: "Birthday?", purpose: "Fill in a fictional form" });
+    const id = await vi.waitFor(() => { const found = app.owner.list()[0]?.id; expect(found).toBeDefined(); return found!; });
+    if (!held) await reply;
+    app.owner.decide(id, "allow_once");
+    app.rules.setOwnerRule("codex", resource, "deny");
+    const last = held ? await reply : await app.warden.checkRequest(ctx, id);
+    expect(last.items).toEqual([]);
+    const page = await t.text("/");
+    expect(page).toContain("Approved today (UTC)</dt><dd>0</dd>");
+    expect(page).toContain("Total approved</dt><dd>0</dd>");
+    expect(page).toContain("Denied</dt><dd>1</dd>");
+  });
+
+  const stat = (page: string, name: string) => Number(new RegExp(`${name}</dt><dd>(\\d+)</dd>`).exec(page)![1]);
+  const heldCtx = (app: App) => ({ agent: app.agents.get("codex")!, approver: new FakeApprover("none"), signal: new AbortController().signal });
+  const waitingRequest = (app: App) => vi.waitFor(() => { const found = app.owner.list()[0]?.id; expect(found).toBeDefined(); return found!; });
+
+  it.each([
+    ["meetings", "in the held call", 3], ["meetings", "in check_request", 1],
+    ["folders", "in the held call", 2], ["folders", "in check_request", 1],
+  ] as const)("Granola %s: an approval of the list that a deny rule stops is not approved (%s)", async (what, where, denials) => {
+    const held = where === "in the held call";
+    const app = makeApp({}, undefined, { granolaSource: new MemorySource() }, held ? "sync_wait_seconds: 20" : "");
+    app.agents.add("codex");
+    const t = open(app);
+    const ctx = heldCtx(app);
+    const reply = what === "meetings" ? app.granola.listMeetings(ctx, { limit: 20, purpose: "Plan" }) : app.granola.listFolders(ctx, { purpose: "Plan" });
+    const id = await waitingRequest(app);
+    if (!held) await reply;
+    // No await between the two: the held call must find the rule at its delivery.
+    app.owner.decide(id, "allow_once");
+    app.rules.setOwnerRule("codex", "granola:*", "deny");
+    const last = held ? await reply : await app.granola.resume(ctx, id);
+    expect([last.meetings, last.folders]).toEqual([[], []]);
+    const page = await t.text("/");
+    expect(stat(page, "Total approved")).toBe(0);
+    expect(page).toContain("Approved today (UTC)</dt><dd>0</dd>");
+    expect(stat(page, "Denied")).toBe(denials);
+  });
+
+  it("Granola: a delivered list stays approved when only some meetings are denied, and after a later deny rule", async () => {
+    const app = makeApp({}, undefined, { granolaSource: new MemorySource() }, "sync_wait_seconds: 20");
+    app.agents.add("codex");
+    app.rules.setOwnerRule("codex", "granola:meeting:m-board-3", "deny");
+    const t = open(app);
+    const ctx = heldCtx(app);
+    const reply = app.granola.listMeetings(ctx, { limit: 20, purpose: "Plan" });
+    const id = await waitingRequest(app);
+    app.owner.decide(id, "allow_once");
+    expect((await reply).meetings).toHaveLength(2);
+    const counts = async () => { const page = await t.text("/"); return [stat(page, "Total approved"), stat(page, "Denied")]; };
+    expect(await counts()).toEqual([1, 1]);
+    app.rules.setOwnerRule("codex", "granola:*", "deny");
+    await app.granola.resume(ctx, id);
+    expect(await counts()).toEqual([1, 1]);
+  });
+
+  it.each(CONNECTORS)("a withdrawal before the held call resumes is no approval and no denial (%s)", async (connector) => {
+    const world = await openWorld(connector, "sync_wait_seconds: 20");
+    const t = open(world.app);
+    const reply = world.read({ ...contextFor(world, new FakeApprover("elicitation", () => new Promise(() => undefined))), signal: new AbortController().signal } as never);
+    const id = await waitingRequest(world.app);
+    world.app.owner.decide(id, "allow_once");
+    world.app.owner.withdraw(id);
+    expect(world.hasData(await reply as never)).toBe(false);
+    expect(world.app.audit.tail(1)[0]!.entry).toMatchObject({ request_id: id });
+    expect(world.app.audit.tail(1)[0]!.entry.tool).not.toBe("owner_decision");
+    const page = await t.text("/");
+    expect(stat(page, "Total approved")).toBe(0);
+    expect(stat(page, "Denied")).toBe(0);
+  });
+
+  it("keeps a delivered approval as approved when a later deny rule refuses a new check", async () => {
+    const t = open();
+    const item = { resource: "granola:meeting:m1", rule: "default", decision: "ask" } as const;
+    const request = entry({ request_id: "req_given", approval_path: "owner" });
+    t.app.audit.append({ ...request, tool: "owner_decision", items: [{ ...item, outcome: "approved", approval: "allow_once" }] });
+    t.app.audit.append({ ...request, tool: "check_request", items: [{ ...item, outcome: "returned" }] });
+    t.app.audit.append({ ...request, tool: "check_request", items: [{ ...item, rule: "rule: deny", decision: "deny", outcome: "denied" }] });
+    const page = await t.text("/");
+    expect(page).toContain("Total approved</dt><dd>1</dd>");
+    expect(page).toContain("Denied</dt><dd>0</dd>");
+  });
+
+  it("counts an approval once, on the day of the answer, when the call did not deliver it", async () => {
+    const t = open();
+    const item = { resource: "email:*", rule: "default", decision: "ask", outcome: "approved" } as const;
+    const answer = entry({ tool: "owner_decision", approval_path: "owner", request_id: "req_held", items: [{ ...item, approval: "allow_once" }] });
+    t.app.audit.append({ ...answer, ts: "2020-01-01T23:59:59Z" });
+    t.app.audit.append({ ...answer, tool: "search_messages", items: [item] });
+    const page = await t.text("/");
+    expect(page).toContain("Approved today (UTC)</dt><dd>0</dd>");
+    expect(page).toContain("Total approved</dt><dd>1</dd>");
+  });
+
   it("counts each approval and denial in a partial answer", async () => {
     const t = open();
     const item = { rule: "default", decision: "ask" as const };
@@ -795,7 +919,7 @@ describe("core web UI", () => {
     }
     const connections = await t.text("/connections");
     const row = between(connections, '<tr class="svc" id="notion">', "</tr>");
-    expect(row).toMatch(/class="svc-actions"><a class="rules-link"/);
+    expect(row).toMatch(/class="svc-menu"[^]*href="\/rules\?connector=notion"/);
     expect(connections).toContain('class="info-panel" tabindex="0" id="trust-info" hidden>');
     const menu = between(connections, '<ul class="add-list">', "</ul>");
     expect(menu).toContain('data-open="connect-gmail" aria-haspopup="dialog" href="#connect-gmail"');

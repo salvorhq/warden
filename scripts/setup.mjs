@@ -17,12 +17,14 @@ const { values } = parseArgs({ options: {
   "no-prompt": { type: "boolean" }, "replace-command": { type: "boolean" },
   "owner-approval": { type: "boolean" },
   "bin-dir": { type: "string" }, "client-rules": { type: "boolean" }, port: { type: "string" },
-  interactive: { type: "boolean" }, "no-interactive": { type: "boolean" }, skip: { type: "string", multiple: true },
+  interactive: { type: "boolean" }, "no-interactive": { type: "boolean" }, "non-interactive": { type: "boolean" }, verbose: { type: "boolean" }, skip: { type: "string", multiple: true },
   defaults: { type: "boolean" },
   "use-shell-key": { type: "boolean" }, "api-key-from-env": { type: "boolean" }, connect: { type: "string", multiple: true }, "google-address": { type: "string" },
   linger: { type: "boolean" }, "no-linger": { type: "boolean" }, dashboard: { type: "boolean" }, "no-dashboard": { type: "boolean" },
   "after-install": { type: "boolean" }, "no-path-edit": { type: "boolean" },
 } });
+// --non-interactive is another spelling of --no-interactive.
+if (values["non-interactive"]) values["no-interactive"] = true;
 // an npm install ships dist/ and no src/. It needs no npm ci and no build. (Bootstrap: this runs before dist/ exists.)
 const packaged = existsSync(join(repo, "dist", "cli.js")) && !existsSync(join(repo, "src"));
 /** Set in main() from dist/setup/paths.js: the data folder (--home, WARDEN_HOME or the default) and the path module. */
@@ -32,9 +34,13 @@ const prefix = process.env.WARDEN_SERVICE_PREFIX?.trim() || "";
 let node = process.execPath;
 const quote = s => "'" + s.replaceAll("'", "'\\''") + "'";
 const privateWrite = (path, content) => { writeFileSync(path, content, { mode: 0o600 }); chmodSync(path, 0o600); };
+/** Run a build command. Its output shows only with --verbose, or when it fails. */
 const run = (command, args) => {
-  const result = spawnSync(command, args, { cwd: repo, env: process.env, stdio: "inherit" });
-  if (result.status !== 0) throw new Error(`${command} failed.`);
+  const result = spawnSync(command, args, { cwd: repo, env: process.env, encoding: "utf8", maxBuffer: 256 * 1024 * 1024,
+    stdio: values.verbose ? "inherit" : ["ignore", "pipe", "pipe"] });
+  if (result.status === 0) return;
+  if (!values.verbose) process.stderr.write(`${result.stdout ?? ""}${result.stderr ?? ""}`);
+  throw new Error(`${command} ${args.join(" ")} failed.${result.error ? ` ${result.error.message}` : ""}`);
 };
 
 async function prompt(question, secret = false) {
@@ -47,7 +53,7 @@ async function prompt(question, secret = false) {
 }
 
 /** Write the warden command file. It pins a data folder that is not the default, so the command finds this install. */
-function installCommand(dataHome = home) {
+function installCommand(dataHome = home, say = console.log) {
   const bin = paths.commandFile(values["bin-dir"]);
   const cli = paths.cli();
   mkdirSync(dirname(bin), { recursive: true });
@@ -62,15 +68,15 @@ function installCommand(dataHome = home) {
       if (!values["replace-command"]) throw new Error("Another command owns ~/.local/bin/warden. Use --replace-command to preserve it as warden-map.");
       if (existsSync(bin + "-map")) throw new Error("warden-map already exists. Resolve the command conflict first.");
       renameSync(bin, bin + "-map");
-      console.log("Preserved the previous command as warden-map.");
+      say("Preserved the previous command as warden-map.");
     } else if (linked) renameSync(bin, bin + ".previous-link");
   }
   // pin a custom WARDEN_HOME and service prefix, so the command never falls back to the default install.
   const pins = [dataHome !== paths.defaultHome() ? `export WARDEN_HOME=${quote(dataHome)}\n` : "", prefix ? `export WARDEN_SERVICE_PREFIX=${quote(prefix)}\n` : ""].join("");
   writeFileSync(bin, `#!/bin/sh\n# Warden MCP command\n${pins}exec ${quote(node)} ${quote(cli)} "$@"\n`, { mode: 0o755 });
   chmodSync(bin, 0o755);
-  console.log(`Installed ${bin}`);
-  if (!(process.env.PATH ?? "").split(":").includes(dirname(bin))) console.log(`Add ${dirname(bin)} to PATH: export PATH=${quote(dirname(bin))}:"$PATH"`);
+  say(`Installed ${bin}`);
+  if (!(process.env.PATH ?? "").split(":").includes(dirname(bin))) say(`Add ${dirname(bin)} to PATH: export PATH=${quote(dirname(bin))}:"$PATH"`);
 }
 
 function installClientRules() {
@@ -95,6 +101,7 @@ async function installService(label, args, keepAlive, interval) {
 /** A checkout builds dist/ once, before setup reads any compiled module. A package install ships dist/ and skips this. */
 function build() {
   if (packaged) return;
+  console.log("Building Warden from this checkout. The first time takes a minute or two.");
   if (!values["no-install"]) run("npm", ["ci"]);
   run("npm", ["run", "build"]);
 }
@@ -103,11 +110,12 @@ async function main() {
   if (values.help) {
     console.log(`Usage: warden setup [flags] (in a checkout: npm run setup -- [flags])
 
-In a terminal, setup shows what it will do and starts. It asks one question: the OpenRouter API key
-(hidden, press Enter to add it later). Everything else has a default and a flag. Press Ctrl-C to stop.
-Run it again at any time. Existing config, tokens and data stay as they are.
+In a terminal, setup shows its defaults and asks you to confirm them. Then it asks for the OpenRouter API
+key (hidden, press Enter to add it later), connects the sources that you pick, and gives each agent that you
+pick a token and its config to copy. Press Ctrl-C to stop. Without a terminal, or with --defaults, it asks
+nothing about sources and agents. Run it again at any time. Existing config, tokens and data stay as they are.
 
-Flags for the questions that setup does not ask:
+Flags that answer the questions, or change a default:
   --home DIR           Data folder (default: WARDEN_HOME or ~/.config/warden)
   --name NAME          Owner name (default: the full name of your account, else the user name).
                        With an existing config, --interactive --name NAME changes the name.
@@ -115,8 +123,8 @@ Flags for the questions that setup does not ask:
   --use-shell-key      Save OPENROUTER_API_KEY from the shell without the question
   --api-key-from-env   The same as --use-shell-key
   --agent ID           First agent (default claude-code)
-  --connect LIST       Connect these sources at the end: google, granola, notion, whatsapp (macOS).
-                       Separate them with commas. Repeat for more. Default: connect none.
+  --connect LIST       Connect these sources: google, granola, notion, whatsapp (macOS). Setup then does not
+                       ask which ones. Separate them with commas. Repeat for more.
   --google-address A   The Google address for --connect google
   --linger, --no-linger  Linux: keep Warden running after you log out, or not (default: on). Linger
                        tries loginctl, then sudo. sudo may ask for your password
@@ -124,9 +132,12 @@ Flags for the questions that setup does not ask:
   --dashboard          Run the dashboard as a service, also in an existing config (new configs do by default)
   --no-dashboard       A new config without the dashboard service
   --skip STEP          Skip a part: home, services, agent, connect, dashboard (repeat, or use commas)
-  --defaults           Take the default answer for every question and read nothing
+  --defaults           Take the default answer for every question and read nothing. On a terminal, the output keeps
+                       its colors. With --connect, a sign-in opens the browser and waits for at most 5 minutes
   --interactive        Use the interactive setup, also without a terminal
-  --no-interactive     Use the scripted setup
+  --no-interactive     Use the scripted setup, also with other flags (--non-interactive is the same). It connects no
+                       source. In a terminal, it asks for a missing owner name and API key; see --no-prompt
+  --verbose            Show the output of builds and sign-ins. Without it, a build shows output only when it fails
   --after-install      Used by install.sh: skip the overview and steps 1 and 2
   --name, --agent and --api-key-file alone select the scripted setup, as before. Add --interactive to use
   them with the interactive setup. install.sh does this for you.
@@ -138,10 +149,11 @@ Scripted setup (any of these selects it, as before):
   --agent ID         First agent (default claude-code)
   --api-key-file FILE  Read the OpenRouter API key from FILE
   --funnel-port PORT Public Funnel port (default 10000)
-  --owner-approval   Require approval through the local owner command
+  --owner-approval   Turn chat approval off for the agent. Requests always show in the owner queue,
+                     and a client that supports forms also shows a form
   --client-rules     Add source priority to local Claude Code and Codex instructions
   --no-install       Skip npm ci; build still runs
-  --no-service       Do not install launchd services
+  --no-service       Do not install background services, also with the flags above
   --no-prompt        Require flags or existing config
   --replace-command  Preserve an existing warden command as warden-map
   --bin-dir DIR      Choose the command directory
@@ -154,17 +166,22 @@ The services bind 127.0.0.1, and the Tailscale address when Tailscale runs. Setu
   if (Number(process.versions.node.split(".")[0]) < 24) throw new Error("Use Node.js 24 or later.");
   // Build first, also when dist/ exists: after an upgrade in a checkout, dist/ holds the old flag rules.
   build();
-  const { setupMode, parseSkip, skipNumberNote, resolveHomeInput, judgeHome, maskKey } = await import("../dist/setup/plan.js");
+  const { setupMode, skippedSteps, scriptedNote, skipNumberNote, resolveHomeInput, judgeHome, maskKey } = await import("../dist/setup/plan.js");
   ({ paths } = await import("../dist/setup/paths.js"));
   home = values.home === undefined ? paths.home() : resolveHomeInput(values.home, { cwd: process.cwd(), userHome: homedir(), fallback: paths.home() });
-  if (setupMode({ flags: values, stdinTty: Boolean(process.stdin.isTTY), stdoutTty: Boolean(process.stdout.isTTY) }) === "interactive") {
-    const skip = parseSkip(values.skip ?? []);
-    const skipNote = skipNumberNote(values.skip ?? []);
-    if (skipNote) console.error(skipNote);
+  const mode = setupMode({ flags: values, stdinTty: Boolean(process.stdin.isTTY), stdoutTty: Boolean(process.stdout.isTTY) });
+  // --no-service and --skip count in both setups.
+  const skip = skippedSteps(values);
+  const skipNote = skipNumberNote(values.skip ?? []);
+  if (skipNote) console.error(skipNote);
+  const { agentIdProblem } = await import("../dist/setup/agent-config.js");
+  const reserved = values.agent === undefined ? undefined : agentIdProblem(values.agent);
+  if (reserved) throw new Error(reserved);
+  if (mode === "interactive") {
     process.env.WARDEN_HOME = home;
     const { runInteractiveSetup } = await import("../dist/setup/interactive.js");
     node = (await import("../dist/node-path.js")).stableNodePath();
-    process.exitCode = await runInteractiveSetup({ repo, home, homeFromFlag: values.home !== undefined, packaged, skip, defaults: Boolean(values.defaults),
+    process.exitCode = await runInteractiveSetup({ repo, home, homeFromFlag: values.home !== undefined, packaged, skip, defaults: Boolean(values.defaults), verbose: Boolean(values.verbose),
       ...(!packaged || values["bin-dir"] ? { installCommand } : {}),
       name: values.name, aliases: values.alias, noTailscale: values["no-tailscale"], agent: values.agent, apiKeyFile: values["api-key-file"] && resolve(values["api-key-file"]), port: values.port,
       useShellKey: Boolean(values["use-shell-key"] || values["api-key-from-env"]), googleAddress: values["google-address"], afterInstall: Boolean(values["after-install"]), noPathEdit: Boolean(values["no-path-edit"]),
@@ -174,7 +191,11 @@ The services bind 127.0.0.1, and the Tailscale address when Tailscale runs. Setu
       profileLines: (process.env.WARDEN_INSTALL_PROFILE ?? "").split("\n").filter(Boolean) });
     return;
   }
-  if (process.platform !== "darwin" && !values["no-service"]) throw new Error("launchd requires macOS. Use --no-service on another system.");
+  const ignored = scriptedNote(values);
+  if (ignored) console.error(ignored);
+  // --defaults reads nothing, also in the scripted setup.
+  if (values.defaults) values["no-prompt"] = true;
+  if (process.platform !== "darwin" && !skip.has("services")) throw new Error("launchd requires macOS. Use --no-service on another system.");
   if (values.home !== undefined) {
     // --home in the scripted setup: the same checks as step 2, without questions. A folder with other files is used with a warning.
     const { probeHome } = await import("../dist/setup/home.js");
@@ -236,7 +257,7 @@ The services bind 127.0.0.1, and the Tailscale address when Tailscale runs. Setu
     const agents = new AgentStore(db);
     const { privateWrite: savePrivate } = await import("../dist/token-files.js");
     const id = values.agent ?? "claude-code";
-    if (!agents.get(id)) {
+    if (!skip.has("agent") && !agents.get(id)) {
       db.transaction(() => {
         const path = paths.agentToken(id);
         if (existsSync(path)) throw new Error("A saved token file already exists for this ID.");
@@ -245,7 +266,7 @@ The services bind 127.0.0.1, and the Tailscale address when Tailscale runs. Setu
         console.log(`Agent token saved to ${path}`);
       }).immediate();
     }
-    if (values["owner-approval"]) agents.setApprovalMode(id, "owner");
+    if (values["owner-approval"] && !skip.has("agent")) agents.setApprovalMode(id, "owner");
     const path = paths.funnelFile(home);
     if (values["funnel-port"] || existsSync(path)) {
       const { funnelPublicPort, mergeFunnelFile, readFunnelFile, saveFunnelFile } = await import("../dist/funnel-setup.js");
@@ -265,7 +286,7 @@ The services bind 127.0.0.1, and the Tailscale address when Tailscale runs. Setu
       saveFunnelFile(path, funnel);
     }
   } finally { db.close(); }
-  if (!values["no-service"]) {
+  if (!skip.has("services")) {
     // launchd starts the reader independently from the Node.js server.
     const reader = paths.reader();
     if (existsSync(reader)) {
@@ -276,7 +297,7 @@ The services bind 127.0.0.1, and the Tailscale address when Tailscale runs. Setu
     }
     await installService(paths.serviceLabel("server"), [node, paths.cli(), "service", "serve"], true);
     // web.service: true in config.yaml runs the owner web app as a service. The web: keys give its addresses and port.
-    if (config.web.service) await installService(paths.serviceLabel("web"), [node, paths.cli(), "web", "serve"], true);
+    if (config.web.service && !skip.has("dashboard")) await installService(paths.serviceLabel("web"), [node, paths.cli(), "web", "serve"], true);
     if (funnel) {
       await installService(paths.serviceLabel("proxy"), [node, paths.funnelProxy()], true);
       await installService(paths.serviceLabel("funnel"), [node, paths.script("ensure-funnel.mjs")], false, 60);

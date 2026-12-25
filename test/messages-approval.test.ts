@@ -275,26 +275,16 @@ describe("legacy and approval modes", () => {
     expect(app.pending.get(request.id)!.items[0]!.state).toBe("delivered");
   });
 
-  it.each(["chat", "native"])("delivers one weak %s approval without a grant", async (mode) => {
+  it("delivers one weak chat approval without a grant", async () => {
     const { app } = await makeMessagesApp();
-    const agent = app.agents.add("agent", mode === "native" ? { approvalMode: "native" } : { chatApproval: true }).agent;
-    const approver = mode === "native" ? new FakeApprover("elicitation", answerAll("always_allow" as never)) : new ChatApprover();
-    const ctx = { agent, approver };
+    const agent = app.agents.add("agent", { chatApproval: true }).agent;
+    const ctx = { agent, approver: new ChatApprover() };
     const first = await app.messages.read(ctx, { chat: CHATS.family, purpose });
-    if (approver instanceof FakeApprover) expect(approver.prompts).toEqual([]);
     expect(first.chats).toEqual([]);
     expect(first.pending!.message).toContain("approve_request");
     expect((await app.warden.approveRequest(ctx, first.pending!.request_id, "allow_once")).chats).toHaveLength(1);
     expect(app.rules.list().filter((rule) => rule.source === "grant")).toEqual([]);
     expect(app.audit.tail(1)[0]!.entry).toMatchObject({ approval_path: "chat", weak: true });
     expect((await app.warden.checkRequest(ctx, first.pending!.request_id)).chats).toEqual([]);
-  });
-
-  it("does not convert a client approval to native mode", async () => {
-    const { app, agent } = await setup();
-    const first = await app.messages.read({ agent, approver: new FakeApprover("elicitation") }, { chat: CHATS.family, purpose });
-    const native = { ...agent, approval_mode: "native" as const, chat_approval: true };
-    expect((await app.warden.approveRequest({ agent: native, approver: yes() }, first.pending!.request_id, "allow_once")).chats).toEqual([]);
-    expect(app.pending.get(first.pending!.request_id)!.items[0]!.state).toBe("pending");
   });
 });

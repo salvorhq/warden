@@ -3,6 +3,7 @@ import { approved, textWithin, type CallContext } from "./application/context.js
 import type { Call, CallOpening, Lifecycle } from "./application/lifecycle.js";
 import { ownerBase, pendingItems } from "./application/owner.js";
 import type { AuditEntry, AuditItem } from "./audit.js";
+import { vaultId } from "./catalog.js";
 import type { Config } from "./config.js";
 import type { PendingRequest } from "./pending.js";
 import { classify } from "./resolver/classify.js";
@@ -11,7 +12,7 @@ import {
   type ResourceDecision, type ResourceMeta, type ResourceScore,
   type Source, type WardenResponse,
 } from "./types.js";
-import { chatApprovalText, nativeApprovalText } from "./approvals/wording.js";
+import { chatApprovalText } from "./approvals/wording.js";
 
 interface Dependencies {
   source: Source;
@@ -208,8 +209,7 @@ export class VaultFlow {
         const meta = frame.catalog.find((m) => m.uri === score.resource)!;
         this.item(frame, decision, decision.kind === "allow" ? "not_returned" : "pending");
         if (decision.kind === "allow") frame.direct.push(meta.uri);
-        else if (frame.call.path() !== "none") ask.push({ uri: meta.uri, description: meta.description, reason: decision.reason });
-        else this.item(frame, decision, "no_approval_path");
+        else ask.push({ uri: meta.uri, description: meta.description, reason: decision.reason });
       }
       if (ask.length) {
         // A vault request stores no payload: its items name the resources.
@@ -232,8 +232,6 @@ export class VaultFlow {
       if (!request || !frame.call.payloadOf<VaultPayload>(request) || request.agent !== ctx.agent.id) return this.finish(frame);
       // A client cannot turn a locally controlled request into a chat approval.
       if (isChat && (request.approval_mode === "owner" || ctx.agent.approval_mode === "owner")) return this.finish(frame);
-      if (request.approval_mode !== ctx.agent.approval_mode) return this.finish(frame);
-      frame.entry.approval_path = request.approval_mode === "owner" ? "owner" : frame.entry.approval_path;
       frame.call.adopt(request);
       Object.assign(frame.entry, { question: request.question, purpose: request.purpose, task_id: request.task_id });
       frame.catalog = this.deps.source.list().filter((m) => request.items.some((i) => i.resource === m.uri));
@@ -246,21 +244,15 @@ export class VaultFlow {
   private async prompt(frame: Frame): Promise<void> {
     frame.call.assertAuthorized();
     const path = frame.call.path();
-    if (!frame.call.requestId || path === "none") return;
+    if (!frame.call.requestId) return;
     const request = frame.call.request();
     if (!request || request.agent !== frame.ctx.agent.id) return;
-    if (request.approval_mode === "owner") {
-      frame.entry.approval_path = "owner";
-      return;
-    }
     const decisions = this.decide(frame);
     const existing = new Set(this.deps.source.list().map((m) => m.uri));
     const items = request.items.filter((i) => i.state === "pending" && existing.has(i.resource) && decisions.get(i.resource)?.kind !== "deny");
     if (!items.length) return;
     frame.entry.approval_path = path;
     frame.entry.weak = path === "chat";
-    // Native mode accepts answers only through approve_request, never elicitation.
-    if (request.approval_mode === "native") return;
     const result = await frame.call.prompt({
       question: request.question, purpose: request.purpose,
       items: items.map((i) => ({ uri: i.resource, description: i.description, reason: i.reason })),
@@ -314,18 +306,12 @@ export class VaultFlow {
       message: "Approval is saved. Call check_request again to complete delivery.",
       ...this.deps.lifecycle.pendingFields(request),
     };
-    const action = request.approval_mode === "owner"
-      ? this.deps.lifecycle.ownerText("ownerReview", request)
-      : request.approval_mode === "native"
-      ? nativeApprovalText(request.id)
-      : frame.call.path() === "chat"
-      ? chatApprovalText()
-      : "Call check_request to request approval again.";
+    const action = frame.call.path() === "chat" ? chatApprovalText() : this.deps.lifecycle.ownerText("ownerReview", request);
     return {
       request_id: request.id, expires_at: request.expires_at, items: items.map((i) => i.description),
       message: [`Warden needs the owner's approval.`, `Request: ${request.id}`, `Agent: ${request.agent}`,
         ...(request.question ? [`Question: ${request.question}`] : []), `Purpose: ${request.purpose}`,
-        ...items.map((i) => `- ${i.description} (${i.resource}): ${i.reason}`), action].join("\n"),
+        ...items.map((i) => `- ${i.description} (${vaultId(i.resource)}): ${i.reason}`), action].join("\n"),
       ...this.deps.lifecycle.pendingFields(request),
     };
   }
@@ -349,8 +335,7 @@ export class VaultFlow {
       let request = ledger.request();
       if (request && request.agent === frame.ctx.agent.id) {
         const denied = request.items.filter((i) => !existing.has(i.resource) || !decisions.has(i.resource) ||
-          decisions.get(i.resource)!.kind === "deny" ||
-          (i.state === "pending" && frame.entry.tool === "check_request" && frame.call.path() === "none"));
+          decisions.get(i.resource)!.kind === "deny");
         ledger.deny(denied.map((i) => i.resource));
         request = ledger.request()!;
         const eligible = Object.fromEntries(Object.entries(frame.answers)

@@ -33,6 +33,8 @@ export interface OAuthSession {
 /** a callback is valid for 10 minutes. */
 export const SESSION_MS = 10 * 60 * 1000;
 
+export const LIST_EMAIL_ACCOUNTS = "SELECT * FROM email_accounts ORDER BY id";
+
 export class EmailAccountStore {
   constructor(private readonly db: SqlDatabase, private readonly now: () => number = Date.now) {}
 
@@ -51,7 +53,7 @@ export class EmailAccountStore {
     return statement(this.db, "SELECT * FROM email_accounts WHERE address = ?").get(normalizeAddress(address)) as EmailAccountRow | undefined;
   }
   list(): EmailAccountRow[] {
-    return statement(this.db, "SELECT * FROM email_accounts ORDER BY id").all() as EmailAccountRow[];
+    return statement(this.db, LIST_EMAIL_ACCOUNTS).all() as EmailAccountRow[];
   }
   addresses(): string[] {
     return this.list().map((row) => row.address);

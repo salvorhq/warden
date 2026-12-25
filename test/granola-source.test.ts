@@ -4,7 +4,8 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { connectGranola } from "../src/granola/connect.js";
 import { GranolaVault } from "../src/granola/credentials.js";
-import { GranolaBlockedError, GranolaMcpSource } from "../src/granola/source.js";
+import { GranolaPageError } from "../src/granola/parse.js";
+import { GranolaBlockedError, GranolaFormatError, GranolaMcpSource } from "../src/granola/source.js";
 import { GRANOLA_ALLOWLIST } from "../src/granola/types.js";
 import { UpstreamError, UpstreamMcp } from "../src/upstream/mcp.js";
 import { startFakeGranola } from "./helpers/fake-granola.js";
@@ -169,5 +170,74 @@ describe("search_meetings replaces list_meetings", () => {
     expect((await source.getMeetings(["m-team-1"]))[0]).toMatchObject({ id: "m-team-1" });
     expect(await source.transcript("m-team-1")).toContain("Ana");
     expect(await source.folders()).toHaveLength(2);
+  });
+});
+
+describe("a response that is not complete", () => {
+  /** A source whose upstream gives these pages, one for each call. */
+  function scripted(...pages: Array<Record<string, unknown> | Error>) {
+    const args: Array<Record<string, unknown>> = [];
+    const session = { fingerprint: async () => ({ tools: Object.fromEntries(GRANOLA_ALLOWLIST.map((t) => [t, "h"])) }),
+      call: async (_tool: string, sent: Record<string, unknown>) => { args.push(sent); const page = pages.shift(); if (!page) throw new Error("no page left"); if (page instanceof Error) throw page; return page; } };
+    const fingerprint = { tools: Object.fromEntries(GRANOLA_ALLOWLIST.map((t) => [t, "h"])) };
+    const source = new GranolaMcpSource({ upstream: { url: "http://127.0.0.1", session: (work: (s: unknown) => unknown) => work(session) } as never,
+      vault: { load: () => ({ fingerprint }), acceptTools: async () => undefined } as never, cacheMs: 180_000 });
+    return { source, args };
+  }
+  const range = { since: null, until: null };
+  const row = (id: string, folder = "f1") => ({ id, title: id, folders: [{ id: folder }] });
+
+  it("fails the whole list when a later page is malformed, cut short or not available, and caches nothing", async () => {
+    for (const bad of [{ meetings: [{ title: "no ID" }] }, { meetings: [], truncated: true }, new UpstreamError("down", 500)]) {
+      const { source, args } = scripted({ meetings: [row("m1")], next_cursor: "c" }, bad, { meetings: [row("m2")] });
+      await expect(source.listMeetings(range)).rejects.toBeInstanceOf(bad instanceof Error ? UpstreamError : GranolaFormatError);
+      expect(args).toHaveLength(2);
+      expect((await source.listMeetings(range)).map((m) => m.id)).toEqual(["m2"]);
+    }
+  });
+
+  it("refuses a repeated cursor, an endless list, and a total that does not agree with all pages", async () => {
+    await expect(scripted({ meetings: [], next_cursor: "c" }, { meetings: [], next_cursor: "c" }).source.listMeetings(range)).rejects.toBeInstanceOf(GranolaPageError);
+    await expect(scripted(...Array.from({ length: 11 }, (_, n) => ({ meetings: [], next_cursor: `c${n}` }))).source.listMeetings(range)).rejects.toBeInstanceOf(GranolaPageError);
+    await expect(scripted({ meetings: [row("m1")], total_count: 3, next_cursor: "c" }, { meetings: [row("m2")] }).source.listMeetings(range)).rejects.toBeInstanceOf(GranolaPageError);
+  });
+
+  it("joins the copies of a meeting on two pages, and marks a conflict", async () => {
+    const { source } = scripted({ meetings: [row("m1"), row("m2")], next_cursor: "c" }, { meetings: [row("m1"), row("m2", "f2")] });
+    const list = await source.listMeetings(range);
+    expect(list).toHaveLength(2);
+    expect(list[0]).not.toHaveProperty("conflict");
+    expect(list[1]).toMatchObject({ id: "m2", conflict: true, folders: null });
+  });
+
+  it("joins the copies in get_meetings, and drops a meeting that was not asked for", async () => {
+    const { source } = scripted({ meetings: [row("m1"), row("m1", "f2"), row("m9")] });
+    expect(await source.getMeetings(["m1"])).toEqual([expect.objectContaining({ id: "m1", conflict: true })]);
+  });
+
+  it("makes one call for a batch that fails", async () => {
+    const { source, args } = scripted(new UpstreamError("bad meeting", 500), { meetings: [row("m1")] });
+    await expect(source.metadata(["m1", "m2"])).rejects.toBeInstanceOf(UpstreamError);
+    expect(args).toEqual([{ meeting_ids: ["m1", "m2"] }]);
+  });
+
+  it("follows every folder page, and refuses a repeated page or a total that does not agree", async () => {
+    const good = scripted({ folders: [{ id: "f1" }], next_offset: 1, total_count: 2 }, { folders: [{ id: "f2" }] });
+    expect((await good.source.folders()).map((f) => f.id)).toEqual(["f1", "f2"]);
+    expect(good.args.map((a) => a.offset)).toEqual([undefined, 1]);
+    await expect(scripted({ folders: [], next_offset: 1 }, { folders: [], next_offset: 1 }).source.folders()).rejects.toBeInstanceOf(GranolaPageError);
+    await expect(scripted({ folders: [{ id: "f1" }], total_count: 2 }).source.folders()).rejects.toBeInstanceOf(GranolaPageError);
+    await expect(scripted({ folders: [{ id: "f1", title: "A" }], next_offset: 1 }, { folders: [{ id: "f1", title: "B" }] }).source.folders()).rejects.toBeInstanceOf(GranolaFormatError);
+  });
+
+  it("never gives a part of a transcript", async () => {
+    const cases: Array<Array<Record<string, unknown>>> = [
+      [{ transcript: "ab", next_offset: 2 }, { transcript: "cd", next_offset: 2 }],
+      [{ transcript: "ab", total_chars: 9 }],
+      Array.from({ length: 26 }, (_, n) => ({ transcript: "a", next_offset: n + 1 })),
+    ];
+    for (const pages of cases) await expect(scripted(...pages).source.transcript("m1")).rejects.toBeInstanceOf(GranolaPageError);
+    expect(await scripted({ transcript: "ab", next_offset: 2, total_chars: 3 }, { transcript: "c", total_chars: 3 }).source.transcript("m1")).toBe("abc");
+    expect(await scripted({ transcript: ["a"], next_offset: 1 }, { transcript: ["b"] }).source.transcript("m1")).toBe("a\nb");
   });
 });

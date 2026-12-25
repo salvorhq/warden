@@ -66,13 +66,13 @@ export class UpstreamVault<C extends UpstreamCredentials = UpstreamCredentials> 
   /** True when a credentials file exists. It can still be unreadable. */
   exists(): boolean { return existsSync(this.file); }
 
-  private key(create: boolean): Buffer | null {
+  private key(create: boolean, readOnly = false): Buffer | null {
     if (!existsSync(this.keyFile)) {
       if (!create) return null;
       privateWrite(this.keyFile, randomBytes(32).toString("hex") + "\n");
     }
     // This repair was on main before the one file-mode rule. It stays, so the control is not weaker. It now also logs.
-    if ((statSync(this.keyFile).mode & 0o777) !== 0o600) {
+    if (!readOnly && (statSync(this.keyFile).mode & 0o777) !== 0o600) {
       this.logger.event("secret_file_mode", { kind: "upstream_key", file: "key", mode: `0${(statSync(this.keyFile).mode & 0o777).toString(8).padStart(3, "0")}`, wanted: "0600", action: "chmod" });
       chmodSync(this.keyFile, 0o600);
     }
@@ -91,26 +91,26 @@ export class UpstreamVault<C extends UpstreamCredentials = UpstreamCredentials> 
     this.changed();
   }
 
-  load(): C | null {
+  load({ readOnly = false }: { readOnly?: boolean } = {}): C | null {
     if (!existsSync(this.file)) { this.cache = null; return null; }
     const fail = () => this.p.needsReconnect(`Cannot read the ${this.p.label} credentials. Run ${this.p.connectCommand}.`);
     try {
       // The stamp is taken before the read, so a write between the two only causes one more read later.
       // A chmod changes the stamp, so a key file with a loose mode is seen and repaired on the next load.
       const stamp = this.version();
-      const text = stamp !== null && this.cache?.stamp === stamp ? this.cache.text : this.decrypt(fail);
+      const text = stamp !== null && this.cache?.stamp === stamp ? this.cache.text : this.decrypt(fail, readOnly);
       const value = JSON.parse(text) as C;
       if (typeof value?.tokens?.access_token !== "string" || typeof value.tokens.refresh_token !== "string" || !value.client?.client_id) throw fail();
       // Only a file that passed every check stays in memory, and only when no file changed during the read (the key repair changes one).
-      if (stamp !== null && this.cache?.stamp !== stamp && this.version() === stamp) this.cache = { stamp, text };
+      if (!readOnly && stamp !== null && this.cache?.stamp !== stamp && this.version() === stamp) this.cache = { stamp, text };
       return value;
     } catch (error) {
       throw this.p.isReconnectError(error) ? error : fail();
     }
   }
 
-  private decrypt(fail: () => Error): string {
-    const key = this.key(false);
+  private decrypt(fail: () => Error, readOnly: boolean): string {
+    const key = this.key(false, readOnly);
     if (!key) throw fail();
     // The one file-mode rule: a credentials file that others can read gives a warning. It is still used.
     checkSecretFile(this.file, { kind: "upstream_credentials", onBad: "warn", logger: this.logger });

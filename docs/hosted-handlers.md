@@ -58,7 +58,7 @@ The SDK gets the principal as `authInfo`: `token` is `principal.binding`, `clien
 - `initialize` gets its normal answer, with no session id. A request that is not `initialize` needs no `initialize` before it.
 - A notification (such as `notifications/initialized`) gets 202 with no body. A stateless server writes no `[warden] session:` log line: a new server never saw the client's `initialize`, so the line would say nothing true.
 - At delivery, the tools run `isAuthorized` again, as on the Node path. A principal that lost its authority during the request gets no data. The handler checks it again after `server.connect` and before the answer leaves, after the cleanup (step 7).
-- No stream exists, so Warden never asks for a client form (elicitation) in this mode. A tool-set change shows at the next request. The approval path depends on the agent's mode. See "Known gaps".
+- No stream exists, so Warden never asks for a client form (elicitation) in this mode. A tool-set change shows at the next request. Each request that needs approval waits in the owner queue, and the call returns the pending answer at once.
 - A client abort (`request.signal`) aborts the tool call and ends the request with 400 `request aborted`.
 
 ### The Google callback
@@ -137,7 +137,6 @@ The handlers trust what the Durable Object passes in. These checks belong to the
 - TLS. The `scheme` of `McpOriginPolicy` checks only the text of the Origin header. The hosted boundary must refuse a request that did not arrive over TLS.
 - The header size and the header count. The handlers read only the headers that they need.
 - The read-only connector scope of the beta. See "Known gaps".
-- The approval path of a stateless agent. See "Known gaps".
 - No storage of upstream names in approval records. Calendar, Drive and Gmail are done (see "Hosted data seams"). The rest is in "Known gaps".
 
 ## Known gaps for hosted, tracked outside this PR
@@ -147,7 +146,7 @@ These are existing behaviors of the connectors and of the hosted profile. They n
 - Approval records store upstream names. In the hosted profile, Calendar, Drive and Gmail no longer do (see "Hosted data seams"). The remaining items: Notion and Granola descriptions go into `pending_requests` (the operation and the question). They stay after the decision. A hosted storage format with identifiers only is needed for them.
 - Gmail attachment handles: in the hosted profile, the handle row holds only identifiers, fixed values and salted hashes (see "Hosted data seams"). An expired handle row stays in the table until another handle is created.
 - Rows from before this change keep what they stored. Hosted pending requests and handles that an older core wrote can hold names, addresses and Gmail types. The hosted flows no longer read such a request: an operation without `HOSTED_OPERATION_FORMAT` is unreadable, so its question and summary are not shown, returned or copied, and an old handle type gives `not_available`. The rows themselves stay until they expire or the hosted service removes them. The audit entries form a hash chain, so old audit rows need a separate decision.
-- The stateless approval path can be none. The default agent mode is client. A stateless server has no client form capability, and the hosted profile turns off chat approval. So a client or native agent gets `no_approval_path`. The hosted service must create owner-mode agents, or Warden needs an explicit hosted owner fallback.
+- A stateless call returns the pending answer at once. It shows no form and holds no wait: `sync_wait_seconds` has no effect in the hosted profile. The hosted service must hold the stream itself when it wants the answer in the same call. The request is always in the owner queue, for each agent mode.
 - No hosted read-only connector capability. Drive and Calendar write tools appear when the account's scopes allow them. A tool that is visible is not a permission to write: the connector policy checks still apply. But the hosted profile does not forbid the write tools, and a Drive read scope alone can turn on the tool group that holds write tools. No test pins a read-only restriction for the hosted beta.
 - The hosted instructions name tools that the hosted profile turns off (`approve_request`, `submit_feedback`).
 - The abort signal does not reach most provider calls (Drive, Calendar and Gmail reads of a tool call, the web name lookups), their retry delays or their pagination. Only the hosted approval page display read stops its token wait, its HTTP request and its retry wait at the deadline.

@@ -19,13 +19,14 @@ import { feedback } from "./cli/feedback.js";
 import { funnel } from "./cli/funnel.js";
 import { google } from "./cli/google.js";
 import { granola } from "./cli/granola.js";
-import { USAGE } from "./cli/help.js";
+import { usageText } from "./cli/help.js";
 import { notion } from "./cli/notion.js";
 import { rule } from "./cli/rule.js";
 import { service } from "./cli/service.js";
 import { open, UNKNOWN, type Command, type IO } from "./cli/shared.js";
 import { token } from "./cli/token.js";
 import { trust } from "./cli/trust.js";
+import { createUi } from "./cli/ui.js";
 import { runUninstall } from "./cli/uninstall.js";
 import { vault } from "./cli/vault.js";
 import { web } from "./cli/web.js";
@@ -49,7 +50,7 @@ function shownWords(argv: string[]): string {
   return ["warden", ...words].join(" ").replace(/[^\x20-\x7e]/g, "?");
 }
 
-export async function runCli(argv: string[], io: IO = { out: console.log, err: console.error }): Promise<number> {
+export async function runCli(argv: string[], io: IO = { out: console.log, err: console.error, ui: createUi({ stream: process.stdout }) }): Promise<number> {
   const [cmd, sub, ...rest] = argv;
   const apps: App[] = [];
   const openManaged = () => { const result = open(); apps.push(result.app); return result; };
@@ -59,7 +60,7 @@ export async function runCli(argv: string[], io: IO = { out: console.log, err: c
       case "help":
       case "--help":
       case "-h":
-        io.out(USAGE); return 0;
+        io.out(usageText(io.ui?.tty ? io.ui : undefined)); return 0;
       case "--version":
       case "-V":
         io.out(`warden ${WARDEN_VERSION}`); return 0;
@@ -82,7 +83,8 @@ export async function runCli(argv: string[], io: IO = { out: console.log, err: c
     for (const app of apps) app.close();
   }
   io.err(`Unknown command: ${shownWords(argv)}`);
-  io.err(USAGE);
+  // stderr can be a terminal when stdout is not, and the other way round.
+  io.err(usageText(io.ui && process.stderr.isTTY ? createUi({ stream: process.stderr }) : undefined));
   return 1;
 }
 

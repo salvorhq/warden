@@ -1,4 +1,5 @@
-import { CHAT_URI, isCalendarOperation, isDriveOperation, isQueryOperation, isEmailOperation, isV2Operation, SOURCE_LABEL, sourceOf, type AuditArgs, type StoredOperation } from "./types.js";
+import { EMAIL_MESSAGE_URI, parseSelector } from "./email/uri.js";
+import { CHAT_URI, MESSAGE_URI, isCalendarOperation, isDriveOperation, isQueryOperation, isEmailOperation, isV2Operation, SOURCE_LABEL, sourceOf, type AuditArgs, type StoredOperation } from "./types.js";
 
 /** Jev gets the need and purpose, never chat metadata. */
 export function describeNeed(operation: StoredOperation): string {
@@ -15,12 +16,27 @@ export function describeNeed(operation: StoredOperation): string {
 /** the query approval also covers the attachments of the returned messages. The prompt cannot list them, because Warden reads no message before approval. */
 export const ATTACHMENT_NOTE = "Includes the attachments of returned messages";
 
+/** Only use this for a chat ID, never a name, purpose or query. */
+export function plainChat(uri: string): string {
+  return uri.replace(/^whatsapp:\/\//, "").replace(/^email:\/\/addr\//, "").replace(/^email:\/\/domain\//, "@");
+}
+
+function clientArgument(key: string, value: unknown, email: boolean): unknown {
+  if (typeof value !== "string") return value;
+  if (key === "chat" && (email ? parseSelector(value).kind !== "name" : CHAT_URI.test(value))) return plainChat(value);
+  if (key === "around" && (email ? EMAIL_MESSAGE_URI : MESSAGE_URI).test(value)) return value.slice(value.indexOf("://") + 3);
+  return value;
+}
+
 /** Only caller arguments may enter a public approval summary. Legacy rows have no proven public arguments. */
-export function describeOperation(op: StoredOperation): string {
+export function describeOperation(op: StoredOperation, display: "original" | "client" = "original"): string {
   if (isCalendarOperation(op) || isDriveOperation(op)) return op.summary;
   const head = `${op.op} ${SOURCE_LABEL[sourceOf(op)]} messages`;
   if (!isV2Operation(op)) return head;
-  const args = Object.entries(op.publicArgs).map(([key, value]) => `${key}=${JSON.stringify(value)}`);
+  const args = Object.entries(op.publicArgs).map(([key, value]) => {
+    const shown = display === "client" ? clientArgument(key, value, isEmailOperation(op)) : value;
+    return `${key}=${JSON.stringify(shown)}`;
+  });
   const context = isEmailOperation(op) && !(op.query.op === "read" && op.query.around)
     ? ["Includes older permitted context from selected email threads"] : [];
   return [head, ...args, ...context, ATTACHMENT_NOTE].join("; ");

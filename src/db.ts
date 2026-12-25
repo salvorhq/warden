@@ -1,6 +1,7 @@
 import Database from "better-sqlite3";
 import { chmodSync, existsSync, mkdirSync, closeSync, openSync } from "node:fs";
 import { dirname } from "node:path";
+import { pathToFileURL } from "node:url";
 import { assertSchemaSupported, migrateSchema } from "./store/sqlite/migrations/index.js";
 export { MEMORY_TOOLS, MEMORY_KINDS, MEMORY_CAPTURE_METHODS } from "./store/sqlite/migrations/001-adopt-legacy.js";
 import { assertLiveDbAllowed, type LiveDbGuard } from "./live-db-guard.js";
@@ -43,6 +44,27 @@ export function openDb(path: string, guard?: LiveDbGuard, options: OpenOptions =
     assertSchemaSupported(db);
     db.pragma("journal_mode = WAL");
     migrateSchema(db);
+    return db;
+  } catch (error) {
+    db.close();
+    throw error;
+  }
+}
+
+/** Never create or migrate the database. Without a WAL, immutable mode avoids sidecar files.
+ * An active or leftover WAL can contain committed changes. Use normal SQLite locks to read it.
+ * SQLite may create or rebuild the -shm index even on a read-only connection.
+ */
+export async function openDiagnosticDb(path: string, guard?: LiveDbGuard) {
+  assertLiveDbAllowed(path, guard);
+  if (!existsSync(path)) return;
+  const { DatabaseSync } = await import("node:sqlite");
+  const uri = pathToFileURL(path);
+  if (!existsSync(path + "-wal")) uri.searchParams.set("immutable", "1");
+  const db = new DatabaseSync(uri.href, { readOnly: true });
+  try {
+    db.exec("PRAGMA busy_timeout = 5000");
+    assertSchemaSupported(db);
     return db;
   } catch (error) {
     db.close();

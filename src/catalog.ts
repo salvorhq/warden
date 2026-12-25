@@ -28,6 +28,10 @@ const ENTRIES: Entry[] = [
   ["pref_frequent_flyer", "vault://preferences/frequent_flyer", "{name}'s frequent-flyer programs and member numbers", "medium"],
 ];
 
+export function vaultId(uri: string): string {
+  return uri.replace(/^vault:\/\//, "");
+}
+
 export function buildCatalog(subjectName: string): ResourceMeta[] {
   return ENTRIES.map(([key, uri, description, sensitivity]) => ({
     key,

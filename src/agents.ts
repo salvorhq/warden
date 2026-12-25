@@ -3,7 +3,11 @@ import type { SqlDatabase } from "./ports/sql.js";
 import { createHash, randomBytes } from "node:crypto";
 import { isAgentClient, isAgentLabel } from "./agent-clients.js";
 
-export type ApprovalMode = "client" | "owner" | "native";
+/**
+ * A stored setting of the agent. It does not select where the owner answers: every request is in the owner's queue, and a client
+ * with forms also shows a form. "owner" only excludes chat approval.
+ */
+export type ApprovalMode = "client" | "owner";
 
 export interface AgentRow {
   id: string;
@@ -19,7 +23,8 @@ export interface AgentRow {
 
 interface DbRow {
   id: string;
-  approval_mode: "client" | "owner";
+  approval_mode: ApprovalMode;
+  /** 1: an agent of the removed native mode. That mode turned chat_approval on by itself, so toRow ignores the flag of such a row. */
   native_approval: number;
   chat_approval: number;
   prompt_wait_s: number | null;
@@ -30,8 +35,7 @@ interface DbRow {
 
 const COLUMNS = "id, approval_mode, native_approval, chat_approval, prompt_wait_s, created_at, label, client";
 const toRow = ({ native_approval, label, client, ...r }: DbRow): AgentRow => ({
-  ...r, approval_mode: r.approval_mode === "client" && native_approval === 1 ? "native" : r.approval_mode,
-  chat_approval: r.chat_approval === 1, ...(label === null ? {} : { label }), ...(client === null ? {} : { client }),
+  ...r, chat_approval: r.chat_approval === 1 && native_approval !== 1, ...(label === null ? {} : { label }), ...(client === null ? {} : { client }),
 });
 const ID = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 
@@ -53,15 +57,15 @@ export class AgentStore {
       throw new Error("The prompt wait must be a positive number");
     }
     if (this.get(id)) throw new Error(`Agent "${id}" exists`);
-    if (opts.approvalMode && !["client", "owner", "native"].includes(opts.approvalMode)) throw new Error("Invalid approval mode");
+    if (opts.approvalMode && !["client", "owner"].includes(opts.approvalMode)) throw new Error("Invalid approval mode");
     if (opts.approvalMode === "owner" && opts.chatApproval) throw new Error("Owner approval cannot use chat approval");
     if (opts.label !== undefined && !isAgentLabel(opts.label)) throw new Error("Invalid agent name");
     if (opts.client !== undefined && !isAgentClient(opts.client)) throw new Error("Invalid agent client");
     const token = `wdn_${randomBytes(32).toString("base64url")}`;
     const createdAt = new Date().toISOString();
-    statement(this.db, "INSERT INTO agents (id, token_hash, approval_mode, native_approval, chat_approval, prompt_wait_s, created_at, label, client) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
-      .run(id, hashToken(token), opts.approvalMode === "owner" ? "owner" : "client", opts.approvalMode === "native" ? 1 : 0,
-        opts.chatApproval || opts.approvalMode === "native" ? 1 : 0, opts.promptWaitS ?? null, createdAt, opts.label ?? null, opts.client ?? null);
+    statement(this.db, "INSERT INTO agents (id, token_hash, approval_mode, chat_approval, prompt_wait_s, created_at, label, client) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+      .run(id, hashToken(token), opts.approvalMode ?? "client",
+        opts.chatApproval ? 1 : 0, opts.promptWaitS ?? null, createdAt, opts.label ?? null, opts.client ?? null);
     return { agent: this.get(id)!, token };
   }
 
@@ -108,11 +112,11 @@ export class AgentStore {
   }
 
   setApprovalMode(id: string, mode: ApprovalMode): AgentRow {
-    if (!["client", "owner", "native"].includes(mode)) throw new Error("Use owner, client, or native for the approval mode");
+    if (!["client", "owner"].includes(mode)) throw new Error("Use owner or client for the approval mode");
     if (!this.get(id)) throw new Error(`Agent "${id}" does not exist`);
-    statement(this.db, `UPDATE agents SET approval_mode = ?, native_approval = ?, chat_approval =
-      CASE WHEN ? = 'native' THEN 1 WHEN ? = 'owner' OR native_approval = 1 THEN 0 ELSE chat_approval END WHERE id = ?`)
-      .run(mode === "owner" ? "owner" : "client", mode === "native" ? 1 : 0, mode, mode, id);
+    statement(this.db, `UPDATE agents SET approval_mode = ?, native_approval = 0, chat_approval =
+      CASE WHEN ? = 'owner' OR native_approval = 1 THEN 0 ELSE chat_approval END WHERE id = ?`)
+      .run(mode, mode, id);
     return this.get(id)!;
   }
 

@@ -25,7 +25,7 @@ type Pending = { request_id: string; message: string; approval_url?: string };
 function vaultApp(extra: string) {
   const app = buildApp(testConfig(extra), tempDb(), new StubResolver({ "vault://person/dob": { relevance: 0.9, purposeFit: 0.9 } }), undefined, { whatsappEnabled: () => false });
   for (const [key, value] of Object.entries(FICTIONAL)) app.vault.set(key, value);
-  const ask = async (mode: "owner" | "client" | "native") => {
+  const ask = async (mode: "owner" | "client") => {
     const agent = app.agents.add(`agent-${mode}`, { approvalMode: mode }).agent;
     return await app.warden.ask({ agent, approver: new FakeApprover("none") }, { question: "date of birth?", purpose: "Fill in a form" }) as unknown as { pending: Pending };
   };
@@ -56,11 +56,11 @@ describe("the approval link of a pending answer", () => {
     expect(approvalOrigin(web("port: 7420"))).toBeUndefined();
   });
 
-  it("a client or native request, which the owner cannot answer in the web app, gets no link", async () => {
+  it("a client request gets the same link, because the owner can answer every request in the web app", async () => {
     const { ask } = vaultApp('web: { approval_origin: "https://box.ts.net:7443" }');
-    for (const mode of ["client", "native"] as const) {
-      expect([mode, /approval_url|\/approvals\//.test(JSON.stringify(await ask(mode)))]).toEqual([mode, false]);
-    }
+    const { pending } = await ask("client");
+    expect(pending.approval_url).toBe(`https://box.ts.net:7443/approvals/${pending.request_id}`);
+    expect(pending.message).toContain(` ${pending.approval_url} `);
   });
 
   it("an approved request that failed at the source asks for a retry, never for a second approval (review m3)", async () => {
@@ -85,7 +85,7 @@ describe("the approval link of a pending answer", () => {
 
   it("no link when no item of the request waits", () => {
     const { app } = vaultApp("");
-    const fields = (states?: string[]) => app.lifecycle.pendingFields({ id: "req_1", approval_mode: "owner", ...(states ? { items: states.map((state) => ({ state })) } : {}) });
+    const fields = (states?: string[]) => app.lifecycle.pendingFields({ id: "req_1", ...(states ? { items: states.map((state) => ({ state })) } : {}) });
     expect([fields(), fields(["approved_once", "pending"]), fields(["approved_once"]), fields(["denied", "delivered"])]).toEqual([{ approval_url: "/approvals/req_1" }, { approval_url: "/approvals/req_1" }, {}, {}]);
   });
 

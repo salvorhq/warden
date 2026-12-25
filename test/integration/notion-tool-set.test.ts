@@ -40,7 +40,7 @@ afterEach(async () => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-async function connect(mode: "client" | "owner" | "native" = "client") {
+async function connect(mode: "client" | "owner" = "client") {
   const token = app.agents.add(`bot-${mode}-${clients.length}`, { approvalMode: mode }).token;
   const client = new Client({ name: "t", version: "1" });
   const changes = { count: 0 };
@@ -94,7 +94,7 @@ it("hides the tools until the tool list is pinned, and never offers an unknown u
 
 it("notifies every agent mode, and sends nothing for a token refresh", async () => {
   cli.save(creds(pin("notion-search")));
-  const sessions = await Promise.all((["client", "owner", "native"] as const).map(connect));
+  const sessions = await Promise.all((["client", "owner"] as const).map(connect));
   cli.invalidate(); // a token refresh rewrites the file
   cli.save(creds(pin("notion-search")));
   await settle();

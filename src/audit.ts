@@ -1,4 +1,5 @@
 import { statement } from "./store/sqlite/statements.js";
+import { OWNER_DECISION_REQUEST } from "./store/sqlite/migrations/005-owner-decision-index.js";
 import type { SqlDatabase } from "./ports/sql.js";
 import { createHash } from "node:crypto";
 import type { WriteAudit } from "./executions.js";
@@ -216,6 +217,11 @@ export interface AuditLog {
   /** The agent names of the entries in a bounded sequence window, sorted. It reads no entry outside the window. */
   agents(window: { afterSeq: number; beforeSeq?: number }): string[];
   tail(n: number): Array<{ seq: number; hash: string; entry: AuditEntry }>;
+  /**
+   * True when the log has an owner answer for the request. `since`: the creation time of the request.
+   * Optional: without it, an entry keeps the path of its own call.
+   */
+  ownerDecided?(requestId: string, since: string): boolean;
 }
 
 /**
@@ -247,6 +253,9 @@ export function canonicalJson(value: unknown): string {
   if (json === undefined) throw new Error("The audit entry must be JSON data");
   return json;
 }
+
+/** It runs inside the closing transaction of a call, so it must use the index audit_owner_decision (migration 005). */
+export const OWNER_DECIDED_SQL = `SELECT 1 FROM audit WHERE ${OWNER_DECISION_REQUEST} = ? AND ts >= ? LIMIT 1`;
 
 const hashOf = (prevHash: string, entryJson: string) =>
   createHash("sha256").update(prevHash).update(entryJson).digest("hex");
@@ -283,6 +292,10 @@ export class SqliteAuditLog implements AuditLog, AuditCheckpointReader {
   hashAt(seq: number): string | undefined {
     positiveInteger(seq, "sequence");
     return (statement(this.db, "SELECT hash FROM audit WHERE seq = ?").get(seq) as { hash: string } | undefined)?.hash;
+  }
+
+  ownerDecided(requestId: string, since: string): boolean {
+    return statement(this.db, OWNER_DECIDED_SQL).get(requestId, since) !== undefined;
   }
 
   /** Newest first. Pass the last sequence as beforeSeq for the next page. Time bounds are inclusive. */
@@ -353,6 +366,15 @@ export class SqliteAuditLog implements AuditLog, AuditCheckpointReader {
     })();
     if (options !== undefined) return result;
     return result.ok ? { ok: true } : { ok: false, brokenAt: result.brokenAt };
+  }
+
+  /** Oldest first so a busy writer cannot push unread entries out of the next batch. */
+  after(seq: number, limit: number): AuditRow[] {
+    nonNegativeInteger(seq, "lower bound");
+    positiveInteger(limit, "page limit", 10_000);
+    const rows = statement(this.db, "SELECT seq, hash, entry FROM audit WHERE seq > ? ORDER BY seq LIMIT ?")
+      .all(seq, limit) as StoredAuditRow[];
+    return rows.map(decodeRow);
   }
 
   tail(n: number): Array<{ seq: number; hash: string; entry: AuditEntry }> {

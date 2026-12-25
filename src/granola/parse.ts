@@ -1,28 +1,48 @@
-import type { FolderInfo, FolderRef, MeetingDetail, Person } from "./types.js";
+import { mergeFolders } from "./duplicates.js";
+import { isGranolaId, type FolderInfo, type MeetingDetail, type Person } from "./types.js";
+import { GranolaFormatError, GranolaPageError, hasStructure, readXml, unescapeXml, type XmlNode } from "./xml.js";
+
+export { GranolaFormatError, GranolaPageError };
 
 /**
- * Granola does not publish a response schema. These readers accept JSON (structured or in text)
- * and the XML-like text that its MCP server returns. They live in one file, so a change in the
- * upstream format needs one fix. An unknown shape throws, and the flow reports "not available".
+ * Granola does not publish a response schema. These readers accept only the shapes that Granola is known to send: JSON (structured or in text)
+ * and the XML-like text of its MCP server. Every list of fields here is an allowlist. An unknown field, a malformed row or an unclear page throws,
+ * nothing of the response is used, and the flow reports "not available". An XML element first becomes the JSON object that says the same, so
+ * both formats pass the same checks.
  */
-export class GranolaFormatError extends Error { constructor(m = "Granola returned a response that Warden cannot read.") { super(m); this.name = "GranolaFormatError"; } }
+const FLAGS = ["has_more", "truncated", "complete", "folders_complete"] as const;
+const COUNTS = ["count", "total_count", "next_offset", "total_chars"] as const;
+const DATES = ["date", "meeting_at", "start_time", "started_at", "start", "created_at"];
+const PEOPLE = ["known_participants", "participants", "attendees"];
+const NOTES = ["enhanced_notes", "summary", "ai_notes", "notes"];
+const PRIVATE_NOTES = ["private_notes", "my_notes", "user_notes"];
+const MEETING_FIELDS = ["id", "title", ...DATES, ...PEOPLE, ...NOTES, ...PRIVATE_NOTES, "folders", "folder_ids", "folders_complete", "folder_count"];
 
 type Obj = Record<string, unknown>;
 const isObj = (v: unknown): v is Obj => !!v && typeof v === "object" && !Array.isArray(v);
-const str = (v: unknown): string | null => typeof v === "string" && v.trim() ? v : typeof v === "number" ? String(v) : null;
-const first = (o: Obj, keys: string[]): unknown => { for (const k of keys) if (o[k] !== undefined && o[k] !== null) return o[k]; return undefined; };
+const isCount = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
+const isSet = (v: unknown): boolean => v !== undefined && v !== null;
+const fail = (): never => { throw new GranolaFormatError(); };
 
-const ENTITIES: Record<string, string> = { "&lt;": "<", "&gt;": ">", "&quot;": '"', "&apos;": "'", "&amp;": "&" };
-const unescapeXml = (s: string) => s.replace(/&(?:lt|gt|quot|apos|amp);/g, (m) => ENTITIES[m]!);
+/** The value as an object with no field outside `allowed`. */
+function objectOf(value: unknown, allowed: readonly string[]): Obj {
+  return isObj(value) && Object.keys(value).every((key) => allowed.includes(key)) ? value : fail();
+}
+/** The first of these fields that says something. Each one that is there must be text. */
+function textOf(o: Obj, keys: readonly string[]): string | null {
+  const texts = keys.map((key) => o[key]).filter(isSet);
+  if (!texts.every((t): t is string => typeof t === "string")) return fail();
+  return texts.find((t) => t.trim()) ?? null;
+}
 
 export function isoDate(value: unknown): string | null {
-  const text = str(value);
-  if (!text) return null;
-  const time = /(?:Z|[+-]\d\d:?\d\d|UTC|GMT)$/i.test(text) || /^\d{4}-\d\d-\d\d$/.test(text) ? Date.parse(text) : Date.parse(`${text} UTC`);
+  if (typeof value !== "string" || !value.trim()) return null;
+  const time = /(?:Z|[+-]\d\d:?\d\d|UTC|GMT)$/i.test(value) || /^\d{4}-\d\d-\d\d$/.test(value) ? Date.parse(value) : Date.parse(`${value} UTC`);
   return Number.isFinite(time) ? new Date(time).toISOString() : null;
 }
 
 function people(value: unknown): Person[] {
+  if (!isSet(value)) return [];
   if (typeof value === "string") {
     return value.split(/,(?![^<]*>)/).map((part) => {
       const email = /<([^<>@\s]+@[^<>\s]+)>/.exec(part)?.[1] ?? null;
@@ -30,160 +50,233 @@ function people(value: unknown): Person[] {
       return { name: name || email || "", email };
     }).filter((p) => p.name);
   }
-  if (!Array.isArray(value)) return [];
+  if (!Array.isArray(value)) return fail();
   return value.flatMap((entry): Person[] => {
     if (typeof entry === "string") return people(entry);
-    if (!isObj(entry)) return [];
-    const email = str(first(entry, ["email", "address"]));
-    const name = str(first(entry, ["name", "display_name", "full_name"])) ?? email;
-    return name ? [{ name, email }] : [];
+    const person = objectOf(entry, ["name", "display_name", "full_name", "email", "address"]);
+    const email = textOf(person, ["email", "address"]);
+    const name = textOf(person, ["name", "display_name", "full_name"]) ?? email;
+    return name ? [{ name, email }] : fail();
   });
 }
 
-function folderRefs(value: unknown): FolderRef[] | null {
-  if (value === undefined || value === null) return null;
-  const list = Array.isArray(value) ? value : [value];
-  return list.flatMap((entry): FolderRef[] => {
-    if (typeof entry === "string") return [{ id: entry, name: entry }];
-    if (!isObj(entry)) return [];
-    const id = str(first(entry, ["id", "folder_id"]));
-    return id ? [{ id, name: str(first(entry, ["name", "title"])) ?? id }] : [];
-  });
+// ---- pages ------------------------------------------------------------------------------------------
+
+type Page = { [K in typeof FLAGS[number]]?: boolean } & { [K in typeof COUNTS[number]]?: number } & { next_cursor?: string };
+
+/** What a response says about its pages, in the object itself and in its pagination objects. All places must agree. */
+function pageOf(places: readonly unknown[]): Page {
+  const page: Obj = {};
+  for (const place of places) {
+    if (!isObj(place)) throw new GranolaPageError();
+    for (const [name, value] of Object.entries(place)) {
+      const key = name === "nextCursor" ? "next_cursor" : name;
+      if (!isSet(value) || (key === "next_cursor" && value === "")) continue;
+      const known = (FLAGS as readonly string[]).includes(key) ? typeof value === "boolean" : (COUNTS as readonly string[]).includes(key) ? isCount(value) : key === "next_cursor" && typeof value === "string";
+      if (!known || (Object.hasOwn(page, key) && page[key] !== value)) throw new GranolaPageError();
+      page[key] = value;
+    }
+  }
+  return page as Page;
+}
+/** The object without its pagination objects, and those. */
+const placesOf = ({ pagination, meta, ...own }: Obj): unknown[] => [own, pagination, meta].filter(isSet);
+
+/** The next page by this field, or null on the last page. Every flag must say the same. A list that is cut short is always an error. */
+function nextOf<K extends "next_cursor" | "next_offset">(page: Page, by: K, isList = true): Page[K] | null {
+  const next = page[by] ?? null, more = next !== null;
+  if (page[by === "next_cursor" ? "next_offset" : "next_cursor"] !== undefined || (isList && page.truncated)) throw new GranolaPageError();
+  if ((page.has_more ?? more) !== more || (page.complete ?? !more) !== !more || (!isList && (page.truncated ?? more) !== more)) throw new GranolaPageError();
+  return next;
+}
+function checkCount(page: Page, rows: number): void {
+  if ((page.count ?? rows) !== rows || (page.total_count ?? rows) < rows || page.total_chars !== undefined) throw new GranolaPageError();
 }
 
-function fromJson(o: Obj): MeetingDetail | null {
-  const id = str(first(o, ["id", "meeting_id", "uuid"]));
-  if (!id) return null;
-  const hasFolders = first(o, ["folders", "folder", "folder_ids", "folder_id"]);
+// ---- XML as JSON ------------------------------------------------------------------------------------
+
+const typed = (key: string, value: string): unknown =>
+  (FLAGS as readonly string[]).includes(key) && /^(?:true|false)$/.test(value) ? value === "true"
+    : [...COUNTS, "note_count", "folder_count"].includes(key) && /^\d+$/.test(value) ? Number(value) : value;
+
+/** The attributes of an element and these child elements as one object. A field that is there two times is an error. */
+function fieldsOf(node: XmlNode, children: XmlNode[] = node.children): Obj {
+  const fields = [...Object.entries(node.attributes).map(([key, value]): [string, unknown] => [key, typed(key, value)]),
+    ...children.map((c): [string, unknown] => (c.children.length || Object.keys(c.attributes).length ? fail() : [c.name, typed(c.name, unescapeXml(c.text).trim())]))];
+  return new Set(fields.map(([key]) => key)).size === fields.length ? Object.fromEntries(fields) : fail();
+}
+const named = (nodes: XmlNode[], ...names: string[]): XmlNode[] => nodes.filter((n) => names.includes(n.name));
+/** The one element with this name, or undefined. */
+function one(nodes: XmlNode[], name: string): XmlNode | undefined {
+  const found = named(nodes, name);
+  return found.length > 1 ? fail() : found[0];
+}
+
+/** A `<folders>` element: its entries, and what it says about its pages. */
+function folderBlock(node: XmlNode): { items: Obj[]; page: Page } {
+  const items = named(node.children, "folder");
+  return { items: items.map((f) => fieldsOf(f)), page: pageOf([fieldsOf(node, node.children.filter((c) => !items.includes(c)))]) };
+}
+/** True when a `<folders>` element does not say that some of its folders are missing. */
+function isWhole({ items, page }: { items: Obj[]; page: Page }): boolean {
+  if (page.truncated) throw new GranolaPageError();
+  return page.complete !== false && page.folders_complete !== false && !page.has_more && page.next_cursor === undefined && page.next_offset === undefined
+    && (page.count ?? items.length) === items.length && (page.total_count ?? items.length) === items.length;
+}
+
+// ---- folders and meetings ---------------------------------------------------------------------------
+
+function folder(entry: unknown): FolderInfo {
+  const o = objectOf(entry, ["id", "title", "name", "note_count"]);
+  if (typeof o.id !== "string" || !isGranolaId(o.id) || (isSet(o.note_count) && !isCount(o.note_count))) return fail();
+  return { id: o.id, name: textOf(o, ["title", "name"]) ?? o.id, count: (o.note_count as number | null | undefined) ?? null };
+}
+
+/** `folder_ids`: a list, or text with commas. Text without an ID says nothing. */
+function idList(value: unknown): unknown[] | null {
+  if (!isSet(value) || value === "") return null;
+  return Array.isArray(value) ? value : typeof value === "string" ? value.split(",").map((id) => id.trim()) : fail();
+}
+
+/** The folders of a meeting. They are null when the response does not name them, or says that some are missing. Then the named ones are only evidence. */
+function foldersOf(o: Obj, names: ReadonlyMap<string, string>): Pick<MeetingDetail, "folders" | "partialFolders"> {
+  if (isSet(o.folders) && !Array.isArray(o.folders)) return fail();
+  if ((isSet(o.folders_complete) && typeof o.folders_complete !== "boolean") || (isSet(o.folder_count) && !isCount(o.folder_count))) return fail();
+  const lists = [o.folders as unknown[] | null | undefined, idList(o.folder_ids)?.map((id) => ({ id }))].filter((l) => Array.isArray(l)).map((list) => mergeFolders(list.map(folder)));
+  const [list, other] = lists;
+  if (!list) return { folders: null };
+  if (other && (other.length !== list.length || !other.every((f) => list.some((g) => g.id === f.id)))) return fail();
+  if (o.folders_complete === false || (o.folder_count ?? list.length) !== list.length) return { folders: null, ...(list.length ? { partialFolders: list.map((f) => f.id) } : {}) };
+  return { folders: list.map(({ id, name }) => ({ id, name: name === id ? names.get(id) ?? id : name })) };
+}
+
+function meeting(entry: unknown, names: ReadonlyMap<string, string> = new Map()): MeetingDetail {
+  const o = objectOf(entry, MEETING_FIELDS);
+  if (typeof o.id !== "string" || !isGranolaId(o.id)) return fail();
+  const attendees = PEOPLE.map((key) => people(o[key]));
   return {
-    id, title: str(first(o, ["title", "name"])) ?? "Untitled meeting",
-    at: isoDate(first(o, ["date", "start_time", "started_at", "start", "created_at"])),
-    attendees: people(first(o, ["attendees", "participants", "known_participants"])),
-    folders: folderRefs(hasFolders),
-    notes: str(first(o, ["enhanced_notes", "summary", "ai_notes", "notes", "content"])),
-    privateNotes: str(first(o, ["private_notes", "my_notes", "user_notes"])),
+    id: o.id, title: textOf(o, ["title"]) ?? "Untitled meeting", at: isoDate(textOf(o, DATES)), attendees: attendees.find((list) => list.length) ?? [],
+    ...foldersOf(o, names), notes: textOf(o, NOTES), privateNotes: textOf(o, PRIVATE_NOTES),
   };
 }
 
-function jsonRoot(result: Obj): unknown {
-  if (typeof result.text === "string" && Object.keys(result).length === 1) {
-    try { return JSON.parse(result.text); } catch { return undefined; }
-  }
-  return result;
+function xmlMeeting(node: XmlNode): Obj {
+  const block = one(node.children, "folders");
+  const fields = fieldsOf(node, node.children.filter((c) => c !== block));
+  if (!block) return fields;
+  if (Object.hasOwn(fields, "folders")) return fail();
+  const list = folderBlock(block);
+  return { ...fields, folders: list.items, ...(isWhole(list) ? {} : { folders_complete: false }) };
 }
 
-function listOf(root: unknown, keys: string[]): unknown[] | null {
-  if (Array.isArray(root)) return root;
-  if (!isObj(root)) return null;
-  for (const key of keys) if (Array.isArray(root[key])) return root[key] as unknown[];
-  return null;
+export interface MeetingPage {
+  meetings: MeetingDetail[];
+  /** The next page, or null on the last page. */
+  cursor: string | null;
+  /** The number of meetings on all pages, when the page says it. */
+  total: number | null;
 }
 
-const attrs = (raw: string): Record<string, string> => Object.fromEntries([...raw.matchAll(/([\w:-]+)="([^"]*)"/g)].map((m) => [m[1]!, unescapeXml(m[2]!)]));
-const inner = (body: string, tags: string[]): string | null => {
-  for (const tag of tags) {
-    const m = new RegExp(`<${tag}\\b[^>]*>([\\s\\S]*?)</${tag}>`, "i").exec(body);
-    if (m) return unescapeXml(m[1]!).trim() || null;
-  }
-  return null;
-};
-
-/** the folders of a meeting as <folder id="..." title="..."/> tags. null when the body has no <folders> element. */
-function folderTags(body: string): FolderRef[] | null {
-  if (!/<folders\b/i.test(body)) return null;
-  const refs: FolderRef[] = [];
-  for (const f of body.matchAll(/<folder\b([^>]*?)\/?>/gi)) {
-    const a = attrs(f[1]!);
-    const id = a.id ?? a.folder_id;
-    if (id) refs.push({ id, name: a.title ?? a.name ?? id });
-  }
-  return refs;
+function meetingPage(rows: MeetingDetail[], places: unknown[], namesWhole = true): MeetingPage {
+  const page = pageOf(places);
+  checkCount(page, rows.length);
+  // The folders of no meeting are confirmed when the page says that its folders are not complete.
+  const known = namesWhole && page.folders_complete !== false;
+  const meetings = known ? rows : rows.map((m) => (m.folders ? { ...m, folders: null, ...(m.folders.length ? { partialFolders: m.folders.map((f) => f.id) } : {}) } : m));
+  return { meetings, cursor: nextOf(page, "next_cursor") ?? null, total: page.total_count ?? null };
 }
 
-function xmlMeetings(text: string): MeetingDetail[] {
-  const out: MeetingDetail[] = [];
+function xmlMeetings(text: string): MeetingPage {
+  const nodes = readXml(text);
+  const data = one(nodes, "meetings_data");
+  const pages = named(nodes, "pagination", "meta");
+  // Upcoming meetings have no notes, and a note names duplicates of listed meetings. readXml() refuses both when they hold a meeting.
+  if (!data || nodes.length !== 1 + pages.length + named(nodes, "upcoming_meetings", "note").length) return fail();
+  const rows = named(data.children, "meeting"), inner = named(data.children, "pagination", "meta");
   // search_meetings names each folder once, above the meetings, and gives each meeting a folder_ids attribute.
-  const names = new Map<string, string>(folderTags(text.replace(/<meeting\b[\s\S]*$/i, ""))?.map((f) => [f.id, f.name]) ?? []);
-  for (const m of text.matchAll(/<meeting\b([^>]*?)(?:\/>|>([\s\S]*?)<\/meeting>)/gi)) {
-    const a = attrs(m[1]!);
-    const body = m[2] ?? "";
-    const id = a.id ?? a.meeting_id;
-    if (!id) continue;
-    // search_meetings repeats a meeting in a note about duplicate notes: <meeting id="..." other_ids="..." />. It is not a meeting.
-    if (a.other_ids !== undefined && !m[2]) continue;
-    const folderBlock = inner(body, ["folders", "folder"]);
-    const listed = a.folder_ids ? a.folder_ids.split(",").map((f) => f.trim()).filter(Boolean).map((f) => ({ id: f, name: names.get(f) ?? f })) : null;
-    const tagged = folderTags(body);
-    out.push({
-      id, title: a.title ?? inner(body, ["title"]) ?? "Untitled meeting", at: isoDate(a.date ?? a.meeting_at ?? inner(body, ["date"]) ?? a.created_at),
-      attendees: people(inner(body, ["known_participants", "participants", "attendees"])),
-      folders: a.folder_id ? [{ id: a.folder_id, name: a.folder ?? a.folder_id }]
-        : listed ?? tagged
-        ?? (folderBlock ? folderRefs(folderBlock.split(/,\s*/).map((name) => name.trim()).filter(Boolean)) : null),
-      notes: inner(body, ["enhanced_notes", "summary", "ai_notes", "notes"]),
-      privateNotes: inner(body, ["private_notes", "my_notes"]),
-    });
-  }
-  return out;
+  const block = one(data.children, "folders"), list = block && folderBlock(block);
+  const names = new Map(mergeFolders((list?.items ?? []).map(folder)).map((f) => [f.id, f.name]));
+  const { from: _from, to: _to, ...own } = fieldsOf(data, data.children.filter((c) => c !== block && !rows.includes(c) && !inner.includes(c)));
+  return meetingPage(rows.map((row) => meeting(xmlMeeting(row), names)), [own, ...[...pages, ...inner].map((p) => fieldsOf(p))], !list || isWhole(list));
 }
 
-/** search_meetings (was list_meetings) and get_meetings share one reader. A list has no notes. */
-export function parseMeetings(result: Obj): MeetingDetail[] {
+/** The JSON of a result, also when it arrives as text. Undefined when the only text is not a JSON object. */
+function jsonRoot(result: Obj): Obj | undefined {
+  if (typeof result.text !== "string" || Object.keys(result).length !== 1) return result;
+  try { const root: unknown = JSON.parse(result.text); return isObj(root) ? root : undefined; } catch { return undefined; }
+}
+
+/** One page of search_meetings (was list_meetings) or get_meetings. A list has no notes. The copies of a meeting are not joined yet. */
+export function parseMeetingPage(result: Obj): MeetingPage {
   const root = jsonRoot(result);
-  const list = listOf(root, ["meetings", "results", "items", "data"]);
-  if (list) return list.flatMap((entry) => (isObj(entry) ? [fromJson(entry)] : [])).filter((m): m is MeetingDetail => m !== null);
-  if (isObj(root) && (root as Obj).id) { const one = fromJson(root as Obj); if (one) return [one]; }
-  if (typeof result.text === "string") {
-    const found = xmlMeetings(result.text);
-    if (found.length || /<meetings_data\b[^>]*\/?>/i.test(result.text) || /no meetings/i.test(result.text)) return found;
+  if (!root) {
+    const text = (result.text as string).trim();
+    return /^no meetings(?: found)?\.?$/i.test(text) ? { meetings: [], cursor: null, total: null } : xmlMeetings(text);
   }
-  throw new GranolaFormatError();
+  const { meetings, ...fields } = root;
+  return Array.isArray(meetings) ? meetingPage(meetings.map((m) => meeting(m)), placesOf(fields)) : fail();
 }
+export const parseMeetings = (result: Obj): MeetingDetail[] => parseMeetingPage(result).meetings;
 
-export function parseFolders(result: Obj): FolderInfo[] {
+/** One page of list_meeting_folders. `offset`: the next page, or null on the last page. */
+export function parseFolderPage(result: Obj): { folders: FolderInfo[]; offset: number | null; total: number | null } {
   const root = jsonRoot(result);
-  const list = listOf(root, ["folders", "results", "items", "data"]);
-  if (list) {
-    return list.flatMap((entry): FolderInfo[] => {
-      if (!isObj(entry)) return [];
-      const id = str(first(entry, ["id", "folder_id"]));
-      if (!id) return [];
-      const count = first(entry, ["note_count", "count", "meeting_count"]);
-      return [{ id, name: str(first(entry, ["title", "name"])) ?? id, count: typeof count === "number" ? count : null }];
-    });
+  let items: unknown, page: Page;
+  if (root) { const { folders, ...fields } = root; items = folders; page = pageOf(placesOf(fields)); }
+  else {
+    const text = (result.text as string).trim();
+    if (/^no folders(?: found)?\.?$/i.test(text)) return { folders: [], offset: null, total: null };
+    const nodes = readXml(text), block = one(nodes, "folders");
+    if (!block || nodes.length !== 1) return fail();
+    ({ items, page } = folderBlock(block));
   }
-  if (typeof result.text === "string") {
-    const out: FolderInfo[] = [];
-    for (const m of result.text.matchAll(/<folder\b([^>]*?)(?:\/>|>([\s\S]*?)<\/folder>)/gi)) {
-      const a = attrs(m[1]!);
-      const id = a.id ?? a.folder_id;
-      if (!id) continue;
-      const count = Number(a.note_count ?? a.count);
-      out.push({ id, name: a.title ?? a.name ?? inner(m[2] ?? "", ["title", "name"]) ?? id, count: Number.isFinite(count) ? count : null });
-    }
-    if (out.length || /<folders\b/i.test(result.text) || /no folders/i.test(result.text)) return out;
-  }
-  throw new GranolaFormatError();
+  if (!Array.isArray(items)) return fail();
+  checkCount(page, items.length);
+  if (page.folders_complete === false) throw new GranolaPageError();
+  return { folders: mergeFolders(items.map(folder)), offset: nextOf(page, "next_offset") ?? null, total: page.total_count ?? null };
+}
+export const parseFolders = (result: Obj): FolderInfo[] => parseFolderPage(result).folders;
+
+// ---- transcripts and answers ------------------------------------------------------------------------
+
+export interface TranscriptPage {
+  text: string;
+  /** True when the page is a list of lines. Then a line break goes between two pages. */
+  lines: boolean;
+  /** The next page, or null on the last page. */
+  offset: number | null;
+  /** The number of characters of the whole transcript, when the page says it. */
+  total: number | null;
 }
 
-export function parseTranscript(result: Obj): string {
-  const direct = result.transcript;
-  if (typeof direct === "string") return direct;
-  if (Array.isArray(direct)) {
-    return direct.flatMap((line) => {
-      if (typeof line === "string") return [line];
-      if (!isObj(line)) return [];
-      const text = str(first(line, ["text", "content"]));
-      const who = str(first(line, ["speaker", "source"]));
-      return text ? [who ? `${who}: ${text}` : text] : [];
-    }).join("\n");
-  }
-  if (typeof result.text === "string") return inner(result.text, ["transcript"]) ?? result.text;
-  throw new GranolaFormatError();
+function transcriptLine(line: unknown): string[] {
+  if (typeof line === "string") return [line];
+  const o = objectOf(line, ["speaker", "source", "text", "content"]);
+  const who = textOf(o, ["speaker", "source"]), text = textOf(o, ["text", "content"]);
+  if (text === null) return isSet(o.text) || isSet(o.content) ? [] : fail();
+  return [who ? `${who}: ${text}` : text];
 }
+
+export function parseTranscriptPage(result: Obj): TranscriptPage {
+  const { transcript, text, id: _id, meeting_id: _meeting, title: _title, ...fields } = jsonRoot(result) ?? result;
+  const places = placesOf(fields);
+  let words: string, lines = false;
+  if (typeof transcript === "string" && !isSet(text)) words = transcript;
+  else if (Array.isArray(transcript) && !isSet(text)) { words = transcript.flatMap(transcriptLine).join("\n"); lines = true; }
+  else if (typeof text !== "string" || isSet(transcript)) return fail();
+  else if (!hasStructure(text)) words = text;
+  else {
+    const nodes = readXml(text), body = one(nodes, "transcript"), pages = named(nodes, "pagination", "meta");
+    if (!body || nodes.length !== 1 + pages.length) return fail();
+    words = unescapeXml(body.text);
+    places.push(fieldsOf(body, []), ...pages.map((p) => fieldsOf(p)));
+  }
+  const page = pageOf(places);
+  if (page.count !== undefined || page.total_count !== undefined || page.folders_complete !== undefined) throw new GranolaPageError();
+  return { text: words, lines, offset: nextOf(page, "next_offset", false) ?? null, total: page.total_chars ?? null };
+}
+export const parseTranscript = (result: Obj): string => parseTranscriptPage(result).text;
 
 export function parseAnswer(result: Obj): string {
-  const direct = str(first(result, ["answer", "response", "text", "result"]));
-  if (direct) return direct;
-  throw new GranolaFormatError();
+  return textOf(objectOf(result, ["answer", "response", "text", "result"]), ["answer", "response", "text", "result"]) ?? fail();
 }

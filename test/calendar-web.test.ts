@@ -204,7 +204,7 @@ describe("connections page", () => {
 
   it("asks to connect Gmail first when no Google account exists", () => {
     const page = connectionsPage({ whatsapp: { ok: false, cause: "not_configured", detail: "x" }, accounts: [], calendar: [], drive: [], notion, agents: [] }, Date.now()).html;
-    expect(page).toMatch(/id="google-calendar">[\s\S]*?Not connected/);
+    expect(page).toMatch(/id="google-calendar">[\s\S]*?data-open="connect-google-calendar"/);
     expect(page).toContain("One Google sign-in also asks for Google Calendar and Google Drive.");
   });
 });

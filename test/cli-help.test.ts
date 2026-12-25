@@ -2,17 +2,21 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { stripVTControlCharacters } from "node:util";
 import { runCli } from "../src/cli.js";
+import { DESCRIPTION_COLUMN, HELP_GROUPS, HELP_TAGLINE, usageText } from "../src/cli/help.js";
+import { createUi } from "../src/cli/ui.js";
+import { WARDEN_VERSION } from "../src/version.js";
 
 // Every command of the new grammar: warden <noun> <action>. Each command, flag and argument must be in the usage text,
 // and the usage text must name no other command.
 const NEW_SYNTAX = `
-  agent add <id> [--owner-approval | --native-approval | --chat-approval] [--save-token] [--prompt-wait <seconds>]
-  agent approval <id> <owner|client|native>
+  agent add <id> [--owner-approval | --chat-approval] [--save-token] [--prompt-wait <seconds>]
+  agent approval <id> <owner|client>
   agent list | remove <id> | rename <old-id> <new-id>
   approval <allow|deny> <request-id> [--resource <uri>]
   approval list | show <request-id>
-  audit tail [n] | verify
+  audit tail [n] [--utc] [-f | --follow] [--json] | verify
   chat label <chat> <label> | unlabel <chat> <label>
   chat list [--recent] [--label <name>] [--archived]
   label list
@@ -23,7 +27,7 @@ const NEW_SYNTAX = `
   feedback list [n] | show <feedback-id>
   funnel check [--agent <id>]
   google check [<id>] [--accept]
-  google connect <address> --id <id> [--path mcp|api] [--paste]
+  google connect <address> --id <id> [--path api|mcp] [--paste]
   google disconnect <id> | list | path <id> <mcp|api>
   google reconsent [<id>] [--paste]
   google setup [--host <dns-name>] [--write-config]
@@ -34,7 +38,7 @@ const NEW_SYNTAX = `
   service restart [--no-reader]
   service serve | start | status | stop
   --version
-  doctor [service|google|granola|notion|whatsapp]
+  doctor [service|google|granola|notion|whatsapp] [--fix] [--json]
   help
   setup --name <name> [--alias <alias>]... [--no-tailscale] [--port 7410] [--home <dir>] [--agent <id>] [--funnel-port 10000] [--no-service]
   setup [--interactive] [--defaults] [--home <dir>] [--skip <step>]...
@@ -87,7 +91,9 @@ async function usage(...argv: string[]): Promise<string> {
 /** Groups of command lines. A command line starts with two spaces and the description starts in one column. */
 function groups(text: string): { heading: string; commands: string[] }[] {
   const result: { heading: string; commands: string[] }[] = [];
-  for (const line of text.split("\n").slice(1)) {
+  // The header and the short start come before the first group.
+  const lines = text.split("\n");
+  for (const line of lines.slice(lines.indexOf("Setup and help"))) {
     if (!line) continue;
     if (!line.startsWith(" ")) result.push({ heading: line, commands: [] });
     else if (/^  \S/.test(line)) result.at(-1)!.commands.push(line.slice(2));
@@ -98,12 +104,43 @@ function groups(text: string): { heading: string; commands: string[] }[] {
 describe("usage text", () => {
   it("is the same for a bare warden, help, --help and -h", async () => {
     const bare = await usage();
-    expect(bare.startsWith("Usage: warden <command>")).toBe(true);
+    expect(bare.startsWith(`warden v${WARDEN_VERSION}\n${HELP_TAGLINE}\n\nUsage: warden <command> [options]\n\nStart here\n`)).toBe(true);
+    for (const command of ["setup", "doctor", "web serve"]) expect(bare).toMatch(new RegExp(`^  warden ${command} {2,}\\S`, "m"));
     for (const flag of ["help", "--help", "-h"]) expect(await usage(flag)).toBe(bare);
   });
 
-  it("fits in 100 columns", async () => {
-    for (const line of (await usage()).split("\n")) expect(line.length, line).toBeLessThanOrEqual(100);
+  it.each([80, 100])("fits in %i columns and breaks no word", (columns) => {
+    const words = (text: string) => text.split(/\s+/).filter(Boolean);
+    const text = usageText(createUi({ stream: { write: () => {} }, env: {}, columns }));
+    for (const line of text.split("\n")) expect(line.length, line).toBeLessThanOrEqual(columns);
+    // Every description fits beside its command, so none continues on a second line.
+    expect(text).not.toMatch(/^ {20}/m);
+    expect(words(text)).toEqual(words(usageText(createUi({ stream: { write: () => {} }, env: {}, columns: 400 }))));
+  });
+
+  it.each([40, 50, 59, 60, 70])("puts each description below its command at %i columns", (columns) => {
+    const text = usageText(createUi({ stream: { write: () => {} }, env: {}, columns }));
+    for (const line of text.split("\n")) expect(line.length, line).toBeLessThanOrEqual(columns);
+    if (columns < 60) expect(text).toContain("\n  warden setup\n    Set up Warden, sources and agents\n");
+    // A long choice can break after a "|", so compare the text without its spaces.
+    const words = (s: string) => s.replace(/\s+/g, "");
+    expect(words(text)).toEqual(words(usageText(createUi({ stream: { write: () => {} }, env: {}, columns: 400 }))));
+  });
+
+  it("has no line over the width from 20 to 39 columns, and loses no text", () => {
+    const at = (columns: number) => usageText(createUi({ stream: { write: () => {} }, env: {}, columns }));
+    const words = (s: string) => s.replace(/\s+/g, "");
+    for (let columns = 20; columns < 40; columns++) {
+      expect(at(columns).split("\n").filter((l) => l.length > columns), `${columns} columns`).toEqual([]);
+      expect(words(at(columns))).toBe(words(at(400)));
+    }
+  });
+
+  it("has the same text with colors, and no escape code without them", async () => {
+    const colored = usageText(createUi({ stream: { write: () => {} }, env: { FORCE_COLOR: "3" } }));
+    expect(colored).toContain("\x1b[38;2;212;162;89m");
+    expect(stripVTControlCharacters(colored)).toBe(await usage());
+    expect(await usage()).not.toContain("\x1b");
   });
 
   it("names every command, flag and argument of the new grammar", async () => {
@@ -136,11 +173,10 @@ describe("usage text", () => {
     }
   });
 
-  it("sorts the groups and the commands in each group", async () => {
+  it("groups the commands by task and sorts them inside each group", async () => {
     const list = groups(await usage());
-    expect(list.length).toBeGreaterThan(10);
-    const headings = list.map((g) => g.heading);
-    expect(headings).toEqual([...headings].sort());
+    expect(list.map((g) => g.heading)).toEqual(HELP_GROUPS.map(([heading]) => heading));
+    expect(list.length).toBeLessThan(10);
     for (const { heading, commands } of list) {
       const syntax = commands.map((c) => c.split(/ {2,}/)[0]!);
       expect(syntax, heading).toEqual([...syntax].sort());
@@ -148,16 +184,11 @@ describe("usage text", () => {
   });
 
   it("gives every command a description in one column", async () => {
-    const column = 36;
-    const lines = (await usage()).split("\n");
-    for (const [i, line] of lines.entries()) {
+    for (const line of (await usage()).split("\n")) {
       if (!/^  \S/.test(line)) continue;
-      // A long syntax continues on lines indented by six spaces. The description follows on its own line.
-      let next = i + 1;
-      while (/^ {6}\S/.test(lines[next] ?? "")) next++;
-      const inline = line.length > column && line[column - 1] === " " && line[column] !== " " && next === i + 1;
-      const own = new RegExp(`^ {${column}}\\S`).test(lines[next] ?? "") && !/ {2}\S/.test(line.slice(2));
-      expect(inline || own, line).toBe(true);
+      // The options of a command follow on lines indented by six spaces. The description is always beside the command.
+      expect(line.slice(0, DESCRIPTION_COLUMN), line).toMatch(/ {2}$/);
+      expect(line[DESCRIPTION_COLUMN], line).toMatch(/\S/);
     }
   });
 });

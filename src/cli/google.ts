@@ -1,4 +1,5 @@
 /** The google noun (connect, reconsent, setup, list, check, path, disconnect): one Google sign-in for Gmail, Google Calendar and Google Drive. */
+import { renderGoogle, type GoogleRow } from "./list-views.js";
 import { parseArgs } from "node:util";
 import type { App } from "../app.js";
 import { loadEnv, type Config } from "../config.js";
@@ -9,7 +10,7 @@ import { authorizationUrl, exchangeCode, fetchProfileAddress, calendarAccessOf, 
   type GoogleClient, type TokenSet } from "../google/oauth.js";
 import { TokenStore } from "../google/tokens.js";
 import { CALLBACK_PATH, TAILNET_CALLBACK_PORT, listenLoopback, loopbackCallbackUrl, redirectRegistered, staleCallbackUrl, tailnetCallbackUrl } from "../google/redirect.js";
-import { serveRoute, sleep, stdinPrompt, tailscaleDnsName, tailscaleServeStatus, UNKNOWN, validCallbackHost, writeConfigValue, type Command, type IO } from "./shared.js";
+import { askOf, serveRoute, sleep, tailscaleDnsName, tailscaleServeStatus, UNKNOWN, validCallbackHost, writeConfigValue, type Command, type IO } from "./shared.js";
 import { paths } from "../setup/paths.js";
 
 /**
@@ -32,10 +33,13 @@ async function googleSignIn(io: IO, config: Config, accounts: App["emailAccounts
   const state = newState();
   accounts.createSession({ state, account_id: o.accountId, address: o.address.toLowerCase(), path: o.path, redirect_uri: redirectUri, code_verifier: verifier });
   io.out(`Open this link and sign in as ${o.address}:`);
-  io.out(authorizationUrl(client, { redirectUri, state, challenge, loginHint: o.address, reconsent: o.reconsent }));
+  const link = authorizationUrl(client, { redirectUri, state, challenge, loginHint: o.address, reconsent: o.reconsent });
+  io.out(link);
+  // The setup wizard opens the page. The command alone only prints it. Nothing waits for the browser: the callback can arrive before the opener returns.
+  const openPage = () => { void (async () => io.openUrl?.(link))().catch((error: Error) => io.err(`The browser did not open (${error.message}). Open the link above.`)); };
   let code: string | null = null;
   if (!tailnet) {
-    const pasted = await loopbackCallback(io, config.email.paste_port, state, o.paste);
+    const pasted = await loopbackCallback(io, config.email.paste_port, state, o.paste, openPage);
     const selected = new URL(redirectUri);
     if (pasted.origin !== selected.origin || pasted.pathname !== selected.pathname || pasted.username || pasted.password || pasted.hash)
       throw new Error("The pasted address does not match the callback address.");
@@ -49,8 +53,10 @@ async function googleSignIn(io: IO, config: Config, accounts: App["emailAccounts
     if (completed !== "ok") throw new Error("This sign-in expired or was used.");
     if (error) { accounts.consumeSession(state); throw new Error("Google refused the sign-in."); }
   } else {
-    io.out("Waiting for the sign-in (10 minutes)...");
-    for (let waited = 0; waited < SESSION_MS && !code; waited += 1000) {
+    // The Warden server already listens on the tailnet route.
+    openPage();
+    io.out(`Waiting for the sign-in (${waitMinutes(io)} minutes)...`);
+    for (let waited = 0; waited < waitMinutes(io) * 60_000 && !code; waited += 1000) {
       const row = accounts.session(state);
       if (row?.error) { accounts.consumeSession(state); throw new Error("Google refused the sign-in."); }
       code = row?.code ?? null;
@@ -64,6 +70,9 @@ async function googleSignIn(io: IO, config: Config, accounts: App["emailAccounts
   const set = await exchangeCode(client, { code, verifier: session.code_verifier, redirectUri });
   return { client, set };
 }
+
+/** The time for one sign-in. A setup that nobody watches must not wait as long as a person at the keyboard. */
+const waitMinutes = (io: IO): number => io.noInput ? 5 : SESSION_MS / 60_000;
 
 /** Why the tailnet callback cannot be used now, or null when it can. A check that cannot run does not block it. */
 async function tailnetCallbackProblem(config: Config, client: GoogleClient, fetchImpl?: typeof fetch): Promise<string | null> {
@@ -83,27 +92,49 @@ async function tailnetCallbackProblem(config: Config, client: GoogleClient, fetc
 /**
  * The loopback sign-in: a listener on 127.0.0.1 gets the browser's redirect when the sign-in runs on this Mac.
  * From another computer, the browser shows an error page, and the owner pastes its address. Both wait at once.
+ * The listener starts first, then the browser opens.
+ *
+ * When nobody can answer (io.noInput), Warden never reads stdin. It waits only for the browser, for at most 5 minutes, and stops at
+ * once when the listener cannot start.
  */
-async function loopbackCallback(io: IO, port: number, state: string, pasteOnly: boolean): Promise<URL> {
-  const prompt = io.prompt ?? stdinPrompt;
+async function loopbackCallback(io: IO, port: number, state: string, pasteOnly: boolean, openPage: () => void): Promise<URL> {
+  const prompt = askOf(io);
+  const minutes = waitMinutes(io);
   const pasteQuestion = "Paste the address: ";
   if (pasteOnly) {
     io.out("After the sign-in, the browser shows an error page. Copy the full address from the address bar.");
-    return new URL((await prompt(pasteQuestion)).trim());
+    return pastedUrl(await prompt(pasteQuestion));
   }
   const stop = new AbortController();
-  const timer = setTimeout(() => stop.abort(), SESSION_MS);
+  const timer = setTimeout(() => stop.abort(), minutes * 60_000);
   try {
-    io.out("Signing in on this Mac? The browser comes back to Warden by itself.");
-    io.out("Signing in on another computer? The browser shows an error page. Copy its full address and paste it here.");
-    const listener = listenLoopback(port, state, stop.signal).catch((error: Error) => {
-      if (!stop.signal.aborted) io.err(`The loopback listener could not start on port ${port} (${error.message}). Paste the address instead.`);
-      return new Promise<URL>(() => {});
+    io.out("Signing in on this computer? The browser comes back to Warden by itself.");
+    if (!io.noInput) io.out("Signing in on another computer? The browser shows an error page. Copy its full address and paste it here.");
+    const never = new Promise<URL>(() => {});
+    const timeout = new Promise<URL>((_, reject) => stop.signal.addEventListener("abort", () => reject(new Error(`No sign-in arrived in ${minutes} minutes.`))));
+    let listener = never;
+    const ready = new Promise<void>((resolve) => {
+      listener = listenLoopback(port, state, stop.signal, resolve).catch((error: Error) => {
+        if (stop.signal.aborted) return never;
+        if (io.noInput) throw new Error(`The loopback listener could not start on port ${port} (${error.message}).`);
+        resolve();
+        io.err(`The loopback listener could not start on port ${port} (${error.message}). Paste the address instead.`);
+        return never;
+      });
     });
-    const pasted = prompt(pasteQuestion, stop.signal).then((line) => new URL(line.trim()));
-    const timeout = new Promise<URL>((_, reject) => stop.signal.addEventListener("abort", () => reject(new Error("No sign-in arrived in 10 minutes."))));
+    await Promise.race([ready, listener, timeout]);
+    openPage();
+    // An empty line is no answer, so it does not end the sign-in. The browser can still come back.
+    const pasted = io.noInput ? never : prompt(pasteQuestion, stop.signal).then((line) => line.trim() ? pastedUrl(line) : never);
     return await Promise.race([listener, pasted, timeout]);
   } finally { clearTimeout(timer); stop.abort(); }
+}
+
+/** The error never repeats the text: it can hold a sign-in code. */
+function pastedUrl(text: string): URL {
+  const line = text.trim();
+  if (!line) throw new Error("Nothing was pasted.");
+  try { return new URL(line); } catch { throw new Error("Paste the full address from the address bar, not only the code."); }
 }
 
 const ACTIONS = ["check", "connect", "disconnect", "list", "path", "reconsent", "setup"];
@@ -159,8 +190,8 @@ export const google: Command = async (sub, rest, { io, openManaged }) => {
     const { values, positionals } = parseArgs({ args: rest, allowPositionals: true,
       options: { id: { type: "string" }, path: { type: "string" }, paste: { type: "boolean" } } });
     const address = normalizeAddress(positionals[0] ?? "");
-    const path = (values.path ?? "mcp") as "mcp" | "api";
-    if (!address || !values.id || positionals.length !== 1) throw new Error("Usage: warden google connect <address> --id <id> [--path mcp|api] [--paste]");
+    const path = (values.path ?? "api") as "mcp" | "api";
+    if (!address || !values.id || positionals.length !== 1) throw new Error("Usage: warden google connect <address> --id <id> [--path api|mcp] [--paste]");
     if (!["mcp", "api"].includes(path)) throw new Error("--path must be mcp or api.");
     if (accounts.get(values.id)) throw new Error(`Account "${values.id}" exists. Run warden google disconnect ${values.id} first.`);
     const { client, set } = await googleSignIn(io, config, accounts, { accountId: values.id, address, path, paste: values.paste ?? false, reconsent: false });
@@ -217,18 +248,21 @@ export const google: Command = async (sub, rest, { io, openManaged }) => {
     return await checkSelected(accounts.get(account.id)!);
   }
   if (sub === "list" && !rest.length) {
+    const rows: GoogleRow[] = [];
     for (const a of accounts.list()) {
-      let calendar = "calendar:off";
-      let drive = "drive:off";
+      let calendar: GoogleRow["calendar"] = "off";
+      let drive: GoogleRow["drive"] = "off";
       try {
         const saved = tokens.load(a.id);
         const calendarScopes = saved ? calendarAccessOf(saved.scope) : null;
-        if (calendarScopes?.read) calendar = calendarScopes.write ? "calendar:on" : "calendar:read";
+        if (calendarScopes?.read) calendar = calendarScopes.write ? "on" : "read";
         const access = saved ? driveAccessOf(saved.scope) : null;
-        if (access?.read) drive = access.write ? "drive:on" : "drive:read";
+        if (access?.read) drive = access.write ? "on" : "read";
       } catch { /* the status shows it */ }
-      io.out(`${a.id}\t${a.address}\t${a.path}\t${a.status}${a.status_detail ? ` (${a.status_detail})` : ""}\t${a.checked_at ?? "-"}\t${calendar}\t${drive}`);
+      if (io.ui?.tty) rows.push({ ...a, calendar, drive });
+      else io.out(`${a.id}\t${a.address}\t${a.path}\t${a.status}${a.status_detail ? ` (${a.status_detail})` : ""}\t${a.checked_at ?? "-"}\tcalendar:${calendar}\tdrive:${drive}`);
     }
+    if (io.ui?.tty) for (const line of renderGoogle(io.ui, rows)) io.out(line);
     return 0;
   }
   if (sub === "path") {

@@ -35,16 +35,19 @@ export function isNotionResource(resource: string): boolean {
 export const notionIdOf = (resource: string): string | null => /^notion:(?:page|database):([0-9a-f]{32})$/.exec(resource)?.[1] ?? null;
 
 export type NotionKind = "page" | "database";
+// Only for link selection. Policy and audit still use the database kind.
+export const DATA_SOURCE = Symbol("Notion data source");
+interface NotionLinkInfo { [DATA_SOURCE]?: boolean }
 export interface Ancestor { id: string; kind: NotionKind; title: string }
 /** The facts that Warden needs for a rule and a prompt. Never the content. */
-export interface NotionMeta {
+export interface NotionMeta extends NotionLinkInfo {
   id: string;
   kind: NotionKind;
   title: string;
   /** Nearest parent first. null: Notion did not say, so no parent rule can apply. [] is the top of the workspace. */
   ancestors: Ancestor[] | null;
 }
-export interface SearchHit { id: string; kind: NotionKind; title: string; edited: string | null; ancestors: Ancestor[] | null }
+export interface SearchHit extends NotionMeta { edited: string | null }
 export interface Person { id: string; name: string; email: string | null; kind: "person" | "bot" | "team" }
 
 /** The operation of a Notion request. Every write is one of the last five. */
@@ -96,8 +99,8 @@ export function isNotionOperation(op: { op: string } | null | undefined): op is 
   return !!op && (op as { source?: string }).source === "notion";
 }
 
-export interface NotionResultOut { id: string; type: NotionKind; title: string; parent: string | null; edited: string | null }
-export interface NotionPageOut { id: string; type: NotionKind; title: string; parent: string | null; content?: string; comments?: string }
+export interface NotionResultOut extends NotionLinkInfo { id: string; type: NotionKind; title: string; parent: string | null; edited: string | null }
+export interface NotionPageOut extends NotionLinkInfo { id: string; type: NotionKind; title: string; parent: string | null; content?: string; comments?: string }
 export interface NotionWriteOut { done: true; ids: string[] }
 export interface NotionResponse {
   status: "ok" | "not_available" | "rate_limited" | "upstream_error";

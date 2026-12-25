@@ -485,3 +485,27 @@ document.addEventListener("keydown", (e) => {
   } else return;
   e.preventDefault();
 });
+// A disclosure keeps links in the normal tab order, including without JavaScript.
+for (const menu of document.querySelectorAll(".svc-menu, .heading .connect")) {
+  const trigger = menu.querySelector("summary");
+  menu.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && menu.open) {
+      menu.open = false;
+      trigger.focus();
+    }
+  });
+  const closeOutside = (event) => {
+    if (menu.open && !menu.contains(event.target)) menu.open = false;
+  };
+  document.addEventListener("click", closeOutside);
+  document.addEventListener("focusin", closeOutside);
+  menu.addEventListener("click", (event) => {
+    const link = event.target.closest("a[data-open]");
+    const modal = link && document.getElementById(link.dataset.open);
+    if (modal?.open) {
+      menu.open = false;
+      modal.addEventListener("close", () => trigger.focus(), { once: true });
+    }
+  });
+}
+if (location.hash === "#google-problems") document.getElementById("google-details")?.showModal?.();

@@ -36,9 +36,45 @@ describe("scripted setup and a shell OPENROUTER_API_KEY", () => {
     expect(r.out).not.toContain(SHELL_KEY);
   });
   it("saves a shell key with --use-shell-key too", () => {
-    // --use-shell-key selects the interactive setup, which ignores --no-service. --skip services keeps launchd untouched.
-    run(["--use-shell-key", "--skip", "services"], { OPENROUTER_API_KEY: SHELL_KEY });
+    run(["--use-shell-key"], { OPENROUTER_API_KEY: SHELL_KEY });
     expect(envFile()).toContain("OPENROUTER_API_KEY=");
+  });
+});
+
+describe("explicit flags in combination", () => {
+  // Fake service managers: a broken flag rule fails the test and never reaches launchd or systemd.
+  function guarded(args: string[]) {
+    const bin = join(home, "fake-bin");
+    const calls = join(home, "calls");
+    mkdirSync(bin);
+    for (const name of ["launchctl", "systemctl", "loginctl"]) writeFileSync(join(bin, name), `#!/bin/sh\necho "${name} $*" >> "${calls}"\nexit 1\n`, { mode: 0o755 });
+    const env: NodeJS.ProcessEnv = { ...process.env, HOME: home, WARDEN_HOME: join(home, "data"), WARDEN_SERVICE_PREFIX: "test.warden-scripted", PATH: `${bin}:${process.env.PATH}` };
+    delete env.OPENROUTER_API_KEY;
+    const r = spawnSync(process.execPath, ["scripts/setup.mjs", "--no-install", "--no-tailscale", "--bin-dir", join(home, "bin"), ...args], { cwd: process.cwd(), env, encoding: "utf8", input: "" });
+    return { status: r.status, out: r.stdout + r.stderr, calls: existsSync(calls) ? readFileSync(calls, "utf8") : "" };
+  }
+  it("--no-service installs no service with --defaults and --no-dashboard", () => {
+    const r = guarded(["--no-service", "--defaults", "--no-dashboard"]);
+    expect(r.out).toMatch(/\[4\/5\].*skipped/);
+    expect(r.calls).not.toMatch(/bootstrap|enable|start/);
+    expect(existsSync(join(home, "Library", "LaunchAgents"))).toBe(false);
+    expect(r.status).toBe(0);
+  });
+  it("--non-interactive stays scripted with --connect, --defaults and --no-dashboard, and says what it does not use", () => {
+    const key = join(home, "key");
+    writeFileSync(key, "sk-test-not-real\n");
+    const r = guarded(["--non-interactive", "--no-service", "--connect", "granola", "--defaults", "--no-dashboard", "--name", "Ann", "--api-key-file", key]);
+    expect(r.out).toContain("the scripted setup does not use --connect");
+    expect(r.out).not.toContain("[3/5]");
+    expect(r.calls).not.toMatch(/bootstrap|enable|start/);
+    expect(readFileSync(join(home, "data", "config.yaml"), "utf8")).not.toMatch(/service: true/);
+    expect(r.status).toBe(0);
+  });
+  it("refuses a reserved agent ID before it writes anything", () => {
+    const r = guarded(["--no-interactive", "--no-service", "--name", "Ann", "--agent", "web"]);
+    expect(r.status).toBe(1);
+    expect(r.out).toContain('The agent ID "web" is reserved');
+    expect(existsSync(join(home, "data"))).toBe(false);
   });
 });
 

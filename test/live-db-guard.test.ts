@@ -4,7 +4,7 @@ import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { openDb } from "../src/db.js";
+import { openDb, openDiagnosticDb } from "../src/db.js";
 import { LIVE_DB_OVERRIDE, linkedWorktree, liveDbRefusal } from "../src/live-db-guard.js";
 
 // A fake home that mimics ~/.config/warden/warden.db. No test touches the real one.
@@ -100,6 +100,10 @@ describe("live database guard", () => {
     const linkToNormal = join(wt, "link-to-normal");
     symlinkSync(normal, linkToNormal);
     expect(liveDbRefusal(live, { env: {}, realHome: home, codePath: join(linkToNormal, "dist", "cli.js") })).toBeNull();
+  });
+
+  it("refuses a diagnostic read of the live database", async () => {
+    await expect(openDiagnosticDb(live, { env: { VITEST: "true" }, realHome: home })).rejects.toThrow(/WARDEN_ALLOW_LIVE_DB=1/);
   });
 
   it("openDb refuses before it touches the file and names the override", () => {

@@ -35,12 +35,24 @@ warden service start
 ```
 
 Use `warden service serve` for a foreground process after `warden service stop`.
-`warden doctor` checks every source and prints one exact fix command for each problem. `warden doctor google` (or `granola`, `notion`, `whatsapp`, `service`) checks one. It exits with 1 when a check fails.
+`warden doctor` checks each source and shows how to fix problems.
+Use `warden doctor google` to check only Google.
+You can also select `granola`, `notion`, `whatsapp`, or `service`.
+The command exits with code 1 if a check fails. A warning does not change the exit code.
+
+`warden doctor --fix` shows the full steps for each problem. It does not apply the fixes.
+Use `warden doctor --fix whatsapp` to see only the steps for WhatsApp.
+You can put the source before or after the options.
+
+`warden doctor --json` prints all selected checks without colors, even with `--fix`.
+The report includes `status` (`ok`, `warn` or `fail`), `counts` and `checks`.
+Each check includes `source`, `status`, `detail` and a `fix` if one exists.
+
 `warden service restart` restarts the server, proxy and funnel, and the WhatsApp reader. Add `--no-reader` to leave the reader running.
 Use `warden setup` to update the build and services after a code change.
 Use `--no-service` to omit launchd.
 Use `--agent <id>` to create another agent during setup.
-Add `--owner-approval` to select the local owner command for that agent.
+Add `--owner-approval` to turn chat approval off for that agent. Each request still shows in the owner queue, and a client that supports forms also shows a form.
 Use `--api-key-file <file> --name <name> --no-prompt` for setup without prompts.
 Use `--home <dir>`, or set `WARDEN_HOME` before setup, to choose a different runtime directory.
 
@@ -350,7 +362,7 @@ For Codex Desktop, add this entry to `~/.codex/config.toml`:
 [mcp_servers.warden]
 url = "http://<tailscale-ip>:7410/mcp"
 http_headers = { Authorization = "Bearer <codex-agent-token>" }
-tool_timeout_sec = 90
+tool_timeout_sec = 150
 ```
 
 An app of macOS does not get the variables of your shell, so do not use `bearer_token_env_var` there.
@@ -369,11 +381,12 @@ For the Codex CLI, you can instead add this entry to `~/.codex/config.toml`:
 [mcp_servers.warden]
 url = "http://<tailscale-ip>:7410/mcp"
 bearer_token_env_var = "WARDEN_TOKEN"
-tool_timeout_sec = 90
+tool_timeout_sec = 150
 ```
 
 The Codex CLI then reads the token from the named environment variable.
-The 90-second tool timeout permits a resolver retry and the 45-second approval wait.
+The 150-second tool timeout permits a resolver retry and the 120-second approval wait.
+When the timeout of your client is shorter, set `sync_wait_seconds` below it. The client then gets the request ID before it stops.
 If you use the command above, add this timeout to the resulting config entry.
 See the [official OpenAI documentation](https://learn.chatgpt.com/docs/extend/mcp#streamable-http-servers).
 
@@ -388,49 +401,35 @@ Each session writes a line with the agent, client, version, and form capability:
 [warden] session: agent=example-client client=example/1 elicitation=true
 ```
 
-In client mode, Warden uses form approval when the client declares form support.
+Each request that needs approval goes to the owner first. See [Approve a request](#approve-a-request).
+When the client also declares form support, Warden shows the same request in a form of that client.
 The legacy `elicitation: {}` capability also means form support.
-A URL-only capability does not mean form support.
+A URL-only capability does not mean form support. Warden then shows no form, and the call waits for the owner.
 See the [MCP elicitation specification](https://modelcontextprotocol.io/specification/2025-11-25/client/elicitation).
 
-For a client without form support, create an agent with explicit chat approval:
-
-```sh
-warden agent add example-chat --chat-approval
-```
-
-Without form support, chat approval, or owner mode, Warden denies items that need approval.
-Only chat agents see `approve_request`.
 Every approval offers only Allow once and Deny. An agent cannot create a permanent rule.
 The owner creates always-allow and always-deny rules in the [web app](#web-app).
 Cloud clients that require OAuth on the MCP endpoint are not supported yet.
 
-## Native approval (agent forms)
+## Approve a request
 
-Select this mode when the agent has its own form tool:
+The owner can answer in three places: the web app, the local command, and a form of the client.
+You do not select one of them. The first answer wins.
 
-```sh
-warden agent approval <agent-id> native
-```
+1. Warden saves the request. It shows at once in **Approvals** and in `warden approval list`.
+2. When the client supports forms, Warden opens a form for `prompt_wait_seconds` (default 45). `sync_wait_seconds` also limits the form, unless it is 0. A form never stays open after the request expires.
+3. The tool call stays open for `sync_wait_seconds` (default 120), counted from the creation of the request. A message call that asks WhatsApp and email has one such time for both.
+4. After your answer, the same call returns the data. An open form closes.
+5. Without an answer, the call returns `pending` with a request ID and a link. The client calls `check_request` later.
 
-Reconnect the client. Warden returns a pending request instead of an MCP form.
-The agent shows its own form with Allow once and Deny, then calls `approve_request` after the answer.
-The form names the listed items in plain words, such as a meeting title and date. The choice covers all of them. A cancel means deny.
-The agent does not show the request ID or the purpose. It passes the request ID only to `approve_request`.
-Approval permits one delivery. This mode cannot create permanent rules.
-Warden trusts the agent to report the answer. It cannot verify the owner's click.
-The audit records `approval_path: chat` and `weak: true`.
+The request stays open until you answer it or it expires. A form that times out is not a denial.
+A decline or a cancel in the form is a denial.
+When you answer only some items of a request, Warden delivers the approved items. The others wait for `check_request`.
+A late form answer changes nothing.
+When the client stops the call, the wait ends. Warden delivers nothing, and the request stays open.
+Set `sync_wait_seconds: 0` to turn the wait after the form off.
 
-## Local owner approval
-
-Use this path when a connector does not show forms:
-
-```sh
-warden agent approval <agent-id> owner
-```
-
-Reconnect the client. New requests that need approval return a request ID immediately.
-The connector does not show a form. On the Warden Mac, review the request:
+To answer on the Warden Mac, review the request:
 
 ```sh
 warden approval list
@@ -446,7 +445,6 @@ warden approval deny <request-id>
 
 For vault requests, add `--resource <uri>` to decide one item.
 Message requests use one query decision.
-Tell the client to call `check_request` with the same ID.
 
 The web app can also answer the request. The pending answer has the link in `pending.approval_url` and in `pending.message`.
 The link opens `/approvals/<request-id>`, the page of that one request. The link does not approve the request.
@@ -454,17 +452,40 @@ The link opens `/approvals/<request-id>`, the page of that one request. The link
 - With `web.approval_origin`, the link starts with that address.
 - Without it, the link starts with the first web address in `web.public_origins`.
 - With no public address, the link is the path `/approvals/<request-id>` in the web app.
+
 Approval permits one delivery. Denial and expiry return no value.
-Changing the mode does not convert old requests or reverse a form decline.
-Agent tokens cannot authorize this local command through MCP or HTTP.
+Agent tokens cannot authorize the local command through MCP or HTTP.
 The local account holds owner authority. An agent with unrestricted shell access has that authority too.
+The audit log records the answer that won in `approval_path`: `owner`, `elicitation` or `chat`.
+
+### Chat approval (off by default)
+
+With chat approval, the agent asks you in its chat and passes your answer to `approve_request`:
+
+```sh
+warden agent add example-chat --chat-approval
+```
+
+Only these agents see `approve_request`. Warden never turns this option on by itself.
+Without form support, such an agent gets the pending answer at once, so it can ask you in the chat.
+Warden trusts the agent to report the answer. It cannot verify it. The audit log records `approval_path: chat` and `weak: true`.
+Chat approval cannot approve a change, such as a new calendar event. Only your own answer can.
+
+To turn chat approval off, run this command. Then reconnect the client:
+
+```sh
+warden agent approval <agent-id> owner
+```
+
+An older version had a native approval mode. It does not exist any more.
+An agent that used it keeps its token, and its requests now wait for you. It has no chat approval.
 
 ## Tools and approval
 
 | Tool | Required input | Purpose |
 |---|---|---|
 | `ask` | `question`, `purpose` | Request context in plain words. |
-| `request_data` | `resource`, `purpose` | Request a URI from an earlier answer. |
+| `request_data` | `resource`, `purpose` | Request a resource ID from an earlier answer. |
 | `check_request` | `request_id` | Resume a request that needs approval. |
 | `approve_request` | `request_id`, `decision` | Pass a chat answer: `allow_once` or `deny`. |
 | `submit_feedback` | `message` | Save the user's feedback about Warden, with optional attachments. |
@@ -482,10 +503,21 @@ The local account holds owner authority. An agent with unrestricted shell access
 Each result has the same JSON in `structuredContent` and text.
 Denied and absent resources have the same public result.
 There is no tool that lists the vault.
+Use the returned `resource` ID, such as `person/dob`, with `request_data`.
+The tool also accepts a vault URI.
+
+Use `web_url` for links to Gmail messages, Calendar events, Drive files, and Notion pages or databases.
+Gmail omits the link for drafts and when the account address or the message ID is absent.
+Use the other IDs as plain text.
+
+- Pass the returned `chat` to `search_messages` or `get_messages`. Email uses an address. WhatsApp uses `chat/<id>`.
+- For an email thread, pass `message_id` as `around` with the returned `account` ID. The result also includes `thread_id`.
+- For nearby WhatsApp messages, pass `message_id` as `around` with the returned `chat`.
+- Both tools still accept chat URIs. The `around` field still accepts a message URI.
 
 The default form timeout is 45 seconds.
-After a timeout, Warden cancels the form and returns a request ID.
-Call `check_request` to show the form again.
+After a timeout, Warden closes the form, and the call waits for your answer in Warden. See [Approve a request](#approve-a-request).
+After that wait, it returns a request ID. Call `check_request` to continue.
 A request expires after 24 hours by default.
 An approval permits one delivery.
 An agent-specific deny rule or expiry prevents delivery.
@@ -571,6 +603,8 @@ Stable audit bytes matter more than one generic driver. The lifecycle still enfo
 Each pending request stores the payload of its connector in the `operation` column.
 New rows use an envelope: `{"warden_payload":1,"connector":"<id>","version":<n>,"payload":{...}}`.
 Rows from an older version have no envelope. Each connector still reads its own old rows.
+One exception: Granola does not read a list request (meetings or folders) from before payload version 4, because its approval has no exact scope. The owner can only deny it, and the agent must ask again.
+Before version 4, Granola stored unknown folders as an empty list. Warden reads such an empty list as unknown, so a deny rule on any folder also refuses the old request.
 A vault request stores no payload (NULL), as before.
 
 `check_request`, `approve_request` and `warden approval` find the connector of a request by this payload.
@@ -585,7 +619,7 @@ Then construct it in `src/app.ts` and add its MCP tools. The lifecycle, `core.ts
 When the user asks to send feedback about Warden, call `submit_feedback` with the user's words.
 Include only the files that the user supplies for that feedback.
 If you cannot attach a file, tell the user.
-The tool works in every approval mode and needs no resolver call.
+The tool needs no approval and no resolver call.
 
 ```json
 {
@@ -650,7 +684,6 @@ Empty and nonempty queries follow the same approval path.
 A raw chat name needs approval unless existing source authority covers the whole name query.
 An exact chat URI can use its existing rule or grant directly.
 New query approvals create no permanent grant. Existing grants retain their scope.
-Native mode uses the agent's own form. It permits Allow once or Deny and records `weak: true`.
 
 Warden reads current text after approval and checks the current rules before delivery.
 It excludes chats that became hidden or removed.
@@ -741,16 +774,15 @@ The reader must also list voice notes. Deploy the new reader:
 
 ## CLI commands
 
-Run `warden help` to see the same list. The groups and the commands in each group are in alphabetical order.
+Run `warden help` to see the same commands in groups by task, from setup to services. Inside each group, the commands are in alphabetical order. The tables below group the commands by their first word.
 
 **Agent**
 
 | Command | Result |
 |---|---|
 | `agent add <id> [--chat-approval] [--prompt-wait <seconds>]` | Create an agent and show its token once. |
-| `agent add <id> --native-approval --save-token` | Create an agent that uses its own form tool. |
 | `agent add <id> --owner-approval --save-token` | Create an agent with a private token file. |
-| `agent approval <id> <owner\|client\|native>` | Select the approval path. Reconnect the client. |
+| `agent approval <id> <owner\|client>` | `owner` turns chat approval off. Reconnect the client. |
 | `agent list` | Show agents without tokens. |
 | `agent remove <id>` | Revoke the agent token. |
 | `agent rename <old-id> <new-id>` | Keep the token, rules, and pending requests under a new name. Reconnect the client. |
@@ -766,8 +798,15 @@ Run `warden help` to see the same list. The groups and the commands in each grou
 
 | Command | Result |
 |---|---|
-| `audit tail [n]` | Show recent entries without values. |
+| `audit tail [n] [--utc] [-f \| --follow] [--json]` | Show recent entries without values. The default is 20 entries. |
 | `audit verify` | Check the hash chain. |
+
+`warden audit tail` shows local time on a terminal. The header shows the time zone.
+If an entry has a different time zone, its timestamp includes that zone.
+Use `--utc` to show UTC on a terminal.
+Use `-f` or `--follow` to show new entries as Warden adds them. Press Ctrl+C to stop.
+With `--json` or a pipe, Warden prints one JSON object per line.
+JSON and pipe output keep the stored timestamps, even with `--utc`.
 
 **Chat and label**
 
@@ -809,7 +848,7 @@ Run `warden help` to see the same list. The groups and the commands in each grou
 | Command | Result |
 |---|---|
 | `google check [<id>] [--accept]` | Compare Gmail's tools with the pinned list. `--accept` pins the current tools. |
-| `google connect <address> --id <id> [--path mcp\|api] [--paste]` | Sign in to a new Google account (Gmail, and the Calendar and Drive scopes). |
+| `google connect <address> --id <id> [--path api\|mcp] [--paste]` | Sign in to a new Google account for Gmail, Calendar and Drive. Warden uses the Gmail API by default. |
 | `google disconnect <id>` | Revoke the Google access and remove the account. |
 | `google list` | Show the Google accounts and their state. See [Email (Gmail)](#email-gmail). |
 | `google path <id> <mcp\|api>` | Select the access path of an account, then check it. |
@@ -852,10 +891,10 @@ Run `warden help` to see the same list. The groups and the commands in each grou
 | Command | Result |
 |---|---|
 | `--version` | Show the Warden version. |
-| `doctor [service\|google\|granola\|notion\|whatsapp]` | Check each source and print one exact fix command per problem. |
-| `help` | Show the command list. |
-| `setup --name <name> [--alias <alias>]... [--no-tailscale] [--port 7410] [--home <dir>] [--funnel-port 10000]` | Scripted setup: create the config and the database, then build Warden and install the launchd services. `setup --help` shows all options. |
-| `setup [--interactive] [--defaults] [--home <dir>] [--skip <step>]...` | Set up Warden step by step. `--home` picks the data folder. |
+| `doctor [service\|google\|granola\|notion\|whatsapp] [--fix] [--json]` | Check each source. `--fix` shows the steps. It does not apply the fixes. `--json` prints the checks for a script. |
+| `help` | Show the commands in groups, one group for each task. A narrow terminal shows each description below its command. |
+| `setup --name <name> [--alias <alias>]... [--no-tailscale] [--port 7410] [--home <dir>] [--funnel-port 10000]` | Scripted setup: create the config and the database, then build Warden and install the launchd services. Without a saved OpenRouter API key, it asks for one in a terminal. Give `--api-key-file <file>` or `--api-key-from-env` to avoid the question. `setup --help` shows all options. |
+| `setup [--interactive] [--defaults] [--home <dir>] [--skip <step>]...` | Set up Warden step by step. `--home` picks the data folder. `--defaults` asks nothing, and keeps the colors on a terminal. |
 
 **Token**
 
@@ -1107,12 +1146,13 @@ Create the rules on the Rules page of the [web app](#web-app).
 | One Granola meeting (`granola:meeting:<id>`) | One meeting. |
 
 The default is ask. A meeting outside any folder also asks.
-A deny rule at any level wins.
+A deny rule at any level wins, also a deny rule for all agents over a rule of one agent.
+If Granola does not name the folders of a meeting, a deny rule on any folder denies it, and an ask rule on any folder asks.
 Then the meeting rule applies, then the folder rule, then the rule for all meetings.
 The kind of request (More options) can be:
 
 - `search` for the lists, `read` for notes.
-- `transcript` for transcripts. Your own rule for any kind of request also covers transcripts. A rule from an approved request does not. A rule for `transcript` wins over a rule for any kind of request on the same target.
+- `transcript` for transcripts. Your own rule for any kind of request also covers transcripts. A rule from an approved request does not. On the same target, a deny rule for any kind of request always wins. Without such a deny rule, a rule for `transcript` wins over a rule for any kind of request.
 - `private_notes` for your private notes. Without an allow rule for `private_notes`, Warden removes them.
 - `digest` for `granola_ask`. The tool is off until you add an allow or ask rule for `digest`. It also stops if the agent has a deny rule on a folder or meeting.
 
@@ -1291,9 +1331,9 @@ If you delete an event that an agent added, Warden does not add the same event a
 
 Who can approve a new event (the same paths as Drive changes):
 
-- The agent's own app: an approval form (client mode) or the native question tool (native mode).
-- The owner queue (`warden approval list`, or the web app).
-- Not the agent itself. In client mode, `approve_request` cannot approve a new event, on the chat path or with a form-capable client. The agent needs your answer in a form, the owner queue, or a rule for the calendar.
+- You, in the web app or with `warden approval list`.
+- You, in an approval form of the agent's own app.
+- Not the agent itself. `approve_request` cannot approve a new event, on the chat path or with a form-capable client. The agent needs your answer in a form, the owner queue, or a rule for the calendar.
 
 The audit stores a hash of each new event, not its title, text, place or guests.
 The update adds `'create'` to the rule operations. The first start rebuilds the rules table once and keeps every rule ID.

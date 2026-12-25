@@ -1,4 +1,4 @@
-import type { AgentRow, ApprovalMode } from "../../agents.js";
+import type { AgentRow } from "../../agents.js";
 import type { RuleRow } from "../../rules.js";
 import { html, raw, glyph, type Raw } from "../html-core.js";
 import { agentNames, when, type AgentNamer } from "../words.js";
@@ -6,13 +6,6 @@ import { CLIENT_NAME, clientOf, isAgentClient, type AgentClient, type AgentIdent
 import { addButton, agentIcon, csrfField, dialogHeading, info, overflow, pill, plural, selected } from "./shared.js";
 
 /* ---------- Agents ---------- */
-
-const MODE_LABEL: Readonly<Record<ApprovalMode, string>> = Object.freeze({
-  client: "Ask me in the agent's app",
-  owner: "Ask me in Warden",
-  native: "Ask me with the agent's own prompt",
-});
-export const isApprovalMode = (value: string): value is ApprovalMode => Object.hasOwn(MODE_LABEL, value);
 
 const HARNESS_LABEL = CLIENT_NAME;
 export type Harness = AgentClient;
@@ -28,7 +21,7 @@ export const harnessOf = (value: string): Harness => isAgentClient(value) ? valu
 export interface CreatedAgent { id: string; label?: string; token: string; harness: Harness }
 /** The client of an agent chooses the setup text after a rotation. An agent of no known client: the rotate form asks for it. */
 export const harnessOfAgent = (agent: AgentIdentity): Harness => clientOf(agent) ?? "custom";
-export interface AgentForm { id: string; name: string; mode: string; harness: Harness }
+export interface AgentForm { id: string; name: string; harness: Harness }
 
 /** The MCP address is another listener, and a hosted root has its own. This stands for it when nobody gave the address. */
 const MCP_URL = "<warden-mcp-url>";
@@ -109,8 +102,6 @@ ${copyBox("MCP URL", url, "Copy MCP URL")}
 ${addressHint(url)}
 </section>`;
 
-const modeOptions = (current: string) => Object.entries(MODE_LABEL).map(([value, label]) => html`<option value="${value}"${selected(value === current)}>${label}</option>`);
-
 const suggestions: Readonly<Record<Harness, string>> = Object.freeze({ claude: "claude-code", "claude-desktop": "claude-desktop", codex: "codex", chatgpt: "chatgpt", cursor: "cursor", grok: "grok-bot", muse: "muse-code", vscode: "vscode", custom: "custom-mcp" });
 
 /** The questions before a token stops. The confirmation page asks the same ones. */
@@ -129,10 +120,6 @@ ${overflow(name, html`<details><summary class="button" aria-label="Manage ${name
 <div class="agent-manage">
 <p class="agent-meta"><span class="mono">${a.id}</span> · Added ${when(a.created_at, now)}${a.chat_approval ? " · Chat enabled" : ""}</p>
 <div class="copy-box"><code>${url}</code></div>
-<form method="post" action="/agents/mode">${csrfField(csrf)}<input type="hidden" name="agent" value="${a.id}">
-<label>Approvals <select name="mode">${modeOptions(a.approval_mode)}</select></label>
-<p class="hint">Reconnect the agent after a change.</p>
-<button>Save</button></form>
 ${action("rotate", html`${!clientOf(a) ? html`<select name="harness" aria-label="Client of ${name}">${HARNESSES.map((key) => html`<option value="${key}"${selected(key === "custom")}>${HARNESS_LABEL[key]}</option>`)}</select>` : ""}<button>New token</button>`, rotateQuestion(name))}
 </div></details>
 ${action("remove", html`<button class="danger" aria-label="Revoke ${name}">Revoke</button>`, revokeQuestion(name))}`)}</div></li>`;
@@ -143,7 +130,7 @@ export function agentsPage(agents: AgentRow[] | null, rules: RuleRow[], csrf: st
   const url = mcpUrl ?? MCP_URL;
   // The rules of a removed agent stay, so its name counts here too, as on the Rules page.
   const nameOf = agentNames([...known, ...agents ?? [], ...rules.map((r) => r.agent), ...created ? [{ id: created.id, ...(created.label ? { label: created.label } : {}) }] : []]);
-  const form = input ?? { id: "", name: "", mode: "client", harness: "codex" };
+  const form = input ?? { id: "", name: "", harness: "codex" };
   // A form that failed keeps its client, also one that is not offered.
   const offered = offeredWith(form.harness);
   // Hosts can retain names after revocation. A failed list gives no evidence of inactivity.
@@ -170,8 +157,7 @@ ${offered.map((key) => html`<label>
 <span class="who">${agentIcon(key)}${HARNESS_LABEL[key]}</span></label>`)}
 </fieldset>
 <div class="form-grid"><label>Name <input name="name" value="${form.name}" placeholder="Codex on my Mac" maxlength="64" autocomplete="off"></label>
-<label>Agent ID <input name="id" value="${form.id}" placeholder="claude-code" maxlength="64" autocomplete="off" required></label>
-<label>Approval mode <select name="approval_mode">${modeOptions(form.mode)}</select></label></div>
+<label>Agent ID <input name="id" value="${form.id}" placeholder="claude-code" maxlength="64" autocomplete="off" required></label></div>
 <div id="preview" aria-live="polite">${offered.map((key) => [key, setupParts(key, url)[0]!] as const).map(([key, part]) => html`<div data-preview="${key}"${key !== form.harness ? raw(" hidden") : ""}>
 <ol class="setup-steps"><li>Select Add agent.</li><li>Copy the token. Warden shows it only once.</li><li>${part.where}</li><li>Start ${key === "custom" ? "your client" : HARNESS_LABEL[key]} again.</li></ol>
 ${copyBox(part.name ?? "Configuration", part.text)}</div>`)}

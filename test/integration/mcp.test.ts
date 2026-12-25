@@ -7,6 +7,8 @@ import { startHttp } from "../../src/http.js";
 import { MAX_FEEDBACK_BODY, MAX_ATTACHMENT_BYTES, type FeedbackReceipt } from "../../src/feedback.js";
 import { makeApp, testConfig } from "../helpers.js";
 
+const dobId = "person/dob";
+const winesId = "preferences/wines";
 const DOB = "vault://person/dob";
 const WINES = "vault://preferences/wines";
 const fits = { relevance: 0.9, purposeFit: 0.9 };
@@ -24,7 +26,6 @@ beforeEach(async () => {
   tokens["claude-fast"] = app.agents.add("claude-fast", { promptWaitS: 0.15 }).token;
   tokens["codex"] = app.agents.add("codex", { chatApproval: true }).token;
   tokens["plain"] = app.agents.add("plain").token;
-  tokens["native-bot"] = app.agents.add("native-bot", { approvalMode: "native" }).token;
   http = await startHttp(app, testConfig(), { port: 0 });
   url = new URL(http.urls[0]!);
 });
@@ -68,9 +69,10 @@ it("does not accept an open form after the owner changes the approval mode", asy
   const reply = await ask(client, { question: "When was Alex born?", purpose: "A fictional form" });
   expect(reply.items).toEqual([]);
   expect(app.rules.list().filter(rule => rule.source === "grant")).toEqual([]);
-  const next = await connect("plain", async () => { throw new Error("Owner mode must not use a form"); });
-  const pending = await ask(next, { question: "When was Alex born?", purpose: "A fictional form" });
-  expect(pending.pending).not.toBeNull();
+  // An agent in owner mode gets the same form when its client supports forms.
+  const next = await connect("plain", answerAll);
+  const answered = await ask(next, { question: "When was Alex born?", purpose: "A fictional form" });
+  expect(answered.items.map((item) => item.resource)).toContain(dobId);
 });
 
 function rawPost(headers: Record<string, string>, body?: string, method = "POST"): Promise<number> {
@@ -96,97 +98,35 @@ it("sends instructions that name only the enabled sources", async () => {
   expect(text).not.toContain("Granola");
 });
 
-describe("native forms over MCP", () => {
-  it.each(["allow_once", "deny"] as const)("bypasses declared elicitation and applies %s once without a grant", async (decision) => {
-    const elicit = vi.fn(async () => ({ action: "decline" as const }));
-    const client = await connect("native-bot", elicit);
-    expect((await client.listTools()).tools.map((t) => t.name)).toContain("approve_request");
-    const pending = await ask(client, { resource: DOB, purpose: "Test a fictional native approval" }, "request_data");
-    expect(pending.items).toEqual([]);
+describe("chat approval over MCP", () => {
+  it.each(["allow_once", "deny"] as const)("applies %s once without a grant", async (decision) => {
+    const client = await connect("codex");
+    const pending = await ask(client, { resource: DOB, purpose: "Test a fictional chat approval" }, "request_data");
     const id = pending.pending!.request_id;
-    expect(pending.pending!.message).toContain("native question tool");
     expect(pending.pending!.message).toContain("Allow once and Deny");
-    // the agent keeps the request ID and the purpose out of chat. The data stays for approve_request.
+    // The agent keeps the request ID and the purpose out of chat.
     expect(pending.pending!.message).toContain("Do not show the request ID or the purpose in chat.");
-    expect(pending.pending!.message).toContain(`approve_request with request_id=${id}`);
     expect(pending.pending!.message).not.toMatch(/Show (the|this) request/);
-    expect(pending.pending!.message).toContain(id);
-    expect(pending.pending!.message).toContain(DOB);
-    expect(pending.pending!.message).toContain("Test a fictional native approval");
-    expect(app.pending.get(id)?.approval_mode).toBe("native");
-    const stillPending = await ask(client, { request_id: id }, "check_request");
-    expect(stillPending.items).toEqual([]);
-    expect(stillPending.pending?.request_id).toBe(id);
-    const invalid = await client.callTool({ name: "approve_request", arguments: { request_id: id, decision: "always_allow" } });
-    expect(invalid.isError).toBe(true);
-    expect(app.pending.get(id)?.items[0]?.state).toBe("pending");
+    expect((await ask(client, { request_id: id }, "check_request")).pending?.request_id).toBe(id);
     const approved = await ask(client, { request_id: id, decision }, "approve_request");
-    expect(approved.items).toEqual(decision === "allow_once" ? [expect.objectContaining({ resource: DOB, value: "1980-02-29" })] : []);
+    expect(approved.items).toEqual(decision === "allow_once" ? [expect.objectContaining({ resource: dobId, value: "1980-02-29" })] : []);
     expect(approved.pending).toBeNull();
     expect(app.audit.tail(1)[0]!.entry).toMatchObject({ tool: "approve_request", approval_path: "chat", weak: true });
     expect((await ask(client, { request_id: id, decision: "allow_once" }, "approve_request")).items).toEqual([]);
     expect((await ask(client, { request_id: id }, "check_request")).items).toEqual([]);
     expect(app.rules.list().filter((r) => r.source === "grant")).toEqual([]);
-    expect(elicit).not.toHaveBeenCalled();
   });
 
-  it("locks requests to the original identity and approval mode", async () => {
-    const client = await connect("native-bot");
-    const r = await ask(client, { resource: DOB, purpose: "Test native approval" }, "request_data");
-    const id = r.pending!.request_id;
-    expect((await ask(await connect("codex"), { request_id: id, decision: "allow_once" }, "approve_request")).items).toEqual([]);
-    app.agents.setApprovalMode("native-bot", "client");
-    expect((await ask(client, { request_id: id, decision: "allow_once" }, "approve_request")).status).toBe("not_available");
-    const elicit = vi.fn(async () => ({ action: "accept" as const, content: { person_dob: "allow_once" } }));
-    expect((await ask(await connect("native-bot", elicit), { request_id: id }, "check_request")).items).toEqual([]);
-    expect(elicit).not.toHaveBeenCalled();
-    expect(app.pending.get(id)?.items[0]?.state).toBe("pending");
-    expect(app.rules.list().filter((r) => r.source === "grant")).toEqual([]);
-  });
-
-  it.each(["client", "owner"] as const)("cannot convert an old %s request into native approval", async (mode) => {
-    app.agents.setApprovalMode("codex", mode);
-    const id = app.pending.create({ agent: "codex", approvalMode: mode, question: "DOB?", purpose: "Fictional test", taskId: null,
+  it("cannot approve an old request of the owner mode", async () => {
+    const id = app.pending.create({ agent: "codex", approvalMode: "owner", question: "DOB?", purpose: "Fictional test", taskId: null,
       items: [{ uri: DOB, description: "Fictional date", reason: "ask" }] }, 24).id;
-    app.agents.setApprovalMode("codex", "native");
     const r = await ask(await connect("codex"), { request_id: id, decision: "allow_once" }, "approve_request");
     expect(r.items).toEqual([]);
-    expect(r.pending).toBeNull();
     expect(app.pending.get(id)?.items[0]?.state).toBe("pending");
   });
 });
 
 describe("transport and auth", () => {
-  it.each(["check_request", "search_messages", "get_messages", "message_digest"].flatMap(firstTool =>
-    [true, false].map(getSupported => ({ firstTool, getSupported })),
-  ))("refreshes the native catalog on $firstTool (GET supported: $getSupported)", async ({ firstTool, getSupported }) => {
-    const changed = vi.fn();
-    const client = new Client({ name: "cached-catalog-client", version: "1" }, {
-      capabilities: {}, listChanged: { tools: { autoRefresh: true, debounceMs: 0, onChanged: changed } },
-    });
-    const transport = new StreamableHTTPClientTransport(url, {
-      requestInit: { headers: { Authorization: `Bearer ${tokens["native-bot"]}` } },
-      fetch: async (input, init) => init?.method === "GET" && !getSupported ? new Response(null, { status: 405 }) : fetch(input, init),
-    });
-    clients.push(client);
-    await client.connect(transport);
-    // All tools use the async context. This fixture has no private message source.
-    const firstArgs: Record<string, unknown> = firstTool === "check_request" ? { request_id: "req_missing" }
-      : firstTool === "search_messages" ? { query: "fixture", purpose: "Test catalog refresh" }
-      : firstTool === "get_messages" ? { chat: "whatsapp://chat/fixture", purpose: "Test catalog refresh" }
-      : { window: "1h", purpose: "Test catalog refresh" };
-    await ask(client, firstArgs, firstTool);
-    await vi.waitFor(() => expect(changed).toHaveBeenCalledTimes(1));
-    const [error, tools] = changed.mock.calls[0]!;
-    expect(error).toBeNull();
-    const names = tools.map((tool: { name: string }) => tool.name);
-    expect(names).toEqual(["ask", "request_data", "check_request", "search_messages", "get_messages", "get_attachment", "message_digest", "gcal_list_calendars", "gcal_list_events", "gcal_get_event", "approve_request", "submit_feedback"]);
-    // The refresh cannot add permissions, and listing again must not cause a loop.
-    expect((await client.listTools()).tools.map((tool) => tool.name)).toEqual(names);
-    await ask(client, { request_id: "req_missing" }, "check_request");
-    expect(changed).toHaveBeenCalledTimes(1);
-  });
-
   it("rejects a bad token with 401", async () => {
     expect(await rawPost({ Authorization: "Bearer wdn_wrong", Accept: "application/json, text/event-stream" })).toBe(401);
   });
@@ -205,7 +145,7 @@ describe("transport and auth", () => {
 });
 
 describe("feedback over MCP", () => {
-  it.each(["plain", "codex", "native-bot", "owner-bot"])("accepts feedback from %s without Jev or approval", async agent => {
+  it.each(["plain", "codex", "owner-bot"])("accepts feedback from %s without Jev or approval", async agent => {
     if (agent === "owner-bot") tokens[agent] = app.agents.add(agent, { approvalMode: "owner" }).token;
     app.resolver.fail = true;
     const elicit = vi.fn(async () => ({ action: "decline" as const }));
@@ -292,7 +232,7 @@ describe("feedback over MCP", () => {
 describe("ask over MCP", () => {
   it("returns an allowed item", async () => {
     const r = await ask(await connect("plain"), { question: "Wine?", purpose: "Book dinner" });
-    expect(r.items.map((i) => i.resource)).toEqual([WINES]);
+    expect(r.items.map((i) => i.resource)).toEqual([winesId]);
   });
 
   it("rejects empty purpose and oversized question", async () => {
@@ -311,7 +251,7 @@ describe("ask over MCP", () => {
       content: Object.fromEntries(Object.keys(p.requestedSchema.properties).map((k) => [k, "allow_once"])),
     }));
     const r = await ask(c, { question: "DOB?", purpose: "Tax form" });
-    expect(r.items.map((i) => i.resource).sort()).toEqual([DOB, WINES].sort());
+    expect(r.items.map((i) => i.resource).sort()).toEqual([dobId, winesId].sort());
   });
 
   it("allow_once prompts again on the next request and creates no rule", async () => {
@@ -320,7 +260,7 @@ describe("ask over MCP", () => {
     await ask(c, { question: "DOB?", purpose: "Tax form" });
     const r = await ask(c, { question: "DOB?", purpose: "Tax form" });
     expect(prompts).toBe(2);
-    expect(r.items.some((i) => i.resource === DOB)).toBe(true);
+    expect(r.items.some((i) => i.resource === dobId)).toBe(true);
     expect(app.rules.list()).toEqual([]);
   });
 
@@ -335,7 +275,7 @@ describe("ask over MCP", () => {
   it("decline denies the item", async () => {
     const c = await connect("claude-code", async () => ({ action: "decline" }));
     const r = await ask(c, { question: "DOB?", purpose: "Tax form" });
-    expect(r.items.map((i) => i.resource)).toEqual([WINES]);
+    expect(r.items.map((i) => i.resource)).toEqual([winesId]);
     expect(r.pending).toBeNull();
   });
 
@@ -345,7 +285,7 @@ describe("ask over MCP", () => {
     expect(r.pending?.request_id).toMatch(/^req_/);
     const yes = await connect("claude-fast", async () => ({ action: "accept", content: { person_dob: "allow_once" } }));
     const later = await ask(yes, { request_id: r.pending!.request_id }, "check_request");
-    expect(later.items.map((i) => i.resource)).toEqual([DOB]);
+    expect(later.items.map((i) => i.resource)).toEqual([dobId]);
   });
 
   it("chat fallback: pending, then approve_request returns the value", async () => {
@@ -353,14 +293,17 @@ describe("ask over MCP", () => {
     const r = await ask(c, { question: "DOB?", purpose: "Tax form" });
     expect(r.pending?.message).toContain("approve_request");
     const ok = await ask(c, { request_id: r.pending!.request_id, decision: "allow_once" }, "approve_request");
-    expect(ok.items.map((i) => i.resource)).toEqual([DOB]);
+    expect(ok.items.map((i) => i.resource)).toEqual([dobId]);
     expect(app.audit.tail(1)[0]!.entry).toMatchObject({ approval_path: "chat", weak: true });
   });
 
-  it("no elicitation and no chat approval: the item is not returned", async () => {
+  it("no elicitation and no chat approval: the item waits for the owner, then check_request returns it", async () => {
     const r = await ask(await connect("plain"), { question: "DOB?", purpose: "Tax form" });
-    expect(r.items.map((i) => i.resource)).toEqual([WINES]);
-    expect(r.pending).toBeNull();
+    expect(r.items.map((i) => i.resource)).toEqual([winesId]);
+    const id = r.pending!.request_id;
+    expect(r.pending).toMatchObject({ approval_url: expect.stringContaining(id), message: expect.stringContaining("check_request") });
+    app.owner.decide(id, "allow_once");
+    expect((await ask(await connect("plain"), { request_id: id }, "check_request")).items.map((i) => i.resource)).toEqual([dobId]);
   });
 
   it("resolver_unavailable passes through", async () => {
@@ -415,7 +358,7 @@ it("records accepted answer counts without form content", async () => {
 
 it("supports the legacy empty elicitation capability", async () => {
   const client = await connect("claude-code", answerAll, { elicitation: {} });
-  expect((await exact(client)).items.map((item) => item.resource)).toEqual([DOB]);
+  expect((await exact(client)).items.map((item) => item.resource)).toEqual([dobId]);
 });
 
 it("does not treat URL-only elicitation as form support", async () => {
@@ -435,7 +378,7 @@ it("cancels the first timed-out form and resumes it once", async () => {
   await vi.waitFor(() => expect(aborted).toBe(true));
   const resumed = await connect("claude-fast", answerAll);
   const check = () => ask(resumed, { request_id: result.pending!.request_id }, "check_request");
-  expect((await check()).items.map((item) => item.resource)).toEqual([DOB]);
+  expect((await check()).items.map((item) => item.resource)).toEqual([dobId]);
   expect(await check()).toEqual(unavailable);
 });
 
@@ -455,7 +398,7 @@ it("keeps a client-cancelled tool request pending", async () => {
   await cancelled.promise;
   const row = app.db.prepare("SELECT id FROM pending_requests ORDER BY rowid DESC LIMIT 1").get() as { id: string };
   const resumed = await connect("claude-code", answerAll);
-  expect((await ask(resumed, { request_id: row.id }, "check_request")).items.map((item) => item.resource)).toEqual([DOB]);
+  expect((await ask(resumed, { request_id: row.id }, "check_request")).items.map((item) => item.resource)).toEqual([dobId]);
 });
 
 it("returns only allowed items from a mixed approval form", async () => {
@@ -464,7 +407,7 @@ it("returns only allowed items from a mixed approval form", async () => {
     action: "accept", content: { person_dob: "allow_once", home_address: "deny" },
   }));
   const result = await ask(client, { question: "Contact details", purpose: "Tax form" });
-  expect(result.items.map((item) => item.resource).sort()).toEqual([DOB, WINES].sort());
+  expect(result.items.map((item) => item.resource).sort()).toEqual([dobId, winesId].sort());
   expect(result.pending).toBeNull();
 });
 
@@ -560,7 +503,7 @@ it("keeps a disconnected client's request available for resume", async () => {
   await rejected;
   const row = app.db.prepare("SELECT id FROM pending_requests ORDER BY rowid DESC LIMIT 1").get() as { id: string };
   const resumed = await connect("claude-fast", answerAll);
-  expect((await ask(resumed, { request_id: row.id }, "check_request")).items.map((item) => item.resource)).toEqual([DOB]);
+  expect((await ask(resumed, { request_id: row.id }, "check_request")).items.map((item) => item.resource)).toEqual([dobId]);
 });
 
 it("returns one approved value across concurrent HTTP checks", async () => {

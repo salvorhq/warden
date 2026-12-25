@@ -11,6 +11,7 @@ import { ResolverUnavailableError, type ApprovalItem, type ApprovalPrompt, type 
 import type { AnyConnector, Connector, OwnerReview, OwnerSummary } from "./connector.js";
 import { ownerBase, pendingItems } from "./owner.js";
 import { approvalPath, assertAuthorized, textWithin, type CallContext } from "./context.js";
+import { DecisionWatch, RequestWaiters, untilAborted } from "./waiters.js";
 
 /**
  * The shared request lifecycle (refactor plan 3.6 and 3.7). It owns everything that a connector must not skip:
@@ -42,6 +43,19 @@ export interface LifecycleDeps {
    * of the stored question. Default false: as before.
    */
   hosted?: boolean;
+  /**
+   * How long a tool call stays open for the owner's answer, counted from the creation of the request (sync_wait_seconds).
+   * Default 0: the call does not wait after the form. The hosted profile never waits here: its host holds the stream.
+   */
+  syncWaitMs?: number;
+}
+
+/** How often a waiting call looks for an answer from another process: the web service or the local command. */
+const ANSWER_POLL_MS = 250;
+
+/** A fixed event name and nothing else: no request text, no answer and no ID of the client. */
+export function logLateElicitation(): void {
+  try { console.error('[warden] approval: {"event":"late_elicitation_response"}'); } catch { /* Diagnostics must not change the result. */ }
 }
 
 /** Hosted: the question of a request that no connector can read, on the owner page and in its audit entry. */
@@ -140,6 +154,13 @@ export class Call {
   /** Set by the intent transaction of a write. */
   write?: WriteStep;
   private turn?: Promise<() => void>;
+  /** True while exclusive() runs its work. A nested exclusive() then keeps the place, and the outer one releases it. */
+  private holding = false;
+  /** The path of the answer that this call holds. `won` is set when that answer changed an item. */
+  private answered?: "elicitation" | "chat";
+  private won?: "elicitation" | "chat";
+  /** The last audit entry before this call took its request. A later answer of another surface has a higher sequence. */
+  private boundSeq?: number;
   /**
    * open: no entry yet. audited: the entry of this call is committed.
    * closed: the entry could not be written, and the call ends with the fixed answer of result() or close() (it holds no data).
@@ -220,6 +241,7 @@ export class Call {
   private bind(request: PendingRequest): void {
     this.requestId = request.id;
     this.entry.request_id = request.id;
+    this.boundSeq = this.deps.audit.head().seq;
   }
 
   /** Creates the pending request with the connector's payload. The purpose and the task come from the audit entry of this call. */
@@ -234,15 +256,101 @@ export class Call {
     return request;
   }
 
-  /** Shows the request to the owner through the client of this call. */
-  prompt(prompt: Omit<ApprovalPrompt, "requestId" | "agent">): Promise<ApprovalResult> {
-    return this.ctx.approver.request({ requestId: this.requestId!, agent: this.agent, ...prompt });
+  /**
+   * Waits for the owner. The request is in the owner's queue already, so the web page and the local command can answer it now.
+   * A client that shows forms also gets a form. The first answer wins:
+   *  - the form answers: the result holds the answers of the form;
+   *  - somebody else answers, all items or some: the open form is cancelled, and the result is "pending". The caller then reads
+   *    the stored items, delivers what is approved and reports what still waits;
+   *  - the call ends first: syncWaitMs also limits the form, so a form never holds one call longer than syncWaitMs. A call that
+   *    asks several sources in turn has one syncWaitMs for all of them (CallContext.startedAt).
+   *    A syncWaitMs of 0 keeps the form's own time, and no wait follows it.
+   *  - the request expires first: a form never stays open past the expiry, for each value of syncWaitMs.
+   *  - nobody answers: the call stays open until syncWaitMs after the creation of the request, then the result is "pending".
+   * It throws when the caller is gone. Nothing is claimed then, and the request stays in the queue.
+   */
+  async prompt(prompt: Omit<ApprovalPrompt, "requestId" | "agent">): Promise<ApprovalResult> {
+    const pending: ApprovalResult = { kind: "pending" };
+    const request = this.request();
+    if (!request) return pending;
+    // An approval that waits for its delivery goes out first. The next check_request asks for the rest.
+    if (request.items.some((item) => item.state === "approved_once" || item.state === "approved_always")) return pending;
+    // The items that this call asks for. One that does not wait any more has an answer already, so no form opens for it.
+    const asked = new Set(prompt.items.map((item) => item.uri));
+    const start = request.items.filter((item) => item.state === "pending" || asked.has(item.resource)).map((item) => item.resource);
+    if (!request.items.some((item) => item.state === "pending")) return pending;
+    const path = this.path();
+    // The agent asks in its chat, so it needs the pending answer now. Chat cannot approve a change, so a change waits as usual.
+    if (path === "chat" && !(prompt.notion?.write || prompt.calendar?.create || prompt.drive?.write)) return pending;
+    const { signal } = this.ctx;
+    const { syncWaitMs = 0, hosted } = this.deps;
+    const now = () => (this.deps.now ?? (() => new Date()))().getTime();
+    const expiry = Date.parse(request.expires_at);
+    // The call counts from its start, not from the creation of the request. A check_request long after the creation can then
+    // still show a form.
+    const callEnd = (this.ctx.startedAt ?? now()) + syncWaitMs;
+    const formMs = (syncWaitMs > 0 ? Math.min(callEnd, expiry) : expiry) - now();
+    const watch = this.life.watch(request.id, start);
+    try {
+      if (path === "elicitation" && formMs > 0 && !watch.check()) {
+        const shown = this.ctx.approver.request({ requestId: request.id, agent: this.agent, ...prompt }, { signal: watch.signal, timeoutMs: formMs });
+        const form = await untilAborted([watch.signal, signal], { work: shown });
+        if (!form) void shown.then((late) => { if (late.kind === "answered") logLateElicitation(); }, () => undefined);
+        else if (form.value.kind === "answered") {
+          // The guarded update of the store decides in any case. This check keeps a late answer away from the items that still wait.
+          if (!watch.check()) {
+            this.answered = "elicitation";
+            return form.value;
+          }
+          logLateElicitation();
+        }
+      }
+      // Without a signal, nobody can end the wait early, so the call does not wait.
+      if (!hosted && syncWaitMs > 0 && signal && this.ctx.hold !== false) {
+        const ms = Math.min(Date.parse(request.created_at) + syncWaitMs, callEnd, expiry) - now();
+        if (ms > 0 && !watch.check()) await untilAborted([watch.signal, signal], { ms });
+      }
+    } finally { watch.close(); }
+    assertAuthorized(this.ctx);
+    return pending;
   }
+
+  /** Notes that an answer of this call changed an item. approve_request holds the answer of the chat. */
+  private record(changed: string[]): string[] {
+    if (changed.length) this.won = this.entry.tool === "approve_request" ? "chat" : this.answered ?? this.won;
+    return changed;
+  }
+
+  /** The audit entry names the path whose answer won, also when this call used another path. */
+  private stampPath(): void {
+    const { entry } = this;
+    if (this.won) { entry.approval_path = this.won; entry.weak = this.won === "chat"; return; }
+    const request = this.request();
+    if (!request?.items.some((item) => item.state !== "pending")) return;
+    const other = this.otherAnswer(request.id);
+    if (other) { entry.approval_path = other.approval_path; entry.weak = other.weak; return; }
+    if (this.deps.audit.ownerDecided?.(request.id, request.created_at)) { entry.approval_path = "owner"; entry.weak = false; }
+  }
+
+  /**
+   * The newest entry that records an answer to the request since this call took it: an owner answer, or an answer of another
+   * call (its chat or its form). An answer that a deny rule defeated counts too: its denied item has an ignored_answer.
+   * It reads only the entries after boundSeq, so a long log costs nothing.
+   */
+  private otherAnswer(requestId: string): AuditEntry | undefined {
+    if (this.boundSeq === undefined) return undefined;
+    return this.deps.audit.page({ afterSeq: this.boundSeq, limit: 20, filter: { requestId } })
+      .find(({ entry }) => entry.tool === "owner_decision" || entry.items.some((item) => item.approval !== undefined
+        || (item.decision === "deny" && item.ignored_answer !== undefined)))?.entry;
+  }
+
+  private wakeOthers(): void { if (this.requestId) this.life.waiters.notify(this.requestId); }
 
   /** Records answers at once and takes a place in the request's queue. First answer wins. Returns the items that changed. */
   answer(answers: Record<string, ItemAnswer>): string[] {
-    const changed = this.deps.pending.answer(this.requestId!, answers);
+    const changed = this.record(this.deps.pending.answer(this.requestId!, answers));
     this.reserve();
+    this.wakeOthers();
     return changed;
   }
 
@@ -258,9 +366,11 @@ export class Call {
 
   /** Runs the rest of the call in queue order for its request: one caller at a time reads the provider and commits. */
   async exclusive<R>(work: () => Promise<R> | R): Promise<R> {
+    if (this.holding) return work();
     this.reserve();
     const release = this.turn ? await this.turn : undefined;
-    try { return await work(); } finally { release?.(); }
+    this.holding = true;
+    try { return await work(); } finally { this.holding = false; release?.(); }
   }
 
   /* ---------- Transactions ---------- */
@@ -273,7 +383,7 @@ export class Call {
     const ledger: IntentLedger = {
       request: () => { use(); return this.request(); },
       deny: (items) => { use(); return this.requestId ? pending.deny(this.requestId, items) : []; },
-      answer: (answers) => { use(); return this.requestId ? pending.answer(this.requestId, answers) : []; },
+      answer: (answers) => { use(); return this.requestId ? this.record(pending.answer(this.requestId, answers)) : []; },
       claim: (items) => { use(); return this.requestId ? pending.claimDelivery(this.requestId, items) : []; },
       started: (item) => {
         use();
@@ -283,6 +393,7 @@ export class Call {
       begin: (input) => {
         use();
         const requestId = this.requestId ?? null;
+        this.stampPath();
         const commandId = requestId && input.item !== null ? commandIdFor(requestId, input.item) : newCommandId();
         const { seq } = audit.append({ ...this.entry, items: input.items, status: "intent", ts: now().toISOString(), write: { command_id: commandId, phase: "intent" } });
         executions.begin({ commandId, requestId, agent: this.agent, source: this.connector.source ?? this.connector.id, tool: input.tool, resource: input.resource, intentSeq: seq });
@@ -310,6 +421,7 @@ export class Call {
         // The only give-back (plan decision 6): proof that the provider made no change. An unknown result keeps the claim.
         if (step?.outcome === "failed_before_send" && step.claimed.length && step.requestId) this.deps.pending.cancelIfUnsent(step.requestId, step.claimed);
         const result = record(ledger, decide());
+        this.stampPath();
         this.entry.ts = now().toISOString();
         if (step) this.entry.write = { command_id: step.commandId, phase: "result", outcome: step.outcome, intent_seq: step.intentSeq,
           ...(step.outcome === "failed_before_send" && step.httpStatus !== undefined ? { http_status: step.httpStatus } : {}) };
@@ -322,6 +434,7 @@ export class Call {
     } finally { end(); }
     // Set only after the transaction returned: a rollback leaves the call without an entry, and the failure handler then writes one.
     this.state = "audited";
+    this.wakeOthers();
     return response;
   }
 
@@ -333,8 +446,11 @@ export class Call {
   intent<R>(work: (ledger: IntentLedger) => R): R {
     const { ledger, end } = this.ledger();
     const before = { state: this.state, write: this.write };
-    try { return this.deps.transaction(() => work(ledger)); }
-    catch (error) {
+    try {
+      const result = this.deps.transaction(() => work(ledger));
+      this.wakeOthers();
+      return result;
+    } catch (error) {
       // The rollback removed the entry of a nested commit() and the command of begin(). The call must not keep their marks:
       // it has no entry again, and send() has no intent to run on.
       this.state = before.state;
@@ -398,7 +514,7 @@ export class Call {
     if (this.state !== "open") return response;
     this.entry.status = response.status;
     this.entry.ts = (this.deps.now ?? (() => new Date()))().toISOString();
-    try { this.deps.transaction(() => this.deps.audit.append(this.entry)); }
+    try { this.deps.transaction(() => { this.stampPath(); this.deps.audit.append(this.entry); }); }
     catch { this.state = "closed"; return failed(response); }
     this.state = "audited";
     return response;
@@ -460,6 +576,8 @@ function ownerRefusal<T>(review: () => T): T {
 
 export class Lifecycle {
   readonly queues = new FinalizationQueues();
+  /** The calls of this context that wait for an answer. */
+  readonly waiters = new RequestWaiters();
   private readonly registry = new Map<string, Connector>();
   private readonly now: () => Date;
 
@@ -469,19 +587,24 @@ export class Lifecycle {
   constructor(deps: LifecycleDeps) { DEPS.set(this, deps); this.now = deps.now ?? (() => new Date()); this.wording = deps.wording ?? selfHostedWording; }
   private get deps(): LifecycleDeps { return depsOf(this); }
 
+  /** Watches a request for an answer that another surface gives. `start`: the items that waited at the caller's read. The caller closes the watch. */
+  watch(requestId: string, start?: readonly string[]): DecisionWatch {
+    return new DecisionWatch(this.waiters, requestId, () => this.deps.pending.waitingItems(requestId), this.deps.hosted ? undefined : ANSWER_POLL_MS, start);
+  }
+
   /**
-   * The optional fields of a `pending` answer. Empty unless the owner must answer this request and the host gives links.
+   * The optional fields of a `pending` answer. Empty when no item waits for the owner, or when the host gives no links.
    * Then it holds approval_url: a link to the approval page. The link does not approve by itself. `items`: without an item
    * that waits, such as after an approval, the owner has nothing to answer.
    */
-  pendingFields(request: Pick<PendingRequest, "id" | "approval_mode"> & { items?: ReadonlyArray<{ state: string }> }): { approval_url?: string } {
-    if (request.approval_mode !== "owner" || request.items?.every((item) => item.state !== "pending")) return {};
+  pendingFields(request: Pick<PendingRequest, "id"> & { items?: ReadonlyArray<{ state: string }> }): { approval_url?: string } {
+    if (request.items?.every((item) => item.state !== "pending")) return {};
     const url = (this.deps.notifier ?? noApprovalNotifier).approvalUrl(request.id);
     return url ? { approval_url: url } : {};
   }
 
   /** The words for a request that the owner must answer, with the same link as approval_url. */
-  ownerText(form: keyof Wording, request: Pick<PendingRequest, "id" | "approval_mode">): string {
+  ownerText(form: keyof Wording, request: Pick<PendingRequest, "id">): string {
     return this.wording[form](request.id, this.pendingFields(request).approval_url);
   }
 
@@ -586,11 +709,11 @@ export class Lifecycle {
 
   private ownerRequest(id: string): PendingRequest {
     const request = this.deps.pending.get(id);
-    if (!request || request.approval_mode !== "owner") throw new OwnerDecisionError("not_found", "No owner request has this ID.");
+    if (!request) throw new OwnerDecisionError("not_found", "No owner request has this ID.");
     return request;
   }
 
-  /** The owner's queue: every waiting owner request of an agent that still exists, in the words of its connector. */
+  /** The owner's queue: every waiting request of an agent that still exists, in the words of its connector. */
   ownerList(options?: { readOnly?: boolean }): OwnerSummary[] {
     return this.deps.pending.listOwner(options).filter((request) => this.deps.agents.get(request.agent)).map((request) => this.ownerSummary(request));
   }
@@ -600,7 +723,7 @@ export class Lifecycle {
     // Hosted (review round 2, finding 8): the page view writes nothing. A request that is due shows its open items
     // as expired, from memory: no row changes and no audit entry is appended. A later decision applies the expiry.
     const request = this.deps.pending.peek(id);
-    if (!request || request.approval_mode !== "owner") throw new OwnerDecisionError("not_found", "No owner request has this ID.");
+    if (!request) throw new OwnerDecisionError("not_found", "No owner request has this ID.");
     const due = this.now().toISOString() >= request.expires_at;
     const open = new Set(["pending", "approved_once", "approved_always"]);
     return this.ownerSummary(due ? { ...request, items: request.items.map((item) => open.has(item.state) ? { ...item, state: "expired" as const } : item) } : request);
@@ -614,7 +737,7 @@ export class Lifecycle {
    */
   async ownerDisplay(id: string, signal?: AbortSignal): Promise<string | null> {
     const request = this.deps.pending.peek(id);
-    if (!request || request.approval_mode !== "owner" || this.now().toISOString() >= request.expires_at) return null;
+    if (!request || this.now().toISOString() >= request.expires_at) return null;
     if (!request.items.some((item) => item.state === "pending" || item.state === "approved_once" || item.state === "approved_always")) return null;
     const found = this.resolve(request);
     if (!found?.connector.owner.display || signal?.aborted) return null;
@@ -659,12 +782,13 @@ export class Lifecycle {
   /**
    * The owner's answer, from the local queue only. One transaction: the connector reads the current rules (a deny rule defeats
    * "allow_once"), the answers are recorded (first answer wins), and one "owner_decision" entry is appended.
+   * After the commit it wakes the calls of this process that wait for the request, and each one cancels its open form.
    */
   ownerDecide(id: string, answer: ItemAnswer, resource?: string, by?: ApprovedBy): { changed: number; denied: number } {
     if (!["allow_once", "deny"].includes(answer)) throw new OwnerDecisionError("refused", "Invalid owner decision.");
     // Apply a due expiry first, outside the decision transaction, so its audit entry stays when the decision is refused.
     this.deps.pending.get(id);
-    return this.deps.transaction(() => {
+    const decided = this.deps.transaction(() => {
       const request = this.ownerRequest(id);
       const found = this.resolve(request);
       const review = found ? ownerRefusal(() => found.connector.owner.review(request, found.op, answer, resource)) : this.unreadableReview(request, answer, resource);
@@ -681,6 +805,8 @@ export class Lifecycle {
       });
       return result;
     });
+    this.waiters.notify(id);
+    return decided;
   }
 
   /**

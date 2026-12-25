@@ -316,6 +316,8 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
   const origin = approvalOrigin(config.web);
   // One lifecycle for every connector: approvals, the purpose check, the audit log and the write protocol.
   const lifecycle = new Lifecycle({ pending, executions, audit, resolver, agents, approvalTtlHours: config.approval_ttl_hours, now, transaction, hosted: profile.hosted,
+    // Hosted: the host of the context holds the stream, so this context has no timer.
+    syncWaitMs: profile.hosted ? 0 : config.sync_wait_seconds * 1000,
     // The self-hosted text names the local command. Its link is a path when no public address is configured.
     // A hosted agent has no web app next to it, so hosted Warden gives an absolute link or none.
     wording: can.localCommands ? selfHostedWording : hostedWording,
@@ -398,33 +400,20 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
   const notionSource: NotionSource = options.notionSource ?? notionMcp!;
   const notionWorkspace = () => { try { return notionVault.load()?.workspace?.name ?? null; } catch { return null; } };
   const notion = new NotionFlow({ source: notionSource, policy: notionPolicy, config, now, lifecycle, workspace: notionWorkspace });
-  const notionStatus = (): NotionStatus => {
-    let credentials;
-    try { credentials = notionVault.load(); } catch { return { state: "unreadable", workspace: null, tools: 0, hidden: [], changed: [], reviewedAt: null }; }
-    if (!credentials && !options.notionSource) return { state: "not_connected", workspace: null, tools: 0, hidden: [], changed: [], reviewedAt: null };
-    const review = credentials?.review ?? null;
-    const state = !options.notionSource && !credentials?.fingerprint ? "not_checked" : notionMcp?.blocked || review?.changed.length ? "blocked" : "ok";
-    return { state, workspace: credentials?.workspace?.name ?? null, tools: notionSource.tools().size, hidden: review?.hidden ?? [], changed: review?.changed ?? [], reviewedAt: review?.at ?? null };
-  };
+  const notionStatus = (): NotionStatus => readNotionStatus(() => notionVault.load(), () => notionSource.tools().size, !!options.notionSource, notionMcp?.blocked);
   // The WhatsApp reader runs on the owner's Mac. The hosted profile has none.
   // buildApp passes the file checks (reader socket, reader program). Here the default reads only the source in use.
   const whatsappEnabled = !can.whatsapp ? () => false : options.whatsappEnabled ?? (() => givenSource !== undefined);
   const whatsappSetUp = options.whatsappSetUp ?? (() => whatsappEnabled());
   const messages = new MessageRouter({ whatsapp: whatsappMessages, email: emailMessages,
-    whatsappEnabled, emailEnabled: () => emailSource.available() });
+    whatsappEnabled, emailEnabled: () => emailSource.available(), now });
   const drivePolicy = new DrivePolicy(rules, config.thresholds.purpose_fit_min);
   const drive = new DriveFlow({ accounts: emailAccounts, tokens, policy: drivePolicy, config, now, lifecycle, hosted: profile.hosted,
     apiFor: options.driveApiFor ?? ((a) => new GoogleDriveApi({ base: config.email.google.drive_api, upload: config.email.google.drive_upload, account: a.id,
       fetchImpl: googleFetch, bearer: googleBearer(a.id), refresh: () => tokens.invalidate(a.id) })) });
   // A fixture source without a test folder is always on, as before this fix.
   const fixtureOnly = options.granolaSource !== undefined && options.granolaHome === undefined;
-  const granolaStatus = (): GranolaStatus => {
-    if (fixtureOnly) return { state: "ok" };
-    let credentials;
-    try { credentials = granolaVault.load(); } catch { return { state: "unreadable" }; }
-    if (!credentials) return { state: "not_connected" };
-    return { state: credentials.fingerprint ? "ok" : "not_checked" };
-  };
+  const granolaStatus = (): GranolaStatus => fixtureOnly ? { state: "ok" } : readGranolaStatus(() => granolaVault.load());
   // The 13 Notion tools share one folder. One read of the files serves all of them in one check.
   const notionFixtureOnly = options.notionSource !== undefined && options.notionHome === undefined;
   let notionMark: { at: number; stamp: string } | null = null;
@@ -503,6 +492,22 @@ export interface NotionStatus {
   /** Allowed upstream tools whose schema changed since the pin. */
   changed: string[];
   reviewedAt: string | null;
+}
+
+export function readNotionStatus(load: NotionCredentialSource["load"], tools: () => number, fixture = false, blocked = false): NotionStatus {
+  let credentials;
+  try { credentials = load(); } catch { return { state: "unreadable", workspace: null, tools: 0, hidden: [], changed: [], reviewedAt: null }; }
+  if (!credentials && !fixture) return { state: "not_connected", workspace: null, tools: 0, hidden: [], changed: [], reviewedAt: null };
+  const review = credentials?.review ?? null;
+  const state = !fixture && !credentials?.fingerprint ? "not_checked" : blocked || review?.changed.length ? "blocked" : "ok";
+  return { state, workspace: credentials?.workspace?.name ?? null, tools: tools(), hidden: review?.hidden ?? [], changed: review?.changed ?? [], reviewedAt: review?.at ?? null };
+}
+
+export function readGranolaStatus(load: GranolaCredentialSource["load"]): GranolaStatus {
+  let credentials;
+  try { credentials = load(); } catch { return { state: "unreadable" }; }
+  if (!credentials) return { state: "not_connected" };
+  return { state: credentials.fingerprint ? "ok" : "not_checked" };
 }
 
 /** the titles of the pages that Notion rules name. Owner pages only; Warden stores no title. */

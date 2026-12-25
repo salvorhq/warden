@@ -4,12 +4,19 @@ import { adoptLegacy, memoryTablesOutdated } from "./001-adopt-legacy.js";
 import { addQueryIndexes } from "./002-query-indexes.js";
 import { addWriteExecutions } from "./003-write-executions.js";
 import { addAgentIdentity } from "./004-agent-identity.js";
+import { addOwnerDecisionIndex } from "./005-owner-decision-index.js";
 
-export const SCHEMA_VERSION = 4;
+export const SCHEMA_VERSION = 5;
 
-export function assertSchemaSupported(db: SqlDatabase): number {
-  if (!statement(db, "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_version'").get()) return 0;
-  const rows = statement(db, "SELECT version FROM schema_version").all() as Array<{ version: number }>;
+// Both the migration connection and the read-only diagnostic connection can run these queries.
+interface SchemaReader {
+  prepare(sql: string): { get(): unknown; all(): unknown[] };
+}
+
+export function assertSchemaSupported(db: SqlDatabase | SchemaReader): number {
+  const query = (sql: string) => "transaction" in db ? statement(db, sql) : db.prepare(sql);
+  if (!query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_version'").get()) return 0;
+  const rows = query("SELECT version FROM schema_version").all() as Array<{ version: number }>;
   if (rows.some(({ version }) => version > SCHEMA_VERSION)) {
     throw new Error(`The database schema version is newer than supported version ${SCHEMA_VERSION}. Upgrade Warden.`);
   }
@@ -94,6 +101,11 @@ function migrateInTransaction(db: SqlDatabase, rebuild: boolean): void {
     if (current === 3) {
       addAgentIdentity(db);
       db.exec("UPDATE schema_version SET version = 4");
+      current = 4;
+    }
+    if (current === 4) {
+      addOwnerDecisionIndex(db);
+      db.exec("UPDATE schema_version SET version = 5");
     }
     // Keep the existing safety repair on every open, including versioned files.
     db.exec("UPDATE memory_forget_gate SET open = 0 WHERE open != 0");

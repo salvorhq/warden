@@ -2,6 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createUi, plainUi } from "../src/cli/ui.js";
 import { runCli } from "../src/cli.js";
 import { systemdUnit } from "../src/setup/services.js";
 
@@ -20,6 +21,9 @@ let config: string;
 const out: string[] = [];
 const err: string[] = [];
 const cli = (...argv: string[]) => runCli(argv, { out: line => out.push(line), err: line => err.push(line) });
+const status = (ui = createUi({ stream: { isTTY: true, write() {} }, env: { NO_COLOR: "1" }, columns: 60 })) =>
+  runCli(["service", "status"], { ui, out: line => out.push(line), err: line => err.push(line) });
+const forcedPipe = createUi({ stream: { isTTY: false, write() {} }, env: { FORCE_COLOR: "1" } });
 const calls = () => fake.spawn.mock.calls.map(([cmd, args]) => [cmd, ...args]);
 const result = (status: number | null, stdout = "", stderr = "") => ({ status, stdout, stderr });
 
@@ -80,6 +84,59 @@ describe("Linux service commands", () => {
       ["systemctl", "--user", "status", "--no-pager", "--lines=0", "dev.warden." + name + ".service"]));
     expect(out).toEqual(["server inactive", "web active"]);
     expect(err).toEqual([]);
+  });
+
+  it("keeps the plain systemctl report in a pipe with FORCE_COLOR", async () => {
+    unit("dev.warden.server");
+    const report = "Loaded: loaded\n Active: active (running)";
+    fake.spawn.mockReturnValue(result(0, report + "\n"));
+    expect(await status(forcedPipe)).toBe(0);
+    expect(out).toEqual([report]);
+  });
+
+  it("summarizes each service without printing the systemctl report", async () => {
+    unit("dev.warden.server");
+    unit("dev.warden.web");
+    fake.spawn.mockReturnValueOnce(result(0, "Loaded: loaded\n Active: active (running)\n Main PID: 421 (node)\n"))
+      .mockReturnValueOnce(result(3, " Active: inactive (dead)\n"));
+    expect(await status()).toBe(0);
+    const report = out.join("\n");
+    expect(report).toContain("1 running · 1 stopped");
+    expect(report).toMatch(/✓ ok +Server +running \(pid 421\)/);
+    expect(report).toMatch(/! warn Dashboard +stopped/);
+    expect(report).toContain("warden service start");
+    expect(report).not.toContain("Loaded:");
+    expect(err).toEqual([]);
+  });
+
+  it("distinguishes an auto-restart loop from a service that starts", async () => {
+    unit("dev.warden.server");
+    unit("dev.warden.web");
+    fake.spawn.mockReturnValueOnce(result(3, " Active: activating (auto-restart) (Result: exit-code) since Fri\n"))
+      .mockReturnValueOnce(result(3, " Active: activating (start)\n"));
+    expect(await status()).toBe(0);
+    const report = out.join("\n");
+    expect(report).toContain("0 running · 1 starting · 1 failed");
+    expect(report).toMatch(/✗ FAIL Server +auto-restart \(exit-code\)/);
+    expect(report).toContain("→ warden doctor service");
+    expect(report).toMatch(/· info Dashboard +activating/);
+  });
+
+  it("shows a failed unit but keeps exit 3 with a report nonfatal", async () => {
+    unit("dev.warden.server");
+    fake.spawn.mockReturnValue(result(3, " Active: failed (Result: exit-code)\n"));
+    expect(await status()).toBe(0);
+    expect(out.join("\n")).toMatch(/✗ FAIL Server +failed/);
+    expect(out.join("\n")).toContain("warden service start");
+  });
+
+  it("keeps status errors distinct from inactive units", async () => {
+    expect(await status()).toBe(1);
+    expect(out.join("\n")).toContain("warden setup");
+    unit("dev.warden.server");
+    fake.spawn.mockReturnValue(result(3, "inactive", "Failed to connect to bus"));
+    expect(await status()).toBe(1);
+    expect(out.join("\n")).toMatch(/✗ FAIL Server +Failed to connect to bus/);
   });
 
   it("exits 0 when both units are stopped", async () => {
@@ -223,6 +280,44 @@ describe("macOS services", () => {
     expect(await cli("service", "status")).toBe(0);
     expect(calls()).toEqual([["launchctl", "print", target]]);
     expect(out).toEqual(["astra3..server: running (pid 42)"]);
+  });
+
+  it("shows the dashboard only in the terminal and keeps unloaded jobs nonfatal", async () => {
+    write(join(home, "Library", "LaunchAgents", "astra3..web.plist"), "<plist/>");
+    fake.spawn.mockReturnValueOnce(result(0, "state = running\npid = 42\n")).mockReturnValueOnce(result(1));
+    expect(await status()).toBe(0);
+    expect(out.join("\n")).toMatch(/✓ ok +Server +running \(pid 42\)/);
+    expect(out.join("\n")).toMatch(/! warn Dashboard +not loaded/);
+    expect(out.join("\n")).toContain("warden setup --dashboard");
+    out.length = 0;
+    expect(await status(plainUi())).toBe(0);
+    expect(out).toEqual(["astra3..server: running (pid 42)"]);
+    out.length = 0;
+    expect(await status(forcedPipe)).toBe(0);
+    expect(out).toEqual(["astra3..server: running (pid 42)"]);
+  });
+
+  it("counts a server that starts and warns if launchd did not load Funnel", async () => {
+    write(join(home, "Library", "LaunchAgents", "astra3..funnel.plist"), "<plist/>");
+    fake.spawn.mockReturnValueOnce(result(0, "state = starting\n")).mockReturnValueOnce(result(1));
+    expect(await status()).toBe(0);
+    const report = out.join("\n");
+    expect(report).toContain("0 running · 1 starting · 1 stopped");
+    expect(report).toMatch(/! warn Funnel +not loaded/);
+    expect(report).toContain("warden service start");
+  });
+
+  it("shows an idle Funnel job as scheduled and keeps each Tailscale route on its own line", async () => {
+    write(join(home, "Library", "LaunchAgents", "astra3..funnel.plist"), "<plist/>");
+    write(join(data, "funnel.json"), "{}");
+    fake.spawn.mockReturnValueOnce(result(0, "state = running\n"))
+      .mockReturnValueOnce(result(0, "state = not running\n"))
+      .mockReturnValueOnce(result(0, "https://example.test\n|-- / proxy localhost:80\n|-- /api proxy localhost:81\n"));
+    expect(await status()).toBe(0);
+    const report = out.join("\n");
+    expect(report).toMatch(/· info Funnel +runs every minute/);
+    expect(report).not.toMatch(/warn|warden service start|starting|stopped/);
+    expect(report).toMatch(/https:\/\/example.test\n +\|-- \/ proxy localhost:80\n +\|-- \/api proxy localhost:81/);
   });
 
   it("keeps start, restart and stop for a loaded service", async () => {

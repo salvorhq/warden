@@ -176,7 +176,11 @@ export function sourceOf(op: StoredOperation): RequestSource {
 /** WhatsApp and email requests. Calendar and Drive requests resume in their own flows. */
 export type MessageOperation = Exclude<StoredOperation, CalendarOperation | DriveOperation>;
 
+// Gmail keeps the DRAFT label in Trash. A symbol survives object spreads but stays out of JSON.
+export const IS_DRAFT = Symbol("Gmail draft");
+
 export interface EmailFields {
+  [IS_DRAFT]?: boolean;
   thread: string;
   account: string;
   folder: Folder;

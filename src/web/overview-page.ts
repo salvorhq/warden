@@ -1,13 +1,13 @@
 import type { AgentIdentity } from "../agent-clients.js";
 import type { OwnerSummary } from "../application/connector.js";
 import type { AuditEntry } from "../audit.js";
-import { accessChange, activityTag, approvedItem, entryAgents, eventTime, headline, itemDenial, majorEvent, type WaitLookup } from "./activity.js";
+import { accessChange, activityTag, approvedItem, entryAgents, eventTime, GIVEN, headline, itemDenial, majorEvent, type WaitLookup } from "./activity.js";
 import type { AssetUrls } from "./asset-urls.js";
 import { glyph, html, type Raw } from "./html-core.js";
 import { hostedConnect } from "./hosted.js";
 import { heroCard } from "./pages/approvals.js";
 import { CONNECTOR_ICON, icon, type AttentionItem, type State } from "./pages/connections-core.js";
-import { flow, pill, plural } from "./pages/shared.js";
+import { flow, pill } from "./pages/shared.js";
 import { CONNECTOR_NAME, serviceOfEntry, type ConnectorId } from "./services.js";
 import { agentNames, when } from "./words.js";
 
@@ -30,7 +30,6 @@ export interface OverviewView {
   chain?: { ok: boolean; complete?: boolean; brokenAt?: number };
   /** The requests that wait for the owner. */
   approvals: OwnerSummary[];
-  clientPending: number;
   agents: number;
   /** The agents of this Warden, for the names and the icons. */
   known?: readonly AgentIdentity[];
@@ -66,7 +65,7 @@ ${step(1, connected, "Connect your first integration", html`<p>Choose where your
 <div class="connect-links">${links}</div>${v.hosted ? html`<p class="hint">WhatsApp works only with self-hosted Warden on macOS.</p>` : ""}`)}
 ${step(2, v.agents > 0, "Connect your first AI agent", html`<p>Give Claude Code, Codex or another MCP client its own token.</p>
 <a class="button${!v.approvals.length && (connected || v.attention.length) ? " gold" : ""}" href="/agents">Connect an agent</a>`)}
-${step(3, called, "See your first protected call", html`<p>Ask your agent to check your inbox or calendar. Warden pauses the call until you approve it. The request shows on this Dashboard or in the client, as the approval mode of the agent says.</p>`)}
+${step(3, called, "See your first protected call", html`<p>Ask your agent to check your inbox or calendar. Warden pauses the call until you approve it. The request shows on this Dashboard. A client that supports forms also asks you there.</p>`)}
 </ol></section>`;
 }
 
@@ -86,35 +85,64 @@ ${body}</section>`;
 function statsPanel(audit: OverviewView["audit"], now: number, windowSize: number): Raw {
   const day = 86_400_000;
   const today = Math.floor(now / day);
-  let approved = 0, approvedToday = 0, denied = 0;
-  // Read withdrawals before their approvals. An owner can withdraw just one resource.
+  // One decision can be in two entries: the owner's answer, and the call that waited for it. Each request and resource has one
+  // final result, and the newest one wins: a deny rule can stop an approval before its delivery. An entry without a request
+  // counts by itself.
+  const approved = new Map<string, string>();
+  const denied = new Map<string, number>();
+  // The denials that only a poll found. Such a denial does not count by itself, but it replaces an older approval.
+  const polled = new Set<string>();
+  // Read all withdrawals first. An owner can withdraw just one resource. The entry of a held call can come after the
+  // withdrawal and show the item as denied: that is the withdrawal, not one more denial. A calendar entry shows the same
+  // result for the calendar too, as "denied" with no answer and no rule. Each real denial has its own answer or rule.
   const withdrawn = new Map<string, Set<string>>();
-  for (const { entry } of audit.toReversed()) {
-    if (entry.tool === "rule_change" || entry.write?.phase === "intent" || entry.write?.phase === "receipt") continue;
-    if (entry.tool === "check_request" && !(entry.approval_path === "elicitation" && entry.items.some((i) => i.approval !== undefined))) continue;
-    if (entry.withdrawal) {
-      if (entry.request_id) {
-        const resources = withdrawn.get(entry.request_id) ?? new Set<string>();
-        for (const item of entry.items) resources.add(item.resource);
-        withdrawn.set(entry.request_id, resources);
-      }
-      continue;
-    }
-    const revoked = entry.request_id ? withdrawn.get(entry.request_id) : undefined;
-    let approvals = 0;
-    for (const item of entry.items) {
-      if (item.outcome === "pending") continue;
-      if (itemDenial(item) !== null) denied++;
-      else if (approvedItem(item) && !revoked?.has(item.resource)) approvals++;
-    }
-    approved += approvals;
-    if (approvals && Math.floor(Date.parse(entry.ts) / day) === today) approvedToday += approvals;
+  for (const { entry } of audit) {
+    if (!entry.withdrawal || !entry.request_id) continue;
+    const resources = withdrawn.get(entry.request_id) ?? new Set<string>();
+    for (const item of entry.items) resources.add(item.resource);
+    withdrawn.set(entry.request_id, resources);
   }
+  // The requests that a rule denied in full after the approval. One approval can cover many items (such as granola:meetings),
+  // and the denials then name the items, not the approval. true: those denials count already.
+  const blocked = new Map<string, boolean>();
+  for (const { seq, entry } of audit.toReversed()) {
+    if (entry.tool === "rule_change" || entry.write?.phase === "intent" || entry.write?.phase === "receipt") continue;
+    const poll = entry.tool === "check_request" && !(entry.approval_path === "elicitation" && entry.items.some((i) => i.approval !== undefined));
+    if (entry.withdrawal) continue;
+    const revoked = entry.request_id ? withdrawn.get(entry.request_id) : undefined;
+    if (entry.request_id && entry.tool !== "owner_decision") {
+      // The agent got an item before the newer denial. That denial did not stop this approval.
+      if (entry.items.some((item) => GIVEN.has(item.outcome))) blocked.delete(entry.request_id);
+      else if (entry.items.length && entry.items.every((item) => itemDenial(item) === "rule")) blocked.set(entry.request_id, !poll || blocked.get(entry.request_id) === true);
+    }
+    const stopped = entry.request_id ? blocked.get(entry.request_id) : undefined;
+    for (const [index, item] of entry.items.entries()) {
+      if (item.outcome === "pending") continue;
+      const key = JSON.stringify(entry.request_id ? [entry.request_id, item.resource] : [seq, index]);
+      if (GIVEN.has(item.outcome)) {
+        // The agent got the item before a newer entry refused it. That denial did not stop this approval.
+        polled.delete(key);
+        if (denied.get(key) !== seq) denied.delete(key);
+      }
+      if (poll) {
+        if (item.outcome === "denied" && itemDenial(item) !== null) polled.add(key);
+      } else if (itemDenial(item) !== null) {
+        const echo = revoked && (revoked.has(item.resource) || (item.decision !== "deny" && item.approval === undefined));
+        if (!approved.has(key) && !echo) denied.set(key, seq);
+      } else if (approvedItem(item) && !revoked?.has(item.resource) && !denied.has(key)) {
+        // The oldest entry comes last. Its time is the time of the decision.
+        if (polled.has(key) || stopped === false) denied.set(key, seq);
+        else if (stopped) continue;
+        else approved.set(key, entry.ts);
+      }
+    }
+  }
+  const approvedToday = [...approved.values()].filter((ts) => Math.floor(Date.parse(ts) / day) === today).length;
   return html`<section class="panel stats" aria-labelledby="stats-title">
 <div><h2 id="stats-title">Stats</h2>${windowSize ? html`<p>Last ${windowSize} audit entries</p>` : ""}</div>
 <dl><div><dt>Approved today (UTC)</dt><dd>${approvedToday}</dd></div>
-<div><dt>Denied</dt><dd>${denied}</dd></div>
-<div><dt>Total approved</dt><dd>${approved}</dd></div></dl>
+<div><dt>Denied</dt><dd>${denied.size}</dd></div>
+<div><dt>Total approved</dt><dd>${approved.size}</dd></div></dl>
 </section>`;
 }
 
@@ -136,7 +164,6 @@ ${warning ? html`<p class="flash ${v.chain?.ok ? "warn" : "error"}" role="alert"
 ${gettingStarted(v, assets)}
 ${first ? heroCard(first, v.csrf, now, { total: waiting, nameOf, returnTo: "/", hosted: v.hosted })
     : setupDone ? html`<section class="panel"><div class="empty">${glyph("verified")}<p>No pending requests.</p></div></section>` : ""}
-${v.clientPending ? html`<p class="panel-note">${plural(v.clientPending, "request awaits", "requests await")} approval in the client. <a href="/audit">View Activity</a></p>` : ""}
 ${statsPanel(v.audit, now, (v.audit[0]?.seq ?? 0) > 1 ? v.audit.length : 0)}
 <div class="snapshot">
 <section class="panel recent" aria-labelledby="recent-title">

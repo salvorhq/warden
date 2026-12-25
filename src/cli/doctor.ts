@@ -1,24 +1,66 @@
 /** warden doctor: the health of each source and the one command that fixes it. */
 import { existsSync } from "node:fs";
 import { platform, userInfo } from "node:os";
-import type { App } from "../app.js";
 import { loadConfig, loadEnv, serviceLabel, type Config } from "../config.js";
+import { openDiagnosticDb } from "../db.js";
 import { READER_CHECK_TIMEOUT_MS, checkReader, formatHealth, readFdaGrant, servicePid, waitsInOpen, whatsappHealth, type Health } from "../doctor.js";
 import { calendarAccessOf, driveAccessOf, googleClient, type TokenSet } from "../google/oauth.js";
 import { staleCallbackUrl } from "../google/redirect.js";
 import { TokenStore } from "../google/tokens.js";
+import { GranolaVault } from "../granola/credentials.js";
+import { LIST_EMAIL_ACCOUNTS, type EmailAccountRow } from "../messages/email/accounts.js";
 import { WhatsAppSource, socketTransport } from "../messages/whatsapp.js";
-import { UNKNOWN, type Command } from "./shared.js";
+import { NotionVault } from "../notion/credentials.js";
 import { paths } from "../setup/paths.js";
 import { lingerEnabled, systemdActivity, systemdOwnership } from "../setup/services.js";
+import { readGranolaStatus, readNotionStatus, type GranolaStatus, type NotionStatus } from "../tenant-context.js";
+import { WARDEN_VERSION } from "../version.js";
+import { countHealth, renderFixGuide, renderHealth, worst } from "./health-view.js";
+import { UNKNOWN, type Command } from "./shared.js";
+import { createUi, spinner } from "./ui.js";
 
-export const doctor: Command = async (sub, rest, { io, openManaged }) => {
+export const doctor: Command = async (first, more, { io, openManaged }) => {
+  const words = [...(first === undefined ? [] : [first]), ...more];
+  const json = words.includes("--json");
+  const fix = words.includes("--fix");
+  const [sub, ...rest] = words.filter((w) => w !== "--json" && w !== "--fix");
   if (sub && !["service", "google", "granola", "notion", "whatsapp"].includes(sub) || rest.length) return UNKNOWN;
   loadEnv();
-  const rows = await doctorRows(sub, loadConfig(), openManaged);
-  for (const line of formatHealth(rows)) io.out(line);
+  const ui = io.ui?.tty ? io.ui : createUi({ stream: { write() {} }, env: { ...process.env, NO_COLOR: "1" } });
+  const busy = json ? undefined : spinner(ui, "Checking Warden...");
+  let rows: Health[];
+  try {
+    const config = loadConfig();
+    rows = await doctorRows(sub, config, fix ? () => ({ app: readOnlyChecks(config) }) : openManaged);
+  } finally { busy?.stop(); }
+  if (json) io.out(JSON.stringify({ status: worst(rows), counts: countHealth(rows), checks: rows.map(({ source, status, detail, fix }) => ({ source, status, detail, ...(fix ? { fix } : {}) })) }, null, 2));
+  else {
+    const lines = fix ? renderFixGuide(ui, rows) : ui.tty ? renderHealth(ui, rows, { version: WARDEN_VERSION }) : formatHealth(rows);
+    for (const line of lines) io.out(line);
+  }
   return rows.some((r) => r.status === "fail") ? 1 : 0;
 };
+
+interface Checks {
+  emailAccounts: { list(): EmailAccountRow[] | Promise<EmailAccountRow[]> };
+  granolaStatus(): GranolaStatus;
+  notionStatus(): NotionStatus;
+}
+
+// Normal app startup can migrate the database, seed the catalog and remove stale jobs.
+function readOnlyChecks(config: Config): Checks {
+  return {
+    emailAccounts: {
+      async list() {
+        const db = await openDiagnosticDb(paths.db(config));
+        if (!db) return [];
+        try { return db.prepare(LIST_EMAIL_ACCOUNTS).all() as unknown as EmailAccountRow[]; } finally { db.close(); }
+      },
+    },
+    granolaStatus: () => readGranolaStatus(() => new GranolaVault(paths.upstreamDir("granola")).load({ readOnly: true })),
+    notionStatus: () => readNotionStatus(() => new NotionVault(paths.upstreamDir("notion")).load({ readOnly: true }), () => 0),
+  };
+}
 
 function serverHealth(): Health {
   const label = serviceLabel("server");
@@ -48,7 +90,8 @@ function lingerHealth(): Health {
   return { source: "linger", status: "warn", detail: "off, services can stop after logout", fix: `sudo loginctl enable-linger ${user}` };
 }
 
-async function doctorRows(only: string | undefined, config: Config, openApp: () => { app: App }): Promise<Health[]> {
+/** Every check, or the checks of one source. The setup wizard uses the same rows after it connects a source. */
+export async function doctorRows(only: string | undefined, config: Config, openApp: () => { app: Checks }): Promise<Health[]> {
   const rows: Health[] = [];
   const want = (s: string) => !only || only === s;
   if (want("service")) {
@@ -58,11 +101,16 @@ async function doctorRows(only: string | undefined, config: Config, openApp: () 
   if (want("google") || want("granola") || want("notion")) {
     const { app } = openApp();
     if (want("google")) {
-      const accounts = app.emailAccounts.list();
+      let accounts: EmailAccountRow[] | undefined;
+      try { accounts = await app.emailAccounts.list(); }
+      catch {
+        rows.push({ source: "google", status: "fail", detail: "cannot read Google accounts from the database",
+          fix: "Check the database path, file permissions and Warden version." });
+      }
       const tokens = new TokenStore(paths.googleDir(), () => googleClient(config, loadEnv()));
-      if (!accounts.length) rows.push({ source: "google", status: "warn", detail: "no Google account", fix: "warden google connect <address> --id <id>" });
-      const one = accounts.length === 1;
-      for (const a of accounts) {
+      if (accounts?.length === 0) rows.push({ source: "google", status: "warn", detail: "no Google account", fix: "warden google connect <address> --id <id>", unset: true });
+      const one = accounts?.length === 1;
+      for (const a of accounts ?? []) {
         // One command signs in again and adds missing scopes.
         const reconsent = `warden google reconsent${one ? "" : " " + a.id}`;
         let set: TokenSet | null = null;
@@ -86,7 +134,7 @@ async function doctorRows(only: string | undefined, config: Config, openApp: () 
       const g = app.granolaStatus().state;
       rows.push(g === "ok" ? { source: "granola", status: "ok", detail: "connected" }
         : g === "not_checked" ? { source: "granola", status: "warn", detail: "connected, tools not checked", fix: "warden granola check" }
-        : g === "not_connected" ? { source: "granola", status: "warn", detail: "not connected", fix: "warden granola connect" }
+        : g === "not_connected" ? { source: "granola", status: "warn", detail: "not connected", fix: "warden granola connect", unset: true }
         : { source: "granola", status: "fail", detail: "the stored sign-in cannot be read", fix: "warden granola connect" });
     }
     if (want("notion")) {
@@ -94,7 +142,7 @@ async function doctorRows(only: string | undefined, config: Config, openApp: () 
       rows.push(n === "ok" ? { source: "notion", status: "ok", detail: "connected" }
         : n === "blocked" ? { source: "notion", status: "fail", detail: "a Notion tool changed", fix: "warden notion check" }
         : n === "not_checked" ? { source: "notion", status: "warn", detail: "connected, tools not checked", fix: "warden notion check" }
-        : n === "not_connected" ? { source: "notion", status: "warn", detail: "not connected", fix: "warden notion connect" }
+        : n === "not_connected" ? { source: "notion", status: "warn", detail: "not connected", fix: "warden notion connect", unset: true }
         : { source: "notion", status: "fail", detail: "the stored sign-in cannot be read", fix: "warden notion connect" });
     }
   }
@@ -104,7 +152,7 @@ async function doctorRows(only: string | undefined, config: Config, openApp: () 
     const reader = paths.reader();
     const socket = paths.whatsappSocket(config);
     if (!existsSync(reader) && !existsSync(socket)) {
-      rows.push({ source: "whatsapp", status: "warn", detail: "not set up", fix: "npm run build:reader, then npm run setup" });
+      rows.push({ source: "whatsapp", status: "warn", detail: "not set up", fix: "npm run build:reader, then npm run setup", unset: true });
     } else {
       const check = await checkReader(() => new WhatsAppSource(socketTransport(socket, READER_CHECK_TIMEOUT_MS)).check());
       const pid = servicePid(serviceLabel("whatsapp"));

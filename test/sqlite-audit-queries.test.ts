@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
-import { SqliteAuditLog, type AuditEntry } from "../src/audit.js";
+import { OWNER_DECIDED_SQL, SqliteAuditLog, type AuditEntry } from "../src/audit.js";
 import { statement } from "../src/store/sqlite/statements.js";
 import { tempDb } from "./helpers.js";
 
@@ -47,6 +47,18 @@ describe("audit queries", () => {
       fromTs: entry(3).ts, toTs: entry(5).ts } }).map((r) => r.seq)).toEqual([5, 3]);
     expect(log.page({ limit: 1, filter: { requestId: "req_1" } }).map((r) => r.seq)).toEqual([1]);
     expect(log.page({ limit: 1, filter: { agent: "a' OR 1=1 --" } })).toEqual([]);
+  });
+
+  it("finds the owner answer of a request through the index, without a scan of the audit table", () => {
+    const { db, log } = fixture();
+    log.append({ ...entry(8), tool: "owner_decision" });
+    expect(log.ownerDecided("req_8", entry(8).ts)).toBe(true);
+    expect(log.ownerDecided("req_8", entry(9).ts)).toBe(false);
+    // Another tool has this request ID.
+    expect(log.ownerDecided("req_7", entry(1).ts)).toBe(false);
+    const plan = (db.prepare(`EXPLAIN QUERY PLAN ${OWNER_DECIDED_SQL}`).all("req_8", entry(8).ts) as Array<{ detail: string }>).map((row) => row.detail).join("\n");
+    expect(plan).toMatch(/SEARCH audit USING (COVERING )?INDEX audit_owner_decision \(<expr>=\? AND ts>\?\)/);
+    expect(plan).not.toContain("SCAN");
   });
 
   it.each([0, -1, 1.5, NaN, Infinity, 10_001])("rejects invalid limits and batch sizes: %s", (n) => {

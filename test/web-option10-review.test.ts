@@ -193,8 +193,8 @@ describe("the Approvals pages (m2, m3, m4, n2)", () => {
     for (const path of ["/", "/approvals"]) expect(await open(two).text(path)).toContain("This approval covers 2 items.");
   });
 
-  it("Getting started names both places where an approval can show", async () => {
-    expect(await open().text("/")).toContain("The request shows on this Dashboard or in the client");
+  it("Getting started says where an approval shows", async () => {
+    expect(await open().text("/")).toContain("The request shows on this Dashboard. A client that supports forms also asks you there.");
   });
 });
 
@@ -225,7 +225,7 @@ describe("the hosted pages (m8, sign-out, Google disconnect)", () => {
     google(lost, "needs_reconnect");
     const signIn = open(lost, { hosted: { enabled: true } });
     const signInPage = await signIn.text("/connections");
-    expect(between(signInPage, 'id="google-problems"', "</tr>")).toContain(">Reauthenticate</a>");
+    expect(between(signInPage, 'id="google-details"', "</dialog>")).toContain(">Reauthenticate</a>");
     expect(between(signInPage, 'id="gmail"', "</tr>")).toContain("Needs reauth");
 
     const app = makeApp();
@@ -235,7 +235,7 @@ describe("the hosted pages (m8, sign-out, Google disconnect)", () => {
     const page = await t.text("/connections");
     expect(page).not.toMatch(/Reauthenticate|Needs reauth/);
     expect(between(page, 'id="gmail"', "</tr>")).toContain("Needs attention");
-    expect(between(page, 'id="google-problems"', "</tr>")).toContain('href="#google">Manage</a>');
+    expect(between(page, 'id="google-details"', "</dialog>")).toContain('href="#google">Manage</a>');
     expect(page).toContain('href="/settings#tool-changes">Review</a>');
     const panel = between(await t.text("/"), '<section class="panel needs-attention"', "</section>");
     expect(panel).not.toContain("Reauthenticate");

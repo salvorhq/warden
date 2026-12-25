@@ -318,24 +318,18 @@ it("records a local owner decision without returning a vault value", async () =>
   expect(out.join("\n")).not.toContain("1980-02-29");
 });
 
-it("sets native approval and preserves the saved token", async () => {
+it("has no native approval: the flag and the mode are refused, and no agent or token file exists", async () => {
   initHome({ name: "Alex", noTailscale: true }, io);
-  expect(await cli("agent", "add", "native-bot", "--native-approval", "--save-token")).toBe(0);
-  const token = readFileSync(join(home, "tokens", "native-bot"), "utf8").trim();
+  expect(await cli("agent", "add", "codex", "--native-approval", "--save-token")).toBe(1);
+  expect(existsSync(join(home, "tokens", "codex"))).toBe(false);
+  expect(await cli("agent", "add", "codex", "--chat-approval", "--prompt-wait", "30", "--save-token")).toBe(0);
+  expect(await cli("agent", "approval", "codex", "native")).toBe(1);
   const db = openDb(join(home, "warden.db"));
   try {
-    expect(new AgentStore(db).verify(token)).toMatchObject({ approval_mode: "native", chat_approval: true });
-    expect(await cli("agent", "approval", "native-bot", "owner")).toBe(0);
-    expect(await cli("agent", "approval", "native-bot", "native")).toBe(0);
-    expect(new AgentStore(db).verify(token)).toMatchObject({ approval_mode: "native", chat_approval: true });
+    expect(new AgentStore(db).list()).toMatchObject([{ id: "codex", approval_mode: "client", chat_approval: true, prompt_wait_s: 30 }]);
+    expect(await cli("agent", "approval", "codex", "owner")).toBe(0);
+    expect(new AgentStore(db).get("codex")).toMatchObject({ approval_mode: "owner", chat_approval: false });
   } finally { db.close(); }
-  expect(out.join("\n")).not.toContain(token);
-});
-
-it.each(["--owner-approval", "--chat-approval"])("rejects native approval combined with %s", async (flag) => {
-  initHome({ name: "Alex", noTailscale: true }, io);
-  expect(await cli("agent", "add", "native-bot", "--native-approval", flag, "--save-token")).toBe(1);
-  expect(existsSync(join(home, "tokens", "native-bot"))).toBe(false);
 });
 
 it("rejects conflicting approval paths and a token file conflict without creating an agent", async () => {

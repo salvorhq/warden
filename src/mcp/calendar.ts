@@ -1,4 +1,5 @@
 import type { McpServer, RegisteredTool } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { toolReply } from "./reply.js";
 import { pendingObject } from "./pending.js";
 import { shared } from "./tools.js";
 import { z } from "zod";
@@ -22,7 +23,7 @@ export const eventSchema = z.object({
   location: z.string().nullable(), description: z.string().nullable(), description_truncated: z.boolean(), status: z.string().nullable(),
   organizer: z.string().nullable(),
   attendees: z.array(z.object({ email: z.string(), name: z.string().nullable(), response: z.string().nullable(), organizer: z.boolean(), optional: z.boolean() })),
-  meeting_link: z.string().nullable(), html_link: z.string().nullable(), recurring: z.boolean(),
+  meeting_link: z.string().nullable(), html_link: z.string().nullable(), web_url: z.string().optional(), recurring: z.boolean(),
   attachments: z.array(z.object({ title: z.string(), type: z.string().nullable(), url: z.string().nullable() })),
 });
 
@@ -60,10 +61,7 @@ export function calendarNotConnectedError(message: string) {
   return { isError: true, content: [{ type: "text" as const, text: message }] };
 }
 
-const reply = (r: CalendarResponse) => isCalendarNotConnected(r) ? calendarNotConnectedError(r.message ?? calendarNotConnectedMessage()) : {
-  content: [{ type: "text" as const, text: JSON.stringify(r) }],
-  structuredContent: r as unknown as Record<string, unknown>,
-};
+const reply = (r: CalendarResponse) => isCalendarNotConnected(r) ? calendarNotConnectedError(r.message ?? calendarNotConnectedMessage()) : toolReply(r);
 
 /** `read` is always listed. `write` shows only while a Google account holds the Calendar write scope. */
 export function registerCalendarTools(server: McpServer, app: App, context: (extra: { signal: AbortSignal; requestId: string | number }) => CallContext | Promise<CallContext>): { read: RegisteredTool[]; write: RegisteredTool[] } {

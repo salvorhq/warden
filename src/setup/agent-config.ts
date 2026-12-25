@@ -1,8 +1,8 @@
 /**
  * The agents that setup offers, and the MCP config of each one. The text matches the Agents page of the dashboard.
  * A text never holds the token, and no command puts the token in its arguments: shell history, shared files and process lists
- * would show it. A client that reads the environment gets the token from its file when it starts. For the others, the
- * owner copies it with one command.
+ * would show it. A client that reads the environment gets the token from "warden token show", inside $( ), so the terminal
+ * does not show it. For the others, the owner copies it with one command.
  */
 import { clientOf, type AgentClient } from "../agent-clients.js";
 
@@ -27,14 +27,9 @@ export const NO_MCP_URL = "<warden-mcp-url>";
 /** One part of the instructions. "copy" lines print without a frame, so a selection holds only the text. */
 export type ConfigPart = { say: string } | { copy: string[] };
 
-/** A path as one shell word. "~/" stays outside the quotes, so the shell expands it. */
-export function shellPath(path: string): string {
-  return /^[\w@%+=:,./~-]+$/.test(path) ? path : `'${path.replaceAll("'", "'\\''")}'`;
-}
-
-export function agentConfig(pick: AgentPick, o: { url: string; tokenPath: string; macos: boolean }): ConfigPart[] {
+export function agentConfig(pick: AgentPick, o: { url: string; macos: boolean }): ConfigPart[] {
   const json = (bearer: string) => JSON.stringify({ mcpServers: { warden: { type: "http", url: o.url, headers: { Authorization: bearer } } } }, null, 2).split("\n");
-  const start = (command: string): ConfigPart[] => [{ say: "Start it with its token:" }, { copy: [`WARDEN_TOKEN="$(cat ${shellPath(o.tokenPath)})" ${command}`] }];
+  const start = (command: string): ConfigPart[] => [{ say: "Start it with its token:" }, { copy: [`export WARDEN_TOKEN="$(warden token show ${pick.id} --print)"`, command] }];
   if (pick.client === "claude") return [{ say: "Add this to .mcp.json in your project:" }, { copy: json("Bearer ${WARDEN_TOKEN}") }, ...start("claude")];
   if (pick.client === "codex") {
     return [{ say: "Add this to ~/.codex/config.toml:" },

@@ -1,5 +1,5 @@
-/** warden doctor for a person: a count, two groups, one glyph per row and the fix under each problem. */
-import type { Health } from "../doctor.js";
+/** warden doctor for a person: a count, two groups, a glyph and a status word per row and the fix under each problem. */
+import { STATUS_TEXT, type Health } from "../doctor.js";
 import { cells, clean, isCommand, pad, wrap, type Tone, type Ui } from "./ui.js";
 
 export type HealthCounts = Record<Health["status"], number>;
@@ -26,14 +26,14 @@ export function healthCounts(ui: Ui, rows: readonly Health[]): string {
 
 const SERVICE = /^(warden|linger)$/;
 
-/** One check: the glyph, the name, the detail, and the fix on its own line. */
+/** One check: the glyph, the status word, the name, the detail, and the fix on its own line. */
 export function healthRow(ui: Ui, r: Health, column: number, width = ui.width): string[] {
   const tone = toneOf(r.status);
-  const room = Math.max(24, width - column - 7);
-  const gap = " ".repeat(column + 6);
+  const room = Math.max(24, width - column - 12);
+  const gap = " ".repeat(column + 11);
   const name = pad(clean(r.source), column);
   const details = wrap(clean(r.detail), room).map((l) => r.status === "info" ? ui.tone("dim", l) : l);
-  const lines = details.map((l, i) => i ? gap + l : `  ${ui.tone(tone, ui.glyphs[r.status])} ${r.status === "info" ? ui.tone("dim", name) : ui.bold(name)}  ${l}`);
+  const lines = details.map((l, i) => i ? gap + l : `  ${ui.tone(tone, `${ui.glyphs[r.status]} ${STATUS_TEXT[r.status]}`)} ${r.status === "info" ? ui.tone("dim", name) : ui.bold(name)}  ${l}`);
   if (r.fix) {
     const fix = clean(r.fix);
     const command = isCommand(fix);
@@ -52,7 +52,7 @@ export function renderHealth(ui: Ui, rows: readonly Health[], o: { version?: str
   for (const [title, group] of [["Service & System", rows.filter((r) => SERVICE.test(r.source))], ["Integrations", rows.filter((r) => !SERVICE.test(r.source))]] as const) {
     if (group.length) lines.push("", `  ${ui.tone("gold", title)}`, ...group.flatMap((r) => healthRow(ui, r, column)));
   }
-  const end = fail ? "Run the fix under each problem, then run warden doctor again." : warn ? "No check failed. The rows marked ! show what you can add or fix." : "All is well.";
+  const end = fail ? "Run the fix under each problem, then run warden doctor again." : warn ? "No check failed. The rows marked warn show what you can add or fix." : "All is well.";
   lines.push("", ...wrap(end, ui.width - 2).map((l) => `  ${ui.tone("dim", l)}`), "");
   return lines;
 }

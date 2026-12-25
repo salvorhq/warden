@@ -160,7 +160,7 @@ export function isCommand(text: string): boolean {
 export interface CardRow { label: string; value: string | string[]; tone?: Tone }
 
 /**
- * A framed card: a title in the top border, then rows with one label column. A card is as wide as its text, up to the text width.
+ * A framed card: a title in the top border, then rows with one label column. A card is as wide as the text width, so every card and section line ends in one column.
  * A value that cannot wrap (a long URL) makes the card wider. Past the terminal width that line has no right border.
  */
 export function card(ui: Ui, title: string, rows: readonly (CardRow | string | null)[], o: { indent?: string } = {}): string[] {
@@ -177,7 +177,7 @@ export function card(ui: Ui, title: string, rows: readonly (CardRow | string | n
     values.forEach((value, i) => body.push(ui.tone("dim", pad(i ? "" : row.label, column)) + (row.tone ? ui.tone(row.tone, value) : value)));
   }
   const limit = Math.max(20, ui.columns - cells(indent) - 4);
-  const inner = Math.min(limit, Math.max(cells(title) + 2, ...body.map(cells)));
+  const inner = Math.min(limit, Math.max(room, cells(title) + 2, ...body.map(cells)));
   const edge = (s: string) => ui.tone("rail", s);
   return [
     `${edge(g.topLeft + g.line)} ${ui.bold(ui.tone("gold", title))} ${edge(g.line.repeat(inner - cells(title) - 1) + g.topRight)}`,
@@ -213,8 +213,8 @@ export function rail(ui: Ui) {
     },
     /** A section title inside the rail: "├─ Sources ────". It also closes a copy block. */
     section: (title: string) => {
-      const used = title ? cells(title) + 4 : 1;
-      return ui.tone("rail", g.tee + g.line) + (title ? ` ${ui.bold(ui.tone("gold", title))} ` : "") + ui.tone("rail", g.line.repeat(Math.max(2, ui.width - used - 1)));
+      const used = title ? cells(title) + 4 : 2;
+      return ui.tone("rail", g.tee + g.line) + (title ? ` ${ui.bold(ui.tone("gold", title))} ` : "") + ui.tone("rail", g.line.repeat(Math.max(2, ui.width - used)));
     },
     outro: (line: string) => {
       const [first = "", ...more] = wrap(line, bodyWidth());

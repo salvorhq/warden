@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { parse } from "yaml";
 import type { Health } from "../src/doctor.js";
-import { AGENT_PICKS, agentConfig, agentPick, shellPath } from "../src/setup/agent-config.js";
+import { AGENT_PICKS, agentConfig, agentPick } from "../src/setup/agent-config.js";
 import { freeAccountId, isRemote } from "../src/setup/connect.js";
 import { runInteractiveSetup, type InteractiveOptions, type SetupSystem } from "../src/setup/interactive.js";
 import type { StepId } from "../src/setup/plan.js";
@@ -75,6 +75,9 @@ describe("setup wizard", { timeout: 4000 }, () => {
     expect(installed).toEqual(["dev.warden.server", "dev.warden.web", "dev.warden.server"]);
     expect(text).toMatch(/Setup complete[\s\S]*Sources +Google, Granola[\s\S]*Agents +Claude Code, Codex CLI[\s\S]*Health +3 ok/);
     expect(text).toContain("Warden is ready. Open http://127.0.0.1:7420/");
+    expect(text).toContain("This computer is ready");
+    expect(text).toContain("Warden listens on this computer only");
+    expect(text).not.toMatch(/this Mac|launchd/i);
     for (const secret of ["sk-or-not-real", "client-secret", token("claude-code"), token("codex")]) expect(terminal.written).not.toContain(secret);
     expect(text).not.toMatch(/[\u2013\u2014]/);
   });
@@ -236,19 +239,16 @@ describe("setup wizard", { timeout: 4000 }, () => {
 });
 
 describe("agent config", () => {
-  const o = { url: "http://127.0.0.1:7410/mcp", tokenPath: "~/.config/warden/tokens/x", macos: true };
+  const o = { url: "http://127.0.0.1:7410/mcp", macos: true };
   const text = (id: string, more = {}) => agentConfig(agentPick(id), { ...o, ...more }).flatMap((p) => "copy" in p ? p.copy : [p.say]).join("\n");
   it("puts no token in a command that other processes can read", () => {
     for (const { id } of AGENT_PICKS) expect(text(id)).not.toMatch(/--header|wdn_/);
-    expect(text("claude-code")).toContain('WARDEN_TOKEN="$(cat ~/.config/warden/tokens/x)" claude');
+    expect(text("claude-code")).toContain('\nexport WARDEN_TOKEN="$(warden token show claude-code --print)"\nclaude');
+    expect(text("codex")).toContain('\nexport WARDEN_TOKEN="$(warden token show codex --print)"\ncodex');
   });
   it("prints the token on Linux, where there is no pbcopy", () => {
     expect(text("cursor")).toContain("\nwarden token show cursor");
     expect(text("cursor", { macos: false })).toContain("\nwarden token show cursor --print");
-  });
-  it("quotes a path with a space", () => {
-    expect(shellPath("/Users/a b/it's")).toBe("'/Users/a b/it'\\''s'");
-    expect(shellPath("~/.config/warden/tokens/codex")).toBe("~/.config/warden/tokens/codex");
   });
   it("knows the client of an ID from --agent", () => {
     expect(agentPick("codex-work")).toMatchObject({ client: "codex" });

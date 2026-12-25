@@ -137,7 +137,7 @@ describe("warden google reconsent", () => {
   it("google connect needs --id and prints no deprecation note", async () => {
     await init();
     expect(await cli("google", "connect", "alex@salvor.example")).toBe(1);
-    expect(err.join("\n")).toContain("Usage: warden google connect <address> --id <id> [--path mcp|api] [--paste]");
+    expect(err.join("\n")).toContain("Usage: warden google connect <address> --id <id> [--path api|mcp] [--paste]");
     expect(err.join("\n")).not.toContain("Note:");
   });
 });

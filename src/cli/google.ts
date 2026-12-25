@@ -162,8 +162,8 @@ export const google: Command = async (sub, rest, { io, openManaged }) => {
     const { values, positionals } = parseArgs({ args: rest, allowPositionals: true,
       options: { id: { type: "string" }, path: { type: "string" }, paste: { type: "boolean" } } });
     const address = normalizeAddress(positionals[0] ?? "");
-    const path = (values.path ?? "mcp") as "mcp" | "api";
-    if (!address || !values.id || positionals.length !== 1) throw new Error("Usage: warden google connect <address> --id <id> [--path mcp|api] [--paste]");
+    const path = (values.path ?? "api") as "mcp" | "api";
+    if (!address || !values.id || positionals.length !== 1) throw new Error("Usage: warden google connect <address> --id <id> [--path api|mcp] [--paste]");
     if (!["mcp", "api"].includes(path)) throw new Error("--path must be mcp or api.");
     if (accounts.get(values.id)) throw new Error(`Account "${values.id}" exists. Run warden google disconnect ${values.id} first.`);
     const { client, set } = await googleSignIn(io, config, accounts, { accountId: values.id, address, path, paste: values.paste ?? false, reconsent: false });

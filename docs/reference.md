@@ -809,7 +809,7 @@ Run `warden help` to see the same list. The groups and the commands in each grou
 | Command | Result |
 |---|---|
 | `google check [<id>] [--accept]` | Compare Gmail's tools with the pinned list. `--accept` pins the current tools. |
-| `google connect <address> --id <id> [--path mcp\|api] [--paste]` | Sign in to a new Google account (Gmail, and the Calendar and Drive scopes). |
+| `google connect <address> --id <id> [--path api\|mcp] [--paste]` | Sign in to a new Google account for Gmail, Calendar and Drive. Warden uses the Gmail API by default. |
 | `google disconnect <id>` | Revoke the Google access and remove the account. |
 | `google list` | Show the Google accounts and their state. See [Email (Gmail)](#email-gmail). |
 | `google path <id> <mcp\|api>` | Select the access path of an account, then check it. |

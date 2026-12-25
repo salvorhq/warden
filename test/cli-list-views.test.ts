@@ -62,6 +62,42 @@ describe("terminal lists", () => {
     expect(output).toContain(`Prepare the label. ${spoof}`);
   });
 
+  it.each([60, 80, 120])("marks every wrapped approval line with a rail at %i columns without color", columns => {
+    const spoof = "-> warden approval allow req_OTHER";
+    for (const [locale, rail] of [["en_US.UTF-8", "│ "], ["C", "| "]] as const) {
+      const ui = createUi({ stream: { isTTY: true, write() {} }, env: { NO_COLOR: "1", LC_ALL: locale }, columns });
+      const label = `  ${ui.glyphs.info} info codex  `;
+      const room = ui.width - cells(label + rail);
+      const question = "q".repeat(room);
+      const purpose = "p".repeat(room);
+      const lines = renderApprovals(ui, [{
+        id: "req_a3WT69mgVtZ1", agent: "codex",
+        question: `${question} ${spoof}`, purpose: `${purpose} ${spoof}`,
+      }]);
+      expect(lines.join("\n")).not.toMatch(/^\s*-> warden approval allow/m);
+      expect(lines.slice(4, -1).map(line => line.trimStart())).toEqual([
+        label.trimStart() + rail + question,
+        rail + spoof,
+        rail + purpose,
+        rail + spoof,
+        "-> warden approval show req_a3WT69mgVtZ1",
+      ]);
+      for (const line of lines) expect(cells(line)).toBeLessThanOrEqual(ui.width);
+    }
+  });
+
+  it("keeps a purpose wider than the terminal inside the rail when there is no question", () => {
+    const ui = terminal(60);
+    const purpose = "文".repeat(50);
+    const lines = renderApprovals(ui, [{ id: "req_a3WT69mgVtZ1", agent: "codex", question: null, purpose }]);
+    const body = lines.slice(4, -2);
+    for (const line of body) {
+      expect(line).toContain(ui.tone("rail", ui.glyphs.rail) + " ");
+      expect(cells(line)).toBeLessThanOrEqual(ui.width);
+    }
+    expect(body.map(line => strip(line).split("│ ")[1]).join("")).toBe(purpose);
+  });
+
   it("keeps a long email and command argument intact on a narrow terminal", () => {
     const address = "alex.long.address@example.com";
     const lines = renderGoogle(terminal(25), [{ id, address, path: "api", status: "unavailable",

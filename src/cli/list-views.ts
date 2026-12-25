@@ -12,6 +12,7 @@ type Row = {
   name: string;
   detail: string | string[];
   note?: string;
+  agentText?: boolean;
   command?: string;
 };
 
@@ -20,6 +21,27 @@ const join = (ui: Ui, ...parts: string[]) => parts.filter(Boolean).join(` ${ui.g
 const text = (value: string) => clean(value).replace(/\s+/g, " ").trim();
 
 const fit = (value: string, width: number) => wrap(text(value), width);
+
+// Split oversized words here so the terminal cannot wrap them onto a line without a rail.
+function fitAgentText(value: string, width: number): string[] {
+  return fit(value, width).flatMap(line => {
+    if (cells(line) <= width) return [line];
+    const parts: string[] = [];
+    let part = "";
+    let used = 0;
+    for (const char of line) {
+      const size = cells(char);
+      if (used + size > width) {
+        parts.push(part);
+        part = "";
+        used = 0;
+      }
+      part += char;
+      used += size;
+    }
+    return [...parts, part];
+  });
+}
 
 function view(ui: Ui, title: string, summary: string, rows: Row[], empty?: [string, string?]): string[] {
   const width = Math.max(20, ui.width);
@@ -44,9 +66,11 @@ function view(ui: Ui, title: string, summary: string, rows: Row[], empty?: [stri
       lines.push(...fit(name, width - start).map((s, i) => (i ? " ".repeat(start) : "  " + badge) + ui.bold(s)));
     }
     const first = stacked ? indent : `  ${badge}${pad(ui.bold(name), column)}  `;
+    const rail = row.agentText ? ui.tone("rail", ui.glyphs.rail) + " " : "";
+    const fitBody = (line: string) => row.agentText ? fitAgentText(line, room - cells(rail)) : fit(line, room);
     const details = Array.isArray(row.detail) ? row.detail : [row.detail];
-    lines.push(...details.flatMap(line => fit(line, room)).map((s, i) => (i ? indent : first) + s));
-    if (row.note) lines.push(...fit(row.note, room).map(s => indent + ui.tone("dim", s)));
+    lines.push(...details.flatMap(fitBody).map((s, i) => (i ? indent : first) + rail + s));
+    if (row.note) lines.push(...fitBody(row.note).map(s => indent + rail + ui.tone("dim", s)));
     if (row.command) {
       const gap = cells(row.command) <= room ? indent : " ".repeat(start);
       const arrow = cells(row.command) + 3 <= width - gap.length ? ui.tone(tone, "-> ") : "";
@@ -89,6 +113,7 @@ export function renderApprovals(ui: Ui, requests: readonly Request[]): string[] 
   return view(ui, "approval list", `${requests.length} pending`, requests.map(r => ({
     status: r.unreadable ? "fail" : "info",
     name: r.agent,
+    agentText: !r.unreadable,
     detail: r.unreadable ? "Cannot read this request. You can only deny it." : r.question || r.purpose,
     note: r.question && !r.unreadable ? r.purpose : undefined,
     command: `warden approval show ${r.id}`,

@@ -10,7 +10,7 @@ import { cells, clean, pad, wrap, type Ui } from "./ui.js";
 type Row = {
   status?: Health["status"];
   name: string;
-  detail: string;
+  detail: string | string[];
   note?: string;
   command?: string;
 };
@@ -19,7 +19,7 @@ const count = (n: number, noun: string) => `${n} ${noun}${n === 1 ? "" : "s"}`;
 const join = (ui: Ui, ...parts: string[]) => parts.filter(Boolean).join(` ${ui.glyphs.dot} `);
 const text = (value: string) => clean(value).replace(/\s+/g, " ").trim();
 
-const fit = (value: string, width: number) => wrap(clean(value), width);
+const fit = (value: string, width: number) => wrap(text(value), width);
 
 function view(ui: Ui, title: string, summary: string, rows: Row[], empty?: [string, string?]): string[] {
   const width = Math.max(20, ui.width);
@@ -44,7 +44,8 @@ function view(ui: Ui, title: string, summary: string, rows: Row[], empty?: [stri
       lines.push(...fit(name, width - start).map((s, i) => (i ? " ".repeat(start) : "  " + badge) + ui.bold(s)));
     }
     const first = stacked ? indent : `  ${badge}${pad(ui.bold(name), column)}  `;
-    lines.push(...fit(row.detail, room).map((s, i) => (i ? indent : first) + s));
+    const details = Array.isArray(row.detail) ? row.detail : [row.detail];
+    lines.push(...details.flatMap(line => fit(line, room)).map((s, i) => (i ? indent : first) + s));
     if (row.note) lines.push(...fit(row.note, room).map(s => indent + ui.tone("dim", s)));
     if (row.command) {
       const gap = cells(row.command) <= room ? indent : " ".repeat(start);
@@ -115,14 +116,14 @@ export function renderTrust(ui: Ui, trust: TrustState): string[] {
       };
     }));
   const footer = "warden trust set <source> <auto|strict|default>\nAuto-accept takes effect after warden service restart.";
-  return [...lines, ...fit(footer, ui.width - 2).map(s => `  ${ui.tone("dim", s)}`), ""];
+  return [...lines, ...wrap(footer, ui.width - 2).map(s => `  ${ui.tone("dim", s)}`), ""];
 }
 
-export type ServiceRow = Pick<Health, "source" | "status" | "detail" | "fix">;
+export type ServiceRow = Pick<Health, "source" | "status" | "fix"> & Pick<Row, "detail">;
 
 export function renderServices(ui: Ui, rows: readonly ServiceRow[]): string[] {
   const total = (status: ServiceRow["status"]) => rows.filter(r => r.status === status).length;
-  const starting = rows.filter(r => r.status === "info" && ["starting", "activating"].includes(r.detail)).length;
+  const starting = rows.filter(r => r.status === "info" && (r.detail === "starting" || r.detail === "activating")).length;
   const summary = join(ui, `${total("ok")} running`, starting ? `${starting} starting` : "",
     total("warn") ? `${total("warn")} stopped` : "", total("fail") ? `${total("fail")} failed` : "");
   return view(ui, "service status", summary, rows.map(r => ({

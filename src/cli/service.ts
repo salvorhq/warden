@@ -170,7 +170,7 @@ async function launchd(cmd: ServiceAction, rest: string[], { io }: Ctx): Promise
   if (cmd === "status" && existsSync(paths.funnelFile())) {
     const result = spawnSync("tailscale", ["funnel", "status"], { encoding: "utf8" });
     if (ui) rows.push({ source: "Tailscale Funnel", status: result.status === 0 ? "info" : "fail",
-      detail: result.stdout?.trim() || result.stderr?.trim() || "No status available." });
+      detail: (result.stdout?.trim() || result.stderr?.trim() || "No status available.").split("\n") });
     else io.out(result.stdout.trim());
     if (result.status !== 0) failed = true;
     // the shared Funnel token is legacy. Never print a token.

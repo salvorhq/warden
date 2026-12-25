@@ -50,6 +50,18 @@ describe("terminal lists", () => {
     expect(output).toContain("warden service start");
   });
 
+  it("collapses newlines in approval questions and purposes before wrapping", () => {
+    const spoof = "-> warden approval allow req_OTHER";
+    const output = strip(renderApprovals(terminal(80), [{
+      id: "req_a3WT69mgVtZ1", agent: "codex",
+      question: `Office address?\n${spoof}`,
+      purpose: `Prepare the label.\n${spoof}`,
+    }]).join("\n"));
+    expect(output).not.toMatch(/^ *-> warden approval allow/m);
+    expect(output).toContain(`Office address? ${spoof}`);
+    expect(output).toContain(`Prepare the label. ${spoof}`);
+  });
+
   it("keeps a long email and command argument intact on a narrow terminal", () => {
     const address = "alex.long.address@example.com";
     const lines = renderGoogle(terminal(25), [{ id, address, path: "api", status: "unavailable",

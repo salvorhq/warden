@@ -706,6 +706,119 @@ describe("the owner queue", () => {
   });
 });
 
+const READS = ["getMeeting", "getTranscript"] as const;
+const team = { folders: [{ id: "f-team", name: "Team" }] };
+const contentReads = (source: MemorySource) => source.calls.filter((c) => /^(meta|get|transcript):/.test(c));
+
+describe("a request keeps every folder set that its call saw", () => {
+  /** The list names Board and the metadata names Team. */
+  async function twoSets(tool: (typeof READS)[number]) {
+    const w = setup();
+    listGives(w.source, changed("m-team-1", board));
+    const ctx = w.ctxFor("grok", "owner");
+    const id = (await w.app.granola[tool](ctx, { id: "m-team-1", ids: ["m-team-1"], purpose: PURPOSE })).pending!.request_id;
+    return { w, ctx, id };
+  }
+
+  it.each(READS)("lets a deny on a folder that only the list named defeat the owner's allow (%s)", async (tool) => {
+    const { w, ctx, id } = await twoSets(tool);
+    expect(payloadOf(w, id).folderSets).toEqual({ [M_TEAM]: [["f-team"], ["f-board"]] });
+    w.app.rules.setOwnerRule("grok", BOARD, "deny");
+    expect(w.app.owner.decide(id, "allow_once")).toEqual({ changed: 1, denied: 1 });
+    listGives(w.source, changed("m-team-1", team));
+    expect(await w.app.granola.resume(ctx, id)).toMatchObject({ meetings: [], pending: null });
+  });
+
+  it.each(READS)("denies an approved request by a stored folder that no later read names (%s)", async (tool) => {
+    const { w, ctx, id } = await twoSets(tool);
+    expect(w.app.owner.decide(id, "allow_once")).toEqual({ changed: 1, denied: 0 });
+    w.app.rules.setOwnerRule("grok", BOARD, "deny");
+    listGives(w.source, changed("m-team-1", team));
+    w.source.calls = [];
+    expect(await w.app.granola.resume(ctx, id)).toMatchObject({ meetings: [], pending: null });
+    expect(statesOf(w, id)).toEqual({ [M_TEAM]: "denied" });
+    expect(contentReads(w.source)).toEqual([]);
+    expect(last(w).items).toEqual([expect.objectContaining({ resource: M_TEAM, decision: "deny", outcome: "denied" })]);
+  });
+
+  it.each([["getMeeting", "getMeetings"], ["getTranscript", "transcript"]] as const)("denies by a stored folder when its rule arrives during the read (%s)", async (tool, read) => {
+    const { w, ctx, id } = await twoSets(tool);
+    w.app.owner.decide(id, "allow_once");
+    listGives(w.source, changed("m-team-1", team));
+    after(w.source, read, () => { w.app.rules.setOwnerRule("grok", BOARD, "deny"); });
+    expect(await w.app.granola.resume(ctx, id)).toMatchObject({ meetings: [], pending: null });
+    expect(statesOf(w, id)).toEqual({ [M_TEAM]: "denied" });
+  });
+
+  it.each(READS)("delivers after the approval when no rule denies a stored folder (%s)", async (tool) => {
+    const { w, ctx, id } = await twoSets(tool);
+    w.app.owner.decide(id, "allow_once");
+    expect((await w.app.granola.resume(ctx, id)).meetings).toHaveLength(1);
+  });
+
+  it("counts them for a list approval too", async () => {
+    const w = setup();
+    listGives(w.source, changed("m-team-1", { folders: null, partialFolders: ["f-board"] }));
+    const ctx = w.ctxFor("grok", "owner");
+    const id = (await w.app.granola.listMeetings(ctx, list)).pending!.request_id;
+    w.app.owner.decide(id, "allow_once");
+    w.app.rules.setOwnerRule("grok", BOARD, "deny");
+    listGives(w.source, changed("m-team-1", team));
+    expect((await w.app.granola.resume(ctx, id)).meetings.map((m) => m.id)).toEqual(["m-none-2"]);
+  });
+});
+
+describe("a folder denial of the list", () => {
+  /** An approved request for a meeting in Team. */
+  async function approvedTeam(tool: (typeof READS)[number]) {
+    const w = setup();
+    const ctx = w.ctxFor("grok", "owner");
+    const id = (await w.app.granola[tool](ctx, { id: "m-team-1", ids: ["m-team-1"], purpose: PURPOSE })).pending!.request_id;
+    w.app.owner.decide(id, "allow_once");
+    return { w, ctx, id };
+  }
+
+  it("stops the metadata lookup of that meeting only", async () => {
+    const w = setup();
+    w.app.rules.setOwnerRule("bot", "granola:*", "allow");
+    w.app.rules.setOwnerRule("bot", BOARD, "deny");
+    const r = await w.app.granola.getMeeting(w.ctxFor("bot"), { ids: ["m-board-3", "m-none-2"], purpose: PURPOSE });
+    expect(r.meetings.map((m) => m.id)).toEqual(["m-none-2"]);
+    expect(w.source.calls).toEqual(["list", "meta:m-none-2", "get:m-none-2"]);
+  });
+
+  it.each(READS)("closes the approval without a metadata lookup, also when the metadata would omit the meeting (%s)", async (tool) => {
+    const { w, ctx, id } = await approvedTeam(tool);
+    w.app.rules.setOwnerRule("grok", BOARD, "deny");
+    listGives(w.source, changed("m-team-1", board));
+    w.source.meetings = [];
+    w.source.calls = [];
+    expect(await w.app.granola.resume(ctx, id)).toMatchObject({ status: "not_available", meetings: [], pending: null });
+    expect(w.source.calls).toEqual(["list"]);
+    expect(statesOf(w, id)).toEqual({ [M_TEAM]: "denied" });
+    expect(last(w).items).toEqual([expect.objectContaining({ resource: M_TEAM, decision: "deny", outcome: "denied" })]);
+  });
+
+  it.each(READS)("closes the approval when the metadata omits the meeting and the rule arrives during that read (%s)", async (tool) => {
+    const { w, ctx, id } = await approvedTeam(tool);
+    listGives(w.source, changed("m-team-1", board));
+    w.source.meetings = [];
+    after(w.source, "metadata", () => { w.app.rules.setOwnerRule("grok", BOARD, "deny"); });
+    expect(await w.app.granola.resume(ctx, id)).toMatchObject({ meetings: [], pending: null });
+    expect(statesOf(w, id)).toEqual({ [M_TEAM]: "denied" });
+    expect(last(w).items).toEqual([expect.objectContaining({ resource: M_TEAM, decision: "deny", outcome: "denied" })]);
+  });
+
+  it.each(READS)("keeps the approval when the list does not name the folders and the metadata omits the meeting (%s)", async (tool) => {
+    const { w, ctx, id } = await approvedTeam(tool);
+    w.app.rules.setOwnerRule("grok", BOARD, "deny");
+    listGives(w.source, changed("m-team-1", { folders: null }));
+    w.source.meetings = [];
+    expect(await w.app.granola.resume(ctx, id)).toMatchObject({ meetings: [], pending: { request_id: id } });
+    expect(statesOf(w, id)).toEqual({ [M_TEAM]: "approved_once" });
+  });
+});
+
 it("reads the rules a fixed number of times for any number of meetings", async () => {
   const count = async (meetings: number) => {
     const w = setup();

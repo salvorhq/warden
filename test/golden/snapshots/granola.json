@@ -192,8 +192,7 @@
       },
       "owner_prompts": [],
       "provider_calls": [
-        "list",
-        "meta:m-team-1"
+        "list"
       ]
     },
     {

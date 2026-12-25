@@ -64,6 +64,20 @@ const readOld = (stored: unknown): GranolaOperation | null =>
 const folderIds = (m: MeetingMeta): string[] | null => m.folders?.map((f) => f.id) ?? null;
 /** The folder sets that one read gave: the folders, and the IDs that it named while the folders were unknown. */
 const setsOf = (m: MeetingMeta): Array<string[] | null> => [folderIds(m), ...(m.partialFolders ? [m.partialFolders] : [])];
+/** The folder sets, each one once. The order of the IDs in a set has no meaning. */
+const distinctSets = (sets: Array<string[] | null>): Array<string[] | null> =>
+  [...new Map(sets.map((folders) => [canonicalJson(folders && [...folders].sort()), folders])).values()];
+/** The folder sets that the request stored for a meeting. Empty when the request does not cover it. */
+const storedSets = (op: GranolaOperation, uri: string): Array<string[] | null> =>
+  op.folderSets?.[uri] ?? (Object.hasOwn(op.folders, uri) ? [op.folders[uri] ?? null] : []);
+/** What a request stores about the folders of its rows. */
+function storeSets(rows: Row[]): Pick<GranolaOperation, "folders" | "folderSets"> {
+  const several = rows.map((row) => [row.key, distinctSets(row.sets)] as const).filter(([, sets]) => sets.length > 1);
+  return {
+    folders: Object.fromEntries(rows.map((row) => [row.key, row.meeting ? row.sets[0] ?? null : []])),
+    ...(several.length ? { folderSets: Object.fromEntries(several) } : {}),
+  };
+}
 /** Add what a later read says about the meeting of a row. */
 function observe(row: Row, m: MeetingMeta): void {
   row.sets.push(...setsOf(m));
@@ -81,6 +95,16 @@ function tighten(rows: Row[], rules: GranolaPolicy): void {
 function decideMeeting(rules: GranolaPolicy, agent: string, op: GranolaOp, id: string, row: Pick<Row, "sets" | "conflict">): Decision {
   if (row.conflict) return { kind: "deny", ruleSource: "default", reason: "rule: deny (Granola gave different copies of this meeting)" };
   return row.sets.map((folders) => rules.meeting(agent, op, id, folders)).reduce((strictest, decision) => tightenOnly(strictest, decision).decision);
+}
+/** The deny that these folder sets already give, or null. The empty set stands for the rules that need no folder. */
+function denialOf(rules: GranolaPolicy, agent: string, op: GranolaOp, id: string, seen: Pick<Row, "sets" | "conflict">): Decision | null {
+  const decision = decideMeeting(rules, agent, op, id, { ...seen, sets: [[], ...seen.sets] });
+  return decision.kind === "deny" ? decision : null;
+}
+/** The decision for a meeting by every folder set that its request stored. */
+function decideStored(rules: GranolaPolicy, agent: string, op: GranolaOperation, id: string): Decision {
+  const sets = storedSets(op, meetingUri(id));
+  return decideMeeting(rules, agent, op.op, id, { sets: sets.length ? sets : [null] });
 }
 const dateWords = (iso: string | null) => (iso ? new Date(iso).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" }) : "no date");
 
@@ -128,7 +152,7 @@ export class GranolaFlow {
           const rules = d.policy.snapshot();
           const decisions = new Map(selected.map((item) => {
             const meeting = /^granola:meeting:(.+)$/.exec(item.resource)?.[1];
-            return [item.resource, meeting ? rules.meeting(request.agent, op.op, meeting, op.folders[item.resource] ?? null) : null] as const;
+            return [item.resource, meeting ? decideStored(rules, request.agent, op, meeting) : null] as const;
           }));
           return {
             selected,
@@ -251,19 +275,35 @@ export class GranolaFlow {
 
   /**
    * Read metadata only. The notes are dropped at once. The list names the folders of recent meetings, and get_meetings gives each meeting as it is
-   * now. Both count for the rules. A read that fails ends the call: nothing is recovered from it, and no meeting gets a read of its own.
+   * now. Both count for the rules, and so do the folders that the request stored. A meeting that the list denies is not looked up. A read that
+   * fails ends the call: nothing is recovered from it, and no meeting gets a read of its own.
    */
-  private async metas(ids: string[]): Promise<Array<Pick<Row, "sets" | "conflict"> & { meeting: MeetingMeta }>> {
-    if (!ids.length) return [];
+  private async metas(agent: string, op: GranolaOperation, ids: string[]): Promise<{ found: Map<string, Pick<Row, "sets" | "conflict"> & { meeting: MeetingMeta }>; denied: Map<string, Decision> }> {
+    const found = new Map<string, Pick<Row, "sets" | "conflict"> & { meeting: MeetingMeta }>(), denied = new Map<string, Decision>();
+    if (!ids.length) return { found, denied };
     const listed = new Map((await this.d.source.listMeetings({ since: null, until: null })).map((m) => [m.id, m]));
-    const found = new Map((await this.d.source.metadata(ids)).map((m) => [m.id, m]));
-    return ids.flatMap((id) => {
-      const m = found.get(id), known = listed.get(id);
-      if (!m) return [];
-      // A list often leaves out the folders, so only the folders that it names count.
-      const sets = [...setsOf(m), ...(known ? setsOf(known).filter((folders) => folders !== null) : [])];
-      return [{ meeting: { ...m, folders: m.folders ?? known?.folders ?? null }, sets, conflict: !!(m.conflict || known?.conflict) }];
-    });
+    // A list often leaves out the folders, so only the folders that it names count.
+    const seen = new Map(ids.map((id): [string, Pick<Row, "sets" | "conflict">] => {
+      const known = listed.get(id);
+      return [id, { sets: [...(known ? setsOf(known).filter((folders) => folders !== null) : []), ...storedSets(op, meetingUri(id))], conflict: !!known?.conflict }];
+    }));
+    const deny = (among: string[]) => {
+      const rules = this.d.policy.snapshot();
+      for (const id of among) {
+        const decision = denialOf(rules, agent, op.op, id, seen.get(id)!);
+        if (decision) denied.set(id, decision);
+      }
+    };
+    deny(ids);
+    const open = ids.filter((id) => !denied.has(id));
+    if (!open.length) return { found, denied };
+    for (const m of await this.d.source.metadata(open)) {
+      const known = listed.get(m.id), before = seen.get(m.id);
+      if (before) found.set(m.id, { meeting: { ...m, folders: m.folders ?? known?.folders ?? null }, sets: [...setsOf(m), ...before.sets], conflict: !!(m.conflict || before.conflict) });
+    }
+    // The metadata can leave out a meeting. What the list and the request said about it still counts by the rules of now.
+    deny(open.filter((id) => !found.has(id)));
+    return { found, denied };
   }
 
   /** The rows of a call. `request`: the one that this call checks. Its question fixed the set of meetings or folders that need an answer. */
@@ -286,7 +326,7 @@ export class GranolaFlow {
           .filter((m) => !needle || m.title.toLowerCase().includes(needle) || m.attendees.some((a) => a.name.toLowerCase().includes(needle)))
           .sort((a, b) => (b.at ?? "").localeCompare(a.at ?? ""))
           .map((m): Row => {
-            const seen = { sets: setsOf(m), conflict: !!m.conflict };
+            const seen = { sets: [...setsOf(m), ...storedSets(op, meetingUri(m.id))], conflict: !!m.conflict };
             const current = (now: GranolaPolicy) => decideMeeting(now, agent, "search", m.id, seen);
             return { key: meetingUri(m.id), item: BULK_MEETINGS, describe: "", decision: current(rules), current, meeting: m, ...seen };
           })
@@ -302,16 +342,16 @@ export class GranolaFlow {
       case "granola_get_transcript": {
         const what = op.tool === "granola_get_transcript" ? "The full transcript of" : "The notes of";
         const before = policy.snapshot();
-        // A denied meeting is not looked up: one that the owner denied in this request, or one that a rule denies in every folder.
+        // A denied meeting is not looked up: one that the owner denied in this request, or one that a rule denies in every folder or in a stored one.
         const denied = new Map([...new Set(op.ids)].flatMap((id): Array<[string, Decision]> => {
           if (request?.items.some((i) => i.resource === meetingUri(id) && i.state === "denied")) return [[id, { kind: "deny", ruleSource: "default", reason: "approval: denied" }]];
-          const decision = before.meeting(agent, op.op, id, []);
-          return decision.kind === "deny" ? [[id, decision]] : [];
+          const decision = denialOf(before, agent, op.op, id, { sets: storedSets(op, meetingUri(id)) });
+          return decision ? [[id, decision]] : [];
         }));
-        const metas = new Map((await this.metas([...new Set(op.ids)].filter((id) => !denied.has(id)))).map((m) => [m.meeting.id, m]));
+        const metas = await this.metas(agent, op, [...new Set(op.ids)].filter((id) => !denied.has(id)));
         const rules = policy.snapshot();
         return [...new Set(op.ids)].flatMap((id): Row[] => {
-          const base = { key: meetingUri(id), item: meetingUri(id) }, refused = denied.get(id), found = metas.get(id);
+          const base = { key: meetingUri(id), item: meetingUri(id) }, refused = denied.get(id) ?? metas.denied.get(id), found = metas.found.get(id);
           if (refused) return [{ ...base, describe: what, decision: refused, current: () => refused, sets: [] }];
           if (!found) return [];
           const row: Row = { ...base, ...found, describe: describeMeeting(found.meeting, what), decision: decideMeeting(rules, agent, op.op, id, found),
@@ -406,7 +446,7 @@ export class GranolaFlow {
 
     if (!request && askItems.size && path !== "none") {
       request = call.ask({ question: null, items: [...askItems.values()], payload: {
-        ...op, ids: op.ids.filter((id) => askItems.has(meetingUri(id))), folders: Object.fromEntries(asks.map((row) => [row.key, row.meeting ? row.sets[0] ?? null : []])),
+        ...op, ids: op.ids.filter((id) => askItems.has(meetingUri(id))), ...storeSets(asks),
       } satisfies GranolaOperation });
     }
     if (request) {

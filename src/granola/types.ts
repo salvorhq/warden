@@ -66,6 +66,8 @@ export interface GranolaOperation {
    * A meeting has its folder IDs at request time, so the owner queue can check the rules again. null: unknown. A folder has [].
    */
   folders: Record<string, string[] | null>;
+  /** Every distinct folder set of a meeting for which the call saw more than one, the one in `folders` too. The strictest decision counts. */
+  folderSets?: Record<string, Array<string[] | null>>;
 }
 export function isGranolaOperation(op: { op: string } | null | undefined): op is GranolaOperation {
   return !!op && (op as { source?: string }).source === "granola";

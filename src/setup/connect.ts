@@ -10,7 +10,7 @@ import { clean } from "../cli/ui.js";
 import { loadConfig, loadEnv } from "../config.js";
 import type { Health } from "../doctor.js";
 import { loopbackCallbackUrl } from "../google/redirect.js";
-import { normalizeAddress } from "../messages/email/uri.js";
+import { ACCOUNT_ID, normalizeAddress } from "../messages/email/uri.js";
 import { paths } from "./paths.js";
 import { googleAccountId, type Source } from "./plan.js";
 import type { RichView, SetupView } from "./wizard-view.js";
@@ -22,8 +22,10 @@ export interface ConnectDeps {
   view: SetupView;
   /** Only with a person at the terminal. Without it, a missing answer skips the source. */
   prompter?: Prompter;
-  /** Where a command writes and asks without the wizard. */
+  /** Where a command writes without the wizard. It never asks: without the wizard, a sign-in waits only for the browser. */
   plainIo: IO;
+  /** One line from a pipe or a plain terminal, or "" when no answer can come. Only for the Google address. */
+  ask?: (question: string) => Promise<string>;
   googleAddress?: string;
   /** Run a warden command in this process. */
   run: (argv: string[], io: IO) => Promise<number>;
@@ -31,7 +33,8 @@ export interface ConnectDeps {
   health: (only: Source["id"]) => Promise<Health[]>;
   /** The Google accounts that Warden has now. */
   googleAccounts: () => { id: string; address: string }[];
-  saveEnv: (values: Record<string, string>) => void;
+  /** Save values in .env and restart the server, which reads .env only at its start. */
+  saveEnv: (values: Record<string, string>) => Promise<void>;
   openUrl: (url: string) => void | Promise<void>;
   /** The sign-in page cannot open here: an SSH session, or Linux without a desktop. */
   remote: boolean;
@@ -58,8 +61,8 @@ export function isRemote(env: NodeJS.ProcessEnv = process.env, platform: string 
 export function freeAccountId(address: string, accounts: readonly { id: string }[]): string {
   const taken = new Set(accounts.map((a) => a.id));
   const short = googleAccountId(address);
-  if (short && !taken.has(short)) return short;
-  const long = address.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 32);
+  if (ACCOUNT_ID.test(short) && !taken.has(short)) return short;
+  const long = address.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 32) || "google";
   if (!taken.has(long)) return long;
   for (let i = 2; ; i++) { const id = `${long.slice(0, 29)}-${i}`; if (!taken.has(id)) return id; }
 }
@@ -95,20 +98,41 @@ function commandIo(d: ConnectDeps, view: RichView): { io: IO; problems: string[]
       err: (text) => { problems.push(...clean(text).split("\n").map((l) => l.trim()).filter(Boolean)); },
       openUrl: d.openUrl,
       ...(d.prompter ? { prompt: async (question: string, signal?: AbortSignal) => {
-        try { return await d.prompter!.text({ message: question.replace(/:\s*$/, ""), ...(signal ? { signal } : {}) }); }
+        try {
+          // The address of a sign-in holds the authorization code, so it never shows. An empty line asks again, except at the end of the input.
+          for (;;) {
+            const pasted = await d.prompter!.password({ message: question.replace(/:\s*$/, ""), empty: "waits for the browser", ...(signal ? { signal } : {}) });
+            if (pasted || d.prompter!.finished) return pasted;
+          }
+        }
         // Ctrl-C at a sign-in stops this source, not setup.
         catch (error) { throw error instanceof CancelledError ? new Error("You stopped the sign-in.") : error; }
-      } } : {}),
+      } } : { noInput: true }),
     },
   };
 }
 
-/** Ask for the Google client when .env has none. False when the owner has none yet. */
+/**
+ * Make sure that .env has the Google client. The background service reads only that file, so a client that is only in the shell of the
+ * owner is not enough: the sign-in would work, and the service could not renew it. False when the owner has no client yet.
+ */
 async function googleClientReady(d: ConnectDeps): Promise<boolean> {
   const secrets = loadEnv(d.home);
-  if (secrets.peek("GOOGLE_CLIENT_ID") && secrets.peek("GOOGLE_CLIENT_SECRET")) return true;
-  if (!d.prompter || !d.view.rich) return false;
+  // A shell value wins over the file. Remove it from this process, so the sign-in uses the same client as the service.
+  const useSaved = () => { delete process.env.GOOGLE_CLIENT_ID; delete process.env.GOOGLE_CLIENT_SECRET; return true; };
+  if (secrets.peekFile("GOOGLE_CLIENT_ID") && secrets.peekFile("GOOGLE_CLIENT_SECRET")) return useSaved();
+  const shell = { id: secrets.peek("GOOGLE_CLIENT_ID")?.trim(), secret: secrets.peek("GOOGLE_CLIENT_SECRET")?.trim() };
+  if (!d.prompter || !d.view.rich) {
+    if (shell.id && shell.secret) d.view.say(`Your Google client is only in your shell. The background service cannot read it. Add GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET to ${paths.env(d.home)}, then restart Warden.`);
+    // Without a client, the command itself names what is missing.
+    return true;
+  }
   const view = d.view as RichView;
+  if (shell.id && shell.secret && await d.prompter.confirm({ message: "Save the Google client from your shell for Warden?",
+    hint: "The background service cannot read your shell. Warden saves the client ID and secret in its private .env file.", initial: true })) {
+    await d.saveEnv({ GOOGLE_CLIENT_ID: shell.id, GOOGLE_CLIENT_SECRET: shell.secret });
+    return useSaved();
+  }
   view.step("active", "Google needs an OAuth client that belongs to you");
   view.notes(["1. Open the Google Cloud credentials page:"]);
   view.copy(["https://console.cloud.google.com/apis/credentials"]);
@@ -120,19 +144,27 @@ async function googleClientReady(d: ConnectDeps): Promise<boolean> {
   if (!id) return false;
   const secret = await d.prompter.password({ message: "Google client secret", empty: "skip Google for now", validate: oneWord });
   if (!secret) return false;
-  d.saveEnv({ GOOGLE_CLIENT_ID: id, GOOGLE_CLIENT_SECRET: secret });
-  return true;
+  await d.saveEnv({ GOOGLE_CLIENT_ID: id, GOOGLE_CLIENT_SECRET: secret });
+  return useSaved();
 }
 
-/** The connect command of a source, or the reason why there is none. */
-async function commandFor(source: Source, d: ConnectDeps): Promise<string[] | { skip: string }> {
+/**
+ * The connect command of a source, or the reason why there is none.
+ *
+ * Without a person at the terminal (--defaults, a pipe or CI), nothing waits for an answer:
+ *   - a missing Google address or a computer without a browser fails at once
+ *   - a sign-in in the browser has a time limit, and a command never reads stdin (IO.noInput)
+ */
+async function commandFor(source: Source, d: ConnectDeps): Promise<string[] | { skip: string } | { fail: string }> {
+  // The tailnet route brings the sign-in back from a browser on another computer.
+  if (d.remote && !d.prompter && !(source.id === "google" && loadConfig(paths.config(d.home)).email.callback_url))
+    return { fail: `no browser can open here. In a terminal, run warden setup --connect ${source.id}` };
   const paste = d.remote && d.prompter ? ["--paste"] : [];
   if (source.id !== "google") return [source.id, "connect", ...paste];
-  // Setup without a terminal keeps going: the command itself names the missing client.
-  if (d.prompter && !await googleClientReady(d)) return { skip: "no Google client yet" };
+  if (!await googleClientReady(d)) return { skip: "no Google client yet" };
   const typed = d.googleAddress ?? (d.prompter ? await d.prompter.text({ message: "Google address", empty: "skip Google for now",
-    validate: (value) => normalizeAddress(value) ? undefined : "Enter a full address, such as you@example.com." }) : await d.plainIo.prompt?.("  Google address: "));
-  if (!typed) return { skip: "no address given" };
+    validate: (value) => normalizeAddress(value) ? undefined : "Enter a full address, such as you@example.com." }) : await d.ask?.("  Google address: "));
+  if (!typed) return d.prompter ? { skip: "no address given" } : { fail: "no address given. Add --google-address you@example.com" };
   const address = normalizeAddress(typed) ?? typed;
   const accounts = d.googleAccounts();
   const known = accounts.find((a) => a.address === address);
@@ -159,6 +191,7 @@ async function signIn(source: Source, d: ConnectDeps): Promise<SourceResult> {
   const rich = view.rich ? view as RichView : undefined;
   try {
     const argv = await commandFor(source, d);
+    if ("fail" in argv) throw new Error(argv.fail);
     if (!Array.isArray(argv)) {
       if (rich) rich.step("warn", `${source.label} skipped`, argv.skip);
       else view.say(`${source.label} is not connected: ${argv.skip}.`);
@@ -166,8 +199,9 @@ async function signIn(source: Source, d: ConnectDeps): Promise<SourceResult> {
     }
     if (!argv.includes("--paste")) view.say(`Opening the browser to sign in to ${source.label}...`);
     if (!rich) {
-      const code = await d.run(argv, { ...d.plainIo, openUrl: d.openUrl });
-      return { id: source.id, state: code === 0 ? "connected" : "failed" };
+      let last: string | undefined;
+      const code = await d.run(argv, { ...d.plainIo, err: (text) => { last = clean(text).trim() || last; d.plainIo.err(text); }, openUrl: d.openUrl, noInput: true });
+      return code === 0 ? { id: source.id, state: "connected" } : { id: source.id, state: "failed", detail: last ?? "the sign-in did not finish" };
     }
     const { io, problems } = commandIo(d, rich);
     const code = await d.run(argv, io);
@@ -190,7 +224,7 @@ async function signIn(source: Source, d: ConnectDeps): Promise<SourceResult> {
   } catch (error) {
     if (error instanceof CancelledError) throw error;
     const detail = clean((error as Error).message);
-    if (rich) rich.step("fail", `${source.label} is not connected`, detail); else view.say(detail);
+    if (rich) rich.step("fail", `${source.label} is not connected`, detail); else view.say(`${source.label} is not connected: ${detail}`);
     return { id: source.id, state: "failed", detail };
   }
 }

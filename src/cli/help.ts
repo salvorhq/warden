@@ -1,7 +1,7 @@
 /** The usage text: a short start, then one group of commands per task. */
 import { platform } from "node:os";
 import { WARDEN_VERSION } from "../version.js";
-import { cells, pad, plainUi, wrap, type Ui } from "./ui.js";
+import { cells, plainUi, wrap, type Ui } from "./ui.js";
 
 const linux = platform() === "linux";
 
@@ -27,7 +27,7 @@ export const HELP_GROUPS: [heading: string, entries: HelpEntry[]][] = [
     ["doctor", "Show the health and the fix of each source", "[service|google|granola|notion|whatsapp]", "[--json]"],
     ["help", "Show this text"],
     ["setup", "Step by step. --help lists every flag", "[--interactive]", "[--defaults]", "[--home <dir>]", "[--skip <step>]..."],
-    ["setup --name <name>", "Set up from flags, without questions", "[--alias <alias>]...", "[--no-tailscale]", "[--port 7410]",
+    ["setup --name <name>", "From flags. Asks only for a missing key", "[--alias <alias>]...", "[--no-tailscale]", "[--port 7410]",
       "[--home <dir>]", "[--agent <id>]", "[--funnel-port 10000]", "[--no-service]"],
     ["uninstall", "Remove Warden. It can keep your data", "[--dry-run]", "[--yes | -y]", "[--keep-data]", "[--disable-linger]"],
   ]],
@@ -102,16 +102,29 @@ export const HELP_GROUPS: [heading: string, entries: HelpEntry[]][] = [
   ]],
 ];
 
-/** Every description starts in this column. The longest command with its required words fits before it. */
+/** On a wide enough terminal, every description starts in this column. The longest command with its required words fits before it. */
 export const DESCRIPTION_COLUMN = Math.max(...HELP_GROUPS.flatMap(([, entries]) => entries.map(([command]) => cells(command)))) + 4;
 
-/** Join whole options into lines. An option never breaks, also when it holds spaces. */
+/** Break one option that is wider than the line: at its spaces, then after a "|". */
+function breakOption(option: string, width: number): string[] {
+  return wrap(option, width).flatMap((line) => {
+    if (cells(line) <= width) return [line];
+    const lines = [""];
+    for (const part of line.split(/(?<=\|)/)) {
+      if (lines.at(-1) && cells(lines.at(-1)! + part) > width) lines.push(part);
+      else lines[lines.length - 1] += part;
+    }
+    return lines;
+  });
+}
+
+/** Join whole options into lines. An option breaks only when it is wider than the line. */
 function optionLines(options: readonly string[], width: number): string[] {
   const lines: string[] = [];
   for (const option of options) {
     const last = lines.at(-1);
     if (last !== undefined && cells(last) + 1 + cells(option) <= width) lines[lines.length - 1] = `${last} ${option}`;
-    else lines.push(option);
+    else lines.push(...breakOption(option, width));
   }
   return lines;
 }
@@ -121,17 +134,20 @@ const styled = (ui: Ui, command: string): string =>
   command.split(" ").map((word) => /^[<[]|^--\w/.test(word) && word !== "--version" ? ui.tone("goldLight", word) : ui.bold(word)).join(" ");
 
 export function usageText(ui: Ui = plainUi()): string {
-  const describe = (left: string, plainLeft: string, description: string, column: number) => {
-    const [first = "", ...more] = wrap(description, Math.max(24, ui.width - column));
-    return [left + " ".repeat(Math.max(2, column - cells(plainLeft))) + first, ...more.map((l) => " ".repeat(column) + l)];
+  // A narrow terminal has no room for two columns, so the description goes below the command.
+  const narrow = ui.width < DESCRIPTION_COLUMN + 24;
+  const describe = (command: string, style: (s: string) => string, description: string) => {
+    if (narrow) return [...wrap(command, ui.width - 4).map((l, i) => (i ? "    " : "  ") + style(l)), ...wrap(description, ui.width - 4).map((l) => `    ${l}`)];
+    const [first = "", ...more] = wrap(description, ui.width - DESCRIPTION_COLUMN);
+    return [`  ${style(command)}${" ".repeat(Math.max(2, DESCRIPTION_COLUMN - cells(command) - 2))}${first}`, ...more.map((l) => " ".repeat(DESCRIPTION_COLUMN) + l)];
   };
-  const lines = [`${ui.bold(ui.tone("gold", "warden"))} ${ui.tone("dim", `v${WARDEN_VERSION}`)}`, HELP_TAGLINE, "",
+  const lines = [`${ui.bold(ui.tone("gold", "warden"))} ${ui.tone("dim", `v${WARDEN_VERSION}`)}`, ...wrap(HELP_TAGLINE, ui.width), "",
     `${ui.tone("dim", "Usage:")} warden ${ui.tone("goldLight", "<command>")} ${ui.tone("dim", "[options]")}`, "", ui.tone("gold", "Start here")];
-  for (const [command, description] of QUICKSTART) lines.push(...describe(`  ${ui.bold(command)}`, `  ${command}`, description, DESCRIPTION_COLUMN));
+  for (const [command, description] of QUICKSTART) lines.push(...describe(command, ui.bold, description));
   for (const [heading, entries] of HELP_GROUPS) {
     lines.push("", ui.tone("gold", heading));
     for (const [command, description, ...options] of entries) {
-      lines.push(...describe(`  ${styled(ui, command)}`, `  ${command}`, description, DESCRIPTION_COLUMN));
+      lines.push(...describe(command, (s) => styled(ui, s), description));
       lines.push(...optionLines(options, ui.width - 6).map((l) => `      ${ui.tone("dim", l)}`));
     }
   }

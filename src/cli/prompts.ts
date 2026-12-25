@@ -50,6 +50,8 @@ function nextKey(buffer: string): { key: Key; rest: string } {
 export class Prompter {
   private buffer = "";
   private ended = false;
+  /** The input broke. No more answers can come. */
+  private failure?: Error;
   private readonly decoder = new StringDecoder("utf8");
   private readonly rail;
 
@@ -62,18 +64,20 @@ export class Prompter {
 
   /** Wait for more input. False at the end of the input. */
   private more(signal?: AbortSignal): Promise<boolean> {
+    if (this.failure) return Promise.reject(this.failure);
     if (this.ended) return Promise.resolve(false);
     return new Promise((resolve, reject) => {
       const done = (act: () => void) => {
-        this.input.off("data", onData); this.input.off("end", onEnd); this.input.off("close", onEnd); signal?.removeEventListener("abort", onAbort);
+        this.input.off("data", onData); this.input.off("end", onEnd); this.input.off("close", onEnd); this.input.off("error", onError); signal?.removeEventListener("abort", onAbort);
         this.input.pause();
         act();
       };
       const onData = (chunk: string | Buffer) => { this.buffer += typeof chunk === "string" ? chunk : this.decoder.write(chunk); done(() => resolve(true)); };
       const onEnd = () => { this.ended = true; done(() => resolve(false)); };
+      const onError = (error: Error) => { this.failure = error; done(() => reject(error)); };
       const onAbort = () => done(() => reject(new Error("aborted")));
       if (signal?.aborted) return reject(new Error("aborted"));
-      this.input.on("data", onData); this.input.once("end", onEnd); this.input.once("close", onEnd); signal?.addEventListener("abort", onAbort, { once: true });
+      this.input.on("data", onData); this.input.once("end", onEnd); this.input.once("close", onEnd); this.input.once("error", onError); signal?.addEventListener("abort", onAbort, { once: true });
       this.input.resume();
     });
   }
@@ -97,6 +101,47 @@ export class Prompter {
   private print(lines: string[]): void { this.ui.write(lines.join("\n") + "\n"); }
   private answered(message: string, answer: string): string[] { return [...this.rail.step("done", message), ...this.rail.text(answer)]; }
 
+  /**
+   * Raw mode for one question. It goes off before anything else is written: an output stream that fails must never leave a terminal
+   * that hides what the owner types. It also goes off when the process exits or gets a signal during the question.
+   * after is what the terminal needs last: the cursor, or the end of the line.
+   */
+  private async raw<T>(after: string, body: () => Promise<T>): Promise<T> {
+    const { input, ui } = this;
+    let on = false;
+    const restore = () => {
+      if (!on) return;
+      on = false;
+      try { input.setRawMode!(false); }
+      finally { try { ui.write(after); } catch { /* the output is gone, and raw mode is off */ } }
+    };
+    const quietly = () => { try { restore(); } catch { /* the terminal is gone */ } };
+    const signals = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
+    const onSignal = (signal: NodeJS.Signals) => {
+      quietly();
+      for (const s of signals) process.off(s, onSignal);
+      // A listener stops the default action of a signal. Without another listener, give the signal its action back.
+      if (!process.listenerCount(signal)) process.kill(process.pid, signal);
+    };
+    // Between two reads nothing else listens, and an error event without a listener ends the process.
+    const onError = (error: Error) => { this.failure = error; };
+    input.on("error", onError);
+    process.once("exit", quietly);
+    for (const s of signals) process.on(s, onSignal);
+    try {
+      on = true;
+      input.setRawMode!(true);
+      return await body();
+    } finally {
+      try { restore(); }
+      finally {
+        input.off("error", onError);
+        process.off("exit", quietly);
+        for (const s of signals) process.off(s, onSignal);
+      }
+    }
+  }
+
   /** Run one live question. key() returns a result when the question ends. The frame is erased, and the answer takes its place. */
   private async run<T>(q: Question, frame: () => string[], key: (key: Key) => { value: T; shown: string } | undefined): Promise<T> {
     const { ui } = this;
@@ -106,30 +151,30 @@ export class Prompter {
     let drawn = 0;
     const erase = () => { if (drawn) ui.write(`\x1b[${drawn}A\x1b[J`); drawn = 0; };
     const draw = () => { const lines = frame(); erase(); this.print(lines); drawn = lines.reduce((n, l) => n + Math.max(1, Math.ceil(cells(l) / ui.columns)), 0); };
-    this.input.setRawMode!(true);
-    ui.write("\x1b[?25l");
-    try {
-      draw();
-      for (;;) {
-        if (!this.buffer && !await this.more(q.signal)) throw new CancelledError();
-        while (this.buffer) {
-          const next = nextKey(this.buffer);
-          this.buffer = next.rest;
-          if (next.key === "cancel") throw new CancelledError();
-          const result = key(next.key);
-          if (result) { erase(); this.print(this.answered(q.message, result.shown)); return result.value; }
-        }
+    return this.raw("\x1b[?25h", async () => {
+      try {
+        ui.write("\x1b[?25l");
         draw();
+        for (;;) {
+          if (!this.buffer && !await this.more(q.signal)) throw new CancelledError();
+          while (this.buffer) {
+            const next = nextKey(this.buffer);
+            this.buffer = next.rest;
+            if (next.key === "cancel") throw new CancelledError();
+            const result = key(next.key);
+            if (result) { erase(); this.print(this.answered(q.message, result.shown)); return result.value; }
+          }
+          draw();
+        }
+      } catch (error) {
+        try {
+          erase();
+          // An aborted question got its answer elsewhere, such as from the browser. Only Ctrl-C leaves a mark.
+          if (error instanceof CancelledError) this.print(this.rail.step("warn", q.message));
+        } catch { /* the output is gone. The first error says why. */ }
+        throw error;
       }
-    } catch (error) {
-      erase();
-      // An aborted question got its answer elsewhere, such as from the browser. Only Ctrl-C leaves a mark.
-      if (error instanceof CancelledError) this.print(this.rail.step("warn", q.message));
-      throw error;
-    } finally {
-      ui.write("\x1b[?25h");
-      this.input.setRawMode!(false);
-    }
+    });
   }
 
   private head(q: Question, extra: string[] = []): string[] {
@@ -177,21 +222,22 @@ export class Prompter {
       const note = fallback ? `[${fallback}] ` : q.empty ? `[${q.empty}] ` : "";
       ui.write(this.rail.raw(`${note}${ui.glyphs.cursor} `));
       const line = secret && this.canRaw ? await this.hiddenLine(q.signal) : await this.line(q.signal);
-      const answer = line?.trim() || fallback;
+      const answer = line?.trim() || (secret && line === null ? "" : fallback);
       if (!this.input.isTTY) ui.write(`${secret ? "" : answer}\n`);
-      const problem = answer && line !== null ? q.validate?.(answer) : undefined;
+      // The end of the input is no answer: a secret stays empty, and another question takes its default.
+      if (line === null) return answer;
+      const problem = answer ? q.validate?.(answer) : undefined;
       if (!problem) { if (secret && answer) this.print(this.rail.text(shown(answer))); return answer; }
       this.print(this.rail.text(problem));
     }
   }
 
-  /** Raw mode without a redraw: nothing that is typed shows, and no escape code is written. */
-  private async hiddenLine(signal?: AbortSignal): Promise<string> {
+  /** Raw mode without a redraw: nothing that is typed shows, and no escape code is written. null at the end of the input. */
+  private hiddenLine(signal?: AbortSignal): Promise<string | null> {
     let value = "";
-    this.input.setRawMode!(true);
-    try {
+    return this.raw("\n", async () => {
       for (;;) {
-        if (!this.buffer && !await this.more(signal)) return value;
+        if (!this.buffer && !await this.more(signal)) return null;
         const { key, rest } = nextKey(this.buffer);
         this.buffer = rest;
         if (key === "cancel") throw new CancelledError();
@@ -200,9 +246,10 @@ export class Prompter {
         else if (key === "clear") value = "";
         else if (typeof key === "object") value += key.char;
       }
-    } finally { this.input.setRawMode!(false); this.ui.write("\n"); }
+    });
   }
 
+  /** Enter takes the default. The end of the input is no answer, so it is never a yes: a yes can allow Warden to save a secret. */
   async confirm(q: Question & { initial: boolean; yes?: string; no?: string }): Promise<boolean> {
     if (this.live) {
       return await this.select({ ...q, initial: q.initial ? "yes" : "no", options: [{ value: "yes", label: q.yes ?? "Yes" }, { value: "no", label: q.no ?? "No" }] }) === "yes";
@@ -212,7 +259,8 @@ export class Prompter {
       this.ui.write(this.rail.raw(`${q.initial ? "[Y/n]" : "[y/N]"} ${this.ui.glyphs.cursor} `));
       const line = await this.line(q.signal);
       const answer = (line ?? "").trim().toLowerCase();
-      if (!this.input.isTTY) this.ui.write(`${answer}\n`);
+      if (!this.input.isTTY || line === null) this.ui.write(`${answer}\n`);
+      if (line === null) return false;
       if (!answer) return q.initial;
       if (/^(y|yes)$/.test(answer)) return true;
       if (/^(n|no)$/.test(answer)) return false;

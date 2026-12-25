@@ -179,8 +179,12 @@ export function card(ui: Ui, title: string, rows: readonly (CardRow | string | n
   const limit = Math.max(20, ui.columns - cells(indent) - 4);
   const inner = Math.min(limit, Math.max(room, cells(title) + 2, ...body.map(cells)));
   const edge = (s: string) => ui.tone("rail", s);
+  const heading = (s: string) => ui.bold(ui.tone("gold", s));
+  // On a narrow terminal the title does not fit in the border, so it gets its own lines inside the card.
+  const rest = inner - cells(title) - 1;
+  if (rest < 0) body.unshift(...wrap(title, inner).map(heading));
   return [
-    `${edge(g.topLeft + g.line)} ${ui.bold(ui.tone("gold", title))} ${edge(g.line.repeat(inner - cells(title) - 1) + g.topRight)}`,
+    rest < 0 ? edge(g.topLeft + g.line.repeat(inner + 2) + g.topRight) : `${edge(g.topLeft + g.line)} ${heading(title)} ${edge(g.line.repeat(rest) + g.topRight)}`,
     ...body.map((l) => `${edge(g.rail)} ${cells(l) > inner ? l : `${pad(l, inner)} ${edge(g.rail)}`}`),
     edge(g.bottomLeft + g.line.repeat(inner + 2) + g.bottomRight),
   ].map((l) => indent + l);

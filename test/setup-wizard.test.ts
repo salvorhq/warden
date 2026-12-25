@@ -1,17 +1,18 @@
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { parse } from "yaml";
 import type { Health } from "../src/doctor.js";
-import { AGENT_PICKS, agentConfig, agentPick } from "../src/setup/agent-config.js";
+import { ACCOUNT_ID } from "../src/messages/email/uri.js";
+import { AGENT_PICKS, agentConfig, agentIdProblem, agentPick } from "../src/setup/agent-config.js";
 import { freeAccountId, isRemote } from "../src/setup/connect.js";
 import { runInteractiveSetup, type InteractiveOptions, type SetupSystem } from "../src/setup/interactive.js";
 import type { StepId } from "../src/setup/plan.js";
 import { FakeTerminal, KEY, type Answer } from "./helpers/terminal.js";
 
 // The whole wizard with a person at a fake terminal. The services, the sign-ins and the checks are fakes: nothing here calls
-// launchctl or systemctl, opens a browser or reaches a source. test/setup.ts points HOME at an empty temp folder.
+// launchctl or systemctl, opens a browser or reaches a source. Each test gets its own HOME in a new temp folder and removes only that folder.
 const COLOR = { COLORTERM: "truecolor", TERM: "xterm-256color" };
 const YES: Answer = { see: "Use these settings?", keys: [KEY.enter] };
 const KEY_ANSWER: Answer = { see: "OpenRouter API key", keys: ["sk-or-not-real", KEY.enter] };
@@ -19,6 +20,7 @@ const pick = (see: string, ...keys: string[]): Answer => ({ see, keys: [...keys,
 
 // A question that never shows would wait forever, so the limit is short.
 describe("setup wizard", { timeout: 4000 }, () => {
+  let userHome: string;
   let home: string;
   let savedKey: string | undefined;
   let commands: string[][];
@@ -48,8 +50,12 @@ describe("setup wizard", { timeout: 4000 }, () => {
   const token = (id: string) => readFileSync(join(home, "tokens", id), "utf8").trim();
 
   beforeEach(() => {
-    home = join(homedir(), ".config", "warden");
-    process.env.WARDEN_HOME = home;
+    userHome = mkdtempSync(join(tmpdir(), "warden-wizard-"));
+    vi.stubEnv("HOME", userHome);
+    expect(homedir()).toBe(userHome);
+    home = join(userHome, ".config", "warden");
+    vi.stubEnv("WARDEN_HOME", home);
+    vi.stubEnv("GOOGLE_CLIENT_ID", undefined); vi.stubEnv("GOOGLE_CLIENT_SECRET", undefined);
     savedKey = process.env.OPENROUTER_API_KEY;
     delete process.env.OPENROUTER_API_KEY;
     vi.stubEnv("SSH_CONNECTION", ""); vi.stubEnv("SSH_TTY", "");
@@ -58,7 +64,7 @@ describe("setup wizard", { timeout: 4000 }, () => {
   afterEach(() => {
     vi.unstubAllEnvs();
     if (savedKey === undefined) delete process.env.OPENROUTER_API_KEY; else process.env.OPENROUTER_API_KEY = savedKey;
-    for (const dir of readdirSync(homedir())) rmSync(join(homedir(), dir), { recursive: true, force: true });
+    rmSync(userHome, { recursive: true, force: true });
   });
 
   it("goes from an empty computer to connected sources and agents", async () => {
@@ -102,6 +108,11 @@ describe("setup wizard", { timeout: 4000 }, () => {
       } });
     expect(code).toBe(0);
     expect(tries).toBe(2);
+    // The failed source stays visible, and nothing says that all is well.
+    expect(text).toMatch(/Failed +Granola: granola refused the sign-in\./);
+    expect(text).toContain("Setup finished with problems");
+    expect(text).toContain("Not connected: Granola.");
+    expect(text).not.toMatch(/Setup complete|Warden is ready/);
     expect(text).toContain("granola refused the sign-in.");
     expect(text).toMatch(/Sources +Notion /);
     expect(token("claude-code")).toMatch(/^wdn_/);
@@ -181,6 +192,8 @@ describe("setup wizard", { timeout: 4000 }, () => {
     expect(freeAccountId("alex@example.com", [])).toBe("alex");
     expect(freeAccountId("alex@example.com", [{ id: "alex" }])).toBe("alex-example-com");
     expect(freeAccountId("alex@example.com", [{ id: "alex" }, { id: "alex-example-com" }])).toBe("alex-example-com-2");
+    expect(freeAccountId("_alex@example.com", [])).toBe("alex");
+    for (const address of ["_alex@example.com", "-@example.com", "+@example.com", "...a@example.com", `${"_".repeat(40)}b@example.com`]) expect(freeAccountId(address, [])).toMatch(ACCOUNT_ID);
   });
 
   it("stops on Ctrl-C with 130 and keeps what is done", async () => {
@@ -225,6 +238,133 @@ describe("setup wizard", { timeout: 4000 }, () => {
     expect(terminal.written).not.toContain("sk-or-not-real");
   });
 
+  it("does not save the shell key when the input ends at the question, with NO_COLOR", async () => {
+    process.env.OPENROUTER_API_KEY = "sk-or-from-shell";
+    const { terminal } = await wizard([{ see: "Use these settings?", keys: ["\n"] }, { see: "from your shell", keys: [KEY.eof] }], { env: { NO_COLOR: "1" } });
+    expect(existsSync(join(home, ".env"))).toBe(false);
+    expect(terminal.raw).toBe(false);
+    expect(terminal.written).not.toContain("sk-or-from-shell");
+  });
+
+  it.each(["web", "funnel", "funnel-upstream"])("refuses the reserved agent ID %s before it does anything", async (agent) => {
+    const { code, text } = await wizard([], { agent });
+    expect(code).toBe(1);
+    expect(text).toContain(`The agent ID "${agent}" is reserved`);
+    expect(text).not.toMatch(/token rotate|token show/);
+    expect(existsSync(home)).toBe(false);
+  });
+
+  const callback = "http://127.0.0.1:7412/oauth/google/callback?state=st&code=4/0Asecret-code";
+  it.each([["a full address with colors", callback, COLOR], ["a raw code with colors", "4/0Asecret-code", COLOR],
+    ["a full address without colors", callback, { NO_COLOR: "1" }], ["a raw code without colors", "4/0Asecret-code", { NO_COLOR: "1" }]])("never shows %s that the owner pastes", async (_name, pasted, env) => {
+    const got: string[] = [];
+    const live = env === COLOR;
+    const enter = live ? KEY.enter : "\n";
+    const { terminal } = await wizard([{ see: "Use these settings?", keys: [enter] }, { see: "OpenRouter API key", keys: ["sk-or-not-real", "\r"] },
+      // An empty line is no answer, so the question comes again.
+      { see: "Paste the address", keys: ["\r"] }, { see: "Paste the address", keys: [pasted, "\r"] }, { see: "Which agents", keys: [enter] }], { env, connect: ["granola"] }, {
+      connect: { openUrl: () => {}, remote: true, readerBuilt: () => false },
+      run: async (argv, io) => { commands.push(argv); got.push(await io.prompt!("Paste the address or the code: ")); connected.add(argv[0]!); return 0; } });
+    expect(got).toEqual([pasted]);
+    expect(commands).toEqual([["granola", "connect", "--paste"]]);
+    expect(terminal.left).toEqual([]);
+    expect(terminal.written).not.toMatch(/secret-code|state=st/);
+  });
+
+  it("never asks with --defaults --connect google, on a terminal and on a pipe", async () => {
+    let noInput: boolean | undefined;
+    let prompt: unknown = "unset";
+    const run: SetupSystem["run"] = async (argv, io) => { commands.push(argv); noInput = io.noInput; prompt = io.prompt; connected.add(argv[0]!); return 0; };
+    const connect = { openUrl: () => {}, remote: false, readerBuilt: () => false };
+    const good = await wizard([], { defaults: true, connect: ["google"], googleAddress: "alex@example.com" }, { run, connect });
+    expect(good.code).toBe(0);
+    expect(commands).toEqual([["google", "connect", "alex@example.com", "--id", "alex", "--path", "api"]]);
+    expect({ noInput, prompt }).toEqual({ noInput: true, prompt: undefined });
+    // Without the address, or without a browser, the source fails at once. The rest of setup goes on.
+    commands = [];
+    const lines: string[] = [];
+    const missing = await wizard([], { defaults: true, connect: ["google", "granola"], out: (l) => lines.push(l) }, { run, connect });
+    expect(missing.code).toBe(1);
+    expect(commands).toEqual([["granola", "connect"]]);
+    expect(lines.join("\n")).toMatch(/no address given\. Add --google-address/);
+    expect(lines.join("\n")).not.toContain("Warden is ready.");
+    commands = [];
+    const remote = await wizard([], { defaults: true, connect: ["google"], googleAddress: "alex@example.com" }, { run, connect: { ...connect, remote: true } });
+    expect(remote.code).toBe(1);
+    expect(commands).toEqual([]);
+    expect(remote.text).toContain("no browser can open here");
+  });
+
+  it("returns 1 when a source in --connect fails, and still connects the others", async () => {
+    const { code, text } = await wizard([], { defaults: true, connect: ["granola", "notion"] }, {
+      run: async ([id], io) => { commands.push([id!]); if (id === "granola") { io.err("Granola refused the sign-in."); return 1; } connected.add(id!); return 0; } });
+    expect(code).toBe(1);
+    expect(commands).toEqual([["granola"], ["notion"]]);
+    expect(text).toMatch(/Failed +Granola: Granola refused the sign-in\./);
+    expect(text).toMatch(/Sources +Notion /);
+    expect(text).not.toMatch(/Setup complete|Warden is ready/);
+  });
+
+  const googleOnly = [YES, KEY_ANSWER, pick("Which sources", KEY.space)];
+  it("restarts the server before the sign-in, and keeps a failed restart visible", async () => {
+    const events: string[] = [];
+    let serverStarts = 0;
+    const services = { owner: (l: string) => installed.includes(l) ? "ours" as const : "free" as const, loaded: (l: string) => installed.includes(l), running: (l: string) => installed.includes(l),
+      install: async (spec: { label: string }) => {
+        if (spec.label === "dev.warden.server" && ++serverStarts === 2) { events.push("restart"); throw new Error("launchd said no"); }
+        installed.push(spec.label);
+      }, settleMs: 0, lingerEnabled: () => true, enableLinger: () => true };
+    const { code, text } = await wizard([...googleOnly, pick("Google client ID", "client-id"), pick("Google client secret", "client-secret"), pick("Google address", "alex@example.com"), pick("Which agents")], {}, {
+      services, run: async (argv) => { events.push("sign-in"); connected.add(argv[0]!); return 0; } });
+    expect(events).toEqual(["restart", "sign-in"]);
+    expect(code).toBe(1);
+    expect(text).toContain("Warden did not restart");
+    expect(text).toContain("launchd said no");
+    expect(text).toContain("\nwarden service restart\n");
+    expect(text).toContain("Setup finished with problems");
+  });
+
+  it("asks before it saves a Google client that is only in the shell", async () => {
+    vi.stubEnv("GOOGLE_CLIENT_ID", "shell-id"); vi.stubEnv("GOOGLE_CLIENT_SECRET", "shell-secret");
+    const { terminal } = await wizard([...googleOnly, pick("Save the Google client from your shell"), pick("Google address", "alex@example.com"), pick("Which agents")]);
+    expect(readFileSync(join(home, ".env"), "utf8")).toMatch(/GOOGLE_CLIENT_ID="shell-id"\n+GOOGLE_CLIENT_SECRET="shell-secret"/);
+    expect(installed).toEqual(["dev.warden.server", "dev.warden.web", "dev.warden.server"]);
+    expect(commands).toHaveLength(1);
+    expect(terminal.written).not.toContain("shell-secret");
+  });
+
+  it("saves nothing from the shell after a no, and signs in with the client that it saved", async () => {
+    vi.stubEnv("GOOGLE_CLIENT_ID", "shell-id"); vi.stubEnv("GOOGLE_CLIENT_SECRET", "shell-secret");
+    let seen: string | undefined = "unset";
+    await wizard([...googleOnly, pick("Save the Google client from your shell", KEY.down), pick("Google client ID", "own-id"), pick("Google client secret", "own-secret"),
+      pick("Google address", "alex@example.com"), pick("Which agents")], {}, { run: async (argv) => { seen = process.env.GOOGLE_CLIENT_ID; connected.add(argv[0]!); return 0; } });
+    const env = readFileSync(join(home, ".env"), "utf8");
+    expect(env).toContain('GOOGLE_CLIENT_ID="own-id"');
+    expect(env).not.toContain("shell-");
+    // The shell value would win over the file, so setup removes it from its own process.
+    expect(seen).toBeUndefined();
+  });
+
+  it("keeps --no-dashboard as the default after Change something", async () => {
+    const { code } = await wizard([{ see: "Use these settings?", keys: [KEY.down, KEY.enter] }, pick("Data folder"), pick("Owner name"), pick("Run Warden in the background?"),
+      pick("Run the dashboard in the background too?"), YES, KEY_ANSWER, pick("Which sources"), pick("Which agents")], { dashboard: false });
+    expect(code).toBe(0);
+    expect(installed).toEqual(["dev.warden.server"]);
+    expect((parse(readFileSync(join(home, "config.yaml"), "utf8")) as { web?: { service?: boolean } }).web?.service).toBeUndefined();
+  });
+
+  it("selects the data folder in each command, also with two spaces in the path", async () => {
+    home = join(userHome, "my  data");
+    vi.stubEnv("WARDEN_HOME", home);
+    const { code, text } = await wizard([YES, KEY_ANSWER, pick("Which sources"), pick("Which agents", KEY.down, KEY.down, KEY.space)], { homeFromFlag: true });
+    expect(code).toBe(0);
+    const lines = text.split("\n");
+    expect(lines).toContain(`export WARDEN_TOKEN="$(WARDEN_HOME='${home}' warden token show claude-code --print)"`);
+    expect(lines).toContain(`WARDEN_HOME='${home}' warden token show cursor`);
+    expect(lines).toContain(`WARDEN_HOME='${home}' warden token show web`);
+    expect(lines).toContain(`export WARDEN_HOME="${home}"`);
+  });
+
   it("prints the plain lines when the output is a pipe", async () => {
     const terminal = new FakeTerminal([]);
     const lines: string[] = [];
@@ -249,6 +389,10 @@ describe("agent config", () => {
   it("prints the token on Linux, where there is no pbcopy", () => {
     expect(text("cursor")).toContain("\nwarden token show cursor");
     expect(text("cursor", { macos: false })).toContain("\nwarden token show cursor --print");
+  });
+  it("knows the reserved IDs", () => {
+    expect(agentIdProblem("web")).toContain("reserved");
+    expect(agentIdProblem("claude-code")).toBeUndefined();
   });
   it("knows the client of an ID from --agent", () => {
     expect(agentPick("codex-work")).toMatchObject({ client: "codex" });

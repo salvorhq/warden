@@ -35,7 +35,8 @@ warden service start
 ```
 
 Use `warden service serve` for a foreground process after `warden service stop`.
-`warden doctor` checks every source and prints one exact fix command for each problem. `warden doctor google` (or `granola`, `notion`, `whatsapp`, `service`) checks one. It exits with 1 when a check fails.
+`warden doctor` checks every source and prints one exact fix command for each problem. `warden doctor google` (or `granola`, `notion`, `whatsapp`, `service`) checks one. It exits with 1 when a check fails. A warning does not change the exit code.
+`warden doctor --json` prints the same checks for a script, without colors: `status` (`ok`, `warn` or `fail`), `counts`, and `checks` with `source`, `status`, `detail` and `fix`. It also takes a source, before or after `--json`.
 `warden service restart` restarts the server, proxy and funnel, and the WhatsApp reader. Add `--no-reader` to leave the reader running.
 Use `warden setup` to update the build and services after a code change.
 Use `--no-service` to omit launchd.
@@ -852,10 +853,10 @@ Run `warden help` to see the same list. The groups and the commands in each grou
 | Command | Result |
 |---|---|
 | `--version` | Show the Warden version. |
-| `doctor [service\|google\|granola\|notion\|whatsapp]` | Check each source and print one exact fix command per problem. |
-| `help` | Show the command list. |
-| `setup --name <name> [--alias <alias>]... [--no-tailscale] [--port 7410] [--home <dir>] [--funnel-port 10000]` | Scripted setup: create the config and the database, then build Warden and install the launchd services. `setup --help` shows all options. |
-| `setup [--interactive] [--defaults] [--home <dir>] [--skip <step>]...` | Set up Warden step by step. `--home` picks the data folder. |
+| `doctor [service\|google\|granola\|notion\|whatsapp] [--json]` | Check each source and print one exact fix command per problem. `--json` prints JSON for a script. |
+| `help` | Show the commands in groups, one group for each task. A narrow terminal shows each description below its command. |
+| `setup --name <name> [--alias <alias>]... [--no-tailscale] [--port 7410] [--home <dir>] [--funnel-port 10000]` | Scripted setup: create the config and the database, then build Warden and install the launchd services. Without a saved OpenRouter API key, it asks for one in a terminal. Give `--api-key-file <file>` or `--api-key-from-env` to avoid the question. `setup --help` shows all options. |
+| `setup [--interactive] [--defaults] [--home <dir>] [--skip <step>]...` | Set up Warden step by step. `--home` picks the data folder. `--defaults` asks nothing, and keeps the colors on a terminal. |
 
 **Token**
 

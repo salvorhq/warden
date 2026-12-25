@@ -55,9 +55,13 @@ It asks these questions:
 
 The API key input is hidden. Setup never prints the key. When your shell has a key, setup shows only its last 4 characters, such as `****abcd`, and saves it only after a yes.
 
-Without a terminal, or with `--defaults`, setup asks nothing about the settings, sources and agents. It connects no source, creates the token for `claude-code`, and prints plain lines without colors. `NO_COLOR` turns colors off on a terminal too. Setup then takes numbers in place of the arrow keys.
+Without a terminal, or with `--defaults`, setup asks nothing about the settings, sources and agents. It connects only the sources in `--connect`, and creates the token for `claude-code`. Without a terminal, it prints plain lines without colors. With `--defaults` on a terminal, the output keeps the colors and the card at the end. `NO_COLOR` turns colors off on a terminal too. Setup then takes numbers in place of the arrow keys.
 
-For each source that you select, setup runs the sign-in, checks the result and goes on when one fails. Google needs your own OAuth client, and setup shows the steps and asks for the client ID and secret. It uses the Gmail API path. For each agent, setup shows the config to copy. It changes no config file of an agent.
+With `--connect` and nobody to answer, a sign-in opens the browser and waits for at most 5 minutes. It never waits for a pasted address. It fails at once when the Google address is missing (give `--google-address`), or when no browser can open, such as over SSH. Setup goes on with the other sources and exits with 1 when a source in `--connect` is not connected.
+
+`--no-service` never installs a background service, and `--no-interactive` (or `--non-interactive`) always selects the scripted setup, also together with other flags. The scripted setup connects no source.
+
+For each source that you select, setup runs the sign-in, checks the result and goes on when one fails. Google needs your own OAuth client, and setup shows the steps and asks for the client ID and secret. It saves them in `.env` in the data folder, because the background service cannot read your shell, and restarts the server. When the client is only in your shell, setup asks before it saves it. A pasted sign-in address never shows on the screen. It uses the Gmail API path. For each agent, setup shows the config to copy. It changes no config file of an agent.
 
 These have a default:
 
@@ -69,9 +73,9 @@ These have a default:
 | PATH | when the `warden` folder is not on your PATH, setup adds one line to your shell profile and tells you | `--no-path-edit` |
 | Linux: keep running after you log out | on (linger) | `--no-linger` |
 | Connect sources (Google, Granola, Notion, WhatsApp) | none | `--connect LIST` |
-| First agent | `claude-code` | `--agent ID` |
+| First agent | `claude-code` | `--agent ID`. `web`, `funnel` and `funnel-upstream` are reserved |
 | Dashboard service | on for a new config | `--no-dashboard` |
-| Background services | installed | `--skip services` |
+| Background services | installed | `--skip services`, or `--no-service` |
 
 To change the owner name later, run `warden setup --interactive --name "Your Name"`. It changes `subject.name` in `config.yaml`. Restart the server after the change.
 
@@ -163,7 +167,7 @@ The folder has mode 0700: only your user can open it. Each file that holds a sec
 | `google/`, `granola/`, `notion/` | The sign-ins of connected sources, when you connect them. |
 | `bin/`, `run/` | macOS: the WhatsApp reader and its socket, when you build it. |
 
-Set `WARDEN_HOME` or give `--home DIR` to use another folder. Then setup shows the `export WARDEN_HOME="..."` line for your shell profile. Nothing in this folder belongs in git.
+Set `WARDEN_HOME` or give `--home DIR` to use another folder. Then setup shows the `export WARDEN_HOME="..."` line for your shell profile, and the commands that it prints for you to copy start with `WARDEN_HOME='...'`. Nothing in this folder belongs in git.
 
 ### Background services
 

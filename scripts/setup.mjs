@@ -132,9 +132,11 @@ Flags that answer the questions, or change a default:
   --dashboard          Run the dashboard as a service, also in an existing config (new configs do by default)
   --no-dashboard       A new config without the dashboard service
   --skip STEP          Skip a part: home, services, agent, connect, dashboard (repeat, or use commas)
-  --defaults           Take the default answer for every question and read nothing
+  --defaults           Take the default answer for every question and read nothing. On a terminal, the output keeps
+                       its colors. With --connect, a sign-in opens the browser and waits for at most 5 minutes
   --interactive        Use the interactive setup, also without a terminal
-  --no-interactive     Use the scripted setup (--non-interactive is the same)
+  --no-interactive     Use the scripted setup, also with other flags (--non-interactive is the same). It connects no
+                       source. In a terminal, it asks for a missing owner name and API key; see --no-prompt
   --verbose            Show the output of builds and sign-ins. Without it, a build shows output only when it fails
   --after-install      Used by install.sh: skip the overview and steps 1 and 2
   --name, --agent and --api-key-file alone select the scripted setup, as before. Add --interactive to use
@@ -150,7 +152,7 @@ Scripted setup (any of these selects it, as before):
   --owner-approval   Require approval through the local owner command
   --client-rules     Add source priority to local Claude Code and Codex instructions
   --no-install       Skip npm ci; build still runs
-  --no-service       Do not install background services
+  --no-service       Do not install background services, also with the flags above
   --no-prompt        Require flags or existing config
   --replace-command  Preserve an existing warden command as warden-map
   --bin-dir DIR      Choose the command directory
@@ -163,13 +165,18 @@ The services bind 127.0.0.1, and the Tailscale address when Tailscale runs. Setu
   if (Number(process.versions.node.split(".")[0]) < 24) throw new Error("Use Node.js 24 or later.");
   // Build first, also when dist/ exists: after an upgrade in a checkout, dist/ holds the old flag rules.
   build();
-  const { setupMode, parseSkip, skipNumberNote, resolveHomeInput, judgeHome, maskKey } = await import("../dist/setup/plan.js");
+  const { setupMode, skippedSteps, scriptedNote, skipNumberNote, resolveHomeInput, judgeHome, maskKey } = await import("../dist/setup/plan.js");
   ({ paths } = await import("../dist/setup/paths.js"));
   home = values.home === undefined ? paths.home() : resolveHomeInput(values.home, { cwd: process.cwd(), userHome: homedir(), fallback: paths.home() });
-  if (setupMode({ flags: values, stdinTty: Boolean(process.stdin.isTTY), stdoutTty: Boolean(process.stdout.isTTY) }) === "interactive") {
-    const skip = parseSkip(values.skip ?? []);
-    const skipNote = skipNumberNote(values.skip ?? []);
-    if (skipNote) console.error(skipNote);
+  const mode = setupMode({ flags: values, stdinTty: Boolean(process.stdin.isTTY), stdoutTty: Boolean(process.stdout.isTTY) });
+  // --no-service and --skip count in both setups.
+  const skip = skippedSteps(values);
+  const skipNote = skipNumberNote(values.skip ?? []);
+  if (skipNote) console.error(skipNote);
+  const { agentIdProblem } = await import("../dist/setup/agent-config.js");
+  const reserved = values.agent === undefined ? undefined : agentIdProblem(values.agent);
+  if (reserved) throw new Error(reserved);
+  if (mode === "interactive") {
     process.env.WARDEN_HOME = home;
     const { runInteractiveSetup } = await import("../dist/setup/interactive.js");
     node = (await import("../dist/node-path.js")).stableNodePath();
@@ -183,7 +190,11 @@ The services bind 127.0.0.1, and the Tailscale address when Tailscale runs. Setu
       profileLines: (process.env.WARDEN_INSTALL_PROFILE ?? "").split("\n").filter(Boolean) });
     return;
   }
-  if (process.platform !== "darwin" && !values["no-service"]) throw new Error("launchd requires macOS. Use --no-service on another system.");
+  const ignored = scriptedNote(values);
+  if (ignored) console.error(ignored);
+  // --defaults reads nothing, also in the scripted setup.
+  if (values.defaults) values["no-prompt"] = true;
+  if (process.platform !== "darwin" && !skip.has("services")) throw new Error("launchd requires macOS. Use --no-service on another system.");
   if (values.home !== undefined) {
     // --home in the scripted setup: the same checks as step 2, without questions. A folder with other files is used with a warning.
     const { probeHome } = await import("../dist/setup/home.js");
@@ -245,7 +256,7 @@ The services bind 127.0.0.1, and the Tailscale address when Tailscale runs. Setu
     const agents = new AgentStore(db);
     const { privateWrite: savePrivate } = await import("../dist/token-files.js");
     const id = values.agent ?? "claude-code";
-    if (!agents.get(id)) {
+    if (!skip.has("agent") && !agents.get(id)) {
       db.transaction(() => {
         const path = paths.agentToken(id);
         if (existsSync(path)) throw new Error("A saved token file already exists for this ID.");
@@ -254,7 +265,7 @@ The services bind 127.0.0.1, and the Tailscale address when Tailscale runs. Setu
         console.log(`Agent token saved to ${path}`);
       }).immediate();
     }
-    if (values["owner-approval"]) agents.setApprovalMode(id, "owner");
+    if (values["owner-approval"] && !skip.has("agent")) agents.setApprovalMode(id, "owner");
     const path = paths.funnelFile(home);
     if (values["funnel-port"] || existsSync(path)) {
       const { funnelPublicPort, mergeFunnelFile, readFunnelFile, saveFunnelFile } = await import("../dist/funnel-setup.js");
@@ -274,7 +285,7 @@ The services bind 127.0.0.1, and the Tailscale address when Tailscale runs. Setu
       saveFunnelFile(path, funnel);
     }
   } finally { db.close(); }
-  if (!values["no-service"]) {
+  if (!skip.has("services")) {
     // launchd starts the reader independently from the Node.js server.
     const reader = paths.reader();
     if (existsSync(reader)) {
@@ -285,7 +296,7 @@ The services bind 127.0.0.1, and the Tailscale address when Tailscale runs. Setu
     }
     await installService(paths.serviceLabel("server"), [node, paths.cli(), "service", "serve"], true);
     // web.service: true in config.yaml runs the owner web app as a service. The web: keys give its addresses and port.
-    if (config.web.service) await installService(paths.serviceLabel("web"), [node, paths.cli(), "web", "serve"], true);
+    if (config.web.service && !skip.has("dashboard")) await installService(paths.serviceLabel("web"), [node, paths.cli(), "web", "serve"], true);
     if (funnel) {
       await installService(paths.serviceLabel("proxy"), [node, paths.funnelProxy()], true);
       await installService(paths.serviceLabel("funnel"), [node, paths.script("ensure-funnel.mjs")], false, 60);

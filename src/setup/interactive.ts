@@ -11,20 +11,20 @@ import { runCli } from "../cli.js";
 import { doctorRows } from "../cli/doctor.js";
 import { CancelledError, Prompter, type InStream } from "../cli/prompts.js";
 import { browserOpener, open, type IO } from "../cli/shared.js";
-import { clean, createUi, plainUi, type CardRow, type OutStream, type Ui } from "../cli/ui.js";
+import { clean, createUi, plainUi, type CardRow, type OutStream } from "../cli/ui.js";
 import { localMcpUrl } from "../cli/web.js";
-import { loadConfig, loadEnv, type Config } from "../config.js";
+import { loadConfig, type Config } from "../config.js";
 import { openDb } from "../db.js";
 import type { Health } from "../doctor.js";
 import { stableNodePath } from "../node-path.js";
 import { privateWrite, savedToken } from "../token-files.js";
-import { agentConfig, agentPick, AGENT_PICKS, NO_MCP_URL, type AgentPick } from "./agent-config.js";
+import { agentConfig, agentIdProblem, agentPick, AGENT_PICKS, NO_MCP_URL, type AgentPick } from "./agent-config.js";
 import { connectSource, isRemote, readerInstalled, type ConnectDeps, type SourceResult } from "./connect.js";
 import { probeHome, tilde } from "./home.js";
 import { initHome } from "./init.js";
 import { paths } from "./paths.js";
-import { detectOs, gecosName, googleAccountId, judgeHome, keyPlan, LINUX_NOTE, ownerNameDefault, parseSourcePicks, parseYesNo, profileLineFor, profileTarget, progress,
-  questionsHeader, resolveHomeInput, serviceAction, shellExportLine, sourceList, type OsInfo, type ServiceAction, type Source, type StepId } from "./plan.js";
+import { detectOs, gecosName, judgeHome, keyPlan, LINUX_NOTE, ownerNameDefault, parseSourcePicks, parseYesNo, profileLineFor, profileTarget, progress,
+  questionsHeader, resolveHomeInput, serviceAction, shellExportLine, sourceList, wardenCommand, type OsInfo, type ServiceAction, type Source, type StepId } from "./plan.js";
 import { enableLinger, installLaunchdService, installSystemdService, launchdLoaded, launchdOwnership, launchdRunning, lingerEnabled, systemdActive, systemdOwnership,
   type Ownership, type ServiceSpec } from "./services.js";
 import { plainView, richView, type RichView, type SetupView } from "./wizard-view.js";
@@ -284,15 +284,30 @@ interface Stage {
   input: InStream;
 }
 
-/** Every doctor row, or the rows of one source, on the data folder of this setup. */
+/** Every doctor row, or the rows of one source, on the data folder of this setup. A check never creates the database. */
 async function currentHealth(only?: string): Promise<Health[]> {
+  const config = loadConfig();
+  if (!hasDb(config)) {
+    const rows: Health[] = only ? [] : [{ source: "database", status: "fail", detail: "it does not exist yet", fix: "warden setup" }];
+    // These two checks do not open the database.
+    const noApp = () => { throw new Error("The database does not exist yet."); };
+    for (const part of ["service", "whatsapp"]) if (!only || only === part) rows.push(...await doctorRows(part, config, noApp));
+    return rows;
+  }
   const opened: ReturnType<typeof open>[] = [];
   try {
-    return await doctorRows(only, loadConfig(), () => { const o = open(); opened.push(o); return o; });
+    return await doctorRows(only, config, () => { const o = open(); opened.push(o); return o; });
   } finally { for (const { app } of opened) app.close(); }
 }
 
+/** openDb creates a missing file, so code that only looks checks this first. */
+const hasDb = (config: Config): boolean => existsSync(paths.db(config));
+
+/** The data folder for commands to copy, when it is not the default. */
+const otherHome = (home: string): string | undefined => home === paths.defaultHome() ? undefined : home;
+
 function googleAccounts(): { id: string; address: string }[] {
+  if (!hasDb(loadConfig())) return [];
   const { app } = open();
   try { return app.emailAccounts.list().map(({ id, address }) => ({ id, address })); } finally { app.close(); }
 }
@@ -312,6 +327,13 @@ async function setupFlow(opts: InteractiveOptions, stage: Stage): Promise<number
   const machine = "this computer";
   const agentId = opts.agent ?? "claude-code";
   let failed = false;
+  /** A source that the owner named in --connect is not connected. */
+  let connectFailed = false;
+  const reserved = agentIdProblem(agentId);
+  if (reserved) {
+    if (rich) rich.step("fail", "Setup stopped", reserved); else out(`Setup stopped. ${reserved}`);
+    return 1;
+  }
   const profile = [...(opts.profileLines ?? [])];
 
   if (rich) {
@@ -394,11 +416,25 @@ async function setupFlow(opts: InteractiveOptions, stage: Stage): Promise<number
   if (services.failed) failed = true;
 
   const sources = sourceList(os.kind, (opts.system?.connect?.readerBuilt ?? readerInstalled)());
-  let secretsChanged = false;
+  /** The server reads .env once, at its start. It needs the new Google client before the first sign-in ends. */
+  const restartServer = async (): Promise<void> => {
+    const server = config && plannedServices(opts, os, config).find((p) => p.name === "server")?.spec;
+    if (!server || !services.installed || !host.running(server.label)) return;
+    try { await host.install(server, true); if (rich) rich.step("done", "Warden restarted", "it now has your Google client"); }
+    catch (error) {
+      failed = true;
+      const problem = clean((error as Error).message);
+      if (rich) {
+        rich.step("fail", "Warden did not restart", problem);
+        rich.notes(["Your Google client is saved, but the server does not have it yet. Restart it with:"]);
+        rich.copy([wardenCommand("service restart", otherHome(opts.home))]);
+      } else view.say(`Warden did not restart: ${problem}. Run: ${wardenCommand("service restart", otherHome(opts.home))}`);
+    }
+  };
   const connectDeps: ConnectDeps = {
     home: opts.home, view, ...(prompter ? { prompter } : {}), ...(opts.googleAddress ? { googleAddress: opts.googleAddress } : {}),
-    plainIo: { out, err: (s) => console.error(s), prompt: (q) => answers.ask(q) },
-    run, health, googleAccounts, saveEnv: (values) => { saveEnv(opts.home, values); secretsChanged = true; },
+    plainIo: { out, err: (s) => console.error(s), noInput: true }, ask: (q) => answers.ask(q),
+    run, health, googleAccounts, saveEnv: async (values) => { saveEnv(opts.home, values); await restartServer(); },
     openUrl: browserOpener({ out, err: () => {} }), remote: isRemote(), readerBuilt: readerInstalled, ...(opts.verbose ? { verbose: true } : {}),
     startReader: async () => {
       const current = configOrNull(opts.home);
@@ -409,31 +445,34 @@ async function setupFlow(opts: InteractiveOptions, stage: Stage): Promise<number
     ...opts.system?.connect,
   };
 
-  let agents: AgentPick[] = [];
-  if (rich && prompter) {
-    if (config) {
-      if (await pickAndConnect(opts, rich, prompter, os, sources, connectDeps)) failed = true;
-      // The server reads .env once, at its start. It needs the new Google client to renew a sign-in.
-      const server = plannedServices(opts, os, config).find((p) => p.name === "server")!.spec;
-      if (secretsChanged && services.installed && host.running(server.label)) {
-        try { await host.install(server, true); rich.step("done", "Warden restarted", "it now has your Google client"); }
-        catch (error) { rich.step("warn", "Warden did not restart", clean((error as Error).message)); rich.notes(["warden service restart"]); }
+  let results: SourceResult[] = [];
+  // A sign-in or an agent would create an empty database, and a later setup would then not fill it.
+  const ready = config !== null && hasDb(config);
+  if (!(rich && prompter) && firstAgent(opts, view, agentId)) failed = true;
+  if (opts.connect !== undefined) {
+    if (opts.skip.has("connect")) { /* --skip wins */ }
+    else if (!ready) {
+      if (opts.connect.length) { view.say("No source is connected: the data folder is not set up yet. Run warden setup without --skip home."); connectFailed = true; }
+    } else {
+      const listed = await connectListed(opts, sources, connectDeps);
+      if (listed === null) failed = true;
+      else {
+        results = listed;
+        // Without a person, nobody chose to skip a source.
+        connectFailed = results.some((r) => r.state === "failed" || (r.state === "skipped" && !prompter));
       }
-      const picked = await pickAgents(opts, rich, prompter, config, macos);
-      agents = picked.agents;
-      if (picked.failed) failed = true;
     }
-  } else {
-    if (firstAgent(opts, view, agentId)) failed = true;
-    else if (config) agents = [agentPick(agentId)];
-    if (config && opts.connect !== undefined && await connectListed(opts, sources, connectDeps)) failed = true;
+  } else if (rich && prompter && ready) results = await pickAndConnect(opts, rich, prompter, os, sources, connectDeps);
+  if (rich && prompter && config) {
+    if (!ready) rich.step("warn", "No sources or agents yet", "The data folder is not set up yet. Run warden setup without --skip home.");
+    else if (await pickAgents(opts, rich, prompter, config, macos)) failed = true;
   }
 
   updateProfile(profile, opts, view);
 
-  if (rich) await richSummary(opts, rich, { failed, services, sources, agents, health, host, os });
-  else plainSummary(opts, out, { failed, services, agentId, macos, os, host, sourceIds: sources.map((s) => s.id) });
-  return failed ? 1 : 0;
+  if (rich) await richSummary(opts, rich, { failed, connectFailed, results, services, sources, health });
+  else plainSummary(opts, out, { failed: failed || connectFailed, results, services, agentId, macos, os, host, sources });
+  return failed || connectFailed ? 1 : 0;
 }
 
 /** What setup will do, and steps 1 and 2, in plain lines. install.sh prints its own. */
@@ -486,7 +525,7 @@ async function confirmPlan(opts: InteractiveOptions, stage: Stage, rich: RichVie
     if (typed !== next?.subject.name) opts.name = typed; else delete opts.name;
     if (!canServe) continue;
     if (await prompter.confirm({ message: "Run Warden in the background?", initial: services })) opts.skip.delete("services"); else opts.skip.add("services");
-    if (!opts.skip.has("services") && !next?.web.service) opts.dashboard = await prompter.confirm({ message: "Run the dashboard in the background too?", initial: dashboard || !next });
+    if (!opts.skip.has("services") && !next?.web.service) opts.dashboard = await prompter.confirm({ message: "Run the dashboard in the background too?", initial: opts.dashboard ?? !next });
   }
 }
 
@@ -604,28 +643,27 @@ function firstAgent(opts: InteractiveOptions, view: SetupView, agentId: string):
   return false;
 }
 
-/** --connect: the listed sources, without a question about which. True for an unknown name. */
-async function connectListed(opts: InteractiveOptions, sources: Source[], deps: ConnectDeps): Promise<boolean> {
-  if (opts.skip.has("connect")) return false;
+/** --connect: the listed sources, without a question about which. A source that fails does not stop the others. null for an unknown name. */
+async function connectListed(opts: InteractiveOptions, sources: Source[], deps: ConnectDeps): Promise<SourceResult[] | null> {
   const picks = parseSourcePicks(opts.connect!.join(" "), sources);
   if (picks === null) {
     deps.view.say("");
     const line = `Unknown source in --connect. Use: ${sources.map((s) => s.id).join(", ")}.`;
     if (deps.view.rich) deps.view.say(line); else deps.plainIo.out(line);
-    return true;
+    return null;
   }
-  for (const source of picks) await connectSource(source, deps);
-  return false;
+  const results: SourceResult[] = [];
+  for (const source of picks) results.push(await connectSource(source, deps));
+  return results;
 }
 
 const SOURCE_HINT: Readonly<Record<Source["id"], string>> = Object.freeze({
   google: "Gmail, Calendar and Drive", granola: "meeting notes, read only", notion: "your workspace, every change asks you", whatsapp: "your chats, read only",
 });
 
-/** The source picker, then each sign-in. A source that fails does not stop the others. True for an unknown name in --connect. */
-async function pickAndConnect(opts: InteractiveOptions, rich: RichView, prompter: Prompter, os: OsInfo, sources: Source[], deps: ConnectDeps): Promise<boolean> {
-  if (opts.skip.has("connect")) return false;
-  if (opts.connect !== undefined) return connectListed(opts, sources, deps);
+/** The source picker, then each sign-in. A source that fails does not stop the others. */
+async function pickAndConnect(opts: InteractiveOptions, rich: RichView, prompter: Prompter, os: OsInfo, sources: Source[], deps: ConnectDeps): Promise<SourceResult[]> {
+  if (opts.skip.has("connect")) return [];
   const busy = rich.busy("Looking at your sources...");
   const state = new Map<Source["id"], "connected" | "attention">();
   try {
@@ -647,12 +685,13 @@ async function pickAndConnect(opts: InteractiveOptions, rich: RichView, prompter
   const picked = await prompter.multiselect({ message: "Which sources do you want to connect?", hint: "Your agents ask Warden, and Warden asks you. You can add more later.", options });
   const results: SourceResult[] = [];
   for (const id of picked) results.push(await connectSource({ id, label: options.find((o) => o.value === id)!.label }, deps));
-  return false;
+  return results;
 }
 
-/** The agent picker, a token for each agent, and its config to copy. Setup changes no config file of an agent. */
-async function pickAgents(opts: InteractiveOptions, rich: RichView, prompter: Prompter, config: Config, macos: boolean): Promise<{ agents: AgentPick[]; failed: boolean }> {
-  if (opts.skip.has("agent")) return { agents: [], failed: false };
+/** The agent picker, a token for each agent, and its config to copy. Setup changes no config file of an agent. True when one failed. */
+async function pickAgents(opts: InteractiveOptions, rich: RichView, prompter: Prompter, config: Config, macos: boolean): Promise<boolean> {
+  if (opts.skip.has("agent")) return false;
+  const home = otherHome(opts.home);
   const known = knownAgents(config);
   let picks: AgentPick[];
   if (opts.agent) picks = [agentPick(opts.agent)];
@@ -664,27 +703,28 @@ async function pickAgents(opts: InteractiveOptions, rich: RichView, prompter: Pr
     picks = AGENT_PICKS.filter((p) => picked.includes(p.id));
   }
   const url = localMcpUrl(config) ?? NO_MCP_URL;
-  const agents: AgentPick[] = [];
+  let shown = false;
   let failed = false;
   for (const pick of picks) {
     try {
       const state = ensureAgent(config, pick.id, pick.client);
       if (state === "token not saved here") {
         rich.step("warn", `${pick.label} has a token, but it is not saved on this computer`);
-        rich.notes(["To make a new one (the old one stops):", `warden token rotate ${pick.id}`]);
-        agents.push(pick);
+        rich.notes(["To make a new one (the old one stops):"]);
+        rich.copy([wardenCommand(`token rotate ${pick.id}`, home)]);
         continue;
       }
-      rich.config(pick.label, agentConfig(pick, { url, macos: macos && !isRemote() }));
+      rich.config(pick.label, agentConfig(pick, { url, macos: macos && !isRemote(), ...(home === undefined ? {} : { home }) }));
       rich.step("done", `${pick.label} ${state === "created" ? "has its token" : "keeps its token"}`, `saved in ${tilde(paths.agentToken(pick.id))}`);
-      agents.push(pick);
+      shown = true;
     } catch (error) { rich.step("fail", `No token for ${pick.label}`, (error as Error).message); failed = true; }
   }
-  if (url === NO_MCP_URL && agents.length) rich.notes([`Replace ${NO_MCP_URL} with the address of the proxy in front of the Warden socket.`]);
-  return { agents, failed };
+  if (url === NO_MCP_URL && shown) rich.notes([`Replace ${NO_MCP_URL} with the address of the proxy in front of the Warden socket.`]);
+  return failed;
 }
 
 function knownAgents(config: Config): Set<string> {
+  if (!hasDb(config)) return new Set();
   const db = openDb(paths.db(config));
   try { return new Set(new AgentStore(db).list().map((a) => a.id)); } finally { db.close(); }
 }
@@ -692,11 +732,15 @@ function knownAgents(config: Config): Set<string> {
 /** PATH: add the lines from install.sh to the login shell profile, unless --no-path-edit. */
 function updateProfile(profile: string[], opts: InteractiveOptions, view: SetupView): void {
   const isPath = (line: string) => line.startsWith("export PATH=");
-  for (const line of profile.filter((l) => !isPath(l))) view.say(`Add this to your shell profile: ${line}`);
+  // The wizard wraps its text, so a line to copy gets its own block. It can hold a path with two spaces in a row.
+  const add = (line: string) => {
+    if (view.rich) { view.say("Add this to your shell profile:"); (view as RichView).copy([line]); } else view.say(`Add this to your shell profile: ${line}`);
+  };
+  for (const line of profile.filter((l) => !isPath(l))) add(line);
   const pathLines = profile.filter(isPath);
   if (!pathLines.length) return;
   const target = profileTarget(process.env.SHELL);
-  const manual = () => { for (const line of pathLines) view.say(`Add this to your shell profile: ${line}`); };
+  const manual = () => { for (const line of pathLines) add(line); };
   if (!target || opts.noPathEdit) return manual();
   const file = join(homedir(), target.file);
   const wanted = pathLines.map((line) => profileLineFor(line, target.shell));
@@ -718,8 +762,8 @@ function updateProfile(profile: string[], opts: InteractiveOptions, view: SetupV
 }
 
 /** The card at the end: where the dashboard is, what is connected, which agents have a token, and the health of all of it. */
-async function richSummary(opts: InteractiveOptions, rich: RichView, s: { failed: boolean; services: ServicesResult; sources: Source[]; agents: AgentPick[];
-  health: (only?: string) => Promise<Health[]>; host: ServiceHost; os: OsInfo }): Promise<void> {
+async function richSummary(opts: InteractiveOptions, rich: RichView, s: { failed: boolean; connectFailed: boolean; results: SourceResult[]; services: ServicesResult; sources: Source[];
+  health: (only?: string) => Promise<Health[]> }): Promise<void> {
   const config = configOrNull(opts.home);
   if (!config) { rich.outro("Setup did not finish. Fix the problem above, then run warden setup again."); return; }
   const hasKey = envHasKey(opts.home);
@@ -732,19 +776,28 @@ async function richSummary(opts: InteractiveOptions, rich: RichView, s: { failed
   const connected = connectedSources(rows, s.sources);
   const dashboardOn = s.services.webRunning && config.web.service;
   const [url, ...tailnet] = dashboardUrls(config);
+  const failedSources = s.results.filter((r) => r.state === "failed");
   const card: (CardRow | string | null)[] = [
     { label: "Dashboard", value: dashboardOn ? [url!, ...tailnet] : `${url} (start it with: warden web serve)`, ...(dashboardOn ? { tone: "goldLight" as const } : {}) },
     { label: "Sign in", value: "warden token show web" },
     null,
     { label: "Sources", value: connected.length ? connected.join(", ") : "none yet. Add one with: warden setup" },
+    ...sourceRows(s.results, s.sources),
     { label: "Agents", value: agentNames(config).join(", ") || "none yet. Add one with: warden setup" },
     { label: "Data", value: tilde(opts.home) },
     { label: "Health", value: seen.length ? rich.healthCounts(seen) : "not checked. Run: warden doctor" },
   ];
-  rich.card(s.failed ? "Setup finished with problems" : "Setup complete", card);
+  rich.card(s.failed || s.connectFailed || failedSources.length ? "Setup finished with problems" : "Setup complete", card);
+  const home = otherHome(opts.home);
+  if (home !== undefined) {
+    rich.say("");
+    rich.notes(["Warden uses another data folder here, so start each warden command with that folder:"]);
+    rich.copy([...(dashboardOn ? [] : ["web serve"]), "token show web", "doctor", "setup"].map((args) => wardenCommand(args, home)));
+  }
   const open = seen.filter((r) => r.status !== "ok");
   if (open.length) { rich.say(""); rich.health(open); }
   rich.outro(s.failed ? "Some steps failed. Fix them, then run warden setup again. What is done stays."
+    : failedSources.length || s.connectFailed ? `Not connected: ${s.results.filter((r) => r.state !== "connected").map((r) => sourceName(r.id, s.sources)).join(", ") || "the sources in --connect"}. Run warden setup to try again. What is done stays.`
     : !hasKey ? "Almost there. Run warden setup again to add your OpenRouter API key."
     : dashboardOn ? `Warden is ready. Open ${url}` : "Warden is ready.");
 }
@@ -753,7 +806,17 @@ const SOURCE_ROW: Readonly<Record<Source["id"], RegExp>> = Object.freeze({ googl
 
 function connectedSources(rows: readonly Health[], sources: readonly Source[]): string[] {
   return sources.filter((s) => rows.some((r) => SOURCE_ROW[s.id].test(r.source) && !r.unset && r.status !== "fail" && r.status !== "info"))
-    .map((s) => s.id === "whatsapp" ? "WhatsApp" : s.label);
+    .map((s) => sourceName(s.id, sources));
+}
+
+const sourceName = (id: Source["id"], sources: readonly Source[]): string => id === "whatsapp" ? "WhatsApp" : sources.find((s) => s.id === id)?.label ?? id;
+
+/** The sources of this run that are not connected, each with its reason. */
+function sourceRows(results: readonly SourceResult[], sources: readonly Source[]): CardRow[] {
+  return ([["failed", "Failed", "fail"], ["skipped", "Skipped", "dim"]] as const).flatMap(([state, label, tone]) => {
+    const value = results.filter((r) => r.state === state).map((r) => `${sourceName(r.id, sources)}: ${r.detail ?? "it did not finish"}`);
+    return value.length ? [{ label, value, tone }] : [];
+  });
 }
 
 function agentNames(config: Config): string[] {
@@ -762,8 +825,9 @@ function agentNames(config: Config): string[] {
 }
 
 /** The summary in plain lines. It names files and commands. It never prints a token. */
-function plainSummary(opts: InteractiveOptions, out: (line: string) => void, s: { failed: boolean; services: ServicesResult; agentId: string; macos: boolean; os: OsInfo;
-  host: ServiceHost; sourceIds: string[] }): void {
+function plainSummary(opts: InteractiveOptions, out: (line: string) => void, s: { failed: boolean; results: SourceResult[]; services: ServicesResult; agentId: string; macos: boolean; os: OsInfo;
+  host: ServiceHost; sources: Source[] }): void {
+  const command = (args: string) => wardenCommand(args, otherHome(opts.home));
   const final = configOrNull(opts.home);
   const { installed: servicesInstalled, webRunning } = s.services;
   out("");
@@ -774,12 +838,12 @@ function plainSummary(opts: InteractiveOptions, out: (line: string) => void, s: 
   row("Data folder", tilde(opts.home));
   if (final) {
     row("Owner", final.subject.name);
-    more('another name: warden setup --interactive --name "Your Name"');
+    more(`another name: ${command('setup --interactive --name "Your Name"')}`);
   }
   if (existsSync(paths.agentToken(s.agentId))) {
     row("Agent token", `saved in ${tilde(paths.agentToken(s.agentId))}`);
     // pbcopy is macOS only. On Linux the token prints only when the owner asks for it with --print.
-    more(s.macos ? `copy it with: warden token show ${s.agentId}` : `show it with: warden token show ${s.agentId} --print`);
+    more(s.macos ? `copy it with: ${command(`token show ${s.agentId}`)}` : `show it with: ${command(`token show ${s.agentId} --print`)}`);
   }
   if (final && servicesInstalled && !opts.skip.has("services") && s.os.kind !== "other") {
     if (s.host.running(paths.serviceLabel("server"))) row("Server", "Warden server (running)");
@@ -792,20 +856,21 @@ function plainSummary(opts: InteractiveOptions, out: (line: string) => void, s: 
     else if (final.web.service && servicesInstalled) row("Dashboard", `${url} (installed, not running)`);
     else row("Dashboard", url!);
     if (!final.web.service) {
-      more("start it with: warden web serve");
-      more("run it as a service: warden setup --dashboard");
-    } else if (!webRunning && servicesInstalled) more("check it with: warden doctor");
-    else if (!webRunning) more("start it with: warden setup");
+      more(`start it with: ${command("web serve")}`);
+      more(`run it as a service: ${command("setup --dashboard")}`);
+    } else if (!webRunning && servicesInstalled) more(`check it with: ${command("doctor")}`);
+    else if (!webRunning) more(`start it with: ${command("setup")}`);
     for (const other of tailnet) more(`also on your tailnet: ${other}`);
-    more("sign in with:  warden token show web");
+    more(`sign in with:  ${command("token show web")}`);
   }
+  for (const { label, value } of sourceRows(s.results, s.sources)) for (const line of value) row(label, line);
   out("");
   out("To finish:");
   const steps: string[] = [];
-  if (!envHasKey(opts.home)) steps.push("Add your OpenRouter key with: warden setup");
-  steps.push("Check that all is well: warden doctor");
-  if (!opts.skip.has("connect") && opts.connect === undefined) steps.push(`Connect a source when you want: warden setup --connect NAME (${s.sourceIds.join(", ")})`);
-  if (servicesInstalled) steps.push("Check the service: warden service status");
+  if (!envHasKey(opts.home)) steps.push(`Add your OpenRouter key with: ${command("setup")}`);
+  steps.push(`Check that all is well: ${command("doctor")}`);
+  if (!opts.skip.has("connect") && opts.connect === undefined) steps.push(`Connect a source when you want: ${command("setup --connect NAME")} (${s.sources.map((x) => x.id).join(", ")})`);
+  if (servicesInstalled) steps.push(`Check the service: ${command("service status")}`);
   steps.forEach((step, i) => out(`  ${i + 1}. ${step}`));
 }
 

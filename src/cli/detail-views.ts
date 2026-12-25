@@ -23,11 +23,11 @@ function fitFields(ui: Ui, fields: string[], width: number): string[] {
 }
 
 // Reserve space for the actual prefix, including wide glyphs. Repeat the rail on every line.
-function block(ui: Ui, value: string | string[], prefix = "  ", tone?: Tone, quoted = false): string[] {
-  const rail = quoted ? ui.tone("rail", ui.glyphs.rail) + " " : "";
+function block(ui: Ui, value: string | string[], prefix = "  ", tone?: Tone, quote?: "approval" | "audit"): string[] {
+  const rail = quote ? ui.tone("rail", ui.glyphs.rail) + " " : "";
   const indent = " ".repeat(cells(prefix));
   const room = Math.max(2, ui.width - agentCells(clean(prefix + rail)));
-  const body = Array.isArray(value) ? fitFields(ui, value, room) : fitAgentText(value, room);
+  const body = Array.isArray(value) ? fitFields(ui, value, room) : fitAgentText(value, room, quote === "approval" ? "  " : "");
   return body.map((s, i) => (i ? indent : prefix) + rail + (tone ? ui.tone(tone, s) : s));
 }
 
@@ -68,7 +68,7 @@ export function renderApprovalDetail(ui: Ui, request: OwnerSummary): string[] {
   }
 
   const field = (label: string, value: string | null, quoted = false) => {
-    if (value && text(value)) lines.push(...block(ui, value, "  " + ui.tone("dim", pad(label, 11)), undefined, quoted));
+    if (value && text(value)) lines.push(...block(ui, value, "  " + ui.tone("dim", pad(label, 11)), undefined, quoted ? "approval" : undefined));
   };
   field("Agent", agent);
   field("Request", id);
@@ -90,7 +90,7 @@ export function renderApprovalDetail(ui: Ui, request: OwnerSummary): string[] {
     const detail = [item.resource, item.state.replaceAll("_", " "), item.count == null ? "" : count(item.count, "item")];
     lines.push(...block(ui, detail, badge(ui, itemStatus(item.state))));
     for (const value of [item.description, item.reason]) {
-      if (text(value)) lines.push(...block(ui, value, "         ", "dim", true));
+      if (text(value)) lines.push(...block(ui, value, "         ", "dim", "approval"));
     }
   }
   if (!items.some(i => i.state === "pending")) return [...lines, ""];
@@ -128,6 +128,9 @@ function auditStatus({ status, items }: AuditEntry): Status {
     case "not_available": case "upstream_error": case "rate_limited":
     case "denied": case "blocked": case "error": case "failed": case "rejected": return "fail";
     case "pending": case "needs_approval": case "waiting": case "expired": case "borderline": return "warn";
+    case "decision_recorded":
+      if (items.some(i => i.outcome === "denied")) return "warn";
+      return items.length && items.every(i => ["approved", "allowed", "returned"].includes(i.outcome)) ? "ok" : "info";
     case "ok":
       return items.some(i => ["pending", "borderline", "expired"].includes(i.outcome)) ? "warn" : "ok";
     case "returned": case "allowed": case "completed": case "written": case "accepted": case "owner_decision": return "ok";
@@ -156,14 +159,14 @@ export function renderAuditTail(ui: Ui, entries: readonly { seq: number; hash?: 
   const indent = " ".repeat(9 + column + 2);
   for (const { seq, entry } of entries) {
     const prefix = badge(ui, auditStatus(entry)) + ui.bold(pad(`#${seq}`, column)) + "  ";
-    const result = entry.status === "ok" && entry.items.length
+    const result = (entry.status === "ok" || entry.status === "decision_recorded") && entry.items.length
       ? [...new Set(entry.items.map(i => i.outcome))].join(", ") : entry.status;
     const detail = [timestamp(entry.ts), entry.agent, entry.tool, entry.source ?? "", result.replaceAll("_", " ")];
     lines.push(...block(ui, detail, prefix));
     const context = auditContext(entry);
     if (context) lines.push(...block(ui, context, indent, "dim"));
     const quote = [entry.question, entry.purpose, entry.note].find(s => s && text(s));
-    if (quote) lines.push(...block(ui, quote, indent, "dim", true));
+    if (quote) lines.push(...block(ui, quote, indent, "dim", "audit"));
   }
   return [...lines, ""];
 }

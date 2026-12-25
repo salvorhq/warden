@@ -59,7 +59,7 @@ describe("terminal details", () => {
       checkWidth(lines, width);
       expect(lines.join("\n")).not.toMatch(/\x1b\[31m|\x1b\[0m/);
       const rail = tty.glyphs.rail + " ";
-      const data = lines.map(strip).filter(line => line.includes(rail)).map(line => line.split(rail)[1]).join(" ");
+      const data = lines.map(strip).filter(line => line.includes(rail)).map(line => line.split(rail)[1]!.trimStart()).join(" ");
       expect(data.match(/Start here/g)).toHaveLength(9);
       expect(data.replaceAll(" ", "").split(word)).toHaveLength(10);
       expect(data.split(spoof)).toHaveLength(10);
@@ -116,6 +116,30 @@ describe("terminal details", () => {
       ]);
       expect(lines[start + 3]).toContain("Purpose");
       expect(plain(renderApprovals(tty, [{ ...request, question }]))).toContain("Title: Team lunch When: Friday Guests: Alex");
+    }
+  });
+
+  it.each([60, 80])("indents a fake calendar field inside a long title at %i columns", width => {
+    // Fill two continuation lines with wide characters so the fake field starts on the next line.
+    const chunk = "文".repeat((width - 18) / 2);
+    const title = "Title: Team\u115f\u1160\u3164\uffa0lunch " + chunk.repeat(2) + "\u2800".repeat(50) + "When: Friday";
+    const question = title + "\nWhen: Monday";
+    for (const ascii of [true, false]) {
+      const tty = terminal(width, ascii);
+      const lines = renderApprovalDetail(tty, { ...request, question, operation: { op: "create", args: {} },
+        items: [{ ...item, resource: CALENDAR_REQUEST_ITEM }] }).map(strip);
+      checkWidth(lines, width);
+      expect(lines.join("\n")).not.toMatch(/[\u115f\u1160\u2800\u3164\uffa0]/u);
+      const start = lines.findIndex(line => line.includes("Question"));
+      const rail = tty.glyphs.rail;
+      const prefix = "             " + rail;
+      expect(lines.slice(start, start + 5)).toEqual([
+        "  Question   " + rail + " Title: Team lunch",
+        prefix + "   " + chunk,
+        prefix + "   " + chunk,
+        prefix + "   When: Friday",
+        prefix + " When: Monday",
+      ]);
     }
   });
 
@@ -208,11 +232,25 @@ describe("terminal details", () => {
       { seq: 4, entry: { ...entry, tool: "request_expired", status: "expired", items: [{ ...auditItem, outcome: "expired" }] } },
       { seq: 5, entry: { ...owner, status: "owner_decision", items: [denied] } },
     ]));
-    expect(output).toContain("· info #1");
+    expect(output).toContain("✓ ok   #1");
     expect(output).toContain("✗ FAIL #2");
     expect(output).toContain("! warn #3");
     expect(output).toContain("! warn #4");
     expect(output).toContain("✗ FAIL #5");
+  });
+
+  it.each([
+    ["approved", "✓ ok"], ["approved allowed returned", "✓ ok"],
+    ["approved denied", "! warn"], ["denied", "✗ FAIL"],
+  ])("shows the recorded owner decision for %s", (outcomes, badge) => {
+    const items = outcomes.split(" ").map(outcome => ({ ...auditItem, outcome }));
+    const owner: AuditEntry = { ...entry, tool: "owner_decision", status: "decision_recorded", items };
+    const lines = renderAuditTail(ui, [{ seq: 42, entry: owner }]);
+    checkWidth(lines, 80);
+    const output = plain(lines).replace(/\s+/g, " ");
+    expect(output).toContain(badge + " #42");
+    expect(output).toContain(outcomes.split(" ").join(", "));
+    expect(output).not.toContain("decision recorded");
   });
 
   it.each([

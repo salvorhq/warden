@@ -214,7 +214,7 @@ if (scene === "audit" || scene === "all") {
     row(99, "13:28", "owner", "rule_change", "rule_created", { rule: { action: "create", id: 12 } }),
     row(100, "13:30", "codex", "ask", "ok", { question: "What is the office address?", approval_path: "owner",
       items: [address("pending")] }),
-    row(101, "13:31", "codex", "owner_decision", "owner_decision", { approval_path: "owner", items: [address("approved")] }),
+    row(101, "13:31", "codex", "owner_decision", "decision_recorded", { approval_path: "owner", items: [address("approved")] }),
     row(102, "13:32", "codex", "check_request", "ok", { items: [address("returned")] }),
     row(103, "13:33", "claude-code", "search_messages", "not_available", { source: "email", purpose: "Find the courier receipt." }),
     row(104, "13:34", "codex", "granola_ask", "upstream_error", { source: "granola" }),

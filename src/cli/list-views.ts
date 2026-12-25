@@ -18,7 +18,7 @@ type Row = {
 
 export const count = (n: number, noun: string) => `${n} ${noun}${n === 1 ? "" : "s"}`;
 export const join = (ui: Ui, ...parts: string[]) => parts.filter(Boolean).join(` ${ui.glyphs.dot} `);
-export const text = (value: string) => clean(value).replace(/[\p{Cf}\p{Zl}\p{Zp}]/gu, " ").replace(/\s+/g, " ").trim();
+export const text = (value: string) => clean(value).replace(/[\p{Cf}\p{Zl}\p{Zp}\u115f\u1160\u2800\u3164\uffa0]/gu, " ").replace(/\s+/g, " ").trim();
 
 const fit = (value: string, width: number) => wrap(text(value), width);
 
@@ -32,27 +32,25 @@ export function agentCells(value: string): number {
 }
 
 // Wrap at spaces and split oversized words so every line keeps its rail.
-export function fitAgentText(value: string, width: number): string[] {
+export function fitAgentText(value: string, width: number, continuation = ""): string[] {
   const lines: string[] = [];
   let line = "";
   let used = 0;
+  const wrapLine = () => {
+    lines.push(line);
+    line = continuation;
+    used = agentCells(continuation);
+  };
   for (const word of text(value).split(" ")) {
     if (line && used + 1 + agentCells(word) > width) {
-      lines.push(line);
-      line = "";
-      used = 0;
-    }
-    if (line) {
+      wrapLine();
+    } else if (line) {
       line += " ";
       used++;
     }
     for (const char of word) {
       const size = agentCharWidth(char);
-      if (used + size > width) {
-        lines.push(line);
-        line = "";
-        used = 0;
-      }
+      if (used + size > width) wrapLine();
       line += char;
       used += size;
     }

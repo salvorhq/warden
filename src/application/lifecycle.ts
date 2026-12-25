@@ -154,6 +154,8 @@ export class Call {
   /** Set by the intent transaction of a write. */
   write?: WriteStep;
   private turn?: Promise<() => void>;
+  /** True while exclusive() runs its work. A nested exclusive() then keeps the place, and the outer one releases it. */
+  private holding = false;
   /** The path of the answer that this call holds. `won` is set when that answer changed an item. */
   private answered?: "elicitation" | "chat";
   private won?: "elicitation" | "chat";
@@ -332,12 +334,14 @@ export class Call {
 
   /**
    * The newest entry that records an answer to the request since this call took it: an owner answer, or an answer of another
-   * call (its chat or its form). It reads only the entries after boundSeq, so a long log costs nothing.
+   * call (its chat or its form). An answer that a deny rule defeated counts too: its denied item has an ignored_answer.
+   * It reads only the entries after boundSeq, so a long log costs nothing.
    */
   private otherAnswer(requestId: string): AuditEntry | undefined {
     if (this.boundSeq === undefined) return undefined;
     return this.deps.audit.page({ afterSeq: this.boundSeq, limit: 20, filter: { requestId } })
-      .find(({ entry }) => entry.tool === "owner_decision" || entry.items.some((item) => item.approval !== undefined))?.entry;
+      .find(({ entry }) => entry.tool === "owner_decision" || entry.items.some((item) => item.approval !== undefined
+        || (item.decision === "deny" && item.ignored_answer !== undefined)))?.entry;
   }
 
   private wakeOthers(): void { if (this.requestId) this.life.waiters.notify(this.requestId); }
@@ -362,9 +366,11 @@ export class Call {
 
   /** Runs the rest of the call in queue order for its request: one caller at a time reads the provider and commits. */
   async exclusive<R>(work: () => Promise<R> | R): Promise<R> {
+    if (this.holding) return work();
     this.reserve();
     const release = this.turn ? await this.turn : undefined;
-    try { return await work(); } finally { release?.(); }
+    this.holding = true;
+    try { return await work(); } finally { this.holding = false; release?.(); }
   }
 
   /* ---------- Transactions ---------- */
@@ -508,7 +514,7 @@ export class Call {
     if (this.state !== "open") return response;
     this.entry.status = response.status;
     this.entry.ts = (this.deps.now ?? (() => new Date()))().toISOString();
-    try { this.deps.transaction(() => this.deps.audit.append(this.entry)); }
+    try { this.deps.transaction(() => { this.stampPath(); this.deps.audit.append(this.entry); }); }
     catch { this.state = "closed"; return failed(response); }
     this.state = "audited";
     return response;

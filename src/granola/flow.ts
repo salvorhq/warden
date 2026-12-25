@@ -177,7 +177,7 @@ export class GranolaFlow {
       }
       const limited = this.limited(call);
       if (limited) return limited;
-      return this.commit(call, await this.settle(call, op, undefined, {}, input.purpose, input.task_id ?? null));
+      return this.commit(call, await this.settle(call, op, undefined, input.purpose, input.task_id ?? null));
     }, failure: (call, error) => {
       // A caller that is gone gets the error. No answer goes to it.
       if (ctx.signal?.aborted) throw this.gone(call, error);
@@ -188,6 +188,10 @@ export class GranolaFlow {
   async resume(ctx: CallContext, requestId: string, answer?: "allow_once" | "deny"): Promise<GranolaResponse & { items: [] }> {
     const isChat = answer !== undefined;
     const done = (call: Call, r: GranolaResponse) => ({ ...this.commit(call, r), items: [] as [] });
+    const failed = (call: Call, error: unknown) => {
+      if (ctx.signal?.aborted) throw this.gone(call, error);
+      return done(call, this.failure(call, error));
+    };
     return this.d.lifecycle.run(ctx, this.connector, { tool: isChat ? "approve_request" : "check_request", purpose: null, taskId: null, args: {}, chat: isChat }, { work: async (call) => {
       const entry = call.entry;
       const request = call.stored(requestId);
@@ -204,14 +208,14 @@ export class GranolaFlow {
       Object.assign(entry, { purpose: request.purpose, task_id: request.task_id, args: op.args });
       const limited = this.limited(call);
       if (limited) return { ...limited, items: [] as [] };
-      const answers = isChat ? Object.fromEntries(request.items.map((i) => [i.resource, answer])) : {};
       // A check without an answer shows the prompt again, as the vault flow does.
-      const response = await this.settle(call, op, request, answers, request.purpose, request.task_id, !isChat);
-      return { ...this.commit(call, response), items: [] as [] };
-    }, failure: (call, error) => {
-      if (ctx.signal?.aborted) throw this.gone(call, error);
-      return done(call, this.failure(call, error));
-    }, unavailable: () => ({ ...this.reply({}), items: [] as [] }) });
+      const settle = async () => done(call, await this.settle(call, op, request, request.purpose, request.task_id, !isChat));
+      if (!isChat) return settle();
+      // First answer wins: the chat answer is saved before the metadata read, so an owner answer during the read cannot replace it.
+      this.save(call, Object.fromEntries(request.items.map((i) => [i.resource, answer])));
+      // The entry of a failed read is written before the next call in the queue continues, so that call finds the chat answer.
+      return call.exclusive(async () => { try { return await settle(); } catch (error) { return failed(call, error); } });
+    }, failure: failed, unavailable: () => ({ ...this.reply({}), items: [] as [] }) });
   }
 
   // ---- decisions ------------------------------------------------------------------------------
@@ -324,10 +328,17 @@ export class GranolaFlow {
     }
   }
 
+  /** Saves the answers and sets their audit items at once. A failed read then still records the answers. */
+  private save(call: Call, answers: Record<string, ItemAnswer>): void {
+    for (const item of call.answer(answers)) {
+      call.entry.items.push({ resource: item, rule: "approval", decision: "ask", approval: answers[item]!, outcome: answers[item] === "deny" ? "denied" : "approved" });
+    }
+  }
+
   /** The center of every call. A first call and a resume both end here. */
   private async settle(
     call: Call, op: GranolaOperation, request: PendingRequest | undefined,
-    answers: Record<string, ItemAnswer>, purpose: string, _taskId: string | null, prompt = true,
+    purpose: string, _taskId: string | null, prompt = true,
   ): Promise<GranolaResponse> {
     const { ctx, entry } = call;
     const agent = ctx.agent.id;
@@ -342,6 +353,7 @@ export class GranolaFlow {
       request = call.ask({ question: null, items: [...askItems.values()], payload: op });
     }
     if (request) {
+      const answers: Record<string, ItemAnswer> = {};
       if (prompt) {
         const open = call.request()!.items.filter((i) => i.state === "pending" && askItems.has(i.resource));
         if (open.length) {
@@ -352,11 +364,8 @@ export class GranolaFlow {
           if (result.kind === "answered") for (const i of open) if (Object.hasOwn(result.answers, i.resource)) answers[i.resource] = result.answers[i.resource]!;
         }
       }
-      // First answer wins: the answers are saved before the provider read, so an owner answer during the read cannot replace
-      // them. The audit items are set now too: a failed read then still records the answers.
-      if (Object.keys(answers).length) for (const item of call.answer(answers)) {
-        entry.items.push({ resource: item, rule: "approval", decision: "ask", approval: answers[item]!, outcome: answers[item] === "deny" ? "denied" : "approved" });
-      }
+      // First answer wins: the answers are saved before the provider read, so an owner answer during the read cannot replace them.
+      if (Object.keys(answers).length) this.save(call, answers);
     }
 
     return call.exclusive(async () => {
@@ -380,12 +389,19 @@ export class GranolaFlow {
         });
         const items = new Map<string, AuditItem>();
         let claimed = new Set<string>();
+        /** The items that this call approved and that a deny rule of now denies. */
+        const overruled = new Set<string>();
         if (request) {
           const stillAsked = (item: string) => rows.some((r) => r.item === item && r.decision.kind !== "deny");
           const denyItems = request.items.map((i) => i.resource).filter((item) => !stillAsked(item));
-          // A deny rule of now defeats an approval of this call. The entry then shows the denial only.
+          // A deny rule of now defeats an approval of this call. The entry then shows the denial only, and the denied rows
+          // keep the answer as ignored_answer, so another call of the request can name the surface that answered.
           const defeated = new Set(ledger.deny(denyItems));
-          entry.items = entry.items.filter((i) => !(i.approval === "allow_once" && defeated.has(i.resource)));
+          entry.items = entry.items.filter((i) => {
+            if (i.approval !== "allow_once" || !defeated.has(i.resource)) return true;
+            overruled.add(i.resource);
+            return false;
+          });
           claimed = new Set(ledger.claim([...new Set(deliver.filter((r) => r.decision.kind === "ask").map((r) => r.item))]));
         }
         const outKeys = new Set<string>();
@@ -397,6 +413,7 @@ export class GranolaFlow {
             : request ? (state(row.item) === "delivered" ? "already_delivered" : "pending") : "no_approval_path";
           const audit: AuditItem = { resource: row.key, rule: row.decision.reason, decision: row.decision.kind, rule_source: row.decision.ruleSource, outcome };
           if (delivered && body.hashes.get(row.key)) audit.content_sha256 = body.hashes.get(row.key)!;
+          if (row.decision.kind === "deny" && overruled.has(row.item)) audit.ignored_answer = "allow_once";
           if (delivered) outKeys.add(row.key);
           items.set(row.key, audit);
         }

@@ -264,6 +264,69 @@ describe("an answer of another surface", () => {
     const entry = app.audit.tail(10).map((row) => row.entry).find((e) => e.tool === (granola ? "granola_get_meeting" : "request_data"))!;
     expect(entry).toMatchObject({ request_id: id, approval_path: "chat", weak: true });
   });
+
+  /** A held Granola call with an open form, and a second call that answers the request in the chat. */
+  async function heldGranola() {
+    const { app, url } = await serve(LONG, { granola: true });
+    const c = await connect(url, app.agents.add("chat", { chatApproval: true }).token);
+    const reply = c.call("granola_get_meeting", { ids: ["m-team-1"], purpose: PURPOSE });
+    await openForm(c.forms);
+    const id = await waitingId(app);
+    const entry = (tool: string) => app.audit.tail(10).map((row) => row.entry).find((e) => e.tool === tool)!;
+    return { app, reply, id, entry, chat: (decision: "allow_once" | "deny") => c.call("approve_request", { request_id: id, decision }) };
+  }
+
+  it("granola: an owner approval during the metadata read of a chat denial does not replace it", async () => {
+    const { app, reply, id, entry, chat } = await heldGranola();
+    const read = MemorySource.prototype.listMeetings;
+    let refused: unknown;
+    vi.spyOn(MemorySource.prototype, "listMeetings").mockImplementationOnce(async function (this: MemorySource) {
+      try { app.owner.decide(id, "allow_once"); } catch (error) { refused = error; }
+      return read.call(this);
+    });
+    expect(await chat("deny")).toMatchObject({ meetings: [], pending: null });
+    expect(await reply).toMatchObject({ meetings: [], pending: null });
+    expect(refused).toMatchObject({ reason: "answered" });
+    expect(states(app, id)).toEqual(["denied"]);
+    expect(entry("granola_get_meeting")).toMatchObject({ approval_path: "chat", weak: true });
+  });
+
+  it("granola: a failed metadata read keeps and records the chat denial, and the first call names the chat", async () => {
+    const { app, reply, id, entry, chat } = await heldGranola();
+    vi.spyOn(MemorySource.prototype, "listMeetings").mockRejectedValueOnce(new Error("fictional failure"));
+    // The reply of approve_request has no upstream_error status. The entry keeps it.
+    expect(await chat("deny")).toMatchObject({ status: "not_available", meetings: [], pending: null });
+    expect(await reply).toMatchObject({ meetings: [], pending: null });
+    expect(states(app, id)).toEqual(["denied"]);
+    expect(entry("approve_request")).toMatchObject({ request_id: id, approval_path: "chat", weak: true, status: "upstream_error",
+      items: [{ resource: "granola:meeting:m-team-1", approval: "deny", outcome: "denied" }] });
+    expect(entry("granola_get_meeting")).toMatchObject({ request_id: id, approval_path: "chat", weak: true });
+  });
+
+  it.each(["owner", "chat"] as const)("granola: a failed read of the first call still names the surface that answered (%s)", async (surface) => {
+    const { app, reply, id, entry, chat } = await heldGranola();
+    // The chat call fails its own read too, so the approval stays for the first call.
+    const read = vi.spyOn(MemorySource.prototype, "getMeetings").mockRejectedValue(new Error("fictional failure"));
+    if (surface === "owner") app.owner.decide(id, "allow_once");
+    else await chat("allow_once");
+    expect(await reply).toMatchObject({ status: "upstream_error", meetings: [] });
+    expect(read).toHaveBeenCalledTimes(surface === "owner" ? 1 : 2);
+    expect(states(app, id)).toEqual(["approved_once"]);
+    expect(entry("granola_get_meeting")).toMatchObject({ request_id: id, status: "upstream_error", approval_path: surface, weak: surface === "chat" });
+  });
+
+  it("granola: a deny rule that defeats a chat approval does not hide the chat from the first call", async () => {
+    const { app, reply, id, entry, chat } = await heldGranola();
+    app.rules.setOwnerRule("chat", "granola:meeting:m-team-1", "deny");
+    expect(await chat("allow_once")).toMatchObject({ meetings: [], pending: null });
+    expect(await reply).toMatchObject({ meetings: [], pending: null });
+    expect(states(app, id)).toEqual(["denied"]);
+    const denied = entry("approve_request");
+    expect(denied).toMatchObject({ approval_path: "chat", weak: true });
+    expect(denied.items).toMatchObject([{ decision: "deny", outcome: "denied", ignored_answer: "allow_once" }]);
+    expect(denied.items[0]).not.toHaveProperty("approval");
+    expect(entry("granola_get_meeting")).toMatchObject({ request_id: id, approval_path: "chat", weak: true });
+  });
 });
 
 describe("a request with several items", () => {

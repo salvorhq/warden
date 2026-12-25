@@ -592,6 +592,15 @@ class RuleIndex {
     // A rule for reading never hides a rule for private notes, so this is not a question about the removal.
     return this.allows("granola", agent, { drop, ops: ["private_notes"] });
   }
+  /**
+   * The kinds of request that a Deny on all of Granola leaves open for an agent, without `drop`. That Deny wins over each narrower rule.
+   * Private notes leave only with the notes, so a Deny for reading closes them too. undefined: no limit, for another integration.
+   */
+  leftOpen(id: ConnectorId, agent: string, drop?: RuleRow): readonly Op[] | undefined {
+    if (id !== "granola") return undefined;
+    const walls = [agent, "*"].map((who) => this.denied(who, ALL_GRANOLA, drop));
+    return through(OP_ORDER, walls).filter((op) => op !== "private_notes" || !walls.some((wall) => wall.has("read")));
+  }
   /** Reading passes without a question on all of Granola for this agent. */
   readsGranola(agent: string): boolean { return this.granola().meeting(agent, "read", "", []).kind === "allow"; }
   private readonly find = (who: string, resource: string, source: string, operation = "*") => this.rowsOf(who, resource).find((x) => x.source === source && x.operation === operation);
@@ -604,7 +613,7 @@ class RuleIndex {
    * activate an older permission, and a label Deny for any agent blocks that next to the agent's own rule too.
    */
   uncovers(id: ConnectorId, kind: TargetKind, agent: string, operation: RuleOperation): readonly Op[] {
-    if (DENY_WINS.has(id)) return [];
+    if (DENY_WINS.has(id) || id === "granola") return [];
     const denies = (who: string, op: RuleOperation) => this.denials.get(`${kind} ${who}`)?.has(op) ?? false;
     // On all of the integration the exact target is known, so the agent's own rules there count too.
     const own = kind === ALL_KIND[id] ? this.rowsOf(agent, ALL_OF[id]).filter((r) => r.source === "owner") : [];
@@ -1068,9 +1077,11 @@ function defaultCell(id: ConnectorId, agent: string, defaults: Map<string, RuleR
   const empty = unset ? html`<option value="" selected disabled>${closed}</option>` : inherited ? html`<option value="${INHERITED}" selected>Inherited (${DECISION_LABEL[now!]})</option>` : "";
   // A Deny default can hide a custom Allow rule. The cell and the question say what a new default can open.
   // Without a rule, Drive hides only the file rules: a file rule needs access from another rule.
-  const opens = now === "deny" || now === null ? mayAllow(index.allows(id, agent, { drop: own, noun: now === null ? isFileRule : undefined }), id, agent, names) : "";
+  // In Granola, a Deny that stays in effect keeps its kinds of request closed.
+  const ops = index.leftOpen(id, agent, own);
+  const opens = now === "deny" || now === null ? mayAllow(index.allows(id, agent, { drop: own, ops, noun: now === null ? isFileRule : undefined }), id, agent, names) : "";
   // An Ask default can hide an Allow rule for any agent. An Allow default does not, so its question names the custom Allow rules too.
-  const allowed = now === "ask" ? mayAllow(index.allows(id, agent, { drop: own }), id, agent, names, true) : "";
+  const allowed = now === "ask" ? mayAllow(index.allows(id, agent, { drop: own, ops }), id, agent, names, true) : "";
   // A Deny default in place of an Ask default can remove the query approval of the narrower Allow rules.
   const denied = own ? mayAllow(index.freedByDeny(id, own), id, agent, names) : "";
   return html`<td><form method="post" action="${own ? `/rules/${own.id}` : "/rules"}" class="default-cell" data-confirm-allow="Let ${name.replace(/^Any/, "any")} use all of ${CONNECTOR_NAME[id]} without a question to you?${opens || allowed ? ` ${opens || allowed}` : ""}"${opens ? html` data-confirm-ask="Change this default to Ask me? ${opens}"` : ""}${denied ? html` data-confirm-deny="Change this default to Deny? ${denied}"` : ""}>${csrfField(csrf)}
@@ -1150,9 +1161,11 @@ function addWarnings(index: RuleIndex, agents: string[], ids: readonly Connector
     if (Object.keys(warnings).length) found["gdrive-file"] = [{ on: ["ask", "allow"], agents: warnings }];
   }
   for (const id of ids) {
+    // A Deny on all of Granola wins over the new rule and over each meeting rule, unless the new rule takes its place.
+    const opsOf = (agent: string) => index.leftOpen(id, agent, index["find"](agent, ALL_GRANOLA, "owner"));
     const warnings = id === "google-drive"
       ? each((agent) => (["*", ...DRIVE_READS] as const).map((op) => [op, mayAllow(index.allows(id, agent, { noun: isFileRule, ops: op === "*" ? undefined : [op] }), id, agent, names)]))
-      : each((agent) => [["*", mayAllow(index.allows(id, agent), id, agent, names, true)]]);
+      : each((agent) => [["*", mayAllow(index.allows(id, agent, { ops: opsOf(agent) }), id, agent, names, true)]]);
     if (!Object.keys(warnings).length) continue;
     if (id === "google-drive") found["gdrive-folder"] = found["gdrive-all"] = [{ on: ["ask", "allow"], agents: warnings }];
     else found[ALL_KIND[id]] = [{ on: ["allow"], agents: warnings }];
@@ -1169,7 +1182,10 @@ function addWarnings(index: RuleIndex, agents: string[], ids: readonly Connector
           const allows = ops.length ? index.allows(id, agent, { ops, noun: (name, source) => nouns.has(name) || (source === "grant" && id !== "granola") }) : null;
           const uncovered = allows?.ops.includes("read") ?? false;
           const reads = !on.includes("ask") && (op === "*" || op === "read");
-          const notes = id === "granola" && (uncovered || reads) ? index.notes(agent, ALL_GRANOLA) : null;
+          // A Deny for reading on all of Granola wins over the new rule, unless the new rule takes its place. Then no notes can leave.
+          const replaced = kind === "granola-all" ? index["find"](agent, ALL_GRANOLA, "owner", op) : undefined;
+          const closed = id === "granola" && [agent, "*"].some((who) => { const denied = index["denied"](who, ALL_GRANOLA, replaced); return denied.has("*") || denied.has("read"); });
+          const notes = id === "granola" && !closed && (uncovered || reads) ? index.notes(agent, ALL_GRANOLA) : null;
           return [mayAllow(allows, id, agent, names), mayAllow(notes, id, agent, names, !uncovered && index.readsGranola(agent))];
         });
         return [op, texts.filter(Boolean).join(" ")];

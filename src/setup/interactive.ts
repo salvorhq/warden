@@ -19,7 +19,7 @@ import type { Health } from "../doctor.js";
 import { stableNodePath } from "../node-path.js";
 import { privateWrite, savedToken } from "../token-files.js";
 import { agentConfig, agentIdProblem, agentPick, AGENT_PICKS, NO_MCP_URL, type AgentPick } from "./agent-config.js";
-import { connectSource, isRemote, readerInstalled, type ConnectDeps, type SourceResult } from "./connect.js";
+import { connectSource, isRemote, readerInstalled, readerSpec, serviceBase, type ConnectDeps, type SourceResult } from "./connect.js";
 import { probeHome, tilde } from "./home.js";
 import { initHome } from "./init.js";
 import { paths } from "./paths.js";
@@ -229,14 +229,6 @@ function packageVersion(): string {
 
 interface PlannedService { name: "server" | "web" | "whatsapp"; spec: ServiceSpec }
 
-const serviceBase = (opts: InteractiveOptions) =>
-  ({ home: opts.home, prefix: process.env.WARDEN_SERVICE_PREFIX?.trim() || "", cwd: paths.packageRoot(), keepAlive: true });
-
-/** The WhatsApp reader as a service (macOS). */
-function readerSpec(opts: InteractiveOptions, config: Config): ServiceSpec {
-  return { ...serviceBase(opts), label: paths.serviceLabel("whatsapp"), args: [paths.reader(), "--db", paths.whatsappDb(config), "--socket", paths.whatsappSocket(config)] };
-}
-
 function plannedServices(opts: InteractiveOptions, os: OsInfo, config: Config): PlannedService[] {
   const node = stableNodePath();
   const cli = paths.cli();
@@ -436,6 +428,7 @@ async function setupFlow(opts: InteractiveOptions, stage: Stage): Promise<number
     plainIo: { out, err: (s) => console.error(s), noInput: true }, ...(stage.input.isTTY && !opts.defaults ? { ask: (q: string) => answers.ask(q) } : {}),
     run, health, googleAccounts, saveEnv: async (values) => { saveEnv(opts.home, values); await restartServer(); },
     openUrl: browserOpener({ out, err: () => {} }), remote: isRemote(), readerBuilt: readerInstalled, ...(opts.verbose ? { verbose: true } : {}),
+    readerRunning: () => host.running(paths.serviceLabel("whatsapp")),
     startReader: async () => {
       const current = configOrNull(opts.home);
       const spec = current && macos && !opts.skip.has("services") ? readerSpec(opts, current) : undefined;

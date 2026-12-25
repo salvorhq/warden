@@ -7,7 +7,8 @@ import { existsSync } from "node:fs";
 import { CancelledError, type Prompter } from "../cli/prompts.js";
 import type { IO } from "../cli/shared.js";
 import { clean } from "../cli/ui.js";
-import { loadConfig, loadEnv } from "../config.js";
+import type { ServiceSpec } from "./services.js";
+import { loadConfig, loadEnv, type Config } from "../config.js";
 import type { Health } from "../doctor.js";
 import { loopbackCallbackUrl } from "../google/redirect.js";
 import { ACCOUNT_ID, normalizeAddress } from "../messages/email/uri.js";
@@ -41,6 +42,7 @@ export interface ConnectDeps {
   /** Install and start the WhatsApp reader service. False when setup skips the services. */
   startReader: () => Promise<boolean>;
   readerBuilt: () => boolean;
+  readerRunning?: () => boolean;
   buildReader?: () => Promise<{ ok: boolean; output: string }>;
   hasCargo?: () => boolean;
   verbose?: boolean;
@@ -237,8 +239,17 @@ async function signIn(source: Source, d: ConnectDeps): Promise<SourceResult> {
   }
 }
 
+export const serviceBase = (opts: { home: string }) =>
+  ({ home: opts.home, prefix: process.env.WARDEN_SERVICE_PREFIX?.trim() || "", cwd: paths.packageRoot(), keepAlive: true });
+
+/** The WhatsApp reader as a service (macOS). */
+export function readerSpec(opts: { home: string }, config: Config): ServiceSpec {
+  return { ...serviceBase(opts), label: paths.serviceLabel("whatsapp"), args: [paths.reader(), "--db", paths.whatsappDb(config), "--socket", paths.whatsappSocket(config)] };
+}
+
 /** WhatsApp (macOS): build the reader when it is missing, start its service, give it Full Disk Access, then check it. */
-async function connectWhatsApp(d: ConnectDeps): Promise<SourceResult> {
+export async function connectWhatsApp(d: Pick<ConnectDeps, "view" | "prompter" | "readerBuilt" | "readerRunning" | "startReader" | "buildReader" |
+  "hasCargo" | "verbose" | "run" | "plainIo" | "health">): Promise<SourceResult> {
   const { view, prompter } = d;
   const rich = view.rich ? view as RichView : undefined;
   const fail = (title: string, notes: string[] = []): SourceResult => {
@@ -262,7 +273,7 @@ async function connectWhatsApp(d: ConnectDeps): Promise<SourceResult> {
       if (!built.ok || !d.readerBuilt()) return fail("The reader build failed. The other parts of Warden still work.", clean(built.output).trim().split("\n").slice(-12));
       if (rich) rich.step("done", "The WhatsApp reader is built");
     }
-    if (isNew && !await d.startReader()) {
+    if ((isNew || !d.readerRunning?.()) && !await d.startReader()) {
       const detail = "the reader needs the background services";
       if (rich) rich.step("warn", "WhatsApp is not connected", detail); else view.say(`WhatsApp is not connected: ${detail}.`);
       return { id: "whatsapp", state: "skipped", detail };

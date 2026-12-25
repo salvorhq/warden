@@ -69,31 +69,45 @@ function itemStatus(state: string): Status {
 }
 
 export function renderApprovalDetail(ui: Ui, request: OwnerSummary): string[] {
-  const { id, agent, operation, items } = request;
-  const lines = header(ui, "approval show", [id, agent, `${request.approval_mode} approval`,
-    "expires " + expiry(request.expires_at), request.unreadable ? "unreadable" : ""]);
-  const deny = next(ui, `warden approval deny ${id}`);
-  if (request.unreadable) {
-    return [...lines, ...block(ui, "Cannot read this request. You can only deny it.", badge(ui, "fail")), "", ...deny, ""];
-  }
+  const { fixed, body } = approvalDetailParts(ui, request, false);
+  return [...fixed, ...body];
+}
 
+export function approvalDetailParts(ui: Ui, request: OwnerSummary, interactive = true) {
+  const { id, agent, operation, items } = request;
+  const fixed = header(ui, "approval show", [...(interactive ? [] : [id, agent]), `${request.approval_mode} approval`,
+    "expires " + expiry(request.expires_at), request.unreadable ? "unreadable" : ""]);
+  const lines: string[] = [];
   const field = (label: string, value: string | null, quoted = false) => {
-    if (value && text(value)) lines.push(...block(ui, value, "  " + ui.tone("dim", pad(label, 11)), undefined, quoted ? "approval" : undefined));
+    if (!value || !text(value)) return [];
+    return block(ui, value, "  " + ui.tone("dim", pad(label, 11)), undefined, quoted ? "approval" : undefined);
   };
-  field("Agent", agent);
-  field("Request", id);
+  if (interactive || !request.unreadable) {
+    fixed.push(...field("Agent", agent), ...field("Request", id));
+  }
+  if (request.unreadable) {
+    const warning = block(ui, "Cannot read this request. You can only deny it.", badge(ui, "fail"));
+    return interactive ? { fixed, body: warning }
+      : { fixed, body: [...warning, "", ...next(ui, `warden approval deny ${id}`), ""] };
+  }
+  const question = request.question?.split(/\r?\n/).map(text).filter(Boolean)
+    .flatMap((line, i) => field(i === 0 ? "Question" : "", line, true)) ?? [];
+  if (interactive && question.length) {
+    // Pin the first question line even if the operation has many arguments.
+    fixed.push(question[0]!);
+    lines.push(...question.slice(1));
+  }
   if (operation) {
-    field("Operation", operation.op);
+    lines.push(...field("Operation", operation.op));
     if (operation.args != null) {
       // Clean values before JSON escaping. The field also cleans the serialized keys without merging equal keys.
       const args = JSON.stringify(operation.args, (_, v) => typeof v === "string" ? text(v) : v);
-      if (args && args !== "{}" && args !== "[]") field("Arguments", args, true);
+      if (args && args !== "{}" && args !== "[]") lines.push(...field("Arguments", args, true));
     }
   }
-  field("Task", request.task_id, true);
-  const question = request.question?.split(/\r?\n/).map(text).filter(Boolean) ?? [];
-  question.forEach((line, i) => field(i === 0 ? "Question" : "", line, true));
-  field("Purpose", request.purpose, true);
+  lines.push(...field("Task", request.task_id, true));
+  if (!interactive) lines.push(...question);
+  lines.push(...field("Purpose", request.purpose, true));
 
   if (items.length) lines.push("", "  " + ui.tone("gold", "Items"));
   for (const item of items) {
@@ -103,16 +117,17 @@ export function renderApprovalDetail(ui: Ui, request: OwnerSummary): string[] {
       if (text(value)) lines.push(...block(ui, value, "         ", "dim", "approval"));
     }
   }
-  if (!items.some(i => i.state === "pending")) return [...lines, ""];
+  if (interactive) return { fixed, body: lines };
+  if (!items.some(i => i.state === "pending")) return { fixed, body: [...lines, ""] };
   if (operation) {
     const guidance = items.some(i => i.resource === CALENDAR_REQUEST_ITEM)
       ? "Read the question above in full. Use allow or deny for this one calendar request."
       : "Use allow or deny for one response to this message query.";
     lines.push("", ...block(ui, guidance, "  ", "dim"));
   }
-  lines.push("", ...next(ui, `warden approval allow ${id}`), ...deny);
+  lines.push("", ...next(ui, `warden approval allow ${id}`), ...next(ui, `warden approval deny ${id}`));
   if (items.length > 1) lines.push(...block(ui, "Add --resource <resource> to decide one item.", "  ", "dim"));
-  return [...lines, ""];
+  return { fixed, body: [...lines, ""] };
 }
 
 export function renderApprovalDecision(ui: Ui, info: {

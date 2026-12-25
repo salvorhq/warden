@@ -9,6 +9,7 @@ import { localPorts } from "../ports/local.js";
 import { ResolverUnavailableError, type Resolver } from "../types.js";
 import { trustOf } from "../upstream/trust.js";
 import { paths } from "../setup/paths.js";
+import type { InStream } from "./prompts.js";
 import type { Ui } from "./ui.js";
 
 export type IO = {
@@ -17,6 +18,7 @@ export type IO = {
   noInput?: boolean;
   /** The terminal of out(). Without it, a command prints the plain layout with no escape codes. */
   ui?: Ui;
+  in?: InStream;
   /** Tests replace the browser and the network for warden granola connect and warden notion connect. */
   openUrl?(url: string): void | Promise<void>; fetch?: typeof fetch;
 };

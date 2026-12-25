@@ -7,7 +7,7 @@ beforeAll(() => {
   if (!existsSync("dist/cli/ui.js")) throw new Error("The CLI preview needs dist/cli/ui.js. Run npm run build first.");
 });
 
-it.each(["setup", "doctor", "help", "audit"])("uses truecolor for the %s preview unless --plain is set", scene => {
+it.each(["setup", "doctor", "help", "audit", "approve", "connect"])("uses truecolor for the %s preview unless --plain is set", scene => {
   const preview = (tz: string, ...args: string[]) => execFileSync(process.execPath, ["scripts/preview-cli.mjs", scene, ...args], {
     encoding: "utf8", env: { ...process.env, TZ: tz, NO_COLOR: "1", FORCE_COLOR: "0", TERM: "dumb", LC_ALL: "C" },
   });
@@ -16,6 +16,14 @@ it.each(["setup", "doctor", "help", "audit"])("uses truecolor for the %s preview
   expect(color).toContain("\x1b[38;2;212;162;89m");
   expect(plain).not.toContain("\x1b");
   expect(plain).toBe(stripVTControlCharacters(color));
+  if (scene === "approve" || scene === "connect") {
+    expect(color).not.toMatch(/\x1b\[(?![\d;]+m)/);
+    expect(plain).not.toMatch(/[\u2013\u2014]|wdn_/);
+    for (const line of plain.split("\n")) expect(line.length, line).toBeLessThanOrEqual(80);
+    const expected = scene === "approve" ? ["Pending approvals (2)", "Enter inspect", "warden approval show", "Allow this request once? [y/N]", "Allowed 2 items"]
+      : ["Choose an integration", "WhatsApp", "Choose an agent", "Created agent codex", "[mcp_servers.warden]"];
+    for (const label of expected) expect(plain).toContain(label);
+  }
   if (scene === "doctor") {
     expect(plain).toContain("Full Disk Access steps → warden doctor --fix");
     expect(plain).toContain("System Settings > Privacy & Security");

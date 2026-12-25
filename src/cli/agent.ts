@@ -1,5 +1,10 @@
 /** warden agent: the MCP clients and their approval paths. Tokens are under warden token. */
-import { renderAgents } from "./list-views.js";
+import { AGENT_PICKS, agentConfig, agentIdProblem, agentPick, NO_MCP_URL, type AgentPick } from "../setup/agent-config.js";
+import { isRemote } from "../setup/connect.js";
+import { guided, terminal } from "./interactive.js";
+import type { Prompter } from "./prompts.js";
+import { localMcpUrl } from "./web.js";
+import { renderAgents, text } from "./list-views.js";
 import { renderAgentCreated, renderAgentUpdated } from "./detail-views.js";
 import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { parseArgs } from "node:util";
@@ -7,10 +12,40 @@ import { privateWrite } from "../token-files.js";
 import { UNKNOWN, type Command } from "./shared.js";
 import { paths } from "../setup/paths.js";
 
+export async function agentQuestions(prompt: Prompter, taken: Set<string>, hasToken: (id: string) => boolean) {
+  const preset = await prompt.select({ message: "Choose an agent", options: [
+    ...AGENT_PICKS.map(p => ({ value: p.id, label: p.label, hint: p.hint })),
+    { value: "custom", label: "Custom agent ID" },
+  ] });
+  let id: string;
+  let showOnly: boolean;
+  for (;;) {
+    let initial = preset === "custom" ? "" : preset;
+    for (let n = 2; initial && (taken.has(initial) || hasToken(initial)); n++) initial = preset + "-" + n;
+    id = await prompt.text({ message: "Agent ID", initial, required: true, display: text,
+      validate: value => !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(value)
+        ? "Use 1 to 64 characters. Start with a-z or 0-9. You can also use - and _."
+        : agentIdProblem(value) ?? (taken.has(value) ? "This ID already exists. Enter another ID." : undefined) });
+    showOnly = hasToken(id);
+    if (!showOnly || await prompt.confirm({
+      message: "A saved token file already exists. Show the new token once?",
+      initial: false, yes: "Show once", no: "Choose another ID",
+    })) break;
+  }
+  const pick: AgentPick = preset === "custom" ? agentPick(id) : { ...agentPick(preset), id };
+  const mode = await prompt.select({ message: "Choose the approval mode", options: [
+    { value: "client", label: "Client", hint: "Answer in the client with MCP elicitation" },
+    { value: "owner", label: "Owner only", hint: "Use warden approve or the dashboard" },
+  ] });
+  const save = !showOnly && await prompt.confirm({ message: "Save the token to a private file?", initial: true,
+    yes: "Save to a file", no: "Show once" });
+  return { pick, args: [id, ...(mode === "owner" ? ["--owner-approval"] : []), ...(save ? ["--save-token"] : [])], save };
+}
+
 export const agent: Command = async (sub, rest, { io, openManaged }) => {
   if (!["add", "approval", "list", "remove", "rename"].includes(sub ?? "")) return UNKNOWN;
-  const { app } = openManaged();
-  if (sub === "add") {
+  const { app, config } = openManaged();
+  function add(rest: string[]): number {
     const { values, positionals } = parseArgs({
       args: rest,
       allowPositionals: true,
@@ -43,6 +78,21 @@ export const agent: Command = async (sub, rest, { io, openManaged }) => {
         `Agent "${id}" created. Token (shown once, store it now):\n${token}`);
     }
     return 0;
+  }
+  if (sub === "add") {
+    const tty = rest.length === 0 && terminal(io);
+    if (!tty) return add(rest);
+    return guided(tty, "warden agent add", async (prompt, view) => {
+      const { pick, args, save } = await agentQuestions(prompt, new Set(app.agents.list().map(a => a.id)),
+        id => existsSync(paths.agentToken(id)));
+      add(args);
+      const url = localMcpUrl(config) ?? NO_MCP_URL;
+      const home = paths.home();
+      view.config(pick.label, agentConfig(pick, { url, home: home === paths.defaultHome() ? undefined : home,
+        macos: process.platform === "darwin" && !isRemote(), saved: save }));
+      if (url === NO_MCP_URL) view.say("Replace " + NO_MCP_URL + " with the address of your MCP proxy.");
+      return 0;
+    });
   }
   if (sub === "list") {
     const agents = app.agents.list();

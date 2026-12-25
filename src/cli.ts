@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * The warden command: warden <noun> <action> [arguments] [flags]. Only setup, uninstall, doctor, help and --version sit at the top.
+ * The warden command: warden <noun> <action> [arguments] [flags]. Some commands also work without an action.
  * Each noun lives in src/cli/<noun>.ts. A word that is not a command prints one "Unknown command" line and the usage.
  */
 import { spawnSync } from "node:child_process";
@@ -9,9 +9,11 @@ import { pathToFileURL } from "node:url";
 import type { App } from "./app.js";
 import { WARDEN_VERSION } from "./version.js";
 import { agent } from "./cli/agent.js";
+import { approve } from "./cli/approve-interactive.js";
 import { approval } from "./cli/approval.js";
 import { audit } from "./cli/audit.js";
 import { chat, label } from "./cli/chat.js";
+import { connect } from "./cli/connect.js";
 import { data } from "./cli/data.js";
 import { doctor } from "./cli/doctor.js";
 import { email } from "./cli/email.js";
@@ -20,6 +22,8 @@ import { funnel } from "./cli/funnel.js";
 import { google } from "./cli/google.js";
 import { granola } from "./cli/granola.js";
 import { usageText } from "./cli/help.js";
+import { terminal } from "./cli/interactive.js";
+import { fitAgentText } from "./cli/list-views.js";
 import { notion } from "./cli/notion.js";
 import { rule } from "./cli/rule.js";
 import { service } from "./cli/service.js";
@@ -40,13 +44,13 @@ export { initHome } from "./setup/init.js";
 
 /** Every noun and its command. doctor takes an optional source instead of an action. */
 const NOUNS: Readonly<Record<string, Command>> = {
-  agent, approval, audit, chat, data, doctor, email, feedback, funnel, google, granola, label, notion, rule, service, token,
+  agent, approval, approve, audit, chat, connect, data, doctor, email, feedback, funnel, google, granola, label, notion, rule, service, token,
   trust, vault, web, whatsapp,
 };
 
 /** The words for the Unknown command line. A vault value can be secret, so only "vault <action>" is shown. No control characters. */
 function shownWords(argv: string[]): string {
-  const words = argv[0] === "vault" ? argv.slice(0, 2) : argv;
+  const words = ["vault", "connect", "approve"].includes(argv[0]!) ? argv.slice(0, 2) : argv;
   return ["warden", ...words].join(" ").replace(/[^\x20-\x7e]/g, "?");
 }
 
@@ -77,7 +81,11 @@ export async function runCli(argv: string[], io: IO = { out: console.log, err: c
       if (code !== UNKNOWN) return code;
     }
   } catch (e) {
-    io.err((e as Error).message);
+    const interactive = ((cmd === "agent" && sub === "add" && !rest.length) ||
+      (cmd === "approval" && sub === undefined)) && terminal(io);
+    if (interactive || cmd === "approve" || cmd === "connect" || (cmd === "whatsapp" && sub === "enable")) {
+      for (const line of fitAgentText(e instanceof Error ? e.message : "The command failed.", io.ui?.width ?? 80)) io.err(line);
+    } else io.err((e as Error).message);
     return 1;
   } finally {
     for (const app of apps) app.close();

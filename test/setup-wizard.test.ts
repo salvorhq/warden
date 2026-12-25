@@ -153,6 +153,16 @@ describe("setup wizard", { timeout: 4000 }, () => {
     expect(text).not.toContain("raw cargo noise");
   });
 
+  it.each([false, true])("starts a built WhatsApp reader only if needed (active %s)", async active => {
+    if (active) installed.push("dev.warden.whatsapp");
+    const { code } = await wizard([], { defaults: true, connect: ["whatsapp"] }, {
+      connect: { openUrl: () => {}, remote: false, readerBuilt: () => true },
+    });
+    expect(code).toBe(0);
+    expect(installed.filter(label => label === "dev.warden.whatsapp")).toHaveLength(1);
+    expect(commands).toEqual([["whatsapp", "check"]]);
+  });
+
   it("shows the output of a reader build only when it fails", async () => {
     const { code, text } = await wizard([YES, KEY_ANSWER, pick("Which sources", KEY.up, KEY.space), { see: "Try again?", keys: [KEY.enter] }, pick("Which agents")], {}, {
       connect: { openUrl: () => {}, remote: false, hasCargo: () => true, readerBuilt: () => false, buildReader: async () => ({ ok: false, output: "error: linker not found" }) } });

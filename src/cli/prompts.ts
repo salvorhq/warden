@@ -8,7 +8,7 @@
 import { StringDecoder } from "node:string_decoder";
 import { cells, clip, pad, rail, type Ui } from "./ui.js";
 
-export type InStream = NodeJS.ReadableStream & { isTTY?: boolean; setRawMode?: (on: boolean) => unknown };
+export type InStream = NodeJS.ReadableStream & { readonly readableLength?: number; isTTY?: boolean; setRawMode?: (on: boolean) => unknown };
 
 /** Ctrl-C or Ctrl-D at a question. */
 export class CancelledError extends Error {
@@ -29,21 +29,30 @@ export interface TextQuestion extends Question {
   initial?: string;
   /** What an empty answer means, such as "add it later". */
   empty?: string;
+  required?: boolean;
+  /** Filter untrusted input for display only. */
+  display?: (value: string) => string;
   /** The reason why the answer cannot be used, or nothing. */
   validate?: (value: string) => string | undefined;
 }
 
-type Key = "up" | "down" | "enter" | "back" | "cancel" | "clear" | "other" | { char: string };
+type Key = "pageUp" | "pageDown" | "paste" | "escape" | "up" | "down" | "enter" | "back" | "eof" | "cancel" | "clear" | "other" | { char: string };
 
 const KEYS: Readonly<Record<string, Key>> = Object.freeze({
-  "\r": "enter", "\n": "enter", "\x7f": "back", "\b": "back", "\x03": "cancel", "\x04": "cancel", "\x15": "clear",
-  "\x1b[A": "up", "\x1bOA": "up", "\x10": "up", "\x1b[B": "down", "\x1bOB": "down", "\x0e": "down",
+  "\x1b[5~": "pageUp", "\x1b[6~": "pageDown", "\x1b[200~": "paste",
+  "\x1b": "escape", "\r": "enter", "\n": "enter", "\x7f": "back", "\b": "back", "\x03": "cancel", "\x04": "eof", "\x15": "clear",
+  "\x10": "up", "\x0e": "down",
 });
+
+const partialEscape = /^\x1b(?:[\[O][0-?]*[ -/]*)?$/;
+const pasteEnd = "\x1b[201~";
 
 /** The first key in a buffer, and what is left. */
 function nextKey(buffer: string): { key: Key; rest: string } {
-  const sequence = /^\x1b(?:\[[0-9;?]*[ -/]*[@-~]|O[ -~])/.exec(buffer)?.[0] ?? String.fromCodePoint(buffer.codePointAt(0)!);
-  const key = KEYS[sequence] ?? (sequence >= " " && !sequence.startsWith("\x1b") ? { char: sequence } : "other");
+  const sequence = /^\x1b[\[O][0-?]*[ -/]*[@-~]?/.exec(buffer)?.[0] ?? String.fromCodePoint(buffer.codePointAt(0)!);
+  const arrow = /^\x1b[\[O][0-9;]*([AB])$/.exec(sequence);
+  const key = arrow ? (arrow[1] === "A" ? "up" : "down")
+    : KEYS[sequence] ?? (sequence >= " " ? { char: sequence } : "other");
   return { key, rest: buffer.slice(sequence.length) };
 }
 
@@ -55,7 +64,8 @@ export class Prompter {
   private readonly decoder = new StringDecoder("utf8");
   private readonly rail;
 
-  constructor(private readonly input: InStream, private readonly ui: Ui) { this.rail = rail(ui); }
+  /** Guided CLI commands cancel on Escape or EOF. Setup keeps its original defaults. */
+  constructor(private readonly input: InStream, private readonly ui: Ui, private readonly guided = false) { this.rail = rail(ui); }
 
   /** True when the input ended, so no more answers can come. */
   get finished(): boolean { return this.ended; }
@@ -63,11 +73,13 @@ export class Prompter {
   private get live(): boolean { return this.canRaw && this.ui.animate; }
 
   /** Wait for more input. False at the end of the input. */
-  private more(signal?: AbortSignal): Promise<boolean> {
+  private more(signal?: AbortSignal, timeoutMs?: number): Promise<boolean> {
     if (this.failure) return Promise.reject(this.failure);
     if (this.ended) return Promise.resolve(false);
     return new Promise((resolve, reject) => {
+      let timer: NodeJS.Timeout | undefined;
       const done = (act: () => void) => {
+        clearTimeout(timer);
         this.input.off("data", onData); this.input.off("end", onEnd); this.input.off("close", onEnd); this.input.off("error", onError); signal?.removeEventListener("abort", onAbort);
         this.input.pause();
         act();
@@ -78,20 +90,38 @@ export class Prompter {
       const onAbort = () => done(() => reject(new Error("aborted")));
       if (signal?.aborted) return reject(new Error("aborted"));
       this.input.on("data", onData); this.input.once("end", onEnd); this.input.once("close", onEnd); this.input.once("error", onError); signal?.addEventListener("abort", onAbort, { once: true });
+      if (timeoutMs) timer = setTimeout(() => done(() => resolve(false)), timeoutMs);
       this.input.resume();
     });
+  }
+
+  /** Allow a split arrow sequence to arrive before treating its first byte as Escape. */
+  private async readKey(signal?: AbortSignal): Promise<Key> {
+    while (!this.buffer) if (!await this.more(signal)) return "eof";
+    while (partialEscape.test(this.buffer)) {
+      // Only a bare Escape is ambiguous. A CSI or SS3 prefix still needs its final byte.
+      if (await this.more(signal, this.buffer === "\x1b" ? 90 : undefined)) continue;
+      const bare = this.buffer === "\x1b";
+      this.buffer = "";
+      return bare ? "escape" : "other";
+    }
+    const { key, rest } = nextKey(this.buffer);
+    this.buffer = rest;
+    return key;
   }
 
   /** One line of a pipe or a cooked terminal. null at the end of the input. */
   private async line(signal?: AbortSignal): Promise<string | null> {
     for (;;) {
       const at = this.buffer.indexOf("\n");
+      if (this.guided && /[\x03\x04\x1b]/.test(at < 0 ? this.buffer : this.buffer.slice(0, at))) throw new CancelledError();
       if (at >= 0) {
         const line = this.buffer.slice(0, at).replace(/\r$/, "");
         this.buffer = this.buffer.slice(at + 1);
         return line;
       }
       if (await this.more(signal)) continue;
+      if (this.guided) throw new CancelledError();
       const last = this.buffer;
       this.buffer = "";
       return last || null;
@@ -99,26 +129,30 @@ export class Prompter {
   }
 
   private print(lines: string[]): void { this.ui.write(lines.join("\n") + "\n"); }
-  private answered(message: string, answer: string): string[] { return [...this.rail.step("done", message), ...this.rail.text(answer)]; }
+  private answered(message: string, answer: string): string[] {
+    const shown = this.guided ? clip(answer, this.ui.width - 3, this.ui.glyphs.more) : answer;
+    return [...this.rail.step("done", message), ...this.rail.text(shown)];
+  }
 
   /**
    * Raw mode for one question. It goes off before anything else is written: an output stream that fails must never leave a terminal
    * that hides what the owner types. It also goes off when the process exits or gets a signal during the question.
    * after is what the terminal needs last: the cursor, or the end of the line.
    */
-  private async raw<T>(after: string, body: () => Promise<T>): Promise<T> {
+  private async raw<T>(after: string, body: () => Promise<T>, interrupt?: () => void): Promise<T> {
     const { input, ui } = this;
     let on = false;
     const restore = () => {
       if (!on) return;
       on = false;
-      try { input.setRawMode!(false); }
+      try { if (this.canRaw) input.setRawMode!(false); }
       finally { try { ui.write(after); } catch { /* the output is gone, and raw mode is off */ } }
     };
     const quietly = () => { try { restore(); } catch { /* the terminal is gone */ } };
     const signals = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
     const onSignal = (signal: NodeJS.Signals) => {
       quietly();
+      interrupt?.();
       for (const s of signals) process.off(s, onSignal);
       // A listener stops the default action of a signal. Without another listener, give the signal its action back.
       if (!process.listenerCount(signal)) process.kill(process.pid, signal);
@@ -130,7 +164,7 @@ export class Prompter {
     for (const s of signals) process.on(s, onSignal);
     try {
       on = true;
-      input.setRawMode!(true);
+      if (this.canRaw) input.setRawMode!(true);
       return await body();
     } finally {
       try { restore(); }
@@ -140,6 +174,68 @@ export class Prompter {
         for (const s of signals) process.off(s, onSignal);
       }
     }
+  }
+
+  /** Discard a paste even when its end marker spans multiple reads. */
+  private async skipPaste(signal: AbortSignal): Promise<void> {
+    let end: number;
+    while ((end = this.buffer.indexOf(pasteEnd)) < 0) {
+      this.buffer = this.buffer.slice(1 - pasteEnd.length);
+      if (!await this.more(signal)) { this.buffer = ""; return; }
+    }
+    this.buffer = this.buffer.slice(end + pasteEnd.length);
+  }
+
+  /** A new view cannot accept keys queued for the previous view. Keep paste boundaries intact. */
+  private async flushKeys(signal: AbortSignal): Promise<void> {
+    const { input } = this;
+    while (input.readableLength) {
+      const chunk = input.read();
+      if (chunk === null) break;
+      this.buffer += typeof chunk === "string" ? chunk : this.decoder.write(chunk);
+    }
+    while (this.buffer) {
+      const start = this.buffer.indexOf("\x1b");
+      if (start < 0) { this.buffer = ""; break; }
+      this.buffer = this.buffer.slice(start);
+      if (await this.readKey(signal) === "paste") await this.skipPaste(signal);
+    }
+  }
+
+  /** A continuous picker shares the prompt decoder, signal handlers and terminal cleanup. */
+  async keyLoop(frame: () => string[], handle: (key: Key) => "quit" | "flush" | "continue"): Promise<number> {
+    const { ui } = this;
+    const stop = new AbortController();
+    const after = ui.animate ? "\x1b[?2004l\x1b[?1049l\x1b[?25h" : "";
+    const draw = () => {
+      const lines = frame().slice(0, ui.rows);
+      // A newline at the bottom of the alternate screen scrolls the first line away.
+      if (ui.animate) ui.write("\x1b[2J\x1b[H" + lines.join("\n"));
+      else this.print(lines);
+    };
+    const run = async () => {
+      const unsubscribe = ui.onResize(() => {
+        try { draw(); } catch (error) { stop.abort(error); }
+      });
+      try {
+        if (ui.animate) ui.write("\x1b[?1049h\x1b[?25l\x1b[?2004h");
+        while (!stop.signal.aborted) {
+          draw();
+          const key = await this.readKey(stop.signal);
+          if (key === "eof") return 0;
+          if (key === "cancel") return 130;
+          if (key === "paste") { await this.skipPaste(stop.signal); continue; }
+          const result = handle(key);
+          if (result === "quit") return 0;
+          if (result === "flush") await this.flushKeys(stop.signal);
+        }
+      } catch (error) {
+        if (!stop.signal.aborted) throw error;
+      } finally { unsubscribe(); }
+      if (stop.signal.reason instanceof CancelledError) return 130;
+      throw stop.signal.reason;
+    };
+    return this.raw(after, run, () => stop.abort(new CancelledError()));
   }
 
   /** Run one live question. key() returns a result when the question ends. The frame is erased, and the answer takes its place. */
@@ -158,10 +254,9 @@ export class Prompter {
         for (;;) {
           if (!this.buffer && !await this.more(q.signal)) throw new CancelledError();
           while (this.buffer) {
-            const next = nextKey(this.buffer);
-            this.buffer = next.rest;
-            if (next.key === "cancel") throw new CancelledError();
-            const result = key(next.key);
+            const pressed = await this.readKey(q.signal);
+            if (pressed === "cancel" || pressed === "eof" || (this.guided && pressed === "escape")) throw new CancelledError();
+            const result = key(pressed);
             if (result) { erase(); this.print(this.answered(q.message, result.shown)); return result.value; }
           }
           draw();
@@ -189,22 +284,23 @@ export class Prompter {
   private async typed(q: TextQuestion, secret: boolean): Promise<string> {
     const { ui } = this;
     const fallback = q.initial ?? "";
-    const shown = (value: string) => !value ? q.empty ?? "no answer" : secret ? `${ui.glyphs.mask.repeat(8)} (hidden)` : value;
+    const display = q.display ?? ((s: string) => s);
+    const shown = (value: string) => !value ? q.empty ?? "no answer" : secret ? `${ui.glyphs.mask.repeat(8)} (hidden)` : display(value);
     if (!this.live) return this.typedLine(q, secret, fallback, shown);
     let value = "";
     let problem = "";
     return this.run(q, () => {
       const room = Math.max(8, ui.width - 7);
-      const full = secret ? ui.glyphs.mask.repeat(cells(value)) : value;
-      // Only the end of a long value shows. A pasted address is much longer than the line.
-      const tail = cells(full) > room ? ui.glyphs.more + [...full].slice(-(room - 3)).join("") : full;
+      const full = secret ? ui.glyphs.mask.repeat(cells(value)) : display(value);
+      // Keep the start of an ID visible. Setup shows the end of a pasted address.
+      const tail = this.guided ? clip(full, room, ui.glyphs.more) : cells(full) > room ? ui.glyphs.more + [...full].slice(-(room - 3)).join("") : full;
       const field = value ? tail + ui.tone("gold", "_") : ui.tone("gold", "_") + ui.tone("dim", clip(fallback || q.empty || "", room, ui.glyphs.more));
       return [...this.head(q), this.rail.raw(`${ui.tone("gold", ui.glyphs.cursor)} ${field}`),
         ...(problem ? this.rail.text(problem, (s) => ui.tone("warn", s)) : []), this.foot(fallback ? "enter accepts the default" : "enter confirms")];
     }, (key) => {
       if (key === "enter") {
         const answer = value.trim() || fallback;
-        problem = (answer && q.validate?.(answer)) || "";
+        problem = !answer && q.required ? "Enter a value." : (answer && q.validate?.(answer)) || "";
         return problem ? undefined : { value: answer, shown: shown(answer) };
       }
       if (key === "back") value = [...value].slice(0, -1).join("");
@@ -226,7 +322,7 @@ export class Prompter {
       if (!this.input.isTTY) ui.write(`${secret ? "" : answer}\n`);
       // The end of the input is no answer: a secret stays empty, and another question takes its default.
       if (line === null) return answer;
-      const problem = answer ? q.validate?.(answer) : undefined;
+      const problem = answer ? q.validate?.(answer) : q.required ? "Enter a value." : undefined;
       if (!problem) { if (secret && answer) this.print(this.rail.text(shown(answer))); return answer; }
       this.print(this.rail.text(problem));
     }
@@ -238,9 +334,8 @@ export class Prompter {
     return this.raw("\n", async () => {
       for (;;) {
         if (!this.buffer && !await this.more(signal)) return null;
-        const { key, rest } = nextKey(this.buffer);
-        this.buffer = rest;
-        if (key === "cancel") throw new CancelledError();
+        const key = await this.readKey(signal);
+        if (key === "cancel" || key === "eof" || (this.guided && key === "escape")) throw new CancelledError();
         if (key === "enter") return value;
         if (key === "back") value = [...value].slice(0, -1).join("");
         else if (key === "clear") value = "";

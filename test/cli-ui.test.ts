@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { stripVTControlCharacters } from "node:util";
-import { healthColumn, healthRow } from "../src/cli/health-view.js";
-import type { Health } from "../src/doctor.js";
+import { healthColumn, healthRow, renderFixGuide } from "../src/cli/health-view.js";
+import { FDA_STEPS, type Health } from "../src/doctor.js";
 import { card, cells, clean, clip, colorLevel, createUi, rail, spinner, wrap, type Ui } from "../src/cli/ui.js";
 
 const make = (env: Record<string, string>, o: { isTTY?: boolean; columns?: number } = {}): { ui: Ui; text: () => string } => {
@@ -115,6 +115,53 @@ describe("doctor rows", () => {
       "  · info whatsapp    not checked",
     ]);
   });
+  it.each([
+    [{ LC_ALL: "en_US.UTF-8", NO_COLOR: "1" }, true, "→"],
+    [{ LC_ALL: "C" }, true, "->"],
+    [{ LANG: "en_US.ISO8859-1" }, true, "->"],
+    [{ TERM: "linux" }, true, "->"],
+    [{ TERM: "dumb" }, true, "->"],
+    [{ FORCE_COLOR: "3" }, false, "->"],
+  ] as const)("selects the command arrow for %o and tty=%s", (env, isTTY, arrow) => {
+    const { ui } = make(env, { isTTY });
+    expect(stripVTControlCharacters(render(ui).join("\n"))).toContain(arrow + " warden google reconsent");
+    expect(cells(ui.glyphs.arrow)).toBe(arrow.length);
+  });
+
+  it.each([60, 80])("retains short commands and the arrow at %i columns", width => {
+    const fix = "warden google connect <address> --id <id>";
+    const row: Health = { source: "google", status: "warn", detail: "no Google account", fix };
+    for (const locale of ["C", "en_US.UTF-8"]) {
+      const { ui } = make({ NO_COLOR: "1", LC_ALL: locale }, { columns: width, isTTY: true });
+      const lines = healthRow(ui, row, 8).slice(1);
+      expect(lines).toHaveLength(width === 60 ? 2 : 1);
+      expect(lines.map(line => line.trim()).join(" ")).toBe(ui.glyphs.arrow + " " + fix);
+      expect(lines.every(line => cells(line) <= width)).toBe(true);
+      if (width === 60) expect(lines[1]!.search(/\S/)).toBe(lines[0]!.indexOf("warden"));
+      for (const verbose of ["warden first\nwarden second", "warden " + "word ".repeat(30), "Allow Full Disk Access."]) {
+        expect(healthRow(ui, { ...row, fix: verbose }, 8).at(-1)).toContain("steps " + ui.glyphs.arrow + " warden doctor --fix");
+      }
+    }
+  });
+
+  it("collapses long fixes in both layouts and keeps every step in the guide", () => {
+    const fix = FDA_STEPS("/tmp/warden-whatsapp-reader");
+    const row: Health = { source: "whatsapp access", status: "fail", detail: "No access", fix };
+    const { ui } = make({ NO_COLOR: "1" }, { columns: 80, isTTY: true });
+    for (const width of [80, 79, 60, 40]) {
+      const lines = healthRow(ui, row, healthColumn([row]), width);
+      expect(lines).toHaveLength(2);
+      expect(lines[1]).toContain("→ warden doctor --fix");
+      expect(cells(lines[1]!)).toBeLessThanOrEqual(width);
+      if (width >= 60) expect(lines[1]).toContain("Full Disk Access steps");
+    }
+    const lines = renderFixGuide(ui, [row, { ...row, source: "healthy", status: "ok" }, ...rows]);
+    expect(lines.join(" ")).not.toMatch(/healthy|not checked|tool changed/);
+    expect(lines.join(" ").replace(/ +/g, " ")).toContain(fix);
+    expect(lines.every(line => cells(line) <= ui.width)).toBe(true);
+    expect(healthRow(ui, { ...row, fix: "Step one\nStep two" }, 15).at(-1)).toContain("Fix steps → warden doctor --fix");
+  });
+
   it("gives the word the color of its glyph", () => {
     const { ui } = make({ FORCE_COLOR: "3" });
     const text = render(ui).join("\n");

@@ -35,8 +35,19 @@ warden service start
 ```
 
 Use `warden service serve` for a foreground process after `warden service stop`.
-`warden doctor` checks every source and prints one exact fix command for each problem. `warden doctor google` (or `granola`, `notion`, `whatsapp`, `service`) checks one. It exits with 1 when a check fails. A warning does not change the exit code.
-`warden doctor --json` prints the same checks for a script, without colors: `status` (`ok`, `warn` or `fail`), `counts`, and `checks` with `source`, `status`, `detail` and `fix`. It also takes a source, before or after `--json`.
+`warden doctor` checks each source and shows how to fix problems.
+Use `warden doctor google` to check only Google.
+You can also select `granola`, `notion`, `whatsapp`, or `service`.
+The command exits with code 1 if a check fails. A warning does not change the exit code.
+
+`warden doctor --fix` shows the full steps for each problem. It does not apply the fixes.
+Use `warden doctor --fix whatsapp` to see only the steps for WhatsApp.
+You can put the source before or after the options.
+
+`warden doctor --json` prints all selected checks without colors, even with `--fix`.
+The report includes `status` (`ok`, `warn` or `fail`), `counts` and `checks`.
+Each check includes `source`, `status`, `detail` and a `fix` if one exists.
+
 `warden service restart` restarts the server, proxy and funnel, and the WhatsApp reader. Add `--no-reader` to leave the reader running.
 Use `warden setup` to update the build and services after a code change.
 Use `--no-service` to omit launchd.
@@ -785,8 +796,15 @@ Run `warden help` to see the same commands in groups by task, from setup to serv
 
 | Command | Result |
 |---|---|
-| `audit tail [n]` | Show recent entries without values. |
+| `audit tail [n] [--utc] [-f \| --follow] [--json]` | Show recent entries without values. The default is 20 entries. |
 | `audit verify` | Check the hash chain. |
+
+`warden audit tail` shows local time on a terminal. The header shows the time zone.
+If an entry has a different time zone, its timestamp includes that zone.
+Use `--utc` to show UTC on a terminal.
+Use `-f` or `--follow` to show new entries as Warden adds them. Press Ctrl+C to stop.
+With `--json` or a pipe, Warden prints one JSON object per line.
+JSON and pipe output keep the stored timestamps, even with `--utc`.
 
 **Chat and label**
 
@@ -871,7 +889,7 @@ Run `warden help` to see the same commands in groups by task, from setup to serv
 | Command | Result |
 |---|---|
 | `--version` | Show the Warden version. |
-| `doctor [service\|google\|granola\|notion\|whatsapp] [--json]` | Check each source and print one exact fix command per problem. `--json` prints JSON for a script. |
+| `doctor [service\|google\|granola\|notion\|whatsapp] [--fix] [--json]` | Check each source. `--fix` shows the steps. It does not apply the fixes. `--json` prints the checks for a script. |
 | `help` | Show the commands in groups, one group for each task. A narrow terminal shows each description below its command. |
 | `setup --name <name> [--alias <alias>]... [--no-tailscale] [--port 7410] [--home <dir>] [--funnel-port 10000]` | Scripted setup: create the config and the database, then build Warden and install the launchd services. Without a saved OpenRouter API key, it asks for one in a terminal. Give `--api-key-file <file>` or `--api-key-from-env` to avoid the question. `setup --help` shows all options. |
 | `setup [--interactive] [--defaults] [--home <dir>] [--skip <step>]...` | Set up Warden step by step. `--home` picks the data folder. `--defaults` asks nothing, and keeps the colors on a terminal. |

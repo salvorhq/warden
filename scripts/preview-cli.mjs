@@ -2,7 +2,7 @@
 // Print the terminal screens of Warden with fictional data, for screenshots and design review.
 //
 //   npm run build
-//   FORCE_COLOR=1 COLORTERM=truecolor node scripts/preview-cli.mjs setup --columns 80
+//   node scripts/preview-cli.mjs setup --columns 80
 //   node scripts/preview-cli.mjs <setup|doctor|help|lists|status|details|audit|all> [--columns 80] [--linux] [--rerun] [--plain]
 //
 // The setup screen is the real wizard: this script plays the terminal and the owner, in a temporary home folder. The services, the
@@ -32,15 +32,15 @@ for (const name of ["OPENROUTER_API_KEY", "WARDEN_SERVICE_PREFIX", "WARDEN_ALLOW
 mkdirSync(process.env.HOME, { recursive: true });
 
 const { createUi } = await import("../dist/cli/ui.js");
-const { renderHealth } = await import("../dist/cli/health-view.js");
-const { renderApprovalDetail, renderApprovalDecision, renderAgentCreated, renderAuditTail, renderAuditVerify } = await import("../dist/cli/detail-views.js");
+const { renderHealth, renderFixGuide } = await import("../dist/cli/health-view.js");
+const { auditClock, renderApprovalDetail, renderApprovalDecision, renderAgentCreated, renderAuditTail, renderAuditVerify } = await import("../dist/cli/detail-views.js");
 const { renderAgents, renderGoogle, renderApprovals, renderRules, renderTrust, renderServices } = await import("../dist/cli/list-views.js");
 const { usageText } = await import("../dist/cli/help.js");
 const { WARDEN_VERSION } = await import("../dist/version.js");
 
-// The preview shows colors also when its own output is a pipe. --plain (or NO_COLOR) removes them from the print.
-const plain = values.plain || Boolean(process.env.NO_COLOR);
-const env = { COLORTERM: "truecolor", ...process.env, TERM: "xterm-256color", FORCE_COLOR: /^[123]$/.test(process.env.FORCE_COLOR ?? "") ? process.env.FORCE_COLOR : "1", NO_COLOR: "" };
+// Simulate the same terminal for every capture. Only --plain strips its colors.
+const plain = values.plain;
+const env = { COLORTERM: "truecolor", TERM: "xterm-256color", LC_ALL: "en_US.UTF-8" };
 const print = (text) => process.stdout.write(plain ? stripVTControlCharacters(text) : text);
 // A question that this script does not know would wait forever.
 let current;
@@ -156,8 +156,11 @@ async function previewSetup() {
 }
 
 if (scene === "help" || scene === "all") print(usageText(ui) + "\n");
-if (scene === "doctor" || scene === "all") print(renderHealth(ui, DOCTOR, { version: WARDEN_VERSION }).join("\n") + "\n");
 const show = lines => print(lines.join("\n") + "\n");
+if (scene === "doctor" || scene === "all") {
+  show(renderHealth(ui, DOCTOR, { version: WARDEN_VERSION }));
+  show(renderFixGuide(ui, DOCTOR));
+}
 if (scene === "lists" || scene === "all") {
   show(renderAgents(ui, [
     { id: "claude-code", approval_mode: "client", chat_approval: true, prompt_wait_s: null, created_at: "2026-03-04T10:00:00Z" },
@@ -222,8 +225,8 @@ if (scene === "audit" || scene === "all") {
     row(106, "13:36", "codex", "request_expired", "expired", { items: [address("expired")] }),
     row(107, "13:37", "codex", "owner_decision", "approval_withdrawn", { approval_path: "owner", withdrawal: { items: 1 },
       items: [{ ...address("denied"), decision: "deny", approval: "deny" }] }),
-  ]));
-  show(renderAuditTail(ui, []));
+  ], auditClock("UTC")));
+  show(renderAuditTail(ui, [], auditClock("UTC")));
   show(renderAuditVerify(ui, { ok: true }));
   show(renderAuditVerify(ui, { ok: false, brokenAt: 101 }));
 }

@@ -118,7 +118,7 @@ describe("Linux service commands", () => {
     const report = out.join("\n");
     expect(report).toContain("0 running · 1 starting · 1 failed");
     expect(report).toMatch(/✗ FAIL Server +auto-restart \(exit-code\)/);
-    expect(report).toContain("-> warden doctor service");
+    expect(report).toContain("→ warden doctor service");
     expect(report).toMatch(/· info Dashboard +activating/);
   });
 

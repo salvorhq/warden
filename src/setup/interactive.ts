@@ -261,8 +261,8 @@ export async function runInteractiveSetup(opts: InteractiveOptions): Promise<num
   const input: InStream = opts.input ?? process.stdin;
   const ui = opts.out ? plainUi() : createUi({ stream: opts.output ?? process.stdout, ...(opts.env ? { env: opts.env } : {}) });
   // Questions need a person at both ends. --defaults on a terminal gets the wizard's look and asks nothing.
-  const guided = ui.rich && Boolean(input.isTTY) && Boolean((opts.output ?? process.stdout).isTTY) && !opts.defaults;
-  const view = ui.rich && (guided || opts.defaults) ? richView(ui) : plainView(out);
+  const guided = ui.tty && Boolean(input.isTTY) && !opts.defaults;
+  const view = ui.tty && (guided || opts.defaults) ? richView(ui) : plainView(out);
   const answers = new Answers(input, opts.defaults, out);
   const prompter = guided ? new Prompter(input, ui) : undefined;
   try {

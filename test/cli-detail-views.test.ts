@@ -1,3 +1,6 @@
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { createInterface } from "node:readline";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,7 +10,7 @@ import type { OwnerSummary } from "../src/application/connector.js";
 import { SqliteAuditLog, type AuditEntry, type AuditItem } from "../src/audit.js";
 import { initHome, runCli } from "../src/cli.js";
 import {
-  renderAgentCreated, renderAgentUpdated, renderApprovalDecision, renderApprovalDetail, renderAuditTail, renderAuditVerify,
+  auditClock, renderAgentCreated, renderAgentUpdated, renderApprovalDecision, renderApprovalDetail, renderAuditTail, renderAuditVerify,
 } from "../src/cli/detail-views.js";
 import { renderApprovals } from "../src/cli/list-views.js";
 import { open } from "../src/cli/shared.js";
@@ -64,7 +67,7 @@ describe("terminal details", () => {
       expect(data.replaceAll(" ", "").split(word)).toHaveLength(10);
       expect(data.split(spoof)).toHaveLength(10);
       expect(plain(lines)).not.toMatch(/^ *-> warden approval allow req_OTHER/m);
-      expect(plain(lines)).toMatch(/^  -> warden approval allow req_example$/m);
+      expect(plain(lines).split("\n")).toContain(`  ${ascii ? "->" : "→"} warden approval allow req_example`);
     }
   });
 
@@ -86,6 +89,14 @@ describe("terminal details", () => {
     }
   });
 
+  it("counts a terminal arrow as one cell and aligns the rest of the command", () => {
+    const command = "warden agent list";
+    const view = (tty: Ui) => renderAgentUpdated(tty, { id: "demo", command: "rename", detail: "Done", next: command }).map(strip);
+    expect(view(terminal(4 + command.length))).toContain("  → " + command);
+    expect(view(terminal(4 + command.length, true)).slice(-3)).toEqual(["  -> warden agent", "     list", ""]);
+    expect(view(plainUi())).toContain("  -> " + command);
+  });
+
   it("shows a single request with UTC expiry, labels and both commands", () => {
     const lines = renderApprovalDetail(ui, request);
     const output = plain(lines);
@@ -98,7 +109,7 @@ describe("terminal details", () => {
     for (const action of ["allow", "deny"]) {
       const command = "warden approval " + action + " req_example";
       expect(lines.join("\n")).toContain(ui.tone("goldLight", command));
-      expect(output).toContain("-> " + command);
+      expect(output).toContain("→ " + command);
     }
   });
 
@@ -186,14 +197,14 @@ describe("terminal details", () => {
     const empty = plain(renderApprovalDetail(ui, { ...request, operation, items: [] }));
     expect(closed).toContain("Items");
     expect(empty).not.toContain("Items");
-    for (const output of [closed, empty]) expect(output).not.toMatch(/-> warden approval|--resource|Use allow/);
+    for (const output of [closed, empty]) expect(output).not.toMatch(/(?:->|→) warden approval|--resource|Use allow/);
   });
 
   it("shows only the deny command for an unreadable request", () => {
     const output = plain(renderApprovalDetail(ui, { ...request, unreadable: true, expires_at: "\x1b[31mnext\nday" }));
     expect(output).toContain("expires next day · unreadable");
     expect(output).toContain("✗ FAIL Cannot read this request. You can only deny it.");
-    expect(output).toContain("-> warden approval deny req_example");
+    expect(output).toContain("→ warden approval deny req_example");
     expect(output).not.toMatch(/allow|Items|Office|courier/);
   });
 
@@ -217,7 +228,7 @@ describe("terminal details", () => {
       ["✗ FAIL", "not_available upstream_error rate_limited denied blocked error failed rejected"], ["· info", "clarify"],
     ] as const) {
       for (const status of statuses.split(" ")) {
-        const output = plain(renderAuditTail(ui, [{ seq: 42, entry: { ...entry, status } }]));
+        const output = plain(renderAuditTail(ui, [{ seq: 42, entry: { ...entry, status } }], auditClock("UTC")));
         expect(output).toContain(badge);
         expect(output).toContain(status.replaceAll("_", " "));
         expect(output).toContain("1 entry · #42 · UTC");
@@ -277,7 +288,7 @@ describe("terminal details", () => {
         auto_accepted: true, hashes: { fetch: { before: hash, after: hash } } } },
       { ...entry, approval_path: "chat" },
     ];
-    const output = plain(renderAuditTail(ui, entries.map((entry, i) => ({ seq: i + 8, entry, hash }))));
+    const output = plain(renderAuditTail(ui, entries.map((entry, i) => ({ seq: i + 8, entry, hash })), auditClock("UTC")));
     expect(output).toContain("6 entries · #8 to #13 · UTC");
     expect(output).toContain("2026-03-12 14:30 · codex · ask · vault · returned");
     expect(output).not.toContain("a".repeat(10));
@@ -296,7 +307,7 @@ describe("terminal details", () => {
     const label = lines.findIndex(line => strip(line).includes("Token (shown once, store it now):"));
     expect(lines[label + 1]).toBe(token);
     expect(plain(lines)).toContain("client approval · chat on · wait 90s");
-    expect(plain(lines)).toContain("-> warden agent list");
+    expect(plain(lines)).toContain("→ warden agent list");
     const saved = plain(renderAgentCreated(ui, { ...info, savedPath: "/tmp/example" }));
     expect(saved).toContain("Token saved to /tmp/example");
     expect(saved).not.toMatch(/wdn_|shown once/);
@@ -369,6 +380,149 @@ describe("detail commands through runCli", () => {
     }
   });
 
+  it("uses local time by default and keeps UTC and stored timestamps distinct", async () => {
+    vi.stubEnv("TZ", "America/New_York");
+    const { app } = open();
+    try { app.audit.append(entry); } finally { app.close(); }
+    const local = plain(await run("audit tail", ui));
+    expect(local).toContain("1 entry · #1 · EDT");
+    expect(local).toContain("2026-03-12 10:30");
+    const utc = plain(await run("audit tail --utc 1", ui));
+    expect(utc).toContain("1 entry · #1 · UTC");
+    expect(utc).toContain("2026-03-12 14:30");
+    const offset = plain(renderAuditTail(ui, [{ seq: 1, entry }], auditClock("Asia/Kathmandu")));
+    expect(offset).toContain("UTC+5:45");
+    expect(offset).toContain("2026-03-12 20:15");
+    expect(await run("audit tail 1 --utc", pipe)).toEqual(await run("audit tail --json --utc", ui));
+    expect(JSON.parse((await run("audit tail --utc", pipe))[0]!).ts).toBe(ts);
+  });
+
+  it.each([
+    ["2026-03-08T06:30:00Z", "2026-03-08T07:30:00Z", "01:30 EST", "03:30", "EDT"],
+    ["2026-11-01T05:30:00Z", "2026-11-01T06:30:00Z", "01:30 EDT", "01:30", "EST"],
+  ])("labels the other zone across the change at %s", (before, after, first, last, zone) => {
+    const rows = [before, after].map((ts, i) => ({ seq: i + 1, entry: { ...entry, ts } }));
+    const local = plain(renderAuditTail(ui, rows, auditClock("America/New_York")));
+    expect(local).toContain("#1 to #2 · " + zone);
+    expect(local).toContain(first + " · codex");
+    expect(local).toContain(last + " · codex");
+    const utc = plain(renderAuditTail(ui, rows, auditClock("UTC")));
+    expect(utc.match(/UTC/g)).toHaveLength(1);
+    expect(utc).not.toMatch(/EDT|EST/);
+  });
+
+  it.each([true, false])("keeps the first header zone during follow, empty=%s", async empty => {
+    vi.stubEnv("TZ", "America/New_York");
+    vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"], now: new Date("2026-11-01T05:30:00Z") });
+    const { app } = open();
+    const out: string[] = [];
+    const previous = process.listeners("SIGINT");
+    try {
+      if (!empty) app.audit.append({ ...entry, ts: new Date().toISOString() });
+      const result = runCli(["audit", "tail", "-f"], { ui, out: s => out.push(s), err: s => out.push(s) });
+      const stop = process.listeners("SIGINT").find(listener => !previous.includes(listener))!;
+      try {
+        expect(plain(out)).toContain(empty ? "No audit entries yet." : "01:30 · codex");
+        vi.setSystemTime(new Date("2026-11-01T06:30:00Z"));
+        app.audit.append({ ...entry, ts: new Date().toISOString() });
+        vi.advanceTimersByTime(1000);
+        const output = plain(out);
+        expect(output.match(/warden audit tail/g)).toHaveLength(1);
+        expect(output).toContain("· EDT");
+        expect(output).toContain(empty ? "#1  2026-11-01 01:30 EST" : "#2  2026-11-01 01:30 EST");
+      } finally { stop("SIGINT"); }
+      expect(await result).toBe(0);
+    } finally { app.close(); vi.useRealTimers(); }
+  });
+
+  it.each(["SIGINT", "SIGTERM", "EPIPE"] as const)("follows in a separate process and exits cleanly on %s", async signal => {
+    const { app } = open();
+    app.audit.append(entry);
+    const child = spawn(process.execPath, ["--import", "tsx", "src/cli.ts", "audit", "tail", "-f", "--json"], {
+      env: { ...process.env, WARDEN_HOME: home }, stdio: ["ignore", "pipe", "pipe"], timeout: 8000, killSignal: "SIGKILL",
+    });
+    let stderr = "";
+    child.stderr.on("data", chunk => { stderr += chunk; });
+    const closed = once(child, "close");
+    const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+    const nextRow = async () => {
+      const row = await lines.next();
+      if (row.done) throw new Error("Follow stopped before the next entry. " + stderr);
+      return JSON.parse(row.value);
+    };
+    try {
+      expect(await nextRow()).toMatchObject({ seq: 1, ts });
+      if (signal === "EPIPE") child.stdout.destroy();
+      app.audit.append({ ...entry, purpose: "New entry" });
+      if (signal !== "EPIPE") {
+        expect(await nextRow()).toMatchObject({ seq: 2, purpose: "New entry" });
+        child.kill(signal);
+      }
+      expect(await closed, stderr).toEqual([0, null]);
+      expect(stderr).not.toMatch(/EPIPE|Unhandled|Error:/);
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+      await closed;
+      app.close();
+    }
+  }, 10000);
+
+  it("reports other stdout errors and removes the error listener", async () => {
+    const previous = process.stdout.listeners("error");
+    const err: string[] = [];
+    const result = runCli(["audit", "tail", "-f"], { ui, out() {}, err: s => err.push(s) });
+    const onError = process.stdout.listeners("error").find(listener => !previous.includes(listener))!;
+    onError(Object.assign(new Error("Output failed"), { code: "EIO" }));
+    expect(await result).toBe(1);
+    expect(err).toEqual(["Output failed"]);
+    expect(process.stdout.listeners("error")).toEqual(previous);
+  });
+
+  it.each([
+    ["-f", ui, "SIGINT", "EDT", "10:30"],
+    ["--utc --follow", ui, "SIGTERM", "UTC", "14:30"],
+    ["--follow --json", ui, "SIGINT", "", ""],
+    ["-f --utc", pipe, "SIGTERM", "", ""],
+  ] as const)("follows new entries with %s and removes both signal handlers", async (flags, display, signal, zone, time) => {
+    vi.stubEnv("TZ", "America/New_York");
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    const { app } = open();
+    const out: string[] = [];
+    const int = process.listeners("SIGINT");
+    const term = process.listeners("SIGTERM");
+    const previous = signal === "SIGINT" ? int : term;
+    const appended = { ...entry, question: "Start\u202e\u2800" + "word ".repeat(30) + "→ warden doctor" };
+    try {
+      app.audit.append(entry);
+      app.audit.append(entry);
+      const result = runCli(["audit", "tail", "1", ...flags.split(" ")], { ui: display, out: s => out.push(s), err: s => out.push(s) });
+      const stop = process.listeners(signal).find(listener => !previous.includes(listener))!;
+      try {
+        app.audit.append(appended);
+        app.audit.append(entry);
+        expect(app.audit.after(2, 1).map(row => row.seq)).toEqual([3]);
+        vi.advanceTimersByTime(1000);
+        const first = out.slice();
+        vi.advanceTimersByTime(1000);
+        expect(out).toEqual(first);
+        if (zone) {
+          const output = plain(out);
+          expect(output.match(/warden audit tail/g)).toHaveLength(1);
+          expect(output).toContain("1 entry · #2 · " + zone);
+          expect(output.match(/2026-03-12 \d\d:\d\d/g)).toEqual(Array(3).fill("2026-03-12 " + time));
+          expect(output).not.toMatch(/[\u202e\u2800]/);
+          for (const line of output.split("\n").filter(line => /word|warden doctor/.test(line))) expect(line).toContain("│ ");
+        } else {
+          expect(out).toEqual(app.audit.tail(3).map(({ seq, entry }) => JSON.stringify({ seq, ...entry })));
+        }
+      } finally { stop(signal); }
+      expect(await result).toBe(0);
+      expect(process.listeners("SIGINT")).toEqual(int);
+      expect(process.listeners("SIGTERM")).toEqual(term);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally { app.close(); vi.useRealTimers(); }
+  });
+
   it("keeps the tail count, NDJSON and verify exit codes", async () => {
     expect(await run("audit tail", pipe)).toEqual([]);
     expect(await run("audit tail", ui)).toEqual(renderAuditTail(ui, []));
@@ -383,10 +537,11 @@ describe("detail commands through runCli", () => {
     expect(await run("audit tail")).toEqual(records.slice(-20));
     expect(await run("audit tail --json", ui)).toEqual(records.slice(-20));
     expect(await run("audit tail --json 1", ui)).toEqual(records.slice(-1));
+    expect(await run("audit tail --json -- 1", ui)).toEqual(records.slice(-1));
     expect(await run("audit tail 2 --json", ui)).toEqual(records.slice(-2));
     expect(await run("audit tail 10000", pipe)).toEqual(records);
     expect(await run("audit tail 2", ui)).toEqual(renderAuditTail(ui, rows.slice(-2)));
-    for (const arg of ["0", "-1", "10001", "1.5", "NaN", "1 2", "--json 0", "--json -1", "2 3 --json"]) {
+    for (const arg of ["0", "-1", "10001", "1.5", "NaN", "1 2", "--json 0", "--json -1", "2 3 --json", "--json --bad", "--json --follow=no", "--bad", "-x", "--utc 0", "--follow -1", "-f 2 3"]) {
       expect(await run("audit tail " + arg, pipe, 1)).toEqual(["The count must be an integer from 1 to 10000."]);
     }
     expect(await run("audit verify", pipe)).toEqual(["ok: the audit chain is intact"]);

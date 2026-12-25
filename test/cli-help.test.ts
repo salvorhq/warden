@@ -16,7 +16,7 @@ const NEW_SYNTAX = `
   agent list | remove <id> | rename <old-id> <new-id>
   approval <allow|deny> <request-id> [--resource <uri>]
   approval list | show <request-id>
-  audit tail [n] | verify
+  audit tail [n] [--utc] [-f | --follow] [--json] | verify
   chat label <chat> <label> | unlabel <chat> <label>
   chat list [--recent] [--label <name>] [--archived]
   label list
@@ -38,7 +38,7 @@ const NEW_SYNTAX = `
   service restart [--no-reader]
   service serve | start | status | stop
   --version
-  doctor [service|google|granola|notion|whatsapp] [--json]
+  doctor [service|google|granola|notion|whatsapp] [--fix] [--json]
   help
   setup --name <name> [--alias <alias>]... [--no-tailscale] [--port 7410] [--home <dir>] [--agent <id>] [--funnel-port 10000] [--no-service]
   setup [--interactive] [--defaults] [--home <dir>] [--skip <step>]...

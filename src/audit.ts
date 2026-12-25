@@ -368,6 +368,15 @@ export class SqliteAuditLog implements AuditLog, AuditCheckpointReader {
     return result.ok ? { ok: true } : { ok: false, brokenAt: result.brokenAt };
   }
 
+  /** Oldest first so a busy writer cannot push unread entries out of the next batch. */
+  after(seq: number, limit: number): AuditRow[] {
+    nonNegativeInteger(seq, "lower bound");
+    positiveInteger(limit, "page limit", 10_000);
+    const rows = statement(this.db, "SELECT seq, hash, entry FROM audit WHERE seq > ? ORDER BY seq LIMIT ?")
+      .all(seq, limit) as StoredAuditRow[];
+    return rows.map(decodeRow);
+  }
+
   tail(n: number): Array<{ seq: number; hash: string; entry: AuditEntry }> {
     if (!Number.isSafeInteger(n) || n < 0) throw new Error("The audit count must be a non-negative integer");
     const rows = statement(this.db, "SELECT seq, hash, entry FROM audit ORDER BY seq DESC LIMIT ?").all(n) as Array<{

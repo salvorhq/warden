@@ -1,6 +1,7 @@
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdtempSync, readdirSync, rmSync, statSync, truncateSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { stripVTControlCharacters } from "node:util";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 // A Linux computer with a fake systemd. Then every status has one sure source: warden (ok or fail), linger (ok or warn),
@@ -10,11 +11,15 @@ vi.mock("node:os", async (actual) => ({ ...await actual<typeof import("node:os")
 vi.mock("../src/setup/services.js", async (actual) => ({ ...await actual<typeof import("../src/setup/services.js")>(),
   systemdOwnership: () => "ours", systemdActivity: () => system.activity, lingerEnabled: () => system.linger }));
 
+import { open } from "../src/cli/shared.js";
 import { initHome, runCli } from "../src/cli.js";
 import { createUi } from "../src/cli/ui.js";
 import { paths } from "../src/setup/paths.js";
 import { runInteractiveSetup } from "../src/setup/interactive.js";
 import type { StepId } from "../src/setup/plan.js";
+import { openDiagnosticDb } from "../src/db.js";
+import { GranolaVault } from "../src/granola/credentials.js";
+import { NotionVault } from "../src/notion/credentials.js";
 import { loadConfig } from "../src/config.js";
 import { FakeTerminal } from "./helpers/terminal.js";
 
@@ -95,6 +100,139 @@ describe("setup checks", () => {
       expect(terminal.text).toContain("The data folder is not set up yet.");
       expect(terminal.text).toContain("it does not exist yet");
       expect(existsSync(db)).toBe(false);
+    }
+  });
+});
+
+describe("doctor guide", () => {
+  it("shows steps for warnings and failures in either flag order without applying them", async () => {
+    system.activity = "inactive";
+    system.linger = false;
+    const before = await doctor("service", "--json");
+    const guide = await doctor("--fix", "service");
+    expect(guide.code).toBe(1);
+    expect(guide.text).toContain("warden service start");
+    expect(guide.text).toContain("sudo loginctl enable-linger");
+    expect(guide.text).not.toContain("google");
+    expect((await doctor("service", "--fix")).text).toBe(guide.text);
+    expect(await doctor("--fix", "service", "--json")).toEqual(before);
+    expect(await doctor("--json", "--fix")).toEqual(await doctor("--json"));
+  });
+
+  it("prints one line when there are no fixes and rejects unknown sources", async () => {
+    for (const source of ["service", "whatsapp"]) {
+      expect(await doctor(source, "--fix")).toMatchObject({ code: 0, text: "No checks need a fix." });
+    }
+    expect((await doctor("--fix", "unknown")).code).toBe(1);
+  });
+
+  it("reads closed and active databases without creating files or changing the database", async () => {
+    const path = paths.db(loadConfig());
+    const before = readdirSync(home);
+    const stat = statSync(path);
+    expect((await doctor("--fix", "google")).text).toContain("warden google connect");
+    expect(readdirSync(home)).toEqual(before);
+    expect(statSync(path).ctimeMs).toBe(stat.ctimeMs);
+    const { app } = open();
+    try {
+      app.emailAccounts.add("demo", "alex@example.com", "api");
+      expect((await doctor("google", "--fix")).text).toContain("warden google reconsent");
+    } finally { app.close(); }
+  });
+
+  it("reads a committed account from a leftover WAL without a shared memory index", async () => {
+    const path = paths.db(loadConfig());
+    const copy = join(home, "snapshot.db");
+    const { app } = open();
+    try {
+      app.db.pragma("wal_checkpoint(TRUNCATE)");
+      app.emailAccounts.add("demo", "alex@example.com", "api");
+      for (const suffix of ["", "-wal"]) copyFileSync(path + suffix, copy + suffix);
+    } finally { app.close(); }
+    const db = await openDiagnosticDb(copy);
+    try {
+      expect(db?.prepare("PRAGMA busy_timeout").get()).toEqual({ timeout: 5000 });
+      expect(db?.prepare("SELECT id FROM email_accounts").all()).toEqual([{ id: "demo" }]);
+    } finally { db?.close(); }
+  });
+
+  it.each(["empty", "newer"])("reports a Google failure and continues when the database is %s", async kind => {
+    const path = paths.db(loadConfig());
+    if (kind === "empty") truncateSync(path, 0);
+    else {
+      const { app } = open();
+      try { app.db.exec("UPDATE schema_version SET version = 9999"); } finally { app.close(); }
+      await expect(openDiagnosticDb(path)).rejects.toThrow(/newer than supported/);
+    }
+    const result = await doctor("--fix", "--json");
+    expect(result.code).toBe(1);
+    expect(result.err).toBe("");
+    const report = JSON.parse(result.text) as Report;
+    expect(report.checks.filter(row => row.source === "google")).toEqual([
+      expect.objectContaining({ status: "fail", detail: "cannot read Google accounts from the database" }),
+    ]);
+    expect(report.checks.map(row => row.source)).toEqual(["warden", "linger", "google", "granola", "notion", "whatsapp"]);
+    const guide = await doctor("--fix");
+    expect(stripVTControlCharacters(guide.text)).toContain("FAIL google");
+    expect(guide.text).toContain("warden notion connect");
+  });
+
+  it.each([0o600, 0o644])("matches doctor for both connected sources without changing key mode %i", async mode => {
+    const account = {
+      resource: "https://example.test/mcp",
+      server: { issuer: "https://example.test", authorization_endpoint: "/auth", token_endpoint: "/token", registration_endpoint: "/reg", scopes_supported: [] },
+      client: { client_id: "demo", client_secret: null, redirect_uri: "http://127.0.0.1:1/callback" },
+      tokens: { access_token: "fixture", refresh_token: "fixture", expires_at: Date.now() + 3600000 },
+      fingerprint: { all: "fixture", tools: {} },
+    };
+    new GranolaVault(paths.upstreamDir("granola")).save(account);
+    new NotionVault(paths.upstreamDir("notion")).save({ ...account, workspace: null, review: null });
+    const sources = ["notion", "granola"] as const;
+    const keys = sources.map(source => join(paths.upstreamDir(source), "key"));
+    for (const key of keys) chmodSync(key, mode);
+    const guide = await doctor("--fix", "--json");
+    for (const key of keys) expect(statSync(key).mode & 0o777).toBe(mode);
+    const report = JSON.parse(guide.text) as Report;
+    for (const source of sources) expect(report.checks).toContainEqual({ source, status: "ok", detail: "connected" });
+    expect(guide).toEqual(await doctor("--json"));
+    for (const key of keys) expect(statSync(key).mode & 0o777).toBe(0o600);
+  });
+
+  it.each([["C", "xterm", "x"], ["en_US.UTF-8", "linux", "x"], ["en_US.UTF-8", "xterm", "✗"]])(
+    "uses the pipe locale %s and TERM %s even with forced color", async (locale, term, glyph) => {
+      vi.stubEnv("LC_ALL", locale);
+      vi.stubEnv("TERM", term);
+      vi.stubEnv("FORCE_COLOR", "3");
+      system.activity = "inactive";
+      const lines: string[] = [];
+      const write = (s: string) => lines.push(s);
+      const ui = createUi({ stream: { isTTY: false, write } });
+      expect(await runCli(["doctor", "service", "--fix"], { out: write, err: write, ui })).toBe(1);
+      expect(lines.join("\n")).toContain(glyph + " FAIL warden");
+      expect(lines.join("\n")).not.toContain("\x1b");
+    });
+
+  it("does not create a missing database", async () => {
+    const path = paths.db(loadConfig());
+    rmSync(path);
+    expect((await doctor("--fix")).text).toContain("warden google connect");
+    expect(existsSync(path)).toBe(false);
+  });
+
+  it.each([
+    [true, { NO_COLOR: "1", FORCE_COLOR: "3" }],
+    [true, { TERM: "dumb", FORCE_COLOR: "3" }],
+    [false, { FORCE_COLOR: "3" }],
+    [false, {}],
+  ] as const)("keeps help and doctor free of escape codes with tty=%s and %o", async (isTTY, env) => {
+    system.activity = "inactive";
+    for (const argv of [["--help"], ["doctor", "service"], ["doctor", "--fix", "service"]]) {
+      const lines: string[] = [];
+      const write = (s: string) => lines.push(s);
+      const ui = createUi({ stream: { isTTY, write }, env });
+      expect(await runCli(argv, { out: write, err: write, ui })).toBe(argv[0] === "doctor" ? 1 : 0);
+      expect(lines.join("\n")).not.toContain("\x1b");
+      if (!isTTY && argv[1] === "service") expect(lines[1]?.trim()).toBe("fix: warden service start");
     }
   });
 });

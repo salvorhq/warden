@@ -36,10 +36,36 @@ export function healthRow(ui: Ui, r: Health, column: number, width = ui.width): 
   const lines = details.map((l, i) => i ? gap + l : `  ${ui.tone(tone, `${ui.glyphs[r.status]} ${STATUS_TEXT[r.status]}`)} ${r.status === "info" ? ui.tone("dim", name) : ui.bold(name)}  ${l}`);
   if (r.fix) {
     const fix = clean(r.fix);
-    const command = isCommand(fix);
-    lines.push(...wrap(fix, room - 3).map((l, i) => `${gap}${i ? "   " : `${ui.tone(tone, "->")} `}${command ? ui.tone("goldLight", l) : l}`));
+    const arrow = ui.tone(tone, ui.glyphs.arrow);
+    const available = width - gap.length - cells(arrow) - 1;
+    const parts = wrap(fix, available);
+    if (isCommand(fix) && !fix.includes("\n") && parts.length <= 2) {
+      const indent = " ".repeat(cells(arrow) + 1);
+      lines.push(...parts.map((part, i) => gap + (i ? indent : arrow + " ") + ui.tone("goldLight", part)));
+    } else {
+      const command = ui.tone("goldLight", "warden doctor --fix");
+      const summary = fix.includes("Full Disk Access") ? "Full Disk Access steps" : "Fix steps";
+      const label = cells(summary + arrow + command) + 4 <= width ? summary : "Steps";
+      const hint = `${label} ${arrow} ${command}`;
+      lines.push(" ".repeat(Math.max(2, Math.min(gap.length, width - cells(hint)))) + hint);
+    }
   }
   return lines;
+}
+
+/** Show the full instructions, including steps that do not fit under a check. */
+export function renderFixGuide(ui: Ui, rows: readonly Health[]): string[] {
+  const fixes = rows.filter(r => r.status !== "ok" && r.fix);
+  if (!fixes.length) return ["No checks need a fix."];
+  const lines = ["", "  " + ui.bold(ui.tone("gold", "warden doctor --fix"))];
+  for (const row of fixes) {
+    const badge = ui.tone(toneOf(row.status), `${ui.glyphs[row.status]} ${STATUS_TEXT[row.status]}`);
+    const fix = clean(row.fix!);
+    lines.push("", `  ${badge} ${ui.bold(clean(row.source))}`,
+      ...wrap(clean(row.detail), ui.width - 4).map(line => "    " + line),
+      ...wrap(fix, ui.width - 4).map(line => "    " + (isCommand(fix) ? ui.tone("goldLight", line) : line)));
+  }
+  return [...lines, ""];
 }
 
 /** The label column for a list of checks. */

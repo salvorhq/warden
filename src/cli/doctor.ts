@@ -1,34 +1,66 @@
 /** warden doctor: the health of each source and the one command that fixes it. */
 import { existsSync } from "node:fs";
 import { platform, userInfo } from "node:os";
-import type { App } from "../app.js";
 import { loadConfig, loadEnv, serviceLabel, type Config } from "../config.js";
+import { openDiagnosticDb } from "../db.js";
 import { READER_CHECK_TIMEOUT_MS, checkReader, formatHealth, readFdaGrant, servicePid, waitsInOpen, whatsappHealth, type Health } from "../doctor.js";
 import { calendarAccessOf, driveAccessOf, googleClient, type TokenSet } from "../google/oauth.js";
 import { staleCallbackUrl } from "../google/redirect.js";
 import { TokenStore } from "../google/tokens.js";
+import { GranolaVault } from "../granola/credentials.js";
+import { LIST_EMAIL_ACCOUNTS, type EmailAccountRow } from "../messages/email/accounts.js";
 import { WhatsAppSource, socketTransport } from "../messages/whatsapp.js";
-import { countHealth, renderHealth, worst } from "./health-view.js";
-import { UNKNOWN, type Command } from "./shared.js";
-import { plainUi, spinner } from "./ui.js";
-import { WARDEN_VERSION } from "../version.js";
+import { NotionVault } from "../notion/credentials.js";
 import { paths } from "../setup/paths.js";
 import { lingerEnabled, systemdActivity, systemdOwnership } from "../setup/services.js";
+import { readGranolaStatus, readNotionStatus, type GranolaStatus, type NotionStatus } from "../tenant-context.js";
+import { WARDEN_VERSION } from "../version.js";
+import { countHealth, renderFixGuide, renderHealth, worst } from "./health-view.js";
+import { UNKNOWN, type Command } from "./shared.js";
+import { createUi, spinner } from "./ui.js";
 
 export const doctor: Command = async (first, more, { io, openManaged }) => {
   const words = [...(first === undefined ? [] : [first]), ...more];
   const json = words.includes("--json");
-  const [sub, ...rest] = words.filter((w) => w !== "--json");
+  const fix = words.includes("--fix");
+  const [sub, ...rest] = words.filter((w) => w !== "--json" && w !== "--fix");
   if (sub && !["service", "google", "granola", "notion", "whatsapp"].includes(sub) || rest.length) return UNKNOWN;
   loadEnv();
-  const ui = io.ui ?? plainUi();
+  const ui = io.ui?.tty ? io.ui : createUi({ stream: { write() {} }, env: { ...process.env, NO_COLOR: "1" } });
   const busy = json ? undefined : spinner(ui, "Checking Warden...");
   let rows: Health[];
-  try { rows = await doctorRows(sub, loadConfig(), openManaged); } finally { busy?.stop(); }
+  try {
+    const config = loadConfig();
+    rows = await doctorRows(sub, config, fix ? () => ({ app: readOnlyChecks(config) }) : openManaged);
+  } finally { busy?.stop(); }
   if (json) io.out(JSON.stringify({ status: worst(rows), counts: countHealth(rows), checks: rows.map(({ source, status, detail, fix }) => ({ source, status, detail, ...(fix ? { fix } : {}) })) }, null, 2));
-  else for (const line of ui.rich ? renderHealth(ui, rows, { version: WARDEN_VERSION }) : formatHealth(rows)) io.out(line);
+  else {
+    const lines = fix ? renderFixGuide(ui, rows) : ui.tty ? renderHealth(ui, rows, { version: WARDEN_VERSION }) : formatHealth(rows);
+    for (const line of lines) io.out(line);
+  }
   return rows.some((r) => r.status === "fail") ? 1 : 0;
 };
+
+interface Checks {
+  emailAccounts: { list(): EmailAccountRow[] | Promise<EmailAccountRow[]> };
+  granolaStatus(): GranolaStatus;
+  notionStatus(): NotionStatus;
+}
+
+// Normal app startup can migrate the database, seed the catalog and remove stale jobs.
+function readOnlyChecks(config: Config): Checks {
+  return {
+    emailAccounts: {
+      async list() {
+        const db = await openDiagnosticDb(paths.db(config));
+        if (!db) return [];
+        try { return db.prepare(LIST_EMAIL_ACCOUNTS).all() as unknown as EmailAccountRow[]; } finally { db.close(); }
+      },
+    },
+    granolaStatus: () => readGranolaStatus(() => new GranolaVault(paths.upstreamDir("granola")).load({ readOnly: true })),
+    notionStatus: () => readNotionStatus(() => new NotionVault(paths.upstreamDir("notion")).load({ readOnly: true }), () => 0),
+  };
+}
 
 function serverHealth(): Health {
   const label = serviceLabel("server");
@@ -59,7 +91,7 @@ function lingerHealth(): Health {
 }
 
 /** Every check, or the checks of one source. The setup wizard uses the same rows after it connects a source. */
-export async function doctorRows(only: string | undefined, config: Config, openApp: () => { app: App }): Promise<Health[]> {
+export async function doctorRows(only: string | undefined, config: Config, openApp: () => { app: Checks }): Promise<Health[]> {
   const rows: Health[] = [];
   const want = (s: string) => !only || only === s;
   if (want("service")) {
@@ -69,11 +101,16 @@ export async function doctorRows(only: string | undefined, config: Config, openA
   if (want("google") || want("granola") || want("notion")) {
     const { app } = openApp();
     if (want("google")) {
-      const accounts = app.emailAccounts.list();
+      let accounts: EmailAccountRow[] | undefined;
+      try { accounts = await app.emailAccounts.list(); }
+      catch {
+        rows.push({ source: "google", status: "fail", detail: "cannot read Google accounts from the database",
+          fix: "Check the database path, file permissions and Warden version." });
+      }
       const tokens = new TokenStore(paths.googleDir(), () => googleClient(config, loadEnv()));
-      if (!accounts.length) rows.push({ source: "google", status: "warn", detail: "no Google account", fix: "warden google connect <address> --id <id>", unset: true });
-      const one = accounts.length === 1;
-      for (const a of accounts) {
+      if (accounts?.length === 0) rows.push({ source: "google", status: "warn", detail: "no Google account", fix: "warden google connect <address> --id <id>", unset: true });
+      const one = accounts?.length === 1;
+      for (const a of accounts ?? []) {
         // One command signs in again and adds missing scopes.
         const reconsent = `warden google reconsent${one ? "" : " " + a.id}`;
         let set: TokenSet | null = null;

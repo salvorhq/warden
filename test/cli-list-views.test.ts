@@ -86,7 +86,7 @@ describe("terminal lists", () => {
         rail + spoof,
         rail + purpose,
         rail + spoof,
-        "-> warden approval show req_a3WT69mgVtZ1",
+        `${locale === "C" ? "->" : "→"} warden approval show req_a3WT69mgVtZ1`,
       ]);
       for (const line of lines) expect(cells(line)).toBeLessThanOrEqual(ui.width);
     }
@@ -134,7 +134,7 @@ describe("terminal lists", () => {
   it("explains trust changes in a dim footer without suggesting --accept", () => {
     const ui = terminal(60);
     const output = renderTrust(ui, { granola: false, notion: false, gmail: false }).join("\n");
-    expect(output).not.toMatch(/--accept|->/);
+    expect(output).not.toMatch(/--accept|->|→/);
     expect(output).toContain(ui.tone("dim", "warden trust set <source> <auto|strict|default>"));
     expect(output).toContain(ui.tone("dim", "Auto-accept takes effect after warden service restart."));
   });

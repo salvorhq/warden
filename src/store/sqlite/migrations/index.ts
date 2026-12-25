@@ -8,9 +8,15 @@ import { addOwnerDecisionIndex } from "./005-owner-decision-index.js";
 
 export const SCHEMA_VERSION = 5;
 
-export function assertSchemaSupported(db: SqlDatabase): number {
-  if (!statement(db, "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_version'").get()) return 0;
-  const rows = statement(db, "SELECT version FROM schema_version").all() as Array<{ version: number }>;
+// Both the migration connection and the read-only diagnostic connection can run these queries.
+interface SchemaReader {
+  prepare(sql: string): { get(): unknown; all(): unknown[] };
+}
+
+export function assertSchemaSupported(db: SqlDatabase | SchemaReader): number {
+  const query = (sql: string) => "transaction" in db ? statement(db, sql) : db.prepare(sql);
+  if (!query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_version'").get()) return 0;
+  const rows = query("SELECT version FROM schema_version").all() as Array<{ version: number }>;
   if (rows.some(({ version }) => version > SCHEMA_VERSION)) {
     throw new Error(`The database schema version is newer than supported version ${SCHEMA_VERSION}. Upgrade Warden.`);
   }

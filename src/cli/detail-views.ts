@@ -40,13 +40,23 @@ function badge(ui: Ui, status: Status): string {
   return "  " + ui.tone(status === "info" ? "dim" : status, `${ui.glyphs[status]} ${STATUS_TEXT[status]}`) + " ";
 }
 
-const next = (ui: Ui, command: string) => block(ui, command, "  " + ui.tone("goldLight", "-> "), "goldLight");
+function next(ui: Ui, command: string): string[] {
+  const prefix = "  " + ui.tone("goldLight", ui.glyphs.arrow + " ");
+  const indent = " ".repeat(cells(prefix));
+  return fitAgentText(command, Math.max(2, ui.width - indent.length))
+    .map((line, i) => (i ? indent : prefix) + ui.tone("goldLight", line));
+}
 
-function timestamp(raw: string, suffix = ""): string {
-  const value = text(raw);
-  if (!/^\d{4}-\d\d-\d\dT\d\d:\d\d.*(?:Z|[+-]\d\d:?\d\d)$/.test(value)) return value;
+function parseTimestamp(value: string): Date | undefined {
+  if (!/^\d{4}-\d\d-\d\dT\d\d:\d\d.*(?:Z|[+-]\d\d:?\d\d)$/.test(value)) return;
   const date = new Date(value);
-  return Number.isFinite(date.getTime()) ? date.toISOString().slice(0, 16).replace("T", " ") + suffix : value;
+  return Number.isFinite(date.getTime()) ? date : undefined;
+}
+
+function expiry(raw: string): string {
+  const value = text(raw);
+  const date = parseTimestamp(value);
+  return date ? date.toISOString().slice(0, 16).replace("T", " ") + " UTC" : value;
 }
 
 function itemStatus(state: string): Status {
@@ -61,7 +71,7 @@ function itemStatus(state: string): Status {
 export function renderApprovalDetail(ui: Ui, request: OwnerSummary): string[] {
   const { id, agent, operation, items } = request;
   const lines = header(ui, "approval show", [id, agent, `${request.approval_mode} approval`,
-    "expires " + timestamp(request.expires_at, " UTC"), request.unreadable ? "unreadable" : ""]);
+    "expires " + expiry(request.expires_at), request.unreadable ? "unreadable" : ""]);
   const deny = next(ui, `warden approval deny ${id}`);
   if (request.unreadable) {
     return [...lines, ...block(ui, "Cannot read this request. You can only deny it.", badge(ui, "fail")), "", ...deny, ""];
@@ -150,25 +160,53 @@ function auditContext(entry: AuditEntry): string {
   return approval_path === "none" ? "" : `${approval_path} approval`;
 }
 
-export function renderAuditTail(ui: Ui, entries: readonly { seq: number; hash?: string; entry: AuditEntry }[]): string[] {
+type TailRows = readonly { seq: number; hash?: string; entry: AuditEntry }[];
+
+export function auditClock(timeZone?: string) {
+  const format = new Intl.DateTimeFormat("en-US", {
+    timeZone, timeZoneName: "short", year: "numeric", month: "2-digit", day: "2-digit",
+    hourCycle: "h23", hour: "2-digit", minute: "2-digit",
+  });
+  const parts = (date: Date) => Object.fromEntries(format.formatToParts(date).map(p => [p.type, p.value]));
+  return {
+    zone(raw?: string) {
+      const date = raw && parseTimestamp(text(raw));
+      return parts(date || new Date()).timeZoneName!.replace(/^GMT/, "UTC");
+    },
+    timestamp(raw: string, headerZone: string) {
+      const value = text(raw);
+      const date = parseTimestamp(value);
+      if (!date) return value;
+      const { year, month, day, hour, minute, timeZoneName } = parts(date);
+      const zone = timeZoneName!.replace(/^GMT/, "UTC");
+      return `${year}-${month}-${day} ${hour}:${minute}${zone === headerZone ? "" : " " + zone}`;
+    },
+  };
+}
+
+export function renderAuditTail(ui: Ui, entries: TailRows, clock = auditClock(), headerZone = clock.zone(entries.at(-1)?.entry.ts)): string[] {
   const n = entries.length;
   const lines = header(ui, "audit tail", [n === 1 ? "1 entry" : `${n} entries`,
-    n === 1 ? `#${entries[0]!.seq}` : n ? `#${entries[0]!.seq} to #${entries[n - 1]!.seq}` : "", "UTC"]);
-  if (!n) return [...lines, "  No audit entries yet.", ""];
+    n === 1 ? `#${entries[0]!.seq}` : n ? `#${entries[0]!.seq} to #${entries[n - 1]!.seq}` : "", headerZone]);
+  return [...lines, ...(n ? renderAuditRows(ui, entries, clock, headerZone) : ["  No audit entries yet."]), ""];
+}
+
+export function renderAuditRows(ui: Ui, entries: TailRows, clock: ReturnType<typeof auditClock>, headerZone: string): string[] {
+  const lines: string[] = [];
   const column = entries.reduce((max, row) => Math.max(max, String(row.seq).length + 1), 0);
   const indent = " ".repeat(9 + column + 2);
   for (const { seq, entry } of entries) {
     const prefix = badge(ui, auditStatus(entry)) + ui.bold(pad(`#${seq}`, column)) + "  ";
     const result = (entry.status === "ok" || entry.status === "decision_recorded") && entry.items.length
       ? [...new Set(entry.items.map(i => i.outcome))].join(", ") : entry.status;
-    const detail = [timestamp(entry.ts), entry.agent, entry.tool, entry.source ?? "", result.replaceAll("_", " ")];
+    const detail = [clock.timestamp(entry.ts, headerZone), entry.agent, entry.tool, entry.source ?? "", result.replaceAll("_", " ")];
     lines.push(...block(ui, detail, prefix));
     const context = auditContext(entry);
     if (context) lines.push(...block(ui, context, indent, "dim"));
     const quote = [entry.question, entry.purpose, entry.note].find(s => s && text(s));
     if (quote) lines.push(...block(ui, quote, indent, "dim", "audit"));
   }
-  return [...lines, ""];
+  return lines;
 }
 
 export function renderAuditVerify(ui: Ui, result: { ok: boolean; brokenAt?: number }): string[] {

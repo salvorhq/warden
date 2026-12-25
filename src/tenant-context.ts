@@ -400,14 +400,7 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
   const notionSource: NotionSource = options.notionSource ?? notionMcp!;
   const notionWorkspace = () => { try { return notionVault.load()?.workspace?.name ?? null; } catch { return null; } };
   const notion = new NotionFlow({ source: notionSource, policy: notionPolicy, config, now, lifecycle, workspace: notionWorkspace });
-  const notionStatus = (): NotionStatus => {
-    let credentials;
-    try { credentials = notionVault.load(); } catch { return { state: "unreadable", workspace: null, tools: 0, hidden: [], changed: [], reviewedAt: null }; }
-    if (!credentials && !options.notionSource) return { state: "not_connected", workspace: null, tools: 0, hidden: [], changed: [], reviewedAt: null };
-    const review = credentials?.review ?? null;
-    const state = !options.notionSource && !credentials?.fingerprint ? "not_checked" : notionMcp?.blocked || review?.changed.length ? "blocked" : "ok";
-    return { state, workspace: credentials?.workspace?.name ?? null, tools: notionSource.tools().size, hidden: review?.hidden ?? [], changed: review?.changed ?? [], reviewedAt: review?.at ?? null };
-  };
+  const notionStatus = (): NotionStatus => readNotionStatus(() => notionVault.load(), () => notionSource.tools().size, !!options.notionSource, notionMcp?.blocked);
   // The WhatsApp reader runs on the owner's Mac. The hosted profile has none.
   // buildApp passes the file checks (reader socket, reader program). Here the default reads only the source in use.
   const whatsappEnabled = !can.whatsapp ? () => false : options.whatsappEnabled ?? (() => givenSource !== undefined);
@@ -420,13 +413,7 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
       fetchImpl: googleFetch, bearer: googleBearer(a.id), refresh: () => tokens.invalidate(a.id) })) });
   // A fixture source without a test folder is always on, as before this fix.
   const fixtureOnly = options.granolaSource !== undefined && options.granolaHome === undefined;
-  const granolaStatus = (): GranolaStatus => {
-    if (fixtureOnly) return { state: "ok" };
-    let credentials;
-    try { credentials = granolaVault.load(); } catch { return { state: "unreadable" }; }
-    if (!credentials) return { state: "not_connected" };
-    return { state: credentials.fingerprint ? "ok" : "not_checked" };
-  };
+  const granolaStatus = (): GranolaStatus => fixtureOnly ? { state: "ok" } : readGranolaStatus(() => granolaVault.load());
   // The 13 Notion tools share one folder. One read of the files serves all of them in one check.
   const notionFixtureOnly = options.notionSource !== undefined && options.notionHome === undefined;
   let notionMark: { at: number; stamp: string } | null = null;
@@ -505,6 +492,22 @@ export interface NotionStatus {
   /** Allowed upstream tools whose schema changed since the pin. */
   changed: string[];
   reviewedAt: string | null;
+}
+
+export function readNotionStatus(load: NotionCredentialSource["load"], tools: () => number, fixture = false, blocked = false): NotionStatus {
+  let credentials;
+  try { credentials = load(); } catch { return { state: "unreadable", workspace: null, tools: 0, hidden: [], changed: [], reviewedAt: null }; }
+  if (!credentials && !fixture) return { state: "not_connected", workspace: null, tools: 0, hidden: [], changed: [], reviewedAt: null };
+  const review = credentials?.review ?? null;
+  const state = !fixture && !credentials?.fingerprint ? "not_checked" : blocked || review?.changed.length ? "blocked" : "ok";
+  return { state, workspace: credentials?.workspace?.name ?? null, tools: tools(), hidden: review?.hidden ?? [], changed: review?.changed ?? [], reviewedAt: review?.at ?? null };
+}
+
+export function readGranolaStatus(load: GranolaCredentialSource["load"]): GranolaStatus {
+  let credentials;
+  try { credentials = load(); } catch { return { state: "unreadable" }; }
+  if (!credentials) return { state: "not_connected" };
+  return { state: credentials.fingerprint ? "ok" : "not_checked" };
 }
 
 /** the titles of the pages that Notion rules name. Owner pages only; Warden stores no title. */

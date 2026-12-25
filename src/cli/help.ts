@@ -24,7 +24,7 @@ export const QUICKSTART: readonly (readonly [string, string])[] = [
 export const HELP_GROUPS: [heading: string, entries: HelpEntry[]][] = [
   ["Setup and help", [
     ["--version", "Show the Warden version"],
-    ["doctor", "Show the health and the fix of each source", "[service|google|granola|notion|whatsapp]", "[--json]"],
+    ["doctor", "Check sources. --fix shows steps only", "[service|google|granola|notion|whatsapp]", "[--fix]", "[--json]"],
     ["help", "Show this text"],
     ["setup", "Step by step. --help lists every flag", "[--interactive]", "[--defaults]", "[--home <dir>]", "[--skip <step>]..."],
     ["setup --name <name>", "From flags. Asks only for a missing key", "[--alias <alias>]...", "[--no-tailscale]", "[--port 7410]",
@@ -84,7 +84,7 @@ export const HELP_GROUPS: [heading: string, entries: HelpEntry[]][] = [
     ["vault set <key> <value>", "Set a string or JSON value"],
   ]],
   ["Audit and feedback", [
-    ["audit tail [n]", "Show recent entries without values"],
+    ["audit tail [n]", "Show recent entries. -f follows new ones", "[--utc]", "[-f | --follow]", "[--json]"],
     ["audit verify", "Check the hash chain"],
     ["feedback export", "Save an attachment to a private file", "<attachment-id>", "<file>"],
     ["feedback list [n]", "Show recent feedback IDs (default 20)"],

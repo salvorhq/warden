@@ -32,13 +32,14 @@ export type Tone = keyof typeof TONES;
 const UNICODE = Object.freeze({
   ok: "✓", warn: "!", fail: "✗", info: "·", active: "◆", done: "◇", stepWarn: "▲", rail: "│", start: "┌", end: "└", tee: "├", line: "─",
   topLeft: "╭", topRight: "╮", bottomLeft: "╰", bottomRight: "╯", cursor: "❯", checked: "◼", unchecked: "◻", radioOn: "●", radioOff: "○",
-  dot: "·", mask: "•", more: "…", keys: "↑/↓", spin: ["◒", "◐", "◓", "◑"],
+  arrow: "→", dot: "·", mask: "•", more: "…", keys: "↑/↓", spin: ["◒", "◐", "◓", "◑"],
 });
 const ASCII: Glyphs = Object.freeze({
   ok: "+", warn: "!", fail: "x", info: "-", active: "*", done: "o", stepWarn: "!", rail: "|", start: "+", end: "+", tee: "+", line: "-",
   topLeft: "+", topRight: "+", bottomLeft: "+", bottomRight: "+", cursor: ">", checked: "[x]", unchecked: "[ ]", radioOn: "(x)", radioOff: "( )",
-  dot: "-", mask: "*", more: "...", keys: "up/down", spin: ["-", "\\", "|", "/"],
+  arrow: "->", dot: "-", mask: "*", more: "...", keys: "up/down", spin: ["-", "\\", "|", "/"],
 });
+const PIPE = Object.freeze({ ...UNICODE, arrow: ASCII.arrow });
 export type Glyphs = { readonly [K in keyof typeof UNICODE]: K extends "spin" ? readonly string[] : string };
 
 export interface Ui {
@@ -81,7 +82,8 @@ export function colorLevel(env: Env, isTTY: boolean): ColorLevel {
 /** The Linux text console and a C locale cannot show the glyphs. */
 function unicodeOk(env: Env): boolean {
   if (env.TERM === "dumb" || env.TERM === "linux") return false;
-  return !/^(C|POSIX)$/.test(env.LC_ALL || env.LC_CTYPE || env.LANG || "");
+  const locale = env.LC_ALL || env.LC_CTYPE || env.LANG || "";
+  return !/^(C|POSIX)$/i.test(locale) && (!locale.includes(".") || /\.utf-?8(?:@|$)/i.test(locale));
 }
 
 export function createUi(o: { stream: OutStream; env?: Env; columns?: number }): Ui {
@@ -97,7 +99,7 @@ export function createUi(o: { stream: OutStream; env?: Env; columns?: number }):
     tty: isTTY,
     rich: isTTY || level > 0,
     animate: isTTY && level > 0,
-    glyphs: unicodeOk(env) ? UNICODE : ASCII,
+    glyphs: unicodeOk(env) ? (isTTY ? UNICODE : PIPE) : ASCII,
     get columns() { return columns(); },
     get width() { return Math.min(columns(), MAX_WIDTH); },
     write: (text) => { stream.write(text); },

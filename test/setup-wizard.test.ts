@@ -532,12 +532,12 @@ describe("setup wizard", { timeout: 4000 }, () => {
     expect(lines).toContain(`export WARDEN_HOME="${home}"`);
   });
 
-  it("prints the plain lines when the output is a pipe", async () => {
+  it.each([{}, { FORCE_COLOR: "3" }])("prints the plain lines when the output is a pipe with %o", async env => {
     const terminal = new FakeTerminal([]);
     const lines: string[] = [];
     const log = vi.spyOn(console, "log").mockImplementation((line: string) => { lines.push(line); });
     const code = await runInteractiveSetup({ repo: "", home, packaged: true, skip: new Set<StepId>(["services"]), defaults: true, noTailscale: true, input: terminal.input,
-      output: { write: (s) => { lines.push(s); } }, env: {}, system: { fullName: () => "Ann", username: "ann" } });
+      output: { write: (s) => { lines.push(s); } }, env, system: { fullName: () => "Ann", username: "ann" } });
     log.mockRestore();
     expect(code).toBe(0);
     expect(lines).toContain("[5/5] Creating an access token for Claude Code... done");

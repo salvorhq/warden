@@ -89,7 +89,8 @@ function view(ui: Ui, title: string, summary: string, rows: Row[], empty?: [stri
     if (row.note) lines.push(...fitBody(row.note).map(s => indent + rail + ui.tone("dim", s)));
     if (row.command) {
       const gap = cells(row.command) <= room ? indent : " ".repeat(start);
-      const arrow = cells(row.command) + 3 <= width - gap.length ? ui.tone(tone, "-> ") : "";
+      const mark = ui.glyphs.arrow + " ";
+      const arrow = cells(row.command + mark) <= width - gap.length ? ui.tone(tone, mark) : "";
       lines.push(...fit(row.command, width - gap.length - cells(arrow)).map(s => gap + arrow + ui.tone("goldLight", s)));
     }
   }

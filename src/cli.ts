@@ -60,7 +60,7 @@ export async function runCli(argv: string[], io: IO = { out: console.log, err: c
       case "help":
       case "--help":
       case "-h":
-        io.out(usageText(io.ui)); return 0;
+        io.out(usageText(io.ui?.tty ? io.ui : undefined)); return 0;
       case "--version":
       case "-V":
         io.out(`warden ${WARDEN_VERSION}`); return 0;
@@ -84,7 +84,7 @@ export async function runCli(argv: string[], io: IO = { out: console.log, err: c
   }
   io.err(`Unknown command: ${shownWords(argv)}`);
   // stderr can be a terminal when stdout is not, and the other way round.
-  io.err(usageText(io.ui && createUi({ stream: process.stderr })));
+  io.err(usageText(io.ui && process.stderr.isTTY ? createUi({ stream: process.stderr }) : undefined));
   return 1;
 }
 

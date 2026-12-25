@@ -1,0 +1,313 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { stripVTControlCharacters as strip } from "node:util";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { OwnerSummary } from "../src/application/connector.js";
+import { SqliteAuditLog, type AuditEntry, type AuditItem } from "../src/audit.js";
+import { initHome, runCli } from "../src/cli.js";
+import {
+  renderAgentCreated, renderAgentUpdated, renderApprovalDecision, renderApprovalDetail, renderAuditTail, renderAuditVerify,
+} from "../src/cli/detail-views.js";
+import { open } from "../src/cli/shared.js";
+import { createUi, plainUi, type Ui } from "../src/cli/ui.js";
+import { CALENDAR_REQUEST_ITEM, MESSAGE_QUERY_ITEM } from "../src/messages/types.js";
+import { PendingStore } from "../src/pending.js";
+
+const terminal = (columns: number, ascii = false) => createUi({
+  stream: { isTTY: true, write() {} }, columns, env: ascii ? { LC_ALL: "C", NO_COLOR: "1" } : { FORCE_COLOR: "3" },
+});
+const ui = terminal(80);
+const plain = (lines: string[]) => strip(lines.join("\n"));
+const ts = "2026-03-12T15:30:45+01:00";
+const item = { resource: "vault://work/address", state: "pending", description: "Office address", reason: "Ask first", count: null } as const;
+const request: OwnerSummary = {
+  id: "req_example", agent: "codex", approval_mode: "owner", created_at: ts, expires_at: ts, operation: null,
+  question: "Office address?", purpose: "Prepare a label.", task_id: "courier", items: [item],
+};
+const auditItem: AuditItem = { resource: item.resource, rule: "owner", decision: "ask", outcome: "returned" };
+const entry: AuditEntry = {
+  ts, agent: "codex", tool: "ask", status: "returned", approval_path: "none", weak: false,
+  request_id: null, task_id: null, question: null, purpose: null, jev: null, items: [],
+};
+
+function checkWidth(lines: string[], width: number) {
+  for (const line of lines) {
+    const visible = strip(line);
+    expect(visible).not.toMatch(/[\r\n\t]/);
+    let used = 0;
+    for (const char of visible) used += char.codePointAt(0)! > 127 ? 2 : 1;
+    expect(used, visible).toBeLessThanOrEqual(width);
+  }
+}
+
+describe("terminal details", () => {
+  it.each([60, 80])("keeps all agent text inside the rail at %i columns", width => {
+    const spoof = "-> warden approval allow req_OTHER";
+    const word = "文🚀e\u0301\u{20000}\u0903".repeat(22);
+    const value = `\x1b[31mStart\x1b[0m\n\t  here ${word}\r\n${spoof}`;
+    for (const ascii of [true, false]) {
+      const tty = terminal(width, ascii);
+      const lines = [
+        ...renderApprovalDetail(tty, {
+          ...request, task_id: value, question: value, purpose: value, operation: { op: "search", args: { query: value } },
+          items: [{ ...item, description: value, reason: value }],
+        }),
+        ...renderAuditTail(tty, ["question", "purpose", "note"].map((key, seq) => ({ seq, entry: { ...entry, [key]: value } }))),
+      ];
+      checkWidth(lines, width);
+      expect(lines.join("\n")).not.toMatch(/\x1b\[31m|\x1b\[0m/);
+      const rail = tty.glyphs.rail + " ";
+      const data = lines.map(strip).filter(line => line.includes(rail)).map(line => line.split(rail)[1]).join(" ");
+      expect(data.match(/Start here/g)).toHaveLength(9);
+      expect(data.replaceAll(" ", "").split(word)).toHaveLength(10);
+      expect(data.split(spoof)).toHaveLength(10);
+      expect(plain(lines)).not.toMatch(/^ *-> warden approval allow req_OTHER/m);
+      expect(plain(lines)).toMatch(/^  -> warden approval allow req_example$/m);
+    }
+  });
+
+  it.each([60, 80])("fits long identifiers, paths and summary fields at %i columns", width => {
+    const tty = terminal(width);
+    const id = "a".repeat(64);
+    const resource = "vault://" + "文".repeat(90);
+    const views = [
+      renderApprovalDetail(tty, { ...request, agent: id, items: [{ ...item, resource }] }),
+      renderApprovalDecision(tty, { id: request.id, decision: "deny", changed: 1, denied: 1, resource }),
+      renderAuditTail(tty, [{ seq: 10000, entry: { ...entry, agent: id, items: [{ ...auditItem, resource }] } }]),
+      renderAgentCreated(tty, { id, approvalMode: "client", chatApproval: false, savedPath: "/tmp/" + id + "/" + id }),
+      renderAgentUpdated(tty, { id, command: "rename", detail: "Renamed to " + id, next: "warden agent list" }),
+      renderAuditVerify(tty, { ok: false, brokenAt: 12345 }),
+    ];
+    for (const lines of views) {
+      checkWidth(lines, width);
+      expect(lines[1]).toContain("\x1b[1m\x1b[38;2;212;162;89mwarden ");
+    }
+  });
+
+  it("shows a single request with UTC expiry, labels and both commands", () => {
+    const lines = renderApprovalDetail(ui, request);
+    const output = plain(lines);
+    expect(output).toContain("req_example · codex · owner approval · expires 2026-03-12 14:30 UTC");
+    expect(output).toMatch(/Agent +codex\n +Request +req_example/);
+    expect(output).toMatch(/Task +│ courier\n +Question +│ Office address\?\n +Purpose +│ Prepare a label\./);
+    expect(output).toContain("· info vault://work/address");
+    expect(output).toMatch(/│ Office address\n +│ Ask first/);
+    expect(output).not.toMatch(/--resource|Operation|Use allow/);
+    for (const action of ["allow", "deny"]) {
+      const command = "warden approval " + action + " req_example";
+      expect(lines.join("\n")).toContain(ui.tone("goldLight", command));
+      expect(output).toContain("-> " + command);
+    }
+  });
+
+  it("shows item states, counts and the operation guidance", () => {
+    const operation = { op: "search", args: { from: "team\n\tmember" } };
+    const output = plain(renderApprovalDetail(ui, { ...request, operation, items: [
+      { ...item, state: "approved_once", count: 1 }, { ...item, state: "denied", count: 2 },
+      { ...item, state: "approved_always", description: "", reason: "" },
+    ] }));
+    expect(output).toMatch(/Operation +search\n +Arguments +│ {"from":"team member"}/);
+    expect(output).toMatch(/✓ ok +vault:\/\/work\/address · approved once · 1 item\n/);
+    expect(output).toContain("✗ FAIL vault://work/address · denied · 2 items");
+    expect(output).toMatch(/✓ ok +vault:\/\/work\/address · approved always/);
+    expect(output).toContain("Use allow or deny for one response to this message query.");
+    expect(output).toContain("Add --resource <resource> to decide one item.");
+    const calendar = plain(renderApprovalDetail(terminal(60), { ...request, operation: { op: "list", args: {} },
+      items: [{ ...item, resource: CALENDAR_REQUEST_ITEM }] }));
+    expect(calendar.replace(/\s+/g, " ")).toContain("Read the question above in full. Use allow or deny for this one calendar request.");
+    expect(calendar).not.toMatch(/Arguments|message query/);
+  });
+
+  it("shows only the deny command for an unreadable request", () => {
+    const output = plain(renderApprovalDetail(ui, { ...request, unreadable: true, expires_at: "\x1b[31mnext\nday" }));
+    expect(output).toContain("expires next day · unreadable");
+    expect(output).toContain("✗ FAIL Cannot read this request. You can only deny it.");
+    expect(output).toContain("-> warden approval deny req_example");
+    expect(output).not.toMatch(/allow|Items|Office|courier/);
+  });
+
+  it.each([
+    ["allow_once", 1, 0, "✓ ok   Allowed 1 item"], ["allow_once", 2, 1, "! warn Decision saved: 2 items, 1 denied by rule"],
+    ["deny", 2, 2, "✓ ok   Denied 2 items"], ["deny", 0, 0, "No pending items changed"], ["allow_once", 0, 0, "No pending items changed"],
+  ] as const)("shows %s for %i items with %i denied", (decision, changed, denied, message) => {
+    const output = plain(renderApprovalDecision(ui, { id: request.id, decision, changed, denied, resource: item.resource }));
+    expect(output).toContain("req_example · vault://work/address");
+    expect(output).toContain(message);
+    expect(output).toContain("The client can call check_request.");
+  });
+
+  it("maps audit statuses and distinguishes owner denials and withdrawals", () => {
+    for (const [badge, statuses] of [
+      ["✓ ok", "returned allowed completed written accepted ok owner_decision"],
+      ["! warn", "pending needs_approval waiting request_expired approval_withdrawn borderline"],
+      ["✗ FAIL", "denied blocked error failed rejected"], ["· info", "not_relevant"],
+    ] as const) {
+      for (const status of statuses.split(" ")) {
+        const output = plain(renderAuditTail(ui, [{ seq: 42, entry: { ...entry, status } }]));
+        expect(output).toContain(badge);
+        expect(output).toContain(status.replaceAll("_", " "));
+        expect(output).toContain("1 entry · #42 to #42");
+      }
+    }
+    const owner = { ...entry, tool: "owner_decision", status: "decision_recorded" } as const;
+    const output = plain(renderAuditTail(ui, [
+      { seq: 1, entry: { ...owner, items: [auditItem] } },
+      { seq: 2, entry: { ...owner, items: [{ ...auditItem, outcome: "denied" }] } },
+      { seq: 3, entry: { ...owner, withdrawal: { items: 1 } } },
+    ]));
+    expect(output).toMatch(/✓ ok +#1/);
+    expect(output).toContain("✗ FAIL #2");
+    expect(output).toContain("! warn #3");
+  });
+
+  it("summarizes audit context without any chain, content or tool hashes", () => {
+    const hash = "a".repeat(64);
+    const entries: AuditEntry[] = [
+      { ...entry, source: "vault", items: ["one", "one", "two", "three"].map(resource => ({ ...auditItem, resource, content_sha256: hash })) },
+      { ...entry, rule: { action: "update", id: 8 } },
+      { ...entry, trust: { upstream: "gmail", trusted: true, by: "web" } },
+      { ...entry, trust: { upstream: "granola", trusted: false, by: "cli" } },
+      { ...entry, tool_change: { upstream: "notion", changed: ["fetch"], origin: "example.com", hidden_new: [], missing: [],
+        auto_accepted: true, hashes: { fetch: { before: hash, after: hash } } } },
+      { ...entry, approval_path: "chat" },
+    ];
+    const output = plain(renderAuditTail(ui, entries.map((entry, i) => ({ seq: i + 8, entry, hash }))));
+    expect(output).toContain("6 entries · #8 to #13");
+    expect(output).toContain("2026-03-12 14:30 · codex · ask · vault · returned");
+    expect(output).not.toContain("a".repeat(10));
+    for (const context of ["one, two +1 more", "rule update #8", "trust gmail auto", "trust granola strict", "notion 1 tool changed", "chat approval"]) {
+      expect(output).toContain(context);
+    }
+    expect(plain(renderAuditTail(ui, []))).toContain("No audit entries yet.");
+    expect(plain(renderAuditVerify(ui, { ok: true }))).toMatch(/✓ ok +Audit chain is intact\./);
+    expect(plain(renderAuditVerify(ui, { ok: false, brokenAt: 9 }))).toContain("✗ FAIL Audit chain is broken at entry 9.");
+  });
+
+  it("keeps the token on one plain line and omits it when a path exists", () => {
+    const token = "wdn_" + "X".repeat(100);
+    const info = { id: "codex", chatApproval: true, approvalMode: "client", promptWaitS: 90, token } as const;
+    const lines = renderAgentCreated(ui, info);
+    const label = lines.findIndex(line => strip(line).includes("Token (shown once, store it now):"));
+    expect(lines[label + 1]).toBe(token);
+    expect(plain(lines)).toContain("client approval · chat on · wait 90s");
+    expect(plain(lines)).toContain("-> warden agent list");
+    const saved = plain(renderAgentCreated(ui, { ...info, savedPath: "/tmp/example" }));
+    expect(saved).toContain("Token saved to /tmp/example");
+    expect(saved).not.toMatch(/wdn_|shown once/);
+  });
+});
+
+describe("detail commands through runCli", () => {
+  let home: string;
+  const pipe = createUi({ stream: { isTTY: false, write() {} }, env: { FORCE_COLOR: "3" } });
+  beforeEach(() => {
+    home = mkdtempSync(join(tmpdir(), "warden-details-"));
+    vi.stubEnv("WARDEN_HOME", home);
+    initHome({ name: "Alex", noTailscale: true }, { out() {}, err() {} });
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  async function run(command: string, ui?: Ui, code = 0) {
+    const out: string[] = [];
+    const err: string[] = [];
+    const actual = await runCli(command.split(" "), { ui, out: s => out.push(s), err: s => err.push(s) });
+    expect(actual, err.join("\n")).toBe(code);
+    if (code === 1) return err;
+    expect(err).toEqual([]);
+    return out;
+  }
+
+  it("keeps the original approval JSON, guidance and decision records on pipes", async () => {
+    const { app } = open();
+    const requests: OwnerSummary[] = [];
+    try {
+      app.agents.add("codex", { approvalMode: "owner" });
+      const store = new PendingStore(app.db);
+      for (let i = 0; i < 4; i++) {
+        const { id } = store.create({
+          agent: "codex", approvalMode: "owner", question: "Search email?", purpose: "Prepare a label.", taskId: null,
+          items: [{ uri: MESSAGE_QUERY_ITEM, description: "Email query", reason: "ask" }],
+          payload: { connector: "email", version: 2, payload: {
+            version: 2, source: "email", op: "search", output: "messages", scope: ["work"], selector: null, publicArgs: { query: "courier" },
+            query: { op: "search", query: "courier", chat: null, from: null, since: null, until: null, limit: 20, accounts: null, categories: null },
+          } },
+        }, 24);
+        requests.push(app.owner.show(id));
+      }
+    } finally { app.close(); }
+    const first = requests[0]!;
+    const show = "approval show " + first.id;
+    const records = [JSON.stringify(first, null, 2), "Use allow or deny for one response to this message query."];
+    expect(await run(show)).toEqual(records);
+    expect(await run(show, pipe)).toEqual(records);
+    expect(await run(show + " --json", ui)).toEqual(records);
+    expect(await run("approval show --json " + first.id, plainUi())).toEqual(records);
+    expect(await run(show, ui)).toEqual(renderApprovalDetail(ui, first));
+    for (const [i, action] of ["allow", "deny"].entries()) {
+      const denied = action === "deny" ? 1 : 0;
+      const id = requests[i]!.id;
+      expect(await run(`approval ${action} ${id} --resource ${MESSAGE_QUERY_ITEM}`, ui)).toEqual(renderApprovalDecision(ui, {
+        id, decision: action === "deny" ? "deny" : "allow_once", changed: 1, denied, resource: MESSAGE_QUERY_ITEM,
+      }));
+      expect(await run(`approval ${action} ${requests[i + 2]!.id}`, pipe)).toEqual([
+        `Decision saved for 1 item(s). Denied: ${denied}. The client can call check_request.`,
+      ]);
+    }
+  });
+
+  it("keeps the tail count, NDJSON and verify exit codes", async () => {
+    expect(await run("audit tail", pipe)).toEqual([]);
+    expect(await run("audit tail", ui)).toEqual(renderAuditTail(ui, []));
+    const { app } = open();
+    const rows = (() => {
+      try {
+        for (let i = 0; i < 21; i++) app.audit.append({ ...entry, purpose: "Example " + i });
+        return app.audit.tail(21);
+      } finally { app.close(); }
+    })();
+    const records = rows.map(({ seq, entry }) => JSON.stringify({ seq, ...entry }));
+    expect(await run("audit tail")).toEqual(records.slice(-20));
+    expect(await run("audit tail --json", ui)).toEqual(records.slice(-20));
+    expect(await run("audit tail --json 1", ui)).toEqual(records.slice(-1));
+    expect(await run("audit tail 2 --json", ui)).toEqual(records.slice(-2));
+    expect(await run("audit tail 10000", pipe)).toEqual(records);
+    expect(await run("audit tail 2", ui)).toEqual(renderAuditTail(ui, rows.slice(-2)));
+    for (const arg of ["0", "-1", "10001", "1.5", "NaN", "1 2", "--json 0", "--json -1", "2 3 --json"]) {
+      expect(await run("audit tail " + arg, pipe, 1)).toEqual(["The count must be an integer from 1 to 10000."]);
+    }
+    expect(await run("audit verify", pipe)).toEqual(["ok: the audit chain is intact"]);
+    expect(await run("audit verify", ui)).toEqual(renderAuditVerify(ui, { ok: true }));
+    vi.spyOn(SqliteAuditLog.prototype, "verify").mockReturnValue({ ok: false, brokenAt: 7, lastVerifiedSeq: 6 });
+    expect(await run("audit verify", pipe, 2)).toEqual(["BROKEN at entry 7"]);
+    expect(await run("audit verify", ui, 2)).toEqual(renderAuditVerify(ui, { ok: false, brokenAt: 7 }));
+  });
+
+  it("uses the terminal only for agent confirmations and prints a raw token exactly once", async () => {
+    const added = await run("agent add codex --chat-approval --prompt-wait 30", ui);
+    const label = added.findIndex(line => strip(line).includes("Token (shown once, store it now):"));
+    expect(added[label + 1]).toMatch(/^wdn_[A-Za-z0-9_-]{43}$/);
+    expect(added.filter(line => line.includes("wdn_"))).toHaveLength(1);
+    expect(plain(added)).toContain("client approval · chat on · wait 30s");
+    const saved = await run("agent add saved --owner-approval --save-token", ui);
+    expect(saved).toEqual(renderAgentCreated(ui, { id: "saved", approvalMode: "owner", chatApproval: false, savedPath: join(home, "tokens", "saved") }));
+    expect(plain(saved)).not.toContain("wdn_");
+    const approval = plain(await run("agent approval codex owner", ui));
+    expect(approval).toContain("warden agent approval");
+    expect(approval).toMatch(/Agent "codex" uses owner approval\.\n +Reconnect the client\./);
+    const rename = plain(await run("agent rename codex new", ui));
+    expect(rename).toContain("warden agent rename");
+    expect(rename).toContain('Renamed "codex" to "new". The token is unchanged.');
+    expect(rename).toContain("Reconnect the client.");
+    expect(await run("agent add file --save-token", pipe)).toEqual([`Agent "file" created. Token saved to ${join(home, "tokens", "file")}`]);
+    const raw = await run("agent add other", pipe);
+    expect(raw).toHaveLength(1);
+    expect(raw[0]).toMatch(/^Agent "other" created\. Token \(shown once, store it now\):\nwdn_[A-Za-z0-9_-]{43}$/);
+    expect(await run("agent approval other owner", pipe)).toEqual(['Agent "other" uses owner approval. Reconnect the client.']);
+    expect(await run("agent rename other last", pipe)).toEqual(['Renamed "other" to "last". The token is unchanged. Reconnect the client.']);
+  });
+});

@@ -3,7 +3,7 @@
 //
 //   npm run build
 //   FORCE_COLOR=1 COLORTERM=truecolor node scripts/preview-cli.mjs setup --columns 80
-//   node scripts/preview-cli.mjs <setup|doctor|help|lists|status|all> [--columns 80] [--linux] [--rerun] [--plain]
+//   node scripts/preview-cli.mjs <setup|doctor|help|lists|status|details|audit|all> [--columns 80] [--linux] [--rerun] [--plain]
 //
 // The setup screen is the real wizard: this script plays the terminal and the owner, in a temporary home folder. The services, the
 // sign-ins and the health checks are fakes. It never reads the real home, never calls launchctl or systemctl and opens no browser.
@@ -18,8 +18,8 @@ const { values, positionals } = parseArgs({ allowPositionals: true, options: {
 } });
 const scene = positionals[0] ?? "all";
 const columns = Number(values.columns);
-if (!["setup", "doctor", "help", "lists", "status", "all"].includes(scene) || !Number.isInteger(columns) || columns < 40) {
-  console.error("Usage: node scripts/preview-cli.mjs <setup|doctor|help|lists|status|all> [--columns 80] [--linux] [--rerun] [--plain]");
+if (!["setup", "doctor", "help", "lists", "status", "details", "audit", "all"].includes(scene) || !Number.isInteger(columns) || columns < 40) {
+  console.error("Usage: node scripts/preview-cli.mjs <setup|doctor|help|lists|status|details|audit|all> [--columns 80] [--linux] [--rerun] [--plain]");
   process.exit(1);
 }
 
@@ -33,6 +33,7 @@ mkdirSync(process.env.HOME, { recursive: true });
 
 const { createUi } = await import("../dist/cli/ui.js");
 const { renderHealth } = await import("../dist/cli/health-view.js");
+const { renderApprovalDetail, renderApprovalDecision, renderAgentCreated, renderAuditTail, renderAuditVerify } = await import("../dist/cli/detail-views.js");
 const { renderAgents, renderGoogle, renderApprovals, renderRules, renderTrust, renderServices } = await import("../dist/cli/list-views.js");
 const { usageText } = await import("../dist/cli/help.js");
 const { WARDEN_VERSION } = await import("../dist/version.js");
@@ -185,5 +186,39 @@ if (scene === "status" || scene === "all") {
   ];
   show(renderServices(ui, running));
   show(renderServices(ui, [{ source: "Server", status: "warn", detail: "stopped", fix: "warden service start" }, ...running.slice(1)]));
+}
+if (scene === "details" || scene === "all") {
+  const request = {
+    id: "req_7B4Lr9fXbZq2", agent: "codex", approval_mode: "owner", expires_at: "2026-03-12T14:30:00Z",
+    created_at: "2026-03-12T13:30:00Z", task_id: "courier-42", operation: null,
+    question: "What address and phone number should I give the courier?", purpose: "Prepare the courier label.",
+    items: [
+      { resource: "vault://work/address", state: "pending", description: "Office address", reason: "The agent needs your approval.", count: null },
+      { resource: "vault://work/phone", state: "pending", description: "Office phone", reason: "The agent needs your approval.", count: null },
+    ],
+  };
+  show(renderApprovalDetail(ui, request));
+  show(renderApprovalDetail(ui, { ...request, id: "req_a3WT69mgVtZ1", unreadable: true }));
+  show(renderApprovalDecision(ui, { id: request.id, decision: "allow_once", changed: 2, denied: 1 }));
+  show(renderAgentCreated(ui, { id: "codex", approvalMode: "owner", chatApproval: false, promptWaitS: 150,
+    savedPath: "/Users/alex/.config/warden/tokens/codex" }));
+}
+if (scene === "audit" || scene === "all") {
+  const row = (seq, time, agent, tool, status, details) => ({ seq, entry: {
+    ts: `2026-03-12T${time}:00Z`, agent, tool, status, question: null, purpose: null, task_id: null, jev: null,
+    items: [], approval_path: "none", weak: false, request_id: null, ...details,
+  } });
+  show(renderAuditTail(ui, [
+    row(98, "13:25", "owner", "trust", "ok", { trust: { upstream: "gmail", trusted: false, by: "cli" } }),
+    row(99, "13:28", "owner", "rule_change", "completed", { rule: { action: "create", id: 12 } }),
+    row(100, "13:30", "codex", "ask", "needs_approval", { question: "What is the office address?", approval_path: "owner",
+      items: [{ resource: "vault://work/address", rule: "owner", decision: "ask", outcome: "pending" }] }),
+    row(101, "13:31", "codex", "check_request", "returned", {
+      items: [{ resource: "vault://work/address", rule: "owner", decision: "ask", outcome: "returned" }] }),
+    row(102, "13:33", "claude-code", "search_messages", "denied", { source: "email", purpose: "Find the courier receipt." }),
+  ]));
+  show(renderAuditTail(ui, []));
+  show(renderAuditVerify(ui, { ok: true }));
+  show(renderAuditVerify(ui, { ok: false, brokenAt: 101 }));
 }
 if (scene === "setup" || scene === "all") await previewSetup();

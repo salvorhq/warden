@@ -16,23 +16,23 @@ type Row = {
   command?: string;
 };
 
-const count = (n: number, noun: string) => `${n} ${noun}${n === 1 ? "" : "s"}`;
-const join = (ui: Ui, ...parts: string[]) => parts.filter(Boolean).join(` ${ui.glyphs.dot} `);
-const text = (value: string) => clean(value).replace(/\s+/g, " ").trim();
+export const count = (n: number, noun: string) => `${n} ${noun}${n === 1 ? "" : "s"}`;
+export const join = (ui: Ui, ...parts: string[]) => parts.filter(Boolean).join(` ${ui.glyphs.dot} `);
+export const text = (value: string) => clean(value).replace(/\s+/g, " ").trim();
 
 const fit = (value: string, width: number) => wrap(text(value), width);
 
 // Terminals disagree on Unicode widths. Reserve two cells per non-ASCII code point.
 const agentCharWidth = (char: string) => char.codePointAt(0)! > 0x7f ? 2 : 1;
 
-function agentCells(value: string): number {
+export function agentCells(value: string): number {
   let width = 0;
   for (const char of value) width += agentCharWidth(char);
   return width;
 }
 
 // Wrap at spaces and split oversized words so every line keeps its rail.
-function fitAgentText(value: string, width: number): string[] {
+export function fitAgentText(value: string, width: number): string[] {
   const lines: string[] = [];
   let line = "";
   let used = 0;

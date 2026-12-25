@@ -92,7 +92,7 @@ describe("setup wizard", { timeout: 4000 }, () => {
   it("changes no config file of an agent, and prints a config without a frame", async () => {
     const { text } = await wizard([YES, KEY_ANSWER, pick("Which sources"), pick("Which agents", "a", "a", "a")]);
     for (const file of [".codex", ".cursor", ".claude", ".mcp.json", ".claude.json"]) expect(existsSync(join(homedir(), file))).toBe(false);
-    expect(text).toContain('\n[mcp_servers.warden]\nurl = "http://127.0.0.1:7410/mcp"\nbearer_token_env_var = "WARDEN_TOKEN"\ntool_timeout_sec = 90\n');
+    expect(text).toContain('\n[mcp_servers.warden]\nurl = "http://127.0.0.1:7410/mcp"\nbearer_token_env_var = "WARDEN_TOKEN"\ntool_timeout_sec = 150\n');
     const json = /\n(\{\n[\s\S]*?\n\})\n/.exec(text)![1]!;
     expect(JSON.parse(json)).toEqual({ mcpServers: { warden: { type: "http", url: "http://127.0.0.1:7410/mcp", headers: { Authorization: "Bearer ${WARDEN_TOKEN}" } } } });
     for (const { id } of AGENT_PICKS) expect(token(id)).toMatch(/^wdn_/);

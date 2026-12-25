@@ -41,7 +41,7 @@ export function agentConfig(pick: AgentPick, o: { url: string; macos: boolean; h
   if (pick.client === "claude") return [{ say: "Add this to .mcp.json in your project:" }, { copy: json("Bearer ${WARDEN_TOKEN}") }, ...start("claude")];
   if (pick.client === "codex") {
     return [{ say: "Add this to ~/.codex/config.toml:" },
-      { copy: ["[mcp_servers.warden]", `url = "${o.url}"`, 'bearer_token_env_var = "WARDEN_TOKEN"', "tool_timeout_sec = 90"] }, ...start("codex")];
+      { copy: ["[mcp_servers.warden]", `url = "${o.url}"`, 'bearer_token_env_var = "WARDEN_TOKEN"', "tool_timeout_sec = 150"] }, ...start("codex")];
   }
   return [{ say: pick.client === "cursor" ? "Add this to ~/.cursor/mcp.json:" : `Add this to the MCP settings of ${pick.client === "custom" ? "your client" : pick.label}:` }, { copy: json("Bearer <token>") },
     { say: o.macos ? "Copy the token, then put it in place of <token>:" : "Show the token, then put it in place of <token>:" },

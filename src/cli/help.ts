@@ -33,7 +33,7 @@ export const HELP_GROUPS: [heading: string, entries: HelpEntry[]][] = [
   ]],
   ["Google (Gmail, Calendar, Drive)", [
     ["google check", "Compare Gmail tools with the pinned list", "[<id>]", "[--accept]"],
-    ["google connect <address> --id <id>", "Add a Google account", "[--path mcp|api]", "[--paste]"],
+    ["google connect <address> --id <id>", "Add a Google account", "[--path api|mcp]", "[--paste]"],
     ["google disconnect <id>", "Revoke and remove a Google account"],
     ["google list", "Show the Google accounts and their state"],
     ["google path <id> <mcp|api>", "Select the Gmail access path"],
@@ -93,11 +93,11 @@ export const HELP_GROUPS: [heading: string, entries: HelpEntry[]][] = [
   ["Services and web app", [
     ["funnel check", "Test sign-in through the public route", "[--agent <id>]"],
     ["service reboot", "Verify recovery after a full reboot", "<arm|verify|status>"],
-    ["service restart", linux ? "Restart the systemd user services" : "Restart the services and the reader", "[--no-reader]"],
+    ["service restart", linux ? "Restart the background services" : "Restart the services and the reader", "[--no-reader]"],
     ["service serve", "Run the MCP server in the foreground"],
-    ["service start", linux ? "Start the systemd user services" : "Start the launchd services"],
-    ["service status", linux ? "Show the systemd user services" : "Show launchd and Funnel status"],
-    ["service stop", linux ? "Stop the systemd user services" : "Stop the launchd services"],
+    ["service start", "Start the background services"],
+    ["service status", linux ? "Show the background services" : "Show background services and Funnel"],
+    ["service stop", "Stop the background services"],
     ["web serve", "Serve the owner web app", "[--host <ip>]...", "[--name <dns-name>]...", "[--public-origin https://<name>:<port>]...", "[--port 7420]"],
   ]],
 ];

@@ -309,7 +309,7 @@ async function setupFlow(opts: InteractiveOptions, stage: Stage): Promise<number
   /** initHome prints internal details (resources, next commands). Setup shows its own lines. */
   const quiet = { out: () => {}, err: () => {} };
   const username = opts.system?.username ?? userInfo().username;
-  const machine = macos ? "this Mac" : "this computer";
+  const machine = "this computer";
   const agentId = opts.agent ?? "claude-code";
   let failed = false;
   const profile = [...(opts.profileLines ?? [])];
@@ -317,7 +317,7 @@ async function setupFlow(opts: InteractiveOptions, stage: Stage): Promise<number
   if (rich) {
     rich.intro(packageVersion());
     if (os.kind === "linux") rich.notes([LINUX_NOTE]);
-    if (!opts.afterInstall) rich.step("done", `${macos ? "This Mac" : "This computer"} is ready`, `Node.js ${process.version}`);
+    if (!opts.afterInstall) rich.step("done", "This computer is ready", `Node.js ${process.version}`);
   } else if (!opts.afterInstall) plainOverview(opts, os, machine, agentId, out);
 
   // The data folder is not asked on the default path. Setup asks only when the folder cannot be used.
@@ -675,7 +675,7 @@ async function pickAgents(opts: InteractiveOptions, rich: RichView, prompter: Pr
         agents.push(pick);
         continue;
       }
-      rich.config(pick.label, agentConfig(pick, { url, tokenPath: tilde(paths.agentToken(pick.id)), macos: macos && !isRemote() }));
+      rich.config(pick.label, agentConfig(pick, { url, macos: macos && !isRemote() }));
       rich.step("done", `${pick.label} ${state === "created" ? "has its token" : "keeps its token"}`, `saved in ${tilde(paths.agentToken(pick.id))}`);
       agents.push(pick);
     } catch (error) { rich.step("fail", `No token for ${pick.label}`, (error as Error).message); failed = true; }

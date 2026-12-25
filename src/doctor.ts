@@ -10,7 +10,8 @@ export interface Health { source: string; status: "ok" | "info" | "warn" | "fail
   /** True for a source that the owner never connected. It is a choice, so the setup summary leaves it out. */
   unset?: true }
 
-const STATUS_TEXT: Record<Health["status"], string> = { ok: "ok  ", info: "info", warn: "warn", fail: "FAIL" };
+/** The status word of each row. All have one width, so the next column lines up. */
+export const STATUS_TEXT: Record<Health["status"], string> = { ok: "ok  ", info: "info", warn: "warn", fail: "FAIL" };
 
 /** The plain lines for a pipe: one line per check, and the fix below it. Scripts can read them, so the format stays. */
 export function formatHealth(rows: Health[]): string[] {

@@ -27,7 +27,7 @@ const NEW_SYNTAX = `
   feedback list [n] | show <feedback-id>
   funnel check [--agent <id>]
   google check [<id>] [--accept]
-  google connect <address> --id <id> [--path mcp|api] [--paste]
+  google connect <address> --id <id> [--path api|mcp] [--paste]
   google disconnect <id> | list | path <id> <mcp|api>
   google reconsent [<id>] [--paste]
   google setup [--host <dns-name>] [--write-config]

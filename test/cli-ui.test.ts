@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { stripVTControlCharacters } from "node:util";
+import { healthColumn, healthRow } from "../src/cli/health-view.js";
+import type { Health } from "../src/doctor.js";
 import { card, cells, clean, clip, colorLevel, createUi, rail, spinner, wrap, type Ui } from "../src/cli/ui.js";
 
 const make = (env: Record<string, string>, o: { isTTY?: boolean; columns?: number } = {}): { ui: Ui; text: () => string } => {
@@ -70,8 +72,13 @@ describe("cards and rail", () => {
         { label: "Sources", value: "Google, Granola, Notion and a long list of words that has to wrap inside the card at every width" }]);
       const widths = new Set(lines.map(cells));
       expect(widths.size).toBe(1);
-      expect([...widths][0]).toBeLessThanOrEqual(Math.min(columns, 96));
+      expect([...widths][0]).toBe(Math.min(columns, 96));
     }
+  });
+  it.each([60, 80, 100])("ends a short card and every section line in one column at %i columns", (columns) => {
+    const { ui } = make({}, { columns });
+    const lines = [...card(ui, "Your setup", [{ label: "Owner", value: "Ann" }]), rail(ui).section("Google"), rail(ui).section("")];
+    expect(new Set(lines.map(cells))).toEqual(new Set([Math.min(columns, 96)]));
   });
   it("keeps a long URL whole in a card", () => {
     const url = `https://example.com/${"x".repeat(120)}`;
@@ -80,5 +87,32 @@ describe("cards and rail", () => {
   it("prints the same text with and without colors", () => {
     const steps = (ui: Ui) => { const r = rail(ui); return [...r.intro("warden setup", "v1"), ...r.step("done", "Data folder", "~/x"), ...r.text("a note"), r.section("Google"), ...r.outro("Ready.")].join("\n"); };
     expect(stripVTControlCharacters(steps(make({ FORCE_COLOR: "3" }).ui))).toBe(steps(make({}).ui));
+  });
+});
+
+describe("doctor rows", () => {
+  const rows: Health[] = [
+    { source: "warden", status: "ok", detail: "the server runs" },
+    { source: "drive work", status: "warn", detail: "read only", fix: "warden google reconsent" },
+    { source: "notion", status: "fail", detail: "a Notion tool changed and this text is long enough to need a second line at this width" },
+    { source: "whatsapp", status: "info", detail: "not checked" },
+  ];
+  const render = (ui: Ui) => rows.flatMap((r) => healthRow(ui, r, healthColumn(rows)));
+
+  it("shows a status word beside each glyph and keeps the details in one column", () => {
+    expect(render(make({}, { columns: 70 }).ui)).toEqual([
+      "  ✓ ok   warden      the server runs",
+      "  ! warn drive work  read only",
+      "                     -> warden google reconsent",
+      "  ✗ FAIL notion      a Notion tool changed and this text is long",
+      "                     enough to need a second line at this width",
+      "  · info whatsapp    not checked",
+    ]);
+  });
+  it("gives the word the color of its glyph", () => {
+    const { ui } = make({ FORCE_COLOR: "3" });
+    const text = render(ui).join("\n");
+    for (const [tone, label] of [["ok", "✓ ok  "], ["warn", "! warn"], ["fail", "✗ FAIL"], ["dim", "· info"]] as const) expect(text).toContain(ui.tone(tone, label));
+    expect(stripVTControlCharacters(text)).toBe(render(make({}).ui).join("\n"));
   });
 });

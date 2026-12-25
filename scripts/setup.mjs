@@ -151,7 +151,7 @@ Scripted setup (any of these selects it, as before):
                      and a client that supports forms also shows a form
   --client-rules     Add source priority to local Claude Code and Codex instructions
   --no-install       Skip npm ci; build still runs
-  --no-service       Do not install launchd services
+  --no-service       Do not install background services
   --no-prompt        Require flags or existing config
   --replace-command  Preserve an existing warden command as warden-map
   --bin-dir DIR      Choose the command directory

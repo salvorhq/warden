@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
+import { PassThrough } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { parse } from "yaml";
 import type { Health } from "../src/doctor.js";
@@ -196,6 +197,18 @@ describe("setup wizard", { timeout: 4000 }, () => {
     for (const address of ["_alex@example.com", "-@example.com", "+@example.com", "...a@example.com", `${"_".repeat(40)}b@example.com`]) expect(freeAccountId(address, [])).toMatch(ACCOUNT_ID);
   });
 
+  it("keeps an account ID at 32 characters or less with a long collision suffix", () => {
+    const address = `${"a".repeat(40)}@example.com`;
+    const accounts: { id: string }[] = [];
+    for (let i = 0; i < 1010; i++) {
+      const id = freeAccountId(address, accounts);
+      expect(id).toMatch(ACCOUNT_ID);
+      accounts.push({ id });
+    }
+    expect(new Set(accounts.map((a) => a.id)).size).toBe(1010);
+    expect(accounts.at(-1)!.id).toMatch(/^a+-\d{4}$/);
+  });
+
   it("stops on Ctrl-C with 130 and keeps what is done", async () => {
     const { code, terminal, text } = await wizard([YES, KEY_ANSWER, { see: "Which sources", keys: [KEY.cancel] }]);
     expect(code).toBe(130);
@@ -303,6 +316,89 @@ describe("setup wizard", { timeout: 4000 }, () => {
     expect(text).toMatch(/Failed +Granola: Granola refused the sign-in\./);
     expect(text).toMatch(/Sources +Notion /);
     expect(text).not.toMatch(/Setup complete|Warden is ready/);
+  });
+
+  it.each([false, true])("never waits for the Google address on an open pipe (--defaults: %s)", async (defaults) => {
+    const keyFile = join(userHome, "key");
+    writeFileSync(keyFile, "sk-or-not-real\n");
+    // This pipe stays open and never gives a line, so a read would wait until the time limit of the test.
+    const pipe = new PassThrough();
+    const lines: string[] = [];
+    const { code } = await wizard([], { defaults, apiKeyFile: keyFile, connect: ["google"], input: pipe as unknown as InteractiveOptions["input"], out: (l) => lines.push(l) });
+    expect(code).toBe(1);
+    expect(commands).toEqual([]);
+    expect(pipe.listenerCount("data") + pipe.listenerCount("readable")).toBe(0);
+    expect(lines.join("\n")).toContain("no address given. Add --google-address you@example.com");
+    expect(lines).not.toContain("Warden is ready.");
+  });
+
+  it.each(["terminal", "pipe"])("keeps a failed google connect a failure on a %s, also when the account exists", async (where) => {
+    const lines: string[] = [];
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const { code, text } = await wizard([], { defaults: true, connect: ["google"], googleAddress: "alex@example.com", ...(where === "pipe" ? { out: (l: string) => lines.push(l) } : {}) }, {
+      run: async (argv, io) => { commands.push(argv); io.err("Gmail API is off in this project."); return 1; },
+      health: async (only) => only === "google" ? [{ source: "gmail alex", status: "warn", detail: "not checked or not available", fix: "warden google check alex" }] : only ? rowsOf(only) : [] });
+    vi.mocked(console.error).mockRestore();
+    const shown = text + lines.join("\n");
+    expect(code).toBe(1);
+    expect(commands).toHaveLength(1);
+    expect(shown).toMatch(/Google: Gmail API is off in this project\./);
+    expect(shown).not.toMatch(/Google is connected|Setup complete|Warden is ready/);
+  });
+
+  it.each([["a person", false], ["--defaults", true]])("fails --connect whatsapp without Rust, with %s", async (_name, defaults) => {
+    const { code, text } = await wizard(defaults ? [] : [YES, KEY_ANSWER, pick("Which agents")], { defaults, connect: ["whatsapp"] });
+    expect(code).toBe(1);
+    expect(text).toContain("Install Rust from https://rustup.rs");
+    expect(text).toContain("Setup finished with problems");
+    expect(text).toContain("Not connected: WhatsApp.");
+    expect(text).not.toMatch(/Setup complete|Warden is ready/);
+  });
+
+  it("fails --connect whatsapp on Linux, and still connects the others", async () => {
+    const { code, text } = await wizard([], { defaults: true, connect: ["whatsapp", "granola"] }, { platform: "linux" });
+    expect(code).toBe(1);
+    expect(commands).toEqual([["granola", "connect"]]);
+    expect(text).toMatch(/Failed +WhatsApp: it needs macOS/);
+    expect(text).not.toMatch(/Unknown source|Warden is ready/);
+  });
+
+  describe("a loaded server without a process", () => {
+    const down: Health = { source: "warden", status: "fail", detail: "the server does not run", fix: "warden service start" };
+    const services = { owner: () => "ours" as const, loaded: () => true, running: (l: string) => !l.endsWith(".server"), install: async () => {}, settleMs: 0, lingerEnabled: () => true, enableLinger: () => true };
+    const withKey = () => { const file = join(userHome, "key"); writeFileSync(file, "sk-or-not-real\n"); return { defaults: true, apiKeyFile: file }; };
+
+    it.each(["terminal", "pipe"])("is not ready and gives 1 on a %s", async (where) => {
+      const lines: string[] = [];
+      const { code, text } = await wizard([], { ...withKey(), ...(where === "pipe" ? { out: (l: string) => lines.push(l) } : {}) }, { services, health: async (only) => !only || only === "service" ? [down] : rowsOf(only) });
+      const shown = text + lines.join("\n");
+      expect(code).toBe(1);
+      expect(shown).toMatch(/Warden server does not run/);
+      expect(shown).not.toMatch(/Setup complete|Warden is ready|Warden and the dashboard run/);
+    });
+
+    it.each(["terminal", "pipe"])("is ready on a %s when the server runs at the second look", async (where) => {
+      const lines: string[] = [];
+      let looks = 0;
+      const { code, text } = await wizard([], { ...withKey(), ...(where === "pipe" ? { out: (l: string) => lines.push(l) } : {}) }, {
+        health: async () => [looks++ ? { source: "warden", status: "ok", detail: "the server runs" } : down] });
+      expect(code).toBe(0);
+      expect(looks).toBe(2);
+      expect(text + lines.join("\n")).toContain("Warden is ready.");
+    });
+
+    it("is not ready on a pipe when the server waits for the API key, and gives 0", async () => {
+      const lines: string[] = [];
+      const { code } = await wizard([], { defaults: true, out: (l) => lines.push(l) }, { services, health: async () => [down] });
+      expect(code).toBe(0);
+      expect(lines.join("\n")).toContain("Almost there. The Warden server waits for your OpenRouter API key.");
+      expect(lines).not.toContain("Warden is ready.");
+    });
+
+    it("does not count when setup skips the services", async () => {
+      const { code } = await wizard([], { ...withKey(), skip: new Set<StepId>(["services"]) }, { services, health: async () => [down] });
+      expect(code).toBe(0);
+    });
   });
 
   const googleOnly = [YES, KEY_ANSWER, pick("Which sources", KEY.space)];

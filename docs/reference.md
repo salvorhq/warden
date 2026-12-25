@@ -761,7 +761,7 @@ The reader must also list voice notes. Deploy the new reader:
 
 ## CLI commands
 
-Run `warden help` to see the same list. The groups and the commands in each group are in alphabetical order.
+Run `warden help` to see the same commands in groups by task, from setup to services. Inside each group, the commands are in alphabetical order. The tables below group the commands by their first word.
 
 **Agent**
 

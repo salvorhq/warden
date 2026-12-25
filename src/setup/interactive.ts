@@ -433,7 +433,7 @@ async function setupFlow(opts: InteractiveOptions, stage: Stage): Promise<number
   };
   const connectDeps: ConnectDeps = {
     home: opts.home, view, ...(prompter ? { prompter } : {}), ...(opts.googleAddress ? { googleAddress: opts.googleAddress } : {}),
-    plainIo: { out, err: (s) => console.error(s), noInput: true }, ask: (q) => answers.ask(q),
+    plainIo: { out, err: (s) => console.error(s), noInput: true }, ...(stage.input.isTTY && !opts.defaults ? { ask: (q: string) => answers.ask(q) } : {}),
     run, health, googleAccounts, saveEnv: async (values) => { saveEnv(opts.home, values); await restartServer(); },
     openUrl: browserOpener({ out, err: () => {} }), remote: isRemote(), readerBuilt: readerInstalled, ...(opts.verbose ? { verbose: true } : {}),
     startReader: async () => {
@@ -458,8 +458,8 @@ async function setupFlow(opts: InteractiveOptions, stage: Stage): Promise<number
       if (listed === null) failed = true;
       else {
         results = listed;
-        // Without a person, nobody chose to skip a source.
-        connectFailed = results.some((r) => r.state === "failed" || (r.state === "skipped" && !prompter));
+        // The owner named these sources, so a missing prerequisite (such as Rust) is a failure too.
+        connectFailed = results.some((r) => r.state !== "connected");
       }
     }
   } else if (rich && prompter && ready) results = await pickAndConnect(opts, rich, prompter, os, sources, connectDeps);
@@ -470,9 +470,24 @@ async function setupFlow(opts: InteractiveOptions, stage: Stage): Promise<number
 
   updateProfile(profile, opts, view);
 
-  if (rich) await richSummary(opts, rich, { failed, connectFailed, results, services, sources, health });
-  else plainSummary(opts, out, { failed: failed || connectFailed, results, services, agentId, macos, os, host, sources });
-  return failed || connectFailed ? 1 : 0;
+  // Without the services, or without the API key, the server is not expected to run.
+  const serverExpected = services.installed && !opts.skip.has("services") && envHasKey(opts.home);
+  /** The failed server row, or undefined. A server that just started gets a moment before the second look. */
+  const serverProblem = async (rows: readonly Health[]): Promise<Health | undefined> => {
+    const failedRow = (list: readonly Health[]) => list.find((r) => r.source === "warden" && r.status === "fail");
+    const first = serverExpected ? failedRow(rows) : undefined;
+    if (!first) return undefined;
+    await new Promise((resolve) => setTimeout(resolve, host.settleMs));
+    const again = await health("service");
+    return again.some((r) => r.source === "warden") ? failedRow(again) : first;
+  };
+  let serverDown: boolean;
+  if (rich) serverDown = await richSummary(opts, rich, { failed, connectFailed, results, services, sources, health, serverProblem });
+  else {
+    serverDown = serverExpected && Boolean(await serverProblem(await health("service")));
+    plainSummary(opts, out, { failed: failed || connectFailed, serverDown, results, services, agentId, macos, os, host, sources });
+  }
+  return failed || connectFailed || serverDown ? 1 : 0;
 }
 
 /** What setup will do, and steps 1 and 2, in plain lines. install.sh prints its own. */
@@ -574,12 +589,13 @@ async function setupServices(opts: InteractiveOptions, { view, input }: Stage,
   const extra: string[] = [];
   let changed = false;
   let serverInstalled = false;
+  let serverIdle = false;
   const planned = plannedServices(opts, os, config);
   for (const { name: kind, spec } of planned) {
     const own = host.owner(spec.label, opts.home);
     const action: ServiceAction = serviceAction({ owner: own, running: own === "ours" && host.loaded(spec.label), needsKey: kind === "server", hasKey });
     if (action === "refuse") { extra.push(`${spec.label} belongs to another Warden install. Not changed. Set WARDEN_SERVICE_PREFIX for a second install.`); result.failed = true; continue; }
-    if (action === "none") { if (kind === "web") result.webRunning = true; result.installed = true; if (kind === "server") serverInstalled = true; continue; }
+    if (action === "none") { if (kind === "web") result.webRunning = true; result.installed = true; if (kind === "server") { serverInstalled = true; serverIdle = !host.running(spec.label); } continue; }
     try {
       const start = action === "install-and-start";
       await host.install(spec, start);
@@ -601,7 +617,7 @@ async function setupServices(opts: InteractiveOptions, { view, input }: Stage,
     extra.push(`The background service was not fully installed. Fix the problem above, then run "warden setup" again. See the logs in ${tilde(paths.logs(opts.home))}.`);
   }
   if (waits && serverInstalled) extra.push("The Warden server waits for the API key. Add your OpenRouter key with: warden setup");
-  task.end(result.failed ? "failed" : changed ? "done" : "already done", extra, waits ? "installed" : result.webRunning ? "Warden and the dashboard run" : "Warden runs");
+  task.end(result.failed ? "failed" : changed ? "done" : "already done", extra, waits ? "installed" : serverIdle ? "installed, but the server does not run" : result.webRunning ? "Warden and the dashboard run" : "Warden runs");
   if (linger) {
     // First loginctl without sudo (polkit), then sudo. Without a terminal, sudo -n cannot wait for a password.
     const terminal = Boolean(input.isTTY);
@@ -645,7 +661,9 @@ function firstAgent(opts: InteractiveOptions, view: SetupView, agentId: string):
 
 /** --connect: the listed sources, without a question about which. A source that fails does not stop the others. null for an unknown name. */
 async function connectListed(opts: InteractiveOptions, sources: Source[], deps: ConnectDeps): Promise<SourceResult[] | null> {
-  const picks = parseSourcePicks(opts.connect!.join(" "), sources);
+  // WhatsApp is a known source that only macOS has. Elsewhere it fails by name, and the other sources still connect.
+  const known: Source[] = sources.some((s) => s.id === "whatsapp") ? sources : [...sources, { id: "whatsapp", label: "WhatsApp" }];
+  const picks = parseSourcePicks(opts.connect!.join(" "), known);
   if (picks === null) {
     deps.view.say("");
     const line = `Unknown source in --connect. Use: ${sources.map((s) => s.id).join(", ")}.`;
@@ -653,7 +671,12 @@ async function connectListed(opts: InteractiveOptions, sources: Source[], deps: 
     return null;
   }
   const results: SourceResult[] = [];
-  for (const source of picks) results.push(await connectSource(source, deps));
+  for (const source of picks) {
+    if (sources.includes(source)) { results.push(await connectSource(source, deps)); continue; }
+    const detail = "it needs macOS";
+    if (deps.view.rich) (deps.view as RichView).step("fail", "WhatsApp is not connected", detail); else deps.view.say(`WhatsApp is not connected: ${detail}.`);
+    results.push({ id: source.id, state: "failed", detail });
+  }
   return results;
 }
 
@@ -761,15 +784,24 @@ function updateProfile(profile: string[], opts: InteractiveOptions, view: SetupV
   }
 }
 
-/** The card at the end: where the dashboard is, what is connected, which agents have a token, and the health of all of it. */
+/** The card at the end: where the dashboard is, what is connected, which agents have a token, and the health of all of it. True when the server must run and does not. */
 async function richSummary(opts: InteractiveOptions, rich: RichView, s: { failed: boolean; connectFailed: boolean; results: SourceResult[]; services: ServicesResult; sources: Source[];
-  health: (only?: string) => Promise<Health[]> }): Promise<void> {
+  health: (only?: string) => Promise<Health[]>; serverProblem: (rows: readonly Health[]) => Promise<Health | undefined> }): Promise<boolean> {
   const config = configOrNull(opts.home);
-  if (!config) { rich.outro("Setup did not finish. Fix the problem above, then run warden setup again."); return; }
+  if (!config) { rich.outro("Setup did not finish. Fix the problem above, then run warden setup again."); return false; }
   const hasKey = envHasKey(opts.home);
   const busy = rich.busy("Checking Warden...");
   let rows: Health[] = [];
-  try { rows = await s.health(); } catch (error) { rows = [{ source: "doctor", status: "fail", detail: (error as Error).message, fix: "warden doctor" }]; } finally { busy.stop(); }
+  let serverDown = false;
+  try {
+    rows = await s.health();
+    if (rows.some((r) => r.source === "warden" && r.status === "fail")) {
+      const problem = await s.serverProblem(rows);
+      serverDown = problem !== undefined;
+      // The server runs at the second look.
+      if (!problem) rows = rows.map((r) => r.source === "warden" && r.status === "fail" ? { source: "warden", status: "ok", detail: "the server runs" } : r);
+    }
+  } catch (error) { rows = [{ source: "doctor", status: "fail", detail: (error as Error).message, fix: "warden doctor" }]; } finally { busy.stop(); }
   // Sources that the owner did not connect are a choice, not a problem. Without the services, the server is not expected to run.
   const seen = rows.filter((r) => !r.unset && r.status !== "info" && !(r.source === "warden" && (!hasKey || !s.services.installed)));
   if (!hasKey) seen.unshift({ source: "warden", status: "warn", detail: "waits for your OpenRouter API key", fix: "warden setup" });
@@ -787,7 +819,7 @@ async function richSummary(opts: InteractiveOptions, rich: RichView, s: { failed
     { label: "Data", value: tilde(opts.home) },
     { label: "Health", value: seen.length ? rich.healthCounts(seen) : "not checked. Run: warden doctor" },
   ];
-  rich.card(s.failed || s.connectFailed || failedSources.length ? "Setup finished with problems" : "Setup complete", card);
+  rich.card(s.failed || s.connectFailed || serverDown || failedSources.length ? "Setup finished with problems" : "Setup complete", card);
   const home = otherHome(opts.home);
   if (home !== undefined) {
     rich.say("");
@@ -798,8 +830,10 @@ async function richSummary(opts: InteractiveOptions, rich: RichView, s: { failed
   if (open.length) { rich.say(""); rich.health(open); }
   rich.outro(s.failed ? "Some steps failed. Fix them, then run warden setup again. What is done stays."
     : failedSources.length || s.connectFailed ? `Not connected: ${s.results.filter((r) => r.state !== "connected").map((r) => sourceName(r.id, s.sources)).join(", ") || "the sources in --connect"}. Run warden setup to try again. What is done stays.`
+    : serverDown ? "The Warden server does not run. Use the fix above, then run warden doctor."
     : !hasKey ? "Almost there. Run warden setup again to add your OpenRouter API key."
     : dashboardOn ? `Warden is ready. Open ${url}` : "Warden is ready.");
+  return serverDown;
 }
 
 const SOURCE_ROW: Readonly<Record<Source["id"], RegExp>> = Object.freeze({ google: /^gmail /, granola: /^granola$/, notion: /^notion$/, whatsapp: /^whatsapp$/ });
@@ -825,13 +859,14 @@ function agentNames(config: Config): string[] {
 }
 
 /** The summary in plain lines. It names files and commands. It never prints a token. */
-function plainSummary(opts: InteractiveOptions, out: (line: string) => void, s: { failed: boolean; results: SourceResult[]; services: ServicesResult; agentId: string; macos: boolean; os: OsInfo;
+function plainSummary(opts: InteractiveOptions, out: (line: string) => void, s: { failed: boolean; serverDown: boolean; results: SourceResult[]; services: ServicesResult; agentId: string; macos: boolean; os: OsInfo;
   host: ServiceHost; sources: Source[] }): void {
   const command = (args: string) => wardenCommand(args, otherHome(opts.home));
   const final = configOrNull(opts.home);
   const { installed: servicesInstalled, webRunning } = s.services;
   out("");
-  out(s.failed ? "Setup finished, but some steps failed. See the lines above." : "Warden is ready.");
+  out(s.failed ? "Setup finished, but some steps failed. See the lines above." : s.serverDown ? "Setup finished, but the Warden server does not run."
+    : servicesInstalled && !envHasKey(opts.home) && !s.host.running(paths.serviceLabel("server")) ? "Almost there. The Warden server waits for your OpenRouter API key." : "Warden is ready.");
   out("");
   const row = (label: string, value: string) => out(`  ${label.padEnd(13)} ${value}`);
   const more = (value: string) => out(`  ${"".padEnd(13)} ${value}`);
@@ -846,7 +881,10 @@ function plainSummary(opts: InteractiveOptions, out: (line: string) => void, s: 
     more(s.macos ? `copy it with: ${command(`token show ${s.agentId}`)}` : `show it with: ${command(`token show ${s.agentId} --print`)}`);
   }
   if (final && servicesInstalled && !opts.skip.has("services") && s.os.kind !== "other") {
-    if (s.host.running(paths.serviceLabel("server"))) row("Server", "Warden server (running)");
+    if (s.serverDown) {
+      row("Server", "Warden server (installed, not running)");
+      more(`check it with: ${command("doctor service")}`);
+    } else if (s.host.running(paths.serviceLabel("server"))) row("Server", "Warden server (running)");
     else if (!envHasKey(opts.home)) row("Server", "Warden server (installed, waits for the API key)");
     else row("Server", "Warden server (installed, not running)");
   }

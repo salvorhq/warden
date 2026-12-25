@@ -32,9 +32,10 @@ export class FakeTerminal extends EventEmitter {
       if (at < 0) return;
       const key = next.keys.shift();
       if (!next.keys.length) { this.answers.shift(); this.from = this.text.length; }
-      if (key !== undefined) this.emit("data", key);
+      if (key === KEY.eof) this.emit("end");
+      else if (key !== undefined) this.emit("data", key);
     });
   }
 }
 
-export const KEY = { up: "\x1b[A", down: "\x1b[B", enter: "\r", space: " ", cancel: "\x03", back: "\x7f" } as const;
+export const KEY = { up: "\x1b[A", down: "\x1b[B", enter: "\r", space: " ", cancel: "\x03", back: "\x7f", /** The input ends: no key, but the end event. */ eof: "<eof>" } as const;

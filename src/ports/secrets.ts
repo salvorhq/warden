@@ -47,6 +47,11 @@ export class LocalSecretStore implements SecretStore {
     return fromEnv !== undefined ? fromEnv : this.fromFile()[name];
   }
 
+  /** The value in the file only. A background service gets this one: it does not have the environment of the owner's shell. */
+  peekFile(name: SecretName): string | undefined {
+    return this.fromFile()[name];
+  }
+
   async get(name: SecretName): Promise<string | undefined> {
     return this.peek(name);
   }

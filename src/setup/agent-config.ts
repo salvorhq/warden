@@ -5,6 +5,8 @@
  * does not show it. For the others, the owner copies it with one command.
  */
 import { clientOf, type AgentClient } from "../agent-clients.js";
+import { RESERVED_TOKEN_NAMES } from "../token-files.js";
+import { wardenCommand } from "./plan.js";
 
 export interface AgentPick { id: string; label: string; client: AgentClient; hint: string }
 
@@ -21,15 +23,21 @@ export function agentPick(id: string): AgentPick {
   return AGENT_PICKS.find((p) => p.id === id) ?? { id, label: `agent "${id}"`, client: clientOf({ id }) ?? "custom", hint: "its MCP settings" };
 }
 
+/** Why this ID cannot name an agent, or undefined. "warden token show web" shows the dashboard token, not the token of an agent "web". */
+export function agentIdProblem(id: string): string | undefined {
+  return RESERVED_TOKEN_NAMES.includes(id) ? `The agent ID "${id}" is reserved: Warden uses it for its own token. Give another ID, such as ${id}-agent.` : undefined;
+}
+
 /** Stands for the MCP address when Warden listens only on a Unix socket. */
 export const NO_MCP_URL = "<warden-mcp-url>";
 
 /** One part of the instructions. "copy" lines print without a frame, so a selection holds only the text. */
 export type ConfigPart = { say: string } | { copy: string[] };
 
-export function agentConfig(pick: AgentPick, o: { url: string; macos: boolean }): ConfigPart[] {
+/** home: the data folder when it is not the default. The commands then select it. */
+export function agentConfig(pick: AgentPick, o: { url: string; macos: boolean; home?: string }): ConfigPart[] {
   const json = (bearer: string) => JSON.stringify({ mcpServers: { warden: { type: "http", url: o.url, headers: { Authorization: bearer } } } }, null, 2).split("\n");
-  const start = (command: string): ConfigPart[] => [{ say: "Start it with its token:" }, { copy: [`export WARDEN_TOKEN="$(warden token show ${pick.id} --print)"`, command] }];
+  const start = (command: string): ConfigPart[] => [{ say: "Start it with its token:" }, { copy: [`export WARDEN_TOKEN="$(${wardenCommand(`token show ${pick.id} --print`, o.home)})"`, command] }];
   if (pick.client === "claude") return [{ say: "Add this to .mcp.json in your project:" }, { copy: json("Bearer ${WARDEN_TOKEN}") }, ...start("claude")];
   if (pick.client === "codex") {
     return [{ say: "Add this to ~/.codex/config.toml:" },
@@ -37,5 +45,5 @@ export function agentConfig(pick: AgentPick, o: { url: string; macos: boolean })
   }
   return [{ say: pick.client === "cursor" ? "Add this to ~/.cursor/mcp.json:" : `Add this to the MCP settings of ${pick.client === "custom" ? "your client" : pick.label}:` }, { copy: json("Bearer <token>") },
     { say: o.macos ? "Copy the token, then put it in place of <token>:" : "Show the token, then put it in place of <token>:" },
-    { copy: [`warden token show ${pick.id}${o.macos ? "" : " --print"}`] }];
+    { copy: [wardenCommand(`token show ${pick.id}${o.macos ? "" : " --print"}`, o.home)] }];
 }

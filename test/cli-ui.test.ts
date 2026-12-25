@@ -80,6 +80,12 @@ describe("cards and rail", () => {
     const lines = [...card(ui, "Your setup", [{ label: "Owner", value: "Ann" }]), rail(ui).section("Google"), rail(ui).section("")];
     expect(new Set(lines.map(cells))).toEqual(new Set([Math.min(columns, 96)]));
   });
+  it.each([24, 30, 31])("puts a title that does not fit in the border on its own line at %i columns", (columns) => {
+    const lines = card(make({}, { columns }).ui, "Setup finished with problems", [{ label: "Owner", value: "Ann" }]);
+    expect(lines[0]).toMatch(/^╭─+╮$/);
+    expect(lines.slice(1, 3).join(" ").replace(/[│\s]+/g, " ")).toContain("Setup finished with problems");
+    expect(new Set(lines.map(cells))).toEqual(new Set([columns]));
+  });
   it("keeps a long URL whole in a card", () => {
     const url = `https://example.com/${"x".repeat(120)}`;
     expect(card(make({}).ui, "Link", [{ label: "Open", value: url }]).some((l) => l.includes(url))).toBe(true);

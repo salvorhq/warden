@@ -118,6 +118,15 @@ describe("usage text", () => {
     expect(words(text)).toEqual(words(usageText(createUi({ stream: { write: () => {} }, env: {}, columns: 400 }))));
   });
 
+  it.each([40, 50, 59, 60, 70])("puts each description below its command at %i columns", (columns) => {
+    const text = usageText(createUi({ stream: { write: () => {} }, env: {}, columns }));
+    for (const line of text.split("\n")) expect(line.length, line).toBeLessThanOrEqual(columns);
+    if (columns < 60) expect(text).toContain("\n  warden setup\n    Set up Warden, sources and agents\n");
+    // A long choice can break after a "|", so compare the text without its spaces.
+    const words = (s: string) => s.replace(/\s+/g, "");
+    expect(words(text)).toEqual(words(usageText(createUi({ stream: { write: () => {} }, env: {}, columns: 400 }))));
+  });
+
   it("has the same text with colors, and no escape code without them", async () => {
     const colored = usageText(createUi({ stream: { write: () => {} }, env: { FORCE_COLOR: "3" } }));
     expect(colored).toContain("\x1b[38;2;212;162;89m");

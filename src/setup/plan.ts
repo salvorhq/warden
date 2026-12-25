@@ -114,16 +114,31 @@ export interface ModeInput {
 }
 
 /**
- * Choose the setup mode. --interactive, --defaults, --skip or a flag of the redesigned setup selects the interactive flow. --no-interactive and any
- * scripted flag keep the older flow, so scripts that call setup today behave as before. With no flags, a terminal
+ * Choose the setup mode. --no-interactive always wins. Then --interactive, --defaults, --skip or a flag of the redesigned setup selects the
+ * interactive flow. Any scripted flag alone keeps the older flow, so scripts that call setup today behave as before. With no flags, a terminal
  * gets the interactive flow and anything else gets the older flow.
  */
 export function setupMode({ flags, stdinTty, stdoutTty }: ModeInput): "interactive" | "scripted" {
+  if (flags["no-interactive"] || flags["non-interactive"]) return "scripted";
   if (flags.interactive || flags.defaults || (Array.isArray(flags.skip) && flags.skip.length)) return "interactive";
   if (INTERACTIVE_FLAGS.some((f) => flags[f] !== undefined)) return "interactive";
-  if (flags["no-interactive"]) return "scripted";
   if (SCRIPTED_FLAGS.some((f) => flags[f] !== undefined)) return "scripted";
   return stdinTty && stdoutTty ? "interactive" : "scripted";
+}
+
+/** The parts to skip in both setups: --skip, and --no-service in every combination of flags. */
+export function skippedSteps(flags: Record<string, unknown>): Set<StepId> {
+  const skip = parseSkip(Array.isArray(flags.skip) ? flags.skip as string[] : []);
+  if (flags["no-service"]) skip.add("services");
+  return skip;
+}
+
+/** The scripted setup asks nothing about these and does not do them. The owner must know that a flag had no effect. */
+export function scriptedNote(flags: Record<string, unknown>): string | undefined {
+  const unused = ["connect", "google-address", "linger", "no-linger", "no-path-edit", "dashboard"].filter((f) => flags[f] !== undefined).map((f) => `--${f}`);
+  if (parseSkip(Array.isArray(flags.skip) ? flags.skip as string[] : []).has("home")) unused.push("--skip home");
+  if (!unused.length) return undefined;
+  return `Note: the scripted setup does not use ${unused.join(", ")}.${flags.connect === undefined ? "" : " Connect a source later with warden google connect, warden granola connect or warden notion connect."}`;
 }
 
 /** True for a package install (npm install -g): compiled code is present and the TypeScript source is not. */
@@ -182,6 +197,12 @@ export function judgeHome(f: HomeFacts): HomeVerdict {
   if (!up.writable) return { kind: "error", message: `Setup cannot create ${f.path}: ${up.path} is not writable.` };
   return { kind: "new" };
 }
+
+/** A value for a POSIX shell: single quotes keep every character, also two spaces in a row. */
+export const shellQuote = (value: string): string => `'${value.replaceAll("'", "'\\''")}'`;
+
+/** A warden command to copy. home: the data folder when it is not the default. Without it, the command would use another install. */
+export const wardenCommand = (args: string, home?: string): string => `${home === undefined ? "" : `WARDEN_HOME=${shellQuote(home)} `}warden ${args}`;
 
 /** The line for a shell profile that selects this data folder. Double quotes, with ", \, $ and ` escaped. */
 export function shellExportLine(home: string): string {
@@ -311,9 +332,9 @@ export function questionsHeader(count: number): string {
   return words[count - 1] ?? "A few quick questions:";
 }
 
-/** The Account ID for a Google address, as the old prompt suggested it. */
+/** The Account ID for a Google address, as the old prompt suggested it. An ID starts with a letter or a digit. */
 export function googleAccountId(address: string): string {
-  return (address.split("@")[0] ?? "").toLowerCase().replace(/[^a-z0-9-]/g, "-").slice(0, 32);
+  return (address.split("@")[0] ?? "").toLowerCase().replace(/[^a-z0-9-]/g, "-").replace(/^-+/, "").slice(0, 32);
 }
 
 /** The note about Linux in the installer output and the docs. */

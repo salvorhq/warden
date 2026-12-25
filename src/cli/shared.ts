@@ -1,5 +1,5 @@
 /** What every command file shares: the IO shape, the one open() helper, Tailscale lookups and config writes. */
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { buildApp, type App } from "../app.js";
 import { loadConfig, type Config } from "../config.js";
 import { openDb } from "../db.js";
@@ -13,6 +13,8 @@ import type { Ui } from "./ui.js";
 
 export type IO = {
   out(s: string): void; err(s: string): void; prompt?(question: string, signal?: AbortSignal): Promise<string>;
+  /** Nobody can answer here: setup with --defaults or without a terminal. A command then never reads stdin. A sign-in waits only for the browser. */
+  noInput?: boolean;
   /** The terminal of out(). Without it, a command prints the plain layout with no escape codes. */
   ui?: Ui;
   /** Tests replace the browser and the network for warden granola connect and warden notion connect. */
@@ -73,6 +75,11 @@ export async function stdinPrompt(question: string, signal?: AbortSignal): Promi
   const rl = createInterface({ input: process.stdin, output: process.stdout });
   try { return await (signal ? rl.question(question, { signal }) : rl.question(question)); } finally { rl.close(); }
 }
+/** How a sign-in asks for a pasted address: never when nobody can answer, else the prompt of the caller, else stdin. */
+export function askOf(io: IO): NonNullable<IO["prompt"]> {
+  if (io.noInput) return () => Promise.reject(new Error("This sign-in needs an answer in a terminal. Run the command in a terminal."));
+  return io.prompt ?? stdinPrompt;
+}
 export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 export function tailscaleDnsName(): string | null {
@@ -106,14 +113,17 @@ export function writeConfigValue(path: string[], value: string | boolean): void 
 /** The --paste sign-in of Granola and Notion: the owner pastes the callback address instead of a browser redirect. */
 export function pasteDeps(config: Config, paste: boolean, io: IO) {
   return paste
-    ? { paste: true, pasteRedirectUri: `http://127.0.0.1:${config.email.paste_port}/callback`, prompt: io.prompt ?? stdinPrompt }
+    ? { paste: true, pasteRedirectUri: `http://127.0.0.1:${config.email.paste_port}/callback`, prompt: askOf(io) }
     : {};
 }
 
-/** Open a sign-in page in the browser of this computer. Tests replace it through io.openUrl. */
+/** Open a sign-in page in the browser of this computer. It does not wait: a slow browser must not block the callback listener. Tests replace it through io.openUrl. */
 export function browserOpener(io: IO): (url: string) => void | Promise<void> {
   return io.openUrl ?? ((url: string) => {
     const opener = process.platform === "darwin" ? "open" : "xdg-open";
-    spawnSync(opener, [url], { stdio: "ignore" });
+    const child = spawn(opener, [url], { detached: true, stdio: "ignore" });
+    // The link is also on the screen, so a computer without an opener is not an error.
+    child.on("error", () => {});
+    child.unref();
   });
 }

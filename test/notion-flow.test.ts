@@ -5,7 +5,7 @@ import type { CallContext } from "../src/core.js";
 import { UpstreamError } from "../src/upstream/mcp.js";
 import type { NotionCall } from "../src/notion/types.js";
 import type { ApprovalPrompt, ApprovalResult } from "../src/types.js";
-import { FakeApprover, StubResolver, tempDb, testConfig } from "./helpers.js";
+import { countReads, FakeApprover, StubResolver, tempDb, testConfig } from "./helpers.js";
 import { DIARY, FILE_URL, MemoryNotionSource, ORPHAN, Q4, ROADMAP, SNEAKY, TASK, TASKS, WIKI } from "./helpers/fake-notion.js";
 
 const PURPOSE = "Prepare a fictional project update";
@@ -594,6 +594,7 @@ describe("review fixes", () => {
     }
   });
 
+
   it("checks the tool pin before it uses up a write approval", async () => {
     const { NotionBlockedError } = await import("../src/notion/source.js");
     const { app, source, ctxFor, run } = setup();
@@ -639,5 +640,302 @@ describe("review fixes", () => {
     const item = approver.prompts[0]!.items[0]!.description;
     expect(item).toContain("(“Notes' and the page 'Payroll x”)");
     expect(item).toContain("with 500 characters of text");
+  });
+});
+
+describe("a page rule that arrives during a search", () => {
+  const search: NotionCall = { tool: "notion_search", query: "*", limit: 25 };
+
+  it("looks up the parents when the rule arrives during the search call", async () => {
+    const { app, source, ctxFor, run } = setup();
+    app.rules.setOwnerRule("bot", "notion:*", "allow", "search");
+    const original = source.search.bind(source);
+    source.search = async (q) => { const hits = await original(q); app.rules.setOwnerRule("bot", page(ROADMAP), "deny"); return hits; };
+    const ids = (await run(ctxFor("bot"), search)).results.map((r) => r.id);
+    expect(ids).toContain(WIKI);
+    for (const hidden of [ROADMAP, Q4, ORPHAN]) expect(ids).not.toContain(hidden);
+  });
+
+  it("hides every hit with unknown parents when the rule arrives before delivery", async () => {
+    const { app, ctxFor, run } = setup();
+    // The rule arrives while the owner reads the prompt. The hits were read without their parents.
+    const approver = new FakeApprover("elicitation", (p) => { app.rules.setOwnerRule("bot", page(ROADMAP), "deny"); return allow(p); });
+    const r = await run(ctxFor("bot", "client", approver), search);
+    expect(approver.prompts).toHaveLength(1);
+    expect(r.results).toEqual([]);
+    expect(lastAudit(app).items.filter((i) => i.resource.startsWith("notion:page:")).every((i) => i.decision === "deny" && i.outcome === "denied")).toBe(true);
+  });
+
+  it("stores the parents as unknown, so the owner queue refuses after a new page deny", async () => {
+    const { app, ctxFor, run } = setup();
+    const id = (await run(ctxFor("bot", "owner"), search)).pending!.request_id;
+    const stored = app.pending.get(id)!.payload!.payload as { chains: Record<string, Array<{ ancestors: unknown }>> };
+    expect(stored.chains["notion:search"]!.length).toBeGreaterThan(0);
+    expect(stored.chains["notion:search"]!.every((c) => c.ancestors === null)).toBe(true);
+    app.rules.setOwnerRule("bot", page(ROADMAP), "deny");
+    expect(app.owner.decide(id, "allow_once")).toEqual({ changed: 1, denied: 1 });
+    expect(lastAudit(app).items[0]).toMatchObject({ resource: "notion:search", outcome: "denied" });
+  });
+});
+
+describe("search hits that share a page", () => {
+  const known = [{ id: WIKI, kind: "page" as const, title: "Team wiki" }];
+  const hit = (ancestors: typeof known | null, kind: "page" | "database" = "page") => ({ id: ROADMAP, kind, title: "Roadmap", edited: null, ancestors });
+  const search: NotionCall = { tool: "notion_search", query: "roadmap", limit: 10 };
+
+  it("returns one row for equal hits", async () => {
+    const { app, source, ctxFor, run } = setup();
+    source.search = async () => [hit(known), hit(known)];
+    app.rules.setOwnerRule("bot", "notion:*", "allow");
+    expect((await run(ctxFor("bot"), search)).results).toMatchObject([{ id: ROADMAP, parent: "Team wiki" }]);
+    expect(lastAudit(app).items).toHaveLength(1);
+  });
+
+  it.each([
+    ["known first", [hit(known), hit(null)]], ["unknown first", [hit(null), hit(known)]],
+    ["other parents", [hit(known), hit([{ id: DIARY, kind: "page", title: "Diary" }])]], ["the page and the database form", [hit(known), hit(null, "database")]],
+  ])("returns none of them when a page deny arrives during the approval: %s", async (_name, hits) => {
+    const { app, source, ctxFor, run } = setup();
+    source.search = async () => hits;
+    const approver = new FakeApprover("elicitation", (p) => { app.rules.setOwnerRule("bot", page(DIARY), "deny"); return allow(p); });
+    const r = await run(ctxFor("bot", "client", approver), search);
+    expect(approver.prompts).toHaveLength(1);
+    expect(r.results).toEqual([]);
+    expect(lastAudit(app).items.filter((i) => i.resource !== "notion:search").every((i) => i.outcome === "denied")).toBe(true);
+  });
+
+  // Codex R19 B2.
+  describe("with different parents", () => {
+    const under = (id: string, title: string, own = "Roadmap") => ({ ...hit([{ id, kind: "page" as const, title }]), title: own });
+    const start = (hits: Array<ReturnType<typeof hit>>, denied: string[]) => {
+      const s = setup();
+      s.source.search = async () => hits;
+      s.source.metadata = async (id) => ({ id, kind: "page", title: "Published", ancestors: [] });
+      s.app.rules.setOwnerRule("bot", "notion:*", "allow", "search");
+      for (const id of denied) s.app.rules.setOwnerRule("bot", page(id), "deny");
+      return s;
+    };
+    const orders = <T,>(name: string, hits: T[]): Array<[string, T[]]> => [[name, hits], [`${name}, reversed`, [...hits].reverse()]];
+    const drafts = [under(DIARY, "Diary", "Diary draft"), under(WIKI, "Team wiki", "Wiki draft")];
+    const same = [under(DIARY, "Diary"), under(WIKI, "Team wiki")];
+
+    it.each([
+      ...orders("two titles", drafts), ...orders("one title", same), ...orders("a copy without parents", [under(DIARY, "Diary"), hit(null)]),
+      ...orders("the page and the database form", [under(DIARY, "Diary"), { ...hit(null), kind: "database" as const }]),
+    ])("gives nothing when each named parent is denied, although the metadata names none: %s", async (_name, hits) => {
+      const { app, ctxFor, run } = start(hits, [DIARY, WIKI]);
+      const r = await run(ctxFor("bot"), search);
+      expect(r.results).toEqual([]);
+      expect(JSON.stringify(r)).not.toMatch(/draft|Roadmap|Published/);
+      expect(lastAudit(app).items.every((i) => i.outcome === "denied")).toBe(true);
+    });
+
+    it.each([DIARY, WIKI].flatMap((denied) => [...orders("two titles", drafts), ...orders("one title", same)].map(([name, hits]) => [name, denied, hits] as const)))(
+      "gives nothing when one of the parents is denied: %s, %s", async (_name, denied, hits) => {
+        const { ctxFor, run } = start(hits, [denied]);
+        expect((await run(ctxFor("bot"), search)).results).toEqual([]);
+      });
+
+    it.each(orders("two titles", drafts))("gives no result with two titles, also without a page rule: %s", async (_name, hits) => {
+      const { ctxFor, run } = start(hits, []);
+      const r = await run(ctxFor("bot"), search);
+      expect(r.results).toEqual([]);
+      expect(JSON.stringify(r)).not.toContain("draft");
+    });
+
+    it("asks when one of the parents asks, and gives the result when no parent is denied", async () => {
+      const { app, ctxFor, run } = start(same, [TASKS]);
+      const approver = new FakeApprover("elicitation", deny);
+      const ctx = ctxFor("bot", "client", approver);
+      expect((await run(ctx, search)).results).toMatchObject([{ id: ROADMAP, title: "Roadmap", parent: null }]);
+      app.rules.setOwnerRule("bot", page(WIKI), "ask");
+      expect((await run(ctx, search)).results).toEqual([]);
+      expect(approver.prompts).toHaveLength(1);
+    });
+
+    it("stores every parent, so the owner queue refuses after a new deny on one of them", async () => {
+      const { app, ctxFor, run } = start(same, [TASKS]);
+      app.rules.setOwnerRule("bot", "notion:*", "ask", "search");
+      const id = (await run(ctxFor("bot", "owner"), search)).pending!.request_id;
+      app.rules.setOwnerRule("bot", page(WIKI), "deny");
+      expect(app.owner.decide(id, "allow_once")).toEqual({ changed: 1, denied: 1 });
+    });
+  });
+});
+
+describe("rule reads of a search", () => {
+  const hits = (count: number) => Array.from({ length: count }, (_, n) => ({ id: (n + 100).toString(16).padStart(32, "0"), kind: "page" as const, title: `Page ${n}`, edited: null, ancestors: null }));
+
+  it.each([1, 25])("reads the rules a fixed number of times for %i hits, whatever the number of other rules", async (count) => {
+    const { app, source, ctxFor, run } = setup();
+    for (let n = 0; n < 100; n++) app.rules.setOwnerRule("other", page((n + 500).toString(16).padStart(32, "0")), "deny");
+    app.rules.setOwnerRule("bot", "notion:*", "allow");
+    source.search = async () => hits(count);
+    const ctx = ctxFor("bot");
+    const reads = countReads(app.rules);
+    expect((await run(ctx, { tool: "notion_search", query: "Page", limit: 25 })).results).toHaveLength(count);
+    expect(reads()).toEqual({ list: 2, other: 0 });
+  });
+
+  it.each([1, 25])("reads the rules a fixed number of times for %i hits when a page rule needs the parents of each", async (count) => {
+    const { app, source, ctxFor, run } = setup();
+    app.rules.setOwnerRule("bot", "notion:*", "allow");
+    app.rules.setOwnerRule("bot", page(DIARY), "deny");
+    source.search = async () => hits(count);
+    let lookups = 0;
+    source.metadata = async (id) => { lookups++; return { id, kind: "page", title: "x", ancestors: [] }; };
+    const ctx = ctxFor("bot");
+    const reads = countReads(app.rules);
+    expect((await run(ctx, { tool: "notion_search", query: "Page", limit: 25 })).results).toHaveLength(count);
+    expect(lookups).toBe(count);
+    // One before the lookups, one for the decisions after them, and one in the delivery transaction.
+    expect(reads()).toEqual({ list: 3, other: 0 });
+  });
+
+  it("looks up more hits when a rule that arrives during the last lookup hides one", async () => {
+    const { app, source, ctxFor, run } = setup();
+    const [one, two, three] = hits(3);
+    app.rules.setOwnerRule("bot", "notion:*", "allow");
+    app.rules.setOwnerRule("bot", page(DIARY), "deny");
+    source.search = async () => [one!, two!, three!];
+    const looked: string[] = [];
+    source.metadata = async (id) => {
+      looked.push(id);
+      if (id === two!.id) app.rules.setOwnerRule("bot", page(one!.id), "deny");
+      return { id, kind: "page", title: "x", ancestors: [] };
+    };
+    expect((await run(ctxFor("bot"), { tool: "notion_search", query: "Page", limit: 2 })).results.map((r) => r.id)).toEqual([two!.id, three!.id]);
+    expect(looked).toEqual([one!.id, two!.id, three!.id]);
+  });
+
+  it("uses a rule that arrives during the lookup of a hit", async () => {
+    const { app, source, ctxFor, run } = setup();
+    const [one, two] = hits(2);
+    app.rules.setOwnerRule("bot", "notion:*", "allow");
+    app.rules.setOwnerRule("bot", page(DIARY), "deny");
+    source.search = async () => [one!, two!];
+    let lookups = 0;
+    source.metadata = async (id) => { if (++lookups === 1) app.rules.setOwnerRule("bot", page(two!.id), "deny"); return { id, kind: "page", title: "x", ancestors: [] }; };
+    expect((await run(ctxFor("bot"), { tool: "notion_search", query: "Page", limit: 25 })).results.map((r) => r.id)).toEqual([one!.id]);
+  });
+});
+
+describe("a request that an older version stored", () => {
+  /** Rewrites a stored request as version 1 wrote it. `envelope: false` gives the row from before the envelope. */
+  const age = (app: App, id: string, change: (chains: Record<string, Array<{ id: string; ancestors: string[] | null }>>) => void, envelope = true) => {
+    const row = app.db.prepare("SELECT operation FROM pending_requests WHERE id = ?").get(id) as { operation: string };
+    const stored = JSON.parse(row.operation) as { payload: { chains: Record<string, Array<{ id: string; ancestors: string[] | null }>> } };
+    change(stored.payload.chains);
+    const payload = { ...stored.payload, version: 1 };
+    app.db.prepare("UPDATE pending_requests SET operation = ? WHERE id = ?").run(JSON.stringify(envelope ? { ...stored, version: 1, payload } : payload), id);
+  };
+  const search: NotionCall = { tool: "notion_search", query: "roadmap", limit: 10 };
+  const empty = (chains: Record<string, Array<{ ancestors: string[] | null }>>) => { for (const list of Object.values(chains)) for (const c of list) c.ancestors = []; };
+
+  it.each([true, false])("reads empty parents of a search hit as unknown, so a new page deny counts (envelope: %s)", async (envelope) => {
+    const { app, ctxFor, run } = setup();
+    const id = (await run(ctxFor("bot", "owner"), search)).pending!.request_id;
+    // Version 1 stored [] for "top level" and for "unknown parents".
+    age(app, id, empty, envelope);
+    app.rules.setOwnerRule("bot", page(DIARY), "deny");
+    expect(app.owner.decide(id, "allow_once")).toEqual({ changed: 1, denied: 1 });
+    expect(lastAudit(app).items[0]).toMatchObject({ resource: "notion:search", outcome: "denied" });
+  });
+
+  it("still delivers an old search without a page rule, and an old page at the top level under a deny on another page", async () => {
+    const { app, ctxFor, run } = setup();
+    const ctx = ctxFor("bot", "owner");
+    const id = (await run(ctx, search)).pending!.request_id;
+    age(app, id, empty);
+    expect(app.owner.decide(id, "allow_once")).toEqual({ changed: 1, denied: 0 });
+    expect((await app.notion.resume(ctx, id)).results.length).toBeGreaterThan(0);
+    // Version 1 stored null for the unknown parents of a page, so [] there is the top level.
+    const top = (await run(ctx, fetchCall(DIARY))).pending!.request_id;
+    age(app, top, () => undefined);
+    app.rules.setOwnerRule("bot", page(ROADMAP), "deny");
+    expect(app.owner.decide(top, "allow_once")).toEqual({ changed: 1, denied: 0 });
+  });
+
+  it("keeps the meaning of empty parents in a search of this version", async () => {
+    const { app, source, ctxFor, run } = setup();
+    source.search = async () => [{ id: DIARY, kind: "page", title: "Private diary", edited: null, ancestors: [] }];
+    const id = (await run(ctxFor("bot", "owner"), search)).pending!.request_id;
+    app.rules.setOwnerRule("bot", page(ROADMAP), "deny");
+    expect(app.owner.decide(id, "allow_once")).toEqual({ changed: 1, denied: 0 });
+  });
+});
+
+// R8 M3.
+describe("the places of an approved search", () => {
+  const hit = (n: number) => ({ id: n.toString(16).padStart(32, "0"), kind: "page" as const, title: `Page ${n}`, edited: null, ancestors: [] });
+  const approved = async (limit: number) => {
+    const s = setup();
+    const ctx = s.ctxFor("bot", "owner");
+    s.source.search = async () => [hit(1)];
+    const id = (await s.run(ctx, { tool: "notion_search", query: "Page", limit })).pending!.request_id;
+    s.app.owner.decide(id, "allow_once");
+    s.source.search = async () => [hit(2), hit(1)];
+    return { ...s, ctx, id };
+  };
+  const waiting = async (limit: number) => {
+    const s = setup();
+    const ctx = s.ctxFor("bot", "owner");
+    s.source.search = async () => [hit(1)];
+    return { ...s, ctx, id: (await s.run(ctx, { tool: "notion_search", query: "Page", limit })).pending!.request_id };
+  };
+  const state = (app: App, id: string) => app.pending.get(id)!.items.map((i) => i.state);
+
+  it("does not let a new result that needs an approval cancel the approval (limit 1)", async () => {
+    const { app, ctx, id } = await approved(1);
+    const r = await app.notion.resume(ctx, id);
+    expect(r.results.map((p) => p.title)).toEqual(["Page 1"]);
+    expect(JSON.stringify(r)).not.toContain("Page 2");
+    expect(state(app, id)).toEqual(["delivered"]);
+  });
+
+  it.each([1, 2])("does not let a new result that a rule allows use up the approval (limit %i)", async (limit) => {
+    const { app, ctx, id } = await approved(limit);
+    app.rules.setOwnerRule("bot", page(hit(2).id), "allow");
+    // The order of Notion stays when there is a place for both.
+    expect((await app.notion.resume(ctx, id)).results.map((p) => p.title)).toEqual(limit === 1 ? ["Page 1"] : ["Page 2", "Page 1"]);
+    expect(state(app, id)).toEqual(["delivered"]);
+  });
+
+  it("keeps a request that still waits when a rule allows a new result (limit 1)", async () => {
+    const s = setup();
+    const ctx = s.ctxFor("bot", "owner");
+    s.source.search = async () => [hit(1)];
+    const id = (await s.run(ctx, { tool: "notion_search", query: "Page", limit: 1 })).pending!.request_id;
+    s.source.search = async () => [hit(2), hit(1)];
+    s.app.rules.setOwnerRule("bot", page(hit(2).id), "allow");
+    expect(await s.app.notion.resume(ctx, id)).toMatchObject({ results: [], pending: { request_id: id } });
+    expect(state(s.app, id)).toEqual(["pending"]);
+  });
+
+  // Codex R1 B2.
+  it.each(["approved", "waiting"])("closes a request that is %s when a rule allows its result, also next to a new denied result", async (start) => {
+    const { app, source, ctx, id } = start === "approved" ? await approved(10) : await waiting(10);
+    source.search = async () => [hit(2), hit(1)];
+    app.rules.setOwnerRule("bot", page(hit(1).id), "allow");
+    app.rules.setOwnerRule("bot", page(hit(2).id), "deny");
+    expect(await app.notion.resume(ctx, id)).toMatchObject({ results: [{ title: "Page 1" }], pending: null });
+    expect(state(app, id)).toEqual(["delivered"]);
+    app.rules.setOwnerRule("bot", page(hit(1).id), "ask");
+    expect(await app.notion.resume(ctx, id)).toMatchObject({ results: [], pending: null });
+  });
+
+  it.each(["approved", "waiting"])("denies a request that is %s, and does not mark it delivered, when a new allowed result replaces its result", async (start) => {
+    const { app, source, ctx, id } = start === "approved" ? await approved(10) : await waiting(10);
+    source.search = async () => [hit(2)];
+    app.rules.setOwnerRule("bot", page(hit(2).id), "allow");
+    expect(await app.notion.resume(ctx, id)).toMatchObject({ results: [{ title: "Page 2" }], pending: null });
+    expect(state(app, id)).toEqual(["denied"]);
+  });
+
+  it("does not let an approved result that a rule now denies take a place", async () => {
+    const { app, ctx, id } = await approved(1);
+    app.rules.setOwnerRule("bot", page(hit(1).id), "deny");
+    app.rules.setOwnerRule("bot", page(hit(2).id), "allow");
+    expect((await app.notion.resume(ctx, id)).results.map((p) => p.title)).toEqual(["Page 2"]);
   });
 });

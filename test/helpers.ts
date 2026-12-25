@@ -1,3 +1,4 @@
+import type { RuleStore } from "../src/rules.js";
 import type Database from "better-sqlite3";
 import { afterEach } from "vitest";
 import { AgentStore } from "../src/agents.js";
@@ -98,6 +99,16 @@ export class StubResolver implements Resolver {
     return { fit: this.purposeFit, model: "stub-model" };
   }
 
+}
+
+/** Counts the database reads of a rule store from now on. */
+export function countReads(rules: RuleStore): () => { list: number; other: number } {
+  const reads = { list: 0, other: 0 };
+  for (const name of ["list", "find", "findFor", "allFor", "findByAgent", "findByResourcePrefix"] as const) {
+    const real = (rules[name] as (...args: unknown[]) => unknown).bind(rules);
+    Object.assign(rules, { [name]: (...args: unknown[]) => { reads[name === "list" ? "list" : "other"]++; return real(...args); } });
+  }
+  return () => ({ ...reads });
 }
 
 export class FakeApprover implements Approver {

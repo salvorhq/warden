@@ -50,7 +50,7 @@ export const detailHeading = (title: string, href: string, back: string) =>
 
 /** Native disclosure keeps the actions available with no script. */
 export const overflow = (label: string, actions: Raw) => html`<details class="overflow">
-<summary class="button small" aria-label="More actions for ${label}">...</summary>
+<summary class="button small" aria-label="More actions for ${label}">${glyph("ellipsis")}</summary>
 <div class="overflow-panel">${actions}</div></details>`;
 
 export const addButton = (name: "agent" | "rule", primary = true) =>

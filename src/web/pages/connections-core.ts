@@ -165,7 +165,7 @@ function serviceRow(s: ServiceRow, c: TableContext): Raw {
   const canDisconnect = c.hosted ? c.csrf && disconnectAction(s, c) : s.disconnect;
   const actions = macOnly ? "" : idle(s)
     ? html`<a class="button small" ${connectAttributes(s.id, c.hosted)} aria-label="Connect ${name}">Connect</a>`
-    : html`<details class="svc-menu" name="services"><summary class="button" aria-label="Actions for ${name}"><span aria-hidden="true">•••</span></summary>
+    : html`<details class="svc-menu" name="services"><summary class="button" aria-label="Actions for ${name}">${glyph("ellipsis")}</summary>
 <div class="svc-options">
 <a data-open="${panel}" aria-haspopup="dialog" href="#${panel}">${needsRepair(s) ? "Repair" : "Details"}</a>
 ${rulesLink(s.id)}

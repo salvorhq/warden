@@ -643,6 +643,16 @@ describe("the configured default of a vault item (round 13, M1)", () => {
 });
 
 describe("core web UI", () => {
+  it("keeps the names of both row menus and shows only the ellipsis icon in each summary", async () => {
+    const t = open();
+    t.app.agents.add("codex");
+    vi.spyOn(t.app, "granolaStatus").mockReturnValue({ state: "ok" });
+    const icon = glyph("ellipsis").html;
+    expect(icon).toContain('<svg aria-hidden="true" class="icon ellipsis" viewBox="0 0 24 24"');
+    expect(await t.text("/agents")).toContain(`<summary class="button small" aria-label="More actions for Codex">${icon}</summary>`);
+    expect(await t.text("/connections")).toContain(`<summary class="button" aria-label="Actions for Granola">${icon}</summary>`);
+  });
+
   it("uses the same desktop offset and height for the brand and page titles", async () => {
     const css = readFileSync(join(import.meta.dirname, "../web/assets/app.css"), "utf8");
     expect(css).toMatch(/#rail \{[^}]*padding: var\(--top\)/);

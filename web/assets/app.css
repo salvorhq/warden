@@ -223,7 +223,7 @@ body:not(.signed-in) .notice-panel { width: min(100%,560px) }
 .purpose { color: var(--soft); font-size: 14.5px; max-width: 650px }
 .answers,.overflow { position: relative }
 .overflow { flex: none }
-.overflow > summary.button { width: 34px; white-space: nowrap; letter-spacing: 2px; padding: 0 0 6px 2px; font-weight: 800 }
+.overflow > summary.button { width: 34px; padding: 0 }
 .overflow[open] > summary { border-color: var(--gold) }
 .overflow-panel {
   width: min(212px,70vw); max-height: 48vh; overflow-y: auto;
@@ -598,7 +598,7 @@ body:not(.signed-in) main { min-height: 100dvh; display: grid; align-content: ce
 .svcs .info-title { font-size: 13px; margin: 0 }
 .svcs .info-panel { left: auto; right: 0 }
 .svc-menu { position: relative }
-.svc-menu summary.button { width: 40px; padding: 0; justify-content: center; letter-spacing: 2px; background: transparent; border-color: transparent; color: var(--soft) }
+.svc-menu summary.button { width: 40px; padding: 0; justify-content: center; background: transparent; border-color: transparent; color: var(--soft) }
 .svc-menu summary:hover,.svc-menu[open] summary { background: var(--raised); border-color: var(--edge) }
 .svc-options { position: absolute; top: calc(100% + 4px); right: 0; z-index: 4; width: 182px; padding: 5px; background: #1c1f26; border: 1px solid var(--edge); border-radius: 12px; box-shadow: 0 12px 32px #0007 }
 .svc:nth-child(n+4) .svc-options { top: auto; bottom: calc(100% + 4px) }

@@ -1,4 +1,5 @@
 import { CHAT_URI, type ChatKind, type MessageSource } from "../messages/types.js";
+import { nameCache } from "./name-cache.js";
 import type { ChatNames } from "./words.js";
 
 /** The page waits at most this long for the reader. After that it shows numbers. */
@@ -37,10 +38,7 @@ export async function lookupChatNames(source: Pick<MessageSource, "listChats">, 
 }
 
 /** Caches one lookup for NAME_TTL_MS. Pages that load at the same time share one reader request. */
-export function chatNameCache(source: Pick<MessageSource, "listChats">, now: () => number = Date.now, waitMs = NAME_WAIT_MS): () => Promise<ChatNames> {
-  let cached: { at: number; names: Promise<ChatNames> } | undefined;
-  return () => {
-    if (!cached || now() - cached.at >= NAME_TTL_MS) cached = { at: now(), names: lookupChatNames(source, waitMs) };
-    return cached.names;
-  };
+export function chatNameCache(source: Pick<MessageSource, "listChats">, now: () => number = Date.now, waitMs = NAME_WAIT_MS, cache = true) {
+  const ttl = cache ? NAME_TTL_MS : 0;
+  return nameCache(() => lookupChatNames(source, waitMs), (names) => !names.size, now, ttl, ttl);
 }

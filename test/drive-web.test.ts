@@ -186,6 +186,7 @@ describe("web app with Drive rules", () => {
     const create = (form: Record<string, string>) => send("POST", "/rules", { cookie, form: { csrf, agent: "claude-code", operation: "*", note: "", ...form } });
     expect((await create({ kind: "gdrive-folder", target: "Finance", decision: "allow", operation: "create" })).status).toBe(303);
     expect(app.rules.list().map((r) => [r.resource, r.operation, r.decision])).toEqual([["gdrive:folder:fldFinance", "create", "allow"]]);
+    expect((await send("GET", "/api/rules/names", { cookie })).status).toBe(200);
     const page = await send("GET", "/rules", { cookie });
     expect(page.body).toContain("Always allow Claude Code to add to the Drive folder “Finance”.");
     expect(page.body).toContain('value="gdrive-folder"');

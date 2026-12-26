@@ -317,7 +317,7 @@ describe("the default rules", () => {
     const t = open();
     t.app.agents.add("codex");
     const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
-    vi.spyOn(t.admin.connections, "status").mockRejectedValue(new TypeError("private detail"));
+    vi.spyOn(t.admin.connections, "localStatus").mockRejectedValue(new TypeError("private detail"));
     const response = method === "GET" ? await t.get("/rules") : await t.post("/rules", { kind: "invalid" });
     expect(response.status).toBe(status);
     const section = between(await response.text(), 'aria-labelledby="defaults-title"', "</section>");

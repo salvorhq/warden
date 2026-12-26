@@ -90,6 +90,8 @@ export interface ConnectionsStatus {
 export interface ConnectionsAdmin {
   /** The sources that are on now. */
   enabled(): Promise<string[]>;
+  /** Hosts with a live WhatsApp reader supply this local alternative to status(). */
+  localStatus?(): Promise<Omit<ConnectionsStatus, "whatsapp">>;
   status(): Promise<ConnectionsStatus>;
 }
 

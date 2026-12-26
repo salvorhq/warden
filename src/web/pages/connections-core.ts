@@ -212,7 +212,7 @@ function accountProblem(a: EmailAccountRow, tokenMissing: boolean): Problem | nu
   return null;
 }
 
-function googleAccounts(view: Omit<ConnectionsView, "agents">): GoogleAccount[] {
+function googleAccounts(view: Omit<ConnectionsView, "agents" | "whatsapp">): GoogleAccount[] {
   return view.accounts.map((row) => {
     const calendar = calendarAccessLevel(view.calendar.find((c) => c.account.id === row.id));
     const drive = driveAccessLevel(view.drive.find((d) => d.account.id === row.id));
@@ -348,9 +348,14 @@ function whatsappService(wa: ConnectionsView["whatsapp"], now: number): ServiceR
     fix: html`<p>Run this on the server:</p><p>${command("warden whatsapp check")}</p>${wa.detail ? html`<p class="hint">${wa.detail}</p>` : ""}` }] };
 }
 
+/** Rules needs only the local account and credential state of these services. */
+export function cloudConnectors(view: Omit<ConnectionsView, "agents" | "whatsapp">, now: number): ServiceRow[] {
+  return [...googleServices(googleAccounts(view), now), notionService(view.notion, now), granolaService(view.granola ?? { state: "not_connected" })];
+}
+
 /** the six connectors, in a fixed order. */
 export function connectors(view: Omit<ConnectionsView, "agents">, now: number): ServiceRow[] {
-  return [...googleServices(googleAccounts(view), now), notionService(view.notion, now), granolaService(view.granola ?? { state: "not_connected" }), whatsappService(view.whatsapp, now)];
+  return [...cloudConnectors(view, now), whatsappService(view.whatsapp, now)];
 }
 
 const UPSTREAM_NAME: Record<ToolChange["upstream"], string> = { granola: "Granola", notion: "Notion", gmail: "Gmail (MCP)" };

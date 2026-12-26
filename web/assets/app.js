@@ -615,3 +615,45 @@ for (const menu of document.querySelectorAll(".svc-menu, .heading .connect")) {
   });
 }
 if (location.hash === "#google-problems") document.getElementById("google-details")?.showModal?.();
+
+// A reply updates text only. Keep the form values, focus and original version, including after a refused POST.
+async function loadRuleNames() {
+  const prefix = location.pathname.startsWith("/app/") ? "/app" : "";
+  const response = await fetch(prefix + "/api/rules/names");
+  if (!response.ok) return;
+  const { names, folders } = await response.json();
+  const list = document.getElementById("drive-folders");
+  if (list) list.replaceChildren(...folders.map((name) => new Option(name, name)));
+
+  // An open question must keep the words that the owner saw before opening it.
+  if (confirmation?.open) await new Promise((resolve) => confirmation.addEventListener("close", resolve, { once: true }));
+  for (const row of document.querySelectorAll("[data-name-key]")) {
+    const label = own(names, row.dataset.nameKey);
+    if (!label) continue;
+    const form = row.querySelector("form[data-confirm]");
+    if (form && form.elements.namedItem("version")?.value !== label.version) continue;
+    if (form) form.dataset.confirm = label.question;
+    if (row.matches(".lead")) {
+      row.textContent = `Now: ${label.sentence}.`;
+      const phrase = document.querySelector(".sentence .phrase");
+      if (phrase) phrase.textContent = label.target;
+    } else if (row.matches(".rule-row")) {
+      const scope = row.querySelector(".rule-scope");
+      if (scope) scope.textContent = label.scope;
+    } else {
+      const folder = row.querySelector("[data-folder-name]");
+      // Full Drive rows only need the question. Keep their access text and action labels.
+      if (!folder || label.folder === undefined) continue;
+      folder.textContent = label.folder;
+    }
+    if (form) {
+      form.querySelector("button")?.setAttribute("aria-label", "Delete rule: " + label.sentence);
+      row.querySelector("summary")?.setAttribute("aria-label", "More actions for " + label.sentence);
+    }
+  }
+}
+
+if (document.getElementById("custom-title") || document.querySelector(".lead[data-name-key]")) {
+  // A slow or unavailable source leaves the server's fallback in place.
+  loadRuleNames().catch(() => {});
+}

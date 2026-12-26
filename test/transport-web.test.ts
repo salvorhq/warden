@@ -112,6 +112,7 @@ const TABLE: Array<[name: string, method: string, path: string, access: string]>
   ["settings.verify-audit", "POST", "/settings/verify-audit", "owner"],
   ["settings.audit-export", "GET", "/settings/audit-export", "owner"],
   ["api.rules", "GET", "/api/rules", "owner"],
+  ["api.rules.names", "GET", "/api/rules/names", "owner"],
   ["api.audit", "GET", "/api/audit", "owner"],
   ["rules", "GET", "/rules", "owner"],
   ["rules.create", "POST", "/rules", "owner"],
@@ -238,6 +239,7 @@ describe("the route table", () => {
         expect((await get("/audit/1")).status).toBe(200);
         expect((await get("/audit/9999")).status).toBe(404);
       },
+      "api.rules.names": async () => { expect(JSON.parse((await get("/api/rules/names")).body)).toEqual({ names: {}, folders: [] }); },
       "api.audit": async () => {
         const body = JSON.parse((await get("/api/audit")).body) as { entries: unknown[]; next?: number };
         expect(body.entries.length).toBeGreaterThan(0);

@@ -279,6 +279,7 @@ describe("web app with calendar rules", () => {
     const create = (form: Record<string, string>) => send("POST", "/rules", { cookie, form: { csrf, agent: "claude-code", operation: "*", note: "", ...form } });
     expect((await create({ kind: "gcal-calendar", target: "Family", decision: "allow", operation: "create" })).status).toBe(303);
     expect(app.rules.list().map((r) => [r.resource, r.operation, r.decision])).toEqual([[`gcal:calendar:${FAMILY}`, "create", "allow"]]);
+    expect((await send("GET", "/api/rules/names", { cookie })).status).toBe(200);
     const page = await send("GET", "/rules", { cookie });
     expect(page.body).toContain("Always allow Claude Code to add events to your calendar “Family”.");
     expect(page.body).toContain('value="gcal-calendar"');

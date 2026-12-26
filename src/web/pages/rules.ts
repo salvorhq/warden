@@ -8,7 +8,7 @@ import { ALL_GRANOLA } from "../../granola/types.js";
 import { ALL_EMAIL, domainOf, domainUri, EMAIL_ADDR_URI, EMAIL_DOMAIN_URI } from "../../messages/email/uri.js";
 import { ALL_CHATS, type CalendarOperationName, type DriveOperationName, type RuleOperation } from "../../messages/types.js";
 import { ALL_NOTION, WRITE_OPS, type NotionOp } from "../../notion/types.js";
-import { removalVersion, ruleDigest, type RuleRow, type RuleStore } from "../../rules.js";
+import { removalVersion, ruleDigest, ruleVersion, type RuleRow, type RuleStore } from "../../rules.js";
 import type { Sensitivity } from "../../types.js";
 import { glyph, html, raw, type Raw } from "../html-core.js";
 import { CONNECTOR_IDS, CONNECTOR_NAME, SERVICE_NAME, type ConnectorId, type ServiceId } from "../services.js";
@@ -927,6 +927,23 @@ const FULL_DRIVE: Record<Decision | "mixed" | "off", { tag: string; tone: string
   off: { tag: "Off", tone: "ok", noFolder: "No folder is allowed. No agent can use your Google Drive." },
 };
 
+const folderNames = (names: ChatNames) => [...names].filter(([resource, v]) => FOLDER_URI.test(resource) && v.kind === "folder").map(([, v]) => v.name);
+
+// A rule with one kind of request keeps its own sentence. Another deny rule can block what this rule opens.
+function driveSentence(r: RuleRow, effect: ReturnType<typeof driveEffect>, nameOf: AgentNamer, names: ChatNames, words: Record<Decision, string>): string {
+  return `${r.operation === "*" ? words[r.decision] : ruleSentence(r, names, nameOf)}${effect.except}.${effect.note}`;
+}
+
+function folderSentence(r: RuleRow, effect: ReturnType<typeof driveEffect>, nameOf: AgentNamer, names: ChatNames): string {
+  const agent = r.agent === "*" ? "Any agent" : nameOf(r.agent);
+  const what = targetPhrase(r.resource, names);
+  return driveSentence(r, effect, nameOf, names, {
+    allow: `${agent} can use ${what}, and the folders inside it`,
+    ask: `${agent} can use ${what}, and the folders inside it, only when you approve the request`,
+    deny: `${agent} can never use ${what}, or the folders inside it`,
+  });
+}
+
 /**
  * the Google Drive access section. Without a rule an agent has no access to Drive.
  * "Allow a folder" makes an allow rule for the folder (any kind of request). It covers the folder and every subfolder.
@@ -943,32 +960,27 @@ export function driveAccess(rules: RuleRow[], agents: string[], csrf: string, na
   // A file rule can still let a request pass without the approval.
   const excepted = !folders.length && level === "ask" && full.some((r) => driveEffect(drive, r).except);
   const noFolder = excepted ? access.noFolder.replace(/\.$/, ", except where a custom Allow rule applies.") : access.noFolder;
-  const known = [...names].filter(([resource, v]) => FOLDER_URI.test(resource) && v.kind === "folder").map(([, v]) => v.name);
-  const driveAgent = (r: RuleRow) => (r.agent === "*" ? "Any agent" : drive.nameOf(r.agent));
-  // A rule with one kind of request keeps its own sentence. Another deny rule can block what this rule opens.
-  const sentence = (r: RuleRow, { note, except }: { note: string; except: string }, words: Record<Decision, string>) => html`${r.operation === "*" ? words[r.decision] : ruleSentence(r, names, drive.nameOf)}${except}.${note}`;
-  const ruleItemOf = (r: RuleRow, text: Raw, now: Decision, action: Raw) => html`<tr>
+  const known = folderNames(names);
+  const ruleItemOf = (r: RuleRow, text: string, now: Decision, action: Raw) => {
+    const update = source !== "connections";
+    return html`<tr${update ? html` data-name-key="${ruleVersion(r)}"` : ""}>
 <th scope="row">${who(r.agent, drive.nameOf)}</th>
-<td><span class="dot ${now}" aria-hidden="true"></span> ${text}</td>
+<td><span class="dot ${now}" aria-hidden="true"></span> ${update && FOLDER_URI.test(r.resource) ? html`<span data-folder-name>${text}</span>` : text}</td>
 ${readOnly ? "" : html`<td><div class="actions">${action}</div></td>`}</tr>`;
+  };
   const accessTable = (label: string, rows: Raw[]) => html`<div class="scroll-x" role="group" aria-label="${label}">
 <table class="matrix drive-table"><thead><tr><th>Agent</th><th>Access</th>${readOnly ? "" : html`<th>Actions</th>`}</tr></thead>
 <tbody>${rows}</tbody></table></div>`;
   const folderItem = (r: RuleRow) => {
     const effect = driveEffect(drive, r, r.resource);
-    const what = targetPhrase(r.resource, names);
     const after = afterRemoval(drive, r, names);
-    return ruleItemOf(r, sentence(r, effect, {
-      allow: `${driveAgent(r)} can use ${what}, and the folders inside it`,
-      ask: `${driveAgent(r)} can use ${what}, and the folders inside it, only when you approve the request`,
-      deny: `${driveAgent(r)} can never use ${what}, or the folders inside it`,
-    }), effect.now, ruleActions(r, csrf, drive, names, after, source));
+    return ruleItemOf(r, folderSentence(r, effect, drive.nameOf, names), effect.now, ruleActions(r, csrf, drive, names, after, source));
   };
   const fullItem = (r: RuleRow) => {
     const effect = driveEffect(drive, r);
-    const agent = driveAgent(r).toLowerCase();
+    const agent = r.agent === "*" ? "any agent" : drive.nameOf(r.agent).toLowerCase();
     const after = afterRemoval(drive, r, names);
-    const text = sentence(r, effect, {
+    const text = driveSentence(r, effect, drive.nameOf, names, {
       allow: `Full Drive access is on for ${agent}`,
       ask: `Full Drive access needs your approval each time for ${agent}`,
       deny: `All of Google Drive is blocked for ${agent}`,
@@ -1108,10 +1120,38 @@ ${unavailable.map((id) => html`<tr class="unavailable" aria-disabled="true"><th 
 const ruleService = (resource: string): ServiceId => connectorOf(resource) ?? (kindOf(resource) === "label" ? "label" : "vault");
 const operationLabel = (operation: string) => OPERATIONS.find(([op]) => op === operation)?.[1] ?? operation.replaceAll("_", " ");
 
+const ruleScope = (r: RuleRow, names?: ChatNames) =>
+  `${operationLabel(r.operation)} · ${targetPhrase(r.resource, names, WRITE_OPS.has(r.operation as NotionOp))}`;
+
+/** Only send names used by rules or folder suggestions. A late reply must match the rule and its removal effect. */
+export function ruleLabels(rules: RuleRow[], names: ChatNames, known: readonly (string | AgentIdentity)[], vaultDefault: VaultDefaultOf, readOnly: boolean) {
+  if (!names.size) return { names: {}, folders: [] };
+  const index = new RuleIndex(rules, names, known, vaultDefault);
+  // The index selects named examples and caches removal effects, so the comparison needs its own index.
+  const empty: ChatNames = new Map();
+  const fallback = new RuleIndex(rules, empty, known, vaultDefault);
+  const questionOf = (r: RuleRow, rules: RuleIndex, names: ChatNames) =>
+    readOnly ? undefined : removalAsk(r, afterRemoval(rules, r, names), rules.nameOf, names).question;
+  const folderOf = (r: RuleRow, rules: RuleIndex, names: ChatNames) =>
+    FOLDER_URI.test(r.resource) ? folderSentence(r, driveEffect(rules, r, r.resource), rules.nameOf, names) : undefined;
+
+  const labels = rules.flatMap((r) => {
+    const target = targetPhrase(r.resource, names);
+    const question = questionOf(r, index, names);
+    const folder = folderOf(r, index, names);
+    if (!names.has(r.resource) && target === targetPhrase(r.resource)
+      && question === questionOf(r, fallback, empty) && folder === folderOf(r, fallback, empty)) return [];
+    const sentence = ruleSentence(r, names, index.nameOf);
+    const removal = readOnly ? {} : { version: index.versionOf(r), question };
+    return [[ruleVersion(r), { scope: ruleScope(r, names), sentence, target, folder, ...removal }] as const];
+  });
+  return { names: Object.fromEntries(labels), folders: readOnly ? [] : folderNames(names) };
+}
+
 /** `after`: what the removal changes (afterRemoval). */
 function ruleItem(r: RuleRow, csrf: string, now: number, index: RuleIndex, names: ChatNames | undefined, after: Removal, readOnly = false, connector?: ConnectorId): Raw {
-  return html`<li class="rule-row"><div class="rule-main"><div class="rule-flow">${flow(r.agent, ruleService(r.resource), index.nameOf)}${pill(r.decision, DECISION_LABEL[r.decision])}</div>
-<p class="rule-scope">${operationLabel(r.operation)} · ${targetPhrase(r.resource, names, WRITE_OPS.has(r.operation as NotionOp))}</p>
+  return html`<li class="rule-row" data-name-key="${ruleVersion(r)}"><div class="rule-main"><div class="rule-flow">${flow(r.agent, ruleService(r.resource), index.nameOf)}${pill(r.decision, DECISION_LABEL[r.decision])}</div>
+<p class="rule-scope">${ruleScope(r, names)}</p>
 <p>${r.note ? html`${r.note} · ` : ""}Added ${when(r.created_at, now)}</p></div>
 ${readOnly ? "" : ruleActions(r, csrf, index, names, after, connector)}</li>`;
 }
@@ -1301,7 +1341,7 @@ export function editRulePage(rule: RuleRow, agents: string[], csrf: string, inpu
   }
   const facts = JSON.stringify({ agent: rule.agent, operation: rule.operation, decision: rule.decision, warnings, denied, replaced, ...(isVault(rule) ? { agentOnly: true, defaultOnly: index.vaultDefault(rule) !== undefined } : {}) });
   return html`${detailHeading("Change a rule", ruleReturn(source), source === "connections" ? "Back to Integrations" : "Back to rules")}
-<p class="lead">Now: ${ruleSentence(rule, names, index.nameOf)}.</p>
+<p class="lead" data-name-key="${ruleVersion(rule)}">Now: ${ruleSentence(rule, names, index.nameOf)}.</p>
 <form method="post" action="/rules/${rule.id}" class="card builder"${own || others ? html` data-rule="${facts}"` : ""}>${csrfField(csrf)}${sourceField(source)}
 <div class="sentence">
 ${decisionSelect(v.decision)}

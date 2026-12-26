@@ -46,6 +46,11 @@ export function localAdmin(app: App, options: LocalAdminOptions): LocalAdmin {
     return { ok: false, cause: "not_configured", detail: "No WhatsApp source." };
   }
 
+  const localStatus = async () => ({
+    accounts: app.emailAccounts.list(), notion: app.notionStatus(), granola: app.granolaStatus(),
+    calendar: calendarAccess(app.emailAccounts, app.googleTokens), drive: driveAccess(app.emailAccounts, app.googleTokens),
+  });
+
   const admin: AdminApi = {
     agents: {
       list: async () => app.agents.list(),
@@ -73,10 +78,8 @@ export function localAdmin(app: App, options: LocalAdminOptions): LocalAdmin {
     },
     connections: {
       enabled: async () => app.enabledSources(),
-      status: async () => ({
-        whatsapp: await whatsapp(), accounts: app.emailAccounts.list(), notion: app.notionStatus(), granola: app.granolaStatus(),
-        calendar: calendarAccess(app.emailAccounts, app.googleTokens), drive: driveAccess(app.emailAccounts, app.googleTokens),
-      }),
+      localStatus,
+      status: async () => ({ whatsapp: await whatsapp(), ...await localStatus() }),
     },
     audit: {
       head: async () => app.audit.head(),

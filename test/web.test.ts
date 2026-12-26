@@ -506,6 +506,7 @@ describe("rules from the web app apply to approval flows", () => {
     const { cookie, csrf } = await login();
     await send("POST", "/rules", { cookie, form: { csrf, kind: "whatsapp-chat", target: CHATS.marta, agent: "claude-code", decision: "deny", operation: "*", note: "" } });
     await send("POST", "/rules", { cookie, form: { csrf, kind: "whatsapp-chat", target: CHATS.family, agent: "*", decision: "ask", operation: "*", note: "" } });
+    expect((await send("GET", "/api/rules/names", { cookie })).status).toBe(200);
     const list = (await send("GET", "/rules", { cookie })).body;
     expect(list).toContain("Never let Claude Code read the WhatsApp chat with Marta Example.");
     expect(list).toContain("Always ask before any agent reads the WhatsApp group “Family group”.");

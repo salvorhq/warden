@@ -1225,7 +1225,15 @@ it("a default cell has a visible chevron and field, and Connect does not look li
   // On a phone the field is narrower, so its Save button shows next to it. The name of the integration can use two lines.
   const phone = css.slice(css.indexOf("\n@media (max-width: 540px) {"));
   expect(phone).toMatch(/\n  \.decision \{ width: 150px;/);
-  expect(phone).toMatch(/\n  \.matrix tbody th:first-child \{ white-space: normal; overflow-wrap: normal \}/);
+  // Only the default rules do this. A long agent name in the Google Drive access table must still wrap.
+  expect(phone).toMatch(/\n  \.matrix:not\(\.drive-table\) tbody th:first-child \{ white-space: normal; overflow-wrap: normal \}/);
+  expect(css).not.toMatch(/\.matrix tbody th:first-child \{[^}]*overflow-wrap/);
+  // The smallest phones have an even narrower field.
+  expect(css.slice(css.indexOf("\n@media (max-width: 380px) {"))).toMatch(/\n  \.decision \{ width: 138px;/);
+  // The hidden Save keeps its space, so the columns do not move. Without a script it stays visible.
+  const scripted = css.slice(css.indexOf("\n@media (scripting: enabled) {"));
+  expect(scripted.slice(0, scripted.indexOf("\n}"))).toContain("\n  .default-cell:not(.changed) .cell-save { visibility: hidden }");
+  expect(css.match(/[^\n]*\.cell-save[^\n]*display: none/)).toBeNull();
   // No tone rule resets the image with the background shorthand.
   expect(css).not.toMatch(/\.decision\.(?:ask|allow|deny) \{[^}]*background:/);
   expect(rule("main a.connect-button")).toMatch(/background-color: [^;]+; border-color: /);

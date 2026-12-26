@@ -3,7 +3,7 @@ import type { AuditLog, RuleSnapshot } from "../audit.js";
 import type { RuleOperation, WriteRuleOperation } from "../messages/types.js";
 import type { RuleRow, RuleStore } from "../rules.js";
 import type { RuleDecision } from "../types.js";
-import { takesOperation } from "./targets.js";
+import { ruleAgent, takesOperation } from "./targets.js";
 import { RULE_OPERATIONS, RuleChangedError } from "../rules.js";
 import { removalVersions, type VaultDefaultOf } from "./pages/rules.js";
 
@@ -104,7 +104,7 @@ function snapshot(row: RuleRow): RuleSnapshot {
 }
 
 export function checkRuleInput(resource: string, input: RuleInput): { agent: string; decision: RuleDecision; operation: RuleOperation; note: string | null } {
-  const agent = input.agent.trim() || "*";
+  const agent = ruleAgent(input.agent);
   if (!AGENT_PATTERN.test(agent)) throw new RuleInputError("Choose an agent from the list.");
   if (!DECISIONS.has(input.decision)) throw new RuleInputError("Choose what Warden does: allow, deny or ask.");
   const operation = input.operation || "*";

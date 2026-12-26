@@ -8,6 +8,12 @@ import { ALL_GRANOLA, folderUri, isGranolaId, isGranolaResource, meetingUri } fr
 import { ALL_CHATS, CHAT_URI, LABEL_NAME, isMessageResource } from "../messages/types.js";
 import { ALL_NOTION, databaseUri, isNotionResource, normalizeNotionId, pageUri } from "../notion/types.js";
 
+/**
+ * The agent of a rule form as the server saves it: without the spaces around it, and an empty value means any agent.
+ * checkRuleInput and each page use this one function, so a question never names another agent than the saved rule.
+ */
+export const ruleAgent = (value: string): string => value.trim() || "*";
+
 /** the target kinds that the rule form offers. Each kind maps to one resource URI form of the existing rule model. */
 export const TARGET_KINDS = {
   "email-address": "Email address",

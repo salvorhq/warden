@@ -601,17 +601,14 @@ describe("another WhatsApp label Ask rule keeps the query approval (round 11, m1
 describe("an inherited default has an option of its own (round 12, M2)", () => {
   const cellOf = (rules: Rule[], service: string) => page(rows(rules), ["codex"]).split("<td>").find((part) => part.includes(`aria-label="${service} for `))!.split("</td>")[0]!;
   const options = (cell: string) => [...cell.matchAll(/<option value="([a-z]*)"( selected)?[^>]*>([^<]*)</g)].map((m) => ({ value: m[1]!, defaultSelected: Boolean(m[2]), text: m[3]! }));
-  const describedBy = (cell: string) => {
-    const attributes = new Map([...cell.matchAll(/ (aria-describedby)="([^"]*)"/g)].map((m) => [m[1]!, m[2]!]));
-    return { getAttribute: (name: string) => attributes.get(name) ?? null, setAttribute: (name: string, value: string) => { attributes.set(name, value); }, removeAttribute: (name: string) => { attributes.delete(name); } };
-  };
   /** Runs app.js on the select of a cell. The answer tells if Save shows after this choice. */
   const saves = (cell: string, value: string): boolean => {
     const all = options(cell);
-    const field = { value: all.find((o) => o.defaultSelected)!.value, className: /class="(decision [a-z]+)"/.exec(cell)![1]!, ...describedBy(cell), get selectedOptions(): typeof all { return [all.find((o) => o.value === this.value)!]; } };
+    const field = { value: all.find((o) => o.defaultSelected)!.value, className: /class="(decision [a-z]+)"/.exec(cell)![1]!, get selectedOptions(): typeof all { return [all.find((o) => o.value === this.value)!]; } };
     const first = field.className;
-    const from = field.getAttribute("aria-describedby");
-    expect(from !== null).toBe(all.some((o) => o.value === "inherited"));
+    // Only the inherited option names any agent, with or without a script.
+    expect(cell).not.toContain("aria-describedby");
+    expect([...cell.matchAll(/<option value="([a-z]*)"[^>]* aria-label="[^"]*, from any agent"/g)].map((m) => m[1])).toEqual(all.some((o) => o.value === "inherited") ? ["inherited"] : []);
     let change!: () => void;
     let changed = false;
     const form = { elements: { namedItem: () => field }, classList: { toggle: (_: string, on: boolean) => { changed = on; } }, addEventListener: (_: string, run: () => void) => { change = run; } };
@@ -620,15 +617,6 @@ describe("an inherited default has an option of its own (round 12, M2)", () => {
     field.value = value;
     change();
     expect(field.className).toBe(value === "inherited" ? first : `decision ${value}`);
-    // Only the inherited option comes from any agent.
-    expect(field.getAttribute("aria-describedby")).toBe(value === "inherited" ? from : null);
-    if (from) {
-      field.value = "inherited";
-      change();
-      expect(field.getAttribute("aria-describedby")).toBe(from);
-      field.value = value;
-      change();
-    }
     return changed;
   };
 
@@ -642,7 +630,7 @@ describe("an inherited default has an option of its own (round 12, M2)", () => {
 
   it("a shared Deny that wins over the agent's own rule is inherited too", () => {
     const cell = cellOf([["*", "gcal:*", "deny"], ["codex", "gcal:*", "allow"]], "Google Calendar");
-    expect(cell).toContain('<option value="inherited" selected>Inherited (Deny)</option>');
+    expect(cell).toContain('<option value="inherited" selected aria-label="Inherited (Deny), from any agent">Inherited (Deny)</option>');
     for (const choice of ["ask", "allow", "deny"]) expect(saves(cell, choice), choice).toBe(true);
   });
 

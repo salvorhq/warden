@@ -1018,6 +1018,104 @@ describe("hosted rules and Drive access", () => {
     expect(new Set(questions).size).toBe(2);
   });
 
+  /** One form of a page: its opening tag, and the agent that the browser sends when the owner changes nothing. */
+  const agentForm = (page: string, pattern: RegExp) => {
+    const at = page.search(pattern);
+    expect(at, String(pattern)).toBeGreaterThan(-1);
+    const select = between(page.slice(at, page.indexOf("</form>", at)), '<select name="agent">', "</select>");
+    const options = [...select.matchAll(/<option value="([^"]*)"( selected)?>([^<]*)/g)].map((m) => ({ value: text(m[1]!), selected: Boolean(m[2]), name: text(m[3]!) }));
+    expect(options.filter((o) => o.selected), select).toHaveLength(1);
+    // The server saves each value without spaces, so no option may have another value.
+    for (const { value } of options) expect(value).toBe(value.trim() || "*");
+    expect(new Set(options.map((o) => o.value)).size).toBe(options.length);
+    return options.find((o) => o.selected)!;
+  };
+  /** An agent value from an address or a form, the agent that the server saves, and its name in the question. */
+  const PADDED = [["   ", "*", "any agent"], ["\t\u00a0", "*", "any agent"], ["", "*", "any agent"], ["  claude-code  ", "claude-code", "Claude Code"]] as const;
+  /** A Drive file rule for Claude Code, so the modal has a question of its own for this agent and for any agent. */
+  const withFileRule = async (extra: Partial<WebFetchOptions>) => {
+    const t = await filled(extra);
+    t.app.agents.add("claude-code");
+    await t.admin.rules.create("gdrive:file:file123ABC", { agent: "claude-code", decision: "allow", operation: "*", note: "" });
+    return t;
+  };
+
+  it.each(modes)("the Add form names the agent that the server saves, for an agent value with spaces (%s)", async (_, extra) => {
+    for (const [given, agent, name] of PADDED) {
+      const full = `Give ${name} access to all of your Google Drive?`;
+      const fields = { kind: "gdrive-all", target: "", decision: "allow", operation: "*", note: "" };
+      // The address of the form, and the page that shows the form again after an error.
+      const pages = [
+        (t: Harness) => t.get(`/rules?open=add&resource=${encodeURIComponent("gdrive:*")}&agent=${encodeURIComponent(given)}`),
+        (t: Harness) => t.post("/rules", { ...fields, agent: given, note: "x".repeat(5000) }),
+      ];
+      for (const open of pages) {
+        const t = await withFileRule(extra);
+        const { body } = await open(t);
+        const chosen = agentForm(body, ADD);
+        expect(chosen).toMatchObject({ value: agent, name });
+        // With a script: one question, with the name.
+        const done = submitForm(body, ADD, { ...fields, agent: chosen.value });
+        expect(done.question.startsWith(`${full} `), done.question).toBe(true);
+        expect(done.question.slice(full.length + 1)).toMatch(/^This can let 1 Allow rule take effect .*Drive file rule/);
+        expect(done.fields).toMatchObject({ agent, confirmed_drive: "1" });
+        // Without a script: the same question, for the value of the form and for the first value.
+        for (const value of [chosen.value, given]) {
+          const ask = confirmForm((await t.post("/rules", { ...fields, agent: value })).body);
+          expect(ask.question).toBe(full);
+        }
+        expect(await allDrive(t, agent)).toEqual([]);
+        expect((await t.post("/rules", done.fields!)).location).toBe("/rules?ok=created");
+        expect(await allDrive(t, agent)).toEqual([["allow", "*"]]);
+      }
+    }
+  });
+
+  it.each(modes)("the Edit form names the agent that the server saves, after an error with an agent value with spaces (%s)", async (_, extra) => {
+    for (const [given, agent, name] of PADDED) {
+      const t = await withFileRule(extra);
+      const full = `Give ${name} access to all of your Google Drive?`;
+      const fields = { decision: "allow", operation: "*", note: "" };
+      const retry = await t.post("/rules/1", { ...fields, agent: given, note: "x".repeat(5000) });
+      expect(retry.status).toBe(400);
+      const chosen = agentForm(retry.body, EDIT);
+      expect(chosen).toMatchObject({ value: agent, name });
+      const tag = EDIT.exec(retry.body)![0];
+      const questions = JSON.parse(text(/ data-full-drive="([^"]*)"/.exec(tag)![1]!)) as Record<string, string>;
+      expect(questions[agent]).toBe(full);
+      expect(Object.keys(questions).every((key) => key === key.trim() && key)).toBe(true);
+      // With a script. Another rule can add its warning after this question.
+      const done = submitForm(retry.body, EDIT, { ...fields, agent: chosen.value });
+      if (done.fields?.confirmed_drive) expect(done.question.startsWith(full), done.question).toBe(true);
+      // Without a script, or when the script has no question.
+      const ask = confirmForm((await t.post("/rules/1", { ...fields, agent: chosen.value })).body);
+      expect(ask.question).toBe(full);
+      expect((await t.post(ask.action, ask.fields)).location).toBe("/rules?ok=updated");
+      expect(await t.admin.rules.get(1)).toMatchObject({ agent, decision: "allow" });
+    }
+  });
+
+  it.each(modes)("the Google Drive access forms name the agent that the server saves, after an error with an agent value with spaces (%s)", async (_, extra) => {
+    const FULL = /<form method="post" action="\/drive\/access\/full"[^>]*>/;
+    for (const [given, agent, name] of PADDED) {
+      // The hosted Integrations page has no form for the access.
+      for (const from of extra.hosted ? [{}] : [{}, { drive_from: "/connections" }] as Array<Record<string, string>>) {
+        const t = await withFileRule(extra);
+        vi.spyOn(t.app.drive, "ownerFolders").mockResolvedValue({ folders: [], failed: [], truncated: [], accounts: [] } as never);
+        const retry = await t.post("/drive/access/folder", { agent: given, folder: "", ...from });
+        expect(retry.status).toBe(400);
+        expect(agentForm(retry.body, /<form method="post" action="\/drive\/access\/folder"/)).toMatchObject({ value: agent, name });
+        const chosen = agentForm(retry.body, FULL);
+        expect(chosen).toMatchObject({ value: agent, name });
+        const done = submitForm(retry.body, FULL, { agent: chosen.value });
+        const ask = confirmForm((await t.post("/drive/access/full", { agent: given })).body);
+        expect([done.question, ask.question]).toEqual(Array(2).fill(`Give ${name} access to all of your Google Drive?`));
+        expect((await t.post("/drive/access/full", done.fields!)).status).toBe(303);
+        expect(await allDrive(t, agent)).toEqual([["allow", "*"]]);
+      }
+    }
+  });
+
   it("/rules shows no message for a key that every object has", async () => {
     const t = await filled();
     const plain = (await t.get("/rules")).body;
@@ -1124,6 +1222,10 @@ it("a default cell has a visible chevron and field, and Connect does not look li
   // A narrower field cuts "Inherited (Ask me)".
   expect(rule(".decision")).toContain("flex: none; width: 184px;");
   expect(rule(".decision:hover")).toMatch(/border-color: /);
+  // On a phone the field is narrower, so its Save button shows next to it. The name of the integration can use two lines.
+  const phone = css.slice(css.indexOf("\n@media (max-width: 540px) {"));
+  expect(phone).toMatch(/\n  \.decision \{ width: 150px;/);
+  expect(phone).toMatch(/\n  \.matrix tbody th:first-child \{ white-space: normal; overflow-wrap: normal \}/);
   // No tone rule resets the image with the background shorthand.
   expect(css).not.toMatch(/\.decision\.(?:ask|allow|deny) \{[^}]*background:/);
   expect(rule("main a.connect-button")).toMatch(/background-color: [^;]+; border-color: /);

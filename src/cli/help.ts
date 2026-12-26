@@ -31,6 +31,7 @@ export const HELP_GROUPS: [heading: string, entries: HelpEntry[]][] = [
     ["setup --name <name>", "From flags. Asks only for a missing key", "[--alias <alias>]...", "[--no-tailscale]", "[--port 7410]",
       "[--home <dir>]", "[--agent <id>]", "[--funnel-port 10000]", "[--no-service]"],
     ["uninstall", "Remove Warden. It can keep your data", "[--dry-run]", "[--yes | -y]", "[--keep-data]", "[--disable-linger]"],
+    ["update", "Pull, build, install and restart Warden", "[--check | --dry-run]", "[--no-restart]", "[--dir <folder>]"],
   ]],
   ["Google (Gmail, Calendar, Drive)", [
     ["google check", "Compare Gmail tools with the pinned list", "[<id>]", "[--accept]"],

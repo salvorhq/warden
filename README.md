@@ -74,7 +74,7 @@ Tool changes are strict by default: when Granola, Notion or Gmail changes a tool
 
 ## Upgrade and uninstall
 
-To upgrade on macOS or Linux, run `git pull`. Then run `./install.sh`. Run `warden service restart` to load the new code. To remove Warden and its data, run `warden uninstall`. To keep your data, use `warden uninstall --keep-data`. See [Uninstall](docs/install.md#uninstall).
+To upgrade on macOS or Linux, run `warden update` in your checkout. It pulls `main`, builds and installs Warden, and restarts the services that run and belong to this install. `warden update --check` shows the new commits first. See [Upgrade](docs/install.md#upgrade). To remove Warden and its data, run `warden uninstall`. To keep your data, use `warden uninstall --keep-data`. See [Uninstall](docs/install.md#uninstall).
 
 ## Hosted Warden
 

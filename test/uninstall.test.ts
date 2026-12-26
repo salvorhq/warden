@@ -1222,4 +1222,8 @@ it("redacts secrets in scan output", () => {
   }
   expect(redactSecrets("Bearer abc")).toBe("Bearer [redacted]");
   expect(redactSecrets("hello https://user:pass@host/path")).toBe("hello https://host/path");
+  const start = performance.now();
+  expect(redactSecrets(`${"a".repeat(200_000)}://user:pass@host`)).toBe(`${"a".repeat(200_000)}://host`);
+  expect(redactSecrets("a".repeat(200_000))).toHaveLength(200_000);
+  expect(performance.now() - start).toBeLessThan(2000);
 });

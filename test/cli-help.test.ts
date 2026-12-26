@@ -47,6 +47,7 @@ const NEW_SYNTAX = `
   setup --name <name> [--alias <alias>]... [--no-tailscale] [--port 7410] [--home <dir>] [--agent <id>] [--funnel-port 10000] [--no-service]
   setup [--interactive] [--defaults] [--home <dir>] [--skip <step>]...
   uninstall [--dry-run] [--yes | -y] [--keep-data] [--disable-linger]
+  update [--check | --dry-run] [--no-restart] [--dir <folder>]
   token rotate <agent-id|web|funnel>
   token show <agent-id> [--print]
   token show web
@@ -178,7 +179,7 @@ describe("usage text", () => {
       "notion", "rule", "service", "token", "trust", "vault", "web", "whatsapp"]);
     for (const line of NEW_SYNTAX.trim().split("\n")) {
       const [first, second] = line.trim().split(" ");
-      if (line.trim() === "approval" || ["approve", "connect", "setup", "uninstall", "doctor", "help", "--version"].includes(first!)) continue;
+      if (line.trim() === "approval" || ["approve", "connect", "setup", "uninstall", "update", "doctor", "help", "--version"].includes(first!)) continue;
       expect(nouns.has(first!), line).toBe(true);
       // The second word is the action, or a choice of actions such as <allow|deny>.
       expect(second ?? "", line).toMatch(/^(?:[a-z][\w-]*|<[a-z|]+>)$/);

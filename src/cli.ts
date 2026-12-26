@@ -32,6 +32,7 @@ import { token } from "./cli/token.js";
 import { trust } from "./cli/trust.js";
 import { createUi } from "./cli/ui.js";
 import { runUninstall } from "./cli/uninstall.js";
+import { runUpdate } from "./cli/update.js";
 import { vault } from "./cli/vault.js";
 import { web } from "./cli/web.js";
 import { whatsapp } from "./cli/whatsapp.js";
@@ -70,6 +71,8 @@ export async function runCli(argv: string[], io: IO = { out: console.log, err: c
         io.out(`warden ${WARDEN_VERSION}`); return 0;
       case "uninstall":
         return await runUninstall(argv.slice(1), io);
+      case "update":
+        return await runUpdate(argv.slice(1), io);
       case "setup": {
         const result = spawnSync(process.execPath, [paths.script("setup.mjs"), ...argv.slice(1)], { stdio: "inherit" });
         return result.status ?? 1;

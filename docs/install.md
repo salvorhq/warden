@@ -280,17 +280,152 @@ Or use the commands: `warden google connect`, `warden granola connect`, `warden 
 
 ## Upgrade
 
-From a checkout:
+Run one command in the checkout that you cloned:
 
 ```sh
 cd warden
-git pull
-./install.sh
+warden update
 ```
 
-The installer builds and installs the new version over the old one. Your data folder stays as it is. On macOS and Linux, run `warden service restart` to load the new code.
+`warden update` does these steps:
 
-For a checkout that uses `npm run setup`: run `git pull` and `npm run setup` again, then restart the services.
+1. It fetches `main` from `origin` and moves the checkout forward (fast-forward only).
+2. It copies the new commit to a temporary folder. There it builds the new version like `install.sh` (`npm ci`, `npm pack`), and then it runs `npm install -g` into the npm prefix of the current install. It does not change `dist/` and `node_modules/` in the checkout, so a program that runs from the checkout keeps its files. It checks that the package is complete before it replaces the installed Warden. It deletes the temporary folder at the end, also after an error.
+3. It checks that the installed `warden` command shows the version of the new commit, and that the installed files are the files that it built.
+4. It restarts the server and the dashboard, and on macOS the proxy. It restarts a service only if it runs, and if launchd or systemd confirms that it uses this data folder and the program that was updated. It does not change the service files. It does not restart or rebuild the WhatsApp reader.
+
+It does not run `warden setup`. Your config, data and tokens stay as they are. If there are no new commits, it stops without a build or a restart.
+
+- `--check` shows the new commits on `origin`. It downloads them to a temporary folder. It does not change your files, the refs in the checkout, the installed Warden or the services.
+- `--dry-run` shows the commands. It does not fetch and does not change anything.
+- `--no-restart` leaves the services on the old code. The update shows the commands that restart them later.
+- `--dir <folder>` names the checkout. You can also set `WARDEN_CHECKOUT` to an absolute path, and then run `warden update` in any folder.
+
+Without `--dir` and `WARDEN_CHECKOUT`, Warden uses its own folder if that is a checkout. Then it looks in the current folder and its parents. If you deleted the checkout, clone it again and run `./install.sh --no-setup --prefix <prefix>` in it. This does not start setup. The prefix is the folder that holds `bin/warden` of the current install. For `~/.local/bin/warden`, use `~/.local`. Without `--prefix`, the installer uses the npm global folder, which can be another folder.
+
+If `bin/warden` in that prefix is a command file from `npm run setup`, move it to another folder before you run `install.sh`. `install.sh` can replace the file. The file can set `WARDEN_HOME` and `WARDEN_SERVICE_PREFIX`. Without it, Warden uses the default data folder and the default prefix for services.
+
+The update refuses a checkout with local changes, on another branch, with a detached HEAD, or with a `main` that diverged from `origin/main`. It never resets, stashes or deletes your changes. It checks the checkout again before the build and before the install. For a build in the checkout, it also checks before the restart.
+
+The temporary folder needs space for the npm packages, and npm runs programs in it. If your temporary folder is too small or does not allow programs, set `TMPDIR` to another folder. The copy has only the files that are in git. So npm does not use a `.npmrc` that you added to the checkout yourself.
+
+The update also refuses these cases:
+
+- The new commit or its package is not a complete Warden, or the commit has a link at `node_modules` or `dist`.
+- A data folder, a database or a linked token file is inside a folder that the update replaces. For a global install, this is the installed package. For a build in the checkout, these are `dist/` and `node_modules/`. This includes the data of every Warden service of your user. The update also looks in these folders for files that look like data of Warden, such as `config.yaml`, a database or a private file with credentials. So it also finds data that no service names. See "Private files in a folder that the update replaces" below.
+- The path to a data folder, a database or a token file goes through a link inside a folder that the update replaces. The data itself can be outside, but Warden could not find it after the update. Write the real path, or move the link.
+- The data folder of a Warden service is not confirmed. The update stops in each of these cases:
+  - The service has no `WARDEN_HOME`.
+  - `EnvironmentFile=` or `UnsetEnvironment=` can change the value.
+  - The service does not start Warden directly. A script, a shell or a program such as `env` can use another data folder than the service shows. The same applies to `NODE_OPTIONS` that loads a file, and to a program that does not exist. There are two exceptions, and in both the service must still show its data folder:
+    - Only Node.js itself is missing, and the service names `dist/cli.js` of a Warden package. The missing Node.js cannot start anything else.
+    - Only the file of Warden is missing, such as `dist/cli.js`, and the `package.json` of its folder is the one of Warden. This occurs after a build that stopped. The next build makes the file again.
+
+    Both can be missing at the same time.
+  - launchd or systemd does not answer.
+
+  To solve this, use the full path of Node.js and of `dist/cli.js` in the service, and set `WARDEN_HOME` in the service itself. The services that `warden setup` writes do this. The command file that `npm run setup` writes, such as `~/.local/bin/warden`, is also accepted. A service counts as a Warden service in each of these cases:
+  - Its name has the word `warden`.
+  - It sets `WARDEN_HOME`.
+  - The path of its program or script has the word `warden`. Your home folder does not count.
+  - Its command has the word `warden` or a variable such as `$WARDEN_BIN`, also in a shell command. For `ssh` and `scp`, that word is the name of a computer and does not count.
+  - Its command has a variable and the words `service serve` or `web serve`, so the variable can hide Warden.
+  - A script that it starts names the Warden command, a variable such as `$WARDEN_BIN` or a path in a Warden package. Comments do not count, but a comment behind a command counts if the line also has a quote, a variable or a backslash. The same applies to a command in `package.json` that `npm`, `pnpm`, `yarn`, `bun` or `node --run` starts.
+  - A variable of the service, such as `PROGRAM`, names the Warden command or a path in a Warden package.
+  - Its command or working folder uses a path in a Warden package or checkout. A backup that starts `rsync`, `cp` or `ditto` directly does not count. A backup in a shell command counts.
+- The database in the `--db` argument of the WhatsApp reader is inside a folder that the update replaces, or the path to it goes through a link in such a folder. The update does not open the database. One exception: for a database in `~/Library/Group Containers/`, the update checks only that folder and not the links in it, because the folders in it are private to other apps. If you made a link there that leads through a folder that the update replaces, move the link first.
+- launchd or systemd does not list its services. The update must also find a Warden service that has no service file, for example from `systemd-run --user`.
+- A service has a relative `WARDEN_HOME`, and the update cannot confirm its working folder. The same applies to a relative `db_path` or `whatsapp.db_path` in the config of such a service. Write the full path. The update confirms the folder only when the service starts Warden directly, without a shell, a variable or a program such as `env`. The services that `warden setup` writes do this.
+- The command file `~/.local/bin/warden` sets a data folder in a form that `npm run setup` does not write.
+- For a build in the checkout: `dist/` or `node_modules/` is a link, or a file or folder in `dist/` is a link. The build can write through such a link.
+- For a build in the checkout: the `.npmrc` in the checkout, or in a parent project with workspaces, leads to `~/.npmrc`.
+- For a global install: the temporary folder is inside an npm project with workspaces. Set `TMPDIR` to another folder.
+- For a global install: `bin/warden` in the npm prefix is not the link of this install. `npm install -g` replaces that file without a question. A command file from `npm run setup` can set `WARDEN_HOME` and `WARDEN_SERVICE_PREFIX`, so without it Warden uses the default data folder. Move the file to a folder that is earlier in your `PATH`.
+
+### Files that the update reads to check a service
+
+To check a command, the update reads a program or a script only when the service clearly starts it. It also reads `package.json` files, but not through a link to a file with another name. It does not open other files that a command names, such as a config, a database or an environment file. There is one exception: a file in a folder that the update replaces. The next section explains it.
+
+So the update cannot see everything. If a command or a script hides the next program, for example behind a quote, a calculated path or a compiled program, and nothing in the service names Warden, the update does not know that this service starts Warden. In that case, set `WARDEN_HOME` in the service itself, or start Warden directly.
+
+### Private files in a folder that the update replaces
+
+The update also looks for credentials in these folders, because a service does not always show where they are. It uses only the names, the links and the modes of the files. It does not open a private file. The update stops in each of these cases:
+
+- A file has a name such as `work.json` (an account and `.json`), and only its owner can open the file or its folder. The name can have small letters, digits and `-`.
+- Only its owner can open a file with an unknown type, such as `key` or `app.conf`.
+- Only its owner can open a file of any other type, such as `settings.yaml`, `secrets.txt` or `google_work.json`, or a folder above it in the folder that the update replaces. This does not count in an npm package, in a cache folder, or for the files that the compiler writes, such as `.js` and `.map`.
+- A folder has such account files and no other files of a package beside them, with any mode. This does not count in an npm package or in a cache folder, where such files are normal.
+- A link leads to a folder outside, and that folder has data of Warden or files as above. This does not count for a folder with a `package.json`.
+- A link leads to a file outside, and only its owner can open that file or its folder. The same applies when the file or a link on the way has a name that Warden uses, such as `config.yaml`, `.env` or a database, also when the file is missing. This does not count for the links to commands in `node_modules/.bin/`.
+- A link outside a package and a cache folder leads to a place that you cannot open.
+
+A cache folder is one of these folders directly in `node_modules/`: `.cache`, `.vite`, `.vite-temp`, `.vitest` and `.vitest-cache`. The update checks every other hidden folder there, such as `node_modules/.private/`, as an ordinary folder.
+
+npm and the build do not make private files, so an ordinary install passes. If your `umask` makes every file private, such as `077`, the mode says nothing. Then the update uses only the names and the links. A link to a private file still counts outside a package and a cache folder, because npm does not make such a link.
+
+The update opens a file of an unknown type only when other users can also open it, or when your `umask` makes every file private. It reads the first 16 bytes, to find a database or a token. It does not do this when it already has a reason to stop.
+
+This check has limits. It does not find an account file in an npm package or a cache folder when other users can also open the file and its folder, or when your `umask` makes every file private. It also does not find an account file that other users can open, beside other files of a package.
+
+It also does not find these files:
+
+- A file with a name that Warden does not use, such as `settings.yaml`, when other users can also open the file and its folder, or when your `umask` makes every file private.
+- A private YAML, JSON or text file in an npm package or a cache folder, when its name is not an account name or a name that Warden uses.
+- Data with a name that ends in `.js`, `.ts` or `.map`.
+- Data in a deeper folder behind a link. The update looks only in the folder that the link leads to.
+
+Keep your data outside the folders that the update replaces.
+
+### Services of other programs
+
+The update does not stop for a service that has nothing to do with Warden, such as a backup of your documents or a Python program. You do not need to stop such a service. There is a difference between these two cases:
+
+- **The command is unclear.** launchd or systemd shows the service, but the update cannot tell what its command starts, for example a shell command with a variable. If nothing in the service points to Warden, the update goes on.
+- **The query fails.** launchd or systemd lists the service, but does not show what it runs. An active systemd unit that has no definition any more is one example. The service could then be a Warden service, so the update stops and shows its name. Run `launchctl print gui/$(id -u)/<name>` or `systemctl --user status <name>` to see the problem. Start the service again or remove it, then run `warden update` again.
+
+If this Warden is a global install, and another service runs Warden from the checkout, that service keeps running. The pull changes the source files in the checkout, including `web/assets/`, as `git pull` does. The update does not build the checkout, so the service keeps the old code in `dist/`. The update shows the name of each service that uses the checkout, also a service of `warden setup` such as the server.
+
+It also shows the command that builds the checkout: `npm ci --prefix . && npm run build --prefix .`. A second `warden update` finds no new commit, so it does not build. The command replaces `node_modules/` and `dist/`, so stop the services that run from the checkout first. Start them again after the build. If the build could delete other files, the update shows the problem and not the command.
+
+### Linux without a systemd user session
+
+The update asks systemd for the services of your user, also if you installed Warden with `--no-service`. Without a user session, it stops. This often occurs after `sudo` or `su`, and in a container.
+
+1. Log in directly as the user who installed Warden, for example with SSH. You can also run `export XDG_RUNTIME_DIR=/run/user/$(id -u)`.
+2. Run `systemctl --user list-units --type=service`. If it shows a list, run `warden update` again.
+
+If the computer has no systemd, update by hand:
+
+1. Stop Warden.
+2. Make sure that your data folder and database are not in the installed package. For a checkout that uses `npm run setup`, they must not be in `dist/` or `node_modules/`.
+3. Check `bin/warden` in the npm prefix. If it is a command file, move it to another folder first.
+4. Run `git pull --ff-only origin main` in the checkout, on the branch `main`.
+5. Run `./install.sh --no-setup --prefix <prefix>`. For a checkout that uses `npm run setup`, run `npm ci --prefix . && npm run build --prefix .` instead.
+6. Start Warden again.
+
+### npm config and errors
+
+The update runs npm without your `~/.npmrc`. If you need a private registry, set it in the environment, for example `npm_config_registry=https://registry.example.com/ warden update`. To use an npm config file, name another file in `npm_config_userconfig`. The update also names the global npm config: the file in `npm_config_globalconfig`, or `etc/npmrc` in the npm prefix or beside Node.js, or an empty file. If npm uses another global config on your computer, name it in `npm_config_globalconfig`.
+
+If a step fails, the update shows the error and the commands to finish by hand. After the pull, a second `warden update` sees no new commits, so use those commands. If a build by hand could delete other files, the update shows the problem and not the commands. Solve the problem, then run `warden update` again to see the commands. For a global install, the commands make a clone of the checkout in a temporary folder and start `install.sh` there. So they do not change `dist/` and `node_modules/` in the checkout. You can delete the clone later.
+
+You can also run `install.sh` in the checkout itself, but this builds in the checkout. Stop each service that runs from the checkout first. For an install from `install.sh`, use the npm prefix of that install, for example `~/.local`. Before you run `install.sh`, check `bin/warden` in that prefix. If it is a command file that sets `WARDEN_HOME` or `WARDEN_SERVICE_PREFIX`, move it to another folder first, because `install.sh` can replace it:
+
+```sh
+./install.sh --no-setup --prefix ~/.local
+```
+
+Then restart only the services that the update shows. These commands restart the server and change no service file. Do not use them if the server belongs to another install. The examples use the default prefix `dev.warden`. If you set `WARDEN_SERVICE_PREFIX`, use its value in the place of `dev.warden`.
+
+```sh
+launchctl kickstart -k gui/$(id -u)/dev.warden.server    # macOS
+systemctl --user restart dev.warden.server.service       # Linux
+```
+
+If the update cannot confirm what a service runs, it does not restart it. It shows a command that prints the program and the environment of the service. Check them first.
+
+For a checkout that uses `npm run setup`, `warden update` runs `npm ci` and `npm run build` in the checkout. It makes no global install.
 
 ## Uninstall
 

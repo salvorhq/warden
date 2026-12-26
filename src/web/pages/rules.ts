@@ -99,6 +99,8 @@ const removalAsk = (r: RuleRow, after: Removal, nameOf: AgentNamer, names?: Chat
 
 /** The question before full Drive access, for the modal and for the confirmation page. */
 export const fullDriveQuestion = (agent: string, nameOf: AgentNamer): string => `Give ${agent === "*" ? "any agent" : nameOf(agent)} access to all of your Google Drive?`;
+/** That question for each agent that a form can choose, for app.js. */
+const fullDriveQuestions = (agents: string[], nameOf: AgentNamer): string => JSON.stringify(Object.fromEntries(agents.filter(Boolean).map((a) => [a, fullDriveQuestion(a, nameOf)])));
 
 /** The question before a rule goes away, for the confirmation page. The forms of the Rules page ask the same one. `now`: the rule in words, with its note.
  *  The words and `version` both come from `rule` and `rules`. A newer copy of it in `rules` is not used: the owner confirms exactly the rule in the question. */
@@ -987,7 +989,7 @@ ${folders.length ? accessTable("Folder access", folders.map(folderItem)) : html`
 ${info("drive-full-info", "Full Drive access", html`<p>This is an option. It is off by default. When it is on, the agent can reach every file and folder in your Google Drive, including shared drives and files that others shared with you.
 Folders that you block with a “never” rule stay blocked. Changes to files still ask you, unless a custom rule allows that exact change in a folder.</p>`)}</div></div>
 ${full.length ? accessTable("Full Drive access", full.map(fullItem)) : ""}
-${readOnly ? "" : html`<form method="post" action="/drive/access/full" class="inline-form" data-confirm-style="danger" data-confirm-agents="${JSON.stringify(Object.fromEntries(["*", ...agents, state.agent].filter(Boolean).map((a) => [a, fullDriveQuestion(a, drive.nameOf)])))}">${csrfField(csrf)}
+${readOnly ? "" : html`<form method="post" action="/drive/access/full" class="inline-form" data-confirm-style="danger" data-confirm-agents="${fullDriveQuestions(["*", ...agents, state.agent], drive.nameOf)}">${csrfField(csrf)}
 ${sourceField(source)}${agentSelect(state.agent, agents, drive.nameOf)}
 <button class="danger">Turn on full Drive access</button>
 </form>`}
@@ -1072,9 +1074,13 @@ function defaultCell(id: ConnectorId, agent: string, defaults: Map<string, RuleR
   const allowed = now === "ask" ? mayAllow(index.allows(id, agent, { drop: own }), id, agent, names, true) : "";
   // A Deny default in place of an Ask default can remove the query approval of the narrower Allow rules.
   const denied = own ? mayAllow(index.freedByDeny(id, own), id, agent, names) : "";
-  return html`<td><form method="post" action="${own ? `/rules/${own.id}` : "/rules"}" class="default-cell" data-confirm-allow="Let ${name.replace(/^Any/, "any")} use all of ${CONNECTOR_NAME[id]} without a question to you?${opens || allowed ? ` ${opens || allowed}` : ""}"${opens ? html` data-confirm-ask="Change this default to Ask me? ${opens}"` : ""}${denied ? html` data-confirm-deny="Change this default to Deny? ${denied}"` : ""}>${csrfField(csrf)}
+  // An Allow default for Drive is full Drive access, so it asks the same question as the server.
+  const drive = id === "google-drive";
+  const allow = drive ? fullDriveQuestion(agent, index.nameOf) : `Let ${name.replace(/^Any/, "any")} use all of ${CONNECTOR_NAME[id]} without a question to you?`;
+  const from = `inherited-${id}-${agent === "*" ? "any" : agent}`;
+  return html`<td><form method="post" action="${own ? `/rules/${own.id}` : "/rules"}" class="default-cell"${drive ? html` data-full-drive="${fullDriveQuestions([agent], index.nameOf)}"` : ""} data-confirm-allow="${allow}${opens || allowed ? ` ${opens || allowed}` : ""}"${opens ? html` data-confirm-ask="Change this default to Ask me? ${opens}"` : ""}${denied ? html` data-confirm-deny="Change this default to Deny? ${denied}"` : ""}>${csrfField(csrf)}
 ${own ? "" : html`<input type="hidden" name="kind" value="${ALL_KIND[id]}">`}<input type="hidden" name="agent" value="${agent}"><input type="hidden" name="operation" value="*"><input type="hidden" name="note" value="${own?.note ?? ""}">
-<select name="decision" class="decision ${now ?? "deny"}" aria-label="${CONNECTOR_NAME[id]} for ${name}" required>${empty}${(["ask", "allow", "deny"] as const).map((d) => html`<option value="${d}"${selected(!unset && !inherited && d === now)}>${DECISION_LABEL[d]}</option>`)}</select><button class="cell-save">Save</button>${inherited ? html`<span class="sr">From any agent</span>` : ""}</form>${opens ? html`<p class="inherited">If you choose Ask me or Allow: ${opens}</p>` : ""}${allowed ? html`<p class="inherited">If you choose Allow: ${allowed}</p>` : ""}${denied ? html`<p class="inherited">If you choose Deny: ${denied}</p>` : ""}</td>`;
+<select name="decision" class="decision ${now ?? "deny"}" aria-label="${CONNECTOR_NAME[id]} for ${name}"${inherited ? html` aria-describedby="${from}"` : ""} required>${empty}${(["ask", "allow", "deny"] as const).map((d) => html`<option value="${d}"${selected(!unset && !inherited && d === now)}>${DECISION_LABEL[d]}</option>`)}</select><button class="cell-save">Save</button>${inherited ? html`<span class="sr" id="${from}">From any agent</span>` : ""}</form>${opens ? html`<p class="inherited">If you choose Ask me or Allow: ${opens}</p>` : ""}${allowed ? html`<p class="inherited">If you choose Allow: ${allowed}</p>` : ""}${denied ? html`<p class="inherited">If you choose Deny: ${denied}</p>` : ""}</td>`;
 }
 
 function defaultRules(rules: RuleRow[], agents: string[], csrf: string, ids: readonly ConnectorId[], index: RuleIndex, connected: ReadonlySet<ConnectorId> | null, names?: ChatNames, unavailable: readonly ConnectorId[] = [], retry = "/rules"): Raw {
@@ -1206,7 +1212,7 @@ function addRuleForm(f: RuleFormValues & { kind: string; target: string }, agent
   const service = SERVICE_OF_KIND(f.kind);
   const services: ServiceId[] = [...ids, "vault", "label"];
   const kinds = Object.entries(TARGET_FORM).filter(([k]) => services.includes(SERVICE_OF_KIND(k)));
-  return html`<form method="post" action="/rules" class="builder"${Object.keys(warnings).length ? html` data-add-warnings="${JSON.stringify(warnings)}"` : ""}>${csrfField(csrf)}${sourceField(connector)}
+  return html`<form method="post" action="/rules" class="builder" data-full-drive="${fullDriveQuestions(["*", ...agents, f.agent], index.nameOf)}"${Object.keys(warnings).length ? html` data-add-warnings="${JSON.stringify(warnings)}"` : ""}>${csrfField(csrf)}${sourceField(connector)}
 <div class="rule-preview" aria-live="polite">
 <span class="who" id="agent-preview"></span><span class="flow-arrow">${glyph("arrow")}</span>
 <span class="who" id="service-preview"></span><span class="pill allow" id="decision-preview"></span></div>
@@ -1282,7 +1288,7 @@ export function editRulePage(rule: RuleRow, agents: string[], csrf: string, inpu
   const facts = JSON.stringify({ agent: rule.agent, operation: rule.operation, decision: rule.decision, warnings, denied, replaced, ...(isVault(rule) ? { agentOnly: true, defaultOnly: index.vaultDefault(rule) !== undefined } : {}) });
   return html`${detailHeading("Change a rule", ruleReturn(source), source === "connections" ? "Back to Integrations" : "Back to rules")}
 <p class="lead">Now: ${ruleSentence(rule, names, index.nameOf)}.</p>
-<form method="post" action="/rules/${rule.id}" class="card builder"${own || others ? html` data-rule="${facts}"` : ""}>${csrfField(csrf)}${sourceField(source)}
+<form method="post" action="/rules/${rule.id}" class="card builder"${own || others ? html` data-rule="${facts}"` : ""}${rule.resource === ALL_DRIVE ? html` data-full-drive="${fullDriveQuestions(["*", ...agents, v.agent], index.nameOf)}"` : ""}>${csrfField(csrf)}${sourceField(source)}
 <div class="sentence">
 ${decisionSelect(v.decision)}
 ${agentSelect(v.agent, agents, index.nameOf)}

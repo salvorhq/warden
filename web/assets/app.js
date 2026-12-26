@@ -35,36 +35,53 @@ const addWarning = (form) => {
     .map((entry) => own(own(entry.agents, value("agent")), value("operation"))).find(Boolean);
   return [first(false), first(true)].filter(Boolean).join(" ");
 };
+// The question about full Drive access, when a rule form turns it on: Allow, for any kind of request, on all of Drive.
+const fullDriveQuestion = (form, decision) => {
+  const text = form.getAttribute("data-full-drive");
+  if (!text || decision !== "allow") return "";
+  const value = (name) => form.elements.namedItem(name)?.value;
+  // Only the add form lets the owner choose the target type. All of Drive needs no target, so the scope field does not count.
+  if ((value("kind") ?? "gdrive-all") !== "gdrive-all" || (value("operation") || "*") !== "*") return "";
+  return own(JSON.parse(text), value("agent")) || "";
+};
 // Retain the form and submitter so the browser sends every original field after confirmation.
 const confirmation = document.getElementById("confirmation");
 let confirmedForm;
 let pendingAction;
 confirmation?.querySelector("[data-cancel]").addEventListener("click", () => confirmation.close());
 confirmation?.querySelector("[data-accept]").addEventListener("click", () => {
-  const { form, submitter } = pendingAction;
+  const { form, submitter, fullDrive } = pendingAction;
   confirmation.close();
   confirmedForm = form;
-  // The server asks again for a destructive form without this field. It stays only for this one submit.
-  const field = document.createElement("input");
-  field.type = "hidden";
-  field.name = "confirmed";
-  field.value = "1";
-  form.append(field);
+  // The server asks again for a destructive form without these fields. They stay only for this one submit.
+  // confirmed_drive says that the question named full Drive access. Another question never sends it.
+  const fields = ["confirmed", ...(fullDrive ? ["confirmed_drive"] : [])].map((name) => {
+    const field = document.createElement("input");
+    field.type = "hidden";
+    field.name = name;
+    field.value = "1";
+    form.append(field);
+    return field;
+  });
   try { form.requestSubmit(submitter ?? undefined); }
   finally {
     confirmedForm = undefined;
-    field.remove();
+    for (const field of fields) field.remove();
   }
 });
 confirmation?.addEventListener("close", () => { if (!confirmation.open) pendingAction = undefined; });
 document.addEventListener("submit", (e) => {
   if (confirmedForm === e.target) return;
   const decision = e.target.elements.namedItem("decision")?.value;
-  const msg = e.target.getAttribute("data-confirm") || (["allow", "ask", "deny"].includes(decision) && e.target.getAttribute("data-confirm-" + decision))
+  let msg = e.target.getAttribute("data-confirm") || (["allow", "ask", "deny"].includes(decision) && e.target.getAttribute("data-confirm-" + decision))
     || agentQuestion(e.target) || ruleQuestion(e.target, decision) || (addWarning(e.target) && `Save this rule? ${addWarning(e.target)}`);
+  // Without a question here, the confirmation page of the server asks about full Drive access.
   if (!msg) return;
+  const fullDrive = fullDriveQuestion(e.target, decision);
+  // One question for one submit: full Drive access first, then the other warning. A default cell already has both.
+  if (fullDrive && !msg.startsWith(fullDrive)) msg = `${fullDrive} ${msg.replace(/^(?:Save|Change) this rule\? /, "")}`;
   e.preventDefault();
-  pendingAction = { form: e.target, submitter: e.submitter };
+  pendingAction = { form: e.target, submitter: e.submitter, fullDrive: Boolean(fullDrive) };
   confirmation.querySelector("#confirm-message").textContent = msg;
   const accept = confirmation.querySelector("[data-accept]");
   accept.className = e.target.getAttribute("data-confirm-style") === "danger" ? "danger" : "gold";

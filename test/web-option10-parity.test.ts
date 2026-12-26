@@ -344,7 +344,9 @@ describe("the default rules", () => {
     // Gmail: the agent's own rule wins. Calendar: a deny for any agent wins.
     expect(cell(page, "Gmail for Codex")).toBe("allow");
     expect(cell(page, "Google Calendar for Codex")).toBe("deny");
-    expect(page).toContain('<span class="sr">From any agent</span></form></td>');
+    expect(page).toContain('<span class="sr" id="inherited-google-calendar-codex">From any agent</span></form></td>');
+    expect(page).toContain('aria-label="Google Calendar for Codex" aria-describedby="inherited-google-calendar-codex" required>');
+    expect(page.match(/id="inherited-[^"]+"/g)).toHaveLength(page.match(/aria-describedby="inherited-[^"]+"/g)!.length);
   });
 
   it("an agent can save its own Ask next to the same shared default, and the inherited option saves nothing", async () => {

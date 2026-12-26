@@ -12,7 +12,7 @@ import { removalVersion, ruleDigest, type RuleRow, type RuleStore } from "../../
 import type { Sensitivity } from "../../types.js";
 import { glyph, html, raw, type Raw } from "../html-core.js";
 import { CONNECTOR_IDS, CONNECTOR_NAME, SERVICE_NAME, type ConnectorId, type ServiceId } from "../services.js";
-import { kindOf, TARGET_FORM, takesOperation, type TargetKind } from "../targets.js";
+import { kindOf, ruleAgent, TARGET_FORM, takesOperation, type TargetKind } from "../targets.js";
 import { agentNames, DECISION_PHRASE, ruleSentence, targetPhrase, verbPhrase, verbSourceOf, verbTable, when, type AgentNamer, type ChatNames, type VerbSource } from "../words.js";
 import { notice } from "./notice.js";
 import { addButton, agentIcon, csrfField, detailHeading, dialogHeading, flow, info, overflow, pill, selected, serviceChip, status, who } from "./shared.js";
@@ -927,6 +927,8 @@ const FULL_DRIVE: Record<Decision | "mixed" | "off", { tag: string; tone: string
  * `readOnly`: this page has no form for the access, such as the hosted Integrations page. The section shows the access and names the Rules page.
  */
 export function driveAccess(rules: RuleRow[], agents: string[], csrf: string, names: ChatNames = new Map(), state: DriveForm = { agent: "*", folder: "" }, drive?: RuleIndex, identities: readonly (string | AgentIdentity)[] = [], readOnly = false, source?: RuleSource): Raw {
+  // After an error, the state has the value of the form as it came in.
+  state = { ...state, agent: ruleAgent(state.agent) };
   drive ??= new RuleIndex(rules, names, [...identities, ...agents, state.agent]);
   const owner = rules.filter((r) => r.source === "owner");
   const folders = owner.filter((r) => FOLDER_URI.test(r.resource));
@@ -1067,7 +1069,8 @@ function defaultCell(id: ConnectorId, agent: string, defaults: Map<string, RuleR
   // Without a rule, Warden asks about the integration itself, but only a saved Ask keeps the approval next to a narrower Allow rule.
   const unset = !own && !any;
   // An inherited decision is not a saved rule of this agent. It has an option of its own, so each decision is a new choice and shows Save.
-  const empty = unset ? html`<option value="" selected disabled>${closed}</option>` : inherited ? html`<option value="${INHERITED}" selected>Inherited (${DECISION_LABEL[now!]})</option>` : "";
+  // Only that option names any agent, so a screen reader says it only while the option is the choice.
+  const empty = unset ? html`<option value="" selected disabled>${closed}</option>` : inherited ? html`<option value="${INHERITED}" selected aria-label="Inherited (${DECISION_LABEL[now!]}), from any agent">Inherited (${DECISION_LABEL[now!]})</option>` : "";
   // A Deny default can hide a custom Allow rule. The cell and the question say what a new default can open.
   // Without a rule, Drive hides only the file rules: a file rule needs access from another rule.
   const opens = now === "deny" || now === null ? mayAllow(index.allows(id, agent, { drop: own, noun: now === null ? isFileRule : undefined }), id, agent, names) : "";
@@ -1078,13 +1081,12 @@ function defaultCell(id: ConnectorId, agent: string, defaults: Map<string, RuleR
   // An Allow default for Drive is full Drive access, so it asks the same question as the server.
   const drive = id === "google-drive";
   const allow = drive ? fullDriveQuestion(agent, index.nameOf) : `Let ${name.replace(/^Any/, "any")} use all of ${CONNECTOR_NAME[id]} without a question to you?`;
-  const from = `inherited-${id}-${agent === "*" ? "any" : agent}`;
   const title = `${CONNECTOR_NAME[id]} for ${name}`;
   const warnings = ([["Ask me or Allow", opens], ["Allow", allowed], ["Deny", denied]] as const)
     .flatMap(([choice, warning]) => warning ? [html`<p><b>${title}.</b> If you choose ${choice}: ${warning}</p>`] : []);
   const cell = html`<td><form method="post" action="${own ? `/rules/${own.id}` : "/rules"}" class="default-cell"${drive ? html` data-full-drive="${fullDriveQuestions([agent], index.nameOf)}"` : ""} data-confirm-allow="${allow}${opens || allowed ? ` ${opens || allowed}` : ""}"${opens ? html` data-confirm-ask="Change this default to Ask me? ${opens}"` : ""}${denied ? html` data-confirm-deny="Change this default to Deny? ${denied}"` : ""}>${csrfField(csrf)}
 ${own ? "" : html`<input type="hidden" name="kind" value="${ALL_KIND[id]}">`}<input type="hidden" name="agent" value="${agent}"><input type="hidden" name="operation" value="*"><input type="hidden" name="note" value="${own?.note ?? ""}">
-<select name="decision" class="decision ${now ?? "deny"}" aria-label="${title}"${inherited ? html` aria-describedby="${from}"` : ""} required>${empty}${(["ask", "allow", "deny"] as const).map((d) => html`<option value="${d}"${selected(!unset && !inherited && d === now)}>${DECISION_LABEL[d]}</option>`)}</select><button class="cell-save">Save</button>${inherited ? html`<span class="sr" id="${from}">From any agent</span>` : ""}</form></td>`;
+<select name="decision" class="decision ${now ?? "deny"}" aria-label="${title}" required>${empty}${(["ask", "allow", "deny"] as const).map((d) => html`<option value="${d}"${selected(!unset && !inherited && d === now)}>${DECISION_LABEL[d]}</option>`)}</select><button class="cell-save">Save</button></form></td>`;
   return { cell, warnings };
 }
 
@@ -1247,12 +1249,14 @@ export function rulesPage(rules: RuleRow[], agents: string[], csrf: string, now:
   const shown = connector ? rules.filter((r) => connectorOf(r.resource) === connector) : rules;
   const owner = shown.filter((r) => r.source === "owner");
   const grants = shown.filter((r) => r.source === "grant");
-  const f = form ?? ruleDefaults(query, connector);
+  // The address and a refused form can have an agent with spaces. The form shows, asks about and sends the agent that the server saves.
+  const given = form ?? ruleDefaults(query, connector);
+  const f = { ...given, agent: ruleAgent(given.agent) };
   // The hosted service has no WhatsApp. The table shows it last, with no action.
   const ids = CONNECTOR_IDS.filter((id) => !(hosted && id === "whatsapp"));
   const only = (list: readonly ConnectorId[]) => (connector ? list.filter((id) => id === connector) : list);
   // The effect of a removal depends on every rule, not only on the rules that show.
-  const index = new RuleIndex(rules, names, [...known, ...agents, f.agent, drive.agent], vaultDefault);
+  const index = new RuleIndex(rules, names, [...known, ...agents, f.agent, ruleAgent(drive.agent)], vaultDefault);
   const list = (rows: RuleRow[]) => html`<ul class="rule-list">${rows.map((r) => ruleItem(r, csrf, now, index, names, afterRemoval(index, r, names), connector))}</ul>`;
   return html`<div class="heading between"><h1>Rules</h1></div>
 ${connector ? html`<p class="filter-note" role="status">${status("ask", "")}Only the rules for <strong>${CONNECTOR_NAME[connector]}</strong>. <a href="/rules">Show all rules</a></p>` : ""}
@@ -1270,7 +1274,9 @@ ${!connector || connector === "google-drive" ? driveAccess(rules, agents, csrf, 
 }
 
 export function editRulePage(rule: RuleRow, agents: string[], csrf: string, input?: RuleFormValues, names?: ChatNames, rules: RuleRow[] = [], vaultDefault?: VaultDefaultOf, known: readonly (string | AgentIdentity)[] = [], source?: RuleSource): Raw {
-  const v = input ?? { agent: rule.agent, decision: rule.decision, operation: rule.operation, note: rule.note ?? "" };
+  const given = input ?? { agent: rule.agent, decision: rule.decision, operation: rule.operation, note: rule.note ?? "" };
+  // A refused form can have an agent with spaces, as in rulesPage.
+  const v = { ...given, agent: ruleAgent(given.agent) };
   const withOperation = takesOperation(rule.resource);
   // The rule can hide Allow rules of its agent. The form can also give it another agent or kind of request, so the page has
   // the warning for each agent, and app.js asks with the ones of the old and the new agent.

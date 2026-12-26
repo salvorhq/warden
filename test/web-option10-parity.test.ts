@@ -344,9 +344,9 @@ describe("the default rules", () => {
     // Gmail: the agent's own rule wins. Calendar: a deny for any agent wins.
     expect(cell(page, "Gmail for Codex")).toBe("allow");
     expect(cell(page, "Google Calendar for Codex")).toBe("deny");
-    expect(page).toContain('<span class="sr" id="inherited-google-calendar-codex">From any agent</span></form></td>');
-    expect(page).toContain('aria-label="Google Calendar for Codex" aria-describedby="inherited-google-calendar-codex" required>');
-    expect(page.match(/id="inherited-[^"]+"/g)).toHaveLength(page.match(/aria-describedby="inherited-[^"]+"/g)!.length);
+    // The inherited option says where the decision comes from. The field has no description that stays after another choice.
+    expect(page).toContain('aria-label="Google Calendar for Codex" required><option value="inherited" selected aria-label="Inherited (Deny), from any agent">Inherited (Deny)</option>');
+    expect(page).not.toContain('aria-describedby="inherited-');
   });
 
   it("an agent can save its own Ask next to the same shared default, and the inherited option saves nothing", async () => {
@@ -355,7 +355,7 @@ describe("the default rules", () => {
     app.agents.add("codex");
     app.rules.setOwnerRule("*", "email:*", "ask");
     const t = open(app);
-    expect(await t.text("/rules")).toContain('<option value="inherited" selected>Inherited (Ask me)</option>');
+    expect(await t.text("/rules")).toContain('<option value="inherited" selected aria-label="Inherited (Ask me), from any agent">Inherited (Ask me)</option>');
     const fields = { kind: "email-all", target: "", agent: "codex", operation: "*", note: "" };
     expect((await t.post("/rules", { ...fields, decision: "inherited" })).status).toBe(400);
     expect(await t.admin.rules.list()).toHaveLength(1);

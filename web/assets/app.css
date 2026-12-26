@@ -722,6 +722,10 @@ main .view-switch [aria-current] { color: var(--light); background: #c9a96e1a; b
   .snapshot .between a { font-size: 12px }
   .matrix th:first-child { position: sticky; left: 0; background: var(--surface); z-index: 1 }
   .matrix :is(td,th) { padding-inline: 10px }
+  /* The field and its Save button fit next to the integration, which can use two lines in the same row height. */
+  .matrix tbody th:first-child { white-space: normal; overflow-wrap: normal }
+  .decision { width: 150px; padding-inline: 9px 30px; font-size: 12px; background-position: right 5px center,right 24px center }
+  .cell-save { padding-inline: 7px }
   dialog { padding: 16px }
   #setup { grid-template-columns: repeat(2,minmax(0,1fr)) }
   #setup .who { font-size: 12px; gap: 6px }

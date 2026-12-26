@@ -175,15 +175,11 @@ for (const field of document.querySelectorAll("[data-autosubmit]")) {
 for (const form of document.querySelectorAll(".default-cell")) {
   const field = form.elements.namedItem("decision");
   const first = field.className;
-  const from = field.getAttribute("aria-describedby");
   const sync = () => {
     form.classList.toggle("changed", !field.selectedOptions[0]?.defaultSelected);
     // the color follows the choice at once. "Folders only", "No default" and "Inherited" are no decision and keep the first color.
     const explicit = ["ask", "allow", "deny"].includes(field.value);
     field.className = explicit ? "decision " + field.value : first;
-    // "From any agent" describes only the inherited option.
-    if (from && explicit) field.removeAttribute("aria-describedby");
-    else if (from) field.setAttribute("aria-describedby", from);
   };
   form.addEventListener("change", sync);
   window.addEventListener("pageshow", sync);

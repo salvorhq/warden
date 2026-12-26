@@ -449,10 +449,22 @@ main a.subject:hover { color: var(--light) }
 .matrix thead th { padding-block: 13px; border: 0 }
 .matrix th:first-child { padding-left: var(--pad) }
 .default-cell { position: relative; display: flex !important; align-items: center; gap: 8px !important }
-.decision { width: 142px; font-weight: 700 }
-.decision.allow { color: var(--green); background-color: #67d8aa12; border-color: #67d8aa30 }
-.decision.ask { color: var(--amber); background-color: #e2b76f10; border-color: #e2b76f30 }
-.decision.deny { color: var(--red); background-color: #fb909912; border-color: #fb909930 }
+/* A default is a dropdown field: the color of the decision, a clear edge, and a chevron behind a divider. */
+.decision { width: 152px; padding-right: 42px; font-weight: 700; box-shadow: inset 0 1px #ffffff0a, 0 1px 2px #0006;
+  background-image: url('/static/v3-chevron.svg'),linear-gradient(var(--divider),var(--divider));
+  background-position: right 8px center,right 32px center; background-size: 16px 16px,1px 19px;
+  --divider: color-mix(in srgb,currentColor 35%,transparent);
+  background-color: color-mix(in srgb,currentColor 9%,var(--raised)); border-color: color-mix(in srgb,currentColor 45%,transparent) }
+.decision:hover { background-color: color-mix(in srgb,currentColor 17%,var(--raised)); border-color: color-mix(in srgb,currentColor 80%,transparent) }
+.decision.allow { color: var(--green) }
+.decision.ask { color: var(--amber) }
+.decision.deny { color: var(--red) }
+/* Connect is a button: a raised square field with an edge. The badges next to it are round and flat. */
+main a.connect-button { background-color: #ffffff17; border-color: #ffffff47; color: var(--text); box-shadow: inset 0 1px #ffffff14, 0 1px 2px #0006 }
+main a.connect-button:hover { background-color: #ffffff26; border-color: #ffffff80; color: white }
+.matrix .unavailable .pill { color: var(--muted) }
+/* The same height as a row with a field: 37px, the padding and the line. */
+.matrix .unavailable :is(td,th) { height: 54px }
 .inherited { font-size: 11.5px; margin-top: 3px }
 .rule-row,.agent-row { display: flex; align-items: center; gap: 14px 22px; padding: 18px var(--pad); border-top: 1px solid var(--line) }
 .rule-row:first-child,.agent-row:first-child { border-top: 0 }

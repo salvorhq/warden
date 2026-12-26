@@ -922,7 +922,7 @@ const FULL_DRIVE: Record<Decision | "mixed" | "off", { tag: string; tone: string
  * the Google Drive access section. Without a rule an agent has no access to Drive.
  * "Allow a folder" makes an allow rule for the folder (any kind of request). It covers the folder and every subfolder.
  * "Full Drive access" makes an allow rule for all of Drive. It is off until the owner turns it on.
- * `readOnly`: the host refuses each change of a rule, so the section shows the access and no form.
+ * `readOnly`: this page has no form for the access, such as the hosted Integrations page. The section shows the access and names the Rules page.
  */
 export function driveAccess(rules: RuleRow[], agents: string[], csrf: string, names: ChatNames = new Map(), state: DriveForm = { agent: "*", folder: "" }, drive?: RuleIndex, identities: readonly (string | AgentIdentity)[] = [], readOnly = false, source?: RuleSource): Raw {
   drive ??= new RuleIndex(rules, names, [...identities, ...agents, state.agent]);
@@ -970,7 +970,7 @@ ${readOnly ? "" : html`<td><div class="actions">${action}</div></td>`}</tr>`;
 <div class="panel-head"><div class="info-title"><h2 id="drive-title">Google Drive access</h2>
 ${info("drive-info", "Google Drive access", html`<p>${folders.length || full.length ? "An agent can use only what your rules open." : readOnly ? "Agents have no access to your Google Drive without a rule." : "Agents have no access to your Google Drive until you allow a folder here."} An allowed folder includes every folder inside it.
 A folder that you do not allow stays closed, and so do its subfolders, unless you allow a subfolder too. Changes to files still ask you, unless a custom rule allows that exact change in a folder.</p>
-<p class="hint">A rule for one file never opens it. It only changes what Warden does with a file inside an allowed folder.</p>${readOnly ? READ_ONLY : ""}`)}</div></div>
+<p class="hint">A rule for one file never opens it. It only changes what Warden does with a file inside an allowed folder.</p>${readOnly ? CHANGE_ON_RULES : ""}`)}</div></div>
 ${readOnly ? "" : html`<form method="post" action="/drive/access/folder" class="builder">${csrfField(csrf)}
 ${sourceField(source)}
 <h3>Allow a folder</h3>
@@ -995,8 +995,8 @@ ${sourceField(source)}${agentSelect(state.agent, agents, drive.nameOf)}
 </section>`;
 }
 
-/** For the info panels of a host that refuses each change of a rule. */
-const READ_ONLY = html`<p class="hint">Rules are read-only in hosted Warden.</p>`;
+/** For the info panel of a page that shows the Drive access without a form. */
+const CHANGE_ON_RULES = html`<p class="hint">To change this access, open <a href="/rules?connector=google-drive">Rules</a>.</p>`;
 
 export interface DriveForm { agent: string; folder: string }
 
@@ -1052,7 +1052,7 @@ function effectiveDefault(own: RuleRow | undefined, any: RuleRow | undefined, id
   return own?.decision ?? any?.decision ?? (id === "google-drive" ? null : "ask");
 }
 
-function defaultCell(id: ConnectorId, agent: string, defaults: Map<string, RuleRow>, csrf: string, index: RuleIndex, names?: ChatNames, readOnly = false): Raw {
+function defaultCell(id: ConnectorId, agent: string, defaults: Map<string, RuleRow>, csrf: string, index: RuleIndex, names?: ChatNames): Raw {
   const own = defaults.get(`${id} ${agent}`);
   const any = agent === "*" ? undefined : defaults.get(`${id} *`);
   const now = effectiveDefault(own, any, id);
@@ -1063,7 +1063,6 @@ function defaultCell(id: ConnectorId, agent: string, defaults: Map<string, RuleR
   const closed = now === null && !index.hasDriveOperationRule(agent) ? "Folders only" : "No default";
   // Without a rule, Warden asks about the integration itself, but only a saved Ask keeps the approval next to a narrower Allow rule.
   const unset = !own && !any;
-  if (readOnly) return html`<td>${unset ? pill("", closed) : pill(now ?? "", now ? DECISION_LABEL[now] : closed)}${inherited ? html`<p class="inherited">From any agent</p>` : ""}</td>`;
   // An inherited decision is not a saved rule of this agent. It has an option of its own, so each decision is a new choice and shows Save.
   const empty = unset ? html`<option value="" selected disabled>${closed}</option>` : inherited ? html`<option value="${INHERITED}" selected>Inherited (${DECISION_LABEL[now!]})</option>` : "";
   // A Deny default can hide a custom Allow rule. The cell and the question say what a new default can open.
@@ -1078,16 +1077,15 @@ ${own ? "" : html`<input type="hidden" name="kind" value="${ALL_KIND[id]}">`}<in
 <select name="decision" class="decision ${now ?? "deny"}" aria-label="${CONNECTOR_NAME[id]} for ${name}" required>${empty}${(["ask", "allow", "deny"] as const).map((d) => html`<option value="${d}"${selected(!unset && !inherited && d === now)}>${DECISION_LABEL[d]}</option>`)}</select><button class="cell-save">Save</button></form>${inherited ? html`<p class="inherited">From any agent</p>` : ""}${opens ? html`<p class="inherited">If you choose Ask me or Allow: ${opens}</p>` : ""}${allowed ? html`<p class="inherited">If you choose Allow: ${allowed}</p>` : ""}${denied ? html`<p class="inherited">If you choose Deny: ${denied}</p>` : ""}</td>`;
 }
 
-function defaultRules(rules: RuleRow[], agents: string[], csrf: string, ids: readonly ConnectorId[], index: RuleIndex, connected: ReadonlySet<ConnectorId> | null, names?: ChatNames, readOnly = false, unavailable: readonly ConnectorId[] = [], retry = "/rules"): Raw {
+function defaultRules(rules: RuleRow[], agents: string[], csrf: string, ids: readonly ConnectorId[], index: RuleIndex, connected: ReadonlySet<ConnectorId> | null, names?: ChatNames, unavailable: readonly ConnectorId[] = [], retry = "/rules"): Raw {
   const columns = agents.length ? agents : ["*"];
   const defaults = new Map(rules.flatMap((r): Array<[string, RuleRow]> => { const id = defaultOf(r); return id ? [[`${id} ${r.agent}`, r]] : []; }));
   return html`<section class="panel" aria-labelledby="defaults-title"><div class="panel-head"><div class="info-title"><h2 id="defaults-title">Default rules</h2>
-${info("defaults-info", "Default rules", readOnly ? html`<p>This table shows the default access of each agent and integration. A change to your data still asks you, unless a custom rule allows that exact change. With “No default”, Warden asks you, but a custom rule can open a part without a question. Google Drive stays closed without a rule.</p>${READ_ONLY}`
-    : html`<p>Choose the default access for each agent and integration. A change to your data still asks you, unless a custom rule allows that exact change. With “No default”, Warden asks you, but a custom rule can open a part without a question. Google Drive stays closed without a rule.</p>`)}</div></div>
+${info("defaults-info", "Default rules", html`<p>Choose the default access for each agent and integration. A change to your data still asks you, unless a custom rule allows that exact change. With “No default”, Warden asks you, but a custom rule can open a part without a question. Google Drive stays closed without a rule.</p>`)}</div></div>
 ${connected === null ? notice("Warden cannot check your integrations now.", [{ href: retry, label: "Retry" }]) : html`<div class="scroll-x" tabindex="0" role="group" aria-label="Default rules table"><table class="matrix"><thead><tr><th>Integration</th>${columns.map((a) => html`<th>${who(a, index.nameOf)}</th>`)}</tr></thead>
-<tbody>${ids.filter((id) => connected.has(id)).map((id) => html`<tr><th scope="row">${serviceChip(id)}</th>${columns.map((a) => defaultCell(id, a, defaults, csrf, index, names, readOnly))}</tr>`)}
+<tbody>${ids.filter((id) => connected.has(id)).map((id) => html`<tr><th scope="row">${serviceChip(id)}</th>${columns.map((a) => defaultCell(id, a, defaults, csrf, index, names))}</tr>`)}
 ${ids.filter((id) => !connected.has(id)).map((id) => html`<tr><th scope="row">${serviceChip(id)}</th>
-<td colspan="${columns.length}"><a class="button small" aria-label="Connect ${CONNECTOR_NAME[id]}" href="/connections#${id}">Connect</a></td></tr>`)}
+<td colspan="${columns.length}"><a class="button connect-button" aria-label="Connect ${CONNECTOR_NAME[id]}" href="/connections#${id}">Connect</a></td></tr>`)}
 ${unavailable.map((id) => html`<tr class="unavailable" aria-disabled="true"><th scope="row">${serviceChip(id)}</th>
 <td colspan="${columns.length}">${pill("", "Self-hosted macOS only")}</td></tr>`)}</tbody></table></div>`}</section>`;
 }
@@ -1098,11 +1096,11 @@ const ruleService = (resource: string): ServiceId => connectorOf(resource) ?? (k
 const operationLabel = (operation: string) => OPERATIONS.find(([op]) => op === operation)?.[1] ?? operation.replaceAll("_", " ");
 
 /** `after`: what the removal changes (afterRemoval). */
-function ruleItem(r: RuleRow, csrf: string, now: number, index: RuleIndex, names: ChatNames | undefined, after: Removal, readOnly = false, connector?: ConnectorId): Raw {
+function ruleItem(r: RuleRow, csrf: string, now: number, index: RuleIndex, names: ChatNames | undefined, after: Removal, connector?: ConnectorId): Raw {
   return html`<li class="rule-row"><div class="rule-main"><div class="rule-flow">${flow(r.agent, ruleService(r.resource), index.nameOf)}${pill(r.decision, DECISION_LABEL[r.decision])}</div>
 <p class="rule-scope">${operationLabel(r.operation)} · ${targetPhrase(r.resource, names, WRITE_OPS.has(r.operation as NotionOp))}</p>
 <p>${r.note ? html`${r.note} · ` : ""}Added ${when(r.created_at, now)}</p></div>
-${readOnly ? "" : ruleActions(r, csrf, index, names, after, connector)}</li>`;
+${ruleActions(r, csrf, index, names, after, connector)}</li>`;
 }
 
 /** The target types by integration, for the form. app.js shows only the group of the chosen integration. */
@@ -1231,9 +1229,7 @@ export function rulesPage(rules: RuleRow[], agents: string[], csrf: string, now:
   form?: { kind: string; target: string; agent: string; decision: string; operation: string; note: string }, names?: ChatNames, drive: DriveForm = { agent: "*", folder: "" },
   connector?: ConnectorId, query?: URLSearchParams, hosted = false, vaultDefault?: VaultDefaultOf, known: readonly (string | AgentIdentity)[] = [],
   connected: ReadonlySet<ConnectorId> | null = new Set(CONNECTOR_IDS)): Raw {
-  // The hosted AdminApi refuses each change of a rule, so the hosted page has no control that makes one.
   // `connected` is null when the lookup failed: the page then claims no state of an integration.
-  const readOnly = hosted;
   // /rules?connector=<id> shows only the rules of one connector. The Connections page links here.
   const shown = connector ? rules.filter((r) => connectorOf(r.resource) === connector) : rules;
   const owner = shown.filter((r) => r.source === "owner");
@@ -1244,20 +1240,20 @@ export function rulesPage(rules: RuleRow[], agents: string[], csrf: string, now:
   const only = (list: readonly ConnectorId[]) => (connector ? list.filter((id) => id === connector) : list);
   // The effect of a removal depends on every rule, not only on the rules that show.
   const index = new RuleIndex(rules, names, [...known, ...agents, f.agent, drive.agent], vaultDefault);
-  const list = (rows: RuleRow[]) => html`<ul class="rule-list">${rows.map((r) => ruleItem(r, csrf, now, index, names, readOnly ? NO_EFFECT : afterRemoval(index, r, names), readOnly, connector))}</ul>`;
+  const list = (rows: RuleRow[]) => html`<ul class="rule-list">${rows.map((r) => ruleItem(r, csrf, now, index, names, afterRemoval(index, r, names), connector))}</ul>`;
   return html`<div class="heading between"><h1>Rules</h1></div>
 ${connector ? html`<p class="filter-note" role="status">${status("ask", "")}Only the rules for <strong>${CONNECTOR_NAME[connector]}</strong>. <a href="/rules">Show all rules</a></p>` : ""}
-${defaultRules(rules, agents, csrf, only(ids), index, connected, names, readOnly, only(CONNECTOR_IDS.filter((id) => !ids.includes(id))), connector ? `/rules?connector=${connector}` : "/rules")}
+${defaultRules(rules, agents, csrf, only(ids), index, connected, names, only(CONNECTOR_IDS.filter((id) => !ids.includes(id))), connector ? `/rules?connector=${connector}` : "/rules")}
 <section class="panel" aria-labelledby="custom-title"><div class="panel-head"><div class="info-title"><h2 id="custom-title">Custom rules</h2>
-${info("custom-info", "Custom rules", html`<p>These rules override the defaults for a specific action and scope. A saved default is in this list too.</p>${readOnly ? READ_ONLY : ""}`)}</div>${readOnly ? "" : addButton("rule")}</div>
+${info("custom-info", "Custom rules", html`<p>These rules override the defaults for a specific action and scope. A saved default is in this list too.</p>`)}</div>${addButton("rule")}</div>
 ${owner.length ? list(owner) : html`<p class="empty">No custom rules${connector ? ` for ${CONNECTOR_NAME[connector]}` : ""} yet.</p>`}</section>
 ${grants.length ? html`<section class="panel" aria-labelledby="grants-title"><div class="panel-head"><div><h2 id="grants-title">Older permissions</h2>
-<p>Earlier versions of Warden saved these when you chose “Always allow”.${readOnly ? "" : " You can remove them."}</p></div></div>${list(grants)}</section>` : ""}
-${readOnly ? "" : html`<dialog id="add-rule" aria-labelledby="modal-title"${form ? raw(" data-retry") : ""}>
+<p>Earlier versions of Warden saved these when you chose “Always allow”. You can remove them.</p></div></div>${list(grants)}</section>` : ""}
+<dialog id="add-rule" aria-labelledby="modal-title"${form ? raw(" data-retry") : ""}>
 ${dialogHeading("rule")}
 ${query?.get("open") === "add" && query.has("resource") ? html`<p class="rule-hint">Check the agent, target and operation. This rule also applies to future requests.</p>` : ""}
-${addRuleForm(f, agents, csrf, ids, index, names, connector)}</dialog>`}
-${!connector || connector === "google-drive" ? driveAccess(rules, agents, csrf, names, drive, index, [], readOnly, connector) : ""}`;
+${addRuleForm(f, agents, csrf, ids, index, names, connector)}</dialog>
+${!connector || connector === "google-drive" ? driveAccess(rules, agents, csrf, names, drive, index, [], false, connector) : ""}`;
 }
 
 export function editRulePage(rule: RuleRow, agents: string[], csrf: string, input?: RuleFormValues, names?: ChatNames, rules: RuleRow[] = [], vaultDefault?: VaultDefaultOf, known: readonly (string | AgentIdentity)[] = [], source?: RuleSource): Raw {

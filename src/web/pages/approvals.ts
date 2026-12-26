@@ -73,7 +73,7 @@ export const requestTitle = (request: Pick<OwnerSummary, "question" | "operation
 /**
  * The real answer forms: one POST with the CSRF token of the session. "Always allow" is never an answer. It opens the
  * rule form with the agent, the target and the operation filled in. It shows only when a rule can cover the request.
- * `hosted`: the hosted Warden has no rule form, so the link does not show.
+ * `hosted`: the link does not show on the hosted approval pages.
  */
 function answers(request: OwnerSummary, csrf: string, sort: ApprovalSort, row?: { label: string; review: boolean }, returnTo: AnswerReturn = "/approvals", hosted = false): Raw {
   const pending = request.items.filter((item) => item.state === "pending");

@@ -234,7 +234,7 @@ Claude Code:
 claude mcp add --transport http warden http://127.0.0.1:7410/mcp --header "Authorization: Bearer <token>"
 ```
 
-Codex CLI and Codex Desktop use the same setup. Both read `~/.codex/config.toml`:
+Works in both Codex CLI and Codex Desktop. Add this to `~/.codex/config.toml` (keep the file private with `chmod 600`), or run the setup command below, then restart Codex.
 
 ```toml
 [mcp_servers.warden]
@@ -242,17 +242,7 @@ url = "http://127.0.0.1:7410/mcp"
 http_headers = { Authorization = "Bearer <token>" }
 ```
 
-If the file already has settings, the [Codex setup command](#codex-setup-command) is the easy way. To edit the file by hand, follow these steps:
-
-1. Run `if [ -e ~/.codex ] && [ ! -x ~/.codex ] || [ -L ~/.codex ] || [ -L ~/.codex/config.toml ] || { [ -e ~/.codex/config.toml ] && [ -z "$(/usr/bin/find ~/.codex/config.toml -type f -links 1)" ]; }; then echo STOP; else echo OK; fi` and continue only if it prints OK. If not, a path is a symbolic link, the file has a hard link or is not a regular file, or you cannot open the folder: the token could go into a shared folder or a repository.
-2. If the file does not exist, run `mkdir -p ~/.codex` and `touch ~/.codex/config.toml`. Before you add the token, always run `chmod 600 ~/.codex/config.toml`. If one of these commands fails, stop.
-3. Search the file for `mcp_servers` and for a backslash (`\`), because an escape can hide a name. If you find neither, add the text above on a new line at the end of the file.
-4. Do not edit by hand if the Warden entry has `command`, `args`, `env`, `env_vars`, `cwd`, `bearer_token`, `http_headers_helper`, or `Authorization` (in any letter case) in `env_http_headers` or more than once in `http_headers`. Also do not edit by hand if `url` must change to another server (scheme, host or port) and the entry has other headers in `http_headers` or `env_http_headers`: Codex would send them to the new server. The setup command also refuses such an entry. Leave the file as it is and ask for help.
-5. If the file has a Warden entry with `url` and with `Authorization` in `http_headers`, set these two to the values above, in place. Remove `bearer_token_env_var` (inside braces, also remove one comma next to it). Keep the other settings. The entry can have any form: a table, a quoted name such as `[mcp_servers."\u0077arden"]`, dotted keys, or braces. Never add a second Warden entry, and never put a `[table]` header inside braces.
-6. In all other cases, do not edit by hand. Use the setup command. If the command refuses, leave the file as it is and ask for help.
-7. Put the token in place of `<token>`. Then quit Codex and open it again.
-
-The file then holds the token, so do not share it.
+Run the [Codex setup command](#codex-setup-command) to update `~/.codex/config.toml` safely.
 
 See "Connect a client" in the [reference](reference.md#connect-a-client) for the Codex tool timeout.
 
@@ -274,25 +264,12 @@ Give each client its own agent and token. The audit log then shows which client 
 
 ### Codex setup command
 
-This command works in zsh and bash. It creates or updates the Warden entry in `~/.codex/config.toml`.
+If Warden runs on another computer, change `MCP_URL` to its address.
+Paste the command into zsh or bash. Paste your token at the prompt. The terminal hides it.
+Then restart Codex.
 
-1. Change the address in `MCP_URL` if Warden is on another computer.
-2. Paste the command in a terminal.
-3. Paste the token when the command asks for it. The token does not show.
-4. Quit Codex and open it again.
-
-You can run the command again, for example with a new token.
-
-- It keeps your other settings, servers and comments. It also keeps the other keys and headers of the Warden entry.
-- It removes `bearer_token_env_var` from the Warden entry, but keeps a comment on that line. It adds `tool_timeout_sec = 150` if the entry has no timeout.
-- It sets the mode of the file to 600.
-- It checks the new text before it replaces the file.
-- If it cannot update the file safely, it changes nothing and tells you why. This occurs when the file is not valid TOML, or when the file or `~/.codex` is a symlink. It also occurs when the entry has dotted keys, or starts a local server with `command`. It also occurs when the address is for another server and the entry has other headers, because Codex would send them to the new server. The [manual steps](#add-an-agent-mcp-client) tell you when an edit by hand is safe. Never add the token through a symlink.
-- If two runs start at the same time, one waits for the other. For this, the empty file `~/.codex/.config.toml.warden-lock` stays in the folder.
-- If another program changes the file while the command runs, the command sees the change and stops. It looks for the last time immediately before it replaces the file, and it cannot see a change after that. Do not run it while Codex or an editor saves this file.
-- It ignores `CODEX_HOME`.
-
-The command uses `/usr/bin/perl`, which is part of macOS.
+The command keeps your other settings and sets the file mode to `600`.
+If it cannot update the file safely, it changes nothing.
 
 ```sh
 (set +axv; unset token || exit 1
@@ -309,7 +286,7 @@ my $why = "the file is not valid TOML"; my $made;
 sub stop {
   unlink $made if defined $made;
   print STDERR "Nothing changed: ", $_[0] || $why, ".\n",
-    "Fix this, or follow the manual steps in the Warden setup.\n",
+    "Fix the problem and run the command again.\n",
     "Never add the token through a symlink.\n";
   exit 1;
 }

@@ -1,4 +1,4 @@
-import { CODEX_STEPS, codexCommand } from "../src/codex-setup.js";
+import { codexCommand } from "../src/codex-setup.js";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -304,13 +304,21 @@ describe("the Agents page", () => {
       const panel = new RegExp(`<div class="tab-panel" data-tab="${harness}">.*?</p></div></div>`, "s").exec(body)![0];
       return [...panel.matchAll(/<strong>([^<]+)<\/strong><div class="copy-box"><pre[^>]*><code>([^<]*)<\/code>/g)].map((m) => [m[1]!, text(m[2]!)] as const);
     };
-    const codex = await parts("codex", "codex");
-    expect(codex.map(([name]) => name)).toEqual(["Codex CLI and Codex Desktop", "Or use a command"]);
-    const shown = text((await (await t.post("/agents", { id: "codex-2", harness: "codex" })).text()).replace(/<\/?code>/g, ""));
-    CODEX_STEPS.forEach((step, i) => expect(shown).toContain(`<br>${i + 1}. ${step.replaceAll("`", "")}<br>`));
-    expect(codex[0]![1]).toBe('[mcp_servers.warden]\nurl = "<warden-mcp-url>"\nhttp_headers = { Authorization = "Bearer <token>" }');
-    // The copied command is the tested one: the page changes no character of it.
-    expect(codex[1]![1]).toBe(codexCommand("<warden-mcp-url>"));
+    const body = await (await t.post("/agents", { id: "codex", harness: "codex" })).text();
+    const panel = /<div class="tab-panel" data-tab="codex">.*?<\/p><\/div><\/div>/s.exec(body)![0];
+    expect(panel.match(/class="tab-part"/g)).toHaveLength(1);
+    const blocks = [...panel.matchAll(/<pre[^>]*><code>([^<]*)<\/code><\/pre>/g)].map((m) => text(m[1]!));
+    const command = codexCommand("<warden-mcp-url>");
+    expect(blocks).toEqual(['[mcp_servers.warden]\nurl = "<warden-mcp-url>"\nhttp_headers = { Authorization = "Bearer <token>" }', command]);
+    const shown = text(panel.replace(/<\/(strong|summary)>/g, "\n").replace(/<[^>]+>/g, ""));
+    expect(shown.trim()).toBe([
+      "Works in both Codex CLI and Codex Desktop. Add this to ~/.codex/config.toml (keep the file private with chmod 600), or run the setup command below, then restart Codex.",
+      blocks[0], "Copy",
+      "Run this command to update ~/.codex/config.toml safely:",
+      "Setup command", command, "Copy",
+      "It asks for your token (hidden from view and shell history), keeps your settings and makes the file private.",
+    ].join("\n"));
+    expect(shown.replace(command, "")).not.toMatch(/echo STOP|http_headers_helper|backslash|\[table\]|To edit the file by hand|Or use a command/);
     const claude = await parts("desk", "claude-desktop");
     expect(claude.map(([name]) => name)).toEqual(["Custom connector", "Local server"]);
     expect(claude[0]![1]).toBe("Authorization: Bearer <token>");
@@ -326,7 +334,9 @@ describe("the Agents page", () => {
   it("each Codex copy button has its own name, and the keyboard can focus and scroll each text", async () => {
     const body = await (await open().post("/agents", { id: "codex", harness: "codex" })).text();
     const panel = /<div class="tab-panel" data-tab="codex">.*?<\/p><\/div><\/div>/s.exec(body)![0];
-    expect([...panel.matchAll(/<button[^>]* data-copy aria-label="([^"]+)">/g)].map((m) => m[1])).toEqual(["Copy setup: Codex configuration", "Copy setup: Codex command"]);
+    // Copy must remain outside the closed disclosure, in the same copy box as the command.
+    expect(panel).toMatch(/<div class="copy-box"><details class="word"><summary>Setup command<\/summary><pre[^>]*><code>[^<]+<\/code><\/pre><\/details>\s*<button type="button" data-copy aria-label="Copy: Codex command">/);
+    expect([...panel.matchAll(/<button[^>]* data-copy aria-label="([^"]+)">/g)].map((m) => m[1])).toEqual(["Copy: Codex configuration", "Copy: Codex command"]);
     expect([...panel.matchAll(/<pre tabindex="0" role="group" aria-label="([^"]+)">/g)].map((m) => m[1])).toEqual(["Codex configuration", "Codex command"]);
   });
 

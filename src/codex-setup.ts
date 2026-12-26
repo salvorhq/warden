@@ -18,22 +18,9 @@ const tomlString = (value: string): string =>
 export const codexToml = (url: string, timeout = false): string =>
   ["[mcp_servers.warden]", `url = ${tomlString(url)}`, 'http_headers = { Authorization = "Bearer <token>" }', ...(timeout ? [TOOL_TIMEOUT] : [])].join("\n");
 
-/**
- * The steps to edit the file by hand, with code in backticks. The Agents page, setup and the docs show the same steps, after the entry.
- * They must be correct for every valid TOML file, so they name no edit that depends on the form of the entry: a case that needs one
- * goes to the command. An escaped name always has a backslash, so the search in step 3 finds each way to write mcp_servers.
- * Step 1 does not use ls, because an alias can make it follow links. The test with -x finds a folder that hides what is in it.
- * An editor can write in place, and then each hard link to the file gets the token. So find must confirm a regular file with one link:
- * without an answer from find, the check prints STOP. The command has no such risk, because it replaces the file.
- */
-export const CODEX_STEPS: readonly string[] = Object.freeze([
-  "Run `if [ -e ~/.codex ] && [ ! -x ~/.codex ] || [ -L ~/.codex ] || [ -L ~/.codex/config.toml ] || { [ -e ~/.codex/config.toml ] && [ -z \"$(/usr/bin/find ~/.codex/config.toml -type f -links 1)\" ]; }; then echo STOP; else echo OK; fi` and continue only if it prints OK. If not, a path is a symbolic link, the file has a hard link or is not a regular file, or you cannot open the folder: the token could go into a shared folder or a repository.",
-  "If the file does not exist, run `mkdir -p ~/.codex` and `touch ~/.codex/config.toml`. Before you add the token, always run `chmod 600 ~/.codex/config.toml`. If one of these commands fails, stop.",
-  "Search the file for `mcp_servers` and for a backslash (`\\`), because an escape can hide a name. If you find neither, add the text above on a new line at the end of the file.",
-  "Do not edit by hand if the Warden entry has `command`, `args`, `env`, `env_vars`, `cwd`, `bearer_token`, `http_headers_helper`, or `Authorization` (in any letter case) in `env_http_headers` or more than once in `http_headers`. Also do not edit by hand if `url` must change to another server (scheme, host or port) and the entry has other headers in `http_headers` or `env_http_headers`: Codex would send them to the new server. The setup command also refuses such an entry. Leave the file as it is and ask for help.",
-  "If the file has a Warden entry with `url` and with `Authorization` in `http_headers`, set these two to the values above, in place. Remove `bearer_token_env_var` (inside braces, also remove one comma next to it). Keep the other settings. The entry can have any form: a table, a quoted name such as `[mcp_servers.\"\\u0077arden\"]`, dotted keys, or braces. Never add a second Warden entry, and never put a `[table]` header inside braces.",
-  "In all other cases, do not edit by hand. Use the setup command. If the command refuses, leave the file as it is and ask for help.",
-]);
+export const CODEX_INTRO = "Works in both Codex CLI and Codex Desktop. Add this to `~/.codex/config.toml` (keep the file private with `chmod 600`), or run the setup command below, then restart Codex.";
+export const CODEX_RUN = "Run this command to update `~/.codex/config.toml` safely:";
+export const CODEX_PROMPT_NOTE = "It asks for your token (hidden from view and shell history), keeps your settings and makes the file private.";
 
 /**
  * The script. It reads the token from its input and the address from MCP_URL. It parses the whole file, changes only the values of
@@ -61,7 +48,7 @@ my $why = "the file is not valid TOML"; my $made;
 sub stop {
   unlink $made if defined $made;
   print STDERR "Nothing changed: ", $_[0] || $why, ".\n",
-    "Fix this, or follow the manual steps in the Warden setup.\n",
+    "Fix the problem and run the command again.\n",
     "Never add the token through a symlink.\n";
   exit 1;
 }

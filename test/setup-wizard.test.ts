@@ -1,5 +1,4 @@
-import { spawnSync } from "node:child_process";
-import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -7,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { parse } from "yaml";
 import type { Health } from "../src/doctor.js";
 import { ACCOUNT_ID } from "../src/messages/email/uri.js";
-import { CODEX_STEPS } from "../src/codex-setup.js";
+import { codexCommand, codexToml } from "../src/codex-setup.js";
 import { AGENT_PICKS, agentConfig, agentIdProblem, agentPick } from "../src/setup/agent-config.js";
 import { freeAccountId, isRemote } from "../src/setup/connect.js";
 import { runInteractiveSetup, type InteractiveOptions, type SetupSystem } from "../src/setup/interactive.js";
@@ -94,7 +93,10 @@ describe("setup wizard", { timeout: 4000 }, () => {
   it("changes no config file of an agent, and prints a config without a frame", async () => {
     const { text } = await wizard([YES, KEY_ANSWER, pick("Which sources"), pick("Which agents", "a", "a", "a")]);
     for (const file of [".codex", ".cursor", ".claude", ".mcp.json", ".claude.json"]) expect(existsSync(join(homedir(), file))).toBe(false);
-    expect(text).toContain('\n[mcp_servers.warden]\nurl = "http://127.0.0.1:7410/mcp"\nhttp_headers = { Authorization = "Bearer <token>" }\ntool_timeout_sec = 150\n');
+    expect(text).toContain('\n[mcp_servers.warden]\nurl = "http://127.0.0.1:7410/mcp"\nhttp_headers = { Authorization = "Bearer <token>" }\n');
+    const command = codexCommand("http://127.0.0.1:7410/mcp", ["warden token show codex --print"]);
+    expect(text).toContain(command);
+    expect(text.replace(command, "")).not.toMatch(/echo STOP|http_headers_helper|backslash|\[table\]|To edit the file by hand/);
     expect(text).not.toMatch(/bearer_token_env_var =|codex mcp add/);
     const json = /\n(\{\n[\s\S]*?\n\})\n/.exec(text)![1]!;
     expect(JSON.parse(json)).toEqual({ mcpServers: { warden: { type: "http", url: "http://127.0.0.1:7410/mcp", headers: { Authorization: "Bearer ${WARDEN_TOKEN}" } } } });
@@ -603,32 +605,20 @@ describe("agent config", () => {
     expect(text("claude-code")).toContain('\nexport WARDEN_TOKEN="$(warden token show claude-code --print)"\nclaude');
   });
   it("gives one Codex setup, with a command that pipes the saved token or asks for it", () => {
-    expect(text("codex")).toContain("Codex CLI and Codex Desktop");
-    for (const saved of [true, false]) {
+    for (const saved of [undefined, true, false]) {
       const shown = text("codex", { saved });
-      const steps = CODEX_STEPS.map((step, i) => shown.indexOf(`\n${i + 1}. ${step.replace(/`if [^`]+`/, "the command below").replaceAll("`", "")}\n`));
-      // The check has its own line, because the terminal view wraps the other text.
-      const check = /\nif [^\n]+(?:\n  [^\n]+)+; fi\n/.exec(shown)!;
-      expect(check[0].trim().replace(/\n +/g, " ")).toBe(/`(if [^`]+)`/.exec(CODEX_STEPS[0]!)![1]);
-      for (const line of check[0].split("\n")) expect(line.length).toBeLessThanOrEqual(80);
-      for (const shell of ["/bin/bash", "/bin/zsh"].filter((s) => existsSync(s))) {
-        const home = mkdtempSync(join(tmpdir(), "warden-check-"));
-        const says = () => spawnSync(shell, ["-c", check[0]], { encoding: "utf8", env: { HOME: home, PATH: "/usr/bin:/bin" } }).stdout.trim();
-        try {
-          mkdirSync(join(home, ".codex"));
-          writeFileSync(join(home, ".codex", "config.toml"), "");
-          expect(says()).toBe("OK");
-          linkSync(join(home, ".codex", "config.toml"), join(home, "other"));
-          expect(says()).toBe("STOP");
-        } finally { rmSync(home, { recursive: true, force: true }); }
-      }
-      steps.splice(1, 0, check.index);
-      // The checks and chmod come before the token.
-      const order = [...steps, shown.indexOf("in place of <token>") + 1 || shown.indexOf("Replace <token>")];
-      expect(order).not.toContain(-1);
-      expect(order).toEqual([...order].sort((a, b) => a - b));
+      const command = codexCommand(o.url, saved === false ? undefined : ["warden token show codex --print"]);
+      expect(shown).toBe([
+        "Works in both Codex CLI and Codex Desktop. Add this to ~/.codex/config.toml (keep the file private with chmod 600), or run the setup command below, then restart Codex.",
+        codexToml(o.url),
+        "Run this command to update ~/.codex/config.toml safely:",
+        command,
+        saved === false
+          ? "It asks for your token (hidden from view and shell history), keeps your settings and makes the file private."
+          : "It uses your saved token, keeps your other settings and makes the file private.",
+      ].join("\n"));
+      expect(shown.replace(command, "")).not.toMatch(/echo STOP|http_headers_helper|backslash|\[table\]|To edit the file by hand/);
     }
-    expect(text("codex")).toContain('http_headers = { Authorization = "Bearer <token>" }\ntool_timeout_sec = 150\n');
     expect(text("codex")).toContain("\nwarden token show codex --print |\nMCP_URL='http://127.0.0.1:7410/mcp' \\\n/usr/bin/perl -e '\n");
     expect(text("codex", { saved: false })).toContain("read -rs token");
     expect(text("codex", { saved: false })).not.toContain("warden token show");

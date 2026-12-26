@@ -6,7 +6,7 @@
  * does not show it. For the others, the owner copies it with one command.
  */
 import { clientOf, type AgentClient } from "../agent-clients.js";
-import { CODEX_STEPS, codexCommand, codexToml } from "../codex-setup.js";
+import { CODEX_INTRO, CODEX_PROMPT_NOTE, CODEX_RUN, codexCommand, codexToml } from "../codex-setup.js";
 import { RESERVED_TOKEN_NAMES } from "../token-files.js";
 import { shellQuote, wardenCommand } from "./plan.js";
 
@@ -72,19 +72,11 @@ export function agentConfig(pick: AgentPick, o: { url: string; macos: boolean; h
     { say: o.macos ? "Copy the token, then put it in place of <token>:" : "Show the token, then put it in place of <token>:" },
     { copy: shell("", o.macos ? "" : " --print") }];
   if (pick.client === "codex") {
-    return [{ say: "This one setup works for Codex CLI and Codex Desktop. Both read ~/.codex/config.toml. If that file already has settings, the setup command below is the easy way. This is the text to add by hand:" },
-      { copy: codexToml(o.url, true).split("\n") },
-      { say: "To edit the file by hand, follow these steps:" },
-      // The terminal view wraps a "say" text, and a wrapped command cannot be pasted. So the check gets its own lines, of at most 80 characters.
-      ...CODEX_STEPS.flatMap((step, i): ConfigPart[] => {
-        const check = /`(if [^`]+)`/.exec(step);
-        const say = `${i + 1}. ${(check ? step.replace(check[0], "the command below") : step).replaceAll("`", "")}`;
-        return check ? [{ say }, { copy: check[1]!.replace(/(\|\||&&(?= \[ -z)|;(?= then)) /g, "$1\n  ").split("\n") }] : [{ say }];
-      }),
-      ...placeToken,
-      { say: `Or run the setup command. It ${o.saved === false ? "asks for the token" : "uses the saved token"}, updates that file and keeps your other settings:` },
+    return [{ say: CODEX_INTRO.replaceAll("`", "") },
+      { copy: codexToml(o.url).split("\n") },
+      { say: CODEX_RUN.replaceAll("`", "") },
       { copy: codexCommand(o.url, o.saved === false ? undefined : shell("", " --print", " |")).split("\n") },
-      { say: "Then quit Codex and open it again. The file holds the token, so do not share it." }];
+      { say: o.saved === false ? CODEX_PROMPT_NOTE : "It uses your saved token, keeps your other settings and makes the file private." }];
   }
   return [{ say: pick.client === "cursor" ? "Add this to ~/.cursor/mcp.json:" : `Add this to the MCP settings of ${pick.client === "custom" ? "your client" : pick.label}:` }, { copy: json("Bearer <token>") }, ...placeToken];
 }

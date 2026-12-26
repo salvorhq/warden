@@ -3,7 +3,7 @@ import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, rea
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { CODEX_STEPS, codexCommand, codexToml } from "../src/codex-setup.js";
+import { codexCommand, codexToml } from "../src/codex-setup.js";
 
 // Each test runs the real command in a new, empty HOME. No test reads or writes the ~/.codex of the person who runs it.
 const URL_ = "http://127.0.0.1:7410/mcp";
@@ -22,7 +22,7 @@ beforeEach(() => {
 });
 afterEach(() => rmSync(home, { recursive: true, force: true }));
 
-const env = (more = {}) => ({ HOME: home, PATH: "/usr/bin:/bin", ...more });
+const env = (more = {}) => ({ HOME: home, CODEX_HOME: join(home, ".codex"), PATH: "/usr/bin:/bin", ...more });
 /** The files in ~/.codex, without the lock file that stays there. */
 const files = () => readdirSync(join(home, ".codex")).filter((name) => name !== LOCK).sort();
 /** `perl` is code that runs before the script. It makes a system call fail, or changes a file at a fixed time. */
@@ -51,7 +51,7 @@ function refuses(text: string | Buffer, reason: RegExp | string, o: Parameters<t
   const { code, out } = run(o);
   expect(out).toMatch(reason);
   expect(out).toContain("Nothing changed");
-  expect(out).toContain("follow the manual steps in the Warden setup.\nNever add the token through a symlink.");
+  expect(out).toContain("Fix the problem and run the command again.\nNever add the token through a symlink.");
   expect(out).not.toContain(TOKEN);
   expect(code).toBe(1);
   expect(readFileSync(file)).toEqual(Buffer.from(text));
@@ -583,82 +583,26 @@ describe("the Codex command, on a file that it cannot update safely", () => {
   });
 });
 
-describe("the manual steps", () => {
-  const check = /^Run `([^`]+)`/.exec(CODEX_STEPS[0]!)![1]!;
-  const says = (shell: string) => spawnSync(shell, ["-c", check], { encoding: "utf8", cwd: home, env: env() }).stdout.trim();
-  it("test each path for a link, and do not use ls (review 4 M1)", () => {
-    for (const path of ["~/.codex", "~/.codex/config.toml"]) expect(check).toContain(`[ -L ${path} ]`);
-    expect(CODEX_STEPS.join("\n")).not.toMatch(/\bls\b/);
-  });
-  it.each(SHELLS)("print OK only for a safe path: %s (review 4 M1)", (shell) => {
-    const dir = join(home, ".codex");
-    const target = join(home, "dotfiles");
-    expect(says(shell)).toBe("OK"); // no folder
-    mkdirSync(dir);
-    expect(says(shell)).toBe("OK"); // no file
-    writeFileSync(file, "");
-    expect(says(shell)).toBe("OK");
-    chmodSync(dir, 0o600);
-    try { expect(says(shell)).toBe("STOP"); } finally { chmodSync(dir, 0o700); }
-    const link = (to: string, at: string) => {
-      rmSync(at, { recursive: true, force: true });
-      symlinkSync(to, at);
-      expect(says(shell)).toBe("STOP");
-    };
-    writeFileSync(target, "");
-    link(target, file);
-    link(join(home, "nowhere"), file);
-    rmSync(target);
-    mkdirSync(target);
-    link(target, dir);
-    link(join(home, "nowhere"), dir);
-  });
-  it.each(SHELLS)("print STOP for a hard link, and for a file that is not a regular file: %s (review 5 M1)", (shell) => {
-    seed("");
-    expect(says(shell)).toBe("OK");
-    const other = join(home, "repository.toml");
-    linkSync(file, other);
-    expect(says(shell)).toBe("STOP");
-    rmSync(other);
-    expect(says(shell)).toBe("OK");
-    rmSync(file);
-    mkdirSync(file);
-    expect(says(shell)).toBe("STOP");
-  });
-  it.each(SHELLS)("print STOP when find gives no answer, and work in a home with a space: %s (review 5 M1)", (shell) => {
-    seed("");
-    const result = (command: string, HOME = home) => spawnSync(shell, ["-c", command], { encoding: "utf8", env: env({ HOME }) }).stdout.trim();
-    expect(result(check.replace("/usr/bin/find", "/nowhere/find"))).toBe("STOP");
-    const space = join(home, "a home");
-    mkdirSync(join(space, ".codex"), { recursive: true });
-    writeFileSync(join(space, ".codex", "config.toml"), "");
-    expect(result(check, space)).toBe("OK");
-    linkSync(join(space, ".codex", "config.toml"), join(space, "other"));
-    expect(result(check, space)).toBe("STOP");
-  });
-  it("stop for two Authorization headers, and for other headers with a new server (review 5 m1)", () => {
-    const stop = CODEX_STEPS.find((step) => step.startsWith("Do not edit by hand if"))!;
-    expect(stop).toContain("more than once in `http_headers`");
-    expect(stop).toContain("another server (scheme, host or port) and the entry has other headers");
-  });
-  it("name each key that the command refuses, before the edit (review 4 m1)", () => {
-    const keys = /my @other = qw\(([^)]+)\)/.exec(codexCommand(URL_))![1]!.split(" ");
-    const stop = CODEX_STEPS.findIndex((step) => step.startsWith("Do not edit by hand if"));
-    for (const key of [...keys, "Authorization", "env_http_headers"]) expect(CODEX_STEPS[stop]).toContain(`\`${key}\``);
-    expect(CODEX_STEPS[stop]).toContain("in any letter case");
-    expect(stop).toBeGreaterThan(-1);
-    expect(stop).toBeLessThan(CODEX_STEPS.findIndex((step) => step.includes("set these two")));
-  });
-});
-
 describe("the Codex setup in the docs", () => {
-  it("is the setup that Warden generates", () => {
-    const install = readFileSync("docs/install.md", "utf8");
-    expect(install).toContain("```toml\n" + codexToml(URL_) + "\n```");
-    expect(install).toContain("```sh\n" + codexCommand(URL_) + "\n```");
-    const reference = readFileSync("docs/reference.md", "utf8");
-    expect(reference).toContain("```toml\n" + codexToml("http://<tailscale-ip>:7410/mcp", true).replace("<token>", "<codex-agent-token>") + "\n```");
-    for (const doc of [install, reference]) expect(doc).toContain(CODEX_STEPS.map((step, i) => `${i + 1}. ${step}\n`).join(""));
-    for (const doc of [install, reference]) expect(doc).not.toMatch(/codex mcp add|bearer-token-env-var/);
+  const install = readFileSync("docs/install.md", "utf8");
+  const reference = readFileSync("docs/reference.md", "utf8");
+  const command = codexCommand(URL_);
+  it("includes the generated command and describes the update", () => {
+    expect(install).toContain("```sh\n" + command + "\n```");
+    expect(install).toContain("The command keeps your other settings and sets the file mode to `600`.");
+    expect(install).toContain("If it cannot update the file safely, it changes nothing.");
+  });
+  it.each([
+    [install, codexToml(URL_), "#codex-setup-command"],
+    [reference, codexToml("http://<tailscale-ip>:7410/mcp").replace("<token>", "<codex-agent-token>"), "install.md#codex-setup-command"],
+  ] as const)("shows the short instructions, the entry and the command link (%#)", (doc, entry, link) => {
+    expect(doc).toContain([
+      "Works in both Codex CLI and Codex Desktop. Add this to `~/.codex/config.toml` (keep the file private with `chmod 600`), or run the setup command below, then restart Codex.",
+      "```toml\n" + entry + "\n```",
+      "Run the [Codex setup command](" + link + ") to update `~/.codex/config.toml` safely.",
+    ].join("\n\n"));
+    // Only the updater itself needs the names of the keys it checks.
+    expect(doc.replace(command, "")).not.toMatch(/echo STOP|http_headers_helper|backslash|\[table\]|To edit the file by hand/);
+    expect(doc).not.toMatch(/codex mcp add|bearer-token-env-var/);
   });
 });

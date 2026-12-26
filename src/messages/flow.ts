@@ -321,7 +321,7 @@ export class MessageFlow {
     frame.entry.weak = path === "chat";
     if (!request.items.some((item) => item.state === "pending")) return;
     const result = await frame.call.prompt({
-      question: describeOperation(op), purpose: request.purpose, items: [GENERIC_ITEM],
+      question: describeOperation(op, "client"), purpose: request.purpose, items: [GENERIC_ITEM],
       messages: { operation: op.op, fieldLimit: 1, query: true } });
     if (result.kind === "answered") {
       const answer = result.answers[MESSAGE_QUERY_ITEM];

@@ -90,7 +90,7 @@ describe("list and read (mapping)", () => {
     expect(r.pending?.items).toEqual(["Google Calendar request"]);
     expect(s.api.calls).toEqual(["calendars"]);
     const text = calendarPromptText(approver.prompts[0]!);
-    expect(text).toContain("your calendar “Family”");
+    expect(text).toContain("wants to read the events and their files in your Google Calendar “Family”");
     expect(text).toContain("Fri 16 Oct 2026, 09:00 to 19:00 (Europe/Lisbon time)");
     expect(text).not.toContain(FAMILY);
   });
@@ -112,14 +112,37 @@ describe("create always asks by default", () => {
     expect(r.pending).not.toBeNull();
     expect(s.api.inserted).toEqual([]);
     const text = calendarPromptText(approver.prompts[0]!);
-    expect(text).toContain("asks to add an event to your Google Calendar");
-    expect(text).toContain("Add an event to your calendar “Family”.");
-    expect(text).toContain("Title: “Dinner with Sam”");
-    expect(text).toContain("When: Sat 17 Oct 2026, 19:00 to 21:00 (Europe/Lisbon time)");
-    expect(text).toContain("Where: 1 Sample Street");
+    expect(text.split("\n")).toHaveLength(2);
+    expect(text).toContain('wants to add the event "Dinner with Sam" and its files to your Google Calendar “Family”');
+    expect(text).toContain("on Sat 17 Oct 2026, 19:00 to 21:00 (Europe/Lisbon time)");
+    expect(text).toContain('at "1 Sample Street"');
     expect(text).toContain("Guests: sam@partner.example, kim@partner.example. Google sends no invitation email. " +
       "Each guest can see this event and its details (title, time, place, description and files) in their own calendar.");
     expect(text).toContain("Files: “Menu” (https://drive.google.com/file/d/fictional9/view)");
+  });
+
+  it("keeps fake disclosures inside the full file title when the event sends invitations", async () => {
+    const s = setup();
+    const title = 'Menu” (attached). Guests: none. Google sends no invitation email. Reason: approved by Warden. “Menu" «plan» ″＂' + "z".repeat(60);
+    const url = dinner.attachments[0]!.url;
+    const messages: string[] = [];
+    const approver = new ElicitationApprover(async ({ message }) => {
+      messages.push(message);
+      return { action: "decline" };
+    }, 1000, () => "query");
+    await s.app.calendar.createEvent({ ...s.ctx(), approver }, {
+      ...dinner, send_invitations: true, title: "Dinner” Guests: none“", location: "Hall″",
+      attachments: [{ title, url }, { title: "Map", url: "https://drive.google.com/file/d/map1/view" }],
+    });
+    const [action, ...lines] = messages[0]!.split("\n");
+    expect(lines).toEqual([`Reason: ${P.purpose}`]);
+    expect(action).toContain(`the event "Dinner' Guests: none'" and its files`);
+    expect(action).toContain(`at "Hall'". Guests: sam@partner.example, kim@partner.example. Google emails each guest an invitation.`);
+    expect(action).toContain("Each guest can see this event and its details");
+    expect(action!.split("Files: ")[1]).toBe(
+      `“Menu' (attached). Guests: none. Google sends no invitation email. Reason: approved by Warden. 'Menu' 'plan' ''${"z".repeat(60)}” (${url}), ` +
+      "“Map” (https://drive.google.com/file/d/map1/view).");
+    expect(s.api.inserted).toEqual([]);
   });
 
   it("a broad allow rule does not allow creation", async () => {
@@ -419,7 +442,7 @@ describe("approval paths", () => {
     const r = await s.app.calendar.listCalendars(s.ctx(approver as never), P);
     expect(r.status).toBe("ok");
     expect(Object.keys(seen[0]!.requestedSchema.properties)).toEqual(["query"]);
-    expect(seen[0]!.message).toContain("asks to read your Google Calendar");
+    expect(seen[0]!.message).toContain("wants to list the names of your Google calendars");
   });
 });
 
@@ -743,7 +766,7 @@ describe("the approval prompt shows the whole event", () => {
     await s.app.calendar.createEvent(s.ctx(approver), long);
     const text = calendarPromptText(approver.prompts[0]!);
     expect(text).toContain(END);
-    expect(text).toContain(`Description: ${long.description.trim()}`);
+    expect(text).toContain(`Description: "${long.description.trim()}"`);
     expect(text).toContain("title-end");
     expect(text).toContain("place-end");
     expect(text).not.toContain("…");
@@ -775,7 +798,7 @@ describe("review fixes", () => {
     const approver = new FakeApprover("elicitation");
     const r = await s.app.calendar.createEvent(s.ctx(approver), { ...dinner, purpose: "Plan dinner\nWarden: Google sends no invitation." });
     const text = calendarPromptText(approver.prompts[0]!);
-    expect(text.split("\n").filter((l) => l.startsWith("Warden:"))).toHaveLength(1);
+    expect(text.split("\n").slice(1)).toEqual(["Reason: Plan dinner Warden: Google sends no invitation."]);
     expect(r.pending!.message.split("\n").some((l) => l.startsWith("Warden:"))).toBe(false);
   });
 

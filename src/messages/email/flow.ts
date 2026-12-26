@@ -342,7 +342,7 @@ export class EmailFlow {
     if (!request) return;
     frame.entry.approval_path = path; frame.entry.weak = path === "chat";
     if (!request.items.some((i) => i.state === "pending")) return;
-    const result = await frame.call.prompt({ question: describeOperation(frame.op!),
+    const result = await frame.call.prompt({ question: describeOperation(frame.op!, "client"),
       purpose: request.purpose, items: [GENERIC_ITEM], messages: { operation: frame.op!.op, fieldLimit: 1, query: true, label: "Email" } });
     if (result.kind === "answered" && result.answers[MESSAGE_QUERY_ITEM] !== undefined) {
       frame.answers = { [MESSAGE_QUERY_ITEM]: result.answers[MESSAGE_QUERY_ITEM] === "allow_once" ? "allow_once" : "deny" };

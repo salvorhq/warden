@@ -158,9 +158,9 @@ export interface WebFetchOptions {
   cacheNames?: boolean;
   /**
    * The pages of the hosted service: its connect, export and account links, and no server command. Absent or not
-   * enabled: the self-hosted pages. The pages then have no form that changes a rule. The rule edit page, and a rule
-   * removal or a full Drive access form without a confirmation, answer 403. It opens no route, and the checks of the
-   * owner, the origin and the CSRF token do not change.
+   * enabled: the self-hosted pages. The Rules page has the same forms as the self-hosted one, with the same
+   * confirmations. The Integrations page shows the Drive access with no form. A command that the AdminApi refuses
+   * answers 403. It opens no route, and the checks of the owner, the origin and the CSRF token do not change.
    */
   hosted?: HostedWebOptions;
   /** The MCP address that the Agents page shows. Absent: the page shows a placeholder. */
@@ -1012,7 +1012,8 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     return json(res, 200, { entries: list.rows, ...(list.next !== undefined ? { next: list.next } : {}) });
   });
   add("rules", "GET", "/rules", "owner", async (c) => {
-    const flash = FLASH[c.url.searchParams.get("ok") ?? ""];
+    const ok = c.url.searchParams.get("ok") ?? "";
+    const flash = Object.hasOwn(FLASH, ok) ? FLASH[ok] : undefined;
     // ?connector=<id> shows only the rules for one connector. An unknown value shows all rules.
     const connector = c.url.searchParams.get("connector") ?? "";
     return rulesList(c, 200, flash ? { kind: "ok", text: flash } : null, { names: await chatNames(), query: c.url.searchParams, connector: isConnectorId(connector) ? connector : undefined });
@@ -1028,7 +1029,12 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
       const resource = await resolveTarget(app, kind, values.target, { calendars: () => app.calendar.ownerCalendars(), driveFolders: folderReport });
       // The lookup can take seconds. The owner must still be the same owner when the rule is saved.
       await c.current();
-      const saved = await admin.rules.create(resource, ruleInput(form));
+      const input = ruleInput(form);
+      const opened = isConfirmed(c) ? undefined : fullDriveAgent(resource, input);
+      if (opened) {
+        return await askFullDrive(c, opened, connector, keep(c, "kind", "target", "agent", "decision", "operation", "note"));
+      }
+      const saved = await admin.rules.create(resource, input);
       return redirect(c.res, ruleReturn(connector === connectorOf(saved.resource) ? connector : undefined, "created"));
     } catch (error) {
       if (isRefusal(error)) return ruleChangeRefused(c);
@@ -1053,6 +1059,22 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
   };
   const ruleSourceFields = (source?: RuleSource): [string, string][] =>
     source === "connections" ? [["drive_from", "/connections"]] : source ? [["connector", source]] : [];
+  /**
+   * The agent that gets full Drive access from this form: an Allow rule for any kind of request on all of Drive. Another
+   * rule gives undefined. It reads the checked values, because an empty kind of request also means any kind.
+   */
+  const fullDriveAgent = (resource: string, input: Parameters<typeof checkRuleInput>[1]): string | undefined => {
+    if (resource !== "gdrive:*") return undefined;
+    const rule = checkRuleInput(resource, input);
+    return rule.decision === "allow" && rule.operation === "*" ? rule.agent : undefined;
+  };
+  /** The question about full Drive access, for each form that can turn it on. */
+  const askFullDrive = async (c: Context, valid: string, source: RuleSource | undefined, fields: Array<[string, string]>) => {
+    // The same agents as on the page, so two agents with one name get the same words here.
+    const nameOf = agentNames([...await knownAgents(), ...await agentIds(), ...(await admin.rules.list()).map((r) => r.agent), valid]);
+    return askFirst(c, "rules", { question: fullDriveQuestion(valid, nameOf), label: "Turn on full Drive access",
+      fields: [...fields, ...ruleSourceFields(source)], cancel: source ? ruleReturn(source) : originPage(c.input) });
+  };
   // the Google Drive section of the Rules page. Both routes make an ordinary owner rule, and the change goes to the audit log.
   const driveAccessRoute = (full: boolean) => async (c: Context) => {
     const agent = c.form!.get("agent") ?? "";
@@ -1066,13 +1088,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
       } else {
         const input = { agent, decision: "allow", operation: "*", note: "Full Drive access" };
         await c.current();
-        if (!isConfirmed(c)) {
-          const valid = checkRuleInput("gdrive:*", input).agent;
-          // The same agents as on the page, so two agents with one name get the same words here.
-          const nameOf = agentNames([...await knownAgents(), ...await agentIds(), ...(await admin.rules.list()).map((r) => r.agent), valid]);
-          const fields = [...keep(c, "agent"), ...ruleSourceFields(source)];
-          return await askFirst(c, "rules", { question: fullDriveQuestion(valid, nameOf), label: "Turn on full Drive access", fields, cancel: source ? ruleReturn(source) : originPage(c.input) });
-        }
+        if (!isConfirmed(c)) return await askFullDrive(c, checkRuleInput("gdrive:*", input).agent, source, keep(c, "agent"));
         await admin.rules.create("gdrive:*", input);
       }
     } catch (error) {
@@ -1144,6 +1160,11 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     const input = ruleInput(c.form!);
     try {
       await c.current();
+      // A new note on full Drive access that is already on for this agent opens nothing, so it needs no question.
+      const opened = isConfirmed(c) || rule.source !== "owner" ? undefined : fullDriveAgent(rule.resource, input);
+      if (opened && !(rule.decision === "allow" && rule.operation === "*" && rule.agent === opened)) {
+        return await askFullDrive(c, opened, ruleSource(c), keep(c, "agent", "decision", "operation", "note"));
+      }
       if (!await admin.rules.update(Number(id), input)) throw new RuleInputError("Only owner rules can change.");
     } catch (error) {
       if (isRefusal(error)) return ruleChangeRefused(c);

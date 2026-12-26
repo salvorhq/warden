@@ -344,7 +344,7 @@ describe("the default rules", () => {
     // Gmail: the agent's own rule wins. Calendar: a deny for any agent wins.
     expect(cell(page, "Gmail for Codex")).toBe("allow");
     expect(cell(page, "Google Calendar for Codex")).toBe("deny");
-    expect(page).toContain('<p class="inherited">From any agent</p>');
+    expect(page).toContain('<span class="sr">From any agent</span></form></td>');
   });
 
   it("an agent can save its own Ask next to the same shared default, and the inherited option saves nothing", async () => {
@@ -359,7 +359,7 @@ describe("the default rules", () => {
     expect(await t.admin.rules.list()).toHaveLength(1);
     expect((await t.post("/rules", { ...fields, decision: "ask" })).status).toBe(303);
     expect((await t.admin.rules.list()).map((r) => [r.agent, r.decision])).toEqual([["*", "ask"], ["codex", "ask"]]);
-    expect(await t.text("/rules")).not.toContain("Inherited");
+    expect(await t.text("/rules")).not.toContain("Inherited (");
   });
 
   it("a cell saves a rule and changes it, with no second rule", async () => {
@@ -910,7 +910,7 @@ describe("core web UI", () => {
     const table = between(page, '<table class="matrix">', "</table>");
     expect(table.indexOf("Notion")).toBeLessThan(table.indexOf("Gmail"));
     expect(table.match(/class="default-cell"/g)).toHaveLength(2);
-    expect(table.match(/<td colspan="2"><a [^>]+>Connect<\/a>/g)).toHaveLength(5);
+    expect(table.match(/<td colspan="2"><a [^>]+><svg [^>]+><path [^>]+><\/svg>Connect<\/a>/g)).toHaveLength(5);
     expect(table).not.toContain("Gmail for Codex");
     expect(page).toContain('<table class="matrix drive-table">');
     for (const id of ["defaults", "custom", "drive", "drive-full"]) {

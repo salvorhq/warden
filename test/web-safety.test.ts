@@ -737,7 +737,7 @@ describe("hosted rules and Drive access", () => {
     // The inherited Deny of any agent stays a dropdown too.
     expect(cellOf(page, "Gmail for Codex").select).toContain('class="decision deny"');
     const table = defaultsTable(page);
-    expect(table).toMatch(/<a class="button connect-button" aria-label="Connect Notion" href="\/connections#notion">Connect<\/a>/);
+    expect(table).toMatch(/<a class="button connect-button" aria-label="Connect Notion" href="\/connections#notion"><svg [^>]*class="icon plus"[\s\S]*?<\/svg>Connect<\/a>/);
     expect(table).not.toMatch(/class="pill[^"]*">(?:Connect|No default|Ask me|Allow|Deny)</);
     if (extra.hosted) expect(table).toContain('<span class="pill ">Self-hosted macOS only</span>');
   });
@@ -790,6 +790,66 @@ describe("hosted rules and Drive access", () => {
     expect((await t.admin.rules.list()).some((r) => r.agent === "claude-code" && r.resource === "gdrive:*")).toBe(false);
     expect((await t.post(ask.action, { ...ask.fields, confirmed: "1" })).location).toBe("/rules?ok=drive-full");
     expect((await t.admin.rules.list()).filter((r) => r.agent === "claude-code").map((r) => [r.resource, r.decision]).sort()).toEqual([["gdrive:*", "allow"], ["gdrive:folder:fld456GHI", "allow"]]);
+  });
+
+  const allDrive = async (t: Harness, agent: string) => (await t.admin.rules.list()).filter((r) => r.agent === agent && r.resource === "gdrive:*").map((r) => [r.decision, r.operation]);
+
+  it.each(modes)("without a script, a first Drive default of Allow asks the question about full Drive access (%s)", async (_, extra) => {
+    const t = connect(await filled(extra));
+    t.app.googleTokens.save("work", { access_token: "at", refresh_token: "rt", expires_at: Date.now() + 3_600_000, scope: "https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/drive.readonly" });
+    t.app.agents.add("claude-code");
+    const cell = cellOf((await t.get("/rules")).body, "Google Drive for Claude Code");
+    expect(cell.action).toBe("/rules");
+    const step = await t.post(cell.action, { ...cell.fields, decision: "allow" });
+    const ask = confirmForm(step.body);
+    // The same question as the form for full Drive access.
+    const full = confirmForm((await t.post("/drive/access/full", { agent: "claude-code" })).body);
+    expect([step.status, ask.action, ask.question]).toEqual([200, "/rules", full.question]);
+    expect(ask.fields).toMatchObject({ kind: "gdrive-all", agent: "claude-code", decision: "allow", operation: "*", confirmed: "1" });
+    expect(await allDrive(t, "claude-code")).toEqual([]);
+    // The confirmed form keeps each check.
+    expect((await t.post(ask.action, { ...ask.fields, csrf: "wrong" })).status).toBe(403);
+    expect((await t.post(ask.action, ask.fields, { origin: "https://evil.example" })).status).toBe(403);
+    expect(await allDrive(t, "claude-code")).toEqual([]);
+    expect(await t.post(ask.action, ask.fields)).toMatchObject({ status: 303, location: "/rules?ok=created" });
+    expect(await allDrive(t, "claude-code")).toEqual([["allow", "*"]]);
+  });
+
+  it.each(modes)("without a script, a change of a Drive default to Allow asks the same question (%s)", async (_, extra) => {
+    const t = await filled(extra);
+    const step = await t.post("/rules/1", { agent: "codex", decision: "allow", operation: "*", note: "Trial" });
+    const ask = confirmForm(step.body);
+    expect([step.status, ask.action, ask.question]).toEqual([200, "/rules/1", "Give Codex access to all of your Google Drive?"]);
+    expect(await t.admin.rules.get(1)).toMatchObject({ decision: "ask" });
+    expect((await t.post(ask.action, ask.fields)).location).toBe("/rules?ok=updated");
+    expect(await t.admin.rules.get(1)).toMatchObject({ agent: "codex", decision: "allow", operation: "*", note: "Trial" });
+    // The access is on. A new note opens nothing, but another agent does.
+    expect((await t.post("/rules/1", { agent: "codex", decision: "allow", operation: "*", note: "New" })).status).toBe(303);
+    expect(confirmForm((await t.post("/rules/1", { agent: "*", decision: "allow", operation: "*", note: "New" })).body).question).toContain("any agent");
+    expect(await t.admin.rules.get(1)).toMatchObject({ agent: "codex", note: "New" });
+  });
+
+  it.each(modes)("asks about full Drive access for an empty kind of request, and for no narrower or closed Drive rule (%s)", async (_, extra) => {
+    const t = await filled(extra);
+    // An empty kind of request also means any kind.
+    for (const path of ["/rules", "/rules/1"]) {
+      const step = await t.post(path, { kind: "gdrive-all", agent: " codex ", decision: "allow", operation: "", note: "" });
+      expect([step.status, confirmForm(step.body).question], path).toEqual([200, "Give Codex access to all of your Google Drive?"]);
+    }
+    expect(await allDrive(t, "codex")).toEqual([["ask", "*"]]);
+    for (const [agent, decision, operation] of [["*", "deny", "*"], ["cursor", "ask", "*"], ["cursor", "allow", "read"]]) {
+      expect((await t.post("/rules", { kind: "gdrive-all", agent: agent!, decision: decision!, operation: operation!, note: "" })).status).toBe(303);
+    }
+    // A bad value gets its reason, not a question.
+    const bad = await t.post("/rules", { kind: "gdrive-all", agent: "codex", decision: "allow", operation: "*", note: "x".repeat(5000) });
+    expect([bad.status, bad.body.includes("Keep the note to"), bad.body.includes('id="confirm-step"')]).toEqual([400, true, false]);
+  });
+
+  it("/rules shows no message for a key that every object has", async () => {
+    const t = await filled();
+    const plain = (await t.get("/rules")).body;
+    for (const key of ["constructor", "toString", "__proto__", "hasOwnProperty"]) expect((await t.get(`/rules?ok=${key}`)).body, key).toBe(plain);
+    expect((await t.get("/rules?ok=created")).body).toContain("The rule is saved.");
   });
 
   it("the hosted rule routes refuse a bad CSRF token, another origin and a lost session", async () => {
@@ -888,6 +948,8 @@ it("a default cell has a visible chevron and field, and Connect does not look li
   const rule = (selector: string) => { const at = css.indexOf(`\n${selector} {`); expect(at, selector).toBeGreaterThan(-1); return css.slice(at, css.indexOf("}", at)); };
   expect(rule(".decision")).toMatch(/background-image: [^;]*url\('\/static\/v3-chevron\.svg'\)/);
   expect(rule(".decision")).toMatch(/border-color: /);
+  // A narrower field cuts "Inherited (Ask me)".
+  expect(rule(".decision")).toContain("flex: none; width: 184px;");
   expect(rule(".decision:hover")).toMatch(/border-color: /);
   // No tone rule resets the image with the background shorthand.
   expect(css).not.toMatch(/\.decision\.(?:ask|allow|deny) \{[^}]*background:/);

@@ -1,3 +1,4 @@
+import { clientArgument } from "../messages/operation.js";
 import { fullLine, neutralizeQuoteLookalikes, oneLine } from "../text.js";
 import type { ApprovalPrompt, ApprovalResult, Approver, ItemAnswer } from "../types.js";
 
@@ -27,11 +28,48 @@ function card(p: ApprovalPrompt, action: string, items: string[] = []): string {
   ].join("\n");
 }
 
+// Hosted stores identifier-only descriptions. Match the fixed words before the first
+// separator so the entire remainder, including a second separator, stays inside quotes.
+const hostedLists = new Set([
+  "A list of Granola meetings: titles, dates, attendees and folders",
+  "A list of your Granola folders: names and note counts",
+  "A list of Notion search results: titles and types only, no page text",
+  "A list of the people in your Notion workspace: names and email addresses",
+  "A list of the teams in your Notion workspace: names only",
+]);
+
+function hostedAction(description: string): string | undefined {
+  if (description === "A Notion or Granola request") return "make a Notion or Granola request";
+  const [scope = "", words] = description.split(/\. The agent asked for:(?: |$)(.*)/, 2);
+  const query = words === undefined ? "" : quote(words);
+  if (scope === "An answer of Granola from all your meetings") {
+    return "ask Granola to search all your meetings" + (query ? ` for ${query}.` : "");
+  }
+  if (hostedLists.has(scope)) {
+    const [target, details] = scope.slice("A list of ".length).split(": ");
+    return `list ${target}${query ? ` matching ${query}` : ""}: ${details}`;
+  }
+  const transcript = /^The full transcript of the Granola meeting ([A-Za-z0-9_-]{1,100}|\(unknown\))$/.exec(description);
+  if (transcript) return `read the full Granola transcript of meeting ${transcript[1]}`;
+  if (/^The (text of the Notion page or database|comments of the Notion page) ([A-Za-z0-9_-]{1,100}|\(unknown\))$/.test(description)) {
+    return `read ${lowerFirst(description)}`;
+  }
+}
+
+function granolaMeeting(description: string): string | undefined {
+  if (description.startsWith("The notes of: ")) return description.slice("The notes of: ".length);
+  const hosted = /^The notes of the Granola meeting ([A-Za-z0-9_-]{1,100}|\(unknown\))$/.exec(description);
+  if (hosted) return `meeting ${hosted[1]}`;
+}
+
 function granolaAction(description: string): string {
+  const hosted = hostedAction(description);
+  if (hosted) return hosted;
+  const meeting = granolaMeeting(description);
+  if (meeting) return `read your Granola meeting notes for ${meeting}`;
   const ask = /^Ask Granola, which searches all your meetings: “(.*)”$/.exec(description);
   if (ask) return `ask Granola to search all your meetings for ${quote(ask[1]!)}`;
   if (description.startsWith("A list of ")) return description.replace(/^A list of (your )?(\d+) meeting/, "list $1$2 Granola meeting");
-  if (description.startsWith("The notes of: ")) return description.replace(/^The notes of: /, "read your Granola meeting notes for ");
   if (description.startsWith("The full transcript of: ")) return description.replace(/^The full transcript of: /, "read the full Granola transcript of ");
   return `read ${description} in Granola`;
 }
@@ -76,8 +114,9 @@ function itemCard(p: ApprovalPrompt): string {
   const why = question && question !== fullLine(p.purpose) ? ` to answer ${quote(question)}` : "";
   if (p.items.length && p.items.every((item) => item.uri.startsWith("granola:"))) {
     if (items.length === 1) return card(p, granolaAction(items[0]!) + why);
-    if (items.every((item) => item.startsWith("The notes of: "))) {
-      return card(p, `read your Granola notes for these meetings${why}`, items.map((item) => item.slice("The notes of: ".length)));
+    const meetings = items.map(granolaMeeting);
+    if (meetings.every((meeting) => meeting !== undefined)) {
+      return card(p, `read your Granola notes for these meetings${why}`, meetings);
     }
     return card(p, `read these Granola items${why}`, items);
   }
@@ -85,7 +124,7 @@ function itemCard(p: ApprovalPrompt): string {
   return card(p, `read these private details${why}`, items);
 }
 
-/** Read only describeOperation's client text. A separator inside a JSON string is part of the selector. */
+/** Read either display of describeOperation. A separator inside a JSON string is part of the selector. */
 function messageScope(summary: string, head: string): string {
   if (!summary || summary === head) return "";
   if (!summary.startsWith(head + "; ")) return ` (${quote(summary)})`;
@@ -103,7 +142,7 @@ function messageScope(summary: string, head: string): string {
     const [, key, raw] = match;
     let value: unknown;
     try { value = JSON.parse(raw!); } catch { return ` (${quote(summary)})`; }
-    const text = fullLine(String(value));
+    const text = fullLine(String(clientArgument(key!, value, email)));
     switch (key) {
       case "query": parts.push(`for ${quote(text)}`); break;
       case "chat": parts.push(email ? `with ${quote(text)}` : `in ${quote(text)}`); break;
@@ -164,6 +203,8 @@ export function notionPromptText(p: ApprovalPrompt): string {
   const items = p.items.map((item) => fullLine(item.description));
   if (items.length !== 1) return card(p, p.notion?.write ? "make these changes in Notion" : "read these items in Notion", items);
   const summary = items[0]!;
+  const hosted = hostedAction(summary);
+  if (hosted) return card(p, hosted);
   if (summary.startsWith("A list of ")) return card(p, summary.replace(/^A list of /, "list "));
   const words = lowerFirst(summary);
   // The target noun precedes its opening quote. Notion replaces quote marks inside names.
@@ -237,7 +278,8 @@ export class ElicitationApprover implements Approver {
     for (const [index, item] of prompt.items.entries()) {
       const key = this.keyOf(item.uri);
       uriOf[key] = item.uri;
-      const title = prompt.items.length === 1 ? "Decision" : `${index + 1}. ${oneLine(item.description.replace(/^The notes of: /, ""), 100)}`;
+      const meeting = item.uri.startsWith("granola:") ? granolaMeeting(item.description) : undefined;
+      const title = prompt.items.length === 1 ? "Decision" : `${index + 1}. ${oneLine(meeting ?? item.description, 100)}`;
       const { description } = ruleText(item.reason);
       properties[key] = { type: "string", title, ...(description ? { description } : {}), oneOf: CHOICES };
     }

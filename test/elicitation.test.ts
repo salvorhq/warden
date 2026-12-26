@@ -236,12 +236,26 @@ describe("the public message scope", () => {
       "This includes older emails you allow in matching threads and attachments from returned emails.\nReason: Prepare a report");
   });
 
+  it("shows only the plain identifiers when the form gets the original email summary", async () => {
+    const chat = "email://domain/example.com";
+    const args = { query: chat, chat, from: chat };
+    const op: EmailOperation = { ...email, scope: [], op: "search", publicArgs: args,
+      query: { ...args, op: "search", ...time, limit: 5, accounts: null, categories: null } };
+    const input = messages(op);
+    input.question = describeOperation(op);
+    expect((await render(input)).message).toBe(`Codex wants to search your emails for "${chat}" with "@example.com" from "${chat}". ` +
+      "This includes older emails you allow in matching threads and attachments from returned emails.\nReason: Prepare a report");
+  });
+
   it("shows only the public email anchor and does not promise older context for an anchored read", async () => {
     const around = "email://work/msg/abc";
-    const input = messages({ ...email, scope: [], op: "read", publicArgs: { around },
-      query: { op: "read", chat: null, around, since: null, until: null, limit: 10, accounts: null, categories: null } });
-    expect((await render(input)).message).toBe('Codex wants to read your emails in the thread of message "work/msg/abc". ' +
+    const op: EmailOperation = { ...email, scope: [], op: "read", publicArgs: { around },
+      query: { op: "read", chat: null, around, since: null, until: null, limit: 10, accounts: null, categories: null } };
+    const input = messages(op);
+    const expected = ('Codex wants to read your emails in the thread of message "work/msg/abc". ' +
       "This includes attachments from returned emails.\nReason: Prepare a report");
+    expect((await render(input)).message).toBe(expected);
+    expect((await render({ ...input, question: describeOperation(op) })).message).toBe(expected);
   });
 
   it("states an explicit archive exclusion and the limit for each WhatsApp chat", async () => {
@@ -254,9 +268,12 @@ describe("the public message scope", () => {
   it("shows the client selector and anchor for a WhatsApp read", async () => {
     const chat = "whatsapp://chat/123@g.us";
     const args = { chat, around: chat + "/msg/abc", since: "2h", until: "1h", limit: 1 };
-    const input = messages({ ...common, scope: [], op: "read", publicArgs: args, query: { ...args, op: "read", ...time } });
-    expect((await render(input)).message).toBe('Codex wants to read your WhatsApp messages in "chat/123@g.us" around message "chat/123@g.us/msg/abc" ' +
+    const op: QueryOperation = { ...common, scope: [], op: "read", publicArgs: args, query: { ...args, op: "read", ...time } };
+    const input = messages(op);
+    const expected = ('Codex wants to read your WhatsApp messages in "chat/123@g.us" around message "chat/123@g.us/msg/abc" ' +
       "since 2 hours ago until 1 hour ago (up to 1 message). This includes attachments from returned messages.\nReason: Prepare a report");
+    expect((await render(input)).message).toBe(expected);
+    expect((await render({ ...input, question: describeOperation(op) })).message).toBe(expected);
   });
 
   it("keeps fake arguments and disclosures inside the quoted search term", async () => {

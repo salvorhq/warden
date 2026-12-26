@@ -1025,9 +1025,9 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
         pages ? notionNames.forRules() : undefined,
         events ? calendars.forRules() : undefined,
         // The folder form needs suggestions even before the first rule.
-        folders || !hosted ? driveFolders.forRules() : undefined,
+        driveFolders.forRules(),
       ]));
-      const labels = ruleLabels(rules, names, [...await knownAgents(), ...await agentIds()], vaultDefault, hosted);
+      const labels = ruleLabels(rules, names, [...await knownAgents(), ...await agentIds()], vaultDefault);
       // The bounded lookups report outages as empty results. Keep useful partial answers.
       if ((chats || pages || events || folders) && !labels.folders.length && !Object.keys(labels.names).length) return unavailable();
       return json(res, 200, labels);
@@ -1097,8 +1097,6 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
         const input = { agent, decision: "allow", operation: "*", note: "Full Drive access" };
         await c.current();
         if (!isConfirmed(c)) {
-          // The hosted pages offer no such form, so there is nothing to confirm.
-          if (hosted) return await ruleChangeRefused(c);
           const valid = checkRuleInput("gdrive:*", input).agent;
           // The same agents as on the page, so two agents with one name get the same words here.
           const nameOf = agentNames([...await knownAgents(), ...await agentIds(), ...(await admin.rules.list()).map((r) => r.agent), valid]);
@@ -1149,7 +1147,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     await c.current();
     // Without a version, nothing says which rule the owner confirmed.
     const version = c.form!.get("version");
-    if (!isConfirmed(c) || !version) return hosted ? ruleChangeRefused(c) : askRemoval(c, rule);
+    if (!isConfirmed(c) || !version) return askRemoval(c, rule);
     let removed: boolean;
     try {
       removed = await admin.rules.remove(Number(id), { version });
@@ -1168,8 +1166,6 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     const rule = await ruleOf(c, id!);
     if (!rule) return;
     if (rule.source !== "owner") return redirect(c.res, "/rules");
-    // The hosted AdminApi refuses each change of a rule, so the hosted pages have no form for one.
-    if (hosted) return ruleChangeRefused(c);
     return c.show(200, `Edit rule ${id}`, "rules", editRulePage(rule, await agentIds(), c.csrf, undefined, cachedRuleNames(), await admin.rules.list(), vaultDefault, await knownAgents(), ruleSource(c)));
   });
   add("rules.update", "POST", "/rules/:id", "owner", async (c, [id]) => {
@@ -1182,8 +1178,6 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     } catch (error) {
       if (isRefusal(error)) return ruleChangeRefused(c);
       if (!(error instanceof RuleInputError || error instanceof RuleConflictError)) throw error;
-      // The hosted pages have no form for a rule, also when the AdminApi gives no refusal.
-      if (hosted) return ruleChangeRefused(c);
       await c.current();
       return c.show(400, `Edit rule ${id}`, "rules", editRulePage(rule, await agentIds(), c.csrf, input, cachedRuleNames(), await admin.rules.list(), vaultDefault, await knownAgents(), ruleSource(c)), { kind: "error", text: error.message });
     }

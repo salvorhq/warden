@@ -147,6 +147,16 @@ it.each(["ready", "failed", "absent", "hosted"])("uses only local setup for the 
   }
 });
 
+it("hosted: offers the Drive folders to the rule form before the first folder rule, and the question of a removal", async () => {
+  const t = open(async () => [], { hosted: true });
+  t.app.rules.remove(t.folder.id);
+  const reply = await (await t.get(API)).json() as { names: Record<string, { question?: string; version?: string }>; folders: string[] };
+  expect(reply.folders).toContain("Finance");
+  const named = Object.values(reply.names);
+  expect(named.length).toBeGreaterThan(0);
+  for (const label of named) expect(label).toMatchObject({ question: expect.stringContaining("?"), version: expect.any(String) });
+});
+
 it("names the Allow rules in the questions for all WhatsApp chats and all of Drive", async () => {
   const t = open(async () => [{ uri: CHAT, kind: "person", name: "Sam Example" }]);
   t.app.rules.setOwnerRule("codex", CHAT, "allow");

@@ -18,7 +18,7 @@ import { contextFor, itemStates, openWorld } from "./golden/worlds.js";
 import { FakeApprover, makeApp } from "./helpers.js";
 import { confirmationDialog } from "./web-confirmation.js";
 
-/** Stage A of the web audit: read-only hosted rules, the confirmation without a script, and the error pages. */
+/** Stage A of the web audit: hosted rule changes, the confirmation without a script, and the error pages. */
 const HOST = "owner.warden.example";
 const ORIGIN = `https://${HOST}`;
 const CSRF = "c".repeat(43);
@@ -679,25 +679,122 @@ describe("hosted rules and Drive access", () => {
     return t;
   }
 
-  it("shows the rules and the Drive access without a control that changes them", async () => {
+  const between = (page: string, from: string, to: string) => { const at = page.indexOf(from); expect(at, from).toBeGreaterThan(-1); return page.slice(at, page.indexOf(to, at)); };
+  const defaultsTable = (page: string) => between(page, 'id="defaults-title"', "</table>");
+  /** One default cell as the page shows it: the address, the hidden fields and the select. */
+  const cellOf = (page: string, label: string) => {
+    const form = [...defaultsTable(page).matchAll(/<form method="post" action="([^"]+)" class="default-cell"[\s\S]*?<\/form>/g)].find(([body]) => body.includes(`aria-label="${label}"`));
+    expect(form, label).toBeDefined();
+    return { action: form![1]!, select: between(form![0], "<select", "</select>"),
+      fields: Object.fromEntries([...form![0].matchAll(/type="hidden" name="([^"]+)" value="([^"]*)"/g)].map((m) => [m[1]!, text(m[2]!)])) };
+  };
+  /** Granola and Gmail are connected. The other integrations are not. */
+  function connect(t: Harness) {
+    t.app.emailAccounts.add("work", "alex@work.example", "api");
+    t.app.emailAccounts.setStatus("work", "ok");
+    vi.spyOn(t.app, "granolaStatus").mockReturnValue({ state: "ok" });
+    return t;
+  }
+  const modes = [["hosted", hosted], ["self-hosted", {}]] as Array<[string, Partial<WebFetchOptions>]>;
+
+  it.each(modes)("shows each control that changes a rule or the Drive access on the Rules page (%s)", async (_, extra) => {
+    const t = await filled(extra);
+    const page = (await t.get("/rules")).body;
+    for (const action of ["/drive/access/folder", "/drive/access/full", "/rules/1/delete"]) expect(page).toContain(`action="${action}"`);
+    expect(page).toContain('data-open="add-rule"');
+    expect(page).toMatch(/id="add-rule"[\s\S]*action="\/rules"/);
+    expect(page).toContain('href="/rules/4/edit"');
+    expect(page).toContain("Choose the default access for each agent and integration.");
+    expect(page).not.toContain("read-only");
+  });
+
+  it("the hosted Integrations page shows the Drive access without a form, and names the Rules page", async () => {
+    const page = (await (await filled()).get("/connections")).body;
+    expect(page).toContain("Google Drive access");
+    expect(page).not.toMatch(MUTATION);
+    expect(page).not.toContain("Rules are read-only");
+    expect(between(page, 'id="drive-info"', "</div>")).toContain('<a href="/rules?connector=google-drive">Rules</a>');
+  });
+
+  it.each(modes)("a default cell of a connected integration is a dropdown, and Connect is a button (%s)", async (_, extra) => {
+    const page = (await connect(await filled(extra)).get("/rules")).body;
+    const granola = cellOf(page, "Granola for Codex").select;
+    expect(granola).toContain('class="decision ask"');
+    expect(granola).toContain('<option value="" selected disabled>No default</option>');
+    for (const [value, label] of [["ask", "Ask me"], ["allow", "Allow"], ["deny", "Deny"]]) expect(granola).toContain(`<option value="${value}">${label}</option>`);
+    // The inherited Deny of any agent stays a dropdown too.
+    expect(cellOf(page, "Gmail for Codex").select).toContain('class="decision deny"');
+    const table = defaultsTable(page);
+    expect(table).toMatch(/<a class="button connect-button" aria-label="Connect Notion" href="\/connections#notion">Connect<\/a>/);
+    expect(table).not.toMatch(/class="pill[^"]*">(?:Connect|No default|Ask me|Allow|Deny)</);
+    if (extra.hosted) expect(table).toContain('<span class="pill ">Self-hosted macOS only</span>');
+  });
+
+  it.each(modes)("saves a first Granola default, changes it and removes it (%s)", async (_, extra) => {
+    const t = connect(await filled(extra));
+    const first = cellOf((await t.get("/rules")).body, "Granola for Codex");
+    expect(first.action).toBe("/rules");
+    expect(await t.post(first.action, { ...first.fields, decision: "allow" })).toMatchObject({ status: 303, location: "/rules?ok=created" });
+    const rule = (await t.admin.rules.list()).find((r) => r.resource === "granola:*")!;
+    expect(rule).toMatchObject({ agent: "codex", decision: "allow", operation: "*", source: "owner" });
+    const saved = cellOf((await t.get("/rules")).body, "Granola for Codex");
+    expect(saved.action).toBe(`/rules/${rule.id}`);
+    expect(saved.select).toContain('<option value="allow" selected>Allow</option>');
+    expect(await t.post(saved.action, { ...saved.fields, decision: "deny" })).toMatchObject({ status: 303, location: "/rules?ok=updated" });
+    expect(await t.admin.rules.get(rule.id)).toMatchObject({ decision: "deny" });
+    const ask = confirmForm((await t.post(`/rules/${rule.id}/delete`)).body);
+    expect((await t.post(ask.action, { ...ask.fields, confirmed: "1" })).status).toBe(303);
+    expect(cellOf((await t.get("/rules")).body, "Granola for Codex").select).toContain("selected disabled>No default<");
+    expect(t.app.audit.tail(3).map(({ entry }) => entry.status).sort()).toEqual(["rule_created", "rule_deleted", "rule_updated"]);
+  });
+
+  it.each(modes)("creates, edits and deletes a custom rule, with the question and the version (%s)", async (_, extra) => {
+    const t = await filled(extra);
+    expect((await t.post("/rules", { kind: "email-address", target: "sam@bank.example", agent: "codex", decision: "ask", operation: "read", note: "Bank" })).location).toBe("/rules?ok=created");
+    const { id } = (await t.admin.rules.list()).find((r) => r.resource === "email://addr/sam@bank.example")!;
+    const edit = await t.get(`/rules/${id}/edit`);
+    expect([edit.status, edit.body.includes(`action="/rules/${id}"`)]).toEqual([200, true]);
+    expect((await t.post(`/rules/${id}`, { agent: "codex", decision: "deny", operation: "read", note: "" })).location).toBe("/rules?ok=updated");
+    expect(await t.admin.rules.get(id)).toMatchObject({ decision: "deny", note: null });
+    // Without `confirmed` the answer is the question. An old version deletes nothing.
+    const step = await t.post(`/rules/${id}/delete`);
+    const ask = confirmForm(step.body);
+    expect([step.status, ask.action]).toEqual([200, `/rules/${id}/delete`]);
+    await t.admin.rules.update(id, { agent: "codex", decision: "allow", operation: "read", note: "" });
+    expect((await t.post(ask.action, { ...ask.fields, confirmed: "1" })).status).toBe(409);
+    expect(await t.admin.rules.get(id)).toBeDefined();
+    const again = confirmForm((await t.post(ask.action)).body);
+    expect((await t.post(again.action, { ...again.fields, confirmed: "1" })).location).toBe("/rules?ok=deleted");
+    expect(await t.admin.rules.get(id)).toBeUndefined();
+  });
+
+  it.each(modes)("opens a Drive folder and, after the question, all of Drive (%s)", async (_, extra) => {
+    const t = await filled(extra);
+    t.app.agents.add("claude-code");
+    vi.spyOn(t.app.drive, "ownerFolders").mockResolvedValue({ folders: [], failed: [], truncated: [], accounts: [] } as never);
+    expect((await t.post("/drive/access/folder", { agent: "claude-code", folder: "https://drive.google.com/drive/folders/fld456GHI" })).location).toBe("/rules?ok=drive-folder");
+    const ask = confirmForm((await t.post("/drive/access/full", { agent: "claude-code" })).body);
+    expect(ask.question).toContain("Google Drive");
+    expect((await t.admin.rules.list()).some((r) => r.agent === "claude-code" && r.resource === "gdrive:*")).toBe(false);
+    expect((await t.post(ask.action, { ...ask.fields, confirmed: "1" })).location).toBe("/rules?ok=drive-full");
+    expect((await t.admin.rules.list()).filter((r) => r.agent === "claude-code").map((r) => [r.resource, r.decision]).sort()).toEqual([["gdrive:*", "allow"], ["gdrive:folder:fld456GHI", "allow"]]);
+  });
+
+  it("the hosted rule routes refuse a bad CSRF token, another origin and a lost session", async () => {
     const t = await filled();
-    for (const path of ["/rules", "/rules?connector=google-drive", "/rules?connector=gmail", "/rules?open=add&resource=vault%3A%2F%2Fperson%2Fdob", "/connections"]) {
-      const page = (await t.get(path)).body;
-      expect(page, path).not.toMatch(MUTATION);
-      expect(page, path).not.toContain("If you remove this rule");
+    const before = await t.admin.rules.list();
+    const fields = { kind: "granola-all", agent: "codex", decision: "allow", operation: "*", note: "", confirmed: "1", version: "any", folder: "abc123DEF" };
+    for (const path of ["/rules", "/rules/4", "/rules/4/delete", "/drive/access/folder", "/drive/access/full"]) {
+      expect((await t.post(path, { ...fields, csrf: "wrong" })).status, path).toBe(403);
+      expect((await t.post(path, fields, { origin: "https://evil.example" })).status, path).toBe(403);
+      t.owner.on = false;
+      expect((await t.post(path, fields)).status, path).toBe(401);
+      t.owner.on = true;
     }
-    const rules = (await t.get("/rules")).body;
-    expect(rules).toContain("bank.example");
-    expect(rules).toContain("Rules are read-only in hosted Warden.");
-    const help = (page: string) => /id="defaults-info" hidden>([\s\S]*?)<\/div>/.exec(page)![1]!;
-    expect(help(rules)).toContain("This table shows the default access of each agent and integration.");
-    expect(help(rules)).not.toContain("Choose");
-    expect((await t.get("/connections")).body).toContain("Google Drive access");
-    // The self-hosted pages keep every control.
-    const self = await filled({});
-    for (const path of ["/rules", "/connections"]) for (const action of ["/drive/access/folder", "/drive/access/full", "/rules/1/delete"]) expect((await self.get(path)).body, path).toContain(`action="${action}"`);
-    expect(help((await self.get("/rules")).body)).toContain("Choose the default access for each agent and integration.");
-    expect((await self.get("/rules")).body).toMatch(/id="add-rule"[\s\S]*action="\/rules"/);
+    t.owner.on = false;
+    expect((await t.get("/rules/4/edit")).status).toBe(401);
+    t.owner.on = true;
+    expect(await t.admin.rules.list()).toEqual(before);
   });
 
   it("shows WhatsApp last, muted and with no action", async () => {
@@ -763,35 +860,27 @@ describe("hosted rules and Drive access", () => {
     expect(log).not.toHaveBeenCalled();
   });
 
-  it("an update that changes no rule, or that has a bad value, gives the 403 page and no edit form", async () => {
-    const t = await filled();
-    const update = vi.spyOn(t.admin.rules, "update").mockResolvedValueOnce(undefined);
-    for (const decision of ["deny", "maybe"]) {
-      const r = await t.post("/rules/1", { agent: "codex", decision, operation: "*", note: "" });
-      expect([r.status, shell(r.body)]).toEqual([403, true]);
-      expect(r.body).toContain("This Warden does not allow this change here.");
-      expect(r.body).not.toMatch(MUTATION);
-      expect(r.body).not.toMatch(/<form/);
+  it.each(modes)("an update that changes no rule, or that has a bad value, keeps the form with the reason (%s)", async (_, extra) => {
+    const t = await filled(extra);
+    vi.spyOn(t.admin.rules, "update").mockResolvedValueOnce(undefined);
+    for (const [decision, reason] of [["deny", "Only owner rules can change."], ["maybe", "Choose what Warden does: allow, deny or ask."]] as const) {
+      const r = await t.post("/rules/4", { agent: "codex", decision, operation: "*", note: "" });
+      expect([r.status, r.body.includes(reason), r.body.includes('action="/rules/4"')]).toEqual([400, true, true]);
     }
-    expect(update).toHaveBeenCalledTimes(2);
-    // The self-hosted page keeps the form with the reason.
-    const self = await filled({});
-    vi.spyOn(self.admin.rules, "update").mockResolvedValue(undefined);
-    const r = await self.post("/rules/1", { agent: "codex", decision: "deny", operation: "*", note: "" });
-    expect([r.status, r.body.includes("Only owner rules can change.")]).toEqual([400, true]);
+    expect(await t.admin.rules.get(4)).toMatchObject({ decision: "allow" });
   });
+});
 
-  it("offers no confirmation and no edit form, and calls no command without a confirmation", async () => {
-    const t = await filled();
-    const remove = vi.spyOn(t.admin.rules, "remove");
-    const create = vi.spyOn(t.admin.rules, "create");
-    for (const r of [await t.post("/rules/1/delete"), await t.post("/drive/access/full", { agent: "codex" }), await t.get("/rules/1/edit")]) {
-      expect(r.status).toBe(403);
-      expect(r.body).not.toMatch(/<form/);
-    }
-    expect(remove).not.toHaveBeenCalled();
-    expect(create).not.toHaveBeenCalled();
-  });
+it("a default cell has a visible chevron and field, and Connect does not look like a badge", () => {
+  const css = readFileSync(new URL("../web/assets/app.css", import.meta.url), "utf8");
+  const rule = (selector: string) => { const at = css.indexOf(`\n${selector} {`); expect(at, selector).toBeGreaterThan(-1); return css.slice(at, css.indexOf("}", at)); };
+  expect(rule(".decision")).toMatch(/background-image: [^;]*url\('\/static\/v3-chevron\.svg'\)/);
+  expect(rule(".decision")).toMatch(/border-color: /);
+  expect(rule(".decision:hover")).toMatch(/border-color: /);
+  // No tone rule resets the image with the background shorthand.
+  expect(css).not.toMatch(/\.decision\.(?:ask|allow|deny) \{[^}]*background:/);
+  expect(rule("main a.connect-button")).toMatch(/background-color: [^;]+; border-color: /);
+  expect(rule("main a.connect-button:hover")).toMatch(/border-color: /);
 });
 
 describe("error pages for a browser", () => {

@@ -9,7 +9,7 @@ import type { AssetUrls } from "../asset-urls.js";
 import { glyph, html, type Raw } from "../html-core.js";
 import { hostedConnect, hostedDisconnect } from "../hosted.js";
 import { CONNECTOR_NAME, type ConnectorId } from "../services.js";
-import { when } from "../words.js";
+import { clockTime, when } from "../words.js";
 import { command, csrfField, facts, info, pill, plural, popover, status, type PillTone } from "./shared.js";
 
 /* ---------- Connections ---------- */
@@ -27,6 +27,7 @@ export interface ConnectionsView {
   /** one entry for each Google account. Local facts only: the stored token scopes. */
   drive: DriveAccess[];
   agents: AgentRow[];
+  whatsappAvailable?: boolean;
   /** trust from config.yaml, and the newest automatic accepts from the audit log. Read-only. */
   trust?: { granola: boolean; notion: boolean; gmail: boolean; accepted: Array<{ seq: number; ts: string; change: ToolChange }>;
     /** The settings in config.yaml: the default (auto) and each connector's own key. undefined: follows the default. */
@@ -89,7 +90,7 @@ const rulesLink = (id: ConnectorId) =>
   html`<a class="rules-link" href="/rules?connector=${id}" aria-label="${`Rules for ${CONNECTOR_NAME[id]}`}">Rules</a>`;
 
 /** What the table needs to know of the page around it. */
-interface TableContext { assets: AssetUrls; hosted: boolean; csrf: string | undefined; googleDisconnect?: string | undefined }
+interface TableContext { assets: AssetUrls; hosted: boolean; csrf: string | undefined; googleDisconnect?: string | undefined; whatsappAvailable?: boolean | undefined }
 
 const connectLink = (id: ConnectorId, label: string, tone = "") => html`<a class="button small ${tone}" href="${hostedConnect(id)}">${label}</a>`;
 
@@ -109,7 +110,7 @@ ${hosted ? hostedFix(s, p) : popover(p.reauth ? "Reauthenticate" : p.action, "",
 const idle = (s: ServiceRow) => s.state === "new" || s.state === "off";
 const needsRepair = (s: ServiceRow) => s.state === "error" || s.hasAccountProblem === true;
 const googleService = (s: ServiceRow) => s.id === "gmail" || s.id === "google-calendar" || s.id === "google-drive";
-const rank = (s: ServiceRow, hosted: boolean) => hosted && s.id === "whatsapp" ? 2 : Number(idle(s));
+const rank = (s: ServiceRow, hosted: boolean, whatsappAvailable = true) => (hosted || !whatsappAvailable) && s.id === "whatsapp" ? 2 : Number(idle(s));
 
 const resource: Record<ConnectorId, string> = {
   gmail: "Email", "google-calendar": "Calendar events", "google-drive": "Files",
@@ -118,7 +119,7 @@ const resource: Record<ConnectorId, string> = {
 
 function statePill(s: ServiceRow): Raw | "" {
   if (idle(s)) return "";
-  const [tone, text]: [PillTone, string] = !needsRepair(s) ? ["allow", "Active"]
+  const [tone, text]: [PillTone, string] = !needsRepair(s) ? ["allow", "Healthy"]
     : ["ask", s.review || s.problems.some((p) => !p.reauth) ? "Needs attention" : "Needs reauth"];
   return pill(tone, text);
 }
@@ -138,11 +139,11 @@ function disconnectAction(s: ServiceRow, c: TableContext) {
 }
 
 function serviceDialogs(s: ServiceRow, c: TableContext): Raw | "" {
-  if (rank(s, c.hosted) === 2) return "";
+  if (rank(s, c.hosted, c.whatsappAvailable) === 2) return "";
   const name = CONNECTOR_NAME[s.id];
   if (idle(s)) return dialog(`connect-${s.id}`, `Connect ${name}`, c.hosted
     ? html`<p>Review the permissions for ${resource[s.id].toLowerCase()} before you connect.</p>
-<div class="actions"><button type="button" data-dismiss>Cancel</button>${connectLink(s.id, "Continue", "gold")}</div>` : html`<p>${s.about}</p>${s.connect}`);
+<div class="actions"><button type="button" data-dismiss>Cancel</button>${connectLink(s.id, "Continue")}</div>` : html`<p>${s.about}</p>${s.connect}`);
   const google = googleService(s);
   if (google && s.id !== "gmail") return "";
   const action = disconnectAction(s, c);
@@ -155,27 +156,29 @@ ${disconnect ? dialog(`disconnect-${google ? "google" : s.id}`, `Disconnect ${go
 
 function serviceRow(s: ServiceRow, c: TableContext): Raw {
   const panel = googleService(s) ? "google-details" : `${s.id}-details`;
-  const macOnly = rank(s, c.hosted) === 2;
+  const macOnly = rank(s, c.hosted, c.whatsappAvailable) === 2;
   const name = CONNECTOR_NAME[s.id];
   const count = s.count ? html`<span class="count">${s.count}</span>` : "";
-  const meta = macOnly ? "Self-hosted macOS only" : s.account ? html`${s.account}${count ? html` · ${count}` : ""}` : count || resource[s.id];
-  const write = idle(s) ? ["google-drive", "google-calendar", "notion"].includes(s.id) : s.write;
-  const access = write ? html`<div class="info-title">Read and write${info(`access-${s.id}`, name, html`<p>${idle(s) ? s.about : s.access}</p>`)}</div>` : "Read only";
+  const meta = macOnly ? "Self-hosted macOS only" : s.account ? html`${s.account}${count ? html` · ${count}` : ""}` : count;
+  const access = idle(s) || macOnly ? "" : s.state === "error" ? "Check access" : s.write
+    ? html`<div class="info-title">Read and write${info(`access-${s.id}`, name, html`<p>${s.access}</p>`)}</div>` : "Read-only";
   const disconnectId = googleService(s) ? "disconnect-google" : `disconnect-${s.id}`;
   const canDisconnect = c.hosted ? c.csrf && disconnectAction(s, c) : s.disconnect;
   const actions = macOnly ? "" : idle(s)
-    ? html`<a class="button small" ${connectAttributes(s.id, c.hosted)} aria-label="Connect ${name}">Connect</a>`
-    : html`<details class="svc-menu" name="services"><summary class="button" aria-label="Actions for ${name}"><span aria-hidden="true">•••</span></summary>
+    ? html`<a class="button connect-button" ${connectAttributes(s.id, c.hosted)} aria-label="Connect ${name}">Connect</a>${connectInfo(s.id, c.hosted)}`
+    : html`<details class="svc-menu" name="services"><summary class="button" aria-label="Actions for ${name}">${glyph("ellipsis")}</summary>
 <div class="svc-options">
 <a data-open="${panel}" aria-haspopup="dialog" href="#${panel}">${needsRepair(s) ? "Repair" : "Details"}</a>
+${c.hosted && !needsRepair(s) ? connectLink(s.id, "Reauthenticate") : ""}
 ${rulesLink(s.id)}
 ${canDisconnect ? html`<a class="danger" data-open="${disconnectId}" aria-haspopup="dialog" href="#${disconnectId}">Disconnect</a>` : ""}
 </div></details>`;
   return html`<tr class="svc${macOnly ? " unavailable" : ""}" id="${s.id}"${macOnly ? html` aria-disabled="true"` : ""}>
-<td><div class="svc-name">${icon(s.iconFile, c.assets)}<div><h3>${name}</h3><p>${meta}</p></div></div></td>
-<td><div class="access">${macOnly ? "" : access}</div></td>
-<td>${macOnly ? "" : statePill(s)}</td>
-<td><div class="svc-actions">${actions}</div></td>
+<td><div class="svc-name">${icon(s.iconFile, c.assets)}<div><h3>${name}</h3>${meta ? html`<p>${meta}</p>` : ""}</div></div></td>
+<td>${macOnly ? "" : googleService(s) ? "Google" : s.id === "whatsapp" ? "Desktop" : name}</td>
+<td><div class="access">${access}</div></td>
+<td>${macOnly || idle(s) ? "" : s.checked ?? "Unknown"}</td>
+<td><div class="svc-actions">${macOnly ? "" : statePill(s)}${actions}</div></td>
 </tr>`;
 }
 
@@ -264,7 +267,7 @@ const upstreamDisconnect = (id: string) => html`<p>Run this on the server:</p><p
 
 function googleServices(list: GoogleAccount[], now: number): ServiceRow[] {
   const checked = list.map((a) => a.row.checked_at).filter((at) => at !== null).sort().at(-1);
-  const last = checked ? html`Last checked ${when(checked, now)}` : undefined;
+  const last = checked ? clockTime(checked, now) : undefined;
   const disconnect = list.length ? html`<p>${GOOGLE_DISCONNECT_WARNING}</p><p>Run this on the server:</p>${list.map((a) => html`<p>${command(`warden google disconnect ${a.row.id}`)}</p>`)}` : undefined;
   // The account exists, but the owner did not tick this service on the Google page.
   const consent = list.filter((a) => !a.problem).map((a) => html`<p>${command(`warden google reconsent ${a.row.id}`)}</p>`);
@@ -309,7 +312,7 @@ function notionService(n: NotionStatus, now: number): ServiceRow {
   const details = facts([["Workspace", n.workspace ?? "not named"], ["Tools that agents can use", n.tools], ["Tool review", review],
     ["Changed tools", n.changed.length ? n.changed.join(", ") : null], ["Hidden tools", n.hidden.length ? n.hidden.join(", ") : null], ["Last review", n.reviewedAt ? when(n.reviewedAt, now) : null]]);
   if (n.state === "ok") return { ...base, state: "ok", count: plural(n.tools, "tool", "tools"), problems: [], details,
-    ...(n.reviewedAt ? { checked: html`Last reviewed ${when(n.reviewedAt, now)}` } : {}) };
+    ...(n.reviewedAt ? { checked: clockTime(n.reviewedAt, now) } : {}) };
   const fix = n.state === "unreadable" ? html`<p>Run this on the server:</p><p>${command("warden notion connect")}</p>`
     : html`<p>Run this on the server:</p><p>${command("warden notion check")}</p><p class="hint">To accept the tools, run ${command("warden notion check --accept")}.</p>`;
   return { ...base, state: "error", count: null, problems: [{ name: n.workspace ?? "Notion", text: NOTION_PROBLEM[n.state], action: n.state === "unreadable" ? "Reconnect" : "Review", reauth: n.state === "unreadable", fix }] };
@@ -342,7 +345,6 @@ function whatsappService(wa: ConnectionsView["whatsapp"], now: number): ServiceR
   // never set up is "Not set up" with Connect. Only a reader that was set up and now fails needs attention.
   if (!wa.ok && wa.cause === "not_configured") return { ...base, state: "new", count: null, problems: [] };
   if (wa.ok) return { ...base, state: "ok", count: plural(wa.chats, "chat", "chats"), problems: [],
-    checked: wa.lastMessageAt ? html`Newest message ${when(wa.lastMessageAt, now)}` : "No message yet",
     details: facts([["Newest message", wa.lastMessageAt ? when(wa.lastMessageAt, now) : "none yet"]]) };
   return { ...base, state: "error", count: null, problems: [{ name: "WhatsApp", text: WHATSAPP_PROBLEM[wa.cause] ?? "Warden cannot read WhatsApp.", action: "Check", reauth: false,
     fix: html`<p>Run this on the server:</p><p>${command("warden whatsapp check")}</p>${wa.detail ? html`<p class="hint">${wa.detail}</p>` : ""}` }] };
@@ -385,7 +387,7 @@ ${compact ? "" : details}
 </section>`;
 }
 
-function trustHistory(t: NonNullable<ConnectionsView["trust"]>, now: number): Raw {
+export function trustHistory(t: NonNullable<ConnectionsView["trust"]>, now: number): Raw {
   return html`<h3>Tool changes accepted automatically</h3>
 ${t.accepted.length ? html`<ul class="tool-changes">${t.accepted.map(({ seq, ts, change }) => html`<li><a href="/audit/${seq}">${when(ts, now)}</a>: ${UPSTREAM_NAME[change.upstream]}${change.account ? ` (${change.account})` : ""} changed ${change.changed.join(", ")}${change.hidden_new.length ? `. New hidden tools: ${change.hidden_new.join(", ")}` : ""}</li>`)}</ul>`
     : html`<p class="muted">None yet.</p>`}`;
@@ -395,32 +397,31 @@ ${t.accepted.length ? html`<ul class="tool-changes">${t.accepted.map(({ seq, ts,
 export function attentionItems(view: ConnectionsView, now: number, hosted = false): AttentionItem[] {
   const google = googleAccounts(view).flatMap((a): AttentionItem[] => a.problem
     ? [{ id: "gmail", anchor: "google-problems", name: "Google", account: a.row.address, text: a.problem.text, reauth: a.problem.reauth }] : []);
-  const others = connectors(view, now).slice(3).filter((s) => !hosted || s.id !== "whatsapp");
+  const others = connectors(view, now).slice(3).filter((s) => (!hosted && view.whatsappAvailable !== false) || s.id !== "whatsapp");
   return [...google, ...others.flatMap((s) => s.problems.map((p): AttentionItem => ({ id: s.id, anchor: s.id, name: CONNECTOR_NAME[s.id], text: p.text, reauth: p.reauth })))];
 }
 
 /** The number of broken accounts. One Google account counts once, not under Gmail, Calendar and Drive. */
 export const needAttention = (view: ConnectionsView, now: number): number => attentionItems(view, now).length;
 
-/** "Add integration": a link to each integration that is not on yet. */
-function addMenu(rows: ServiceRow[], hosted: boolean): Raw {
-  const open = rows.filter((s) => rank(s, hosted) === 1);
-  if (!open.length) return html``;
-  return popover(html`${glyph("plus")}Add integration`, " gold", html`<ul class="add-list">${open.map((s) => html`<li><a ${connectAttributes(s.id, hosted)}>${CONNECTOR_NAME[s.id]}</a></li>`)}</ul>`);
+export function connectInfo(id: ConnectorId, hosted: boolean) {
+  const readOnly = ["gmail", "granola", "whatsapp"].includes(id);
+  const scope = readOnly ? "Warden requests read-only access." : hosted
+    ? "Check the permissions before you connect. Choose read-only access if you do not want changes."
+    : "Check the read and write permissions before you connect.";
+  return info(`connect-info-${id}`, CONNECTOR_NAME[id], html`${resource[id]}. ${scope}`);
 }
 
-/** One table with the six integrations. Below it: the Google accounts, Drive access and the tool changes. */
 /** `assets` gives the URL of each icon. ./connections.ts keeps the old call with the package files as the default. */
 export function connectionsPage(view: ConnectionsView, now: number, csrf: string | undefined, assets: AssetUrls, drive?: Raw, hosted = false, googleDisconnect?: string, openDrive = false): Raw {
   const google = googleAccounts(view);
-  const rows = connectors(view, now).sort((a, b) => rank(a, hosted) - rank(b, hosted));
-  const context: TableContext = { assets, hosted, csrf, googleDisconnect };
-  return html`<div class="heading between"><h1>Integrations</h1>${addMenu(rows, hosted)}</div>
-<section class="panel integrations" id="google-problems"><table class="data svcs"><thead><tr><th>Integration</th><th>Access</th><th>Status</th><th>Actions</th></tr></thead>
-<tbody>${rows.map((row) => serviceRow(row, context))}</tbody></table></section>
+  const rows = connectors(view, now).sort((a, b) => rank(a, hosted, view.whatsappAvailable) - rank(b, hosted, view.whatsappAvailable));
+  const context: TableContext = { assets, hosted, csrf, googleDisconnect, whatsappAvailable: view.whatsappAvailable };
+  const connected = rows.filter(s => rank(s, hosted, view.whatsappAvailable) === 0);
+  return html`<div class="heading between"><h1>Integrations</h1><span class="total">${connected.length} connected</span></div>
+<section class="panel integrations" id="google-problems"><div class="scroll" tabindex="0" role="region" aria-label="Integrations"><table class="svcs"><thead><tr><th>Integration</th><th>Connection</th><th>Access</th><th>Last check</th><th>Status</th></tr></thead>
+<tbody>${rows.map((row) => serviceRow(row, context))}</tbody></table></div></section>
 ${rows.map((row) => serviceDialogs(row, context))}
 ${googleDetails(google, now, hosted)}
-${drive ? html`<details class="card drive"${openDrive ? html` open` : ""}><summary>Manage Google Drive access</summary>${drive}</details>` : ""}
-${view.trust ? html`<section class="card" aria-labelledby="trust-title">
-${trustControls(view.trust, csrf, hosted, true)}${trustHistory(view.trust, now)}</section>` : ""}`;
+${drive && (openDrive || connected.some(s => s.id === "google-drive")) ? html`<details class="card drive"${openDrive ? html` open` : ""}><summary>Manage Google Drive access</summary>${drive}</details>` : ""}`;
 }

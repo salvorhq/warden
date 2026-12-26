@@ -101,10 +101,10 @@ it("formats only the message ID in the form and pending text", async () => {
   const purpose = `Fix file://server and vault://person/dob for ${around}`;
   const { pending } = await call("get_messages", { around, purpose }, true);
   expect(forms).toHaveLength(1);
-  for (const text of [forms[0], pending.message]) {
-    expect(text).toContain('around="work/msg/m1"');
-    expect(text).toContain(`Purpose: ${purpose}`);
-  }
+  expect(forms[0]).toContain('in the thread of message "work/msg/m1"');
+  expect(forms[0]).toContain(`Reason: ${purpose}`);
+  expect(pending.message).toContain('around="work/msg/m1"');
+  expect(pending.message).toContain(`Purpose: ${purpose}`);
   expect(app.pending.get(pending.request_id)!.question).toContain(`around="${around}"`);
 });
 
@@ -116,10 +116,9 @@ it("keeps the query intact when it repeats the chat ID", async () => {
   const query = `notion://x ${chat}`;
   const { pending } = await call("search_messages", { chat, query, purpose: PURPOSE }, true);
   expect(forms).toHaveLength(1);
-  for (const text of [forms[0], pending.message]) {
-    expect(text).toContain('chat="@evil.org"');
-    expect(text).toContain(`query="${query}"`);
-  }
+  expect(forms[0]).toContain(`for "${query}" with "@evil.org"`);
+  expect(pending.message).toContain('chat="@evil.org"');
+  expect(pending.message).toContain(`query="${query}"`);
 });
 
 it("encodes IDs and omits links for drafts, absent IDs and unknown accounts", () => {
@@ -155,11 +154,10 @@ it("uses the original WhatsApp ID for rules, requests and audit entries", async 
   const purpose = PURPOSE;
   const { pending } = await call("get_messages", { chat, around: uri, purpose });
   expect(forms).toHaveLength(1);
-  for (const text of [forms[0], pending.message]) {
-    expect(text).toContain('chat="chat/123@g.us"');
-    expect(text).toContain('around="chat/123@g.us/msg/F1"');
-    expect(text).not.toContain("whatsapp://");
-  }
+  expect(forms[0]).toContain('in "chat/123@g.us" around message "chat/123@g.us/msg/F1"');
+  expect(pending.message).toContain('chat="chat/123@g.us"');
+  expect(pending.message).toContain('around="chat/123@g.us/msg/F1"');
+  for (const text of [forms[0], pending.message]) expect(text).not.toContain("whatsapp://");
   expect(JSON.stringify(app.pending.get(pending.request_id)!.payload)).toContain(uri);
   const first = await call("approve_request", { request_id: pending.request_id, decision: "allow_once" });
   expect(first.chats[0].chat).toBe("chat/123@g.us");

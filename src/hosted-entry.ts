@@ -73,6 +73,11 @@ export type { Paths, UpstreamConnector } from "./ports/paths.js";
 export type { ConfigActor, ConfigPatch, ConfigPatchOp, ConfigProvider, ConfigSnapshot, ConfigValue, Revision } from "./ports/config.js";
 export type { AgentCredential, Authenticator, OwnerAuth, OwnerRequest, OwnerSession, Principal } from "./ports/auth.js";
 export type { AdminApi } from "./ports/admin.js";
+// The rule writes of a hosted AdminApi (rules.create, rules.update, rules.remove). RuleChanges checks the form, and it
+// commits each change and its audit entry in one transaction. The web handler turns the four errors into its answers.
+export { FullDriveUnconfirmedError, RuleChanges, RuleInputError, type RuleInput } from "./web/rule-changes.js";
+export { RuleChangedError, RuleConflictError, type RuleRow } from "./rules.js";
+export { vaultDefaultOf, type VaultDefaultOf } from "./web/pages/rules.js";
 export type { ApprovalNotice, ApprovalNotifier } from "./ports/approval-notify.js";
 export type { Config } from "./config.js";
 export type { Resolver } from "./types.js";

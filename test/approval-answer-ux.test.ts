@@ -79,9 +79,9 @@ describe("the message after an answer", () => {
     for (const ok of ["constructor", "<b>", "toString"]) expect(await get(`/?ok=${encodeURIComponent(ok)}`)).not.toMatch(/data-toast|class="flash (ok|warn)"/);
   });
 
-  it("an empty queue says No pending requests.", async () => {
+  it("an empty queue says No pending requests", async () => {
     const body = await serve().get("/approvals");
-    expect(body).toContain("No pending requests.");
+    expect(body).toContain("No pending requests");
     expect(body).not.toContain("An answer applies once.");
     expect(body).not.toContain("No request waits for you.");
   });

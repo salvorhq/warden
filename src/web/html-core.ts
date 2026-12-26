@@ -39,6 +39,8 @@ export interface Page {
   flash?: { kind: "ok" | "warn" | "error" | "info"; text: string; brief?: boolean } | null;
   /** How many requests wait for the owner. The menu shows the number when it is above 0. */
   pending?: number;
+  owner?: string;
+  hosted?: boolean;
 }
 
 // Salvor design system paths. The stroke follows the tile's foreground color.
@@ -55,6 +57,7 @@ const paths = Object.freeze({
   verified:'M3 12a9 9 0 1 0 18 0 9 9 0 1 0-18 0m5 0 3 3 5-6',
   close:'m6 6 12 12M6 18 18 6',
   menu:'M3 5h18M3 12h18M3 19h18',
+  ellipsis:'M3.75 12a.75.75 0 1 0 1.5 0 .75.75 0 1 0-1.5 0ZM11.25 12a.75.75 0 1 0 1.5 0 .75.75 0 1 0-1.5 0ZM18.75 12a.75.75 0 1 0 1.5 0 .75.75 0 1 0-1.5 0Z',
   plus:'M4 12h16M12 4v16',
   down:'m6 9 6 6 6-6',
   cursor:'M12 2 3 7v10l9 5 9-5V7zM3 7l9 5 9-5M12 12v10m0-10 9 5',
@@ -87,16 +90,20 @@ const brand = (assets: AssetUrls) => html`<a class="brand" href="/" aria-label="
         </g>
       </svg></a>`;
 
+export const pendingBadge = (count: number) => count > 0 ? html`<span class="badge">${count}<span class="sr"> pending</span></span>` : "";
+
 function sideNav(page: Page): Raw {
   const link = (key: NonNullable<Page["nav"]>, href: string, label: string, icon: keyof typeof paths, count = 0) =>
-    html`<a href="${href}"${page.nav === key ? raw(' aria-current="page"') : ""}>${glyph(icon)}${label}${count > 0 ? html`<span class="badge">${count}<span class="sr"> pending</span></span>` : ""}</a>`;
+    html`<a href="${href}"${page.nav === key ? raw(' aria-current="page"') : ""}>${glyph(icon)}${label}${pendingBadge(count)}</a>`;
   return html`<nav class="side-nav" aria-label="Main">
+<h2>Monitor</h2>
 ${link("overview", "/", "Dashboard", "dashboard")}
 ${link("approvals", "/approvals", "Approvals", "approvals", page.pending)}
-${link("rules", "/rules", "Rules", "rules")}
+${link("audit", "/audit", "Activity", "activity")}
+<h2>Access</h2>
 ${link("agents", "/agents", "Agents", "agents")}
 ${link("connections", "/connections", "Integrations", "integrations")}
-${link("audit", "/audit", "Activity", "activity")}
+${link("rules", "/rules", "Rules", "rules")}
 <div class="nav-foot">${link("settings", "/settings", "Settings", "settings")}</div>
 </nav>`;
 }
@@ -125,14 +132,16 @@ ${page.csrf ? html`<a class="skip" href="#main">Skip to main content</a>
 <header id="mobile">${brand(assets)}<button id="menu" aria-label="Show navigation" aria-controls="rail" aria-expanded="false">${glyph("menu")}</button></header>
 <div id="shade" hidden></div>
 <aside id="rail"><div class="between" id="brand-row">${brand(assets)}<button id="close-rail" aria-label="Hide navigation">${glyph("close")}</button></div>
-${sideNav(page)}</aside>` : ""}
+${sideNav(page)}
+<div class="owner"><span>${glyph("user")}</span><div><strong>${page.owner && page.owner !== "owner" ? page.owner : "Owner"}</strong>
+<small>${page.hosted ? "Hosted Warden" : "Self-hosted"}</small></div></div></aside>` : ""}
 <main id="main" tabindex="-1">
 ${body}
 </main>
 ${page.csrf ? html`<dialog id="confirmation" aria-labelledby="confirm-title" aria-describedby="confirm-message">
 <h2 id="confirm-title">Confirm action</h2>
 <p id="confirm-message"></p>
-<div class="actions"><button type="button" autofocus data-cancel>Cancel</button><button type="button" class="gold" data-accept>Confirm</button></div>
+<div class="actions"><button type="button" autofocus data-cancel>Cancel</button><button type="button" data-accept>Confirm</button></div>
 </dialog>
 ` : ""}<div class="salvor-toasts"></div>
 </body></html>`.html;

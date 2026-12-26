@@ -106,7 +106,8 @@ describe("historical GAIA audit entries", () => {
       const list = await send("GET", "/audit?view=flat", { cookie });
       expect(list.status).toBe(200);
       expect(list.body).toContain("GAIA captured a change to a memory file");
-      expect(list.body).toContain("Codex recalled 2 captured memory items for project demo");
+      expect(list.body).toContain("Recalled 2 captured memory items for project demo");
+      expect(list.body).toContain("Codex");
       expect(list.body).not.toContain("Warning: the log was changed");
       for (const seq of [1, 2]) expect((await send("GET", `/audit/${seq}`, { cookie })).status, String(seq)).toBe(200);
       expect((await send("GET", "/audit/2", { cookie })).body).toContain("Codex recalled 2 captured memory items for project demo");

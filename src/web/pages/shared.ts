@@ -50,12 +50,18 @@ export const detailHeading = (title: string, href: string, back: string) =>
 
 /** Native disclosure keeps the actions available with no script. */
 export const overflow = (label: string, actions: Raw) => html`<details class="overflow">
-<summary class="button small" aria-label="More actions for ${label}">...</summary>
+<summary class="button small" aria-label="More actions for ${label}">${glyph("ellipsis")}</summary>
 <div class="overflow-panel">${actions}</div></details>`;
 
-export const addButton = (name: "agent" | "rule", primary = true) =>
-  html`<button class="${primary ? "gold" : "quiet"}" type="button" data-open="add-${name}">${glyph("plus")}Add ${name === "rule" ? "new rule" : name}</button>`;
+export const addButton = (name: "agent" | "rule") =>
+  html`<button class="gold" type="button" data-open="add-${name}">${glyph("plus")}Add ${name === "rule" ? "custom rule" : name}</button>`;
 
 export const dialogHeading = (name: "agent" | "rule") =>
-  html`<div class="between"><h2 id="modal-title">${glyph(name === "rule" ? "rules" : "agents")}Add ${name === "rule" ? "new rule" : name}</h2>
+  html`<div class="between"><h2 id="modal-title">${glyph(name === "rule" ? "rules" : "agents")}Add ${name === "rule" ? "custom rule" : name}</h2>
 <button class="plain" type="button" data-dismiss aria-label="Close">${glyph("close")}</button></div>`;
+
+export const queueState = (count: number) => html`<span class="queue-state">${glyph(count ? "clock" : "verified")}${count ? plural(count, "pending request", "pending requests") : "No pending requests"}</span>`;
+
+export const table = (label: string, style: string, columns: (string | Raw)[], rows: Raw[]) => html`<div class="scroll" tabindex="0" role="region" aria-label="${label}">
+<table class="${style}"><thead><tr>${columns.map(column => html`<th scope="col">${column}</th>`)}</tr></thead>
+<tbody>${rows}</tbody></table></div>`;

@@ -1,3 +1,5 @@
+import { eventRow, requestKey, type AuditRow } from "./audit.js";
+import { activityDecision, majorEvent } from "../activity.js";
 import type { AgentIdentity } from "../../agent-clients.js";
 import { withdrawalVersion } from "../../application/lifecycle.js";
 import { NO_EXACT_RULE, type OwnerSummary } from "../../application/connector.js";
@@ -7,7 +9,7 @@ import { checkRuleInput, isWriteOperation, RuleInputError } from "../rule-change
 import { glyph, html, type Raw } from "../html-core.js";
 import { SERVICE_NAME, serviceOfRequest } from "../services.js";
 import { agentName, agentNames, fullTime, sentenceCase, when, type AgentNamer } from "../words.js";
-import { csrfField, detailHeading, facts, flow, overflow, plural, selected, serviceIcon, status, who } from "./shared.js";
+import { csrfField, detailHeading, facts, flow, overflow, plural, queueState, selected, serviceIcon, status, who } from "./shared.js";
 
 /* ---------- Approvals ---------- */
 
@@ -73,7 +75,7 @@ export const requestTitle = (request: Pick<OwnerSummary, "question" | "operation
 /**
  * The real answer forms: one POST with the CSRF token of the session. "Always allow" is never an answer. It opens the
  * rule form with the agent, the target and the operation filled in. It shows only when a rule can cover the request.
- * `hosted`: the hosted Warden has no rule form, so the link does not show.
+ * `hosted`: the link does not show on the hosted approval pages.
  */
 function answers(request: OwnerSummary, csrf: string, sort: ApprovalSort, row?: { label: string; review: boolean }, returnTo: AnswerReturn = "/approvals", hosted = false): Raw {
   const pending = request.items.filter((item) => item.state === "pending");
@@ -81,7 +83,7 @@ function answers(request: OwnerSummary, csrf: string, sort: ApprovalSort, row?: 
     const href = allowRule(request, item.resource);
     return href ? [html`<a href="${href}">Always allow${pending.length > 1 ? ` ${row ? oneLine(item.description || item.resource, 80) : item.description || item.resource}` : ""}</a>`] : [];
   });
-  const once = html`<button class="${row ? "small" : "gold"}" data-choice="once" name="decision" value="allow_once">${glyph("check")}Allow once</button>`;
+  const once = html`<button class="${row ? "small" : "quiet"}" data-choice="once" name="decision" value="allow_once">${glyph("check")}Allow once</button>`;
   const deny = html`<button class="danger" data-choice="deny" name="decision" value="deny">Deny</button>`;
   const options = row ? overflow(row.label, html`${row.review ? "" : detailsLink(request, sort)}${links}${deny}`) : !links.length ? "" : html`
 <button type="button" class="small" data-options aria-controls="options-${request.id}" aria-expanded="false" aria-label="More allow options">${glyph("down")}</button>
@@ -182,28 +184,31 @@ ${count ? html`<span class="count">${count}</span>` : ""}<p class="lines">${summ
 }
 
 /** The first request is the large card. The table has the others, and its header selects all of them, also the card. `known`: the agents of this Warden, for the names. */
-export function approvalsPage(requests: OwnerSummary[], now: number, undelivered: OwnerSummary[], csrf: string, maxBulk: number, sort: ApprovalSort = "newest", known: readonly (string | AgentIdentity)[] = [], hosted = false): Raw {
-  const nameOf = agentNames([...known, ...requests.map((r) => r.agent), ...undelivered.map((r) => r.agent)]);
+export function approvalsPage(requests: OwnerSummary[], now: number, undelivered: OwnerSummary[], csrf: string, maxBulk: number, sort: ApprovalSort = "newest", known: readonly (string | AgentIdentity)[] = [], hosted = false, history: AuditRow[] | null = []): Raw {
+  const decided = (history ?? []).filter(({ entry }) => majorEvent(entry) && ["approved", "refused", "mixed", "chat", "chat_denied", "withdrawn"].includes(activityDecision(entry) ?? ""));
+  const recent = [...new Map(decided.map(row => [requestKey(row.entry) ?? row.seq, row])).values()].sort((a, b) => b.seq - a.seq).slice(0, 3);
+  const nameOf = agentNames([...known, ...decided.map(r => r.entry.agent), ...requests.map((r) => r.agent), ...undelivered.map((r) => r.agent)]);
   const time = (r: OwnerSummary) => Date.parse(r.created_at) || 0;
   const ordered = [...requests].sort((a, b) => sort === "oldest" ? time(a) - time(b) : time(b) - time(a));
   const [first, ...rest] = ordered;
-  return html`<div class="heading between"><h1>Approvals</h1>
-<form method="get" action="/approvals" class="inline sort"><select name="sort" aria-label="Sort approvals" data-autosubmit>
-<option value="newest"${selected(sort === "newest")}>Newest first</option><option value="oldest"${selected(sort === "oldest")}>Oldest first</option></select><button class="no-script">Sort</button></form></div>
-${first ? heroCard(first, csrf, now, { select: true, sort, nameOf, hosted }) : html`<section class="panel"><div class="empty">${glyph("verified")}<p>No pending requests.</p></div></section>`}
+  return html`<div class="heading between"><h1>Approvals</h1><div id="approval-order">${first ? html`<form method="get" action="/approvals" class="inline sort"><select name="sort" aria-label="Sort approvals" data-autosubmit>
+<option value="newest"${selected(sort === "newest")}>Newest first</option><option value="oldest"${selected(sort === "oldest")}>Oldest first</option></select><button class="no-script">Sort</button></form>` : ""}</div></div>
+${first ? heroCard(first, csrf, now, { select: true, sort, nameOf, hosted }) : html`<section class="panel health">${queueState(0)}</section>`}
 ${rest.length ? html`<section class="panel queue"><table class="data"><thead><tr>
 <th><input id="all" type="checkbox" aria-label="Select all approvals"></th>
 <th><label for="all">Integration and request</label></th><th>Agent</th><th>Time</th><th>Actions</th></tr></thead>
 <tbody>${rest.map((r) => requestRow(r, now, csrf, sort, nameOf, hosted))}</tbody></table></section>` : ""}
 ${first ? html`<form method="post" action="/approvals/bulk" id="selection" data-limit="${maxBulk}" hidden>
 ${csrfField(csrf)}${sortField(sort)}<strong id="total" aria-live="polite"></strong>
-<button class="gold" name="decision" value="allow_once">Allow once</button>
+<button class="quiet" name="decision" value="allow_once">Allow once</button>
 <button class="danger" name="decision" value="deny">Deny</button>
 <button type="button" id="clear" class="plain" aria-label="Clear the selection">${glyph("close")}</button>
 </form>` : ""}
 ${undelivered.length ? html`<section class="card"><h2>Approved, not delivered yet</h2>
 <p class="hint">You can withdraw an approval until delivery starts.</p>
-<ul class="rules">${undelivered.map((r) => html`<li class="between"><div>${subject(r, sort, nameOf)}${moreLines(r)}<p>${nameOf(r.agent)} · ${when(r.created_at, now)}</p></div>${withdraw(r, csrf, sort, nameOf)}</li>`)}</ul></section>` : ""}`;
+<ul class="rules">${undelivered.map((r) => html`<li class="between"><div>${subject(r, sort, nameOf)}${moreLines(r)}<p>${nameOf(r.agent)} · ${when(r.created_at, now)}</p></div>${withdraw(r, csrf, sort, nameOf)}</li>`)}</ul></section>` : ""}
+<section class="panel events decisions"><div class="section-head"><h2>Recent decisions</h2><a href="/audit">View activity ${glyph("arrow")}</a></div>
+${recent.length ? html`<ol>${recent.map(row => eventRow("", row, now, nameOf, undefined, undefined, "request"))}</ol>` : html`<p class="empty">${history ? "No recent decisions." : "Recent decisions are unavailable."}</p>`}</section>`;
 }
 
 /**

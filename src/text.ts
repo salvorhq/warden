@@ -1,3 +1,13 @@
+/** Keep the whole value. JSON escapes straight double quotes, but leaves these look-alikes intact. */
+export function neutralizeQuoteLookalikes(value: string): string {
+  return value.replace(/[\p{Pi}\p{Pf}\u201e\u2033\u2036\u3003\u02dd\u02ba\u275d-\u2760\u276e\u276f\u301d-\u301f\uff02]/gu, "'");
+}
+
+/** Only the surrounding quotes may delimit a name in an approval summary. */
+export function quotedName(value: string): string {
+  return `“${neutralizeQuoteLookalikes(value).replaceAll('"', "'")}”`;
+}
+
 /**
  * Shared connector prep: the one helper that cuts text from an agent or an upstream service to one line.
  * Every connector prompt uses it, so a name or a query cannot fake a prompt line. It removes every Unicode control,

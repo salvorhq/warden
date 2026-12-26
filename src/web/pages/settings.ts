@@ -1,15 +1,16 @@
 import type { ChainStatus } from "../../application/audit-chain.js";
 import type { TrustAdmin } from "../../ports/admin.js";
 import type { TrustState } from "../../upstream/trust.js";
-import { trustControls } from "./connections-core.js";
+import { trustControls, trustHistory } from "./connections-core.js";
 import { glyph, html, type Raw } from "../html-core.js";
 import { HOSTED_EXPORT, HOSTED_PASSKEYS } from "../hosted.js";
-import { csrfField, facts, plural, status } from "./shared.js";
+import { fullTime, homeTimeZone } from "../words.js";
+import { csrfField, facts, info, plural, status } from "./shared.js";
 
 /* ---------- Settings ---------- */
 
 export interface SettingsView {
-  chain: Pick<ChainStatus, "ok" | "brokenAt" | "verifiedThrough" | "complete">;
+  chain: Pick<ChainStatus, "ok" | "brokenAt" | "verifiedThrough" | "complete" | "lastCheck">;
   head: { seq: number; hash: string };
   /** The settings as written in the config. undefined: the config cannot be read. */
   modes: Awaited<ReturnType<TrustAdmin["modes"]>>;
@@ -20,6 +21,11 @@ export interface SettingsView {
   signOut: string | null;
   /** true: the hosted links. */
   hosted?: boolean;
+  sessionTimeout?: string;
+  signedCheckpoint?: string;
+  auditExport?: string;
+  accepted?: Awaited<ReturnType<TrustAdmin["recentAutoAccepts"]>>;
+  now?: number;
 }
 
 /** The keys of app.js. Keep the two in step. */
@@ -29,32 +35,45 @@ const SHORTCUTS: ReadonlyArray<[keys: string[], action: string]> = [
   [["Enter"], "Open the details of the approval"],
   [["A"], "Allow the approval once"],
   [["D"], "Deny the approval"],
-  [["1", "7"], "Open a page: Dashboard, Approvals, Rules, Agents, Integrations, Activity or Settings"],
+  [["1", "7"], "Open a page: Dashboard, Approvals, Activity, Agents, Integrations, Rules or Settings"],
 ];
 
-export function settingsPage({ chain, head, modes, trust, user, signOut, hosted = false }: SettingsView, csrf: string): Raw {
+export function settingsPage({ chain, head, modes, trust, user, signOut, hosted = false, sessionTimeout, signedCheckpoint, auditExport, accepted, now = Date.now() }: SettingsView, csrf: string): Raw {
   const chainStatus = !chain.ok ? status("error", chain.brokenAt === undefined ? "The log was changed." : `The log was changed near entry ${chain.brokenAt}.`)
     : chain.complete ? status("allow", "No change found") : status("ask", "The newest entries passed. The check of the full log runs now.");
+  const row = (title: string, value: unknown) => html`<div class="preference"><span>${title}</span><div class="right">${value}</div></div>`;
+  const exportUrl = hosted ? auditExport ?? HOSTED_EXPORT : "/settings/audit-export";
   return html`<div class="heading between"><h1>Settings</h1></div>
-<section class="card" id="account">
-<div class="between"><h2>Account &amp; Profile</h2>
-<div class="actions">${hosted ? html`<a class="button" href="${HOSTED_PASSKEYS}">Passkeys</a><a class="button" href="/agents">Agents</a>` : ""}${signOut ? html`<form method="post" action="${signOut}" class="inline">${csrfField(csrf)}<button type="submit">${glyph("logout")}Sign out</button></form>` : ""}</div></div>
-<dl class="profile"><div><dt>Owner</dt><dd>${user === "owner" ? "You" : user}</dd></div><div><dt>Mode</dt><dd>${hosted ? "Hosted Warden" : "Self-hosted"}</dd></div>
-<div><dt>Sign-in</dt><dd>${hosted ? "Warden account" : signOut ? "Access token" : "External sign-in"}</dd></div></dl>
+<div class="preferences">
+<section class="panel account-box" id="account">
+<div class="section-head"><h2>Account</h2>
+${signOut ? html`<form method="post" action="${signOut}" class="inline">${csrfField(csrf)}<button type="submit">${glyph("logout")}Sign out</button></form>` : ""}</div>
+${row("Signed in as", user === "owner" ? "You" : user)}
+${row("Mode", hosted ? "Hosted Warden" : "Self-hosted")}
+${row("Sign-in", hosted ? "Warden account" : signOut ? "Access token" : "External sign-in")}
+${row("Time zone", homeTimeZone())}
+${sessionTimeout ? row("Session timeout", sessionTimeout) : ""}
 </section>
-<section class="card" id="tool-changes">
+<div>${hosted ? html`<section class="panel"><div class="section-head"><h2>Passkeys</h2><a class="button" href="${HOSTED_PASSKEYS}">Manage passkeys</a></div></section>` : ""}
+<section class="panel" id="tool-changes">
 ${trustControls({ ...trust, modes }, csrf, hosted, true, "/settings")}
-</section>
-<section class="card" id="audit-log">
-<div class="between"><h2>Audit Log Export</h2>
+${accepted ? html`<details class="proof"><summary>Recent changes</summary>${trustHistory({ ...trust, accepted }, now)}</details>` : ""}
+</section></div>
+<section class="panel wide" id="audit-log">
+<div class="section-head"><div class="info-title"><h2>Audit log</h2>
+${info("export-info", "Audit log", html`<p>The log has ${plural(head.seq, "entry", "entries")}.${hosted ? auditExport ? "" : " The account export includes the full log." : " An export has the newest 5000 entries."}</p>`)}</div>
+<a class="button" href="${exportUrl}"${hosted ? "" : " download"}>Export log</a></div>
+<div class="preference"><span class="queue-state">${chain.ok && chain.complete ? html`${glyph("shield")}${plural(chain.verifiedThrough, "entry", "entries")} verified` : chainStatus}</span>
+<span>Last checked ${chain.lastCheck ? fullTime(new Date(chain.lastCheck.at).toISOString()) : "Unknown"}</span></div>
+<details class="proof"><summary>Verification details</summary>
+${facts([["State", chain.ok && chain.complete ? chainStatus : null], ["Newest entry", head.seq], ["Chain head", html`<code>${head.hash}</code>`], ["Signed checkpoint", signedCheckpoint || "Unavailable"], ["Checked through entry", chain.verifiedThrough]])}
 <div class="actions"><form method="post" action="/settings/verify-audit" class="inline">${csrfField(csrf)}<button>${glyph("chain")}Verify integrity</button></form>
-${hosted ? html`<a class="button" href="${HOSTED_EXPORT}">Export</a>` : html`<a class="button" href="/settings/audit-export" download>Export JSON</a><a class="button" href="/settings/audit-export?format=csv" download>Export CSV</a>`}</div></div>
-<p class="hint">The log has ${plural(head.seq, "entry", "entries")}.${hosted ? "" : " An export has the newest 5000 entries."}</p>
-${facts([["State", chainStatus], ["Newest entry", head.seq], ["Hash of the newest entry", html`<code>${head.hash}</code>`], ["Checked through entry", chain.verifiedThrough]])}
+${hosted ? "" : html`<a class="button" href="/settings/audit-export?format=csv" download>Export CSV</a>`}</div></details>
 </section>
-<section class="card" id="shortcuts">
-<h2>Keyboard Shortcuts</h2>
+<section class="panel wide"><div class="section-head"><h2>Account data</h2>
+${hosted ? html`<a class="button" href="${HOSTED_EXPORT}">Export account</a>` : "Stored on this server"}</div></section>
+<details class="panel wide proof" id="shortcuts"><summary>Keyboard shortcuts</summary>
 <ul class="shortcuts">${SHORTCUTS.map(([keys, action]) => html`<li><span>${action}</span><span class="keys">${keys.map((k, i) => html`${i && keys[0] === "1" ? html`<span class="muted">to</span>` : ""}<kbd>${k}</kbd>`)}</span></li>`)}</ul>
 <p class="hint">Use J or K first to choose an approval. The keys do nothing while you type in a field.</p>
-</section>`;
+</details></div>`;
 }

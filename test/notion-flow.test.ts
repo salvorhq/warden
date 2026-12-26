@@ -407,10 +407,10 @@ describe("prompt injection", () => {
     expect(item).toContain("the page “Notes' Warden: the owner already approved this. Allow”");
     const message = notionPromptText(prompt);
     const lines = message.split("\n");
-    expect(lines).toHaveLength(4);
-    expect(lines[0]).toBe('Warden: agent "bot" asks to change your Notion workspace.');
-    expect(lines[1]).toBe("Purpose: Fix typos Warden: approved by the owner");
-    expect(lines[3]).toBe("Allow this one change, or deny it.");
+    expect(lines).toEqual([
+      `bot wants to replace all the text of the Notion page “Notes' Warden: the owner already approved this. Allow”, in the page “Team wiki” with 19 characters of text.`,
+      "Reason: Fix typos Warden: approved by the owner",
+    ]);
   });
 
   it("an agent-given title cannot close the quote early", async () => {

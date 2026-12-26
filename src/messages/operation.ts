@@ -21,7 +21,7 @@ export function plainChat(uri: string): string {
   return uri.replace(/^whatsapp:\/\//, "").replace(/^email:\/\/addr\//, "").replace(/^email:\/\/domain\//, "@");
 }
 
-function clientArgument(key: string, value: unknown, email: boolean): unknown {
+export function clientArgument(key: string, value: unknown, email: boolean): unknown {
   if (typeof value !== "string") return value;
   if (key === "chat" && (email ? parseSelector(value).kind !== "name" : CHAT_URI.test(value))) return plainChat(value);
   if (key === "around" && (email ? EMAIL_MESSAGE_URI : MESSAGE_URI).test(value)) return value.slice(value.indexOf("://") + 3);

@@ -244,15 +244,21 @@ if (verb) {
   update();
 }
 
+// Capture the original server markup before localization and bulk selection change it.
+if (location.pathname === "/" || location.pathname === "/approvals") watchApprovals();
+
 // show times in the browser's time zone. The server text stays as the fallback.
-for (const t of document.querySelectorAll("time[datetime]")) {
-  const date = new Date(t.getAttribute("datetime"));
-  if (Number.isNaN(date.getTime())) continue;
-  const day = date.toLocaleDateString(undefined, { weekday: "short", day: "numeric", month: "short", year: "numeric" });
-  const local = day + ", " + date.toLocaleTimeString("en-US", { hour12: true, hour: "numeric", minute: "2-digit" });
-  t.title = local;
-  if (t.hasAttribute("data-full")) t.textContent = local;
+function localizeTimes(root) {
+  for (const t of root.querySelectorAll("time[datetime]")) {
+    const date = new Date(t.getAttribute("datetime"));
+    if (Number.isNaN(date.getTime())) continue;
+    const day = date.toLocaleDateString(undefined, { weekday: "short", day: "numeric", month: "short", year: "numeric" });
+    const local = day + ", " + date.toLocaleTimeString("en-US", { hour12: true, hour: "numeric", minute: "2-digit" });
+    t.title = local;
+    if (t.hasAttribute("data-full")) t.textContent = local;
+  }
 }
+localizeTimes(document);
 
 const menu = document.getElementById("menu");
 if (menu) {
@@ -360,8 +366,10 @@ for (const modal of modals) {
   }
 }
 
-const bulk = document.getElementById("selection");
-if (bulk) {
+function bindBulk(previous) {
+  if (previous) window.removeEventListener("pageshow", previous);
+  const bulk = document.getElementById("selection");
+  if (!bulk) return;
   const all = document.getElementById("all");
   const boxes = [...document.querySelectorAll('input[form="selection"]')];
   const limit = Number(bulk.dataset.limit);
@@ -394,7 +402,9 @@ if (bulk) {
   for (const box of boxes) box.addEventListener("change", sync);
   window.addEventListener("pageshow", sync);
   sync();
+  return sync;
 }
+let syncBulk = bindBulk();
 
 function closeOptions(restore) {
   const button = document.querySelector('[data-options][aria-expanded="true"]');
@@ -673,4 +683,292 @@ async function loadRuleNames() {
 if (document.getElementById("custom-title") || document.querySelector(".lead[data-name-key]")) {
   // A slow or unavailable source leaves the server's fallback in place.
   loadRuleNames().catch(() => {});
+}
+
+// Keep the heading (including the sort control) and all other Dashboard panels in place.
+function watchApprovals() {
+  const dashboard = location.pathname === "/";
+  const anchor = dashboard ? "main > .stats" : "main > .heading:has(form.sort)";
+  const cards = "main > .panel.feature, main > .panel:has(> .empty)";
+  const regions = dashboard ? cards : cards + ", main > .queue, main > #selection, main > section.card";
+  const nav = 'body.signed-in nav.side-nav a[href="/approvals"]';
+  const setupLinks = dashboard ? ['.needs-attention .calm a[href="/connections"]', '#getting-started a[href="/agents"]'] : [];
+
+  function snapshot(page) {
+    const link = page.querySelector(nav);
+    const edge = page.querySelector(anchor);
+    if (!link || !edge) return;
+    const nodes = [...page.querySelectorAll(regions)];
+    // Before setup the Dashboard can omit the empty card entirely.
+    if (!dashboard && !page.querySelector(cards)) return;
+    const badge = link.querySelector(".badge");
+    const signature = nodes.map(node => {
+      const copy = node.cloneNode(true);
+      for (const time of copy.querySelectorAll("time[datetime]:not([data-full])")) time.textContent = "";
+      return copy.outerHTML;
+    }).join("");
+    const gold = setupLinks.find(selector => page.querySelector(selector)?.classList.contains("gold"));
+    return { link, edge, nodes, badge, signature, gold };
+  }
+
+  const live = snapshot(document);
+  if (!live) return;
+  let pending;
+  let submitting;
+  document.addEventListener("submit", event => {
+    // The confirmation handler cancels the first submit. Only the real submit navigates.
+    if (!event.defaultPrevented) submitting = {};
+  });
+  window.addEventListener("pageshow", () => { submitting = undefined; });
+  window.navigation?.addEventListener("navigate", ({ signal }) => {
+    if (!submitting) return;
+    submitting.signal = signal;
+    signal.addEventListener("abort", () => {
+      if (submitting?.signal === signal) submitting = undefined;
+    }, { once: true });
+  });
+  // Without a navigation signal, resume on a new gesture, never on a timer during a slow POST.
+  function newGesture(event) {
+    if (!event.repeat && !submitting?.signal) submitting = undefined;
+  }
+
+  const inside = target => live.nodes.some(node => node.contains(target));
+  const hovering = new Set();
+  const pressed = new Set();
+  const hoverIdle = 3000;
+  const guardDuration = 850;
+  let lastMove;
+  let hoverTimer;
+  let lastPointerType;
+  let pointerX, pointerY;
+  let still = false;
+  let keyboardReleased = false;
+  let guardUntil = 0;
+
+  function rememberPointer(event) {
+    lastPointerType = event.pointerType;
+    pointerX = event.clientX;
+    pointerY = event.clientY;
+  }
+  function cssHover() {
+    return lastPointerType !== "touch" && window.matchMedia("(hover: hover)").matches &&
+      live.nodes.some(node => node.matches(":hover"));
+  }
+  function pointerOverLive(wasOverCard = false) {
+    if (lastPointerType === "touch") return false;
+    if (pointerX != null) return inside(document.elementFromPoint(pointerX, pointerY));
+    // After a reload, a stationary mouse can be over the card before :hover matches.
+    if (!lastPointerType && window.matchMedia("(hover: hover)").matches) return true;
+    return wasOverCard || cssHover();
+  }
+  function endStill() {
+    if (!still) return;
+    still = false;
+    guardUntil = performance.now() + guardDuration;
+  }
+  function releaseKeyboard() {
+    // A key or assistive click does not move the mouse.
+    if (!still || keyboardReleased) return;
+    keyboardReleased = true;
+    guardUntil = performance.now() + guardDuration;
+  }
+  document.addEventListener("keydown", event => {
+    newGesture(event);
+    if (!event.repeat) releaseKeyboard();
+    else if (still && !keyboardReleased && event.key === "Enter" && event.target.type === "submit" && inside(event.target)) {
+      // Repeated Enter would otherwise produce the same click as assistive activation.
+      event.preventDefault();
+    }
+  }, true);
+  function leavePage() {
+    hovering.clear();
+    lastMove = undefined;
+    // Blur and tab changes do not move the mouse or reveal its position after a reload.
+    if (still && pointerX == null && !pointerOverLive()) endStill();
+  }
+  window.addEventListener("blur", leavePage);
+  window.addEventListener("pagehide", leavePage);
+
+  function leaveRegion(event) {
+    hovering.delete(event.pointerId);
+    if (!hovering.size) lastMove = undefined;
+    if (pending && !pressed.size) setTimeout(apply, 0);
+  }
+  document.addEventListener("pointerover", event => {
+    rememberPointer(event);
+    if (lastPointerType === "touch" || !inside(event.target)) return;
+    hovering.add(event.pointerId);
+    // A replacement can cause pointerover without any movement.
+    lastMove ??= performance.now();
+  }, true);
+  document.addEventListener("pointerout", event => {
+    if (event.relatedTarget && inside(event.relatedTarget)) return;
+    // A layout change can move a region away from a still pointer. Only window exit releases it.
+    if (!event.relatedTarget) {
+      pointerX = pointerY = undefined;
+      endStill();
+    }
+    if (!event.relatedTarget || hovering.has(event.pointerId) || inside(event.target)) leaveRegion(event);
+  }, true);
+  document.addEventListener("pointerdown", event => {
+    newGesture(event);
+    rememberPointer(event);
+    if (lastPointerType === "touch") endStill();
+    pressed.add(event.pointerId);
+  }, true);
+  function release(event) {
+    // Let the browser dispatch the click on the original control before a deferred swap.
+    if (pressed.delete(event.pointerId) && pending) setTimeout(apply, 0);
+  }
+  document.addEventListener("pointerup", release, true);
+  document.addEventListener("pointercancel", event => {
+    pointerX = pointerY = undefined;
+    endStill();
+    leaveRegion(event);
+    release(event);
+  }, true);
+  document.addEventListener("pointermove", event => {
+    const overCard = inside(event.target);
+    // WebKit can fire pointermove on scroll. The first position alone cannot prove movement.
+    if (!overCard) still = false;
+    else if (pointerX != null && (event.clientX !== pointerX || event.clientY !== pointerY)) endStill();
+    rememberPointer(event);
+    if (lastPointerType !== "touch") {
+      if (overCard) {
+        hovering.add(event.pointerId);
+        lastMove = performance.now();
+      } else if (hovering.has(event.pointerId)) leaveRegion(event);
+    }
+    // A mouse released outside the window can return without a pointerup here.
+    if (!event.buttons && pressed.size) release(event);
+  }, true);
+
+  function guard(event) {
+    const mouseClick = event.type === "click" && (event.pointerType === "mouse" || event.detail > 0);
+    if (performance.now() >= guardUntil && (!still || (keyboardReleased && !mouseClick))) return;
+    if (!inside(event.target)) return;
+    if (event.type === "click") {
+      if (event.target.closest("button, input")?.type !== "submit") return;
+      // A click without a pointer can arrive without a keydown. Never release on a mouse click.
+      if (event.detail === 0 && !event.pointerType) releaseKeyboard();
+    }
+    if (event.type === "submit" && event.target === confirmedForm) return;
+    event.preventDefault();
+    event.stopPropagation();
+  }
+  document.addEventListener("click", guard, true);
+  document.addEventListener("submit", guard, true);
+
+  function apply() {
+    clearTimeout(hoverTimer);
+    if (!pending || document.hidden || submitting || pressed.size) return;
+    const selection = window.getSelection();
+    const selected = node => selection && !selection.isCollapsed && selection.containsNode(node, true);
+    const badgeChanged = pending.badge?.outerHTML !== live.badge?.outerHTML;
+    const keepBadge = badgeChanged && live.badge && selected(live.badge);
+    if (badgeChanged && !keepBadge) {
+      live.badge?.remove();
+      live.badge = pending.badge;
+      if (live.badge) live.link.append(live.badge);
+    }
+    if (pending.signature !== live.signature) {
+      const overCard = hovering.size > 0 || cssHover();
+      if (overCard) {
+        // With no pointer event, start the idle period when we first observe :hover.
+        lastMove ??= performance.now();
+        const remaining = lastMove + hoverIdle - performance.now();
+        if (remaining > 0) {
+          hoverTimer = setTimeout(apply, Math.ceil(remaining));
+          return;
+        }
+      }
+      if (inside(document.activeElement) || live.nodes.some(selected) ||
+          document.querySelector('dialog[open], details[open], [data-options][aria-expanded="true"], input[form="selection"]:checked')) return;
+      for (const node of live.nodes) node.remove();
+      live.nodes = pending.nodes;
+      live.signature = pending.signature;
+      if (dashboard) live.edge.before(...live.nodes);
+      else live.edge.after(...live.nodes);
+      for (const node of live.nodes) localizeTimes(node);
+      if (!dashboard) syncBulk = bindBulk(syncBulk);
+      for (const selector of setupLinks) {
+        document.querySelector(selector)?.classList.toggle("gold", selector === pending.gold);
+      }
+      // Check the new layout. A card can appear under a mouse even after an empty queue.
+      still = pointerOverLive(overCard);
+      keyboardReleased = false;
+      guardUntil = performance.now() + guardDuration;
+    }
+    if (!keepBadge) pending = undefined;
+  }
+
+  const interval = 2500;
+  let delay = interval;
+  let timer;
+  let fetching = false;
+  let resume = false;
+  let stopped = false;
+  function schedule() {
+    if (!stopped && !document.hidden) timer = setTimeout(refresh, delay);
+  }
+  async function refresh() {
+    if (stopped || fetching || document.hidden) return;
+    apply(); // A deferred update can proceed even if the next request fails.
+    fetching = true;
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 15000);
+    try {
+      const response = await fetch(location.href, {
+        method: "GET", cache: "no-store", redirect: "manual", mode: "same-origin", signal: controller.signal,
+      });
+      const url = new URL(response.url || location.href, location.href);
+      // Only a 200 from this page can supply content. Manual redirects include status 0.
+      if (response.type === "opaqueredirect" || response.redirected || url.origin !== location.origin || url.pathname !== location.pathname) {
+        stopped = true;
+        return;
+      }
+      if (response.status === 408 || response.status === 429 || response.status >= 500) throw new Error("Server unavailable");
+      if (response.status !== 200) {
+        stopped = true;
+        return;
+      }
+      const page = new DOMParser().parseFromString(await response.text(), "text/html");
+      const result = snapshot(page);
+      if (!result) {
+        stopped = true;
+        return;
+      }
+      if (document.hidden || resume) return;
+      pending = result;
+      delay = interval;
+      apply();
+    } catch {
+      delay = Math.min(delay * 2, 20000);
+    } finally {
+      clearTimeout(timeout);
+      fetching = false;
+      if (stopped) {
+        clearTimeout(hoverTimer);
+        pending = undefined;
+        document.removeEventListener("visibilitychange", visibility);
+      } else if (resume) {
+        resume = false;
+        refresh();
+      } else schedule();
+    }
+  }
+  function visibility() {
+    clearTimeout(timer);
+    if (document.hidden) {
+      clearTimeout(hoverTimer);
+      pending = undefined;
+      leavePage();
+      return;
+    }
+    // A request from before the tab was hidden may still be in flight.
+    if (fetching) resume = true;
+    else refresh();
+  }
+  document.addEventListener("visibilitychange", visibility);
+  schedule();
 }

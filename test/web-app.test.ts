@@ -14,6 +14,9 @@ function events() {
       if (!handlers.has(type)) handlers.set(type, []);
       handlers.get(type)!.push(handler);
     },
+    removeEventListener(type: string, handler: (event: object) => void) {
+      handlers.set(type, (handlers.get(type) ?? []).filter(item => item !== handler));
+    },
     fire(type: string, event = {}) {
       for (const handler of handlers.get(type) ?? []) handler(event);
     },
@@ -491,4 +494,938 @@ describe("Salvor Toast", () => {
     expect(items.map(item => item.text.textContent)).toEqual(["Agent token revoked.", "Your new passkey is ready.", "Google is disconnected."]);
     expect(vi.getTimerCount()).toBe(3);
   });
+});
+
+describe("live approvals", () => {
+  afterEach(() => { vi.useRealTimers(); });
+  const tick = (ms = 2500) => vi.advanceTimersByTimeAsync(ms);
+  const cards = "main > .panel.feature, main > .panel:has(> .empty)";
+  const regions = cards + ", main > .queue, main > #selection, main > section.card";
+
+  // Capture handlers run before the confirmation and other document handlers.
+  function documentEvents() {
+    const capture = events(), bubble = events();
+    return {
+      ...bubble,
+      addEventListener(type: string, handler: (event: object) => void, useCapture = false) {
+        (useCapture ? capture : bubble).addEventListener(type, handler);
+      },
+      fire(type: string, fields = {}) {
+        const event = {
+          type, defaultPrevented: false, stopPropagation: vi.fn(),
+          preventDefault() { this.defaultPrevented = true; }, ...fields,
+        };
+        capture.fire(type, event);
+        if (!event.stopPropagation.mock.calls.length) bubble.fire(type, event);
+        return event;
+      },
+    };
+  }
+
+  // The parser supplies the direct children of main and the sidebar link for each reply.
+  function page(path: string, count = 0, undelivered = false, setup = true) {
+    const dashboard = path === "/";
+    const box = () => ({ ...events(), checked: false, indeterminate: false, focus: vi.fn(), hasAttribute: () => false });
+    const boxes = Array.from({ length: dashboard ? 0 : count }, box);
+    const all = box(), clear = events(), total = { textContent: "" };
+    const selection = { dataset: { limit: "10" }, hidden: true, querySelectorAll: () => [] };
+    const sort = { ...events(), value: "oldest", form: { requestSubmit: vi.fn() } };
+    const controls = { all, clear, total, selection };
+    function panel(name: string) {
+      const time = {
+        datetime: "2026-07-01T12:15:00Z", title: "", textContent: "1m ago",
+        getAttribute() { return this.datetime; }, hasAttribute: () => false,
+      };
+      return {
+        name, time, controls, boxes, hovered: false, children: new Set<object>(),
+        matches(selector: string) { return selector === ":hover" && this.hovered; },
+        markup: name,
+        get outerHTML() { return this.markup + time.datetime + time.textContent + time.title; },
+        querySelectorAll: (s: string) => s.startsWith("time[datetime]") && name === "hero" ? [time] : [],
+        cloneNode() {
+          const copy = panel(name);
+          copy.markup = this.markup;
+          Object.assign(copy.time, time);
+          return copy;
+        },
+        contains(target: object) { return target === this || target === this.time || this.children.has(target); },
+        remove() { nodes.splice(nodes.indexOf(this), 1); },
+      };
+    }
+    const nodes = [
+      ...(count ? [panel("hero")] : setup ? [panel("empty")] : []),
+      ...(!dashboard && count > 1 ? [panel("queue")] : []),
+      ...(!dashboard && count ? [panel("bulk")] : []),
+      ...(undelivered ? [panel("undelivered")] : []),
+    ];
+    function insert(...parts: typeof nodes) {
+      for (const part of parts) {
+        part.remove = () => { nodes.splice(nodes.indexOf(part), 1); };
+        nodes.push(part);
+      }
+    }
+    const edge = { before: vi.fn(insert), after: vi.fn(insert) };
+    const link = {
+      badge: count ? { outerHTML: String(count), remove() { link.badge = null; } } : null,
+      querySelector: (s: string) => s === ".badge" ? link.badge : null,
+      append(badge: { outerHTML: string; remove(): void }) {
+        badge.remove = () => { link.badge = null; };
+        link.badge = badge;
+      },
+    };
+    const open = new Set<string>();
+    const connect = {
+      gold: !count,
+      classList: {
+        contains: (name: string) => name === "gold" && connect.gold,
+        toggle(name: string, value: boolean) { if (name === "gold") connect.gold = value; },
+      },
+    };
+    const accept = events(), cancel = events();
+    const confirmation = {
+      ...events(), showModal: vi.fn(), close: () => confirmation.fire("close"),
+      querySelector: (key: string) => key === "[data-accept]" ? accept : key === "[data-cancel]" ? cancel : {},
+    };
+    const document = {
+      ...documentEvents(), hidden: false, activeElement: null as object | null, signedIn: true,
+      body: { classList: { contains: () => false } },
+      elementFromPoint: vi.fn((_x: number, _y: number): object | null => null),
+      createElement: () => ({ remove: vi.fn() }),
+      getElementById(id: keyof typeof controls | "confirmation") {
+        if (id === "confirmation") return confirmation;
+        return nodes.find(n => n.name === "bulk")?.controls[id] ?? null;
+      },
+      querySelectorAll(s: string) {
+        if (s === regions) return nodes;
+        if (s === cards) return nodes.filter(n => n.name === "hero" || n.name === "empty");
+        if (s === "time[datetime]") return nodes.flatMap(n => n.querySelectorAll(s));
+        if (s === "[data-autosubmit]") return dashboard ? [] : [sort];
+        if (s === 'input[form="selection"]') return nodes.find(n => n.name === "bulk")?.boxes ?? [];
+        return [];
+      },
+      querySelector(s: string) {
+        if (s === '.needs-attention .calm a[href="/connections"]' && dashboard && !setup) return connect;
+        if (s === 'body.signed-in nav.side-nav a[href="/approvals"]') return this.signedIn ? link : null;
+        if (s === (dashboard ? "main > .stats" : "main > .heading:has(form.sort)")) return edge;
+        if (s.split(", ").some(part => open.has(part))) return {};
+        if (s.includes('input[form="selection"]:checked') && this.querySelectorAll('input[form="selection"]').some(b => "checked" in b && b.checked)) return {};
+        return this.querySelectorAll(s)[0] ?? null;
+      },
+    };
+    return { document, nodes, edge, link, sort, controls, boxes, open, connect, confirmation, accept, cancel, names: () => nodes.map(n => n.name) };
+  }
+
+  function visit(path = "/approvals", count = 0, setup = true) {
+    vi.useFakeTimers();
+    const location = new URL(path, "https://box.example");
+    const live = page(location.pathname, count, false, setup);
+    const selection = { isCollapsed: true, containsNode: (node: object) => live.nodes.includes(node as typeof live.nodes[number]) };
+    const window = {
+      ...events(), navigation: events(), getSelection: () => selection,
+      matchMedia: (query: string) => ({ matches: query === "(hover: hover)" }),
+    };
+    let next = page(location.pathname, count, false, setup);
+    const response = { status: 200, redirected: false, url: location.href, text: async () => "reply" };
+    const fetch = vi.fn(async (_url: string, _options: RequestInit) => response);
+    class DOMParser {
+      parseFromString(text: string, type: string) {
+        if (text !== "reply" || type !== "text/html") throw new Error("Unexpected parser input");
+        return next.document;
+      }
+    }
+    runInNewContext(script, { document: live.document, window, location, fetch, DOMParser, URL, setTimeout, clearTimeout, performance, AbortController });
+    function reply(count: number, undelivered = false, setupDone = true) {
+      next = page(location.pathname, count, undelivered, setupDone);
+      return next;
+    }
+    function hide(hidden: boolean) {
+      live.document.hidden = hidden;
+      live.document.fire("visibilitychange");
+    }
+    return { ...live, window, selection, fetch, response, reply, hide };
+  }
+
+  function mouseInSidebar(p: ReturnType<typeof visit>) {
+    p.document.fire("pointermove", { target: p.link, pointerId: 1, pointerType: "mouse", clientX: 20, clientY: 40 });
+    p.document.elementFromPoint.mockReturnValue(p.link);
+  }
+
+  it("adds the queue, keeps the sort and rebinds the bulk controls, then removes the delivered approval", async () => {
+    const p = visit("/approvals?sort=oldest");
+    const next = p.reply(2);
+    await tick();
+    expect(p.fetch).toHaveBeenCalledWith("https://box.example/approvals?sort=oldest", expect.objectContaining({
+      method: "GET", cache: "no-store", redirect: "manual", mode: "same-origin",
+    }));
+    expect(p.names()).toEqual(["hero", "queue", "bulk"]);
+    expect(p.link.badge?.outerHTML).toBe("2");
+    expect(p.nodes[0]!.time.title).toMatch(/AM|PM/);
+    const { all, clear, total } = next.controls;
+    all.checked = true;
+    all.fire("change");
+    expect(next.boxes.every(b => b.checked)).toBe(true);
+    next.boxes[0]!.checked = false;
+    next.boxes[0]!.fire("change");
+    expect(total.textContent).toBe("1 selected");
+    clear.fire("click");
+    expect(next.controls.selection.hidden).toBe(true);
+    expect(all.focus).toHaveBeenCalledOnce();
+    p.reply(0, true);
+    await tick();
+    expect(p.names()).toEqual(["empty", "undelivered"]);
+    expect(p.link.badge).toBeNull();
+    p.reply(0);
+    await tick();
+    expect(p.names()).toEqual(["empty"]);
+    expect(p.sort.value).toBe("oldest");
+    p.sort.fire("change");
+    expect(p.sort.form.requestSubmit).toHaveBeenCalledOnce();
+  });
+
+  it.each([true, false])("updates only the Dashboard card and badge with setup complete = %s", async setup => {
+    const p = visit("/", 0, setup);
+    expect(p.names()).toEqual(setup ? ["empty"] : []);
+    p.reply(1);
+    await tick();
+    expect(p.names()).toEqual(["hero"]);
+    expect(p.link.badge?.outerHTML).toBe("1");
+    p.reply(0);
+    await tick();
+    expect(p.names()).toEqual(["empty"]);
+    expect(p.link.badge).toBeNull();
+    expect(p.edge.before).toHaveBeenCalledTimes(2);
+  });
+
+  it("ignores relative time text and local changes but retains datetime in the signature", async () => {
+    const p = visit("/approvals", 1);
+    const first = p.nodes[0];
+    await tick();
+    p.reply(1).nodes[0]!.time.textContent = "2m ago";
+    await tick();
+    expect(p.nodes[0]).toBe(first);
+    expect(p.edge.after).not.toHaveBeenCalled();
+    p.reply(1).nodes[0]!.time.datetime = "2026-07-02T12:15:00Z";
+    await tick();
+    expect(p.edge.after).toHaveBeenCalledOnce();
+  });
+
+  it("moves gold between Connect integration and the Dashboard card only when the card changes", async () => {
+    const p = visit("/", 0, false);
+    p.reply(1, false, false);
+    await tick();
+    expect(p.connect.gold).toBe(false);
+    p.nodes[0]!.hovered = true;
+    p.reply(0, false, false);
+    await tick();
+    expect(p.connect.gold).toBe(false);
+    p.nodes[0]!.hovered = false;
+    await tick();
+    expect(p.names()).toEqual([]);
+    expect(p.connect.gold).toBe(true);
+  });
+
+  it.each(["/", "/approvals"])("keeps the original request under the pointer on %s until window exit", async path => {
+    const p = visit(path, 1);
+    const target = p.nodes[0]!.time;
+    p.document.fire("pointerover", { target, pointerId: 1, pointerType: "mouse" });
+    const next = p.reply(2);
+    next.nodes[0]!.time.datetime = "2026-07-02T12:15:00Z";
+    await tick();
+    expect(p.link.badge?.outerHTML).toBe("2");
+    p.document.fire("pointerout", { target, pointerId: 1, relatedTarget: p.nodes.at(-1) });
+    await tick(0);
+    expect(p.nodes[0]!.time).toBe(target);
+    p.document.fire("pointerout", { target: p.nodes.at(-1), pointerId: 1, relatedTarget: null });
+    await tick(0);
+    expect(p.nodes[0]).toBe(next.nodes[0]);
+    expect(p.fetch).toHaveBeenCalledOnce();
+  });
+
+  it.each([false, true])("protects Allow once when only the rendered request ID changes (hosted = %s)", async hosted => {
+    const p = visit();
+    mouseInSidebar(p);
+    function render(id: string) {
+      const request: OwnerSummary = {
+        id, agent: "codex", approval_mode: "owner", question: "Read a page", purpose: "Review", task_id: null,
+        created_at: "2026-07-01T12:15:00Z", expires_at: "2026-07-02T12:15:00Z", operation: { op: "read", args: {} },
+        items: [{ resource: "notion:page:abc", description: "Plan", reason: "ask", state: "pending", count: null }],
+      };
+      const html = approvalsPage([request], Date.parse(request.created_at), [], "csrf", 10, "newest", [], hosted).html;
+      const card = p.reply(1).nodes[0]!;
+      card.markup = /<section class="panel feature"[^>]*>.*?<\/section>/s.exec(html)![0];
+      expect(card.markup).toContain(`<form method="post" action="/approvals/${id}"`);
+      expect(card.markup).toMatch(/<button [^>]*data-choice="once"[^>]*value="allow_once"/);
+    }
+    render("req_A");
+    await tick();
+    await tick(850);
+    const target = p.nodes[0]!;
+    p.document.fire("pointerover", { target, pointerId: 1, pointerType: "mouse" });
+    render("req_Z");
+    await tick();
+    expect(p.nodes[0]!.markup).toContain('action="/approvals/req_A"');
+    expect(decision(p).click().defaultPrevented).toBe(false);
+    p.document.fire("pointerout", { target, pointerId: 1, relatedTarget: p.link });
+    await tick(0);
+    expect(p.nodes[0]!.markup).toContain('action="/approvals/req_Z"');
+    expect(decision(p).click().defaultPrevented).toBe(true);
+  });
+
+  it("checks :hover even without a pointerover event and applies on exit to the sidebar", async () => {
+    const p = visit("/approvals", 2);
+    const queue = p.nodes[1]!;
+    queue.hovered = true;
+    p.reply(0);
+    await tick();
+    expect(p.nodes[1]).toBe(queue);
+    queue.hovered = false;
+    p.document.fire("pointerout", { target: queue, relatedTarget: p.link, pointerId: 1 });
+    await tick(0);
+    expect(p.names()).toEqual(["empty"]);
+  });
+
+  it.each(["/", "/approvals"])("removes the old card after 3 seconds under a still mouse on %s", async path => {
+    const p = visit(path, 1);
+    const card = p.nodes[0]!;
+    card.hovered = true;
+    p.document.fire("pointermove", { target: card.time, pointerId: 1, pointerType: "mouse" });
+    p.reply(0);
+    await tick(2999);
+    expect(p.link.badge).toBeNull();
+    expect(p.nodes[0]).toBe(card);
+    await tick(1);
+    expect(p.names()).toEqual(["empty"]);
+    expect(p.fetch).toHaveBeenCalledOnce();
+  });
+
+  it("resets the idle time on movement but not on a poll", async () => {
+    const p = visit("/approvals", 1);
+    const mouse = { target: p.nodes[0], pointerId: 1, pointerType: "mouse" };
+    p.document.fire("pointerover", mouse);
+    p.reply(0);
+    await tick(2800);
+    p.document.fire("pointermove", mouse);
+    await tick(2999);
+    expect(p.nodes[0]).toBe(mouse.target);
+    await tick(1);
+    expect(p.names()).toEqual(["empty"]);
+    expect(p.fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("waits for a press to end even after the mouse is idle", async () => {
+    const p = visit("/approvals", 1);
+    const mouse = { target: p.nodes[0], pointerId: 1, pointerType: "mouse" };
+    p.document.fire("pointerover", mouse);
+    p.reply(0);
+    await tick(2800);
+    p.document.fire("pointerdown", mouse);
+    await tick(500);
+    expect(p.nodes[0]).toBe(mouse.target);
+    p.document.fire("pointerup", mouse);
+    await tick(0);
+    expect(p.names()).toEqual(["empty"]);
+  });
+
+  it.each(["/", "/approvals"])("blocks a still mouse after a reload without pointer events or :hover on %s", async path => {
+    const p = visit(path, 1);
+    await tick(6000);
+    const next = p.reply(2);
+    next.nodes[0]!.markup = "req_B";
+    await tick(1500);
+    // The next poll gets fresh markup without the localized time title.
+    p.reply(2).nodes[0]!.markup = "req_B";
+    await tick(3000);
+    expect(p.nodes[0]).toBe(next.nodes[0]);
+    const action = decision(p);
+    const mouse = { pointerId: 1, pointerType: "mouse", target: action.target, clientX: 500, clientY: 300 };
+    p.document.fire("pointerdown", mouse);
+    p.document.fire("pointerup", mouse);
+    expect(action.click(1, "mouse").defaultPrevented).toBe(true);
+    expect(action.submit().defaultPrevented).toBe(true);
+    p.document.fire("pointermove", { ...mouse, clientX: 502 });
+    await tick(849);
+    expect(action.click(1, "mouse").defaultPrevented).toBe(true);
+    await tick(1);
+    expect(action.click(1, "mouse").defaultPrevented).toBe(false);
+    expect(action.submit().defaultPrevented).toBe(false);
+  });
+
+  it.each(["blur", "hidden"])("keeps an unknown mouse position blocked through %s after a swap", async mode => {
+    const p = visit("/approvals", 1);
+    const next = p.reply(2);
+    await tick(3500);
+    expect(p.nodes[0]).toBe(next.nodes[0]);
+    if (mode === "hidden") {
+      p.hide(true);
+      p.reply(2);
+      p.hide(false);
+    } else p.window.fire("blur");
+    await tick(1000);
+    expect(decision(p).click(1, "mouse").defaultPrevented).toBe(true);
+  });
+
+  it("allows a fast click when the first move after a swap starts outside the card", async () => {
+    const p = visit();
+    p.reply(1);
+    await tick(4000);
+    const action = decision(p);
+    const mouse = { pointerId: 1, pointerType: "mouse" };
+    p.document.fire("pointermove", { ...mouse, target: p.link, clientX: 20, clientY: 40 });
+    await tick(200);
+    p.document.fire("pointermove", { ...mouse, target: action.target, clientX: 500, clientY: 300 });
+    expect(action.click(1, "mouse").defaultPrevented).toBe(false);
+  });
+
+  it.each(["/", "/approvals"])("allows a fast first click from outside the new card on %s", async path => {
+    const p = visit(path);
+    const mouse = { pointerId: 1, pointerType: "mouse" };
+    p.document.fire("pointermove", { ...mouse, target: p.link, clientX: 20, clientY: 40 });
+    p.document.elementFromPoint.mockReturnValue(p.link);
+    const next = p.reply(1);
+    await tick(4000);
+    expect(p.nodes[0]).toBe(next.nodes[0]);
+    const action = decision(p);
+    const button = { ...mouse, target: action.target, clientX: 500, clientY: 300 };
+    p.document.fire("pointerover", button);
+    p.document.fire("pointermove", button);
+    await tick(400);
+    p.document.fire("pointerdown", button);
+    p.document.fire("pointerup", button);
+    expect(action.click(1, "mouse").defaultPrevented).toBe(false);
+    expect(action.submit().defaultPrevented).toBe(false);
+  });
+
+  it.each([true, false])("uses only live :hover without coordinates (over new card = %s)", async overCard => {
+    const p = visit();
+    p.document.fire("pointerover", { target: p.link, pointerId: 1, pointerType: "mouse" });
+    p.open.add(":hover");
+    p.reply(1).nodes[0]!.hovered = overCard;
+    await tick(4000);
+    expect(decision(p).click().defaultPrevented).toBe(overCard);
+  });
+
+  it("discards the last mouse position when the mouse leaves the window before a swap", async () => {
+    const p = visit();
+    const mouse = { pointerId: 1, pointerType: "mouse", clientX: 500, clientY: 300, target: p.edge };
+    p.document.fire("pointermove", mouse);
+    p.document.fire("pointerout", { ...mouse, relatedTarget: null });
+    p.document.elementFromPoint.mockImplementation(() => p.nodes[0]!.time);
+    p.reply(1);
+    await tick(4000);
+    const action = decision(p);
+    p.document.fire("pointermove", { ...mouse, target: action.target });
+    expect(action.click(1, "mouse").defaultPrevented).toBe(false);
+  });
+
+  it.each(["blur", "hidden"])("keeps a known mouse position blocked through %s after a swap", async mode => {
+    const p = visit("/approvals", 1);
+    const mouse = { pointerId: 1, pointerType: "mouse", clientX: 500, clientY: 300 };
+    p.document.fire("pointermove", { ...mouse, target: p.nodes[0] });
+    p.document.elementFromPoint.mockImplementation(() => p.nodes[0]!.time);
+    const next = p.reply(2);
+    await tick(4000);
+    expect(p.nodes[0]).toBe(next.nodes[0]);
+    if (mode === "hidden") {
+      p.hide(true);
+      p.reply(2);
+      p.hide(false);
+    } else p.window.fire("blur");
+    await tick(1000);
+    const action = decision(p);
+    p.document.fire("pointerdown", { ...mouse, target: action.target });
+    p.document.fire("pointerup", { ...mouse, target: action.target });
+    expect(action.click(1, "mouse").defaultPrevented).toBe(true);
+  });
+
+  it.each(["move", "exit", "blur", "pagehide", "hidden"])("guards a swap without coordinates until 850 ms after %s", async end => {
+    const p = visit("/approvals", 1);
+    const mouse = { pointerId: 1, pointerType: "mouse" };
+    p.document.fire("pointerover", { ...mouse, target: p.nodes[0] });
+    const next = p.reply(2);
+    await tick(4000);
+    const target = next.nodes[0]!;
+    expect(p.nodes[0]).toBe(target);
+    // The browser can report a new target after a swap without mouse movement.
+    p.document.fire("pointerover", { ...mouse, target });
+    const action = decision(p);
+    p.document.fire("pointerdown", { ...mouse, target });
+    p.document.fire("pointerup", { ...mouse, target });
+    expect(action.click().defaultPrevented).toBe(true);
+    expect(action.submit().defaultPrevented).toBe(true);
+    if (end === "move") {
+      p.document.fire("pointermove", { ...mouse, target, clientX: 500, clientY: 300 });
+      await tick(850);
+      expect(action.click(1, "mouse").defaultPrevented).toBe(true);
+      p.document.fire("pointermove", { ...mouse, target, clientX: 501, clientY: 300 });
+    } else if (end === "exit") p.document.fire("pointerout", { ...mouse, target, relatedTarget: null });
+    else if (end === "hidden") {
+      p.hide(true);
+      // Return fresh server markup, not the live nodes with localized time titles.
+      p.reply(2);
+      p.hide(false);
+    } else p.window.fire(end);
+    await tick(849);
+    expect(p.nodes[0]).toBe(target);
+    expect(action.click().defaultPrevented).toBe(true);
+    await tick(1);
+    expect(action.click().defaultPrevented).toBe(false);
+    expect(action.submit().defaultPrevented).toBe(false);
+  });
+
+  it("limits :hover without a pointer event and guards the replacement until movement", async () => {
+    const p = visit("/approvals", 1);
+    p.nodes[0]!.hovered = true;
+    const next = p.reply(2);
+    await tick(6500);
+    expect(p.nodes[0]).toBe(next.nodes[0]);
+    const action = decision(p);
+    expect(action.click().defaultPrevented).toBe(true);
+    p.document.fire("pointermove", { target: p.link, pointerType: "mouse", pointerId: 1 });
+    await tick(850);
+    expect(action.click().defaultPrevented).toBe(false);
+  });
+
+  describe.each(["/", "/approvals"])("after a swap under a still mouse on %s", path => {
+    it.each([0, 1])("checks the mouse guard after a vertical change of %i px", async dy => {
+      const p = visit(path, 1);
+      const mouse = { pointerId: 1, pointerType: "mouse", clientX: 500, clientY: 300 };
+      p.document.fire("pointermove", { ...mouse, target: p.nodes[0] });
+      p.document.elementFromPoint.mockImplementation(() => p.nodes[0]!.time);
+      const next = p.reply(1);
+      next.nodes[0]!.markup = "new request";
+      await tick(4000);
+      expect(p.nodes[0]).toBe(next.nodes[0]);
+      const action = decision(p);
+      // WebKit can fire pointermove on scroll with the same client coordinates.
+      const button = { ...mouse, target: action.target, clientY: mouse.clientY + dy };
+      p.document.fire("pointermove", button);
+      await tick(849);
+      expect(action.click(1, "mouse").defaultPrevented).toBe(true);
+      await tick(1);
+      p.document.fire("pointerdown", button);
+      p.document.fire("pointerup", button);
+      expect(action.click(1, "mouse").defaultPrevented).toBe(dy === 0);
+      expect(action.submit().defaultPrevented).toBe(dy === 0);
+    });
+
+    it.each(["Shift", "Tab", "a", "Escape"])("blocks mouse clicks after %s but permits keyboard activation", async key => {
+      const p = visit(path, 1);
+      const mouse = { pointerId: 1, pointerType: "mouse", clientX: 500, clientY: 300 };
+      p.document.fire("pointermove", { ...mouse, target: p.nodes[0] });
+      p.document.elementFromPoint.mockImplementation(() => p.nodes[0]!.time);
+      const next = p.reply(1);
+      next.nodes[0]!.markup = "new request";
+      await tick(4000);
+      expect(p.nodes[0]).toBe(next.nodes[0]);
+      const action = decision(p);
+      p.document.fire("keydown", { key, target: p.document.body, repeat: false });
+      await tick(900);
+      p.document.fire("pointerdown", { ...mouse, target: action.target });
+      p.document.fire("pointerup", { ...mouse, target: action.target });
+      expect(action.click(1, "mouse").defaultPrevented).toBe(true);
+      expect(action.click(0, "mouse").defaultPrevented).toBe(true);
+      expect(action.click(1).defaultPrevented).toBe(true);
+      p.document.fire("keydown", { key: "Enter", target: action.target, repeat: false });
+      expect(action.click(0).defaultPrevented).toBe(false);
+      expect(action.submit().defaultPrevented).toBe(false);
+    });
+
+    it.each(["Enter", "Space", "touch", "assistive click"])("allows %s after the full guard interval", async input => {
+      const p = visit(path, 1);
+      p.document.fire("pointerover", { target: p.nodes[0], pointerId: 1, pointerType: "mouse" });
+      const next = p.reply(2);
+      next.nodes[0]!.markup = "new request";
+      await tick(3200);
+      expect(p.nodes[0]).toBe(next.nodes[0]);
+      const action = decision(p);
+      function activate() {
+        if (input === "Enter" || input === "Space") {
+          p.document.activeElement = action.target;
+          p.document.fire("keydown", { target: action.target, key: input === "Enter" ? "Enter" : " ", repeat: false });
+        } else if (input === "touch") {
+          const touch = { target: action.target, pointerId: 2, pointerType: "touch" };
+          p.document.fire("pointerdown", touch);
+          p.document.fire("pointerup", touch);
+          return action.click(1, "touch");
+        }
+        return action.click(0);
+      }
+      expect(activate().defaultPrevented).toBe(true);
+      await tick(849);
+      expect(activate().defaultPrevented).toBe(true);
+      await tick(1);
+      expect(activate().defaultPrevented).toBe(false);
+      expect(action.submit().defaultPrevented).toBe(false);
+    });
+  });
+
+  it("starts the guard on Tab even when Enter is the first click", async () => {
+    const p = visit("/approvals", 1);
+    p.document.fire("pointerover", { target: p.nodes[0], pointerId: 1, pointerType: "mouse" });
+    const next = p.reply(2);
+    await tick(4000);
+    expect(p.nodes[0]).toBe(next.nodes[0]);
+    const action = decision(p);
+    p.document.fire("keydown", { key: "Tab", repeat: false });
+    p.document.activeElement = action.target;
+    await tick(850);
+    p.document.fire("keydown", { key: "Enter", repeat: false, target: action.target });
+    expect(action.click(0).defaultPrevented).toBe(false);
+  });
+
+  it("keeps the block through key repeats and mouse clicks without movement", async () => {
+    const p = visit("/approvals", 1);
+    const mouse = { pointerId: 1, pointerType: "mouse" };
+    p.document.fire("pointerover", { ...mouse, target: p.nodes[0] });
+    const next = p.reply(2);
+    await tick(4000);
+    expect(p.nodes[0]).toBe(next.nodes[0]);
+    p.reply(2);
+    const action = decision(p);
+    // A layout change can cause pointerout and pointerover without pointermove.
+    p.document.fire("pointerout", { ...mouse, target: action.target, relatedTarget: p.link });
+    p.document.fire("pointerover", { ...mouse, target: action.target });
+    const repeat = p.document.fire("keydown", { key: "Enter", repeat: true, target: action.target });
+    expect(repeat.defaultPrevented).toBe(true);
+    expect(action.click(0, "mouse").defaultPrevented).toBe(true);
+    for (const detail of [1, 2]) {
+      await tick(1000);
+      p.document.fire("pointerdown", { ...mouse, target: action.target });
+      p.document.fire("pointerup", { ...mouse, target: action.target });
+      expect(action.click(detail, "mouse").defaultPrevented).toBe(true);
+    }
+  });
+
+  it.each(["blur", "hidden", "outside", "empty"])("protects a new card after %s without mouse movement", async mode => {
+    const p = visit("/", 1);
+    const mouse = { pointerId: 1, pointerType: "mouse", clientX: 500, clientY: 300 };
+    p.document.elementFromPoint.mockImplementation((x, y) =>
+      x === 500 && y === 300 && p.nodes[0]?.name === "hero" ? p.nodes[0].time : p.link);
+    const target = mode === "outside" ? p.link : p.nodes[0];
+    p.document.fire("pointermove", { ...mouse, target });
+    if (mode === "blur") p.window.fire("blur");
+    if (mode === "hidden") p.hide(true);
+    if (mode === "empty") {
+      p.reply(0);
+      await tick(3000);
+      expect(p.names()).toEqual(["empty"]);
+      p.document.fire("pointerout", { ...mouse, target, relatedTarget: p.link });
+    }
+    const next = p.reply(1);
+    next.nodes[0]!.markup = "new request";
+    if (mode === "hidden") {
+      p.hide(false);
+      await tick(1000);
+    } else await tick(3500);
+    expect(p.nodes[0]).toBe(next.nodes[0]);
+    const action = decision(p);
+    p.document.fire("pointerover", { ...mouse, target: action.target });
+    expect(action.click().defaultPrevented).toBe(true);
+    p.document.fire("pointermove", { ...mouse, target: action.target, clientX: 501 });
+    await tick(850);
+    expect(action.click().defaultPrevented).toBe(false);
+  });
+
+  it.each(["tap", "no hover support"])("ignores sticky :hover after %s", async mode => {
+    const p = visit("/approvals", 1);
+    const card = p.nodes[0]!;
+    card.hovered = true;
+    if (mode === "tap") {
+      const touch = { target: card.time, pointerId: 2, pointerType: "touch" };
+      for (const type of ["pointerover", "pointerdown", "pointermove", "pointerup", "pointerout"]) p.document.fire(type, touch);
+    } else p.window.matchMedia = () => ({ matches: false });
+    const next = p.reply(2);
+    await tick();
+    expect(p.nodes[0]).toBe(next.nodes[0]);
+    await tick(850);
+    expect(decision(p).click().defaultPrevented).toBe(false);
+  });
+
+  it("keeps the card and badge until all presses end, even with focus outside the card", async () => {
+    const p = visit("/", 1);
+    p.document.activeElement = p.edge;
+    p.document.fire("pointerdown", { pointerId: 1, pointerType: "mouse", target: p.link });
+    p.document.fire("pointerdown", { pointerId: 2, pointerType: "touch", target: p.nodes[0] });
+    p.reply(0);
+    await tick();
+    p.document.fire("pointerup", { pointerId: 1 });
+    await tick(0);
+    expect(p.link.badge?.outerHTML).toBe("1");
+    expect(p.names()).toEqual(["hero"]);
+    p.document.fire("pointercancel", { pointerId: 2 });
+    await tick(0);
+    expect(p.names()).toEqual(["empty"]);
+    expect(p.link.badge).toBeNull();
+  });
+
+  function decision(p: ReturnType<typeof visit>, region = 0, question = "") {
+    const button = { type: "submit", textContent: question ? "Withdraw approval" : "Allow once" };
+    const target = { ...button, closest: (s: string) => s === "button, input" ? button : null };
+    const form = {
+      elements: { namedItem: () => null }, append: vi.fn(),
+      getAttribute: (name: string) => name === "data-confirm" ? question : null,
+      requestSubmit: vi.fn(() => p.document.fire("submit", { target: form, submitter: button })),
+    };
+    p.nodes[region]!.children.add(target);
+    p.nodes[region]!.children.add(form);
+    return {
+      target,
+      click: (detail = 1, pointerType = "") => p.document.fire("click", { target, detail, pointerType }),
+      submit: () => p.document.fire("submit", { target: form, submitter: button }),
+      form,
+    };
+  }
+
+  it.each(["/", "/approvals"])("guards decision clicks, Enter and submits for 850 ms on %s", async path => {
+    const p = visit(path);
+    mouseInSidebar(p);
+    p.reply(1);
+    await tick();
+    const action = decision(p);
+    const listener = vi.fn();
+    p.document.addEventListener("click", listener);
+    expect(action.click().defaultPrevented).toBe(true);
+    await tick(849);
+    expect(action.click(0).defaultPrevented).toBe(true);
+    const submit = action.submit();
+    expect(submit.defaultPrevented).toBe(true);
+    expect(submit.stopPropagation).toHaveBeenCalledOnce();
+    expect(listener).not.toHaveBeenCalled();
+    await tick(1);
+    expect(action.click().defaultPrevented).toBe(false);
+    expect(listener).toHaveBeenCalledOnce();
+    expect(action.submit().defaultPrevented).toBe(false);
+  });
+
+  it("allows normal clicks on load and after a badge-only update", async () => {
+    const p = visit("/", 1);
+    const action = decision(p);
+    expect(action.click().defaultPrevented).toBe(false);
+    p.reply(2);
+    await tick();
+    expect(p.link.badge?.outerHTML).toBe("2");
+    expect(action.click().defaultPrevented).toBe(false);
+  });
+
+  it("allows links, non-submit controls and actions outside the card during the guard", async () => {
+    const p = visit();
+    p.reply(1);
+    await tick();
+    for (const type of [null, "button", "checkbox", "submit"]) {
+      const target = { closest: (s: string) => s === "button, input" && type ? { type } : null };
+      if (type !== "submit") p.nodes[0]!.children.add(target);
+      expect(p.document.fire("click", { target }).defaultPrevented).toBe(false);
+    }
+    const sort = { elements: { namedItem: () => null }, getAttribute: () => null };
+    expect(p.document.fire("submit", { target: sort }).defaultPrevented).toBe(false);
+  });
+
+  it("guards withdrawal before confirmation, then permits cancel and a confirmed resubmit", async () => {
+    const p = visit();
+    mouseInSidebar(p);
+    p.reply(0, true);
+    await tick();
+    const action = decision(p, 1, "Withdraw?");
+    expect(action.submit().defaultPrevented).toBe(true);
+    expect(p.confirmation.showModal).not.toHaveBeenCalled();
+    await tick(850);
+    expect(action.submit().defaultPrevented).toBe(true);
+    p.cancel.fire("click");
+    expect(action.form.requestSubmit).not.toHaveBeenCalled();
+    action.submit();
+    p.accept.fire("click");
+    expect(p.confirmation.showModal).toHaveBeenCalledTimes(2);
+    expect(action.form.requestSubmit).toHaveBeenCalledOnce();
+    expect(action.form.requestSubmit.mock.results[0]!.value.defaultPrevented).toBe(false);
+  });
+
+  it("preserves selected badge text until selection ends", async () => {
+    const p = visit("/", 1);
+    p.selection.isCollapsed = false;
+    p.selection.containsNode = node => node === p.link.badge;
+    p.reply(0);
+    await tick();
+    expect(p.link.badge?.outerHTML).toBe("1");
+    p.selection.isCollapsed = true;
+    await tick();
+    expect(p.link.badge).toBeNull();
+  });
+
+  it("waits through a slow form navigation and resumes after the browser stops it", async () => {
+    const p = visit("/", 1);
+    decision(p).submit();
+    const navigation = new AbortController();
+    p.window.navigation.fire("navigate", { signal: navigation.signal });
+    p.reply(0);
+    p.document.fire("keydown", { key: "Tab" });
+    await tick(30000);
+    expect(p.names()).toEqual(["hero"]);
+    navigation.abort();
+    await tick();
+    expect(p.names()).toEqual(["empty"]);
+  });
+
+  it("resumes on the next gesture if a stopped submit has no navigation signal", async () => {
+    const p = visit("/", 1);
+    decision(p).submit();
+    p.reply(0);
+    await tick();
+    expect(p.names()).toEqual(["hero"]);
+    p.document.fire("pointerdown", { pointerId: 1 });
+    await tick();
+    expect(p.names()).toEqual(["hero"]);
+    p.document.fire("pointerup", { pointerId: 1 });
+    await tick(0);
+    expect(p.names()).toEqual(["empty"]);
+  });
+
+  it.each(["/approvals/req_1", "/rules", "/login"])("does not poll %s", async path => {
+    const p = visit(path);
+    await tick(10000);
+    expect(p.fetch).not.toHaveBeenCalled();
+  });
+
+  it("pauses while hidden and fetches once on return without overlap", async () => {
+    const p = visit();
+    p.hide(true);
+    await tick(10000);
+    expect(p.fetch).not.toHaveBeenCalled();
+    const slow = Promise.withResolvers<typeof p.response>();
+    p.fetch.mockReturnValueOnce(slow.promise);
+    p.hide(false);
+    expect(p.fetch).toHaveBeenCalledOnce();
+    await tick(7500);
+    expect(p.fetch).toHaveBeenCalledOnce();
+    slow.resolve(p.response);
+    await tick();
+    expect(p.fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("waits for a slow request before the refresh on return", async () => {
+    const p = visit();
+    const slow = Promise.withResolvers<typeof p.response>();
+    p.fetch.mockReturnValueOnce(slow.promise);
+    await tick();
+    p.hide(true);
+    p.hide(false);
+    expect(p.fetch).toHaveBeenCalledOnce();
+    slow.resolve(p.response);
+    await tick(0);
+    expect(p.fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(["deferred", "in flight"])("drops a %s result from before the tab was hidden", async state => {
+    const p = visit();
+    const slow = Promise.withResolvers<typeof p.response>();
+    if (state === "in flight") p.fetch.mockReturnValueOnce(slow.promise);
+    p.open.add("details[open]");
+    p.reply(1);
+    await tick();
+    p.hide(true);
+    p.open.clear();
+    p.fetch.mockRejectedValueOnce(new Error("offline"));
+    p.hide(false);
+    slow.resolve(p.response);
+    await tick(0);
+    expect(p.fetch).toHaveBeenCalledTimes(2);
+    expect(p.names()).toEqual(["empty"]);
+    expect(p.edge.after).not.toHaveBeenCalled();
+  });
+
+  it("applies only the latest deferred result and leaves an unchanged card in place", async () => {
+    const p = visit("/", 1);
+    p.open.add("dialog[open]");
+    p.reply(0);
+    await tick();
+    p.reply(2);
+    await tick();
+    expect(p.link.badge?.outerHTML).toBe("2");
+    p.open.clear();
+    await tick();
+    expect(p.link.badge?.outerHTML).toBe("2");
+    expect(p.edge.before).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { status: 401 }, { status: 403 }, { status: 404 }, { status: 302 }, { status: 0 }, { redirected: true },
+    { type: "opaqueredirect" }, { status: 429, redirected: true },
+    { url: "https://box.example/login" }, { url: "https://box.example/signin?return=/" },
+    { url: "https://other.example/approvals" }, { signedIn: false },
+  ])("stops permanently on %j", async change => {
+    const p = visit();
+    const next = p.reply(1);
+    if ("signedIn" in change) next.document.signedIn = false;
+    else Object.assign(p.response, change);
+    await tick(10000);
+    p.hide(true);
+    p.hide(false);
+    await tick(10000);
+    expect(p.fetch).toHaveBeenCalledOnce();
+    expect(p.names()).toEqual(["empty"]);
+    expect(p.link.badge).toBeNull();
+  });
+
+  it("backs off on network and server errors and resumes the normal interval after success", async () => {
+    const p = visit();
+    p.fetch.mockRejectedValueOnce(new Error("offline")).mockResolvedValueOnce({ ...p.response, status: 503 });
+    p.reply(1);
+    await tick(7499);
+    expect(p.fetch).toHaveBeenCalledOnce();
+    await tick(10000);
+    expect(p.fetch).toHaveBeenCalledTimes(2);
+    await tick(1);
+    expect(p.names()).toEqual(["hero", "bulk"]);
+    await tick();
+    expect(p.fetch).toHaveBeenCalledTimes(4);
+  });
+
+  it.each([408, 429])("retries after backoff on HTTP %i", async status => {
+    const p = visit();
+    p.fetch.mockResolvedValueOnce({ ...p.response, status });
+    p.reply(1);
+    await tick(7499);
+    expect(p.fetch).toHaveBeenCalledOnce();
+    await tick(1);
+    expect(p.names()).toEqual(["hero", "bulk"]);
+  });
+
+  it("aborts a hung fetch after 15 seconds and retries after backoff", async () => {
+    const p = visit();
+    p.fetch.mockImplementationOnce((_url, { signal }) => new Promise((_resolve, reject) => {
+      signal!.addEventListener("abort", () => reject(signal!.reason));
+    }));
+    p.reply(1);
+    await tick(17499);
+    const signal = p.fetch.mock.calls[0]![1].signal!;
+    expect(signal.aborted).toBe(false);
+    await tick(1);
+    expect(signal.aborted).toBe(true);
+    await tick(4999);
+    expect(p.fetch).toHaveBeenCalledOnce();
+    await tick(1);
+    expect(p.names()).toEqual(["hero", "bulk"]);
+  });
+
+  it.each(["focus", "text", "details[open]", '[data-options][aria-expanded="true"]', "dialog[open]", "checked", "submit"])(
+    "keeps the fetched update until the end of %s even if the next fetch fails", async interaction => {
+      const p = visit("/approvals", 2);
+      if (interaction === "focus") p.document.activeElement = p.nodes[0]!.time;
+      else if (interaction === "text") p.selection.isCollapsed = false;
+      else if (interaction === "checked") p.boxes[0]!.checked = true;
+      else if (interaction === "submit") p.document.fire("submit", { target: { elements: { namedItem: () => null }, getAttribute: () => null } });
+      else p.open.add(interaction);
+      p.reply(0);
+      await tick();
+      expect(p.names()).toEqual(["hero", "queue", "bulk"]);
+      expect(p.link.badge?.outerHTML).toBe(interaction === "submit" ? "2" : undefined);
+      p.document.activeElement = null;
+      p.selection.isCollapsed = true;
+      p.boxes[0]!.checked = false;
+      p.open.clear();
+      if (interaction === "submit") p.window.fire("pageshow");
+      p.fetch.mockRejectedValueOnce(new Error("offline"));
+      await tick();
+      expect(p.names()).toEqual(["empty"]);
+      expect(p.link.badge).toBeNull();
+    });
 });

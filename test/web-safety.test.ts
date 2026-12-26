@@ -793,7 +793,7 @@ describe("hosted rules and Drive access", () => {
     // The same question as the form for full Drive access.
     const full = confirmForm((await t.post("/drive/access/full", { agent: "claude-code" })).body);
     expect([step.status, ask.action, ask.question]).toEqual([200, "/rules", full.question]);
-    expect(ask.fields).toMatchObject({ kind: "gdrive-all", agent: "claude-code", decision: "allow", operation: "*", confirmed: "1" });
+    expect(ask.fields).toMatchObject({ kind: "gdrive-all", agent: "claude-code", decision: "allow", operation: "*", confirmed_drive: "1" });
     expect(await allDrive(t, "claude-code")).toEqual([]);
     // The confirmed form keeps each check.
     expect((await t.post(ask.action, { ...ask.fields, csrf: "wrong" })).status).toBe(403);
@@ -831,6 +831,133 @@ describe("hosted rules and Drive access", () => {
     // A bad value gets its reason, not a question.
     const bad = await t.post("/rules", { kind: "gdrive-all", agent: "codex", decision: "allow", operation: "*", note: "x".repeat(5000) });
     expect([bad.status, bad.body.includes("Keep the note to"), bad.body.includes('id="confirm-step"')]).toEqual([400, true, false]);
+  });
+
+  it.each(modes)("confirmed=1 alone does not turn on full Drive access through a rule form, but confirmed_drive=1 does (%s)", async (_, extra) => {
+    const t = await filled(extra);
+    const add = { kind: "gdrive-all", agent: "claude-code", decision: "allow", operation: "*", note: "" };
+    const change = { agent: "codex", decision: "allow", operation: "*", note: "" };
+    for (const [path, fields, agent, before] of [["/rules", add, "claude-code", []], ["/rules/1", change, "codex", [["ask", "*"]]]] as const) {
+      for (const confirmed_drive of [undefined, "", "0", "true"]) {
+        const step = await t.post(path, { ...fields, confirmed: "1", ...(confirmed_drive === undefined ? {} : { confirmed_drive }) });
+        const ask = confirmForm(step.body);
+        expect([step.status, ask.action, ask.fields.confirmed_drive], path).toEqual([200, path, "1"]);
+        expect(ask.question).toMatch(/^Give .+ access to all of your Google Drive\?$/);
+        expect(await allDrive(t, agent)).toEqual(before);
+      }
+      expect((await t.post(path, { ...fields, confirmed_drive: "1", csrf: "wrong" })).status).toBe(403);
+      expect(await allDrive(t, agent)).toEqual(before);
+      expect((await t.post(path, { ...fields, confirmed_drive: "1" })).status).toBe(303);
+      expect(await allDrive(t, agent)).toEqual([["allow", "*"]]);
+    }
+    // The form for full Drive access keeps its own field.
+    expect((await t.post("/drive/access/full", { agent: "cursor", confirmed_drive: "1" })).status).toBe(200);
+    expect(await allDrive(t, "cursor")).toEqual([]);
+  });
+
+  /** Sends one form of a page through the real app.js. `fields`: what the browser sends after the owner accepts, or null when app.js asks nothing. */
+  function submitForm(page: string, pattern: RegExp, values: Record<string, string>) {
+    const tag = pattern.exec(page)?.[0];
+    expect(tag, String(pattern)).toBeDefined();
+    const attributes = Object.fromEntries([...tag!.matchAll(/ ([a-z-]+)="([^"]*)"/g)].map((m) => [m[1]!, text(m[2]!)]));
+    const questions: string[] = [];
+    const extra: Array<{ name: string; value: string; remove(): void }> = [];
+    let submit!: (e: object) => void, accept!: () => void, sent: Record<string, string> | null = null;
+    const dialog = confirmationDialog((question) => questions.push(question));
+    const message = dialog.querySelector("#confirm-message");
+    const document = {
+      addEventListener: (type: string, run: (e: object) => void) => { if (type === "submit") submit = run; },
+      getElementById: (id: string) => id !== "confirmation" ? null : { ...dialog, close() {}, querySelector: (selector: string) => selector === "#confirm-message" ? message
+        : { addEventListener: (_: string, run: () => void) => { if (selector === "[data-accept]") accept = run; } } },
+      querySelectorAll: () => [], querySelector: () => null,
+      createElement: () => { const field = { name: "", value: "", remove: () => { extra.splice(extra.indexOf(field), 1); } }; return field; },
+    };
+    runInNewContext(readFileSync(new URL("../web/assets/app.js", import.meta.url), "utf8"), { document, window: { addEventListener() {} }, location: { pathname: "/rules", search: "" }, URLSearchParams });
+    const form = {
+      getAttribute: (name: string) => attributes[name] ?? null,
+      elements: { namedItem: (name: string) => name in values ? { value: values[name] } : null },
+      append: (field: (typeof extra)[number]) => extra.push(field),
+      requestSubmit: () => { sent = { ...values, ...Object.fromEntries(extra.map((f) => [f.name, f.value])) }; submit({ target: form, preventDefault() { throw new Error("a second question"); } }); },
+    };
+    submit({ target: form, preventDefault() {}, submitter: null });
+    if (questions.length) accept();
+    expect(extra).toEqual([]);
+    return { question: questions.join(" | "), fields: sent as Record<string, string> | null };
+  }
+  const ADD = /<form method="post" action="\/rules" class="builder"[^>]*>/;
+  const EDIT = /<form method="post" action="\/rules\/\d+" class="card builder"[^>]*>/;
+  const WARNING = /^This can let 1 Allow rule take effect .*Drive file rule/;
+
+  it.each(modes)("with a script, the Add and Edit forms ask about full Drive access before their other warning, one time (%s)", async (_, extra) => {
+    const t = await filled(extra);
+    t.app.agents.add("claude-code");
+    await t.admin.rules.create("gdrive:file:file123ABC", { agent: "claude-code", decision: "allow", operation: "*", note: "" });
+    await t.admin.rules.create("gdrive:*", { agent: "claude-code", decision: "deny", operation: "*", note: "" });
+    const { id } = (await t.admin.rules.list()).find((r) => r.agent === "claude-code" && r.resource === "gdrive:*")!;
+    const full = "Give Claude Code access to all of your Google Drive? ";
+    const values = { agent: "claude-code", decision: "allow", operation: "*", note: "" };
+    const edit = (await t.get(`/rules/${id}/edit`)).body;
+
+    const changed = submitForm(edit, EDIT, values);
+    expect(changed.question.startsWith(full), changed.question).toBe(true);
+    expect(changed.question.slice(full.length)).toMatch(WARNING);
+    expect(changed.fields).toMatchObject({ confirmed: "1", confirmed_drive: "1" });
+    // Narrower than full Drive access: only the old question, and no confirmed_drive.
+    for (const change of [{ decision: "ask" }, { operation: "read" }]) {
+      const other = submitForm(edit, EDIT, { ...values, ...change });
+      expect(other.question).toMatch(/^Change this rule\? This can let /);
+      expect(other.fields).toMatchObject({ confirmed: "1" });
+      expect(other.fields).not.toHaveProperty("confirmed_drive");
+    }
+    expect((await t.post(`/rules/${id}`, changed.fields!)).location).toBe("/rules?ok=updated");
+    expect(await allDrive(t, "claude-code")).toEqual([["allow", "*"]]);
+    // The access is on, so a new note asks nothing.
+    const note = submitForm((await t.get(`/rules/${id}/edit`)).body, EDIT, { ...values, note: "New" });
+    expect(note).toEqual({ question: "", fields: null });
+    expect((await t.post(`/rules/${id}`, { ...values, note: "New" })).status).toBe(303);
+
+    await t.admin.rules.remove(id);
+    const page = (await t.get("/rules")).body;
+    // The scope field does not count for all of Drive, empty or not.
+    for (const target of ["", "Finance"]) {
+      const added = submitForm(page, ADD, { ...values, kind: "gdrive-all", target });
+      expect(added.question.startsWith(full), added.question).toBe(true);
+      expect(added.question.slice(full.length)).toMatch(WARNING);
+      expect(added.fields).toMatchObject({ confirmed: "1", confirmed_drive: "1" });
+    }
+    const folder = submitForm(page, ADD, { ...values, kind: "gdrive-folder", target: "Finance" });
+    expect(folder.question).toMatch(/^Save this rule\? This can let /);
+    expect(folder.fields).not.toHaveProperty("confirmed_drive");
+    // No other warning for this agent: app.js asks nothing, and the page of the server asks.
+    const plain = { ...values, agent: "codex", kind: "gdrive-all", target: "" };
+    expect(submitForm(page, ADD, plain)).toEqual({ question: "", fields: null });
+    await t.admin.rules.remove(1);
+    expect(confirmForm((await t.post("/rules", plain)).body).question).toBe("Give Codex access to all of your Google Drive?");
+    expect((await t.post("/rules", submitForm(page, ADD, { ...values, kind: "gdrive-all", target: "" }).fields!)).location).toBe("/rules?ok=created");
+    expect(await allDrive(t, "claude-code")).toEqual([["allow", "*"]]);
+  });
+
+  it.each(modes)("with a script, a Drive default asks about full Drive access one time, with the name that the server uses (%s)", async (_, extra) => {
+    const t = connect(await filled(extra));
+    t.app.googleTokens.save("work", { access_token: "at", refresh_token: "rt", expires_at: Date.now() + 3_600_000, scope: "https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/drive.readonly" });
+    // Two agents with one name. The second one has no rule on all of Drive.
+    vi.spyOn(t.admin.agents, "list").mockResolvedValue((await t.admin.agents.list()).flatMap((a) => [{ ...a, label: "Helper" }, { ...a, id: "helper-two", label: "Helper" }]) as never);
+    const page = (await t.get("/rules")).body;
+    const cells = [...defaultsTable(page).matchAll(/<form method="post" action="(\/rules(?:\/\d+)?)" class="default-cell" data-full-drive[\s\S]*?<\/form>/g)];
+    expect(cells).toHaveLength(2);
+    const questions = [];
+    for (const [form, action] of cells) {
+      const fields = Object.fromEntries([...form.matchAll(/type="hidden" name="([^"]+)" value="([^"]*)"/g)].map((m) => [m[1]!, text(m[2]!)]));
+      const done = submitForm(form, /<form[^>]*>/, { ...fields, decision: "allow" });
+      const { question } = confirmForm((await t.post(action!, { ...fields, decision: "allow", confirmed: "1" })).body);
+      expect(question).toMatch(/^Give .+ access to all of your Google Drive\?$/);
+      expect(done.question.startsWith(question), done.question).toBe(true);
+      expect(done.question.split("Google Drive?")).toHaveLength(2);
+      expect(done.fields).toMatchObject({ confirmed: "1", confirmed_drive: "1" });
+      expect((await t.post(action!, done.fields!)).status).toBe(303);
+      questions.push(question);
+    }
+    expect(new Set(questions).size).toBe(2);
   });
 
   it("/rules shows no message for a key that every object has", async () => {

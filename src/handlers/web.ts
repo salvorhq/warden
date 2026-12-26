@@ -586,6 +586,9 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
   const approvalRefused = (c: OwnerContext) => commandRefused(c, "approvals", { href: `/approvals${sortOf(c.form) === "oldest" ? "?sort=oldest" : ""}`, label: "Back to Approvals" });
   /** The confirmation modal of app.js adds this field. Without it, a destructive form changes nothing. */
   const isConfirmed = (c: OwnerContext) => c.form?.get("confirmed") === "1";
+  /** The owner saw the question about full Drive access. A rule form can ask about something else, so `confirmed` alone does not say this. */
+  const isDriveConfirmed = (c: OwnerContext) => c.form?.get("confirmed_drive") === "1";
+  const DRIVE_CONFIRMED: [string, string] = ["confirmed_drive", "1"];
   /**
    * The confirmation page: a destructive form came without `confirmed`, such as from a browser without a script. The
    * caller asks the owner again before it reads the data of the question.
@@ -1059,9 +1062,9 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
       // The lookup can take seconds. The owner must still be the same owner when the rule is saved.
       await c.current();
       const input = ruleInput(form);
-      const opened = isConfirmed(c) ? undefined : fullDriveAgent(resource, input);
+      const opened = isDriveConfirmed(c) ? undefined : fullDriveAgent(resource, input);
       if (opened) {
-        return await askFullDrive(c, opened, connector, keep(c, "kind", "target", "agent", "decision", "operation", "note"));
+        return await askFullDrive(c, opened, connector, [...keep(c, "kind", "target", "agent", "decision", "operation", "note"), DRIVE_CONFIRMED]);
       }
       const saved = await admin.rules.create(resource, input);
       return redirect(c.res, ruleReturn(connector === connectorOf(saved.resource) ? connector : undefined, "created"));
@@ -1190,9 +1193,9 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     try {
       await c.current();
       // A new note on full Drive access that is already on for this agent opens nothing, so it needs no question.
-      const opened = isConfirmed(c) || rule.source !== "owner" ? undefined : fullDriveAgent(rule.resource, input);
+      const opened = isDriveConfirmed(c) || rule.source !== "owner" ? undefined : fullDriveAgent(rule.resource, input);
       if (opened && !(rule.decision === "allow" && rule.operation === "*" && rule.agent === opened)) {
-        return await askFullDrive(c, opened, ruleSource(c), keep(c, "agent", "decision", "operation", "note"));
+        return await askFullDrive(c, opened, ruleSource(c), [...keep(c, "agent", "decision", "operation", "note"), DRIVE_CONFIRMED]);
       }
       if (!await admin.rules.update(Number(id), input)) throw new RuleInputError("Only owner rules can change.");
     } catch (error) {

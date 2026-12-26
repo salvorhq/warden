@@ -1054,7 +1054,8 @@ function effectiveDefault(own: RuleRow | undefined, any: RuleRow | undefined, id
   return own?.decision ?? any?.decision ?? (id === "google-drive" ? null : "ask");
 }
 
-function defaultCell(id: ConnectorId, agent: string, defaults: Map<string, RuleRow>, csrf: string, index: RuleIndex, names?: ChatNames): Raw {
+/** One cell, and its warnings. app.js shows a warning in the question. The note without a script shows it outside the table, so each row has the same height. */
+function defaultCell(id: ConnectorId, agent: string, defaults: Map<string, RuleRow>, csrf: string, index: RuleIndex, names?: ChatNames): { cell: Raw; warnings: Raw[] } {
   const own = defaults.get(`${id} ${agent}`);
   const any = agent === "*" ? undefined : defaults.get(`${id} *`);
   const now = effectiveDefault(own, any, id);
@@ -1078,18 +1079,24 @@ function defaultCell(id: ConnectorId, agent: string, defaults: Map<string, RuleR
   const drive = id === "google-drive";
   const allow = drive ? fullDriveQuestion(agent, index.nameOf) : `Let ${name.replace(/^Any/, "any")} use all of ${CONNECTOR_NAME[id]} without a question to you?`;
   const from = `inherited-${id}-${agent === "*" ? "any" : agent}`;
-  return html`<td><form method="post" action="${own ? `/rules/${own.id}` : "/rules"}" class="default-cell"${drive ? html` data-full-drive="${fullDriveQuestions([agent], index.nameOf)}"` : ""} data-confirm-allow="${allow}${opens || allowed ? ` ${opens || allowed}` : ""}"${opens ? html` data-confirm-ask="Change this default to Ask me? ${opens}"` : ""}${denied ? html` data-confirm-deny="Change this default to Deny? ${denied}"` : ""}>${csrfField(csrf)}
+  const title = `${CONNECTOR_NAME[id]} for ${name}`;
+  const warnings = ([["Ask me or Allow", opens], ["Allow", allowed], ["Deny", denied]] as const)
+    .flatMap(([choice, warning]) => warning ? [html`<p><b>${title}.</b> If you choose ${choice}: ${warning}</p>`] : []);
+  const cell = html`<td><form method="post" action="${own ? `/rules/${own.id}` : "/rules"}" class="default-cell"${drive ? html` data-full-drive="${fullDriveQuestions([agent], index.nameOf)}"` : ""} data-confirm-allow="${allow}${opens || allowed ? ` ${opens || allowed}` : ""}"${opens ? html` data-confirm-ask="Change this default to Ask me? ${opens}"` : ""}${denied ? html` data-confirm-deny="Change this default to Deny? ${denied}"` : ""}>${csrfField(csrf)}
 ${own ? "" : html`<input type="hidden" name="kind" value="${ALL_KIND[id]}">`}<input type="hidden" name="agent" value="${agent}"><input type="hidden" name="operation" value="*"><input type="hidden" name="note" value="${own?.note ?? ""}">
-<select name="decision" class="decision ${now ?? "deny"}" aria-label="${CONNECTOR_NAME[id]} for ${name}"${inherited ? html` aria-describedby="${from}"` : ""} required>${empty}${(["ask", "allow", "deny"] as const).map((d) => html`<option value="${d}"${selected(!unset && !inherited && d === now)}>${DECISION_LABEL[d]}</option>`)}</select><button class="cell-save">Save</button>${inherited ? html`<span class="sr" id="${from}">From any agent</span>` : ""}</form>${opens ? html`<p class="inherited">If you choose Ask me or Allow: ${opens}</p>` : ""}${allowed ? html`<p class="inherited">If you choose Allow: ${allowed}</p>` : ""}${denied ? html`<p class="inherited">If you choose Deny: ${denied}</p>` : ""}</td>`;
+<select name="decision" class="decision ${now ?? "deny"}" aria-label="${title}"${inherited ? html` aria-describedby="${from}"` : ""} required>${empty}${(["ask", "allow", "deny"] as const).map((d) => html`<option value="${d}"${selected(!unset && !inherited && d === now)}>${DECISION_LABEL[d]}</option>`)}</select><button class="cell-save">Save</button>${inherited ? html`<span class="sr" id="${from}">From any agent</span>` : ""}</form></td>`;
+  return { cell, warnings };
 }
 
 function defaultRules(rules: RuleRow[], agents: string[], csrf: string, ids: readonly ConnectorId[], index: RuleIndex, connected: ReadonlySet<ConnectorId> | null, names?: ChatNames, unavailable: readonly ConnectorId[] = [], retry = "/rules"): Raw {
   const columns = agents.length ? agents : ["*"];
   const defaults = new Map(rules.flatMap((r): Array<[string, RuleRow]> => { const id = defaultOf(r); return id ? [[`${id} ${r.agent}`, r]] : []; }));
+  const rows = connected === null ? [] : ids.filter((id) => connected.has(id)).map((id) => ({ id, cells: columns.map((a) => defaultCell(id, a, defaults, csrf, index, names)) }));
+  const warnings = rows.flatMap((row) => row.cells.flatMap((c) => c.warnings));
   return html`<section class="panel" aria-labelledby="defaults-title"><div class="panel-head"><div class="info-title"><h2 id="defaults-title">Default rules</h2>
 ${info("defaults-info", "Default rules", html`<p>Choose the default access for each agent and integration. A change to your data still asks you, unless a custom rule allows that exact change. “Inherited” means that the choice comes from the default for any agent. With “No default”, Warden asks you, but a custom rule can open a part without a question. Google Drive stays closed without a rule.</p>`)}</div></div>
-${connected === null ? notice("Warden cannot check your integrations now.", [{ href: retry, label: "Retry" }]) : html`<div class="scroll-x" tabindex="0" role="group" aria-label="Default rules table"><table class="matrix"><thead><tr><th>Integration</th>${columns.map((a) => html`<th>${who(a, index.nameOf)}</th>`)}</tr></thead>
-<tbody>${ids.filter((id) => connected.has(id)).map((id) => html`<tr><th scope="row">${serviceChip(id)}</th>${columns.map((a) => defaultCell(id, a, defaults, csrf, index, names))}</tr>`)}
+${connected === null ? notice("Warden cannot check your integrations now.", [{ href: retry, label: "Retry" }]) : html`${warnings.length ? html`<noscript><div class="card"><h3>Before you save a default rule</h3>${warnings}</div></noscript>` : ""}<div class="scroll-x" tabindex="0" role="group" aria-label="Default rules table"><table class="matrix"><thead><tr><th>Integration</th>${columns.map((a) => html`<th>${who(a, index.nameOf)}</th>`)}</tr></thead>
+<tbody>${rows.map(({ id, cells }) => html`<tr><th scope="row">${serviceChip(id)}</th>${cells.map((c) => c.cell)}</tr>`)}
 ${ids.filter((id) => !connected.has(id)).map((id) => html`<tr><th scope="row">${serviceChip(id)}</th>
 <td colspan="${columns.length}"><a class="button connect-button" aria-label="Connect ${CONNECTOR_NAME[id]}" href="/connections#${id}">${glyph("plus")}Connect</a></td></tr>`)}
 ${unavailable.map((id) => html`<tr class="unavailable" aria-disabled="true"><th scope="row">${serviceChip(id)}</th>

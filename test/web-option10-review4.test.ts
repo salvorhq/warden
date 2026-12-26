@@ -67,7 +67,8 @@ describe("a new Drive default that opens a folder with no question (M1)", () => 
     const part = cell(await text("/rules"));
     expect(attr(part, "data-confirm-ask")).toBe(`Change this default to Ask me? ${OPENS}`);
     expect(attr(part, "data-confirm-allow")).toContain(OPENS);
-    expect(part).toContain(`If you choose Ask me or Allow: ${OPENS}`);
+    expect(part).not.toContain("If you choose");
+    expect(await text("/rules")).toContain(`<b>Google Drive for Codex.</b> If you choose Ask me or Allow: ${OPENS}</p>`);
     // The warning is true: the policy of a real call lets the folder pass after the change.
     const read = () => new DrivePolicy(app.rules, 0).decide({ agent: "codex", operation: "read", target: { levels: [["fldFinance"]] }, purposeFit: 1 }).kind;
     expect(read()).toBe("deny");

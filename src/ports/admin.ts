@@ -38,15 +38,18 @@ export interface AgentsAdmin {
   remove(id: string): Promise<boolean>;
 }
 
-/** The fields of a rule form, as text. The command validates them. */
-export interface RuleInput { agent: string; decision: string; operation: string; note: string }
+/** The fields of a rule form, as text. The command validates them. `confirmedDrive`: the owner answered the question about full Drive access. */
+export interface RuleInput { agent: string; decision: string; operation: string; note: string; confirmedDrive?: boolean }
 
 export interface RulesAdmin {
   list(): Promise<RuleRow[]>;
   get(id: number): Promise<RuleRow | undefined>;
   /** Each change and its audit entry commit together. A bad value throws RuleInputError. A duplicate throws RuleConflictError. */
   create(resource: string, input: RuleInput): Promise<RuleRow>;
-  /** undefined: no owner rule has this id. */
+  /**
+   * undefined: no owner rule has this id. An update that turns on full Drive access without `confirmedDrive` throws
+   * FullDriveUnconfirmedError and changes nothing. The commit decides this on the rule as it is then.
+   */
   update(id: number, input: RuleInput): Promise<RuleRow | undefined>;
   /** `version` (removalVersions): the rule and the effect of its removal that the owner confirmed. The commit checks it: another version throws RuleChangedError and removes nothing. */
   remove(id: number, options?: { version?: string }): Promise<boolean>;

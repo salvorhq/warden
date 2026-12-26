@@ -80,12 +80,22 @@ export interface RuleInput {
   decision: string;
   operation: string;
   note: string;
+  /** The owner answered the question about full Drive access. Only RuleChanges.update reads it. */
+  confirmedDrive?: boolean;
 }
 
 export class RuleInputError extends Error {
   constructor(message: string) {
     super(message);
     this.name = "RuleInputError";
+  }
+}
+
+/** This update turns on full Drive access, and the owner did not answer its question. Nothing changed. */
+export class FullDriveUnconfirmedError extends Error {
+  constructor() {
+    super("This change turns on full Drive access. It needs the confirmation of the owner.");
+    this.name = "FullDriveUnconfirmedError";
   }
 }
 
@@ -109,6 +119,18 @@ export function checkRuleInput(resource: string, input: RuleInput): { agent: str
 }
 
 /**
+ * The agent that gets full Drive access from this rule: Allow for any kind of request on all of Drive. Another rule gives
+ * undefined. It reads the checked values, because an empty kind of request also means any kind.
+ * `before`: the rule that this one replaces. Access that is already on for the same agent is not new.
+ */
+export function newFullDriveAgent(resource: string, input: RuleInput, before?: RuleRow): string | undefined {
+  if (resource !== "gdrive:*") return undefined;
+  const { agent, decision, operation } = checkRuleInput(resource, input);
+  if (decision !== "allow" || operation !== "*") return undefined;
+  return before?.decision === "allow" && before.operation === "*" && before.agent === agent ? undefined : agent;
+}
+
+/**
  * the web app is the only place that changes rules.
  * Each change and its audit entry commit in one transaction.
  */
@@ -125,10 +147,15 @@ export class RuleChanges {
     }).immediate();
   }
 
+  /**
+   * The commit compares with the rule as it is now, because another request can change it after the form was checked.
+   * `confirmedDrive` is in the input, so an adapter that gives only (id, input) keeps it. Without it, the update is refused.
+   */
   update(id: number, input: RuleInput): RuleRow | undefined {
     return this.db.transaction(() => {
       const before = this.rules.get(id);
       if (!before || before.source !== "owner") return undefined;
+      if (input.confirmedDrive !== true && newFullDriveAgent(before.resource, input, before) !== undefined) throw new FullDriveUnconfirmedError();
       const row = this.rules.updateOwnerRule(id, checkRuleInput(before.resource, input));
       if (row) this.log("update", id, before, row);
       return row;

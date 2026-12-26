@@ -867,6 +867,64 @@ describe("hosted rules and Drive access", () => {
     expect(await allDrive(t, "cursor")).toEqual([]);
   });
 
+  /** Runs `change` after the handler reads the rule and before it saves, as a second request can do. */
+  const raceBeforeSave = (t: Harness, change: () => Promise<unknown>) => {
+    const get = t.admin.rules.get.bind(t.admin.rules);
+    vi.spyOn(t.admin.rules, "get").mockImplementationOnce(async (id) => { const row = await get(id); await change(); return row; });
+  };
+
+  it.each(modes)("a note change does not turn full Drive access on again after another request changed the rule (%s)", async (_, extra) => {
+    const full = { agent: "codex", decision: "allow", operation: "*", note: "" };
+    for (const other of [{ ...full, decision: "deny" }, { ...full, decision: "ask" }, { ...full, operation: "read" }, { ...full, agent: "claude-code", confirmed_drive: "1" }]) {
+      // `confirmed` alone is the answer to another question.
+      for (const confirmed of [{}, { confirmed: "1" }] as Array<Record<string, string>>) {
+        const t = await filled(extra);
+        t.app.agents.add("claude-code");
+        expect((await t.post("/rules/1", { ...full, confirmed_drive: "1" })).location).toBe("/rules?ok=updated");
+        raceBeforeSave(t, async () => expect((await t.post("/rules/1", other)).location).toBe("/rules?ok=updated"));
+        const step = await t.post("/rules/1", { ...full, note: "Trial", ...confirmed });
+        const ask = confirmForm(step.body);
+        expect([step.status, ask.action, ask.question]).toEqual([409, "/rules/1", "Give Codex access to all of your Google Drive?"]);
+        expect(step.body).toContain("This rule changed before Warden saved your change. Nothing was saved.");
+        expect(await t.admin.rules.get(1)).toMatchObject({ agent: other.agent, decision: other.decision, operation: other.operation, note: null });
+        expect(t.app.audit.tail(2).map(({ entry }) => entry.rule?.after?.decision).sort()).toEqual(["allow", other.decision].sort());
+        // The owner can still answer the question.
+        expect(ask.fields).toMatchObject({ agent: "codex", decision: "allow", operation: "*", note: "Trial", confirmed_drive: "1" });
+        expect((await t.post(ask.action, { ...ask.fields, csrf: "wrong" })).status).toBe(403);
+        expect((await t.post(ask.action, ask.fields)).location).toBe("/rules?ok=updated");
+        expect(await t.admin.rules.get(1)).toMatchObject({ agent: "codex", decision: "allow", operation: "*", note: "Trial" });
+      }
+    }
+  });
+
+  it.each(modes)("a new full Drive rule always needs its question, and never replaces a rule that another request saved (%s)", async (_, extra) => {
+    const add = { kind: "gdrive-all", agent: "codex", decision: "allow", operation: "*", note: "" };
+    for (const [path, fields, done] of [["/rules", add, { confirmed_drive: "1" }], ["/drive/access/full", { agent: "codex" }, { confirmed: "1" }]] as const) {
+      const t = await filled(extra);
+      expect((await t.post("/rules/1", { ...add, confirmed_drive: "1" })).status).toBe(303);
+      // The access is on, and the request still gets the question.
+      expect((await t.post(path, fields)).status, path).toBe(200);
+      await t.admin.rules.update(1, { agent: "codex", decision: "deny", operation: "*", note: "" });
+      expect((await t.post(path, fields)).status, path).toBe(200);
+      expect((await t.post(path, { ...fields, ...done })).status, path).toBe(400);
+      expect(await allDrive(t, "codex")).toEqual([["deny", "*"]]);
+    }
+  });
+
+  it.each(modes)("the Default rules table has no warning in a row, and the note without a script has them all (%s)", async (_, extra) => {
+    const page = (await connect(await filled(extra)).get("/rules")).body;
+    const table = between(page, '<table class="matrix">', "</table>");
+    expect(table).not.toMatch(/<p[ >]/);
+    expect(cellOf(page, "Gmail for Codex").select).toContain("Inherited (Deny)");
+    const note = between(page, "<noscript>", "</noscript>");
+    expect(page.indexOf("<noscript>")).toBeLessThan(page.indexOf('<table class="matrix">'));
+    // The words of each modal question that names other rules.
+    const asked = [...table.matchAll(/ data-confirm-(?:allow|ask|deny)="[^"]*\? ([^"]+)"/g)].map((m) => m[1]!);
+    expect(asked.length).toBeGreaterThan(0);
+    for (const warning of asked) expect(note).toContain(warning);
+    expect(note).toContain("<b>Gmail for Codex.</b> If you choose Ask me or Allow: This can let 1 Allow rule take effect");
+  });
+
   /** Sends one form of a page through the real app.js. `fields`: what the browser sends after the owner accepts, or null when app.js asks nothing. */
   function submitForm(page: string, pattern: RegExp, values: Record<string, string>) {
     const tag = pattern.exec(page)?.[0];

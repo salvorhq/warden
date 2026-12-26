@@ -514,8 +514,9 @@ main a.subject:hover { color: var(--light) }
 .matrix thead th { padding-block: 13px; border: 0 }
 .matrix th:first-child { padding-left: var(--pad) }
 .default-cell { position: relative; display: flex !important; align-items: center; gap: 8px !important }
-/* A default is a dropdown field: the color of the decision, a clear edge, and a chevron behind a divider. */
-.decision { width: 152px; padding-right: 42px; font-weight: 700; box-shadow: inset 0 1px #ffffff0a, 0 1px 2px #0006;
+/* A default is a dropdown field: the color of the decision, a clear edge, and a chevron behind a divider.
+   The width fits the longest label, "Inherited (Ask me)". */
+.decision { flex: none; width: 184px; padding-right: 42px; font-weight: 700; box-shadow: inset 0 1px #ffffff0a, 0 1px 2px #0006;
   background-image: url('/static/v3-chevron.svg'),linear-gradient(var(--divider),var(--divider));
   background-position: right 8px center,right 32px center; background-size: 16px 16px,1px 19px;
   --divider: color-mix(in srgb,currentColor 35%,transparent);
@@ -524,9 +525,11 @@ main a.subject:hover { color: var(--light) }
 .decision.allow { color: var(--green) }
 .decision.ask { color: var(--amber) }
 .decision.deny { color: var(--red) }
-/* Connect is a button: a raised square field with an edge. The badges next to it are round and flat. */
-main a.connect-button { background-color: #ffffff17; border-color: #ffffff47; color: var(--text); box-shadow: inset 0 1px #ffffff14, 0 1px 2px #0006 }
-main a.connect-button:hover { background-color: #ffffff26; border-color: #ffffff80; color: white }
+/* Connect is a button: a solid raised surface, a bright edge and an icon. The fields have a decision color, and the badges are flat. */
+main a.connect-button { background-color: #30343f; border-color: #ffffff6b; color: white; font-weight: 700; gap: 7px; padding-inline: 12px 15px;
+  background-image: linear-gradient(#ffffff1f,transparent); box-shadow: inset 0 1px #ffffff2e, 0 2px 6px #0008 }
+main a.connect-button:hover { background-color: #424753; border-color: #ffffffb3; color: white }
+main a.connect-button .icon { width: 15px; height: 15px }
 .matrix .unavailable .pill { color: var(--muted) }
 /* The same height as a row with a field: 37px, the padding and the line. */
 .matrix .unavailable :is(td,th) { height: 54px }

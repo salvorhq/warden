@@ -540,6 +540,7 @@ main .rule-scope { color: var(--soft); margin-top: 8px }
 .tabs input:checked + label { border-color: #c9a96e40; background: #c9a96e1f; color: var(--light) }
 .tabs input:focus-visible + label { outline: 2px solid var(--light); outline-offset: 2px }
 .tab-panel { display: none }
+[data-tab="codex"] pre { max-height: 260px; overflow: auto }
 .tab-part + .tab-part { margin-top: 18px; padding-top: 18px; border-top: 1px solid var(--line) }
 .harness:has(#tab-claude:checked) [data-tab="claude"],
 .harness:has(#tab-codex:checked) [data-tab="codex"],

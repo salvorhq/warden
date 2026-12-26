@@ -1,3 +1,4 @@
+import { CODEX_STEPS, codexCommand } from "../src/codex-setup.js";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -267,7 +268,7 @@ describe("the Agents page", () => {
   it("the snippet follows the harness, and an unknown harness gives the general one", async () => {
     const t = open();
     const snippet = async (id: string, harness: string) => (await t.post("/agents", { id, harness })).text();
-    expect(await snippet("a1", "codex")).toContain("--bearer-token-env-var WARDEN_TOKEN");
+    expect(await snippet("a1", "codex")).toContain("Bearer &#60;token&#62;");
     expect(await snippet("a2", "vscode")).toContain("&#34;servers&#34;");
     for (const [id, harness] of [["a3", "cursor"], ["a4", "grok"], ["a5", "custom"], ["a6", "<script>"]] as const) {
       const body = await snippet(id, harness);
@@ -279,7 +280,7 @@ describe("the Agents page", () => {
   it("the token is in its own block only, and each setup text has a placeholder", async () => {
     const t = open();
     for (const [harness, placeholder] of [
-      ["claude", "Bearer ${WARDEN_TOKEN}"], ["codex", "--bearer-token-env-var WARDEN_TOKEN"], ["cursor", "Bearer &#60;token&#62;"],
+      ["claude", "Bearer ${WARDEN_TOKEN}"], ["codex", "Bearer &#60;token&#62;"], ["cursor", "Bearer &#60;token&#62;"],
       ["grok", "Bearer &#60;token&#62;"], ["vscode", "Bearer &#60;token&#62;"], ["custom", "Bearer &#60;token&#62;"],
     ] as const) {
       const body = await (await t.post("/agents", { id: `agent-${harness}`, harness })).text();
@@ -295,19 +296,21 @@ describe("the Agents page", () => {
     }
   });
 
-  it("Codex Desktop has the token in http_headers, and Claude Desktop starts with its own connector (review M3)", async () => {
+  it("Codex has one setup for its CLI and its Desktop app, and Claude Desktop starts with its own connector (review M3)", async () => {
     const t = open();
     const text = (s: string) => s.replace(/&#(\d+);/g, (_, n: string) => String.fromCharCode(Number(n)));
     const parts = async (id: string, harness: string) => {
       const body = await (await t.post("/agents", { id, harness })).text();
       const panel = new RegExp(`<div class="tab-panel" data-tab="${harness}">.*?</p></div></div>`, "s").exec(body)![0];
-      return [...panel.matchAll(/<strong>([^<]+)<\/strong><div class="copy-box"><pre><code>([^<]*)<\/code>/g)].map((m) => [m[1]!, text(m[2]!)] as const);
+      return [...panel.matchAll(/<strong>([^<]+)<\/strong><div class="copy-box"><pre[^>]*><code>([^<]*)<\/code>/g)].map((m) => [m[1]!, text(m[2]!)] as const);
     };
     const codex = await parts("codex", "codex");
-    expect(codex.map(([name]) => name)).toEqual(["Codex Desktop", "Codex CLI"]);
+    expect(codex.map(([name]) => name)).toEqual(["Codex CLI and Codex Desktop", "Or use a command"]);
+    const shown = text((await (await t.post("/agents", { id: "codex-2", harness: "codex" })).text()).replace(/<\/?code>/g, ""));
+    CODEX_STEPS.forEach((step, i) => expect(shown).toContain(`<br>${i + 1}. ${step.replaceAll("`", "")}<br>`));
     expect(codex[0]![1]).toBe('[mcp_servers.warden]\nurl = "<warden-mcp-url>"\nhttp_headers = { Authorization = "Bearer <token>" }');
-    expect(codex[0]![1]).not.toContain("bearer_token_env_var");
-    expect(codex[1]![1]).toBe('codex mcp add warden --url "<warden-mcp-url>" --bearer-token-env-var WARDEN_TOKEN');
+    // The copied command is the tested one: the page changes no character of it.
+    expect(codex[1]![1]).toBe(codexCommand("<warden-mcp-url>"));
     const claude = await parts("desk", "claude-desktop");
     expect(claude.map(([name]) => name)).toEqual(["Custom connector", "Local server"]);
     expect(claude[0]![1]).toBe("Authorization: Bearer <token>");
@@ -318,6 +321,13 @@ describe("the Agents page", () => {
     const form = await (await t.get("/agents")).text();
     expect(form).toContain("http_headers = { Authorization = ");
     expect(form).not.toMatch(/mcp-remote(?!@0\.19\.1)/);
+  });
+
+  it("each Codex copy button has its own name, and the keyboard can focus and scroll each text", async () => {
+    const body = await (await open().post("/agents", { id: "codex", harness: "codex" })).text();
+    const panel = /<div class="tab-panel" data-tab="codex">.*?<\/p><\/div><\/div>/s.exec(body)![0];
+    expect([...panel.matchAll(/<button[^>]* data-copy aria-label="([^"]+)">/g)].map((m) => m[1])).toEqual(["Copy setup: Codex configuration", "Copy setup: Codex command"]);
+    expect([...panel.matchAll(/<pre tabindex="0" role="group" aria-label="([^"]+)">/g)].map((m) => m[1])).toEqual(["Codex configuration", "Codex command"]);
   });
 
   it.each(["agents", "rules"] as const)("a failed read of the %s after the agent is added does not lose the token", async (list) => {

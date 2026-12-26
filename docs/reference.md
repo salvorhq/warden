@@ -356,7 +356,7 @@ For Claude Code:
 claude mcp add --transport http warden http://<tailscale-ip>:7410/mcp --header "Authorization: Bearer <claude-agent-token>"
 ```
 
-For Codex Desktop, add this entry to `~/.codex/config.toml`:
+For Codex, the entry in `~/.codex/config.toml` is the same for Codex CLI and Codex Desktop:
 
 ```toml
 [mcp_servers.warden]
@@ -365,29 +365,20 @@ http_headers = { Authorization = "Bearer <codex-agent-token>" }
 tool_timeout_sec = 150
 ```
 
-An app of macOS does not get the variables of your shell, so do not use `bearer_token_env_var` there.
-The file then holds the token. Do not share it.
+If the file already has settings, the [Codex setup command](install.md#codex-setup-command) is the easy way. To edit the file by hand, follow these steps:
 
-For the Codex CLI, set the token in the environment before you start Codex:
+1. Run `if [ -e ~/.codex ] && [ ! -x ~/.codex ] || [ -L ~/.codex ] || [ -L ~/.codex/config.toml ] || { [ -e ~/.codex/config.toml ] && [ -z "$(/usr/bin/find ~/.codex/config.toml -type f -links 1)" ]; }; then echo STOP; else echo OK; fi` and continue only if it prints OK. If not, a path is a symbolic link, the file has a hard link or is not a regular file, or you cannot open the folder: the token could go into a shared folder or a repository.
+2. If the file does not exist, run `mkdir -p ~/.codex` and `touch ~/.codex/config.toml`. Before you add the token, always run `chmod 600 ~/.codex/config.toml`. If one of these commands fails, stop.
+3. Search the file for `mcp_servers` and for a backslash (`\`), because an escape can hide a name. If you find neither, add the text above on a new line at the end of the file.
+4. Do not edit by hand if the Warden entry has `command`, `args`, `env`, `env_vars`, `cwd`, `bearer_token`, `http_headers_helper`, or `Authorization` (in any letter case) in `env_http_headers` or more than once in `http_headers`. Also do not edit by hand if `url` must change to another server (scheme, host or port) and the entry has other headers in `http_headers` or `env_http_headers`: Codex would send them to the new server. The setup command also refuses such an entry. Leave the file as it is and ask for help.
+5. If the file has a Warden entry with `url` and with `Authorization` in `http_headers`, set these two to the values above, in place. Remove `bearer_token_env_var` (inside braces, also remove one comma next to it). Keep the other settings. The entry can have any form: a table, a quoted name such as `[mcp_servers."\u0077arden"]`, dotted keys, or braces. Never add a second Warden entry, and never put a `[table]` header inside braces.
+6. In all other cases, do not edit by hand. Use the setup command. If the command refuses, leave the file as it is and ask for help.
+7. Put the token in place of `<codex-agent-token>`. Then quit Codex and open it again.
 
-```sh
-export WARDEN_TOKEN='<codex-agent-token>'
-codex mcp add warden --url http://<tailscale-ip>:7410/mcp --bearer-token-env-var WARDEN_TOKEN
-```
+The file then holds the token, so do not share it.
 
-For the Codex CLI, you can instead add this entry to `~/.codex/config.toml`:
-
-```toml
-[mcp_servers.warden]
-url = "http://<tailscale-ip>:7410/mcp"
-bearer_token_env_var = "WARDEN_TOKEN"
-tool_timeout_sec = 150
-```
-
-The Codex CLI then reads the token from the named environment variable.
 The 150-second tool timeout permits a resolver retry and the 120-second approval wait.
 When the timeout of your client is shorter, set `sync_wait_seconds` below it. The client then gets the request ID before it stops.
-If you use the command above, add this timeout to the resulting config entry.
 See the [official OpenAI documentation](https://learn.chatgpt.com/docs/extend/mcp#streamable-http-servers).
 
 ## Client support

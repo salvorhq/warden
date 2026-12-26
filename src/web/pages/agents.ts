@@ -3,6 +3,7 @@ import type { RuleRow } from "../../rules.js";
 import { html, raw, glyph, type Raw } from "../html-core.js";
 import { agentNames, when, type AgentNamer } from "../words.js";
 import { CLIENT_NAME, clientOf, isAgentClient, type AgentClient, type AgentIdentity } from "../../agent-clients.js";
+import { CODEX_STEPS, codexCommand, codexToml } from "../../codex-setup.js";
 import { addButton, agentIcon, csrfField, dialogHeading, info, overflow, pill, plural, selected } from "./shared.js";
 
 /* ---------- Agents ---------- */
@@ -39,8 +40,13 @@ interface SetupPart {
   /** One line for the steps of the form. */
   where: string;
   text: string;
+  /** What the text is, for a screen reader. It gives the copy button its own name, and lets the keyboard focus and scroll the text. */
+  label?: string;
   hint: Raw;
 }
+
+/** Text with code in backticks. */
+const codeText = (text: string) => text.split("`").map((part, i) => (i % 2 ? html`<code>${part}</code>` : part));
 
 /**
  * The setup of a client. The first part is the default. A text never has the token: a pasted command stays in the shell
@@ -52,13 +58,11 @@ function setupParts(harness: Harness, url: string): readonly SetupPart[] {
   const http = (bearer: string) => ({ type: "http", url, headers: { Authorization: bearer } });
   const replace = html`Replace <code>&lt;token&gt;</code> with the token.`;
   if (harness === "codex") return [
-    // An app of macOS does not get the variables of a shell, so Codex Desktop cannot use bearer_token_env_var.
-    { name: "Codex Desktop", where: "Add the configuration to the file ~/.codex/config.toml.",
-      text: `[mcp_servers.warden]\nurl = "${url}"\nhttp_headers = { Authorization = "Bearer <token>" }`,
-      hint: html`Add this to the file <code>~/.codex/config.toml</code>. ${replace} The file then holds the token, so do not share it. If the file has <code>bearer_token_env_var</code> for Warden, remove that line. Then quit Codex and open it again.` },
-    { name: "Codex CLI", where: "Run the configuration command in a terminal.",
-      text: `codex mcp add warden --url "${url}" --bearer-token-env-var WARDEN_TOKEN`,
-      hint: html`Set the environment variable <code>WARDEN_TOKEN</code> to the token. Codex reads it each time it starts.` },
+    // Codex CLI and Codex Desktop both read this file. An app of macOS does not get the variables of a shell, so bearer_token_env_var fails there.
+    { name: "Codex CLI and Codex Desktop", where: "Add or update the Warden entry in the file ~/.codex/config.toml.", text: codexToml(url), label: "Codex configuration",
+      hint: html`This one setup works for both. If the file already has settings, the command below is the easy way. To edit the file by hand:${CODEX_STEPS.map((step, i) => html`<br>${i + 1}. ${codeText(step)}`)}<br>${CODEX_STEPS.length + 1}. ${replace} Then quit Codex and open it again. The file holds the token, so do not share it.` },
+    { name: "Or use a command", where: "Run the command in a terminal.", text: codexCommand(url), label: "Codex command",
+      hint: html`This makes the same change for you. Run it in a terminal (zsh or bash) and paste the token when it asks. The token does not show, and it does not stay in the shell history. The command keeps your other settings, adds a tool timeout of 150 seconds if Warden has none, and makes the file private. If it cannot update the file safely, it changes nothing. Then quit Codex and open it again.` },
   ];
   // Claude Code itself replaces ${WARDEN_TOKEN} when it reads .mcp.json.
   if (harness === "claude") return [{ where: "Add the configuration to the file .mcp.json in your project.", text: json("mcpServers", http("Bearer ${WARDEN_TOKEN}")),
@@ -79,8 +83,8 @@ function setupParts(harness: Harness, url: string): readonly SetupPart[] {
     text: json(harness === "vscode" ? "servers" : "mcpServers", http("Bearer <token>")), hint: replace }];
 }
 
-const copyBox = (label: string, text: string, button = "Copy", primary = false) => html`<div class="field"><strong>${label}</strong><div class="copy-box"><pre><code>${text}</code></pre>
-<button type="button"${primary ? raw(' class="gold"') : ""} data-copy>${glyph("copy")}${button}</button></div></div>`;
+const copyBox = (label: string, text: string, button = "Copy", primary = false, name?: string) => html`<div class="field"><strong>${label}</strong><div class="copy-box"><pre${name ? html` tabindex="0" role="group" aria-label="${name}"` : ""}><code>${text}</code></pre>
+<button type="button"${primary ? raw(' class="gold"') : ""} data-copy${name ? html` aria-label="${button}: ${name}"` : ""}>${glyph("copy")}${button}</button></div></div>`;
 const addressHint = (url: string) => url === MCP_URL
   ? html`<p class="hint">Replace <code>${MCP_URL}</code> with the MCP address of your Warden. For a Warden on this computer, the default is <code>http://127.0.0.1:7410/mcp</code>. With <code>mcp.socket_path</code> in config.yaml, Warden has no such address: use the address of the proxy in front of the socket.</p>` : "";
 
@@ -96,7 +100,7 @@ ${copyBox("Token", created.token, "Copy token", true)}
 ${offeredWith(created.harness).map((key) => html`<input type="radio" class="sr" name="client" id="tab-${key}"${key === created.harness ? raw(" checked") : ""}><label for="tab-${key}">${HARNESS_LABEL[key]}</label>`)}
 </fieldset>
 ${offeredWith(created.harness).map((key) => html`<div class="tab-panel" data-tab="${key}">
-${setupParts(key, url).map((part) => html`<div class="tab-part">${copyBox(part.name ?? "Configuration", part.text, "Copy setup")}
+${setupParts(key, url).map((part) => html`<div class="tab-part">${copyBox(part.name ?? "Configuration", part.text, "Copy setup", false, part.label)}
 <p class="hint">${part.hint}</p></div>`)}</div>`)}
 ${copyBox("MCP URL", url, "Copy MCP URL")}
 ${addressHint(url)}

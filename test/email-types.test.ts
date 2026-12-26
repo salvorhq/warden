@@ -58,12 +58,12 @@ describe("operation types", () => {
   });
 
   it("names email in the prompt and offers one-response choices", async () => {
-    const prompt = { requestId: "request", agent: "test", question: "Search email", purpose: "Review mail",
+    const prompt = { requestId: "request", agent: "test", question: describeOperation(mail, "client"), purpose: "Review mail",
       items: [{ uri: MESSAGE_QUERY_ITEM, description: "Email query", reason: "ask" }],
       messages: { operation: "search", fieldLimit: 1, query: true as const, label: "Email" } };
-    expect(chatPromptText(prompt)).toContain("Item: Email query");
+    expect(chatPromptText(prompt)).toContain('wants to search your emails for "spa"');
     const approver = new ElicitationApprover(async (args) => {
-      expect(args.requestedSchema.properties.query).toMatchObject({ title: "Email query", oneOf: [
+      expect(args.requestedSchema.properties.query).toMatchObject({ title: "Decision", oneOf: [
         { const: "allow_once" }, { const: "deny" },
       ] });
       return { action: "accept", content: { query: "always_allow" } };

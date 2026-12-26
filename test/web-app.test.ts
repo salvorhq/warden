@@ -20,7 +20,7 @@ function events() {
   };
 }
 
-function load(ids: Record<string, object>, selectors: Record<string, object[]>, search = "", pathname = "/rules") {
+function load(ids: Record<string, object>, selectors: Record<string, object[]>, search = "", pathname = "/rules", hash = "") {
   const document = {
     ...events(),
     getElementById: (id: string) => ids[id] ?? null,
@@ -28,8 +28,9 @@ function load(ids: Record<string, object>, selectors: Record<string, object[]>, 
     querySelector: (selector: string) => selectors[selector]?.[0] ?? null,
   };
   const window = events();
-  runInNewContext(script, { document, window, innerHeight: 600, location: { pathname, search }, URLSearchParams });
-  return { document, window };
+  const location = { pathname, search, hash };
+  runInNewContext(script, { document, window, innerHeight: 600, location, URLSearchParams });
+  return { document, window, location };
 }
 
 it("closes More filters on an outside click or focus change and returns focus on Escape inside the menu", () => {
@@ -204,6 +205,55 @@ it.each(["add-agent", "add-rule", "connect-gmail"])("opens %s and closes it on d
   opener.fire("click", { preventDefault: vi.fn() });
   modal.fire("click", { target: modal, clientX: 10, clientY: 100 });
   expect(modal.close).toHaveBeenCalledTimes(2);
+});
+
+describe("Integrations links", () => {
+  const row = (link: object | null) => ({
+    matches: (selector: string) => selector === "tr.svc",
+    querySelector: (selector: string) => selector === ".svc-actions > a[data-open]" ? link : null,
+  });
+
+  it("focuses Connect before it opens the dialog on load or a hash change", () => {
+    const link = { dataset: { open: "connect-google-drive" }, focus: vi.fn() };
+    const modal = { open: false, showModal: vi.fn(() => { modal.open = true; }) };
+    const ids = { "google-drive": row(link), "connect-google-drive": modal };
+    const { window, location } = load(ids, {}, "", "/connections", "#google-drive");
+    expect(link.focus).toHaveBeenCalledBefore(modal.showModal);
+    window.fire("hashchange");
+    expect(modal.showModal).toHaveBeenCalledOnce();
+    expect(link.focus).toHaveBeenCalledOnce();
+
+    modal.open = false;
+    location.hash = "";
+    window.fire("hashchange");
+    expect(modal.showModal).toHaveBeenCalledOnce();
+    location.hash = "#google-drive";
+    window.fire("hashchange");
+    expect(modal.showModal).toHaveBeenCalledTimes(2);
+    expect(link.focus).toHaveBeenCalledTimes(2);
+  });
+
+  it("leaves rows without a direct Connect link or a usable dialog alone", () => {
+    const focus = vi.fn();
+    const ids = {
+      gmail: row(null), whatsapp: row(null),
+      granola: row({ dataset: { open: "connect-granola" }, focus }),
+      notion: row({ dataset: { open: "connect-notion" }, focus }),
+      "connect-notion": { matches: () => false },
+    };
+    const { window, location } = load(ids, {}, "", "/connections", "#gmail");
+    for (const hash of ["#whatsapp", "#granola", "#notion", "#connect-notion", "#unknown"]) {
+      location.hash = hash;
+      window.fire("hashchange");
+    }
+    expect(focus).not.toHaveBeenCalled();
+  });
+
+  it("keeps the Google problem link on the account details dialog", () => {
+    const details = { showModal: vi.fn() };
+    load({ "google-details": details, "google-problems": { matches: () => false } }, {}, "", "/connections", "#google-problems");
+    expect(details.showModal).toHaveBeenCalledOnce();
+  });
 });
 
 it.each(["metaKey", "ctrlKey"])("leaves a [data-open] click with %s to the browser", (key) => {

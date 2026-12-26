@@ -616,6 +616,23 @@ for (const menu of document.querySelectorAll(".svc-menu, .heading .connect")) {
 }
 if (location.hash === "#google-problems") document.getElementById("google-details")?.showModal?.();
 
+if (location.pathname === "/connections") {
+  const openConnectFromHash = () => {
+    if (!location.hash) return;
+    const row = document.getElementById(location.hash.slice(1));
+    if (!row?.matches("tr.svc")) return;
+    // Only Connect is a direct child. Repair and Disconnect are inside the menu.
+    const link = row.querySelector(".svc-actions > a[data-open]");
+    if (!link) return;
+    const modal = document.getElementById(link.dataset.open);
+    if (typeof modal?.showModal !== "function" || modal.open) return;
+    link.focus();
+    modal.showModal();
+  };
+  openConnectFromHash();
+  window.addEventListener("hashchange", openConnectFromHash);
+}
+
 // A reply updates text only. Keep the form values, focus and original version, including after a refused POST.
 async function loadRuleNames() {
   const prefix = location.pathname.startsWith("/app/") ? "/app" : "";

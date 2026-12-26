@@ -1,3 +1,5 @@
+import { nameCache } from "./name-cache.js";
+
 /**
  * a generic list of rule targets for one source. Google Drive folders use it (the Calendar branch adds calendars).
  * A later "always allowed" picker for Drive folders or Notion pages reuses the lister, the cache, the name lookup
@@ -33,15 +35,6 @@ export async function listWithin(list: TargetLister, waitMs = TARGET_WAIT_MS): P
 }
 
 /** One answer serves every page for TARGET_TTL_MS. Pages that load at the same time share one lookup. */
-export function targetCache(list: TargetLister, now: () => number = Date.now, waitMs = TARGET_WAIT_MS): () => Promise<TargetOption[]> {
-  let cached: { at: number; options: Promise<TargetOption[]> } | undefined;
-  return () => {
-    if (!cached || now() - cached.at >= TARGET_TTL_MS) {
-      const entry = { at: now(), options: listWithin(list, waitMs) };
-      cached = entry;
-      // an empty answer (a time-out or a failure) is not kept, so the next page asks again.
-      void entry.options.then((found) => { if (!found.length && cached === entry) cached = undefined; });
-    }
-    return cached.options;
-  };
+export function targetCache(list: TargetLister, now: () => number = Date.now, waitMs = TARGET_WAIT_MS, cache = true) {
+  return nameCache(() => listWithin(list, waitMs), (found) => !found.length, now, cache ? TARGET_TTL_MS : 0, 0);
 }

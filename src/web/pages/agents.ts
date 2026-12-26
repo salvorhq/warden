@@ -1,9 +1,11 @@
+import { eventTime } from "../activity.js";
+import { requestKey, type AuditRow } from "./audit.js";
 import type { AgentRow } from "../../agents.js";
 import type { RuleRow } from "../../rules.js";
 import { html, raw, glyph, type Raw } from "../html-core.js";
-import { agentNames, when, type AgentNamer } from "../words.js";
+import { agentNames, clockTime, todayAt, when, type AgentNamer } from "../words.js";
 import { CLIENT_NAME, clientOf, isAgentClient, type AgentClient, type AgentIdentity } from "../../agent-clients.js";
-import { addButton, agentIcon, csrfField, dialogHeading, info, overflow, pill, plural, selected } from "./shared.js";
+import { addButton, agentIcon, csrfField, dialogHeading, info, overflow, pill, plural, selected, table } from "./shared.js";
 
 /* ---------- Agents ---------- */
 
@@ -79,8 +81,8 @@ function setupParts(harness: Harness, url: string): readonly SetupPart[] {
     text: json(harness === "vscode" ? "servers" : "mcpServers", http("Bearer <token>")), hint: replace }];
 }
 
-const copyBox = (label: string, text: string, button = "Copy", primary = false) => html`<div class="field"><strong>${label}</strong><div class="copy-box"><pre><code>${text}</code></pre>
-<button type="button"${primary ? raw(' class="gold"') : ""} data-copy>${glyph("copy")}${button}</button></div></div>`;
+const copyBox = (label: string, text: string, button = "Copy") => html`<div class="field"><strong>${label}</strong><div class="copy-box"><pre><code>${text}</code></pre>
+<button type="button" data-copy>${glyph("copy")}${button}</button></div></div>`;
 const addressHint = (url: string) => url === MCP_URL
   ? html`<p class="hint">Replace <code>${MCP_URL}</code> with the MCP address of your Warden. For a Warden on this computer, the default is <code>http://127.0.0.1:7410/mcp</code>. With <code>mcp.socket_path</code> in config.yaml, Warden has no such address: use the address of the proxy in front of the socket.</p>` : "";
 
@@ -88,7 +90,7 @@ const addressHint = (url: string) => url === MCP_URL
 const createdCard = (created: CreatedAgent, url: string, nameOf: AgentNamer) => html`<section class="card" id="new-token">
 <h2>${glyph("key")}Token for ${nameOf(created.id)}</h2>
 <p>Copy the token now. Warden shows it only once.</p>
-${copyBox("Token", created.token, "Copy token", true)}
+${copyBox("Token", created.token, "Copy token")}
 </section>
 <section class="card harness" id="new-agent" aria-labelledby="client-title">
 <h2 id="client-title">Set up your client</h2>
@@ -108,25 +110,47 @@ const suggestions: Readonly<Record<Harness, string>> = Object.freeze({ claude: "
 export const rotateQuestion = (name: string) => `Make a new token for ${name}? The old token stops at once.`;
 export const revokeQuestion = (name: string) => `Revoke ${name}? Its token stops at once.`;
 
-/** One line for each agent. Manage has the parts that the owner needs less often. */
-function agentRow(a: AgentRow, rules: number, csrf: string, now: number, url: string, nameOf: AgentNamer): Raw {
+type Usage = { last: string; requests: number };
+
+/** Count an agent call once, even if a later log entry records its delivery. */
+export function agentUsage(rows: AuditRow[], now: number) {
+  const today = todayAt(now);
+  const seen = new Set<string>();
+  const usage = new Map<string, Usage>();
+  for (const { entry } of rows) {
+    if (entry.agent === "owner" || entry.rule || entry.tool_change || entry.trust || entry.withdrawal ||
+      ["owner_decision", "request_expired", "check_request", "approve_request", "write_reconcile"].includes(entry.tool) ||
+      entry.write?.phase === "intent" || entry.write?.phase === "receipt") continue;
+    const time = eventTime(entry);
+    const item = usage.get(entry.agent) ?? { last: time, requests: 0 };
+    if (Date.parse(item.last) < Date.parse(time)) item.last = time;
+    const request = requestKey(entry);
+    if (today(time) && (!request || !seen.has(request))) item.requests++;
+    if (request) seen.add(request);
+    usage.set(entry.agent, item);
+  }
+  return usage;
+}
+
+function agentRow(a: AgentRow, rules: number, csrf: string, now: number, url: string, nameOf: AgentNamer, usage?: Usage | null): Raw {
   const name = nameOf(a.id);
   const action = (path: string, body: Raw, confirm: string) => html`<form method="post" action="/agents/${path}" class="inline"${path === "remove" ? html` data-confirm-style="danger"` : ""} data-confirm="${confirm}">${csrfField(csrf)}<input type="hidden" name="agent" value="${a.id}">${body}</form>`;
-  return html`<li class="agent-row">
-<div class="agent-id"><span class="who">${agentIcon(a.id, nameOf.client?.(a.id))}${name}</span>${pill("allow", "Active")}</div>
-<a class="agent-rules" href="/rules">${plural(rules, "rule", "rules")}</a>
-<div class="actions"><button type="button" data-copy="${url}" aria-label="Copy the MCP URL for ${name}">${glyph("copy")}Copy MCP URL</button>
-${overflow(name, html`<details><summary class="button" aria-label="Manage ${name}">Manage</summary>
-<div class="agent-manage">
-<p class="agent-meta"><span class="mono">${a.id}</span> · Added ${when(a.created_at, now)}${a.chat_approval ? " · Chat enabled" : ""}</p>
-<div class="copy-box"><code>${url}</code></div>
-${action("rotate", html`${!clientOf(a) ? html`<select name="harness" aria-label="Client of ${name}">${HARNESSES.map((key) => html`<option value="${key}"${selected(key === "custom")}>${HARNESS_LABEL[key]}</option>`)}</select>` : ""}<button>New token</button>`, rotateQuestion(name))}
-</div></details>
-${action("remove", html`<button class="danger" aria-label="Revoke ${name}">Revoke</button>`, revokeQuestion(name))}`)}</div></li>`;
+  return html`<tr>
+<td><div class="agent-id"><span class="who">${agentIcon(a.id, nameOf.client?.(a.id))}${name}</span><small>Created ${when(a.created_at, now)}</small></div></td>
+<td>${pill("allow", "Active")}</td><td>${usage ? clockTime(usage.last, now) : usage === null ? "Unavailable" : "No recent activity"}</td>
+<td><a href="/audit?agent=${encodeURIComponent(a.id)}">${usage === null ? "Unavailable" : plural(usage?.requests ?? 0, "request", "requests")}</a></td>
+<td>${a.chat_approval ? "Chat enabled" : a.approval_mode === "client" ? "Client" : "Owner"}</td>
+<td><a class="agent-rules" href="/rules">${plural(rules, "rule", "rules")}</a></td>
+<td>${overflow(name, html`<button type="button" data-copy="${url}" aria-label="Copy the MCP URL for ${name}">${glyph("copy")}Copy MCP URL</button>
+<details><summary class="button" aria-label="Manage ${name}">Details</summary>
+<div class="agent-manage"><span class="mono">${a.id}</span><div class="copy-box"><code>${url}</code></div>${addressHint(url)}</div></details>
+${action("rotate", html`${!clientOf(a) ? html`<select name="harness" aria-label="Client of ${name}">${HARNESSES.map((key) => html`<option value="${key}"${selected(key === "custom")}>${HARNESS_LABEL[key]}</option>`)}</select>` : ""}<button>Rotate token</button>`, rotateQuestion(name))}
+${action("remove", html`<button class="danger" aria-label="Revoke ${name}">Remove agent</button>`, revokeQuestion(name))}`)}</td></tr>`;
 }
 
 /** `agents` is null when the list cannot be read after an agent was added. The page must still show the token. */
-export function agentsPage(agents: AgentRow[] | null, rules: RuleRow[], csrf: string, now: number, created?: CreatedAgent, input?: AgentForm, mcpUrl?: string, known: readonly AgentIdentity[] = [], hosted = false): Raw {
+export function agentsPage(agents: AgentRow[] | null, rules: RuleRow[], csrf: string, now: number, created?: CreatedAgent, input?: AgentForm, mcpUrl?: string, known: readonly AgentIdentity[] = [], hosted = false, history: AuditRow[] | null = []): Raw {
+  const usage = history && agentUsage(history, now);
   const url = mcpUrl ?? MCP_URL;
   // The rules of a removed agent stay, so its name counts here too, as on the Rules page.
   const nameOf = agentNames([...known, ...agents ?? [], ...rules.map((r) => r.agent), ...created ? [{ id: created.id, ...(created.label ? { label: created.label } : {}) }] : []]);
@@ -138,16 +162,19 @@ export function agentsPage(agents: AgentRow[] | null, rules: RuleRow[], csrf: st
   // In hosted mode, edge supplies the inactive list and the tenant can see only one page of active agents.
   const inactive = !hosted && agents ? known.filter((a) => !active.has(a.id)) : [];
   const own = (id: string) => rules.filter((rule) => rule.agent === id).length;
-  return html`<div class="heading between"><h1>Agents</h1>${addButton("agent", !created)}</div>
+  return html`<div class="heading between"><h1>Agents</h1>${addButton("agent")}</div>
 ${created ? createdCard(created, url, nameOf) : ""}
-<section class="panel" aria-labelledby="agents-title"><div class="panel-head"><div class="info-title"><h2 id="agents-title">Connected agents</h2>
-${info("agent-rules-info", "agent rules", html`<p>When you revoke an agent, its rules stay on the <a href="/rules">Rules</a> page. A new agent with the same ID gets them.</p>`)}</div></div>
+<section class="panel" aria-labelledby="agents-title"><h2 class="sr" id="agents-title">Connected agents</h2>
+${agents === null || !agents.length ? "" : table("Agents", "people", ["Agent", "Status", "Last active", history?.length && history[0]!.seq > 1
+    ? html`<div class="info-title">Today${info("usage-info", "Agent activity", html`Last active and Today use the latest ${history.length} audit entries.`)}</div>`
+    : "Today", "Approvals", html`<div class="info-title">Rules
+${info("agent-rules-info", "agent rules", html`<p>When you revoke an agent, its rules stay on the <a href="/rules">Rules</a> page. A new agent with the same ID gets them.</p>`)}</div>`, html`<span class="sr">Actions</span>`], agents.map(a => agentRow(a, own(a.id), csrf, now, url, nameOf, usage && usage.get(a.id))))}
 ${agents === null ? html`<p class="muted empty">The list cannot be read now. Copy the token first. Then open the <a href="/agents">Agents</a> page again.</p>`
-    : agents.length ? html`<ul class="agent-list">${agents.map((a) => agentRow(a, own(a.id), csrf, now, url, nameOf))}</ul>`
+    : agents.length ? ""
     : html`<p class="muted empty">No agents yet. Add your first one.</p>`}</section>
 ${inactive.length ? html`<details class="panel inactive"><summary>Expired and revoked <span class="count">${inactive.length}</span></summary>
 <ul>${inactive.map((a) => html`<li class="agent-row"><span class="who">${agentIcon(a.id, nameOf.client?.(a.id))}${nameOf(a.id)}</span>${pill("", "Inactive")}</li>`)}</ul></details>` : ""}
-${agents?.length ? addressHint(url) : ""}
+
 <dialog id="add-agent" aria-labelledby="modal-title"${input ? raw(" data-retry") : ""}>
 ${dialogHeading("agent")}
 <form method="post" action="/agents">${csrfField(csrf)}

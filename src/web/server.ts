@@ -206,7 +206,7 @@ export async function startWeb(app: App, opts: WebOptions): Promise<WebServer> {
 
   // One process serves one customer: the local tenant. Every owner session of the local sign-in has it.
   const core = createWebFetchHandler(app, {
-    tenant: LOCAL_TENANT, ownerAuth, admin, assets, originPolicy, httpsHosts, now, cacheNames: true, ...(opts.mcpUrl ? { mcpUrl: opts.mcpUrl } : {}), ...(local ? { signIn: local } : {}),
+    tenant: LOCAL_TENANT, ownerAuth, admin, assets, originPolicy, httpsHosts, now, cacheNames: true, whatsappAvailable: process.platform === "darwin", ...(opts.mcpUrl ? { mcpUrl: opts.mcpUrl } : {}), ...(local ? { signIn: local } : {}),
   });
 
   /** The Node bridge: the same status, the same headers (also each Set-Cookie) and the same body as the core gives. */

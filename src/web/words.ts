@@ -143,6 +143,24 @@ export function relativeTime(iso: string, now: number): string {
   return (date.getFullYear() === new Date(now).getFullYear() ? SHORT : SHORT_YEAR).format(date);
 }
 
+/** Use the same day boundary for all console totals, including days with a clock change. */
+export function todayAt(now: number) {
+  const format = new Intl.DateTimeFormat("en-CA", { timeZone: homeTimeZone() });
+  const today = format.format(now);
+  return (iso: string) => Number.isFinite(Date.parse(iso)) && format.format(Date.parse(iso)) === today;
+}
+
+export function clockTime(iso: string, now: number): Raw | string {
+  const t = Date.parse(iso);
+  if (!Number.isFinite(t)) return "unknown";
+  const full = fullText(t);
+  const parts = fullFormat().formatToParts(t);
+  const part = (type: Intl.DateTimeFormatPartTypes) => parts.find(p => p.type === type)?.value;
+  const clock = `${part("hour")}:${part("minute")} ${part("dayPeriod")?.toUpperCase()}`;
+  const prefix = fullText(now).split(", ").slice(0, 2).join() === full.split(", ").slice(0, 2).join() ? "" : `${part("day")} ${part("month")} `;
+  return html`<time datetime="${iso}" data-clock title="${full}">${prefix}${clock}</time>`;
+}
+
 /** The full time as plain text, for the detail page where a tooltip is not enough on a phone. app.js shows it in the browser's time zone. */
 export function fullTime(iso: string): Raw | string {
   const t = Date.parse(iso);

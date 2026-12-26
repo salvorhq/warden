@@ -19,24 +19,24 @@ import type { AnyTenantContext } from "../tenant-context.js";
 import type { OriginPolicy } from "../transports/origin.js";
 import { isToolChangeMode, isToolChangeTarget } from "../upstream/trust.js";
 import { entryAgents, waitLookup } from "../web/activity.js";
-import { chatNameCache, lookupChatNames } from "../web/chat-names.js";
-import { layout, type Page } from "../web/html-core.js";
+import { chatNameCache } from "../web/chat-names.js";
+import { html, layout, pendingBadge, type Page } from "../web/html-core.js";
 import { hostedAction, type HostedWebOptions } from "../web/hosted.js";
-import { overviewPage } from "../web/overview-page.js";
+import { dashboardPending, overviewPage } from "../web/overview-page.js";
 import { agentsPage, harnessOf, harnessOfAgent, revokeQuestion, rotateQuestion, type AgentForm, type CreatedAgent } from "../web/pages/agents.js";
 import { approvalPage, approvalsPage, queuePreview, withdrawQuestion, type ApprovalSort } from "../web/pages/approvals.js";
 import { AUDIT_KINDS, auditEntryPage, auditPage, auditUrl, matchesKind, type AuditFilter, type AuditKind, type AuditView } from "../web/pages/audit.js";
-import { attentionItems, connectionsPage, connectors, isConnectorId, type ConnectionsView } from "../web/pages/connections-core.js";
+import { attentionItems, cloudConnectors, connectionsPage, connectors, isConnectorId, type ConnectionsView } from "../web/pages/connections-core.js";
 import { loginPage } from "../web/pages/login.js";
 import { confirmPage, DASHBOARD, noticePage, type Confirmation, type NoticeLink } from "../web/pages/notice.js";
-import { connectorOf, driveAccess, editRulePage, fullDriveQuestion, ruleRemoval, ruleReturn, rulesPage, vaultDefaultOf, type RuleSource } from "../web/pages/rules.js";
+import { connectorOf, driveAccess, editRulePage, fullDriveQuestion, ruleLabels, ruleRemoval, ruleReturn, rulesPage, vaultDefaultOf, type RuleSource } from "../web/pages/rules.js";
 import { settingsPage } from "../web/pages/settings.js";
-import { listWithin, TARGET_WAIT_MS, targetCache } from "../web/pickers.js";
-import { AGENT_PATTERN, checkRuleInput, RuleInputError } from "../web/rule-changes.js";
+import { TARGET_WAIT_MS, targetCache, type TargetLister, type TargetOption } from "../web/pickers.js";
+import { AGENT_PATTERN, checkRuleInput, FullDriveUnconfirmedError, newFullDriveAgent, RuleInputError } from "../web/rule-changes.js";
 import { PASS, RouteTable, type RouteInfo, type RouteResult } from "../web/routes.js";
 import { isServiceId } from "../web/services.js";
 import { sameSecret } from "../web/same-secret.js";
-import { isTargetKind, resolveTarget, TargetError } from "../web/targets.js";
+import { isTargetKind, kindOf, resolveTarget, TargetError } from "../web/targets.js";
 import { agentName, agentNames, type ChatNames } from "../web/words.js";
 import { BodyError, readBodyLimited, utf8 } from "./body.js";
 
@@ -152,15 +152,16 @@ export interface WebFetchOptions {
   /**
    * Reuse the chat, page, calendar and folder names of rule sentences for one minute, inside this handler: a page in
    * that minute uses the names of the last lookup. The entries stay in memory after the minute, until a later lookup
-   * replaces them or the handler goes away. Default false: each page asks again and these web name caches keep
-   * nothing. The self-hosted bridge passes true, as before.
+   * replaces them or the handler goes away. Default false: no name survives its lookup. In both modes requests
+   * share pending lookups and Rules briefly reuses empty answers. The self-hosted bridge passes true.
    */
   cacheNames?: boolean;
+  whatsappAvailable?: boolean;
   /**
    * The pages of the hosted service: its connect, export and account links, and no server command. Absent or not
-   * enabled: the self-hosted pages. The pages then have no form that changes a rule. The rule edit page, and a rule
-   * removal or a full Drive access form without a confirmation, answer 403. It opens no route, and the checks of the
-   * owner, the origin and the CSRF token do not change.
+   * enabled: the self-hosted pages. The Rules page has the same forms as the self-hosted one, with the same
+   * confirmations. The Integrations page shows the Drive access with no form. A command that the AdminApi refuses
+   * answers 403. It opens no route, and the checks of the owner, the origin and the CSRF token do not change.
    */
   hosted?: HostedWebOptions;
   /** The MCP address that the Agents page shows. Absent: the page shows a placeholder. */
@@ -370,14 +371,15 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
   const local = opts.signIn ?? null;
   const hosted = opts.hosted?.enabled === true;
   // Both forms carry the CSRF token, so a bad address stops the start, also when the hosted pages are off.
+  const auditExport = hostedAction("auditExportAction", opts.hosted?.auditExportAction);
   const signOutAction = hostedAction("signOutAction", opts.hosted?.signOutAction);
   const googleDisconnectAction = hostedAction("googleDisconnectAction", opts.hosted?.googleDisconnectAction);
   /** Where the sign-out form posts: the local route, or the route that the hosted root owns. null: no control. */
   const signOut = local ? "/logout" : (hosted && signOutAction) || null;
   const googleDisconnect = hosted ? googleDisconnectAction : undefined;
   const cache = opts.cacheNames === true;
-  const chatNamesOnly = cache ? chatNameCache(app.messageSource, now) : () => lookupChatNames(app.messageSource);
-  const names = (list: Parameters<typeof listWithin>[0]) => cache ? targetCache(list, now) : () => listWithin(list);
+  const chatNamesOnly = chatNameCache(app.messageSource, now, undefined, cache);
+  const names = (list: TargetLister) => targetCache(list, now, undefined, cache);
   // Notion page titles for rule sentences come from Notion with the owner's token. These web name caches write none to storage.
   const notionNames = names(() => app.notionStatus().state === "ok" ? app.notionTargets() : Promise.resolve([]));
   // calendar names come from Google with the owner's token, for rule targets and sentences. These web name caches write none to storage.
@@ -386,8 +388,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
   const driveFolders = names(async () => (await app.drive.ownerFolders()).folders);
   // a rule target reads the folders fresh, with the failed and cut-off accounts, so a name is never a guess from a partial list.
   const folderReport = () => app.drive.ownerFolders();
-  const chatNames = async (): Promise<ChatNames> => {
-    const [chats, pages, found, folders] = await Promise.all([chatNamesOnly(), notionNames(), calendars(), driveFolders()]);
+  const mergeNames = (chats: ChatNames = new Map(), pages: TargetOption[] = [], found: TargetOption[] = [], folders: TargetOption[] = []): ChatNames => {
     if (!pages.length && !found.length && !folders.length) return chats;
     const merged = new Map(chats);
     for (const p of pages) merged.set(p.resource, { name: p.name, kind: "notion" });
@@ -395,6 +396,10 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     for (const f of folders) merged.set(f.resource, { name: f.name, kind: "folder" });
     return merged;
   };
+
+  const chatNames = async () => mergeNames(...await Promise.all([chatNamesOnly(), notionNames(), calendars(), driveFolders()]));
+  // The Rules list and edit pages only inspect completed answers. The confirmation page has no client refresh.
+  const cachedRuleNames = () => mergeNames(chatNamesOnly.peek(), notionNames.peek(), calendars.peek(), driveFolders.peek());
 
   function send(res: Reply, status: number, body: string | Uint8Array, type: string, headers: Record<string, string | string[]> = {}): void {
     const out = new Headers();
@@ -480,8 +485,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
 
   async function connections(): Promise<ConnectionsView> {
     const status = await admin.connections.status();
-    return { ...status, agents: await admin.agents.list(),
-      trust: { ...await admin.trust.state(), accepted: await admin.trust.recentAutoAccepts(20), modes: await admin.trust.modes() } };
+    return { ...status, whatsappAvailable: opts.whatsappAvailable ?? true, agents: await admin.agents.list() };
   }
 
   // what each "pending" entry's request is now. Read only: the pages never apply expiry or write to the audit log.
@@ -513,7 +517,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
   }
 
   function activityQuery(params: URLSearchParams) {
-    const fields = ["kind", "agent", "limit", "decision", "integration", "sort", "view", "before", "after"];
+    const fields = ["q", "kind", "agent", "limit", "decision", "integration", "sort", "view", "before", "after"];
     const query = new URLSearchParams([...params].filter(([key]) => fields.includes(key)));
     return query.size ? `?${query}` : "";
   }
@@ -525,7 +529,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
    */
   async function activity(params: URLSearchParams): Promise<() => Page["body"]> {
     const integration = params.get("integration") ?? "";
-    const extra = { query: activityQuery(params), decision: params.get("decision") ?? "", integration: isServiceId(integration) ? integration : "" as const };
+    const extra = { query: activityQuery(params), search: (params.get("q") ?? "").slice(0, 160), decision: params.get("decision") ?? "", integration: isServiceId(integration) ? integration : "" as const };
     if (params.get("sort") !== "oldest") {
       const list = await auditRows(params);
       const filter: AuditFilter = { ...list.filter, ...extra };
@@ -555,21 +559,23 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
   };
 
   const connectedForRules = async () => {
-    let status;
     try {
-      status = await admin.connections.status();
+      // Hosts without a reader already have a local status(). Never probe the reader for the default table.
+      const status = await (admin.connections.localStatus?.() ?? admin.connections.status());
+      const connected = new Set(cloudConnectors(status, now()).filter((row) => row.state === "ok" || row.state === "error").map((row) => row.id));
+      if (!hosted && app.whatsappSetUp()) connected.add("whatsapp");
+      return connected;
     } catch (error) {
       console.error(`[warden-web] error: ${errorClass(error)}`);
       return null; // rulesPage then claims no state of an integration.
     }
-    return new Set(connectors(status, now()).filter((row) => row.state === "ok" || row.state === "error").map((row) => row.id));
   };
 
   /** The Rules page as an answer: the list, with a message. */
-  const rulesList = async (c: OwnerContext, status: number, flash: Page["flash"], form: { values?: Parameters<typeof rulesPage>[4]; names?: ChatNames; drive?: Parameters<typeof rulesPage>[6]; connector?: Parameters<typeof rulesPage>[7]; query?: URLSearchParams } = {}) =>
+  const rulesList = async (c: OwnerContext, status: number, flash: Page["flash"], form: { values?: Parameters<typeof rulesPage>[4]; drive?: Parameters<typeof rulesPage>[6]; connector?: Parameters<typeof rulesPage>[7]; query?: URLSearchParams } = {}) =>
     c.show(status, status === 404 ? "Not found" : "Rules", "rules",
-      rulesPage(await admin.rules.list(), await agentIds(), c.csrf, now(), form.values, form.names, form.drive, form.connector, form.query, hosted, vaultDefault, await knownAgents(),
-        await connectedForRules()), flash);
+      rulesPage(await admin.rules.list(), await agentIds(), c.csrf, now(), form.values, cachedRuleNames(), form.drive, form.connector, form.query, hosted, vaultDefault, await knownAgents(),
+        await connectedForRules(), opts.whatsappAvailable), flash);
   /** The 403 page for a command that the AdminApi refused (isRefusal). `what`: the command in one word. */
   const commandRefused = async (c: OwnerContext, nav: Page["nav"], back: NoticeLink, what: "change" | "check" = "change") => {
     await c.current();
@@ -581,6 +587,9 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
   const approvalRefused = (c: OwnerContext) => commandRefused(c, "approvals", { href: `/approvals${sortOf(c.form) === "oldest" ? "?sort=oldest" : ""}`, label: "Back to Approvals" });
   /** The confirmation modal of app.js adds this field. Without it, a destructive form changes nothing. */
   const isConfirmed = (c: OwnerContext) => c.form?.get("confirmed") === "1";
+  /** The owner saw the question about full Drive access. A rule form can ask about something else, so `confirmed` alone does not say this. */
+  const isDriveConfirmed = (c: OwnerContext) => c.form?.get("confirmed_drive") === "1";
+  const DRIVE_CONFIRMED: [string, string] = ["confirmed_drive", "1"];
   /**
    * The confirmation page: a destructive form came without `confirmed`, such as from a browser without a script. The
    * caller asks the owner again before it reads the data of the question.
@@ -590,9 +599,17 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
   /** The fields of the first form that the confirmed form must send again. */
   const keep = (c: OwnerContext, ...fields: string[]) => fields.flatMap((name): Array<[string, string]> => { const value = c.form?.get(name); return value ? [[name, value]] : []; });
   const ruleRefusal = (error: unknown): error is Error => error instanceof TargetError || error instanceof RuleInputError || error instanceof RuleConflictError;
+  // A failed audit read must not block an approval or the one-time token.
+  async function recentAudit(limit: number) {
+    try { return await admin.audit.tail(limit); }
+    catch (error) {
+      console.error(`[warden-web] error: ${errorClass(error)}`);
+      return null;
+    }
+  }
   const approvalsList = async (c: OwnerContext, status: number, flash: Page["flash"], title = status === 200 ? "Approvals" : "Not found", sort: ApprovalSort = "newest") => {
     const waiting = await admin.approvals.list();
-    return c.show(status, title, "approvals", approvalsPage(waiting, now(), await admin.approvals.approved(), c.csrf, MAX_BULK, sort, await knownAgents(), hosted), flash, waiting.length);
+    return c.show(status, title, "approvals", approvalsPage(waiting, now(), await admin.approvals.approved(), c.csrf, MAX_BULK, sort, await knownAgents(), hosted, await recentAudit(200)), flash, waiting.length);
   };
 
   /** The order of the Approvals page, from its query or from an answer form. */
@@ -602,7 +619,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
   const answeredUrl = (ok: string, form: URLSearchParams | null) => form?.get("return_to") === "/" ? `/?ok=${ok}` : approvalsUrl(ok, sortOf(form));
 
   const agentsList = async (c: OwnerContext, status: number, flash: Page["flash"], extra: { created?: CreatedAgent; form?: AgentForm } = {}) =>
-    c.show(status, "Agents", "agents", agentsPage(await admin.agents.list(), await admin.rules.list(), c.csrf, now(), extra.created, extra.form, opts.mcpUrl, await knownAgents(), hosted), flash);
+    c.show(status, "Agents", "agents", agentsPage(await admin.agents.list(), await admin.rules.list(), c.csrf, now(), extra.created, extra.form, opts.mcpUrl, await knownAgents(), hosted, await recentAudit(AUDIT_SCAN)), flash);
   /** A refusal of an agent command. The owner is checked again before the page reads its data. */
   const agentRefusal = async (c: OwnerContext, status: number, message: string, form?: AgentForm) => {
     await c.current();
@@ -626,9 +643,12 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     }
   };
   /** `live` is the result of a full check in this request. It replaces the kept status, which can be older and say the opposite. */
-  const settingsView = async (c: OwnerContext, flash: Page["flash"] = null, live?: Pick<ChainStatus, "ok" | "brokenAt" | "verifiedThrough" | "complete">, status = 200) =>
+  const settingsView = async (c: OwnerContext, flash: Page["flash"] = null, live?: Pick<ChainStatus, "ok" | "brokenAt" | "verifiedThrough" | "complete" | "lastCheck">, status = 200) =>
     c.show(status, "Settings", "settings", settingsPage({ chain: live ?? await admin.audit.chain(), head: await admin.audit.head(), modes: await admin.trust.modes(), trust: await admin.trust.state(),
-      user: c.session.user, signOut, hosted }, c.csrf), flash);
+      user: hosted ? opts.hosted?.ownerEmail ?? c.session.user : c.session.user, signOut, hosted, now: now(),
+      accepted: await admin.trust.recentAutoAccepts(20), auditExport,
+      sessionTimeout: hosted ? opts.hosted?.sessionTimeout : local ? "30 days" : undefined,
+      signedCheckpoint: hosted ? opts.hosted?.signedCheckpoint : undefined }, c.csrf), flash);
 
   const table = new RouteTable<PublicContext, OwnerContext>();
   const add = (name: string, method: RouteInfo["method"], path: string, access: RouteInfo["access"],
@@ -710,22 +730,33 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     const view = await connections();
     const approvals = await admin.approvals.list({ readOnly: true });
     return c.show(200, "Dashboard", "overview", overviewPage({
-      connectors: connectors(view, now()).map((x) => ({ id: x.id, state: x.state })), attention: attentionItems(view, now(), hosted),
+      connectors: connectors(view, now()).filter(x => view.whatsappAvailable || x.id !== "whatsapp")
+        .map(({ id, state, hasAccountProblem = false }) => ({ id, state, hasAccountProblem })),
+      attention: attentionItems(view, now(), hosted),
       approvals, csrf: c.csrf, hosted,
-      audit, chain: await admin.audit.chain(), agents: view.agents.length, known: await knownAgents(),
+      audit, active: view.agents, chain: await admin.audit.chain(), agents: view.agents.length, known: await knownAgents(),
     }, now(), assets), approvalFlash(c.url.searchParams), approvals.length);
   });
+  add("approvals.pending", "GET", "/approvals/pending", "owner", async (c) => {
+    const approvals = await admin.approvals.list({ readOnly: true });
+    const known = approvals.length ? await knownAgents() : [];
+    const nameOf = agentNames([...known, ...approvals.map(request => request.agent)]);
+    const cards = dashboardPending({ approvals, csrf: c.csrf, hosted }, now(), nameOf);
+    const fragment = html`<main data-pending>${pendingBadge(approvals.length)}${cards}</main>`;
+    return send(c.res, 200, fragment.html, "text/html; charset=utf-8");
+  });
   const toolChangeFlash = (values: URLSearchParams): Page["flash"] => values.get("ok") === "tool-changes"
-    ? { kind: "ok", text: hosted ? "Saved." : "Saved. Strict works at once. Auto-accept works after warden service restart." } : null;
+    ? { kind: "ok", brief: true, text: hosted ? "Saved." : "Saved. Strict works at once. Auto-accept works after warden service restart." } : null;
   const connectionsView = async (c: OwnerContext, status: number, flash: Page["flash"], retry?: Parameters<typeof driveAccess>[4]) => {
     const view = await connections();
-    const drive = driveAccess(await admin.rules.list(), view.agents.map((a) => a.id), c.csrf, await chatNames(), retry, undefined, await knownAgents(), hosted, "connections");
+    const granted = view.drive.some(d => d.read);
+    const drive = granted || (retry && status === 400) ? driveAccess(await admin.rules.list(), view.agents.map((a) => a.id), c.csrf, await chatNames(), retry, undefined, await knownAgents(), hosted, "connections") : undefined;
     return c.show(status, "Integrations", "connections", connectionsPage(view, now(), c.csrf, assets, drive, hosted, googleDisconnect, !!retry), flash);
   };
   add("connections", "GET", "/connections", "owner", (c) => {
     const ok = c.url.searchParams.get("ok");
     if (ok === "drive-folder" || ok === "drive-full" || ok === "updated" || ok === "deleted") {
-      return connectionsView(c, 200, { kind: "ok", text: FLASH[ok]! }, { agent: "*", folder: "" });
+      return connectionsView(c, 200, { kind: "ok", brief: true, text: FLASH[ok]! }, { agent: "*", folder: "" });
     }
     return connectionsView(c, 200, toolChangeFlash(c.url.searchParams));
   });
@@ -989,7 +1020,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     await c.current();
     const result = ok ? "The full check passed." : brokenAt === undefined ? "The log was changed." : `The log was changed near entry ${brokenAt}.`;
     return settingsView(c, { kind: ok ? "ok" : "error", text: `${result} Last verified entry: ${lastVerifiedSeq}.` },
-      { ok, ...(brokenAt === undefined ? {} : { brokenAt }), verifiedThrough: lastVerifiedSeq, complete: true });
+      { ok, ...(brokenAt === undefined ? {} : { brokenAt }), verifiedThrough: lastVerifiedSeq, complete: true, lastCheck: { at: now(), ok } });
   });
   add("settings.audit-export", "GET", "/settings/audit-export", "owner", async ({ res, url }) => {
     const head = await admin.audit.head();
@@ -1006,16 +1037,41 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     return send(res, 200, JSON.stringify({ head, complete, entries }), "application/json; charset=utf-8", { "Content-Disposition": 'attachment; filename="warden-audit.json"' });
   });
   add("api.rules", "GET", "/api/rules", "owner", async ({ res }) => json(res, 200, { rules: await admin.rules.list() }));
+  add("api.rules.names", "GET", "/api/rules/names", "owner", async ({ res }) => {
+    const unavailable = () => json(res, 503, { error: "Warden could not load rule names." });
+    try {
+      const rules = await admin.rules.list();
+      const kinds = new Set(rules.map((r) => kindOf(r.resource)));
+      const chats = !hosted && kinds.has("whatsapp-chat");
+      const pages = kinds.has("notion-page") || kinds.has("notion-database");
+      const events = kinds.has("gcal-calendar");
+      const folders = kinds.has("gdrive-folder");
+      const names = mergeNames(...await Promise.all([
+        chats ? chatNamesOnly.forRules() : undefined,
+        pages ? notionNames.forRules() : undefined,
+        events ? calendars.forRules() : undefined,
+        // The folder form needs suggestions even before the first rule.
+        driveFolders.forRules(),
+      ]));
+      const labels = ruleLabels(rules, names, [...await knownAgents(), ...await agentIds()], vaultDefault);
+      // The bounded lookups report outages as empty results. Keep useful partial answers.
+      if ((chats || pages || events || folders) && !labels.folders.length && !Object.keys(labels.names).length) return unavailable();
+      return json(res, 200, labels);
+    } catch {
+      return unavailable();
+    }
+  });
   add("api.audit", "GET", "/api/audit", "owner", async ({ res, url }) => {
     const list = await auditRows(url.searchParams);
     // `next` is present only when the log has older entries: pass it as `before` to read them.
     return json(res, 200, { entries: list.rows, ...(list.next !== undefined ? { next: list.next } : {}) });
   });
   add("rules", "GET", "/rules", "owner", async (c) => {
-    const flash = FLASH[c.url.searchParams.get("ok") ?? ""];
+    const ok = c.url.searchParams.get("ok") ?? "";
+    const flash = Object.hasOwn(FLASH, ok) ? { kind: "ok" as const, brief: true, text: FLASH[ok]! } : null;
     // ?connector=<id> shows only the rules for one connector. An unknown value shows all rules.
     const connector = c.url.searchParams.get("connector") ?? "";
-    return rulesList(c, 200, flash ? { kind: "ok", text: flash } : null, { names: await chatNames(), query: c.url.searchParams, connector: isConnectorId(connector) ? connector : undefined });
+    return rulesList(c, 200, flash, { query: c.url.searchParams, connector: isConnectorId(connector) ? connector : undefined });
   });
   add("rules.create", "POST", "/rules", "owner", async (c) => {
     const form = c.form!;
@@ -1028,14 +1084,19 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
       const resource = await resolveTarget(app, kind, values.target, { calendars: () => app.calendar.ownerCalendars(), driveFolders: folderReport });
       // The lookup can take seconds. The owner must still be the same owner when the rule is saved.
       await c.current();
-      const saved = await admin.rules.create(resource, ruleInput(form));
+      const input = ruleInput(form);
+      const opened = isDriveConfirmed(c) ? undefined : newFullDriveAgent(resource, input);
+      if (opened) {
+        return await askFullDrive(c, opened, connector, [...keep(c, "kind", "target", "agent", "decision", "operation", "note"), DRIVE_CONFIRMED]);
+      }
+      const saved = await admin.rules.create(resource, input);
       return redirect(c.res, ruleReturn(connector === connectorOf(saved.resource) ? connector : undefined, "created"));
     } catch (error) {
       if (isRefusal(error)) return ruleChangeRefused(c);
       if (!ruleRefusal(error)) throw error;
       // The lookup can take seconds. The refusal page shows the rules: the owner must still be the same owner.
       await c.current();
-      return rulesList(c, 400, { kind: "error", text: error.message }, { values, names: await chatNames(), connector });
+      return rulesList(c, 400, { kind: "error", text: error.message }, { values, connector });
     }
   });
   // Only a known filter can return with the form, including the confirmation without JavaScript.
@@ -1053,6 +1114,13 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
   };
   const ruleSourceFields = (source?: RuleSource): [string, string][] =>
     source === "connections" ? [["drive_from", "/connections"]] : source ? [["connector", source]] : [];
+  /** The question about full Drive access, for each form that can turn it on. */
+  const askFullDrive = async (c: Context, valid: string, source: RuleSource | undefined, fields: Array<[string, string]>, status = 200, flash: Page["flash"] = null) => {
+    // The same agents as on the page, so two agents with one name get the same words here.
+    const nameOf = agentNames([...await knownAgents(), ...await agentIds(), ...(await admin.rules.list()).map((r) => r.agent), valid]);
+    return askFirst(c, "rules", { question: fullDriveQuestion(valid, nameOf), label: "Turn on full Drive access",
+      fields: [...fields, ...ruleSourceFields(source)], cancel: source ? ruleReturn(source) : originPage(c.input) }, status, flash);
+  };
   // the Google Drive section of the Rules page. Both routes make an ordinary owner rule, and the change goes to the audit log.
   const driveAccessRoute = (full: boolean) => async (c: Context) => {
     const agent = c.form!.get("agent") ?? "";
@@ -1066,15 +1134,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
       } else {
         const input = { agent, decision: "allow", operation: "*", note: "Full Drive access" };
         await c.current();
-        if (!isConfirmed(c)) {
-          // The hosted pages offer no such form, so there is nothing to confirm.
-          if (hosted) return await ruleChangeRefused(c);
-          const valid = checkRuleInput("gdrive:*", input).agent;
-          // The same agents as on the page, so two agents with one name get the same words here.
-          const nameOf = agentNames([...await knownAgents(), ...await agentIds(), ...(await admin.rules.list()).map((r) => r.agent), valid]);
-          const fields = [...keep(c, "agent"), ...ruleSourceFields(source)];
-          return await askFirst(c, "rules", { question: fullDriveQuestion(valid, nameOf), label: "Turn on full Drive access", fields, cancel: source ? ruleReturn(source) : originPage(c.input) });
-        }
+        if (!isConfirmed(c)) return await askFullDrive(c, checkRuleInput("gdrive:*", input).agent, source, keep(c, "agent"));
         await admin.rules.create("gdrive:*", input);
       }
     } catch (error) {
@@ -1086,7 +1146,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
       if (source === "connections") {
         return connectionsView(c, 400, flash, drive);
       }
-      return rulesList(c, 400, flash, { names: await chatNames(), drive, connector: source === "google-drive" ? "google-drive" : undefined });
+      return rulesList(c, 400, flash, { drive, connector: source === "google-drive" ? "google-drive" : undefined });
     }
     return redirect(c.res, ruleReturn(source, full ? "drive-full" : "drive-folder"));
   };
@@ -1105,21 +1165,22 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
   };
   /** The confirmation page of a removal. `confirmed`: the version that the owner confirmed, when the rule or the effect is another one now. The page shows the ones of now. */
   const askRemoval = async (c: Context, rule: RuleRow, confirmed?: string) => {
-    const { now: words, version, ...ask } = ruleRemoval(rule, await admin.rules.list(), await chatNames(), vaultDefault, [...await knownAgents(), ...await agentIds()]);
     const source = ruleSource(c);
+    const { now: words, version, ...ask } = ruleRemoval(rule, await admin.rules.list(), await chatNames(), vaultDefault, [...await knownAgents(), ...await agentIds()]);
     const fields: [string, string][] = [["version", version], ...ruleSourceFields(source)];
+    if (c.form?.get("decision") === "remove") fields.push(["decision", "remove"]);
     const cancel = source ? ruleReturn(source) : originPage(c.input);
     return askFirst(c, "rules", { ...ask, fields, cancel }, confirmed ? 409 : 200,
       confirmed ? { kind: "error", text: isRuleOf(confirmed, rule) ? "The effect of this removal changed after you opened the confirmation. Nothing was deleted. Check the question again."
         : `This rule changed after you opened the confirmation. Nothing was deleted. The rule is now: ${words}` } : null);
   };
-  add("rules.delete", "POST", "/rules/:id/delete", "owner", async (c, [id]) => {
+  const deleteRule = async (c: Context, [id]: string[]) => {
     const rule = await ruleOf(c, id!);
     if (!rule) return;
     await c.current();
     // Without a version, nothing says which rule the owner confirmed.
     const version = c.form!.get("version");
-    if (!isConfirmed(c) || !version) return hosted ? ruleChangeRefused(c) : askRemoval(c, rule);
+    if (!isConfirmed(c) || !version) return askRemoval(c, rule);
     let removed: boolean;
     try {
       removed = await admin.rules.remove(Number(id), { version });
@@ -1133,29 +1194,38 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     }
     // Another change removed the rule after the read above. This request deleted nothing.
     return removed ? redirect(c.res, ruleReturn(ruleSource(c), "deleted")) : ruleMissing(c);
-  });
+  };
+  add("rules.delete", "POST", "/rules/:id/delete", "owner", deleteRule);
   add("rules.edit", "GET", "/rules/:id/edit", "owner", async (c, [id]) => {
     const rule = await ruleOf(c, id!);
     if (!rule) return;
     if (rule.source !== "owner") return redirect(c.res, "/rules");
-    // The hosted AdminApi refuses each change of a rule, so the hosted pages have no form for one.
-    if (hosted) return ruleChangeRefused(c);
-    return c.show(200, `Edit rule ${id}`, "rules", editRulePage(rule, await agentIds(), c.csrf, undefined, await chatNames(), await admin.rules.list(), vaultDefault, await knownAgents(), ruleSource(c)));
+    return c.show(200, `Edit rule ${id}`, "rules", editRulePage(rule, await agentIds(), c.csrf, undefined, cachedRuleNames(), await admin.rules.list(), vaultDefault, await knownAgents(), ruleSource(c)));
   });
   add("rules.update", "POST", "/rules/:id", "owner", async (c, [id]) => {
+    if (c.form!.get("decision") === "remove") return deleteRule(c, [id!]);
     const rule = await ruleOf(c, id!);
     if (!rule) return;
     const input = ruleInput(c.form!);
+    const fields = [...keep(c, "agent", "decision", "operation", "note"), DRIVE_CONFIRMED];
     try {
       await c.current();
-      if (!await admin.rules.update(Number(id), input)) throw new RuleInputError("Only owner rules can change.");
+      // A new note on full Drive access that is already on for this agent opens nothing, so it needs no question.
+      const confirmedDrive = isDriveConfirmed(c);
+      const opened = confirmedDrive || rule.source !== "owner" ? undefined : newFullDriveAgent(rule.resource, input, rule);
+      if (opened) return await askFullDrive(c, opened, ruleSource(c), fields);
+      // The commit decides again: another request can change the rule after the read above.
+      if (!await admin.rules.update(Number(id), { ...input, confirmedDrive })) throw new RuleInputError("Only owner rules can change.");
     } catch (error) {
       if (isRefusal(error)) return ruleChangeRefused(c);
+      if (error instanceof FullDriveUnconfirmedError) {
+        await c.current();
+        return askFullDrive(c, checkRuleInput("gdrive:*", input).agent, ruleSource(c), fields, 409,
+          { kind: "error", text: "This rule changed before Warden saved your change. Nothing was saved. Read the question before you continue." });
+      }
       if (!(error instanceof RuleInputError || error instanceof RuleConflictError)) throw error;
-      // The hosted pages have no form for a rule, also when the AdminApi gives no refusal.
-      if (hosted) return ruleChangeRefused(c);
       await c.current();
-      return c.show(400, `Edit rule ${id}`, "rules", editRulePage(rule, await agentIds(), c.csrf, input, await chatNames(), await admin.rules.list(), vaultDefault, await knownAgents(), ruleSource(c)), { kind: "error", text: error.message });
+      return c.show(400, `Edit rule ${id}`, "rules", editRulePage(rule, await agentIds(), c.csrf, input, cachedRuleNames(), await admin.rules.list(), vaultDefault, await knownAgents(), ruleSource(c)), { kind: "error", text: error.message });
     }
     return redirect(c.res, ruleReturn(ruleSource(c), "updated"));
   });
@@ -1237,7 +1307,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     };
     const context: Context = {
       ...open, session: original, form, csrf, current,
-      show: async (status, title, nav, body, flash = null, pending) => page(res, status, { title, nav, csrf, body, flash, pending: pending ?? await pendingCount() }),
+      show: async (status, title, nav, body, flash = null, pending) => page(res, status, { title, nav, csrf, body, flash, owner: hosted ? opts.hosted?.ownerEmail ?? original.user : original.user, hosted, pending: pending ?? await pendingCount() }),
     };
     try {
       let answered: string | undefined;

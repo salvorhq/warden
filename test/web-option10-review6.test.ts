@@ -75,9 +75,11 @@ describe("a default that changes from Ask to Allow names the custom Allow rules 
     ["a saved Ask, a rule of the agent", [["codex", "gcal:*", "ask"], ["codex", HOME, "allow", "create"]]],
     ["no saved default", [["codex", HOME, "allow", "create"]]],
   ])("%s", (_, rules) => {
-    const part = cell(page(rules), "Google Calendar for Codex");
+    const html = page(rules);
+    const part = cell(html, "Google Calendar for Codex");
     expect(attr(part, "data-confirm-allow")).toBe(`Let Codex use all of Google Calendar without a question to you? ${TEXT}`);
-    expect(part).toContain(`If you choose Allow: ${TEXT}`);
+    expect(part).not.toContain("If you choose");
+    expect(html).toContain(`<b>Google Calendar for Codex.</b> If you choose Allow: ${TEXT}`);
     expect(part).not.toContain("data-confirm-ask");
   });
 
@@ -88,7 +90,7 @@ describe("a default that changes from Ask to Allow names the custom Allow rules 
 
   it("has no warning without an Allow rule that applies", () => {
     for (const rules of [[["codex", "gcal:*", "ask"]], [["codex", "gcal:*", "ask"], ["claude-code", HOME, "allow", "create"]]] as Rule[][]) {
-      expect(cell(page(rules), "Google Calendar for Codex")).not.toContain("If you choose Allow");
+      expect(page(rules)).not.toContain("<b>Google Calendar for Codex.</b>");
     }
   });
 });
@@ -241,7 +243,7 @@ describe("the Drive default without a rule for any kind of request (m1)", () => 
   });
   it("other rules keep the text", () => {
     for (const rules of [[["codex", FINANCE, "allow", "read"]], [["claude-code", ALL, "allow", "read"]]] as Rule[][]) expect(drive(rules)).toContain("Folders only</option>");
-    expect(drive([["codex", ALL, "ask"], ["codex", ALL, "allow", "read"]])).not.toMatch(/No default|Folders only/);
+    expect(drive([["codex", ALL, "ask"], ["codex", ALL, "allow", "read"]])).not.toMatch(/selected[^>]*>No default|Folders only/);
   });
 });
 

@@ -1,3 +1,4 @@
+import { codexCommand } from "../src/codex-setup.js";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -267,7 +268,7 @@ describe("the Agents page", () => {
   it("the snippet follows the harness, and an unknown harness gives the general one", async () => {
     const t = open();
     const snippet = async (id: string, harness: string) => (await t.post("/agents", { id, harness })).text();
-    expect(await snippet("a1", "codex")).toContain("--bearer-token-env-var WARDEN_TOKEN");
+    expect(await snippet("a1", "codex")).toContain("Bearer &#60;token&#62;");
     expect(await snippet("a2", "vscode")).toContain("&#34;servers&#34;");
     for (const [id, harness] of [["a3", "cursor"], ["a4", "grok"], ["a5", "custom"], ["a6", "<script>"]] as const) {
       const body = await snippet(id, harness);
@@ -279,7 +280,7 @@ describe("the Agents page", () => {
   it("the token is in its own block only, and each setup text has a placeholder", async () => {
     const t = open();
     for (const [harness, placeholder] of [
-      ["claude", "Bearer ${WARDEN_TOKEN}"], ["codex", "--bearer-token-env-var WARDEN_TOKEN"], ["cursor", "Bearer &#60;token&#62;"],
+      ["claude", "Bearer ${WARDEN_TOKEN}"], ["codex", "Bearer &#60;token&#62;"], ["cursor", "Bearer &#60;token&#62;"],
       ["grok", "Bearer &#60;token&#62;"], ["vscode", "Bearer &#60;token&#62;"], ["custom", "Bearer &#60;token&#62;"],
     ] as const) {
       const body = await (await t.post("/agents", { id: `agent-${harness}`, harness })).text();
@@ -295,19 +296,29 @@ describe("the Agents page", () => {
     }
   });
 
-  it("Codex Desktop has the token in http_headers, and Claude Desktop starts with its own connector (review M3)", async () => {
+  it("Codex has one setup for its CLI and its Desktop app, and Claude Desktop starts with its own connector (review M3)", async () => {
     const t = open();
     const text = (s: string) => s.replace(/&#(\d+);/g, (_, n: string) => String.fromCharCode(Number(n)));
     const parts = async (id: string, harness: string) => {
       const body = await (await t.post("/agents", { id, harness })).text();
       const panel = new RegExp(`<div class="tab-panel" data-tab="${harness}">.*?</p></div></div>`, "s").exec(body)![0];
-      return [...panel.matchAll(/<strong>([^<]+)<\/strong><div class="copy-box"><pre><code>([^<]*)<\/code>/g)].map((m) => [m[1]!, text(m[2]!)] as const);
+      return [...panel.matchAll(/<strong>([^<]+)<\/strong><div class="copy-box"><pre[^>]*><code>([^<]*)<\/code>/g)].map((m) => [m[1]!, text(m[2]!)] as const);
     };
-    const codex = await parts("codex", "codex");
-    expect(codex.map(([name]) => name)).toEqual(["Codex Desktop", "Codex CLI"]);
-    expect(codex[0]![1]).toBe('[mcp_servers.warden]\nurl = "<warden-mcp-url>"\nhttp_headers = { Authorization = "Bearer <token>" }');
-    expect(codex[0]![1]).not.toContain("bearer_token_env_var");
-    expect(codex[1]![1]).toBe('codex mcp add warden --url "<warden-mcp-url>" --bearer-token-env-var WARDEN_TOKEN');
+    const body = await (await t.post("/agents", { id: "codex", harness: "codex" })).text();
+    const panel = /<div class="tab-panel" data-tab="codex">.*?<\/p><\/div><\/div>/s.exec(body)![0];
+    expect(panel.match(/class="tab-part"/g)).toHaveLength(1);
+    const blocks = [...panel.matchAll(/<pre[^>]*><code>([^<]*)<\/code><\/pre>/g)].map((m) => text(m[1]!));
+    const command = codexCommand("<warden-mcp-url>");
+    expect(blocks).toEqual(['[mcp_servers.warden]\nurl = "<warden-mcp-url>"\nhttp_headers = { Authorization = "Bearer <token>" }', command]);
+    const shown = text(panel.replace(/<\/(strong|summary)>/g, "\n").replace(/<[^>]+>/g, ""));
+    expect(shown.trim()).toBe([
+      "Works in both Codex CLI and Codex Desktop. Add this to ~/.codex/config.toml (keep the file private with chmod 600), or run the setup command below, then restart Codex.",
+      blocks[0], "Copy",
+      "Run this command to update ~/.codex/config.toml safely:",
+      "Setup command", command, "Copy",
+      "It asks for your token (hidden from view and shell history), keeps your settings and makes the file private.",
+    ].join("\n"));
+    expect(shown.replace(command, "")).not.toMatch(/echo STOP|http_headers_helper|backslash|\[table\]|To edit the file by hand|Or use a command/);
     const claude = await parts("desk", "claude-desktop");
     expect(claude.map(([name]) => name)).toEqual(["Custom connector", "Local server"]);
     expect(claude[0]![1]).toBe("Authorization: Bearer <token>");
@@ -318,6 +329,15 @@ describe("the Agents page", () => {
     const form = await (await t.get("/agents")).text();
     expect(form).toContain("http_headers = { Authorization = ");
     expect(form).not.toMatch(/mcp-remote(?!@0\.19\.1)/);
+  });
+
+  it("each Codex copy button has its own name, and the keyboard can focus and scroll each text", async () => {
+    const body = await (await open().post("/agents", { id: "codex", harness: "codex" })).text();
+    const panel = /<div class="tab-panel" data-tab="codex">.*?<\/p><\/div><\/div>/s.exec(body)![0];
+    // Copy must remain outside the closed disclosure, in the same copy box as the command.
+    expect(panel).toMatch(/<div class="copy-box"><details class="word"><summary>Setup command<\/summary><pre[^>]*><code>[^<]+<\/code><\/pre><\/details>\s*<button type="button" data-copy aria-label="Copy: Codex command">/);
+    expect([...panel.matchAll(/<button[^>]* data-copy aria-label="([^"]+)">/g)].map((m) => m[1])).toEqual(["Copy: Codex configuration", "Copy: Codex command"]);
+    expect([...panel.matchAll(/<pre tabindex="0" role="group" aria-label="([^"]+)">/g)].map((m) => m[1])).toEqual(["Codex configuration", "Codex command"]);
   });
 
   it.each(["agents", "rules"] as const)("a failed read of the %s after the agent is added does not lose the token", async (list) => {
@@ -608,7 +628,9 @@ it("offers the eight clients, Drive access and tool change controls", async () =
     .toEqual(["codex", "claude", "claude-desktop", "chatgpt", "cursor", "grok", "muse", "custom"]);
   expect(agents).toMatch(/class="icon custom"[^>]*stroke="currentColor"/);
   const integrations = await (await t.get("/connections")).text();
-  for (const path of ["folder", "full"]) expect(integrations).toContain(`action="/drive/access/${path}"`);
+  expect(integrations).not.toContain('action="/drive/access/');
+  const rules = await (await t.get("/rules")).text();
+  for (const path of ["folder", "full"]) expect(rules).toContain(`action="/drive/access/${path}"`);
   vi.spyOn(t.admin.trust, "modes").mockResolvedValue({ auto: false });
   const settings = await (await t.get("/settings")).text();
   expect(settings).toContain('action="/tool-changes"');
@@ -671,7 +693,7 @@ it("skips expired requests on the Dashboard without changing the audit log or th
   const head = await t.admin.audit.head();
   now = new Date("2026-10-02T12:00:00Z");
   const page = await (await t.get("/")).text();
-  expect(page).toContain("No pending requests.");
+  expect(page).toContain("No pending requests");
   expect(page).not.toContain("approval in the client");
   expect(await t.admin.audit.head()).toEqual(head);
   for (const request of requests) expect(t.app.pending.peek(request.id)).toEqual(request);

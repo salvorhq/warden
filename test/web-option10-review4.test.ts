@@ -67,7 +67,8 @@ describe("a new Drive default that opens a folder with no question (M1)", () => 
     const part = cell(await text("/rules"));
     expect(attr(part, "data-confirm-ask")).toBe(`Change this default to Ask me? ${OPENS}`);
     expect(attr(part, "data-confirm-allow")).toContain(OPENS);
-    expect(part).toContain(`If you choose Ask me or Allow: ${OPENS}`);
+    expect(part).not.toContain("If you choose");
+    expect(await text("/rules")).toContain(`<b>Google Drive for Codex.</b> If you choose Ask me or Allow: ${OPENS}</p>`);
     // The warning is true: the policy of a real call lets the folder pass after the change.
     const read = () => new DrivePolicy(app.rules, 0).decide({ agent: "codex", operation: "read", target: { levels: [["fldFinance"]] }, purposeFit: 1 }).kind;
     expect(read()).toBe("deny");
@@ -218,7 +219,7 @@ describe("the label of a group (m3)", () => {
     const again = { ...asked, tool: "check_request" } as AuditEntry;
     const scan = [delivered, approved, again, asked].map((e, n) => ({ seq: 4 - n, entry: e }));
     const page = auditPage(scan.slice(2), { kind: "denials", agent: "", limit: 100, view: "grouped" }, ["codex"], { ok: true }, Date.parse(asked.ts), undefined, settled, undefined, scan).html;
-    const summary = /<summary>\s*<span class="dot[\s\S]*?<\/summary>/.exec(page)![0];
+    const summary = /<summary class="event full">[\s\S]*?<\/summary>/.exec(page)![0];
     expect(summary).toContain("Partially allowed");
     expect(summary).not.toContain("Denied by rule");
   });

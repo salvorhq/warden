@@ -6,6 +6,12 @@ import type { ConnectorId } from "./services.js";
  */
 export interface HostedWebOptions {
   enabled: boolean;
+  /** Optional display values for the authenticated owner. No permission depends on them. */
+  ownerEmail?: string;
+  sessionTimeout?: string;
+  signedCheckpoint?: string;
+  /** An independent hosted audit export, if available. Otherwise the passkey export includes the log. */
+  auditExportAction?: string;
   /** The hosted sign-out, a path on this origin. It gets a POST with the `csrf` field. Absent: the pages show no sign-out control. */
   signOutAction?: string;
   /** The hosted disconnect of the Google sign-in (Gmail, Calendar and Drive), a path on this origin. It gets a POST with the `csrf` field. Absent: no control. */
@@ -17,7 +23,7 @@ export interface HostedWebOptions {
  * this origin. It throws for each other value: no "/" at the start, "//" or a backslash (another host to a browser), a scheme,
  * a space or a control character. An absent option stays absent.
  */
-export function hostedAction(name: "signOutAction" | "googleDisconnectAction", value: unknown): string | undefined {
+export function hostedAction(name: "signOutAction" | "googleDisconnectAction" | "auditExportAction", value: unknown): string | undefined {
   if (value === undefined) return undefined;
   if (typeof value !== "string" || !value.startsWith("/") || value.startsWith("//")
     || /[\\\s\u0000-\u001f\u007f-\u009f]/.test(value) || /[a-z][a-z0-9+.-]*:/i.test(value)) {

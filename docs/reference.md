@@ -357,38 +357,18 @@ For Claude Code:
 claude mcp add --transport http warden http://<tailscale-ip>:7410/mcp --header "Authorization: Bearer <claude-agent-token>"
 ```
 
-For Codex Desktop, add this entry to `~/.codex/config.toml`:
+Works in both Codex CLI and Codex Desktop. Add this to `~/.codex/config.toml` (keep the file private with `chmod 600`), or run the setup command below, then restart Codex.
 
 ```toml
 [mcp_servers.warden]
 url = "http://<tailscale-ip>:7410/mcp"
 http_headers = { Authorization = "Bearer <codex-agent-token>" }
-tool_timeout_sec = 150
 ```
 
-An app of macOS does not get the variables of your shell, so do not use `bearer_token_env_var` there.
-The file then holds the token. Do not share it.
+Run the [Codex setup command](install.md#codex-setup-command) to update `~/.codex/config.toml` safely.
 
-For the Codex CLI, set the token in the environment before you start Codex:
-
-```sh
-export WARDEN_TOKEN='<codex-agent-token>'
-codex mcp add warden --url http://<tailscale-ip>:7410/mcp --bearer-token-env-var WARDEN_TOKEN
-```
-
-For the Codex CLI, you can instead add this entry to `~/.codex/config.toml`:
-
-```toml
-[mcp_servers.warden]
-url = "http://<tailscale-ip>:7410/mcp"
-bearer_token_env_var = "WARDEN_TOKEN"
-tool_timeout_sec = 150
-```
-
-The Codex CLI then reads the token from the named environment variable.
-The 150-second tool timeout permits a resolver retry and the 120-second approval wait.
+If Warden has no tool timeout, the command sets it to 150 seconds. This permits a resolver retry and the 120-second approval wait.
 When the timeout of your client is shorter, set `sync_wait_seconds` below it. The client then gets the request ID before it stops.
-If you use the command above, add this timeout to the resulting config entry.
 See the [official OpenAI documentation](https://learn.chatgpt.com/docs/extend/mcp#streamable-http-servers).
 
 ## Client support

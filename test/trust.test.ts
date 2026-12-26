@@ -21,7 +21,7 @@ import { fingerprintTools, UpstreamError, UpstreamMcp, type Fingerprint } from "
 import { autoAcceptable, manualChange, PUBLISHER_ORIGINS, recentAutoAccepts, toolChangeEntry, trustEntry, TrustGate, trustOf, type TrustState } from "../src/upstream/trust.js";
 import { loadConfig } from "../src/config.js";
 import { headline } from "../src/web/activity.js";
-import { connectionsPage } from "../src/web/pages.js";
+import { trustControls, trustHistory, type ConnectionsView } from "../src/web/pages/connections-core.js";
 import { buildApp } from "../src/app.js";
 import { makeApp, StubResolver, tempDb, testConfig } from "./helpers.js";
 import { startFakeGranola } from "./helpers/fake-granola.js";
@@ -542,12 +542,12 @@ describe("warden trust show, log, set and revoke", () => {
 });
 
 describe("owner surfaces", () => {
-  const base = { whatsapp: { ok: false as const, cause: "not_configured" as const, detail: "" }, accounts: [], calendar: [], drive: [], agents: [],
-    notion: { state: "not_connected" as const, workspace: null, tools: 0, hidden: [], changed: [], reviewedAt: null } };
+  const controls = (trust: NonNullable<ConnectionsView["trust"]>, csrf?: string) =>
+    trustControls(trust, csrf, false, true, "/settings").html + trustHistory(trust, now).html;
   const now = Date.parse("2026-10-22T12:00:00Z");
 
   it("shows the trust state for each upstream and the automatic accepts, read-only", () => {
-    const page = connectionsPage({ ...base, trust: { granola: true, notion: false, gmail: false, accepted: [{ seq: 7, ts: "2026-10-22T11:00:00Z", change }] } }, now).html;
+    const page = controls({ granola: true, notion: false, gmail: false, accepted: [{ seq: 7, ts: "2026-10-22T11:00:00Z", change }] });
     expect(page).toContain("<dt>Granola</dt><dd><span class=\"status\"><span class=\"dot allow\" aria-hidden=\"true\"></span>Trusted: changes auto-accepted</span></dd>");
     expect(page).toContain("<dt>Notion</dt><dd><span class=\"status\"><span class=\"dot ask\" aria-hidden=\"true\"></span>Strict pinning</span></dd>");
     expect(page).toContain("<dt>Gmail (MCP)</dt><dd><span class=\"status\"><span class=\"dot ask\" aria-hidden=\"true\"></span>Strict pinning</span></dd>");
@@ -558,7 +558,7 @@ describe("owner surfaces", () => {
   });
 
   it("says when nothing was accepted", () => {
-    const page = connectionsPage({ ...base, trust: { granola: false, notion: false, gmail: false, accepted: [] } }, now).html;
+    const page = controls({ granola: false, notion: false, gmail: false, accepted: [] });
     expect(page).toContain("None yet.");
   });
 
@@ -573,7 +573,7 @@ describe("owner surfaces", () => {
   });
 
   it("shows how to revoke, and says that trust needs the publisher's own address", () => {
-    const page = connectionsPage({ ...base, trust: { granola: true, notion: false, gmail: false, accepted: [] } }, now).html;
+    const page = controls({ granola: true, notion: false, gmail: false, accepted: [] });
     expect(page).toContain("publisher's own server address");
     // the page states the default and where to change it.
     expect(page).toContain("Tool changes are strict by default");
@@ -582,8 +582,8 @@ describe("owner surfaces", () => {
 
   it("offers the settings form only with a CSRF token, and marks the current choice", () => {
     const trust = { granola: true, notion: false, gmail: false, accepted: [], modes: { auto: false, granola: true, notion: undefined, gmail: undefined } };
-    expect(connectionsPage({ ...base, trust }, now).html).not.toContain("<form");
-    const page = connectionsPage({ ...base, trust }, now, "csrf-example").html;
+    expect(controls(trust)).not.toContain("<form");
+    const page = controls(trust, "csrf-example");
     expect(page).toContain('action="/tool-changes"');
     expect(page).toContain('name="csrf" value="csrf-example"');
     expect(page).toContain('<input type="hidden" name="target" value="all">');

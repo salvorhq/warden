@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { parse } from "yaml";
 import type { Health } from "../src/doctor.js";
 import { ACCOUNT_ID } from "../src/messages/email/uri.js";
+import { codexCommand, codexToml } from "../src/codex-setup.js";
 import { AGENT_PICKS, agentConfig, agentIdProblem, agentPick } from "../src/setup/agent-config.js";
 import { freeAccountId, isRemote } from "../src/setup/connect.js";
 import { runInteractiveSetup, type InteractiveOptions, type SetupSystem } from "../src/setup/interactive.js";
@@ -80,7 +81,7 @@ describe("setup wizard", { timeout: 4000 }, () => {
     for (const line of ['OPENROUTER_API_KEY="sk-or-not-real"', 'GOOGLE_CLIENT_ID="client-id"', 'GOOGLE_CLIENT_SECRET="client-secret"']) expect(env).toContain(line);
     // The server started before Google had a client, so setup starts it again.
     expect(installed).toEqual(["dev.warden.server", "dev.warden.web", "dev.warden.server"]);
-    expect(text).toMatch(/Setup complete[\s\S]*Sources +Google, Granola[\s\S]*Agents +Claude Code, Codex CLI[\s\S]*Health +3 ok/);
+    expect(text).toMatch(/Setup complete[\s\S]*Sources +Google, Granola[\s\S]*Agents +Claude Code, Codex[\s\S]*Health +3 ok/);
     expect(text).toContain("Warden is ready. Open http://127.0.0.1:7420/");
     expect(text).toContain("This computer is ready");
     expect(text).toContain("Warden listens on this computer only");
@@ -92,7 +93,11 @@ describe("setup wizard", { timeout: 4000 }, () => {
   it("changes no config file of an agent, and prints a config without a frame", async () => {
     const { text } = await wizard([YES, KEY_ANSWER, pick("Which sources"), pick("Which agents", "a", "a", "a")]);
     for (const file of [".codex", ".cursor", ".claude", ".mcp.json", ".claude.json"]) expect(existsSync(join(homedir(), file))).toBe(false);
-    expect(text).toContain('\n[mcp_servers.warden]\nurl = "http://127.0.0.1:7410/mcp"\nbearer_token_env_var = "WARDEN_TOKEN"\ntool_timeout_sec = 150\n');
+    expect(text).toContain('\n[mcp_servers.warden]\nurl = "http://127.0.0.1:7410/mcp"\nhttp_headers = { Authorization = "Bearer <token>" }\n');
+    const command = codexCommand("http://127.0.0.1:7410/mcp", ["warden token show codex --print"]);
+    expect(text).toContain(command);
+    expect(text.replace(command, "")).not.toMatch(/echo STOP|http_headers_helper|backslash|\[table\]|To edit the file by hand/);
+    expect(text).not.toMatch(/bearer_token_env_var =|codex mcp add/);
     const json = /\n(\{\n[\s\S]*?\n\})\n/.exec(text)![1]!;
     expect(JSON.parse(json)).toEqual({ mcpServers: { warden: { type: "http", url: "http://127.0.0.1:7410/mcp", headers: { Authorization: "Bearer ${WARDEN_TOKEN}" } } } });
     for (const { id } of AGENT_PICKS) expect(token(id)).toMatch(/^wdn_/);
@@ -598,7 +603,36 @@ describe("agent config", () => {
   it("puts no token in a command that other processes can read", () => {
     for (const { id } of AGENT_PICKS) expect(text(id)).not.toMatch(/--header|wdn_/);
     expect(text("claude-code")).toContain('\nexport WARDEN_TOKEN="$(warden token show claude-code --print)"\nclaude');
-    expect(text("codex")).toContain('\nexport WARDEN_TOKEN="$(warden token show codex --print)"\ncodex');
+  });
+  it("gives one Codex setup, with a command that pipes the saved token or asks for it", () => {
+    for (const saved of [undefined, true, false]) {
+      const shown = text("codex", { saved });
+      const command = codexCommand(o.url, saved === false ? undefined : ["warden token show codex --print"]);
+      expect(shown).toBe([
+        "Works in both Codex CLI and Codex Desktop. Add this to ~/.codex/config.toml (keep the file private with chmod 600), or run the setup command below, then restart Codex.",
+        codexToml(o.url),
+        "Run this command to update ~/.codex/config.toml safely:",
+        command,
+        saved === false
+          ? "It asks for your token (hidden from view and shell history), keeps your settings and makes the file private."
+          : "It uses your saved token, keeps your other settings and makes the file private.",
+      ].join("\n"));
+      expect(shown.replace(command, "")).not.toMatch(/echo STOP|http_headers_helper|backslash|\[table\]|To edit the file by hand/);
+    }
+    expect(text("codex")).toContain("\nwarden token show codex --print |\nMCP_URL='http://127.0.0.1:7410/mcp' \\\n/usr/bin/perl -e '\n");
+    expect(text("codex", { saved: false })).toContain("read -rs token");
+    expect(text("codex", { saved: false })).not.toContain("warden token show");
+    for (const saved of [true, false]) expect(text("codex", { saved })).not.toMatch(/WARDEN_TOKEN|codex mcp add/);
+  });
+  // "warden setup" leaves saved out, and "warden agent add" gives it.
+  it.each([{}, { saved: true }])("keeps each line to copy in 80 characters, with the pipe: %j (review 5 m2)", (more) => {
+    for (const macos of [true, false]) for (let n = 1; n <= 64; n++) for (const id of ["codex", "codex-" + "a".repeat(n - 1)].filter((s) => s.length <= 64)) {
+      for (const home of [undefined, "/h/" + "d".repeat(n), "/h/it's " + "d".repeat(n + 60)]) {
+        const lines = agentConfig(agentPick(id), { ...o, macos, ...more, ...(home ? { home } : {}) }).flatMap((p) => "copy" in p ? p.copy : []);
+        for (const line of lines) expect(line.length, line).toBeLessThanOrEqual(80);
+        expect(lines.filter((line) => line.endsWith(" --print |"))).toHaveLength(1);
+      }
+    }
   });
   it("prints the token on Linux, where there is no pbcopy", () => {
     expect(text("cursor")).toContain("\nwarden token show cursor");

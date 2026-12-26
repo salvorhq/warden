@@ -46,8 +46,8 @@ const dialogOf = (page: string, id: string) => {
   return page.slice(start, page.indexOf("</dialog>", start));
 };
 const stateOf = (page: string, id: string) => /<span class="pill[^"]*">([^<]+)<\/span>/.exec(rowOf(page, id))?.[1];
-const countOf = (page: string, id: string) => /(?:class="count">|aria-controls="[^"]+">)([^<]+)</.exec(rowOf(page, id))?.[1] ?? null;
-const activeCount = (page: string) => CONNECTOR_IDS.filter((id) => stateOf(page, id) === "Active").length;
+const countOf = (page: string, id: string) => /class="count">([^<]+)</.exec(rowOf(page, id))?.[1] ?? null;
+const activeCount = (page: string) => CONNECTOR_IDS.filter((id) => stateOf(page, id) === "Healthy").length;
 const occurrences = (page: string, text: string) => page.split(text).length - 1;
 
 describe("Connections page connectors", () => {
@@ -94,7 +94,7 @@ describe("Connections page connectors", () => {
     const page = connectionsPage(viewOf(app), NOW).html;
     for (const id of ["google-calendar", "google-drive"]) {
       // Read access counts as connected. The account without read access is not counted, and it is not a problem.
-      expect(stateOf(page, id), id).toBe("Active");
+      expect(stateOf(page, id), id).toBe("Healthy");
       expect(countOf(page, id), id).toBe("2 accounts");
     }
     expect(countOf(page, "gmail")).toBe("3 accounts");
@@ -108,13 +108,13 @@ describe("Connections page connectors", () => {
     expect(activeCount(off)).toBe(1);
     // Read only alone still counts.
     const read = connectionsPage(viewOf(googleApp([{ id: "read", scope: READ }])), NOW).html;
-    expect([stateOf(read, "google-calendar"), stateOf(read, "google-drive")]).toEqual(["Active", "Active"]);
+    expect([stateOf(read, "google-calendar"), stateOf(read, "google-drive")]).toEqual(["Healthy", "Healthy"]);
   });
 
   it("agrees with the MCP Calendar tools for each scope set", () => {
     const cases = [
-      { scope: `${GMAIL_READONLY} ${CALENDAR_READONLY} ${CALENDAR_EVENTS}`, state: "Active", readOnly: false, read: true, write: true },
-      { scope: `${GMAIL_READONLY} ${CALENDAR_READONLY}`, state: "Active", readOnly: true, read: true, write: false },
+      { scope: `${GMAIL_READONLY} ${CALENDAR_READONLY} ${CALENDAR_EVENTS}`, state: "Healthy", readOnly: false, read: true, write: true },
+      { scope: `${GMAIL_READONLY} ${CALENDAR_READONLY}`, state: "Healthy", readOnly: true, read: true, write: false },
       { scope: `${GMAIL_READONLY} ${CALENDAR_EVENTS}`, state: undefined, readOnly: false, read: false, write: false },
       { scope: GMAIL_READONLY, state: undefined, readOnly: false, read: false, write: false },
     ];
@@ -170,6 +170,15 @@ describe("Connections page connectors", () => {
     expect(page).not.toMatch(/trash-button|Not connected|svc-more|small gold" data-open="connect/);
   });
 
+  it("keeps the integration name, status and actions in view on phones", () => {
+    const css = readFileSync(new URL("../web/assets/app.css", import.meta.url), "utf8");
+    const phone = /@media \(max-width: 720px\)\s*\{([^]*?)\n\}/.exec(css)?.[1];
+    expect(phone).toMatch(/\.svcs \{[^}]*min-width: 0\b/);
+    expect(phone).toContain(".svcs tr > :not(:first-child,:last-child) { display: none }");
+    expect(phone).toMatch(/\.svcs th:first-child \{[^}]*width: auto/);
+    expect(phone).toMatch(/\.svcs th:last-child \{[^}]*width: 184px/);
+  });
+
   it("lets dialogs grow to fit the repair steps and Add account panel on desktop", () => {
     const css = readFileSync(new URL("../web/assets/app.css", import.meta.url), "utf8");
     const panel = /dialog \.connect-panel\s*\{([^}]*)\}/.exec(css)?.[1];
@@ -185,14 +194,15 @@ describe("Connections page connectors", () => {
     expect(table.indexOf('id="whatsapp"')).toBeGreaterThan(table.indexOf('id="notion"'));
     expect(rowOf(page, "granola")).toContain(">Repair</a>");
     expect(table.slice(table.indexOf('id="whatsapp"'))).not.toMatch(/<button|<a |<form/);
-    expect(table.match(/class="button small gold"/g)).toHaveLength(1);
+    expect(table).not.toContain("gold");
     expect(table).not.toContain("cannot read");
   });
 
   it("does not promise read-only access before hosted sign-in", () => {
     const page = connectionsPage(EMPTY, NOW, "csrf", undefined, true).html;
     for (const id of ["google-calendar", "google-drive", "notion"]) {
-      expect(rowOf(page, id), id).toContain("Read and write");
+      expect(rowOf(page, id), id).toContain('<div class="access"></div>');
+      expect(rowOf(page, id)).toContain(`aria-controls="connect-info-${id}"`);
       expect(dialogOf(page, `connect-${id}`), id).not.toMatch(/read[- ]only/i);
     }
   });
@@ -205,7 +215,7 @@ describe("Connections page connectors", () => {
     for (const id of ["google-calendar", "google-drive", "notion"]) {
       expect(rowOf(page, id), id).toContain("Read and write");
     }
-    expect(rowOf(page, "gmail")).toContain("Read only");
+    expect(rowOf(page, "gmail")).toContain("Read-only");
     app.close();
   });
 
@@ -213,7 +223,7 @@ describe("Connections page connectors", () => {
     const app = googleApp([{ id: "home", scope: READ }]);
     const page = connectionsPage(viewOf(app), NOW, "csrf", undefined, true).html;
     for (const id of ["google-calendar", "google-drive"]) {
-      expect(rowOf(page, id), id).toContain("Read only");
+      expect(rowOf(page, id), id).toContain("Read-only");
     }
     app.close();
   });
@@ -382,7 +392,7 @@ describe("GET /connections", () => {
     expect(page.status).toBe(200);
     expect(page.body).toContain("<title>Integrations · Warden</title>");
     expect(page.body).toMatch(/<a href="\/connections" aria-current="page"><svg[^>]*>.*?<\/svg>Integrations<\/a>/);
-    expect(stateOf(page.body, "granola")).toBe("Active");
+    expect(stateOf(page.body, "granola")).toBe("Healthy");
     expect(rowOf(page.body, "notion")).toContain(">Connect</a>");
     expect(page.body).not.toContain("fictional-access");
     app.close();

@@ -944,8 +944,8 @@ h2 { font-size: 17px; gap: 6px }
 .scroll .matrix:not(.drive-table) tbody :is(td,th) { height: 63px }
 .scroll .drive-table { min-width: 570px; white-space: normal }
 .scroll .drive-table :is(td,th) { padding-block: 8px }
-.scroll .custom { min-width: 760px }
-.scroll .custom td { height: 62px }
+.scroll table.custom { min-width: 760px }
+.scroll table.custom td { height: 62px }
 .scroll .overflow-panel,.scroll .info-panel { white-space: normal }
 .scroll .overflow > summary { background: transparent; border-color: transparent; box-shadow: none }
 .scroll .overflow > summary:hover { background: var(--raised); border-color: var(--edge) }
@@ -978,6 +978,19 @@ h2 { font-size: 17px; gap: 6px }
   .scroll .matrix:not(.drive-table) :is(td,th) { padding-inline: 5px }
   .scroll .matrix .who { white-space: normal }
   .agent-id,.custom td:first-child .who { max-width: 135px; min-width: 105px }
+}
+@media (max-width: 720px) {
+  .svcs { min-width: 0 }
+  .svcs tr > :not(:first-child,:last-child) { display: none }
+  .svcs th:first-child { width: auto }
+  .svcs th:last-child { width: 184px }
+  .svcs tr > :first-child { position: static; box-shadow: none }
+  .svcs tr > :last-child { padding-left: 0 }
+  .svc-actions { gap: 4px }
+  .unavailable .svc-name p { white-space: normal }
+}
+@media (max-width: 380px) {
+  .svc-name .tile { display: none }
 }
 @media (width < 670px) {
   .event-copy strong { -webkit-line-clamp: 2 }

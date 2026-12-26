@@ -96,7 +96,8 @@ describe("the shell", () => {
     expect(rules).toMatch(/<div class="scroll"[^>]*>\s*<table class="custom">/);
     const css = readFileSync(join(import.meta.dirname, "../web/assets/app.css"), "utf8");
     expect(css).toMatch(/\.scroll \{[^}]*position: relative[^}]*overflow-x: auto/);
-    expect(css).toMatch(/\.scroll \.custom \{[^}]*min-width: 760px/);
+    expect(css).toMatch(/\.scroll table\.custom \{[^}]*min-width: 760px/);
+    expect(css).not.toMatch(/\.scroll\s+\.custom\b/);
     expect(css).toMatch(/\.matrix \.connect-button,\.matrix \.info-wrap \{[^}]*vertical-align: middle/);
   });
 

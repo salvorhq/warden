@@ -170,6 +170,15 @@ describe("Connections page connectors", () => {
     expect(page).not.toMatch(/trash-button|Not connected|svc-more|small gold" data-open="connect/);
   });
 
+  it("keeps the integration name, status and actions in view on phones", () => {
+    const css = readFileSync(new URL("../web/assets/app.css", import.meta.url), "utf8");
+    const phone = /@media \(max-width: 720px\)\s*\{([^]*?)\n\}/.exec(css)?.[1];
+    expect(phone).toMatch(/\.svcs \{[^}]*min-width: 0\b/);
+    expect(phone).toContain(".svcs tr > :not(:first-child,:last-child) { display: none }");
+    expect(phone).toMatch(/\.svcs th:first-child \{[^}]*width: auto/);
+    expect(phone).toMatch(/\.svcs th:last-child \{[^}]*width: 184px/);
+  });
+
   it("lets dialogs grow to fit the repair steps and Add account panel on desktop", () => {
     const css = readFileSync(new URL("../web/assets/app.css", import.meta.url), "utf8");
     const panel = /dialog \.connect-panel\s*\{([^}]*)\}/.exec(css)?.[1];

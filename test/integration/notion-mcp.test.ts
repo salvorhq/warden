@@ -100,7 +100,7 @@ it("a form answer approves one change, and the change runs once", async () => {
   const client = await connect("bot", (message, properties) => { shown = message; return Object.fromEntries(Object.keys(properties).map((k) => [k, "allow_once"])); });
   const r = await call(client, "notion_create_comment", { id: ROADMAP, text: "Fictional comment", purpose: "A fictional update" });
   expect(r).toMatchObject({ status: "ok", write: { done: true }, pending: null });
-  expect(shown).toContain("wants to add a comment of 17 characters of text to the page “Roadmap”");
+  expect(shown).toContain("wants to add a comment of 17 characters of text to the Notion page “Roadmap”");
   expect(source.writes).toHaveLength(1);
   const again = await call(client, "check_request", { request_id: "req_unknown" });
   expect(again.status).toBe("not_available");

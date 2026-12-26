@@ -1,4 +1,4 @@
-import { fullLine, oneLine } from "../text.js";
+import { fullLine, neutralizeQuoteLookalikes, oneLine } from "../text.js";
 import type { ApprovalPrompt, ApprovalResult, Approver, ItemAnswer } from "../types.js";
 
 export type ElicitFn = (
@@ -12,9 +12,10 @@ const CHOICES = [
 ] as const;
 const VALID = new Set<string>(CHOICES.map((c) => c.const));
 
-const quote = (value: string) => JSON.stringify(fullLine(value));
+const quote = (value: string) => JSON.stringify(neutralizeQuoteLookalikes(fullLine(value)));
 const lowerFirst = (text: string) => text.charAt(0).toLowerCase() + text.slice(1);
 
+// Keep agent and provider text on one line so it cannot add a false reason or item to the card.
 function card(p: ApprovalPrompt, action: string, items: string[] = []): string {
   const name = fullLine(p.agent);
   const agent = !name ? "An agent" : /^[\p{L}\p{N}_.@-]+$/u.test(name) ? name : quote(name);
@@ -35,7 +36,41 @@ function granolaAction(description: string): string {
   return `read ${description} in Granola`;
 }
 
+const ruleNames = new Map([
+  ["default", "Default rule"],
+  ["every change asks", "All changes need approval"],
+  ["the parent pages are unknown", "Unknown parent pages"],
+  ["owner-agent", "Your rule for this agent"],
+  ["owner-all", "Your rule for all agents"],
+  ["grant", "Permission you gave this agent"],
+]);
+
+function ruleText(reason: string) {
+  const text = fullLine(reason);
+  const [base = "", ...details] = text.split("; ");
+  const purpose = details.join("; ");
+  const match = /^rule: (?:allow|ask) \(([^,)]+)(?:, ([^)]+))?\)$/.exec(base);
+  if (!match) return { description: text, warning: "" };
+  const [, source, scope] = match;
+  const [, check, score] = /^(purpose fits|purpose does not fit|purpose check unavailable)(?: \((\d\.\d{2})\))?$/.exec(purpose) ?? [];
+  const rule = (ruleNames.get(source!) ?? "Approval required") + (scope ? ` (${scope})` : "");
+  const warning = check === "purpose does not fit" ? "The reason does not match the request."
+    : check === "purpose check unavailable" ? "Warden could not check the reason." : "";
+  const result = warning || (check === "purpose fits" ? "The reason matches the request." : purpose);
+  const description = result ? `${rule}. ${result}${score ? ` (Score: ${score})` : ""}` : rule;
+  return { description, warning };
+}
+
 export function promptText(p: ApprovalPrompt): string {
+  const lines = [itemCard(p)];
+  for (const [index, item] of p.items.entries()) {
+    const { warning } = ruleText(item.reason);
+    if (warning) lines.push(p.items.length === 1 ? warning : `Item ${index + 1}: ${warning}`);
+  }
+  return lines.join("\n");
+}
+
+function itemCard(p: ApprovalPrompt): string {
   const items = p.items.map((item) => fullLine(item.description));
   const question = fullLine(p.question ?? "");
   const why = question && question !== fullLine(p.purpose) ? ` to answer ${quote(question)}` : "";
@@ -131,9 +166,10 @@ export function notionPromptText(p: ApprovalPrompt): string {
   const summary = items[0]!;
   if (summary.startsWith("A list of ")) return card(p, summary.replace(/^A list of /, "list "));
   const words = lowerFirst(summary);
-  const named = words.replace(/^(read|delete|move) the (page|database) /, "$1 the Notion $2 ");
+  // The target noun precedes its opening quote. Notion replaces quote marks inside names.
+  const named = words.replace(/^add (\d+ new|a new) (pages?|database) /, "add $1 Notion $2 ");
   if (named !== words) return card(p, named);
-  return card(p, `${words} in Notion`);
+  return card(p, words.replace(/\bthe (page|database) “/, "the Notion $1 “"));
 }
 
 export function calendarPromptText(p: ApprovalPrompt): string {
@@ -161,7 +197,8 @@ export function calendarPromptText(p: ApprovalPrompt): string {
 }
 
 export function drivePromptText(p: ApprovalPrompt): string {
-  const summary = fullLine(p.question ?? "");
+  const summary = (p.question ?? "").split("\n").map((line) => fullLine(line)).filter(Boolean)
+    .map((line) => /[.!?]$/.test(line) ? line : line + ".").join(" ");
   if (!summary) return card(p, `${p.drive?.write ? "change" : "read"} your Google Drive`);
   const action = lowerFirst(summary)
     .replace(/\. Warden shows the names and details of up to (\d+) files\. No file content\.$/,
@@ -201,12 +238,7 @@ export class ElicitationApprover implements Approver {
       const key = this.keyOf(item.uri);
       uriOf[key] = item.uri;
       const title = prompt.items.length === 1 ? "Decision" : `${index + 1}. ${oneLine(item.description.replace(/^The notes of: /, ""), 100)}`;
-      const description = fullLine(item.reason)
-        .replace(/^rule: ask \(default\)/, "Default rule")
-        .replace(/^rule: ask \(every change asks\)/, "All changes need approval")
-        .replace(/^rule: ask \(the parent pages are unknown\)/, "Unknown parent pages")
-        .replace(/^rule: ask \(owner-agent(?:, (.+))?\)/, (_, scope) => "Your rule for this agent" + (scope ? ` (${scope})` : ""))
-        .replace(/^rule: ask \(owner-all(?:, (.+))?\)/, (_, scope) => "Your rule for all agents" + (scope ? ` (${scope})` : ""));
+      const { description } = ruleText(item.reason);
       properties[key] = { type: "string", title, ...(description ? { description } : {}), oneOf: CHOICES };
     }
     const denyAll = (): ApprovalResult => ({

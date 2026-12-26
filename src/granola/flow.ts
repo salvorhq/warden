@@ -10,6 +10,7 @@ import type { Config } from "../config.js";
 import type { PendingRequest } from "../pending.js";
 import type { ApprovalItem, Decision, ItemAnswer } from "../types.js";
 import { tightenOnly } from "../policy.js";
+import { quotedName } from "../text.js";
 import { UpstreamError } from "../upstream/mcp.js";
 import { GranolaNeedsReconnectError } from "./oauth.js";
 import { GranolaFormatError } from "./parse.js";
@@ -126,7 +127,7 @@ export function describeMeeting(m: MeetingMeta, what: string): string {
   const names = m.attendees.map((a) => a.name);
   const who = names.length ? `with ${names.length > 4 ? `${names.slice(0, 4).join(", ")} and ${names.length - 4} more` : names.join(", ")}` : "with no listed attendees";
   const folder = m.folders === null ? "folder unknown" : m.folders.length ? `folder ${m.folders.map((f) => f.name).join(", ")}` : "in no folder";
-  return `${what}: “${m.title}”, ${dateWords(m.at)}, ${who}, ${folder}`;
+  return `${what}: ${quotedName(m.title)}, ${dateWords(m.at)}, ${who}, ${folder}`;
 }
 
 export class GranolaFlow {

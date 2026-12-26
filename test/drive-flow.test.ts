@@ -359,12 +359,12 @@ describe("every write asks by default", () => {
     const approver = new FakeApprover("elicitation");
     await s.app.drive.createFile(s.ctx(approver), { name: "Plan", folder: "gdrive:folder:fldFinance", type: "document", content: "# Plan", ...P });
     await s.app.drive.uploadFile(s.ctx(approver), { name: "a.pdf", mime_type: "application/pdf", data_base64: Buffer.alloc(3000).toString("base64"), ...P });
-    await s.app.drive.updateFile(s.ctx(approver), { file: "docBudget", name: "Budget v2", content: "new", ...P });
+    await s.app.drive.updateFile(s.ctx(approver), { file: "docBudget", name: "Budget v2", description: "For review", content: "new", ...P });
     await s.app.drive.moveFile(s.ctx(approver), { file: "sheetTrips", folder: "root", ...P });
     const texts = approver.prompts.map(drivePromptText);
     expect(texts[0]).toContain("claude-code wants to add a new Google Doc “Plan” to the folder “Finance” in Google Drive. Content: 6 bytes of Markdown file text.");
     expect(texts[1]).toContain("wants to upload a new PDF “a.pdf” (3 KB) to My Drive.");
-    expect(texts[2]).toContain("wants to change the Google Drive file “Budget 2026” (Google Doc, owned by you) in the folder “Finance”. New name: “Budget v2” New content: 3 bytes of Markdown file. It replaces the current content.");
+    expect(texts[2]).toContain("wants to change the Google Drive file “Budget 2026” (Google Doc, owned by you) in the folder “Finance”. New name: “Budget v2”. New description: “For review”. New content: 3 bytes of Markdown file. It replaces the current content.");
     expect(texts[3]).toContain("wants to move the Google Drive file “Trips” (Google Sheet, owned by you) from the folders “Finance” and “Archive” to My Drive.");
     expect(approver.prompts.map((p) => p.drive)).toEqual([{ write: true }, { write: true }, { write: true }, { write: true }]);
     for (const t of texts) expect(t).not.toMatch(/fldFinance|fldArchive|docBudget|sheetTrips|newFile|rootFictional/);

@@ -1,6 +1,6 @@
 import type { NewEvent } from "../messages/types.js";
 import { normalizeAddress } from "../messages/email/uri.js";
-import { fullLine, oneLine } from "../text.js";
+import { fullLine, oneLine, quotedName } from "../text.js";
 
 export function validTimeZone(zone: string): boolean {
   try { new Intl.DateTimeFormat("en-GB", { timeZone: zone }); return true; } catch { return false; }
@@ -31,7 +31,7 @@ export function formatDays(start: string, endExclusive: string): string {
   return last === start ? `${first}, all day` : `${first} to ${dayFormat(zone).format(new Date(`${last}T00:00:00Z`))}, all day`;
 }
 
-export const quoted = (text: string) => `“${text}”`;
+export const quoted = quotedName;
 
 export function calendarWords(name: string | null): string {
   return name ? `your calendar ${quoted(oneLine(name, 100))}` : "your calendar";

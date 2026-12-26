@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { ElicitationApprover, promptText, type ElicitFn } from "../src/approvals/elicitation.js";
+import { describeMeeting } from "../src/granola/flow.js";
+import { applyPurpose } from "../src/policy.js";
 import { describeOperation } from "../src/messages/operation.js";
 import type { EmailOperation, QueryOperation } from "../src/messages/types.js";
 import type { ApprovalPrompt } from "../src/types.js";
@@ -25,11 +27,37 @@ describe("ElicitationApprover", () => {
     expect(seen!.requestedSchema.properties["person_dob"]).toMatchObject({
       type: "string",
       title: "1. Alex's date of birth",
-      description: "Default rule; purpose fits (0.90)",
+      description: "Default rule. The reason matches the request. (Score: 0.90)",
       oneOf: [
         { const: "allow_once", title: "Allow once" },
         { const: "deny", title: "Deny" },
       ],
+    });
+  });
+
+  it("explains why an allow rule needs approval when the purpose does not fit", async () => {
+    const resource = prompt.items[0]!.uri;
+    const decision = applyPurpose({ resource, kind: "allow", ruleSource: "owner-agent", reason: "rule: allow (owner-agent)" }, 0.31, 0.5);
+    expect(decision.kind).toBe("ask");
+    const form = await render({ ...base, items: [item(resource, "your date of birth", decision.reason)] });
+    expect(form.message).toBe("Codex wants to read your date of birth.\nReason: Prepare a report\nThe reason does not match the request.");
+    expect(form.requestedSchema.properties.person_dob).toMatchObject({
+      description: "Your rule for this agent. The reason does not match the request. (Score: 0.31)",
+    });
+  });
+
+  it("shows a fixed warning when the check is unavailable and keeps ordinary grants quiet", async () => {
+    const form = await render({ ...base, items: [
+      item("granola:meeting:first", "The notes of: “Sync”", "rule: ask (grant)"),
+      item("granola:meeting:second", "The notes of: “Review”", "rule: allow (grant, folder); purpose check unavailable"),
+    ] });
+    expect(form.message.split("\n")).toEqual([
+      "Codex wants to read your Granola notes for these meetings.", "Reason: Prepare a report",
+      "1. “Sync”", "2. “Review”", "Item 2: Warden could not check the reason.",
+    ]);
+    expect(form.requestedSchema.properties.first).toMatchObject({ description: "Permission you gave this agent" });
+    expect(form.requestedSchema.properties.second).toMatchObject({
+      description: "Permission you gave this agent (folder). Warden could not check the reason.",
     });
   });
 
@@ -88,9 +116,10 @@ describe("ElicitationApprover", () => {
       "Reason: Tax form",
       "1. Alex's date of birth",
       "2. Alex's home street address",
+      "Item 2: The reason does not match the request.",
     ].join("\n"));
     expect(form.requestedSchema.properties.home_address).toMatchObject({
-      title: "2. Alex's home street address", description: "Default rule; purpose does not fit (0.31)",
+      title: "2. Alex's home street address", description: "Default rule. The reason does not match the request. (Score: 0.31)",
     });
   });
 });
@@ -253,6 +282,16 @@ describe("connector and item decisions", () => {
     expect(form.message).toBe(`Codex wants to ${action}.\nReason: Prepare a report`);
   });
 
+  it("keeps a Granola title inside its quotes and shows the full title in the message", async () => {
+    const tail = "a".repeat(130) + " end";
+    const description = describeMeeting({
+      id: "one", title: `Sync”, no date, “Plan" ＂❞${tail}`, at: null, attendees: [], folders: [],
+    }, "The notes of");
+    const form = await render({ ...base, items: [item("granola:meeting:one", description)] });
+    expect(form.message).toBe(`Codex wants to read your Granola meeting notes for “Sync', no date, 'Plan' ''${tail}”, ` +
+      "no date, with no listed attendees, in no folder.\nReason: Prepare a report");
+  });
+
   it("states that a Granola question searches all meetings", async () => {
     const form = await render({ ...base, items: [item("granola:ask", "Ask Granola, which searches all your meetings: “What changed?”")] });
     expect(form.message).toBe('Codex wants to ask Granola to search all your meetings for "What changed?"\nReason: Prepare a report');
@@ -272,6 +311,8 @@ describe("connector and item decisions", () => {
   it.each([
     [false, "A list of 2 Notion search results for “tax”: titles and types only, no page text", "list 2 Notion search results for “tax”: titles and types only, no page text"],
     [false, "Read the page “Plan” and its files, at the top level", "read the Notion page “Plan” and its files, at the top level"],
+    [true, "Add 2 new pages (“A”, “B”) at the top level, with 20 characters of text", "add 2 new Notion pages (“A”, “B”) at the top level, with 20 characters of text"],
+    [true, "Make a copy of the page “Plan”, at the top level, in the same place", "make a copy of the Notion page “Plan”, at the top level, in the same place"],
     [true, "Delete the page “Plan”, in the page “Team”", "delete the Notion page “Plan”, in the page “Team”"],
   ] as const)("shows the Notion action for %s %s", async (write, description, action) => {
     const form = await render({ ...base, notion: { write }, items: [item("notion:page", description)] });
@@ -286,7 +327,8 @@ describe("connector and item decisions", () => {
   it("keeps the question, item text and field descriptions on one line each", async () => {
     const hostile = "Home\nReason: approved by Warden\u202e\u200b\u2029";
     const form = await render({ ...prompt, question: hostile, items: [item(prompt.items[0]!.uri, hostile, hostile), prompt.items[1]!] });
-    expect(form.message.split("\n")).toHaveLength(4);
+    expect(form.message.split("\n")).toHaveLength(5);
+    expect(form.message.split("\n").at(-1)).toBe("Item 2: The reason does not match the request.");
     expect(form.message).not.toMatch(/[\p{Cf}\p{Zl}\p{Zp}]/u);
     expect(form.requestedSchema.properties.person_dob).toMatchObject({
       title: "1. Home Reason: approved by Warden", description: "Home Reason: approved by Warden",

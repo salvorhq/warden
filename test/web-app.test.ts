@@ -28,8 +28,10 @@ function load(ids: Record<string, object>, selectors: Record<string, object[]>, 
     querySelector: (selector: string) => selectors[selector]?.[0] ?? null,
   };
   const window = events();
-  runInNewContext(script, { document, window, innerHeight: 600, location: { pathname, search }, URLSearchParams });
-  return { document, window };
+  const location = new URL(pathname + search, "https://box.example");
+  const history = { state: { page: 2 }, replaceState: vi.fn() };
+  runInNewContext(script, { document, window, innerHeight: 600, location, history, URL, URLSearchParams });
+  return { document, window, history };
 }
 
 it("closes More filters on an outside click or focus change and returns focus on Escape inside the menu", () => {
@@ -288,6 +290,54 @@ it("opens the rule form on the app alias only for open=add", () => {
   expect(modal.showModal).not.toHaveBeenCalled();
   visit("/app/rules", "?open=add");
   expect(modal.showModal).toHaveBeenCalledOnce();
+});
+
+describe("the Dashboard link to Add agent", () => {
+  it("opens once without an opener and replaces the current history entry", () => {
+    const modal = { showModal: vi.fn() };
+    const { history } = load({ "add-agent": modal }, {}, "?add=1", "/agents");
+    expect(modal.showModal).toHaveBeenCalledOnce();
+    expect(history.replaceState).toHaveBeenCalledExactlyOnceWith(history.state, "", new URL("https://box.example/agents"));
+    const url = history.replaceState.mock.calls[0]![2];
+    load({ "add-agent": modal }, {}, url.search, url.pathname);
+    expect(modal.showModal).toHaveBeenCalledOnce();
+  });
+
+  it("keeps the app prefix, other values and the hash", () => {
+    const modal = { showModal: vi.fn() };
+    const { history } = load({ "add-agent": modal }, {}, "?sort=name&add=1&add=2&limit=5#list", "/app/agents");
+    expect(modal.showModal).toHaveBeenCalledOnce();
+    expect(history.replaceState).toHaveBeenCalledExactlyOnceWith(history.state, "", new URL("https://box.example/app/agents?sort=name&add=2&limit=5#list"));
+  });
+
+  it("does not open the dialog twice after a form error", () => {
+    const opener = { ...events(), dataset: { open: "add-agent" } };
+    const modal = {
+      ...events(), id: "add-agent", open: false, querySelectorAll: () => [],
+      hasAttribute: (name: string) => name === "data-retry",
+      showModal: vi.fn(() => { modal.open = true; }),
+    };
+    const { history } = load({ "add-agent": modal }, { "[data-open]": [opener] }, "?add=1", "/agents");
+    expect(modal.showModal).toHaveBeenCalledOnce();
+    expect(history.replaceState).toHaveBeenCalledExactlyOnceWith(history.state, "", new URL("https://box.example/agents"));
+  });
+
+  it("clears add=1 even if the dialog or showModal is absent", () => {
+    const cases: Record<string, object>[] = [{}, { "add-agent": {} }];
+    for (const ids of cases) {
+      const { history } = load(ids, {}, "?add=1", "/agents");
+      expect(history.replaceState).toHaveBeenCalledExactlyOnceWith(history.state, "", new URL("https://box.example/agents"));
+    }
+  });
+
+  it.each([["/agents", "?add=0"], ["/agents", "?add=01"], ["/app/agents", "?add=true"], ["/other/agents", "?add=1"]])(
+    "ignores %s%s", (path, search) => {
+      const modal = { showModal: vi.fn() };
+      const { history } = load({ "add-agent": modal }, {}, search, path);
+      expect(modal.showModal).not.toHaveBeenCalled();
+      expect(history.replaceState).not.toHaveBeenCalled();
+    },
+  );
 });
 
 it("closes row actions on Escape or exit and restores focus on Escape", () => {

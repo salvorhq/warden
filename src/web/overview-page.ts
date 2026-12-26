@@ -64,7 +64,7 @@ function gettingStarted(v: OverviewView, assets: AssetUrls): Raw | "" {
 ${step(1, connected, "Connect your first integration", html`<p>Choose where your private data is. Your agents get nothing until you allow it.</p>
 <div class="connect-links">${links}</div>${v.hosted ? html`<p class="hint">WhatsApp works only with self-hosted Warden on macOS.</p>` : ""}`)}
 ${step(2, v.agents > 0, "Connect your first AI agent", html`<p>Give Claude Code, Codex or another MCP client its own token.</p>
-<a class="button${!v.approvals.length && (connected || v.attention.length) ? " gold" : ""}" href="/agents">Connect an agent</a>`)}
+<a class="button${!v.approvals.length && (connected || v.attention.length) ? " gold" : ""}" href="/agents?add=1">Connect an agent</a>`)}
 ${step(3, called, "See your first protected call", html`<p>Ask your agent to check your inbox or calendar. Warden pauses the call until you approve it. The request shows on this Dashboard. A client that supports forms also asks you there.</p>`)}
 </ol></section>`;
 }

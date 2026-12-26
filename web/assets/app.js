@@ -360,6 +360,16 @@ for (const modal of modals) {
   }
 }
 
+if (location.pathname.replace(/^\/app\//, "/") === "/agents") {
+  const url = new URL(location.href);
+  if (url.searchParams.getAll("add").includes("1")) {
+    const modal = document.getElementById("add-agent");
+    if (!modal?.open && typeof modal?.showModal === "function") modal.showModal();
+    url.searchParams.delete("add", "1");
+    history.replaceState(history.state, "", url);
+  }
+}
+
 const bulk = document.getElementById("selection");
 if (bulk) {
   const all = document.getElementById("all");

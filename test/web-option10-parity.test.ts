@@ -149,11 +149,13 @@ describe("the Dashboard", () => {
     expect((await t.text("/")).match(/class="button gold"/g)).toHaveLength(1);
     const first = (await card())!;
     expect(first).toContain("0 of 3 steps done");
-    expect(first).toContain('href="/agents">Connect an agent</a>');
+    expect(first).toContain('class="button" href="/agents?add=1">Connect an agent</a>');
     for (const id of ["gmail", "google-calendar", "google-drive", "notion", "granola", "whatsapp"]) expect(first).toContain(`href="/connections#${id}"`);
     expect(first).toContain("data-dismiss-onboarding");
     google(app, "home");
-    expect(await card()).toContain("1 of 3 steps done");
+    const second = (await card())!;
+    expect(second).toContain("1 of 3 steps done");
+    expect(second).toContain('class="button gold" href="/agents?add=1">Connect an agent</a>');
     app.agents.add("codex");
     expect(await card()).toContain("2 of 3 steps done");
     // The owner's own changes are not a protected call.
@@ -417,6 +419,13 @@ describe("the Agents page", () => {
     expect(page).not.toMatch(/Ask me in Warden|Approval mode|name="mode"/);
   });
 
+  it("serves the normal Agents page for the Dashboard link without JavaScript", async () => {
+    const t = open();
+    const response = await t.get("/agents?add=1");
+    expect(response.status).toBe(200);
+    expect(await response.text()).toBe(await t.text("/agents"));
+  });
+
   it("Add agent opens the dialog on this page, and the answer has the token and the setup on this page", async () => {
     const t = open(makeApp(), { mcpUrl: MCP });
     const page = await t.text("/agents");
@@ -577,7 +586,7 @@ describe("the hosted option", () => {
     const app = makeApp();
     const t = open(app, hosted);
     const start = between(await t.text("/"), 'id="getting-started"', "</section>");
-    expect(start).toContain('href="/agents">Connect an agent</a>');
+    expect(start).toContain('href="/agents?add=1">Connect an agent</a>');
     expect(start).toContain('href="/connect/google/start?connector=gmail"');
     expect(start).toContain("WhatsApp works only with self-hosted Warden on macOS.");
     expect(start).not.toContain("whatsapp");

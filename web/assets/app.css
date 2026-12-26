@@ -637,7 +637,9 @@ main .view-switch [aria-current] { color: var(--light); background: #c9a96e1a; b
 .entry .sub .count { margin-left: 0 }
 .entry .feed { margin: 0 0 14px var(--pad); border-left: 2px solid #c9a96e40 }
 @media (scripting: enabled) {
-  .no-script,.default-cell:not(.changed) .cell-save { display: none }
+  .no-script { display: none }
+  /* The hidden Save keeps its space, so the columns do not move when it shows. It takes no focus while it is hidden. */
+  .default-cell:not(.changed) .cell-save { visibility: hidden }
 }
 @media (width < 900px) {
   :root { --side: 0px; --pad: 20px }
@@ -723,7 +725,7 @@ main .view-switch [aria-current] { color: var(--light); background: #c9a96e1a; b
   .matrix th:first-child { position: sticky; left: 0; background: var(--surface); z-index: 1 }
   .matrix :is(td,th) { padding-inline: 10px }
   /* The field and its Save button fit next to the integration, which can use two lines in the same row height. */
-  .matrix tbody th:first-child { white-space: normal; overflow-wrap: normal }
+  .matrix:not(.drive-table) tbody th:first-child { white-space: normal; overflow-wrap: normal }
   .decision { width: 150px; padding-inline: 9px 30px; font-size: 12px; background-position: right 5px center,right 24px center }
   .cell-save { padding-inline: 7px }
   dialog { padding: 16px }
@@ -751,6 +753,16 @@ main .view-switch [aria-current] { color: var(--light); background: #c9a96e1a; b
   #selection { gap: 4px; padding: 9px }
   #selection button { padding-inline: 8px; font-size: 12px }
   #total { font-size: 12px; padding: 0 4px; white-space: normal }
+}
+/* On the smallest phones, the default rules use less space, so the field and its Save button still fit next to the integration. */
+@media (max-width: 380px) {
+  .matrix:not(.drive-table) :is(td,th) { padding-inline: 5px }
+  .matrix:not(.drive-table) th:first-child { padding-left: 12px }
+  .matrix:not(.drive-table) tbody th .tile { display: none }
+  .matrix:not(.drive-table) tbody th .who { font-size: 12px }
+  .default-cell { gap: 5px !important }
+  .decision { width: 138px; padding-inline: 7px 24px; font-size: 11.5px; background-position: right 3px center,right 20px center }
+  .cell-save { padding-inline: 5px; font-size: 12px }
 }
 @media (prefers-reduced-motion: reduce) {
   * { transition: none !important }

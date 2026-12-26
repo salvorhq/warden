@@ -3,7 +3,7 @@ import type { AuditLog, RuleSnapshot } from "../audit.js";
 import type { RuleOperation, WriteRuleOperation } from "../messages/types.js";
 import type { RuleRow, RuleStore } from "../rules.js";
 import type { RuleDecision } from "../types.js";
-import { takesOperation } from "./targets.js";
+import { ruleAgent, takesOperation } from "./targets.js";
 import { RULE_OPERATIONS, RuleChangedError } from "../rules.js";
 import { removalVersions, type VaultDefaultOf } from "./pages/rules.js";
 
@@ -80,6 +80,8 @@ export interface RuleInput {
   decision: string;
   operation: string;
   note: string;
+  /** The owner answered the question about full Drive access. Only RuleChanges.update reads it. */
+  confirmedDrive?: boolean;
 }
 
 export class RuleInputError extends Error {
@@ -89,12 +91,20 @@ export class RuleInputError extends Error {
   }
 }
 
+/** This update turns on full Drive access, and the owner did not answer its question. Nothing changed. */
+export class FullDriveUnconfirmedError extends Error {
+  constructor() {
+    super("This change turns on full Drive access. It needs the confirmation of the owner.");
+    this.name = "FullDriveUnconfirmedError";
+  }
+}
+
 function snapshot(row: RuleRow): RuleSnapshot {
   return { agent: row.agent, resource: row.resource, operation: row.operation, decision: row.decision, source: row.source, note: row.note };
 }
 
 export function checkRuleInput(resource: string, input: RuleInput): { agent: string; decision: RuleDecision; operation: RuleOperation; note: string | null } {
-  const agent = input.agent.trim() || "*";
+  const agent = ruleAgent(input.agent);
   if (!AGENT_PATTERN.test(agent)) throw new RuleInputError("Choose an agent from the list.");
   if (!DECISIONS.has(input.decision)) throw new RuleInputError("Choose what Warden does: allow, deny or ask.");
   const operation = input.operation || "*";
@@ -106,6 +116,18 @@ export function checkRuleInput(resource: string, input: RuleInput): { agent: str
   const note = input.note.replace(/[\u0000-\u001f\u007f]/g, " ").trim();
   if (note.length > MAX_NOTE) throw new RuleInputError(`Keep the note to ${MAX_NOTE} characters or less.`);
   return { agent, decision: input.decision as RuleDecision, operation: operation as RuleOperation, note: note || null };
+}
+
+/**
+ * The agent that gets full Drive access from this rule: Allow for any kind of request on all of Drive. Another rule gives
+ * undefined. It reads the checked values, because an empty kind of request also means any kind.
+ * `before`: the rule that this one replaces. Access that is already on for the same agent is not new.
+ */
+export function newFullDriveAgent(resource: string, input: RuleInput, before?: RuleRow): string | undefined {
+  if (resource !== "gdrive:*") return undefined;
+  const { agent, decision, operation } = checkRuleInput(resource, input);
+  if (decision !== "allow" || operation !== "*") return undefined;
+  return before?.decision === "allow" && before.operation === "*" && before.agent === agent ? undefined : agent;
 }
 
 /**
@@ -125,10 +147,15 @@ export class RuleChanges {
     }).immediate();
   }
 
+  /**
+   * The commit compares with the rule as it is now, because another request can change it after the form was checked.
+   * `confirmedDrive` is in the input, so an adapter that gives only (id, input) keeps it. Without it, the update is refused.
+   */
   update(id: number, input: RuleInput): RuleRow | undefined {
     return this.db.transaction(() => {
       const before = this.rules.get(id);
       if (!before || before.source !== "owner") return undefined;
+      if (input.confirmedDrive !== true && newFullDriveAgent(before.resource, input, before) !== undefined) throw new FullDriveUnconfirmedError();
       const row = this.rules.updateOwnerRule(id, checkRuleInput(before.resource, input));
       if (row) this.log("update", id, before, row);
       return row;

@@ -193,14 +193,14 @@ describe("Activity page with bursts", () => {
     const bursts = page.match(/<li class="entry thread burst">[\s\S]*?<\/details><\/li>/g) ?? [];
     expect(bursts).toHaveLength(1);
     const burst = bursts[0]!;
-    expect(burst).toContain("<details><summary>");
-    expect(burst).toContain('<span class="what">Grokbot read 24 Granola transcripts</span>');
+    expect(burst).toContain('<details><summary class="event full">');
+    expect(burst).toContain('<strong>Read 24 Granola transcripts</strong>');
+    expect(burst).toContain("Grokbot · Granola");
     expect(burst).toContain('<span class="count">24 entries</span>');
-    expect(burst).toContain('<span class="meta sub"><span class="count">24 entries</span></span>');
-    expect(burst.match(/<li class="entry"><a href="\/audit\/\d+">/g)).toHaveLength(24);
+    expect(burst.match(/<li class="entry"><a class="event full" href="\/audit\/\d+">/g)).toHaveLength(24);
     expect(burst).not.toContain("Fictional standup");
     // The id entry and the capture stay single rows: one entry each.
-    expect(page.match(/<li class="entry"><a href="\/audit\/\d+">/g)).toHaveLength(26);
+    expect(page.match(/<li class="entry"><a class="event full" href="\/audit\/\d+">/g)).toHaveLength(26);
     expect(page).toContain('<nav class="view-switch" aria-label="Activity view">');
   });
 
@@ -211,7 +211,7 @@ describe("Activity page with bursts", () => {
     const page = auditPage(rows([...short, ...old]), { kind: "all", agent: "", limit: 100, view: "grouped" }, ["grokbot"], { ok: true }, NOW).html;
     const bursts = page.match(/<li class="entry thread burst">[\s\S]*?<\/details><\/li>/g) ?? [];
     expect(bursts).toHaveLength(2);
-    for (const burst of bursts) expect(burst).toContain('<span class="meta sub"><span class="count">2 entries</span></span>');
+    for (const burst of bursts) expect(burst).toContain('<span class="count">2 entries</span>');
     expect(page).not.toContain("over under");
     expect(page).not.toMatch(/2h ago<\/time> to /);
   });
@@ -232,7 +232,7 @@ describe("Activity page with bursts", () => {
     const flat = render("flat");
     expect(flat).not.toContain("<details>");
     expect(flat).not.toContain("thread");
-    expect(flat.match(/<li class="entry"><a href="\/audit\/\d+">/g)).toHaveLength(26);
-    expect(flat.match(/Grokbot read a Granola transcript/g)).toHaveLength(24);
+    expect(flat.match(/<li class="entry"><a class="event full" href="\/audit\/\d+">/g)).toHaveLength(26);
+    expect(flat.match(/Read a Granola transcript/g)).toHaveLength(24);
   });
 });

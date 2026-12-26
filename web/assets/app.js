@@ -35,42 +35,91 @@ const addWarning = (form) => {
     .map((entry) => own(own(entry.agents, value("agent")), value("operation"))).find(Boolean);
   return [first(false), first(true)].filter(Boolean).join(" ");
 };
+// The question about full Drive access, when a rule form turns it on: Allow, for any kind of request, on all of Drive.
+const fullDriveQuestion = (form, decision) => {
+  const text = form.getAttribute("data-full-drive");
+  if (!text || decision !== "allow") return "";
+  const value = (name) => form.elements.namedItem(name)?.value;
+  // Only the add form lets the owner choose the target type. All of Drive needs no target, so the scope field does not count.
+  if ((value("kind") ?? "gdrive-all") !== "gdrive-all" || (value("operation") || "*") !== "*") return "";
+  return own(JSON.parse(text), value("agent")) || "";
+};
 // Retain the form and submitter so the browser sends every original field after confirmation.
 const confirmation = document.getElementById("confirmation");
 let confirmedForm;
 let pendingAction;
 confirmation?.querySelector("[data-cancel]").addEventListener("click", () => confirmation.close());
 confirmation?.querySelector("[data-accept]").addEventListener("click", () => {
-  const { form, submitter } = pendingAction;
+  const { form, submitter, fullDrive } = pendingAction;
   confirmation.close();
   confirmedForm = form;
-  // The server asks again for a destructive form without this field. It stays only for this one submit.
-  const field = document.createElement("input");
-  field.type = "hidden";
-  field.name = "confirmed";
-  field.value = "1";
-  form.append(field);
+  // The server asks again for a destructive form without these fields. They stay only for this one submit.
+  // confirmed_drive says that the question named full Drive access. Another question never sends it.
+  const fields = ["confirmed", ...(fullDrive ? ["confirmed_drive"] : [])].map((name) => {
+    const field = document.createElement("input");
+    field.type = "hidden";
+    field.name = name;
+    field.value = "1";
+    form.append(field);
+    return field;
+  });
   try { form.requestSubmit(submitter ?? undefined); }
   finally {
     confirmedForm = undefined;
-    field.remove();
+    for (const field of fields) field.remove();
   }
 });
 confirmation?.addEventListener("close", () => { if (!confirmation.open) pendingAction = undefined; });
 document.addEventListener("submit", (e) => {
   if (confirmedForm === e.target) return;
   const decision = e.target.elements.namedItem("decision")?.value;
-  const msg = e.target.getAttribute("data-confirm") || (["allow", "ask", "deny"].includes(decision) && e.target.getAttribute("data-confirm-" + decision))
+  // Reuse the versioned removal form and its current warning, including any resolved folder names.
+  if (decision === "remove") {
+    const row = document.getElementById(e.target.getAttribute("data-remove-row"));
+    const removal = row?.querySelector("form[data-confirm]");
+    if (removal) {
+      e.preventDefault();
+      removal.requestSubmit(removal.querySelector("button"));
+    }
+    return; // If the row is absent, the server shows the confirmation page.
+  }
+  let msg = e.target.getAttribute("data-confirm") || (["allow", "ask", "deny"].includes(decision) && e.target.getAttribute("data-confirm-" + decision))
     || agentQuestion(e.target) || ruleQuestion(e.target, decision) || (addWarning(e.target) && `Save this rule? ${addWarning(e.target)}`);
+  // Without a question here, the confirmation page of the server asks about full Drive access.
   if (!msg) return;
+  const fullDrive = fullDriveQuestion(e.target, decision);
+  // One question for one submit: full Drive access first, then the other warning. A default cell already has both.
+  if (fullDrive && !msg.startsWith(fullDrive)) msg = `${fullDrive} ${msg.replace(/^(?:Save|Change) this rule\? /, "")}`;
   e.preventDefault();
-  pendingAction = { form: e.target, submitter: e.submitter };
+  pendingAction = { form: e.target, submitter: e.submitter, fullDrive: Boolean(fullDrive) };
   confirmation.querySelector("#confirm-message").textContent = msg;
   const accept = confirmation.querySelector("[data-accept]");
-  accept.className = e.target.getAttribute("data-confirm-style") === "danger" ? "danger" : "gold";
+  accept.className = e.target.getAttribute("data-confirm-style") === "danger" ? "danger" : "quiet";
   accept.textContent = e.submitter?.textContent.trim() || "Confirm";
   confirmation.showModal();
 });
+// A scroll container clips an absolute panel. Place it next to its trigger in the viewport.
+function placePanel(button, panel) {
+  if (!panel.closest?.(".scroll, .preferences, .breakdown")) return;
+  panel.classList.add("floating-panel");
+  const rect = button.getBoundingClientRect();
+  const width = panel.offsetWidth;
+  const height = panel.offsetHeight;
+  const below = rect.bottom + 6;
+  const top = below + height > innerHeight - 8 ? rect.top - height - 6 : below;
+  panel.style.left = Math.max(8, Math.min(rect.right - width, innerWidth - width - 8)) + "px";
+  panel.style.top = Math.max(8, top) + "px";
+  panel.style.bottom = "auto";
+}
+function repositionPanels() {
+  if (activeInfo) placePanel(activeInfo.button, activeInfo.panel);
+  for (const menu of document.querySelectorAll(".scroll details:is(.svc-menu,.overflow)[open]")) {
+    placePanel(menu.querySelector("summary"), menu.querySelector(".svc-options,.overflow-panel"));
+  }
+}
+window.addEventListener("resize", repositionPanels);
+document.addEventListener("scroll", repositionPanels, true);
+
 // A native button handles Enter and Space. Keep links and text inside the panel usable.
 let activeInfo;
 function closeInfo(restoreFocus) {
@@ -93,6 +142,7 @@ document.addEventListener("click", (e) => {
   panel.classList.remove("above");
   const rect = panel.getBoundingClientRect();
   panel.classList.toggle("above", rect.bottom > innerHeight && rect.top > rect.height + 50);
+  placePanel(button, panel);
   activeInfo = { button, panel };
 });
 document.addEventListener("focusin", (e) => {
@@ -130,12 +180,14 @@ document.addEventListener("keydown", (event) => {
 });
 // Recheck available space when Manage expands inside an agent menu.
 document.addEventListener("toggle", (event) => {
+  if (event.target.matches?.(".svc-menu[open]")) repositionPanels();
   const menu = event.target.closest("details.overflow[open]");
   if (!menu) return;
   const panel = menu.querySelector(".overflow-panel");
   panel.classList.remove("above");
   const rect = panel.getBoundingClientRect();
   panel.classList.toggle("above", rect.bottom > innerHeight && rect.top > rect.height + 50);
+  placePanel(menu.querySelector("summary"), panel);
 }, true);
 const moreFilters = document.querySelector(".more-filters");
 if (moreFilters) {
@@ -161,7 +213,8 @@ for (const form of document.querySelectorAll(".default-cell")) {
   const sync = () => {
     form.classList.toggle("changed", !field.selectedOptions[0]?.defaultSelected);
     // the color follows the choice at once. "Folders only", "No default" and "Inherited" are no decision and keep the first color.
-    field.className = ["ask", "allow", "deny"].includes(field.value) ? "decision " + field.value : first;
+    const explicit = ["ask", "allow", "deny"].includes(field.value);
+    field.className = explicit ? "decision " + field.value : first;
   };
   form.addEventListener("change", sync);
   window.addEventListener("pageshow", sync);
@@ -244,15 +297,26 @@ if (verb) {
   update();
 }
 
+// Capture the original server markup before localization and bulk selection change it.
+const consolePath = location.pathname.replace(/^\/app\//, "/");
+if (consolePath === "/" || consolePath === "/approvals") watchApprovals();
+
 // show times in the browser's time zone. The server text stays as the fallback.
-for (const t of document.querySelectorAll("time[datetime]")) {
-  const date = new Date(t.getAttribute("datetime"));
-  if (Number.isNaN(date.getTime())) continue;
-  const day = date.toLocaleDateString(undefined, { weekday: "short", day: "numeric", month: "short", year: "numeric" });
-  const local = day + ", " + date.toLocaleTimeString("en-US", { hour12: true, hour: "numeric", minute: "2-digit" });
-  t.title = local;
-  if (t.hasAttribute("data-full")) t.textContent = local;
+function localizeTimes(root) {
+  for (const t of root.querySelectorAll("time[datetime]")) {
+    const date = new Date(t.getAttribute("datetime"));
+    if (Number.isNaN(date.getTime())) continue;
+    const day = date.toLocaleDateString(undefined, { weekday: "short", day: "numeric", month: "short", year: "numeric" });
+    const local = day + ", " + date.toLocaleTimeString("en-US", { hour12: true, hour: "numeric", minute: "2-digit" });
+    t.title = local;
+    if (t.hasAttribute("data-full")) t.textContent = local;
+    else if (t.hasAttribute("data-clock")) {
+      const prefix = date.toDateString() === new Date().toDateString() ? "" : date.toLocaleDateString(undefined, { day: "numeric", month: "short" }) + " ";
+      t.textContent = prefix + date.toLocaleTimeString("en-US", { hour12: true, hour: "numeric", minute: "2-digit" });
+    }
+  }
 }
+localizeTimes(document);
 
 const menu = document.getElementById("menu");
 if (menu) {
@@ -360,8 +424,20 @@ for (const modal of modals) {
   }
 }
 
-const bulk = document.getElementById("selection");
-if (bulk) {
+if (location.pathname.replace(/^\/app\//, "/") === "/agents") {
+  const url = new URL(location.href);
+  if (url.searchParams.getAll("add").includes("1")) {
+    const modal = document.getElementById("add-agent");
+    if (!modal?.open && typeof modal?.showModal === "function") modal.showModal();
+    url.searchParams.delete("add", "1");
+    history.replaceState(history.state, "", url);
+  }
+}
+
+function bindBulk(previous) {
+  if (previous) window.removeEventListener("pageshow", previous);
+  const bulk = document.getElementById("selection");
+  if (!bulk) return;
   const all = document.getElementById("all");
   const boxes = [...document.querySelectorAll('input[form="selection"]')];
   const limit = Number(bulk.dataset.limit);
@@ -375,7 +451,6 @@ if (bulk) {
       all.indeterminate = count > 0 && !all.checked;
     }
     bulk.hidden = !count;
-    document.querySelector('.feature [data-choice="once"]')?.classList.toggle("gold", !count);
     document.getElementById("total").textContent = count + " selected" +
       (count > limit ? " · Select up to " + limit : denyOnly ? " · Deny only" : "");
     for (const button of bulk.querySelectorAll('[name="decision"]')) {
@@ -394,7 +469,9 @@ if (bulk) {
   for (const box of boxes) box.addEventListener("change", sync);
   window.addEventListener("pageshow", sync);
   sync();
+  return sync;
 }
+let syncBulk = bindBulk();
 
 function closeOptions(restore) {
   const button = document.querySelector('[data-options][aria-expanded="true"]');
@@ -548,7 +625,7 @@ if (document.querySelector('.salvor-toasts')) showFlash(flashMessages);
 // each Copy button copies the text next to it.
 for (const button of document.querySelectorAll("[data-copy]")) {
   button.addEventListener("click", async () => {
-    const content = (button.closest(".copy-box") || button.closest("li").querySelector(".copy-box")).querySelector("code");
+    const content = (button.closest(".copy-box") || button.closest("tr, li").querySelector(".copy-box")).querySelector("code");
     try {
       await navigator.clipboard.writeText(button.dataset.copy || content.textContent);
       showToast("Copied", "success");
@@ -616,7 +693,7 @@ for (const menu of document.querySelectorAll(".svc-menu, .heading .connect")) {
 }
 if (location.hash === "#google-problems") document.getElementById("google-details")?.showModal?.();
 
-if (location.pathname === "/connections") {
+if (consolePath === "/connections") {
   const openConnectFromHash = () => {
     if (!location.hash) return;
     const row = document.getElementById(location.hash.slice(1));
@@ -673,4 +750,301 @@ async function loadRuleNames() {
 if (document.getElementById("custom-title") || document.querySelector(".lead[data-name-key]")) {
   // A slow or unavailable source leaves the server's fallback in place.
   loadRuleNames().catch(() => {});
+}
+
+// Keep the heading (including the sort control) and all other Dashboard panels in place.
+function watchApprovals() {
+  const dashboard = consolePath === "/";
+  const anchor = dashboard ? "main > .overview" : "main > .heading:has(> #approval-order)";
+  const cards = "main > .panel.feature, main > .health";
+  const regions = dashboard ? cards : cards + ", main > .queue, main > #selection, main > section.card, main > .decisions";
+  const nav = 'body.signed-in nav.side-nav a[href="/approvals"]';
+
+  function snapshot(page) {
+    const fragment = dashboard && page !== document;
+    const link = fragment ? page.querySelector("main[data-pending]") :
+      page.querySelector(nav) ?? page.querySelector('body.signed-in nav.side-nav a[href="/app/approvals"]');
+    const edge = page.querySelector(fragment ? "main > .health" : anchor);
+    if (!link || !edge) return;
+    if (fragment) {
+      // Only a full Dashboard load checks integration health.
+      const integrations = document.querySelector("main > .health > a + a");
+      if (integrations) edge.append(integrations.cloneNode(true));
+    }
+    const nodes = [...page.querySelectorAll(regions)];
+    if (!dashboard && !page.querySelector(cards)) return;
+    const badge = link.querySelector(".badge");
+    const signature = nodes.map(node => {
+      const copy = node.cloneNode(true);
+      for (const time of copy.querySelectorAll("time[datetime]:not([data-full])")) time.textContent = "";
+      return copy.outerHTML;
+    }).join("");
+    const order = page.getElementById("approval-order");
+    return { link, edge, nodes, badge, signature, order };
+  }
+
+  const live = snapshot(document);
+  if (!live) return;
+  let pending;
+  let submitting;
+  document.addEventListener("submit", event => {
+    // The confirmation handler cancels the first submit. Only the real submit navigates.
+    if (!event.defaultPrevented) submitting = {};
+  });
+  window.addEventListener("pageshow", () => { submitting = undefined; });
+  window.navigation?.addEventListener("navigate", ({ signal }) => {
+    if (!submitting) return;
+    submitting.signal = signal;
+    signal.addEventListener("abort", () => {
+      if (submitting?.signal === signal) submitting = undefined;
+    }, { once: true });
+  });
+  // Without a navigation signal, resume on a new gesture, never on a timer during a slow POST.
+  function newGesture(event) {
+    if (!event.repeat && !submitting?.signal) submitting = undefined;
+  }
+
+  const inside = target => live.nodes.some(node => node.contains(target));
+  const hovering = new Set();
+  const pressed = new Set();
+  const hoverIdle = 3000;
+  const guardDuration = 850;
+  let lastMove;
+  let hoverTimer;
+  let lastPointerType;
+  let pointerX, pointerY;
+  let still = false;
+  let keyboardReleased = false;
+  let guardUntil = 0;
+
+  function rememberPointer(event) {
+    lastPointerType = event.pointerType;
+    pointerX = event.clientX;
+    pointerY = event.clientY;
+  }
+  function cssHover() {
+    return lastPointerType !== "touch" && window.matchMedia("(hover: hover)").matches &&
+      live.nodes.some(node => node.matches(":hover"));
+  }
+  function pointerOverLive(wasOverCard = false) {
+    if (lastPointerType === "touch") return false;
+    if (pointerX != null) return inside(document.elementFromPoint(pointerX, pointerY));
+    // After a reload, a stationary mouse can be over the card before :hover matches.
+    if (!lastPointerType && window.matchMedia("(hover: hover)").matches) return true;
+    return wasOverCard || cssHover();
+  }
+  function endStill() {
+    if (!still) return;
+    still = false;
+    guardUntil = performance.now() + guardDuration;
+  }
+  function releaseKeyboard() {
+    // A key or assistive click does not move the mouse.
+    if (!still || keyboardReleased) return;
+    keyboardReleased = true;
+    guardUntil = performance.now() + guardDuration;
+  }
+  document.addEventListener("keydown", event => {
+    newGesture(event);
+    if (!event.repeat) releaseKeyboard();
+    else if (still && !keyboardReleased && event.key === "Enter" && event.target.type === "submit" && inside(event.target)) {
+      // Repeated Enter would otherwise produce the same click as assistive activation.
+      event.preventDefault();
+    }
+  }, true);
+  function leavePage() {
+    hovering.clear();
+    lastMove = undefined;
+    // Blur and tab changes do not move the mouse or reveal its position after a reload.
+    if (still && pointerX == null && !pointerOverLive()) endStill();
+  }
+  window.addEventListener("blur", leavePage);
+  window.addEventListener("pagehide", leavePage);
+
+  function leaveRegion(event) {
+    hovering.delete(event.pointerId);
+    if (!hovering.size) lastMove = undefined;
+    if (pending && !pressed.size) setTimeout(apply, 0);
+  }
+  document.addEventListener("pointerover", event => {
+    rememberPointer(event);
+    if (lastPointerType === "touch" || !inside(event.target)) return;
+    hovering.add(event.pointerId);
+    // A replacement can cause pointerover without any movement.
+    lastMove ??= performance.now();
+  }, true);
+  document.addEventListener("pointerout", event => {
+    if (event.relatedTarget && inside(event.relatedTarget)) return;
+    // A layout change can move a region away from a still pointer. Only window exit releases it.
+    if (!event.relatedTarget) {
+      pointerX = pointerY = undefined;
+      endStill();
+    }
+    if (!event.relatedTarget || hovering.has(event.pointerId) || inside(event.target)) leaveRegion(event);
+  }, true);
+  document.addEventListener("pointerdown", event => {
+    newGesture(event);
+    rememberPointer(event);
+    if (lastPointerType === "touch") endStill();
+    pressed.add(event.pointerId);
+  }, true);
+  function release(event) {
+    // Let the browser dispatch the click on the original control before a deferred swap.
+    if (pressed.delete(event.pointerId) && pending) setTimeout(apply, 0);
+  }
+  document.addEventListener("pointerup", release, true);
+  document.addEventListener("pointercancel", event => {
+    pointerX = pointerY = undefined;
+    endStill();
+    leaveRegion(event);
+    release(event);
+  }, true);
+  document.addEventListener("pointermove", event => {
+    const overCard = inside(event.target);
+    // WebKit can fire pointermove on scroll. The first position alone cannot prove movement.
+    if (!overCard) still = false;
+    else if (pointerX != null && (event.clientX !== pointerX || event.clientY !== pointerY)) endStill();
+    rememberPointer(event);
+    if (lastPointerType !== "touch") {
+      if (overCard) {
+        hovering.add(event.pointerId);
+        lastMove = performance.now();
+      } else if (hovering.has(event.pointerId)) leaveRegion(event);
+    }
+    // A mouse released outside the window can return without a pointerup here.
+    if (!event.buttons && pressed.size) release(event);
+  }, true);
+
+  function guard(event) {
+    const mouseClick = event.type === "click" && (event.pointerType === "mouse" || event.detail > 0);
+    if (performance.now() >= guardUntil && (!still || (keyboardReleased && !mouseClick))) return;
+    if (!inside(event.target)) return;
+    if (event.type === "click") {
+      if (event.target.closest("button, input")?.type !== "submit") return;
+      // A click without a pointer can arrive without a keydown. Never release on a mouse click.
+      if (event.detail === 0 && !event.pointerType) releaseKeyboard();
+    }
+    if (event.type === "submit" && event.target === confirmedForm) return;
+    event.preventDefault();
+    event.stopPropagation();
+  }
+  document.addEventListener("click", guard, true);
+  document.addEventListener("submit", guard, true);
+
+  function apply() {
+    clearTimeout(hoverTimer);
+    if (!pending || document.hidden || submitting || pressed.size) return;
+    const selection = window.getSelection();
+    const selected = node => selection && !selection.isCollapsed && selection.containsNode(node, true);
+    const badgeChanged = pending.badge?.outerHTML !== live.badge?.outerHTML;
+    const keepBadge = badgeChanged && live.badge && selected(live.badge);
+    if (badgeChanged && !keepBadge) {
+      live.badge?.remove();
+      live.badge = pending.badge;
+      if (live.badge) live.link.append(live.badge);
+    }
+    if (pending.signature !== live.signature) {
+      const overCard = hovering.size > 0 || cssHover();
+      if (overCard) {
+        // With no pointer event, start the idle period when we first observe :hover.
+        lastMove ??= performance.now();
+        const remaining = lastMove + hoverIdle - performance.now();
+        if (remaining > 0) {
+          hoverTimer = setTimeout(apply, Math.ceil(remaining));
+          return;
+        }
+      }
+      if (inside(document.activeElement) || live.order?.contains(document.activeElement) || live.nodes.some(selected) ||
+          document.querySelector('dialog[open], details[open], [data-options][aria-expanded="true"], input[form="selection"]:checked')) return;
+      for (const node of live.nodes) node.remove();
+      live.nodes = pending.nodes;
+      live.signature = pending.signature;
+      if (dashboard) live.edge.before(...live.nodes);
+      else live.edge.after(...live.nodes);
+      for (const node of live.nodes) localizeTimes(node);
+      if (!dashboard) syncBulk = bindBulk(syncBulk);
+      if (live.order && pending.order) {
+        live.order.replaceChildren(...pending.order.childNodes);
+        const field = live.order.querySelector("[data-autosubmit]");
+        field?.addEventListener("change", () => field.form.requestSubmit());
+      }
+      // Check the new layout. A card can appear under a mouse even after an empty queue.
+      still = pointerOverLive(overCard);
+      keyboardReleased = false;
+      guardUntil = performance.now() + guardDuration;
+    }
+    if (!keepBadge) pending = undefined;
+  }
+
+  const interval = 2500;
+  let delay = interval;
+  let timer;
+  let fetching = false;
+  let resume = false;
+  let stopped = false;
+  function schedule() {
+    if (!stopped && !document.hidden) timer = setTimeout(refresh, delay);
+  }
+  async function refresh() {
+    if (stopped || fetching || document.hidden) return;
+    apply(); // A deferred update can proceed even if the next request fails.
+    fetching = true;
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 15000);
+    try {
+      // Resolve against either / or /app/. Approvals keeps its sort and recent decisions.
+      const target = new URL(dashboard ? "approvals/pending" : location.href, location.href);
+      const response = await fetch(target.href, {
+        method: "GET", cache: "no-store", redirect: "manual", mode: "same-origin", signal: controller.signal,
+      });
+      const url = new URL(response.url || target.href, location.href);
+      // Only a 200 from the requested path can supply content. Manual redirects include status 0.
+      if (response.type === "opaqueredirect" || response.redirected || url.origin !== location.origin || url.pathname !== target.pathname) {
+        stopped = true;
+        return;
+      }
+      if (response.status === 408 || response.status === 429 || response.status >= 500) throw new Error("Server unavailable");
+      if (response.status !== 200) {
+        stopped = true;
+        return;
+      }
+      const page = new DOMParser().parseFromString(await response.text(), "text/html");
+      const result = snapshot(page);
+      if (!result) {
+        stopped = true;
+        return;
+      }
+      if (document.hidden || resume) return;
+      pending = result;
+      delay = interval;
+      apply();
+    } catch {
+      delay = Math.min(delay * 2, 20000);
+    } finally {
+      clearTimeout(timeout);
+      fetching = false;
+      if (stopped) {
+        clearTimeout(hoverTimer);
+        pending = undefined;
+        document.removeEventListener("visibilitychange", visibility);
+      } else if (resume) {
+        resume = false;
+        refresh();
+      } else schedule();
+    }
+  }
+  function visibility() {
+    clearTimeout(timer);
+    if (document.hidden) {
+      clearTimeout(hoverTimer);
+      pending = undefined;
+      leavePage();
+      return;
+    }
+    // A request from before the tab was hidden may still be in flight.
+    if (fetching) resume = true;
+    else refresh();
+  }
+  document.addEventListener("visibilitychange", visibility);
+  schedule();
 }

@@ -130,7 +130,7 @@ describe("connections page", () => {
       drive: driveAccess(app.emailAccounts, app.googleTokens), calendar: [], notion: NO_NOTION, agents: [] };
     const page = connectionsPage(view, Date.now()).html;
     expect(page).toContain("<h3>Google Drive</h3>");
-    expect(page).toMatch(/id="google-drive">[\s\S]*?<span class="count">2 accounts<\/span>[\s\S]*?<span class="pill allow">Active<\/span>/);
+    expect(page).toMatch(/id="google-drive">[\s\S]*?<span class="count">2 accounts<\/span>[\s\S]*?<span class="pill allow">Healthy<\/span>/);
     expect(page).toContain('<li>Drive <span class="note">read only</span></li>');
     expect(page).toContain("file changes");
     expect(page).toContain("warden google reconsent beta");
@@ -202,7 +202,7 @@ describe("web app with Drive rules", () => {
     expect((await create({ kind: "gdrive-all", target: "", decision: "deny", operation: "move" })).status).toBe(303);
 
     const services = await send("GET", "/connections", { cookie });
-    expect(services.body).toMatch(/id="google-drive">[\s\S]*?Active</);
+    expect(services.body).toMatch(/id="google-drive">[\s\S]*?Healthy</);
     expect(services.body).toContain("v3-drive.svg");
     expect((await send("GET", "/static/v3-drive.svg")).status).toBe(200);
     expect((await send("GET", "/static/googledrive-simple.svg")).status).toBe(200);

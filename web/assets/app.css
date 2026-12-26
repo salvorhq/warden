@@ -19,8 +19,8 @@
   --text: #f3f3f5;
   --soft: #ccced6;
   --muted: #9da2af;
-  --gold: #c9a96e;
-  --light: #d6ba82;
+  --gold: #D4B475;
+  --light: var(--gold);
   --green: #67d8aa;
   --red: #fb9099;
   --amber: #e2b76f;
@@ -141,7 +141,7 @@ main a:hover { color: #f0d9a8 }
 #rail nav a {
   display: flex;
   align-items: center;
-  min-height: 46px;
+  min-height: 43px;
   gap: 13px;
   padding: 0 15px;
   font-size: 14px;
@@ -154,9 +154,9 @@ main a:hover { color: #f0d9a8 }
 #rail .icon { width: 20px; height: 20px }
 #rail nav a:hover { color: white; background-color: #ffffff06 }
 #rail nav a[aria-current=page] {
-  background: linear-gradient(102deg,#c9a96e24,#c9a96e10);
-  color: var(--light);
-  border-color: #c9a96e30;
+  background: #d4b47512;
+  color: var(--gold);
+  border-color: #d4b47529;
   box-shadow: inset 0 1px #ffffff05;
 }
 .signed-in main { margin-left: var(--side); padding: var(--top) clamp(28px,4vw,76px) 56px; outline: none }
@@ -173,7 +173,7 @@ main > * { max-width: 1140px; margin-inline: auto }
   box-shadow: inset 0 1px #ffffff04, 0 6px 18px -10px #0006;
   min-width: 0;
 }
-.panel + .panel,.snapshot { margin-top: var(--gap) }
+.panel + .panel { margin-top: var(--gap) }
 .empty { padding: 60px 20px; text-align: center }
 .empty .icon { width: 32px; height: 32px; color: var(--green) }
 .empty .icon.alert { color: var(--amber) }
@@ -223,7 +223,7 @@ body:not(.signed-in) .notice-panel { width: min(100%,560px) }
 .purpose { color: var(--soft); font-size: 14.5px; max-width: 650px }
 .answers,.overflow { position: relative }
 .overflow { flex: none }
-.overflow > summary.button { width: 34px; white-space: nowrap; letter-spacing: 2px; padding: 0 0 6px 2px; font-weight: 800 }
+.overflow > summary.button { width: 34px; padding: 0 }
 .overflow[open] > summary { border-color: var(--gold) }
 .overflow-panel {
   width: min(212px,70vw); max-height: 48vh; overflow-y: auto;
@@ -246,9 +246,8 @@ body:not(.signed-in) .notice-panel { width: min(100%,560px) }
   border-radius: 12px; padding: 4px;
 }
 .choices.above,.overflow-panel.above { top: auto; bottom: calc(100% + 6px) }
-/* Snapshot */
-.snapshot { display: grid; grid-template-columns: minmax(0,1.95fr) minmax(312px,1fr); gap: var(--gap) }
-.snapshot .panel { padding: 21px var(--pad) 12px; margin: 0; display: flex; flex-direction: column }
+
+
 /* Approval queue */
 #selection {
   position: fixed; bottom: max(20px,env(safe-area-inset-bottom)); left: var(--side); right: 0; z-index: 3;
@@ -420,29 +419,12 @@ details summary { color: var(--soft); font-weight: 630; font-size: 13px }
 .feature .lines { color: var(--soft); font-size: 14px; margin-top: 8px }
 .feature:has([aria-expanded=true]) { z-index: 2 }
 .feature .choices { left: 0; right: auto }
-.recent > .between { margin-bottom: 8px }
-.recent-list li { display: grid; grid-template-columns: minmax(0,1fr) auto; gap: 5px 14px; align-items: center; padding-block: 14px; border-top: 1px solid var(--line) }
-.recent-list li:first-child { border-top: 0 }
-.recent-list .who { font-size: 13.5px }
-.recent-list .tile { width: 26px; border-radius: 8px }
-.recent-list time,.recent-tag { justify-self: end }
-main a.recent-text { color: var(--muted); font-weight: 520 }
-main a.recent-text:hover { color: var(--light) }
 .needs-attention { gap: 14px }
 .attention li { padding-block: 14px; flex-wrap: wrap; border-top: 1px solid var(--line) }
 .attention li:first-child { border-top: 0 }
 .attention-text { flex: 1 1 130px }
 .attention-text p { margin-top: 1px }
 .attention-account { color: var(--soft) }
-.calm { flex: 1; display: grid; justify-items: center; align-content: center; gap: 12px; padding: 26px 12px; text-align: center }
-.calm .icon { width: 32px; height: 32px; color: var(--green) }
-.calm .integrations { color: var(--light) }
-main > .stats { display: flex; align-items: center; flex-wrap: wrap; gap: var(--gap); padding: 18px var(--pad); margin-top: var(--gap) }
-.stats dl { flex: 1 1 460px; display: grid; grid-template-columns: repeat(3,1fr) }
-.stats dl div { padding-inline: var(--pad); border-left: 1px solid var(--line) }
-.stats dd { margin-top: 4px; font-size: 24px; font-weight: 720; letter-spacing: -.03em }
-.stats dl div:first-child dd { color: var(--green) }
-.stats dl div:nth-child(2) dd { color: var(--red) }
 .onboarding { padding: var(--pad); margin-bottom: var(--gap) }
 .onboarding .between { flex-wrap: nowrap; align-items: flex-start }
 .step { display: flex; gap: 14px; padding-block: 16px; border-top: 1px solid var(--line) }
@@ -501,7 +483,6 @@ main a.subject:hover { color: var(--light) }
 .drive-access { margin-top: var(--gap) }
 .drive-access .builder,#drive-full > form { padding: var(--pad); margin: 0 }
 .drive-access .form-actions { margin: 0 }
-.drive-access .scroll-x { overflow: visible }
 .drive-table { table-layout: fixed }
 .drive-table th:first-child { width: 27%; white-space: normal }
 .drive-table th:last-child:not(:nth-child(2)) { width: 105px }
@@ -514,17 +495,29 @@ main a.subject:hover { color: var(--light) }
 .matrix thead th { padding-block: 13px; border: 0 }
 .matrix th:first-child { padding-left: var(--pad) }
 .default-cell { position: relative; display: flex !important; align-items: center; gap: 8px !important }
-.decision { width: 142px; font-weight: 700 }
-.decision.allow { color: var(--green); background-color: #67d8aa12; border-color: #67d8aa30 }
-.decision.ask { color: var(--amber); background-color: #e2b76f10; border-color: #e2b76f30 }
-.decision.deny { color: var(--red); background-color: #fb909912; border-color: #fb909930 }
+/* A default is a dropdown field: the color of the decision, a clear edge, and a chevron behind a divider.
+   The width fits the longest label, "Inherited (Ask me)". */
+.decision { flex: none; width: 184px; padding-right: 42px; font-weight: 700; box-shadow: inset 0 1px #ffffff0a, 0 1px 2px #0006;
+  background-image: url('/static/v3-chevron.svg'),linear-gradient(var(--divider),var(--divider));
+  background-position: right 8px center,right 32px center; background-size: 16px 16px,1px 19px;
+  --divider: color-mix(in srgb,currentColor 35%,transparent);
+  background-color: color-mix(in srgb,currentColor 9%,var(--raised)); border-color: color-mix(in srgb,currentColor 45%,transparent) }
+.decision:hover { background-color: color-mix(in srgb,currentColor 17%,var(--raised)); border-color: color-mix(in srgb,currentColor 80%,transparent) }
+.decision.allow { color: var(--green) }
+.decision.ask { color: var(--amber) }
+.decision.deny { color: var(--red) }
+/* Connect is a button: a solid raised surface, a bright edge and an icon. The fields have a decision color, and the badges are flat. */
+main a.connect-button { background-color: #30343f; border-color: #ffffff6b; color: white; font-weight: 700; gap: 7px; padding-inline: 12px 15px;
+  background-image: linear-gradient(#ffffff1f,transparent); box-shadow: inset 0 1px #ffffff2e, 0 2px 6px #0008 }
+main a.connect-button:hover { background-color: #424753; border-color: #ffffffb3; color: white }
+main a.connect-button .icon { width: 15px; height: 15px }
+.matrix .unavailable .pill { color: var(--muted) }
+/* The same height as a row with a field: 37px, the padding and the line. */
+.matrix .unavailable :is(td,th) { height: 54px }
 .inherited { font-size: 11.5px; margin-top: 3px }
-.rule-row,.agent-row { display: flex; align-items: center; gap: 14px 22px; padding: 18px var(--pad); border-top: 1px solid var(--line) }
-.rule-row:first-child,.agent-row:first-child { border-top: 0 }
-.rule-main { flex: 1 }
-.rule-flow { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 14px }
-main .rule-scope { color: var(--soft); margin-top: 8px }
-.agent-id { flex: 1 1 200px; display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px }
+.agent-row { display: flex; align-items: center; gap: 14px 22px; padding: 18px var(--pad); border-top: 1px solid var(--line) }
+.agent-row:first-child { border-top: 0 }
+.agent-id small { padding-left: 39px }
 .agent-rules { flex: none; white-space: nowrap }
 .agent-row .actions { flex: none; flex-wrap: nowrap }
 .agent-manage > * + * { margin-top: 14px }
@@ -586,22 +579,21 @@ body:not(.signed-in) main { min-height: 100dvh; display: grid; align-content: ce
 .login :is(input,button) { min-height: 44px }
 
 /* Integrations and tool changes */
-.svcs { table-layout: fixed }
-.svcs th:first-child { width: 36% }
-.svcs th:nth-child(3) { width: 175px }
-.svcs th:last-child { width: 126px }
-.svcs .svc { height: 80px }
-.svcs .svc td { width: auto; padding-block: 0 }
+.svcs { table-layout: fixed; min-width: 896px }
+.svcs th:first-child { width: 28% }
+.svcs th:last-child { width: 215px; text-align: right }
+.svcs th:nth-child(3) { width: 165px }
+.svcs th:nth-child(4) { width: 150px }
 .svc-name > div { min-width: 0 }
 .svc-name :is(h3,p) { overflow: hidden; white-space: nowrap; text-overflow: ellipsis }
 .svc-name p,.svc-name .count { color: var(--muted); font-size: 12.5px }
 .svcs .info-title { font-size: 13px; margin: 0 }
-.svcs .info-panel { left: auto; right: 0 }
+
 .svc-menu { position: relative }
-.svc-menu summary.button { width: 40px; padding: 0; justify-content: center; letter-spacing: 2px; background: transparent; border-color: transparent; color: var(--soft) }
+.svc-menu summary.button { width: 40px; padding: 0; justify-content: center; background: transparent; border-color: transparent; color: var(--soft) }
 .svc-menu summary:hover,.svc-menu[open] summary { background: var(--raised); border-color: var(--edge) }
 .svc-options { position: absolute; top: calc(100% + 4px); right: 0; z-index: 4; width: 182px; padding: 5px; background: #1c1f26; border: 1px solid var(--edge); border-radius: 12px; box-shadow: 0 12px 32px #0007 }
-.svc:nth-child(n+4) .svc-options { top: auto; bottom: calc(100% + 4px) }
+
 .svcs .svc-options a { display: block; padding: 10px 12px; text-align: left; color: var(--text); border-radius: 7px; font-size: 13px; font-weight: 600 }
 .svcs .svc-options a:hover { background: #ffffff0a }
 .svcs .svc-options a.danger { color: var(--red); border-top: 1px solid var(--line) }
@@ -620,7 +612,7 @@ button.svc-close { width: 32px; height: 32px; min-width: 32px; min-height: 32px;
 dialog[id^=connect-] code { color: var(--light) }
 .access { color: var(--soft); margin-top: 0 }
 main a.rules-link { font-size: 13px }
-.svc-actions { justify-content: flex-end; flex-wrap: wrap; gap: 8px }
+.svc-actions { justify-content: flex-end; flex-wrap: nowrap; gap: 8px }
 .svc:target { background-color: #c9a96e12 }
 .unavailable :is(.svc-name,.access,.who) { opacity: .5 }
 .icon-only { width: 37px; padding: 0; color: var(--muted) }
@@ -634,8 +626,6 @@ dialog .connect[open] { width: 100%; flex-basis: 100% }
 dialog .connect-panel { position: static; margin-top: 8px; width: 100% }
 .connect-panel code { color: var(--light) }
 .connect-panel p:first-child { margin-top: 0 }
-.add-list a { display: flex; padding: 9px 10px; border-radius: 8px }
-.add-list a:hover { background: #ffffff0c }
 .problems li { padding: 14px; border-radius: 11px; margin-bottom: 12px; background: #ebbc720a; flex-wrap: wrap }
 .problems p,.account-problem { flex: 1 1 180px; margin: 0 }
 .problem-name,.account-name { font-weight: 700; color: var(--text) }
@@ -656,7 +646,7 @@ dialog .connect-panel { position: static; margin-top: 8px; width: 100% }
 kbd { min-width: 27px; padding: 2px 8px; text-align: center; font: 600 12px/1.6 "JetBrains Mono",monospace; color: var(--soft); background: var(--raised); border: 1px solid var(--edge); border-bottom-width: 2px; border-radius: 6px }
 
 /* Activity */
-form.filters { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)) 150px auto; align-items: center; gap: 12px; margin-bottom: 18px }
+form.filters { display: grid; grid-template-columns: minmax(0,1.3fr) repeat(4,minmax(0,1fr)) auto; align-items: center; gap: 12px; margin-bottom: 18px }
 .more-filters { position: relative }
 .more-filters > summary { list-style: none; white-space: nowrap }
 .more-filters > summary .icon { color: var(--muted) }
@@ -673,21 +663,15 @@ main .view-switch a:hover { color: var(--text) }
 main .view-switch [aria-current] { color: var(--light); background: #c9a96e1a; box-shadow: inset 0 0 0 1px #c9a96e33 }
 .entry { border-top: 1px solid var(--line) }
 .log > .entry:first-child { border-top: 0 }
-.entry a,.entry summary { display: grid; grid-template-columns: minmax(230px,31%) minmax(0,1fr) auto 16px; align-items: center; gap: 6px 16px; padding: 16px var(--pad); font-size: 13px; font-weight: 560; color: var(--soft) }
-.entry a:hover,.entry summary:hover { background: #ffffff05; color: var(--text) }
-.entry .dot { display: none }
 .entry summary::-webkit-details-marker { display: none }
 .entry summary { list-style: none }
 .entry .icon.right { width: 16px; color: var(--muted) }
 .entry details[open] > summary > .icon.right { transform: rotate(90deg) }
-.entry .meta { display: flex; align-items: center; justify-content: flex-end; gap: 14px; color: var(--muted); font-size: 12px }
-.entry .meta > :only-child { margin-left: auto }
-.entry .meta time { min-width: 74px; text-align: right }
-.entry .sub { grid-column: 2/-1; justify-content: flex-start; flex-wrap: wrap; gap: 4px 12px }
-.entry .sub .count { margin-left: 0 }
 .entry .feed { margin: 0 0 14px var(--pad); border-left: 2px solid #c9a96e40 }
 @media (scripting: enabled) {
-  .no-script,.default-cell:not(.changed) .cell-save { display: none }
+  .no-script { display: none }
+  /* The hidden Save keeps its space, so the columns do not move when it shows. It takes no focus while it is hidden. */
+  .default-cell:not(.changed) .cell-save { visibility: hidden }
 }
 @media (width < 900px) {
   :root { --side: 0px; --pad: 20px }
@@ -705,7 +689,7 @@ main .view-switch [aria-current] { color: var(--light); background: #c9a96e1a; b
   .heading { margin-bottom: 20px }
 }
 @media (min-width: 900px) and (max-width: 1240px) {
-  form.filters { grid-template-columns: minmax(0,1fr) minmax(0,1.25fr) minmax(0,1.15fr) minmax(0,1.05fr) auto; gap: 6px }
+  form.filters { grid-template-columns: minmax(0,1fr) minmax(0,1fr) minmax(0,1.25fr) minmax(0,1.15fr) minmax(0,1.05fr) auto; gap: 6px }
   .filters > select { font-size: 12px; padding-inline: 8px 22px; background-position: right 6px center }
   .more-filters > summary { padding-inline: 9px; gap: 6px; font-size: 12px }
   .more-filters > summary .icon { display: none }
@@ -716,15 +700,8 @@ main .view-switch [aria-current] { color: var(--light); background: #c9a96e1a; b
   .menu-panel { right: auto; left: 0 }
   .filters .no-script { justify-self: end }
 }
-@media (max-width: 1240px) {
-  .entry a,.entry summary { grid-template-columns: minmax(0,1fr) auto 16px }
-  .entry .what { grid-row: 2; grid-column: 1/-1 }
-  .entry .sub { grid-column: 1/-1 }
-}
 @media (min-width: 900px) and (max-width: 1150px),(max-width: 810px) {
-  .snapshot { grid-template-columns: minmax(0,1fr) }
   .data,.data tbody,.data thead { display: block }
-  .svcs thead { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden }
   .data tr { display: grid; grid-template-columns: minmax(0,1fr) auto; gap: 12px; padding: 16px var(--pad); align-items: center }
   .data tbody tr { border-top: 1px solid var(--line) }
   .data tbody tr:first-child { border-top: 0 }
@@ -760,7 +737,6 @@ main .view-switch [aria-current] { color: var(--light); background: #c9a96e1a; b
   h2 { gap: 8px }
   h2 .icon { width: 18px }
   .panel { border-radius: 15px }
-  .snapshot .panel { padding-inline: var(--pad) }
   .feature { padding: var(--pad) }
   .feature h2,.feature :is(.purpose,.lines) { max-width: 100% }
   .hero-top .hero-time { margin-left: 0; flex-basis: 100% }
@@ -769,9 +745,12 @@ main .view-switch [aria-current] { color: var(--light); background: #c9a96e1a; b
   .hero-top .flow { gap: 6px 8px }
   .hero-foot .view-all { flex-basis: 100%; justify-content: center }
   .contours { opacity: .16 }
-  .snapshot .between a { font-size: 12px }
   .matrix th:first-child { position: sticky; left: 0; background: var(--surface); z-index: 1 }
   .matrix :is(td,th) { padding-inline: 10px }
+  /* The field and its Save button fit next to the integration, which can use two lines in the same row height. */
+  .matrix:not(.drive-table) tbody th:first-child { white-space: normal; overflow-wrap: normal }
+  .decision { width: 150px; padding-inline: 9px 30px; font-size: 12px; background-position: right 5px center,right 24px center }
+  .cell-save { padding-inline: 7px }
   dialog { padding: 16px }
   #setup { grid-template-columns: repeat(2,minmax(0,1fr)) }
   #setup .who { font-size: 12px; gap: 6px }
@@ -786,17 +765,19 @@ main .view-switch [aria-current] { color: var(--light); background: #c9a96e1a; b
   main .view-switch a { padding-inline: 10px }
   form.filters { gap: 10px }
   .filters > select { padding-left: 9px; font-size: 12px }
-  .stats dl div { padding-inline: 8px }
-  .stats dl div:first-child { padding-left: 0; border: 0 }
-  .stats dt { font-size: 12px; min-height: 36px }
-  .entry a,.entry summary { grid-template-columns: minmax(0,1fr) 16px }
-  .entry .what { grid-row: auto }
-  .entry .meta { grid-column: 1/-1; justify-content: space-between }
-  .entry .sub { justify-content: flex-start }
-  .entry .icon.right { grid-row: 1; grid-column: 2 }
   #selection { gap: 4px; padding: 9px }
   #selection button { padding-inline: 8px; font-size: 12px }
   #total { font-size: 12px; padding: 0 4px; white-space: normal }
+}
+/* On the smallest phones, the default rules use less space, so the field and its Save button still fit next to the integration. */
+@media (max-width: 380px) {
+  .matrix:not(.drive-table) :is(td,th) { padding-inline: 5px }
+  .matrix:not(.drive-table) th:first-child { padding-left: 12px }
+  .matrix:not(.drive-table) tbody th .tile { display: none }
+  .matrix:not(.drive-table) tbody th .who { font-size: 12px }
+  .default-cell { gap: 5px !important }
+  .decision { width: 138px; padding-inline: 7px 24px; font-size: 11.5px; background-position: right 3px center,right 20px center }
+  .cell-save { padding-inline: 5px; font-size: 12px }
 }
 @media (prefers-reduced-motion: reduce) {
   * { transition: none !important }
@@ -805,7 +786,7 @@ main .view-switch [aria-current] { color: var(--light); background: #c9a96e1a; b
 @media (scripting: none) {
   #menu,#close-rail,[data-options],button[data-open],.info-button,[data-dismiss],[data-dismiss-onboarding],[data-copy],#preview,.rule-preview,.needs-script,#shortcuts,#all,input[type=checkbox][form=selection] { display: none }
   @media (min-width: 900px) {
-    form.filters { grid-template-columns: repeat(4,minmax(0,1fr)) auto auto }
+    form.filters { grid-template-columns: repeat(5,minmax(0,1fr)) auto auto }
   }
   dialog:not([open]) { display: block; position: static; margin-block: 20px; width: 100%; max-height: none }
   #confirmation:not([open]) { display: none }
@@ -817,19 +798,194 @@ main .view-switch [aria-current] { color: var(--light); background: #c9a96e1a; b
     #mobile { display: none }
   }
 }
-@media (min-width: 900px) and (max-width: 1150px),(max-width: 810px) {
-  .svcs tr.svc { grid-template-columns: minmax(0,1fr) auto 92px; padding-block: 0; gap: 8px }
-  .svcs .svc td:nth-child(2) { display: none }
-  .svcs .svc td:last-child { grid-column: 3; grid-row: 1 }
-  .svcs .svc td:nth-child(3) { grid-column: 2; grid-row: 1 }
+
+/* Owner console */
+.side-nav h2 { font-size: 10px; text-transform: uppercase; letter-spacing: .15em; color: var(--muted); margin: 0 16px 5px }
+.side-nav a + h2 { margin-top: 28px }
+.owner,.preference .right,.queue-state,.section-head,.date-line,.outcome,.preference,.health,.health a,.live a,.breakdown a {
+  display: flex; align-items: center; gap: 12px;
 }
-@media (max-width: 540px) {
-  .svcs tr.svc { grid-template-columns: minmax(0,1fr) auto auto; gap: 6px }
-  .svcs .svc-name { gap: 9px }
-  .svcs .svc-name .tile { width: 33px }
-  .svcs .svc-name h3 { font-size: 14px }
-  .svcs .pill { font-size: 11px; padding: 3px 7px }
-  .svcs .svc-menu summary { width: 40px; min-height: 40px }
-  .heading:has(~ .integrations) .connect { flex: none; width: auto }
-  .heading:has(~ .integrations) .connect-panel { position: absolute; width: 210px }
+.owner { border-top: 1px solid var(--line); margin-top: 15px; padding: 21px 6px 0; font-size: 13px }
+.owner > span { display: grid; place-items: center; border-radius: 50%; width: 35px; height: 35px; background: #d4b47516; border: 1px solid #d4b47530; color: var(--gold); font-weight: 750 }
+small { display: block; font-size: 12px; font-weight: 540; color: var(--muted); margin-top: 3px }
+.date-line,.total { color: var(--muted); font-size: 13px; font-weight: 620 }
+.date-line span { border-left: 1px solid var(--edge); padding-left: 12px }
+.panel { border-radius: 15px }
+.section-head,.preference,.breakdown a,.live a,.health a { justify-content: space-between }
+.section-head { min-height: 62px; padding: 12px var(--pad) }
+h2 { font-size: 17px; gap: 6px }
+.outcome { font-weight: 650; font-size: 12px; gap: 8px; white-space: nowrap }
+.outcome i { width: 7px; height: 7px; background: currentColor; border-radius: 50%; flex: none }
+.health {
+  background: linear-gradient(105deg, #d4b4750b, transparent 70%), var(--surface);
+  min-height: 61px; padding: 0 var(--pad); gap: var(--pad); margin-bottom: var(--gap) }
+.health a { flex: 1; min-height: 40px; color: var(--muted) }
+.health a + a { border-left: 1px solid var(--edge); padding-left: var(--pad) }
+.health a:hover,.health a:hover .queue-state { color: var(--gold) }
+.queue-state { color: var(--text); font-size: 14px; font-weight: 650; gap: 10px }
+.queue-state .icon { color: var(--green); width: 19px; height: 19px }
+.overview { display: grid; grid-template-columns: minmax(0,1fr) clamp(254px,23vw,300px); gap: var(--gap); align-items: start }
+.overview > .events { container-type: inline-size }
+.breakdown { background: radial-gradient(ellipse at 50% 32%,#a9b6f509,transparent 58%),var(--surface) }
+.breakdown,.live { padding-bottom: 12px }
+.breakdown a,.live a { padding: 8px var(--pad); color: var(--text); font-size: 14px }
+.breakdown .outcome { color: var(--soft); font-size: 13px; font-weight: 570 }
+.breakdown .allow i { background: var(--green) }
+.breakdown .info i { background: var(--indigo) }
+.breakdown .deny i { background: var(--red) }
+.breakdown a:hover,.live a:hover { background: #ffffff05 }
+.ring { width: 148px; aspect-ratio: 1; margin: 0 auto 15px; position: relative; display: grid; place-content: center; text-align: center }
+.ring svg { position: absolute; inset: 0; fill: none; transform: rotate(-90deg); stroke-width: 9 }
+.ring circle { stroke: var(--edge) }
+.ring .allow { stroke: var(--green) }
+.ring .info { stroke: var(--indigo) }
+.ring .deny { stroke: var(--red) }
+.ring .ask { stroke: var(--amber) }
+.breakdown .ask i { background: var(--amber) }
+.ring strong { font-size: 34px; line-height: 1.1; letter-spacing: -.05em }
+.live .section-head { min-height: 50px; padding-bottom: 4px }
+.live .section-head a { padding: 6px; color: var(--gold) }
+.live .tile,.custom .tile,th .tile { width: 28px; height: 28px; border-radius: 8px }
+.entry .event {
+  display: grid; align-items: center; grid-template-columns: 36px minmax(0,1fr) 135px 96px 16px; text-align: left;
+  border: 0; border-radius: 0; box-shadow: none; width: 100%; height: 80px;
+  padding: 8px var(--pad); background: none; gap: 14px; white-space: normal; color: var(--text);
+}
+.event.recent { height: 83px; gap: 11px }
+.event-copy { min-width: 0 }
+.event-copy strong,.event-copy small { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden }
+.event-copy strong { font-size: 14px; line-height: 1.42; font-weight: 650 }
+.event-copy small .tile { display: inline-grid; vertical-align: middle; margin-right: 5px; width: 15px; height: 15px; border-radius: 4px; background-size: 85% }
+.event time { text-align: right; white-space: nowrap; font-size: 12px; font-weight: 570 }
+.event > .icon { color: var(--muted) }
+.event:hover > .icon { color: var(--gold) }
+.entry .event:hover { background-color: #ffffff05 }
+.preferences { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: var(--gap); align-items: start }
+.preferences > .panel { margin: 0 }
+.account-box .preference { min-height: 66px }
+.preferences .wide { grid-column: 1/-1 }
+.preference,.proof { border-top: 1px solid var(--line); padding: 10px var(--pad); font-size: 13px; color: var(--muted) }
+.preference { min-height: 60px }
+.preference .right { color: var(--text); text-align: right; font-weight: 620 }
+.preference .queue-state { font-size: 13px }
+.preference select { width: auto; padding-left: 10px }
+.proof summary { padding: 6px 0; color: var(--light) }
+.proof .preference { padding-inline: 0; min-height: 45px }
+.wide > .preference:only-child { border: 0; color: var(--text); font-size: 15px; font-weight: 670 }
+@media (min-width: 900px) and (max-width: 1230px) {
+  :root { --side: 212px; --pad: 16px; --gap: 16px }
+  .signed-in main { padding-inline: 24px }
+  #rail { padding-inline: 10px }
+}
+@media (width < 1110px) {
+  .overview,.preferences { grid-template-columns: minmax(0,1fr) }
+  .overview > div { display: grid; grid-template-columns: 1fr 1fr; gap: var(--gap); align-items: start }
+  .live.panel { margin: 0 }
+}
+@container (width < 590px) {
+  .event.recent { grid-template-columns: 36px minmax(0,1fr) auto; gap: 2px 12px; height: 90px }
+  .recent > .tile,.recent .event-copy { grid-row: span 2 }
+  .recent .pill { grid-column: 3; align-self: end }
+  .recent time { align-self: start }
+  .recent > svg { display: none }
+}
+@media (width < 670px) {
+  :root { --pad: 15px; --gap: 15px }
+  .signed-in main { padding: 20px 14px 36px }
+  h1 { font-size: 25px }
+  .date-line { font-size: 12px; gap: 6px }
+  .date-line span { display: none }
+  .health,.overview > div { display: grid; grid-template-columns: minmax(0,1fr) }
+  .health { gap: 0; min-height: 50px }
+  .health a { min-height: 50px }
+  .health a + a { border: 0; border-top: 1px solid var(--line); padding: 0 }
+  .entry .event,.entry .event.recent { grid-template-columns: 30px minmax(0,1fr) auto; height: 112px; gap: 4px 10px; align-content: center }
+  .entry .event.full { height: 132px }
+  .event .event-copy { grid-column: 2/-1; grid-row: 1 }
+  .event .pill { grid-column: 2; grid-row: 2 }
+  .entry .event > .tile { width: 30px; height: 30px; grid-row: 1; align-self: start }
+  .event > svg { display: none }
+  .event time { grid-row: 2 }
+  .event-copy strong { -webkit-line-clamp: 3 }
+  .section-head { min-height: 54px }
+  .preference { gap: 6px; font-size: 12px }
+  .preference select { max-width: 155px; font-size: 12px }
+}
+@media (width < 900px) {
+  .scroll :is(th,td):first-child {
+    position: sticky; left: 0; z-index: 1;
+    background: var(--surface); box-shadow: 1px 0 var(--line);
+  }
+  .scroll { scrollbar-color: var(--edge) transparent }
+}
+
+.owner > div { min-width: 0 }
+.owner strong { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+.owner > span { flex: none }
+.overview > .panel { margin: 0 }
+.overview > .onboarding,.overview > .needs-attention { grid-column: 1/-1; padding: var(--pad) }
+.feature + .overview,.decisions { margin-top: var(--gap) }
+.events ol,.recent-list { list-style: none; padding: 0; margin: 0 }
+.events > .section-head { border-bottom: 1px solid var(--line) }
+.events li:first-child { border-top: 0 }
+.event > .tile { width: 36px }
+.event time { color: var(--muted); white-space: normal }
+.event-copy small { line-height: 1.4 }
+.event-copy strong,.event-copy small { -webkit-line-clamp: 1 }
+.live .who { min-width: 0; overflow-wrap: anywhere }
+.live time { flex: none; max-width: 100px; text-align: right; font-size: 12px }
+.scroll { position: relative; overflow-x: auto; border-radius: inherit; scroll-padding-inline-start: 160px }
+.scroll table { white-space: nowrap; color: var(--soft) }
+.scroll :is(td,th) { padding-block: 0; height: 68px }
+.scroll thead th { height: 44px }
+.scroll tr > :first-child { padding-left: var(--pad) }
+.scroll tr > :last-child { padding-right: var(--pad) }
+.scroll tbody tr:hover { background-color: #ffffff02 }
+.scroll .matrix:not(.drive-table) tbody :is(td,th) { height: 63px }
+.scroll .drive-table { min-width: 570px; white-space: normal }
+.scroll .drive-table :is(td,th) { padding-block: 8px }
+.scroll .custom { min-width: 760px }
+.scroll .custom td { height: 62px }
+.scroll .overflow-panel,.scroll .info-panel { white-space: normal }
+.scroll .overflow > summary { background: transparent; border-color: transparent; box-shadow: none }
+.scroll .overflow > summary:hover { background: var(--raised); border-color: var(--edge) }
+.custom .rule-scope,.custom small { display: block; max-width: clamp(240px,27vw,400px); white-space: normal }
+.custom .rule-scope { font-size: 12px }
+.agent-id,.custom td:first-child .who { white-space: normal; min-width: 140px; max-width: 235px }
+.saved-defaults > summary { padding: 14px var(--pad); border-top: 1px solid var(--line); font-size: 13px; color: var(--soft) }
+.matrix .connect-button,.matrix .info-wrap { vertical-align: middle }
+.matrix .info-wrap { display: inline-block; margin-left: 8px }
+.info-wrap { line-height: 1.5 }
+.panel-head { min-height: 62px; padding-block: 12px }
+#tool-changes > .info-title { min-height: 62px; padding-inline: var(--pad) }
+.trust { padding: 0 var(--pad) 14px; font-size: 13px }
+.trust .facts { grid-template-columns: minmax(94px,1fr) minmax(0,2fr); gap: 12px 8px; margin-block: 6px }
+.trust .inline { flex-wrap: nowrap; gap: 6px }
+.trust select { flex: 1; padding-left: 8px }
+.trust button { padding-inline: 9px }
+.trust .status { font-size: 12px }
+@media (scripting: enabled) {
+  body .floating-panel { position: fixed; inset: auto; z-index: 8 }
+}
+@media (width < 900px) {
+  .filters input { grid-column: 1/-1 }
+  .svcs th:first-child { width: 165px }
+  .svc-name { gap: 6px }
+  .svc-name .tile { width: 28px }
+  .svc-name h3 { font-size: 13px; white-space: normal }
+  .scroll :is(td,th) { padding-inline: 9px }
+  .scroll .matrix:not(.drive-table) th:first-child { max-width: 135px }
+  .scroll .matrix:not(.drive-table) :is(td,th) { padding-inline: 5px }
+  .scroll .matrix .who { white-space: normal }
+  .agent-id,.custom td:first-child .who { max-width: 135px; min-width: 105px }
+}
+@media (width < 670px) {
+  .event-copy strong { -webkit-line-clamp: 2 }
+  .event-copy small { -webkit-line-clamp: 2 }
+  .heading .date-line { display: none }
+  main .view-switch a { font-size: 12px; padding-inline: 8px }
+  .heading button.gold { padding-inline: 10px }
+  .preference { flex-wrap: wrap }
+  .trust .facts { grid-template-columns: minmax(0,1fr) }
+  .trust .inline { flex-basis: auto }
 }

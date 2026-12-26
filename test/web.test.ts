@@ -612,11 +612,11 @@ describe("plain-language pages", () => {
 
     const feed = (await send("GET", "/audit", { cookie })).body;
     expect(feed).toContain("<h1>Activity</h1>");
-    expect(feed).toContain("Claude Code read 3 emails from ana@mail.example");
-    expect(feed).toContain("Claude Code tried to search your WhatsApp and was blocked");
+    expect(feed).toContain("Read 3 emails from ana@mail.example");
+    expect(feed).toContain("Tried to search your WhatsApp and was blocked");
     expect(feed).toContain("You approved a request from Claude Code");
-    expect(feed).toContain(">2h ago</time>");
-    expect(feed).toContain(">yesterday</time>");
+    expect(feed).toMatch(/data-clock[^>]*>[^<]*[AP]M<\/time>/);
+    expect(feed).toContain("Claude Code · WhatsApp");
     expect(feed).toContain(`href="/audit/${first.seq}"`);
     expect(feed).not.toMatch(/>[^<]*\d{4}-\d{2}-\d{2}T[^<]*</);
     expect(feed).not.toContain("req-secret-1");
@@ -646,8 +646,8 @@ describe("plain-language pages", () => {
     expect(page).not.toContain("quiet-agent");
     expect(page).not.toContain("Quiet Agent");
     const denials = (await send("GET", "/audit?kind=denials&agent=busy-bee&limit=50", { cookie })).body;
-    expect(denials).toContain("Busy Bee tried to read your email and was blocked");
-    expect(denials).not.toContain("Claude Code read");
+    expect(denials).toContain("Tried to read your email and was blocked");
+    expect(denials).not.toContain("Claude Code · Gmail");
     expect(denials).toContain('<option value="busy-bee" selected>');
     const limited = (await send("GET", "/audit?limit=50&kind=approvals", { cookie })).body;
     expect(limited).toContain("No entry on this page matches the filters.");
@@ -684,19 +684,21 @@ describe("plain-language pages", () => {
       expect(found).toHaveLength(2);
       const [task, request] = found as [string, string];
       // The request group: the summary, then each entry behind a native details element.
-      expect(request).toMatch(/<details><summary>\n<span class="dot allow" aria-hidden="true"><\/span>\n<span class="flow">[\s\S]*?<\/span>\n<span class="what">Claude Code wants your private detail “home address”<\/span>/);
+      expect(request).toContain('<details><summary class="event full">');
+      expect(request).toContain("<strong>Asked for your private detail “home address”</strong>");
+      expect(request).toContain("Claude Code · Personal Vault");
       expect(request).toContain('<span class="pill allow">Approved by you</span>');
-      expect(request).toContain('<span class="meta sub"><span class="count">3 entries</span></span>');
-      expect(request.match(/<li class="entry"><a href="\/audit\/\d+">/g)).toHaveLength(3);
+      expect(request).toContain('<span class="count">3 entries</span>');
+      expect(request.match(/<li class="entry"><a class="event full" href="\/audit\/\d+">/g)).toHaveLength(3);
       expect(request).toContain(`href="/audit/${asked.seq}"`);
       expect(request).toContain("You approved a request from Claude Code");
       expect(request).not.toContain("Busy Bee");
-      expect(task).toContain('<span class="meta sub"><span class="count">2 entries</span></span>');
+      expect(task).toContain('<span class="count">2 entries</span>');
       // Another agent with the same request id, and entries with no key, stay single rows outside every group.
       const outside = page.replace(/<li class="entry thread">[\s\S]*?<\/details><\/li>/g, "");
-      expect(outside).toContain(`<li class="entry"><a href="/audit/${other.seq}">`);
-      expect(outside).toContain(`<li class="entry"><a href="/audit/${lone.seq}">`);
-      expect(outside).toContain("Claude Code read 5 emails");
+      expect(outside).toContain(`<li class="entry"><a class="event full" href="/audit/${other.seq}">`);
+      expect(outside).toContain(`<li class="entry"><a class="event full" href="/audit/${lone.seq}">`);
+      expect(outside).toContain("Read 5 emails");
       expect(page).not.toContain("req-a");
       expect(page).not.toContain(">1 entries<");
       expect(page).not.toContain("thread burst");
@@ -707,7 +709,7 @@ describe("plain-language pages", () => {
       seed();
       const flat = (await send("GET", "/audit?view=flat&agent=claude-code&limit=50", { cookie })).body;
       expect(groups(flat)).toHaveLength(0);
-      expect(flat.match(/<li class="entry"><a href="\/audit\/\d+\?view=flat&#38;agent=claude-code&#38;limit=50">/g)).toHaveLength(7);
+      expect(flat.match(/<li class="entry"><a class="event full" href="\/audit\/\d+\?view=flat&#38;agent=claude-code&#38;limit=50">/g)).toHaveLength(7);
       expect(flat).toContain('<input type="hidden" name="view" value="flat">');
       expect(flat).toContain('<a href="/audit?kind=all&#38;agent=claude-code&#38;limit=50">Grouped</a>');
       expect(flat).toContain('<a href="/audit?kind=all&#38;agent=claude-code&#38;limit=50&#38;view=flat" aria-current="page">Every entry</a>');
@@ -724,7 +726,7 @@ describe("plain-language pages", () => {
       const page = (await send("GET", "/audit?limit=50", { cookie })).body;
       expect(groups(page)).toHaveLength(1);
       expect(page).toContain('<span class="count">50 entries</span>');
-      expect(page.match(/<li class="entry"><a href="\/audit\/\d+\?limit=50">/g)).toHaveLength(50);
+      expect(page.match(/<li class="entry"><a class="event full" href="\/audit\/\d+\?limit=50">/g)).toHaveLength(50);
     });
 
     it("keeps the CSP and omits the CSRF token from both read-only views", async () => {

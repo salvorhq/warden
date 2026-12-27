@@ -1682,7 +1682,7 @@ describe("the service process", () => {
     const t = setup({}, failingLock(5));
     const done = t.run("start");
     await server.until(() => server.peers.length === 1);
-    server.peers[0]!.socket.on("close", () => writeFileSync(files.lock, theirs, { mode: 0o600 }));
+    writeFileSync(files.lock, theirs, { mode: 0o600 });
     server.peers[0]!.socket.close(code);
     expect(await done).toBe(1);
     expect([readFileSync(files.lock, "utf8"), readRevocation(files, DEVICE).state, mac.text()]).toEqual([theirs, "active", plist]);

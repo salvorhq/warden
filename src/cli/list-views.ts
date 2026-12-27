@@ -1,6 +1,6 @@
 /** Terminal views for the read-only commands. Pipes keep the original command output. */
 import type { AgentRow } from "../agents.js";
-import type { OwnerSummary } from "../application/connector.js";
+import { EDIT_CARD, type OwnerSummary } from "../application/connector.js";
 import type { Health } from "../doctor.js";
 import type { EmailAccountRow } from "../messages/email/accounts.js";
 import type { RuleRow } from "../rules.js";
@@ -13,6 +13,8 @@ type Row = {
   detail: string | string[];
   note?: string;
   agentText?: boolean;
+  /** The detail is the text of an event card: every space and sign stays. */
+  exact?: boolean;
   command?: string;
 };
 
@@ -58,6 +60,34 @@ export function fitAgentText(value: string, width: number, continuation = ""): s
   return [...lines, line];
 }
 
+/**
+ * Wrap a value of an event card. Every character stays, and no emoji splits. The spaces before a word go with the word to the
+ * next line, so a wrapped line shows whether there was a space. The card shows control characters as codes, so the text needs no other care.
+ */
+export function fitExactText(value: string, width: number, continuation = ""): string[] {
+  const lines: string[] = [];
+  let line = "";
+  let used = 0;
+  let empty = true;
+  const wrapLine = () => {
+    lines.push(line);
+    line = continuation;
+    used = agentCells(continuation);
+    empty = true;
+  };
+  for (const word of clean(value).match(/ *[^ ]+| +$/g) ?? []) {
+    if (!empty && used + agentCells(word) > width) wrapLine();
+    for (const { segment } of new Intl.Segmenter("en", { granularity: "grapheme" }).segment(word)) {
+      const size = agentCells(segment);
+      if (!empty && used + size > width) wrapLine();
+      line += segment;
+      used += size;
+      empty = false;
+    }
+  }
+  return [...lines, line];
+}
+
 function view(ui: Ui, title: string, summary: string, rows: Row[], empty?: [string, string?]): string[] {
   const width = Math.max(20, ui.width);
   const lines = ["", ...fit(`warden ${title}`, width - 2).map(s => `  ${ui.bold(ui.tone("gold", s))}`),
@@ -84,7 +114,7 @@ function view(ui: Ui, title: string, summary: string, rows: Row[], empty?: [stri
     const bodyWidth = row.agentText ? width - agentCells(clean(first + rail)) : room;
     const fitBody = (line: string) => row.agentText ? fitAgentText(line, bodyWidth) : fit(line, room);
     const details = Array.isArray(row.detail) ? row.detail : [row.detail];
-    lines.push(...details.flatMap(fitBody).map((s, i) => (i ? indent : first) + rail + s));
+    lines.push(...details.flatMap((line) => row.exact ? fitExactText(line, bodyWidth) : fitBody(line)).map((s, i) => (i ? indent : first) + rail + s));
     if (row.note) lines.push(...fitBody(row.note).map(s => indent + rail + ui.tone("dim", s)));
     if (row.command) {
       const gap = cells(row.command) <= room ? indent : " ".repeat(start);
@@ -123,14 +153,15 @@ export function renderGoogle(ui: Ui, accounts: readonly GoogleRow[]): string[] {
   }), ["No Google accounts yet.", "warden google connect <address> --id <id>"]);
 }
 
-type Request = Pick<OwnerSummary, "agent" | "id" | "purpose" | "question" | "unreadable">;
+type Request = Pick<OwnerSummary, "agent" | "id" | "purpose" | "question" | "unreadable" | typeof EDIT_CARD>;
 
 export function renderApprovals(ui: Ui, requests: readonly Request[]): string[] {
   return view(ui, "approval list", `${requests.length} pending`, requests.map(r => ({
     status: r.unreadable ? "fail" : "info",
     name: r.agent,
     agentText: !r.unreadable,
-    detail: r.unreadable ? "Cannot read this request. You can only deny it." : r.question || r.purpose,
+    exact: !r.unreadable && r[EDIT_CARD] !== undefined,
+    detail: r.unreadable ? "Cannot read this request. You can only deny it." : r[EDIT_CARD] ? r.question!.split("\n") : r.question || r.purpose,
     note: r.question && !r.unreadable ? r.purpose : undefined,
     command: `warden approval show ${r.id}`,
   })), ["No requests need your approval."]);

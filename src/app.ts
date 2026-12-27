@@ -19,6 +19,7 @@ import { clockFrom } from "./ports/clock.js";
 import { LocalCredentialStore } from "./ports/credentials.js";
 import { localPorts } from "./ports/local.js";
 import { capabilitiesOf } from "./ports/profile.js";
+import { localCalendarEdit } from "./runtime/calendar-edit.js";
 import { localConnectorFiles } from "./runtime/connector-files.js";
 import { createTenantContext, type AppOptions, type TenantContext } from "./tenant-context.js";
 import type { Resolver } from "./types.js";
@@ -72,6 +73,8 @@ export function buildApp(config: Config, db: Database.Database, resolver: Resolv
     googleTokens,
     attachmentText: localAttachmentText(),
     whatsapp: options.messageSource ?? new WhatsAppSource(socketTransport(local.paths.readerSocket)),
+    // The tools that change an existing calendar event exist only here. The hosted root never gives this port.
+    ...(profile.hosted ? {} : { calendarEdit: localCalendarEdit(googleFetch ?? ((input, init) => fetch(input, init))) }),
     connectors: connectors.credentials,
     credentialStore: (parts) => new LocalCredentialStore({ google: googleTokens, ...connectors.vaults, ...parts }) }, { ...options, whatsappEnabled, whatsappSetUp });
   // The same vaults that back the ports of the context, so a write through either one is seen by both.

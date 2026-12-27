@@ -216,6 +216,8 @@ export function notionPromptText(p: ApprovalPrompt): string {
 
 export function calendarPromptText(p: ApprovalPrompt): string {
   const summary = p.question ?? "";
+  // A change of an existing event: one line for each field, with the text before and after. editCard makes each value one line.
+  if (p.calendar?.edit) return `${card(p, "change your Google Calendar")}\n\n${summary}`;
   const calendar = (text: string) => fullLine(text).replace(/^(your|the) calendar\b/, "$1 Google Calendar");
   if (summary === "List your Google calendars (names only).") return card(p, "list the names of your Google calendars");
   if (summary.startsWith("List the events in ")) return card(p, `read the events and their files in ${calendar(summary.slice("List the events in ".length))}`);

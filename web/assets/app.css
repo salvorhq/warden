@@ -416,6 +416,7 @@ details summary { color: var(--soft); font-weight: 630; font-size: 13px }
 /* Dashboard */
 .feature h2,.feature :is(.purpose,.lines) { max-width: 75% }
 .lines { white-space: pre-line; overflow-wrap: anywhere }
+.exact { white-space: pre-wrap; overflow-wrap: anywhere }
 .feature .lines { color: var(--soft); font-size: 14px; margin-top: 8px }
 .feature:has([aria-expanded=true]) { z-index: 2 }
 .feature .choices { left: 0; right: auto }
@@ -461,6 +462,7 @@ main a.subject:hover { color: var(--light) }
 .answers { justify-content: flex-start; margin: 0 }
 .request > div { flex: 1; display: grid; grid-template-columns: minmax(0,1fr) auto; align-items: center; column-gap: 8px }
 .request.review-required :is(.request-title,.lines) { overflow: hidden; white-space: nowrap; text-overflow: ellipsis }
+.request.review-required .exact { white-space: pre }
 .request .lines { grid-column: 1/-1 }
 .queue .subject:focus-visible { outline-offset: -2px }
 .queue .request { max-width: 38vw }

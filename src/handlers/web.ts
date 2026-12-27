@@ -1206,7 +1206,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     const rule = await ruleOf(c, id!);
     if (!rule) return;
     if (rule.source !== "owner") return redirect(c.res, "/rules");
-    return c.show(200, `Edit rule ${id}`, "rules", editRulePage(rule, await agentIds(), c.csrf, undefined, cachedRuleNames(), await admin.rules.list(), vaultDefault, await knownAgents(), ruleSource(c)));
+    return c.show(200, `Edit rule ${id}`, "rules", editRulePage(rule, await agentIds(), c.csrf, undefined, cachedRuleNames(), await admin.rules.list(), vaultDefault, await knownAgents(), ruleSource(c), hosted));
   });
   add("rules.update", "POST", "/rules/:id", "owner", async (c, [id]) => {
     if (c.form!.get("decision") === "remove") return deleteRule(c, [id!]);
@@ -1231,7 +1231,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
       }
       if (!(error instanceof RuleInputError || error instanceof RuleConflictError)) throw error;
       await c.current();
-      return c.show(400, `Edit rule ${id}`, "rules", editRulePage(rule, await agentIds(), c.csrf, input, cachedRuleNames(), await admin.rules.list(), vaultDefault, await knownAgents(), ruleSource(c)), { kind: "error", text: error.message });
+      return c.show(400, `Edit rule ${id}`, "rules", editRulePage(rule, await agentIds(), c.csrf, input, cachedRuleNames(), await admin.rules.list(), vaultDefault, await knownAgents(), ruleSource(c), hosted), { kind: "error", text: error.message });
     }
     return redirect(c.res, ruleReturn(ruleSource(c), "updated"));
   });

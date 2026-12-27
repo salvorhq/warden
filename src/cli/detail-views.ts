@@ -1,9 +1,9 @@
 /** Terminal views for owner decisions, the audit timeline and agent changes. */
-import type { OwnerSummary } from "../application/connector.js";
+import { EDIT_CARD, type OwnerSummary } from "../application/connector.js";
 import type { AuditEntry } from "../audit.js";
 import type { Health } from "../doctor.js";
 import { CALENDAR_REQUEST_ITEM } from "../messages/types.js";
-import { agentCells, count, fitAgentText, join, text } from "./list-views.js";
+import { agentCells, count, fitAgentText, fitExactText, join, text } from "./list-views.js";
 import { cells, clean, isCommand, pad, statusBadge, type Tone, type Ui } from "./ui.js";
 
 type Status = Health["status"];
@@ -23,11 +23,11 @@ function fitFields(ui: Ui, fields: string[], width: number): string[] {
 }
 
 // Reserve space for the actual prefix, including wide glyphs. Repeat the rail on every line.
-function block(ui: Ui, value: string | string[], prefix = "  ", tone?: Tone, quote?: "approval" | "audit"): string[] {
+function block(ui: Ui, value: string | string[], prefix = "  ", tone?: Tone, quote?: "approval" | "audit", exact = false): string[] {
   const rail = quote ? ui.tone("rail", ui.glyphs.rail) + " " : "";
   const indent = " ".repeat(cells(prefix));
   const room = Math.max(2, ui.width - agentCells(clean(prefix + rail)));
-  const body = Array.isArray(value) ? fitFields(ui, value, room) : fitAgentText(value, room, quote === "approval" ? "  " : "");
+  const body = Array.isArray(value) ? fitFields(ui, value, room) : exact ? fitExactText(value, room, "  ") : fitAgentText(value, room, quote === "approval" ? "  " : "");
   return body.map((s, i) => (i ? indent : prefix) + rail + (tone ? ui.tone(tone, s) : s));
 }
 
@@ -86,8 +86,11 @@ export function approvalDetailParts(ui: Ui, request: OwnerSummary, interactive =
     return interactive ? { fixed, body: warning }
       : { fixed, body: [...warning, "", ...next(ui, `warden approval deny ${id}`), ""] };
   }
-  const question = request.question?.split(/\r?\n/).map(text).filter(Boolean)
-    .flatMap((line, i) => field(i === 0 ? "Question" : "", line, true)) ?? [];
+  // The rows of an event card keep every space and sign, so the owner reads exactly what Google gets.
+  const question = request[EDIT_CARD]
+    ? request.question!.split("\n").flatMap((line, i) => block(ui, line, "  " + ui.tone("dim", pad(i === 0 ? "Question" : "", 11)), undefined, "approval", true))
+    : request.question?.split(/\r?\n/).map(text).filter(Boolean)
+      .flatMap((line, i) => field(i === 0 ? "Question" : "", line, true)) ?? [];
   if (interactive && question.length) {
     // Pin the first question line even if the operation has many arguments.
     fixed.push(question[0]!);

@@ -71,12 +71,12 @@ interface Frame {
   answer?: ItemAnswer; answerChanged?: boolean;
 }
 const EMPTY = (): CalendarResponse => ({ status: "not_available", source: "gcal", untrusted: true, account: null, calendars: [], events: [], more: false, created: false, pending: null, message: null });
-class Refusal extends Error {
+export class Refusal extends Error {
   constructor(readonly status: Status, readonly note: string, readonly agentMessage: string | null) { super(note); }
 }
 
 /** The refusal notes that mean: Google Calendar is not connected for this call. The agent gets a tool error. */
-const NOT_CONNECTED = new Set(["missing_calendar_scope", "needs_reconnect", "no_token", "no_account"]);
+export const NOT_CONNECTED: ReadonlySet<string> = new Set(["missing_calendar_scope", "needs_reconnect", "no_token", "no_account"]);
 /** Responses that the MCP layer must turn into a tool error. A WeakSet keeps the response shape as it is. */
 const notConnectedResponses = new WeakSet<CalendarResponse>(); // module-state-ok: keyed by one response object; only the caller that holds it can look it up.
 export const isCalendarNotConnected = (r: CalendarResponse): boolean => notConnectedResponses.has(r);
@@ -102,6 +102,10 @@ export function calendarReadOnlyMessage(): string {
     "Tell the owner to allow the calendar events permission (sign in again and tick the calendar boxes) on the Connections page of the Warden web app, " +
     "or to run: warden google reconsent <account>. Then try again.";
 }
+
+/** The read-only refusal of a tool that changes an event which exists already. */
+const editWording = (error: unknown): unknown => error instanceof Refusal && error.agentMessage === calendarReadOnlyMessage()
+  ? new Refusal(error.status, error.note, calendarReadOnlyMessage().replace("cannot add an event", "cannot change an event")) : error;
 
 /**
  * one refusal for a calendar that does not exist, that the account cannot see, or that is read-only for a new event.
@@ -486,6 +490,22 @@ export class CalendarFlow {
     if (failed) throw failed.reason;
     throw calendarUnavailable("unknown_calendar");
   }
+
+  /**
+   * For CalendarEditFlow (self-hosted): the account and the calendar of an event that a write tool changes, with the same
+   * choice and the same refusals as a new event. The caller judges the rules and the access role.
+   */
+  async editTarget(calendar: string, account: string | undefined): Promise<{ account: EmailAccountRow; calendar: ApiCalendar }> {
+    try { return await this.pickCalendar(calendar, account, "create"); }
+    catch (error) { throw editWording(error); }
+  }
+  /** For CalendarEditFlow: the account can still write. It throws the refusal of the missing access. Local facts only. */
+  assertWritable(account: EmailAccountRow): void {
+    const access = this.access().find((a) => a.account.id === account.id) ?? { account, read: false, write: false, missing: [], problem: "no_token" as const };
+    if (!this.usable(access, "create")) throw editWording(this.refuseAccess(access, "create"));
+  }
+  /** For CalendarEditFlow: the refusal of an error of Google Calendar. */
+  refusalOf(error: unknown, account: EmailAccountRow): Refusal { return this.sourceRefusal(error, account); }
 
   /* ---------- Authorization ---------- */
 

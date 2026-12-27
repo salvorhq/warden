@@ -158,7 +158,7 @@ export const google: Command = async (sub, rest, { io, openManaged }) => {
       ...(drive.write ? ["Google Drive read and write"] : drive.read ? ["Google Drive read"] : [])];
     io.out(`Scopes: ${have.join(", ")}.`);
     // the same read-only rule as the MCP tools and the Connections page.
-    if (calendar.read && !calendar.write) io.err(`New Google Calendar events are off. To turn them on, run warden google reconsent ${id} and tick the calendar boxes.`);
+    if (calendar.read && !calendar.write) io.err(`New Google Calendar events are off, and so are changes of events. To turn them on, run warden google reconsent ${id} and tick the calendar boxes.`);
     else if (!calendar.read) io.err(`Google Calendar is off (missing ${calendar.missing.map((m) => m.replace(/^.*\//, "")).join(", ")}). To turn it on, run warden google reconsent ${id} and tick the calendar boxes.`);
     if (drive.read && !drive.write) io.err(`Changes to Drive files are off. To turn them on, run warden google reconsent ${id} and tick the Drive boxes.`);
     else if (!drive.read) io.err(`Google Drive is off. To turn it on, run warden google reconsent ${id} and tick the Drive boxes.`);

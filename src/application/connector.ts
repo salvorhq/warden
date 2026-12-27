@@ -102,6 +102,11 @@ export const checkShape = <R extends { status: string }>(result: R): Omit<R, "st
 export const NO_EXACT_RULE = Symbol("no exact rule");
 
 /** One request in the owner's queue. The key order of the value is the printed order. */
+/** The approval of a calendar change as rows. `question` of the summary has the same text. */
+export interface EditCard { headline: string; rows: Array<[label: string, value: string]> }
+/** The card on an owner summary. A symbol keeps it out of the CLI JSON. It is here so the web app shows it without the calendar code. */
+export const EDIT_CARD = Symbol("calendar edit card");
+
 export interface OwnerSummary extends Pick<PendingRequest, "id" | "agent" | "approval_mode" | "question" | "purpose" | "task_id" | "created_at" | "expires_at"> {
   /** The call in public words: its name and its audit arguments. Null for a vault request. */
   operation: { op: string; args: unknown } | null;
@@ -112,6 +117,7 @@ export interface OwnerSummary extends Pick<PendingRequest, "id" | "agent" | "app
   /** Set by the lifecycle when no registered connector can read the request. The owner can only deny it. */
   unreadable?: true;
   [NO_EXACT_RULE]?: boolean;
+  [EDIT_CARD]?: EditCard;
 }
 
 /** A connector of any payload type, for the registry. */

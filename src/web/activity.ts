@@ -45,7 +45,7 @@ export type WaitLookup = (entry: AuditEntry) => RequestWaitState;
 const stillWaits = (entry: AuditEntry, lookup?: WaitLookup): boolean => waiting(entry) && (lookup ? lookup(entry) : "waiting") === "waiting";
 
 /** item outcomes that show the request got an answer. */
-const ANSWERED = new Set(["approved", "returned", "denied", "delivered", "already_delivered", "not_returned", "written", "created"]);
+const ANSWERED = new Set(["approved", "returned", "denied", "delivered", "already_delivered", "not_returned", "written", "created", "changed"]);
 
 /**
  * what the later audit entries say about a request, or undefined when they do not say. Expired anywhere wins:
@@ -122,7 +122,7 @@ export function resultTag(entry: AuditEntry, lookup?: WaitLookup): ResultTag | n
 }
 
 /** The outcomes that gave the agent something, or made the change that it asked for. */
-export const GIVEN: ReadonlySet<string> = new Set(["returned", "delivered", "already_delivered", "written", "created"]);
+export const GIVEN: ReadonlySet<string> = new Set(["returned", "delivered", "already_delivered", "written", "created", "changed"]);
 
 export type ActivityTag = { text: string; tone: ResultTag["tone"] | "info" };
 
@@ -400,6 +400,18 @@ export function headline(entry: AuditEntry, names?: ChatNames, nameOf: AgentName
       if (denied) return `${who} tried to add an event to your calendar and was blocked`;
       if (waiting(entry)) return `${who} wants to add an event to your calendar`;
       return entry.args?.created === true ? `${who} added an event to ${targetPhrase(calendarOf(entry), names)}` : `${who} tried to add an event to your calendar`;
+    case "gcal_update_event":
+      if (denied) return `${who} tried to change an event in your calendar and was blocked`;
+      if (waiting(entry)) return `${who} wants to change an event in your calendar`;
+      return entry.args?.changed === true ? `${who} changed an event in ${targetPhrase(calendarOf(entry), names)}` : `${who} tried to change an event in your calendar`;
+    case "gcal_delete_event":
+      if (denied) return `${who} tried to delete an event from your calendar and was blocked`;
+      if (waiting(entry)) return `${who} wants to delete an event from your calendar`;
+      return entry.args?.changed === true ? `${who} deleted an event from ${targetPhrase(calendarOf(entry), names)}` : `${who} tried to delete an event from your calendar`;
+    case "gcal_respond_event":
+      if (denied) return `${who} tried to answer an invitation in your calendar and was blocked`;
+      if (waiting(entry)) return `${who} wants to answer an invitation in your calendar`;
+      return entry.args?.changed === true ? `${who} answered an invitation in ${targetPhrase(calendarOf(entry), names)}` : `${who} tried to answer an invitation in your calendar`;
     case "gdrive_search":
       if (denied) return `${who} tried to search your Google Drive and was blocked`;
       if (waiting(entry)) return `${who} wants to search your Google Drive`;
@@ -528,6 +540,7 @@ export const statusText = (status: string) => STATUS[status] ?? humanize(status)
 const OUTCOME: Record<string, string> = {
   returned: "Shared with the agent",
   created: "Added to your calendar",
+  changed: "Changed in your calendar",
   written: "Saved in your Google Drive",
   not_returned: "Nothing was shared",
   approved: "You approved it",
@@ -655,6 +668,9 @@ const PLURAL: Partial<Record<AuditEntry["tool"], Plural>> = {
   gcal_list_events: { verb: "read", one: "your calendar", many: "", past: "read", times: true },
   gcal_get_event: { verb: "open", one: "an event in your calendar", many: "events in your calendar", past: "opened" },
   gcal_create_event: { verb: "add", one: "an event to your calendar", many: "events to your calendar", past: "added" },
+  gcal_update_event: { verb: "change", one: "an event in your calendar", many: "events in your calendar", past: "changed" },
+  gcal_delete_event: { verb: "delete", one: "an event from your calendar", many: "events from your calendar", past: "deleted" },
+  gcal_respond_event: { verb: "answer", one: "an invitation in your calendar", many: "invitations in your calendar", past: "answered" },
   gdrive_search: { verb: "search", one: "your Google Drive", many: "", past: "searched", times: true },
   gdrive_list_folder: { verb: "look in", one: "a Google Drive folder", many: "Google Drive folders", past: "looked in" },
   gdrive_get_file: { verb: "see", one: "a file in your Google Drive", many: "files in your Google Drive", past: "saw" },

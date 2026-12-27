@@ -1280,11 +1280,11 @@ Installs from before this setting auto-accepted every connector without a key. `
 
 ## Google Calendar
 
-Agents can read the owner's calendars and add events.
-Warden asks the owner before every new event, unless a rule allows new events in that one calendar.
+Agents can read the owner's calendars, and add, change, delete and answer events.
+Warden asks the owner before every new event and every change, unless a rule allows it in that one calendar. Some changes always ask. See [Changes of existing events](#changes-of-existing-events).
 
 Google Calendar uses the Google account of a Gmail connection.
-It needs two more scopes: `calendar.readonly` (read) and `calendar.events` (add events).
+It needs two more scopes: `calendar.readonly` (read) and `calendar.events` (add and change events).
 
 To connect:
 
@@ -1299,7 +1299,7 @@ To connect:
 A new `warden google connect` asks for the calendar scopes and the Drive scopes at the same time. One `warden google reconsent <id>` turns on Calendar and Drive together.
 `warden google list` shows `calendar:on`, `calendar:read` or `calendar:off` for each account.
 The `gcal_*` read tools are always in the tool list.
-`gcal_create_event` shows only while one account has the `calendar.events` scope.
+`gcal_create_event`, `gcal_update_event`, `gcal_delete_event` and `gcal_respond_event` show only while one account has the `calendar.events` scope.
 A `gcal_*` call without calendar access returns a tool error.
 If a token has the read scope only, reads work, but a new event on that account returns a read-only tool error.
 The error says that Google Calendar access is not connected.
@@ -1315,6 +1315,9 @@ Agent tools:
 | `gcal_list_events` | The events of one calendar in a time range. Default: primary calendar, next 7 days. |
 | `gcal_get_event` | One event, from its `gcal:event:…` URI. |
 | `gcal_create_event` | One new event. Guests get an invitation only with `send_invitations: true`. Files must be Google Drive links. |
+| `gcal_update_event` | A change of one event: title, time, location, description or guests. Self-hosted Warden only. |
+| `gcal_delete_event` | The deletion of one event. Self-hosted Warden only. |
+| `gcal_respond_event` | An answer to an invitation: accepted, declined or tentative. Self-hosted Warden only. |
 
 Event titles, descriptions, places and guest names are untrusted text from third parties.
 
@@ -1336,8 +1339,60 @@ Who can approve a new event (the same paths as Drive changes):
 - You, in an approval form of the agent's own app.
 - Not the agent itself. `approve_request` cannot approve a new event, on the chat path or with a form-capable client. The agent needs your answer in a form, the owner queue, or a rule for the calendar.
 
-The audit stores a hash of each new event, not its title, text, place or guests.
+The audit stores a hash of each new event and of each change, not its title, text, place or guests.
 The update adds `'create'` to the rule operations. The first start rebuilds the rules table once and keeps every rule ID.
+
+### Changes of existing events
+
+`gcal_update_event`, `gcal_delete_event` and `gcal_respond_event` exist only in self-hosted Warden. They have one shared check.
+
+These changes always ask you. No rule can allow them:
+
+- Each deletion, also of an event without guests.
+- Each answer to an invitation. Warden asks Google to notify all guests, and Google decides who gets an email. The organizer can see the answer. The other guests can see it too, unless the event has more than 200 guests. Google does not share the answer with the other guests of such an event.
+- Each change of an event that has a guest before or after the change.
+
+Only `gcal_update_event` on an event without guests can run without a question. It needs an Allow rule for "Changing calendar events" (`update`) on that one calendar. A rule for all calendars, or for any kind of request, does not allow it.
+
+A Deny rule wins over every Allow rule and over your approval. Warden checks these targets for the agent and for any agent:
+
+- The event, the calendar, all calendars and the Google account (`email:<id>:*`).
+- The organizer, each guest now and each new guest: the address, the domain and the label.
+
+A Deny for the operation, for reading, or for any kind of request counts. An answer to an invitation uses the operation `update`.
+
+The approval shows the calendar, the Google account, the title, the time with its zone, the location, the description, the guests, the organizer, and whether Warden asks Google to notify people. A change shows each changed field before and after. With `notify_guests: true`, Warden asks Google to notify the guests, and Google decides who gets an email.
+
+The approval shows the whole text that Google has or gets. It keeps every usual space, every emoji and every joiner. These codes stand for characters that have no clear form on one line:
+
+| Code | Character |
+|---|---|
+| `\n` | A line break |
+| `\r` | A carriage return |
+| `\t` | A tab |
+| `\u{00A0}` | A space that is not the usual one, a control character, a direction sign or another character with no visible form, with its Unicode number |
+| `\\` | The sign `\` itself |
+
+Warden refuses a new text from the agent with a control character (other than a line break or a tab) or a direction sign. It does not refuse an event because the event has such a character already.
+
+Before each try to write, Warden reads the event again and does all checks again. This also applies after Google refuses a token (HTTP 401). Then it sends the version of the event (`If-Match`). If the event changed after the request started, Warden makes no change, and the approval does not count any more. The agent must submit a new request.
+
+If Warden cannot know whether Google made the change (a time-out, a lost connection or a server error), it does not try again. See [the write protocol](#changes-to-drive-calendar-and-notion-the-write-protocol).
+
+Warden refuses these events in this version:
+
+- An event that repeats, and each single date of it.
+- An event with attachments.
+- Out of office, focus time, working location, birthday and other special events.
+- An event with a guest list that Google does not show completely, or with an address that Warden cannot read.
+- A locked event, or an event without an end time.
+- An event with a start and an end that do not fit together.
+- For a change or a deletion: an event that another person organizes.
+- For an answer: a calendar that is not your primary calendar, an event that you organize, or an event without you in its guest list.
+
+Warden cannot add, change or remove a video meeting link, an attachment or a repeat rule. A change keeps the video meeting link of the event.
+
+The stored request holds the details of the event, because the approval and the check before the write need them. The agent gets no details of the event in the answer. To read the event, it uses `gcal_get_event`.
 
 ## Google Drive
 

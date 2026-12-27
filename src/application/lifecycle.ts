@@ -283,7 +283,7 @@ export class Call {
     if (!request.items.some((item) => item.state === "pending")) return pending;
     const path = this.path();
     // The agent asks in its chat, so it needs the pending answer now. Chat cannot approve a change, so a change waits as usual.
-    if (path === "chat" && !(prompt.notion?.write || prompt.calendar?.create || prompt.drive?.write)) return pending;
+    if (path === "chat" && !(prompt.notion?.write || prompt.calendar?.create || prompt.calendar?.edit || prompt.drive?.write)) return pending;
     const { signal } = this.ctx;
     const { syncWaitMs = 0, hosted } = this.deps;
     const now = () => (this.deps.now ?? (() => new Date()))().getTime();

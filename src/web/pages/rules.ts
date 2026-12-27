@@ -23,6 +23,13 @@ import { addButton, agentIcon, csrfField, detailHeading, dialogHeading, flow, in
 const OPERATIONS = [["*", "Any kind of request"], ["search", "Searching"], ["read", "Opening and reading"], ["digest", "Getting a digest"], ["transcript", "Reading transcripts"], ["private_notes", "Reading private notes"],
   ["create", "Adding (Notion pages, calendar events or Drive files)"], ["update", "Changing (Notion or Drive files)"], ["move", "Moving (Notion or Drive files)"], ["comment", "Commenting (Notion)"], ["delete", "Deleting (Notion)"]] as const;
 
+/** The labels of self-hosted Warden, which can also change a calendar event. The one for "delete" says that no rule can allow it there. */
+const SELF_HOSTED_LABEL: Partial<Record<string, string>> = { update: "Changing (Notion, calendar events or Drive files)", delete: "Deleting (Notion, or calendar events with Deny or Ask only)" };
+/** The words for a saved rule on a calendar that names such a change. */
+const CALENDAR_LABEL: Partial<Record<string, string>> = { update: "Changing calendar events", delete: "Deleting calendar events" };
+const operationOptions = (value: string, hosted: boolean) =>
+  OPERATIONS.map(([o, label]) => html`<option value="${o}"${selected(value === o)}>${(hosted ? undefined : SELF_HOSTED_LABEL[o]) ?? label}</option>`);
+
 /** The default of a vault item, by its sensitivity (config.defaults). It decides when no rule does (SqlitePolicy). undefined: Warden does not know the item. */
 export type VaultDefaultOf = (uri: string) => { sensitivity: Sensitivity; decision: Decision } | undefined;
 
@@ -40,13 +47,13 @@ const decisionSelect = (value: string) => html`<label class="word"><span class="
 const agentSelect = (value: string, agents: string[], nameOf: AgentNamer) => html`<label class="word"><span class="sr">Which agent</span><select name="agent">
 <option value="*"${selected(value === "*" || value === "")}>any agent</option>${[...new Set([...agents, ...(value && value !== "*" ? [value] : [])])].map((a) => html`<option value="${a}"${selected(value === a)}>${nameOf(a)}</option>`)}</select></label>`;
 /** the verb between the agent and the target. app.js changes it when the decision, the operation or the target type changes. */
-const verbGlue = (decision: string, operation: string, vault: boolean, source: VerbSource | null = null) =>
-  html`<span class="glue" id="verb" data-verbs="${JSON.stringify(verbTable())}"${vault ? raw(" data-vault") : ""}${source ? raw(` data-source="${source}"`) : ""}>${verbPhrase(asDecision(decision), vault ? "*" : operation, vault, source)}</span>`;
+const verbGlue = (decision: string, operation: string, vault: boolean, source: VerbSource | null, hosted: boolean) =>
+  html`<span class="glue" id="verb" data-verbs="${JSON.stringify(verbTable(hosted))}"${vault ? raw(" data-vault") : ""}${source ? raw(` data-source="${source}"`) : ""}>${verbPhrase(asDecision(decision), vault ? "*" : operation, vault, source)}</span>`;
 
-function extraFields(rule: RuleFormValues, withOperation: boolean): Raw {
+function extraFields(rule: RuleFormValues, withOperation: boolean, hosted: boolean): Raw {
   return html`<label><span>Note <span class="optional">(optional)</span></span><input name="note" value="${rule.note}" maxlength="200" placeholder="A reminder for yourself, such as Bank"></label>
 ${withOperation ? html`<details class="more options"${rule.operation !== "*" ? raw(" open") : ""}><summary>More options</summary>
-<label id="op-field">Only apply when the agent is <select name="operation">${OPERATIONS.map(([o, label]) => html`<option value="${o}"${selected(rule.operation === o)}>${label}</option>`)}</select></label></details>`
+<label id="op-field">Only apply when the agent is <select name="operation">${operationOptions(rule.operation, hosted)}</select></label></details>`
     : html`<input type="hidden" name="operation" value="*">`}`;
 }
 
@@ -195,6 +202,8 @@ function passes(r: RuleRow, id: ConnectorId): readonly Op[] {
   // A label rule can name a kind of request that its integrations do not have.
   if (kindOf(r.resource) === "label") return ANY_KIND[id].filter((op) => op === r.operation);
   const write = WRITE_OPS.has(r.operation as NotionOp);
+  // No rule allows a deletion of a calendar event (CalendarEditPolicy).
+  if (id === "google-calendar" && r.operation === "delete") return [];
   return write && (r.resource === ALL_OF[id] || FILE_URI.test(r.resource)) ? [] : [r.operation];
 }
 
@@ -857,7 +866,9 @@ function removalOf(rules: RuleIndex, r: RuleRow, names?: ChatNames): Removal {
   // An Ask for any kind of request never applies to a change in Notion (NotionPolicy), so its removal opens no change.
   // It never applies to private notes in Granola either (GranolaPolicy), so they count only next to a read.
   const open = r.decision !== "ask" || r.operation !== "*" ? undefined : id === "notion" ? ANY_KIND.notion : id === "granola" ? OP_ORDER.filter((op) => op !== "private_notes") : undefined;
-  const ops = open ?? (r.operation === "*" || (id === "google-drive" && r.decision !== "deny") ? undefined : [r.operation]);
+  const ops = open ?? (r.operation === "*" || (id === "google-drive" && r.decision !== "deny") ? undefined
+    // A Deny for reading in a calendar also stops each change of an event there (CalendarEditPolicy).
+    : r.decision === "deny" && r.operation === "read" && connectorOf(r.resource) === "google-calendar" ? ["read", "update"] : [r.operation]);
   // A digest needs its own check: a Deny on one folder or meeting for any kind of request blocks it.
   const inner = r.decision === "deny" && insideGranola(r);
   const wanted = inner ? (ops ?? OP_ORDER).filter((op) => op !== "digest") : ops;
@@ -1132,10 +1143,10 @@ ${unavailable.map((id) => html`<tr class="unavailable" aria-disabled="true"><th 
 /* The custom rules */
 
 const ruleService = (resource: string): ServiceId => connectorOf(resource) ?? (kindOf(resource) === "label" ? "label" : "vault");
-const operationLabel = (operation: string) => OPERATIONS.find(([op]) => op === operation)?.[1] ?? operation.replaceAll("_", " ");
+const operationLabel = (operation: string, resource: string) => (connectorOf(resource) === "google-calendar" ? CALENDAR_LABEL[operation] : undefined) ?? OPERATIONS.find(([op]) => op === operation)?.[1] ?? operation.replaceAll("_", " ");
 
 const ruleScope = (r: RuleRow, names?: ChatNames) =>
-  `${operationLabel(r.operation)} · ${targetPhrase(r.resource, names, WRITE_OPS.has(r.operation as NotionOp))}`;
+  `${operationLabel(r.operation, r.resource)} · ${targetPhrase(r.resource, names, WRITE_OPS.has(r.operation as NotionOp))}`;
 
 /** Only send names used by rules or folder suggestions. A late reply must match the rule and its removal effect. */
 export function ruleLabels(rules: RuleRow[], names: ChatNames, known: readonly (string | AgentIdentity)[], vaultDefault: VaultDefaultOf) {
@@ -1270,7 +1281,7 @@ function addWarnings(index: RuleIndex, agents: string[], ids: readonly Connector
   return found;
 }
 
-function addRuleForm(f: RuleFormValues & { kind: string; target: string }, agents: string[], csrf: string, ids: readonly ConnectorId[], index: RuleIndex, names?: ChatNames, connector?: ConnectorId, exactChats = false): Raw {
+function addRuleForm(f: RuleFormValues & { kind: string; target: string }, agents: string[], csrf: string, ids: readonly ConnectorId[], index: RuleIndex, names?: ChatNames, connector?: ConnectorId, exactChats = false, hosted = false): Raw {
   const warnings = addWarnings(index, [...new Set(["*", ...agents, f.agent || "*"])], ids, names);
   const entries = Object.values(warnings).flat();
   const hint = [entries.some((w) => !w.also) ? "A new Ask or Allow rule can let your other Allow rules take effect without your approval." : "",
@@ -1289,7 +1300,7 @@ function addRuleForm(f: RuleFormValues & { kind: string; target: string }, agent
 <label>Agent <select name="agent"><option value="*"${selected(f.agent === "*" || f.agent === "")}>any agent</option>${[...new Set([...agents, ...(f.agent && f.agent !== "*" ? [f.agent] : [])])].map((a) => html`<option value="${a}"${selected(f.agent === a)}>${index.nameOf(a)}</option>`)}</select></label>
 <label class="needs-script">Integration <select id="integration">${services.map((id) => html`<option value="${id}"${selected(id === service)}>${SERVICE_NAME[id]}</option>`)}</select></label>
 <label>Decision <select name="decision">${(["allow", "deny", "ask"] as const).map((d) => html`<option value="${d}" data-label="${DECISION_LABEL[d]}"${selected(f.decision === d)}>${DECISION_PHRASE[d]}</option>`)}</select></label>
-<label id="op-field">Action <select name="operation">${OPERATIONS.map(([o, label]) => html`<option value="${o}"${selected(f.operation === o)}>${label}</option>`)}</select></label>
+<label id="op-field">Action <select name="operation">${operationOptions(f.operation, hosted)}</select></label>
 <label>Applies to <select name="kind" id="kind">${services.map((id) => html`<optgroup label="${SERVICE_NAME[id]}" data-service="${id}">${kinds.filter(([k]) => SERVICE_OF_KIND(k) === id).map(([k, v]) => html`<option value="${k}" data-ask="${v.ask}" data-placeholder="${v.placeholder}"${selected(f.kind === k)}>${v.phrase}</option>`)}</optgroup>`)}</select></label>
 <label id="target-field">Scope <input name="target" value="${f.target}" placeholder="${forms[f.kind as keyof typeof TARGET_FORM]?.placeholder ?? ""}" autocomplete="off"></label>
 </div>
@@ -1333,11 +1344,11 @@ ${grants.length ? html`<section class="panel" aria-labelledby="grants-title"><di
 <dialog id="add-rule" aria-labelledby="modal-title"${form ? raw(" data-retry") : ""}>
 ${dialogHeading("rule")}
 ${query?.get("open") === "add" && query.has("resource") ? html`<p class="rule-hint">Check the agent, target and operation. This rule also applies to future requests.</p>` : ""}
-${addRuleForm(f, agents, csrf, ids, index, names, connector, hosted && whatsappBridge)}</dialog>
+${addRuleForm(f, agents, csrf, ids, index, names, connector, hosted && whatsappBridge, hosted)}</dialog>
 ${!connector || connector === "google-drive" ? driveAccess(rules, agents, csrf, names, drive, index, [], false, connector) : ""}`;
 }
 
-export function editRulePage(rule: RuleRow, agents: string[], csrf: string, input?: RuleFormValues, names?: ChatNames, rules: RuleRow[] = [], vaultDefault?: VaultDefaultOf, known: readonly (string | AgentIdentity)[] = [], source?: RuleSource): Raw {
+export function editRulePage(rule: RuleRow, agents: string[], csrf: string, input?: RuleFormValues, names?: ChatNames, rules: RuleRow[] = [], vaultDefault?: VaultDefaultOf, known: readonly (string | AgentIdentity)[] = [], source?: RuleSource, hosted = false): Raw {
   const given = input ?? { agent: rule.agent, decision: rule.decision, operation: rule.operation, note: rule.note ?? "" };
   // A refused form can have an agent with spaces, as in rulesPage.
   const v = { ...given, agent: ruleAgent(given.agent) };
@@ -1369,10 +1380,10 @@ export function editRulePage(rule: RuleRow, agents: string[], csrf: string, inpu
 <div class="sentence">
 ${decisionSelect(v.decision)}
 ${agentSelect(v.agent, agents, index.nameOf)}
-${verbGlue(v.decision, v.operation, !withOperation, verbSourceOf(rule.resource))}
+${verbGlue(v.decision, v.operation, !withOperation, verbSourceOf(rule.resource), hosted)}
 <span class="phrase">${targetPhrase(rule.resource, names)}</span>
 </div>
-${extraFields(v, withOperation)}
+${extraFields(v, withOperation, hosted)}
 ${own ? html`<p class="hint">If you change ${isVault(rule) ? "the agent" : "the decision, the agent or the kind of request"}: ${own}</p>` : ""}${others ? html`<p class="hint">If you choose another agent, the Allow rules of that agent can take effect without your approval.</p>` : ""}
 <p class="hint">To cover something else, add a new rule and delete this one.</p>
 <div class="form-actions"><button>Save</button> <a class="button quiet" href="${ruleReturn(source)}">Cancel</a></div>

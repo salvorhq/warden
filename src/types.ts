@@ -19,7 +19,7 @@ export type ToolName = keyof ConnectorToolNames
   /** the owner closed an external write whose result Warden did not know. */
   | "write_reconcile"
   /** Google Calendar tools. */
-  | "gcal_list_calendars" | "gcal_list_events" | "gcal_get_event" | "gcal_create_event"
+  | "gcal_list_calendars" | "gcal_list_events" | "gcal_get_event" | "gcal_create_event" | "gcal_update_event" | "gcal_delete_event" | "gcal_respond_event"
   /** Google Drive tools. */
   | "gdrive_search" | "gdrive_list_folder" | "gdrive_get_file" | "gdrive_read_file"
   | "gdrive_create_file" | "gdrive_update_file" | "gdrive_upload_file" | "gdrive_move_file"
@@ -133,7 +133,7 @@ export interface ApprovalPrompt {
   /** a Notion request. Item descriptions hold the plain-language summary. */
   notion?: { write: boolean };
   /** a Google Calendar request. `question` holds the plain-language summary. */
-  calendar?: { create: boolean };
+  calendar?: { create: boolean; edit?: true };
   /** a Google Drive request. `question` holds the plain-language summary. */
   drive?: { write: boolean };
 }

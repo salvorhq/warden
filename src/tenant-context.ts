@@ -47,6 +47,7 @@ import { OwnerQueue } from "./owner-queue.js";
 import { WriteExecutionStore } from "./executions.js";
 import { PendingStore } from "./pending.js";
 import { SqlitePolicy } from "./policy.js";
+import type { CalendarEdit, CalendarEditPort } from "./ports/calendar-edit.js";
 import type { Logger } from "./ports/logger.js";
 import type { Paths } from "./ports/paths.js";
 import { capabilitiesOf, type RuntimeProfile } from "./ports/profile.js";
@@ -138,6 +139,8 @@ export interface TenantContext<D extends SqlDatabase = SqlDatabase, G extends Go
   googleTokens: G;
   calendarPolicy: CalendarPolicy;
   calendar: CalendarFlow;
+  /** The tools that change an existing event. null without ports.calendarEdit, and always in the hosted profile. */
+  calendarEdit: CalendarEdit | null;
   drivePolicy: DrivePolicy;
   drive: DriveFlow;
   /** which upstreams accept a changed tool on their own. Read from config.yaml at each decision; never written here. */
@@ -280,6 +283,11 @@ export interface TenantPorts<D extends SqlDatabase = SqlDatabase, G extends Goog
    * whatsappBridge, the store must have sourceOf(), or this context throws.
    */
   attachments?: AttachmentHandleStore;
+  /**
+   * The code of gcal_update_event, gcal_delete_event and gcal_respond_event. Only buildApp of self-hosted Warden gives
+   * it. Absent, or with the hosted profile: this context has none of these tools and no connector for them.
+   */
+  calendarEdit?: CalendarEditPort;
   /** Makes the CredentialStore of this context. close() stops it. Self-hosted: the local file store. */
   credentialStore(parts: TenantCredentialParts): CredentialStore & { close(): void };
 }
@@ -476,6 +484,8 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
   const calendar = new CalendarFlow({ accounts: emailAccounts, tokens, policy: calendarPolicy, config, now, lifecycle, hosted: profile.hosted,
     apiFor: options.calendarApiFor ?? ((a) => new GoogleCalendarApi({ base: config.email.google.calendar_api, account: a.id,
       fetchImpl: googleFetch, bearer: googleBearer(a.id), refresh: () => tokens.invalidate(a.id) })) });
+  // Self-hosted only. A hosted context registers no connector for these tools, so it has no path to change an event.
+  const calendarEdit = profile.hosted ? null : ports.calendarEdit?.({ accounts: emailAccounts, tokens, rules, labels, config, lifecycle, calendar }) ?? null;
   // Calendar and Drive requests resume through the lifecycle. Their status words (such as clarify) and fields pass through unchanged.
   const vaultFlow = new VaultFlow({ source: vault, policy, config, now, lifecycle });
   const warden = new Warden({ vault: vaultFlow, lifecycle });
@@ -488,7 +498,7 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
     notion, notionPolicy, notionVault, notionStatus,
     notionTools: () => notionSource.tools(),
     notionTargets: () => notionTargets(rules, notionSource),
-    googleTokens: tokens, calendarPolicy, calendar, drivePolicy, drive,
+    googleTokens: tokens, calendarPolicy, calendar, calendarEdit, drivePolicy, drive,
     trust, paths, credentials, extract, profile,
     close: () => { toolSet.close(); credentials.close(); if (db.open) db.close(); },
   };

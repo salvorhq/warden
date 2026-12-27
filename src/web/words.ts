@@ -197,7 +197,7 @@ const OPERATION_VERB: Record<string, [string, string]> = {
 const VAULT_VERB: [string, string] = ["get", "gets"];
 /** Source verbs that differ from the Notion words. on a calendar, "create" adds events. on Drive, the writes act on files. */
 const SOURCE_VERB: Record<VerbSource, Record<string, [string, string]>> = {
-  gcal: { create: ["add events to", "adds events to"] },
+  gcal: { create: ["add events to", "adds events to"], update: ["change events in", "changes events in"], delete: ["delete events from", "deletes events from"] },
   gdrive: {
     create: ["add to", "adds to"],
     update: ["change files in", "changes files in"],
@@ -214,13 +214,13 @@ export function verbPhrase(decision: Decision, operation: string, vault: boolean
   return decision === "allow" ? `to ${base}` : decision === "deny" ? base : third;
 }
 
-/** Every verb phrase, for the rule form script. Keys are "decision|operation|vault". */
-export function verbTable(): Record<string, string> {
+/** Every verb phrase, for the rule form script. Keys are "decision|operation|vault". `hosted`: Warden there cannot change or delete an event. */
+export function verbTable(hosted = false): Record<string, string> {
   const out: Record<string, string> = {};
   for (const d of Object.keys(DECISION_PHRASE) as Decision[]) {
     for (const op of Object.keys(OPERATION_VERB)) out[`${d}|${op}|0`] = verbPhrase(d, op, false);
     for (const source of Object.keys(SOURCE_VERB) as VerbSource[]) {
-      for (const op of Object.keys(SOURCE_VERB[source])) out[`${d}|${op}|0|${source}`] = verbPhrase(d, op, false, source);
+      for (const op of Object.keys(SOURCE_VERB[source])) if (!(hosted && source === "gcal" && op !== "create")) out[`${d}|${op}|0|${source}`] = verbPhrase(d, op, false, source);
     }
     out[`${d}|*|1`] = verbPhrase(d, "*", true);
   }

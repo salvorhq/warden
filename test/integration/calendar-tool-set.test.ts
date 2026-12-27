@@ -15,8 +15,8 @@ import { makeApp, testConfig } from "../helpers.js";
 import { FakeCalendarApi } from "../helpers/fake-calendar.js";
 import { MemorySource } from "../helpers/fake-granola.js";
 
-const GCAL = ["gcal_create_event", "gcal_get_event", "gcal_list_calendars", "gcal_list_events"];
-/** the read tools are always listed. gcal_create_event needs the Calendar write scope. */
+const GCAL = ["gcal_create_event", "gcal_delete_event", "gcal_get_event", "gcal_list_calendars", "gcal_list_events", "gcal_respond_event", "gcal_update_event"];
+/** the read tools are always listed. the tools that add, change, delete or answer an event need the Calendar write scope. */
 const GCAL_READ = ["gcal_get_event", "gcal_list_calendars", "gcal_list_events"];
 const GRANOLA = ["granola_ask", "granola_get_meeting", "granola_get_transcript", "granola_list_folders", "granola_list_meetings"];
 /** A distinct, fictional account ID, so that a test can prove that no error message names it. */
@@ -134,7 +134,7 @@ describe("Calendar read tools are always visible", () => {
 
   it("an unknown gcal_* name keeps the SDK error", async () => {
     const { client } = await connect();
-    const unknown = await client.callTool({ name: "gcal_delete_event", arguments: P });
+    const unknown = await client.callTool({ name: "gcal_no_such_tool", arguments: P });
     expect(unknown.isError).toBe(true);
     expect(errorText(unknown)).toContain("not found");
   });

@@ -78,7 +78,7 @@ export interface Chain { id: string; ancestors: string[] | null }
 
 /** The request that a pending row stores. */
 export interface NotionOperation {
-  version: 1;
+  version: 2;
   source: "notion";
   tool: NotionTool;
   op: NotionOp;

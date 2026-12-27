@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { GranolaFormatError, isoDate, parseAnswer, parseFolders, parseMeetings, parseTranscript } from "../src/granola/parse.js";
+import { mergeDuplicates } from "../src/granola/duplicates.js";
+import { GranolaFormatError, GranolaPageError, isoDate, parseAnswer, parseFolderPage, parseFolders, parseMeetingPage, parseMeetings, parseTranscript, parseTranscriptPage } from "../src/granola/parse.js";
+import type { ReadMeeting } from "../src/granola/types.js";
 
 describe("Granola response readers", () => {
   it("reads a JSON meeting list with folders and attendees", () => {
@@ -61,4 +63,240 @@ describe("Granola response readers", () => {
     expect(isoDate("Oct 3, 2026 9:00 AM")).toBe("2026-10-03T09:00:00.000Z");
     expect(isoDate("not a date")).toBeNull();
   });
+});
+
+const xml = (meetings: string, before = "", attributes = "") => ({ text: `${before}<meetings_data${attributes}>${meetings}</meetings_data>` });
+const M = '<meeting id="m1" title="One"></meeting>';
+
+describe("strict meeting shapes", () => {
+  it.each<[string, Record<string, unknown>]>([
+    ["a bare list", { items: [{ id: "m1" }] }],
+    ["an unknown field next to the meetings", { meetings: [], warning: "partial" }],
+    ["an unknown field on a meeting", { meetings: [{ id: "m1", folder: "Board" }] }],
+    ["a meeting without an ID", { meetings: [{ id: "m1" }, { title: "No ID" }] }],
+    ["a meeting that is no object", { meetings: ["m1"] }],
+    ["an invalid meeting ID", { meetings: [{ id: "../m1" }] }],
+    ["a title that is no text", { meetings: [{ id: "m1", title: { a: 1 } }] }],
+    ["notes that are no text", { meetings: [{ id: "m1", summary: ["a"] }] }],
+    ["an unclear attendee", { meetings: [{ id: "m1", attendees: [{ role: "host" }] }] }],
+    ["folders that are no list", { meetings: [{ id: "m1", folders: "Board" }] }],
+    ["a folder without an ID", { meetings: [{ id: "m1", folders: [{ name: "Board" }] }] }],
+    ["an unknown field on a folder", { meetings: [{ id: "m1", folders: [{ id: "f1", parent: "f2" }] }] }],
+    ["two folder lists that disagree", { meetings: [{ id: "m1", folders: [{ id: "f1" }], folder_ids: ["f2"] }] }],
+    ["one folder with two names", { meetings: [{ id: "m1", folders: [{ id: "f1", name: "A" }, { id: "f1", name: "B" }] }] }],
+  ])("refuses %s", (_name, result) => { expect(() => parseMeetings(result)).toThrow(GranolaFormatError); });
+
+  it.each<[string, { text: string }]>([
+    ["an open meeting", { text: '<meetings_data><meeting id="m1" title="One"></meetings_data>' }],
+    ["a cut response", { text: '<meetings_data><meeting id="m1" title="One"></meeting><meeting id="m2"' }],
+    ["text between the meetings", xml(`${M} and more`)],
+    ["an unknown element in a meeting", xml('<meeting id="m1"><space>Board</space></meeting>')],
+    ["an unknown attribute", xml('<meeting id="m1" folder="Board"></meeting>')],
+    ["an attribute that is there two times", xml('<meeting id="m1" id="m2"></meeting>')],
+    ["an element that is there two times", xml('<meeting id="m1"><summary>a</summary><summary>b</summary></meeting>')],
+    ["a title as an attribute and an element", xml('<meeting id="m1" title="a"><title>b</title></meeting>')],
+    ["a meeting in a meeting", xml(`<meeting id="m0">${M}</meeting>`)],
+    ["an unknown element next to the list", { text: `<archived>${M}</archived><meetings_data>${M}</meetings_data>` }],
+    ["two lists", { text: `<meetings_data>${M}</meetings_data><meetings_data></meetings_data>` }],
+    ["a meeting in a note that is no duplicate note", { text: `<meetings_data></meetings_data><note>${M}</note>` }],
+    ["a private note inside a public text", xml('<meeting id="m1"><summary>ok <private_notes>secret</private_notes></summary></meeting>')],
+    ["a comment", xml(`<!-- ${M} -->`)],
+  ])("refuses XML with %s", (_name, result) => { expect(() => parseMeetings(result)).toThrow(GranolaFormatError); });
+
+  it("keeps text from people that only looks like markup", () => {
+    const [m] = parseMeetings(xml('<meeting id="m1" title="a > b"><summary>1 < 2, <b>bold</b>, &lt;private_notes&gt;</summary></meeting>'));
+    expect(m).toMatchObject({ title: "a > b", notes: "1 < 2, <b>bold</b>, <private_notes>", privateNotes: null });
+  });
+
+  it("reads the known list shape of search_meetings", () => {
+    const text = '<pagination has_more="false" total_count="1" /><upcoming_meetings count="1"><upcoming_meeting id="e1" /></upcoming_meetings>'
+      + '<meetings_data count="1"><folders><folder id="f1" title="Team" /></folders><meeting id="m1" title="One" meeting_at="2026-10-03T09:00:00Z" created_at="2026-10-09T09:00:00Z" folder_ids="f1,f2"></meeting></meetings_data>'
+      + '<note>Duplicates.<meeting id="m1" other_ids="m9" /></note>';
+    expect(parseMeetings({ text })).toEqual([expect.objectContaining({ id: "m1", at: "2026-10-03T09:00:00.000Z", folders: [{ id: "f1", name: "Team" }, { id: "f2", name: "f2" }] })]);
+  });
+});
+
+it("refuses a meeting whose own folder name is not the one of the page, also when it is the ID", () => {
+  const page = (own: string) => xml(`<folders><folder id="f1" title="Team" /></folders><meeting id="m1"><folders><folder id="f1"${own} /></folders></meeting>`);
+  for (const own of ["f1", "Board"]) expect(() => parseMeetings(page(` title="${own}"`))).toThrow(GranolaFormatError);
+  for (const own of ["", ' title="Team"']) expect(parseMeetings(page(own))[0]!.folders).toEqual([{ id: "f1", name: "Team" }]);
+});
+
+describe("folders that are not confirmed", () => {
+  it.each<[string, Record<string, unknown>]>([
+    ["folders_complete on the meeting", { meetings: [{ id: "m1", folders: [{ id: "f1" }], folders_complete: false }] }],
+    ["folder_count on the meeting", { meetings: [{ id: "m1", folder_ids: ["f1"], folder_count: 2 }] }],
+    ["folders_complete on the page", { meetings: [{ id: "m1", folders: [{ id: "f1" }] }], folders_complete: false }],
+    ["complete on the folder element", xml('<meeting id="m1"><folders complete="false"><folder id="f1" /></folders></meeting>')],
+    ["the count of the folder element", xml('<meeting id="m1"><folders count="2"><folder id="f1" /></folders></meeting>')],
+    ["the folder names of the page", xml('<folders complete="false"></folders><meeting id="m1" folder_ids="f1"></meeting>')],
+  ])("are unknown, and the reported ID stays as evidence: %s", (_name, result) => {
+    expect(parseMeetings(result)[0]).toMatchObject({ folders: null, partialFolders: ["f1"] });
+  });
+
+  it("are unknown when the field is absent, null or empty text", () => {
+    for (const meeting of [{ id: "m1" }, { id: "m1", folders: null }, { id: "m1", folder_ids: "" }]) expect(parseMeetings({ meetings: [meeting] })[0]!.folders).toBeNull();
+    expect(parseMeetings({ meetings: [{ id: "m1", folder_ids: [] }] })[0]!.folders).toEqual([]);
+  });
+});
+
+describe("pages of a meeting list", () => {
+  const page = (fields: Record<string, unknown>) => () => parseMeetingPage({ meetings: [{ id: "m1" }], ...fields });
+
+  it.each<[string, Record<string, unknown>]>([
+    ["truncated", { truncated: true }],
+    ["truncated with a next page", { truncated: true, next_cursor: "c" }],
+    ["more pages without a cursor", { has_more: true }],
+    ["a cursor after the last page", { has_more: false, next_cursor: "c" }],
+    ["a cursor on a complete list", { complete: true, next_cursor: "c" }],
+    ["not complete and no cursor", { complete: false }],
+    ["a flag that is no boolean", { has_more: "maybe" }],
+    ["a cursor that is no text", { next_cursor: 5 }],
+    ["two cursors", { next_cursor: "a", nextCursor: "b" }],
+    ["two places that disagree", { has_more: false, pagination: { has_more: true, next_cursor: "c" } }],
+    ["an unknown pagination field", { pagination: { page_token: "x" } }],
+    ["an unknown pagination field without a value", { pagination: { page_token: null } }],
+    ["an unknown field of the page without a value", { partial: null }],
+    ["an offset that a list cannot follow", { next_offset: 5 }],
+    ["a count that does not agree", { count: 2 }],
+    ["a total below the rows", { total_count: 0 }],
+  ])("refuses %s", (_name, fields) => { expect(page(fields)).toThrow(GranolaPageError); });
+
+  it("refuses the same in XML", () => {
+    for (const tag of ['<pagination has_more="true" />', '<pagination truncated="true" />', '<pagination has_more="false" /><pagination has_more="true" next_cursor="c" />', '<pagination has_more="yes" />']) {
+      expect(() => parseMeetingPage(xml(M, tag)), tag).toThrow(GranolaPageError);
+    }
+    expect(() => parseMeetingPage(xml(M, "", ' truncated="true"'))).toThrow(GranolaPageError);
+  });
+
+  it("gives the cursor and the total", () => {
+    expect(page({ has_more: true, next_cursor: "c", total_count: 3 })()).toMatchObject({ cursor: "c", total: 3 });
+    expect(page({ has_more: false, next_cursor: null })()).toMatchObject({ cursor: null, total: null });
+    expect(page({ next_cursor: null, pagination: { has_more: null, total_count: null, nextCursor: null } })()).toMatchObject({ cursor: null, total: null });
+    expect(parseMeetingPage(xml(M, '<pagination has_more="true" next_cursor="a&amp;b" />')).cursor).toBe("a&b");
+  });
+});
+
+describe("copies of one meeting", () => {
+  const copy = (change: Partial<ReadMeeting> = {}): ReadMeeting => ({ id: "m1", title: "One", at: null, attendees: [{ name: "Ana", email: null }, { name: "Bo", email: null }], folders: [{ id: "f1", name: "Team" }], notes: "n", privateNotes: null, ...change });
+
+  it("become one row when they agree, in any order of the people and the folders", () => {
+    const folders = [{ id: "f1", name: "Team" }, { id: "f2", name: "Board" }];
+    const first = copy({ folders });
+    expect(mergeDuplicates([first, copy({ folders: [...folders].reverse(), attendees: [...first.attendees].reverse() })])).toEqual([first]);
+    expect(mergeDuplicates([copy(), copy({ id: "m2" })])).toHaveLength(2);
+  });
+
+  it.each<[string, Partial<ReadMeeting>]>([["the title", { title: "Two" }], ["the date", { at: "2026-10-03T00:00:00.000Z" }], ["the people", { attendees: [] }],
+    ["the notes", { notes: "x" }], ["the private notes", { privateNotes: "x" }], ["the folders", { folders: [] }]])("are a conflict when they disagree about %s", (_name, change) => {
+    for (const rows of [[copy(), copy(change)], [copy(change), copy()]]) expect(mergeDuplicates(rows)).toEqual([expect.objectContaining({ id: "m1", conflict: true, folders: null })]);
+  });
+
+  it("are a conflict when they give one folder two names, in any order", () => {
+    const team = copy(), board = copy({ folders: [{ id: "f1", name: "Board" }] });
+    for (const rows of [[team, board], [board, team], [team, copy({ folders: null }), board]]) {
+      expect(mergeDuplicates(rows)).toEqual([expect.objectContaining({ id: "m1", conflict: true, folders: null })]);
+    }
+  });
+
+  it("keep the folder name that one copy gives, in any order, when another copy gives the ID only", () => {
+    const byId = { ...copy(), folders: [{ id: "f1", name: null }] };
+    for (const rows of [[copy(), byId], [byId, copy()]]) expect(mergeDuplicates(rows)).toEqual([copy()]);
+    expect(mergeDuplicates([byId, byId])).toEqual([copy({ folders: [{ id: "f1", name: "f1" }] })]);
+  });
+
+  it("are a conflict when one names the folder by its ID and the other one by another name, in any order", () => {
+    const rows = (...folders: Array<Record<string, unknown>>) => mergeDuplicates(parseMeetingPage({ meetings: folders.map((f) => ({ id: "m1", title: "One", folders: [{ id: "f1", ...f }] })) }).meetings);
+    for (const names of [["f1", "Team"], ["Team", "f1"]]) expect(rows(...names.map((name) => ({ name })))).toEqual([expect.objectContaining({ conflict: true, folders: null })]);
+    for (const folders of [[{}, { name: "Team" }], [{ name: "Team" }, {}]]) expect(rows(...folders)).toEqual([expect.objectContaining({ folders: [{ id: "f1", name: "Team" }] })]);
+    for (const folders of [[{}, { name: "f1" }], [{ name: "f1" }, {}], [{}, {}], [{}]]) expect(rows(...folders)).toEqual([expect.objectContaining({ folders: [{ id: "f1", name: "f1" }] })]);
+  });
+
+  it("keep a name that is the ID when one meeting lists the folder twice", () => {
+    const twice = { id: "m1", title: "One", folders: [{ id: "f1" }, { id: "f1", name: "f1" }] }, team = { id: "m1", title: "One", folders: [{ id: "f1", name: "Team" }] };
+    for (const meetings of [[twice, team], [team, twice]]) expect(mergeDuplicates(parseMeetingPage({ meetings }).meetings)).toEqual([expect.objectContaining({ conflict: true })]);
+  });
+
+  it("have unknown folders when only one copy names them, and keep the named ones as evidence", () => {
+    for (const rows of [[copy(), copy({ folders: null })], [copy({ folders: null }), copy()]]) {
+      const [m] = mergeDuplicates(rows);
+      expect(m).toMatchObject({ folders: null, partialFolders: ["f1"] });
+      expect(m).not.toHaveProperty("conflict");
+    }
+  });
+});
+
+describe("folder names of a list that is not complete", () => {
+  const read = (...meetings: Array<Record<string, unknown>>) => mergeDuplicates(parseMeetingPage({ meetings: meetings.map((m) => ({ id: "m1", title: "One", ...m })) }).meetings);
+  const whole = (name?: string) => ({ folders: [{ id: "f1", ...(name ? { name } : {}) }] });
+  const cut = (name?: string) => ({ ...whole(name), folders_complete: false });
+
+  it.each([["f1", "Team"], ["Team", "f1"]])("are compared with the names of the page (%s, %s)", (own, page) => {
+    const text = (name: string) => xml(`<folders><folder id="f1" title="${page}" /></folders><meeting id="m1"><folders complete="false"><folder id="f1" title="${name}" /></folders></meeting>`);
+    expect(() => parseMeetingPage(text(own))).toThrow(GranolaFormatError);
+    expect(parseMeetings(text(page))[0]).toMatchObject({ folders: null, partialFolders: ["f1"] });
+  });
+
+  it.each([["f1", "Team"], ["Team", "f1"]])("are compared with the names of the other copies (%s, %s)", (one, two) => {
+    for (const rows of [[cut(one), whole(two)], [whole(one), cut(two)], [cut(one), cut(two)]]) expect(read(...rows)).toEqual([expect.objectContaining({ conflict: true, folders: null })]);
+  });
+
+  it("are compared also when the page says that its folders are not complete", () => {
+    const page = (name: string, folders_complete: boolean) => parseMeetingPage({ meetings: [{ id: "m1", ...whole(name) }], folders_complete }).meetings;
+    for (const [one, two] of [["f1", "Team"], ["Team", "f1"]] as const) {
+      for (const isWhole of [true, false]) expect(mergeDuplicates([...page(one, isWhole), ...page(two, !isWhole)])).toEqual([expect.objectContaining({ conflict: true, folders: null })]);
+    }
+  });
+
+  it("keep the folders unknown when they agree or are missing, and give only IDs", () => {
+    for (const rows of [[cut("Team"), whole("Team")], [whole("Team"), cut("Team")], [cut(), whole("Team")], [whole("Team"), cut()], [cut("Team")]]) {
+      const [m] = read(...rows);
+      expect(m).toMatchObject({ folders: null, partialFolders: ["f1"] });
+      expect(m).not.toHaveProperty("conflict");
+    }
+  });
+});
+
+it("accepts a folder entry without a name next to one with a name, in any order", () => {
+  const team = { id: "f1", name: "Team" };
+  for (const folders of [[{ id: "f1" }, team], [team, { id: "f1" }]]) {
+    expect(parseFolders({ folders })).toEqual([{ ...team, count: null }]);
+    expect(parseMeetings({ meetings: [{ id: "m1", folders }] })[0]!.folders).toEqual([team]);
+  }
+});
+
+describe("strict folder lists", () => {
+  it.each<[string, Record<string, unknown>]>([
+    ["an unknown field", { folders: [], partial: true }], ["a folder without an ID", { folders: [{ title: "Team" }] }], ["a bad count", { folders: [{ id: "f1", note_count: "x" }] }],
+    ["truncated", { folders: [], truncated: true }], ["more pages without an offset", { folders: [], has_more: true }], ["an offset after the last page", { folders: [], has_more: false, next_offset: 5 }],
+    ["a cursor", { folders: [], next_cursor: "c" }], ["incomplete folders", { folders: [], folders_complete: false }], ["a count that does not agree", { folders: [], count: 1 }],
+    ["copies that disagree", { folders: [{ id: "f1", title: "A" }, { id: "f1", title: "B" }] }], ["XML with text in it", { text: "<folders>Team</folders>" }],
+  ])("refuses %s", (_name, result) => { expect(() => parseFolders(result)).toThrow(GranolaFormatError); });
+
+  it("gives the offset of the next page and the total", () => {
+    expect(parseFolderPage({ folders: [{ id: "f1" }], next_offset: 1, total_count: 2 })).toEqual({ folders: [{ id: "f1", name: null, count: null }], rows: 1, offset: 1, total: 2 });
+    expect(parseFolderPage({ text: "No folders found." })).toEqual({ folders: [], rows: 0, offset: null, total: null });
+    expect(parseFolderPage({ folders: [{ id: "f1" }, { id: "f1" }], next_offset: 2 })).toMatchObject({ folders: [{ id: "f1" }], rows: 2 });
+  });
+});
+
+describe("strict transcript pages", () => {
+  it.each<[string, Record<string, unknown>]>([
+    ["cut without an offset", { transcript: "a", truncated: true }], ["an offset on the last page", { transcript: "a", truncated: false, next_offset: 5 }],
+    ["more without an offset", { transcript: "a", has_more: true }], ["a cursor", { transcript: "a", next_cursor: "c" }], ["an unknown field", { transcript: "a", partial: true }],
+    ["a line without text", { transcript: [{ speaker: "Ana" }] }], ["an unknown field on a line", { transcript: [{ text: "a", redacted: true }] }],
+    ["an element that does not close", { text: "<transcript>Ana: hi" }], ["private notes next to it", { text: "<private_notes>x</private_notes><transcript>Ana: hi</transcript>" }],
+    ["a cut in the XML", { text: '<transcript truncated="true">Ana: hi</transcript>' }], ["a cut next to plain text", { text: 'Ana: hi <pagination has_more="true" />' }],
+  ])("refuses %s", (_name, result) => { expect(() => parseTranscriptPage(result)).toThrow(GranolaFormatError); });
+
+  it("gives the text, the next offset and the total", () => {
+    expect(parseTranscriptPage({ transcript: "Ana", truncated: true, next_offset: 3, total_chars: 5 })).toEqual({ text: "Ana", lines: false, offset: 3, total: 5 });
+    expect(parseTranscriptPage({ transcript: [{ speaker: "Ana", text: "hi" }] })).toEqual({ text: "Ana: hi", lines: true, offset: null, total: null });
+    expect(parseTranscriptPage({ text: "Ana: 1 < 2" }).text).toBe("Ana: 1 < 2");
+  });
+});
+
+it("refuses an answer that is cut short or has an unknown shape", () => {
+  expect(() => parseAnswer({ answer: "Yes", truncated: true })).toThrow(GranolaFormatError);
+  expect(() => parseAnswer({ answer: { text: "Yes" } })).toThrow(GranolaFormatError);
 });

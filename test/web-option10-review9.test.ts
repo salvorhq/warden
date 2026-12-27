@@ -309,12 +309,13 @@ describe("a warning about a Granola read includes the private notes (m2)", () =>
     ] as Rule[][]) expect(warned(rules), JSON.stringify(rules)).not.toContain("private notes");
   });
 
-  it("the add form names them when a new rule for reading hides a Deny for reading", () => {
+  it("the add form does not say that a new Ask rule can hide a Granola Deny", () => {
     const old: Rule[] = [["*", "granola:*", "deny", "read"], ["codex", MEETING, "allow"], notes];
     expect(leaves(old)).toBe(false);
     for (const operation of ["read", "*", "search"] as const) {
-      expect(leaves([...old, ["codex", "granola:*", "ask", operation]])).toBe(operation !== "search");
-      expect(open(page(rows(old)))({ kind: "granola-all", operation }).includes(NOTES), operation).toBe(operation !== "search");
+      // GranolaPolicy keeps the Deny for all agents.
+      expect(leaves([...old, ["codex", "granola:*", "ask", operation]])).toBe(false);
+      expect(open(page(rows(old)))({ kind: "granola-all", operation }), operation).toBe("");
     }
     // A Deny for any kind of request still blocks the notes.
     expect(open(page(rows([["*", "granola:*", "deny"], ["codex", MEETING, "allow"], ["codex", MEETING, "allow", "private_notes"]])))({ kind: "granola-all", operation: "read" })).not.toContain("private notes");
@@ -882,16 +883,86 @@ describe("the add form names the private notes for a folder and for all of Grano
     expect(add([["codex", "granola:*", "deny", "private_notes"], ["codex", MEETING, "allow", "private_notes"]], { kind })).toBe("");
   });
 
-  it.each(["granola-folder", "granola-all"])("%s: names the notes one time next to the rules that it uncovers", (kind) => {
-    const resource = kind === "granola-all" ? "granola:*" : FOLDER;
-    const text = add([["*", resource, "deny", "read"], ["codex", MEETING, "allow", "read"], notes], { kind });
-    expect(text).toContain("1 Granola meeting rule. Without a question: reading.");
+  it("granola-folder: names the notes one time, and not the rules under a Deny", () => {
+    const text = add([["*", FOLDER, "deny", "read"], ["codex", MEETING, "allow", "read"], notes], { kind: "granola-folder" });
+    expect(text).not.toContain("1 Granola meeting rule");
     expect(text.split("reading private notes")).toHaveLength(2);
   });
 
-  it("names the notes next to a folder rule that uncovers only a search", () => {
+  // Codex R10 m1.
+  it.each(SCOPES.slice(1))("%s: stays quiet when a Deny for reading on all of Granola stays in effect", (kind, resource) => {
+    for (const denied of [["*", "granola:*", "deny", "read"], ["*", "granola:*", "deny"], ["codex", "granola:*", "deny", kind === "granola-all" ? "*" : "read"]] as Rule[]) {
+      const rules = [denied, ["codex", MEETING, "allow", "read"], notes] as Rule[];
+      expect(leaves([...rules, ["codex", resource, "allow", "read"]]), JSON.stringify(denied)).toBe(false);
+      expect(add(rules, { kind }), JSON.stringify(denied)).toBe("");
+    }
+  });
+
+  // Codex R11 m1.
+  it("granola-all: the rule for any kind of request does not name the notes under a Deny for reading", () => {
+    for (const denied of [["*", "granola:*", "deny", "read"], ["codex", "granola:*", "deny", "read"]] as Rule[]) {
+      expect(leaves([denied, notes, ["codex", "granola:*", "allow"]])).toBe(false);
+      expect(add([denied, notes], { kind: "granola-all", operation: "*" }), JSON.stringify(denied)).toBe("");
+      // The other kinds of request stay in the warning.
+      const text = add([denied, notes, ["codex", MEETING, "allow", "search"]], { kind: "granola-all", operation: "*" });
+      expect(text).toContain("Without a question: searching.");
+      expect(text).not.toContain("private notes");
+    }
+    // The new rule takes the place of the agent's own Deny for any kind of request.
+    expect(leaves([notes, ["codex", "granola:*", "allow"]])).toBe(true);
+    expect(add([["codex", "granola:*", "deny"], notes], { kind: "granola-all", operation: "*" })).toContain("Without a question: reading private notes.");
+  });
+
+  // Codex R12 m1.
+  it("granola-all: a meeting rule for reading gives no warning under a Deny for reading that stays in effect", () => {
+    const reads = (rules: Rule[]) => new GranolaPolicy(store(rows(rules))).meeting("codex", "read", "m1", []).kind;
+    for (const denied of [["*", "granola:*", "deny", "read"], ["*", "granola:*", "deny"], ["codex", "granola:*", "deny", "read"]] as Rule[]) {
+      for (const operation of ["read", "*"] as const) {
+        const rules: Rule[] = [denied, ["codex", MEETING, "allow", operation]];
+        expect(reads([...rules, ["codex", "granola:*", "allow"]]), JSON.stringify(rules)).toBe("deny");
+        expect(add(rules, { kind: "granola-all", operation: "*" }), JSON.stringify(rules)).not.toMatch(/reading(?! transcripts)/);
+      }
+    }
+    expect(add([["*", "granola:*", "deny", "read"], ["codex", MEETING, "allow", "read"]], { kind: "granola-all", operation: "*" })).toBe("");
+    // Without the Deny, the warning stays.
+    expect(add([["codex", MEETING, "allow", "read"]], { kind: "granola-all", operation: "*" })).toContain("1 Granola meeting rule. Without a question: reading.");
+  });
+
+  // Codex R13 m1.
+  describe.each([["search", "searching"], ["read", "reading"], ["transcript", "reading transcripts"], ["*", "searching, reading and reading transcripts"]] as const)("a meeting rule under a Deny for %s on all of Granola", (operation, words) => {
+    const allowed: Rule = ["codex", MEETING, "allow", operation];
+    const passes = (rules: Rule[]) => (operation === "*" ? ["search", "read", "transcript"] as const : [operation]).some((op) => new GranolaPolicy(store(rows(rules))).meeting("codex", op, "m1", []).kind === "allow");
+    const cellOf = (rules: Rule[]) => page(rows(rules), ["codex"]).split("<td>").find((part) => part.includes('aria-label="Granola for Codex"'))!.split("</td>")[0]!;
+
+    it("gives no warning in the add form", () => {
+      for (const who of operation === "*" ? ["*"] : ["*", "codex"]) {
+        const rules: Rule[] = [[who, "granola:*", "deny", operation], allowed];
+        expect(passes([...rules, ["codex", "granola:*", "allow"]])).toBe(false);
+        expect(add(rules, { kind: "granola-all", operation: "*" }), who).toBe("");
+      }
+      expect(add([allowed], { kind: "granola-all", operation: "*" })).toContain(`Without a question: ${words}.`);
+    });
+
+    it("gives no warning in the table of the default rules", () => {
+      const shared: Rule = ["*", "granola:*", "deny", operation];
+      for (const own of [[], [["codex", "granola:*", "ask"]], [["codex", "granola:*", "deny"]]] as Rule[][]) {
+        expect(passes([shared, allowed, ["codex", "granola:*", "allow"]])).toBe(false);
+        expect(cellOf([shared, allowed, ...own]), JSON.stringify(own)).not.toContain("without your approval");
+        // Without the shared Deny, the warning stays.
+        expect(cellOf([allowed, ...own]), JSON.stringify(own)).toContain(`Without a question: ${words}.`);
+      }
+    });
+  });
+
+  it("granola-all: still asks when the new rule replaces the Deny for reading", () => {
+    // A rule of the same agent for the same kind of request takes the place of the Deny.
+    expect(leaves([notes, ["codex", "granola:*", "allow", "read"]])).toBe(true);
+    expect(add([["codex", "granola:*", "deny", "read"], notes], { kind: "granola-all" })).toContain("Without a question: reading private notes.");
+  });
+
+  it("names the notes, and not a rule for searching under a Deny", () => {
     const text = add([["*", FOLDER, "deny", "search"], ["codex", MEETING, "allow", "search"], notes], { kind: "granola-folder", operation: "*" });
-    expect(text).toContain("Without a question: searching.");
+    expect(text).not.toContain("Without a question: searching.");
     expect(text).toContain("Without a question: reading private notes.");
   });
 });

@@ -1,17 +1,21 @@
 import {
   chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync,
-  realpathSync, renameSync, rmSync, symlinkSync, writeFileSync,
+  realpathSync, renameSync, rmdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { openDb } from "../src/db.js";
 import { runUninstall } from "../src/cli/uninstall.js";
+import { bridgeFiles, takePairLock } from "../src/bridge/local/device.js";
 import { launchdPlist, launchdPlistPath, systemdUnit, systemdUnitPath } from "../src/setup/services.js";
-import { inspectData } from "../src/uninstall/data.js";
+import { takeFolderLock } from "../src/setup/bridge-service.js";
+import { DataChangedError, inspectData, removeData } from "../src/uninstall/data.js";
 import * as ports from "../src/uninstall/ports.js";
 import type { System } from "../src/uninstall/ports.js";
 import { redactSecrets } from "../src/uninstall/redact.js";
+import { processStart } from "../src/process-lock.js";
+import { printed } from "./helpers/launchd.js";
 
 const marker = "# Added by the Warden installer";
 const pathLine = 'export PATH="$HOME/.local/bin:$PATH"';
@@ -23,7 +27,7 @@ const read = (file: string) => readFileSync(file, "utf8");
 
 vi.mock("node:fs", async importOriginal => {
   const real = await importOriginal<typeof import("node:fs")>();
-  return { ...real, rmSync: vi.fn(real.rmSync) };
+  return { ...real, lstatSync: vi.fn(real.lstatSync), rmSync: vi.fn(real.rmSync), linkSync: vi.fn(real.linkSync), unlinkSync: vi.fn(real.unlinkSync), rmdirSync: vi.fn(real.rmdirSync) };
 });
 
 function configText(extra = {}) {
@@ -46,23 +50,32 @@ function snapshot(dir: string) {
   return readdirSync(dir, { recursive: true, encoding: "utf8" }).sort().map(name => {
     const file = join(dir, name);
     const st = lstatSync(file);
-    return [name, st.mode, st.mtimeMs, st.isFile() ? read(file) : st.isSymbolicLink() ? readlinkSync(file) : ""];
+    // A lock of the uninstall comes and goes in these two folders, so only their time changes.
+    const time = name === "Library" || (st.isDirectory() && basename(file) === "bridge") ? 0 : st.mtimeMs;
+    return [name, st.mode, time, st.isFile() ? read(file) : st.isSymbolicLink() ? readlinkSync(file) : ""];
   });
 }
 
 function fixture(platform: string) {
   const home = mkdtempSync(join(tmpdir(), "warden-uninstall-"));
   const at = (...parts: string[]) => join(home, ...parts);
+  // Each Mac has this folder.
+  if (platform === "darwin") mkdirSync(at("Library"));
   const data = at(".config/warden");
   const root = at("source tree");
   const calls: string[][] = [];
   const events: string[] = [];
   const fail = new Set<string>();
   const signals: [number, string][] = [];
-  const ps = { table: "", later: "" };
+  const ps = { table: "", later: "", starts: {} as Record<number, string> };
+  /** The WARDEN_HOME of a loaded launchd job, by its label. Without one, launchd does not know the job. */
+  const loaded: Record<string, string> = {};
+  /** The generation of a loaded bridge job, when it is not "first". */
+  const generations: Record<string, string> = {};
   const global = at("npm");
+  const bridgeArgs = () => [process.execPath, s.layout.cli, "bridge", "start"];
   const s: System = {
-    home, platform, systemTemp: at("system-tmp"), pid: 10, ppid: 9, username: "test_user", uid: lstatSync(home).uid, interactive: false,
+    pollMs: 1, home, platform, systemTemp: at("system-tmp"), pid: 10, ppid: 9, username: "test_user", uid: lstatSync(home).uid, interactive: false,
     env: { HOME: home, TMPDIR: at("tmp"), PATH: at("bin"), XDG_CONFIG_HOME: at("xdg") },
     layout: {
       data, root, nodePrefix: global, cli: join(root, "dist/cli.js"), proxy: join(root, "dist/funnel-proxy.js"),
@@ -72,21 +85,28 @@ function fixture(platform: string) {
     run(cmd, args) {
       calls.push([cmd, ...args]);
       if (cmd === "ps") return { status: 0, stdout: ps.table, stderr: "" };
+      if (cmd === "launchctl" && args[0] === "print") {
+        const owner = loaded[args[1]!.split("/").at(-1)!];
+        return owner === undefined ? { status: 113, stdout: "", stderr: "" } : { status: 0, stdout: printed(args[1]!, { state: "running", pid: 60, args: bridgeArgs(), env: { WARDEN_HOME: owner, WARDEN_BRIDGE_SERVICE: "1", WARDEN_SERVICE_GENERATION: generations[args[1]!.split("/").at(-1)!] ?? "first" } }), stderr: "" };
+      }
       if (!["launchctl bootout", "systemctl --user", "loginctl disable-linger", "npm uninstall"].includes(cmd + " " + args[0])) {
         throw new Error("Unexpected command.");
       }
       events.push(cmd + (existsSync(data) ? " before data" : " after data"));
+      if (args[0] === "bootout" && !fail.has(cmd)) delete loaded[args[1]!.split("/").at(-1)!];
       return { status: fail.has(cmd) ? 1 : 0, stdout: secret, stderr: secret };
     },
     processes: {
       list: () => s.run("ps", ["-Ao", "pid=,args="]).stdout,
+      started: (pid) => ps.starts[pid] ?? (pid === process.pid ? processStart(pid) : null),
       kill(pid, signal) { signals.push([pid, signal]); events.push(signal + (existsSync(data) ? " before data" : " after data")); },
       async sleep(ms) { expect(ms).toBe(5000); ps.table = ps.later; },
     },
   };
   function job(name: string, owner = s.layout.data, args: string[] = []) {
     const label = (s.env.WARDEN_SERVICE_PREFIX ?? "dev.warden") + "." + name;
-    const spec = { label, home: owner, args, cwd: s.layout.root, keepAlive: true, prefix: "", pathEnv: "/bin" };
+    const spec = { label, home: owner, args, cwd: s.layout.root, keepAlive: true, prefix: "", pathEnv: "/bin",
+      ...(name === "bridge" ? { args: bridgeArgs(), env: { WARDEN_BRIDGE_SERVICE: "1", WARDEN_SERVICE_GENERATION: "first" } } : {}) };
     return platform === "darwin" ? put(launchdPlistPath(label, home), launchdPlist(spec, "/log"))
       : put(systemdUnitPath(label, s.env, home), systemdUnit(spec, "/log"));
   }
@@ -100,7 +120,7 @@ function fixture(platform: string) {
     expect(text).not.toContain(secret);
     return { code, text, lines, prompt };
   }
-  return { s, at, job, calls, ps, signals, fail, run, events, global, data };
+  return { s, at, job, calls, ps, loaded, generations, signals, fail, run, events, global, data };
 }
 
 describe.each(["darwin", "linux"])("uninstall on %s", platform => {
@@ -136,7 +156,7 @@ describe.each(["darwin", "linux"])("uninstall on %s", platform => {
     expect(cancel.code).toBe(1);
     expect(cancel.text).toContain("Cancelled. Nothing was changed.");
     expect(snapshot(s.home)).toEqual(original);
-    expect(calls).toEqual(Array(2).fill(["ps", "-Ao", "pid=,args="]));
+    expect(calls.filter(call => call[1] !== "print")).toEqual(Array(2).fill(["ps", "-Ao", "pid=,args="]));
     expect(signals).toEqual([]);
   });
 
@@ -522,11 +542,14 @@ describe.each(["darwin", "linux"])("uninstall on %s", platform => {
     const config = put(join(f.data, "config.yaml"), configText());
     const env = put(join(f.data, ".env"));
     const token = put(join(f.data, "tokens/agent"), secret);
-    vi.mocked(rmSync).mockImplementationOnce(() => {
-      throw Object.assign(new Error(secret), { code: "EACCES", path: token });
+    const real = vi.mocked(rmSync).getMockImplementation()!;
+    vi.mocked(rmSync).mockImplementation((path, options) => {
+      if (path === dirname(token)) throw Object.assign(new Error(secret), { code: "EACCES", path: token });
+      real(path, options);
     });
 
-    const first = await f.run();
+    let first: Awaited<ReturnType<typeof f.run>>;
+    try { first = await f.run(); } finally { vi.mocked(rmSync).mockImplementation(real); }
     expect(first.code).toBe(1);
     expect(first.lines.filter(line => line.startsWith("  ~/.config/warden/"))).toEqual([
       "  ~/.config/warden/.env", "  ~/.config/warden/tokens", "  ~/.config/warden/config.yaml",
@@ -1045,10 +1068,654 @@ describe.each(["darwin", "linux"])("uninstall on %s", platform => {
       "13 /usr/bin/node " + cli + " web serve --port 7420", "14 node " + proxy, "15 node " + funnel,
       "16 " + reader + " --db hidden", "17 bash " + server, "18 node " + proxy + ".other",
       "19 node " + cli + " service server", "20 " + reader + "2", "21 node other warden", "22 echo " + reader,
+      "23 node " + cli + " bridge start", "24 node " + cli + " bridge status",
     ].join("\n");
     ps.later = "12 " + server + "\n13 node " + proxy + "\n14 node other";
     expect((await run()).code).toBe(0);
     expect(signals).toEqual([...[12, 13, 14, 15, 16].map(pid => [pid, "SIGTERM"]), [12, "SIGKILL"]]);
+  });
+
+  /** The files of a bridge, with the modes of the bridge. */
+  function bridge(dir: string, files: Record<string, string>) {
+    mkdirSync(join(dir, "bridge"), { recursive: true, mode: 0o700 });
+    for (const [name, text] of Object.entries(files)) writeFileSync(join(dir, "bridge", name), text, { mode: 0o600 });
+  }
+  const lock = (pid: number, started = "start " + pid) => JSON.stringify({ pid, started, nonce: "n" });
+
+  it("stops only the bridge process of its own Warden folder, and only on macOS", async () => {
+    const { ps, s, signals, run, at, data } = f;
+    const command = "node " + s.layout.cli + " bridge start";
+    ps.table = ps.later = ["30 " + command, "31 " + command, "32 " + command].join("\n");
+    ps.starts = { 30: "start 30", 31: "start 31", 32: "start 32" };
+    bridge(data, { "daemon.lock": lock(30) });
+    bridge(at("second"), { "daemon.lock": lock(31) });
+    await run(["--yes", "--keep-data"]);
+    expect(signals).toEqual(mac ? [[30, "SIGTERM"], [30, "SIGKILL"]] : []);
+    signals.length = 0;
+    s.layout.data = at("second");
+    await run(["--yes", "--keep-data"]);
+    expect(signals).toEqual(mac ? [[31, "SIGTERM"], [31, "SIGKILL"]] : []);
+  });
+
+  it.each([["a reused process ID", lock(30, "earlier")], ["a damaged lock", "{"], ["no lock", undefined]])("signals no bridge process for %s", async (_name, text) => {
+    const { ps, s, signals, run, data } = f;
+    ps.table = ["30 node " + s.layout.cli + " bridge start", "33 node other", "34 node " + s.layout.proxy].join("\n");
+    ps.starts = { 30: "start 30", 33: "start 33" };
+    bridge(data, text === undefined ? {} : { "daemon.lock": text });
+    const result = await run(["--yes", "--keep-data"]);
+    expect(signals).toEqual([[34, "SIGTERM"]]);
+    // A damaged lock cannot prove that no daemon runs.
+    const stops = mac && text === "{";
+    expect(result.code).toBe(stops ? 1 : 0);
+    expect(result.text.includes("Uninstall stopped, because Warden cannot verify that no bridge process runs: The bridge lock file is not valid.")).toBe(stops);
+  });
+
+  /** A paired Mac with a package, a server and a bridge. */
+  function installedBridge(withFile = true) {
+    put(join(f.data, "config.yaml"), configText());
+    bridge(f.data, { "device.json": "{}" });
+    const program = put(join(f.global, suffix, "package.json"));
+    put(f.at(".bashrc"), marker);
+    f.loaded["dev.warden.bridge"] = f.data;
+    const file = launchdPlistPath("dev.warden.bridge", f.s.home);
+    if (withFile) f.job("bridge");
+    return { file, program };
+  }
+  const intact = (file: string) => {
+    expect([existsSync(file), read(join(f.data, "bridge/device.json")), existsSync(join(f.data, "config.yaml")), read(f.at(".bashrc"))]).toEqual([true, "{}", true, marker]);
+    expect(f.calls.some(call => call[0] === "npm")).toBe(false);
+  };
+
+  describe.runIf(mac)("the bridge on macOS", () => {
+    it("waits until launchd removed the job, then removes the file, the data and the program", async () => {
+      const { file } = installedBridge();
+      const original = f.s.run;
+      let left = 0;
+      const seen: boolean[] = [];
+      f.s.run = (cmd, args) => {
+        if (args[0] === "bootout") { left = 3; f.calls.push([cmd, ...args]); return { status: 0, stdout: "", stderr: "" }; }
+        if (args[0] === "print" && left > 0 && --left === 0) delete f.loaded["dev.warden.bridge"];
+        if (args[0] === "print" && left > 0) seen.push(existsSync(file) && existsSync(f.data));
+        return original(cmd, args);
+      };
+      expect((await f.run()).code).toBe(0);
+      expect(seen).toEqual([true, true]);
+      expect([existsSync(file), existsSync(f.data)]).toEqual([false, false]);
+      expect(f.calls.at(-1)![0]).toBe("npm");
+    });
+
+    it.each([true, false])("keeps the file, the data and the program after a failed bootout (with a file: %s)", async withFile => {
+      const { file } = installedBridge(withFile);
+      f.fail.add("launchctl");
+      const result = await f.run();
+      expect(result.code).toBe(1);
+      expect(result.text).toContain("Could not remove service dev.warden.bridge. launchd could not stop dev.warden.bridge");
+      expect(result.text).toContain("Uninstall stopped, because launchd did not confirm that the bridge service stopped.");
+      intact(withFile ? file : f.data);
+      expect(f.signals).toEqual([]);
+      // The next run can complete the work.
+      f.fail.clear();
+      expect((await f.run()).code).toBe(0);
+      expect([existsSync(file), existsSync(f.data), f.loaded["dev.warden.bridge"]]).toEqual([false, false, undefined]);
+    });
+
+    it.each([[true, 5], [true, null], [false, 5], [false, null]])("keeps everything when launchd gives no answer (with a file: %s, print gives %s)", async (withFile, status) => {
+      const { file } = installedBridge(withFile);
+      const original = f.s.run;
+      f.s.run = (cmd, args) => args[0] === "print" ? { status, stdout: "", stderr: "" } : original(cmd, args);
+      const result = await f.run();
+      expect(result.code).toBe(1);
+      expect(result.text).toContain("launchd does not say whether dev.warden.bridge runs.");
+      intact(withFile ? file : f.data);
+      expect(f.calls.some(call => call[1] === "bootout")).toBe(false);
+    });
+
+    it("needs no answer of launchd on a Mac that never had a bridge", async () => {
+      put(join(f.data, "config.yaml"), configText());
+      const original = f.s.run;
+      f.s.run = (cmd, args) => args[0] === "print" ? { status: 125, stdout: "", stderr: "" } : original(cmd, args);
+      expect((await f.run()).code).toBe(0);
+      expect(existsSync(f.data)).toBe(false);
+    });
+
+    it("stops a loaded job that has no file, and does not list a file", async () => {
+      const { file } = installedBridge(false);
+      const result = await f.run();
+      expect(result.code).toBe(0);
+      expect(result.text).toContain("Stopped dev.warden.bridge");
+      expect(result.text).not.toContain(basename(file));
+      expect([f.loaded["dev.warden.bridge"], existsSync(f.data)]).toEqual([undefined, false]);
+    });
+
+    it("keeps everything when the job is ours and the file is not", async () => {
+      const { file } = installedBridge(false);
+      f.job("bridge", f.at("second"));
+      expect((await f.run()).code).toBe(1);
+      intact(file);
+      expect(f.loaded["dev.warden.bridge"]).toBe(f.data);
+    });
+
+    it("leaves a loaded job of another install without a file alone", async () => {
+      installedBridge(false);
+      f.loaded["dev.warden.bridge"] = f.at("second");
+      expect((await f.run()).code).toBe(0);
+      expect(f.loaded["dev.warden.bridge"]).toBe(f.at("second"));
+      expect(existsSync(f.data)).toBe(false);
+    });
+
+    it("changes nothing while a pair or a disconnect command runs", async () => {
+      const { file } = installedBridge();
+      const held = takeFolderLock(f.data, f.s.home);
+      const before = snapshot(f.s.home);
+      try {
+        const result = await f.run();
+        expect(result.code).toBe(1);
+        expect(result.text).toContain("Another warden bridge pair, start or disconnect command runs");
+        expect(snapshot(f.s.home)).toEqual(before);
+      } finally { held.release(); }
+      intact(file);
+      expect((await f.run()).code).toBe(0);
+    });
+
+    it("keeps pair and disconnect out until the data and the program are gone", async () => {
+      installedBridge();
+      const original = f.s.run;
+      const busy: string[] = [];
+      f.s.run = (cmd, args) => {
+        if (args[0] === "bootout" || cmd === "npm") {
+          expect(() => takeFolderLock(f.data, f.s.home).release()).toThrow("or warden uninstall runs");
+          busy.push(`${cmd}, data ${existsSync(f.data)}`);
+        }
+        return original(cmd, args);
+      };
+      expect((await f.run()).code).toBe(0);
+      expect(busy).toEqual(["launchctl, data true", "npm, data false"]);
+      takeFolderLock(f.data, f.s.home).release();
+      expect(readdirSync(f.at("Library")).filter(name => name !== "LaunchAgents")).toEqual([]);
+    });
+
+    it.each(["device", "service", "job"])("changes nothing when a pair completed while the question was open (%s)", async kind => {
+      put(join(f.data, "config.yaml"), configText());
+      bridge(f.data, kind === "device" ? {} : { "device.json": "{}" });
+      const result = await f.run([], "yes", () => {
+        if (kind === "device") bridge(f.data, { "device.json": "{}" });
+        if (kind === "service") f.job("bridge");
+        if (kind === "job") f.loaded["dev.warden.bridge"] = f.data;
+      });
+      expect(result.code).toBe(1);
+      expect(result.text).toContain("was paired after the plan was made. Nothing was changed.");
+      expect(read(join(f.data, "bridge/device.json"))).toBe("{}");
+      expect(f.events).toEqual([]);
+    });
+
+    /** One check of the device file fails, and each later one works. */
+    function deviceCheckFails() {
+      const real = vi.mocked(lstatSync).getMockImplementation()!;
+      let left = 1;
+      vi.mocked(lstatSync).mockImplementation(((path: string, ...rest: []) => {
+        if (path === bridgeFiles(f.data).device && left-- > 0) throw Object.assign(new Error("EIO"), { code: "EIO" });
+        return real(path, ...rest);
+      }) as typeof lstatSync);
+      return { used: () => left < 1, restore: () => { vi.mocked(lstatSync).mockImplementation(real); } };
+    }
+
+    it.each(["the confirmation", "the plan"])("changes nothing when a pair completed while the question was open and the device check fails once during %s", async when => {
+      put(join(f.data, "config.yaml"), configText());
+      bridge(f.data, { "policy.json": "{}" });
+      const program = put(join(f.global, suffix, "package.json"));
+      f.job("server");
+      let fails = when === "the plan" ? deviceCheckFails() : undefined;
+      try {
+        const result = await f.run([], "yes", () => { bridge(f.data, { "device.json": "{}" }); fails ??= deviceCheckFails(); });
+        expect([result.code, result.text]).toEqual([1, expect.stringContaining("Cannot check the bridge service. Warden cannot read the bridge device file.\nNothing was changed.")]);
+        expect(fails!.used()).toBe(true);
+      } finally { fails?.restore(); }
+      expect([read(join(f.data, "bridge/device.json")), existsSync(join(f.data, "config.yaml")), existsSync(program), f.events]).toEqual(["{}", true, true, []]);
+    });
+
+    it.each([["a new device file", {}, "device.json"], ["a new copy of the token", {}, "device.json." + "a".repeat(32)], ["another device file", { "device.json": "{}" }, "device.json"]])("the last inspection never approves %s that is not in the plan", (_name, before, name) => {
+      put(join(f.data, "config.yaml"), configText());
+      bridge(f.data, { "policy.json": "{}", ...before });
+      const plan = inspectData(f.s, false);
+      const path = join(f.data, "bridge", name);
+      writeFileSync(path + ".next", "new", { mode: 0o600 });
+      renameSync(path + ".next", path);
+      // A file that the bridge changes is no reason to stop.
+      bridge(f.data, { "status.json": "{}" });
+      expect(() => removeData(f.s, plan)).toThrow(DataChangedError);
+      expect([read(path), existsSync(join(f.data, "bridge/policy.json")), existsSync(join(f.data, "config.yaml"))]).toEqual(["new", true, true]);
+    });
+
+    /** launchd gives this answer to each query after the first `good` ones. */
+    function printFails(good: () => boolean) {
+      const original = f.s.run;
+      f.s.run = (cmd, args) => args[0] === "print" && !good() ? { status: 5, stdout: "", stderr: "" } : original(cmd, args);
+    }
+
+    it.each([["device.json", 0], ["pause-generation", 0], ["device.json", 1]])("changes nothing when a job came before the confirmation and launchd then gives no answer (%s, %i good answers)", async (name, good) => {
+      put(join(f.data, "config.yaml"), configText());
+      bridge(f.data, { [name]: "{}" });
+      const program = put(join(f.global, suffix, "package.json"));
+      let asked = false;
+      let left = good;
+      printFails(() => !asked || left-- > 0);
+      const result = await f.run([], "yes", () => { asked = true; if (!good) f.loaded["dev.warden.bridge"] = f.data; });
+      expect(result.code).toBe(1);
+      expect(result.text).toContain("launchd does not say whether dev.warden.bridge runs.");
+      expect(result.text).toContain("Nothing was changed.");
+      expect([existsSync(join(f.data, "bridge", name)), existsSync(program), f.events]).toEqual([true, true, []]);
+    });
+
+    it.each(["ours", "no answer"])("keeps the data and the program when a service comes back during the uninstall (%s)", async kind => {
+      const { program } = installedBridge();
+      const original = f.s.run;
+      let back = false;
+      f.s.run = (cmd, args) => {
+        // The sweep of the processes comes after the stop of the services.
+        if (cmd === "ps" && f.loaded["dev.warden.bridge"] === undefined) { back = true; if (kind === "ours") f.loaded["dev.warden.bridge"] = f.data; }
+        if (back && kind !== "ours" && args[0] === "print") return { status: null, stdout: "", stderr: "" };
+        return original(cmd, args);
+      };
+      f.ps.table = f.ps.later = "50 node " + f.s.layout.proxy;
+      const result = await f.run();
+      expect(result.code).toBe(1);
+      expect(result.text).toContain(kind === "ours" ? "Uninstall stopped, because a bridge service of this Warden folder is still there." : "Uninstall stopped, because launchd did not confirm");
+      expect([existsSync(join(f.data, "bridge/device.json")), existsSync(program), existsSync(bridgeFiles(f.data).pairLock)]).toEqual([true, true, false]);
+    });
+
+    it.each([["an I/O error of the pair lock", "lock"], ["a process check that fails", "process"], ["a damaged pair lock", "damaged"]])("keeps the data and the program after %s", async (_name, kind) => {
+      const { program } = installedBridge();
+      const files = bridgeFiles(f.data);
+      const started = f.s.processes.started;
+      if (kind === "process") { bridge(f.data, { "daemon.lock": lock(33) }); f.s.processes.started = pid => { if (pid === 33) throw new Error("ps failed"); return started(pid); }; }
+      if (kind === "damaged") bridge(f.data, { "pair.lock": "{" });
+      // The lock of the label and the lock of the folder still work.
+      const real = (await vi.importActual<typeof import("node:fs")>("node:fs")).linkSync;
+      if (kind === "lock") vi.mocked(linkSync).mockImplementation((from, to) => { if (String(to).endsWith("/pair.lock")) throw Object.assign(new Error("EIO"), { code: "EIO" }); real(from, to); });
+      let result;
+      try { result = await f.run(); } finally { vi.mocked(linkSync).mockImplementation(real); f.s.processes.started = started; }
+      expect(result.code).toBe(1);
+      expect(result.text).toContain("Uninstall stopped, because Warden cannot verify that no bridge process runs: ");
+      expect([read(files.device), existsSync(program), f.calls.some(call => call[0] === "npm")]).toEqual(["{}", true, false]);
+      if (kind !== "damaged") expect(existsSync(files.pairLock)).toBe(false);
+      else rmSync(files.pairLock);
+      expect((await f.run()).code).toBe(0);
+      expect(existsSync(f.data)).toBe(false);
+    });
+
+    it("shares the lock of the folder behind a link, and still removes only the link", async () => {
+      const target = f.at("real-warden");
+      put(join(target, "config.yaml"), configText());
+      link(f.data, target);
+      const held = takeFolderLock(target, f.s.home);
+      try { expect((await f.run()).text).toContain("Another warden bridge pair, start or disconnect command runs"); } finally { held.release(); }
+      expect(lstatSync(f.data).isSymbolicLink()).toBe(true);
+      expect((await f.run()).code).toBe(0);
+      expect([existsSync(f.data), existsSync(join(target, "config.yaml"))]).toEqual([false, true]);
+    });
+
+    it.each([["the link", "the target", true], ["the link", "the target", false], ["the target", "the link", true], ["the target", "the link", false]])("removes a bridge that was paired through %s, from %s (loaded: %s)", async (paired, _from, loaded) => {
+      const target = f.at("real-warden");
+      const alias = f.at("warden-link");
+      put(join(target, "config.yaml"), configText());
+      bridge(target, { "device.json": "{}" });
+      link(alias, target);
+      const [owner, data] = paired === "the link" ? [alias, target] : [target, alias];
+      const file = f.job("bridge", owner);
+      if (loaded) f.loaded["dev.warden.bridge"] = owner;
+      f.s.layout.data = data;
+      const result = await f.run();
+      expect(result.code).toBe(0);
+      expect(result.text).not.toContain("belongs to another install");
+      expect([existsSync(file), f.loaded["dev.warden.bridge"]]).toEqual([false, undefined]);
+      // Through the link, only the link goes away.
+      expect([existsSync(join(target, "config.yaml")), lstatSync(alias, { throwIfNoEntry: false }) === undefined]).toEqual(data === alias ? [true, true] : [false, false]);
+    });
+
+    it("stops when another program replaces the service file during the unload", async () => {
+      const { file } = installedBridge();
+      const original = f.s.run;
+      f.s.run = (cmd, args) => { const result = original(cmd, args); if (args[0] === "bootout") f.job("bridge", f.at("second")); return result; };
+      const result = await f.run();
+      expect([result.code, result.text]).toEqual([1, expect.stringContaining("Another program changed")]);
+      intact(file);
+      expect(read(file)).toContain(f.at("second"));
+    });
+
+    it("keeps everything when the service file names no Warden folder", async () => {
+      const { file } = installedBridge();
+      writeFileSync(file, "<plist/>");
+      const result = await f.run();
+      expect([result.code, result.text]).toEqual([1, expect.stringContaining("Cannot check ownership of")]);
+      intact(file);
+      expect(f.loaded["dev.warden.bridge"]).toBe(f.data);
+    });
+
+    describe("after a pair with another WARDEN_SERVICE_PREFIX", () => {
+      const label = "my.second.bridge";
+      const record = (generation = "first") => JSON.stringify({ version: 1, label, generation, state: "installed", programs: [] });
+      function installedCustom(owner = f.data) {
+        const { program } = installedBridge(false);
+        delete f.loaded["dev.warden.bridge"];
+        f.s.env.WARDEN_SERVICE_PREFIX = "my.second";
+        const file = f.job("bridge", owner);
+        delete f.s.env.WARDEN_SERVICE_PREFIX;
+        f.loaded[label] = owner;
+        bridge(f.data, { "service.json": record() });
+        return { file, program };
+      }
+
+      it("removes the recorded service and says so", async () => {
+        const { file } = installedCustom();
+        const dry = await f.run(["--dry-run"]);
+        expect(dry.text).toContain(`This Mac was paired with another WARDEN_SERVICE_PREFIX. Its bridge service is ${label}, and not dev.warden.bridge.`);
+        expect(dry.text).toContain(basename(file));
+        const result = await f.run();
+        expect(result.code).toBe(0);
+        expect(result.text).toContain(`Its bridge service is ${label}`);
+        expect([existsSync(file), f.loaded[label], existsSync(f.data)]).toEqual([false, undefined, false]);
+      });
+
+      it.each([[true, true], [true, false], [false, false]])("removes the service of a pair that crashed during its installation (file: %s, job: %s)", async (withFile, job) => {
+        const { file } = installedCustom();
+        bridge(f.data, { "service.json": JSON.stringify({ ...JSON.parse(record()), state: "installing" }) });
+        if (!withFile) rmSync(file);
+        if (!job) delete f.loaded[label];
+        const result = await f.run();
+        expect(result.code).toBe(0);
+        if (withFile) expect(result.text).toContain(`The last pair did not complete the installation of ${label}.`);
+        expect([existsSync(file), f.loaded[label], existsSync(f.data)]).toEqual([false, undefined, false]);
+      });
+
+      it("removes the services of both labels when both belong to this folder", async () => {
+        const { file } = installedCustom();
+        const second = f.job("bridge");
+        f.loaded["dev.warden.bridge"] = f.data;
+        expect((await f.run()).code).toBe(0);
+        expect([existsSync(file), existsSync(second), f.loaded]).toEqual([false, false, {}]);
+      });
+
+      it("leaves the recorded label alone when it belongs to another install", async () => {
+        const { file } = installedCustom(f.at("second"));
+        const text = read(file);
+        expect((await f.run()).code).toBe(0);
+        expect([read(file), f.loaded[label]]).toEqual([text, f.at("second")]);
+      });
+
+      it("keeps the data and the program when launchd does not stop the recorded service", async () => {
+        const { file } = installedCustom();
+        f.fail.add("launchctl");
+        const result = await f.run();
+        expect([result.code, result.text]).toEqual([1, expect.stringContaining(`Could not remove service ${label}.`)]);
+        intact(file);
+      });
+
+      it("changes nothing when nobody can read the record", async () => {
+        const { file } = installedCustom();
+        bridge(f.data, { "service.json": "{" });
+        const result = await f.run();
+        expect([result.code, result.text]).toEqual([1, expect.stringContaining("The bridge service record is not valid")]);
+        expect(result.text).toContain("Nothing was changed.");
+        intact(file);
+        expect(f.events).toEqual([]);
+      });
+
+      it("completes when a disconnect ended while the question was open", async () => {
+        const { file } = installedCustom();
+        const result = await f.run([], "yes", () => { rmSync(file); delete f.loaded[label]; for (const name of ["device.json", "service.json"]) rmSync(join(f.data, "bridge", name)); });
+        expect(result.code).toBe(0);
+        expect(existsSync(f.data)).toBe(false);
+      });
+    });
+
+    it("keeps everything when the file of the bridge has the definition of the server", async () => {
+      const { file } = installedBridge(false);
+      put(file, read(f.job("server")));
+      const result = await f.run();
+      expect([result.code, result.text]).toEqual([1, expect.stringContaining("is not a valid definition of the bridge service")]);
+      intact(file);
+      expect(f.loaded["dev.warden.bridge"]).toBe(f.data);
+    });
+
+    it("completes when a disconnect ended while the question was open", async () => {
+      const { file } = installedBridge();
+      const result = await f.run([], "yes", () => { rmSync(file); rmSync(join(f.data, "bridge/device.json")); delete f.loaded["dev.warden.bridge"]; });
+      expect(result.code).toBe(0);
+      expect(existsSync(f.data)).toBe(false);
+    });
+
+    it("keeps the data and the program while a start command runs, and while a daemon runs", async () => {
+      installedBridge(false);
+      delete f.loaded["dev.warden.bridge"];
+      const files = bridgeFiles(f.data);
+      const held = takePairLock(files);
+      try {
+        const result = await f.run();
+        expect([result.code, result.text]).toEqual([1, expect.stringContaining("Uninstall stopped, because another warden bridge command runs.")]);
+      } finally { held.release(); }
+      intact(f.data);
+      // The process of the daemon came after the plan, or the sweep could not stop it.
+      f.ps.starts = { 33: "start 33" };
+      bridge(f.data, { "daemon.lock": lock(33) });
+      const result = await f.run();
+      expect([result.code, result.text]).toEqual([1, expect.stringContaining("Uninstall stopped, because the bridge process 33 still runs.")]);
+      intact(f.data);
+      expect(existsSync(files.pairLock)).toBe(false);
+      f.ps.starts = {};
+      expect((await f.run()).code).toBe(0);
+      expect(existsSync(f.data)).toBe(false);
+    });
+
+    it("no start can take the pair lock before the token is gone", async () => {
+      installedBridge();
+      const files = bridgeFiles(f.data);
+      bridge(f.data, { "policy.json": "{}" });
+      const [unlink, rmdir] = [vi.mocked(unlinkSync).getMockImplementation()!, vi.mocked(rmdirSync).getMockImplementation()!];
+      const seen: string[] = [];
+      vi.mocked(unlinkSync).mockImplementation(path => {
+        if (path === files.device) expect(() => takePairLock(files)).toThrow("Another warden bridge");
+        if (dirname(String(path)) === files.dir && !/\.[a-f0-9]{32}$/.test(String(path))) seen.push(basename(String(path)));
+        unlink(path);
+      });
+      vi.mocked(rmdirSync).mockImplementation(path => { if (path === files.dir) seen.push("folder"); rmdir(path); });
+      vi.mocked(rmSync).mockClear();
+      try { expect((await f.run()).code).toBe(0); } finally { vi.mocked(unlinkSync).mockImplementation(unlink); vi.mocked(rmdirSync).mockImplementation(rmdir); }
+      expect(seen).toEqual(["device.json", "policy.json", "pair.lock", "folder"]);
+      // The folder never goes away with everything in it.
+      expect(vi.mocked(rmSync).mock.calls.filter(([path, options]) => path === files.dir || (options?.recursive && String(path).startsWith(files.dir)))).toEqual([]);
+    });
+
+    /** Runs right after the token is gone, which is after the last inspection of the folder. */
+    async function duringRemoval(change: () => void) {
+      const files = bridgeFiles(f.data);
+      const real = vi.mocked(unlinkSync).getMockImplementation()!;
+      vi.mocked(unlinkSync).mockImplementation(path => { real(path); if (path === files.device) change(); });
+      try { return await f.run(); } finally { vi.mocked(unlinkSync).mockImplementation(real); }
+    }
+
+    it.each([["a file", "notes.txt"], ["a folder", "mine/notes.txt"]])("keeps and reports %s that comes into the bridge folder after the last inspection", async (_name, name) => {
+      installedBridge();
+      const path = join(f.data, "bridge", name);
+      const result = await duringRemoval(() => { put(path, "mine"); });
+      expect(result.code).toBe(1);
+      expect(result.text).toContain("Unknown entries: bridge/" + name.split("/")[0]);
+      expect(result.text).toMatch(/Refused to remove .*warden\. The data folder changed after the plan was made\./);
+      expect([read(path), existsSync(join(f.data, "config.yaml")), existsSync(join(f.data, "bridge/device.json"))]).toEqual(["mine", true, false]);
+      rmSync(join(f.data, "bridge", name.split("/")[0]!), { recursive: true });
+      expect((await f.run()).code).toBe(0);
+      expect(existsSync(f.data)).toBe(false);
+    });
+
+    it.each(["replaced", "new"])("keeps a known file of the bridge folder that is %s after the last inspection", async kind => {
+      installedBridge();
+      const path = join(f.data, "bridge/policy.json");
+      if (kind === "replaced") bridge(f.data, { "policy.json": "{}" });
+      const result = await duringRemoval(() => { put(path + ".next", "mine"); renameSync(path + ".next", path); });
+      expect(result.code).toBe(1);
+      expect(result.text).toContain("The data folder changed after the plan was made.");
+      expect(read(path)).toBe("mine");
+    });
+
+    it("tells the owner to revoke a paired bridge, in the plan and at the end", async () => {
+      const step = "Open Integrations in Hosted Warden and revoke this Mac. The uninstall does not revoke its bridge token.";
+      put(join(f.data, "config.yaml"), configText());
+      expect((await f.run(["--dry-run"])).text).not.toContain("Hosted Warden");
+      installedBridge();
+      expect((await f.run(["--dry-run"])).lines).toContain("  " + step);
+      const { code, lines } = await f.run();
+      expect(code).toBe(0);
+      expect([lines.includes("  " + step), lines.lastIndexOf(step) > lines.indexOf("Uninstall complete.")]).toEqual([true, true]);
+    });
+
+    it.each(["device.json." + "a".repeat(32), "device.json." + "a".repeat(32) + "." + "b".repeat(16) + ".tmp"])("tells the owner to revoke the device when only the copy %s is left", async name => {
+      put(join(f.data, "config.yaml"), configText());
+      bridge(f.data, { [name]: "{}" });
+      const { code, text } = await f.run();
+      expect(code).toBe(0);
+      expect(text.lastIndexOf("Open Integrations in Hosted Warden and revoke this Mac.")).toBeGreaterThan(text.indexOf("Uninstall complete."));
+      expect(existsSync(f.data)).toBe(false);
+    });
+
+    it("keeps the program when the removal of the token fails once, and a second run removes both", async () => {
+      const { program } = installedBridge();
+      const real = vi.mocked(unlinkSync).getMockImplementation()!;
+      let left = 1;
+      vi.mocked(unlinkSync).mockImplementation(path => { if (String(path).endsWith("/device.json") && left-- > 0) throw Object.assign(new Error("EIO"), { code: "EIO" }); real(path); });
+      let result;
+      try { result = await f.run(); } finally { vi.mocked(unlinkSync).mockImplementation(real); }
+      expect([result.code, existsSync(bridgeFiles(f.data).device)]).toEqual([1, true]);
+      expect(result.text).toContain("Could not remove bridge: EIO");
+      expect(result.text).toContain("Uninstall stopped, because a file with the bridge token can still be on this Mac.");
+      expect(result.text).toContain("run warden bridge disconnect");
+      expect([existsSync(program), read(f.at(".bashrc")), f.calls.some(call => call[0] === "npm")]).toEqual([true, marker, false]);
+      expect((await f.run()).code).toBe(0);
+      expect([existsSync(f.data), f.calls.some(call => call[0] === "npm")]).toEqual([false, true]);
+    });
+
+    it("keeps the program when it refuses a data folder that has the token", async () => {
+      const { program } = installedBridge();
+      put(join(f.data, "bridge/notes.txt"), "mine");
+      const result = await f.run();
+      expect([result.code, existsSync(bridgeFiles(f.data).device), existsSync(program), f.calls.some(call => call[0] === "npm")]).toEqual([1, true, true, false]);
+      expect(result.text).toContain("Kept the warden program and the shell files.");
+    });
+
+    it("reports the folder lock that it cannot release", async () => {
+      installedBridge();
+      const real = vi.mocked(rmSync).getMockImplementation()!;
+      vi.mocked(rmSync).mockImplementation((path, options) => { if (/\.dev\.warden\.folder-[a-f0-9]{16}\.lock$/.test(String(path))) throw new Error("the folder lock stays"); real(path, options); });
+      let result;
+      try { result = await f.run(); } finally { vi.mocked(rmSync).mockImplementation(real); }
+      expect([result.code, result.lines.at(-1)]).toEqual([1, "the folder lock stays"]);
+    });
+
+    const another = (file: string) => writeFileSync(file, read(file).replace("<string>first</string>", "<string>second</string>"));
+    it.each<[string, boolean, (file: string) => void]>([
+      ["a new plist beside a planned job without a file", false, () => { f.job("bridge"); }],
+      ["a plist of another generation", true, another],
+      ["other text in the plist", true, file => writeFileSync(file, read(file).replace("/log", "/other-log"))],
+      ["a job of another generation", true, () => { f.generations["dev.warden.bridge"] = "second"; }],
+    ])("changes nothing when %s comes while the question is open", async (_name, withFile, change) => {
+      const { file } = installedBridge(withFile);
+      f.job("server");
+      let text = "";
+      const result = await f.run([], "yes", () => { change(file); text = read(file); });
+      expect(result.code).toBe(1);
+      expect(result.text).toContain("The bridge service of this Mac changed after the plan was made. Nothing was changed.");
+      expect([read(file), f.loaded["dev.warden.bridge"], f.events]).toEqual([text, f.data, []]);
+      intact(file);
+    });
+
+    it.each([["new", false], ["replaced", true]])("never removes a %s plist that comes after the first check, during the stop of the other services", async (_name, withFile) => {
+      const { file } = installedBridge(withFile);
+      f.job("server");
+      const original = f.s.run;
+      let text = "";
+      f.s.run = (cmd, args) => {
+        if (args[0] === "bootout" && args[1]!.endsWith(".server")) { f.job("bridge"); another(file); text = read(file); }
+        return original(cmd, args);
+      };
+      const result = await f.run();
+      expect([result.code, result.text]).toEqual([1, expect.stringContaining("Could not remove service dev.warden.bridge. Another program changed the service")]);
+      expect([read(file), f.loaded["dev.warden.bridge"]]).toEqual([text, f.data]);
+      intact(file);
+    });
+
+    it.each([["the executable", process.execPath, "/other/tool"], ["the script", "cli.js", "other.js"]])("keeps everything when %s in the service file is another one", async (_name, from, to) => {
+      const { file } = installedBridge();
+      const text = read(file).replace(from, to);
+      expect(text).not.toBe(read(file));
+      writeFileSync(file, text);
+      const result = await f.run();
+      expect([result.code, result.text]).toEqual([1, expect.stringContaining("is not a valid definition of the bridge service")]);
+      expect(read(file)).toBe(text);
+      intact(file);
+    });
+  });
+
+  it.runIf(mac)("does not stop a loaded bridge of another install, also with an own plist", async () => {
+    const { job, loaded, calls, run, at } = f;
+    const file = job("bridge");
+    loaded["dev.warden.bridge"] = at("second");
+    const result = await run();
+    expect(result.code).toBe(1);
+    expect(result.text).toContain("Could not remove service dev.warden.bridge.");
+    expect(calls.some(call => call[1] === "bootout")).toBe(false);
+    expect(existsSync(file)).toBe(true);
+    expect(readdirSync(dirname(file))).toEqual(["dev.warden.bridge.plist"]);
+  });
+
+  const hex = "0123456789abcdef";
+  const paired = Object.fromEntries(["device.json", "policy.json", "paused", "disconnecting", "pause-generation", "status.json", "daemon.lock", "pair.lock", "service.lock", "revoked", "replaced", "service.json", "server-pause", ".DS_Store",
+    "revoked." + hex + ".tmp", "replaced." + hex + ".tmp", "replaced.fallback", "revoked." + hex + hex, "replaced." + hex + hex.slice(8),
+    "status.json." + hex + ".tmp", "daemon.lock.recovery", "pair.lock." + hex + hex, "pair.lock." + hex + hex + "." + hex + ".tmp", "device.json." + hex + hex]
+    // The process of each lock ended.
+    .map(name => [name, /^(daemon|pair)\.lock$/.test(name) ? lock(40) : name === "service.json" ? JSON.stringify({ version: 1, label: "dev.warden.bridge", generation: "first", state: "installed", programs: [] }) : ""]));
+  it.each([["paired", paired], ["disconnected", { "policy.json": "{}", "pause-generation": "x" }], ["empty", {}]])("removes the data folder with the files of a bridge that is %s, only on macOS", async (_name, files) => {
+    put(join(f.data, "config.yaml"), configText());
+    bridge(f.data, files);
+    if (!mac) {
+      // Another system has no bridge, so its folder is unknown, as in each earlier version.
+      const before = snapshot(f.data);
+      const result = await f.run();
+      expect([result.code, snapshot(f.data)]).toEqual([1, before]);
+      expect(result.text).toMatch(/Unknown entries: bridge$/m);
+      return;
+    }
+    expect((await f.run()).code).toBe(0);
+    expect(existsSync(f.data)).toBe(false);
+  });
+
+  it.each(["notes.txt", "device.json.bak", "policy.json/mine", "keys/a"])("refuses the data folder when the bridge folder has %s", async name => {
+    put(join(f.data, "config.yaml"), configText());
+    bridge(f.data, { "pause-generation": "x" });
+    put(join(f.data, "bridge", name), "mine");
+    const before = snapshot(f.data);
+    for (const args of [["--dry-run"], ["--yes"]]) {
+      const result = await f.run(args);
+      expect(result.code).toBe(1);
+      expect(result.text).toContain("Unknown entries: bridge" + (mac ? "/" + name.split("/")[0] : ""));
+      expect(snapshot(f.data)).toEqual(before);
+    }
+  });
+
+  it("refuses a file that comes into the bridge folder after the confirmation", async () => {
+    put(join(f.data, "config.yaml"), configText());
+    bridge(f.data, { "policy.json": "{}" });
+    const result = await f.run([], "yes", () => { put(join(f.data, "bridge/notes.txt"), "mine"); });
+    expect(result.code).toBe(1);
+    expect(result.text).toContain("Unknown entries: bridge" + (mac ? "/notes.txt" : ""));
+    expect(read(join(f.data, "bridge/notes.txt"))).toBe("mine");
+  });
+
+  it("keeps the bridge folder with --keep-data", async () => {
+    put(join(f.data, "config.yaml"), configText());
+    // Warden removes the pair lock of a process that ended, so this folder has none.
+    const { "pair.lock": _, ...files } = paired;
+    bridge(f.data, { ...files, "notes.txt": "mine" });
+    const before = snapshot(f.data);
+    expect((await f.run(["--yes", "--keep-data"])).code).toBe(0);
+    expect(snapshot(f.data)).toEqual(before);
   });
 
   it("leaves foreign services alone and skips all process signals", async () => {
@@ -1069,19 +1736,20 @@ describe.each(["darwin", "linux"])("uninstall on %s", platform => {
   it.each(["dev.warden", "test.warden"])("removes all owned services for %s in order", async prefix => {
     const { s, job, calls, run } = f;
     if (prefix !== "dev.warden") s.env.WARDEN_SERVICE_PREFIX = prefix;
-    const names = mac ? ["whatsapp", "server", "web", "proxy", "funnel", "reboot-check", "memory"] : ["server", "web"];
+    const names = mac ? ["whatsapp", "server", "web", "proxy", "funnel", "bridge", "reboot-check", "memory"] : ["server", "web"];
     const files = names.map(name => job(name));
+    f.loaded[prefix + ".bridge"] = f.data;
     const drop = files[0] + ".d";
     if (!mac) put(join(drop, "override.conf"));
     const original = s.run;
     s.run = (cmd, args) => {
       const result = original(cmd, args);
-      return cmd === "launchctl" ? { ...result, status: 3 } : result;
+      return cmd === "launchctl" && args[0] === "bootout" ? { ...result, status: 3 } : result;
     };
     const result = await run();
     expect(result.code).toBe(0);
     for (const file of files) expect(existsSync(file)).toBe(false);
-    expect(calls.slice(1)).toEqual(mac ?
+    expect(calls.filter(call => call[1] !== "print").slice(1)).toEqual(mac ?
       names.map(name => ["launchctl", "bootout", "gui/" + s.uid + "/" + prefix + "." + name]) :
       [...names.map(name => ["systemctl", "--user", "disable", "--now", prefix + "." + name + ".service"]),
         ["systemctl", "--user", "daemon-reload"]]);
@@ -1150,7 +1818,7 @@ describe.each(["darwin", "linux"])("uninstall on %s", platform => {
     expect(result.text).toContain("warden.previous-link");
     expect(result.text).toContain("warden-map");
     expect(result.text).toContain("PATH at ~/bin/warden");
-    expect(calls.slice(1)).toEqual([
+    expect(calls.filter(call => call[1] !== "print").slice(1)).toEqual([
       ["npm", "uninstall", "-g", "--prefix", prefix, pkg], ["npm", "uninstall", "-g", pkg],
       ["npm", "uninstall", "-g", "--prefix", at(".local"), pkg],
     ]);
@@ -1160,7 +1828,7 @@ describe.each(["darwin", "linux"])("uninstall on %s", platform => {
     link(at("alias"), global);
     s.layout.root = at("alias", suffix);
     await run();
-    expect(calls.slice(1)).toEqual([["npm", "uninstall", "-g", pkg], ["npm", "uninstall", "-g", "--prefix", at(".local"), pkg]]);
+    expect(calls.filter(call => call[1] !== "print").slice(1)).toEqual([["npm", "uninstall", "-g", pkg], ["npm", "uninstall", "-g", "--prefix", at(".local"), pkg]]);
   });
 
   it("does not need npm without a package and validates the linger user before a command", async () => {

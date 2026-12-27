@@ -1,8 +1,9 @@
 /** What warden update needs from this computer: processes, folders and the background services. Tests replace it. */
-import { spawn, spawnSync } from "node:child_process";
+import { spawn, spawnSync, type SpawnSyncReturns } from "node:child_process";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { homedir, platform } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { inspectBridge, withServiceLock } from "../setup/bridge-service.js";
 import { paths } from "../setup/paths.js";
 import { launchdOwnership, launchdPlistPath, systemdActivity, systemdOwnership, systemdUnitPath } from "../setup/services.js";
 import { sleep } from "./shared.js";
@@ -254,7 +255,7 @@ export function serviceControl({ settleMs = 2000 } = {}): ServiceControl {
   const linux = platform() === "linux";
   // The funnel job starts a new process every minute, so it needs no restart. The update does not change the WhatsApp reader, and a
   // reader restart can make macOS ask for access again. On Linux, setup installs only the server and the dashboard.
-  const services = [["server", "server", "cli.js"], ["web", "dashboard", "cli.js"], ...(linux ? [] : [["proxy", "proxy", "funnel-proxy.js"]])] as [string, string, string][];
+  const services = [["server", "server", "cli.js"], ["web", "dashboard", "cli.js"], ...(linux ? [] : [["proxy", "proxy", "funnel-proxy.js"], ["bridge", "bridge", "cli.js"]])] as [string, string, string][];
   const file = (label: string) => linux ? systemdUnitPath(label) : launchdPlistPath(label);
   const gui = `gui/${process.getuid!()}`;
   const user = `user/${process.getuid!()}`;
@@ -263,7 +264,8 @@ export function serviceControl({ settleMs = 2000 } = {}): ServiceControl {
    * What the service manager loaded. It can differ from the file: an edit without a reload, or a systemd override. A value that it does
    * not show, or that another setting can change, stays undefined. from "file": launchd did not load the job, so the file counts.
    */
-  function loaded(label: string, file: Definition, domain = gui): Loaded {
+  /** `print`: the answer of launchd, when the caller has it already. */
+  function loaded(label: string, file: Definition, domain = gui, print?: SpawnSyncReturns<string>): Loaded {
     if (linux) {
       // Only status() needs the state. The list of all services does not start this query.
       const stateNow = (): ServiceState => { const activity = systemdActivity(label); return activity === "active" ? "running" : activity === "inactive" ? "stopped" : "unknown"; };
@@ -290,7 +292,7 @@ export function serviceControl({ settleMs = 2000 } = {}): ServiceControl {
         text: r.stdout, folder: folderOf(lines("WorkingDirectory")[0], true), environment: { own: environment },
         hidden, home: hidden ? undefined : homeOf(environment) };
     }
-    const r = spawnSync("launchctl", ["print", `${domain}/${label}`], { encoding: "utf8" });
+    const r = print ?? spawnSync("launchctl", ["print", `${domain}/${label}`], { encoding: "utf8" });
     // 113: launchd does not know the job. Any other failure says nothing about the job.
     if (r.status === 113) return { ...file, state: "stopped", active: false, defined: false, from: "file", words: [], commands: [], text: "" };
     if (r.status !== 0) return { state: "unknown", active: true, from: "nothing", defined: true, hidden: true, environment: { own: [] }, folder: file.folder, words: [], commands: [{ args: [], folder: undefined, ends: "unknown" }], text: "" };
@@ -327,7 +329,13 @@ export function serviceControl({ settleMs = 2000 } = {}): ServiceControl {
     const kickstart = ["launchctl", "kickstart", job];
     const base = { name, title, start: linux ? [["systemctl", "--user", "start", `${label}.service`]] : [kickstart], restart: linux ? ["systemctl", "--user", "restart", `${label}.service`] : ["launchctl", "kickstart", "-k", job],
       show: linux ? ["systemctl", "--user", "show", ...SHOWN, `${label}.service`] : ["launchctl", "print", job] };
-    const owner = (linux ? systemdOwnership : launchdOwnership)(label, paths.home());
+    // One answer of launchd for all checks of the bridge. A second query could show another job, which the first checks did not see.
+    const print = name === "bridge" ? spawnSync("launchctl", ["print", job], { encoding: "utf8" }) : undefined;
+    const bridge = print && inspectBridge(label, paths.home(), { run: () => print });
+    // The restart acts on the loaded job, so its owner and its program count too. Without an answer, nothing proves them.
+    if (bridge?.file === "ours" && bridge.job.state === "unknown") return { ...base, state: "unknown" };
+    if (bridge?.file === "ours" && bridge.job.state === "loaded" && bridge.loaded !== "ours") return { ...base, state: bridge.loaded === "other" ? "other" : "unverified" };
+    const owner = bridge?.file === "none" ? "free" : bridge?.file ?? (linux ? systemdOwnership : launchdOwnership)(label, paths.home());
     if (owner === "free") {
       // Without a file, nothing says whose service it is. macOS can also have it in the user domain.
       for (const domain of linux ? [gui] : [gui, user]) {
@@ -341,7 +349,7 @@ export function serviceControl({ settleMs = 2000 } = {}): ServiceControl {
     if (owner !== "ours") return { ...base, state: "other" };
     const expected = canonical(join(root, "dist", script));
     const inFile = readDefinition(readFileSync(file(label), "utf8"), linux);
-    const now = loaded(label, inFile);
+    const now = loaded(label, inFile, gui, print);
     // Load the job first. A job that has RunAtLoad false can then still need a start.
     if (now.from === "file") base.start = [["launchctl", "bootstrap", gui, file(label)], kickstart];
     const strange = [inFile, now].map((of) => ({ of, script: scriptOf(of) })).filter(({ script }) => script && canonical(script) !== expected);
@@ -463,12 +471,17 @@ export function serviceControl({ settleMs = 2000 } = {}): ServiceControl {
       const started: typeof services = [];
       for (const s of services.filter(([name]) => wanted.some((w) => w.name === name))) {
         const title = s[1];
-        try {
+        const restart = (): void => {
           const now = status(s, root);
-          if (now.state !== "running") { problems.push({ title, problem: `The ${title} ran before the update. Now its state is "${now.state}", so the update did not restart it.` }); continue; }
+          if (now.state !== "running") { problems.push({ title, problem: `The ${title} ran before the update. Now its state is "${now.state}", so the update did not restart it.` }); return; }
           const r = spawnSync(now.restart[0]!, now.restart.slice(1), { encoding: "utf8" });
           if (r.status === 0) started.push(s);
           else problems.push({ title, problem: r.error?.message || r.stderr?.trim() || `The ${title} did not restart.` });
+        };
+        try {
+          // Another Warden folder can replace the bridge at any time, so the lock covers the check of the owner and the restart.
+          if (s[0] === "bridge") await withServiceLock(paths.serviceLabel("bridge"), {}, restart);
+          else restart();
         } catch (error) { problems.push({ title, problem: (error as Error).message }); }
       }
       if (started.length) await sleep(settleMs);

@@ -71,6 +71,8 @@ export async function bridgeServer(options: { limits?: Partial<NegotiatedLimits>
     port, peers, upgrades, closes, until, send,
     get pings() { return pings; },
     set refuse(value: typeof refuse) { refuse = value; },
+    /** The server knows the token again, as after a new pair. */
+    restore() { token = TOKEN; },
     revoke() { token = null; for (const peer of peers) peer.socket.close(4001); },
     /** One request with its checked result. */
     async call<A extends WhatsAppOperation>(tool: WhatsAppTool, args: A): Promise<WhatsAppResults[A["op"]]> {

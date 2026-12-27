@@ -3,7 +3,7 @@
  * It never runs setup and never changes the config or the data. Git moves forward only: no reset, no stash, no merge commit.
  */
 import { accessSync, constants, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { platform, tmpdir } from "node:os";
 import { basename, delimiter, dirname, join, resolve, sep } from "node:path";
 import { parseArgs } from "node:util";
 import type { Health } from "../doctor.js";
@@ -869,7 +869,8 @@ export async function runUpdate(args: string[], io: IO, system: UpdateSystem = l
       if (start.length) after.push({ text: "Start the server when you need it:", commands: start.map((argv) => warden.printed(argv)) });
     }
     if (others.length) after.push({ text: `The update found active services that run this Warden, but it cannot confirm who owns them: ${others.join(", ")}. They can still run the old code. Check the program and WARDEN_HOME, then restart them yourself.`, commands: [] });
-    else if (has("missing").some((s) => s.name === "server")) after.push({ text: "No Warden service is installed, so there is nothing to restart.", commands: [] });
+    // Only macOS has a service that can exist without the server: the bridge.
+    else if (platform() === "darwin" ? services.every((s) => s.state === "missing") : has("missing").some((s) => s.name === "server")) after.push({ text: "No Warden service is installed, so there is nothing to restart.", commands: [] });
     if (has("other").length) after.push({ text: "Check WARDEN_HOME and WARDEN_SERVICE_PREFIX.", commands: [] });
     const elsewhere = has("program").filter((s) => !built.includes(s));
     if (elsewhere.length) after.push({ text: `This update did not change the program of: ${titles(elsewhere)}. Update that copy of Warden from its own folder.`, commands: [] });

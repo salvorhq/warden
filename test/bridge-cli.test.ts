@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { PassThrough } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { bridgeFiles, loadDevice, processStart, runningDaemon, saveDevice, takeLock, takePairLock, type BridgeFiles } from "../src/bridge/local/device.js";
+import { bridgeFiles, loadDevice, processStart, readRevocation, runningDaemon, saveDevice, takeLock, takePairLock, type BridgeFiles } from "../src/bridge/local/device.js";
 import { isPaused, setDisconnecting, setPaused } from "../src/bridge/local/policy.js";
 import { runDaemon } from "../src/bridge/local/daemon.js";
 import { readStatus, saveStatus, type SavedStatus } from "../src/bridge/local/status.js";
@@ -16,19 +16,23 @@ import { createUi } from "../src/cli/ui.js";
 import { ARGS, CHAT, DEVICE, fakeWhatsApp, messageIn, SECRET, tempHome, TOKEN } from "./helpers/bridge.js";
 import type { WhatsAppOperation } from "../src/bridge/whatsapp-contract.js";
 import { bridgeServer } from "./helpers/bridge-server.js";
+import { fakeLaunchd } from "./helpers/launchd.js";
 
-/** Runs right after each private write, so a test can put another command between two steps of a command. */
-const writes = vi.hoisted(() => ({ after: undefined as ((path: string) => void) | undefined }));
+/** Runs right before or right after each private write, so a test can put another command between two steps of a command. */
+const writes = vi.hoisted(() => ({ before: undefined as ((path: string) => void) | undefined, after: undefined as ((path: string) => void) | undefined }));
 vi.mock("../src/token-files.js", async (original) => {
   const actual = await original<typeof import("../src/token-files.js")>();
-  return { ...actual, privateWrite: (path: string, content: string) => { actual.privateWrite(path, content); writes.after?.(path); } };
+  const watched = (write: typeof actual.privateWrite) => (path: string, content: string) => { writes.before?.(path); write(path, content); writes.after?.(path); };
+  return { ...actual, privateWrite: watched(actual.privateWrite), privateWriteKept: watched(actual.privateWriteKept) };
 });
 
 let home: string;
 let files: BridgeFiles;
 let server: Awaited<ReturnType<typeof bridgeServer>>;
-beforeEach(async () => { home = tempHome(); files = bridgeFiles(home); vi.stubEnv("WARDEN_HOME", home); server = await bridgeServer(); });
-afterEach(async () => { writes.after = undefined; await server.close(); vi.unstubAllEnvs(); rmSync(home, { recursive: true, force: true }); });
+/** One launchd for all commands of a test, as on a real Mac. */
+let mac: ReturnType<typeof fakeLaunchd>;
+beforeEach(async () => { home = tempHome(); files = bridgeFiles(home); mac = fakeLaunchd(home); vi.stubEnv("WARDEN_HOME", home); server = await bridgeServer(); });
+afterEach(async () => { writes.before = writes.after = undefined; await server.close(); vi.unstubAllEnvs(); rmSync(home, { recursive: true, force: true }); });
 
 function piped(text: string): InStream {
   const input = new PassThrough();
@@ -40,15 +44,17 @@ function setup(o: Partial<IO> = {}, deps: BridgeCommandDeps = {}) {
   const fake = fakeWhatsApp();
   const lines: string[] = [];
   const io: IO = { out: (s) => lines.push(s), err: (s) => lines.push(s), fetch: server.fetch, in: piped(`${TOKEN}\n`), ...o };
-  const command = bridgeCommand({ platform: () => "darwin", connect: server.connect, whatsapp: () => fake.local, signals: new EventEmitter(), ...deps });
+  const command = bridgeCommand({ platform: () => "darwin", connect: server.connect, whatsapp: () => fake.local, signals: new EventEmitter(), launchd: mac.host, ...deps });
   const run = async (...argv: string[]) => {
     try { return await command(argv[0], argv.slice(1), { io, apps: [], openManaged: () => { throw new Error("The bridge opens no database."); } }); }
     finally { expect(lines.join("\n")).not.toContain(SECRET); }
   };
   return { ...fake, run, text: () => lines.join("\n") };
 }
+/** The files after a pair: the background service runs, so it has its lock, its status and its record. */
+const PAIRED = ["daemon.lock", "device.json", "service.json", "status.json"];
 const status = (change: Partial<SavedStatus> = {}): SavedStatus =>
-  ({ deviceId: DEVICE.deviceId, pid: process.pid, state: "online", lastConnectedAt: "2026-12-26T19:00:00.000Z", lastError: null, updatedAt: new Date().toISOString(), ...change });
+  ({ deviceId: DEVICE.deviceId, pid: process.pid, state: "online", lastConnectedAt: "2026-12-26T19:00:00.000Z", lastError: null, updatedAt: new Date().toISOString(), pause: "", ...change });
 
 describe("warden bridge pair", () => {
   it("checks the server, then saves the credentials with private modes", async () => {
@@ -58,10 +64,10 @@ describe("warden bridge pair", () => {
     for (const header of ["origin", "cookie", "sec-websocket-protocol", "sec-websocket-extensions"]) expect(server.upgrades[0]!.headers).not.toHaveProperty(header);
     await server.until(() => server.closes.length === 1);
     expect(server.closes).toEqual([1000]);
-    expect(loadDevice(files, false)).toEqual({ ...DEVICE, label: "Desk Mac" });
+    expect(loadDevice(files, false)).toEqual({ ...DEVICE, label: "Desk Mac", pairId: expect.stringMatching(/^[a-f0-9]{24}$/) });
     expect(statSync(files.dir).mode & 0o777).toBe(0o700);
     expect(statSync(files.device).mode & 0o777).toBe(0o600);
-    expect(readdirSync(files.dir)).toEqual(["device.json"]);
+    expect(readdirSync(files.dir).sort()).toEqual(PAIRED);
     expect(t.touched()).toBe(1);
   });
 
@@ -149,7 +155,7 @@ describe("warden bridge pair", () => {
     vi.stubEnv("WARDEN_HOME", undefined);
     expect(await setup().run("pair")).toBe(0);
     const files = bridgeFiles(join(process.env["HOME"]!, ".config", "warden"));
-    try { expect(loadDevice(files, false)).toEqual({ ...DEVICE, label: "Mac Studio" }); } finally { rmSync(files.dir, { recursive: true, force: true }); }
+    try { expect(loadDevice(files, false)).toEqual({ ...DEVICE, label: "Mac Studio", pairId: expect.stringMatching(/^[a-f0-9]{24}$/) }); } finally { rmSync(files.dir, { recursive: true, force: true }); }
   });
 });
 
@@ -196,10 +202,10 @@ describe("private files", () => {
     writeFileSync(files.lock, JSON.stringify({ pid: process.pid, started: "Thu Jan  1 00:00:00 1970", nonce: "old" }), { mode: 0o600 });
     expect(runningDaemon(files)).toBeNull();
     const second = takeLock(files);
-    expect(second.held()).toBe(true);
+    expect(second.check().state).toBe("held");
     // The first holder cannot remove the lock of the second one.
     lock.release();
-    expect(second.held()).toBe(true);
+    expect(second.check().state).toBe("held");
     second.release();
     expect(readdirSync(files.dir)).toEqual([]);
     const child = spawn(process.execPath, ["-e", ""]);
@@ -256,6 +262,63 @@ describe("warden bridge start, pause and resume", () => {
     const shown = setup();
     await shown.run("status", "--json");
     expect(JSON.parse(shown.text())).toMatchObject({ state: "revoked", lastError: "BRIDGE_REVOKED" });
+  });
+
+  it("saves the revocation while it still has the daemon lock", async () => {
+    saveDevice(files, DEVICE);
+    server.revoke();
+    const held: (number | null)[] = [];
+    writes.after = (path) => { if (path === files.revoked) held.push(runningDaemon(files)); };
+    expect(await setup().run("start")).toBe(1);
+    expect(held).toEqual([process.pid]);
+    expect(readRevocation(files, DEVICE).state).toBe("revoked");
+  });
+
+  /** What stops the removal of the token after the record could not be saved. */
+  const failures: [string, () => void, () => void][] = [
+    ["removes the token", () => {}, () => expect(existsSync(files.device)).toBe(false)],
+    ["empties the token file in a folder that refuses a removal", () => chmodSync(files.dir, 0o500), () => expect(readFileSync(files.device, "utf8")).toBe("")],
+  ];
+  it.each(failures)("when it cannot save the revocation, it %s", async (_name, block, check) => {
+    saveDevice(files, DEVICE);
+    server.revoke();
+    writes.before = (path) => { if (path === files.revoked) { block(); throw Object.assign(new Error("ENOSPC"), { code: "ENOSPC" }); } };
+    const said: string[] = [];
+    // The daemon removes its lock after this message, so the folder must be writable again.
+    const t = setup({ err: (line) => { said.push(line); if (existsSync(files.dir)) chmodSync(files.dir, 0o700); } });
+    expect(await t.run("start")).toBe(1);
+    expect(existsSync(files.revoked)).toBe(false);
+    check();
+    expect(said.join("\n").includes("so it removed the token from this Mac")).toBe(true);
+    expect(said.join("\n")).not.toContain("A later start can try to connect again.");
+    // The next start does not connect, also when the server accepts the token again.
+    server.restore();
+    const count = server.upgrades.length;
+    await expect(setup().run("start")).rejects.toThrow();
+    expect(server.upgrades).toHaveLength(count);
+  });
+
+  it("warns when it can neither save the revocation nor remove a valid token, and a disconnect repairs it", async () => {
+    saveDevice(files, DEVICE);
+    server.revoke();
+    // No removal in the folder, and no write in the file. Both stay private and valid.
+    writes.before = (path) => { if (path === files.revoked) { chmodSync(files.device, 0o400); chmodSync(files.dir, 0o500); throw Object.assign(new Error("ENOSPC"), { code: "ENOSPC" }); } };
+    const said: string[] = [];
+    let kept: unknown;
+    // The daemon removes its lock after this message, so the folder must be writable again.
+    const t = setup({ err: (line) => { said.push(line); kept ??= loadDevice(files, false); chmodSync(files.dir, 0o700); } });
+    expect(await t.run("start")).toBe(1);
+    expect(said[0]).toContain("Caution: Warden could not save the revocation of this device, and it could not remove the token. A later start can try to connect again.");
+    expect(said[0]).toContain(`Make sure that you can write in ${files.dir} and that the disk is not full. Then run warden bridge disconnect.`);
+    expect([kept, loadDevice(files, false), existsSync(files.revoked)]).toEqual([DEVICE, DEVICE, false]);
+    // The later start of the caution: Hosted Warden refuses it, and now the record can be saved.
+    writes.before = undefined;
+    const count = server.upgrades.length;
+    expect(await setup().run("start")).toBe(1);
+    expect([server.upgrades.length, server.peers.length, readRevocation(files, DEVICE).state]).toEqual([count + 1, 0, "revoked"]);
+    // The procedure of the caution.
+    expect(await setup().run("disconnect")).toBe(0);
+    expect([existsSync(files.device), existsSync(files.revoked), isPaused(files)]).toEqual([false, false, false]);
   });
 
   it("does not connect with WARDEN_BRIDGE_DISABLED=1", async () => {
@@ -317,7 +380,9 @@ describe("a pause that ends before the daemon gets its signal", () => {
     const t = await activeRead();
     try {
       const disconnecting = setup().run("disconnect");
-      expect(t.late).toEqual(["SIGTERM"]);
+      // The pause comes at once, before the command asks launchd about the service.
+      expect(isPaused(files)).toBe(true);
+      await vi.waitFor(() => expect(t.late).toEqual(["SIGTERM"]));
       const resumed = setup();
       expect(await resumed.run("resume")).toBe(0);
       expect(resumed.text()).toContain("The bridge stays paused");
@@ -355,14 +420,18 @@ describe("warden bridge status", () => {
     expect((await read()).state).toBe("offline");
     const lock = takeLock(files);
     try {
+      // A status without the nonce of the lock can be the one of an earlier daemon.
+      expect((await read()).state).toBe("unknown");
+      const mine = (change: Partial<SavedStatus> = {}) => saveStatus(files, status({ lock: lock.nonce, ...change }));
+      mine();
       expect((await read()).state).toBe("online");
-      saveStatus(files, status({ pid: 1 }));
-      expect((await read()).state).toBe("offline");
-      saveStatus(files, status({ updatedAt: new Date(Date.now() - 91_000).toISOString() }));
-      expect((await read()).state).toBe("offline");
-      saveStatus(files, status({ deviceId: "f".repeat(32) }));
-      expect(await read()).toMatchObject({ state: "offline", lastConnectedAt: null });
-      saveStatus(files, status());
+      for (const change of [{ pid: 1 }, { lock: "earlier" }, { updatedAt: new Date(Date.now() - 91_000).toISOString() }]) {
+        mine(change);
+        expect((await read()).state).toBe("unknown");
+      }
+      mine({ deviceId: "f".repeat(32) });
+      expect(await read()).toMatchObject({ state: "unknown", lastConnectedAt: null });
+      mine();
       setPaused(files, true);
       expect((await read()).state).toBe("paused");
     } finally { lock.release(); }
@@ -543,7 +612,7 @@ describe("the locks with several processes", () => {
       console.log("ready");
       for await (const line of createInterface({ input: process.stdin })) {
         if (line === "take") { try { lock = takeLock(files); console.log("held"); } catch (error) { console.log(error.message); } }
-        else { const still = lock ? lock.held() : true; lock?.release(); lock = undefined; console.log(still ? "released" : "lost"); }
+        else { const still = lock ? lock.check().state === "held" : true; lock?.release(); lock = undefined; console.log(still ? "released" : "lost"); }
       }
     `);
     const children = Array.from({ length: 6 }, () => spawn(process.execPath, ["--import", import.meta.resolve("tsx"), script, home], { stdio: ["pipe", "pipe", "ignore"] }));
@@ -570,7 +639,7 @@ describe("the locks with several processes", () => {
     let checks = 0;
     const startOf = (pid: number) => { if (++checks === 2) other = takeLock(files); return processStart(pid); };
     expect(() => takeLock(files, startOf)).toThrow("runs already");
-    expect(other!.held()).toBe(true);
+    expect(other!.check().state).toBe("held");
     other!.release();
     expect(readdirSync(files.dir)).toEqual([]);
   });
@@ -609,7 +678,7 @@ describe("two commands that change the credentials", () => {
     expect((failed.reason as Error).message).toMatch(/Another warden bridge pair, start or disconnect command runs|paired already/);
     expect(loadDevice(files, false)!.label).toBe(ends[0]!.status === "fulfilled" ? "First" : "Second");
     expect(server.upgrades).toHaveLength(1);
-    expect(readdirSync(files.dir)).toEqual(["device.json"]);
+    expect(readdirSync(files.dir).sort()).toEqual(PAIRED);
   });
 
   it("a pair never replaces a device that another program saved during the connection", async () => {
@@ -642,7 +711,7 @@ describe("two commands that change the credentials", () => {
     }
     expect(loadDevice(files, false)!.token).toBe(TOKEN);
     expect(isPaused(files)).toBe(false);
-    expect(readdirSync(files.dir)).toEqual(["device.json"]);
+    expect(readdirSync(files.dir).sort()).toEqual(PAIRED);
     // The pair is complete, so the next command disconnects this Mac.
     expect(await setup().run(...argv)).toBe(0);
     expect(readdirSync(files.dir)).toEqual(["pause-generation"]);
@@ -656,7 +725,7 @@ describe("two commands that change the credentials", () => {
       return socket;
     };
     expect(await setup({}, { connect }).run("pair")).toBe(0);
-    expect(readdirSync(files.dir).sort()).toEqual(["device.json", "pause-generation", "paused"]);
+    expect(readdirSync(files.dir).sort()).toEqual([...PAIRED, "pause-generation", "paused"].sort());
   });
 
   it("a disconnect waits for no pair: it changes nothing while one runs", async () => {

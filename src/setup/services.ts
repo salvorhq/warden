@@ -13,12 +13,15 @@ export interface ServiceSpec {
   prefix: string;
   /** The working directory: the repo or the package folder. */
   cwd: string;
-  keepAlive: boolean;
+  /** "on-failure": exit code 0 ends the service, and any other end starts it again. */
+  keepAlive: boolean | "on-failure";
   /** launchd only: false writes RunAtLoad false, so a login does not start the job. Default true. */
   runAtLoad?: boolean;
   /** launchd only: run every N seconds. */
   interval?: number;
   pathEnv?: string;
+  /** More environment variables. The service file holds them as plain text, so never put a secret here. */
+  env?: Record<string, string>;
 }
 
 export const xml = (s: string) => s.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
@@ -26,7 +29,8 @@ const privateWrite = (path: string, content: string) => { writeFileSync(path, co
 const DEFAULT_PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin";
 
 function serviceEnv(spec: ServiceSpec): Record<string, string> {
-  return { WARDEN_HOME: spec.home, ...(spec.prefix ? { WARDEN_SERVICE_PREFIX: spec.prefix } : {}), PATH: spec.pathEnv ?? process.env.PATH ?? DEFAULT_PATH };
+  // The variables of Warden itself come last, so an extra one never replaces them.
+  return { ...spec.env, WARDEN_HOME: spec.home, ...(spec.prefix ? { WARDEN_SERVICE_PREFIX: spec.prefix } : {}), PATH: spec.pathEnv ?? process.env.PATH ?? DEFAULT_PATH };
 }
 
 export function launchdPlistPath(label: string, home = homedir()): string {
@@ -42,7 +46,7 @@ export function launchdPlist(spec: ServiceSpec, log: string): string {
 <key>WorkingDirectory</key><string>${xml(spec.cwd)}</string>
 <key>EnvironmentVariables</key><dict>${Object.entries(serviceEnv(spec)).map(([k, v]) => `<key>${k}</key><string>${xml(v)}</string>`).join("")}</dict>
 <key>RunAtLoad</key>${spec.runAtLoad === false ? "<false/>" : "<true/>"}<key>Umask</key><integer>63</integer>
-${spec.keepAlive ? "<key>KeepAlive</key><true/><key>ThrottleInterval</key><integer>10</integer>" : ""}
+${spec.keepAlive ? `<key>KeepAlive</key>${spec.keepAlive === "on-failure" ? "<dict><key>SuccessfulExit</key><false/></dict>" : "<true/>"}<key>ThrottleInterval</key><integer>10</integer>` : ""}
 ${spec.interval ? `<key>StartInterval</key><integer>${spec.interval}</integer>` : ""}
 <key>StandardOutPath</key><string>${xml(log)}</string><key>StandardErrorPath</key><string>${xml(log)}</string>
 </dict></plist>\n`;
@@ -132,7 +136,7 @@ export function systemdUnit(spec: ServiceSpec, log: string): string {
     `WorkingDirectory=${spec.cwd.replaceAll("%", "%%")}`,
     ...env,
     "UMask=0077",
-    spec.keepAlive ? "Restart=always" : "Restart=no",
+    spec.keepAlive === "on-failure" ? "Restart=on-failure" : spec.keepAlive ? "Restart=always" : "Restart=no",
     "RestartSec=10",
     `StandardOutput=append:${log.replaceAll("%", "%%")}`,
     `StandardError=append:${log.replaceAll("%", "%%")}`,

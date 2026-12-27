@@ -37,7 +37,7 @@ export const HELP_GROUPS: [heading: string, entries: HelpEntry[]][] = [
     ["google check", "Compare Gmail tools with the pinned list", "[<id>]", "[--accept]"],
     ["google connect <address> --id <id>", "Add a Google account", "[--path api|mcp]", "[--paste]"],
     ["google disconnect <id>", "Revoke and remove a Google account"],
-    ["google list", "Show the Google accounts and their state"],
+    ["google list", "Show the Google accounts and their state", "[--extended]"],
     ["google path <id> <mcp|api>", "Select the Gmail access path"],
     ["google reconsent", "Sign in again and add missing scopes", "[<id>]", "[--paste]"],
     ["google setup", "Check the Google sign-in setup", "[--host <dns-name>]", "[--write-config]"],

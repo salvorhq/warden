@@ -508,7 +508,7 @@ Each audit failure rolls back its transaction.
 
 ### Changes to Drive, Calendar and Notion (the write protocol)
 
-A change to a provider has three steps.
+A change to a provider has three steps. [Gmail changes](#gmail-changes) use the same steps.
 
 1. One transaction reads the rules and the approval again, claims the approval, and writes a write-intent audit entry.
 2. Warden calls the provider.
@@ -848,9 +848,9 @@ See [Connect WhatsApp to Hosted Warden](bridge.md).
 | `google check [<id>] [--accept]` | Compare Gmail's tools with the pinned list. `--accept` pins the current tools. |
 | `google connect <address> --id <id> [--path api\|mcp] [--paste]` | Sign in to a new Google account for Gmail, Calendar and Drive. Warden uses the Gmail API by default. |
 | `google disconnect <id>` | Revoke the Google access and remove the account. |
-| `google list` | Show the Google accounts and their state. See [Email (Gmail)](#email-gmail). |
+| `google list [--extended]` | Show the Google accounts and their state. `--extended` adds the Gmail access to the plain output. See [Email (Gmail)](#email-gmail). |
 | `google path <id> <mcp\|api>` | Select the access path of an account, then check it. |
-| `google reconsent [<id>] [--paste]` | Sign in again to an account. The id is optional when there is one account. It adds the [Google Calendar](#google-calendar) and [Google Drive](#google-drive) scopes. |
+| `google reconsent [<id>] [--paste]` | Sign in again to an account. The id is optional when there is one account. It adds the [Gmail changes](#gmail-changes), [Google Calendar](#google-calendar) and [Google Drive](#google-drive) scopes. |
 | `google setup [--host <dns-name>] [--write-config]` | Check the Google client and the callback route. |
 
 **Granola**
@@ -1053,8 +1053,9 @@ The fixture listens on port 7420 by default, the same port as the web app. If `w
 
 ## Email (Gmail)
 
-Warden reads Gmail with `gmail.readonly`. It keeps no copy of mail.
-The same sign-in also asks for the two [Google Calendar](#google-calendar) scopes and the two [Google Drive](#google-drive) scopes. You can untick them. Gmail still works.
+Warden reads Gmail with `gmail.readonly`. It keeps no copy of the mail that agents read.
+A request for a [Gmail change](#gmail-changes) is different: Warden stores the email that you must approve. See [What Warden stores for a Gmail change](#what-warden-stores-for-a-gmail-change).
+The same sign-in also asks for `gmail.modify` (see [Gmail changes](#gmail-changes)), the two [Google Calendar](#google-calendar) scopes and the two [Google Drive](#google-drive) scopes. You can untick them. Gmail still works.
 
 1. Create a project in Google Cloud.
 2. Enable `gmail.googleapis.com`. For Google Calendar, also enable `calendar-json.googleapis.com`. For Google Drive, also enable `drive.googleapis.com`.
@@ -1097,6 +1098,162 @@ If disconnect revocation fails, Warden keeps the token and account for retry.
 The Gmail API path is the tested path. The Google MCP path is optional.
 Google's preview terms apply to the MCP path.
 A draft can change between the metadata check and the body read.
+
+### Gmail changes
+
+Agents can save drafts, send email, change labels and move email to Trash.
+This works only in self-hosted Warden, for an account on the Gmail API path with the `gmail.modify` scope.
+Warden never asks for the full Gmail scope (`https://mail.google.com/`). It refuses a token that has it. No tool deletes an email for good.
+
+To turn it on for an account that you connected before:
+
+1. On the OAuth consent screen in Google Cloud, add the scope `gmail.modify`.
+2. Run `warden google reconsent <id>` on the server.
+3. Open the printed link. Sign in as the same address, and tick the Gmail boxes.
+4. If the account uses the MCP path, run `warden google path <id> api`.
+5. Check the Integrations page of the [web app](#web-app). The Gmail row shows "Read and write".
+
+A sign-in with only `gmail.readonly` keeps working. It shows "Read-only", and it is not an error.
+`warden google list` shows the Gmail access of each account in a terminal.
+For a script, `warden google list --extended` adds `gmail:on`, `gmail:read` or `gmail:off` as field 8. Without the option, the plain output has the same 7 fields as before.
+`gmail:off` also shows for an account that is not available. Run `warden google check <id>` for it.
+The tools below show in connected agent sessions only while one account can write.
+
+| Tool | Result | Can a rule allow it? |
+|---|---|---|
+| `gmail_create_draft` | One new draft: a new email, a reply or a forward. | Yes, "Adding" |
+| `gmail_update_draft` | A new version of one draft. It replaces the whole draft. | Yes, "Changing" |
+| `gmail_modify_labels` | Labels added to or removed from one email. | Yes, "Moving" |
+| `gmail_delete_draft` | One draft deleted. Gmail keeps no copy. | No |
+| `gmail_send_draft` | One draft that Warden created or updated, sent without changes. | No |
+| `gmail_send_message` | One email sent: a new email, a reply or a forward. | No |
+| `gmail_trash_message` | One email moved to Trash. | No |
+
+`gmail_modify_labels` archives (remove `INBOX`), marks as read or unread (`UNREAD`) and sets the star (`STARRED`). It refuses `TRASH` and `SPAM`.
+A reply keeps the subject, the thread and the reply headers of its thread. Warden sets `In-Reply-To` and `References` only from the original message that it reads in Gmail. An agent cannot give them: it names the message (`replyToMessageId`) or the thread (`threadId`).
+Warden refuses a reply or a forward when it cannot find the original message. This is also true when an agent sends, changes or deletes a saved draft of a reply or a forward. You can still delete such a draft in Gmail.
+Warden refuses a subject that does not match the thread. A draft always stays in its thread, and it keeps all of its reply headers, with `Reply-To`.
+Warden refuses a reply when the original message has no valid `Message-ID` or has reply headers that are not valid, or when its subject with `Re:` has more than 500 characters.
+Warden refuses a draft update when it cannot keep `Reply-To` or the other reply headers as they are. The approval shows `Reply-To`.
+If a call names accounts in more than one place, such as two URIs, all of them must be the same account.
+An email body is plain text. A forward has the text of the original message, without its attachments. The approval names the attachments that stay behind. See [HTML email](#html-email).
+
+How approval works:
+
+1. Without a rule, Warden asks you before each change.
+2. Four tools always ask you: both sends, the draft deletion and Trash. No rule can allow them.
+3. A rule can allow one of the other three tools, when Warden can show the whole text. It must name that exact change on one email account. A rule for all actions, a read rule, or a rule on an address, a domain, a label or all email never allows a Gmail change.
+4. A deny rule always wins, on the account, all email, an address, a domain or a label. No allow rule comes before it. A deny of reads counts too, and so does a deny for all agents. The seven tools use one check, [the same for each](#the-check-before-each-gmail-change).
+5. A rule for one change, such as "Adding", cannot deny a send. To stop sends, deny reads or all actions. When you remove such a deny, Warden names the changes that a rule can then allow without your approval.
+6. If an agent cannot read a message, it cannot reply to it or forward it.
+
+Only you can approve a Gmail change: in the web app, with `warden approval`, or in an approval form of the agent's own app. `approve_request` cannot approve it.
+The approval shows the account, To, Cc, Bcc, the subject and the full body. Warden sends only the stored copy that you approved.
+For a label change, Trash and a draft deletion, it shows the body of that email or draft too. For a draft update, it shows the old To, Cc, Bcc and subject, and the old body below the new one.
+For a draft, Warden gets its Google token first. Then it reads the draft again with that token, right before it sends, changes or deletes the draft.
+If Google refuses the token (HTTP 401), Warden gets a new token one time and reads the draft again with it. If the draft changed or is gone, Warden changes and sends nothing, and the agent needs a new request.
+To send a draft, Warden gives Gmail the exact message that you approved. The approval shows the recipients, the subject and the body of these exact bytes. Content that you did not approve is never sent.
+Warden also compares the draft with [the version that it saved](#drafts-that-warden-sends), before it asks you and again right before each try of the send.
+The Gmail API cannot make a draft send, change or deletion depend on the version of the draft (`drafts.send` has no `ETag` or `If-Match` check).
+If you edit the draft in the short time after the last check, while the request is on its way to Gmail, that edit can be lost. For a send, Gmail sends the approved message and deletes the draft with your edit.
+
+#### The check before each Gmail change
+
+Warden does this check before the purpose check, again after it and before it asks you, and again before `check_request` shows the approval form again. It does the check again right before each try of a change, with the Google token of that try. This includes the second try after Google refuses a token (HTTP 401).
+
+1. The account is still the same: its name, its address and the time when you connected it. It is available, uses the Gmail API path and has the `gmail.modify` scope.
+2. Warden finds every person of the change: the address of the account as the sender of a new email or a new draft text, the recipients that the agent gives, the people of the message or draft, the people of every message in its thread now, and the people of the original message of a reply or a forward. The people of a message are the addresses in `From`, `To`, `Cc`, `Bcc`, `Reply-To`, `Sender` and `Delivered-To`. Your own addresses count too.
+3. Warden applies every deny rule to all of these people.
+
+If a deny rule comes, a denied person joins the thread, or the draft of a send changes while Warden prepares the request, Warden makes no request and shows no form.
+Before the form comes back, a permitted change of the thread does not close the request. If a new person without a deny rule joins the thread, the request stays open and Warden shows the form again.
+Warden closes the request and shows no form when a deny rule applies, also to a person who joined the thread later, or when the draft of a send changed. It does the same when the thread or an original message is gone, or when Warden cannot read the people in it.
+If Gmail is not available at that time, Warden shows no form and keeps the request open.
+Warden makes no change when a part of this check fails. It also makes no change when the thread or an original message is gone, or when the answer of Gmail about one of them is not complete.
+Each original message and each message of the thread must name at least one person. If one of them has no headers or no address, Warden makes no change. Only a draft that names nobody yet can have no person, and Warden never sends such a draft. The thread must name each person that the message or draft itself names.
+If Warden cannot read an address header of one of these messages, it makes no change. You can make the change in Gmail.
+Warden cannot reply to or forward an unsent draft. If the message is a sent draft of Warden, Warden also checks the original message of that draft.
+A label change or a move to Trash can name a draft, or an email that Warden sent, by its message ID. Warden then checks the original message of a reply or a forward too.
+If that original message is gone, Warden does not change the labels of the sent email and does not move it to Trash. You can make the change in Gmail.
+Your own address is in almost every thread. So a deny rule on your own address stops almost all Gmail changes.
+
+#### HTML email
+
+Many emails have an HTML version. Warden has one rule for each type of change. It never refuses an email because of its CSS.
+
+1. **Warden writes the email** (`gmail_create_draft`, `gmail_send_message` and the new body of `gmail_update_draft`). The email is plain text only. It has exactly the text that the approval shows. If an agent gives a text with a character that is not [allowed](#characters-that-warden-sends), Warden refuses it. From the original message of a forward, and from an original subject, Warden removes these characters. A forward has the original message as plain text, never as HTML. Without a plain-text version, Warden renders the HTML as text, and the approval says "Rendered from HTML". A body has at most 100,000 characters. If the original message is too long, Warden cuts it. The approval says so, and the last line of the forward says so too.
+2. **Warden sends an existing draft** (`gmail_send_draft`). Warden sends only [simple plain-text drafts](#drafts-that-warden-sends) without attachments, so the approval matches what is sent. Warden must also have saved the draft itself. All drafts that Warden makes are plain text. You can send every other draft from Gmail, such as one that you edited there.
+3. **Warden sends nothing** (`gmail_modify_labels`, `gmail_trash_message`, `gmail_delete_draft` and the old body in `gmail_update_draft`). The approval shows the text of the HTML with the label "rendered from HTML". This text is an approximation: Warden reads no CSS, so it also shows text that a style hides. When the text version and the HTML version differ, the approval shows both.
+
+For the third type, the approval shows at most 200,000 characters of the email or draft. If the text is longer, the label says where Warden cut it.
+The approval has a "Not complete" line when it does not show the whole text. The reasons are:
+
+- The text is too long.
+- Warden cannot read the character set.
+- A part is missing, or Warden cannot show its type, such as a calendar text. A text with a file name is part of the body, unless the email marks it as an attachment.
+
+If Warden cannot show the whole text, no rule allows the change. Warden asks you, also when an exact allow rule exists. The same is true for a draft of a forward that Warden cut.
+Warden still refuses to send a draft, or to forward an email, when it cannot read all of the text. For a draft, this includes a text of more than 200,000 characters. It also refuses each change when Gmail gives no content for the email.
+
+If Gmail limits the number of requests, the agent gets the time to wait, and your approval stays valid. If Gmail refuses a change for good, Warden tells the agent not to try again.
+
+Warden never sends an approved email two times. If the result of a send is unknown, check the Sent folder of Gmail before you ask for a new try.
+The audit stores a hash of the approved content, not addresses, subjects or text. For a draft send, it is the SHA-256 of the exact raw message. For a new or changed draft, the audit also stores the SHA-256 of the raw draft that Gmail holds (`stored_sha256`). For a rule on one address, it stores the number of the rule.
+
+#### Drafts that Warden sends
+
+`gmail_send_draft` sends only a draft that Warden saved with `gmail_create_draft` or `gmail_update_draft`, and that nobody changed after that.
+
+1. After each save, Warden reads the raw draft from Gmail. It stores the SHA-256 of the raw draft in the audit.
+2. Before Warden asks you, before it shows the approval form again, and right before each try of the send, the raw draft must have the same SHA-256. This includes the second try after HTTP 401.
+3. Warden refuses every other draft: one that was made outside Warden, one that was edited in Gmail, and one without a stored SHA-256. You can send these drafts directly from Gmail.
+
+If Warden cannot read the draft after a save, the save still counts, but Warden stores no SHA-256. Warden then does not send this draft until an agent updates it with `gmail_update_draft`.
+
+The draft must also have the simplest form:
+
+
+- one `text/plain` text, and no other part;
+- the character set `utf-8` or `us-ascii`, without a byte order mark. Without a character set, the text must be ASCII;
+- one header at most of each of these: `From`, `Sender`, `To`, `Cc`, `Bcc`, `Reply-To`, `Subject`, `Date`, `Message-ID`, `In-Reply-To` and `References`;
+- no parameter in `Content-Type` other than `charset`. So Warden refuses `format=flowed`, because a mail reader can then join two lines;
+- no file name in `Content-Disposition`, and no `Content-Disposition: attachment`.
+
+Warden refuses every other draft, such as one with an attachment, an HTML part or a `multipart` structure. The approval must match what is sent. You can send these drafts from Gmail.
+
+Warden also refuses a draft with a character that is not allowed in any header or the body. This includes the text of an encoded word (RFC 2047). An encoded word must use the character set `utf-8` or `us-ascii`, and each encoded word must have whole characters. Its coded text can have only printable ASCII characters. It must have a space or a tab between it and other text or another encoded word. Warden refuses an encoded word that is not valid, and a subject that starts or ends with a space.
+The answer names the character that is not allowed, such as `U+200B`. When Warden cannot read an encoded word, the answer says only that Warden cannot read the exact content. This includes an encoded word with a tab or a line break.
+
+#### Characters that Warden sends
+
+An email that Warden sends can have letters, marks, numbers, punctuation, symbols and the usual space. A body can also have line breaks and tabs. So each approval shows exactly the text that goes out.
+
+Every other character is not allowed:
+
+- control and format characters, such as `U+200B`, a byte order mark (`U+FEFF`) and text direction marks;
+- each joiner (`U+200C` and `U+200D`), also in emoji and in scripts such as Persian and Hindi;
+- variation selectors, such as `U+FE0F` in some emoji;
+- blank signs, such as the Braille pattern blank (`U+2800`) and the Hangul fillers;
+- another kind of space, such as the no-break space (`U+00A0`);
+- private and unassigned characters.
+
+Warden refuses them in the text of an agent and in a draft that it sends. In a forwarded text and an original subject, Warden changes another kind of space to a usual space and removes the others. It does this before you see the approval.
+When a subject or a body is empty, its label says "(empty)", such as "Subject (empty)".
+
+#### What Warden stores for a Gmail change
+
+Each request for your approval is one row in the Warden database on your server. The row holds:
+
+- the account, all recipients, the subject and the full body of a new email or draft;
+- the text that the approval shows. For a label change, Trash, a draft deletion or a draft send, this is the text of the email or draft in Gmail. For a draft update, it includes the old text. For a forward, it includes the original message;
+- the names, types and sizes of attachments, but not the files.
+
+Warden needs this copy for two reasons. It shows you the exact change, and it sends exactly the content that you approved.
+
+A change that a rule allows makes no request, so Warden stores no copy of its content.
+
+A request can no longer be approved after it expires. The row stays in the database after you approve it, deny it or let it expire, and also after the email is sent.
+Warden does not delete these rows or clear their content automatically. There is no command for it yet.
 
 ## Granola meetings
 

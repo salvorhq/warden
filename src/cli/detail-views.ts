@@ -2,8 +2,8 @@
 import type { OwnerSummary } from "../application/connector.js";
 import type { AuditEntry } from "../audit.js";
 import type { Health } from "../doctor.js";
-import { CALENDAR_REQUEST_ITEM } from "../messages/types.js";
-import { agentCells, count, fitAgentText, join, text } from "./list-views.js";
+import { CALENDAR_REQUEST_ITEM, GMAIL_REQUEST_ITEM } from "../messages/types.js";
+import { agentCells, count, fitAgentText, fitExactText, join, text } from "./list-views.js";
 import { cells, clean, isCommand, pad, statusBadge, type Tone, type Ui } from "./ui.js";
 
 type Status = Health["status"];
@@ -29,6 +29,19 @@ function block(ui: Ui, value: string | string[], prefix = "  ", tone?: Tone, quo
   const room = Math.max(2, ui.width - agentCells(clean(prefix + rail)));
   const body = Array.isArray(value) ? fitFields(ui, value, room) : fitAgentText(value, room, quote === "approval" ? "  " : "");
   return body.map((s, i) => (i ? indent : prefix) + rail + (tone ? ui.tone(tone, s) : s));
+}
+
+/** The question of a Gmail change, line by line and exact. An empty line stays, and no space or tab is dropped. */
+function gmailQuestion(ui: Ui, question: string): string[] {
+  const out: string[] = [];
+  const rail = ui.tone("rail", ui.glyphs.rail) + " ";
+  for (const [i, value] of question.split("\n").entries()) {
+    const prefix = "  " + ui.tone("dim", pad(i === 0 ? "Question" : "", 11));
+    const column = agentCells(clean(prefix + rail));
+    const lines = fitExactText(value, Math.max(2, ui.width - column), column, "  ");
+    for (const [j, line] of lines.entries()) out.push((j ? " ".repeat(cells(prefix)) : prefix) + rail + line);
+  }
+  return out;
 }
 
 function header(ui: Ui, command: string, summary?: string | string[]): string[] {
@@ -86,12 +99,14 @@ export function approvalDetailParts(ui: Ui, request: OwnerSummary, interactive =
     return interactive ? { fixed, body: warning }
       : { fixed, body: [...warning, "", ...next(ui, `warden approval deny ${id}`), ""] };
   }
-  const question = request.question?.split(/\r?\n/).map(text).filter(Boolean)
+  const gmail = items.some(i => i.resource === GMAIL_REQUEST_ITEM);
+  const question = gmail ? gmailQuestion(ui, request.question ?? "") : request.question?.split(/\r?\n/).map(text).filter(Boolean)
     .flatMap((line, i) => field(i === 0 ? "Question" : "", line, true)) ?? [];
   if (interactive && question.length) {
     // Pin the first question line even if the operation has many arguments.
     fixed.push(question[0]!);
-    lines.push(...question.slice(1));
+    // A long email has more lines than one call can take as arguments.
+    for (const line of question.slice(1)) lines.push(line);
   }
   if (operation) {
     lines.push(...field("Operation", operation.op));
@@ -102,7 +117,7 @@ export function approvalDetailParts(ui: Ui, request: OwnerSummary, interactive =
     }
   }
   lines.push(...field("Task", request.task_id, true));
-  if (!interactive) lines.push(...question);
+  if (!interactive) for (const line of question) lines.push(line);
   lines.push(...field("Purpose", request.purpose, true));
 
   if (items.length) lines.push("", "  " + ui.tone("gold", "Items"));
@@ -119,6 +134,7 @@ export function approvalDetailParts(ui: Ui, request: OwnerSummary, interactive =
   if (operation) {
     const guidance = items.some(i => i.resource === CALENDAR_REQUEST_ITEM)
       ? "Read the question above in full. Use allow or deny for this one calendar request."
+      : gmail ? "Read the question above in full. Use allow or deny for this one Gmail change."
       : "Use allow or deny for one response to this message query.";
     lines.push("", ...block(ui, guidance, "  ", "dim"));
   }

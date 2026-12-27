@@ -16,6 +16,7 @@ import type { OwnerSummary } from "../application/connector.js";
 import type { ApprovedBy } from "../application/lifecycle.js";
 import type { AuditPageOptions, AuditRow, AuditVerification, AuditVerifyOptions, ToolChange, TrustChange } from "../audit.js";
 import type { CalendarAccess } from "../calendar/accounts.js";
+import type { GmailAccess } from "../gmail/accounts.js";
 import type { DriveAccess } from "../drive/accounts.js";
 import type { EmailAccountRow } from "../messages/email/accounts.js";
 import type { CheckResult } from "../messages/types.js";
@@ -88,6 +89,8 @@ export interface ConnectionsStatus {
   granola: GranolaStatus;
   calendar: CalendarAccess[];
   drive: DriveAccess[];
+  /** Self-hosted only. Absent: this Warden only reads Gmail. */
+  gmail?: GmailAccess[];
 }
 
 export interface ConnectionsAdmin {

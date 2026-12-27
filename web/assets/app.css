@@ -416,6 +416,9 @@ details summary { color: var(--soft); font-weight: 630; font-size: 13px }
 /* Dashboard */
 .feature h2,.feature :is(.purpose,.lines) { max-width: 75% }
 .lines { white-space: pre-line; overflow-wrap: anywhere }
+.email-header { white-space: pre-wrap; overflow-wrap: anywhere }
+.email-text { white-space: pre-wrap; overflow-wrap: anywhere; font-weight: 400 }
+.feature .facts { max-width: 75%; margin-block: 14px 20px; gap: 8px 22px; font-size: 14px }
 .feature .lines { color: var(--soft); font-size: 14px; margin-top: 8px }
 .feature:has([aria-expanded=true]) { z-index: 2 }
 .feature .choices { left: 0; right: auto }
@@ -739,7 +742,7 @@ main .view-switch [aria-current] { color: var(--light); background: #c9a96e1a; b
   h2 .icon { width: 18px }
   .panel { border-radius: 15px }
   .feature { padding: var(--pad) }
-  .feature h2,.feature :is(.purpose,.lines) { max-width: 100% }
+  .feature h2,.feature :is(.purpose,.lines,.facts) { max-width: 100% }
   .hero-top .hero-time { margin-left: 0; flex-basis: 100% }
   .hero-top .tile { width: 30px }
   .hero-top .who { font-size: 14px }

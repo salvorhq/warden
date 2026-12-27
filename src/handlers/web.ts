@@ -539,7 +539,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
       const filter: AuditFilter = { ...list.filter, ...extra };
       const end = list.scan.length === AUDIT_SCAN ? list.scan.at(-1)!.seq : 0;
       const [chain, names, known] = [await admin.audit.chain(), await chatNames(), await knownAgents()];
-      return () => auditPage(list.matches, filter, list.agents, chain, now(), names, waitFor(list.scan), end > 1 ? auditUrl(filter, filter.view, end) : undefined, list.scan, known);
+      return () => auditPage(list.matches, filter, list.agents, chain, now(), names, waitFor(list.scan), end > 1 ? auditUrl(filter, filter.view, end) : undefined, list.scan, known, hosted);
     }
     const after = /^[1-9][0-9]{0,15}$/.test(params.get("after") ?? "") ? Number(params.get("after")) : 0;
     const window = new URLSearchParams(params);
@@ -549,7 +549,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     const end = after + AUDIT_SCAN;
     const more = (await admin.audit.head()).seq > end;
     const [chain, names, known] = [await admin.audit.chain(), await chatNames(), await knownAgents()];
-    return () => auditPage([...list.matches].reverse(), filter, list.agents, chain, now(), names, waitFor(list.scan), more ? auditUrl(filter, filter.view, end) : undefined, list.scan, known);
+    return () => auditPage([...list.matches].reverse(), filter, list.agents, chain, now(), names, waitFor(list.scan), more ? auditUrl(filter, filter.view, end) : undefined, list.scan, known, hosted);
   }
 
   /** The number in the menu. Read only. A failed read gives no number: it must not lose the page, which can hold a new token. */
@@ -819,7 +819,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     // A removed agent can have the same name as the agent of this entry. The log near the entry still has its ID.
     const near = [...history, ...await admin.audit.page({ beforeSeq: seq, limit: AUDIT_SCAN })];
     const known = [...await knownAgents(), ...new Set(near.flatMap((row) => entryAgents(row.entry)))];
-    return c.show(200, "Activity", "audit", auditEntryPage(seq, found.entry, now(), await chatNames(), waitFor(history), known, activityQuery(c.url.searchParams)));
+    return c.show(200, "Activity", "audit", auditEntryPage(seq, found.entry, now(), await chatNames(), waitFor(history), known, activityQuery(c.url.searchParams), hosted));
   });
   // the requests that wait for the owner. The answer goes through the lifecycle: the first answer wins.
   // A GET makes no decision. The read applies an expiry that is due and writes its audit entry, as the local command does.
@@ -1057,7 +1057,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
         // The folder form needs suggestions even before the first rule.
         driveFolders.forRules(),
       ]));
-      const labels = ruleLabels(rules, names, [...await knownAgents(), ...await agentIds()], vaultDefault);
+      const labels = ruleLabels(rules, names, [...await knownAgents(), ...await agentIds()], vaultDefault, hosted);
       // The bounded lookups report outages as empty results. Keep useful partial answers.
       if ((chats || pages || events || folders) && !labels.folders.length && !Object.keys(labels.names).length) return unavailable();
       return json(res, 200, labels);
@@ -1172,7 +1172,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
   /** The confirmation page of a removal. `confirmed`: the version that the owner confirmed, when the rule or the effect is another one now. The page shows the ones of now. */
   const askRemoval = async (c: Context, rule: RuleRow, confirmed?: string) => {
     const source = ruleSource(c);
-    const { now: words, version, ...ask } = ruleRemoval(rule, await admin.rules.list(), await chatNames(), vaultDefault, [...await knownAgents(), ...await agentIds()]);
+    const { now: words, version, ...ask } = ruleRemoval(rule, await admin.rules.list(), await chatNames(), vaultDefault, [...await knownAgents(), ...await agentIds()], hosted);
     const fields: [string, string][] = [["version", version], ...ruleSourceFields(source)];
     if (c.form?.get("decision") === "remove") fields.push(["decision", "remove"]);
     const cancel = source ? ruleReturn(source) : originPage(c.input);
@@ -1206,7 +1206,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     const rule = await ruleOf(c, id!);
     if (!rule) return;
     if (rule.source !== "owner") return redirect(c.res, "/rules");
-    return c.show(200, `Edit rule ${id}`, "rules", editRulePage(rule, await agentIds(), c.csrf, undefined, cachedRuleNames(), await admin.rules.list(), vaultDefault, await knownAgents(), ruleSource(c)));
+    return c.show(200, `Edit rule ${id}`, "rules", editRulePage(rule, await agentIds(), c.csrf, undefined, cachedRuleNames(), await admin.rules.list(), vaultDefault, await knownAgents(), ruleSource(c), hosted));
   });
   add("rules.update", "POST", "/rules/:id", "owner", async (c, [id]) => {
     if (c.form!.get("decision") === "remove") return deleteRule(c, [id!]);
@@ -1231,7 +1231,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
       }
       if (!(error instanceof RuleInputError || error instanceof RuleConflictError)) throw error;
       await c.current();
-      return c.show(400, `Edit rule ${id}`, "rules", editRulePage(rule, await agentIds(), c.csrf, input, cachedRuleNames(), await admin.rules.list(), vaultDefault, await knownAgents(), ruleSource(c)), { kind: "error", text: error.message });
+      return c.show(400, `Edit rule ${id}`, "rules", editRulePage(rule, await agentIds(), c.csrf, input, cachedRuleNames(), await admin.rules.list(), vaultDefault, await knownAgents(), ruleSource(c), hosted), { kind: "error", text: error.message });
     }
     return redirect(c.res, ruleReturn(ruleSource(c), "updated"));
   });

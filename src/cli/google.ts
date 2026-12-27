@@ -6,9 +6,10 @@ import { loadEnv, type Config } from "../config.js";
 import { SESSION_MS, type EmailAccountRow } from "../messages/email/accounts.js";
 import { checkAccount } from "../messages/email/check.js";
 import { normalizeAddress } from "../messages/email/uri.js";
-import { authorizationUrl, exchangeCode, fetchProfileAddress, calendarAccessOf, driveAccessOf, googleClient, newState, pkcePair, revokeToken, TokenRefusalError,
+import { authorizationUrl, exchangeCode, fetchProfileAddress, calendarAccessOf, driveAccessOf, gmailAccessOf, googleClient, newState, pkcePair, revokeToken, TokenRefusalError,
   type GoogleClient, type TokenSet } from "../google/oauth.js";
 import { TokenStore } from "../google/tokens.js";
+import { gmailAccess } from "../gmail/accounts.js";
 import { CALLBACK_PATH, TAILNET_CALLBACK_PORT, listenLoopback, loopbackCallbackUrl, redirectRegistered, staleCallbackUrl, tailnetCallbackUrl } from "../google/redirect.js";
 import { askOf, serveRoute, sleep, tailscaleDnsName, tailscaleServeStatus, UNKNOWN, validCallbackHost, writeConfigValue, type Command, type IO } from "./shared.js";
 import { paths } from "../setup/paths.js";
@@ -150,13 +151,16 @@ export const google: Command = async (sub, rest, { io, openManaged }) => {
     return r.status === "ok" ? 0 : 1;
   };
   const tokens = new TokenStore(paths.googleDir(), () => googleClient(config, loadEnv()));
-  const scopeReport = (id: string, scope: string) => {
+  const scopeReport = (id: string, scope: string, path: EmailAccountRow["path"]) => {
     // One line of the scopes that the account has, then one line for each connector that is off or partly off.
     const calendar = calendarAccessOf(scope);
     const drive = driveAccessOf(scope);
-    const have = ["Gmail read", ...(calendar.write ? ["Google Calendar read", "Google Calendar events"] : calendar.read ? ["Google Calendar read"] : []),
+    const gmail = gmailAccessOf(scope);
+    const have = [gmail.write ? "Gmail read and write" : "Gmail read", ...(calendar.write ? ["Google Calendar read", "Google Calendar events"] : calendar.read ? ["Google Calendar read"] : []),
       ...(drive.write ? ["Google Drive read and write"] : drive.read ? ["Google Drive read"] : [])];
     io.out(`Scopes: ${have.join(", ")}.`);
+    if (!gmail.write) io.err(`Changes to Gmail are off. To turn them on, run warden google reconsent ${id} and tick the Gmail boxes.`);
+    else if (path !== "api") io.err(`Changes to Gmail need the Gmail API path. To turn them on, run warden google path ${id} api.`);
     // the same read-only rule as the MCP tools and the Connections page.
     if (calendar.read && !calendar.write) io.err(`New Google Calendar events are off. To turn them on, run warden google reconsent ${id} and tick the calendar boxes.`);
     else if (!calendar.read) io.err(`Google Calendar is off (missing ${calendar.missing.map((m) => m.replace(/^.*\//, "")).join(", ")}). To turn it on, run warden google reconsent ${id} and tick the calendar boxes.`);
@@ -210,11 +214,11 @@ export const google: Command = async (sub, rest, { io, openManaged }) => {
       throw refusal;
     }
     io.out(`Connected ${signedIn} as "${values.id}" (path ${path}).`);
-    scopeReport(values.id, set.scope);
+    scopeReport(values.id, set.scope, path);
     return await checkSelected(accounts.get(values.id)!);
   }
   if (sub === "reconsent") {
-    // sign in again for the union of scopes (Gmail read, Calendar read, Calendar events, Drive read, Drive). Gmail keeps working meanwhile.
+    // sign in again for the union of scopes (Gmail read, Gmail changes, Calendar read, Calendar events, Drive read, Drive). Gmail keeps working meanwhile.
     // It also renews a sign-in that Google ended. The account is optional when there is only one.
     const { values, positionals } = parseArgs({ args: rest, allowPositionals: true, options: { paste: { type: "boolean" } } });
     if (positionals.length > 1) throw new Error("Usage: warden google reconsent [<id>] [--paste]");
@@ -244,14 +248,20 @@ export const google: Command = async (sub, rest, { io, openManaged }) => {
       accounts.setStatus(account.id, "unavailable", "check_required");
     }).immediate();
     io.out(`Signed in again as ${signedIn} for "${account.id}".`);
-    scopeReport(account.id, set.scope);
+    scopeReport(account.id, set.scope, account.path);
     return await checkSelected(accounts.get(account.id)!);
   }
-  if (sub === "list" && !rest.length) {
+  if (sub === "list") {
+    // The plain record keeps its 7 fields, because scripts read it. --extended adds the Gmail field at the end.
+    const { values, positionals } = parseArgs({ args: rest, allowPositionals: true, options: { extended: { type: "boolean" } } });
+    if (positionals.length) return UNKNOWN;
+    const access = new Map(gmailAccess(accounts, tokens).map((g) => [g.account.id, g]));
     const rows: GoogleRow[] = [];
     for (const a of accounts.list()) {
       let calendar: GoogleRow["calendar"] = "off";
       let drive: GoogleRow["drive"] = "off";
+      const mail = access.get(a.id);
+      const gmail: GoogleRow["gmail"] = mail?.write ? "on" : mail?.read ? "read" : "off";
       try {
         const saved = tokens.load(a.id);
         const calendarScopes = saved ? calendarAccessOf(saved.scope) : null;
@@ -259,8 +269,8 @@ export const google: Command = async (sub, rest, { io, openManaged }) => {
         const access = saved ? driveAccessOf(saved.scope) : null;
         if (access?.read) drive = access.write ? "on" : "read";
       } catch { /* the status shows it */ }
-      if (io.ui?.tty) rows.push({ ...a, calendar, drive });
-      else io.out(`${a.id}\t${a.address}\t${a.path}\t${a.status}${a.status_detail ? ` (${a.status_detail})` : ""}\t${a.checked_at ?? "-"}\tcalendar:${calendar}\tdrive:${drive}`);
+      if (io.ui?.tty) rows.push({ ...a, calendar, drive, gmail });
+      else io.out(`${a.id}\t${a.address}\t${a.path}\t${a.status}${a.status_detail ? ` (${a.status_detail})` : ""}\t${a.checked_at ?? "-"}\tcalendar:${calendar}\tdrive:${drive}${values.extended ? `\tgmail:${gmail}` : ""}`);
     }
     if (io.ui?.tty) for (const line of renderGoogle(io.ui, rows)) io.out(line);
     return 0;

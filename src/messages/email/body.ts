@@ -19,6 +19,34 @@ export function decodeBase64Url(data: string): string {
   return Buffer.from(data, "base64url").toString("utf8");
 }
 
+/**
+ * The bytes of strict base64url (RFC 4648, 5). null: another character, padding of a wrong length, a cut last group or
+ * leftover bits. Buffer.from drops such data without an error, so a part of the text would disappear.
+ */
+export function base64UrlBytes(data: string): Buffer | null {
+  const digits = data.replace(/={1,2}$/, "");
+  if (!/^[A-Za-z0-9_-]*$/.test(digits) || digits.length !== data.length && data.length % 4 !== 0) return null;
+  const bytes = Buffer.from(digits, "base64url");
+  return bytes.toString("base64url") === digits ? bytes : null;
+}
+
+/**
+ * The text of one MIME part. `declared`: the charset that its Content-Type header names, from the one parser of that header
+ * (contentTypeOf in src/gmail/raw.ts). This function never reads the header itself. null: it names none, so the text reads as UTF-8.
+ * US-ASCII has 7 bits, so a byte above 127 is not valid in it.
+ * null: the charset is not supported, or the bytes are not valid in it. The caller must then say that the text is unreadable.
+ */
+export function decodeTextPart(data: string, declared: string | null): string | null {
+  const bytes = base64UrlBytes(data);
+  if (bytes === null) return null;
+  const ascii = declared === "us-ascii" || declared === "ascii";
+  if (ascii && bytes.some((byte) => byte > 127)) return null;
+  let label = declared === null || ascii ? "utf-8" : declared;
+  // TextDecoder reads "utf-16" as little endian only. The byte order mark of the text decides.
+  if (label === "utf-16" && bytes[0] === 0xfe && bytes[1] === 0xff) label = "utf-16be";
+  try { return new TextDecoder(label, { fatal: true }).decode(bytes); } catch { return null; }
+}
+
 /** Spec §4.6: local conversion. Drops images, scripts and styles. Links stay as text. */
 export function htmlToText(html: string): string {
   return html

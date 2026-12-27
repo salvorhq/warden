@@ -4,7 +4,7 @@ import { platform, userInfo } from "node:os";
 import { loadConfig, loadEnv, serviceLabel, type Config } from "../config.js";
 import { openDiagnosticDb } from "../db.js";
 import { READER_CHECK_TIMEOUT_MS, checkReader, formatHealth, readFdaGrant, servicePid, waitsInOpen, whatsappHealth, type Health } from "../doctor.js";
-import { calendarAccessOf, driveAccessOf, googleClient, type TokenSet } from "../google/oauth.js";
+import { calendarAccessOf, driveAccessOf, gmailAccessOf, googleClient, type TokenSet } from "../google/oauth.js";
 import { staleCallbackUrl } from "../google/redirect.js";
 import { TokenStore } from "../google/tokens.js";
 import { GranolaVault } from "../granola/credentials.js";
@@ -116,7 +116,10 @@ export async function doctorRows(only: string | undefined, config: Config, openA
         let set: TokenSet | null = null;
         try { set = tokens.load(a.id); } catch { set = null; }
         if (!set) { rows.push({ source: `google ${a.id}`, status: "fail", detail: "no stored sign-in", fix: reconsent }); continue; }
-        if (a.status === "ok") rows.push({ source: `gmail ${a.id}`, status: "ok", detail: `${a.address}, path ${a.path}` });
+        // A read-only Gmail is healthy. The row names the command that turns on the changes.
+        const gmail = gmailAccessOf(set.scope);
+        if (a.status === "ok") rows.push({ source: `gmail ${a.id}`, status: "ok", detail: `${a.address}, path ${a.path}, ${gmail.write && a.path === "api" ? "read and write" : "read only"}`,
+          ...(gmail.write && a.path === "api" ? {} : { fix: gmail.write ? `warden google path ${a.id} api` : reconsent }) });
         else if (a.status === "needs_reconnect") rows.push({ source: `gmail ${a.id}`, status: "fail", detail: "Google ended the sign-in", fix: reconsent });
         else rows.push({ source: `gmail ${a.id}`, status: "warn", detail: `not checked or not available (${a.status_detail ?? "unknown"})`, fix: `warden google check ${a.id}` });
         const calendar = calendarAccessOf(set.scope);

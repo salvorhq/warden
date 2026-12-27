@@ -243,7 +243,9 @@ export type GranolaRuleOperation = "transcript" | "private_notes";
  * uses create, and Google Drive uses create, update and move. Only an exact allow rule on one target skips the question.
  */
 export type WriteRuleOperation = "create" | "update" | "move" | "comment" | "delete";
-export type RuleOperation = Operation | GranolaRuleOperation | WriteRuleOperation | "*";
+/** Self-hosted Google Drive only: the opt-in of the owner to a copy into one folder, or to a restore in one folder (DriveEditPolicy). */
+export type DriveOptIn = "copy" | "restore";
+export type RuleOperation = Operation | GranolaRuleOperation | WriteRuleOperation | DriveOptIn | "*";
 export type MessageTool = "search_messages" | "get_messages" | "message_digest";
 
 export const TOOL_OPERATION: Record<MessageTool, Operation> = {

@@ -241,6 +241,8 @@ export function calendarPromptText(p: ApprovalPrompt): string {
 }
 
 export function drivePromptText(p: ApprovalPrompt): string {
+  // Trash, restore, copy and share: one line for each fact. The card makes each value one line.
+  if (p.drive?.edit) return `${card(p, "change your Google Drive")}\n\n${p.question ?? ""}`;
   const summary = (p.question ?? "").split("\n").map((line) => fullLine(line)).filter(Boolean)
     .map((line) => /[.!?]$/.test(line) ? line : line + ".").join(" ");
   if (!summary) return card(p, `${p.drive?.write ? "change" : "read"} your Google Drive`);

@@ -1388,6 +1388,18 @@
         },
         "changed": {
           "type": "boolean"
+        },
+        "file_uri": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "new_file_uri": {
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
@@ -8114,6 +8126,602 @@
     }
   },
   {
+    "name": "gdrive_trash_file",
+    "description": "Move one Google Drive file or folder to the trash. A folder takes everything in it to the trash. Warden never deletes a file for good. The owner approves each move to the trash. No rule can allow it. Warden refuses shared drives, shortcuts, files with published or limited access, and files for which Google does not show everybody with access. If the file, its folder or the access changes before Warden writes, Warden makes no change, and you must submit a new request. The answer holds no details of the file. If Warden does not know the result, do not submit the change again: tell the owner. If the result has 'pending', follow its message, then call check_request. approve_request cannot approve this change. ",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "file": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000,
+          "description": "A uri from an earlier result (gdrive:file:<id> or gdrive:folder:<id>), or a Google Drive link."
+        },
+        "account": {
+          "description": "The Google account name, such as work. Needed when several accounts are connected.",
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]{0,31}$"
+        },
+        "purpose": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000,
+          "description": "The task you work on."
+        },
+        "task_id": {
+          "description": "Your task id, if you have one.",
+          "type": "string",
+          "maxLength": 200
+        }
+      },
+      "required": [
+        "file",
+        "purpose"
+      ],
+      "$schema": "http://json-schema.org/draft-07/schema#"
+    },
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "status": {
+          "type": "string",
+          "enum": [
+            "ok",
+            "not_available",
+            "clarify",
+            "resolver_unavailable"
+          ]
+        },
+        "source": {
+          "type": "string",
+          "const": "gdrive"
+        },
+        "account": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "file_uri": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "new_file_uri": {
+          "description": "The uri of the copy, after gdrive_copy_file made it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "changed": {
+          "type": "boolean"
+        },
+        "pending": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "request_id": {
+                  "type": "string"
+                },
+                "expires_at": {
+                  "type": "string"
+                },
+                "items": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "message": {
+                  "type": "string"
+                },
+                "approval_url": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "request_id",
+                "expires_at",
+                "items",
+                "message"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "message": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "status",
+        "source",
+        "account",
+        "file_uri",
+        "new_file_uri",
+        "changed",
+        "pending",
+        "message"
+      ],
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": true
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    }
+  },
+  {
+    "name": "gdrive_restore_file",
+    "description": "Restore one file or folder from the Google Drive trash. A folder brings back everything in it. The owner approves each restore, unless nobody else has access to the file and the owner made a rule for restores in its folder. Warden refuses shared drives, shortcuts, files with published or limited access, and files for which Google does not show everybody with access. If the file, its folder or the access changes before Warden writes, Warden makes no change, and you must submit a new request. The answer holds no details of the file. If Warden does not know the result, do not submit the change again: tell the owner. If the result has 'pending', follow its message, then call check_request. approve_request cannot approve this change. ",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "file": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000,
+          "description": "A uri from an earlier result (gdrive:file:<id> or gdrive:folder:<id>), or a Google Drive link."
+        },
+        "account": {
+          "description": "The Google account name, such as work. Needed when several accounts are connected.",
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]{0,31}$"
+        },
+        "purpose": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000,
+          "description": "The task you work on."
+        },
+        "task_id": {
+          "description": "Your task id, if you have one.",
+          "type": "string",
+          "maxLength": 200
+        }
+      },
+      "required": [
+        "file",
+        "purpose"
+      ],
+      "$schema": "http://json-schema.org/draft-07/schema#"
+    },
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "status": {
+          "type": "string",
+          "enum": [
+            "ok",
+            "not_available",
+            "clarify",
+            "resolver_unavailable"
+          ]
+        },
+        "source": {
+          "type": "string",
+          "const": "gdrive"
+        },
+        "account": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "file_uri": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "new_file_uri": {
+          "description": "The uri of the copy, after gdrive_copy_file made it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "changed": {
+          "type": "boolean"
+        },
+        "pending": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "request_id": {
+                  "type": "string"
+                },
+                "expires_at": {
+                  "type": "string"
+                },
+                "items": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "message": {
+                  "type": "string"
+                },
+                "approval_url": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "request_id",
+                "expires_at",
+                "items",
+                "message"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "message": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "status",
+        "source",
+        "account",
+        "file_uri",
+        "new_file_uri",
+        "changed",
+        "pending",
+        "message"
+      ],
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": true
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    }
+  },
+  {
+    "name": "gdrive_copy_file",
+    "description": "Copy one Google Drive file to a folder, with a new name. Google Drive cannot copy a folder. You need access to read the file. The owner approves each copy, unless nobody else has access to the destination folder and the owner made a rule for copies into that folder. Warden refuses shared drives, shortcuts, files with published or limited access, and files for which Google does not show everybody with access. If the file, its folder or the access changes before Warden writes, Warden makes no change, and you must submit a new request. The answer holds no details of the file. If Warden does not know the result, do not submit the change again: tell the owner. If the result has 'pending', follow its message, then call check_request. approve_request cannot approve this change. ",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "file": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000,
+          "description": "A uri from an earlier result (gdrive:file:<id> or gdrive:folder:<id>), or a Google Drive link."
+        },
+        "account": {
+          "description": "The Google account name, such as work. Needed when several accounts are connected.",
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]{0,31}$"
+        },
+        "purpose": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000,
+          "description": "The task you work on."
+        },
+        "task_id": {
+          "description": "Your task id, if you have one.",
+          "type": "string",
+          "maxLength": 200
+        },
+        "folder": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000,
+          "description": "The destination folder uri (gdrive:folder:<id>), or a Drive folder link."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255,
+          "description": "The name of the copy, with no space at the start or at the end."
+        }
+      },
+      "required": [
+        "file",
+        "purpose",
+        "folder",
+        "name"
+      ],
+      "$schema": "http://json-schema.org/draft-07/schema#"
+    },
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "status": {
+          "type": "string",
+          "enum": [
+            "ok",
+            "not_available",
+            "clarify",
+            "resolver_unavailable"
+          ]
+        },
+        "source": {
+          "type": "string",
+          "const": "gdrive"
+        },
+        "account": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "file_uri": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "new_file_uri": {
+          "description": "The uri of the copy, after gdrive_copy_file made it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "changed": {
+          "type": "boolean"
+        },
+        "pending": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "request_id": {
+                  "type": "string"
+                },
+                "expires_at": {
+                  "type": "string"
+                },
+                "items": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "message": {
+                  "type": "string"
+                },
+                "approval_url": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "request_id",
+                "expires_at",
+                "items",
+                "message"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "message": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "status",
+        "source",
+        "account",
+        "file_uri",
+        "new_file_uri",
+        "changed",
+        "pending",
+        "message"
+      ],
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": true
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    }
+  },
+  {
+    "name": "gdrive_share_file",
+    "description": "Share one Google Drive file or folder with one person, by email address. For a folder, the person gets access to this folder. Files and subfolders normally inherit that access. Some subfolders can restrict access. Warden cannot share with a link, a group or a whole domain, and it cannot change the owner. You need access to read the file. The owner approves each share. No rule can allow it. Warden refuses shared drives, shortcuts, files with published or limited access, and files for which Google does not show everybody with access. If the file, its folder or the access changes before Warden writes, Warden makes no change, and you must submit a new request. The answer holds no details of the file. If Warden does not know the result, do not submit the change again: tell the owner. If the result has 'pending', follow its message, then call check_request. approve_request cannot approve this change. ",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "file": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000,
+          "description": "A uri from an earlier result (gdrive:file:<id> or gdrive:folder:<id>), or a Google Drive link."
+        },
+        "account": {
+          "description": "The Google account name, such as work. Needed when several accounts are connected.",
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]{0,31}$"
+        },
+        "purpose": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000,
+          "description": "The task you work on."
+        },
+        "task_id": {
+          "description": "Your task id, if you have one.",
+          "type": "string",
+          "maxLength": 200
+        },
+        "email": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 254,
+          "description": "The email address of one person."
+        },
+        "role": {
+          "type": "string",
+          "enum": [
+            "reader",
+            "commenter",
+            "writer"
+          ],
+          "description": "reader can view, commenter can comment, writer can edit."
+        },
+        "send_notification_email": {
+          "default": false,
+          "description": "Ask Google to send an email about it to this person. Default false.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "file",
+        "purpose",
+        "email",
+        "role"
+      ],
+      "$schema": "http://json-schema.org/draft-07/schema#"
+    },
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "status": {
+          "type": "string",
+          "enum": [
+            "ok",
+            "not_available",
+            "clarify",
+            "resolver_unavailable"
+          ]
+        },
+        "source": {
+          "type": "string",
+          "const": "gdrive"
+        },
+        "account": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "file_uri": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "new_file_uri": {
+          "description": "The uri of the copy, after gdrive_copy_file made it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "changed": {
+          "type": "boolean"
+        },
+        "pending": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "request_id": {
+                  "type": "string"
+                },
+                "expires_at": {
+                  "type": "string"
+                },
+                "items": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "message": {
+                  "type": "string"
+                },
+                "approval_url": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "request_id",
+                "expires_at",
+                "items",
+                "message"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "message": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "status",
+        "source",
+        "account",
+        "file_uri",
+        "new_file_uri",
+        "changed",
+        "pending",
+        "message"
+      ],
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": true
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    }
+  },
+  {
     "name": "gcal_update_event",
     "description": "Change one event that the owner organizes. Give only the fields that change. The owner sees each field before and after the change. The owner approves each change, unless the event has no guests before and after it and the owner made a rule for this calendar. Warden refuses events that repeat, events with attachments, and special events such as out of office, focus time, working locations and birthdays. If the event changes before Warden writes, Warden makes no change, and you must submit a new request. The answer holds no details of the event. If Warden does not know the result, do not submit the change again: tell the owner. If the result has 'pending', follow its message, then call check_request. approve_request cannot approve this change. ",
     "inputSchema": {
@@ -13403,6 +14011,18 @@
         },
         "changed": {
           "type": "boolean"
+        },
+        "file_uri": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "new_file_uri": {
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [

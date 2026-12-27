@@ -293,6 +293,11 @@ function rebuildRules(db: SqlDatabase, temp: string): void {
   const updated = statement(db, "UPDATE sqlite_sequence SET seq = MAX(seq, ?) WHERE name = 'rules'").run(previousSequence);
   if (!updated.changes) statement(db, "INSERT INTO sqlite_sequence (name, seq) VALUES ('rules', ?)").run(previousSequence);
 }
+/** Rebuild the rules table only when its CHECK list lacks a current operation. It drops the indexes of the table. */
+export function updateRuleOperations(db: SqlDatabase): void {
+  const stored = rulesSql(db);
+  if (RULE_OPERATIONS.some((op) => !stored.includes(`'${op}'`))) rebuildRules(db, "rules_next");
+}
 
 /** true when a stored memory table has an older CHECK list (no grok-build tool, session kind or sqlite method). */
 export function memoryTablesOutdated(db: SqlDatabase): boolean {
@@ -369,8 +374,7 @@ export function adoptLegacy(db: SqlDatabase, rebuild: boolean): void {
   // rebuild once when the stored CHECK list lacks any current operation (transcript and private_notes;
   // the shared connector prep: the Notion, Calendar and Drive writes). Every branch adds operations to RULE_OPERATIONS
   // only, so this one "any missing" check covers them all. Rule IDs, notes and the sequence stay.
-  const stored = rulesSql(db);
-  if (RULE_OPERATIONS.some((op) => !stored.includes(`'${op}'`))) rebuildRules(db, "rules_next");
+  updateRuleOperations(db);
   // a database from an earlier build of this branch. SQLite adds a column without a rebuild.
   if (!columnsOf(db, "memory_versions").has("forgotten_at")) db.exec("ALTER TABLE memory_versions ADD COLUMN forgotten_at TEXT");
   if (!columnsOf(db, "memory_files").has("last_version")) {

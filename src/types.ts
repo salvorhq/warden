@@ -23,6 +23,7 @@ export type ToolName = keyof ConnectorToolNames
   /** Google Drive tools. */
   | "gdrive_search" | "gdrive_list_folder" | "gdrive_get_file" | "gdrive_read_file"
   | "gdrive_create_file" | "gdrive_update_file" | "gdrive_upload_file" | "gdrive_move_file"
+  | "gdrive_trash_file" | "gdrive_restore_file" | "gdrive_copy_file" | "gdrive_share_file"
   /**
    * Historical GAIA audit entries only. Warden no longer writes them, but old audit logs hold them, and the
    * Activity page and the hash chain check must still read them. memory_capture, memory_forget, memory_correct and
@@ -135,7 +136,7 @@ export interface ApprovalPrompt {
   /** a Google Calendar request. `question` holds the plain-language summary. */
   calendar?: { create: boolean; edit?: true };
   /** a Google Drive request. `question` holds the plain-language summary. */
-  drive?: { write: boolean };
+  drive?: { write: boolean; edit?: true };
 }
 
 export type ApprovalResult =

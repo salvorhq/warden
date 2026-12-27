@@ -1396,7 +1396,7 @@ The stored request holds the details of the event, because the approval and the 
 
 ## Google Drive
 
-Agents can find, read, add, change and move the owner's Google Drive files.
+Agents can find, read, add, change and move the owner's Google Drive files. In self-hosted Warden, they can also move a file to the trash, restore it, copy it and share it with one person.
 Warden asks the owner before every change, unless a rule allows that one kind of change in that one folder.
 
 Google Drive uses the Google account of a Gmail connection.
@@ -1433,6 +1433,10 @@ Agent tools:
 | `gdrive_upload_file` | One new file from base64 bytes. At most 5 MiB. |
 | `gdrive_update_file` | A new name, description or content for one file. |
 | `gdrive_move_file` | One file goes into another folder. |
+| `gdrive_trash_file` | One file or folder goes to the trash. Self-hosted Warden only. |
+| `gdrive_restore_file` | One file or folder comes back from the trash. Self-hosted Warden only. |
+| `gdrive_copy_file` | A copy of one file, with a new name, in a folder. Self-hosted Warden only. |
+| `gdrive_share_file` | Access to one file or folder for one person: reader, commenter or writer. Self-hosted Warden only. |
 
 File names and file content are untrusted text from third parties.
 
@@ -1452,6 +1456,89 @@ Each approval covers one call. A read of one file asks about that file. A search
 A repeat of the same new file finds the first file. Warden never makes it twice.
 After a time-out, Warden does not retry the change. See "Changes to Drive, Calendar and Notion".
 The audit stores hashes and sizes, not file names or content.
+
+### Trash, restore, copy and share
+
+`gdrive_trash_file`, `gdrive_restore_file`, `gdrive_copy_file` and `gdrive_share_file` exist only in self-hosted Warden. They have one shared check.
+
+Warden never deletes a file for good. It only moves a file to the trash. Google deletes a file in the trash after 30 days.
+
+An agent without access to a file cannot use these tools on it. Warden answers like an unknown file and asks you nothing.
+
+These changes always ask you. No rule can allow them:
+
+- Each move to the trash.
+- Each share.
+- Each restore of a folder.
+- Each restore of a file that another person can open, or that is below a folder that another person can open.
+- Each copy into a folder that another person can open, or that is below such a folder.
+
+These two changes can run without a question. Each one is off until you turn it on with an Allow rule of its own on that exact folder:
+
+| Change | Rule |
+|---|---|
+| A restore of a file that only you can open | "Restoring from the trash" (`restore`) on the folder that holds the file |
+| A copy into a folder that only you can open | "Copying" (`copy`) on the destination folder. The agent must also have access to read the file without a question. |
+
+To add one, open **Rules** and choose **Add custom rule**. Choose the agent, Google Drive, "Always allow", the action, and one folder. `warden rule list` shows these rules in the CLI. You change and delete rules only in the web app.
+
+No other rule allows these two changes. This includes a rule for "Adding" (`create`) or "Changing" (`update`), a rule on a folder further up, a rule on all of Drive, and a rule for any kind of request. So the rules that you had before this version allow no copy and no restore.
+
+A `copy` or `restore` rule gives no access of its own, and it closes nothing. The agent also needs access to add files to the destination folder of a copy, or to change the file of a restore. That access can be one that asks. An Ask rule for `create` or `update` on the same folder, or an Ask rule on the file, still asks. The rule of the agent comes before the rule for any agent.
+
+A Deny rule wins over every Allow rule and over your approval. Warden checks these targets for the agent and for any agent:
+
+- The file, each folder above it, all of Drive and the Google account (`email:<id>:*`).
+- For a copy: the destination folder and each folder above it.
+- The owner of the file, the owner of the destination folder, and the person who gets access: the address, the domain and the label.
+
+A Deny for the operation, for reading, or for any kind of request counts:
+
+| Tool | Operations of a Deny that stop it |
+|---|---|
+| `gdrive_trash_file` | `delete`, `update`, `move`, `read` |
+| `gdrive_restore_file` | `restore`, `delete`, `update`, `move`, `read` |
+| `gdrive_copy_file` | `copy` and `read` on the file. `copy`, `create` and `read` on the destination folder. |
+| `gdrive_share_file` | `update`, `read` |
+
+The operation `delete` of a Drive rule is the move to the trash. Only a Deny can name it. A share has no operation of its own: a Deny for `update` or `read` stops it, and no rule can allow it. Warden does not look for a Deny rule on a file inside a folder that you trash, restore or share. You always approve these changes yourself.
+
+Only you can approve, in the web app, with `warden approval`, or in a form of the agent's own app. `approve_request` cannot approve these changes.
+
+The approval shows the name, the type, the folder, the owner, everybody with access, and the Google account. It also shows:
+
+- For the trash or a restore of a folder: a warning that the change applies to everything in it.
+- For a share of a folder: a warning that the person gets access to this folder. Files and subfolders normally inherit that access. Some subfolders can restrict access.
+- For a restore: everybody with access to the folder that holds the file.
+- For a copy: the new name, the destination folder, its owner, and everybody with access to it.
+- For a share: the address, the role, and whether Warden asks Google to send an email.
+
+The new name shows exactly, with the same codes as [a calendar event](#changes-of-existing-events). In a name that Drive has already, a special space shows as a usual space. Warden refuses a new name or an address from the agent with a control character, a line break, a tab or a direction sign. It also refuses a new name with a space at the start or at the end, so the copy gets exactly the name that the agent gave. It does not refuse a file because of its present name.
+
+Before each try to write, Warden reads the file, its access list, its folders and the destination again, and does all checks again. This also applies after Google refuses a token (HTTP 401). If one of these facts changed after the request started, Warden makes no change, and the approval does not count any more. The agent must submit a new request. Google Drive has no write that depends on a version, so a very short time stays between the last read and the write. Warden does not see a change of the content of the file.
+
+If Warden cannot know whether Google made the change, it does not try again. See [the write protocol](#changes-to-drive-calendar-and-notion-the-write-protocol). This includes HTTP 400 to a share with an email, because Google can share the file and then fail to send the email.
+
+Warden refuses these in this version:
+
+- A file in a shared drive, or a destination in a shared drive.
+- A shortcut.
+- `root` as a file or a folder. The real ID of My Drive works as a destination of a copy.
+- A trash, a restore or a share of My Drive itself.
+- A file with an owner or an access list that Google does not show completely, or with more than 200 entries in the list.
+- A file, a destination folder, or the folder of a restored file with published access (`view=published`). Warden asks Google for this access in each read of an access list, and it cannot show who can open the published version.
+- The same with limited access (`view=metadata`) or another view. Such a person can see the details of a folder, but perhaps not its contents, so Warden cannot tell who can open a file in it.
+- The same when the access list does not have exactly one owner, or has another owner than the file.
+- A copy of a folder.
+- A file in the trash, for a copy or a share.
+- A restore of a file below a folder that is in the trash.
+- A change that the Google account itself cannot make.
+- A share with a person who has access already.
+- A share with a link, a group or a whole domain, more than one address, and a change of the owner. Google decides what an address is, so Warden checks its answer: if Google does not confirm that address and that role for one person, Warden does not report success.
+
+Warden cannot change or remove access, and it cannot add a message to the email of a share.
+
+The stored request holds the names, the owners, the access lists and the address, because the approval and the check before the write need them. The audit holds only IDs, the role, the email choice and a hash. Warden keeps the stored request in its database after the change, like the other write requests. No job removes it. The agent gets no details of the file in the answer.
 
 ## Removed: GAIA memory
 

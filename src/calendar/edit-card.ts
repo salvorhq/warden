@@ -16,7 +16,7 @@ export class UnshowableChange extends Error {}
  * and another character without a visible form is its code, such as \u{00A0}. So no text can look like a code, and two different texts
  * never give the same line. It never refuses a text. The tags of a flag, such as the flag of England, are a part of the emoji.
  */
-function visible(value: string): string {
+export function visible(value: string): string {
   return value.replaceAll("\\", "\\\\").replaceAll("\n", "\\n").replaceAll("\r", "\\r").replaceAll("\t", "\\t")
     .replace(/\p{RGI_Emoji_Tag_Sequence}|(?! )[\p{Zs}\p{Zl}\p{Zp}\p{Cc}\p{Cs}\u2800\ufff9-\ufffb[\p{Default_Ignorable_Code_Point}--[\u200c\u200d\p{Variation_Selector}]]]/gv,
       (found) => found.startsWith("🏴") ? found : `\\u{${codePoint(found)}}`);

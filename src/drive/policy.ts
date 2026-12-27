@@ -1,11 +1,13 @@
 import { applyPurpose } from "../policy.js";
 import type { RuleRow, RuleStore } from "../rules.js";
-import type { DriveOperationName } from "../messages/types.js";
+import type { DriveOperationName, DriveOptIn, RuleOperation } from "../messages/types.js";
 import type { ResourceDecision, RuleDecision, RuleSource } from "../types.js";
 import { ALL_DRIVE, FOLDER_URI, fileUri, folderUri } from "./uri.js";
 
 const WRITES = new Set<DriveOperationName>(["create", "update", "move"]);
 export const isWrite = (op: DriveOperationName): boolean => WRITES.has(op);
+/** Only DriveEditPolicy reads these rules. Here they give no access and close nothing. */
+export const isOptIn = (op: RuleOperation): op is DriveOptIn => op === "copy" || op === "restore";
 
 /**
  * What one Drive call touches.
@@ -35,7 +37,7 @@ const CLOSED = "closed" as const;
  *    A folder rule covers its subfolders. A file rule never gives access. The nearest folder level with a rule decides. In one level, "ask" wins over "allow".
  *    A subfolder with its own rule keeps it under a parent without one.
  *    A folder rule that names only other operations closes the folder for this operation: a read-only folder under a
- *    read-write folder denies writes. Warden does not look further up. The agent's own rules on the folder come before the rules for all agents.
+ *    read-write folder denies writes. A rule for a copy or a restore closes nothing. Warden does not look further up. The agent's own rules on the folder come before the rules for all agents.
  * 3. No rule in the chain and no rule on all of Drive means deny.
  * 4. A rule on the file itself, if one exists, then decides between allow and ask.
  * Writes (create, update, move) are stricter: only an allow rule with that exact operation on a folder allows a write without a question.
@@ -56,7 +58,7 @@ export class DrivePolicy {
   private pick(who: string, resource: string, op: DriveOperationName): Pick<Found, "row" | "decision"> | typeof CLOSED | undefined {
     const rows = this.rules.allFor(who, resource, "owner");
     const row = rows.find((r) => r.operation === op) ?? rows.find((r) => r.operation === "*");
-    if (!row) return rows.some((r) => r.decision !== "deny") ? CLOSED : undefined;
+    if (!row) return rows.some((r) => r.decision !== "deny" && !isOptIn(r.operation)) ? CLOSED : undefined;
     if (row.decision === "deny") return undefined;
     const weak = row.decision === "allow" && isWrite(op) && (row.operation !== op || !FOLDER_URI.test(resource));
     return { row, decision: weak ? "ask" : row.decision };

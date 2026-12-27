@@ -193,6 +193,9 @@ const OPERATION_VERB: Record<string, [string, string]> = {
   move: ["move", "moves"],
   comment: ["comment on", "comments on"],
   delete: ["delete", "deletes"],
+  // Only Google Drive in self-hosted Warden.
+  copy: ["copy files into", "copies files into"],
+  restore: ["restore files from the trash in", "restores files from the trash in"],
 };
 const VAULT_VERB: [string, string] = ["get", "gets"];
 /** Source verbs that differ from the Notion words. on a calendar, "create" adds events. on Drive, the writes act on files. */
@@ -202,6 +205,7 @@ const SOURCE_VERB: Record<VerbSource, Record<string, [string, string]>> = {
     create: ["add to", "adds to"],
     update: ["change files in", "changes files in"],
     move: ["move files into or out of", "moves files into or out of"],
+    delete: ["trash files in", "trashes files in"],
   },
 };
 export type VerbSource = "gcal" | "gdrive";
@@ -214,13 +218,13 @@ export function verbPhrase(decision: Decision, operation: string, vault: boolean
   return decision === "allow" ? `to ${base}` : decision === "deny" ? base : third;
 }
 
-/** Every verb phrase, for the rule form script. Keys are "decision|operation|vault". `hosted`: Warden there cannot change or delete an event. */
+/** Every verb phrase, for the rule form script. Keys are "decision|operation|vault". `hosted`: Warden there cannot change or delete an event, or trash, restore or copy a Drive file. */
 export function verbTable(hosted = false): Record<string, string> {
   const out: Record<string, string> = {};
   for (const d of Object.keys(DECISION_PHRASE) as Decision[]) {
-    for (const op of Object.keys(OPERATION_VERB)) out[`${d}|${op}|0`] = verbPhrase(d, op, false);
+    for (const op of Object.keys(OPERATION_VERB)) if (!(hosted && (op === "copy" || op === "restore"))) out[`${d}|${op}|0`] = verbPhrase(d, op, false);
     for (const source of Object.keys(SOURCE_VERB) as VerbSource[]) {
-      for (const op of Object.keys(SOURCE_VERB[source])) if (!(hosted && source === "gcal" && op !== "create")) out[`${d}|${op}|0|${source}`] = verbPhrase(d, op, false, source);
+      for (const op of Object.keys(SOURCE_VERB[source])) if (!(hosted && (source === "gcal" ? op !== "create" : op === "delete"))) out[`${d}|${op}|0|${source}`] = verbPhrase(d, op, false, source);
     }
     out[`${d}|*|1`] = verbPhrase(d, "*", true);
   }

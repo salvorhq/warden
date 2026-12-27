@@ -253,7 +253,7 @@ ${facts([
     ["Call", request.operation ? request.operation.op : null],
     ["Arguments", request.operation ? JSON.stringify(request.operation.args) : null],
   ])}
-${request[EDIT_CARD] ? html`<h2>Event</h2><div class="exact">${facts(request[EDIT_CARD].rows)}</div>` : ""}
+${request[EDIT_CARD] ? html`<h2>${request[EDIT_CARD].title ?? "Event"}</h2><div class="exact">${facts(request[EDIT_CARD].rows)}</div>` : ""}
 ${request.unreadable ? html`<p class="flash error">This Warden cannot read the request. You can only deny it.</p>` : ""}
 <h2>What it covers</h2>
 <ul class="rules">${request.items.map((item) => html`<li><span class="rule-text">${item.description || item.resource}${item.count !== null ? ` (${item.count})` : ""}</span>

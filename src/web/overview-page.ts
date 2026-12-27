@@ -42,10 +42,12 @@ export interface OverviewView {
   csrf: string;
   /** true: the hosted links. Default: the self-hosted links. */
   hosted?: boolean;
+  /** true: the hosted service has the WhatsApp bridge (HostedWebOptions.whatsappBridge). */
+  whatsappBridge?: boolean;
 }
 
-/** WhatsApp needs the desktop app on the owner's Mac, so the hosted service does not offer it. */
-const offered = (v: OverviewView) => v.connectors.filter((c) => !v.hosted || c.id !== "whatsapp");
+/** WhatsApp needs the desktop app on the owner's Mac, so the hosted service offers it only through the bridge. */
+const offered = (v: OverviewView) => v.connectors.filter((c) => !v.hosted || v.whatsappBridge || c.id !== "whatsapp");
 const hasConnectedIntegration = (v: OverviewView) => offered(v).some((c) => c.state === "ok");
 
 /* ---------- Getting started ---------- */
@@ -67,7 +69,7 @@ function gettingStarted(v: OverviewView, assets: AssetUrls): Raw | "" {
 <button type="button" class="plain" data-dismiss-onboarding aria-label="Dismiss Getting started">${glyph("close")}</button></div>
 <ol class="steps">
 ${step(1, connected, "Connect your first integration", html`<p>Choose where your private data is. Your agents get nothing until you allow it.</p>
-<div class="connect-links">${links}</div>${v.hosted ? html`<p class="hint">WhatsApp works only with self-hosted Warden on macOS.</p>` : ""}`)}
+<div class="connect-links">${links}</div>${v.hosted && !v.whatsappBridge ? html`<p class="hint">WhatsApp works only with self-hosted Warden on macOS.</p>` : ""}`)}
 ${step(2, v.agents > 0, "Connect your first AI agent", html`<p>Give Claude Code, Codex or another MCP client its own token.</p>
 <a class="button" href="/agents?add=1">Connect an agent</a>`)}
 ${step(3, called, "See your first protected call", html`<p>Ask your agent to check your inbox or calendar. Warden pauses the call until you approve it. The request shows on this Dashboard. A client that supports forms also asks you there.</p>`)}

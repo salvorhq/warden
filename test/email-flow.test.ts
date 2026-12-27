@@ -571,6 +571,41 @@ describe("EmailFlow scope identity and boundaries", () => {
     expect(result.message).toContain("Submit a new request"); expect(approver.prompts).toEqual([]); expect(fake.queries).toEqual([]);
     expect(s.pending.get(id)!.items[0]!.state).toBe("approved_once");
   });
+  type Stored = { query: Record<string, unknown>; publicArgs: Record<string, unknown> } & Record<string, unknown>;
+  const MARTA = "marta@lawfirm.example"; const RITA = "rita@agency.example";
+  const calls = {
+    search: (s: Awaited<ReturnType<typeof setup>>) => s.flow.search(s.ctx(), { query: "SPA draft", since: "7d", ...P }),
+    address: (s: Awaited<ReturnType<typeof setup>>) => s.flow.read(s.ctx(), { chat: MARTA, ...P }),
+    around: (s: Awaited<ReturnType<typeof setup>>) => s.flow.read(s.ctx(), { around: "email://salvor/msg/m1", ...P }),
+    digest: (s: Awaited<ReturnType<typeof setup>>) => s.flow.digest(s.ctx(), { window: "7d", account: "salvor", categories: ["primary"], ...P }),
+  };
+  it.each<[string, keyof typeof calls, (op: Stored) => void]>([
+    ["guard: nothing", "search", () => {}], ["guard: nothing", "address", () => {}], ["guard: nothing", "around", () => {}], ["guard: nothing", "digest", () => {}],
+    ["the selector", "address", (op) => { op.selector = `email://addr/${RITA}`; }],
+    ["the correspondent of the query", "address", (op) => { op.query.chat = RITA; op.selector = `email://addr/${RITA}`; }],
+    ["the scope", "digest", (op) => { op.scope = ["personal"]; }],
+    ["the account", "digest", (op) => { op.scope = ["personal"]; op.query.accounts = ["personal"]; }],
+    ["the categories", "digest", (op) => { op.query.categories = null; }],
+    ["the window", "digest", (op) => { op.query.since = "2020-01-01T00:00:00.000Z"; }],
+    ["the message ID", "around", (op) => { op.query.around = "email://salvor/msg/m2"; }],
+    ["the account of the message ID", "around", (op) => { op.query.accounts = null; }],
+    ["the search text", "search", (op) => { op.query.query = "invoice"; }],
+    ["the start", "search", (op) => { op.query.since = null; }],
+    ["the limit", "search", (op) => { op.query.limit = 50; }],
+    ["the operation", "search", (op) => { op.op = "digest"; }],
+    ["an unknown field", "search", (op) => { op.query.names = ["Marta"]; }],
+  ])("a stored approval with a change of %s (%s) reads nothing", async (change, kind, edit) => {
+    const s = await setup(); const id = (await calls[kind](s)).pending!.request_id;
+    const row = JSON.parse((s.db.prepare("SELECT operation FROM pending_requests WHERE id = ?").get(id) as { operation: string }).operation) as { payload: Stored };
+    edit(row.payload);
+    s.db.prepare("UPDATE pending_requests SET operation = ? WHERE id = ?").run(JSON.stringify(row), id);
+    s.pending.answer(id, { [MESSAGE_QUERY_ITEM]: "allow_once" });
+    const result = await s.flow.resume(s.ctx(), id);
+    if (change.startsWith("guard")) { expect(result.status).toBe("ok"); expect(s.pending.get(id)!.items[0]!.state).toBe("delivered"); return; }
+    expect(result).toMatchObject({ status: "not_available", chats: [], pending: null });
+    expect(fake.queries).toEqual([]); expect(fake.bodyReads).toEqual([]);
+    expect(s.pending.get(id)!.items[0]!.state).toBe("approved_once");
+  });
   it("does not add a newly connected account to a pending scope", async () => {
     const s = await setup(); s.accounts.remove("personal");
     const first = await s.flow.digest(s.ctx(), { window: "7d", ...P });

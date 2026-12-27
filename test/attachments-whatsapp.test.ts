@@ -115,6 +115,17 @@ describe("WhatsApp attachments in the message flow", () => {
     expect(s.app.audit.tail(1)[0]!.entry).toMatchObject({ tool: "get_attachment", status: "too_large", note: "too_large" });
   });
 
+  it("the self-hosted profile keeps the handle shape and one limit for each source", async () => {
+    const s = await setup();
+    const r = await s.app.messages.read(s.ctx("codex", s.allow()), { chat: CHATS.marta, purpose });
+    const row = s.app.db.prepare("SELECT type, size, locator FROM attachment_handles WHERE id = ?").get(handle(r, "Lease draft.pdf")) as { type: string; size: number; locator: string };
+    expect(row).toMatchObject({ type: "application/pdf", size: MEDIA_BYTES.pdf.length });
+    expect(Object.keys(JSON.parse(row.locator) as object).sort()).toEqual(["chat", "item", "message", "purposeFit"]);
+    const { maxBytes } = s.app.attachments.limits;
+    expect([s.app.attachments.maxBytesOf("whatsapp"), s.app.attachments.maxBytesOf("email")]).toEqual([maxBytes, maxBytes]);
+    expect(await s.app.attachments.get(s.ctx(), handle(r, "Lease draft.pdf"))).not.toHaveProperty("maxBytes");
+  });
+
   it("denied and unapproved requests expose no attachments", async () => {
     const s = await setup();
     const denied = await s.app.messages.read(s.ctx("codex", s.deny()), { chat: CHATS.marta, purpose });
@@ -177,6 +188,8 @@ describe("get_attachment over MCP", () => {
     });
     try {
       await client.connect(new StreamableHTTPClientTransport(new URL(http.urls[0]!), { requestInit: { headers: { Authorization: `Bearer ${token}` } } }));
+      const { tools } = await client.listTools();
+      expect(tools.find((t) => t.name === "get_attachment")!.description).not.toContain("For WhatsApp");
       const read = await client.callTool({ name: "get_messages", arguments: { source: "whatsapp", chat: CHATS.marta, purpose } });
       expect(prompts).toBe(1);
       const r = read.structuredContent as unknown as MessageResponse;

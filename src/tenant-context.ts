@@ -30,7 +30,7 @@ import { TrustGate, trustOf, type TrustedUpstream, type TrustState } from "./ups
 import { MessageFlow } from "./messages/flow.js";
 import { LabelStore } from "./messages/labels.js";
 import { MessagePolicy } from "./messages/policy.js";
-import type { MessageSource } from "./messages/types.js";
+import type { MessageResponse, MessageSource } from "./messages/types.js";
 import { unavailableMessageSource } from "./messages/unavailable.js";
 import { GranolaFlow } from "./granola/flow.js";
 import { GranolaPolicy } from "./granola/policy.js";
@@ -59,6 +59,10 @@ import type { SqlDatabase } from "./ports/sql.js";
 import { approvalOrigin, noApprovalNotifier, webApprovalNotifier } from "./ports/approval-notify.js";
 import { hostedWording, selfHostedWording } from "./approvals/wording.js";
 import type { SecretStore } from "./ports/secrets.js";
+import type { HostedWhatsAppBridge } from "./ports/whatsapp-bridge.js";
+import { BRIDGE_ID } from "./bridge/validate.js";
+import { messageReplyBytes } from "./mcp/reply.js";
+import type { ReplyBytes } from "./application/context.js";
 import { RuleStore } from "./rules.js";
 import type { Resolver } from "./types.js";
 import { VaultSource } from "./vault.js";
@@ -160,7 +164,8 @@ export type AnyTenantContext = Omit<TenantContext<SqlDatabase, GoogleTokenSource
 export interface AppOptions {
   /**
    * Tests pass a fixture source. buildApp: the default asks warden-whatsapp-reader over its socket.
-   * createTenantContext uses ports.whatsapp first, then this source, then a source that is never available.
+   * createTenantContext uses ports.whatsapp first, then this source, then a source that is never available. The hosted
+   * profile ignores this source: only ports.whatsappBridge gives WhatsApp there.
    */
   messageSource?: MessageSource;
   /**
@@ -253,8 +258,13 @@ export interface TenantPorts<D extends SqlDatabase = SqlDatabase, G extends Goog
   googleTokens: G;
   /** Text extraction and transcription (the AttachmentText port). Hosted: UNAVAILABLE_ATTACHMENT_TEXT. */
   attachmentText: AttachmentText<S>;
-  /** The WhatsApp source. Self-hosted: the reader socket. Absent: a source that is never available. */
+  /** The WhatsApp source. Self-hosted: the reader socket. Absent: a source that is never available. The hosted profile ignores it. */
   whatsapp?: MessageSource;
+  /**
+   * The WhatsApp bridge to the owner's Mac. Only the hosted profile reads it. Absent: hosted WhatsApp is off. The caller
+   * passes it only for a tenant with a device.
+   */
+  whatsappBridge?: HostedWhatsAppBridge;
   /**
    * The Granola and Notion credentials (the ConnectorCredentialSource port). Self-hosted: the file vaults that buildApp
    * makes (localConnectorFiles in src/runtime/connector-files.ts). Hosted: the broker adapter. This context never makes
@@ -266,7 +276,8 @@ export interface TenantPorts<D extends SqlDatabase = SqlDatabase, G extends Goog
   connectors?: ConnectorCredentials;
   /**
    * The attachment handles (the AttachmentStore port). Absent: the core store over `db`, as before. A hosted caller can
-   * pass a store that refuses an email locator with keys other than HOSTED_EMAIL_LOCATOR_KEYS (review B2).
+   * pass a store that refuses an email locator with keys other than HOSTED_EMAIL_LOCATOR_KEYS (review B2). With
+   * whatsappBridge, the store must have sourceOf(), or this context throws.
    */
   attachments?: AttachmentHandleStore;
   /** Makes the CredentialStore of this context. close() stops it. Self-hosted: the local file store. */
@@ -324,11 +335,18 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
     notifier: origin || !profile.hosted ? webApprovalNotifier(origin) : noApprovalNotifier });
   const labels = new LabelStore(db);
   // The source in use: the port, then the option (a direct caller of createTenantContext), then none.
-  const givenSource = ports.whatsapp ?? options.messageSource;
+  const bridge = profile.hosted ? ports.whatsappBridge : undefined;
+  if (bridge && !BRIDGE_ID.test(bridge.deviceId)) throw new Error("ports.whatsappBridge needs a valid device ID.");
+  // The type requires sourceOf(). A JavaScript caller can still omit it, and an expired WhatsApp handle then loses its limit (fail closed).
+  if (bridge && ports.attachments && typeof ports.attachments.sourceOf !== "function") throw new Error("ports.attachments needs sourceOf() with ports.whatsappBridge.");
+  // Hosted: only the bridge. A local source in a hosted context is a mistake of the caller, so it never counts.
+  const givenSource = profile.hosted ? bridge?.source : ports.whatsapp ?? options.messageSource;
   const messageSource = givenSource ?? unavailableMessageSource();
   const messagePolicy = new MessagePolicy(rules, labels, config.thresholds.purpose_fit_min);
   const attachmentStore = ports.attachments ?? new AttachmentStore(db, now, config.attachments.handle_ttl_minutes);
-  const whatsappMessages = new MessageFlow({ source: messageSource, policy: messagePolicy, config, now, lifecycle, attachments: attachmentStore });
+  const replyBytes: ReplyBytes = (response) => messageReplyBytes(response as MessageResponse, emailAccounts);
+  const whatsappMessages = new MessageFlow({ source: messageSource, policy: messagePolicy, config, now, lifecycle, attachments: attachmentStore, hosted: profile.hosted,
+    ...(bridge ? { bridge, replyBytes } : {}) });
   const emailAccounts = new EmailAccountStore(db, ms);
   const tokens = ports.googleTokens;
   // The bearer of a Calendar or Drive read. A display read (readOnly, the hosted approval page) takes its token from
@@ -401,12 +419,12 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
   const notionWorkspace = () => { try { return notionVault.load()?.workspace?.name ?? null; } catch { return null; } };
   const notion = new NotionFlow({ source: notionSource, policy: notionPolicy, config, now, lifecycle, workspace: notionWorkspace });
   const notionStatus = (): NotionStatus => readNotionStatus(() => notionVault.load(), () => notionSource.tools().size, !!options.notionSource, notionMcp?.blocked);
-  // The WhatsApp reader runs on the owner's Mac. The hosted profile has none.
+  // The WhatsApp reader runs on the owner's Mac. The hosted profile has none, except through the bridge of a paired Mac.
   // buildApp passes the file checks (reader socket, reader program). Here the default reads only the source in use.
-  const whatsappEnabled = !can.whatsapp ? () => false : options.whatsappEnabled ?? (() => givenSource !== undefined);
-  const whatsappSetUp = options.whatsappSetUp ?? (() => whatsappEnabled());
+  const whatsappEnabled = bridge ? () => bridge.paired() : !can.whatsapp ? () => false : options.whatsappEnabled ?? (() => givenSource !== undefined);
+  const whatsappSetUp = bridge ? whatsappEnabled : options.whatsappSetUp ?? (() => whatsappEnabled());
   const messages = new MessageRouter({ whatsapp: whatsappMessages, email: emailMessages,
-    whatsappEnabled, emailEnabled: () => emailSource.available(), now });
+    whatsappEnabled, emailEnabled: () => emailSource.available(), now, ...(bridge ? { whatsappReplyBytes: replyBytes } : {}) });
   const drivePolicy = new DrivePolicy(rules, config.thresholds.purpose_fit_min);
   const drive = new DriveFlow({ accounts: emailAccounts, tokens, policy: drivePolicy, config, now, lifecycle, hosted: profile.hosted,
     apiFor: options.driveApiFor ?? ((a) => new GoogleDriveApi({ base: config.email.google.drive_api, upload: config.email.google.drive_upload, account: a.id,

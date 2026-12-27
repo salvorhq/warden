@@ -1,0 +1,298 @@
+/**
+ * The validators of the bridge protocol. Both sides use them: Hosted Warden for the messages of the Mac, and the Mac for
+ * the messages of Hosted Warden. Each one checks an exact form: an unknown field, a wrong type or a value outside the
+ * request fails. Each failure is a BridgeError with a fixed code, so no part of a bad message reaches a log or a reply.
+ */
+import { z } from "zod";
+import { isSupportedMedia, mediaType, safeWhatsAppName } from "../attachments.js";
+import { normalize } from "../messages/query.js";
+import { parseTimeArg } from "../messages/time.js";
+import { CHAT_URI, chatOfMessage, MESSAGE_URI } from "../messages/types.js";
+import {
+  BRIDGE_ERRORS, BRIDGE_LIMITS, BRIDGE_TIMEOUTS, BridgeError,
+  type BridgeErrorCode, type HelloAckMessage, type HelloMessage, type NegotiatedLimits, type PingMessage, type PongMessage, type ProviderCapability, type RpcErrorBody, type RpcRequest,
+} from "./protocol.js";
+import {
+  WHATSAPP_CAPABILITY, WHATSAPP_LIMITS, WHATSAPP_TOOL_OPERATIONS,
+  type WhatsAppOperation, type WhatsAppResults, type WhatsAppTool, type WireAttachment,
+} from "./whatsapp-contract.js";
+
+/* ---------- Frames ---------- */
+
+export function utf8Bytes(text: string): number {
+  return new TextEncoder().encode(text).length;
+}
+
+/** The text of one WebSocket message. A binary message, invalid UTF-8 or a message over the limit fails. */
+export function decodeFrame(data: string | ArrayBuffer | Uint8Array, isBinary: boolean, maxBytes: number = BRIDGE_LIMITS.maxMessageBytes): string {
+  if (isBinary) throw new BridgeError("PROTOCOL_ERROR");
+  if ((typeof data === "string" ? utf8Bytes(data) : data.byteLength) > maxBytes) throw new BridgeError("PAYLOAD_TOO_LARGE");
+  if (typeof data === "string") return data;
+  try { return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(data); }
+  catch { throw new BridgeError("PROTOCOL_ERROR"); }
+}
+
+/** One message as JSON text. A message over the limit fails. It is never cut. */
+export function encodeMessage(message: object, maxBytes: number = BRIDGE_LIMITS.maxMessageBytes): string {
+  const text = JSON.stringify(message);
+  if (utf8Bytes(text) > maxBytes) throw new BridgeError("PAYLOAD_TOO_LARGE");
+  return text;
+}
+
+/** The parsed message with the version of this protocol. The caller checks the rest. */
+function envelope(text: string): Record<string, unknown> & { type: string } {
+  let value: unknown;
+  try { value = JSON.parse(text); } catch { throw new BridgeError("PROTOCOL_ERROR"); }
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new BridgeError("PROTOCOL_ERROR");
+  const message = value as Record<string, unknown>;
+  if (typeof message["v"] !== "number") throw new BridgeError("PROTOCOL_ERROR");
+  if (message["v"] !== 1) throw new BridgeError("UNSUPPORTED_VERSION");
+  if (typeof message["type"] !== "string") throw new BridgeError("PROTOCOL_ERROR");
+  return message as Record<string, unknown> & { type: string };
+}
+
+function check<T>(schema: z.ZodType<T>, value: unknown, code: BridgeErrorCode): T {
+  const result = schema.safeParse(value);
+  if (!result.success) throw new BridgeError(code);
+  return result.data;
+}
+
+/* ---------- Identifiers ---------- */
+
+const TOKEN = /^wdb_(t_[a-z2-7]{26})\.([0-9a-f]{32})\.([A-Za-z0-9_-]{43})$/;
+export const TENANT_ID = /^t_[a-z2-7]{26}$/;
+/** A device ID, a connection ID and a correlation ID: 16 random bytes in lowercase hexadecimal. */
+export const BRIDGE_ID = /^[0-9a-f]{32}$/;
+
+/** The routing parts of a device token, or null. The IDs prove nothing until the server checks the token. */
+export function parseBridgeToken(token: unknown): { tenantId: string; deviceId: string } | null {
+  const match = typeof token === "string" ? TOKEN.exec(token) : null;
+  return match ? { tenantId: match[1]!, deviceId: match[2]! } : null;
+}
+
+// Control characters, line separators and the characters that change the text direction.
+const UNSAFE_LABEL = /[\p{Cc}\p{Zl}\p{Zp}\u200e\u200f\u202a-\u202e\u2066-\u2069]/u;
+export function validDeviceLabel(label: unknown): label is string {
+  return typeof label === "string" && label.trim().length > 0 && label.length <= BRIDGE_LIMITS.maxLabelChars && label.isWellFormed() && !UNSAFE_LABEL.test(label);
+}
+
+/* ---------- Handshake and heartbeat ---------- */
+
+const unique = (values: readonly string[]) => new Set(values).size === values.length;
+const name = z.string().min(1).max(64);
+const capabilitySchema = z.strictObject({
+  provider: name, version: z.number().int().positive(), readOnly: z.literal(true), tools: z.array(name).min(1).max(BRIDGE_LIMITS.maxTools).refine(unique),
+});
+const helloSchema = z.strictObject({
+  v: z.literal(1), type: z.literal("hello"), bridgeVersion: z.string().regex(/^[0-9A-Za-z.+-]{1,64}$/), deviceLabel: z.string().refine(validDeviceLabel),
+  mode: z.enum(["pair", "start"]), capabilities: z.array(z.unknown()),
+});
+/** Room in one message for all of an attachment result except its base64 data: the envelope, the name and the type. */
+const ATTACHMENT_FRAME_BYTES = 2_048;
+/** A request and the largest attachment each fit one message, and the heartbeat is faster than the dead peer check. */
+const compatible = (l: NegotiatedLimits) => l.deadPeerMs > l.heartbeatMs && l.maxRequestBytes <= l.maxMessageBytes
+  && 4 * Math.ceil(l.maxAttachmentBytes / 3) + ATTACHMENT_FRAME_BYTES <= l.maxMessageBytes;
+const upTo = (max: number, min = 1) => z.number().int().min(min).max(max);
+const ackSchema = z.strictObject({
+  v: z.literal(1), type: z.literal("hello_ack"), tenantId: z.string().regex(TENANT_ID), deviceId: z.string().regex(BRIDGE_ID), connectionId: z.string().regex(BRIDGE_ID),
+  // The server can lower a limit, but not below the shortest request. It can never raise one.
+  limits: z.strictObject({
+    maxMessageBytes: upTo(BRIDGE_LIMITS.maxMessageBytes), maxRequestBytes: upTo(BRIDGE_LIMITS.maxRequestBytes, BRIDGE_LIMITS.minRequestBytes), maxAttachmentBytes: upTo(BRIDGE_LIMITS.maxAttachmentBytes),
+    maxInflight: upTo(BRIDGE_LIMITS.maxInflight), heartbeatMs: upTo(BRIDGE_LIMITS.heartbeatMs, 1_000), deadPeerMs: upTo(BRIDGE_LIMITS.deadPeerMs, 1_000),
+  }).refine(compatible),
+});
+
+/** Only the capabilities that this version knows, each one complete. An unknown provider, version or tool fails. */
+export function parseCapabilities(value: unknown): ProviderCapability[] {
+  const list = check(z.array(capabilitySchema).min(1).max(BRIDGE_LIMITS.maxProviders).refine((all) => unique(all.map((c) => c.provider))), value, "PROTOCOL_ERROR");
+  for (const c of list) {
+    if (c.provider !== WHATSAPP_CAPABILITY.provider || c.version !== WHATSAPP_CAPABILITY.version || c.tools.length !== WHATSAPP_CAPABILITY.tools.length
+      || !WHATSAPP_CAPABILITY.tools.every((tool) => c.tools.includes(tool))) throw new BridgeError("PROTOCOL_ERROR");
+  }
+  return list;
+}
+
+/** A response of the Mac before the check of its result. validateWhatsAppResult checks the result against the request. */
+export type ResponseEnvelope = { id: string } & ({ ok: true; result: unknown } | { ok: false; error: RpcErrorBody });
+
+const errorSchema = z.strictObject({ code: z.string().refine((code): code is BridgeErrorCode => Object.hasOwn(BRIDGE_ERRORS, code)), retryable: z.boolean() })
+  .refine((error) => error.retryable === BRIDGE_ERRORS[error.code]);
+const responseSchema = z.discriminatedUnion("ok", [
+  z.strictObject({ v: z.literal(1), type: z.literal("rpc_response"), id: z.string().regex(BRIDGE_ID), ok: z.literal(true), result: z.unknown() }),
+  z.strictObject({ v: z.literal(1), type: z.literal("rpc_response"), id: z.string().regex(BRIDGE_ID), ok: z.literal(false), error: errorSchema }),
+]);
+
+/** A message that the Mac sent. */
+export function parseClientMessage(text: string): HelloMessage | PingMessage | { type: "rpc_response"; response: ResponseEnvelope } {
+  const message = envelope(text);
+  switch (message.type) {
+    case "ping": check(z.strictObject({ v: z.literal(1), type: z.literal("ping") }), message, "PROTOCOL_ERROR"); return { v: 1, type: "ping" };
+    case "hello": {
+      if (utf8Bytes(text) > BRIDGE_LIMITS.maxHandshakeBytes) throw new BridgeError("PAYLOAD_TOO_LARGE");
+      const hello = check(helloSchema, message, "PROTOCOL_ERROR");
+      return { ...hello, capabilities: parseCapabilities(hello.capabilities) };
+    }
+    case "rpc_response": {
+      const response = check(responseSchema, message, "PROTOCOL_ERROR");
+      // "result" can hold any value for the schema, so an absent one needs its own check.
+      if (response.ok && !Object.hasOwn(message, "result")) throw new BridgeError("PROTOCOL_ERROR");
+      return { type: "rpc_response", response: response.ok ? { id: response.id, ok: true, result: response.result } : { id: response.id, ok: false, error: response.error } };
+    }
+    default: throw new BridgeError("PROTOCOL_ERROR");
+  }
+}
+
+/** A request before the check of its operation. parseOperation gives FORBIDDEN_OPERATION or INVALID_REQUEST, which the Mac answers. */
+export interface RequestEnvelope { id: string; provider: string; tool: string; args: Record<string, unknown>; deadlineMs: number }
+const requestSchema = z.strictObject({
+  v: z.literal(1), type: z.literal("rpc_request"), id: z.string().regex(BRIDGE_ID), provider: name, tool: name, args: z.record(z.string(), z.unknown()),
+  deadlineMs: z.number().int().positive(),
+});
+
+/** A message that Hosted Warden sent. `limits`: the limits of the handshake, when it is done. */
+export function parseServerMessage(text: string, limits: Pick<NegotiatedLimits, "maxRequestBytes"> = BRIDGE_LIMITS): HelloAckMessage | PongMessage | { type: "rpc_request"; request: RequestEnvelope } {
+  const message = envelope(text);
+  switch (message.type) {
+    case "pong": check(z.strictObject({ v: z.literal(1), type: z.literal("pong") }), message, "PROTOCOL_ERROR"); return { v: 1, type: "pong" };
+    case "hello_ack":
+      if (utf8Bytes(text) > BRIDGE_LIMITS.maxHandshakeBytes) throw new BridgeError("PAYLOAD_TOO_LARGE");
+      return check(ackSchema, message, "PROTOCOL_ERROR");
+    case "rpc_request": {
+      if (utf8Bytes(text) > limits.maxRequestBytes) throw new BridgeError("PAYLOAD_TOO_LARGE");
+      const { id, provider, tool, args, deadlineMs } = check(requestSchema, message, "PROTOCOL_ERROR");
+      return { type: "rpc_request", request: { id, provider, tool, args, deadlineMs } };
+    }
+    default: throw new BridgeError("PROTOCOL_ERROR");
+  }
+}
+
+/* ---------- WhatsApp operations ---------- */
+
+const EPOCH = 0;
+const UTC_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/;
+const time = z.string().refine((value) => UTC_TIME.test(value) && parseTimeArg(value, new Date(EPOCH)) !== null);
+const chatUri = z.string().regex(CHAT_URI);
+const chats = z.array(chatUri).max(WHATSAPP_LIMITS.maxChats).refine(unique);
+const ordered = (range: { since?: string | undefined; until?: string | undefined }) => !range.since || !range.until || Date.parse(range.since) <= Date.parse(range.until);
+const positive = z.number().int().positive().max(Number.MAX_SAFE_INTEGER);
+/** The same count as the reader: the normalized terms with one space between them. */
+const terms = z.array(z.string().min(1).max(WHATSAPP_LIMITS.maxTermChars).refine((term) => normalize(term).trim() === term)).min(1).max(WHATSAPP_LIMITS.maxTerms)
+  .refine((all) => unique(all) && all.join(" ").length <= WHATSAPP_LIMITS.maxTermChars);
+
+const operationSchema = z.discriminatedUnion("op", [
+  z.strictObject({ op: z.literal("listChats"), includeArchived: z.boolean() }),
+  z.strictObject({ op: z.literal("search"), filter: z.strictObject({ terms, chats, from: z.string().max(WHATSAPP_LIMITS.maxFromChars).refine((v) => v.trim().length > 0).optional(),
+    since: time.optional(), until: time.optional(), limit: positive.max(WHATSAPP_LIMITS.maxSearch) }).refine(ordered) }),
+  z.strictObject({ op: z.literal("read"), chat: chatUri, range: z.strictObject({ around: z.string().regex(MESSAGE_URI).optional(), since: time.optional(), until: time.optional(),
+    limit: positive.max(WHATSAPP_LIMITS.maxRead) }).refine(ordered) }).refine((args) => args.range.around === undefined || chatOfMessage(args.range.around) === args.chat),
+  z.strictObject({ op: z.literal("since"), time, includeArchived: z.boolean(), perChat: positive.max(WHATSAPP_LIMITS.maxPerChat), chats }),
+  z.strictObject({ op: z.literal("attachment"), message: z.string().regex(MESSAGE_URI), item: positive, maxBytes: positive.max(BRIDGE_LIMITS.maxAttachmentBytes), format: z.literal("text").optional() }),
+]);
+
+/** A read-only tool with one of its own operations and valid arguments. The static lists decide first, then the arguments. */
+export function parseOperation(provider: string, tool: string, args: unknown): { tool: WhatsAppTool; args: WhatsAppOperation } {
+  if (provider !== WHATSAPP_CAPABILITY.provider || !Object.hasOwn(WHATSAPP_TOOL_OPERATIONS, tool)) throw new BridgeError("FORBIDDEN_OPERATION");
+  const op = args && typeof args === "object" ? (args as { op?: unknown }).op : undefined;
+  const allowed: readonly string[] = WHATSAPP_TOOL_OPERATIONS[tool as WhatsAppTool];
+  if (typeof op !== "string" || !allowed.includes(op)) throw new BridgeError("FORBIDDEN_OPERATION");
+  return { tool: tool as WhatsAppTool, args: check(operationSchema, args, "INVALID_REQUEST") as WhatsAppOperation };
+}
+
+/** The longest time of one operation. A text request can be an audio file, and only the Mac knows its type. */
+export function maxDurationMs(args: WhatsAppOperation): number {
+  return args.op === "attachment" && args.format === "text" ? BRIDGE_TIMEOUTS.audioMs : BRIDGE_TIMEOUTS.rpcMs;
+}
+
+/** The time that remains, by the clock of the caller. An expired deadline and one that is too far away fail. */
+export function remainingMs(args: WhatsAppOperation, deadlineMs: number, now: number): number {
+  const max = maxDurationMs(args);
+  const left = deadlineMs - now;
+  if (left <= 0) throw new BridgeError("DEADLINE_EXCEEDED");
+  if (left > max + BRIDGE_LIMITS.deadlineSkewMs) throw new BridgeError("INVALID_REQUEST");
+  return Math.min(left, max);
+}
+
+/** A checked request as JSON text, for Hosted Warden. */
+export function encodeRequest(request: Omit<RpcRequest, "v" | "type">): string {
+  if (!BRIDGE_ID.test(request.id)) throw new BridgeError("INVALID_REQUEST");
+  const { tool, args } = parseOperation(request.provider, request.tool, request.args);
+  return encodeMessage({ v: 1, type: "rpc_request", id: request.id, provider: request.provider, tool, args, deadlineMs: request.deadlineMs }, BRIDGE_LIMITS.maxRequestBytes);
+}
+
+/* ---------- WhatsApp results ---------- */
+
+const chatSchema = z.strictObject({ uri: chatUri, name: z.string(), kind: z.enum(["person", "group"]), archived: z.boolean(), lastMessageAt: time.nullable() });
+const count = z.number().int().nonnegative();
+const messageSchema = z.strictObject({
+  uri: z.string().regex(MESSAGE_URI), chat: chatUri, from: z.string(), at: time, text: z.string(),
+  attachments: z.array(z.strictObject({ item: positive, name: z.string(), type: z.string(), size: count.nullable() })).optional(),
+}).refine((m) => chatOfMessage(m.uri) === m.chat);
+const digestSchema = z.strictObject({ chat: chatSchema, count, firstAt: time, lastAt: time, messages: z.array(messageSchema) })
+  .refine((entry) => entry.count >= entry.messages.length && Date.parse(entry.firstAt) <= Date.parse(entry.lastAt) && entry.messages.every((m) => m.chat === entry.chat.uri));
+
+/** The number of bytes of canonical base64, or null when the text is not canonical base64. */
+export function base64Size(data: string): number | null {
+  if (data.length % 4 !== 0) return null;
+  const padding = data.endsWith("==") ? 2 : data.endsWith("=") ? 1 : 0;
+  const body = data.slice(0, data.length - padding);
+  if (/[^A-Za-z0-9+/]/.test(body)) return null;
+  // The unused bits of the last character must be zero.
+  if (padding === 2 && !/[AQgw]$/.test(body) || padding === 1 && !/[AEIMQUYcgkosw048]$/.test(body)) return null;
+  return data.length / 4 * 3 - padding;
+}
+
+const file = { name: z.string().refine((value) => safeWhatsAppName(value) === value), type: z.string().refine(isSupportedMedia), size: count };
+/** The extension of the name wins over the declared type, as in the rest of Warden. */
+const typeFits = (f: { name: string; type: string }) => (mediaType(f.name, "") ?? f.type) === f.type;
+const attachmentSchema = z.discriminatedUnion("kind", [
+  z.strictObject({ kind: z.literal("bytes"), ...file, data: z.string().max(BRIDGE_LIMITS.maxAttachmentBase64) }).refine((r) => typeFits(r) && base64Size(r.data) === r.size),
+  z.strictObject({ kind: z.literal("text"), ...file, text: z.strictObject({ status: z.enum(["ok", "unsupported", "failed", "timeout", "busy", "unavailable"]), chars: count, truncated: z.boolean(),
+    text: z.string().optional() }).refine((t) => t.status === "ok" ? t.text !== undefined && t.chars === t.text.length : t.text === undefined) }).refine(typeFits),
+  z.strictObject({ kind: z.literal("too_large"), size: count }),
+  z.strictObject({ kind: z.literal("missing") }),
+]);
+
+/** A result must answer its own request: nothing outside the scope, the limits and the format that the request gave. */
+function fits(args: WhatsAppOperation, result: unknown): boolean {
+  switch (args.op) {
+    case "listChats": {
+      const list = result as WhatsAppResults["listChats"];
+      return unique(list.map((c) => c.uri)) && (args.includeArchived || list.every((c) => !c.archived));
+    }
+    case "search": {
+      const scope = new Set(args.filter.chats);
+      const list = result as WhatsAppResults["search"];
+      return list.length <= args.filter.limit && list.every((m) => scope.has(m.chat));
+    }
+    case "read": {
+      const list = result as WhatsAppResults["read"];
+      return list.length <= args.range.limit && list.every((m) => m.chat === args.chat);
+    }
+    case "since": {
+      const scope = new Set(args.chats);
+      const list = result as WhatsAppResults["since"];
+      return unique(list.map((e) => e.chat.uri)) && list.every((e) => scope.has(e.chat.uri) && e.messages.length <= args.perChat && (args.includeArchived || !e.chat.archived));
+    }
+    case "attachment": {
+      const r = result as WireAttachment;
+      if (r.kind === "missing") return true;
+      if (r.kind === "too_large") return r.size > args.maxBytes;
+      return r.size <= args.maxBytes && (r.kind === "text") === (args.format === "text");
+    }
+  }
+}
+
+const RESULT_SCHEMA = Object.freeze({
+  listChats: z.array(chatSchema), search: z.array(messageSchema), read: z.array(messageSchema), since: z.array(digestSchema), attachment: attachmentSchema,
+});
+
+/**
+ * The result of one request, checked against that request. The matching correlation ID alone proves nothing.
+ * A message or digest result over its own byte limit gives PAYLOAD_TOO_LARGE.
+ */
+export function validateWhatsAppResult<A extends WhatsAppOperation>(args: A, result: unknown): WhatsAppResults[A["op"]] {
+  const value = check(RESULT_SCHEMA[args.op] as z.ZodType, result, "PROTOCOL_ERROR");
+  if (!fits(args, value)) throw new BridgeError("PROTOCOL_ERROR");
+  if ((args.op === "search" || args.op === "read" || args.op === "since") && utf8Bytes(JSON.stringify(value)) > BRIDGE_LIMITS.maxResultBytes) throw new BridgeError("PAYLOAD_TOO_LARGE");
+  return value as WhatsAppResults[A["op"]];
+}

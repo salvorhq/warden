@@ -33,6 +33,19 @@ type ResponseFields = Pick<MessageResponse, "pending" | "message"> &
   Partial<Pick<MessageResponse, "chats" | "candidates" | "more_pending"> & Pick<NotionResponse, "results" | "page">> &
   { items?: Item[]; events?: EventOut[]; files?: FileOut[] };
 
+/** The frame of one message in an event stream. A plain JSON answer has none, so the size is then a little too high. */
+const SSE_FRAME = "event: message\ndata: \n\n";
+/** The size in bytes of one complete MCP response: the JSON-RPC envelope with the request ID of the client, and the event frame. */
+export function mcpResponseBytes(result: object, requestId: string | number): number {
+  return new TextEncoder().encode(SSE_FRAME + JSON.stringify({ jsonrpc: "2.0", id: requestId, result })).length;
+}
+/** Stands in for the request ID when a caller has no MCP request. The MCP server always gives the real one. */
+const NO_REQUEST_ID = "x".repeat(4_096);
+/** The size in bytes of the MCP response for a message answer. The answer holds its data two times: as text and as structured content. */
+export function messageReplyBytes(r: ResponseFields, accounts?: Pick<EmailAccountStore, "get">, requestId: string | number = NO_REQUEST_ID): number {
+  return mcpResponseBytes(toolReply(r, accounts), requestId);
+}
+
 /** Direct tools and approval resumes use the same presentation, after the flow commits its audit. */
 export function toolReply(r: ResponseFields, accounts?: Pick<EmailAccountStore, "get">) {
   const addresses = new Map<string, string | undefined>();

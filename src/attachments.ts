@@ -2,10 +2,11 @@ import { statement } from "./store/sqlite/statements.js";
 import type { SqlDatabase } from "./ports/sql.js";
 import { createHash, randomBytes } from "node:crypto";
 import type { AuditLog } from "./audit.js";
+import { assertReplySpace } from "./application/context.js";
 import { assertAuthorized, type CallContext } from "./core.js";
 import { TEXT_DEFAULTS, TRANSCRIBE_DEFAULTS, UNAVAILABLE_ATTACHMENT_TEXT, type ExtractTextFn, type TextLimits, type TextResult,
   type TranscribeConfig, type TranscribeFn } from "./ports/attachment-text.js";
-import type { Operation, SourceName } from "./messages/types.js";
+import { CHAT_URI, chatOfMessage, type Operation, type SourceName } from "./messages/types.js";
 
 /** one approval covers a message and its attachments. A handle exists only for a delivered message. */
 export interface AttachmentOut { id?: string; name: string; type: string; size: number | null }
@@ -55,16 +56,34 @@ export function mediaType(name: string, mime: string): string | null {
   return DOCUMENT_EXTENSIONS[extension] ?? IMAGE_EXTENSIONS[extension] ?? VIDEO_EXTENSIONS[extension] ?? AUDIO_EXTENSIONS[extension] ?? documentType(name, mime);
 }
 
+const MEDIA_TYPES: readonly string[] = Object.freeze([DOCUMENT_EXTENSIONS, IMAGE_EXTENSIONS, VIDEO_EXTENSIONS, AUDIO_EXTENSIONS].flatMap((list) => Object.values(list)).concat("text/rtf"));
+/** True for a type that mediaType() can return. */
+export function isSupportedMedia(type: string): boolean {
+  return MEDIA_TYPES.includes(type);
+}
+
 /** format "text" on an audio file gives a transcript. */
 export function isAudioType(type: string): boolean {
   return AUDIO_TYPES.has(type);
 }
 
+const MAX_NAME = 200;
 /** Names come from third parties. Strip path parts and control characters. */
+const cleanName = (name: string): string => (name.replace(/\\/g, "/").split("/").pop() ?? "").replace(/[\x00-\x1f\x7f]/g, " ").trim();
+/** The name of an email attachment or a calendar attachment. */
 export function safeName(name: string): string {
-  const base = name.replace(/\\/g, "/").split("/").pop() ?? "";
-  const clean = base.replace(/[\x00-\x1f\x7f]/g, " ").trim().slice(0, 200);
-  return clean || "attachment";
+  return cleanName(name).slice(0, MAX_NAME) || "attachment";
+}
+/**
+ * The name of a WhatsApp file. A long name keeps an extension that Warden knows, because the extension decides the media
+ * type. A safe name does not change when it goes through here again.
+ */
+export function safeWhatsAppName(name: string): string {
+  const clean = cleanName(name);
+  if (clean.length <= MAX_NAME) return clean || "attachment";
+  const known = isSupportedMedia(mediaType(clean, "") ?? "");
+  const extension = known ? clean.slice(clean.lastIndexOf(".")) : "";
+  return clean.slice(0, MAX_NAME - extension.length).trimEnd() + extension;
 }
 
 export interface HandleInput {
@@ -121,6 +140,29 @@ export function hostedEvidenceOf(type: string): HostedEmailEvidence | undefined 
   if (!FIT_VALUE.test(f) || !Number.isFinite(n) || n < 0 || n > 1 || String(n) !== f) return undefined;
   return { grant: g, proof: p, fit: n };
 }
+
+/**
+ * The WhatsApp locator of the hosted profile: identifiers of the bridge device, the chat and the media item, and the
+ * purpose score of the delivery. No file name, no type and no size.
+ */
+export interface HostedWhatsAppLocator { device: string; chat: string; message: string; item: number; purposeFit: number | null }
+/** The only keys of a hosted WhatsApp locator. A hosted AttachmentStore port can refuse a locator with any other key. */
+export const HOSTED_WHATSAPP_LOCATOR_KEYS: readonly string[] = Object.freeze(["device", "chat", "message", "item", "purposeFit"]);
+/** The type column of a hosted WhatsApp handle: a fixed internal value. The fetch gives the type of the file. */
+export const HOSTED_WHATSAPP_TYPE = "application/vnd.warden.whatsapp-handle";
+/** The locator of a hosted WhatsApp handle of this device, or undefined when any part of the row is not in the exact form. */
+export function hostedWhatsAppLocator(row: Pick<HandleRow, "type" | "size" | "locator">, device: string): HostedWhatsAppLocator | undefined {
+  const { locator } = row;
+  if (row.type !== HOSTED_WHATSAPP_TYPE || row.size !== null || !locator || typeof locator !== "object") return undefined;
+  const keys = Object.keys(locator);
+  if (keys.length !== HOSTED_WHATSAPP_LOCATOR_KEYS.length || !HOSTED_WHATSAPP_LOCATOR_KEYS.every((key) => Object.hasOwn(locator, key))) return undefined;
+  const { device: owner, chat, message, item, purposeFit } = locator;
+  if (owner !== device || typeof chat !== "string" || !CHAT_URI.test(chat) || typeof message !== "string" || chatOfMessage(message) !== chat) return undefined;
+  if (!Number.isSafeInteger(item) || (item as number) < 1) return undefined;
+  if (purposeFit !== null && !(typeof purposeFit === "number" && purposeFit >= 0 && purposeFit <= 1)) return undefined;
+  return { device, chat, message, item: item as number, purposeFit };
+}
+
 /** A new random salt for the proof of one hosted handle: 16 bytes, base64url (22 characters). */
 export const proofSalt = (): string => randomBytes(16).toString("base64url");
 /** The evidence of a hosted email handle that one read of the message gives. */
@@ -155,8 +197,12 @@ export function proofStructureFits(proof: string, evidence: EmailProofEvidence):
   return dot > 0 && !!structure && proof.slice(dot + 1, dot + 33) === proofHalf(proof.slice(0, dot), "structure", structure);
 }
 
-/** The AttachmentStore port (TenantPorts.attachments): what the flows and the fetch use. */
-export type AttachmentHandleStore = Pick<AttachmentStore, "mint" | "get" | "ttlMinutes">;
+/**
+ * The AttachmentStore port (TenantPorts.attachments): what the flows and the fetch use. The store must name the source of
+ * a handle with sourceOf(), also after the expiry, for as long as it keeps the record. A context with a WhatsApp bridge
+ * refuses a store without it. The store can delete an expired record at any time. The handle is then unknown.
+ */
+export type AttachmentHandleStore = Pick<AttachmentStore, "mint" | "get" | "sourceOf" | "ttlMinutes">;
 
 /** Unguessable, agent-bound, short-lived references to attachments of delivered messages. */
 export class AttachmentStore {
@@ -170,6 +216,12 @@ export class AttachmentStore {
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(id, input.agent, input.requestId, input.source, input.operation, input.via, input.type,
       input.size, JSON.stringify(input.locator), now.toISOString(), new Date(now.getTime() + this.ttlMinutes * 60_000).toISOString());
     return id;
+  }
+
+  /** The source of a handle of this agent, also after its expiry. It gives no access. Another agent's handle looks unknown. */
+  sourceOf(id: string, agent: string): SourceName | undefined {
+    const row = statement(this.db, "SELECT source FROM attachment_handles WHERE id = ? AND agent = ?").get(id, agent) as { source: SourceName } | undefined;
+    return row?.source;
   }
 
   /** Another agent's handle and an expired handle look the same as an unknown handle. */
@@ -200,13 +252,29 @@ export interface AttachmentBackend {
   /** Current rules and account identity. A deny, a changed account or a hidden chat gives false. */
   permitted(agent: string, row: HandleRow): boolean;
   fetch(row: HandleRow, maxBytes: number): Promise<BackendFetch>;
+  /** The limit of this source, when it is lower than the limit of the service. */
+  readonly maxBytes?: number;
+  /** The limit of a handle that names this source, when the source itself is off now. It changes no other limit and no tool text. */
+  readonly handleMaxBytes?: number;
+  /** The largest final MCP response in bytes for a file of this source. Absent: no limit. */
+  readonly maxReplyBytes?: number;
+  /**
+   * The text of the file, made next to the source. Only the hosted WhatsApp bridge has it: the text comes from the Mac and
+   * the bytes never arrive. Absent: the service fetches the bytes and extracts the text itself.
+   */
+  text?(row: HandleRow, maxBytes: number): Promise<BackendText>;
 }
+export type BackendText = { name: string; type: string; size: number; text: TextResult } | { tooLarge: number } | null;
 
-export type AttachmentResult =
-  /** `text` is set only when the caller asked for format "text". */
+export type AttachmentResult = (
+  /** `text` is set only when the caller asked for format "text". `data` is empty when the source made the text itself. */
   | { status: "ok"; attachment: { name: string; type: string; size: number }; data: Buffer; text?: TextResult }
   | { status: "too_large"; size: number | null }
-  | { status: "not_available" };
+  | { status: "not_available" }
+) & {
+  /** The limit of the source, when it is lower than limits.maxBytes. */
+  maxBytes?: number;
+};
 
 /** Fetches one approved attachment. It never asks the owner again. */
 export class AttachmentService {
@@ -232,6 +300,36 @@ export class AttachmentService {
     hosted?: boolean;
   }) {}
 
+  /**
+   * The response limit of a call with this handle, before any other step. A handle that names no source gets the lowest
+   * limit of all sources: it can be one of a source with a limit. maxBytesFor() has the same rule. undefined: no limit.
+   */
+  replyLimitOf(id: unknown, agent: string): number | undefined {
+    const { store, backends } = this.d;
+    const known = typeof id === "string" && id.length <= 100 ? this.sourceOf(id, agent) ?? store.get(id, agent)?.source : undefined;
+    if (known) return backends[known]?.maxReplyBytes;
+    const limits = Object.values(backends).flatMap((backend) => backend?.maxReplyBytes ?? []);
+    return limits.length ? Math.min(...limits) : undefined;
+  }
+
+  /** The limit of one source. The source can only lower the limit of the service. */
+  maxBytesOf(source: SourceName): number {
+    return Math.min(this.d.maxBytes, this.d.backends[source]?.maxBytes ?? this.d.maxBytes);
+  }
+
+  /**
+   * The file limit in an answer. A handle that names no source (its record is deleted, it is of another agent or it never
+   * existed) gets the lowest limit of all sources. So no answer gives a WhatsApp handle the higher limit of Gmail, and
+   * the three cases look the same. Without a source that has its own limit, this is the limit of the service.
+   */
+  private maxBytesFor(source: SourceName | undefined): number {
+    return source ? Math.min(this.maxBytesOf(source), this.d.backends[source]?.handleMaxBytes ?? this.d.maxBytes) : Math.min(...(Object.keys(this.d.backends) as SourceName[]).map((name) => this.maxBytesOf(name)), this.d.maxBytes);
+  }
+  /** Without a WhatsApp bridge every source has one limit, so a JavaScript store from before sourceOf() still works. */
+  private sourceOf(id: string, agent: string): SourceName | undefined {
+    return (this.d.store as Partial<AttachmentHandleStore>).sourceOf?.(id, agent);
+  }
+
   get limits(): { maxBytes: number; ttlMinutes: number; text: TextLimits; transcribe: TranscribeConfig } {
     return { maxBytes: this.d.maxBytes, ttlMinutes: this.d.store.ttlMinutes, text: this.d.text ?? TEXT_DEFAULTS, transcribe: this.d.transcribe ?? TRANSCRIBE_DEFAULTS };
   }
@@ -245,51 +343,74 @@ export class AttachmentService {
   }
 
   /** With format "text", Warden extracts the text only after every check passed. The checks do not change. */
-  async get(ctx: CallContext, id: string, options: { format?: "text" } = {}): Promise<AttachmentResult> {
+  async get(ctx: CallContext, id: string, options: {
+    format?: "text";
+    /** The size in bytes of the final MCP response with this result. It counts only for a source with maxReplyBytes. */
+    replyBytes?: (result: AttachmentResult) => number;
+  } = {}): Promise<AttachmentResult> {
     assertAuthorized(ctx);
-    const row = typeof id === "string" && id.length <= 100 ? this.d.store.get(id, ctx.agent.id) : undefined;
+    const valid = typeof id === "string" && id.length <= 100;
+    const row = valid ? this.d.store.get(id, ctx.agent.id) : undefined;
     const backend = row ? this.d.backends[row.source] : undefined;
+    // An expired handle of this agent still names its source, so the answer gives the limit of that source. It gives no access.
+    const source = row?.source ?? (valid ? this.sourceOf(id, ctx.agent.id) : undefined);
+    const maxBytes = this.maxBytesFor(source);
+    // too_large with the longest size is the longest refusal, so each refusal below fits when this one does.
+    if (backend?.maxReplyBytes !== undefined && options.replyBytes) {
+      assertReplySpace(ctx, options.replyBytes({ status: "too_large", size: Number.MAX_SAFE_INTEGER, maxBytes }), backend.maxReplyBytes);
+    }
     let result: AttachmentResult = { status: "not_available" };
     let note: string = row ? "denied" : "unknown_attachment";
     if (row && backend && backend.permitted(ctx.agent.id, row)) {
-      if (row.size !== null && row.size > this.d.maxBytes) { result = { status: "too_large", size: row.size }; note = "too_large"; }
+      if (row.size !== null && row.size > maxBytes) { result = { status: "too_large", size: row.size }; note = "too_large"; }
       else {
         try {
-          const fetched = await backend.fetch(row, this.d.maxBytes);
+          // The Mac makes the text, so the bytes never arrive here. The checks below are the same as for the bytes.
+          const made = options.format === "text" && backend.text ? await backend.text(row, maxBytes) : undefined;
+          const fetched: BackendFetch = made === undefined ? await backend.fetch(row, maxBytes)
+            : made && "text" in made ? { name: made.name, type: made.type, size: made.size, data: Buffer.alloc(0) } : made;
+          const size = made && "text" in made ? made.size : fetched && "data" in fetched ? fetched.data.length : 0;
           assertAuthorized(ctx);
           // The rules can change during the download. Check again before the bytes leave Warden.
           // Hosted (review round 2, finding 19): a too_large answer names an upstream size, so it comes only after the
           // same final check as the bytes: the handle, its agent and its expiry, the account and the rules.
-          if (!fetched) note = "source_failed";
+          if (!fetched) note = backend.permitted(ctx.agent.id, row) ? "source_failed" : "denied";
           else if ("denied" in fetched) note = "denied";
-          else if ("tooLarge" in fetched || fetched.data.length > this.d.maxBytes) {
-            const size = "tooLarge" in fetched ? fetched.tooLarge : fetched.data.length;
+          else if ("tooLarge" in fetched || size > maxBytes) {
+            const found = "tooLarge" in fetched ? fetched.tooLarge : size;
             const refused = this.d.hosted ? this.refusal(backend, ctx, row, fetched.check) : null;
             if (refused) note = refused;
-            else { result = { status: "too_large", size }; note = "too_large"; }
+            else { result = { status: "too_large", size: found }; note = "too_large"; }
           }
           else if (!this.permitted(backend, ctx.agent.id, row, fetched)) note = "denied";
           else if (this.d.hosted && !this.live(ctx, row)) note = "expired";
           // The type is the one that Warden checked when it issued the handle. Hosted: the one of the current read.
           else {
             const type = this.d.hosted ? fetched.type : row.type;
-            const ok: AttachmentResult = { status: "ok", attachment: { name: fetched.name, type, size: fetched.data.length }, data: fetched.data };
+            const ok: AttachmentResult = { status: "ok", attachment: { name: fetched.name, type, size }, data: fetched.data };
             if (options.format === "text") {
-              ok.text = await this.text(type, fetched.data, ctx.signal);
+              ok.text = made && "text" in made ? made.text : await this.text(type, fetched.data, ctx.signal);
               assertAuthorized(ctx);
             }
             // Extraction and transcription take time. Check the rules again before the text leaves Warden.
             const refused = options.format !== "text" ? null : this.d.hosted ? this.refusal(backend, ctx, row, fetched.check)
               : this.permitted(backend, ctx.agent.id, row, fetched) ? null : "denied";
             if (refused) note = refused;
+            else if (backend.maxReplyBytes !== undefined && (options.replyBytes?.({ ...ok, maxBytes }) ?? 0) > backend.maxReplyBytes) {
+              // The file is within its limit, but the encoded answer is not. Never a cut file and never a part of the text.
+              result = { status: "too_large", size };
+              note = "too_large";
+            }
             else { result = ok; note = "returned"; }
           }
         } catch (error) {
           if (ctx.signal?.aborted || ctx.isAuthorized?.() === false) throw error;
-          note = "source_failed";
+          // The rules can deny the message during a read that fails. The entry then says so.
+          note = backend.permitted(ctx.agent.id, row) ? "source_failed" : "denied";
         }
       }
     }
+    if (maxBytes < this.d.maxBytes) result.maxBytes = maxBytes;
     this.audit(ctx, row, result, note, options.format);
     return result;
   }

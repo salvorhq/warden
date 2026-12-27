@@ -36,7 +36,7 @@ import { AGENT_PATTERN, checkRuleInput, FullDriveUnconfirmedError, newFullDriveA
 import { PASS, RouteTable, type RouteInfo, type RouteResult } from "../web/routes.js";
 import { isServiceId } from "../web/services.js";
 import { sameSecret } from "../web/same-secret.js";
-import { isTargetKind, kindOf, resolveTarget, TargetError } from "../web/targets.js";
+import { exactChat, isTargetKind, kindOf, resolveTarget, TargetError } from "../web/targets.js";
 import { agentName, agentNames, type ChatNames } from "../web/words.js";
 import { BodyError, readBodyLimited, utf8 } from "./body.js";
 
@@ -370,6 +370,8 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
   /** The sign-in form, the sign-out and the redirect to the form exist only with the local owner token. */
   const local = opts.signIn ?? null;
   const hosted = opts.hosted?.enabled === true;
+  /** The hosted service has the WhatsApp bridge. app.whatsappSetUp() tells if this tenant has a paired Mac. */
+  const bridged = hosted && opts.hosted?.whatsappBridge === true;
   // Both forms carry the CSRF token, so a bad address stops the start, also when the hosted pages are off.
   const auditExport = hostedAction("auditExportAction", opts.hosted?.auditExportAction);
   const signOutAction = hostedAction("signOutAction", opts.hosted?.signOutAction);
@@ -378,7 +380,8 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
   const signOut = local ? "/logout" : (hosted && signOutAction) || null;
   const googleDisconnect = hosted ? googleDisconnectAction : undefined;
   const cache = opts.cacheNames === true;
-  const chatNamesOnly = chatNameCache(app.messageSource, now, undefined, cache);
+  // A hosted page never asks the owner's Mac for chat names. It shows the numbers.
+  const chatNamesOnly = chatNameCache(hosted ? { listChats: async () => [] } : app.messageSource, now, undefined, cache);
   const names = (list: TargetLister) => targetCache(list, now, undefined, cache);
   // Notion page titles for rule sentences come from Notion with the owner's token. These web name caches write none to storage.
   const notionNames = names(() => app.notionStatus().state === "ok" ? app.notionTargets() : Promise.resolve([]));
@@ -485,7 +488,8 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
 
   async function connections(): Promise<ConnectionsView> {
     const status = await admin.connections.status();
-    return { ...status, whatsappAvailable: opts.whatsappAvailable ?? true, agents: await admin.agents.list() };
+    return { ...status, whatsappAvailable: bridged || (opts.whatsappAvailable ?? true),
+      ...(bridged ? { whatsappBridge: { paired: app.whatsappSetUp() } } : {}), agents: await admin.agents.list() };
   }
 
   // what each "pending" entry's request is now. Read only: the pages never apply expiry or write to the audit log.
@@ -563,7 +567,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
       // Hosts without a reader already have a local status(). Never probe the reader for the default table.
       const status = await (admin.connections.localStatus?.() ?? admin.connections.status());
       const connected = new Set(cloudConnectors(status, now()).filter((row) => row.state === "ok" || row.state === "error").map((row) => row.id));
-      if (!hosted && app.whatsappSetUp()) connected.add("whatsapp");
+      if ((!hosted || bridged) && app.whatsappSetUp()) connected.add("whatsapp");
       return connected;
     } catch (error) {
       console.error(`[warden-web] error: ${errorClass(error)}`);
@@ -575,7 +579,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
   const rulesList = async (c: OwnerContext, status: number, flash: Page["flash"], form: { values?: Parameters<typeof rulesPage>[4]; drive?: Parameters<typeof rulesPage>[6]; connector?: Parameters<typeof rulesPage>[7]; query?: URLSearchParams } = {}) =>
     c.show(status, status === 404 ? "Not found" : "Rules", "rules",
       rulesPage(await admin.rules.list(), await agentIds(), c.csrf, now(), form.values, cachedRuleNames(), form.drive, form.connector, form.query, hosted, vaultDefault, await knownAgents(),
-        await connectedForRules(), opts.whatsappAvailable), flash);
+        await connectedForRules(), opts.whatsappAvailable, bridged), flash);
   /** The 403 page for a command that the AdminApi refused (isRefusal). `what`: the command in one word. */
   const commandRefused = async (c: OwnerContext, nav: Page["nav"], back: NoticeLink, what: "change" | "check" = "change") => {
     await c.current();
@@ -733,7 +737,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
       connectors: connectors(view, now()).filter(x => view.whatsappAvailable || x.id !== "whatsapp")
         .map(({ id, state, hasAccountProblem = false }) => ({ id, state, hasAccountProblem })),
       attention: attentionItems(view, now(), hosted),
-      approvals, csrf: c.csrf, hosted,
+      approvals, csrf: c.csrf, hosted, whatsappBridge: bridged,
       audit, active: view.agents, chain: await admin.audit.chain(), agents: view.agents.length, known: await knownAgents(),
     }, now(), assets), approvalFlash(c.url.searchParams), approvals.length);
   });
@@ -1080,6 +1084,8 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     const values = { kind, target: form.get("target") ?? "", ...ruleInput(form) };
     try {
       if (!isTargetKind(kind)) throw new TargetError("Choose a target type.");
+      // The bridge gives no chat names to a page, so the owner gives the exact chat.
+      if (bridged && kind === "whatsapp-chat") values.target = exactChat(values.target);
       // a rule target reads the calendars and folders fresh, with the failed accounts, so a name or 'primary' is never a guess.
       const resource = await resolveTarget(app, kind, values.target, { calendars: () => app.calendar.ownerCalendars(), driveFolders: folderReport });
       // The lookup can take seconds. The owner must still be the same owner when the rule is saved.

@@ -52,6 +52,14 @@ export const HELP_GROUPS: [heading: string, entries: HelpEntry[]][] = [
     ["whatsapp check", "Check the reader and its macOS access"],
     ["whatsapp enable", "Set up the reader on macOS"],
   ]],
+  ["Hosted Warden bridge", [
+    ["bridge disconnect", "Revoke this Mac and remove its token", "[--local-only]"],
+    ["bridge pair", "Pair this Mac. It asks for the token", "[--url <origin>]", "[--label <name>]"],
+    ["bridge pause", "Stop all bridge access to this Mac"],
+    ["bridge resume", "Let the bridge connect again"],
+    ["bridge start", "Run the bridge in this terminal"],
+    ["bridge status", "Show the pair, reader and connection", "[--json]"],
+  ]],
   ["Agents and tokens", [
     ["agent add", "Set up an agent in a terminal"],
     ["agent add <id>", "Create an agent and show its token once", "[--owner-approval | --chat-approval]", "[--save-token]", "[--prompt-wait <seconds>]"],

@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { AgentStore } from "../src/agents.js";
-import { AttachmentService, AttachmentStore, documentType, mediaType, safeName } from "../src/attachments.js";
+import { AttachmentService, AttachmentStore, documentType, mediaType, safeName, safeWhatsAppName } from "../src/attachments.js";
 import { SqliteAuditLog } from "../src/audit.js";
 import { EmailAccountStore } from "../src/messages/email/accounts.js";
 import { EmailFlow } from "../src/messages/email/flow.js";
@@ -93,6 +93,12 @@ describe("attachment types and names", () => {
     expect(safeName("C:\\Users\\x\\report.pdf")).toBe("report.pdf");
     expect(safeName("bad\nname\u0000.pdf")).toBe("bad name .pdf");
     expect(safeName("")).toBe("attachment");
+  });
+
+  it("cuts a long name at 200 characters, and keeps the extension for WhatsApp only", () => {
+    const long = `${"n".repeat(200)}.pdf`;
+    expect(safeName(long)).toBe("n".repeat(200));
+    expect(safeWhatsAppName(long)).toBe(`${"n".repeat(196)}.pdf`);
   });
 });
 

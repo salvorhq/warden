@@ -159,6 +159,8 @@ export class Call {
   /** The path of the answer that this call holds. `won` is set when that answer changed an item. */
   private answered?: "elicitation" | "chat";
   private won?: "elicitation" | "chat";
+  /** True inside preview(). Its changes roll back, so no waiting call may see them. */
+  private previewing = false;
   /** The last audit entry before this call took its request. A later answer of another surface has a higher sequence. */
   private boundSeq?: number;
   /**
@@ -344,7 +346,7 @@ export class Call {
         || (item.decision === "deny" && item.ignored_answer !== undefined)))?.entry;
   }
 
-  private wakeOthers(): void { if (this.requestId) this.life.waiters.notify(this.requestId); }
+  private wakeOthers(): void { if (this.requestId && !this.previewing) this.life.waiters.notify(this.requestId); }
 
   /** Records answers at once and takes a place in the request's queue. First answer wins. Returns the items that changed. */
   answer(answers: Record<string, ItemAnswer>): string[] {
@@ -436,6 +438,27 @@ export class Call {
     this.state = "audited";
     this.wakeOthers();
     return response;
+  }
+
+  /**
+   * Runs a closing step of this call (commit) and takes everything back: the rows, the audit entry and the state of the call.
+   * It returns what the step gave. A combined answer measures a part with it before that part is delivered.
+   */
+  preview<R>(work: () => R): R {
+    const before = { entry: structuredClone(this.entry), state: this.state, won: this.won };
+    const undo = new Error("The preview is over.");
+    let made: { value: R } | undefined;
+    this.previewing = true;
+    try { this.deps.transaction(() => { made = { value: work() }; throw undo; }); }
+    catch (error) { if (error !== undo) throw error; }
+    finally {
+      this.previewing = false;
+      this.state = before.state;
+      this.won = before.won;
+      for (const key of Object.keys(this.entry)) delete (this.entry as unknown as Record<string, unknown>)[key];
+      Object.assign(this.entry, before.entry);
+    }
+    return made!.value;
   }
 
   /**
@@ -623,12 +646,12 @@ export class Lifecycle {
     const stored = request.payload;
     if (stored?.connector) {
       const connector = this.registry.get(stored.connector);
-      const op = connector && stored.version !== null ? connector.payload.read(stored.version, stored.payload) : null;
+      const op = connector && stored.version !== null ? connector.payload.read(stored.version, stored.payload, request) : null;
       return connector && op !== null ? { connector, op } : undefined;
     }
     // A row from before the envelope: the first connector that knows the old shape takes it.
     for (const connector of this.registry.values()) {
-      const op = connector.payload.adopt(stored ? stored.payload : null);
+      const op = connector.payload.adopt(stored ? stored.payload : null, request);
       if (op !== null) return { connector, op };
     }
     return undefined;
@@ -686,6 +709,22 @@ export class Lifecycle {
     const found = request ? this.resolve(request) : undefined;
     if (found) return found.connector.resume(ctx, requestId, answer);
     return this.unknownRequest(ctx, valid, answer);
+  }
+
+  /**
+   * The connector that wrote a request of this agent, also when that connector cannot read the request now. undefined: an
+   * ID that names no request, a request of another agent, or a row that names no connector. It writes nothing.
+   */
+  connectorIdOf(requestId: unknown, agent: string): string | undefined {
+    const request = typeof requestId === "string" && textWithin(requestId, 100) ? this.deps.pending.peek(requestId) : undefined;
+    if (!request || request.agent !== agent) return undefined;
+    // A vault request has no payload.
+    return request.payload ? request.payload.connector ?? this.resolve(request)?.connector.id : "vault";
+  }
+
+  /** The agent whose call of `tool` made the request, as its audit entry says. undefined: that call ended with no entry. */
+  askedBy(requestId: string, tool: ToolName): string | undefined {
+    return this.deps.audit.page({ limit: 1, filter: { requestId, tool } })[0]?.entry.agent;
   }
 
   private async unknownRequest(ctx: CallContext, validId: boolean, answer?: "allow_once" | "deny"): Promise<WardenResponse> {

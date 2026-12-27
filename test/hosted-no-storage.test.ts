@@ -22,6 +22,7 @@ import { fakeGoogle, GOOGLE_HOSTS, IDS, type FakeGoogle } from "./helpers/fake-g
 import { ALL_SCOPES as ALL, hostedApp as hosted, hostedPorts, NOW, refuseGlobalFetch, upstream, type HostedOptions } from "./helpers/hosted-app.js";
 import { HOSTED } from "../src/ports/profile.js";
 import { dumpAll, hits } from "./helpers/sqlite-dump.js";
+import { CHAT, FakeBridge, MARKERS, PDF } from "./helpers/whatsapp-bridge.js";
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -94,6 +95,22 @@ describe("hosted: a Calendar request stores no upstream name (review B1)", () =>
     expect(hits([{ table: "answer", column: "pending", value: JSON.stringify([get, create]) }], upstream(h.google.c))).toEqual([]);
     expect(h.store()).toEqual([]);
     expect(h.owner()).toEqual(["email_accounts.address: owner"]);
+  });
+
+  it("a new event from before the change of the quotation marks stays readable, and another title does not", async () => {
+    const h = hosted();
+    const create = await h.app.calendar.createEvent(h.ctx(), { calendar: IDS.calendar, title: "Sam’s “big” review", start: "2026-12-17T10:00:00Z", end: "2026-12-17T11:00:00Z", purpose: "book the review" });
+    const id = requestIdOf(create);
+    const row = JSON.parse((h.db.prepare("SELECT operation FROM pending_requests WHERE id = ?").get(id) as { operation: string }).operation) as { payload: { summary: string } };
+    const save = (summary: string) => { row.payload.summary = summary; h.db.prepare("UPDATE pending_requests SET operation = ? WHERE id = ?").run(JSON.stringify(row), id); };
+    const older = row.payload.summary.replace("“Sam's 'big' review”", "“Sam’s “big” review”");
+    expect(older).not.toBe(row.payload.summary);
+    save(older.replace("review”", "lunch”"));
+    expect(() => h.app.owner.decide(id, "allow_once")).toThrow("No connector can read this request");
+    save(older);
+    expect(h.app.owner.show(id).question).toBe(older);
+    h.app.owner.decide(id, "allow_once");
+    expect(h.app.pending.get(id)!.items[0]!.state).toBe("approved_once");
   });
 
   it("a client approval prompt shows the stored summary only", async () => {
@@ -373,6 +390,7 @@ describe("hosted: the attachment fetch judges one current message snapshot (revi
         return inner!.mint(input);
       },
       get: (id, agent) => inner!.get(id, agent),
+      sourceOf: (id, agent) => inner!.sourceOf(id, agent),
     };
     const google = fakeGoogle();
     const h = await (async () => {
@@ -683,5 +701,45 @@ describe("self-hosted: the same scenarios store what they stored before (compati
     // The agent output has no stable part: the self-hosted answer shape is unchanged.
     expect(Object.keys(handle).sort()).toEqual(["id", "name", "size", "type"]);
     expect((await l.app.attachments.get(l.ctx(), handle.id!)).status).toBe("ok");
+  });
+});
+
+describe("hosted: WhatsApp through the bridge stores nothing of the owner's Mac", () => {
+  const markers = { ...MARKERS, base64: PDF.toString("base64") };
+  const purpose = "Plan a fictional house visit";
+  type Delivered = { status: string; chats: Array<{ messages: Array<{ text: string; attachments?: Array<{ id?: string }> }> }> };
+
+  it.each<[string, (h: ReturnType<typeof hosted>) => Promise<{ pending: { request_id: string } | null }>]>([
+    ["get_messages", (h) => h.app.messages.read(h.ctx(), { source: "whatsapp", chat: CHAT, purpose })],
+    ["search_messages", (h) => h.app.messages.search(h.ctx(), { source: "whatsapp", query: "house", purpose })],
+    ["message_digest", (h) => h.app.messages.digest(h.ctx(), { source: "whatsapp", window: "1d", purpose })],
+  ])("%s: the request, the delivery, the file, its text and a failure leave no name, text or byte", async (_tool, call) => {
+    const logged = (["log", "error", "warn", "info"] as const).map((level) => vi.spyOn(console, level).mockImplementation(() => {}));
+    const bridge = new FakeBridge();
+    const h = hosted({ whatsappBridge: bridge });
+    const stored = () => hits(dumpAll(h.db), markers);
+    const pending = await call(h);
+    const id = requestIdOf(pending);
+    expect(hits([{ table: "answer", column: "pending", value: JSON.stringify(pending) }], markers)).toEqual([]);
+    expect(stored()).toEqual([]);
+    h.app.owner.decide(id, "allow_once");
+    const delivered = await h.app.lifecycle.resume(h.ctx(), id) as unknown as Delivered;
+    // Guard: the agent received the marked data.
+    expect(delivered.status).toBe("ok");
+    expect(delivered.chats[0]!.messages[0]!.text).toBe(MARKERS.text);
+    const file = delivered.chats[0]!.messages[0]!.attachments![0]!.id!;
+    expect(await h.app.attachments.get(h.ctx(), file)).toMatchObject({ status: "ok", attachment: { name: MARKERS.file } });
+    expect(await h.app.attachments.get(h.ctx(), file, { format: "text" })).toMatchObject({ status: "ok", text: { text: MARKERS.extracted } });
+    expect(stored()).toEqual([]);
+    bridge.failure = new Error(MARKERS.detail);
+    expect(await h.app.attachments.get(h.ctx(), file)).toMatchObject({ status: "not_available" });
+    h.app.rules.setOwnerRule("*", "whatsapp:*", "allow");
+    expect(JSON.stringify(await call(h))).not.toContain(MARKERS.detail);
+    expect(stored()).toEqual([]);
+    // Guard: the audit log has an entry for each step.
+    expect(h.app.audit.tail(20).map(({ entry }) => entry.tool)).toEqual(expect.arrayContaining(["get_attachment", _tool]));
+    expect(hits([{ table: "console", column: "text", value: JSON.stringify(logged.map((spy) => spy.mock.calls.map((args) => args.map(String)))) }], markers)).toEqual([]);
+    logged.forEach((spy) => spy.mockRestore());
+    expect(h.global).not.toHaveBeenCalled();
   });
 });

@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { safeName } from "../attachments.js";
 import type { AuditEntry, AuditItem } from "../audit.js";
 import type { Connector } from "../application/connector.js";
@@ -7,19 +6,21 @@ import type { Call, CallOpening, Lifecycle } from "../application/lifecycle.js";
 import { assertWholeRequestItem, ownerBase, wholeRequestReview } from "../application/owner.js";
 import type { Config } from "../config.js";
 import { WRITE_DONE_MESSAGE, WRITE_UNKNOWN_NOTE, WRITE_UNRECORDED_MESSAGE, writeUnknownMessage, type WriteExecution } from "../executions.js";
-import { canonicalJson } from "../audit.js";
+import { eventIdOf, WARDEN_EVENT_ID } from "../event-id.js";
 import { NeedsReconnectError } from "../google/oauth.js";
 import { hostedConnectionOf, NO_CONNECTION_ID_MESSAGE, sameHostedConnection, type GoogleTokenSource } from "../ports/google-tokens.js";
 import type { EmailAccountRow, EmailAccountStore } from "../messages/email/accounts.js";
 import { ACCOUNT_ID, normalizeAddress } from "../messages/email/uri.js";
-import { CALENDAR_REQUEST_ITEM, HOSTED_OPERATION_FORMAT, isCalendarOperation, SourceUnavailableError, type CalendarCall, type CalendarOperation,
-  type CalendarOperationName, type NewEvent, type StoredOperation } from "../messages/types.js";
+import { CALENDAR_REQUEST_ITEM, HOSTED_OPERATION_FORMAT, SourceUnavailableError, type CalendarCall, type CalendarOperation,
+  type CalendarOperationName, type NewEvent } from "../messages/types.js";
 import type { PendingRequest } from "../pending.js";
-import type { ItemAnswer, PendingInfo, ResourceDecision, Status } from "../types.js";
+import type { ApprovalItem, ItemAnswer, PendingInfo, ResourceDecision, Status } from "../types.js";
 import { calendarAccess, type CalendarAccess } from "./accounts.js";
 import { CalendarScopeError, type ApiCalendar, type ApiEvent, type CalendarApi } from "./api.js";
+import { approvedEventOf } from "./approved-event.js";
 import type { CalendarPolicy } from "./policy.js";
-import { calendarWords, createSummary, formatRange, guestsOf, validTimeZone } from "./summary.js";
+import { calendarWords, createSummary, formatRange, guestsOf, olderQuoted, quoted, validTimeZone } from "./summary.js";
+import { calendarArgsOf, calendarNeedOf, isStoredCalendarOperation } from "./stored-operation.js";
 import { oneLine } from "../text.js";
 import { ALL_CALENDARS, CALENDAR_ID, calendarUri, eventUri, parseEventUri } from "./uri.js";
 import { chatApprovalText } from "../approvals/wording.js";
@@ -69,7 +70,6 @@ interface Frame {
   call: Call; ctx: CallContext; entry: AuditEntry; op?: CalendarOperation;
   answer?: ItemAnswer; answerChanged?: boolean;
 }
-const isStored = (value: unknown): value is CalendarOperation => !!value && typeof value === "object" && isCalendarOperation(value as StoredOperation);
 const EMPTY = (): CalendarResponse => ({ status: "not_available", source: "gcal", untrusted: true, account: null, calendars: [], events: [], more: false, created: false, pending: null, message: null });
 class Refusal extends Error {
   constructor(readonly status: Status, readonly note: string, readonly agentMessage: string | null) { super(note); }
@@ -111,7 +111,8 @@ export const CALENDAR_UNAVAILABLE = "This calendar is not available for this req
   "To add an event, use a calendar with owner or writer access.";
 const calendarUnavailable = (note: "unknown_calendar" | "read_only_calendar") => new Refusal("not_available", note, CALENDAR_UNAVAILABLE);
 
-const ITEM = { uri: CALENDAR_REQUEST_ITEM, description: "Google Calendar request", reason: "Approval required." };
+/** A new item for each request and each prompt, because tenants share this module and an approver can change the item. */
+const requestItem = (): ApprovalItem => ({ uri: CALENDAR_REQUEST_ITEM, description: "Google Calendar request", reason: "Approval required." });
 const ISO_WITH_ZONE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:\d{2})$/;
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
 const DRIVE_HOSTS = new Set(["drive.google.com", "docs.google.com"]);
@@ -120,26 +121,23 @@ const CHAT_WRITE = "A new Google Calendar event needs the owner's own answer. ap
   "The request stays open: ask the owner to answer it in Warden, then call check_request.";
 const EVENT_DELETED = "An event with these exact details was added before and then deleted in Google Calendar. " +
   "Warden does not add the same event again. Tell the owner.";
+const EVENT_CONFLICT = "Google Calendar already has an event with the ID of this event, and it does not match this request. " +
+  "The owner can have changed it. Warden added no event and gives no details of the other one. Tell the owner.";
+/** The refusals of a new event whose ID is taken. A retry cannot work, so each one uses up the approval. */
+const ID_TAKEN: readonly string[] = Object.freeze(["event_deleted", "event_conflict"]);
 const PROVIDER = "Google Calendar";
 /**
  * Proof that Google added no event, also after Warden sent the request: Google refused it (rate limit, sign-in, permission, scope),
- * or the event ID was taken by an event that the owner deleted. A time-out, a lost connection, a server error or an answer
+ * or the event ID was taken by an event that the owner deleted or that does not match the approved one. A time-out, a lost connection, a server error or an answer
  * that Warden cannot read is NOT proof.
  */
 const refusedByCalendar = (error: unknown): boolean =>
-  error instanceof CalendarScopeError || error instanceof NeedsReconnectError || (error instanceof Refusal && error.note === "event_deleted") ||
+  error instanceof CalendarScopeError || error instanceof NeedsReconnectError || (error instanceof Refusal && ID_TAKEN.includes(error.note)) ||
   (error instanceof SourceUnavailableError && (error.status === 429 || error.status === 401 || error.status === 403));
 /** The HTTP status of Google's answer, for the result entry of a give-back. The scope refusal comes from an HTTP 403. */
 const statusOfCalendar = (error: unknown): number | undefined =>
   error instanceof SourceUnavailableError ? error.status : error instanceof CalendarScopeError ? 403 : undefined;
-const sha256 = (value: unknown) => createHash("sha256").update(canonicalJson(value)).digest("hex");
 const validDate = (d: string) => DATE.test(d) && new Date(`${d}T00:00:00Z`).toISOString().slice(0, 10) === d;
-/**
- * Google event IDs use base32hex: 0-9 and a-v. The ID comes from the agent, the calendar and the event content.
- * So a repeat of the same call, also after a time-out on the rule path, finds the first event (409) and never adds a second one.
- */
-const eventIdOf = (agent: string, calendar: string, event: Omit<NewEvent, "id">) =>
-  [...createHash("sha256").update(canonicalJson({ agent, calendar, event })).digest()].map((b) => "0123456789abcdefghijklmnopqrstuv"[b & 31]).join("");
 const nameOf = (c: ApiCalendar) => oneLine(c.summaryOverride ?? c.summary ?? c.id, 200);
 
 /** one calendar for the owner's rule form. */
@@ -174,8 +172,9 @@ export class CalendarFlow {
       available: () => this.available(),
       // Hosted (review round 2, finding 18): only a request in the hosted format. An older row is unreadable here, so its
       // summary is never shown, returned or copied.
-      payload: { version: 2, check: (_op, items) => assertWholeRequestItem(items, CALENDAR_REQUEST_ITEM), adopt: (stored) => this.readable(stored) ? stored : null,
-        read: (version, payload) => version === 2 && this.readable(payload) ? payload : null },
+      payload: { version: 2, adopt: (stored, request) => this.readable(stored, request) ? stored : null,
+        check: (op, items) => { assertWholeRequestItem(items, CALENDAR_REQUEST_ITEM); if (!this.readable(op)) throw new Error("The calendar operation is not consistent."); },
+        read: (version, payload, request) => version === 2 && this.readable(payload, request) ? payload : null },
       // check_request has an `items` key. This connector returns its data in its own fields, so the key is empty.
       resume: async (ctx, requestId, answer) => ({ ...(await this.resume(ctx, requestId, answer)), items: [] }),
       owner: {
@@ -197,9 +196,41 @@ export class CalendarFlow {
     return this.deps.lifecycle.run(ctx, this.connector, opening, { work: (call) => work(of(call)), failure: (call, error) => this.failed(of(call), error), unavailable: EMPTY });
   }
 
-  /** A stored Calendar operation. Hosted: also in the hosted format. */
-  private readable(value: unknown): value is CalendarOperation {
-    return isStored(value) && (!this.deps.hosted || value.format === HOSTED_OPERATION_FORMAT);
+  /** A complete and consistent Calendar operation. Hosted: also in the hosted format. */
+  private readable(value: unknown, request?: PendingRequest): value is CalendarOperation {
+    if (!isStoredCalendarOperation(value, request) || (this.deps.hosted && (value.format !== HOSTED_OPERATION_FORMAT || value.calendarName !== null || value.account.address !== ""))) return false;
+    return this.eventIdFits(value, request) && this.summaryFits(value, request !== undefined);
+  }
+  /**
+   * The ID of a new event comes from its content and from the agent that asked. It never changes, so a repeat finds the same
+   * event. After a rename the request has another agent. The rename keeps the first agent ID in event_agent, but a rename of
+   * an older Warden did not. Then the audit entry of the first call names that agent. A call that was stopped has no entry:
+   * the first agent is then unknown, and only the form of the ID can be checked. An ID that Google made does not have that form.
+   */
+  private eventIdFits(op: CalendarOperation, request: PendingRequest | undefined): boolean {
+    if (op.call.kind !== "create" || !request) return true;
+    const { event } = op.call;
+    const from = (agent: string) => event.id === eventIdOf(agent, op.calendar!, event);
+    if (from(op.event_agent ?? request.agent)) return true;
+    if (op.event_agent !== undefined) return false;
+    const first = this.deps.lifecycle.askedBy(request.id, op.tool);
+    return first !== undefined ? from(first) : WARDEN_EVENT_ID.test(event.id);
+  }
+  /**
+   * The owner approves the summary, so it must be the text of the stored call. The zone of the calendar is not stored, so
+   * it comes from the text. A calendar name or a search text can look like a zone, so each candidate counts.
+   * A new account that took the place of the bound one changes the words about guests: the call itself refuses such a request.
+   * `stored`: the request exists already, so its text can also have the older quotation marks.
+   * A new request must have the current ones. All other parts of the text must fit the call in both forms.
+   */
+  private summaryFits(op: CalendarOperation, stored: boolean): boolean {
+    const row = this.deps.hosted ? this.deps.accounts.get(op.account.id) : undefined;
+    if (this.deps.hosted && op.call.kind === "create" && (!row || !this.bound(row, op))) return true;
+    const zones = [...op.summary.matchAll(op.call.kind === "create" ? /^When: .* \(([^()]+) time\)$/gm : / \(([^()]+) time\)/g)].map((match) => match[1]!);
+    const calendar = { id: op.calendar ?? "", ...(op.calendarName !== null ? { summary: op.calendarName } : {}) } as ApiCalendar;
+    const fits = (quote: typeof quoted) => (zones.length ? zones : ["UTC"]).some((timeZone) =>
+      op.summary === this.summaryOf(op.call, { ...calendar, timeZone }, this.ownerAddress(op), undefined, quote));
+    try { return fits(quoted) || (stored && fits(olderQuoted)); } catch { return false; /* A time or a zone that nobody can format. */ }
   }
 
   /** True when at least one Google account has a token with calendar scopes. */
@@ -211,7 +242,7 @@ export class CalendarFlow {
       this.common(input);
       const account = this.pickAccount(input.account, "search", true);
       return this.start(frame, { tool: "gcal_list_calendars", op: "search", account, calendar: null, call: { kind: "calendars" },
-        publicArgs: { account: input.account ?? null }, summary: "List your Google calendars (names only).", need: "the list of the owner's calendars" });
+        publicArgs: { account: input.account ?? null }, summary: "List your Google calendars (names only).", need: calendarNeedOf({ kind: "calendars" }) });
     });
   }
 
@@ -227,9 +258,9 @@ export class CalendarFlow {
       const { account, calendar } = await this.pickCalendar(input.calendar, input.account, "search");
       const call: CalendarCall = { kind: "events", timeMin: min.toISOString(), timeMax: max.toISOString(), query: input.query?.trim() ?? null, limit };
       return this.start(frame, { tool: "gcal_list_events", op: "search", account, calendar: calendar.id, calendarName: nameOf(calendar), call,
-        publicArgs: { calendar: calendar.id, account: account.id, time_min: call.timeMin, time_max: call.timeMax, query: call.query, limit },
+        publicArgs: calendarArgsOf(call, calendar.id, account.id),
         summary: this.summaryOf(call, calendar, account.address),
-        need: `the owner's calendar events from ${call.timeMin} to ${call.timeMax}${call.query ? ` that match "${call.query}"` : ""}` });
+        need: calendarNeedOf(call) });
     });
   }
 
@@ -239,9 +270,9 @@ export class CalendarFlow {
       const target = typeof input.event === "string" ? parseEventUri(input.event) : null;
       if (!target) throw this.bad("Give an event URI from an earlier result, such as gcal:event:<calendar>:<event>.");
       const { account, calendar } = await this.pickCalendar(target.calendar, input.account, "read");
+      const call: CalendarCall = { kind: "event", eventId: target.id };
       return this.start(frame, { tool: "gcal_get_event", op: "read", account, calendar: calendar.id, calendarName: nameOf(calendar),
-        call: { kind: "event", eventId: target.id }, publicArgs: { calendar: calendar.id, account: account.id, event: eventUri(calendar.id, target.id) },
-        summary: this.summaryOf({ kind: "event", eventId: target.id }, calendar, account.address), need: "one event in the owner's calendar" });
+        call, publicArgs: calendarArgsOf(call, calendar.id, account.id), summary: this.summaryOf(call, calendar, account.address), need: calendarNeedOf(call) });
     });
   }
 
@@ -250,21 +281,14 @@ export class CalendarFlow {
       this.common(input);
       const draft = this.newEvent(input);
       const { account, calendar } = await this.pickCalendar(input.calendar, input.account, "create");
-      const event: NewEvent = { ...draft, id: eventIdOf(ctx.agent.id, calendar.id, { ...draft, id: undefined } as Omit<NewEvent, "id">) };
+      const event: NewEvent = { ...draft, id: eventIdOf(ctx.agent.id, calendar.id, draft) };
       // a read-only calendar gets the same refusal as an unknown one, so an agent cannot learn which calendars exist.
       // A deny wins first. start() gives it the same answer.
       if (this.deps.policy.calendar({ agent: ctx.agent.id, operation: "create", calendar: calendar.id, purposeFit: 1 }).kind !== "deny" &&
         !["owner", "writer"].includes(calendar.accessRole ?? "")) throw calendarUnavailable("read_only_calendar");
-      const timed = "dateTime" in event.start;
+      const call: CalendarCall = { kind: "create", event };
       return this.start(frame, { tool: "gcal_create_event", op: "create", account, calendar: calendar.id, calendarName: nameOf(calendar),
-        call: { kind: "create", event },
-        // Spec: the audit holds a hash of the event, not its title, text, place or guests.
-        publicArgs: { calendar: calendar.id, account: account.id, event: eventUri(calendar.id, event.id), all_day: !timed,
-          start: timed ? (event.start as { dateTime: string }).dateTime : (event.start as { date: string }).date,
-          end: timed ? (event.end as { dateTime: string }).dateTime : (event.end as { date: string }).date,
-          attendee_count: event.attendees.length, attachment_count: event.attachments.length, send_invitations: event.sendUpdates,
-          content_sha256: sha256({ ...event, id: undefined }) },
-        summary: this.summaryOf({ kind: "create", event }, calendar, account.address), need: "create one event in the owner's calendar" });
+        call, publicArgs: calendarArgsOf(call, calendar.id, account.id), summary: this.summaryOf(call, calendar, account.address), need: calendarNeedOf(call) });
     });
   }
 
@@ -313,9 +337,9 @@ export class CalendarFlow {
    * The prompt text of a call. Self-hosted: the calendar name and zone as Google gives them. Hosted: only the calendar ID
    * and the agent's arguments, because the text is stored with the request (review B1). `calendar` is the calendar as read now.
    */
-  private summaryOf(call: CalendarCall, calendar: ApiCalendar, ownerAddress: string | null, names = !this.deps.hosted): string {
+  private summaryOf(call: CalendarCall, calendar: ApiCalendar, ownerAddress: string | null, names = !this.deps.hosted, quote = quoted): string {
     const zone = names && calendar.timeZone && validTimeZone(calendar.timeZone) ? calendar.timeZone : "UTC";
-    const words = names ? calendarWords(nameOf(calendar)) : `the calendar ${calendarUri(calendar.id)}`;
+    const words = names ? calendarWords(nameOf(calendar), quote) : `the calendar ${calendarUri(calendar.id)}`;
     switch (call.kind) {
       case "calendars": return "List your Google calendars (names only).";
       case "events": return `List the events in ${words}, from ${formatRange(call.timeMin, call.timeMax, zone)}` +
@@ -324,7 +348,7 @@ export class CalendarFlow {
       case "create": {
         // The zone of the agent wins. The all-day text uses no zone.
         const own = "timeZone" in call.event.start ? call.event.start.timeZone : undefined;
-        const text = createSummary(names ? nameOf(calendar) : null, call.event, own ?? zone, ownerAddress);
+        const text = createSummary(names ? nameOf(calendar) : null, call.event, own ?? zone, ownerAddress, quote);
         return names ? text : text.replace(`Add an event to ${calendarWords(null)}.`, `Add an event to ${words}.`);
       }
     }
@@ -483,7 +507,7 @@ export class CalendarFlow {
     // The lifecycle runs the purpose check. The fit goes to the policy, which can only keep a rule result or make it stricter.
     op.purposeFit = await frame.call.purpose(op.need);
     if (!this.needsApproval(agent, op)) return this.execute(frame, false);
-    const request = frame.call.ask({ question: op.summary, items: [ITEM], payload: op });
+    const request = frame.call.ask({ question: op.summary, items: [requestItem()], payload: op });
     await this.prompt(frame, request);
     return this.complete(frame);
   }
@@ -558,7 +582,7 @@ export class CalendarFlow {
     frame.entry.approval_path = path; frame.entry.weak = path === "chat";
     if (request.items[0]?.state !== "pending") return;
     const result = await frame.call.prompt({ question: frame.op!.summary,
-      purpose: request.purpose, items: [ITEM], calendar: { create: frame.op!.op === "create" } });
+      purpose: request.purpose, items: [requestItem()], calendar: { create: frame.op!.op === "create" } });
     if (result.kind === "answered" && result.answers[CALENDAR_REQUEST_ITEM] !== undefined) {
       this.answer(frame, result.answers[CALENDAR_REQUEST_ITEM] === "allow_once" ? "allow_once" : "deny");
     }
@@ -725,10 +749,13 @@ export class CalendarFlow {
         // From here an error does not prove that Google added no event.
         sending?.();
         const created = await api.insert(op.calendar!, call.event);
-        const event = created === "exists" ? await api.event(op.calendar!, call.event.id) : created;
+        let event = created === "exists" ? await api.event(op.calendar!, call.event.id) : created;
         if (!event) throw new SourceUnavailableError("Google Calendar did not return the new event.");
         // Google keeps a deleted event as "cancelled", and its ID stays taken (HTTP 409). The owner removed it, so it is not created.
         if (event.status === "cancelled") throw new Refusal("not_available", "event_deleted", EVENT_DELETED);
+        // The ID alone does not prove that the event is the approved one, or that the owner did not change it since.
+        if (created === "exists") event = approvedEventOf(event, call.event, { calendar: op.calendar!, account: account.address });
+        if (!event) throw new Refusal("not_available", "event_conflict", EVENT_CONFLICT);
         return { ...empty, events: [eventOut(op.calendar!, event, max)], created: true };
       }
     }
@@ -748,8 +775,8 @@ export class CalendarFlow {
     // The lifecycle opens the transaction, gives a failed_before_send approval back, runs the decision, and appends the entry.
     return frame.call.commit(() => op && !decision ? this.deps.policy.calendar({ agent: frame.ctx.agent.id, operation: op.op, calendar: op.calendar, purposeFit: op.purposeFit }) : undefined,
     (ledger, fresh): CalendarResponse => {
-      // An event that the owner deleted uses up the approval, as before: a retry cannot work. The give-back came first.
-      if (step?.outcome === "failed_before_send" && step.claimed.length && frame.call.requestId && outcome === "event_deleted") ledger.deny([CALENDAR_REQUEST_ITEM]);
+      // An event ID that is taken uses up the approval: a retry cannot work. The give-back came first.
+      if (step?.outcome === "failed_before_send" && step.claimed.length && frame.call.requestId && ID_TAKEN.includes(outcome)) ledger.deny([CALENDAR_REQUEST_ITEM]);
       if (result && op && fresh && !step) {
         if (fresh.kind === "deny") {
           ledger.deny([CALENDAR_REQUEST_ITEM]);

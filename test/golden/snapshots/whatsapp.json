@@ -411,7 +411,7 @@
             "delivered_count": 3,
             "first_at": "2026-10-13T23:20:00Z",
             "last_at": "2026-10-13T23:50:00Z",
-            "more": false,
+            "more": true,
             "approved_count": null,
             "new_since_request": 0,
             "messages": [
@@ -450,6 +450,7 @@
       "provider_calls": [
         "listChats",
         "listChats",
+        "read",
         "read",
         "listChats"
       ]

@@ -673,6 +673,7 @@ The approved result gives the match count, delivery count, and count of new mess
 `approved_count` is null for a query approval because the owner approved no match count.
 An empty result or an authorized clarification consumes one response.
 The stored chat scope excludes chats that appear after the request.
+Warden checks an approved chat name against the current chat names. If a stored chat no longer fits the name, Warden refuses the request.
 Text comes newest first. A digest accepts a window of at most seven days.
 Search accepts at most 20 distinct terms within 500 characters. A quoted phrase counts as one term.
 An `around` read applies `since` and `until` to its anchor and adjacent messages.
@@ -791,6 +792,19 @@ Use `--utc` to show UTC on a terminal.
 Use `-f` or `--follow` to show new entries as Warden adds them. Press Ctrl+C to stop.
 With `--json` or a pipe, Warden prints one JSON object per line.
 JSON and pipe output keep the stored timestamps, even with `--utc`.
+
+**Bridge (Hosted Warden)**
+
+| Command | Result |
+|---|---|
+| `bridge disconnect [--local-only]` | Revoke this Mac in Hosted Warden, then remove the token from this Mac. `--local-only` removes only the token. The token then stays valid until you revoke the device in Integrations. |
+| `bridge pair [--url <origin>] [--label <name>]` | Pair this Mac. The command asks for the token. |
+| `bridge pause` | Stop all bridge access to this Mac. |
+| `bridge resume` | Remove the pause. |
+| `bridge start` | Run the bridge in this terminal. |
+| `bridge status [--json]` | Show the state, the server, the reader, the last connection and the last error. |
+
+See [Connect WhatsApp to Hosted Warden](bridge.md).
 
 **Chat and label**
 
@@ -1314,6 +1328,7 @@ The approval shows the whole event: Warden does not cut the title, place or desc
 If you give `primary` as the calendar of a rule, Warden saves the real ID of your primary calendar. If it cannot find that calendar, it saves nothing and tells you.
 With more than one Google account with calendar access, or when the calendar list of one account fails, Warden refuses `primary` and saves nothing. Give the calendar name or ID. When a calendar list fails, Warden also refuses a calendar name; give the calendar ID.
 If you delete an event that an agent added, Warden does not add the same event again. The agent gets a clear error.
+If an agent asks for the same event again after you changed it, Warden adds no event and gives the agent no details of the changed event. The approval is then used up.
 
 Who can approve a new event (the same paths as Drive changes):
 

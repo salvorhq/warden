@@ -184,6 +184,7 @@ describe("message privacy", () => {
     });
     expect((await app.warden.checkRequest({ agent, approver: new FakeApprover("elicitation", answerAll("allow_once")) }, first.pending!.request_id)).chats).toEqual([]);
     expect(JSON.stringify(app.audit.tail(10))).not.toContain(around);
-    expect(app.pending.get(first.pending!.request_id)!.items[0]!.state).toBe("pending");
+    // The rule ends the request, also when the read fails after it.
+    expect(app.pending.get(first.pending!.request_id)!.items[0]!.state).toBe("denied");
   });
 });

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { writeUnknownMessage } from "../src/executions.js";
 import { ChatApprover } from "../src/approvals/chat.js";
+import type { ApiEvent } from "../src/calendar/api.js";
 import { calendarPromptText, ElicitationApprover } from "../src/approvals/elicitation.js";
 import { CalendarScopeError } from "../src/calendar/api.js";
 import { CALENDAR_UNAVAILABLE, eventOut, hasGuests, isCalendarNotConnected } from "../src/calendar/flow.js";
@@ -826,5 +827,468 @@ describe("review fixes", () => {
     expect(entries).toHaveLength(2);
     expect(entries[0]).toMatchObject({ status: "intent", write: { phase: "intent" } });
     expect(entries[1]).toMatchObject({ note: "caller_gone", args: { created: true }, write: { phase: "result", outcome: "succeeded" } });
+  });
+});
+
+describe("a stored operation that is not consistent", () => {
+  type Stored = Record<string, unknown> & { call: Record<string, unknown>; publicArgs: Record<string, unknown>; summary: string };
+  const RANGE = { time_min: "2026-10-15T00:00:00Z", time_max: "2026-10-22T00:00:00Z" };
+  const calls = {
+    calendars: (s: ReturnType<typeof setup>) => s.app.calendar.listCalendars(s.ctx(), P),
+    events: (s: ReturnType<typeof setup>) => s.app.calendar.listEvents(s.ctx(), { calendar: FAMILY, query: "play (UTC time).", ...RANGE, ...P }),
+    event: (s: ReturnType<typeof setup>) => s.app.calendar.getEvent(s.ctx(), { event: `gcal:event:${WORK}:evt001`, ...P }),
+    create: (s: ReturnType<typeof setup>) => s.app.calendar.createEvent(s.ctx(), { ...dinner, description: "When: Mon (Asia/Tokyo time)" }),
+    allDay: (s: ReturnType<typeof setup>) => s.app.calendar.createEvent(s.ctx(), { calendar: FAMILY, title: "Trip", start: "2026-10-17", end: "2026-10-18", ...P }),
+  };
+  const cases: Array<[string, keyof typeof calls, (op: Stored) => void]> = [
+    ...(Object.keys(calls) as Array<keyof typeof calls>).map((kind): [string, keyof typeof calls, (op: Stored) => void] => ["guard: nothing", kind, () => {}]),
+    ["the calendar", "events", (op) => { op.calendar = WORK; }],
+    ["the calendar and its arguments", "events", (op) => { op.calendar = WORK; op.publicArgs.calendar = WORK; op.calendarName = "Work"; }],
+    ["the time range", "events", (op) => { op.call.timeMin = "2020-01-01T00:00:00.000Z"; }],
+    ["the time range and its arguments", "events", (op) => { op.call.timeMin = op.publicArgs.time_min = "2020-01-01T00:00:00.000Z"; op.need = String(op.need).replace("2026-10-15", "2020-01-01"); }],
+    ["the search text", "events", (op) => { op.call.query = null; }],
+    ["the limit", "events", (op) => { op.call.limit = 250; }],
+    ["the event", "event", (op) => { op.call.eventId = "evt003"; }],
+    ["the operation", "event", (op) => { op.op = "search"; }],
+    ["the tool", "event", (op) => { op.tool = "gcal_list_events"; }],
+    ["the kind of call", "calendars", (op) => { op.call = { kind: "event", eventId: "evt001" }; }],
+    ["the title", "create", (op) => { (op.call.event as Record<string, unknown>).title = "Another title"; }],
+    ["the guests", "create", (op) => { (op.call.event as { attendees: string[] }).attendees.push("mallory@partner.example"); }],
+    ["the summary", "create", (op) => { op.summary = op.summary.replace("Dinner with Sam", "Lunch"); }],
+    ["the time zone", "create", (op) => { ((op.call.event as Record<string, unknown>).start as Record<string, unknown>).timeZone = "Not/AZone"; }],
+    ["an unknown field", "calendars", (op) => { op.names = ["Family"]; }],
+  ];
+  it.each(cases)("a change of %s (%s) makes no Google call for the request", async (change, kind, edit) => {
+    const s = setup({ approvalMode: "owner" });
+    const id = (await calls[kind](s)).pending!.request_id;
+    const row = JSON.parse((s.app.db.prepare("SELECT operation FROM pending_requests WHERE id = ?").get(id) as { operation: string }).operation) as { payload: Stored };
+    edit(row.payload);
+    s.app.owner.decide(id, "allow_once");
+    s.app.db.prepare("UPDATE pending_requests SET operation = ? WHERE id = ?").run(JSON.stringify(row), id);
+    s.api.calls = [];
+    const r = await s.app.lifecycle.resume(s.ctx(), id) as { status: string };
+    if (change.startsWith("guard")) { expect(r.status).toBe("ok"); expect(s.app.pending.get(id)!.items[0]!.state).toBe("delivered"); return; }
+    expect(r.status).toBe("not_available");
+    expect(s.api.calls).toEqual([]);
+    expect(s.app.pending.get(id)!.items[0]!.state).toBe("approved_once");
+  });
+});
+
+describe("a request from before the change of the quotation marks", () => {
+  type Row = { payload: { summary: string; calendarName: string; calendar: string; account: { id: string }; publicArgs: Record<string, unknown>; call: Record<string, unknown> } };
+  const ROBIN = "Robin’s \"home\" calendar";
+  const TITLE = "Sam’s “big” dinner";
+  const FILE = "Kim’s menu";
+  const calls = {
+    events: (s: ReturnType<typeof setup>) => s.app.calendar.listEvents(s.ctx(), { calendar: FAMILY, query: "play", time_min: "2026-10-15T00:00:00Z", time_max: "2026-10-22T00:00:00Z", ...P }),
+    event: (s: ReturnType<typeof setup>) => s.app.calendar.getEvent(s.ctx(), { event: `gcal:event:${FAMILY}:fam001`, ...P }),
+    create: (s: ReturnType<typeof setup>) => s.app.calendar.createEvent(s.ctx(), { ...dinner, title: TITLE, attachments: [{ ...dinner.attachments[0]!, title: FILE }] }),
+  };
+  /** Stores the request again with the names as Warden wrote them then: exactly as they came, between the outer marks. */
+  async function older(kind: keyof typeof calls, edit: (row: Row) => void = () => {}) {
+    const s = setup({ approvalMode: "owner" });
+    const list = s.api.calendars.bind(s.api);
+    s.api.calendars = async () => (await list()).map((c) => c.id === FAMILY ? { ...c, summary: ROBIN } : c);
+    const id = (await calls[kind](s)).pending!.request_id;
+    const row = JSON.parse((s.app.db.prepare("SELECT operation FROM pending_requests WHERE id = ?").get(id) as { operation: string }).operation) as Row;
+    const current = row.payload.summary;
+    row.payload.summary = current.replace("“Robin's 'home' calendar”", `“${ROBIN}”`).replace("“Sam's 'big' dinner”", `“${TITLE}”`).replace("“Kim's menu”", `“${FILE}”`);
+    expect(row.payload.summary).not.toBe(current);
+    const summary = row.payload.summary;
+    edit(row);
+    s.app.db.prepare("UPDATE pending_requests SET operation = ? WHERE id = ?").run(JSON.stringify(row), id);
+    s.api.calls = [];
+    return { ...s, id, summary };
+  }
+
+  it.each(Object.keys(calls) as Array<keyof typeof calls>)("stays readable, and the owner can approve it (%s)", async (kind) => {
+    const s = await older(kind);
+    expect(s.app.owner.show(s.id).question).toBe(s.summary);
+    s.app.owner.decide(s.id, "allow_once");
+    const r = await s.app.lifecycle.resume(s.ctx(), s.id) as { status: string };
+    expect(r.status).toBe("ok");
+    expect(s.app.pending.get(s.id)!.items[0]!.state).toBe("delivered");
+  });
+
+  it("stays readable when the calendar name looks like the end of the text", async () => {
+    const name = 'Kids (school time), that match "all';
+    const s = await older("events", ({ payload }) => {
+      payload.summary = payload.summary.replace(ROBIN, name);
+      payload.calendarName = name;
+    });
+    s.app.owner.decide(s.id, "allow_once");
+    expect((await s.app.lifecycle.resume(s.ctx(), s.id) as { status: string }).status).toBe("ok");
+  });
+
+  const changes: Array<[string, keyof typeof calls, (row: Row) => void]> = [
+    ["the calendar", "event", ({ payload }) => { payload.calendar = WORK; }],
+    ["the calendar name", "event", ({ payload }) => { payload.calendarName = "Work"; }],
+    ["the account", "events", ({ payload }) => { payload.account.id = "other"; }],
+    ["the search text", "events", ({ payload }) => { payload.call.query = "other"; }],
+    ["the title", "create", ({ payload }) => { (payload.call.event as { title: string }).title = "Another title"; }],
+    ["the summary", "create", ({ payload }) => { payload.summary = payload.summary.replace("dinner", "lunch"); }],
+    ["one name to the current marks", "create", ({ payload }) => { payload.summary = payload.summary.replace(FILE, "Kim's menu"); }],
+  ];
+  it.each(changes)("still refuses a change of %s (%s)", async (_change, kind, edit) => {
+    const s = await older(kind, edit);
+    expect(() => s.app.owner.decide(s.id, "allow_once")).toThrow("No connector can read this request");
+    expect((await s.app.lifecycle.resume(s.ctx(), s.id) as { status: string }).status).toBe("not_available");
+    expect(s.api.calls).toEqual([]);
+  });
+});
+
+describe("a request of an agent that gets another ID", () => {
+  type Stored = { payload: Record<string, unknown> };
+  const stored = (s: Pick<ReturnType<typeof setup>, "app">, id: string) => (s.app.db.prepare("SELECT operation FROM pending_requests WHERE id = ?").get(id) as { operation: string }).operation;
+  const eventId = (s: Pick<ReturnType<typeof setup>, "app">, id: string) => ((JSON.parse(stored(s, id)) as Stored).payload.call as { event: { id: string } }).event.id;
+  const store = (s: Pick<ReturnType<typeof setup>, "app">, id: string, value: unknown) => s.app.db.prepare("UPDATE pending_requests SET operation = ? WHERE id = ?").run(JSON.stringify(value), id);
+  async function asked() {
+    const s = setup({ approvalMode: "owner" });
+    const id = (await s.app.calendar.createEvent(s.ctx(), dinner)).pending!.request_id;
+    const ctx = (agent: string) => ({ agent: s.app.agents.get(agent)!, approver: new FakeApprover("elicitation") });
+    return { ...s, ctx, id, resume: (agent: string) => s.app.lifecycle.resume(ctx(agent), id) as Promise<{ status: string; created?: boolean; events?: Array<{ id: string }> }> };
+  }
+
+  it.each(["pending", "approved"])("keeps its event ID, and the owner's approval adds the event one time (%s at the rename)", async (when) => {
+    const s = await asked();
+    const event = eventId(s, s.id);
+    if (when === "approved") s.app.owner.decide(s.id, "allow_once");
+    s.app.agents.rename("claude-code", "desk-agent");
+    s.app.agents.rename("desk-agent", "home-agent");
+    expect(s.app.owner.show(s.id)).toMatchObject({ agent: "home-agent", operation: { op: "create" } });
+    if (when === "pending") {
+      expect((await s.resume("home-agent")).status).toBe("ok");
+      s.app.owner.decide(s.id, "allow_once");
+    }
+    expect(await s.resume("home-agent")).toMatchObject({ status: "ok", created: true, events: [{ id: event }] });
+    expect(s.app.pending.get(s.id)!.items[0]!.state).toBe("delivered");
+    expect((await s.resume("home-agent")).created).toBe(false);
+  });
+
+  it("also for an old row with no envelope", async () => {
+    const s = await asked();
+    store(s, s.id, (JSON.parse(stored(s, s.id)) as Stored).payload);
+    s.app.agents.rename("claude-code", "desk-agent");
+    s.app.owner.decide(s.id, "allow_once");
+    expect(await s.resume("desk-agent")).toMatchObject({ status: "ok", created: true });
+  });
+
+  it("changes no other stored request", async () => {
+    const s = await asked();
+    const read = (await s.app.calendar.getEvent(s.ctx("claude-code"), { event: `gcal:event:${FAMILY}:fam001`, ...P })).pending!.request_id;
+    const before = stored(s, read);
+    s.app.agents.rename("claude-code", "desk-agent");
+    expect(stored(s, read)).toBe(before);
+    s.app.owner.decide(read, "allow_once");
+    expect((await s.app.lifecycle.resume(s.ctx("desk-agent"), read) as { status: string }).status).toBe("ok");
+  });
+
+  it.each<[string, (payload: Record<string, unknown>) => void]>([
+    ["the event ID", (p) => {
+      const event = (p.call as { event: { id: string } }).event;
+      (p.publicArgs as Record<string, unknown>).event = `gcal:event:${FAMILY}:fam001`;
+      event.id = "fam001";
+    }],
+    ["the first agent", (p) => { p.event_agent = "other-agent"; }],
+  ])("still refuses a change of %s", async (_change, edit) => {
+    const s = await asked();
+    s.app.agents.rename("claude-code", "desk-agent");
+    const row = JSON.parse(stored(s, s.id)) as Stored;
+    edit(row.payload);
+    store(s, s.id, row);
+    s.api.calls = [];
+    expect(() => s.app.owner.decide(s.id, "allow_once")).toThrow("No connector can read this request");
+    expect((await s.resume("desk-agent")).status).toBe("not_available");
+    expect(s.api.calls).toEqual([]);
+  });
+});
+
+describe("a request from before the upgrade, of an agent that got another ID then", () => {
+  type Stored = { payload: Record<string, unknown> & { call: { event: { id: string; title: string } }; publicArgs: Record<string, unknown> } };
+  type Setup = ReturnType<typeof setup>;
+  const read = (s: Setup, id: string) => JSON.parse((s.app.db.prepare("SELECT operation FROM pending_requests WHERE id = ?").get(id) as { operation: string }).operation) as Stored;
+  const write = (s: Setup, id: string, value: unknown) => s.app.db.prepare("UPDATE pending_requests SET operation = ? WHERE id = ?").run(JSON.stringify(value), id);
+  /** The rename of the previous Warden: the same updates, and no note of the first agent ID in the request. */
+  const olderRename = (s: Setup, from: string, to: string) => {
+    s.app.db.prepare("UPDATE agents SET id = ? WHERE id = ?").run(to, from);
+    s.app.db.prepare("UPDATE rules SET agent = ? WHERE agent = ?").run(to, from);
+    s.app.db.prepare("UPDATE pending_requests SET agent = ? WHERE agent = ?").run(to, from);
+  };
+  const resume = (s: Setup, agent: string, id: string) =>
+    s.app.lifecycle.resume({ agent: s.app.agents.get(agent)!, approver: new FakeApprover("elicitation") }, id) as Promise<{ status: string; created?: boolean; events?: Array<{ id: string }> }>;
+  async function asked() {
+    const s = setup({ approvalMode: "owner" });
+    const id = (await s.app.calendar.createEvent(s.ctx(), dinner)).pending!.request_id;
+    return { s, id, event: read(s, id).payload.call.event.id };
+  }
+  /** The first call ended with no audit entry, such as a client that stopped the process during the question. */
+  async function askedWithoutEntry() {
+    const s = setup({ approvalMode: "owner" });
+    const page = s.app.audit.page.bind(s.app.audit);
+    const id = (await s.app.calendar.createEvent(s.ctx(), dinner)).pending!.request_id;
+    s.app.audit.page = (options) => page(options).filter(({ entry }) => !(entry.tool === "gcal_create_event" && entry.request_id === id));
+    return { s, id, event: read(s, id).payload.call.event.id };
+  }
+
+  for (const [record, make] of [["with the audit entry of the first call", asked], ["with no audit entry", askedWithoutEntry]] as const) {
+    describe(record, () => {
+      it.each(["pending", "approved"])("adds the event one time (%s at the upgrade)", async (when) => {
+        const { s, id, event } = await make();
+        if (when === "approved") s.app.owner.decide(id, "allow_once");
+        olderRename(s, "claude-code", "desk-agent");
+        if (when === "pending") {
+          expect(s.app.owner.show(id)).toMatchObject({ agent: "desk-agent", operation: { op: "create" } });
+          s.app.owner.decide(id, "allow_once");
+        }
+        expect(await resume(s, "desk-agent", id)).toMatchObject({ status: "ok", created: true, events: [{ id: event }] });
+        expect((await resume(s, "desk-agent", id)).created).toBe(false);
+      });
+
+      it.each(["pending", "approved"])("returns no data of a different event that has the ID (%s at the upgrade)", async (when) => {
+        const { s, id, event } = await make();
+        const original = s.api.event.bind(s.api);
+        s.api.insert = async () => "exists";
+        s.api.event = async (calendar, wanted) => wanted === event ? { id: event, status: "confirmed", summary: "Fictional rehearsal",
+          start: { dateTime: "2026-11-01T10:00:00Z" }, end: { dateTime: "2026-11-01T11:00:00Z" } } : original(calendar, wanted);
+        if (when === "approved") s.app.owner.decide(id, "allow_once");
+        olderRename(s, "claude-code", "desk-agent");
+        if (when === "pending") s.app.owner.decide(id, "allow_once");
+        const r = await resume(s, "desk-agent", id);
+        expect(r).toMatchObject({ status: "not_available", created: false, events: [], pending: null });
+        expect(JSON.stringify([r, s.audits()])).not.toContain("rehearsal");
+        expect(s.app.pending.get(id)!.items[0]!.state).toBe("denied");
+      });
+
+      it("also after two older renames and one more rename after the upgrade", async () => {
+        const { s, id, event } = await make();
+        olderRename(s, "claude-code", "desk-agent");
+        olderRename(s, "desk-agent", "home-agent");
+        s.app.agents.rename("home-agent", "last-agent");
+        // "home-agent" is not the source of the event ID, so the rename must not store it as such.
+        expect(read(s, id).payload).not.toHaveProperty("event_agent");
+        s.app.owner.decide(id, "allow_once");
+        expect(await resume(s, "last-agent", id)).toMatchObject({ status: "ok", created: true, events: [{ id: event }] });
+      });
+
+      it("also for a row with no envelope", async () => {
+        const { s, id } = await make();
+        write(s, id, read(s, id).payload);
+        olderRename(s, "claude-code", "desk-agent");
+        s.app.owner.decide(id, "allow_once");
+        expect(await resume(s, "desk-agent", id)).toMatchObject({ status: "ok", created: true });
+      });
+
+      it.each<[string, (payload: Stored["payload"]) => void]>([
+        ["the event ID to an event of the owner", (p) => { p.call.event.id = "fam001"; p.publicArgs.event = `gcal:event:${FAMILY}:fam001`; }],
+        ["the title", (p) => { p.call.event.title = "Another title"; }],
+        ["the summary", (p) => { p.summary = String(p.summary).replace("Dinner with Sam", "Lunch"); }],
+        ["the first agent", (p) => { p.event_agent = "other-agent"; }],
+      ])("still refuses a change of %s", async (_change, edit) => {
+        const { s, id } = await make();
+        olderRename(s, "claude-code", "desk-agent");
+        const row = read(s, id);
+        edit(row.payload);
+        write(s, id, row);
+        s.api.calls = [];
+        expect(() => s.app.owner.decide(id, "allow_once")).toThrow("No connector can read this request");
+        expect((await resume(s, "desk-agent", id)).status).toBe("not_available");
+        expect(s.api.calls).toEqual([]);
+      });
+    });
+  }
+
+  it("refuses another event ID in the form of Warden, because the audit entry of the first call names the agent", async () => {
+    const { s, id } = await asked();
+    olderRename(s, "claude-code", "desk-agent");
+    const row = read(s, id);
+    row.payload.call.event.id = "a".repeat(32);
+    row.payload.publicArgs.event = `gcal:event:${FAMILY}:${"a".repeat(32)}`;
+    write(s, id, row);
+    expect(() => s.app.owner.decide(id, "allow_once")).toThrow("No connector can read this request");
+  });
+});
+
+describe("an event ID that Google Calendar already has", () => {
+  type Change = (event: ApiEvent) => void;
+  /** Adds the event, lets `change` edit it in Google Calendar, and asks for the same event again. */
+  async function repeat(input: typeof dinner, change: Change) {
+    const s = setup();
+    expect((await s.app.calendar.createEvent(s.ctx(s.allow()), input)).created).toBe(true);
+    change((await s.api.event(FAMILY, s.api.inserted[0]!.event.id))!);
+    const again = await s.app.calendar.createEvent(s.ctx(s.allow()), input);
+    expect(s.api.inserted).toHaveLength(1);
+    return { s, again };
+  }
+  const allDay = { ...dinner, start: "2026-10-17", end: "2026-10-18" };
+
+  it.each<[string, Change, (typeof dinner)?]>([
+    ["the title", (e) => { e.summary = "SECRET"; }],
+    ["no title", (e) => { delete e.summary; }],
+    ["the description", (e) => { e.description += " SECRET"; }],
+    ["a new description", (e) => { e.description = "SECRET"; }, { ...dinner, description: "" }],
+    ["the place", (e) => { e.location = "SECRET"; }],
+    ["the start", (e) => { e.start = { dateTime: "2026-10-17T19:00:01+01:00" }; }],
+    ["a time with no zone", (e) => { e.start = { dateTime: "2026-10-17T19:00:00" }; }],
+    ["the end", (e) => { delete e.end; }],
+    ["an all-day event", (e) => { e.start = { date: "2026-10-17" }; e.end = { date: "2026-10-18" }; }],
+    ["other days", (e) => { e.end = { date: "2026-10-20" }; }, allDay],
+    ["one more guest", (e) => { e.attendees!.push({ email: "secret@partner.example" }); }],
+    ["a guest with no address", (e) => { e.attendees!.push({ displayName: "SECRET" }); }],
+    ["one guest less", (e) => { e.attendees!.pop(); }],
+    ["one more file", (e) => { e.attachments!.push({ fileUrl: "https://drive.google.com/file/d/other1/view", title: "SECRET" }); }],
+    ["another file", (e) => { e.attachments = [{ fileUrl: "https://drive.google.com/file/d/other1/view", title: "Menu" }]; }],
+    ["the file name", (e) => { e.attachments![0]!.title = "SECRET"; }],
+    ["no file", (e) => { delete e.attachments; }],
+    ["a series", (e) => { e.recurrence = ["RRULE:FREQ=WEEKLY"]; }],
+    ["an event of a series", (e) => { e.recurringEventId = "secret"; }],
+    ["a tentative event", (e) => { e.status = "tentative"; }],
+  ])("returns no event when it differs: %s", async (_name, change, input = dinner) => {
+    const { s, again } = await repeat(input, change);
+    expect(again).toMatchObject({ status: "not_available", created: false, events: [], pending: null });
+    expect(again.message).toContain("does not match");
+    expect(JSON.stringify(again)).not.toMatch(/secret/i);
+    // Google added nothing. The approval is used up, because a retry of the same request cannot work.
+    const entry = s.audits().at(-1)!;
+    expect(entry).toMatchObject({ status: "not_available", note: "event_conflict", write: { phase: "result", outcome: "failed_before_send" } });
+    expect(JSON.stringify(entry)).not.toMatch(/secret|"created"/i);
+    expect(s.app.pending.get(entry.request_id!)!.items[0]!.state).toBe("denied");
+    s.api.calls = [];
+    expect(await s.app.warden.checkRequest(s.ctx(), entry.request_id!)).toMatchObject({ created: false, events: [] });
+    expect(s.api.calls).toEqual([]);
+  });
+
+  it.each<[string, Change, (typeof dinner)?]>([
+    ["no change", () => {}],
+    ["equal times in another zone", (e) => { e.start = { dateTime: "2026-10-17T18:00:00Z", timeZone: "Europe/Lisbon" }; e.end = { dateTime: "2026-10-17T20:00:00.000Z" }; }],
+    ["empty fields that Google omits", (e) => { for (const key of ["description", "attendees", "attachments"] as const) delete e[key]; },
+      { ...dinner, description: "", attendees: [], attachments: [] }],
+    ["empty fields that Google gives", (e) => { Object.assign(e, { description: "", attendees: [], attachments: [] }); },
+      { ...dinner, description: "", attendees: [], attachments: [] }],
+    ["other line ends", (e) => { e.description = "One\r\nTwo\r\n"; }, { ...dinner, description: "One\nTwo" }],
+    ["guests in another order and case", (e) => { e.attendees = [{ email: "Kim@partner.example", responseStatus: "declined" }, { email: "sam@partner.example" }]; }],
+    ["the owner as an attendee", (e) => { e.attendees!.push({ email: WORK, organizer: true, self: true, responseStatus: "accepted" }); }],
+    ["another link to the same file", (e) => { e.attachments = [{ fileUrl: "https://drive.google.com/open?id=fictional9", title: "Menu", mimeType: "application/pdf", fileId: "fictional9" }]; }],
+    ["an all-day event", () => {}, allDay],
+  ])("returns the event when it matches: %s", async (_name, change, input = dinner) => {
+    const { s, again } = await repeat(input, change);
+    expect(again).toMatchObject({ status: "ok", created: true, events: [{ id: s.api.inserted[0]!.event.id, title: "Dinner with Sam" }] });
+    expect(s.audits().at(-1)).toMatchObject({ write: { phase: "result", outcome: "succeeded" } });
+  });
+
+  describe("on the calendar of another person", () => {
+    const CASEY = "casey@salvor.example";
+    const shared = { ...dinner, calendar: CASEY };
+    type Guest = NonNullable<ApiEvent["attendees"]>[number];
+    /** Alex, the connected account, can write to the calendar of Casey. `extra` is a guest that the approval does not have. */
+    async function withGuest(extra: Guest, organizer?: string, input = shared) {
+      const s = setup();
+      const list = s.api.calendars.bind(s.api);
+      s.api.calendars = async () => [...await list(), { id: CASEY, summary: "Casey", accessRole: "writer", timeZone: "Europe/Lisbon" }];
+      expect((await s.app.calendar.createEvent(s.ctx(s.allow()), input)).created).toBe(true);
+      const event = (await s.api.event(CASEY, s.api.inserted[0]!.event.id))!;
+      event.attendees!.push(extra);
+      if (organizer) event.organizer = { email: organizer };
+      const again = await s.app.calendar.createEvent(s.ctx(s.allow()), input);
+      expect(s.api.inserted).toHaveLength(1);
+      return { s, again };
+    }
+
+    it.each<[string, Guest, string?]>([
+      ["the calendar owner as a guest", { email: CASEY }],
+      // On a shared calendar, `self` is the calendar and not the connected account.
+      ["the calendar owner as a guest, with self", { email: CASEY, self: true }, WORK],
+      ["the calendar owner as a guest, with another organizer", { email: CASEY, organizer: true }, WORK],
+      ["an organizer that is not the calendar", { email: "secret@partner.example", organizer: true }, "secret@partner.example"],
+    ])("refuses one more guest: %s", async (_name, extra, organizer) => {
+      const { s, again } = await withGuest(extra, organizer);
+      expect(again).toMatchObject({ status: "not_available", created: false, events: [], pending: null });
+      const entry = s.audits().at(-1)!;
+      expect(entry).toMatchObject({ note: "event_conflict", write: { phase: "result", outcome: "failed_before_send" } });
+      expect(s.app.pending.get(entry.request_id!)!.items[0]!.state).toBe("denied");
+    });
+
+    it.each<[string, Guest, string?]>([
+      ["the calendar as the automatic organizer", { email: "Casey@salvor.example", organizer: true, self: true, responseStatus: "accepted" }, CASEY],
+      ["the automatic organizer without the organizer of the event", { email: CASEY, organizer: true }],
+      ["the connected account", { email: WORK, responseStatus: "accepted" }, CASEY],
+    ])("returns the event of an earlier try: %s", async (_name, extra, organizer) => {
+      const { again } = await withGuest(extra, organizer);
+      expect(again).toMatchObject({ status: "ok", created: true });
+      expect(again.events[0]!.attendees.map((a) => a.email)).toEqual(shared.attendees);
+    });
+
+    it("returns the event when the approval has the calendar owner as a guest", async () => {
+      const { again } = await withGuest({ email: WORK }, CASEY, { ...shared, attendees: [...shared.attendees, CASEY] });
+      expect(again.created).toBe(true);
+      expect(again.events[0]!.attendees.map((a) => a.email)).toContain(CASEY);
+    });
+  });
+
+  describe("fractions of a second", () => {
+    const at = (fraction: string, hour = "19", zone = "+01:00") => `2026-10-17T${hour}:00:00${fraction}${zone}`;
+    it.each<[string, string, string, boolean]>([
+      ["another fraction", at(".125"), at(".875"), false],
+      ["another fraction below one millisecond", at(".1250001"), at(".1250002"), false],
+      ["an explicit zero fraction", at(".125"), at(".000"), false],
+      ["the same fraction", at(".125"), at(".125"), true],
+      ["the same fraction with more digits, in another zone", at(".125"), at(".125000", "18", "Z"), true],
+      ["no fraction from Google", at(".125"), at(""), true],
+      ["no fraction in the approval", at(""), at(".000"), true],
+    ])("%s", async (_name, wanted, found, same) => {
+      const start = await repeat({ ...dinner, start: wanted }, (e) => { e.start = { dateTime: found }; });
+      expect(start.again.created).toBe(same);
+      const late = (time: string) => time.replace("T19", "T21").replace("T18", "T20");
+      const end = await repeat({ ...dinner, end: late(wanted) }, (e) => { e.end = { dateTime: late(found) }; });
+      expect(end.again.created).toBe(same);
+      if (!same) expect(end.s.audits().at(-1)).toMatchObject({ note: "event_conflict" });
+    });
+  });
+
+  it("leaves out the details that the approved event does not have", async () => {
+    const { again } = await repeat(dinner, (e) => {
+      Object.assign(e, { hangoutLink: "https://meet.example/secret", organizer: { email: "secret@partner.example" } });
+      Object.assign(e.attendees![0]!, { displayName: "Secret Name", responseStatus: "declined" });
+    });
+    expect(again.created).toBe(true);
+    expect(again.events[0]).toMatchObject({ meeting_link: null, organizer: null, attendees: [{ email: "sam@partner.example", name: null, response: null }, { email: "kim@partner.example" }] });
+    expect(JSON.stringify(again)).not.toMatch(/secret|declined/i);
+  });
+
+  it("returns no different event on the rule path", async () => {
+    const s = setup();
+    s.app.rules.setOwnerRule("claude-code", `gcal:calendar:${FAMILY}`, "allow", "create");
+    expect((await s.app.calendar.createEvent(s.ctx(), solo)).created).toBe(true);
+    (await s.api.event(FAMILY, s.api.inserted[0]!.event.id))!.location = "SECRET";
+    const again = await s.app.calendar.createEvent(s.ctx(), solo);
+    expect(again).toMatchObject({ status: "not_available", created: false, events: [], pending: null });
+    expect(s.audits().at(-1)).toMatchObject({ note: "event_conflict", write: { outcome: "failed_before_send" } });
+  });
+});
+
+describe("a correct request with unusual values", () => {
+  const RANGE = { time_min: "2026-10-15T00:00:00Z", time_max: "2026-10-22T00:00:00Z" };
+  const change = (s: ReturnType<typeof setup>, id: string, to: Record<string, unknown>) => {
+    const list = s.api.calendars.bind(s.api);
+    s.api.calendars = async () => (await list()).map((c) => c.id === id ? { ...c, ...to } : c);
+  };
+
+  it("a primary calendar whose address has an apostrophe", async () => {
+    const s = setup();
+    change(s, WORK, { id: "o'brien@salvor.example" });
+    const r = await s.app.calendar.createEvent(s.ctx(s.allow()), { ...dinner, calendar: "primary" });
+    expect(r).toMatchObject({ status: "ok", created: true });
+  });
+
+  it("a time range that ends after the year 9999", async () => {
+    const s = setup();
+    const r = await s.app.calendar.listEvents(s.ctx(s.allow()), { calendar: FAMILY, time_min: "9999-12-30T00:00:00Z", time_max: "9999-12-31T23:59:00-23:59", ...P });
+    expect(r.status).toBe("ok");
+  });
+
+  it.each(['Kids (school time), that match "all', "Kids (Asia/Tokyo time)", ""])("a calendar with the name %j", async (summary) => {
+    const s = setup();
+    change(s, FAMILY, { summary, summaryOverride: undefined, timeZone: "Europe/London" });
+    expect((await s.app.calendar.listEvents(s.ctx(s.allow()), { calendar: FAMILY, query: "play (UTC time).", ...RANGE, ...P })).status).toBe("ok");
+    expect((await s.app.calendar.createEvent(s.ctx(s.allow()), dinner)).created).toBe(true);
   });
 });

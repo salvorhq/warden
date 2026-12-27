@@ -1,6 +1,7 @@
 import { statement } from "./store/sqlite/statements.js";
 import type { SqlDatabase } from "./ports/sql.js";
 import { createHash, randomBytes } from "node:crypto";
+import { eventIdOf } from "./event-id.js";
 import { isAgentClient, isAgentLabel } from "./agent-clients.js";
 
 /**
@@ -46,6 +47,25 @@ export function isAgentToken(token: string): boolean {
 
 export function hashToken(token: string): string {
   return createHash("sha256").update(token).digest("hex");
+}
+
+/**
+ * The ID of a new calendar event comes from the agent ID of its request. A rename keeps that first agent ID in the request, so
+ * the request stays consistent and a repeat finds the same event. A second rename changes nothing.
+ * After a rename of an older Warden, the agent of the request is not the first one. Then the ID does not fit, and nothing is
+ * stored: a wrong name would hide that the first one is not known.
+ * The payload is in the envelope of PendingStore. An old row holds it with no envelope.
+ */
+const NEW_EVENTS = ["$.payload", "$"].map((payload) => ({
+  find: `SELECT id, json_extract(operation, '${payload}') AS op FROM pending_requests
+    WHERE agent = ? AND CASE WHEN json_valid(operation) THEN json_extract(operation, '${payload}.source') = 'gcal'
+      AND json_extract(operation, '${payload}.op') = 'create' AND json_type(operation, '${payload}.event_agent') IS NULL END`,
+  keep: `UPDATE pending_requests SET operation = json_set(operation, '${payload}.event_agent', agent) WHERE id = ?`,
+}));
+function eventIdComesFrom(agent: string, json: string): boolean {
+  const op = JSON.parse(json) as { calendar?: unknown; call?: { event?: { id?: unknown } | null } | null };
+  const event = op.call?.event;
+  return typeof op.calendar === "string" && !!event && typeof event === "object" && event.id === eventIdOf(agent, op.calendar, event);
 }
 
 export class AgentStore {
@@ -106,6 +126,11 @@ export class AgentStore {
       }
       statement(this.db, "UPDATE agents SET id = ? WHERE id = ?").run(nextId, id);
       statement(this.db, "UPDATE rules SET agent = ? WHERE agent = ?").run(nextId, id);
+      for (const { find, keep } of NEW_EVENTS) {
+        for (const row of statement(this.db, find).all(id) as Array<{ id: string; op: string }>) {
+          if (eventIdComesFrom(id, row.op)) statement(this.db, keep).run(row.id);
+        }
+      }
       statement(this.db, "UPDATE pending_requests SET agent = ? WHERE agent = ?").run(nextId, id);
       return this.get(nextId)!;
     }).immediate();

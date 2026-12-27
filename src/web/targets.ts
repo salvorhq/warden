@@ -155,6 +155,14 @@ async function resolveFolder(value: string, list: FolderLister | undefined): Pro
   throw new TargetError(options.length ? "No Drive folder has this name. Give the folder link from Google Drive." : "Warden cannot list your Drive folders now. Give the folder link from Google Drive.");
 }
 
+/** A WhatsApp chat URI or chat ID (JID), with no lookup of a name. */
+export function exactChat(raw: string): string {
+  const value = raw.trim();
+  const uri = CHAT_URI.test(value) ? value : `whatsapp://chat/${value}`;
+  if (!CHAT_URI.test(uri)) throw new TargetError("Give the WhatsApp chat ID, such as 15551234567@s.whatsapp.net.");
+  return uri;
+}
+
 /** Turn form input into one resource URI. A WhatsApp name must match exactly one chat. */
 export async function resolveTarget(app: Pick<App, "vault" | "messageSource"> & Partial<Pick<App, "granolaFolders">>, kind: TargetKind, raw: string,
   listers: { calendars?: CalendarLister; driveFolders?: FolderLister } = {}): Promise<string> {

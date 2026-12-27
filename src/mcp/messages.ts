@@ -1,11 +1,14 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { toolReply } from "./reply.js";
+import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import type { AttachmentResult } from "../attachments.js";
+import { mcpResponseBytes, toolReply } from "./reply.js";
 import { pendingObject } from "./pending.js";
 import { shared } from "./tools.js";
 import { z } from "zod";
 import { parseQuery, QueryValidationError } from "../messages/query.js";
 import type { AnyTenantContext as App } from "../tenant-context.js";
 import type { CallContext } from "../core.js";
+import { sourceSelector } from "../messages/router.js";
 import { parseTimeArg, parseWindow } from "../messages/time.js";
 import { EMAIL_MESSAGE_URI, ACCOUNT_ID, messageUri } from "../messages/email/uri.js";
 import { CATEGORIES, CHAT_URI, MESSAGE_URI, type MessageResponse } from "../messages/types.js";
@@ -94,6 +97,51 @@ function aroundInput(id: string, chat?: string, account?: string): string {
   throw new Error("Give a message URI or a message_id with its email account or WhatsApp chat.");
 }
 
+/** The selector that the router gets for arguments that nobody validated yet. undefined: none, or none that names a source. */
+export function selectorOf(args: Record<string, unknown>, around: boolean): string | undefined {
+  const chat = typeof args.chat === "string" && args.chat.trim() ? chatInput(args.chat.trim()) : undefined;
+  if (!around || typeof args.around !== "string") return chat;
+  // The same steps as the handler of get_messages, so the limit counts for the source that answers.
+  try { return sourceSelector(chat, aroundInput(args.around, chat, typeof args.account === "string" ? args.account : undefined)); }
+  catch { return chat; }
+}
+
+/** The MCP result of one attachment. The size check before the delivery uses the same function. */
+function attachmentReply(id: string, result: AttachmentResult, maxBytes: number, { encoding, format }: { encoding?: "base64_text"; format?: "text" }): CallToolResult {
+  if (result.status !== "ok") {
+    const out = { status: result.status, untrusted: true as const, attachment: null,
+      size: result.status === "too_large" ? result.size : null, max_bytes: result.maxBytes ?? maxBytes };
+    return { content: [{ type: "text" as const, text: JSON.stringify(out) }], structuredContent: out };
+  }
+  const out = { status: "ok" as const, untrusted: true as const, attachment: result.attachment, size: result.attachment.size, max_bytes: result.maxBytes ?? maxBytes };
+  // the text, and never the bytes. The checks above are the same as for the bytes.
+  // Fail closed: with format text, a missing result is a failed extraction, never the bytes.
+  if (format === "text") {
+    const { text, ...meta } = result.text ?? { status: "failed" as const, chars: 0, truncated: false, text: undefined };
+    const header = { ...out, text: meta };
+    return {
+      content: [{ type: "text" as const, text: JSON.stringify(header) },
+        ...(meta.status === "ok" && text !== undefined ? [{ type: "text" as const, text }] : [])],
+      structuredContent: header,
+    };
+  }
+  // some clients damage resource blobs. The same checks ran above; only the encoding of the bytes differs.
+  if (encoding === "base64_text") {
+    const file = { name: result.attachment.name, mimeType: result.attachment.type, size: result.attachment.size, encoding: "base64", data: result.data.toString("base64") };
+    return {
+      content: [{ type: "text" as const, text: JSON.stringify(out) }, { type: "text" as const, text: JSON.stringify(file) }],
+      structuredContent: out,
+    };
+  }
+  return {
+    content: [
+      { type: "text" as const, text: JSON.stringify(out) },
+      { type: "resource" as const, resource: { uri: `warden://attachment/${id}`, mimeType: result.attachment.type, blob: result.data.toString("base64") } },
+    ],
+    structuredContent: out,
+  };
+}
+
 export function registerMessageTools(server: McpServer, app: App, context: (extra: { signal: AbortSignal; requestId: string | number }) => CallContext | Promise<CallContext>): void {
   const messageReply = (r: MessageResponse) => toolReply(r, app.emailAccounts);
   server.registerTool(
@@ -147,13 +195,16 @@ export function registerMessageTools(server: McpServer, app: App, context: (extr
     },
   );
 
+  // The bridge of a hosted Warden has a lower limit for WhatsApp. Self-hosted: the same limit, so no extra sentence.
+  const whatsappBytes = app.attachments.maxBytesOf("whatsapp");
+  const whatsappLimit = whatsappBytes < app.attachments.limits.maxBytes ? `For WhatsApp, the limit is ${Math.floor(whatsappBytes / 1024)} KiB. ` : "";
   server.registerTool(
     "get_attachment",
     {
       description: "Get one file from a message that Warden returned to you. Use the attachment id from that result. " +
         "The approval of the message also covers its attachments, so Warden does not ask the owner again. " +
         `An id works only for your agent and expires after ${app.attachments.limits.ttlMinutes} minutes. ` +
-        `Files over ${Math.floor(app.attachments.limits.maxBytes / 1024 / 1024)} MiB return too_large. A current deny rule returns not_available. ` +
+        `Files over ${Math.floor(app.attachments.limits.maxBytes / 1024 / 1024)} MiB return too_large. ${whatsappLimit}A current deny rule returns not_available. ` +
         "By default the file is an embedded resource with base64 content. " +
         "If your client damages or drops the resource, set encoding to base64_text. The file then comes as a second text item: JSON with name, mimeType, size, encoding \"base64\" and data, the base64 of the bytes. " +
         "With base64_text, structuredContent leaves out data, so read the file from the text content items. " +
@@ -178,39 +229,8 @@ export function registerMessageTools(server: McpServer, app: App, context: (extr
     },
     async ({ id, encoding, format }, extra) => {
       if (format !== undefined && encoding !== undefined) throw new Error("Use format or encoding, not both. format text returns text; encoding base64_text returns the bytes.");
-      const result = await app.attachments.get(await context(extra), id, format ? { format } : {});
-      if (result.status !== "ok") {
-        const out = { status: result.status, untrusted: true as const, attachment: null,
-          size: result.status === "too_large" ? result.size : null, max_bytes: app.attachments.limits.maxBytes };
-        return { content: [{ type: "text" as const, text: JSON.stringify(out) }], structuredContent: out };
-      }
-      const out = { status: "ok" as const, untrusted: true as const, attachment: result.attachment, size: result.attachment.size, max_bytes: app.attachments.limits.maxBytes };
-      // the text, and never the bytes. The checks above are the same as for the bytes.
-      // Fail closed: with format text, a missing result is a failed extraction, never the bytes.
-      if (format === "text") {
-        const { text, ...meta } = result.text ?? { status: "failed" as const, chars: 0, truncated: false, text: undefined };
-        const header = { ...out, text: meta };
-        return {
-          content: [{ type: "text" as const, text: JSON.stringify(header) },
-            ...(meta.status === "ok" && text !== undefined ? [{ type: "text" as const, text }] : [])],
-          structuredContent: header,
-        };
-      }
-      // some clients damage resource blobs. The same checks ran above; only the encoding of the bytes differs.
-      if (encoding === "base64_text") {
-        const file = { name: result.attachment.name, mimeType: result.attachment.type, size: result.attachment.size, encoding: "base64", data: result.data.toString("base64") };
-        return {
-          content: [{ type: "text" as const, text: JSON.stringify(out) }, { type: "text" as const, text: JSON.stringify(file) }],
-          structuredContent: out,
-        };
-      }
-      return {
-        content: [
-          { type: "text" as const, text: JSON.stringify(out) },
-          { type: "resource" as const, resource: { uri: `warden://attachment/${id}`, mimeType: result.attachment.type, blob: result.data.toString("base64") } },
-        ],
-        structuredContent: out,
-      };
+      const reply = (result: AttachmentResult) => attachmentReply(id, result, app.attachments.limits.maxBytes, { encoding, format });
+      return reply(await app.attachments.get(await context(extra), id, { ...(format ? { format } : {}), replyBytes: (result) => mcpResponseBytes(reply(result), extra.requestId) }));
     },
   );
 

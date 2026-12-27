@@ -7,6 +7,7 @@ import type { AgentRow } from "../agents.js";
 import type { AnyTenantContext as App } from "../tenant-context.js";
 import { ChatApprover, NoApprover } from "../approvals/chat.js";
 import { ElicitationApprover } from "../approvals/elicitation.js";
+import type { MessageResponse } from "../messages/types.js";
 import { logLateElicitation } from "../application/lifecycle.js";
 import { untilAborted } from "../application/waiters.js";
 import type { Config } from "../config.js";
@@ -23,7 +24,7 @@ import { registerFormProbe } from "./form-probe.js";
 import { buildInstructions } from "./instructions.js";
 import { registerFormExperiments, type ProbeTransportInfo } from "./form-experiments.js";
 import { capabilitiesOf } from "../ports/profile.js";
-import { toolReply } from "./reply.js";
+import { messageReplyBytes, toolReply } from "./reply.js";
 import { pendingObject } from "./pending.js";
 import { shared, trackTools } from "./tools.js";
 
@@ -54,6 +55,8 @@ export interface McpSessionOptions {
    * server never saw the initialize request of the client, so the line would say nothing true.
    */
   stateless?: boolean;
+  /** The request ID leaves no room for an answer within the response limit. The transport then answers without the ID. */
+  replyRefused?: () => void;
 }
 
 export function buildMcpServer(app: App, config: Config, agent: AgentRow, session: McpSessionOptions = {}): McpServer {
@@ -194,6 +197,8 @@ function buildTracked(app: App, config: Config, agent: AgentRow, session: McpSes
       agent: can.chatApproval ? row : { ...row, chat_approval: false }, approver: approverFor(extra), signal: callerOf(extra), isAuthorized: session.isAuthorized,
       // One stateless request has no session that can keep the call open.
       hold: !session.stateless,
+      replyBytes: (r: object) => messageReplyBytes(r as MessageResponse, app.emailAccounts, extra.requestId),
+      ...(session.replyRefused ? { replyRefused: session.replyRefused } : {}),
     };
   };
 

@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { AgentStore } from "../src/agents.js";
 import { AttachmentService, AttachmentStore, type AttachmentBackend } from "../src/attachments.js";
 import { SqliteAuditLog } from "../src/audit.js";
@@ -10,10 +10,12 @@ import { fileStamp } from "../src/mcp/tool-set.js";
 import { SourceUnavailableError } from "../src/messages/types.js";
 import { unavailableMessageSource } from "../src/messages/unavailable.js";
 import { FakeApprover, tempDb } from "./helpers.js";
+import { hostedApp } from "./helpers/hosted-app.js";
+import { FakeBridge } from "./helpers/whatsapp-bridge.js";
 
 const dirs: string[] = [];
 const temp = () => { const dir = mkdtempSync(join(tmpdir(), "warden-seams-")); dirs.push(dir); return dir; };
-afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
+afterEach(() => { vi.unstubAllGlobals(); for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
 
 describe("AttachmentService without an extractor or a transcriber (hosted plan S2)", () => {
   function setup() {
@@ -102,5 +104,26 @@ describe("TokenStore.stamp()", () => {
 
   it("is the empty stamp when the folder does not exist", () => {
     expect(store(join(temp(), "missing")).stamp()).toBe("");
+  });
+});
+
+describe("the local bridge and the hosted entry", () => {
+  type Guard = { checkGraph(entries: string[], options: { root: string; checkFetch: boolean }): { files: string[] } };
+
+  it("the hosted entry reaches the bridge contract, and no part of the local bridge or its WebSocket package", async () => {
+    const guard = await import(new URL("../scripts/check-hosted-imports.mjs", import.meta.url).href) as Guard;
+    const { files } = guard.checkGraph(["src/hosted-entry.ts"], { root: new URL("..", import.meta.url).pathname, checkFetch: false });
+    expect(files).toEqual(expect.arrayContaining(["src/bridge/protocol.ts", "src/bridge/validate.ts", "src/bridge/whatsapp-contract.ts"]));
+    expect(files.filter((f) => /^src\/(?:bridge\/local\/|cli\/|messages\/whatsapp)|node_modules\/(?:@types\/)?ws\//.test(f))).toEqual([]);
+  });
+
+  it("WhatsApp follows the pair, and the other sources do not change", () => {
+    const bridge = new FakeBridge();
+    const without = hostedApp().app.enabledSources();
+    const { app } = hostedApp({ whatsappBridge: bridge });
+    expect(app.enabledSources().filter((id) => id !== "whatsapp")).toEqual(without);
+    expect(app.enabledSources()).toContain("whatsapp");
+    bridge.isPaired = false;
+    expect(app.enabledSources()).toEqual(without);
   });
 });

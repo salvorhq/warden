@@ -215,7 +215,7 @@ describe("message tools over MCP", () => {
     const request = oldShapeRequest(app.db, app.pending, { agent, approvalMode: app.agents.get(agent)!.approval_mode,
       question: `search "house" in ${CHATS.family}`, purpose, taskId: null,
       operation: { op: "search", query: "house", chat: CHATS.family, from: null, since: null, until: null, limit: 20 },
-      items: CHATS.friends.map((uri) => ({ uri, description: "Private friend (9 messages)", reason: "private reason", count: 9 })),
+      items: [{ uri: CHATS.family, description: "Private friend (9 messages)", reason: "private reason", count: 9 }],
     }, 24);
     const reply = await call(await connect(agent), "check_request", { request_id: request.id });
     expect(reply).toMatchObject({ status: "ok", chats: [], pending: { items: [expect.any(String)] } });

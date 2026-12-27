@@ -47,6 +47,14 @@ describe("query approvals", () => {
     expect(reply.pending!.items).toEqual(["WhatsApp query"]);
   });
 
+  it("the self-hosted profile stores no hosted format and no bridge device", async () => {
+    const { app, agent } = await setup();
+    const first = await app.messages.read({ agent, approver: new FakeApprover("elicitation") }, { chat: CHATS.family, purpose });
+    const stored = app.pending.get(first.pending!.request_id)!.payload!.payload as object;
+    expect(Object.keys(stored).sort()).toEqual(["op", "output", "publicArgs", "query", "scope", "version"]);
+    expect((await app.warden.checkRequest({ agent, approver: yes() }, first.pending!.request_id)).chats).toHaveLength(1);
+  });
+
   it.each([false, true])("fresh digest delivery has a null approved count, inline or resumed: %s", async (resume) => {
     const { app, fixture, agent } = await setup(() => new Date(Date.now() - 120_000));
     const allow = new FakeApprover("elicitation", (prompt) => {
@@ -212,7 +220,7 @@ describe("message delivery guards", () => {
       return messages;
     });
     expect((await app.warden.checkRequest({ ...ctx, approver: yes() }, first.pending!.request_id)).chats).toEqual([]);
-    expect(app.pending.get(first.pending!.request_id)!.items[0]!.state).toBe(change === "token" ? "pending" : change === "expiry" ? "expired" : "delivered");
+    expect(app.pending.get(first.pending!.request_id)!.items[0]!.state).toBe(change === "token" ? "pending" : change === "expiry" ? "expired" : "denied");
     expect(app.rules.list().filter((rule) => rule.source === "grant")).toEqual([]);
     expect(app.audit.tail(1)[0]!.entry.items.every((item) => item.delivered_count === 0)).toBe(true);
   });
@@ -273,6 +281,74 @@ describe("legacy and approval modes", () => {
     expect(approver.prompts[0]!.items).toHaveLength(1);
     expect(await app.warden.checkRequest({ agent, approver: yes() }, request.id)).toMatchObject({ status: "ok", chats: [] });
     expect(app.pending.get(request.id)!.items[0]!.state).toBe("delivered");
+  });
+
+  it.each<[string, object, string[]]>([
+    ["an item of another chat", { op: "read", chat: CHATS.family, around: null, since: null, until: null, limit: 30 }, [CHATS.marta]],
+    ["a message ID of another chat", { op: "read", chat: CHATS.family, around: `${CHATS.marta}/msg/M1`, since: null, until: null, limit: 30 }, [CHATS.family]],
+    ["a start that is no time", { op: "digest", since: "7d", include_archived: true, per_chat: 2 }, [CHATS.family]],
+    ["a limit over the largest one", { op: "search", query: "house", chat: null, from: null, since: null, until: null, limit: 51 }, [CHATS.family]],
+  ])("refuses a legacy request with %s and reads nothing", async (_name, operation, chats) => {
+    const { app, agent } = await setup();
+    const request = oldShapeRequest(app.db, app.pending, { agent: agent.id, question: null, purpose, taskId: null, operation,
+      items: chats.map((uri) => ({ uri, description: "chat", reason: "ask", count: 1 })) }, 24);
+    app.pending.answer(request.id, Object.fromEntries(chats.map((uri) => [uri, "allow_once"])));
+    const list = vi.spyOn(app.messageSource, "listChats");
+    const reply = await app.warden.checkRequest({ agent, approver: yes() }, request.id);
+    expect(reply.status).toBe("not_available");
+    expect(reply.chats ?? []).toEqual([]);
+    expect(list).not.toHaveBeenCalled();
+  });
+
+  const legacyRead = (app: Awaited<ReturnType<typeof setup>>["app"], agent: string, chat: string, chats: string[], around: string | null = null) =>
+    oldShapeRequest(app.db, app.pending, { agent, question: null, purpose, taskId: null, operation: { op: "read", chat, around, since: null, until: null, limit: 30 },
+      items: chats.map((uri) => ({ uri, description: "chat", reason: "ask", count: 1 })) }, 24);
+
+  it.each<[string, string[], string | null]>([
+    ["one item of another chat", [CHATS.family], null],
+    ["one item more than the name selects", [CHATS.marta, CHATS.family], null],
+    ["a message ID of another chat", [CHATS.family], `${CHATS.family}/msg/F2`],
+  ])("a legacy request with a name and %s reads nothing and ends", async (_name, chats, around) => {
+    const { app, agent } = await setup();
+    const request = legacyRead(app, agent.id, "Marta", chats, around);
+    app.pending.answer(request.id, Object.fromEntries(chats.map((uri) => [uri, "allow_once"])));
+    const read = vi.spyOn(app.messageSource, "read");
+    const reply = await app.warden.checkRequest({ agent, approver: yes() }, request.id);
+    expect(reply).toMatchObject({ status: "not_available", chats: [], pending: null });
+    expect(read).not.toHaveBeenCalled();
+    expect(app.pending.get(request.id)!.items.map((item) => item.state)).toEqual(chats.map(() => "denied"));
+    expect(app.audit.tail(1)[0]!.entry).toMatchObject({ note: "chat_name_changed" });
+  });
+
+  it("a legacy request with a name still delivers the chats that the name selects", async () => {
+    const { app, agent } = await setup();
+    const request = legacyRead(app, agent.id, "Marta", [CHATS.marta, CHATS.martaSilva]);
+    app.pending.answer(request.id, { [CHATS.marta]: "allow_once", [CHATS.martaSilva]: "allow_once" });
+    const reply = await app.warden.checkRequest({ agent, approver: yes() }, request.id);
+    expect(reply.status).toBe("ok");
+    expect(reply.chats!.map((chat) => chat.chat).sort()).toEqual([CHATS.marta, CHATS.martaSilva].sort());
+  });
+
+  it("a legacy request for a denied chat shows no form", async () => {
+    const { app, agent } = await setup();
+    const request = legacyRead(app, agent.id, CHATS.family, [CHATS.family]);
+    app.rules.setOwnerRule(agent.id, CHATS.family, "deny");
+    const form = yes();
+    expect(await app.warden.checkRequest({ agent, approver: form }, request.id)).toMatchObject({ status: "not_available", chats: [], pending: null });
+    expect(form.prompts).toEqual([]);
+    expect(app.pending.get(request.id)!.items[0]!.state).toBe("denied");
+  });
+
+  it("a deny of one legacy item during a read that fails ends that item only", async () => {
+    const { app, agent } = await setup();
+    const request = oldShapeRequest(app.db, app.pending, { agent: agent.id, question: null, purpose, taskId: null,
+      operation: { op: "digest", since: new Date(Date.now() - 3_600_000).toISOString(), include_archived: true, per_chat: 2 },
+      items: [CHATS.family, CHATS.marta].map((uri) => ({ uri, description: "chat", reason: "ask", count: 1 })) }, 24);
+    app.pending.answer(request.id, { [CHATS.family]: "allow_once", [CHATS.marta]: "allow_once" });
+    vi.spyOn(app.messageSource, "since").mockImplementationOnce(async () => { app.rules.setOwnerRule(agent.id, CHATS.marta, "deny"); throw new Error("Fictional source failure"); });
+    await app.warden.checkRequest({ agent, approver: new FakeApprover("elicitation") }, request.id);
+    expect(app.pending.get(request.id)!.items.map((item) => item.state)).toEqual(["approved_once", "denied"]);
+    expect(app.audit.tail(1)[0]!.entry.items.find((item) => item.resource === CHATS.marta)).toMatchObject({ decision: "deny", outcome: "denied" });
   });
 
   it("delivers one weak chat approval without a grant", async () => {

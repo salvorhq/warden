@@ -29,6 +29,10 @@ export interface QueryOperation {
   publicArgs: AuditArgs;
   scope: string[];
   output: "messages" | "clarify";
+  /** Hosted only: HOSTED_OPERATION_FORMAT. */
+  format?: typeof HOSTED_OPERATION_FORMAT;
+  /** Hosted only: the bridge device of the request. Another pair cannot use the approval. */
+  bridge_device_id?: string;
 }
 
 /** Email spec §5. Times are absolute UTC. `chat` is the agent's selector text. */
@@ -88,6 +92,11 @@ export interface CalendarOperation {
   purposeFit: number | null;
   /** Hosted only: HOSTED_OPERATION_FORMAT. */
   format?: typeof HOSTED_OPERATION_FORMAT;
+  /**
+   * Only a new event of an agent that got another ID later: the agent ID that its event ID comes from (AgentStore.rename).
+   * Absent after a rename of an older Warden. The audit entry of the first call then names that agent.
+   */
+  event_agent?: string;
 }
 
 /**
@@ -210,6 +219,8 @@ export interface ChatResult {
   messages: MessageOut[];
 }
 
+/** The most candidates in one answer, also when several sources share it. */
+export const MAX_CANDIDATES = 10;
 export interface ChatCandidate { chat: string; name: string; kind: ChatKind; source?: SourceName }
 
 export interface MessageResponse {

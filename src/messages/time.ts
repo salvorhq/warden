@@ -39,6 +39,12 @@ export function parseTimeArg(value: string, now: Date): Date | null {
   return Number.isFinite(ms) ? new Date(ms) : null;
 }
 
+/** Sorts ISO times by their value, the newest first and null last. The text does not sort: "10:00:00Z" comes after "10:00:00.900Z". */
+export function newestFirst(a: string | null, b: string | null): number {
+  const [x, y] = [a, b].map((value) => value === null ? -Infinity : Date.parse(value)) as [number, number];
+  return x === y ? 0 : y - x;
+}
+
 /** The window ends now. Its start is not in the future and not more than 7 days ago (spec §5.3). */
 export function parseWindow(value: string, now: Date): Date | null {
   const start = parseTimeArg(value, now);

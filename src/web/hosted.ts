@@ -16,6 +16,11 @@ export interface HostedWebOptions {
   signOutAction?: string;
   /** The hosted disconnect of the Google sign-in (Gmail, Calendar and Drive), a path on this origin. It gets a POST with the `csrf` field. Absent: no control. */
   googleDisconnectAction?: string;
+  /**
+   * true: this hosted service has the WhatsApp bridge, for a tenant with and without a Mac. The pages then offer WhatsApp.
+   * The pair state comes from the context (whatsappSetUp). Absent: WhatsApp shows as "Self-hosted macOS only".
+   */
+  whatsappBridge?: boolean;
 }
 
 /**
@@ -41,13 +46,15 @@ const CONNECT: Partial<Record<ConnectorId, string>> = {
   "google-drive": "/connect/google/start?connector=drive",
   notion: "/connect/notion/start",
   granola: "/connect/granola/start",
+  // The hosted root owns the pair dialog on this page. Each link goes there, so there is one setup flow.
+  whatsapp: "/connections#whatsapp",
 };
 const DISCONNECT: Partial<Record<ConnectorId, string>> = {
   notion: "/connect/notion/disconnect",
   granola: "/connect/granola/disconnect",
 };
 
-/** The start of the hosted sign-in. undefined: the hosted service cannot connect it (WhatsApp). */
+/** The start of the hosted connection. A page links to WhatsApp only with HostedWebOptions.whatsappBridge. */
 export const hostedConnect = (id: ConnectorId): string | undefined => CONNECT[id];
 /** The POST address of the hosted disconnect. undefined: the hosted service has no such route. */
 export const hostedDisconnect = (id: ConnectorId): string | undefined => DISCONNECT[id];

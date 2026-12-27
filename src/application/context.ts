@@ -14,6 +14,55 @@ export interface CallContext {
    */
   startedAt?: number;
   isAuthorized?: () => boolean;
+  /**
+   * The size in bytes of the final MCP response with this answer: the request ID of the call and the transport frame
+   * count too. A source with a response limit measures its answer before it claims an approval.
+   */
+  replyBytes?: ReplyBytes;
+  /** The most bytes of `replyBytes` for a source with no limit of its own, when its answer is a part of an answer that has one. */
+  replyLimit?: number;
+  /**
+   * The answer is a part of a combined answer of several sources. A source that has its data ready hands over its delivery
+   * and waits. All deliveries then run one after the other with no wait between them, so each one reads the current rules
+   * right before the combined answer leaves. Absent: the source delivers at once.
+   */
+  together?: <R extends object>(held: HeldDelivery<R>) => Promise<R>;
+  /** The most candidates that this source can put into a combined answer now. Read it inside the delivery. Absent: the limit of one answer. */
+  maxCandidates?: () => number;
+  /** The transport must answer without the request ID of the client. The call throws a ReplySpaceError after it. */
+  replyRefused?: () => void;
+}
+/** One delivery that waits for the other sources of a combined answer. */
+export interface HeldDelivery<R extends object> {
+  /** The delivery transaction: the current rules, the claim and the audit entry. It is synchronous. */
+  deliver(): R;
+  /** The answer that deliver() would give now. It changes nothing. A later source uses it to measure its own room. */
+  preview(): R;
+  /** The largest refusal that this source can still give, with the short form of its request. It must always have room. */
+  floor: R;
+  /** The answer can hold candidates, which share one limit with those of the other sources. */
+  clarifies: boolean;
+}
+/** The answer is the one that the tool handler returns, before its presentation. */
+export type ReplyBytes = (response: object) => number;
+
+/** The same call, when a layer above the source puts the answer into a larger one. `shape` makes that larger answer. */
+export function shapedReply<R extends object>(ctx: CallContext, shape: (response: R) => object, fallback?: ReplyBytes): CallContext {
+  const measure = ctx.replyBytes ?? fallback;
+  return measure ? { ...ctx, replyBytes: (response) => measure(shape(response as R)) } : ctx;
+}
+
+/** An answer is over the response limit. The transaction of the call rolls back, so nothing is delivered. */
+export class ReplyTooLargeError extends Error {}
+/** The request ID leaves no room for the smallest answer. The message names no data. */
+export class ReplySpaceError extends Error {
+  constructor() { super("The request ID is too long."); }
+}
+/** The first step of a call with a response limit, before any read or any request to the owner. `bytes`: the size with its longest refusal. */
+export function assertReplySpace(ctx: CallContext, bytes: number, limit: number): void {
+  if (bytes <= limit) return;
+  ctx.replyRefused?.();
+  throw new ReplySpaceError();
 }
 
 export function assertAuthorized(ctx: CallContext): void {

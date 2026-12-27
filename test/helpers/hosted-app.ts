@@ -5,7 +5,7 @@
 import { vi } from "vitest";
 import {
   clockFrom, createTenantContext, HOSTED, noSecrets, silentLogger, UNAVAILABLE_ATTACHMENT_TEXT,
-  type AttachmentHandleStore, type AttachmentText, type GoogleTokenSource, type Paths,
+  type AttachmentHandleStore, type AttachmentText, type GoogleTokenSource, type HostedWhatsAppBridge, type Paths,
 } from "../../src/hosted-entry.js";
 import { CALENDAR_EVENTS, CALENDAR_READONLY, DRIVE_READONLY, GMAIL_READONLY } from "../../src/google/oauth.js";
 import { MemoryCredentialStore } from "../../src/ports/faults.js";
@@ -109,6 +109,8 @@ export interface HostedOptions {
   purposeFit?: number | null;
   /** The token port. Default: MemoryTokens with the scope and the generation above. */
   tokens?: GoogleTokenSource;
+  /** The WhatsApp bridge of the context. Default: none, so hosted WhatsApp is off. */
+  whatsappBridge?: HostedWhatsAppBridge;
   /** Add the agent and the account (default true). A second context on the same database sets it to false. */
   setUp?: boolean;
 }
@@ -123,7 +125,8 @@ export function hostedApp(o: HostedOptions = {}) {
   const base = hostedPorts(tokens, o.attachments ? { attachments: o.attachments } : {});
   o.config?.(base.config);
   if (o.purposeFit !== undefined) base.resolver.purposeFit = o.purposeFit;
-  const ports = { ...base, ...(o.db ? { db: o.db } : {}), ...(o.now ? { clock: clockFrom(o.now) } : {}), ...(o.attachmentText ? { attachmentText: o.attachmentText } : {}) };
+  const ports = { ...base, ...(o.db ? { db: o.db } : {}), ...(o.now ? { clock: clockFrom(o.now) } : {}), ...(o.attachmentText ? { attachmentText: o.attachmentText } : {}),
+    ...(o.whatsappBridge ? { whatsappBridge: o.whatsappBridge } : {}) };
   const db = ports.db;
   const app = createTenantContext(ports, { googleFetch: google.fetch, watch: false });
   if (o.setUp !== false) {

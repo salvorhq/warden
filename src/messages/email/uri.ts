@@ -1,8 +1,9 @@
 import emailAddresses from "email-addresses";
+import { ACCOUNT_ID } from "../../google/account-id.js";
+import { normalizeAddress } from "../../google/address.js";
 import { LABEL_NAME } from "../types.js";
 
-export const ACCOUNT_ID = /^[a-z0-9][a-z0-9-]{0,31}$/;
-const ADDRESS = /^[a-z0-9._%+'-]{1,64}@([a-z0-9-]{1,63}(?:\.[a-z0-9-]{1,63})*\.[a-z]{2,63})$/;
+export { ACCOUNT_ID, normalizeAddress };
 const DOMAIN = /^[a-z0-9-]{1,63}(?:\.[a-z0-9-]{1,63})*\.[a-z]{2,63}$/;
 export const EMAIL_ADDR_URI = /^email:\/\/addr\/([a-z0-9._%+'-]{1,64}@[a-z0-9.-]{1,253})$/;
 export const EMAIL_DOMAIN_URI = /^email:\/\/domain\/([a-z0-9.-]{1,253})$/;
@@ -10,11 +11,6 @@ export const EMAIL_MESSAGE_URI = /^email:\/\/([a-z0-9][a-z0-9-]{0,31})\/msg\/([A
 export const EMAIL_THREAD_URI = /^email:\/\/([a-z0-9][a-z0-9-]{0,31})\/thread\/([A-Za-z0-9_-]{1,64})$/;
 export const ALL_EMAIL = "email:*";
 export const ACCOUNT_SCOPE = /^email:([a-z0-9][a-z0-9-]{0,31}):\*$/;
-
-export function normalizeAddress(raw: string): string | null {
-  const value = raw.trim().replace(/^<|>$/g, "").toLowerCase();
-  return ADDRESS.test(value) ? value : null;
-}
 
 export interface ParsedAddress { address: string; name: string | null }
 

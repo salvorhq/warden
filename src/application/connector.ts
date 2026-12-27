@@ -42,15 +42,16 @@ export interface PayloadCodec<Op> {
   /**
    * Reads a row from before the opaque payload: the `operation` column then held the connector's own JSON, or NULL.
    * Returns the payload when this connector wrote that row, else null. It must not claim a row of another connector.
+   * `request`: the stored request, so a connector can check that its items fit the payload.
    */
-  adopt(stored: unknown): Op | null;
+  adopt(stored: unknown, request?: PendingRequest): Op | null;
   /**
    * Checks a new request before the lifecycle stores it. It throws when the approval items do not fit the payload,
    * such as a query approval that does not have its one generic item. Nothing is stored then.
    */
   check?(payload: Op, items: ApprovalItem[]): void;
   /** Reads a payload that this connector wrote in the envelope. Returns null when it cannot read that version: the request then fails closed. */
-  read(version: number, payload: unknown): Op | null;
+  read(version: number, payload: unknown, request?: PendingRequest): Op | null;
 }
 
 export interface OwnerView<Op> {

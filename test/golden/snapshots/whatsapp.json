@@ -15,7 +15,7 @@
           "items": [
             "WhatsApp query"
           ],
-          "message": "Warden needs the owner's approval for this query.\nRequest: <req-1>\nOperation: read WhatsApp messages; chat=\"whatsapp://chat/120363000000000001@g.us\"; Includes the attachments of returned messages\nPurpose: Prepare a fictional weekly review\nAsk the owner to open /approvals/<req-1> in the Warden web app and answer this request there, or to run warden approval show <req-1>. Then call check_request.",
+          "message": "Warden needs the owner's approval for this query.\nRequest: <req-1>\nOperation: read WhatsApp messages; chat=\"chat/120363000000000001@g.us\"; Includes the attachments of returned messages\nPurpose: Prepare a fictional weekly review\nAsk the owner to open /approvals/<req-1> in the Warden web app and answer this request there, or to run warden approval show <req-1>. Then call check_request.",
           "approval_url": "/approvals/<req-1>"
         },
         "message": null
@@ -214,7 +214,7 @@
           "items": [
             "WhatsApp query"
           ],
-          "message": "Warden needs the owner's approval for this query.\nRequest: <req-2>\nOperation: read WhatsApp messages; chat=\"whatsapp://chat/120363000000000001@g.us\"; Includes the attachments of returned messages\nPurpose: Prepare a fictional weekly review\nAsk the owner to open /approvals/<req-2> in the Warden web app and answer this request there, or to run warden approval show <req-2>. Then call check_request.",
+          "message": "Warden needs the owner's approval for this query.\nRequest: <req-2>\nOperation: read WhatsApp messages; chat=\"chat/120363000000000001@g.us\"; Includes the attachments of returned messages\nPurpose: Prepare a fictional weekly review\nAsk the owner to open /approvals/<req-2> in the Warden web app and answer this request there, or to run warden approval show <req-2>. Then call check_request.",
           "approval_url": "/approvals/<req-2>"
         },
         "message": null
@@ -244,7 +244,7 @@
           "items": [
             "WhatsApp query"
           ],
-          "message": "Warden needs the owner's approval for this query.\nRequest: <req-3>\nOperation: read WhatsApp messages; chat=\"whatsapp://chat/120363000000000001@g.us\"; Includes the attachments of returned messages\nPurpose: Prepare a fictional weekly review\nAsk the owner to open /approvals/<req-3> in the Warden web app and answer this request there, or to run warden approval show <req-3>. Then call check_request.",
+          "message": "Warden needs the owner's approval for this query.\nRequest: <req-3>\nOperation: read WhatsApp messages; chat=\"chat/120363000000000001@g.us\"; Includes the attachments of returned messages\nPurpose: Prepare a fictional weekly review\nAsk the owner to open /approvals/<req-3> in the Warden web app and answer this request there, or to run warden approval show <req-3>. Then call check_request.",
           "approval_url": "/approvals/<req-3>"
         },
         "message": null
@@ -411,7 +411,7 @@
             "delivered_count": 3,
             "first_at": "2026-10-13T23:20:00Z",
             "last_at": "2026-10-13T23:50:00Z",
-            "more": false,
+            "more": true,
             "approved_count": null,
             "new_since_request": 0,
             "messages": [
@@ -450,6 +450,7 @@
       "provider_calls": [
         "listChats",
         "listChats",
+        "read",
         "read",
         "listChats"
       ]
@@ -751,7 +752,7 @@
           "items": [
             "WhatsApp query"
           ],
-          "message": "Warden needs the owner's approval for this query.\nRequest: <req-4>\nOperation: read WhatsApp messages; chat=\"whatsapp://chat/120363000000000001@g.us\"; Includes the attachments of returned messages\nPurpose: Prepare a fictional weekly review\nAsk the owner to open /approvals/<req-4> in the Warden web app and answer this request there, or to run warden approval show <req-4>. Then call check_request.",
+          "message": "Warden needs the owner's approval for this query.\nRequest: <req-4>\nOperation: read WhatsApp messages; chat=\"chat/120363000000000001@g.us\"; Includes the attachments of returned messages\nPurpose: Prepare a fictional weekly review\nAsk the owner to open /approvals/<req-4> in the Warden web app and answer this request there, or to run warden approval show <req-4>. Then call check_request.",
           "approval_url": "/approvals/<req-4>"
         },
         "message": null

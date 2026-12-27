@@ -1270,14 +1270,16 @@ function addWarnings(index: RuleIndex, agents: string[], ids: readonly Connector
   return found;
 }
 
-function addRuleForm(f: RuleFormValues & { kind: string; target: string }, agents: string[], csrf: string, ids: readonly ConnectorId[], index: RuleIndex, names?: ChatNames, connector?: ConnectorId): Raw {
+function addRuleForm(f: RuleFormValues & { kind: string; target: string }, agents: string[], csrf: string, ids: readonly ConnectorId[], index: RuleIndex, names?: ChatNames, connector?: ConnectorId, exactChats = false): Raw {
   const warnings = addWarnings(index, [...new Set(["*", ...agents, f.agent || "*"])], ids, names);
   const entries = Object.values(warnings).flat();
   const hint = [entries.some((w) => !w.also) ? "A new Ask or Allow rule can let your other Allow rules take effect without your approval." : "",
     entries.some((w) => w.also) ? "A new Allow or Deny rule for one kind of request can replace an Ask rule on the same target, and then other requests can pass without your approval." : ""].filter(Boolean).join(" ");
   const service = SERVICE_OF_KIND(f.kind);
   const services: ServiceId[] = [...ids, "vault", "label"];
-  const kinds = Object.entries(TARGET_FORM).filter(([k]) => services.includes(SERVICE_OF_KIND(k)));
+  // The hosted service never asks the Mac for a chat name, so its form asks for the exact chat ID.
+  const forms = exactChats ? { ...TARGET_FORM, "whatsapp-chat": { ...TARGET_FORM["whatsapp-chat"], ask: "Chat ID", placeholder: "15551234567@s.whatsapp.net" } } : TARGET_FORM;
+  const kinds = Object.entries(forms).filter(([k]) => services.includes(SERVICE_OF_KIND(k)));
   return html`<form method="post" action="/rules" class="builder" data-full-drive="${fullDriveQuestions(["*", ...agents, f.agent], index.nameOf)}"${Object.keys(warnings).length ? html` data-add-warnings="${JSON.stringify(warnings)}"` : ""}>${csrfField(csrf)}${sourceField(connector)}
 <div class="rule-preview" aria-live="polite">
 <span class="who" id="agent-preview"></span><span class="flow-arrow">${glyph("arrow")}</span>
@@ -1289,7 +1291,7 @@ function addRuleForm(f: RuleFormValues & { kind: string; target: string }, agent
 <label>Decision <select name="decision">${(["allow", "deny", "ask"] as const).map((d) => html`<option value="${d}" data-label="${DECISION_LABEL[d]}"${selected(f.decision === d)}>${DECISION_PHRASE[d]}</option>`)}</select></label>
 <label id="op-field">Action <select name="operation">${OPERATIONS.map(([o, label]) => html`<option value="${o}"${selected(f.operation === o)}>${label}</option>`)}</select></label>
 <label>Applies to <select name="kind" id="kind">${services.map((id) => html`<optgroup label="${SERVICE_NAME[id]}" data-service="${id}">${kinds.filter(([k]) => SERVICE_OF_KIND(k) === id).map(([k, v]) => html`<option value="${k}" data-ask="${v.ask}" data-placeholder="${v.placeholder}"${selected(f.kind === k)}>${v.phrase}</option>`)}</optgroup>`)}</select></label>
-<label id="target-field">Scope <input name="target" value="${f.target}" placeholder="${TARGET_FORM[f.kind as keyof typeof TARGET_FORM]?.placeholder ?? ""}" autocomplete="off"></label>
+<label id="target-field">Scope <input name="target" value="${f.target}" placeholder="${forms[f.kind as keyof typeof TARGET_FORM]?.placeholder ?? ""}" autocomplete="off"></label>
 </div>
 <label><span>Note <span class="optional">(optional)</span></span><input name="note" value="${f.note}" maxlength="200" placeholder="A reminder for yourself, such as Bank"></label>
 ${hint ? html`<p class="hint" id="add-warning" role="status">${hint}</p>` : ""}
@@ -1300,7 +1302,7 @@ ${hint ? html`<p class="hint" id="add-warning" role="status">${hint}</p>` : ""}
 export function rulesPage(rules: RuleRow[], agents: string[], csrf: string, now: number,
   form?: { kind: string; target: string; agent: string; decision: string; operation: string; note: string }, names?: ChatNames, drive: DriveForm = { agent: "*", folder: "" },
   connector?: ConnectorId, query?: URLSearchParams, hosted = false, vaultDefault?: VaultDefaultOf, known: readonly (string | AgentIdentity)[] = [],
-  connected: ReadonlySet<ConnectorId> | null = new Set(CONNECTOR_IDS), whatsappAvailable = true): Raw {
+  connected: ReadonlySet<ConnectorId> | null = new Set(CONNECTOR_IDS), whatsappAvailable = true, whatsappBridge = false): Raw {
   // `connected` is null when the lookup failed: the page then claims no state of an integration.
   // /rules?connector=<id> shows only the rules of one connector. The Connections page links here.
   const shown = connector ? rules.filter((r) => connectorOf(r.resource) === connector) : rules;
@@ -1310,8 +1312,9 @@ export function rulesPage(rules: RuleRow[], agents: string[], csrf: string, now:
   // The address and a refused form can have an agent with spaces. The form shows, asks about and sends the agent that the server saves.
   const given = form ?? ruleDefaults(query, connector);
   const f = { ...given, agent: ruleAgent(given.agent) };
-  // The hosted service has no WhatsApp. The table shows it last, with no action.
-  const ids = CONNECTOR_IDS.filter((id) => !((hosted || !whatsappAvailable) && id === "whatsapp"));
+  // The hosted service has WhatsApp only through the bridge. Without it, the table shows WhatsApp last, with no action.
+  const offersWhatsApp = hosted ? whatsappBridge : whatsappAvailable;
+  const ids = CONNECTOR_IDS.filter((id) => id !== "whatsapp" || offersWhatsApp);
   const only = (list: readonly ConnectorId[]) => (connector ? list.filter((id) => id === connector) : list);
   // The effect of a removal depends on every rule, not only on the rules that show.
   const index = new RuleIndex(rules, names, [...known, ...agents, f.agent, ruleAgent(drive.agent)], vaultDefault);
@@ -1330,7 +1333,7 @@ ${grants.length ? html`<section class="panel" aria-labelledby="grants-title"><di
 <dialog id="add-rule" aria-labelledby="modal-title"${form ? raw(" data-retry") : ""}>
 ${dialogHeading("rule")}
 ${query?.get("open") === "add" && query.has("resource") ? html`<p class="rule-hint">Check the agent, target and operation. This rule also applies to future requests.</p>` : ""}
-${addRuleForm(f, agents, csrf, ids, index, names, connector)}</dialog>
+${addRuleForm(f, agents, csrf, ids, index, names, connector, hosted && whatsappBridge)}</dialog>
 ${!connector || connector === "google-drive" ? driveAccess(rules, agents, csrf, names, drive, index, [], false, connector) : ""}`;
 }
 

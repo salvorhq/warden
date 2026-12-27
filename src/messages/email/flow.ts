@@ -2,17 +2,19 @@ import { contentDigest, documentType, emailProof, hostedEmailType, hostedEvidenc
   type HandleRow, type HostedEmailLocator } from "../../attachments.js";
 import type { AuditEntry, AuditItem } from "../../audit.js";
 import type { Connector } from "../../application/connector.js";
-import { approvalPath, approved, intWithin, textWithin, type CallContext } from "../../application/context.js";
+import { approvalPath, approved, intWithin, ReplyTooLargeError, textWithin, type CallContext } from "../../application/context.js";
 import type { Call, CallOpening, Lifecycle } from "../../application/lifecycle.js";
 import { assertWholeRequestItem, ownerBase, wholeRequestReview } from "../../application/owner.js";
 import type { Config } from "../../config.js";
 import type { PendingRequest } from "../../pending.js";
 import { NO_CONNECTION_ID_MESSAGE, sameHostedConnection } from "../../ports/google-tokens.js";
-import type { ItemAnswer, PendingInfo, ResourceDecision } from "../../types.js";
+import type { ApprovalItem, ItemAnswer, PendingInfo, ResourceDecision } from "../../types.js";
 import { auditArgsOf, describeNeed, describeOperation } from "../operation.js";
 import { normalize, parseQuery, QueryValidationError } from "../query.js";
+import { compactPending, longestRefusal, namedRefusal, tooLargeRefusal } from "../reply-limit.js";
+import { isStoredEmailOperation } from "../stored-operation.js";
 import { parseTimeArg, parseWindow } from "../time.js";
-import { CATEGORIES, HOSTED_OPERATION_FORMAT, isEmailOperation, MESSAGE_QUERY_ITEM, type StoredOperation, type AuditArgs, type Category, type ChatCandidate, type ChatResult,
+import { CATEGORIES, HOSTED_OPERATION_FORMAT, MAX_CANDIDATES, MESSAGE_QUERY_ITEM, type AuditArgs, type Category, type ChatCandidate, type ChatResult,
   type EmailOperation, type EmailQuery, type MessageOut, type MessageResponse } from "../types.js";
 import type { EmailAccountRow } from "./accounts.js";
 import { folderOf, type Addr, type MessageBody, type MessageMeta, type ReadBudget, type SnapshotPart } from "./adapter.js";
@@ -23,7 +25,8 @@ import { AccountFailure, type EmailSource } from "./source.js";
 import { ACCOUNT_ID, ACCOUNT_SCOPE, addrUri, ALL_EMAIL, domainOf, normalizeAddress, parseMessageUri, parseSelector, messageUri, threadUri } from "./uri.js";
 import { chatApprovalText } from "../../approvals/wording.js";
 
-const GENERIC_ITEM = { uri: MESSAGE_QUERY_ITEM, description: "Email query", reason: "Approval required." };
+/** A new item for each request and each prompt, because tenants share this module and an approver can change the item. */
+const genericItem = (): ApprovalItem => ({ uri: MESSAGE_QUERY_ITEM, description: "Email query", reason: "Approval required." });
 /**
  * The hosted audit categories (review round 1, B1, round 2, finding 1): a participant address, a participant domain,
  * a label, and any other resource. A hosted audit item names only these, the query item and account scopes.
@@ -114,7 +117,6 @@ interface Frame {
   /** Hosted: the bytes that the issuance reads of this call may still read (ISSUANCE_READ_FACTOR). */
   readBudget?: ReadBudget;
 }
-const isStored = (value: unknown): value is EmailOperation => !!value && typeof value === "object" && isEmailOperation(value as StoredOperation);
 const publicArgs = (input: object, keys: string[]): AuditArgs => Object.fromEntries(keys.filter((k) =>
   Object.hasOwn(input, k) && (input as Record<string, unknown>)[k] !== undefined).map((k) => {
   const value = (input as Record<string, unknown>)[k];
@@ -151,8 +153,9 @@ export class EmailFlow {
       ],
       available: () => deps.source.accountsInScope(null).length > 0,
       // Hosted (review round 2, finding 18): only a request in the hosted format. An older row is unreadable here.
-      payload: { version: 2, check: (_op, items) => assertWholeRequestItem(items, MESSAGE_QUERY_ITEM), adopt: (stored) => this.readable(stored) ? stored : null,
-        read: (version, payload) => version === 2 && this.readable(payload) ? payload : null },
+      payload: { version: 2, adopt: (stored, request) => this.readable(stored, request) ? stored : null,
+        check: (op, items) => { assertWholeRequestItem(items, MESSAGE_QUERY_ITEM); if (!this.readable(op)) throw new Error("The email operation is not consistent."); },
+        read: (version, payload, request) => version === 2 && this.readable(payload, request) ? payload : null },
       // check_request has an `items` key. This connector returns its data in its own fields, so the key is empty.
       resume: async (ctx, requestId, answer) => ({ ...(await this.resume(ctx, requestId, answer)), items: [] }),
       owner: {
@@ -166,9 +169,9 @@ export class EmailFlow {
     });
   }
 
-  /** A stored email operation. Hosted: also in the hosted format, so a row of an older core is never read. */
-  private readable(value: unknown): value is EmailOperation {
-    return isStored(value) && (!this.deps.hosted || value.format === HOSTED_OPERATION_FORMAT);
+  /** A complete and consistent email operation. Hosted: also in the hosted format, so a row of an older core is never read. */
+  private readable(value: unknown, request?: PendingRequest): value is EmailOperation {
+    return isStoredEmailOperation(value, request) && (!this.deps.hosted || value.format === HOSTED_OPERATION_FORMAT);
   }
 
   /** One tool call through the lifecycle: it ends with a committed audit entry, or with the empty answer. */
@@ -247,7 +250,11 @@ export class EmailFlow {
     const needsApproval = op.selector ? op.scope.some((id) => this.scopeDecision(frame, id).kind !== "allow") : this.requiresApproval(frame, op.scope);
     frame.direct = !needsApproval;
     if (needsApproval) {
-      frame.call.ask({ question: describeOperation(op), items: [GENERIC_ITEM], payload: op });
+      // The owner gets no request whose ID cannot reach the agent, also when the call fails after the request exists.
+      // Only an answer that WhatsApp shares has a limit.
+      const waiting = this.waiting(frame);
+      if (this.overLimit(frame, waiting) || this.overLimit(frame, { ...longestRefusal("email"), pending: compactPending(waiting.pending!) })) return this.refuse(frame);
+      frame.call.ask({ question: describeOperation(op), items: [genericItem()], payload: op });
       await this.prompt(frame);
     }
     return this.complete(frame);
@@ -302,8 +309,10 @@ export class EmailFlow {
   private requiresApproval(frame: Frame, accounts: string[]): boolean {
     return this.deps.policy.requiresQueryApproval({ agent: frame.ctx.agent.id, operation: frame.op!.op, purposeFit: frame.purposeFit, accounts });
   }
-  private request(frame: Frame): PendingRequest | undefined {
-    frame.call.assertAuthorized();
+  /** `failed`: the client can be gone, but not the agent. */
+  private request(frame: Frame, failed = false): PendingRequest | undefined {
+    if (!failed) frame.call.assertAuthorized();
+    else if (frame.ctx.isAuthorized?.() === false) throw new Error("The call is no longer authorized");
     if (!frame.call.requestId) return undefined;
     const request = frame.call.request();
     const stored = frame.call.payloadOf<EmailOperation>(request);
@@ -343,7 +352,7 @@ export class EmailFlow {
     frame.entry.approval_path = path; frame.entry.weak = path === "chat";
     if (!request.items.some((i) => i.state === "pending")) return;
     const result = await frame.call.prompt({ question: describeOperation(frame.op!, "client"),
-      purpose: request.purpose, items: [GENERIC_ITEM], messages: { operation: frame.op!.op, fieldLimit: 1, query: true, label: "Email" } });
+      purpose: request.purpose, items: [genericItem()], messages: { operation: frame.op!.op, fieldLimit: 1, query: true, label: "Email" } });
     if (result.kind === "answered" && result.answers[MESSAGE_QUERY_ITEM] !== undefined) {
       frame.answers = { [MESSAGE_QUERY_ITEM]: result.answers[MESSAGE_QUERY_ITEM] === "allow_once" ? "allow_once" : "deny" };
       // The call takes its place in the request's queue in the continuation that received the answer.
@@ -351,7 +360,16 @@ export class EmailFlow {
     }
   }
   private complete(frame: Frame): Promise<MessageResponse> {
-    return frame.call.exclusive(async () => { await this.prepare(frame); return this.finish(frame); });
+    return frame.call.exclusive(async () => { await this.prepare(frame); return this.settle(frame); });
+  }
+  /** Delivers now, or together with the other sources of a combined answer. */
+  private settle(frame: Frame): MessageResponse | Promise<MessageResponse> {
+    const { together } = frame.ctx;
+    if (!together) return this.finish(frame);
+    const pending = this.pendingInfo(frame, this.request(frame));
+    return together({ deliver: () => this.finish(frame), preview: () => frame.call.preview(() => this.finish(frame)),
+      floor: { ...longestRefusal("email"), pending: pending && compactPending(pending) },
+      clarifies: frame.nameResult === "clarify" });
   }
   private fail(frame: Frame, account: string, error: unknown): void {
     if (!(error instanceof AccountFailure)) throw error;
@@ -704,7 +722,43 @@ export class EmailFlow {
     if ([...frame.unreadFailures].some((id) => authorized.has(id))) return false;
     return [...frame.metadataSuccess].some((id) => current.has(id));
   }
+  /** Only an answer that WhatsApp shares has a limit here (CallContext.replyLimit). An answer of Gmail alone has none. */
+  private overLimit(frame: Frame, response: MessageResponse): boolean {
+    const { replyBytes, replyLimit } = frame.ctx;
+    return replyBytes !== undefined && replyLimit !== undefined && replyBytes(response) > replyLimit;
+  }
+  /** The answer for a new request of this call, before the request exists. The real one has the same size. */
+  private waiting(frame: Frame): MessageResponse {
+    const at = this.now().toISOString();
+    const request: PendingRequest = { id: `req_${"0".repeat(12)}`, agent: frame.ctx.agent.id, approval_mode: frame.ctx.agent.approval_mode, question: null, purpose: frame.entry.purpose ?? "",
+      task_id: frame.entry.task_id, created_at: at, expires_at: at, payload: null, items: [{ resource: MESSAGE_QUERY_ITEM, description: "", reason: "", state: "pending", count: null }] };
+    return { ...this.empty(), status: "ok", pending: this.pendingInfo(frame, request) };
+  }
   private finish(frame: Frame): MessageResponse {
+    try { return this.deliver(frame); }
+    catch (error) { if (!(error instanceof ReplyTooLargeError)) throw error; return this.refuse(frame); }
+  }
+  /**
+   * The delivery rolled back, or the call `failed`. The owner's answer of this call is recorded again, so an approval waits
+   * for a later call and a denial is final.
+   */
+  private refuse(frame: Frame, failed = false): MessageResponse {
+    return frame.call.commit(() => undefined, (ledger): MessageResponse => {
+      const changed = this.request(frame, failed) ? ledger.answer(frame.answers).includes(MESSAGE_QUERY_ITEM) : false;
+      const request = this.request(frame, failed);
+      frame.entry.status = "not_available"; frame.entry.note = "operation_failed";
+      frame.entry.items = []; if (frame.op) frame.entry.args = auditArgsOf(frame.op);
+      if (request) {
+        const item = this.auditItem(frame, { resource: MESSAGE_QUERY_ITEM, kind: "ask", reason: "query approval", ruleSource: "default" }, null, request.items[0]!.state);
+        item.approved_count = null; item.delivered_count = 0;
+        const answer = frame.answers[MESSAGE_QUERY_ITEM];
+        if (answer) { if (changed) item.approval = answer; else item.ignored_answer = answer; }
+      }
+      // The agent gets the ID of the request that stays.
+      return namedRefusal(failed ? this.empty() : tooLargeRefusal("email"), this.pendingInfo(frame, request), (response) => !this.overLimit(frame, response));
+    });
+  }
+  private deliver(frame: Frame): MessageResponse {
     // The lifecycle opens the transaction and appends the entry. The rules are read again inside it, and the claim commits with the entry.
     return frame.call.commit(() => undefined, (ledger): MessageResponse => {
       let request = this.request(frame); const op = frame.op;
@@ -725,8 +779,11 @@ export class EmailFlow {
       const chats: ChatResult[] = []; let candidates: ChatCandidate[] = [];
       if (canReturn && frame.nameResult === "clarify") {
         const evidence = this.candidateEvidence(frame, current);
-        candidates = [...new Map(evidence.map((e) => [e.candidate.chat, e.candidate])).values()].slice(0, 10);
+        candidates = [...new Map(evidence.map((e) => [e.candidate.chat, e.candidate])).values()].slice(0, frame.ctx.maxCandidates?.() ?? MAX_CANDIDATES);
+        const named = new Set(candidates.map((c) => c.chat));
         for (const e of evidence) {
+          // The entry names only the candidates that the agent gets.
+          if (!named.has(e.candidate.chat)) continue;
           const item = this.auditItem(frame, this.deps.policy.correspondent({ ...this.input(frame, e.accountId), address: e.address }), e.accountId, "candidate");
           if (this.deps.hosted) item.count = (item.count ?? 0) + 1;
         }
@@ -801,16 +858,28 @@ export class EmailFlow {
       const around = op?.query.op === "read" ? op.query.around : null;
       if (around && chats.some((c) => c.messages.some((m) => m.uri === around))) frame.entry.args!.around = around;
       frame.entry.status = status;
-      return { status, source: "email", untrusted: true, chats, ...(candidates.length ? { candidates } : {}), pending,
+      const response: MessageResponse = { status, source: "email", untrusted: true, chats, ...(candidates.length ? { candidates } : {}), pending,
         message: candidates.length ? "Choose one correspondent URI and submit a new request." : null };
+      if (this.overLimit(frame, response)) throw new ReplyTooLargeError();
+      return response;
     });
   }
   private empty(): MessageResponse { return { status: "not_available", source: "email", untrusted: true, chats: [], pending: null, message: null }; }
   private invalid(frame: Frame, message: string | null = null): MessageResponse { frame.entry.note = "invalid_input"; return { ...this.finish(frame), message }; }
   /** An error of a tool call: one failure entry with no items, and the empty answer. No private data leaves without an audit entry. */
   private failed(frame: Frame): MessageResponse {
+    // In a combined answer the call waits for another source, so a failure there must not lose the owner's answer.
+    if (frame.ctx.together && !frame.call.settled && frame.call.requestId && Object.keys(frame.answers).length) {
+      try { return this.refuse(frame, true); } catch { /* The request cannot take the answer now. The failure entry must follow. */ }
+    }
     frame.entry.status = "not_available"; frame.entry.note = "operation_failed";
     frame.entry.items = []; if (frame.op) frame.entry.args = auditArgsOf(frame.op);
-    return frame.call.fail(this.empty());
+    return frame.call.fail(namedRefusal(this.empty(), this.remaining(frame), (response) => !this.overLimit(frame, response)));
+  }
+  /** The request that a failed call leaves, for an answer that WhatsApp shares. An answer of Gmail alone names none, as before. */
+  private remaining(frame: Frame): PendingInfo | null {
+    if (frame.ctx.replyLimit === undefined || !frame.call.authorized) return null;
+    try { return this.pendingInfo(frame, this.request(frame)); }
+    catch { return null; /* The failure entry must follow, also when the request cannot be read. */ }
   }
 }

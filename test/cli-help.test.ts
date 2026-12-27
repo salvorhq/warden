@@ -13,6 +13,8 @@ const NEW_SYNTAX = `
   approval <allow|deny> <request-id> [--resource <uri>]
   approval list | show <request-id>
   audit tail [n] | verify
+  bridge disconnect [--local-only] | pause | resume | start | status [--json]
+  bridge pair [--url <origin>] [--label <name>]
   chat label <chat> <label> | unlabel <chat> <label>
   chat list [--recent] [--label <name>] [--archived]
   label list
@@ -125,7 +127,7 @@ describe("usage text", () => {
   });
 
   it("puts every command under a noun, except setup, uninstall, doctor, help and --version", async () => {
-    const nouns = new Set(["agent", "approval", "audit", "chat", "label", "data", "email", "feedback", "funnel", "google", "granola",
+    const nouns = new Set(["agent", "approval", "audit", "bridge", "chat", "label", "data", "email", "feedback", "funnel", "google", "granola",
       "notion", "rule", "service", "token", "trust", "vault", "web", "whatsapp"]);
     for (const line of NEW_SYNTAX.trim().split("\n")) {
       const [first, second] = line.trim().split(" ");
@@ -198,6 +200,16 @@ describe("removed and unknown commands", () => {
     const r = await run("vault", "sett", "person_dob", "1980-02-29");
     expect(r.err[0]).toBe(["Unknown command:", "warden", "vault", "sett"].join(" "));
     expect(r.err.join("\n")).not.toContain("1980");
+  });
+
+  it("never echoes an argument of a bridge command", async () => {
+    const token = `wdb_t_${"a".repeat(26)}.${"0".repeat(32)}.${"S".repeat(43)}`;
+    for (const argv of [["pair", token], ["pair", "--token", token], ["pair", `--token=${token}`], [token], ["start", token], ["status", `--${token}`]]) {
+      const r = await run("bridge", ...argv);
+      expect(r.code).toBe(1);
+      expect(r.err[0]).toBe(argv[0] === token ? "Unknown command: warden bridge" : `Unknown command: warden bridge ${argv[0]}`);
+      expect([...r.out, ...r.err].join("\n")).not.toContain("SSS");
+    }
   });
 
   it("shows no control character from the words given", async () => {

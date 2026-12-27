@@ -23,6 +23,7 @@ import { registerFormProbe } from "./form-probe.js";
 import { buildInstructions } from "./instructions.js";
 import { registerFormExperiments, type ProbeTransportInfo } from "./form-experiments.js";
 import { capabilitiesOf } from "../ports/profile.js";
+import { messageReplyBytes, toolReply } from "./reply.js";
 import { pendingObject } from "./pending.js";
 import { shared, trackTools } from "./tools.js";
 
@@ -41,10 +42,7 @@ const output = {
 
 const resumeOutput = { ...output, ...messageResumeFields, ...granolaResumeFields, ...notionResumeFields, ...calendarResumeFields, ...driveResumeFields };
 
-const reply = (r: CheckResponse) => ({
-  content: [{ type: "text" as const, text: JSON.stringify(r) }],
-  structuredContent: r as unknown as Record<string, unknown>,
-});
+const reply = (r: CheckResponse) => toolReply(r);
 
 /** What one MCP server knows of its transport. */
 export interface McpSessionOptions {
@@ -58,6 +56,8 @@ export interface McpSessionOptions {
    * server never saw the initialize request of the client, so the line would say nothing true.
    */
   stateless?: boolean;
+  /** The request ID leaves no room for an answer within the response limit. The transport then answers without the ID. */
+  replyRefused?: () => void;
 }
 
 export function buildMcpServer(app: App, config: Config, agent: AgentRow, session: McpSessionOptions = {}): McpServer {
@@ -197,6 +197,8 @@ function buildTracked(app: App, config: Config, agent: AgentRow, session: McpSes
       agent: can.chatApproval ? row : { ...row, chat_approval: false }, approver: approverFor(extra), signal: callerOf(extra), isAuthorized: session.isAuthorized,
       // One stateless request has no session that can keep the call open.
       hold: !session.stateless,
+      replyBytes: (r: object) => messageReplyBytes(r, extra.requestId),
+      ...(session.replyRefused ? { replyRefused: session.replyRefused } : {}),
     };
   };
 

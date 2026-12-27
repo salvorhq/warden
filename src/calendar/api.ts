@@ -22,7 +22,7 @@ const eventSchema = z.object({
   summary: z.string().optional(), description: z.string().optional(), location: z.string().optional(),
   start: timeSchema.optional(), end: timeSchema.optional(),
   attendees: z.array(personSchema.extend({ responseStatus: z.string().optional(), organizer: z.boolean().optional(), optional: z.boolean().optional() })).optional(),
-  organizer: personSchema.optional(), recurringEventId: z.string().optional(), hangoutLink: z.string().optional(),
+  organizer: personSchema.optional(), recurringEventId: z.string().optional(), recurrence: z.array(z.string()).optional(), hangoutLink: z.string().optional(),
   attachments: z.array(z.object({ fileUrl: z.string().optional(), title: z.string().optional(), mimeType: z.string().optional(), fileId: z.string().optional() })).optional(),
 });
 export type ApiCalendar = z.infer<typeof calendarSchema>;
@@ -51,7 +51,7 @@ export interface CalendarApi {
   calendars(o?: ReadOptions): Promise<ApiCalendar[]>;
   events(calendar: string, q: { timeMin: string; timeMax: string; query: string | null; limit: number }): Promise<{ events: ApiEvent[]; more: boolean }>;
   event(calendar: string, id: string): Promise<ApiEvent | null>;
-  /** "exists" means that an event with this ID is already there: an earlier try created it. */
+  /** "exists" means that an event with this ID is already there. An earlier try can have added it, but only its content can show that. */
   insert(calendar: string, event: NewEvent): Promise<ApiEvent | "exists">;
 }
 

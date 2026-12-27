@@ -108,7 +108,7 @@ describe("warden approval show, allow and deny for messages", () => {
     const id = oldShapeRequest(db, new PendingStore(db), {
       agent: "grok-bot", approvalMode: "owner", question: `search "house" in ${CHATS.family}`, purpose: "A fictional search", taskId: null,
       operation: { op: "search", query: "house", chat: CHATS.family, from: "Ana Example", since: null, until: null, limit: 20 },
-      items: CHATS.friends.map((chat, i) => ({ uri: chat, description: `Friend ${i + 1} (1 message)`, reason: "rule: ask (default)", count: 1 })),
+      items: [{ uri: CHATS.family, description: "Friend 1 (1 message)", reason: "rule: ask (default)", count: 1 }],
     }, 24).id;
     db.close();
     for (const command of [["show", id], ["list"]]) {

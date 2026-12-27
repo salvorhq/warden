@@ -21,6 +21,7 @@ import { LATEST_PROTOCOL_VERSION, SUPPORTED_PROTOCOL_VERSIONS } from "@modelcont
 import type { Config } from "../config.js";
 import { MAX_FEEDBACK_BODY } from "../feedback.js";
 import { oauthCallbackResponse } from "../google/callback.js";
+import { limitedBody, refusalBytes, whatsappReplyLimit } from "../mcp/reply-limit.js";
 import { buildMcpServer } from "../mcp/server.js";
 import type { Authenticator, Principal } from "../ports/auth.js";
 import { capabilitiesOf } from "../ports/profile.js";
@@ -231,6 +232,12 @@ export function createMcpFetchHandler(deps: McpFetchDeps, factories: Readonly<Mc
     if (!isAuthorized()) return plain(unauthorized());
     const message = body as { method?: unknown; params?: { protocolVersion?: unknown } };
     if (message.method === "tools/list") logCatalog(agent.id);
+    // The response limit of WhatsApp, before the SDK reads the message: each error of the SDK repeats the request ID too.
+    const { id } = body as { id?: unknown };
+    const requestId = typeof id === "string" || typeof id === "number" ? id : undefined;
+    const idTooLong = (): Outcome => ({ response: json(400, "The request ID is too long.", {}, -32600), release: isAuthorized });
+    const replyLimit = message.method === "tools/call" && requestId !== undefined ? await whatsappReplyLimit(app, agent.id, message.params) : undefined;
+    if (replyLimit !== undefined && refusalBytes(requestId!) > replyLimit) return idTooLong();
 
     const header = request.headers.get("mcp-protocol-version") ?? "";
     const initVersion = message.method === "initialize" ? message.params?.protocolVersion : undefined;
@@ -252,6 +259,7 @@ export function createMcpFetchHandler(deps: McpFetchDeps, factories: Readonly<Mc
     const onAbort = () => lifetime.abort();
     let server: McpServer | undefined;
     let transport: WebStandardStreamableHTTPServerTransport | undefined;
+    let replyRefused = false;
     try {
       request.signal.addEventListener("abort", onAbort, { once: true });
       if (request.signal.aborted) lifetime.abort();
@@ -262,6 +270,7 @@ export function createMcpFetchHandler(deps: McpFetchDeps, factories: Readonly<Mc
         probeTransportInfo: () => ({ requested_protocol: requestedVersion, negotiated_protocol: negotiatedVersion, standalone_sse: false }),
         isAuthorized,
         stateless: true,
+        replyRefused: () => { replyRefused = true; },
       });
       // sessionIdGenerator undefined: the stateless mode of the SDK. JSON answers: no event stream and no keep-alive timer.
       transport = factories.transport({ sessionIdGenerator: undefined, enableJsonResponse: true, maxRequestBodySize: maxFeedback });
@@ -273,6 +282,15 @@ export function createMcpFetchHandler(deps: McpFetchDeps, factories: Readonly<Mc
         transport.handleRequest(sdkRequest, { parsedBody: body, authInfo: authInfoOf(principal) }),
         abortedResponse(lifetime.signal),
       ]);
+      // The answer of the SDK repeats the request ID, and the ID alone nearly fills the response limit of WhatsApp.
+      if (replyRefused) {
+        void answer.body?.cancel().catch(() => undefined);
+        return idTooLong();
+      }
+      if (replyLimit !== undefined) {
+        const { status, headers } = answer;
+        return { response: new Response(limitedBody(await answer.text(), replyLimit, requestId!), { status, headers }), release: isAuthorized };
+      }
       // Every SDK answer can carry protected data (initialize gives the instructions, tools/list the tools of this
       // agent). It is kept until the cleanup below ends. The outer function then runs the last check.
       return { response: answer, release: isAuthorized };

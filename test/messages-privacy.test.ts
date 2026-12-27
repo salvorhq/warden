@@ -106,7 +106,9 @@ describe("absence and metadata privacy", () => {
     const reply = await app.messages.read({ agent, approver }, { chat: "Family", around, since: "1h", limit: 3, purpose });
     const publicData = JSON.stringify([reply, approver.prompts]);
     expect(publicData).toContain("Family");
-    expect(publicData).toContain(around);
+    for (const text of [reply.pending!.message, approver.prompts[0]!.question]) {
+      expect(text).toContain(`around="${around.slice("whatsapp://".length)}"`);
+    }
     expect(publicData).toContain("1h");
     expect(publicData).not.toContain("Family group");
     expect(publicData).not.toContain("2026-10-13T11:00:00.000Z");
@@ -182,6 +184,7 @@ describe("message privacy", () => {
     });
     expect((await app.warden.checkRequest({ agent, approver: new FakeApprover("elicitation", answerAll("allow_once")) }, first.pending!.request_id)).chats).toEqual([]);
     expect(JSON.stringify(app.audit.tail(10))).not.toContain(around);
-    expect(app.pending.get(first.pending!.request_id)!.items[0]!.state).toBe("pending");
+    // The rule ends the request, also when the read fails after it.
+    expect(app.pending.get(first.pending!.request_id)!.items[0]!.state).toBe("denied");
   });
 });

@@ -32,9 +32,11 @@ export function formatDays(start: string, endExclusive: string): string {
 }
 
 export const quoted = quotedName;
+/** The form from before quotedName: a quotation mark or an apostrophe inside a name stays as it is. Only to recognize an older stored summary. */
+export const olderQuoted = (text: string): string => `“${text}”`;
 
-export function calendarWords(name: string | null): string {
-  return name ? `your calendar ${quoted(oneLine(name, 100))}` : "your calendar";
+export function calendarWords(name: string | null, quote = quoted): string {
+  return name ? `your calendar ${quote(oneLine(name, 100))}` : "your calendar";
 }
 
 /** the guests of an event: every attendee besides the owner of the Google account. Attendees are already normalized. */
@@ -47,13 +49,13 @@ export function guestsOf(attendees: string[], ownerAddress: string | null): stri
  * the owner sees the whole event: no part of the title, place, description or file names is cut. A guest (anyone besides
  * `ownerAddress`) sees the event and its details in their own calendar, also when Google sends no invitation email. The text says so.
  */
-export function createSummary(calendarName: string | null, event: NewEvent, zone: string, ownerAddress: string | null = null): string {
+export function createSummary(calendarName: string | null, event: NewEvent, zone: string, ownerAddress: string | null = null, quote = quoted): string {
   const when = "date" in event.start && "date" in event.end ? formatDays(event.start.date, event.end.date)
     : formatRange((event.start as { dateTime: string }).dateTime, (event.end as { dateTime: string }).dateTime, zone);
   const guests = guestsOf(event.attendees, ownerAddress);
   return [
-    `Add an event to ${calendarWords(calendarName)}.`,
-    `Title: ${quoted(fullLine(event.title))}`,
+    `Add an event to ${calendarWords(calendarName, quote)}.`,
+    `Title: ${quote(fullLine(event.title))}`,
     `When: ${when}`,
     event.location ? `Where: ${fullLine(event.location)}` : "Where: no place given",
     guests.length
@@ -61,6 +63,6 @@ export function createSummary(calendarName: string | null, event: NewEvent, zone
         "Each guest can see this event and its details (title, time, place, description and files) in their own calendar."
       : event.attendees.length ? `Guests: ${event.attendees.join(", ")} (only you)` : "Guests: none",
     event.description ? `Description: ${fullLine(event.description)}` : null,
-    event.attachments.length ? `Files: ${event.attachments.map((a) => `${quoted(fullLine(a.title))} (${a.fileUrl})`).join(", ")}` : null,
+    event.attachments.length ? `Files: ${event.attachments.map((a) => `${quote(fullLine(a.title))} (${a.fileUrl})`).join(", ")}` : null,
   ].filter((line): line is string => line !== null).join("\n");
 }

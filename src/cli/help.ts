@@ -25,6 +25,14 @@ export const HELP_GROUPS: [heading: string, entries: HelpEntry[]][] = [
     ["audit tail [n]", "Show recent entries without values"],
     ["audit verify", "Check the hash chain"],
   ]],
+  ["Bridge to Hosted Warden", [
+    ["bridge disconnect [--local-only]", "Revoke this Mac and remove its token"],
+    ["bridge pair [--url <origin>] [--label <name>]", "Pair this Mac. It asks for the token"],
+    ["bridge pause", "Stop all bridge access to this Mac"],
+    ["bridge resume", "Let the bridge connect again"],
+    ["bridge start", "Run the bridge in this terminal"],
+    ["bridge status [--json]", "Show the pair, reader and connection"],
+  ]],
   ["Chat and label", [
     ["chat label <chat> <label>", "Add a label to a chat"],
     ["chat list [--recent] [--label <name>] [--archived]", "Show chats without message text"],

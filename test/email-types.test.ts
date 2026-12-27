@@ -75,12 +75,12 @@ describe("operation types", () => {
     const app = makeApp();
     const agent = app.agents.add("email-owner", { approvalMode: "owner" }).agent;
     const request = oldShapeRequest(app.db, app.pending, { agent: agent.id, approvalMode: "owner", question: null, purpose: "Review mail",
-      taskId: null, operation: { ...mail, scope: ["private-account"], selector: "email://addr/private@example.com" },
+      taskId: null, operation: { ...mail, scope: ["private-account"] },
       items: [{ uri: MESSAGE_QUERY_ITEM, description: "Email query", reason: "ask" }],
     }, 1);
     const summary = app.owner.show(request.id);
     expect(summary.items).toMatchObject([{ description: "Email query", count: null }]);
-    expect(JSON.stringify(summary)).not.toMatch(/private-account|private@example/);
+    expect(JSON.stringify(summary)).not.toMatch(/private-account/);
     expect(() => app.owner.decide(request.id, "always_allow" as never)).toThrow(/Invalid owner decision/);
     expect(app.owner.decide(request.id, "allow_once")).toEqual({ changed: 1, denied: 0 });
     expect(app.rules.list().filter((row) => row.source === "grant")).toEqual([]);

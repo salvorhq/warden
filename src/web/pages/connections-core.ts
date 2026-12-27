@@ -28,6 +28,8 @@ export interface ConnectionsView {
   drive: DriveAccess[];
   agents: AgentRow[];
   whatsappAvailable?: boolean;
+  /** Only a hosted service with the WhatsApp bridge gives it. `paired`: a Mac is paired, also while it is offline. */
+  whatsappBridge?: { paired: boolean };
   /** trust from config.yaml, and the newest automatic accepts from the audit log. Read-only. */
   trust?: { granola: boolean; notion: boolean; gmail: boolean; accepted: Array<{ seq: number; ts: string; change: ToolChange }>;
     /** The settings in config.yaml: the default (auto) and each connector's own key. undefined: follows the default. */
@@ -90,7 +92,7 @@ const rulesLink = (id: ConnectorId) =>
   html`<a class="rules-link" href="/rules?connector=${id}" aria-label="${`Rules for ${CONNECTOR_NAME[id]}`}">Rules</a>`;
 
 /** What the table needs to know of the page around it. */
-interface TableContext { assets: AssetUrls; hosted: boolean; csrf: string | undefined; googleDisconnect?: string | undefined; whatsappAvailable?: boolean | undefined }
+interface TableContext { assets: AssetUrls; hosted: boolean; csrf: string | undefined; googleDisconnect?: string | undefined; whatsappAvailable?: boolean | undefined; whatsappBridge?: ConnectionsView["whatsappBridge"] }
 
 const connectLink = (id: ConnectorId, label: string, tone = "") => html`<a class="button small ${tone}" href="${hostedConnect(id)}">${label}</a>`;
 
@@ -110,7 +112,10 @@ ${hosted ? hostedFix(s, p) : popover(p.reauth ? "Reauthenticate" : p.action, "",
 const idle = (s: ServiceRow) => s.state === "new" || s.state === "off";
 const needsRepair = (s: ServiceRow) => s.state === "error" || s.hasAccountProblem === true;
 const googleService = (s: ServiceRow) => s.id === "gmail" || s.id === "google-calendar" || s.id === "google-drive";
-const rank = (s: ServiceRow, hosted: boolean, whatsappAvailable = true) => (hosted || !whatsappAvailable) && s.id === "whatsapp" ? 2 : Number(idle(s));
+const offersWhatsApp = (c: Pick<TableContext, "hosted" | "whatsappAvailable" | "whatsappBridge">) => c.hosted ? !!c.whatsappBridge : c.whatsappAvailable !== false;
+const rank = (s: ServiceRow, c: Parameters<typeof offersWhatsApp>[0]) => s.id === "whatsapp" && !offersWhatsApp(c) ? 2 : Number(idle(s));
+/** The hosted root owns the pair, the state and the revocation of the bridge. This page only names it and links to it. */
+const bridged = (s: ServiceRow, c: Pick<TableContext, "hosted">) => c.hosted && s.id === "whatsapp";
 
 const resource: Record<ConnectorId, string> = {
   gmail: "Email", "google-calendar": "Calendar events", "google-drive": "Files",
@@ -131,7 +136,7 @@ const dialog = (id: string, title: string, body: unknown, className = "") => htm
 <button class="plain svc-close" type="button" data-dismiss aria-label="Close">${glyph("close")}</button></div>
 ${body}</dialog>`;
 
-const connectAttributes = (id: ConnectorId, hosted: boolean) =>
+const connectAttributes = (id: ConnectorId, hosted: boolean) => hosted && id === "whatsapp" ? html`href="${hostedConnect(id)}"` :
   html`data-open="connect-${id}" aria-haspopup="dialog" href="${hosted ? hostedConnect(id) : `#connect-${id}`}"`;
 
 function disconnectAction(s: ServiceRow, c: TableContext) {
@@ -139,7 +144,7 @@ function disconnectAction(s: ServiceRow, c: TableContext) {
 }
 
 function serviceDialogs(s: ServiceRow, c: TableContext): Raw | "" {
-  if (rank(s, c.hosted, c.whatsappAvailable) === 2) return "";
+  if (rank(s, c) === 2 || (bridged(s, c) && idle(s))) return "";
   const name = CONNECTOR_NAME[s.id];
   if (idle(s)) return dialog(`connect-${s.id}`, `Connect ${name}`, c.hosted
     ? html`<p>Review the permissions for ${resource[s.id].toLowerCase()} before you connect.</p>
@@ -156,7 +161,7 @@ ${disconnect ? dialog(`disconnect-${google ? "google" : s.id}`, `Disconnect ${go
 
 function serviceRow(s: ServiceRow, c: TableContext): Raw {
   const panel = googleService(s) ? "google-details" : `${s.id}-details`;
-  const macOnly = rank(s, c.hosted, c.whatsappAvailable) === 2;
+  const macOnly = rank(s, c) === 2;
   const name = CONNECTOR_NAME[s.id];
   const count = s.count ? html`<span class="count">${s.count}</span>` : "";
   const meta = macOnly ? "Self-hosted macOS only" : s.account ? html`${s.account}${count ? html` · ${count}` : ""}` : count;
@@ -169,16 +174,16 @@ function serviceRow(s: ServiceRow, c: TableContext): Raw {
     : html`<details class="svc-menu" name="services"><summary class="button" aria-label="Actions for ${name}">${glyph("ellipsis")}</summary>
 <div class="svc-options">
 <a data-open="${panel}" aria-haspopup="dialog" href="#${panel}">${needsRepair(s) ? "Repair" : "Details"}</a>
-${c.hosted && !needsRepair(s) ? connectLink(s.id, "Reauthenticate") : ""}
+${c.hosted && !needsRepair(s) && !bridged(s, c) ? connectLink(s.id, "Reauthenticate") : ""}
 ${rulesLink(s.id)}
 ${canDisconnect ? html`<a class="danger" data-open="${disconnectId}" aria-haspopup="dialog" href="#${disconnectId}">Disconnect</a>` : ""}
 </div></details>`;
   return html`<tr class="svc${macOnly ? " unavailable" : ""}" id="${s.id}"${macOnly ? html` aria-disabled="true"` : ""}>
 <td><div class="svc-name">${icon(s.iconFile, c.assets)}<div><h3>${name}</h3>${meta ? html`<p>${meta}</p>` : ""}</div></div></td>
-<td>${macOnly ? "" : googleService(s) ? "Google" : s.id === "whatsapp" ? "Desktop" : name}</td>
+<td>${macOnly ? "" : googleService(s) ? "Google" : s.id === "whatsapp" ? c.hosted ? "Local bridge" : "Desktop" : name}</td>
 <td><div class="access">${access}</div></td>
-<td>${macOnly || idle(s) ? "" : s.checked ?? "Unknown"}</td>
-<td><div class="svc-actions">${macOnly ? "" : statePill(s)}${actions}</div></td>
+<td>${macOnly || idle(s) || bridged(s, c) ? "" : s.checked ?? "Unknown"}</td>
+<td><div class="svc-actions">${macOnly || bridged(s, c) ? "" : statePill(s)}${actions}</div></td>
 </tr>`;
 }
 
@@ -338,7 +343,12 @@ const WHATSAPP_PROBLEM: Record<string, string> = {
   reader_unavailable: "Warden’s WhatsApp reader is not running.",
 };
 
-function whatsappService(wa: ConnectionsView["whatsapp"], now: number): ServiceRow {
+const BRIDGE_ABOUT = "The bridge reads WhatsApp messages and attachments from your Mac. Your Mac opens the connection. You can pause or revoke access at any time.";
+
+function whatsappService(wa: ConnectionsView["whatsapp"], now: number, bridge?: ConnectionsView["whatsappBridge"]): ServiceRow {
+  // Pairing decides the row. The page makes no request to the Mac.
+  if (bridge) return { id: "whatsapp", iconFile: CONNECTOR_ICON["whatsapp"], about: BRIDGE_ABOUT, access: "Read only", account: "Messages and attachments", count: null,
+    state: bridge.paired ? "ok" : "new", problems: [], details: html`<p>${BRIDGE_ABOUT}</p>` };
   const base = { id: "whatsapp" as const, iconFile: CONNECTOR_ICON["whatsapp"], about: "Search and read chats on this Mac. Read only.", access: "Read only", account: null,
     connect: html`<p>WhatsApp uses the WhatsApp desktop app on the server. Run this on the server:</p><p>${command("warden setup")}</p>
 <p class="hint">Give the WhatsApp reader Full Disk Access in System Settings. Then run ${command("warden service restart")} and ${command("warden whatsapp check")}.</p>` };
@@ -357,7 +367,7 @@ export function cloudConnectors(view: Omit<ConnectionsView, "agents" | "whatsapp
 
 /** the six connectors, in a fixed order. */
 export function connectors(view: Omit<ConnectionsView, "agents">, now: number): ServiceRow[] {
-  return [...cloudConnectors(view, now), whatsappService(view.whatsapp, now)];
+  return [...cloudConnectors(view, now), whatsappService(view.whatsapp, now, view.whatsappBridge)];
 }
 
 const UPSTREAM_NAME: Record<ToolChange["upstream"], string> = { granola: "Granola", notion: "Notion", gmail: "Gmail (MCP)" };
@@ -405,6 +415,7 @@ export function attentionItems(view: ConnectionsView, now: number, hosted = fals
 export const needAttention = (view: ConnectionsView, now: number): number => attentionItems(view, now).length;
 
 export function connectInfo(id: ConnectorId, hosted: boolean) {
+  if (hosted && id === "whatsapp") return info(`connect-info-${id}`, CONNECTOR_NAME[id], html`${BRIDGE_ABOUT}`);
   const readOnly = ["gmail", "granola", "whatsapp"].includes(id);
   const scope = readOnly ? "Warden requests read-only access." : hosted
     ? "Check the permissions before you connect. Choose read-only access if you do not want changes."
@@ -415,9 +426,9 @@ export function connectInfo(id: ConnectorId, hosted: boolean) {
 /** `assets` gives the URL of each icon. ./connections.ts keeps the old call with the package files as the default. */
 export function connectionsPage(view: ConnectionsView, now: number, csrf: string | undefined, assets: AssetUrls, drive?: Raw, hosted = false, googleDisconnect?: string, openDrive = false): Raw {
   const google = googleAccounts(view);
-  const rows = connectors(view, now).sort((a, b) => rank(a, hosted, view.whatsappAvailable) - rank(b, hosted, view.whatsappAvailable));
-  const context: TableContext = { assets, hosted, csrf, googleDisconnect, whatsappAvailable: view.whatsappAvailable };
-  const connected = rows.filter(s => rank(s, hosted, view.whatsappAvailable) === 0);
+  const context: TableContext = { assets, hosted, csrf, googleDisconnect, whatsappAvailable: view.whatsappAvailable, whatsappBridge: view.whatsappBridge };
+  const rows = connectors(view, now).sort((a, b) => rank(a, context) - rank(b, context));
+  const connected = rows.filter(s => rank(s, context) === 0);
   return html`<div class="heading between"><h1>Integrations</h1><span class="total">${connected.length} connected</span></div>
 <section class="panel integrations" id="google-problems"><div class="scroll" tabindex="0" role="region" aria-label="Integrations"><table class="svcs"><thead><tr><th>Integration</th><th>Connection</th><th>Access</th><th>Last check</th><th>Status</th></tr></thead>
 <tbody>${rows.map((row) => serviceRow(row, context))}</tbody></table></div></section>

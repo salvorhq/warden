@@ -18,7 +18,7 @@ function fakeFlows() {
       await ctx.approver.request({ requestId: source } as never);
       return empty(source, { status: "ok", pending: pending(`req_${source}`) });
     },
-    read: async () => empty(source), digest: async () => empty(source),
+    read: async () => { calls.push(source); return empty(source); }, digest: async () => empty(source),
     resume: async () => empty(source, { status: "ok" }),
   });
   return { calls, whatsapp: flow("whatsapp"), email: flow("email") };
@@ -76,6 +76,29 @@ describe("MessageRouter", () => {
     expect(f.calls).toEqual(["email", "whatsapp"]);
   });
 
+  it.each([
+    ["a chat name with @", { chat: "Team @ HQ", around: "whatsapp://chat/1@g.us/msg/A1" }, ["whatsapp"]],
+    ["a plain chat name", { chat: "Team", around: "whatsapp://chat/1@g.us/msg/A1" }, ["whatsapp"]],
+    ["no chat", { around: "whatsapp://chat/1@g.us/msg/A1" }, ["whatsapp"]],
+    ["a plain chat name and a Gmail message", { chat: "Team", around: "email://work/msg/m1" }, ["email"]],
+    ["an exact WhatsApp chat and a Gmail message", { chat: "whatsapp://chat/1@g.us", around: "email://work/msg/m1" }, ["whatsapp"]],
+    ["an exact Gmail address and a WhatsApp message", { chat: "email://addr/marta@lawfirm.example", around: "whatsapp://chat/1@g.us/msg/A1" }, ["email"]],
+    ["an explicit source", { source: "email" as const, chat: "Team", around: "whatsapp://chat/1@g.us/msg/A1" }, ["email"]],
+    ["a chat name with @ and no message", { chat: "Team @ HQ" }, ["email"]],
+    ["a chat name with the Gmail prefix", { chat: "email://Team", around: "whatsapp://chat/1@g.us/msg/A1" }, ["whatsapp"]],
+    ["an address URI that is not complete", { chat: "email://addr/team", around: "whatsapp://chat/1@g.us/msg/A1" }, ["whatsapp"]],
+    ["an address URI with more text", { chat: "email://addr/marta@lawfirm.example Team", around: "whatsapp://chat/1@g.us/msg/A1" }, ["whatsapp"]],
+    ["a chat name with the WhatsApp prefix and a Gmail message", { chat: "whatsapp://Team", around: "email://work/msg/m1" }, ["email"]],
+    ["an exact Gmail domain and a WhatsApp message", { chat: "email://domain/lawfirm.example", around: "whatsapp://chat/1@g.us/msg/A1" }, ["email"]],
+    ["a chat name with the Gmail prefix and no message", { chat: "email://Team" }, ["whatsapp", "email"]],
+    ["an exact Gmail domain and no message", { chat: "email://domain/lawfirm.example" }, ["email"]],
+  ])("a full message URI selects the source before a chat name: %s", async (_name, input, expected) => {
+    const f = fakeFlows();
+    const router = new MessageRouter({ whatsapp: f.whatsapp as never, email: f.email as never, emailEnabled: () => true, whatsappEnabled: () => true });
+    await router.read({ agent: { id: "a" } as never, approver: new FakeApprover("none") }, { ...input, purpose: "p" });
+    expect(f.calls).toEqual(expected);
+  });
+
   it("uses one source when email has no account", async () => {
     const f = fakeFlows();
     const available = vi.fn(() => { throw new Error("Must not read private source metadata"); });
@@ -94,6 +117,18 @@ describe("MessageRouter", () => {
     expect(result.source).toBe("email");
     await router.search({ agent: { id: "a" } as never, approver: new FakeApprover("none") }, { query: "x", source: "whatsapp", purpose: "p" });
     expect(f.calls).toEqual(["email", "whatsapp"]);
+  });
+
+  it("sorts by the time and not by its text, and gives at most ten candidates", () => {
+    const chat = (c: string, last: string | null) => ({ chat: c, name: c, kind: "person" as const, count: 1, delivered_count: 1, first_at: last, last_at: last,
+      more: false, approved_count: null, new_since_request: null, messages: [] });
+    const people = (n: number) => Array.from({ length: n }, (_, i) => ({ chat: `c${i}`, name: `Person ${i}`, kind: "person" as const }));
+    const r = mergeResponses([
+      empty("whatsapp", { status: "clarify", chats: [chat("none", null), chat("whole", "2026-12-15T10:00:00Z")], candidates: people(10) }),
+      empty("email", { status: "clarify", chats: [chat("later", "2026-12-15T10:00:00.900Z")], candidates: people(3) }),
+    ]);
+    expect(r.chats.map((c) => c.chat)).toEqual(["later", "whole", "none"]);
+    expect(r.candidates).toHaveLength(10);
   });
 
   it("merges chats newest first and tags their source", () => {

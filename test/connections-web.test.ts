@@ -189,6 +189,28 @@ describe("Connections page connectors", () => {
     expect(table).not.toContain("cannot read");
   });
 
+  it("the hosted bridge offers WhatsApp: a quiet Connect before the pair, and a connected row after it", () => {
+    const hosted = (paired: boolean) => connectionsPage({ ...EMPTY, granola: { state: "not_connected" }, whatsappBridge: { paired } }, NOW, "csrf", undefined, true).html;
+    const before = hosted(false);
+    const row = rowOf(before, "whatsapp");
+    expect(row).toContain("<p>Messages and attachments</p>");
+    expect(row).toContain("<td>Local bridge</td>");
+    expect(row).toContain('<a class="button connect-button" href="/connections#whatsapp" aria-label="Connect WhatsApp">Connect</a>');
+    expect(row).toContain("The bridge reads WhatsApp messages and attachments from your Mac. Your Mac opens the connection. You can pause or revoke access at any time.");
+    expect(row).not.toMatch(/Not connected|gold|class="pill/);
+    expect(before).toContain('<span class="total">0 connected</span>');
+    const after = hosted(true);
+    expect(after.indexOf('id="whatsapp"')).toBeLessThan(after.indexOf('id="gmail"'));
+    expect(after).toContain('<span class="total">1 connected</span>');
+    expect(rowOf(after, "whatsapp")).toContain("Read-only");
+    expect(rowOf(after, "whatsapp")).toContain('href="/rules?connector=whatsapp"');
+    // The hosted root owns the state and the revocation. This page has no form, no guess and no server command.
+    expect(rowOf(after, "whatsapp")).not.toMatch(/undefined|Healthy|Reauthenticate|Disconnect|connect-button/);
+    for (const page of [before, after]) expect(page).not.toMatch(/Self-hosted macOS only|warden (?:setup|service|whatsapp)/);
+    // Self-hosted: the bridge state changes nothing.
+    expect(connectionsPage(EMPTY, NOW, "csrf").html).toContain("<td>Desktop</td>");
+  });
+
   it("does not promise read-only access before hosted sign-in", () => {
     const page = connectionsPage(EMPTY, NOW, "csrf", undefined, true).html;
     for (const id of ["google-calendar", "google-drive", "notion"]) {

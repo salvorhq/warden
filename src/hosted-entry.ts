@@ -26,6 +26,16 @@ export type { AttachmentText, AttachmentTextRun, ExtractTextFn, TextLimits, Text
 export { unavailableMessageSource } from "./messages/unavailable.js";
 export type { MessageSource } from "./messages/types.js";
 
+// The WhatsApp bridge to the owner's Mac: the port of the core, and the portable protocol that both sides check. The
+// local side (src/bridge/local/) is never exported here.
+export type { BridgeAttachmentText, HostedWhatsAppBridge } from "./ports/whatsapp-bridge.js";
+export * from "./bridge/protocol.js";
+export * from "./bridge/validate.js";
+export * from "./bridge/whatsapp-contract.js";
+export { HOSTED_WHATSAPP_LOCATOR_KEYS, HOSTED_WHATSAPP_TYPE, hostedWhatsAppLocator, isSupportedMedia, mediaType, safeName, safeWhatsAppName, type HostedWhatsAppLocator } from "./attachments.js";
+export type { ChatRef, CheckResult, DigestEntry, Message, QueryOperation, ReadRange, SearchFilter } from "./messages/types.js";
+export { CHAT_URI, chatOfMessage, isQueryOperation, MESSAGE_QUERY_ITEM, MESSAGE_URI, SourceUnavailableError } from "./messages/types.js";
+
 // S3: Google tokens.
 export type { GoogleTokenFailure, GoogleTokenInfo, GoogleTokenSource } from "./ports/google-tokens.js";
 // Review round 1 (M5, M10): the form of a connection ID (GoogleTokenInfo.generation).

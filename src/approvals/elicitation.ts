@@ -7,11 +7,12 @@ export type ElicitFn = (
   options: { timeout: number; signal?: AbortSignal },
 ) => Promise<{ action: "accept" | "decline" | "cancel"; content?: Record<string, unknown> }>;
 
-const CHOICES = [
+/** A new list for each form, because tenants share this module and the form goes to code of the caller. */
+const choices = () => [
   { const: "allow_once", title: "Allow once" },
   { const: "deny", title: "Deny" },
 ] as const;
-const VALID = new Set<string>(CHOICES.map((c) => c.const));
+const VALID = new Set<string>(choices().map((c) => c.const));
 
 const quote = (value: string) => JSON.stringify(neutralizeQuoteLookalikes(fullLine(value)));
 const lowerFirst = (text: string) => text.charAt(0).toLowerCase() + text.slice(1);
@@ -281,7 +282,7 @@ export class ElicitationApprover implements Approver {
       const meeting = item.uri.startsWith("granola:") ? granolaMeeting(item.description) : undefined;
       const title = prompt.items.length === 1 ? "Decision" : `${index + 1}. ${oneLine(meeting ?? item.description, 100)}`;
       const { description } = ruleText(item.reason);
-      properties[key] = { type: "string", title, ...(description ? { description } : {}), oneOf: CHOICES };
+      properties[key] = { type: "string", title, ...(description ? { description } : {}), oneOf: choices() };
     }
     const denyAll = (): ApprovalResult => ({
       kind: "answered",
@@ -308,7 +309,7 @@ export class ElicitationApprover implements Approver {
   }
 
   private async requestQuery(prompt: ApprovalPrompt, timeout: number, signal: AbortSignal | undefined): Promise<ApprovalResult> {
-    const properties = { query: { type: "string", title: "Decision", oneOf: CHOICES } };
+    const properties = { query: { type: "string", title: "Decision", oneOf: choices() } };
     const every = (answer: ItemAnswer): ApprovalResult => ({
       kind: "answered",
       answers: Object.fromEntries(prompt.items.map((item) => [item.uri, answer])),

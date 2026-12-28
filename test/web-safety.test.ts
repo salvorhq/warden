@@ -819,6 +819,11 @@ describe("hosted rules and Drive access", () => {
   };
   const CHANGED = "The connection to Google changed after this page or request was made";
   const openedIn = (page: string) => [...page.matchAll(/name="opened" value="([^"]*)"/g)].map((m) => m[1]!);
+  /** The number of each kind of form on the Rules page. */
+  const formNumbers = (page: string) => {
+    const of = (form: RegExp) => [...new Set([...page.matchAll(/<form method="post"[\s\S]*?<\/form>/g)].filter((m) => form.test(m[0])).flatMap((m) => openedIn(m[0])))];
+    return { add: of(/^[^>]*action="\/rules" class="builder"/), defaults: of(/^[^>]*class="default-cell"/), drive: of(/^[^>]*action="\/drive\/access\//) };
+  };
   /** A disconnect, and a new sign-in as warden google connect stores it. */
   const reconnect = (app: App) => {
     disconnectIntegration(app, { provider: "google", account: "work" });
@@ -851,8 +856,11 @@ describe("hosted rules and Drive access", () => {
       const refused = await t.post(path, { ...fields, ...time });
       expect(refused.status, path).toBe(400);
       expect(text(refused.body), path).toContain(CHANGED);
-      // The form that comes back is still the old one, so a second Save cannot pass.
-      for (const again of openedIn(refused.body)) expect(again).toBe(time.opened ?? "");
+      // The form that comes back is still the old one, so a second Save cannot pass. The other forms of the page are new.
+      const [was, now] = [[time.opened ?? ""], [connectionMark(t.app.db)]];
+      if (path === "/rules") expect(formNumbers(refused.body)).toEqual({ add: was, defaults: now, drive: now });
+      else if (path.startsWith("/drive/")) expect(formNumbers(refused.body)).toEqual({ add: now, defaults: now, drive: was });
+      else expect(openedIn(refused.body)).toEqual(was);
     }
     // The confirmation page without a script keeps the number.
     const step = confirmForm((await t.post("/drive/access/full", { agent: "codex", opened })).body);
@@ -873,15 +881,31 @@ describe("hosted rules and Drive access", () => {
     reconnect(t.app);
     for (const link of [`&request=${request}`, "&request=req_none", ""]) {
       const page = (await t.get(`/rules?open=add&agent=codex&resource=email%3A*&operation=read${link}`)).body;
-      expect(new Set(openedIn(page))).toEqual(new Set([link.endsWith(request) ? asked : ""]));
-      const saved = await t.post("/rules", { kind: "email-all", target: "", agent: "codex", decision: "allow", operation: "read", note: "", opened: openedIn(page)[0]! });
+      const now = [connectionMark(t.app.db)];
+      expect(formNumbers(page)).toEqual({ add: [link.endsWith(request) ? asked : ""], defaults: now, drive: now });
+      const saved = await t.post("/rules", { kind: "email-all", target: "", agent: "codex", decision: "allow", operation: "read", note: "", opened: formNumbers(page).add[0]! });
       expect(saved.status).toBe(400);
       expect(text(saved.body)).toContain(CHANGED);
     }
     expect(t.app.rules.list()).toEqual([]);
     // A request to the new connection works.
     const page = (await t.get(`/rules?open=add&agent=codex&resource=email%3A*&operation=read&request=${ask()}`)).body;
-    expect((await t.post("/rules", { kind: "email-all", target: "", agent: "codex", decision: "allow", operation: "read", note: "", opened: openedIn(page)[0]! })).status).toBe(303);
+    expect((await t.post("/rules", { kind: "email-all", target: "", agent: "codex", decision: "allow", operation: "read", note: "", opened: formNumbers(page).add[0]! })).status).toBe(303);
+  });
+
+  it("the other forms on the page of an old Always allow link still save", async () => {
+    const t = open(homeApp());
+    const request = t.app.pending.create({ agent: "codex", question: "Read", purpose: "Read the mail", taskId: null, connections: connectionMark(t.app.db),
+      items: [{ uri: "email:*", description: "Mail", reason: "Rule", count: null } as never], payload: { connector: "email", version: 1, payload: {} } }, 1).id;
+    reconnect(t.app);
+    const link = (await t.get(`/rules?open=add&agent=codex&resource=email%3A*&operation=read&request=${request}`)).body;
+    const refused = (await t.post("/rules", { kind: "email-all", target: "", agent: "codex", decision: "allow", operation: "read", note: "", opened: formNumbers(link).add[0]! })).body;
+    // The page of the link, and the page after its Add rule form was refused.
+    for (const [agent, page] of [["codex", link], ["cursor", refused]] as const) {
+      const { defaults, drive } = formNumbers(page);
+      expect((await t.post("/rules", { kind: "email-all", agent, decision: "allow", operation: "*", note: "", opened: defaults[0]! })).status).toBe(303);
+      expect((await t.post("/drive/access/folder", { agent, folder: "https://drive.google.com/drive/folders/abc123DEF", opened: drive[0]! })).status).toBe(303);
+    }
   });
 
   it("a page takes its number before it reads the connections", async () => {

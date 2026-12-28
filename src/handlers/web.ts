@@ -485,7 +485,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
   /**
    * RuleInput.opened for the forms of a page. Take it before the page reads anything else: the page must not show an older connection
    * than its number. A form that comes back (`retry`) keeps its first value, so a refused old form stays old.
-   * The link of an approval request has the number of that request. A link without a known request gives "", which is before everything.
+   * The link of an approval request (`query`) has the number of that request, for the Add rule form only. A link without a known request gives "", which is before everything.
    */
   const openedOf = async (c: Pick<OwnerContext, "form">, { query, retry = false }: { query?: URLSearchParams; retry?: boolean } = {}): Promise<string | undefined> => {
     if (hosted) return undefined;
@@ -588,7 +588,11 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
 
   /** The Rules page as an answer: the list, with a message. */
   const rulesList = async (c: OwnerContext, status: number, flash: Page["flash"], form: { values?: Parameters<typeof rulesPage>[4]; drive?: Parameters<typeof rulesPage>[6]; connector?: Parameters<typeof rulesPage>[7]; query?: URLSearchParams } = {}) => {
-    const opened = await openedOf(c, { query: form.query, retry: !!(form.values || form.drive) });
+    // Only the form that comes back, or that the link of a request fills in, has an older number. The other forms are new.
+    const page = await openedOf(c);
+    const opened = { page,
+      add: form.values ? await openedOf(c, { retry: true }) : form.query ? await openedOf(c, { query: form.query }) : page,
+      drive: form.drive ? await openedOf(c, { retry: true }) : page };
     return c.show(status, status === 404 ? "Not found" : "Rules", "rules",
       rulesPage(await admin.rules.list(), await agentIds(), c.csrf, now(), form.values, cachedRuleNames(), form.drive, form.connector, form.query, hosted, vaultDefault, await knownAgents(),
         await connectedForRules(), opts.whatsappAvailable, bridged, opened), flash);

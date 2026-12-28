@@ -290,6 +290,19 @@ describe("an Always allow rule needs a connected integration", () => {
     await expect(admin.rules.create("gcal:*", allow())).rejects.toThrow("Google is not connected");
   });
 
+  it.skipIf(process.getuid?.() === 0).each(["notion", "granola"] as const)("a %s folder that Warden cannot access counts as connected, and a missing one does not", async (provider) => {
+    const app = newApp();
+    connectAll(app);
+    const admin = adminOf(app);
+    const folder = join(dir, provider);
+    chmodSync(folder, 0o000);
+    try {
+      expect(await admin.rules.create(`${provider}:*`, allow())).toMatchObject({ decision: "allow" });
+    } finally { chmodSync(folder, 0o700); }
+    rmSync(folder, { recursive: true });
+    await expect(admin.rules.create(`${provider}:*`, allow({ agent: "codex" }))).rejects.toThrow("is not connected");
+  });
+
   it("the check is for self-hosted Warden: a hosted context gives no reason, because its host owns the connections", () => {
     const app = newApp();
     expect(allowRefusal(app, "notion:*")).toBeDefined();
@@ -822,14 +835,22 @@ describe("the CLI", () => {
     inHome((app) => {
       connectAll(app);
       seedRules(app);
-      const mode = () => app.db.pragma("synchronous", { simple: true });
+      // On macOS, only fullfsync makes the drive write its cache.
+      const mode = () => ["synchronous", "fullfsync"].map((name) => app.db.pragma(name, { simple: true }));
       app.db.pragma("synchronous = NORMAL");
+      expect(mode()).toEqual([1, 0]);
       const seen: unknown[] = [];
       const append = app.audit.append.bind(app.audit);
       vi.spyOn(app.audit, "append").mockImplementation((entry) => { seen.push(mode()); return append(entry); });
       disconnectIntegration(app, { provider: "notion" });
-      expect(new Set(seen)).toEqual(new Set([2]));
-      expect(mode()).toBe(1);
+      expect(seen.length).toBeGreaterThan(0);
+      for (const setting of seen) expect(setting).toEqual([2, 1]);
+      expect(mode()).toEqual([1, 0]);
+      // The settings also come back after a failure, and an owner's own fullfsync stays on.
+      app.db.pragma("fullfsync = ON");
+      vi.spyOn(app.googleTokens, "remove").mockImplementation(() => { throw new Error("disk"); });
+      expect(() => disconnectIntegration(app, { provider: "google", account: "work" })).toThrow("disk");
+      expect(mode()).toEqual([1, 1]);
     });
   });
 
@@ -951,6 +972,46 @@ describe("the CLI", () => {
       expect(out.join("\n")).not.toContain("/auth?");
     }
     inHome((app) => expect(app.rules.list()).toEqual(before));
+  });
+
+  it.each([["no JSON", "broken"], ["invalid contents", JSON.stringify({ access_token: "at-fictional" })]])("a failed revocation and then a damaged token file (%s): the disconnect finishes, and new sign-ins work", async (_name, damaged) => {
+    const oauth = await google(503);
+    inHome((app) => { connectAll(app, ["work", "home"]); app.db.prepare("UPDATE email_accounts SET address = 'kim@home.example' WHERE id = 'work'").run();
+      app.db.prepare("UPDATE email_accounts SET address = 'sam@work.example' WHERE id = 'home'").run(); seedRules(app); });
+    expect(await cli("google", "disconnect", "work")).toBe(1);
+    expect(oauth.revoked).toEqual(["rt-fictional"]);
+    const file = join(paths.googleDir(), "work.json");
+    writeFileSync(file, damaged, { mode: 0o600 });
+    out = []; err = [];
+    expect(await cli("google", "disconnect", "work"), err.join("\n")).toBe(0);
+    // Google got no second request, and Warden does not say that the access ended.
+    expect(oauth.revoked).toEqual(["rt-fictional"]);
+    expect(out.join("\n")).toContain('Disconnected "work".');
+    expect(out.join("\n")).not.toContain("revoked");
+    expect(err.join("\n")).toContain("could not revoke its access at Google. Remove Warden's access in your Google account");
+    expect(out.join("\n")).toContain('Deleted 9 Always allow rules for the Google account "work". Deny and ask rules stay.');
+    expect(existsSync(file)).toBe(false);
+    inHome((app) => { expect(app.emailAccounts.get("work")).toBeUndefined(); expect(allowed(app)).toEqual(without(accountRules("work"))); });
+    // The other account signs in again. Then it goes, and the first ID connects again.
+    expect(await signIn("google", "reconsent", "home"), err.join("\n")).toBe(0);
+    inHome((app) => { expect(app.googleTokens.load("home")!.refresh_token).toBe("rt-1"); disconnectIntegration(app, { provider: "google", account: "home" }); });
+    expect(await signIn("google", "connect", "sam@work.example", "--id", "work"), err.join("\n")).toBe(0);
+    inHome((app) => { expect(app.googleTokens.load("work")!.refresh_token).toBe("rt-1"); expect(allowed(app)).toEqual(without(GOOGLE_SHARED, accountRules("work"), accountRules("home"))); });
+  });
+
+  it.skipIf(process.getuid?.() === 0)("a token file without access stops the disconnect, also after a failed revocation, and nothing changes", async () => {
+    const oauth = await google(503);
+    const before = inHome((app) => { connectAll(app, ["work"]); seedRules(app); return app.rules.list(); });
+    expect(await cli("google", "disconnect", "work")).toBe(1);
+    const file = join(paths.googleDir(), "work.json");
+    chmodSync(file, 0o000);
+    err = [];
+    try {
+      expect(await cli("google", "disconnect", "work")).toBe(1);
+      expect(err.join("\n")).toContain("(EACCES). Nothing was changed");
+    } finally { chmodSync(file, 0o600); }
+    expect(oauth.revoked).toEqual(["rt-fictional"]);
+    inHome((app) => { expect(app.rules.list()).toEqual(before); expect(app.emailAccounts.get("work")).toBeDefined(); expect(app.googleTokens.load("work")).not.toBeNull(); });
   });
 
   it("warden google reconsent, path and check keep every rule", async () => {

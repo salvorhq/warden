@@ -123,14 +123,18 @@ function takeAllows(app: RemovalApp, ref: CredentialRef, note: string): number {
 
 /**
  * One transaction under the write lock. Its commit waits for the disk: with the default of SQLite in WAL mode, a power loss
- * can undo the last commits, and new credentials would then meet the old rules. Never call it inside a transaction.
+ * can undo the last commits, and new credentials would then meet the old rules. On macOS, a normal fsync leaves the data in the
+ * cache of the drive, so fullfsync is also on. Other systems ignore it. Never call it inside a transaction.
  */
 function durably<T>(app: RemovalApp, work: () => T): T {
   const before = app.db.pragma("synchronous", { simple: true }) as number;
-  app.db.pragma("synchronous = FULL");
+  const fullfsync = app.db.pragma("fullfsync", { simple: true }) as number;
   try {
+    app.db.pragma("fullfsync = ON");
+    app.db.pragma("synchronous = FULL");
     return app.db.transaction(work).immediate();
   } finally {
+    app.db.pragma(`fullfsync = ${fullfsync}`);
     app.db.pragma(`synchronous = ${before}`);
   }
 }
@@ -161,22 +165,26 @@ export function disconnectIntegration(app: RemovalApp, ref: CredentialRef): numb
  * disconnectIntegration for a Google account, with `revoke` for the grant at Google. A failed revocation or a crash keeps the
  * account, its token and its rules, and the owner runs the disconnect again. A disconnect that finishes after its connection is
  * gone changes nothing, also when a new connection has the same account ID.
+ * A damaged token file names no grant, so there is nothing to revoke. The disconnect still finishes: otherwise an earlier
+ * disconnect that failed would stop every new Google sign-in. `damaged` tells the caller that the access at Google can remain.
  */
-export async function disconnectGoogle(app: RemovalApp, account: string, revoke: (tokens: TokenSet | null) => Promise<void>): Promise<number> {
+export async function disconnectGoogle(app: RemovalApp, account: string, revoke: (tokens: TokenSet | null) => Promise<void>): Promise<{ deleted: number; damaged: boolean }> {
   const ref: CredentialRef = { provider: "google", account };
   const { id, tokens } = durably(app, () => {
-    stored(app, ref);
-    const tokens = app.googleTokens.load(account);
+    let tokens: TokenSet | "damaged" | null;
+    try { tokens = app.googleTokens.previous(account); } catch (error) { throw unreadable(ref, error); }
     // A second run continues the disconnect that already started.
     tables(app).prepare("INSERT OR IGNORE INTO google_disconnects VALUES (?, ?)").run(account, randomUUID());
     return { id: startedDisconnect(app, account), tokens };
   });
-  await revoke(tokens);
-  return durably(app, () => {
+  const damaged = tokens === "damaged";
+  if (tokens !== "damaged") await revoke(tokens);
+  const deleted = durably(app, () => {
     if (startedDisconnect(app, account) !== id) throw new Error(`Another command already disconnected the Google account "${account}". This command changed no account and no rule. Run warden google list.`);
     stored(app, ref);
     return endConnection(app, ref, "Google was disconnected");
   });
+  return { deleted, damaged };
 }
 
 /**
@@ -282,10 +290,11 @@ export function allowRefusal(app: StateApp, resource: string, opened = ""): stri
   const integration = integrationOf(resource);
   if (!integration) return undefined;
   const account = accountOf(resource);
+  // A status reads a folder without access as "not connected". connected() knows the difference.
   const isConnected = {
     google: () => app.emailAccounts.list().some(({ id }) => (account === undefined || id === account) && connected(app, { provider: "google", account: id })),
-    notion: () => app.notionStatus().state !== "not_connected",
-    granola: () => app.granolaStatus().state !== "not_connected",
+    notion: () => app.notionStatus().state !== "not_connected" || connected(app, { provider: "notion" }),
+    granola: () => app.granolaStatus().state !== "not_connected" || connected(app, { provider: "granola" }),
     whatsapp: () => app.whatsappSetUp(),
   }[integration]();
   const name = account === undefined ? NAME[integration] : `The Google account "${account}"`;

@@ -307,8 +307,9 @@ export const google: Command = async (sub, rest, { io, openManaged }) => {
   if (sub === "disconnect") {
     const id = rest[0];
     if (rest.length !== 1 || !id || !accounts.get(id)) throw new Error("Usage: warden google disconnect <id>");
-    const deleted = await disconnectGoogle(app, id, async (set) => { if (set) await revokeToken(googleClient(config, loadEnv()), set.refresh_token); });
-    io.out(`Disconnected "${id}". Google access is revoked.`);
+    const { deleted, damaged } = await disconnectGoogle(app, id, async (set) => { if (set) await revokeToken(googleClient(config, loadEnv()), set.refresh_token); });
+    io.out(damaged ? `Disconnected "${id}".` : `Disconnected "${id}". Google access is revoked.`);
+    if (damaged) io.err("The token file was damaged, so Warden could not revoke its access at Google. Remove Warden's access in your Google account: https://myaccount.google.com/connections");
     const last = !accounts.list().length;
     io.out(removedRules(deleted, last ? "Gmail, Google Calendar and Google Drive" : `the Google account "${id}"`));
     if (!last) io.out("Always allow rules that name no account stay, because another Google account is connected.");

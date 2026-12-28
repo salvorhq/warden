@@ -98,6 +98,8 @@ export const ruleReturn = (source?: RuleSource, ok?: string) => {
   if (source && source !== "connections") query.set("connector", source);
   return query.size ? `${page}?${query}` : page;
 };
+/** The number of each form on the Rules page. The Add rule form and the Drive forms can be older than the page. */
+interface RulesOpened { page?: string; add?: string; drive?: string }
 /** The connection counter of this page, or of the approval request behind it (RuleInput.opened). The hosted pages have no such field. */
 const openedField = (opened?: string) => opened === undefined ? "" : html`<input type="hidden" name="opened" value="${opened}">`;
 const sourceField = (source?: RuleSource) => source === "connections" ? html`<input type="hidden" name="drive_from" value="/connections">`
@@ -1360,7 +1362,7 @@ ${hint ? html`<p class="hint" id="add-warning" role="status">${hint}</p>` : ""}
 export function rulesPage(rules: RuleRow[], agents: string[], csrf: string, now: number,
   form?: { kind: string; target: string; agent: string; decision: string; operation: string; note: string }, names?: ChatNames, drive: DriveForm = { agent: "*", folder: "" },
   connector?: ConnectorId, query?: URLSearchParams, hosted = false, vaultDefault?: VaultDefaultOf, known: readonly (string | AgentIdentity)[] = [],
-  connected: ReadonlySet<ConnectorId> | null = new Set(CONNECTOR_IDS), whatsappAvailable = true, whatsappBridge = false, opened?: string): Raw {
+  connected: ReadonlySet<ConnectorId> | null = new Set(CONNECTOR_IDS), whatsappAvailable = true, whatsappBridge = false, opened: RulesOpened = {}): Raw {
   // `connected` is null when the lookup failed: the page then claims no state of an integration.
   // /rules?connector=<id> shows only the rules of one connector. The Connections page links here.
   const shown = connector ? rules.filter((r) => connectorOf(r.resource) === connector) : rules;
@@ -1383,7 +1385,7 @@ export function rulesPage(rules: RuleRow[], agents: string[], csrf: string, now:
   const saved = defaults.length ? html`<details class="saved-defaults"><summary>Saved defaults (${defaults.length})</summary>${list(defaults)}</details>` : "";
   return html`<div class="heading between"><h1>Rules</h1>${addButton("rule")}</div>
 ${connector ? html`<p class="filter-note" role="status">${status("ask", "")}Only the rules for <strong>${CONNECTOR_NAME[connector]}</strong>. <a href="/rules">Show all rules</a></p>` : ""}
-${defaultRules(rules, agents, csrf, only(ids), index, connected, names, only(CONNECTOR_IDS.filter((id) => !ids.includes(id))), connector ? `/rules?connector=${connector}` : "/rules", hosted, saved, opened)}
+${defaultRules(rules, agents, csrf, only(ids), index, connected, names, only(CONNECTOR_IDS.filter((id) => !ids.includes(id))), connector ? `/rules?connector=${connector}` : "/rules", hosted, saved, opened.page)}
 <section class="panel" aria-labelledby="custom-title"><div class="panel-head"><div class="info-title"><h2 id="custom-title">Custom rules</h2>
 ${info("custom-info", "Custom rules", html`<p>These rules apply to a specific action or scope. A Deny rule can still block access.</p>
 ${owner.some(r => calendarAllow(r, hosted)) ? html`<p>A Calendar Allow rule covers changes to events without guests on one calendar. Warden always asks before an agent changes an event with guests or adds guests. It also asks before an agent deletes an event or answers an invitation.</p>` : ""}`)}</div></div>
@@ -1393,8 +1395,8 @@ ${grants.length ? html`<section class="panel" aria-labelledby="grants-title"><di
 <dialog id="add-rule" aria-labelledby="modal-title"${form ? raw(" data-retry") : ""}>
 ${dialogHeading("rule")}
 ${query?.get("open") === "add" && query.has("resource") ? html`<p class="rule-hint">Check the agent, target and operation. This rule also applies to future requests.</p>` : ""}
-${addRuleForm(f, agents, csrf, ids, index, names, connector, hosted && whatsappBridge, hosted, opened)}</dialog>
-${!connector || connector === "google-drive" ? driveAccess(rules, agents, csrf, names, drive, index, [], false, connector, opened) : ""}`;
+${addRuleForm(f, agents, csrf, ids, index, names, connector, hosted && whatsappBridge, hosted, opened.add)}</dialog>
+${!connector || connector === "google-drive" ? driveAccess(rules, agents, csrf, names, drive, index, [], false, connector, opened.drive) : ""}`;
 }
 
 export function editRulePage(rule: RuleRow, agents: string[], csrf: string, input?: RuleFormValues, names?: ChatNames, rules: RuleRow[] = [], vaultDefault?: VaultDefaultOf, known: readonly (string | AgentIdentity)[] = [], source?: RuleSource, hosted = false, opened?: string): Raw {

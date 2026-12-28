@@ -1164,6 +1164,10 @@ If Warden stops during the disconnect, one of these two states can remain:
 - The token, the account and its rules remain. Run `warden google disconnect <id>` again to finish. Until then, Warden accepts no `google reconsent` for that account and no new Google account.
 - The token is gone, and the account and its rules remain. The account has no access. Run `warden google disconnect <id>` to remove the account and its Always allow rules, or `warden google reconsent <id>` to sign in again without the old Always allow rules.
 
+If the token file is damaged, `warden google disconnect <id>` still removes the account and its Always allow rules.
+Warden cannot revoke its access at Google in that case. Remove Warden's access in your [Google account](https://myaccount.google.com/connections).
+If Warden cannot access the token file, the disconnect stops and changes nothing.
+
 If the account was disconnected or connected again during a `google reconsent`, Warden does not store the new sign-in.
 If another command already finished the disconnect, a late disconnect changes no account and no rule.
 

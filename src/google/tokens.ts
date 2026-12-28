@@ -82,6 +82,15 @@ export class TokenStore implements GoogleTokenSource {
     catch { throw new NeedsReconnectError("Cannot read the token file. Connect this account again."); }
     return validateTokens(value);
   }
+  /**
+   * What a disconnect removes. null: confirmed absent. "damaged": Warden can read the file and cannot use it.
+   * It throws when Warden cannot access the file: then nobody knows what it holds.
+   */
+  previous(id: string): TokenSet | "damaged" | null {
+    if (!this.present(id)) return null;
+    const text = readFileSync(this.path(id), "utf8");
+    try { return validateTokens(JSON.parse(text)); } catch { return "damaged"; }
+  }
   /** The file text. The stamp is taken before the read, so a write between the two only causes one more read later. */
   private text(id: string, path: string): string {
     const stamp = statStamp(path);

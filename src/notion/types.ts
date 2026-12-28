@@ -89,7 +89,8 @@ export function isDestructive(call: NotionCall): boolean {
   if (call.tool === "notion_update_page") return call.command === "replace_content" || call.command === "replace_content_range";
   return call.tool === "notion_update_database" && Object.values(call.properties ?? {}).some((column) => !isNewName(column));
 }
-const isNewName = (column: unknown): boolean =>
+/** True for a column that gets a new name and nothing else. */
+export const isNewName = (column: unknown): boolean =>
   column !== null && typeof column === "object" && Object.keys(column).join() === "name" && typeof (column as { name: unknown }).name === "string";
 export type CallOf<T extends NotionTool> = Extract<NotionCall, { tool: T }>;
 

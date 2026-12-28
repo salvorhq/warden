@@ -213,6 +213,12 @@ describe("writes", () => {
       [{ tool: "notion_create_comment", id: ROADMAP, text: "Looks good" }, "Add a comment of 10 characters of text to the page “Roadmap”, in the page “Team wiki”"],
       [{ tool: "notion_create_database", parent: { kind: "page", id: WIKI }, title: "Bugs", properties: { Severity: {} } }, "Add a new database “Bugs” in the page “Team wiki” (at the top level), with 1 property: “Severity”"],
       [{ tool: "notion_update_database", id: TASKS, title: "Todo", properties: null }, "Change the name to “Todo” of the database “Tasks”, in the page “Team wiki”"],
+      [{ tool: "notion_update_database", id: TASKS, title: null, properties: { Status: null } }, "Delete 1 property and its values: “Status”, in the database “Tasks”, in the page “Team wiki”"],
+      [{ tool: "notion_update_database", id: TASKS, title: "Todo", properties: { State: { name: "Stage" }, Old: null, Size: { type: "number", number: {} }, Kind: { select: { options: [] } } } },
+        "Delete 1 property and its values: “Old”; set the type or the options of 2 properties, which can remove values: “Size”, “Kind”; rename 1 property: “State” to “Stage”; change the name to “Todo”, in the database “Tasks”, in the page “Team wiki”"],
+      // Each deleted column is in the text, also after the fifth one, and also one with the name "title".
+      [{ tool: "notion_update_database", id: TASKS, title: null, properties: { title: null, B: null, C: null, D: null, E: null, F: null } },
+        "Delete 6 properties and their values: “title”, “B”, “C”, “D”, “E”, “F”, in the database “Tasks”, in the page “Team wiki”"],
       [{ tool: "notion_delete_page", id: DIARY }, "Delete the page “Private diary”, at the top level"],
     ];
     for (const [call, words] of calls) {

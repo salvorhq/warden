@@ -1,5 +1,5 @@
 import { oneLine } from "../text.js";
-import type { NotionCall, NotionMeta } from "./types.js";
+import { isNewName, type NotionCall, type NotionMeta } from "./types.js";
 
 /**
  * plain words for the approval prompt. Text from the agent or from Notion is cut to one line by the shared
@@ -23,6 +23,7 @@ export function placeWords(m: Pick<NotionMeta, "ancestors">, workspace: string |
 }
 
 export const chars = (n: number) => `${n.toLocaleString("en-GB")} ${n === 1 ? "character" : "characters"} of text`;
+const capital = (text: string) => text.charAt(0).toUpperCase() + text.slice(1);
 const count = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 /** The text size of property values: every string in them. */
 function propsLength(props: Record<string, unknown> | null): number {
@@ -41,6 +42,24 @@ function propertyWords(props: Record<string, unknown> | null): string | null {
   if (!names.length) return null;
   const shown = names.slice(0, 5).map(quoted).join(", ");
   return `${count(names.length, "property", "properties")}: ${shown}${names.length > 5 ? ` and ${names.length - 5} more` : ""}`;
+}
+
+/**
+ * What a change of the columns of a database does, the part that removes the most first. A column that goes, one that can lose
+ * values and one with a new name each get their own words, and each name is there: the owner must see every column that can lose
+ * values. A type or a set of options can also be of a new column. Warden does not read the columns of now, so it cannot tell.
+ */
+function columnWords(columns: Record<string, unknown> | null): string[] {
+  const all = Object.entries(columns ?? {});
+  const names = (some: typeof all) => some.map(([name]) => quoted(name)).join(", ");
+  const gone = all.filter(([, column]) => column === null);
+  const renamed = all.filter(([, column]) => isNewName(column));
+  const set = all.filter(([, column]) => column !== null && !isNewName(column));
+  return [
+    gone.length ? `delete ${count(gone.length, "property and its values", "properties and their values")}: ${names(gone)}` : "",
+    set.length ? `set the type or the options of ${count(set.length, "property", "properties")}, which can remove values: ${names(set)}` : "",
+    renamed.length ? `rename ${count(renamed.length, "property", "properties")}: ${renamed.map(([name, column]) => `${quoted(name)} to ${quoted((column as { name: string }).name)}`).join(", ")}` : "",
+  ].filter(Boolean);
 }
 
 /** The read item. */
@@ -85,8 +104,11 @@ export function writeWords(call: NotionCall, metas: ReadonlyMap<string, NotionMe
       return `Add a new database ${quoted(call.title)} ${parentWords(call.parent)}${props ? `, with ${props}` : ""}`;
     }
     case "notion_update_database": {
-      const parts = [call.title !== null ? `the name to ${quoted(call.title)}` : null, propertyWords(call.properties)].filter(Boolean);
-      return `Change ${parts.join(" and ") || "the settings"} of ${objectWords(m(call.id))}, ${placeWords(m(call.id), workspace)}`;
+      const database = `${objectWords(m(call.id))}, ${placeWords(m(call.id), workspace)}`;
+      const name = call.title !== null ? `change the name to ${quoted(call.title)}` : "";
+      const columns = columnWords(call.properties);
+      if (!columns.length) return `${name ? capital(name) : "Change the settings"} of ${database}`;
+      return `${capital([...columns, name].filter(Boolean).join("; "))}, in ${database}`;
     }
     case "notion_delete_page": return `Delete ${objectWords(m(call.id))}, ${placeWords(m(call.id), workspace)}`;
   }

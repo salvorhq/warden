@@ -139,12 +139,12 @@ async function stub(answer: (req: IncomingMessage, body: { id?: unknown; method?
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   cleanup.push(() => new Promise((resolve) => { server.close(resolve); server.closeAllConnections(); }));
   const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-  return { seen, url, start: () => {
+  return { seen, url, start: (restartMs?: number) => {
     const [a, b] = InMemoryTransport.createLinkedPair();
     const stop = new AbortController();
     const got: Array<{ id?: unknown }> = [];
     a.onmessage = (message) => { got.push(message as { id?: unknown }); };
-    const done = runStdioRelay({ local: b, url: new URL(`${url}/mcp`), token, log: () => undefined, reconnect: { initialMs: 20, maxMs: 40 } }, stop.signal);
+    const done = runStdioRelay({ local: b, url: new URL(`${url}/mcp`), token, log: () => undefined, reconnect: { initialMs: 20, maxMs: 40 }, ...(restartMs === undefined ? {} : { restartMs }) }, stop.signal);
     cleanup.push(() => { stop.abort(); return done; });
     return { a, got, stop: () => { stop.abort(); return done; } };
   } };
@@ -193,6 +193,27 @@ it("each ping has its own ID, and the client gets its answer for every ID that i
   const pings = warden.seen.filter((r) => r.rpc === "ping").map((r) => r.id);
   expect(new Set(pings).size).toBe(ids.length);
   for (const id of pings) expect(ids).not.toContain(id);
+});
+
+it.each(["initialize", "notifications/initialized"])("a new session that hangs at %s stops at the time limit, and the next one works", async (step) => {
+  // The server forgets the first session and then never answers one request of the second one.
+  let forget = false;
+  let hang = true;
+  const warden = await stub((_req, body, res) => {
+    if (forget && body.method === "ping") { forget = false; res.writeHead(404).end(); return true; }
+    if (hang && warden.seen.filter((r) => r.rpc === step).length === 2 && body.method === step) { hang = false; return true; }
+    return false;
+  });
+  const { a, got } = warden.start(100);
+  await a.send(INIT);
+  await vi.waitFor(() => expect(got).toHaveLength(1));
+  await a.send({ jsonrpc: "2.0", method: "notifications/initialized" });
+  await vi.waitFor(() => expect(warden.seen.some((r) => r.rpc === "notifications/initialized")).toBe(true));
+  forget = true;
+  await a.send({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "x", arguments: {} } });
+  await vi.waitFor(() => expect(got.find((m) => m.id === 1)).toMatchObject({ result: {} }), { timeout: 3_000 });
+  expect(hang).toBe(false);
+  expect(warden.seen.filter((r) => r.rpc === "tools/call")).toHaveLength(1);
 });
 
 it("accepts only an address that protects the token", () => {

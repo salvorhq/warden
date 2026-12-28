@@ -10,6 +10,7 @@ import type { EmailAccountRow, EmailAccountStore } from "../messages/email/accou
 import { ACCOUNT_ID, normalizeAddress } from "../messages/email/uri.js";
 import { CALENDAR_REQUEST_ITEM } from "../messages/types.js";
 import type { PendingRequest } from "../pending.js";
+import type { WriteChange } from "../write-keys.js";
 import type { ApprovalItem, ItemAnswer, PendingInfo, ResourceDecision, Status } from "../types.js";
 import { CalendarScopeError } from "./api.js";
 import { CalendarHttpError, NotSentError, type CalendarEditApi, type RawEvent } from "./edit-api.js";
@@ -92,6 +93,10 @@ function isUsable(value: unknown): value is EditOperation {
 /** What the store holds: the whole change, or what stays of it after the request finished. */
 type StoredEdit = EditOperation | FinishedWrite;
 const isDone = (op: StoredEdit): op is FinishedWrite => "cleared" in op;
+/** Which change this is, for Call.once. A change that adds a guest can send an invitation, so no later change permits it again. */
+const changeOf = ({ tool, account, calendar, before, change }: EditOperation): WriteChange => ({ tool, account: { id: account.id, created_at: account.created_at },
+  target: eventUri(calendar.id, before.id), change, state: before,
+  ...(change.kind === "respond" ? { replaces: "response" } : change.kind === "update" && !change.add.length ? { replaces: "event" } : {}) });
 const publicArgsOf = (op: StoredEdit): AuditArgs => isDone(op) ? op.args : op.publicArgs;
 const requestItem = (): ApprovalItem => ({ uri: CALENDAR_REQUEST_ITEM, description: "Google Calendar change", reason: "Approval required." });
 const bad = (message: string | null = null): Refusal => new Refusal("not_available", "invalid_input", message);
@@ -114,6 +119,7 @@ export class CalendarEditFlow {
         { name: "gcal_respond_event", handler: (ctx, input: RespondEventInput) => this.respondEvent(ctx, input) },
       ],
       available: () => deps.calendar.available(),
+      change: (op) => isDone(op) ? null : changeOf(op),
       payload: { version: 1, adopt: () => null,
         check: (op, items) => { assertWholeRequestItem(items, CALENDAR_REQUEST_ITEM); if (!isUsable(op)) throw new Error("The calendar change is not consistent."); },
         read: (version, payload) => version === 1 && (isUsable(payload) || isFinishedWrite(payload) && payload.tool !== "gcal_create_event") ? payload : null, clear: clearWrite },
@@ -233,7 +239,7 @@ export class CalendarEditFlow {
     op.publicArgs = argsOf(op);
     frame.op = op; frame.entry.args = op.publicArgs;
     // Before the card: after the first call, the event has the new text already, and the card would show no change.
-    const ran = frame.call.once({ account: { id: op.account.id, created_at: op.account.created_at }, target: eventUri(op.calendar.id, op.before.id), change: op.change, state: op.before, edits: true });
+    const ran = frame.call.once(changeOf(op));
     if (ran) return this.receipt(frame, ran);
     let headline: string;
     try { headline = editCard(op).headline; } catch (error) {

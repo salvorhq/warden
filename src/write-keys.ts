@@ -10,8 +10,9 @@ import { statement } from "./store/sqlite/statements.js";
  */
 export const REPEAT_WINDOW_MS = INTENT_RECONCILE_AGE_MS;
 
-/** What a connector says about one change, so that a repeated call finds the first one. */
+/** What a connector says about one change, so that a repeated call finds the first one. It must come from the stored payload alone (Connector.change). */
 export interface WriteChange {
+  tool: string;
   /** The connected account with its created_at. An account that takes the place of another one is not the same account. */
   account: { id: string; created_at: string } | string | null;
   /** The event, file, message, page or folder that the change is about. */
@@ -21,10 +22,11 @@ export interface WriteChange {
   /** The state of the target that the owner sees and approves. A waiting request counts only for the same state. */
   state?: unknown;
   /**
-   * The change edits the target in place. A later edit of the same target then ends the first one, because the target has
-   * another state now. So an agent can set a value, set another one, and set the first one again.
+   * The value of the target that this change replaces as a whole, such as "labels". When the same agent then sets another value, the
+   * first change is over. So an agent can set a value, set another one, and set the first one again. Absent: the change adds
+   * something, or nothing can undo it. A later change of the target then never permits it again.
    */
-  edits?: boolean;
+  replaces?: string;
 }
 
 /** The hashes of a change. The agent is not in the hash, because a rename of the agent changes its ID. */
@@ -32,22 +34,41 @@ export interface WriteKey { agent: string; key: string; target: string | null; s
 
 const hash = (value: unknown): string => createHash("sha256").update(canonicalJson(value)).digest("hex");
 
-export function writeKeyOf(agent: { id: string; created_at: string }, tool: string, c: WriteChange): WriteKey {
-  return { agent: agent.id, key: hash(["warden-write-1", agent.created_at, tool, c.account, c.target, c.change]),
-    target: c.edits ? hash(["warden-target-1", c.account, c.target]) : null, state: hash(c.state ?? null) };
+export function writeKeyOf(agent: { id: string; created_at: string }, c: WriteChange): WriteKey {
+  return { agent: agent.id, key: hash(["warden-write-1", agent.created_at, c.tool, c.account, c.target, c.change]),
+    target: c.replaces === undefined ? null : hash(["warden-target-1", c.account, c.target, c.replaces]), state: hash(c.state ?? null) };
 }
 
 /** Finds the first request and the first command of a repeated change. The caller runs a lookup and its insert in one immediate transaction. */
 export class WriteKeyStore {
   constructor(private readonly db: SqlDatabase, private readonly now: () => Date = () => new Date()) {}
 
-  /** The newest command that made this change, that can still make it, or whose result is unknown. Only inside the repeat window. */
-  ran({ agent, key }: WriteKey): WriteExecution | undefined {
+  /**
+   * The newest command that made this change, that can still make it, or whose result is unknown.
+   *  - A command with no known result always counts, until the owner reconciles it.
+   *  - A command that made the change counts inside the repeat window, and also when it ran after `since`: the creation of a request
+   *    for the same change. It is over when the same agent set another value after it (WriteChange.replaces).
+   */
+  ran({ agent, key }: WriteKey, since?: string): WriteExecution | undefined {
+    const window = new Date(this.now().getTime() - REPEAT_WINDOW_MS).toISOString();
     return statement(this.db, `SELECT e.* FROM write_keys k JOIN write_executions e ON e.command_id = k.command_id
-      WHERE k.key = ? AND k.agent = ? AND e.updated_at > ? AND e.state <> 'failed_before_send' AND e.resolution IS NOT 'not_applied'
-        AND NOT EXISTS (SELECT 1 FROM write_keys l JOIN write_executions f ON f.command_id = l.command_id
-          WHERE l.target = k.target AND f.intent_seq > e.intent_seq AND f.state <> 'failed_before_send' AND f.resolution IS NOT 'not_applied')
-      ORDER BY e.intent_seq DESC LIMIT 1`).get(key, agent, new Date(this.now().getTime() - REPEAT_WINDOW_MS).toISOString()) as WriteExecution | undefined;
+      WHERE k.key = ? AND k.agent = ? AND e.state <> 'failed_before_send' AND e.resolution IS NOT 'not_applied'
+        AND (e.state IN ('intent','outcome_unknown') OR e.updated_at >= ? AND NOT EXISTS (
+          SELECT 1 FROM write_keys l JOIN write_executions f ON f.command_id = l.command_id
+          WHERE l.target = k.target AND l.agent = k.agent AND f.intent_seq > e.intent_seq AND (f.state = 'succeeded' OR f.resolution = 'applied')))
+      ORDER BY e.intent_seq DESC LIMIT 1`).get(key, agent, since !== undefined && since < window ? since : window) as WriteExecution | undefined;
+  }
+
+  /**
+   * The requests with no key that can still matter: an item is open, a result is unknown, or the change ran inside the repeat window.
+   * They are from a Warden before this table. A read has no key either.
+   */
+  unnamed(): string[] {
+    const now = this.now();
+    return (statement(this.db, `SELECT r.id FROM pending_requests r WHERE r.operation IS NOT NULL AND NOT EXISTS (SELECT 1 FROM write_keys k WHERE k.request_id = r.id)
+      AND (r.expires_at > ? AND EXISTS (SELECT 1 FROM pending_items i WHERE i.request_id = r.id AND i.state IN ('pending','approved_once','approved_always'))
+        OR EXISTS (SELECT 1 FROM write_executions e WHERE e.request_id = r.id AND (e.state IN ('intent','outcome_unknown') OR e.updated_at > ?)))
+      ORDER BY r.created_at, r.id`).all(now.toISOString(), new Date(now.getTime() - REPEAT_WINDOW_MS).toISOString()) as Array<{ id: string }>).map((row) => row.id);
   }
 
   /** The requests for this change on the same state that did not expire, the oldest first. The caller checks that nobody denied or used them. */

@@ -469,7 +469,7 @@ describe("local API compatibility (review R-MAJ-6)", () => {
     new NotionVault(join(home, "n")).save(f.notionCredentials);
     const ports = localConnectors(home);
     expect(Object.keys(ports.granola.load()!).sort()).toEqual(["fingerprint", "resource"]);
-    expect(Object.keys(ports.notion.load()!).sort()).toEqual(["fingerprint", "resource", "review", "workspace"]);
+    expect(Object.keys(ports.notion.load()!).sort()).toEqual(["connection", "fingerprint", "resource", "review", "workspace"]);
     expect(JSON.stringify([ports.granola.load(), ports.notion.load()])).not.toMatch(/fictional-(granola|notion)-access|fictional-refresh|fictional-client/);
     expect(await ports.granola.fresh()).toBe("fictional-granola-access");
   });

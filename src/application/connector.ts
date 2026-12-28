@@ -3,6 +3,7 @@ import type { ClearRule, PendingItemRow, PendingRequest } from "../pending.js";
 import type { WriteState } from "../executions.js";
 import type { ApprovalItem, ItemAnswer, WardenResponse } from "../types.js";
 import type { CallContext } from "./context.js";
+import type { WriteChange } from "../write-keys.js";
 
 /**
  * A connector is a value (refactor plan 3.7). It supplies its tools, the mapping from a call to the things that its policy judges,
@@ -25,6 +26,11 @@ export interface Connector<Op = unknown> {
   available(): boolean;
   /** The pending payload of this connector. The approval store keeps it as opaque JSON. */
   readonly payload: PayloadCodec<Op>;
+  /**
+   * Which change a stored payload makes (Call.once). null: a read, or a payload that does not say it any more. The key of a call comes
+   * from the same function, so a request from before the keys gets the key that its retry has.
+   */
+  change?(payload: Op, request: PendingRequest): WriteChange | null;
   /** check_request and approve_request for a request of this connector. The answer has the check_request shape. */
   resume(ctx: CallContext, requestId: string, answer?: "allow_once" | "deny"): Promise<unknown>;
   /** The owner's side: the text for the local queue, and the current rules for an owner answer. */

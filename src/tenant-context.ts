@@ -448,7 +448,12 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
   });
   const notionSource: NotionSource = options.notionSource ?? notionMcp!;
   const notionWorkspace = () => { try { return notionVault.load()?.workspace?.name ?? null; } catch { return null; } };
-  const notion = new NotionFlow({ source: notionSource, policy: notionPolicy, config, now, lifecycle, workspace: notionWorkspace });
+  // The name of a workspace can change, and two workspaces can have the same name. Some servers give no workspace ID.
+  const notionIdentity = () => { try {
+    const view = notionVault.load();
+    return view?.workspace?.id ? `workspace:${view.workspace.id}` : view?.connection ? `connection:${view.connection}` : null;
+  } catch { return null; } };
+  const notion = new NotionFlow({ source: notionSource, policy: notionPolicy, config, now, lifecycle, workspace: notionWorkspace, identity: notionIdentity });
   const notionStatus = (): NotionStatus => readNotionStatus(() => notionVault.load(), () => notionSource.tools().size, !!options.notionSource, notionMcp?.blocked);
   // The WhatsApp reader runs on the owner's Mac. The hosted profile has none, except through the bridge of a paired Mac.
   // buildApp passes the file checks (reader socket, reader program). Here the default reads only the source in use.

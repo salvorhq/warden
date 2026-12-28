@@ -446,10 +446,31 @@ After your answer, the client calls `check_request`. Warden then makes the chang
 Warden makes a repeated change one time, also when the copy comes from another session or another relay:
 
 - While the first request waits, or has your approval, the copy gets that request, with the purpose of the first call.
-- For 10 minutes after the change ran, the copy gets the answer that the change is done, or that its result is not known. This also counts for a change that a rule allows. After 10 minutes, the same call is a new change.
+- For 10 minutes after the change ran, the copy gets the answer that the change is done. This also counts for a change that a rule allows. After 10 minutes, the same call is a new change.
+- If the result of a change is not known, the copy gets that answer until you [reconcile the change](#changes-to-drive-calendar-and-notion-the-write-protocol). There is no time limit.
 - A denied or expired request never counts. Another agent, another account and other content are always another change.
-- When the agent makes another edit of the same event, file, message or page, it can then repeat the first edit at once.
-- When a rule allows a change that already waits for you, Warden makes it and closes the request.
+- When an agent sets a value and then sets another value, it can set the first value again at once. Examples are labels, a title and page properties. An edit of another agent does not count, and neither does an edit that did not succeed.
+- A change that adds something, such as a comment, new page text, a copy or a new guest, stays blocked for the 10 minutes. A later edit does not change this.
+- When a rule allows a change that already waits for you, Warden makes it and closes the request. If the provider refuses the change, the request opens again with its earlier state.
+- In Notion, a new page or database at the top level belongs to the connected workspace. If Notion gives no workspace ID, it belongs to the sign-in. After a new sign-in, the same call is then a new change.
+
+#### Upgrade from a Warden without this protection
+
+The first MCP call after the upgrade adds the protection to the requests from before it.
+Warden cannot do this for these changes, because it did not store enough:
+
+- a change that a rule allowed without a request;
+- a reply to an email;
+- a finished edit of a calendar event, or a finished trash, restore, copy or share in Drive.
+
+Do these steps when you upgrade:
+
+1. Stop the agents.
+2. Wait 10 minutes after the last change.
+3. Look for changes with an unknown result, and check each one at the provider.
+4. Upgrade Warden.
+5. Deny each old email reply that still waits.
+6. Start the agents.
 
 If the client stops such a call, the audit log shows the request as pending.
 

@@ -19,6 +19,8 @@ export interface StdioRelayOptions {
   log: (line: string) => void;
   /** Tests replace the times of the GET stream. */
   reconnect?: { initialMs: number; maxMs: number };
+  /** The most time for a new session after a restart of Warden, with all its requests. Tests make it shorter. */
+  restartMs?: number;
 }
 
 const LIST_CHANGED: JSONRPCMessage = { jsonrpc: "2.0", method: "notifications/tools/list_changed" };
@@ -51,7 +53,7 @@ export function relayUrl(value: string | undefined): URL {
 const isUnknownSession = (error: unknown): boolean => error instanceof StreamableHTTPError && error.code === 404;
 
 /** Resolves when the client closes its side, or when `stop` aborts. */
-export async function runStdioRelay({ local, url, token, log, reconnect }: StdioRelayOptions, stop?: AbortSignal): Promise<void> {
+export async function runStdioRelay({ local, url, token, log, reconnect, restartMs = RESTART_MS }: StdioRelayOptions, stop?: AbortSignal): Promise<void> {
   let remote: StreamableHTTPClientTransport | undefined;
   let initialize: JSONRPCMessage | undefined;
   let restarting: Promise<void> | undefined;
@@ -96,12 +98,14 @@ export async function runStdioRelay({ local, url, token, log, reconnect }: Stdio
       const answer = new Promise<JSONRPCMessage>((resolve) => { own.set(id, resolve); });
       const session = await connect();
       let timer: NodeJS.Timeout | undefined;
-      try {
+      // One time limit for all steps. The close below then stops the request that hangs.
+      const late = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("No answer.")), restartMs); });
+      const start = async () => {
         await session.send({ ...initialize, id } as JSONRPCMessage);
-        const late = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("No answer.")), RESTART_MS); });
-        if (!isJSONRPCResultResponse(await Promise.race([answer, late]))) throw new Error("Refused.");
+        if (!isJSONRPCResultResponse(await answer)) throw new Error("Refused.");
         await session.send(INITIALIZED);
-      } catch (error) { own.delete(id); await session.close(); throw error; } finally { clearTimeout(timer); }
+      };
+      try { await Promise.race([start(), late]); } catch (error) { own.delete(id); await session.close(); throw error; } finally { clearTimeout(timer); }
       remote = session;
       await old.close();
       log("Warden started a new session.");

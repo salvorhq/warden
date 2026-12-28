@@ -135,13 +135,13 @@ const isText = (mime: string) => mime.startsWith("text/") || TEXT_MIMES.has(mime
 const BASE64 = /^[A-Za-z0-9+/]*={0,2}$/;
 const PAGE_TOKEN = /^[\x21-\x7e]{1,1000}$/;
 
-/** What a change does, for Call.once. It leaves out the summary and the ID of a new file: a folder can get a new name, and Google gives a new ID for each call. */
-function changeOf({ call, account, publicArgs }: DriveOperation): WriteChange | null {
-  const about = { account: { id: account.id, created_at: account.created_at } };
+/** What a change does, for Call.once. The media type counts: Google makes another file from the same bytes as text and as HTML. It leaves out the summary and the ID of a new file: a folder can get a new name, and Google gives a new ID for each call. */
+function changeOf({ tool, call, account, publicArgs }: DriveOperation): WriteChange | null {
+  const about = { tool, account: { id: account.id, created_at: account.created_at } };
   switch (call.kind) {
-    case "create": return { ...about, target: folderUri(call.folder), change: publicArgs.content_sha256 };
-    case "update": return { ...about, target: fileUri(call.file), change: publicArgs.content_sha256, state: { parents: [...call.parents].sort(), version: call.version }, edits: true };
-    case "move": return { ...about, target: fileUri(call.file), change: { to: call.to }, state: { parents: [...call.parents].sort() }, edits: true };
+    case "create": return { ...about, target: folderUri(call.folder), change: { content: publicArgs.content_sha256, media: call.media?.mimeType ?? null } };
+    case "update": return { ...about, target: fileUri(call.file), change: { content: publicArgs.content_sha256, media: call.media?.mimeType ?? null }, state: { parents: [...call.parents].sort(), version: call.version }, replaces: "file" };
+    case "move": return { ...about, target: fileUri(call.file), change: { to: call.to }, state: { parents: [...call.parents].sort() }, replaces: "place" };
     default: return null;
   }
 }
@@ -190,7 +190,7 @@ export class DriveFlow {
   constructor(private readonly deps: Dependencies) {
     this.now = deps.now ?? (() => new Date());
     this.connector = deps.lifecycle.register<Connector<DriveOperation>>({
-      id: "gdrive", source: "gdrive", needsPurpose: true,
+      id: "gdrive", source: "gdrive", needsPurpose: true, change: changeOf,
       tools: [
         { name: "gdrive_search", handler: (ctx, input: SearchInput) => this.search(ctx, input) },
         { name: "gdrive_list_folder", handler: (ctx, input: ListFolderInput) => this.listFolder(ctx, input) },
@@ -690,7 +690,11 @@ export class DriveFlow {
     catch (error) { throw this.sourceRefusal(error); }
     const contentSha = sha256(JSON.stringify({ name: o.name, mimeType: o.mimeType, media: o.media?.sha256 ?? null }));
     // The same agent, account, folder, name and content give the same key. A repeat finds the first file by this key.
-    const key = sha256(JSON.stringify({ agent, account: account.id, folder: folder.id, content: contentSha })).slice(0, 40);
+    // Google converts the bytes by their media type, so a type that is not the usual one for this file is a part of the key. The usual
+    // type is not, so the key still finds a file from before this rule. The key of the hosted profile stays as it was.
+    const usual = Object.values(CREATE_TYPES).find((t) => t.mime === o.mimeType)?.content[0] ?? o.mimeType;
+    const input = !this.deps.hosted && o.media && o.media.mimeType !== usual ? { input: o.media.mimeType } : {};
+    const key = sha256(JSON.stringify({ agent, account: account.id, folder: folder.id, content: contentSha, ...input })).slice(0, 40);
     return this.start(frame, { target, tool: o.tool, op: "create", account, item: DRIVE_REQUEST_ITEM,
       call: { kind: "create", id, key, name: o.name, folder: folder.id, mimeType: o.mimeType, media: o.media },
       publicArgs: { account: account.id, folder: folderUri(folder.id), file: fileUri(id), mime_type: o.mimeType, size: o.media?.size ?? null, content_sha256: contentSha },

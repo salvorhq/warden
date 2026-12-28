@@ -9,6 +9,7 @@ import { RateLimit } from "../application/rate-limit.js";
 import type { Config } from "../config.js";
 import { WRITE_DONE_MESSAGE, WRITE_UNKNOWN_NOTE, WRITE_UNRECORDED_MESSAGE, writeUnknownMessage, type WriteExecution } from "../executions.js";
 import type { PendingRequest } from "../pending.js";
+import type { WriteChange } from "../write-keys.js";
 import type { ApprovalItem, Decision, ItemAnswer } from "../types.js";
 import { tightenOnly } from "../policy.js";
 import { UpstreamError } from "../upstream/mcp.js";
@@ -122,6 +123,18 @@ const genericItem = (op: NotionOperation, item: string) =>
   op.write ? "Notion change" : item === SEARCH_ITEM ? "Notion search results" : item === PEOPLE_ITEM ? "Notion people and teams"
     : item.startsWith("notion:database:") ? "Notion database" : "Notion page";
 
+/**
+ * Which change this is, for Call.once. The hash covers the whole call, with its IDs. A Notion ID is unique in all workspaces, so only
+ * a new object at the top level needs the workspace. A page change is then the same change also after a new sign-in.
+ * Only a change that sets a whole value can end an earlier one. A replaced range is not one: the new text can hold the old text, and a
+ * second run would add to it again.
+ */
+function changeOf({ call, args }: NotionOperation, item: string, chains: Chain[], identity: string | null): WriteChange {
+  const replaces = call.tool === "notion_update_page" ? (call.command === "update_properties" || call.command === "replace_content" ? call.command : undefined)
+    : call.tool === "notion_move_page" ? "place" : call.tool === "notion_update_database" ? "database" : undefined;
+  return { tool: call.tool, account: item === WORKSPACE_ITEM ? identity : null, target: item, change: args.call_sha256, state: chains, ...(replaces ? { replaces } : {}) };
+}
+
 /** the Notion tools. Reads and writes go through rules, approvals and the audit log like every other source. */
 export class NotionFlow {
   private readonly limiter: RateLimit;
@@ -135,6 +148,8 @@ export class NotionFlow {
     lifecycle: Lifecycle;
     /** The workspace name for prompts, or null. */
     workspace: () => string | null;
+    /** The ID of the connected workspace, or of the sign-in when Notion gave no workspace ID. null: not known. */
+    identity: () => string | null;
   }) {
     this.now = d.now ?? (() => new Date());
     this.limiter = new RateLimit(d.config.notion.calls_per_minute, () => this.now().getTime());
@@ -144,6 +159,10 @@ export class NotionFlow {
       tools: (Object.keys(NOTION_TOOLS) as Array<keyof typeof NOTION_TOOLS>).map((name) => ({
         name, handler: (ctx: CallContext, input: { input: NotionInput; call: NotionCall }) => this.run(ctx, input.input, input.call) })),
       available: () => d.source.tools().size > 0,
+      change: (op, request) => {
+        const item = request.items[0]?.resource;
+        return op.write && item !== undefined ? changeOf(op, item, op.chains[item] ?? [], d.identity()) : null;
+      },
       payload: { version: PAYLOAD_VERSION, adopt: readOld,
         read: (version, payload) => version === PAYLOAD_VERSION && isStored(payload) ? payload : version === 1 ? readOld(payload) : null },
       resume: async (ctx, requestId, answer) => checkShape(await this.resume(ctx, requestId, answer)),
@@ -571,9 +590,7 @@ export class NotionFlow {
     const path = op.write && asked === "chat" ? "owner" : asked;
 
     const change = !request && op.write ? rows[0] : undefined;
-    // The hash covers the whole call, with its IDs. A copy and a comment add something. Each other change of a page or database edits it.
-    const ran = change && change.decision.kind !== "deny" ? handle.once({ account: this.d.workspace(), target: change.item, change: op.args.call_sha256, state: change.chains,
-      edits: ["notion_update_page", "notion_update_database", "notion_move_page", "notion_delete_page"].includes(op.call.tool) }) : undefined;
+    const ran = change && change.decision.kind !== "deny" ? handle.once(changeOf(op, change.item, change.chains, this.d.identity())) : undefined;
     if (ran) return this.receiptOf(handle, change!.item, ran);
     if (!request && askItems.size) {
       if (op.call.tool === "notion_search") op.shown = rows.filter((r) => r.decision.kind === "ask").map((r) => r.key);

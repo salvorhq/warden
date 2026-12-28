@@ -50,6 +50,8 @@ export interface NotionConnectorView extends ConnectorView {
   workspace: WorkspaceInfo | null;
   /** The last tool review. Names only. */
   review: ToolReview | null;
+  /** Self-hosted: an opaque ID of the sign-in. A token refresh keeps it, and a new sign-in gets another one. No token. */
+  connection?: string;
 }
 
 /** The accepted tool pin. */

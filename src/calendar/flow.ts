@@ -11,6 +11,7 @@ import { GOOGLE_CONNECT } from "../google/account-id.js";
 import { NeedsReconnectError } from "../google/oauth.js";
 import { hostedConnectionOf, NO_CONNECTION_ID_MESSAGE, sameHostedConnection, type GoogleTokenSource } from "../ports/google-tokens.js";
 import type { EmailAccountRow, EmailAccountStore } from "../messages/email/accounts.js";
+import type { WriteChange } from "../write-keys.js";
 import { ACCOUNT_ID, normalizeAddress } from "../messages/email/uri.js";
 import { CALENDAR_REQUEST_ITEM, HOSTED_OPERATION_FORMAT, SourceUnavailableError, type CalendarCall, type CalendarOperation,
   type CalendarOperationName, type NewEvent } from "../messages/types.js";
@@ -122,6 +123,10 @@ const calendarUnavailable = (note: "unknown_calendar" | "read_only_calendar") =>
 /** What the store holds: the whole call, or what stays of a new event after its request finished (self-hosted). */
 type StoredCall = CalendarOperation | FinishedWrite;
 const isDone = (op: StoredCall): op is FinishedWrite => "cleared" in op;
+/** Which change a new event is, for Call.once. The hash covers the whole event but not its ID, which comes from the same content. */
+const eventChange = (account: { id: string; created_at: string }, calendar: string, hash: unknown): WriteChange =>
+  ({ tool: "gcal_create_event", account: { id: account.id, created_at: account.created_at }, target: calendar, change: hash });
+const changeOf = (op: CalendarOperation): WriteChange | null => op.op === "create" ? eventChange(op.account, calendarUri(op.calendar!), op.publicArgs.content_sha256) : null;
 /** A new item for each request and each prompt, because tenants share this module and an approver can change the item. */
 const requestItem = (): ApprovalItem => ({ uri: CALENDAR_REQUEST_ITEM, description: "Google Calendar request", reason: "Approval required." });
 const ISO_WITH_ZONE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:\d{2})$/;
@@ -181,6 +186,12 @@ export class CalendarFlow {
         { name: "gcal_create_event", handler: (ctx, input: CreateEventInput) => this.createEvent(ctx, input) },
       ],
       available: () => this.available(),
+      change: (op) => {
+        if (!isDone(op)) return changeOf(op);
+        // What stays of a finished event has the calendar and the hash. The account must still be there.
+        const row = deps.accounts.get(op.args.account);
+        return row ? eventChange(row, calendarUri(op.args.calendar), op.args.content_sha256) : null;
+      },
       // Hosted (review round 2, finding 18): only a request in the hosted format. An older row is unreadable here, so its
       // summary is never shown, returned or copied.
       payload: { version: 2, adopt: (stored, request) => this.readable(stored, request) ? stored : null,
@@ -539,8 +550,8 @@ export class CalendarFlow {
     if (this.deps.policy.calendar({ agent, operation: op.op, calendar: op.calendar, purposeFit: 1 }).kind === "deny") {
       return this.finish(frame, "denied", op.calendar === null ? null : CALENDAR_UNAVAILABLE);
     }
-    // The hash covers the whole event but not its ID, which comes from the same content.
-    const ran = op.op === "create" ? frame.call.once({ account: { id: op.account.id, created_at: op.account.created_at }, target: calendarUri(op.calendar!), change: op.publicArgs.content_sha256 }) : undefined;
+    const change = changeOf(op);
+    const ran = change ? frame.call.once(change) : undefined;
     if (ran) return this.receipt(frame, ran);
     // The lifecycle runs the purpose check. The fit goes to the policy, which can only keep a rule result or make it stricter.
     op.purposeFit = await frame.call.purpose(op.need);

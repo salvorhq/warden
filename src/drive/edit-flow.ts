@@ -11,6 +11,7 @@ import type { EmailAccountRow, EmailAccountStore } from "../messages/email/accou
 import { ACCOUNT_ID, normalizeAddress } from "../messages/email/uri.js";
 import { DRIVE_REQUEST_ITEM } from "../messages/types.js";
 import type { PendingRequest } from "../pending.js";
+import type { WriteChange } from "../write-keys.js";
 import type { ApprovalItem, ItemAnswer, PendingInfo, ResourceDecision, Status } from "../types.js";
 import { DriveScopeError } from "./api.js";
 import { DriveHttpError, NotSentError, type DriveEditApi, type RawState, type ReadTarget, type Role } from "./edit-api.js";
@@ -80,6 +81,10 @@ const NEED: Record<DriveEditTool, string> = Object.freeze({ gdrive_trash_file: "
   gdrive_copy_file: "Copy a file in the owner's Google Drive", gdrive_share_file: "Share a file of the owner's Google Drive with another person" });
 const ROLES: readonly string[] = Object.freeze(["reader", "commenter", "writer"]);
 const ENDED = "Warden removed the details of the file when this request ended.";
+/** Which change this is, for Call.once. A copy adds a file. A share replaces only the access of the same person. */
+const changeOf = ({ tool, account, places, before, change, publicArgs }: DriveEditOperation): WriteChange => ({ tool, account: { id: account.id, created_at: account.created_at },
+  target: uriOf(places.file), change: { ...change, dest: before.dest?.id ?? null }, state: publicArgs.content_sha256,
+  ...(change.kind === "copy" ? {} : { replaces: change.kind === "share" ? `access:${change.email}` : "trash" }) });
 /** A place that Warden did not read yet. Only the deny rules use it. */
 const unread = (id: string): Place => ({ id, folder: true, levels: [], unresolved: false, orphan: false, foreign: false, exposed: true });
 
@@ -101,6 +106,7 @@ export class DriveEditFlow {
         { name: "gdrive_share_file", handler: (ctx, input: ShareFileInput) => this.shareFile(ctx, input) },
       ],
       available: () => deps.drive.available(),
+      change: (op) => isFinished(op) ? null : changeOf(op),
       payload: { version: 1, adopt: () => null,
         check: (op, items) => { assertWholeRequestItem(items, DRIVE_REQUEST_ITEM); if (!isStoredDriveEdit(op)) throw new Error("The Google Drive change is not consistent."); },
         read: (version, payload) => version === 1 && (isStoredDriveEdit(payload) || isFinished(payload)) ? payload : null,
@@ -213,9 +219,7 @@ export class DriveEditFlow {
   private async start(frame: Frame, op: DriveEditOperation): Promise<DriveEditResponse> {
     op.publicArgs = argsOf(op);
     frame.op = op; frame.entry.args = op.publicArgs;
-    // A copy makes a new file and leaves this one as it is.
-    const ran = frame.call.once({ account: { id: op.account.id, created_at: op.account.created_at }, target: uriOf(op.places.file), change: { ...op.change, dest: op.before.dest?.id ?? null },
-      state: op.publicArgs.content_sha256, edits: op.change.kind !== "copy" });
+    const ran = frame.call.once(changeOf(op));
     if (ran) return this.receipt(frame, ran);
     op.purposeFit = await frame.call.purpose(NEED[op.tool]);
     // A deny rule can come during the purpose check.

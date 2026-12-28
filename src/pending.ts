@@ -18,6 +18,9 @@ export interface PendingItemRow {
   count: number | null;
 }
 
+/** An open item that PendingStore.useUp closed, with its state from before. */
+export type UsedItem = Pick<PendingItemRow, "resource" | "state">;
+
 export interface PendingRequest {
   id: string;
   agent: string;
@@ -320,10 +323,28 @@ export class PendingStore {
 
   /**
    * The same change runs, or ran, without this request. So its open items are used up, and no later approval can run the change
-   * again. No approval is recorded. The caller writes the audit entry.
+   * again. No approval is recorded. The caller writes the audit entry. Returns the items as they were, for restore().
    */
-  useUp(id: string): void {
-    statement(this.db, "UPDATE pending_items SET state = 'delivered' WHERE request_id = ? AND state IN ('pending','approved_once','approved_always')").run(id);
+  useUp(id: string): UsedItem[] {
+    return this.db.transaction(() => {
+      const open = statement(this.db, "SELECT resource, state FROM pending_items WHERE request_id = ? AND state IN ('pending','approved_once','approved_always')").all(id) as UsedItem[];
+      statement(this.db, "UPDATE pending_items SET state = 'delivered' WHERE request_id = ? AND state IN ('pending','approved_once','approved_always')").run(id);
+      return open;
+    }).immediate();
+  }
+
+  /**
+   * Takes useUp() back, with the same proof as cancelIfUnsent. Each item gets its own state again, so an item that waited for the
+   * owner still has no approval. A due expiry then applies. A request with a cleared payload stays as it is.
+   */
+  restore(id: string, items: readonly UsedItem[]): void {
+    this.db.transaction(() => {
+      if (isCleared(this.peek(id)?.payload ?? null)) return;
+      for (const { resource, state } of items) {
+        statement(this.db, "UPDATE pending_items SET state = ? WHERE request_id = ? AND resource = ? AND state = 'delivered'").run(state, id, resource);
+      }
+      this.get(id);
+    }).immediate();
   }
 
   /**

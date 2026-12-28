@@ -6,6 +6,7 @@
  * The vaults keep the full credentials (tokens, client, authorization server). The ports give the context only the
  * read-only view, the access token and the tool acceptance (src/ports/connector-credentials.ts).
  */
+import { createHash } from "node:crypto";
 import { GranolaVault } from "../granola/credentials.js";
 import { NotionVault } from "../notion/credentials.js";
 import type { ConnectorCredentials, GranolaCredentialSource, NotionCredentialSource } from "../ports/connector-credentials.js";
@@ -45,7 +46,9 @@ export function localConnectorFiles(o: {
     dir: notion.folder,
     load: () => {
       const c = notion.load();
-      return c && { resource: c.resource, fingerprint: c.fingerprint, workspace: c.workspace ?? null, review: c.review ?? null };
+      return c && { resource: c.resource, fingerprint: c.fingerprint, workspace: c.workspace ?? null, review: c.review ?? null,
+        // A file from before connection_id: each sign-in registers its own client, so the client names the sign-in. Its hash is enough.
+        connection: c.connection_id ?? createHash("sha256").update(c.client.client_id).digest("hex") };
     },
     fresh: () => notion.fresh(),
     invalidate: () => notion.invalidate(),

@@ -149,7 +149,8 @@ export class AgentStore {
         }
       }
       statement(this.db, "UPDATE pending_requests SET agent = ? WHERE agent = ?").run(nextId, id);
-      statement(this.db, "UPDATE write_keys SET agent = ? WHERE agent = ?").run(nextId, id);
+      // A hosted database can be from before version 7. The hosted profile does not use this table.
+      if (statement(this.db, "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'write_keys'").get()) statement(this.db, "UPDATE write_keys SET agent = ? WHERE agent = ?").run(nextId, id);
       return this.get(nextId)!;
     }).immediate();
   }

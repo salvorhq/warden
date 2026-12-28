@@ -3,6 +3,8 @@ import type { SqlDatabase } from "../../../ports/sql.js";
 /**
  * The key of each change that an agent asked for, with its request, its command, or both (src/write-keys.ts). A repeated call
  * finds the first one by this key. A row holds hashes and IDs only. The table is new: no existing table or row changes.
+ * It starts empty. Only a connector can name the change of a stored request, so the first MCP call of the new Warden adds the
+ * keys of the requests from before (Lifecycle.nameStored).
  */
 export function addWriteKeys(db: SqlDatabase): void {
   db.exec(`

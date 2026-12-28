@@ -14,6 +14,10 @@ Warden's stores, migrations and request lifecycle use a small part of the `bette
 
 The schema version is a row in the `schema_version` table. Warden does not use `PRAGMA user_version`. So a driver that refuses `user_version`, `journal_mode` and `busy_timeout` can run `initSchema` and the stores. No extra seam is necessary.
 
+Version 7 adds the table `write_keys`. It changes no existing table or row. Only self-hosted Warden uses it, for the check of repeated changes.
+The hosted profile never reads or writes this table, so its calls also work on a version 6 database.
+A hosted caller must still run `initSchema` when it takes a new core, as for each earlier version. Later versions can need the table.
+
 ## The contract
 
 | Member | Rule |

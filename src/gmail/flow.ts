@@ -93,6 +93,8 @@ export interface GmailOperation {
   originals?: string[] | null;
   /** The card does not show the whole text of the email or draft, so no rule can allow the change. */
   partial?: boolean;
+  /** A reply only: what the agent named itself. `to`: it gave the recipients. `message`: the message that it answers, or null for the newest one of the thread. */
+  reply?: { to: boolean; message: string | null };
   /**
    * gmail_update_draft only: the SHA-256 of the raw draft, when it is one plain text without attachments and this agent owns it
    * (Dependencies.ownDraftHash). Without it, no rule allows the change. Each try of a write reads it again.
@@ -260,16 +262,25 @@ export const clearedOperation = (value: unknown): ClearedOperation | { cleared: 
     call: { kind: call.kind, ...("draftId" in call ? { draftId: call.draftId } : {}), ...("messageId" in call ? { messageId: call.messageId } : {}), hash: contentHash(call as GmailCall) }, publicArgs };
 };
 /**
- * Which change this is, for Call.once. `given`: the words of the agent for a new email. A reply takes its headers from the newest message
- * of the thread, and after a send that is the sent reply. So the hash of the email can differ for a retry, and the words cannot.
+ * Which change this is, for Call.once. A new email or a forward is its exact content. A reply is not: it takes its headers from the
+ * newest message of the thread, and after a send that is the sent reply. So a reply counts by its content without these headers, and by
+ * what the agent named itself (GmailOperation.reply). null: what is stored of a reply does not say it.
  */
-function changeOf({ call, account }: GmailOperation, given: unknown): WriteChange {
-  const about = { account: { id: account.id, created_at: account.created_at }, state: call };
+function changeOf(op: StoredOperation): WriteChange | null {
+  const { tool, call, account, publicArgs } = op;
+  const about = { tool, account: { id: account.id, created_at: account.created_at }, ...(isCleared(op) ? {} : { state: op.call }) };
+  const hash = isCleared(op) ? op.call.hash : contentHash(op.call);
   switch (call.kind) {
-    case "create_draft": case "send_message": return { ...about, target: "email", change: given };
-    case "update_draft": return { ...about, target: `draft:${call.draftId}`, change: call.hash, edits: true };
-    case "delete_draft": case "send_draft": return { ...about, target: `draft:${call.draftId}`, change: contentHash(call) };
-    case "modify_labels": case "trash_message": return { ...about, target: `message:${call.messageId}`, change: call.hash, edits: true };
+    case "create_draft": case "send_message": {
+      if (!publicArgs.thread_id) return { ...about, target: "email", change: hash };
+      if (isCleared(op) || !op.reply || !("email" in op.call)) return null;
+      const { email } = op.call;
+      return { ...about, target: "email", change: { reply: op.reply, content: emailHash({ ...email, to: op.reply.to ? email.to : [], inReplyTo: null, references: [] }) } };
+    }
+    case "update_draft": return { ...about, target: `draft:${call.draftId}`, change: hash, replaces: "draft" };
+    case "delete_draft": case "send_draft": return { ...about, target: `draft:${call.draftId}`, change: hash };
+    case "modify_labels": return { ...about, target: `message:${call.messageId}`, change: hash, replaces: "labels" };
+    case "trash_message": return { ...about, target: `message:${call.messageId}`, change: hash };
   }
 }
 /** The hash of the approved content is computed again, so a stored row that changed cannot run. */
@@ -302,6 +313,7 @@ export class GmailFlow {
         { name: "gmail_trash_message", handler: (ctx, input: MessageInput) => this.trashMessage(ctx, input) },
       ],
       available: () => this.available(),
+      change: changeOf,
       payload: { version: 1, check: (_op, items) => assertWholeRequestItem(items, GMAIL_REQUEST_ITEM), adopt: () => null,
         read: (version, payload) => version === 1 && (isStored(payload) || isClearedOperation(payload)) ? payload : null, clear: { clear: clearedOperation, agentText: "clear" } },
       resume: async (ctx, requestId, answer) => ({ ...(await this.resume(ctx, requestId, answer)), items: [] }),
@@ -416,8 +428,8 @@ export class GmailFlow {
         ...(partial ? { partial } : {}),
         card: { headline, rows: [this.accountRow(account), ...emailRows(email), ...rows], blocks: emailBody(email) },
         publicArgs: { account: account.id, ...(threadId ? { thread_id: threadId } : {}), ...(replyTo || !forward && mail ? { reply_to_message_id: mail!.id } : {}), ...(forward ? { forward_message_id: forward.id } : {}), ...this.counts(email), content_sha256: hash },
-        need: kind === "send_message" ? "send one email from the owner's Gmail" : "save one draft in the owner's Gmail" },
-      { ...given, noTo: input.to === undefined, replyTo: replyTo?.id ?? null, forward: forward?.id ?? null });
+        need: kind === "send_message" ? "send one email from the owner's Gmail" : "save one draft in the owner's Gmail",
+        ...(mail && !forward ? { reply: { to: input.to !== undefined, message: replyTo?.id ?? null } } : {}) });
     });
   }
 
@@ -821,7 +833,7 @@ export class GmailFlow {
     if (write && !write.viaApproval && decision.kind !== "allow") throw new Stopped("rules_changed", decision, op.tool === "gmail_update_draft" ? NO_RULE_NOW : null);
     return { thread, ...(originals === undefined ? {} : { originals }) };
   }
-  private async start(frame: Frame, account: EmailAccountRow, input: Omit<GmailOperation, "version" | "source" | "purposeFit" | "account" | "originals">, given: unknown = null): Promise<GmailResponse> {
+  private async start(frame: Frame, account: EmailAccountRow, input: Omit<GmailOperation, "version" | "source" | "purposeFit" | "account" | "originals">): Promise<GmailResponse> {
     const op: GmailOperation = { version: 1, source: "gmail", ...input, account: accountOf(account), purposeFit: null };
     frame.op = op; frame.entry.args = op.publicArgs;
     const reads = this.deps.apiFor(account).reads();
@@ -830,7 +842,8 @@ export class GmailFlow {
       if (originals !== undefined) op.originals = originals;
     };
     await this.read(gate);
-    const ran = frame.call.once(changeOf(op, given));
+    const change = changeOf(op);
+    const ran = change ? frame.call.once(change) : undefined;
     if (ran) return this.receipt(frame, ran);
     op.purposeFit = await frame.call.purpose(op.need);
     // A deny rule can come during the purpose check. It makes no request.

@@ -5,7 +5,7 @@ import type { AgentStore } from "../agents.js";
 import { canonicalJson, type AuditArgs, type AuditEntry, type AuditItem, type AuditLog } from "../audit.js";
 import { commandIdFor, isUnsettled, newCommandId, type WriteExecution, type WriteExecutionStore, type WriteOutcome, type WriteResolution } from "../executions.js";
 import { FinalizationQueues } from "../finalization.js";
-import type { PendingRequest, PendingStore } from "../pending.js";
+import type { PendingRequest, PendingStore, UsedItem } from "../pending.js";
 import { changes, ResolverUnavailableError, type ApprovalItem, type ApprovalPrompt, type ApprovalResult, type Approver, type ItemAnswer,
   type Resolver, type ResourceMeta, type ResourceScore, type ToolName, type WardenResponse } from "../types.js";
 import type { AnyConnector, Connector, OwnerReview, OwnerSummary } from "./connector.js";
@@ -100,6 +100,8 @@ export interface WriteStep {
   requestId: string | null;
   /** The approval items that the intent transaction claimed. Empty on the rule path, which has no approval. */
   claimed: string[];
+  /** The open request for the same change that a write under a rule used up. It opens again when the provider made no change. */
+  usedUp?: { id: string; items: UsedItem[] };
   intentSeq: number;
   /** True from the moment before the request that changes the provider. An error before it proves that the provider made no change. */
   sent: boolean;
@@ -132,7 +134,8 @@ export interface Ledger {
 export interface IntentLedger extends Ledger {
   /**
    * The command of this request and item, when it started before and cannot start again. Undefined: the write can start.
-   * It also finds the command of the same change from another call (Call.once). The request of this call is then used up.
+   * It also finds the command of the same change from another call (Call.once). When that command made the change, the request of
+   * this call is used up.
    */
   started(item: string): WriteExecution | undefined;
   /**
@@ -190,6 +193,8 @@ export class Call {
   constructor(private readonly life: Lifecycle, readonly connector: Connector, readonly ctx: CallContext, readonly entry: AuditEntry) {}
 
   private get deps(): LifecycleDeps { return depsOf(this.life); }
+  /** Undefined for the hosted profile: it has no duplicate check, and its database can be from before the write_keys table. */
+  private get keys(): WriteKeyStore | undefined { return this.deps.hosted ? undefined : this.deps.writeKeys; }
   get agent(): string { return this.ctx.agent.id; }
   /** True when this call has an audit entry, or when the lifecycle closed it without one. */
   get settled(): boolean { return this.state !== "open"; }
@@ -281,9 +286,9 @@ export class Call {
    * It does nothing for a call that can wait (CallContext.changesWait), such as each call of the hosted profile.
    */
   once(change: WriteChange): WriteExecution | undefined {
-    if (this.ctx.changesWait !== false) return undefined;
-    this.key = writeKeyOf(this.ctx.agent, this.entry.tool, change);
-    return this.deps.writeKeys.ran(this.key);
+    if (this.ctx.changesWait !== false || !this.keys) return undefined;
+    this.key = writeKeyOf(this.ctx.agent, change);
+    return this.keys.ran(this.key);
   }
 
   /**
@@ -293,15 +298,15 @@ export class Call {
    * read the payload from the request (payloadOf). A denied, expired or used request never counts.
    */
   askChange(input: Parameters<Call["ask"]>[0]): { request: PendingRequest; earlier?: undefined } | { request?: undefined; earlier: WriteExecution } {
-    const { key } = this;
-    if (!key) return { request: this.ask(input) };
+    const { key, keys } = this;
+    if (!key || !keys) return { request: this.ask(input) };
     return this.deps.transaction(() => {
-      const earlier = this.deps.writeKeys.ran(key);
+      const earlier = keys.ran(key);
       if (earlier) return { earlier };
       const open = this.openRequest(key);
       if (open) { this.bind(open); return { request: open }; }
       const request = this.ask(input);
-      this.deps.writeKeys.asked(key, request.id);
+      keys.asked(key, request.id);
       return { request };
     });
   }
@@ -312,13 +317,13 @@ export class Call {
    */
   byRule<R>(write: () => Promise<R>, receipt: (earlier: WriteExecution) => R): Promise<R> {
     return this.exclusive(() => {
-      const earlier = this.key && this.deps.writeKeys.ran(this.key);
+      const earlier = this.key && this.keys?.ran(this.key);
       return earlier ? receipt(earlier) : write();
     });
   }
 
   private openRequest(key: WriteKey): PendingRequest | undefined {
-    for (const id of this.deps.writeKeys.requests(key)) {
+    for (const id of this.keys?.requests(key) ?? []) {
       const request = this.deps.pending.peek(id);
       if (request?.agent === this.agent && request.items.length && request.items.every((item) => ["pending", "approved_once", "approved_always"].includes(item.state)) &&
         this.payloadOf(request) !== null) return request;
@@ -461,7 +466,8 @@ export class Call {
   private ledger(): { ledger: IntentLedger; end: () => void } {
     let live = true;
     const use = () => { if (!live) throw new Error("The ledger is used outside its transaction."); };
-    const { pending, executions, writeKeys, audit } = this.deps;
+    const { pending, executions, audit } = this.deps;
+    const { keys } = this;
     const now = () => (this.deps.now ?? (() => new Date()))();
     const ledger: IntentLedger = {
       request: () => { use(); return this.request(); },
@@ -472,24 +478,27 @@ export class Call {
         use();
         const earlier = this.requestId ? executions.get(commandIdFor(this.requestId, item)) : undefined;
         if (earlier && earlier.state !== "failed_before_send") return earlier;
-        const key = this.requestId ? writeKeys.ofRequest(this.requestId) : this.key;
-        const same = key && writeKeys.ran(key);
-        if (same && this.requestId) pending.useUp(this.requestId);
+        const key = this.requestId ? keys?.ofRequest(this.requestId) : this.key;
+        // Another command can have made the change at any time since this request was stored, also before the repeat window.
+        const same = key && keys?.ran(key, this.requestId ? pending.peek(this.requestId)?.created_at : undefined);
+        // Without a known result, the request stays open: the provider can still refuse the other command.
+        if (same && this.requestId && !isUnsettled(same)) pending.useUp(this.requestId);
         return same;
       },
       begin: (input) => {
         use();
-        const key = this.requestId ? writeKeys.ofRequest(this.requestId) : this.key;
+        const key = this.requestId ? keys?.ofRequest(this.requestId) : this.key;
         const open = !this.requestId && key ? this.openRequest(key) : undefined;
-        if (open) { pending.useUp(open.id); this.entry.request_id = open.id; }
+        const usedUp = open && { id: open.id, items: pending.useUp(open.id) };
+        if (open) this.entry.request_id = open.id;
         const requestId = this.requestId ?? open?.id ?? null;
         const item = open ? open.items[0]!.resource : input.item;
         this.stampPath();
         const commandId = requestId && item !== null ? commandIdFor(requestId, item) : newCommandId();
         const { seq } = audit.append(auditEntry(this.connector, { ...this.entry, items: input.items, status: "intent", ts: now().toISOString(), write: { command_id: commandId, phase: "intent" } }));
         executions.begin({ commandId, requestId, agent: this.agent, source: this.connector.source ?? this.connector.id, tool: input.tool, resource: input.resource, intentSeq: seq });
-        if (key) writeKeys.started(key, commandId, requestId);
-        this.write = { commandId, requestId, claimed: [...input.claimed], intentSeq: seq, sent: false };
+        if (key) keys?.started(key, commandId, requestId);
+        this.write = { commandId, requestId, claimed: [...input.claimed], ...(usedUp ? { usedUp } : {}), intentSeq: seq, sent: false };
         return this.write;
       },
     };
@@ -512,6 +521,7 @@ export class Call {
       response = this.deps.transaction(() => {
         // The only give-back (plan decision 6): proof that the provider made no change. An unknown result keeps the claim.
         if (step?.outcome === "failed_before_send" && step.claimed.length && step.requestId) this.deps.pending.cancelIfUnsent(step.requestId, step.claimed);
+        if (step?.outcome === "failed_before_send" && step.usedUp) this.deps.pending.restore(step.usedUp.id, step.usedUp.items);
         const result = record(ledger, decide());
         this.stampPath();
         this.entry.ts = now().toISOString();
@@ -715,6 +725,8 @@ export class Lifecycle {
   readonly waiters = new RequestWaiters();
   private readonly registry = new Map<string, Connector>();
   private readonly now: () => Date;
+  /** nameStored() ran. */
+  private named = false;
 
   /** The sentences that depend on where Warden runs. A connector builds its pending message with them. */
   readonly wording: Wording;
@@ -789,6 +801,33 @@ export class Lifecycle {
   }
 
   /**
+   * Adds the key of each stored change that has none, so a retry after an upgrade finds the request or the command from before it. It
+   * runs one time for each process, before the first call. The connector names the change from the payload. It cannot do that for a
+   * payload that is cleared, and a write under a rule stored no payload: docs/reference.md has the steps for these.
+   */
+  private nameStored(): void {
+    const { hosted, writeKeys, pending, agents, executions, transaction } = this.deps;
+    if (this.named || hosted) return;
+    if (writeKeys.unnamed().length) transaction(() => {
+      for (const id of writeKeys.unnamed()) {
+        let key: WriteKey | undefined;
+        try {
+          const request = pending.peek(id)!;
+          const found = this.resolve(request);
+          const change = found?.connector.change?.(found.op, request);
+          const agent = agents.get(request.agent);
+          if (change && agent) key = writeKeyOf(agent, change);
+        } catch { /* A row that nobody can read has no key. It must not stop each call. */ }
+        if (!key) continue;
+        writeKeys.asked(key, id);
+        const command = executions.forRequest(id).at(-1);
+        if (command) writeKeys.started(key, command.command_id, id);
+      }
+    });
+    this.named = true;
+  }
+
+  /**
    * One tool call from its first check to its audit entry. The handler works through the Call.
    * A handler that returns without a committed audit entry gets no say: the lifecycle writes a failure entry and returns the empty answer.
    */
@@ -801,6 +840,7 @@ export class Lifecycle {
     let response: R;
     try {
       assertAuthorized(ctx);
+      if (ctx.changesWait === false) this.nameStored();
       response = await stages.work(call);
     } catch (error) {
       response = await stages.failure(call, error);

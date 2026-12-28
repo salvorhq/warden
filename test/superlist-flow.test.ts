@@ -722,6 +722,102 @@ describe("Superlist: stored task text", () => {
     expect(holdsText()).toBe(false);
   });
 
+  describe("the agent repeats the task in the purpose and the task ID (review 6 M1)", () => {
+    const REPEATS = { purpose: `Add this: ${TITLE}`, task_id: `task ${TITLE}` };
+    const start = async (o: Parameters<typeof agent>[1] = { mode: "owner" }) => {
+      const a = agent("bot", o);
+      const r = await app.superlist.run(a.ctx, REPEATS, CREATE);
+      return { ctx: a.ctx, r, id: r.pending?.request_id ?? "" };
+    };
+    const row = (id: string) => app.db.prepare("SELECT purpose, task_id FROM pending_requests WHERE id = ?").get(id);
+    /** No stored byte has the text: the request, its items, its write command, and each audit entry. */
+    const clean = (id?: string) => {
+      expect(stored() + auditText()).not.toContain(TITLE);
+      const entries = audit().filter((e) => e.source === "superlist" || (id !== undefined && e.request_id === id));
+      expect(entries.length).toBeGreaterThan(0);
+      for (const e of entries) expect(e).toMatchObject({ purpose: null, task_id: null });
+      if (id !== undefined) expect(row(id)).toEqual({ purpose: "", task_id: null });
+      expect(app.audit.verify().ok).toBe(true);
+    };
+
+    it("the owner reads them while the request is open, and the audit log never has them", async () => {
+      const { id } = await start();
+      expect(app.owner.list()[0]).toMatchObject({ id, purpose: REPEATS.purpose, task_id: REPEATS.task_id });
+      app.owner.decide(id, "allow_once");
+      expect(row(id)).toEqual(REPEATS);
+      expect(auditText()).not.toContain(TITLE);
+    });
+
+    it.each(["deny", "withdraw", "expire", "disconnect", "disconnect after the approval"])("they go after: %s", async (end) => {
+      const { ctx, id } = await start();
+      if (end === "withdraw" || end === "disconnect after the approval") app.owner.decide(id, "allow_once");
+      if (end === "deny") app.owner.decide(id, "deny");
+      else if (end === "withdraw") app.owner.withdraw(id);
+      else if (end === "expire") { clock += 1000 * 3_600_000; app.pending.sweep(); }
+      else expect(app.pending.closeAll("superlist:", "superlist")).toBe(1);
+      clean(id);
+      expect((await app.superlist.resume(ctx, id)).superlist).toBeNull();
+      expect(fake.made).toHaveLength(0);
+      clean(id);
+    });
+
+    it("they go after a deny in the chat of the agent", async () => {
+      const { ctx, id } = await start({ chat: true });
+      await app.superlist.resume(ctx, id, "deny");
+      expect(app.pending.get(id)!.items[0]!.state).toBe("denied");
+      clean(id);
+    });
+
+    it("they go after a deny rule closes the request", async () => {
+      const { ctx, id } = await start();
+      app.rules.setOwnerRule("*", list(ACME), "deny", "create");
+      await app.superlist.resume(ctx, id);
+      clean(id);
+    });
+
+    it.each([["ok", "succeeded"], ["lost", "outcome_unknown"]] as const)("they go after the create (%s), and the claim still stops a second one", async (mode, state) => {
+      fake.state.add = mode;
+      const { ctx, id } = await start();
+      app.owner.decide(id, "allow_once");
+      await app.superlist.resume(ctx, id);
+      clean(id);
+      expect(app.pending.get(id)!.items[0]!.state).toBe("delivered");
+      expect(app.executions.forRequest(id)).toMatchObject([{ state }]);
+      const calls = upstream().filter((t) => t === "add_task").length;
+      await app.superlist.resume(ctx, id);
+      expect(upstream().filter((t) => t === "add_task")).toHaveLength(calls);
+      const intent = audit().find((e) => e.request_id === id && e.status === "intent");
+      expect(intent).toMatchObject({ source: "superlist", args: { count: 1 }, items: [{ resource: list(ACME), outcome: "intent" }, { outcome: "claimed" }] });
+      expect(intent!.args).toHaveProperty("call_sha256");
+      clean(id);
+    });
+
+    it("they stay for the retry after a refusal, and go with it", async () => {
+      fake.state.add = "refused";
+      const { ctx, id } = await start();
+      app.owner.decide(id, "allow_once");
+      await app.superlist.resume(ctx, id);
+      expect(row(id)).toEqual(REPEATS);
+      expect(auditText()).not.toContain(TITLE);
+      fake.state.add = "ok";
+      await app.superlist.resume(ctx, id);
+      expect(fake.made).toHaveLength(1);
+      clean(id);
+    });
+
+    it("they are not stored for a direct call that a rule allows, for a read or for a call that is not valid", async () => {
+      app.rules.setOwnerRule("*", list(ACME), "allow", "create");
+      app.rules.setOwnerRule("*", "superlist:*", "allow", "*");
+      const { ctx, r } = await start();
+      expect(r.superlist?.created).toBeTruthy();
+      expect((await app.superlist.run(ctx, REPEATS, { tool: "superlist_search", query: TITLE })).status).toBe("ok");
+      await app.superlist.run(ctx, REPEATS, { tool: "superlist_get_list", list_uuid: TITLE });
+      expect(app.db.prepare("SELECT id FROM pending_requests").all()).toEqual([]);
+      expect(audit().filter((e) => e.source === "superlist")).toHaveLength(4);
+      clean();
+    });
+  });
+
   it("the query of a search and the names of a read go too", async () => {
     const a = agent("bot", { mode: "owner" });
     const id = (await a.run({ tool: "superlist_search", query: "confidential merger" })).pending!.request_id;

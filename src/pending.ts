@@ -50,7 +50,8 @@ const ENVELOPE = "warden_payload";
  * envelope mark, so a query can find the requests that still hold content.
  */
 const DONE = "done";
-const HOLDS_CONTENT = `{"${ENVELOPE}":1,"${DONE}":%`;
+const HELD = `{"${ENVELOPE}":1,"${DONE}":`;
+const HOLDS_CONTENT = `${HELD}%`;
 
 function readPayload(json: string | null): PendingPayload | null {
   if (!json) return null;
@@ -98,7 +99,8 @@ export class PendingStore {
   /**
    * Clears the content of a finished request. A connector has one of two ways to say what stays:
    * PayloadCodec.finished gave the metadata with the request, and it replaces the payload.
-   * PayloadCodec.clear makes it from the stored payload now. The purpose and the task ID go too: the agent writes them, so they can repeat the content.
+   * PayloadCodec.clear makes it from the stored payload now.
+   * In both ways the purpose and the task ID go too (keepOnly).
    * A request is finished when no item is open and no provider call of it can be in progress. An approved request that did not
    * run yet keeps its payload, and so does one that got its approval back (failed_before_send). An intent without a result counts
    * as in progress for 10 minutes, as for the reconcile command.
@@ -114,8 +116,7 @@ export class PendingStore {
       const running = new Date(this.now().getTime() - INTENT_RECONCILE_AGE_MS).toISOString();
       if (statement(this.db, "SELECT 1 FROM write_executions WHERE request_id = ? AND state = 'intent' AND updated_at > ?").get(id, running)) return false;
       if (!stored || !clear) return this.clearContent(id);
-      return statement(this.db, "UPDATE pending_requests SET operation = ?, purpose = '', task_id = NULL WHERE id = ?")
-        .run(JSON.stringify({ [ENVELOPE]: 1, connector: stored.connector, version: stored.version, payload: clear(stored.payload) }), id).changes === 1;
+      return this.keepOnly(id, { [ENVELOPE]: 1, connector: stored.connector, version: stored.version, payload: clear(stored.payload) });
     }).immediate();
   }
 
@@ -233,7 +234,7 @@ export class PendingStore {
         .all(req.id, ...OPEN_STATES) as Array<{ resource: string }>;
       if (!open.length) return false;
       statement(this.db, "UPDATE pending_items SET state = 'expired' WHERE request_id = ? AND state IN ('pending','approved_once','approved_always')").run(req.id);
-      const cleared = this.clears.has(readPayload(req.operation)?.connector ?? "");
+      const cleared = req.operation?.startsWith(HELD) || this.clears.has(readPayload(req.operation)?.connector ?? "");
       this.audit?.append({
         ts: this.now().toISOString(), agent: req.agent, tool: "request_expired", question: null, purpose: cleared ? null : req.purpose, task_id: cleared ? null : req.task_id,
         jev: null, approval_path: "none", weak: false, status: "expired", request_id: req.id, expired_at: req.expires_at,
@@ -250,7 +251,12 @@ export class PendingStore {
     const row = statement(this.db, "SELECT operation FROM pending_requests WHERE id = ? AND operation LIKE ?").get(id, HOLDS_CONTENT) as { operation: string } | undefined;
     if (!row) return false;
     const { [DONE]: done, ...envelope } = JSON.parse(row.operation) as Record<string, unknown>;
-    return statement(this.db, "UPDATE pending_requests SET operation = ? WHERE id = ?").run(JSON.stringify({ ...envelope, payload: done }), id).changes === 1;
+    return this.keepOnly(id, { ...envelope, payload: done });
+  }
+
+  /** The one update that removes content. The agent writes the purpose and the task ID, so they can repeat the content and go with it. */
+  private keepOnly(id: string, envelope: Record<string, unknown>): boolean {
+    return statement(this.db, "UPDATE pending_requests SET operation = ?, purpose = '', task_id = NULL WHERE id = ?").run(JSON.stringify(envelope), id).changes === 1;
   }
 
   /**
@@ -342,7 +348,7 @@ export class PendingStore {
   /**
    * The owner removes an integration, or connects another account: every open request on it closes. `prefix` is the scheme
    * of its resources, such as "superlist:". It reads the rows directly, so a request of a removed agent closes too, and
-   * a request that no connector can read. Each request that it closes gets one audit entry.
+   * a request that no connector can read. Each request that it closes gets one audit entry, without the purpose and the task ID.
    * It also clears the content of every other request on the integration, such as one whose provider call is in progress now:
    * that call has its data in memory. The claim and the write command stay, so the request still cannot run a second time.
    * All of it is one transaction: when a part fails, nothing changes and the error goes up. Returns the number of requests that it closed.
@@ -358,7 +364,7 @@ export class PendingStore {
         const changed = request ? this.deny(id, request.items.map((item) => item.resource)) : [];
         if (!request || !changed.length) continue;
         this.audit?.append({
-          ts: this.now().toISOString(), agent: request.agent, tool: "owner_decision", question: null, purpose: request.purpose, task_id: request.task_id,
+          ts: this.now().toISOString(), agent: request.agent, tool: "owner_decision", question: null, purpose: null, task_id: null,
           jev: null, approval_path: "owner", weak: false, status: "decision_recorded", request_id: id, source, note: "integration_reset",
           items: changed.map((uri) => ({ resource: uri, rule: "integration removed or changed", decision: "deny" as const, approval: "deny" as const, outcome: "denied" })),
         });

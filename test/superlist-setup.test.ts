@@ -119,7 +119,7 @@ describe("warden superlist", () => {
     changes.create(list(HOME), { agent: "*", decision: "deny", operation: "*", note: "" });
     changes.create(list(ACME), { agent: "bot", decision: "ask", operation: "read", note: "" });
     changes.create("notion:*", { agent: "bot", decision: "allow", operation: "read", note: "" });
-    const create = (title: string) => app.superlist.run(ctx, { purpose: "Add a fictional commitment" }, { tool: "superlist_create_task", title, list_uuid: ACME });
+    const create = (title: string) => app.superlist.run(ctx, { purpose: `Add ${TITLE}`, task_id: TITLE }, { tool: "superlist_create_task", title, list_uuid: ACME });
     const waiting = (await create(TITLE)).pending!.request_id;
     const approved = (await create(`${TITLE} again`)).pending!.request_id;
     app.owner.decide(approved, "allow_once");
@@ -131,6 +131,7 @@ describe("warden superlist", () => {
     expect(app.audit.tail(20).filter((t) => t.entry.rule?.action === "delete").map((t) => t.entry.rule!.before!.resource).sort())
       .toEqual(["superlist:*", "superlist:inbox", list(ACME), list(HOME)].sort());
     expect(JSON.stringify(app.db.prepare("SELECT * FROM pending_requests").all())).not.toContain(TITLE);
+    expect(JSON.stringify(app.audit.tail(200))).not.toContain(TITLE);
     for (const id of [waiting, approved]) expect((await app.superlist.resume(ctx, id)).superlist).toBeNull();
     expect(fake.made).toHaveLength(0);
     expect(app.superlistStatus()).toEqual({ state: "not_connected" });
@@ -279,7 +280,7 @@ describe("warden superlist", () => {
     const app = open();
     const { agent, token } = app.agents.add("bot", { approvalMode: "owner" });
     const ctx = { agent, approver: { path: "elicitation", request: async () => ({ kind: "pending" }) }, isAuthorized: () => app.agents.verify(token) !== null } as never;
-    const id = (await app.superlist.run(ctx, { purpose: "Add a fictional commitment" }, { tool: "superlist_create_task", title: TITLE, notes: "Fictional notes" })).pending!.request_id;
+    const id = (await app.superlist.run(ctx, { purpose: `Add ${TITLE}`, task_id: TITLE }, { tool: "superlist_create_task", title: TITLE, notes: "Fictional notes" })).pending!.request_id;
     app.owner.decide(id, "allow_once");
     return { app, id, resume: () => app.superlist.resume(ctx, id), requests: () => JSON.stringify([app.db.prepare("SELECT * FROM pending_requests").all(), app.db.prepare("SELECT * FROM pending_items").all()]) };
   }
@@ -296,6 +297,7 @@ describe("warden superlist", () => {
     const first = await resume();
     expect(during).toMatchObject({ code: 0, items: "delivered", writes: [{ state: "intent" }] });
     for (const text of [during!.text, requests()]) { expect(text).not.toContain(TITLE); expect(text).not.toContain("Fictional notes"); }
+    expect(JSON.stringify(app.audit.tail(200))).not.toContain(TITLE);
     expect(app.db.prepare("SELECT state FROM write_executions").all()).toEqual([{ state: { ok: "succeeded", lost: "outcome_unknown", refused: "failed_before_send" }[mode] }]);
     if (mode === "ok") expect(first.superlist?.created).toBeTruthy();
     else expect(first.superlist).toBeNull();

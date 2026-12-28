@@ -39,7 +39,8 @@ describe("PendingStore", () => {
   it("clears a finished request in the way that its connector chose, and a reset of one integration leaves the other alone", () => {
     let now = new Date("2026-10-12T20:00:00Z");
     const db = tempDb();
-    const store = new PendingStore(db, () => now);
+    const log = new SqliteAuditLog(db);
+    const store = new PendingStore(db, () => now, log);
     // Gmail registers a function for its payload. Superlist gives the metadata with each request.
     store.clearWith("gmail", () => ({ cleared: true }));
     const ask = (connector: "gmail" | "superlist") => store.create({ ...input, purpose: `${connector} purpose`, taskId: "t1", items: [{ uri: `${connector}:request`, description: "d", reason: "r" }],
@@ -47,7 +48,7 @@ describe("PendingStore", () => {
     const row = (id: string) => store.peek(id)!;
     const cleared = (gmail: string, superlist: string) => {
       expect(row(gmail)).toMatchObject({ purpose: "", task_id: null, payload: { payload: { cleared: true } } });
-      expect(row(superlist)).toMatchObject({ purpose: "superlist purpose", task_id: "t1", payload: { payload: { text: null } } });
+      expect(row(superlist)).toMatchObject({ purpose: "", task_id: null, payload: { payload: { text: null } } });
       expect(JSON.stringify([row(gmail), row(superlist)])).not.toContain("SECRET");
     };
 
@@ -66,6 +67,11 @@ describe("PendingStore", () => {
     expect(store.sweepFinished()).toBe(1);
     store.sweep();
     cleared(open[0], late);
+    // The entries of the reset and of both expiries have no text of the agent, and the chain holds.
+    const entries = log.tail(10).map((t) => t.entry);
+    expect(entries.map((e) => e.tool).sort()).toEqual(["owner_decision", "request_expired", "request_expired"]);
+    for (const entry of entries) expect(entry).toMatchObject({ purpose: null, task_id: null });
+    expect(log.verify().ok).toBe(true);
   });
 
   it("expires pending items after the TTL", () => {

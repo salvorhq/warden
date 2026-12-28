@@ -1583,9 +1583,11 @@ Each request belongs to one Superlist account. Warden never sends it to an accou
 If an allow rule approved a task and Superlist refused it, the request asks you again. Your own approval stays after a refusal.
 Warden sends each approved task one time. If the connection fails during the call, Warden does not know the result. It does not send the task again. Look in Superlist.
 
-Warden stores the task text only while the request is open. It deletes the text when the request is denied, withdrawn, expired or completed.
-It keeps the request ID, the list ID, the times, the result and a hash of the task. The audit log never has the title or the notes.
-The purpose that the agent gives stays in the audit log, as for every other source. An agent can repeat a title there.
+Warden stores the task text only while the request is open. It deletes the text when the request is denied, withdrawn, expired or completed, and when you disconnect Superlist.
+An agent writes the purpose and the task ID itself, so they can repeat the text of the task. You can read them while the request is open. Then Warden deletes them from the request too.
+It keeps the request ID, the list ID, the times, the result and a hash of the task.
+The audit entries of a Superlist call never have the title, the notes, the purpose or the task ID. This is also true when a rule allows the call and there is no request. So Activity shows no reason for a Superlist call, and it does not group these calls by task.
+Each audit entry is part of a hash chain, so Warden cannot change an old one. A Superlist entry from a version of Warden before this rule keeps its purpose and task ID.
 
 Each agent can make 60 Superlist calls a minute. Change the limit with `calls_per_minute` under `superlist:` in `config.yaml`.
 

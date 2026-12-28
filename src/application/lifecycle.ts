@@ -147,10 +147,10 @@ const depsOf = (life: Lifecycle): LifecycleDeps => DEPS.get(life)!;
 
 /**
  * The audit log is permanent, and the agent writes the purpose and the task ID itself. So an entry of a connector whose content
- * must not stay (PayloadCodec.clear) has neither. The pending request keeps both for the owner until it is finished.
+ * must not stay (PayloadCodec.clear or PayloadCodec.finished) has neither. The pending request keeps both for the owner until it is finished.
  */
 const auditEntry = (connector: AnyConnector | undefined, entry: AuditEntry): AuditEntry =>
-  connector?.payload.clear ? { ...entry, purpose: null, task_id: null } : entry;
+  connector?.payload.clear || connector?.payload.finished ? { ...entry, purpose: null, task_id: null } : entry;
 
 const WARDEN_UNAVAILABLE = (): WardenResponse => ({ status: "not_available", items: [], pending: null, message: null });
 

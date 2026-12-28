@@ -53,7 +53,8 @@ export interface PayloadCodec<Op> {
   check?(payload: Op, items: ApprovalItem[]): void;
   /**
    * The payload that stays when the request is finished: denied, expired, withdrawn, or delivered with a final result. It must
-   * hold no private content, and read() must accept it. Without this function the store keeps the full payload, as before.
+   * hold no private content, and read() must accept it. The purpose and the task ID go too, as for `clear`.
+   * Without `finished` and `clear` the store keeps the full payload, as before.
    */
   finished?(payload: Op): unknown;
   /** Reads a payload that this connector wrote in the envelope. Returns null when it cannot read that version: the request then fails closed. */

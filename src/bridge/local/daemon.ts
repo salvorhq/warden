@@ -1,7 +1,7 @@
 /** The process of `warden bridge start`: one lock, one client, the status file, the signals and a clean end. */
 import type { BridgeErrorCode } from "../protocol.js";
 import { BridgeClient, type ClientEnd, type Connect, type LinkState } from "./client.js";
-import { BridgeSetupError, clearReplaced, loadDevice, markEnd, readRevocation, readRevoked, recordRevoked, saveReplaced, takeLock, type BridgeDevice, type BridgeFiles, type BridgeLock } from "./device.js";
+import { BridgeSetupError, checkRecordWrite, clearReplaced, loadDevice, markEnd, readRevocation, readRevoked, recordRevoked, saveReplaced, takeLock, type BridgeDevice, type BridgeFiles, type BridgeLock } from "./device.js";
 import { Dispatcher } from "./dispatch.js";
 import { clearServerPause, localAccess, saveServerPause } from "./policy.js";
 import { readStatus, saveStatus, STATUS_REFRESH_MS } from "./status.js";
@@ -145,7 +145,8 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
     try {
       const now = loadDevice(files, options.staging === true);
       if (now?.deviceId !== device.deviceId || now.token !== device.token || now.origin !== device.origin) throw new BridgeSetupError("The pair of this Mac changed while the bridge started. Run warden bridge status.");
-      if (!options.automatic) clearReplaced(files, device);
+      // At each login, launchd starts the service again without the owner. So it connects only when Warden can record the end of this device.
+      if (options.automatic) checkRecordWrite(files); else clearReplaced(files, device);
     } catch (error) { free(); throw error; }
     const timers = [setInterval(save, STATUS_REFRESH_MS), setInterval(owns, LOCK_CHECK_MS)];
     try {

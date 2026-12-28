@@ -24,17 +24,18 @@ import { bridgeServer } from "./helpers/bridge-server.js";
 import { DEVICE, fakeWhatsApp, SECRET, tempHome, TOKEN } from "./helpers/bridge.js";
 import { fakeLaunchd, plistEnv } from "./helpers/launchd.js";
 
-/** Runs right before a rename, a link, an open or a check of a path, so a test can make it fail as the system does. */
+/** Runs right before a rename, a link, an open, a sync or a check of a path, so a test can make it fail as the system does. */
 const disk = vi.hoisted(() => ({
   rename: undefined as ((from: string, to: string) => void) | undefined, link: undefined as ((from: string, to: string) => void) | undefined,
   open: undefined as ((path: string) => void) | undefined, lstat: undefined as ((path: string) => void) | undefined,
-  read: undefined as ((path: string) => void) | undefined,
+  read: undefined as ((path: string) => void) | undefined, sync: undefined as (() => void) | undefined,
 }));
 vi.mock("node:fs", async (original) => {
   const real = await original<typeof import("node:fs")>();
   return {
     ...real,
     renameSync: (from: string, to: string) => { disk.rename?.(from, to); real.renameSync(from, to); },
+    fsyncSync: (fd: number) => { disk.sync?.(); real.fsyncSync(fd); },
     linkSync: (from: string, to: string) => { disk.link?.(from, to); real.linkSync(from, to); },
     openSync: ((path: string, ...rest: unknown[]) => { disk.open?.(path); return (real.openSync as (...args: unknown[]) => number)(path, ...rest); }) as typeof real.openSync,
     readFileSync: ((path: string, ...rest: unknown[]) => { disk.read?.(path); return (real.readFileSync as (...args: unknown[]) => unknown)(path, ...rest); }) as typeof real.readFileSync,
@@ -80,7 +81,7 @@ async function cleanUp() {
   if (errors.length) throw errors[0];
 }
 afterEach(async () => {
-  disk.rename = disk.link = disk.open = disk.lstat = disk.read = ps.fails = undefined;
+  disk.rename = disk.link = disk.open = disk.lstat = disk.read = disk.sync = ps.fails = undefined;
   await cleanUp();
   expect(existsSync(join(root, "default-user"))).toBe(false);
   await server.close();
@@ -2044,6 +2045,33 @@ describe("the service process", () => {
       expect([mac.text(), loadDevice(files, false)]).toEqual([plist, DEVICE]);
     });
 
+    it("does not connect at any login while the disk refuses new records, also when the service file stays", async () => {
+      saveDevice(files, DEVICE);
+      const plist = installed();
+      chmodSync(dirname(mac.plist()), 0o500);
+      try {
+        const t = service();
+        await server.until(() => server.peers.length === 1);
+        // From here on, each new record fails. The locks still work, so they do not stop the next start.
+        disk.open = (path) => { if (dirname(path) === files.dir && /\/(replaced|revoked|write-check)\./.test(path)) throw broken("EIO"); };
+        server.peers[0]!.socket.close(BRIDGE_CLOSE.replaced);
+        expect(await t.done).toBe(0);
+        expect(t.text()).toContain("Caution: Warden could not remove the file of the bridge service.");
+        expect(readRevocation(files, DEVICE).state).toBe("active");
+        for (let count = 0; count < 2; count++) {
+          await login();
+          expect([mac.state(), mac.text(), server.upgrades.length]).toEqual(["running", plist, 1]);
+        }
+      } finally { chmodSync(dirname(mac.plist()), 0o700); }
+      // The remaining limit: after the disk works again, nothing on this Mac knows of the replacement.
+      disk.open = undefined;
+      mac.login();
+      const next = service();
+      await server.until(() => server.peers.length === 2);
+      next.signals.emit("SIGTERM");
+      expect(await next.done).toBe(0);
+    });
+
     it.each([true, false])("a service that launchd stops does not wait for the lock of its label (another command has it: %s)", async (busy) => {
       saveDevice(files, DEVICE);
       installed();
@@ -2538,6 +2566,71 @@ describe("the service process", () => {
     const circle = new Error("circle");
     circle.cause = circle;
     expect([isLasting(circle), isLasting(undefined), isLasting("EPERM")]).toEqual([false, false, false]);
+  });
+
+  describe("the write check before the service connects", () => {
+    const checks = () => readdirSync(files.dir).filter((name) => name.startsWith("write-check"));
+    const isCheck = (path: string) => path.startsWith(files.writeCheck);
+
+    it.each<[string, string, () => void]>([
+      ["the new file", "EIO", () => { disk.open = (path) => { if (isCheck(path)) throw broken("EIO"); }; }],
+      ["the write to the disk", "ENOSPC", () => { disk.sync = () => { throw broken("ENOSPC"); }; }],
+      ["the rename", "EROFS", () => { disk.rename = (_from, to) => { if (isCheck(to)) throw broken("EROFS"); }; }],
+    ])("an error of %s (%s) ends the service with 0 and without a connection, and keeps the pair and the service", async (_name, _code, arm) => {
+      saveDevice(files, DEVICE);
+      const plist = installed();
+      arm();
+      const t = service();
+      expect(await t.done).toBe(0);
+      expect(t.text()).toContain("Warden cannot write in the bridge folder, so the bridge service does not connect.");
+      expect(t.text()).toContain("Correct the problem, then run warden service start.");
+      expect([server.upgrades.length, checks(), existsSync(files.lock), existsSync(files.pairLock)]).toEqual([0, [], false, false]);
+      expect([loadDevice(files, false), mac.text(), mac.changes(), readRevocation(files, DEVICE).state]).toEqual([DEVICE, plist, [], "active"]);
+      // The disk works again, so the next start connects.
+      disk.open = disk.sync = disk.rename = undefined;
+      const next = service();
+      await server.until(() => server.peers.length === 1);
+      next.signals.emit("SIGTERM");
+      expect(await next.done).toBe(0);
+    });
+
+    it("runs at each login before the connection, and leaves no file", async () => {
+      saveDevice(files, DEVICE);
+      installed();
+      // A start that stopped in the middle of the check left this file.
+      writeFileSync(files.writeCheck, "", { mode: 0o600 });
+      mac.startup = "silent";
+      for (let login = 1; login <= 2; login++) {
+        mac.login();
+        const connected: number[] = [];
+        disk.sync = () => { connected.push(server.upgrades.length); };
+        const t = service();
+        await server.until(() => server.peers.length === login);
+        expect([connected, checks()]).toEqual([[login - 1], []]);
+        t.signals.emit("SIGTERM");
+        expect(await t.done).toBe(0);
+      }
+    });
+
+    it("still removes the service of a revoked device while the disk refuses each write", async () => {
+      saveDevice(files, DEVICE);
+      installed();
+      saveRevoked(files, DEVICE.deviceId);
+      disk.sync = () => { throw broken("EIO"); };
+      expect(await service().done).toBe(0);
+      expect([existsSync(mac.plist()), server.upgrades.length]).toEqual([false, 0]);
+    });
+
+    it("does not stop a bridge that the owner starts in a terminal", async () => {
+      saveDevice(files, DEVICE);
+      disk.sync = () => { throw broken("EIO"); };
+      const signals = new EventEmitter();
+      const done = setup({}, { signals }).run("start");
+      cleanups.push(async () => { signals.emit("SIGTERM"); await done.catch(() => {}); });
+      await server.until(() => server.peers.length === 1);
+      signals.emit("SIGTERM");
+      expect(await done).toBe(0);
+    });
   });
 
   it("starts again after a lock that a full disk refused", async () => {

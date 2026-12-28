@@ -4,16 +4,16 @@
  * content, so no token reaches a terminal or a log.
  */
 import { randomBytes } from "node:crypto";
-import { closeSync, constants, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { closeSync, constants, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, isAbsolute, join } from "node:path";
 import { acquireLock, parseOwner, processStart as startOfProcess, type LockOwner, type ProcessLock } from "../../process-lock.js";
 import { privateWrite, privateWriteKept } from "../../token-files.js";
 import { BRIDGE_ID, parseBridgeToken, validDeviceLabel } from "../validate.js";
 
-export interface BridgeFiles { dir: string; device: string; policy: string; paused: string; disconnecting: string; generation: string; serverPause: string; status: string; revoked: string; replaced: string; replacedFallback: string; service: string; lock: string; pairLock: string; serviceLock: string }
+export interface BridgeFiles { dir: string; device: string; policy: string; paused: string; disconnecting: string; generation: string; serverPause: string; status: string; revoked: string; replaced: string; replacedFallback: string; service: string; writeCheck: string; lock: string; pairLock: string; serviceLock: string }
 export function bridgeFiles(home: string): BridgeFiles {
   const dir = join(home, "bridge");
-  return { dir, device: join(dir, "device.json"), policy: join(dir, "policy.json"), paused: join(dir, "paused"), disconnecting: join(dir, "disconnecting"), generation: join(dir, "pause-generation"), serverPause: join(dir, "server-pause"), status: join(dir, "status.json"), revoked: join(dir, "revoked"), replaced: join(dir, "replaced"), replacedFallback: join(dir, "replaced.fallback"), service: join(dir, "service.json"), lock: join(dir, "daemon.lock"), pairLock: join(dir, "pair.lock"), serviceLock: join(dir, "service.lock") };
+  return { dir, device: join(dir, "device.json"), policy: join(dir, "policy.json"), paused: join(dir, "paused"), disconnecting: join(dir, "disconnecting"), generation: join(dir, "pause-generation"), serverPause: join(dir, "server-pause"), status: join(dir, "status.json"), revoked: join(dir, "revoked"), replaced: join(dir, "replaced"), replacedFallback: join(dir, "replaced.fallback"), service: join(dir, "service.json"), writeCheck: join(dir, "write-check"), lock: join(dir, "daemon.lock"), pairLock: join(dir, "pair.lock"), serviceLock: join(dir, "service.lock") };
 }
 
 /** The marker of one pair: bridge/revoked.<key> or bridge/replaced.<key>. The key is a pair ID, or the device ID of a pair without one. */
@@ -166,6 +166,25 @@ export function saveRevoked(files: BridgeFiles, deviceId: string): void { saveEn
 export function saveReplaced(files: BridgeFiles, deviceId: string): void {
   try { saveEnd(files, files.replaced, deviceId); }
   catch { if (!unfinished(files, files.replaced).length) closeSync(openSync(files.replacedFallback, constants.O_WRONLY | constants.O_CREAT | constants.O_NOFOLLOW, 0o600)); }
+}
+
+/**
+ * The background service calls this before it connects. It does the steps of a record with a file that has no meaning: a new file, a
+ * write that reaches the disk, a rename and a removal. When one of them fails, Warden can also fail to record a revocation or a
+ * replacement, so the service must not connect. The error is always one for the owner, so launchd does not repeat the start.
+ * The caller holds the daemon lock.
+ */
+export function checkRecordWrite(files: BridgeFiles): void {
+  const temporary = `${files.writeCheck}.${randomBytes(8).toString("hex")}.tmp`;
+  try {
+    const fd = openSync(temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+    try { writeFileSync(fd, `${JSON.stringify({ version: 1, check: "write" })}\n`); fsyncSync(fd); } finally { closeSync(fd); }
+    renameSync(temporary, files.writeCheck);
+    rmSync(files.writeCheck);
+  } catch (cause) {
+    try { rmSync(temporary, { force: true }); } catch { /* The file has no meaning, and an uninstall knows its name. */ }
+    throw new BridgeSetupError("Warden cannot write in the bridge folder, so the bridge service does not connect. Without a write, Warden cannot save that Hosted Warden revoked or replaced this Mac. Make sure that the disk is not full and that you can write in the bridge folder.", { cause });
+  }
 }
 
 /** After an error, the temporary file stays, because it stops the background service as the complete record does. */

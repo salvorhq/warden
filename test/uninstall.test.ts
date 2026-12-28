@@ -1666,9 +1666,9 @@ describe.each(["darwin", "linux"])("uninstall on %s", platform => {
   });
 
   const hex = "0123456789abcdef";
-  const paired = Object.fromEntries(["device.json", "policy.json", "paused", "disconnecting", "pause-generation", "status.json", "daemon.lock", "pair.lock", "service.lock", "revoked", "replaced", "service.json", "server-pause", ".DS_Store",
+  const paired = Object.fromEntries(["device.json", "policy.json", "paused", "disconnecting", "pause-generation", "status.json", "daemon.lock", "pair.lock", "service.lock", "revoked", "replaced", "service.json", "server-pause", "write-check", ".DS_Store",
     "revoked." + hex + ".tmp", "replaced." + hex + ".tmp", "replaced.fallback", "revoked." + hex + hex, "replaced." + hex + hex.slice(8),
-    "status.json." + hex + ".tmp", "daemon.lock.recovery", "pair.lock." + hex + hex, "pair.lock." + hex + hex + "." + hex + ".tmp", "device.json." + hex + hex]
+    "status.json." + hex + ".tmp", "write-check." + hex + ".tmp", "daemon.lock.recovery", "pair.lock." + hex + hex, "pair.lock." + hex + hex + "." + hex + ".tmp", "device.json." + hex + hex]
     // The process of each lock ended.
     .map(name => [name, /^(daemon|pair)\.lock$/.test(name) ? lock(40) : name === "service.json" ? JSON.stringify({ version: 1, label: "dev.warden.bridge", generation: "first", state: "installed", programs: [] }) : ""]));
   it.each([["paired", paired], ["disconnected", { "policy.json": "{}", "pause-generation": "x" }], ["empty", {}]])("removes the data folder with the files of a bridge that is %s, only on macOS", async (_name, files) => {

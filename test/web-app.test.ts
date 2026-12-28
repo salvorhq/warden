@@ -1502,3 +1502,17 @@ describe("live approvals", () => {
       expect(p.link.badge).toBeNull();
     });
 });
+
+it("the target of an email rule follows the decision in the editor", () => {
+  const fields: Record<string, { value: string }> = { decision: { value: "deny" }, operation: { value: "*" } };
+  const form = { ...events(), elements: { namedItem: (name: string) => fields[name] ?? null } };
+  const verbs = { "deny|*|0|gmail": "read, change or send", "allow|*|0|gmail": "to read" };
+  const verb = { textContent: "", closest: () => form, hasAttribute: () => false, getAttribute: (name: string) => name === "data-verbs" ? JSON.stringify(verbs) : "gmail" };
+  const targets = { "deny|*": "email with x@y.example", "allow|*": "emails from x@y.example" };
+  const phrase = { textContent: "", getAttribute: () => JSON.stringify(targets) };
+  load({ verb }, { ".sentence .phrase[data-targets]": [phrase] });
+  expect(`${verb.textContent} ${phrase.textContent}`).toBe("read, change or send email with x@y.example");
+  fields.decision!.value = "allow";
+  form.fire("change");
+  expect(`${verb.textContent} ${phrase.textContent}`).toBe("to read emails from x@y.example");
+});

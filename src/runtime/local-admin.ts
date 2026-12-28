@@ -11,8 +11,9 @@ import { SettingRefusedError, type AdminApi, type ConnectionsStatus } from "../p
 import type { ConfigProvider } from "../ports/config.js";
 import { recentAutoAccepts, toolChangePatch } from "../upstream/trust.js";
 import { ensureWebToken, rotateWebToken } from "../web/auth.js";
+import { gmailAccess } from "../gmail/accounts.js";
 import { vaultDefaultOf } from "../web/pages/rules.js";
-import { RuleChanges } from "../web/rule-changes.js";
+import { RuleChanges, SELF_HOSTED_WRITES, SOURCE_WRITES } from "../web/rule-changes.js";
 
 export interface LocalAdminOptions {
   /** The settings reader and writer of this context. */
@@ -33,7 +34,9 @@ export interface LocalAdmin {
 
 export function localAdmin(app: App, options: LocalAdminOptions): LocalAdmin {
   const now = options.now ?? Date.now;
-  const changes = new RuleChanges(app.db, app.rules, app.audit, () => new Date(now()), vaultDefaultOf(app));
+  // The hosted profile only reads Gmail: no Gmail write rule, and no Gmail write access in the status.
+  const { hosted } = app.profile;
+  const changes = new RuleChanges(app.db, app.rules, app.audit, () => new Date(now()), vaultDefaultOf(app), hosted ? SOURCE_WRITES : SELF_HOSTED_WRITES);
   const chain = new AuditChainMonitor(app.audit, { now, ...options.chain });
   const tokenPath = options.webTokenPath ?? app.paths.web.token;
 
@@ -49,6 +52,7 @@ export function localAdmin(app: App, options: LocalAdminOptions): LocalAdmin {
   const localStatus = async () => ({
     accounts: app.emailAccounts.list(), notion: app.notionStatus(), granola: app.granolaStatus(), superlist: app.superlistStatus(),
     calendar: calendarAccess(app.emailAccounts, app.googleTokens), drive: driveAccess(app.emailAccounts, app.googleTokens),
+    ...(hosted ? {} : { gmail: gmailAccess(app.emailAccounts, app.googleTokens) }),
   });
 
   const admin: AdminApi = {

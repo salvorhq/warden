@@ -3,6 +3,7 @@ import type { AuditLog, RuleSnapshot } from "../audit.js";
 import type { RuleOperation, WriteRuleOperation } from "../messages/types.js";
 import type { RuleRow, RuleStore } from "../rules.js";
 import type { RuleDecision } from "../types.js";
+import { ACCOUNT_SCOPE } from "../messages/email/uri.js";
 import { INBOX, listIdOf } from "../superlist/types.js";
 import { ruleAgent, takesOperation } from "./targets.js";
 import { RULE_OPERATIONS, RuleChangedError } from "../rules.js";
@@ -22,6 +23,8 @@ export interface SourceWrites {
   writeAllowOn: (resource: string) => boolean;
   /** The error when an allow for a write names a wider target. */
   writeAllowError: string;
+  /** The writes that always ask. Only a Deny or an Ask can name them. */
+  neverAllow?: { operations: ReadonlySet<WriteRuleOperation>; error: string };
   /** false: the source has no digest, so a digest rule means nothing. */
   digest: boolean;
 }
@@ -54,14 +57,29 @@ export const SOURCE_WRITES: Readonly<Record<string, SourceWrites>> = Object.free
   },
 });
 
+/**
+ * Self-hosted Warden can also write to Gmail. The hosted service only reads it, so SOURCE_WRITES is the default and holds no
+ * Gmail entry. In email rules, create and update act on drafts, move acts on labels, and delete covers Trash and the deletion
+ * of a draft. No operation names a send. Only a rule on one exact account can allow a write (GmailWritePolicy).
+ */
+export const SELF_HOSTED_WRITES: Readonly<Record<string, SourceWrites>> = Object.freeze({
+  ...SOURCE_WRITES,
+  email: {
+    label: "Gmail", writes: new Set<WriteRuleOperation>(["create", "update", "move", "delete"]),
+    writeAllowOn: (resource: string) => ACCOUNT_SCOPE.test(resource),
+    writeAllowError: "To let an agent change drafts or labels without asking you, choose one email account.", digest: true,
+    neverAllow: { operations: new Set<WriteRuleOperation>(["delete"]), error: "Warden always asks before an agent deletes a draft or moves an email to Trash. Choose Deny or Ask." },
+  },
+});
+
 /** Every write operation that some source has. */
 const WRITES = new Set<string>(Object.values(SOURCE_WRITES).flatMap((s) => [...s.writes]));
 export const isWriteOperation = (op?: string): boolean => op !== undefined && WRITES.has(op);
 
 /** The map entry for a resource, or null. Own keys only, so "constructor:" or "__proto__:" finds nothing. */
-export function sourceWritesOf(resource: string): SourceWrites | null {
+export function sourceWritesOf(resource: string, sources = SOURCE_WRITES): SourceWrites | null {
   const source = /^([a-z][a-z0-9_-]{0,31}):/.exec(resource)?.[1];
-  return source && Object.hasOwn(SOURCE_WRITES, source) ? SOURCE_WRITES[source]! : null;
+  return source && Object.hasOwn(sources, source) ? sources[source]! : null;
 }
 
 /** The write operations that rules on this resource may name. None for an unknown source. */
@@ -69,15 +87,16 @@ export function writeOperationsOf(resource: string): ReadonlySet<WriteRuleOperat
   return sourceWritesOf(resource)?.writes ?? new Set();
 }
 
-export function checkWriteRule(resource: string, operation: string, decision: string): void {
-  const entry = sourceWritesOf(resource);
+export function checkWriteRule(resource: string, operation: string, decision: string, sources = SOURCE_WRITES): void {
+  const entry = sourceWritesOf(resource, sources);
   if (operation === "digest" && entry && !entry.digest) throw new RuleInputError(`${entry.label} has no digest. Choose another kind of request.`);
   if (!isWriteOperation(operation)) return;
   if (!entry?.writes.has(operation as WriteRuleOperation)) {
-    const owners = Object.values(SOURCE_WRITES).filter((s) => s.writes.has(operation as WriteRuleOperation)).map((s) => s.label);
+    const owners = Object.values(sources).filter((s) => s.writes.has(operation as WriteRuleOperation)).map((s) => s.label);
     const names = owners.length > 1 ? `${owners.slice(0, -1).join(", ")} and ${owners.at(-1)}` : owners[0];
     throw new RuleInputError(`Only ${names} rules can limit changes of this kind.`);
   }
+  if (decision === "allow" && entry.neverAllow?.operations.has(operation as WriteRuleOperation)) throw new RuleInputError(entry.neverAllow.error);
   if (decision === "allow" && !entry.writeAllowOn(resource)) throw new RuleInputError(entry.writeAllowError);
 }
 
@@ -109,7 +128,7 @@ function snapshot(row: RuleRow): RuleSnapshot {
   return { agent: row.agent, resource: row.resource, operation: row.operation, decision: row.decision, source: row.source, note: row.note };
 }
 
-export function checkRuleInput(resource: string, input: RuleInput): { agent: string; decision: RuleDecision; operation: RuleOperation; note: string | null } {
+export function checkRuleInput(resource: string, input: RuleInput, sources = SOURCE_WRITES): { agent: string; decision: RuleDecision; operation: RuleOperation; note: string | null } {
   const agent = ruleAgent(input.agent);
   if (!AGENT_PATTERN.test(agent)) throw new RuleInputError("Choose an agent from the list.");
   if (!DECISIONS.has(input.decision)) throw new RuleInputError("Choose what Warden does: allow, deny or ask.");
@@ -118,7 +137,7 @@ export function checkRuleInput(resource: string, input: RuleInput): { agent: str
   if (operation !== "*" && !takesOperation(resource)) throw new RuleInputError("Only email, WhatsApp, Granola, Notion, Superlist, calendar and Google Drive rules can limit the kind of request.");
   // Warden never stores 'primary' as a calendar ID. Agent calls use the real ID, so such a rule would never match.
   if (/^gcal:(?:calendar|event):primary(?::|$)/i.test(resource)) throw new RuleInputError("Choose the calendar by its name or ID, not 'primary'.");
-  checkWriteRule(resource, operation, input.decision);
+  checkWriteRule(resource, operation, input.decision, sources);
   const note = input.note.replace(/[\u0000-\u001f\u007f]/g, " ").trim();
   if (note.length > MAX_NOTE) throw new RuleInputError(`Keep the note to ${MAX_NOTE} characters or less.`);
   return { agent, decision: input.decision as RuleDecision, operation: operation as RuleOperation, note: note || null };
@@ -142,10 +161,12 @@ export function newFullDriveAgent(resource: string, input: RuleInput, before?: R
  */
 export class RuleChanges {
   constructor(private readonly db: SqlDatabase, private readonly rules: RuleStore, private readonly audit: AuditLog,
-    private readonly now: () => Date = () => new Date(), private readonly vaultDefault?: VaultDefaultOf) {}
+    private readonly now: () => Date = () => new Date(), private readonly vaultDefault?: VaultDefaultOf,
+    /** The sources that rules can let an agent write to. Self-hosted: SELF_HOSTED_WRITES. */
+    private readonly sources = SOURCE_WRITES) {}
 
   create(resource: string, input: RuleInput): RuleRow {
-    const value = checkRuleInput(resource, input);
+    const value = checkRuleInput(resource, input, this.sources);
     return this.db.transaction(() => {
       const row = this.rules.createOwnerRule(value.agent, resource, value.decision, value.operation, value.note);
       this.log("create", row.id, undefined, row);
@@ -162,7 +183,7 @@ export class RuleChanges {
       const before = this.rules.get(id);
       if (!before || before.source !== "owner") return undefined;
       if (input.confirmedDrive !== true && newFullDriveAgent(before.resource, input, before) !== undefined) throw new FullDriveUnconfirmedError();
-      const row = this.rules.updateOwnerRule(id, checkRuleInput(before.resource, input));
+      const row = this.rules.updateOwnerRule(id, checkRuleInput(before.resource, input, this.sources));
       if (row) this.log("update", id, before, row);
       return row;
     }).immediate();

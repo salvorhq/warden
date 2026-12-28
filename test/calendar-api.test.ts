@@ -98,7 +98,7 @@ describe("scopes", () => {
   it("the reconsent URL asks for the union with prompt=consent and include_granted_scopes", () => {
     const url = new URL(authorizationUrl({ clientId: "cid", clientSecret: "s", authUrl: "https://auth.example/auth", tokenUrl: "", revokeUrl: "" },
       { redirectUri: "http://127.0.0.1:7412/oauth/google/callback", state: "st", challenge: "ch", loginHint: "alex@salvor.example", reconsent: true }));
-    expect(url.searchParams.get("scope")!.split(" ")).toEqual([GMAIL_READONLY, CALENDAR_READONLY, CALENDAR_EVENTS, DRIVE_READONLY, DRIVE]);
+    expect(url.searchParams.get("scope")!.split(" ")).toEqual([GMAIL_READONLY, "https://www.googleapis.com/auth/gmail.modify", CALENDAR_READONLY, CALENDAR_EVENTS, DRIVE_READONLY, DRIVE]);
     expect(url.searchParams.get("prompt")).toBe("consent");
     expect(url.searchParams.get("include_granted_scopes")).toBe("true");
     expect(url.searchParams.get("access_type")).toBe("offline");

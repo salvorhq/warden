@@ -61,6 +61,13 @@ function readPayload(json: string | null): PendingPayload | null {
   return { connector: null, version: null, payload: value };
 }
 
+/**
+ * What stays of the payload of a finished request. The answer has `cleared: true`, so the store does not clear it again.
+ * It must not throw, also for a payload that the connector cannot read.
+ */
+export type ClearPayload = (payload: unknown) => { cleared: true };
+const isCleared = (stored: PendingPayload | null): boolean => (stored?.payload as { cleared?: unknown } | null | undefined)?.cleared === true;
+
 /** `native_approval` is a column of an old release. It has no effect. */
 type StoredRequest = Omit<PendingRequest, "items" | "payload"> & { native_approval: number; operation: string | null };
 
@@ -75,12 +82,61 @@ const STATE_FOR: Record<ItemAnswer, ItemState> = {
 };
 
 export class PendingStore {
+  /** The connectors whose payload must not stay after the end of a request, by their ID. */
+  private readonly clears = new Map<string, ClearPayload>();
+
   constructor(
     private readonly db: SqlDatabase,
     private readonly now: () => Date = () => new Date(),
     /** when set, each expiry that this store applies writes one audit entry in the same transaction. */
     private readonly audit: Pick<AuditLog, "append"> | null = null,
   ) {}
+
+  /** The lifecycle calls it for each connector that has PayloadCodec.clear. The store itself knows no connector. */
+  clearWith(connector: string, clear: ClearPayload): void { this.clears.set(connector, clear); }
+
+  /**
+   * Clears the content of a finished request. A connector has one of two ways to say what stays:
+   * PayloadCodec.finished gave the metadata with the request, and it replaces the payload.
+   * PayloadCodec.clear makes it from the stored payload now. The purpose and the task ID go too: the agent writes them, so they can repeat the content.
+   * A request is finished when no item is open and no provider call of it can be in progress. An approved request that did not
+   * run yet keeps its payload, and so does one that got its approval back (failed_before_send). An intent without a result counts
+   * as in progress for 10 minutes, as for the reconcile command.
+   * Every change of a state calls it in the same transaction. Returns true when it changed the row.
+   */
+  clearFinished(id: string): boolean {
+    return this.db.transaction(() => {
+      const row = statement(this.db, "SELECT operation, operation LIKE ? AS held FROM pending_requests WHERE id = ?").get(HOLDS_CONTENT, id) as { operation: string | null; held: number | null } | undefined;
+      const stored = row?.held || !this.clears.size ? null : readPayload(row?.operation ?? null);
+      const clear = stored?.connector && !isCleared(stored) ? this.clears.get(stored.connector) : undefined;
+      if (!row?.held && !clear) return false;
+      if (statement(this.db, "SELECT 1 FROM pending_items WHERE request_id = ? AND state IN ('pending','approved_once','approved_always')").get(id)) return false;
+      const running = new Date(this.now().getTime() - INTENT_RECONCILE_AGE_MS).toISOString();
+      if (statement(this.db, "SELECT 1 FROM write_executions WHERE request_id = ? AND state = 'intent' AND updated_at > ?").get(id, running)) return false;
+      if (!stored || !clear) return this.clearContent(id);
+      return statement(this.db, "UPDATE pending_requests SET operation = ?, purpose = '', task_id = NULL WHERE id = ?")
+        .run(JSON.stringify({ [ENVELOPE]: 1, connector: stored.connector, version: stored.version, payload: clear(stored.payload) }), id).changes === 1;
+    }).immediate();
+  }
+
+  /**
+   * Applies each due expiry and clears each finished request, for the connectors with PayloadCodec.clear. So the content of an
+   * expired request does not wait for somebody to read it. The server calls it at its start and every few minutes.
+   */
+  sweepFinished(): number {
+    let cleared = 0;
+    for (const connector of this.clears.keys()) {
+      const rows = statement(this.db, `SELECT id, expires_at FROM pending_requests WHERE CASE WHEN json_valid(operation) THEN
+        json_extract(operation, '$.connector') = ? AND json_extract(operation, '$.payload.cleared') IS NULL END`).all(connector) as Array<{ id: string; expires_at: string }>;
+      for (const { id, expires_at } of rows) {
+        // The expiry clears the row too. A finished row from before this rule, or after a crash, has no open item.
+        if (this.now().toISOString() >= expires_at) this.get(id);
+        this.clearFinished(id);
+        if (isCleared(this.peek(id)?.payload ?? null)) cleared++;
+      }
+    }
+    return cleared;
+  }
 
   create(
     input: {
@@ -154,7 +210,10 @@ export class PendingStore {
   }
 
   private readRequest(req: StoredRequest, applyExpiry = true): PendingRequest {
-    if (applyExpiry && this.now().toISOString() >= req.expires_at) this.expire(req);
+    // An expiry can clear the payload, so the answer has the row as it is after it.
+    if (applyExpiry && this.now().toISOString() >= req.expires_at && this.expire(req)) {
+      req = statement(this.db, "SELECT * FROM pending_requests WHERE id = ?").get(req.id) as StoredRequest;
+    }
     const items = statement(this.db, "SELECT resource, description, reason, state, count FROM pending_items WHERE request_id = ? ORDER BY rowid")
       .all(req.id) as PendingItemRow[];
     const { native_approval: _native, operation, ...stored } = req;
@@ -166,37 +225,27 @@ export class PendingStore {
    * transaction: when the audit append fails, the expiry rolls back and the error goes up (fail closed). Only the call that
    * changes the items writes the entry, so an expiry is written once.
    * ts is the write time. expired_at holds the time the request expired.
+   * The entry has no purpose and no task ID when the payload of the connector must not stay (auditEntry in the lifecycle has the same rule).
    */
-  private expire(req: { id: string; agent: string; purpose: string; task_id: string | null; expires_at: string }): void {
-    this.db.transaction(() => {
+  private expire(req: Pick<StoredRequest, "id" | "agent" | "purpose" | "task_id" | "expires_at" | "operation">): boolean {
+    return this.db.transaction(() => {
       const open = statement(this.db, `SELECT resource FROM pending_items WHERE request_id = ? AND state IN (${OPEN_STATES.map(() => "?").join(",")}) ORDER BY rowid`)
         .all(req.id, ...OPEN_STATES) as Array<{ resource: string }>;
-      if (!open.length) return;
+      if (!open.length) return false;
       statement(this.db, "UPDATE pending_items SET state = 'expired' WHERE request_id = ? AND state IN ('pending','approved_once','approved_always')").run(req.id);
+      const cleared = this.clears.has(readPayload(req.operation)?.connector ?? "");
       this.audit?.append({
-        ts: this.now().toISOString(), agent: req.agent, tool: "request_expired", question: null, purpose: req.purpose, task_id: req.task_id,
+        ts: this.now().toISOString(), agent: req.agent, tool: "request_expired", question: null, purpose: cleared ? null : req.purpose, task_id: cleared ? null : req.task_id,
         jev: null, approval_path: "none", weak: false, status: "expired", request_id: req.id, expired_at: req.expires_at,
         note: `Expired at ${req.expires_at}`,
         items: open.map(({ resource }) => ({ resource, rule: "approval expiry", decision: "ask" as const, outcome: "expired" })),
       });
       this.clearFinished(req.id);
+      return true;
     }).immediate();
   }
 
-  /**
-   * Replaces the content of a finished request with its metadata, for a connector that gave one (PayloadCodec.finished).
-   * A request is finished when no item is open and no provider call of it can still be in progress. After failed_before_send
-   * the approval is open again, so the content stays for the retry. Returns true when it cleared the content.
-   */
-  clearFinished(id: string): boolean {
-    const open = statement(this.db, `SELECT 1 FROM pending_items WHERE request_id = ? AND state IN (${OPEN_STATES.map(() => "?").join(",")}) LIMIT 1`).get(id, ...OPEN_STATES);
-    if (open) return false;
-    const since = new Date(this.now().getTime() - INTENT_RECONCILE_AGE_MS).toISOString();
-    if (statement(this.db, "SELECT 1 FROM write_executions WHERE request_id = ? AND state = 'intent' AND updated_at > ? LIMIT 1").get(id, since)) return false;
-    return this.clearContent(id);
-  }
-
-  /** Replaces the content of a request with its metadata, whatever its state. The items and the write commands do not change. */
+  /** Replaces the content of a request with its metadata (PayloadCodec.finished), whatever its state. The items and the write commands do not change. */
   private clearContent(id: string): boolean {
     const row = statement(this.db, "SELECT operation FROM pending_requests WHERE id = ? AND operation LIKE ?").get(id, HOLDS_CONTENT) as { operation: string } | undefined;
     if (!row) return false;
@@ -205,8 +254,8 @@ export class PendingStore {
   }
 
   /**
-   * Applies a due expiry to each request that still holds content, and clears the finished ones. No later call may come for
-   * such a request, so the self-hosted service runs this at the start and on a timer. A crash during a provider call is cleared here too.
+   * The same for the connectors with PayloadCodec.finished: applies a due expiry to each request that still holds content, and
+   * clears the finished ones. No later call may come for such a request, so the self-hosted service runs this at the start and on a timer. A crash during a provider call is cleared here too.
    */
   sweep(): void {
     const rows = statement(this.db, "SELECT id FROM pending_requests WHERE operation LIKE ?").all(HOLDS_CONTENT) as Array<{ id: string }>;
@@ -261,13 +310,14 @@ export class PendingStore {
   /**
    * The only way to give an approval back (plan decision 6). Call it only with proof that the provider did not make the change:
    * Warden did not send the request, or the provider refused it (HTTP 429, a blocked tool).
-   * A time-out or an unknown result is NOT proof. Then the claim stays.
+   * A time-out or an unknown result is NOT proof. Then the claim stays. It also stays when PayloadCodec.clear cleared the payload: nothing can run.
    * `byRule`: the items that only a rule approved. The owner did not answer them, so they wait for an answer again.
    */
   cancelIfUnsent(id: string, uris: string[], byRule: readonly string[] = []): string[] {
     const stmt = statement(this.db, "UPDATE pending_items SET state = ? WHERE request_id = ? AND resource = ? AND state = 'delivered'");
     return this.db.transaction(() => {
-      if (!this.get(id)) return [];
+      const request = this.get(id);
+      if (!request || isCleared(request.payload)) return [];
       return uris.filter((uri) => stmt.run(byRule.includes(uri) ? "pending" : "approved_once", id, uri).changes === 1);
     }).immediate();
   }

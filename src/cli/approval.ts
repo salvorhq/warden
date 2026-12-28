@@ -4,6 +4,7 @@ import { terminal } from "./interactive.js";
 import { renderApprovals } from "./list-views.js";
 import { approvalGuidance, renderApprovalDetail, renderApprovalDecision } from "./detail-views.js";
 import { parseArgs } from "node:util";
+import { GMAIL_REQUEST_ITEM } from "../messages/types.js";
 import { UNKNOWN, type Command } from "./shared.js";
 
 export const approval: Command = async (sub, rest, { io, openManaged }) => {
@@ -34,7 +35,9 @@ export const approval: Command = async (sub, rest, { io, openManaged }) => {
       return 0;
     }
     io.out(JSON.stringify(request, null, 2));
-    if (!values.json && request.operation) io.out(approvalGuidance(request));
+    // A Gmail request that is answered or finished needs no answer.
+    const closed = request.items.some((i) => i.resource === GMAIL_REQUEST_ITEM) && !request.items.some((i) => i.state === "pending");
+    if (!values.json && request.operation && !closed) io.out(approvalGuidance(request));
     return 0;
   }
   if (sub && ["allow", "deny"].includes(sub)) {

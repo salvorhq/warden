@@ -264,6 +264,18 @@ if (kind) {
   };
   kind.addEventListener("change", sync);
   sync();
+  // An email target has another phrase when the new rule also covers changes, as in the form that changes a rule.
+  const phrased = [...document.querySelectorAll("#kind option[data-phrases]")].map((option) => [option, JSON.parse(option.getAttribute("data-phrases"))]);
+  const name = () => {
+    const key = `${kind.form.elements.namedItem("decision").value}|${kind.form.elements.namedItem("operation").value}`;
+    for (const [option, phrases] of phrased) if (phrases[key]) option.textContent = phrases[key];
+  };
+  if (phrased.length) {
+    kind.form.addEventListener("change", name);
+    // The browser can bring back an earlier choice of the form.
+    window.addEventListener("pageshow", name);
+    name();
+  }
   // the warning of the add form follows each field.
   const warning = document.getElementById("add-warning");
   if (warning) {
@@ -282,6 +294,8 @@ if (verb) {
   let verbs = {};
   try { verbs = JSON.parse(verb.getAttribute("data-verbs") || "{}"); } catch { /* keep the server text */ }
   const form = verb.closest("form");
+  // An email rule has another target phrase when it also covers changes. A rule for a page or a list has another one when it
+  // also covers the things inside.
   const update = () => {
     const kindField = form.elements.namedItem("kind");
     const vault = kindField ? kindField.value === "vault" : verb.hasAttribute("data-vault");
@@ -289,12 +303,13 @@ if (verb) {
     const operation = vault ? "*" : (form.elements.namedItem("operation")?.value || "*");
     // a calendar or Drive target uses its own verbs for the writes.
     const kind = kindField ? kindField.value : "";
-    const source = kindField ? (kind.startsWith("gcal-") ? "gcal" : kind.startsWith("gdrive-") ? "gdrive" : kind.startsWith("superlist-") ? "superlist" : "") : verb.getAttribute("data-source") || "";
+    const source = kindField ? (kind.startsWith("gcal-") ? "gcal" : kind.startsWith("gdrive-") ? "gdrive" : kind.startsWith("superlist-") ? "superlist" : kind.startsWith("email-") ? "gmail" : kind === "label" ? "label" : "") : verb.getAttribute("data-source") || "";
     const text = (source && !vault && verbs[`${decision}|${operation}|0|${source}`]) || verbs[`${decision}|${operation}|${vault ? 1 : 0}`];
     if (text) verb.textContent = text;
-    // An Allow or an Ask rule for a new task covers one list. The other choices also cover the lists inside it.
-    const phrase = form.querySelector(".phrase[data-targets]");
-    if (phrase) phrase.textContent = JSON.parse(phrase.dataset.targets)[(phrase.dataset.exact || "").split(" ").includes(`${decision}|${operation}`) ? 1 : 0];
+    // Read the phrases each time: loadRuleNames can replace them with the names from the service.
+    const phrase = document.querySelector(".sentence .phrase[data-targets]");
+    const target = phrase && JSON.parse(phrase.getAttribute("data-targets"))[`${decision}|${operation}`];
+    if (target) phrase.textContent = target;
   };
   form.addEventListener("change", update);
   update();

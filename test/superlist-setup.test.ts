@@ -476,26 +476,27 @@ describe("rules and pages", () => {
       const allow = app.rules.setOwnerRule("*", list(CLIENTS), "allow", "create");
       const [, data, words] = await phraseOf(allow.id);
       expect(words).toBe("a Superlist list");
-      const exact = /data-exact="([^"]*)"/.exec(data!)![1]!.split(" ");
-      expect(exact).toEqual(expect.arrayContaining(["allow|create", "ask|create"]));
-      for (const wide of ["deny|create", "allow|*", "allow|read"]) expect(exact).not.toContain(wide);
+      const targets = /data-targets="([^"]*)"/.exec(data!)![1]!.replaceAll("&#34;", '"');
+      const phrases = JSON.parse(targets) as Record<string, string>;
+      for (const exact of ["allow|create", "ask|create"]) expect(phrases[exact]).toBe("a Superlist list");
+      for (const wide of ["deny|create", "allow|*", "allow|read"]) expect(phrases[wide]).toBe("a Superlist list and the lists inside it");
       app.rules.remove(allow.id);
       expect((await phraseOf(app.rules.setOwnerRule("*", list(CLIENTS), "deny", "create").id))[2]).toBe("a Superlist list and the lists inside it");
 
       // The script changes the words with the form.
       const script = readFileSync(new URL("../web/assets/app.js", import.meta.url), "utf8");
       const fields: Record<string, string> = { decision: "allow", operation: "create" };
-      const phrase = { textContent: "", dataset: { targets: JSON.stringify(["wide", "exact"]), exact: exact.join(" ") } };
+      const phrase = { textContent: "", getAttribute: () => targets };
       let change = () => {};
-      const form = { elements: { namedItem: (name: string) => (name in fields ? { value: fields[name] } : null) }, querySelector: () => phrase, addEventListener: (_: string, run: () => void) => { change = run; } };
+      const form = { elements: { namedItem: (name: string) => (name in fields ? { value: fields[name] } : null) }, addEventListener: (_: string, run: () => void) => { change = run; } };
       const verb = { getAttribute: () => null, hasAttribute: () => false, closest: () => form, textContent: "" };
-      const document = { addEventListener: () => {}, getElementById: (id: string) => (id === "verb" ? verb : null), querySelector: () => null, querySelectorAll: () => [] };
+      const document = { addEventListener: () => {}, getElementById: (id: string) => (id === "verb" ? verb : null), querySelector: (selector: string) => (selector === ".sentence .phrase[data-targets]" ? phrase : null), querySelectorAll: () => [] };
       runInNewContext(script, { document, location: { pathname: "/rules/1/edit" }, window: { addEventListener: () => {} }, fetch: vi.fn() });
-      expect(phrase.textContent).toBe("exact");
+      expect(phrase.textContent).toBe("a Superlist list");
       fields.decision = "deny"; change();
-      expect(phrase.textContent).toBe("wide");
+      expect(phrase.textContent).toBe("a Superlist list and the lists inside it");
       fields.decision = "allow"; fields.operation = "*"; change();
-      expect(phrase.textContent).toBe("wide");
+      expect(phrase.textContent).toBe("a Superlist list and the lists inside it");
     } finally { web.close(); }
   });
 

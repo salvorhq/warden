@@ -1,5 +1,6 @@
 import type { AuditEntry } from "../audit.js";
-import type { PendingItemRow, PendingRequest } from "../pending.js";
+import type { ClearPayload, PendingItemRow, PendingRequest } from "../pending.js";
+import type { WriteState } from "../executions.js";
 import type { ApprovalItem, ItemAnswer, WardenResponse } from "../types.js";
 import type { CallContext } from "./context.js";
 
@@ -57,11 +58,21 @@ export interface PayloadCodec<Op> {
   finished?(payload: Op): unknown;
   /** Reads a payload that this connector wrote in the envelope. Returns null when it cannot read that version: the request then fails closed. */
   read(version: number, payload: unknown, request?: PendingRequest): Op | null;
+  /**
+   * Optional: what stays of the payload after the request is finished (PendingStore.clearFinished). It must hold no content, and
+   * read() must still take it, so that the finished request shows. Absent: the payload stays as it is.
+   * The purpose and the task ID are free text of the agent, and they can repeat the content. So with this function the finished
+   * request loses them too, and no audit entry of this connector ever has them.
+   */
+  clear?: ClearPayload;
 }
 
 export interface OwnerView<Op> {
-  /** What the owner list and `warden approval show` print. It must not hold private content that the prompt did not show. */
-  summary(request: PendingRequest, op: Op): OwnerSummary;
+  /**
+   * What the owner list and `warden approval show` print. It must not hold private content that the prompt did not show.
+   * `writeState`: the state of the provider call of this request. undefined: there is none.
+   */
+  summary(request: PendingRequest, op: Op, writeState?: () => WriteState | undefined): OwnerSummary;
   /**
    * The first step of an owner answer. It throws when `resource` names an item that this request cannot answer alone.
    * The lifecycle then checks the agent and the selection, records the answers and writes the audit entry, in one transaction.
@@ -106,6 +117,9 @@ export const checkShape = <R extends { status: string }>(result: R): Omit<R, "st
 /** A rule on the displayed item cannot cover the call. A symbol keeps this hint out of the CLI JSON. */
 export const NO_EXACT_RULE = Symbol("no exact rule");
 
+/** An item as the owner sees it. "outcome_unknown": Warden used the approval, and it does not know if the provider made the change. */
+export type OwnerItem = Omit<PendingItemRow, "state"> & { state: PendingItemRow["state"] | "outcome_unknown" };
+
 /** One request in the owner's queue. The key order of the value is the printed order. */
 export interface OwnerSummary extends Pick<PendingRequest, "id" | "agent" | "approval_mode" | "question" | "purpose" | "task_id" | "created_at" | "expires_at"> {
   /** The call in public words: its name and its audit arguments. Null for a vault request. */
@@ -113,7 +127,7 @@ export interface OwnerSummary extends Pick<PendingRequest, "id" | "agent" | "app
   /** Two keys of the old printed shape. A connector that printed them before keeps them, always null. */
   granola?: null;
   notion?: null;
-  items: PendingItemRow[];
+  items: OwnerItem[];
   /** Set by the lifecycle when no registered connector can read the request. The owner can only deny it. */
   unreadable?: true;
   [NO_EXACT_RULE]?: boolean;

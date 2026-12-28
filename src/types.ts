@@ -138,6 +138,8 @@ export interface ApprovalPrompt {
   drive?: { write: boolean };
   /** a Superlist request. `question` holds the whole request; for a new task, one line for each field and each line of the notes. */
   superlist?: { write: boolean };
+  /** a Gmail change. `question` holds the full text of the change, on several lines. */
+  gmail?: true;
 }
 
 export type ApprovalResult =

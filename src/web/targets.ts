@@ -68,6 +68,9 @@ export const TARGET_FORM: Record<TargetKind, { phrase: string; ask: string; plac
   vault: { phrase: "your private detail", ask: "Name of the detail", placeholder: "person_dob" },
 };
 
+/** The label of the value field where Warden can also change Gmail. A rule there covers recipients too, not only senders. */
+export const GMAIL_TARGET_ASK: Partial<Record<TargetKind, string>> = { "email-domain": "Email domain" };
+
 export class TargetError extends Error {
   constructor(message: string) {
     super(message);

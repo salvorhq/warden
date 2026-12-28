@@ -208,7 +208,7 @@ ${v.attention.length ? attentionPanel(v, assets) : ""}
 ${gettingStarted(v, assets)}
 <section class="panel events" aria-labelledby="recent-title">
 <div class="section-head"><h2 id="recent-title">Recent activity</h2><a href="/audit">View all ${glyph("arrow")}</a></div>
-${recent.length ? html`<ul class="recent-list">${recent.map(row => eventRow("", row, now, nameOf, undefined, v.wait, "recent"))}</ul>` : html`<p class="empty">${v.audit.length ? "No major events yet." : "No activity yet."}</p>`}
+${recent.length ? html`<ul class="recent-list">${recent.map(row => eventRow("", row, now, nameOf, undefined, v.wait, "recent", v.hosted))}</ul>` : html`<p class="empty">${v.audit.length ? "No major events yet." : "No activity yet."}</p>`}
 </section>
 <div>${statsPanel(v.audit, now, (v.audit[0]?.seq ?? 0) > 1 ? v.audit.length : 0)}
 <section class="panel live"><div class="section-head"><h2>Active agents</h2><a href="/agents" aria-label="View agents">${glyph("arrow")}</a></div>

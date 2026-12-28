@@ -20,9 +20,9 @@ export const activityServices = (hosted: boolean): readonly ServiceId[] => [...(
 export const isServiceId = (value: string): value is ServiceId => Object.hasOwn(SERVICE_NAME, value);
 
 const SCHEME: Record<string, ServiceId> = {
-  email: "gmail", gcal: "google-calendar", gdrive: "google-drive", notion: "notion", granola: "granola", superlist: "superlist", whatsapp: "whatsapp", label: "label", vault: "vault",
+  email: "gmail", gmail: "gmail", gcal: "google-calendar", gdrive: "google-drive", notion: "notion", granola: "granola", superlist: "superlist", whatsapp: "whatsapp", label: "label", vault: "vault",
 };
-const REQUEST_ITEM: Record<string, ServiceId> = { "warden://request/calendar": "google-calendar", "warden://request/drive": "google-drive" };
+const REQUEST_ITEM: Record<string, ServiceId> = { "warden://request/calendar": "google-calendar", "warden://request/drive": "google-drive", "warden://request/gmail": "gmail" };
 
 /** The service of a resource URI. null: the URI does not say, such as a message query. */
 export function serviceOf(resource: string): ServiceId | null {

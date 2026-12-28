@@ -5,7 +5,7 @@ import Database from "better-sqlite3";
 import { describe, expect, it } from "vitest";
 import { openDb } from "../src/db.js";
 import {
-  authorizationUrl, CALENDAR_EVENTS, CALENDAR_READONLY, checkScopes, DRIVE, DRIVE_READONLY, GMAIL_READONLY, GOOGLE_KNOWN_SCOPES,
+  authorizationUrl, CALENDAR_EVENTS, CALENDAR_READONLY, checkScopes, DRIVE, DRIVE_READONLY, GMAIL_MODIFY, GMAIL_READONLY, GOOGLE_KNOWN_SCOPES,
   refreshAccess, ScopeError,
 } from "../src/google/oauth.js";
 import { AgentStore } from "../src/agents.js";
@@ -103,24 +103,29 @@ describe("rule changes: one map from source to write operations", () => {
 
 describe("Google scopes: one known list", () => {
   it("knows the Gmail, Calendar and Drive scopes", () => {
-    expect([...GOOGLE_KNOWN_SCOPES].sort()).toEqual([CALENDAR_EVENTS, CALENDAR_READONLY, DRIVE, DRIVE_READONLY, GMAIL_READONLY].sort());
+    expect([...GOOGLE_KNOWN_SCOPES].sort()).toEqual([CALENDAR_EVENTS, CALENDAR_READONLY, DRIVE, DRIVE_READONLY, GMAIL_MODIFY, GMAIL_READONLY].sort());
   });
 
-  it("accepts every known scope next to gmail.readonly, and still needs gmail.readonly", () => {
+  it("accepts every known scope, and still needs a Gmail read (gmail.readonly or gmail.modify)", () => {
     expect(() => checkScopes(GOOGLE_KNOWN_SCOPES.join(" "))).not.toThrow();
     expect(() => checkScopes(`${GMAIL_READONLY} ${CALENDAR_EVENTS}`)).not.toThrow();
     expect(() => checkScopes(`${GMAIL_READONLY} ${DRIVE_READONLY} openid email`)).not.toThrow();
     expect(() => checkScopes(`${CALENDAR_READONLY} ${DRIVE}`)).toThrow(ScopeError);
     expect(() => checkScopes(`${GMAIL_READONLY} https://www.googleapis.com/auth/drive.file`)).toThrow(ScopeError);
-    expect(() => checkScopes(`${GMAIL_READONLY} https://www.googleapis.com/auth/gmail.modify`)).toThrow(ScopeError);
+    // gmail.modify includes the read. The full Gmail scope can delete for good, so Warden refuses it.
+    expect(() => checkScopes(`${GMAIL_READONLY} ${GMAIL_MODIFY}`)).not.toThrow();
+    expect(() => checkScopes(GMAIL_MODIFY)).not.toThrow();
+    for (const scope of [`${GMAIL_READONLY} ${GMAIL_MODIFY} https://mail.google.com/`, "https://mail.google.com/", `${GMAIL_MODIFY} https://www.googleapis.com/auth/gmail.send`]) {
+      expect(() => checkScopes(scope)).toThrow(ScopeError);
+    }
   });
 
   // The Calendar branch asks for Gmail read plus the two calendar scopes at sign-in; Calendar works only with them.
-  it("asks for Gmail read, the calendar scopes and the Drive scopes at sign-in; a re-consent keeps the granted scopes", () => {
+  it("asks for the Gmail scopes, the calendar scopes and the Drive scopes at sign-in; a re-consent keeps the granted scopes", () => {
     const client = { clientId: "cid", clientSecret: "s", authUrl: "https://auth.example/auth", tokenUrl: "", revokeUrl: "" };
     const p = { redirectUri: "https://h/cb", state: "st", challenge: "c", loginHint: "alex@salvor.example" };
     const plain = new URL(authorizationUrl(client, p));
-    expect(plain.searchParams.get("scope")).toBe(`${GMAIL_READONLY} ${CALENDAR_READONLY} ${CALENDAR_EVENTS} ${DRIVE_READONLY} ${DRIVE}`);
+    expect(plain.searchParams.get("scope")).toBe(`${GMAIL_READONLY} ${GMAIL_MODIFY} ${CALENDAR_READONLY} ${CALENDAR_EVENTS} ${DRIVE_READONLY} ${DRIVE}`);
     expect(plain.searchParams.has("include_granted_scopes")).toBe(false);
     expect(new URL(authorizationUrl(client, { ...p, reconsent: true })).searchParams.get("include_granted_scopes")).toBe("true");
   });

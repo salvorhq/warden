@@ -24,7 +24,7 @@
  * - inTransaction is true while a transaction function runs.
  * - pragma(source) is used only for these pragmas: table_info, table_xinfo, table_list, index_list, index_info,
  *   index_xinfo, foreign_keys, foreign_key_list and foreign_key_check. The code that a hosted context runs
- *   (initSchema and the stores) uses no other pragma. journal_mode, busy_timeout and query_only are set only by
+ *   (initSchema and the stores) uses no other pragma. journal_mode, busy_timeout, secure_delete and query_only are set only by
  *   openDb() in src/db.ts, which opens a local file.
  * - close() ends the connection. `open` is false after it. An adapter without a handle may keep `open` true.
  *

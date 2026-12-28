@@ -36,6 +36,38 @@ describe("PendingStore", () => {
     expect(states).toEqual({ "vault://person/dob": "approved_once", "vault://home/address": "denied" });
   });
 
+  it("clears a finished request in the way that its connector chose, and a reset of one integration leaves the other alone", () => {
+    let now = new Date("2026-10-12T20:00:00Z");
+    const db = tempDb();
+    const store = new PendingStore(db, () => now);
+    // Gmail registers a function for its payload. Superlist gives the metadata with each request.
+    store.clearWith("gmail", () => ({ cleared: true }));
+    const ask = (connector: "gmail" | "superlist") => store.create({ ...input, purpose: `${connector} purpose`, taskId: "t1", items: [{ uri: `${connector}:request`, description: "d", reason: "r" }],
+      payload: { connector, version: 1, payload: { text: "SECRET" }, ...(connector === "superlist" ? { finished: { text: null } } : {}) } }, 1).id;
+    const row = (id: string) => store.peek(id)!;
+    const cleared = (gmail: string, superlist: string) => {
+      expect(row(gmail)).toMatchObject({ purpose: "", task_id: null, payload: { payload: { cleared: true } } });
+      expect(row(superlist)).toMatchObject({ purpose: "superlist purpose", task_id: "t1", payload: { payload: { text: null } } });
+      expect(JSON.stringify([row(gmail), row(superlist)])).not.toContain("SECRET");
+    };
+
+    const denied = [ask("gmail"), ask("superlist")] as const;
+    for (const id of denied) { store.deny(id, row(id).items.map((i) => i.resource)); expect(store.clearFinished(id)).toBe(false); }
+    cleared(...denied);
+
+    const open = [ask("gmail"), ask("superlist")] as const;
+    expect(store.closeAll("superlist:", "superlist")).toBe(1);
+    expect(JSON.stringify(row(open[1]))).not.toContain("SECRET");
+    expect(row(open[0])).toMatchObject({ purpose: "gmail purpose", payload: { payload: { text: "SECRET" } }, items: [{ state: "pending" }] });
+
+    // Each sweep serves its own connector, after the expiry.
+    const late = ask("superlist");
+    now = new Date("2026-10-12T22:00:00Z");
+    expect(store.sweepFinished()).toBe(1);
+    store.sweep();
+    cleared(open[0], late);
+  });
+
   it("expires pending items after the TTL", () => {
     let now = new Date("2026-10-12T20:00:00Z");
     const store = new PendingStore(tempDb(), () => now);

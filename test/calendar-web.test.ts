@@ -288,7 +288,7 @@ describe("web app with calendar rules", () => {
     const bad = await create({ kind: "gcal-all", target: "", decision: "allow", operation: "create" });
     expect(bad.status).toBe(400);
     expect(bad.body).toContain("choose one calendar");
-    expect((await create({ kind: "email-all", target: "", decision: "allow", operation: "create" })).body).toContain("Only Notion, Google Calendar and Google Drive rules can limit changes of this kind.");
+    expect((await create({ kind: "email-all", target: "", decision: "allow", operation: "create" })).body).toContain("choose one email account");
     expect((await create({ kind: "gcal-all", target: "", decision: "ask", operation: "digest" })).body).toContain("Google Calendar has no digest.");
     expect((await create({ kind: "gcal-all", target: "", decision: "ask", operation: "create" })).status).toBe(303);
 

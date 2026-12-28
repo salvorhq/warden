@@ -3,6 +3,12 @@ import type { Config } from "../config.js";
 import type { SecretStore } from "../ports/secrets.js";
 
 export const GMAIL_READONLY = "https://www.googleapis.com/auth/gmail.readonly";
+/**
+ * Drafts, sends, labels and Trash. Optional, so an old read-only token stays valid. It includes reads, and it cannot delete
+ * a message for good. Warden never asks for the full Gmail scope (https://mail.google.com/), and checkScopes refuses it.
+ */
+export const GMAIL_MODIFY = "https://www.googleapis.com/auth/gmail.modify";
+export const GMAIL_SCOPES = [GMAIL_READONLY, GMAIL_MODIFY] as const;
 /** Google Calendar. Optional, so an old Gmail-only token stays valid. */
 export const CALENDAR_READONLY = "https://www.googleapis.com/auth/calendar.readonly";
 export const CALENDAR_EVENTS = "https://www.googleapis.com/auth/calendar.events";
@@ -13,18 +19,18 @@ export const DRIVE = "https://www.googleapis.com/auth/drive";
 export const DRIVE_SCOPES = [DRIVE_READONLY, DRIVE] as const;
 /**
  * Shared connector prep: every Google scope that Warden knows, for Gmail, Calendar and Drive. checkScopes accepts each of them,
- * so a token from the Calendar branch or the Drive branch never fails on the other, and gmail.readonly stays required.
+ * so a token from the Calendar branch or the Drive branch never fails on the other. A Gmail read stays required: gmail.readonly or gmail.modify.
  * The sign-in asks for this whole list once, instead of one re-consent for each connector.
  */
-export const GOOGLE_KNOWN_SCOPES = [GMAIL_READONLY, ...CALENDAR_SCOPES, ...DRIVE_SCOPES] as const;
+export const GOOGLE_KNOWN_SCOPES = [...GMAIL_SCOPES, ...CALENDAR_SCOPES, ...DRIVE_SCOPES] as const;
 /**
  * The scopes that a sign-in asks for: the whole GOOGLE_KNOWN_SCOPES list, so the owner re-consents once for Gmail,
- * Calendar and Drive. Calendar needs calendar.readonly and calendar.events. drive.readonly covers the Drive
+ * Calendar and Drive. gmail.modify covers the Gmail write tools. Calendar needs calendar.readonly and calendar.events. drive.readonly covers the Drive
  * read tools. drive covers the write tools: drive.file reaches only files that Warden made or the owner picked, so it
  * cannot change or move the owner's existing files. Google lets the owner untick each scope on the consent page.
  */
 export const GOOGLE_SIGN_IN_SCOPES: readonly string[] = [...GOOGLE_KNOWN_SCOPES];
-/** Warden permits only these additions to the required Gmail read scope. The prep adds the known Calendar and Drive scopes. */
+/** Warden permits only these scopes: the sign-in basics and the known Gmail, Calendar and Drive scopes. */
 const HARMLESS = new Set<string>(["openid", "email", "https://www.googleapis.com/auth/userinfo.email", ...GOOGLE_KNOWN_SCOPES]);
 
 export interface GoogleClient {
@@ -71,6 +77,13 @@ export function authorizationUrl(c: GoogleClient, p: { redirectUri: string; stat
 
 export const grantedScopes = (scope: string): string[] => scope.split(/\s+/).filter(Boolean);
 
+/** what the stored Gmail scopes allow. `gmail.modify` includes reads, so a token with only `gmail.modify` can also read. */
+export function gmailAccessOf(scope: string): { read: boolean; write: boolean; missing: string[] } {
+  const have = grantedScopes(scope);
+  const write = have.includes(GMAIL_MODIFY);
+  return { read: write || have.includes(GMAIL_READONLY), write, missing: write ? [] : GMAIL_SCOPES.filter((s) => !have.includes(s)) };
+}
+
 /** The calendar scopes that a token lacks. Google lets the owner untick each scope on the consent page. */
 export function missingCalendarScopes(scope: string): string[] {
   return calendarAccessOf(scope).missing;
@@ -101,8 +114,8 @@ export function driveAccessOf(scope: string): { read: boolean; write: boolean; m
 
 export function checkScopes(scope: string): void {
   const granted = grantedScopes(scope);
-  if (!granted.includes(GMAIL_READONLY)) throw new ScopeError("Google did not grant gmail.readonly.");
-  const extra = granted.filter((s) => s !== GMAIL_READONLY && !HARMLESS.has(s));
+  if (!gmailAccessOf(scope).read) throw new ScopeError("Google did not grant gmail.readonly.");
+  const extra = granted.filter((s) => !HARMLESS.has(s));
   if (extra.length) throw new ScopeError(`Google granted scopes that Warden refuses: ${extra.join(", ")}`);
 }
 

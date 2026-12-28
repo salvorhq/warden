@@ -2,8 +2,8 @@
 import type { OwnerSummary } from "../application/connector.js";
 import type { AuditEntry } from "../audit.js";
 import type { Health } from "../doctor.js";
-import { CALENDAR_REQUEST_ITEM } from "../messages/types.js";
-import { agentCells, count, fitAgentText, fitExactText, join, text } from "./list-views.js";
+import { CALENDAR_REQUEST_ITEM, GMAIL_REQUEST_ITEM } from "../messages/types.js";
+import { agentCells, count, fitAgentText, fitExactText, fitSpacedText, join, text } from "./list-views.js";
 import { cells, clean, isCommand, pad, statusBadge, type Tone, type Ui } from "./ui.js";
 
 type Status = Health["status"];
@@ -27,8 +27,21 @@ function block(ui: Ui, value: string | string[], prefix = "  ", tone?: Tone, quo
   const rail = quote ? ui.tone("rail", ui.glyphs.rail) + " " : "";
   const indent = " ".repeat(cells(prefix));
   const room = Math.max(2, ui.width - agentCells(clean(prefix + rail)));
-  const body = Array.isArray(value) ? fitFields(ui, value, room) : quote === "exact" ? fitExactText(value, room, "  ") : fitAgentText(value, room, quote === "approval" ? "  " : "");
+  const body = Array.isArray(value) ? fitFields(ui, value, room) : quote === "exact" ? fitSpacedText(value, room, "  ") : fitAgentText(value, room, quote === "approval" ? "  " : "");
   return body.map((s, i) => (i ? indent : prefix) + rail + (tone ? ui.tone(tone, s) : s));
+}
+
+/** The question of a Gmail change, line by line and exact. An empty line stays, and no space or tab is dropped. */
+function gmailQuestion(ui: Ui, question: string): string[] {
+  const out: string[] = [];
+  const rail = ui.tone("rail", ui.glyphs.rail) + " ";
+  for (const [i, value] of question.split("\n").entries()) {
+    const prefix = "  " + ui.tone("dim", pad(i === 0 ? "Question" : "", 11));
+    const column = agentCells(clean(prefix + rail));
+    const lines = fitExactText(value, Math.max(2, ui.width - column), column, "  ");
+    for (const [j, line] of lines.entries()) out.push((j ? " ".repeat(cells(prefix)) : prefix) + rail + line);
+  }
+  return out;
 }
 
 function header(ui: Ui, command: string, summary?: string | string[]): string[] {
@@ -59,7 +72,7 @@ function itemStatus(state: string): Status {
   switch (state) {
     case "allow_once": case "allow_always": case "approved_once": case "approved_always": case "delivered": return "ok";
     case "deny": case "denied": return "fail";
-    case "expired": return "warn";
+    case "expired": case "outcome_unknown": return "warn";
     default: return "info";
   }
 }
@@ -67,6 +80,7 @@ function itemStatus(state: string): Status {
 /** What allow and deny do for this request. */
 export function approvalGuidance({ items, operation }: Pick<OwnerSummary, "items" | "operation">): string {
   if (items.some(i => i.resource === CALENDAR_REQUEST_ITEM)) return "Read the question above in full. Use allow or deny for this one calendar request.";
+  if (items.some(i => i.resource === GMAIL_REQUEST_ITEM)) return "Read the question above in full. Use allow or deny for this one Gmail change.";
   if (items.some(i => i.resource.startsWith("superlist:"))) return operation?.op === "create"
     ? "Read the question above in full. Use allow or deny for this one new task." : "Use allow or deny for this one Superlist request.";
   return "Use allow or deny for one response to this message query.";
@@ -94,14 +108,16 @@ export function approvalDetailParts(ui: Ui, request: OwnerSummary, interactive =
     return interactive ? { fixed, body: warning }
       : { fixed, body: [...warning, "", ...next(ui, `warden approval deny ${id}`), ""] };
   }
+  const gmail = items.some(i => i.resource === GMAIL_REQUEST_ITEM);
   // The notes of a Superlist task are Markdown, so the owner must see each space.
   const exact = items.some((item) => item.resource.startsWith("superlist:"));
-  const question = request.question?.split(/\r?\n/).filter(text)
+  const question = gmail ? gmailQuestion(ui, request.question ?? "") : request.question?.split(/\r?\n/).filter(text)
     .flatMap((line, i) => field(i === 0 ? "Question" : "", exact ? line : text(line), exact ? "exact" : true)) ?? [];
   if (interactive && question.length) {
     // Pin the first question line even if the operation has many arguments.
     fixed.push(question[0]!);
-    lines.push(...question.slice(1));
+    // A long email has more lines than one call can take as arguments.
+    for (const line of question.slice(1)) lines.push(line);
   }
   if (operation) {
     lines.push(...field("Operation", operation.op));
@@ -112,7 +128,7 @@ export function approvalDetailParts(ui: Ui, request: OwnerSummary, interactive =
     }
   }
   lines.push(...field("Task", request.task_id, true));
-  if (!interactive) lines.push(...question);
+  if (!interactive) for (const line of question) lines.push(line);
   lines.push(...field("Purpose", request.purpose, true));
 
   if (items.length) lines.push("", "  " + ui.tone("gold", "Items"));

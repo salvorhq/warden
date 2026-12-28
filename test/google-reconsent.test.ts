@@ -13,7 +13,7 @@ import { openDb } from "../src/db.js";
 import { EmailAccountStore } from "../src/messages/email/accounts.js";
 import { startFakeGmail } from "./helpers/fake-gmail.js";
 import { startFakeOAuth } from "./helpers/fake-google.js";
-import { CALENDAR_EVENTS, CALENDAR_READONLY, GMAIL_READONLY, GOOGLE_KNOWN_SCOPES } from "../src/google/oauth.js";
+import { CALENDAR_EVENTS, CALENDAR_READONLY, GMAIL_MODIFY, GMAIL_READONLY, GOOGLE_KNOWN_SCOPES } from "../src/google/oauth.js";
 
 const UNION = `${GMAIL_READONLY} ${CALENDAR_READONLY} ${CALENDAR_EVENTS}`;
 
@@ -135,6 +135,54 @@ describe("warden google reconsent", () => {
     out = [];
     await cli("google", "list");
     expect(out.join("\n")).toMatch(/salvor\s+alex@salvor\.example\s+mcp\s+ok.*calendar:read/);
+  });
+
+  it("says that Gmail is read only after an old grant, and names the command without a failure", async () => {
+    await initWithFake("alex@salvor.example", 200, UNION);
+    oldAccount();
+    const { run } = await reconsent();
+    expect(await run).toBe(0);
+    expect(err.join("\n")).toContain("Changes to Gmail are off. To turn them on, run warden google reconsent salvor and tick the Gmail boxes.");
+    out = [];
+    await cli("google", "list", "--extended");
+    expect(out.join("\n")).toMatch(/\tok.*\tgmail:read$/m);
+  });
+
+  it("reports Gmail read and write with gmail.modify; the MCP path stays read only until the API path", async () => {
+    await initWithFake("alex@salvor.example", 200, `${UNION} ${GMAIL_MODIFY}`);
+    oldAccount();
+    const { run } = await reconsent();
+    expect(await run).toBe(0);
+    expect(out.join("\n")).toContain("Scopes: Gmail read and write, Google Calendar read, Google Calendar events.");
+    expect(err.join("\n")).toContain("warden google path salvor api");
+    expect(err.join("\n")).not.toContain("Changes to Gmail are off");
+    out = [];
+    await cli("google", "list", "--extended");
+    expect(out.join("\n")).toMatch(/\tgmail:read$/m);
+    await cli("google", "path", "salvor", "api");
+    out = [];
+    await cli("google", "list", "--extended");
+    expect(out.join("\n")).toMatch(/\tapi\t.*\tgmail:on$/m);
+  });
+
+  it("warden doctor shows a read-only Gmail as ok, with the command, and read and write with the scope", async () => {
+    await initWithFake("alex@salvor.example", 200, UNION);
+    oldAccount();
+    const db = openDb(dbPath(loadConfig()));
+    new EmailAccountStore(db).setPath("salvor", "api");
+    new EmailAccountStore(db).setStatus("salvor", "ok");
+    db.close();
+    const gmailRow = async () => {
+      out = [];
+      await cli("doctor", "google", "--json");
+      return (JSON.parse(out.join("\n")) as { checks: Array<{ source: string; status: string; detail: string; fix?: string }> }).checks.find((c) => c.source === "gmail salvor");
+    };
+    expect(await gmailRow()).toMatchObject({ status: "ok", detail: "alex@salvor.example, path api, read only", fix: "warden google reconsent" });
+    new TokenStore(googleHome(), () => { throw new Error("no refresh in this test"); })
+      .save("salvor", { access_token: gmail.tokenFor("salvor"), refresh_token: "rt-old", expires_at: Date.now() + 3_600_000, scope: `${GMAIL_READONLY} ${GMAIL_MODIFY}` });
+    const row = await gmailRow();
+    expect(row).toMatchObject({ status: "ok", detail: "alex@salvor.example, path api, read and write" });
+    expect(row?.fix).toBeUndefined();
   });
 
   it("refuses another signed-in address, revokes only the new grant and keeps the old token", async () => {

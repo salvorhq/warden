@@ -26,7 +26,7 @@ describe("terminal lists", () => {
     const views = [
       renderAgents(ui, [{ id, approval_mode: "owner", chat_approval: false, prompt_wait_s: 150, created_at: date }]),
       renderGoogle(ui, [{ id: "work", path: "api", address: "alex@example.com", status: "unavailable",
-        status_detail: "check_required", checked_at: null, calendar: "on", drive: "read" }]),
+        status_detail: "check_required", checked_at: null, calendar: "on", drive: "read", gmail: "on" }]),
       renderApprovals(ui, [{ id: "req_a3WT69mgVtZ1", agent: "codex", question: "\x1b[31mAlex\tasked\nabout the next meeting.",
         purpose: "Prepare the agenda for the next project review with the team." }]),
       renderRules(ui, [{ id: 1, agent: "codex", decision: "ask", operation: "read", source: "owner",
@@ -65,7 +65,7 @@ describe("terminal lists", () => {
     const { ok, fail, info, dot, rail } = ui.glyphs;
     const lines = [
       ...renderGoogle(ui, [{ id: "work", path: "api", address: "alex@example.com", status: "unavailable",
-        status_detail: null, checked_at: null, calendar: "off", drive: "off" }]),
+        status_detail: null, checked_at: null, calendar: "off", drive: "off", gmail: "read" }]),
       ...renderApprovals(ui, [{ id: "req", agent: "codex", question: "Question?", purpose: "Task" }]),
       ...renderTrust(ui, { granola: true, notion: false, gmail: false, superlist: false }),
       ...renderServices(ui, [{ source: "Server", status: "ok", detail: "running" },
@@ -148,7 +148,7 @@ describe("terminal lists", () => {
     const address = "alex.long.address@example.com";
     const ui = createUi({ stream: { isTTY: true, write() {} }, env, columns: 25 });
     const lines = renderGoogle(ui, [{ id, address, path: "api", status: "unavailable",
-      status_detail: null, checked_at: null, calendar: "off", drive: "off" }]);
+      status_detail: null, checked_at: null, calendar: "off", drive: "off", gmail: "read" }]);
     const output = strip(lines.join("\n"));
     expect(output).toContain(address);
     expect(output.split(id)).toHaveLength(3);
@@ -157,7 +157,7 @@ describe("terminal lists", () => {
   it.each([[60, "alex-example-work"], [80, "a".repeat(26)]] as const)(
     "keeps the arrow and command on one line from the left margin at %i columns", (columns, account) => {
       const lines = renderGoogle(terminal(columns), [{ id: account, address: "alex@example.com", path: "api",
-        status: "needs_reconnect", status_detail: null, checked_at: null, calendar: "off", drive: "off" }]);
+        status: "needs_reconnect", status_detail: null, checked_at: null, calendar: "off", drive: "off", gmail: "read" }]);
       expect(lines.map(strip)).toContain(`    → warden google reconsent ${account}`);
     });
 
@@ -189,6 +189,35 @@ describe("terminal lists", () => {
       .toBe("Approve a request or open the Warden dashboard to add a rule.");
   });
 
+  it.each([
+    ["ok", "api", "gmail.readonly gmail.modify", "on"], ["ok", "api", "gmail.readonly", "read"], ["ok", "mcp", "gmail.modify", "read"], ["unavailable", "api", "gmail.modify", "off"],
+  ] as const)("google list keeps 7 fields, and --extended adds the Gmail access (%s, %s, %s)", async (status, path, scopes, gmail) => {
+    const home = mkdtempSync(join(tmpdir(), "warden-lists-"));
+    vi.stubEnv("WARDEN_HOME", home);
+    const read = async (args: string[]) => {
+      const out: string[] = [];
+      expect(await runCli(args, { out: s => out.push(s), err() {} })).toBe(0);
+      return out;
+    };
+    try {
+      initHome({ name: "Alex", noTailscale: true }, { out() {}, err() {} });
+      const { app } = open();
+      try {
+        app.emailAccounts.add("work", "alex@example.com", path);
+        app.emailAccounts.setStatus("work", status);
+        app.googleTokens.save("work", { access_token: "at-fictional", refresh_token: "rt-fictional", expires_at: Date.now() + 3_600_000,
+          scope: scopes.split(" ").map(s => `https://www.googleapis.com/auth/${s}`).join(" ") });
+      } finally { app.close(); }
+      const [line] = await read(["google", "list"]);
+      expect(line!.split("\t")).toHaveLength(7);
+      expect(line).toMatch(new RegExp(`^work\\talex@example\\.com\\t${path}\\t${status}\\t.*\\tcalendar:off\\tdrive:off$`));
+      expect(await read(["google", "list", "--extended"])).toEqual([`${line}\tgmail:${gmail}`]);
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
   it("keeps the plain records with and without a pipe UI and switches only on a rich terminal", async () => {
     const home = mkdtempSync(join(tmpdir(), "warden-lists-"));
     vi.stubEnv("WARDEN_HOME", home);
@@ -211,6 +240,7 @@ describe("terminal lists", () => {
           purpose: "Prepare the label.", taskId: null, items: [{ uri: rule.resource, description: "Office", reason: "ask" }] }, 24);
         records["agent list"] = [`codex\tapproval=owner\tchat_approval=false\tprompt_wait=default\t${agent.created_at}`];
         records["google list"] = [`work\talex@example.com\tapi\t${account.status}\t-\tcalendar:off\tdrive:off`];
+        records["google list --extended"] = [`${records["google list"][0]}\tgmail:off`];
         records["approval list"] = app.owner.list().map(r => JSON.stringify(r));
         records["rule list"] = [`${rule.id}\towner\tcodex\tvault://work/address\tread\task\t`];
         records["trust show"] = trustLines(config);
@@ -225,7 +255,7 @@ describe("terminal lists", () => {
         const forcedPipe = createUi({ stream: { isTTY: false, write() {} }, env: { FORCE_COLOR: "1" } });
         expect(await read(cmd, forcedPipe)).toEqual(plain);
         const rich = await read(cmd, terminal(60));
-        expect(strip(rich[1]!)).toBe(`  warden ${cmd}`);
+        expect(strip(rich[1]!)).toBe(`  warden ${cmd.replace(" --extended", "")}`);
         expect(rich.join("\n")).not.toMatch(/\t|wdn_/);
         for (const line of rich) expect(cells(line)).toBeLessThanOrEqual(60);
       }

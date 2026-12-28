@@ -6,6 +6,7 @@ import type { App } from "../app.js";
 import { AuditChainMonitor, type ChainOptions, type ChainStatus } from "../application/audit-chain.js";
 import { calendarAccess } from "../calendar/accounts.js";
 import { driveAccess } from "../drive/accounts.js";
+import type { CheckResult } from "../messages/types.js";
 import { WhatsAppSource } from "../messages/whatsapp.js";
 import { SettingRefusedError, type AdminApi, type ConnectionsStatus } from "../ports/admin.js";
 import type { ConfigProvider } from "../ports/config.js";
@@ -15,6 +16,8 @@ import { gmailAccess } from "../gmail/accounts.js";
 import { vaultDefaultOf } from "../web/pages/rules.js";
 import { RuleChanges, SELF_HOSTED_WRITES, SOURCE_WRITES } from "../web/rule-changes.js";
 
+const WHATSAPP_PAGE_WAIT_MS = 750;
+
 export interface LocalAdminOptions {
   /** The settings reader and writer of this context. */
   settings: ConfigProvider;
@@ -22,13 +25,15 @@ export interface LocalAdminOptions {
   webTokenPath?: string;
   now?: () => number;
   chain?: ChainOptions;
+  /** Only the web server starts a reader check before the first status request. */
+  warmWhatsApp?: boolean;
 }
 
 export interface LocalAdmin {
   admin: AdminApi;
   /** One full check of the audit chain, now. The web app calls it one time at startup, before it serves. */
   checkChain(): ChainStatus;
-  /** Stops the background chain check. It does not close the context. */
+  /** Stops the admin timers. It does not close the context. */
   close(): void;
 }
 
@@ -40,13 +45,44 @@ export function localAdmin(app: App, options: LocalAdminOptions): LocalAdmin {
   const chain = new AuditChainMonitor(app.audit, { now, ...options.chain });
   const tokenPath = options.webTokenPath ?? app.paths.web.token;
 
+  let latest: CheckResult | undefined;
+  let pageResult: Promise<CheckResult> | undefined;
+  let deadline: NodeJS.Timeout | undefined;
+
+  function readerStatus(source: WhatsAppSource): Promise<CheckResult> {
+    // Keep sharing the page result even after the deadline, until the reader actually finishes.
+    if (pageResult) return pageResult;
+    const previous = latest;
+    const check = source.check().then((result) => {
+      latest = result;
+      return result;
+    }).finally(() => {
+      clearTimeout(deadline);
+      pageResult = undefined;
+    });
+    pageResult = check;
+    if (previous) {
+      const fallback = new Promise<CheckResult>((resolve) => {
+        deadline = setTimeout(() => resolve(previous), WHATSAPP_PAGE_WAIT_MS);
+        deadline.unref();
+      });
+      pageResult = Promise.race([check, fallback]);
+    }
+    return pageResult;
+  }
+
   async function whatsapp(): Promise<ConnectionsStatus["whatsapp"]> {
     const source = app.messageSource;
     // A reader that was never set up is "not set up", not broken.
     if (!app.whatsappSetUp()) return { ok: false, cause: "not_configured", detail: "The WhatsApp reader is not set up." };
-    if (source instanceof WhatsAppSource) return source.check();
+    if (source instanceof WhatsAppSource) return hosted ? source.check() : readerStatus(source);
     if (await source.available()) return { ok: true, chats: (await source.listChats({ includeArchived: true })).length, textMessages: 0, lastMessageAt: null };
     return { ok: false, cause: "not_configured", detail: "No WhatsApp source." };
+  }
+
+  if (options.warmWhatsApp && !hosted && app.messageSource instanceof WhatsAppSource) {
+    // A page can retry if the startup check throws before it returns a status.
+    void whatsapp().catch(() => {});
   }
 
   const localStatus = async () => ({
@@ -128,5 +164,9 @@ export function localAdmin(app: App, options: LocalAdminOptions): LocalAdmin {
       rotate: async () => rotateWebToken(tokenPath),
     },
   };
-  return { admin, checkChain: () => chain.checkNow(), close: () => chain.close() };
+  return {
+    admin,
+    checkChain: () => chain.checkNow(),
+    close: () => { clearTimeout(deadline); chain.close(); },
+  };
 }

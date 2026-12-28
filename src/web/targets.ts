@@ -6,6 +6,7 @@ import type { OwnerFolders } from "../drive/flow.js";
 import { ACCOUNT_ID, accountScope, ALL_EMAIL, parseSelector } from "../messages/email/uri.js";
 import { ALL_GRANOLA, folderUri, isGranolaId, isGranolaResource, meetingUri } from "../granola/types.js";
 import { ALL_CHATS, CHAT_URI, LABEL_NAME, isMessageResource } from "../messages/types.js";
+import { ALL_SUPERLIST, INBOX, isSuperlistRuleTarget, listUri, normalizeUuid } from "../superlist/types.js";
 import { ALL_NOTION, databaseUri, isNotionResource, normalizeNotionId, pageUri } from "../notion/types.js";
 
 /**
@@ -28,6 +29,9 @@ export const TARGET_KINDS = {
   "notion-all": "All of Notion",
   "notion-page": "Notion page",
   "notion-database": "Notion database",
+  "superlist-list": "Superlist list",
+  "superlist-inbox": "Superlist inbox",
+  "superlist-all": "All of Superlist",
   "gcal-calendar": "Google calendar",
   "gcal-all": "All Google calendars",
   "gdrive-folder": "Google Drive folder",
@@ -52,6 +56,9 @@ export const TARGET_FORM: Record<TargetKind, { phrase: string; ask: string; plac
   "notion-all": { phrase: "all your Notion pages", ask: "", placeholder: "" },
   "notion-page": { phrase: "the Notion page", ask: "Page link", placeholder: "notion.so/Page-…" },
   "notion-database": { phrase: "the Notion database", ask: "Database link", placeholder: "notion.so/Page-…" },
+  "superlist-list": { phrase: "the Superlist list", ask: "List name or ID", placeholder: "Client work" },
+  "superlist-inbox": { phrase: "your Superlist inbox", ask: "", placeholder: "" },
+  "superlist-all": { phrase: "all of Superlist", ask: "", placeholder: "" },
   "gcal-calendar": { phrase: "the Google calendar", ask: "Calendar name", placeholder: "Family" },
   "gcal-all": { phrase: "all your Google calendars", ask: "", placeholder: "" },
   "gdrive-folder": { phrase: "the Drive folder", ask: "Folder name or link", placeholder: "Finance" },
@@ -75,6 +82,8 @@ export function isTargetKind(value: string): value is TargetKind {
 /** the calendar and folder listers of the rule form. They report failed accounts, so a name or 'primary' is never a guess. */
 export type CalendarLister = () => Promise<OwnerCalendars>;
 export type FolderLister = () => Promise<OwnerFolders>;
+/** The names of the Superlist lists. `truncated`: Superlist cut the answer. */
+export type ListLister = () => Promise<{ lists: Array<{ resource: string; name: string }>; truncated: boolean }>;
 /** A fresh list waits at most this long. The owner saves a rule, so it can wait longer than a page. */
 const LIST_WAIT_MS = 5_000;
 
@@ -155,6 +164,23 @@ async function resolveFolder(value: string, list: FolderLister | undefined): Pro
   throw new TargetError(options.length ? "No Drive folder has this name. Give the folder link from Google Drive." : "Warden cannot list your Drive folders now. Give the folder link from Google Drive.");
 }
 
+/**
+ * A Superlist list ID, or a name that matches exactly one list. An ID needs no list of names. Superlist can cut a long
+ * list of names, and then a second list can have the same name, so Warden saves nothing.
+ */
+async function resolveList(value: string, list: ListLister | undefined): Promise<string> {
+  if (!value) throw new TargetError("Give the name of a Superlist list.");
+  const id = normalizeUuid(value.replace(/^superlist:/, ""), "list");
+  if (id) return listUri(id);
+  const found = await within(list);
+  if (!found) throw new TargetError("Superlist is not available now, so Warden cannot look up this list. Try again later.");
+  const matches = found.lists.filter((l) => l.name.trim().toLowerCase() === value.toLowerCase());
+  if (matches.length > 1) throw new TargetError(`Several Superlist lists have this name. Give the list ID instead: ${matches.slice(0, 10).map((l) => l.resource.slice("superlist:list:".length)).join(", ")}.`);
+  if (found.truncated) throw new TargetError("Superlist did not return all your lists, so Warden did not save the rule. Give the list ID instead.");
+  if (!matches.length) throw new TargetError("No Superlist list has this name.");
+  return matches[0]!.resource;
+}
+
 /** A WhatsApp chat URI or chat ID (JID), with no lookup of a name. */
 export function exactChat(raw: string): string {
   const value = raw.trim();
@@ -165,7 +191,7 @@ export function exactChat(raw: string): string {
 
 /** Turn form input into one resource URI. A WhatsApp name must match exactly one chat. */
 export async function resolveTarget(app: Pick<App, "vault" | "messageSource"> & Partial<Pick<App, "granolaFolders">>, kind: TargetKind, raw: string,
-  listers: { calendars?: CalendarLister; driveFolders?: FolderLister } = {}): Promise<string> {
+  listers: { calendars?: CalendarLister; driveFolders?: FolderLister; superlistLists?: ListLister } = {}): Promise<string> {
   const value = raw.trim();
   switch (kind) {
     case "gcal-all": return ALL_CALENDARS;
@@ -181,6 +207,9 @@ export async function resolveTarget(app: Pick<App, "vault" | "messageSource"> & 
     case "whatsapp-all": return ALL_CHATS;
     case "granola-all": return ALL_GRANOLA;
     case "notion-all": return ALL_NOTION;
+    case "superlist-all": return ALL_SUPERLIST;
+    case "superlist-inbox": return INBOX;
+    case "superlist-list": return resolveList(value, listers.superlistLists);
     case "notion-page":
     case "notion-database": {
       // a page link, a database link, a UUID or 32 hex digits. One stored form, so a rule always matches.
@@ -262,12 +291,15 @@ export function kindOf(resource: string): TargetKind {
   if (resource === ALL_NOTION) return "notion-all";
   if (resource.startsWith("notion:page:")) return "notion-page";
   if (resource.startsWith("notion:database:")) return "notion-database";
+  if (resource === ALL_SUPERLIST) return "superlist-all";
+  if (resource === INBOX) return "superlist-inbox";
+  if (isSuperlistRuleTarget(resource)) return "superlist-list";
   if (resource.startsWith("label:")) return "label";
   if (resource.startsWith("whatsapp://")) return "whatsapp-chat";
   return "vault";
 }
 
-/** Only message, Granola, Notion, calendar and Drive targets take an operation. Vault rules use '*'. */
+/** Only message, Granola, Notion, Superlist, calendar and Drive targets take an operation. Vault rules use '*'. */
 export function takesOperation(resource: string): boolean {
-  return isMessageResource(resource) || isGranolaResource(resource) || isNotionResource(resource) || isCalendarResource(resource) || isDriveResource(resource);
+  return isMessageResource(resource) || isGranolaResource(resource) || isNotionResource(resource) || isSuperlistRuleTarget(resource) || isCalendarResource(resource) || isDriveResource(resource);
 }

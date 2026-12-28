@@ -139,6 +139,11 @@ const ConfigSchema = z
       /** true accepts a changed Notion tool on its own and writes it to the audit log. A missing tool still blocks. Unset, it follows tool_changes.auto_accept (default false, strict pinning); false keeps strict pinning. */
       trusted: z.boolean().optional(),
     }).strict().prefault({}),
+    /** Superlist, read only. Only the hosted profile uses it. A changed tool always blocks. */
+    superlist: z.object({
+      mcp_url: z.url().default("https://app.superlist.com/mcp"),
+      calls_per_minute: z.number().int().min(1).max(600).default(60),
+    }).strict().prefault({}),
     /**
      * Tool changes from Granola, Notion and the Gmail MCP path. auto_accept is the default for every connector:
      * false (strict pinning) blocks a changed tool until `check --accept`. A connector's own `trusted` key overrides it.

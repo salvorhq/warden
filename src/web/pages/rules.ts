@@ -8,11 +8,12 @@ import { GranolaPolicy } from "../../granola/policy.js";
 import { ALL_GRANOLA } from "../../granola/types.js";
 import { ALL_EMAIL, domainOf, domainUri, EMAIL_ADDR_URI, EMAIL_DOMAIN_URI } from "../../messages/email/uri.js";
 import { ALL_CHATS, type CalendarOperationName, type DriveOperationName, type RuleOperation } from "../../messages/types.js";
+import { ALL_SUPERLIST } from "../../superlist/types.js";
 import { ALL_NOTION, WRITE_OPS, type NotionOp } from "../../notion/types.js";
 import { removalVersion, ruleDigest, ruleVersion, type RuleRow, type RuleStore } from "../../rules.js";
 import type { Sensitivity } from "../../types.js";
 import { glyph, html, raw, type Raw } from "../html-core.js";
-import { CONNECTOR_IDS, CONNECTOR_NAME, SERVICE_NAME, type ConnectorId, type ServiceId } from "../services.js";
+import { CONNECTOR_IDS, CONNECTOR_NAME, connectorIds, SERVICE_NAME, type ConnectorId, type ServiceId } from "../services.js";
 import { kindOf, ruleAgent, TARGET_FORM, takesOperation, type TargetKind } from "../targets.js";
 import { agentNames, DECISION_PHRASE, ruleSentence, targetPhrase, verbPhrase, verbSourceOf, verbTable, when, type AgentNamer, type ChatNames, type VerbSource } from "../words.js";
 import { notice } from "./notice.js";
@@ -153,18 +154,18 @@ const OP_WORD: Record<Op, string> = { search: "searching", read: "reading", dige
 const OP_ORDER = Object.keys(OP_WORD) as Op[];
 
 /** The resource that covers all of one integration. */
-const ALL_OF: Record<ConnectorId, string> = { gmail: ALL_EMAIL, "google-calendar": ALL_CALENDARS, "google-drive": ALL_DRIVE, notion: ALL_NOTION, granola: ALL_GRANOLA, whatsapp: ALL_CHATS };
+const ALL_OF: Record<ConnectorId, string> = { gmail: ALL_EMAIL, "google-calendar": ALL_CALENDARS, "google-drive": ALL_DRIVE, notion: ALL_NOTION, granola: ALL_GRANOLA, superlist: ALL_SUPERLIST, whatsapp: ALL_CHATS };
 /** The integrations where a Deny on all of it, or for any agent, wins over every Allow rule (see each policy). */
-const DENY_WINS: ReadonlySet<ConnectorId> = new Set(["google-calendar", "google-drive", "notion"]);
+const DENY_WINS: ReadonlySet<ConnectorId> = new Set(["google-calendar", "google-drive", "notion", "superlist"]);
 /** The kinds of request that a rule for any kind covers. A change needs a rule for that exact change. */
-const ANY_KIND: Record<ConnectorId, readonly Op[]> = { gmail: ["search", "read", "digest"], "google-calendar": ["search", "read"], "google-drive": ["search", "read"], notion: ["search", "read"],
+const ANY_KIND: Record<ConnectorId, readonly Op[]> = { gmail: ["search", "read", "digest"], "google-calendar": ["search", "read"], "google-drive": ["search", "read"], notion: ["search", "read"], superlist: ["search", "read"],
   granola: ["search", "read", "transcript"], whatsapp: ["search", "read", "digest"] };
 /** A target with nothing inside it. A rule on one of them never applies to another one. */
 const LEAF: ReadonlySet<string> = new Set(["Drive file rule", "Google calendar rule", "Google calendar event rule", "email address rule", "WhatsApp chat rule", "Granola meeting rule"]);
 /** The target types that decide about a whole search in Gmail and WhatsApp. */
 const WIDE_KINDS: ReadonlySet<TargetKind> = new Set<TargetKind>(["email-all", "email-account", "whatsapp-all"]);
 const RULE_NOUN: Partial<Record<TargetKind, string>> = { "email-address": "email address rule", "email-domain": "email domain rule", "email-account": "email account rule", "whatsapp-chat": "WhatsApp chat rule",
-  "granola-folder": "Granola folder rule", "granola-meeting": "Granola meeting rule", "notion-page": "Notion page rule", "notion-database": "Notion database rule", "gcal-calendar": "Google calendar rule",
+  "granola-folder": "Granola folder rule", "granola-meeting": "Granola meeting rule", "notion-page": "Notion page rule", "notion-database": "Notion database rule", "superlist-list": "Superlist list rule", "superlist-inbox": "Superlist inbox rule", "gcal-calendar": "Google calendar rule",
   "gdrive-folder": "Drive folder rule", "gdrive-file": "Drive file rule", label: "label rule" };
 const nounOf = (r: RuleRow, id: ConnectorId): string => EVENT_URI.test(r.resource) ? "Google calendar event rule" : RULE_NOUN[kindOf(r.resource)] ?? `${r.operation === "*" ? "general" : "operation"} rule for all of ${CONNECTOR_NAME[id]}`;
 
@@ -1027,12 +1028,12 @@ const CHANGE_ON_RULES = html`<p class="hint">To change this access, open <a href
 export interface DriveForm { agent: string; folder: string }
 
 /** the connector of a rule target, for the Rules page filter. Labels and vault items belong to no connector. */
-const CONNECTOR_OF_KIND: Array<[string, ConnectorId]> = [["email-", "gmail"], ["gcal-", "google-calendar"], ["gdrive-", "google-drive"], ["notion-", "notion"], ["granola-", "granola"], ["whatsapp-", "whatsapp"]];
+const CONNECTOR_OF_KIND: Array<[string, ConnectorId]> = [["email-", "gmail"], ["gcal-", "google-calendar"], ["gdrive-", "google-drive"], ["notion-", "notion"], ["granola-", "granola"], ["superlist-", "superlist"], ["whatsapp-", "whatsapp"]];
 const connectorOfKind = (kind: string): ConnectorId | null => CONNECTOR_OF_KIND.find(([prefix]) => kind.startsWith(prefix))?.[1] ?? null;
 export const connectorOf = (resource: string): ConnectorId | null => connectorOfKind(kindOf(resource));
-const readersOfKind = (kind: TargetKind): readonly ConnectorId[] => (kind === "label" ? LABEL_READERS : CONNECTOR_IDS.filter((id) => connectorOfKind(kind) === id));
+const readersOfKind = (kind: TargetKind): readonly ConnectorId[] => (kind === "label" ? LABEL_READERS : connectorIds(true).filter((id) => connectorOfKind(kind) === id));
 /** The first target type in the rule form when the page shows one connector. */
-const FIRST_KIND: Record<ConnectorId, string> = { gmail: "email-address", "google-calendar": "gcal-calendar", "google-drive": "gdrive-folder", notion: "notion-page", granola: "granola-folder", whatsapp: "whatsapp-chat" };
+const FIRST_KIND: Record<ConnectorId, string> = { gmail: "email-address", "google-calendar": "gcal-calendar", "google-drive": "gdrive-folder", notion: "notion-page", granola: "granola-folder", superlist: "superlist-list", whatsapp: "whatsapp-chat" };
 
 // Keep the exact selector for the existing resolver. A generic query is not a grant to an entire service.
 function ruleDefaults(query?: URLSearchParams, connector?: ConnectorId) {
@@ -1045,8 +1046,8 @@ function ruleDefaults(query?: URLSearchParams, connector?: ConnectorId) {
   if (kind === "email-address" || kind === "email-domain") target = target.split("/").at(-1)!;
   if (kind.endsWith("-all")) target = "";
   if (resource && (EVENT_URI.test(resource) || (kind === "whatsapp-chat" && resource.includes("/msg/")))) target = "";
-  if (resource && kind === "vault" && /^(warden|notion|email):/.test(resource)) {
-    kind = resource.startsWith("notion:") ? "notion-page" : resource.endsWith("/calendar") ? "gcal-calendar"
+  if (resource && kind === "vault" && /^(warden|notion|email|superlist):/.test(resource)) {
+    kind = resource.startsWith("notion:") ? "notion-page" : resource.startsWith("superlist:") ? "superlist-list" : resource.endsWith("/calendar") ? "gcal-calendar"
       : resource.endsWith("/drive") ? "gdrive-folder" : "email-address";
     target = "";
   }
@@ -1057,7 +1058,7 @@ function ruleDefaults(query?: URLSearchParams, connector?: ConnectorId) {
 
 /* The default rules: one decision for each agent and integration. Each cell is one owner rule on all of the integration. */
 
-const ALL_KIND: Record<ConnectorId, TargetKind> = { gmail: "email-all", "google-calendar": "gcal-all", "google-drive": "gdrive-all", notion: "notion-all", granola: "granola-all", whatsapp: "whatsapp-all" };
+const ALL_KIND: Record<ConnectorId, TargetKind> = { gmail: "email-all", "google-calendar": "gcal-all", "google-drive": "gdrive-all", notion: "notion-all", granola: "granola-all", superlist: "superlist-all", whatsapp: "whatsapp-all" };
 const DECISION_LABEL: Record<Decision, string> = { ask: "Ask me", allow: "Allow", deny: "Deny" };
 /** The value of the option for an inherited default. It is no decision, so the server refuses it. */
 const INHERITED = "inherited";
@@ -1066,15 +1067,15 @@ const INHERITED = "inherited";
 function defaultOf(rule: RuleRow): ConnectorId | null {
   if (rule.source !== "owner" || rule.operation !== "*") return null;
   const kind = kindOf(rule.resource);
-  return CONNECTOR_IDS.find((id) => ALL_KIND[id] === kind) ?? null;
+  return connectorIds(true).find((id) => ALL_KIND[id] === kind) ?? null;
 }
 
 /**
  * The decision that applies when no custom rule does. The agent's own default wins over the default for any agent.
- * In Calendar, Drive and Notion a deny for any agent also wins over the agent's own rule (see each policy).
+ * In Calendar, Drive, Notion and Superlist a deny for any agent also wins over the agent's own rule (see each policy).
  */
 function effectiveDefault(own: RuleRow | undefined, any: RuleRow | undefined, id: ConnectorId): Decision | null {
-  if (any?.decision === "deny" && (id === "google-calendar" || id === "google-drive" || id === "notion")) return "deny";
+  if (any?.decision === "deny" && DENY_WINS.has(id)) return "deny";
   return own?.decision ?? any?.decision ?? (id === "google-drive" ? null : "ask");
 }
 
@@ -1302,7 +1303,7 @@ ${hint ? html`<p class="hint" id="add-warning" role="status">${hint}</p>` : ""}
 export function rulesPage(rules: RuleRow[], agents: string[], csrf: string, now: number,
   form?: { kind: string; target: string; agent: string; decision: string; operation: string; note: string }, names?: ChatNames, drive: DriveForm = { agent: "*", folder: "" },
   connector?: ConnectorId, query?: URLSearchParams, hosted = false, vaultDefault?: VaultDefaultOf, known: readonly (string | AgentIdentity)[] = [],
-  connected: ReadonlySet<ConnectorId> | null = new Set(CONNECTOR_IDS), whatsappAvailable = true, whatsappBridge = false): Raw {
+  connected: ReadonlySet<ConnectorId> | null = new Set(CONNECTOR_IDS), whatsappAvailable = true, whatsappBridge = false, superlist = false): Raw {
   // `connected` is null when the lookup failed: the page then claims no state of an integration.
   // /rules?connector=<id> shows only the rules of one connector. The Connections page links here.
   const shown = connector ? rules.filter((r) => connectorOf(r.resource) === connector) : rules;
@@ -1314,7 +1315,8 @@ export function rulesPage(rules: RuleRow[], agents: string[], csrf: string, now:
   const f = { ...given, agent: ruleAgent(given.agent) };
   // The hosted service has WhatsApp only through the bridge. Without it, the table shows WhatsApp last, with no action.
   const offersWhatsApp = hosted ? whatsappBridge : whatsappAvailable;
-  const ids = CONNECTOR_IDS.filter((id) => id !== "whatsapp" || offersWhatsApp);
+  const offered = connectorIds(superlist);
+  const ids = offered.filter((id) => id !== "whatsapp" || offersWhatsApp);
   const only = (list: readonly ConnectorId[]) => (connector ? list.filter((id) => id === connector) : list);
   // The effect of a removal depends on every rule, not only on the rules that show.
   const index = new RuleIndex(rules, names, [...known, ...agents, f.agent, ruleAgent(drive.agent)], vaultDefault);
@@ -1324,7 +1326,7 @@ export function rulesPage(rules: RuleRow[], agents: string[], csrf: string, now:
   const saved = defaults.length ? html`<details class="saved-defaults"><summary>Saved defaults (${defaults.length})</summary>${list(defaults)}</details>` : "";
   return html`<div class="heading between"><h1>Rules</h1>${addButton("rule")}</div>
 ${connector ? html`<p class="filter-note" role="status">${status("ask", "")}Only the rules for <strong>${CONNECTOR_NAME[connector]}</strong>. <a href="/rules">Show all rules</a></p>` : ""}
-${defaultRules(rules, agents, csrf, only(ids), index, connected, names, only(CONNECTOR_IDS.filter((id) => !ids.includes(id))), connector ? `/rules?connector=${connector}` : "/rules", hosted, saved)}
+${defaultRules(rules, agents, csrf, only(ids), index, connected, names, only(offered.filter((id) => !ids.includes(id))), connector ? `/rules?connector=${connector}` : "/rules", hosted, saved)}
 <section class="panel" aria-labelledby="custom-title"><div class="panel-head"><div class="info-title"><h2 id="custom-title">Custom rules</h2>
 ${info("custom-info", "Custom rules", html`<p>These rules apply to a specific action or scope. A Deny rule can still block access.</p>`)}</div></div>
 ${owner.length ? list(owner) : html`<p class="empty">No custom rules${connector ? ` for ${CONNECTOR_NAME[connector]}` : ""} yet.</p>`}</section>

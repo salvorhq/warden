@@ -181,6 +181,17 @@ These items apply only to the hosted profile. The self-hosted behavior does not 
 - `src/hosted-entry.ts` exports the hosted factories, `AttachmentStore`, `HOSTED_EMAIL_TYPE`, `HOSTED_OPERATION_FORMAT`, `GOOGLE_GENERATION`, `NO_CONNECTION_ID_MESSAGE` and the types `GoogleTokenFailure` and `ReadOptions`.
 - Proposed text for the hosted rule N6 (hosted docs/invariants.md): "An approval page view writes no row and no audit entry and stores no upstream value. In the hosted profile it reads the names of a Calendar or Drive request from Google for display only, with the owner's token from a read-only token operation, after an access check, within the wait limit, and it stops the reads at the deadline." The hosted N6 test ("a page view makes no fetch") must change with it.
 
+## Superlist (hosted only, read only)
+
+- `AppOptions.superlistFetch` turns Superlist on. It is the one transport for its requests. Without it, the context has no `superlist` flow, no Superlist tool and no Superlist instruction. The self-hosted profile ignores it.
+- `ports.connectors.superlist` (`SuperlistCredentialSource`) gives the credentials. Its view has `connection`, an opaque ID that changes at every new connection, such as the grant generation. `fresh`, `invalidate` and `acceptTools` must compare `expected.connection` and throw `SuperlistConnectionError` when it differs. A request delivers only for the connection that it was made for.
+- The hosted caller pins the tools of `SUPERLIST_ALLOWLIST` at the connection. The core never accepts a changed tool. It blocks the call and calls `AppOptions.onSuperlistToolChange`. The `AdminApi` of the host can then report the state `blocked`.
+- The tools are `superlist_list_lists`, `superlist_get_list`, `superlist_inbox`, `superlist_get_task` and `superlist_search`. There is no tool, rule or upstream call that changes Superlist.
+- A pending request stores list IDs, the task ID and the query of the agent. It stores no name, note or other content of Superlist. The audit log has the hash of a query, and a hash of the returned data.
+- `HostedWebOptions.superlist: true` shows Superlist on the owner pages. The hosted root must then own `GET /connect/superlist/start` and `POST /connect/superlist/disconnect`. The `AdminApi` gives the state in `connections.status().superlist`. Without a state, the row shows Connect. Without the option, no page offers it.
+- The disconnect must delete every allow rule whose resource starts with `superlist:`, for each agent and each source, and keep the deny and ask rules. The hosted root does this, as for Notion and Granola.
+- `config.superlist` has `mcp_url` and `calls_per_minute`.
+
 ## The guards
 
 - `npm run check:hosted-imports` follows the import graph from `src/hosted-entry.ts`. It reaches `src/handlers/*.ts` and the SDK file `server/webStandardStreamableHttp.js`. It does not reach `src/http.ts`, `src/web/server.ts`, `src/web/assets.ts`, the old renderer paths or the local sign-in. The allow list did not grow.

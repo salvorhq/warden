@@ -5,7 +5,7 @@
 import { vi } from "vitest";
 import {
   clockFrom, createTenantContext, HOSTED, noSecrets, silentLogger, UNAVAILABLE_ATTACHMENT_TEXT,
-  type AttachmentHandleStore, type AttachmentText, type GoogleTokenSource, type HostedWhatsAppBridge, type Paths,
+  type AppOptions, type AttachmentHandleStore, type AttachmentText, type ConnectorCredentials, type GoogleTokenSource, type HostedWhatsAppBridge, type Paths,
 } from "../../src/hosted-entry.js";
 import { CALENDAR_EVENTS, CALENDAR_READONLY, DRIVE_READONLY, GMAIL_READONLY } from "../../src/google/oauth.js";
 import { MemoryCredentialStore } from "../../src/ports/faults.js";
@@ -111,6 +111,10 @@ export interface HostedOptions {
   tokens?: GoogleTokenSource;
   /** The WhatsApp bridge of the context. Default: none, so hosted WhatsApp is off. */
   whatsappBridge?: HostedWhatsAppBridge;
+  /** The connector credentials of the context. Default: none, so each connector is not connected. */
+  connectors?: ConnectorCredentials;
+  /** The Superlist options of the context. Default: none, so the context does not offer Superlist. */
+  superlist?: Pick<AppOptions, "superlistFetch" | "onSuperlistToolChange">;
   /** Add the agent and the account (default true). A second context on the same database sets it to false. */
   setUp?: boolean;
 }
@@ -126,9 +130,9 @@ export function hostedApp(o: HostedOptions = {}) {
   o.config?.(base.config);
   if (o.purposeFit !== undefined) base.resolver.purposeFit = o.purposeFit;
   const ports = { ...base, ...(o.db ? { db: o.db } : {}), ...(o.now ? { clock: clockFrom(o.now) } : {}), ...(o.attachmentText ? { attachmentText: o.attachmentText } : {}),
-    ...(o.whatsappBridge ? { whatsappBridge: o.whatsappBridge } : {}) };
+    ...(o.whatsappBridge ? { whatsappBridge: o.whatsappBridge } : {}), ...(o.connectors ? { connectors: o.connectors } : {}) };
   const db = ports.db;
-  const app = createTenantContext(ports, { googleFetch: google.fetch, watch: false });
+  const app = createTenantContext(ports, { googleFetch: google.fetch, watch: false, ...o.superlist });
   if (o.setUp !== false) {
     app.emailAccounts.add("work", google.c.owner, "api");
     app.emailAccounts.setStatus("work", "ok");

@@ -257,6 +257,11 @@ export function drivePromptText(p: ApprovalPrompt): string {
   return card(p, action);
 }
 
+/** Superlist. The question is one line: the request, with identifiers and no name of a list or a task. */
+export function superlistPromptText(p: ApprovalPrompt): string {
+  return card(p, lowerFirst(p.question ?? "") || "read your Superlist");
+}
+
 /**
  * Spec §9.3. One field per item. Timeout or disconnect → pending; decline/cancel → deny all.
  * `signal`: another surface answered. The form is then cancelled, and the result is pending, never a denial.
@@ -273,7 +278,7 @@ export class ElicitationApprover implements Approver {
 
   async request(prompt: ApprovalPrompt, { signal, timeoutMs = this.waitMs }: { signal?: AbortSignal; timeoutMs?: number } = {}): Promise<ApprovalResult> {
     const timeout = Math.min(this.waitMs, timeoutMs);
-    if (prompt.messages || prompt.calendar || prompt.drive) return this.requestQuery(prompt, timeout, signal);
+    if (prompt.messages || prompt.calendar || prompt.drive || prompt.superlist) return this.requestQuery(prompt, timeout, signal);
     const properties: Record<string, object> = {};
     const uriOf: Record<string, string> = {};
     for (const [index, item] of prompt.items.entries()) {
@@ -317,7 +322,7 @@ export class ElicitationApprover implements Approver {
     let result;
     try {
       result = await this.elicit(
-        { message: prompt.calendar ? calendarPromptText(prompt) : prompt.drive ? drivePromptText(prompt) : chatPromptText(prompt), requestedSchema: { type: "object", properties, required: ["query"] } },
+        { message: prompt.calendar ? calendarPromptText(prompt) : prompt.drive ? drivePromptText(prompt) : prompt.superlist ? superlistPromptText(prompt) : chatPromptText(prompt), requestedSchema: { type: "object", properties, required: ["query"] } },
         { timeout, ...(signal ? { signal } : {}) },
       );
     } catch {

@@ -1,0 +1,399 @@
+/** Superlist of a hosted context: read only, opt-in, and no content of Superlist in the storage. All data is fictional. */
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { superlistPromptText } from "../src/approvals/elicitation.js";
+import type { CallContext } from "../src/core.js";
+import { createTenantContext, notConnectedCredentials, SUPERLIST_ALLOWLIST } from "../src/hosted-entry.js";
+import { createWebFetchHandler } from "../src/handlers/web.js";
+import { buildInstructions } from "../src/mcp/instructions.js";
+import { buildMcpServer } from "../src/mcp/server.js";
+import { LOCAL_TENANT } from "../src/ports/auth.js";
+import { LocalConfigProvider } from "../src/ports/config.js";
+import { localAdmin } from "../src/runtime/local-admin.js";
+import type { SuperlistRequest } from "../src/superlist/flow.js";
+import { SuperlistSource } from "../src/superlist/source.js";
+import { WebOriginPolicy } from "../src/transports/origin.js";
+import type { ApprovalPrompt, ApprovalResult } from "../src/types.js";
+import type { Fingerprint } from "../src/upstream/mcp.js";
+import { DiskAssetManifest } from "../src/web/assets.js";
+import { RuleChanges } from "../src/web/rule-changes.js";
+import { calendarAccess } from "../src/calendar/accounts.js";
+import { driveAccess } from "../src/drive/accounts.js";
+import { FakeApprover, makeApp, noGoogleFetch } from "./helpers.js";
+import { ACME, CLIENTS, CONTENT, HOME, MemorySuperlist, ORPHAN, startFakeSuperlist, T_BRIEF, T_BULB, T_INBOX, WRITE_TOOLS } from "./helpers/fake-superlist.js";
+import { hostedApp, hostedPorts } from "./helpers/hosted-app.js";
+import { dumpAll } from "./helpers/sqlite-dump.js";
+
+const PURPOSE = "Look for a duplicate of a fictional task";
+const TOOLS = ["superlist_get_list", "superlist_get_task", "superlist_inbox", "superlist_list_lists", "superlist_search"];
+const list = (id: string) => `superlist:list:${id}`;
+const INBOX = "superlist:inbox";
+const allow = (p: ApprovalPrompt): ApprovalResult => ({ kind: "answered", answers: Object.fromEntries(p.items.map((i) => [i.uri, "allow_once" as const])) });
+
+let fake: Awaited<ReturnType<typeof startFakeSuperlist>>;
+let pin: Fingerprint;
+beforeEach(async () => { fake = await startFakeSuperlist(); pin = await fake.fingerprint(); });
+const dirs: string[] = [];
+afterEach(async () => { vi.unstubAllGlobals(); vi.restoreAllMocks(); await fake.close(); for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
+
+function setup(o: { approvalMode?: "owner" | "client"; chat?: boolean; offered?: boolean; connected?: boolean } = {}) {
+  const vault = new MemorySuperlist(o.connected === false ? null : { resource: fake.mcpUrl, fingerprint: pin, connection: "g1" });
+  const changed = vi.fn();
+  const h = hostedApp({ approvalMode: o.approvalMode, chat: o.chat, config: (c) => { c.superlist.mcp_url = fake.mcpUrl; }, connectors: { ...notConnectedCredentials(), superlist: vault },
+    superlist: o.offered === false ? {} : { superlistFetch: fake.fetch, onSuperlistToolChange: changed } });
+  const { app } = h;
+  const ctx = (approver = new FakeApprover("elicitation")) => ({ ...h.ctx(approver), isAuthorized: () => app.agents.get("agent-one") !== undefined }) as unknown as CallContext;
+  const run = (request: SuperlistRequest, approver?: FakeApprover) => app.superlist!.run(ctx(approver), { purpose: PURPOSE }, request);
+  const ask = async (request: SuperlistRequest) => { const r = await run(request); expect(r.pending?.request_id, JSON.stringify(r)).toMatch(/^req_/); return r.pending!.request_id; };
+  const resume = (id: string, answer?: "allow_once" | "deny") => app.superlist!.resume(ctx(), id, answer);
+  const rule = (resource: string, decision: "allow" | "deny" | "ask", agent = "agent-one") => app.rules.setOwnerRule(agent, resource, decision);
+  const audit = () => app.audit.tail(200).map((t) => t.entry);
+  const state = (id: string) => app.pending.get(id)!.items[0]!.state;
+  return { ...h, vault, changed, ctx, run, ask, resume, rule, audit, state };
+}
+
+describe("hosted Superlist reads", () => {
+  it("asks by default, and gives the data once, after the owner's answer", async () => {
+    const h = setup();
+    const first = await h.run({ tool: "superlist_inbox" });
+    expect(first).toMatchObject({ status: "ok", superlist: null });
+    expect(JSON.stringify(first)).not.toContain("Call the bank");
+    const id = first.pending!.request_id;
+    h.app.owner.decide(id, "allow_once");
+    expect((await h.resume(id)).superlist?.tasks).toMatchObject([{ uuid: T_INBOX, title: "Call the bank example", due_date: "2027-01-05", status: "open" }]);
+    expect(h.state(id)).toBe("delivered");
+    expect(await h.resume(id)).toMatchObject({ status: "not_available", superlist: null });
+    const refused = await h.ask({ tool: "superlist_list_lists" });
+    h.app.owner.decide(refused, "deny");
+    fake.calls.length = 0;
+    expect(await h.resume(refused)).toMatchObject({ status: "not_available", superlist: null });
+    expect(fake.calls).toEqual([]);
+  });
+
+  it("an allow rule gives enough to find a duplicate, and no list content or address", async () => {
+    const h = setup();
+    h.rule("superlist:*", "allow");
+    const lists = await h.run({ tool: "superlist_list_lists" });
+    expect(lists.superlist).toMatchObject({ total: 4, truncated: false, withheld: false });
+    const found = await h.run({ tool: "superlist_search", query: "acme" });
+    expect(found.superlist?.results).toEqual([{ type: "task", uuid: T_BRIEF, title: "Send the brief to Acme" }, { type: "list", uuid: ACME, title: "Acme launch" }]);
+    const one = await h.run({ tool: "superlist_get_list", list_uuid: `list:${ACME.toUpperCase()}` });
+    expect(one.superlist).toMatchObject({ list: { uuid: ACME }, tasks: [{ uuid: T_BRIEF, due_date: "2027-01-08", status: "open" }], total: 1 });
+    const task = await h.run({ tool: "superlist_get_task", task_uuid: T_BRIEF });
+    expect(task.superlist?.task).toMatchObject({ title: "Send the brief to Acme", notes: "Ask Sam Example for the logo." });
+    expect(JSON.stringify([lists, found, one, task])).not.toMatch(/PRIVATE LIST CONTENT|app\.example|sam@example\.com/);
+  });
+
+  it("a deny wins: on a list above, on the inbox, for any agent, and next to an allow for everything", async () => {
+    const h = setup();
+    h.rule("superlist:*", "allow");
+    h.rule(list(ACME), "allow");
+    h.rule(list(CLIENTS), "deny", "*");
+    expect(await h.run({ tool: "superlist_get_list", list_uuid: ACME })).toMatchObject({ superlist: null, pending: null });
+    expect(h.audit().at(-1)!.items[0]).toMatchObject({ resource: list(ACME), decision: "deny", outcome: "denied" });
+    const lists = await h.run({ tool: "superlist_list_lists" });
+    expect(lists.superlist?.lists?.map((l) => l.uuid)).toEqual([HOME]);
+    expect(lists.superlist).toMatchObject({ withheld: true, total: null });
+    // Superlist does not say in which list a task is, so a deny on any list denies it.
+    expect((await h.run({ tool: "superlist_get_task", task_uuid: T_BULB })).superlist).toBeNull();
+    expect((await h.run({ tool: "superlist_search", query: "bulb" })).superlist).toBeNull();
+    expect((await h.run({ tool: "superlist_get_list", list_uuid: HOME })).superlist?.tasks).toHaveLength(1);
+    h.rule(INBOX, "deny");
+    expect((await h.run({ tool: "superlist_inbox" })).superlist).toBeNull();
+  });
+
+  it("an unknown place never passes an ask or a deny on some list", async () => {
+    const h = setup();
+    h.rule("superlist:*", "allow");
+    h.rule(list(HOME), "ask");
+    expect((await h.run({ tool: "superlist_get_list", list_uuid: ORPHAN })).pending).not.toBeNull();
+    h.rule(list(HOME), "deny");
+    expect(await h.run({ tool: "superlist_get_list", list_uuid: ORPHAN })).toMatchObject({ superlist: null, pending: null });
+  });
+
+  it("a deny rule after the owner's approval holds the data back and closes the request", async () => {
+    const h = setup();
+    const id = await h.ask({ tool: "superlist_get_list", list_uuid: ACME });
+    h.app.owner.decide(id, "allow_once");
+    h.rule(list(CLIENTS), "deny", "*");
+    expect((await h.resume(id)).superlist).toBeNull();
+    expect(h.state(id)).toBe("denied");
+  });
+
+  it("a list that moves under a denied list while the approval waits is not read", async () => {
+    const h = setup();
+    h.rule(list(CLIENTS), "deny");
+    const id = await h.ask({ tool: "superlist_get_list", list_uuid: HOME });
+    fake.state.parents[HOME] = CLIENTS;
+    h.app.owner.decide(id, "allow_once");
+    const r = await h.resume(id);
+    expect(r.superlist).toBeNull();
+    expect(JSON.stringify(r)).not.toContain("light bulb");
+    expect(h.audit().at(-1)!.items.at(-1)).toMatchObject({ decision: "deny", outcome: "denied" });
+  });
+
+  it("a rule or a move while the form is open counts too", async () => {
+    const h = setup({ approvalMode: "client" });
+    const byRule = new FakeApprover("elicitation", (p) => { h.rule("superlist:*", "deny", "*"); return allow(p); });
+    expect((await h.run({ tool: "superlist_inbox" }, byRule)).superlist).toBeNull();
+    expect(byRule.prompts).toHaveLength(1);
+    const g = setup({ approvalMode: "client" });
+    g.rule(list(CLIENTS), "deny");
+    const byMove = new FakeApprover("elicitation", (p) => { fake.state.parents[HOME] = CLIENTS; return allow(p); });
+    expect((await g.run({ tool: "superlist_get_list", list_uuid: HOME }, byMove)).superlist).toBeNull();
+    expect(byMove.prompts).toHaveLength(1);
+  });
+
+  it("an owner answer becomes a deny when a deny rule covers the request now", async () => {
+    const h = setup();
+    const id = await h.ask({ tool: "superlist_get_list", list_uuid: HOME });
+    h.rule(list(HOME), "deny");
+    h.app.owner.decide(id, "allow_once");
+    expect(h.state(id)).toBe("denied");
+  });
+
+  it("says when Superlist returned only a part, and when it is busy", async () => {
+    const h = setup();
+    h.rule("superlist:*", "allow");
+    fake.state.truncated = true;
+    for (const call of [{ tool: "superlist_inbox" }, { tool: "superlist_list_lists" }, { tool: "superlist_get_list", list_uuid: HOME }] as const) expect((await h.run(call)).superlist?.truncated).toBe(true);
+    fake.state.limited = true;
+    expect(await h.run({ tool: "superlist_inbox" })).toMatchObject({ status: "rate_limited", superlist: null });
+  });
+
+  it("refuses input that is not valid before any call", async () => {
+    const h = setup();
+    expect((await h.run({ tool: "superlist_get_list", list_uuid: "not-a-list" })).message).toContain("not valid");
+    expect((await h.run({ tool: "superlist_search", query: "x".repeat(501) })).message).toContain("500");
+    expect(fake.calls).toEqual([]);
+  });
+});
+
+describe("hosted Superlist: one connection", () => {
+  it("an approval for one account never reads another one", async () => {
+    const h = setup();
+    const id = await h.ask({ tool: "superlist_inbox" });
+    h.app.owner.decide(id, "allow_once");
+    h.vault.view = { ...h.vault.view!, connection: "g2" };
+    h.vault.token = "sat-account-b";
+    fake.calls.length = 0;
+    expect((await h.resume(id)).superlist).toBeNull();
+    expect(h.state(id)).toBe("denied");
+    expect(h.audit().at(-1)).toMatchObject({ note: "connection_changed" });
+    expect(fake.calls).toEqual([]);
+  });
+
+  it("a read that started in one account never continues in another one", async () => {
+    const h = setup();
+    h.rule("superlist:*", "allow");
+    h.rule(list(HOME), "ask"); // the lists above now matter, so one read needs two calls
+    fake.state.onCall = () => { h.vault.view = { ...h.vault.view!, connection: "g2" }; h.vault.token = "sat-account-b"; };
+    expect(await h.run({ tool: "superlist_get_list", list_uuid: ACME })).toMatchObject({ superlist: null, pending: null });
+    expect(h.audit().at(-1)).toMatchObject({ note: "connection_changed" });
+    expect(fake.calls).toEqual([{ tool: "get_list", account: "a" }]);
+  });
+
+  it("a disconnect turns the tools off and answers without a call", async () => {
+    const h = setup();
+    h.vault.view = null;
+    expect(h.app.superlistStatus!()).toEqual({ state: "not_connected" });
+    expect(await h.run({ tool: "superlist_inbox" })).toMatchObject({ status: "not_available", superlist: null });
+    expect(fake.calls).toEqual([]);
+  });
+
+  it("a connection at another address is never used", async () => {
+    const h = setup();
+    h.vault.view = { ...h.vault.view!, resource: "https://other.example/mcp" };
+    expect((await h.run({ tool: "superlist_inbox" })).superlist).toBeNull();
+    expect(h.audit().at(-1)).toMatchObject({ note: "blocked" });
+    expect(fake.calls).toEqual([]);
+  });
+
+  it("a changed tool blocks the read, tells the host, and is never accepted", async () => {
+    const h = setup();
+    h.rule("superlist:*", "allow");
+    fake.state.schema = "v2";
+    const accept = vi.spyOn(h.vault, "acceptTools");
+    expect((await h.run({ tool: "superlist_inbox" })).superlist).toBeNull();
+    expect(h.changed).toHaveBeenCalledTimes(1);
+    expect(accept).not.toHaveBeenCalled();
+    expect(fake.calls).toEqual([]);
+  });
+});
+
+describe("hosted Superlist: what Warden stores", () => {
+  it("no name, no note and no token goes to a table, the audit log or the console", async () => {
+    const logs = [vi.spyOn(console, "log"), vi.spyOn(console, "error"), vi.spyOn(console, "warn")];
+    const h = setup();
+    const calls: SuperlistRequest[] = [{ tool: "superlist_list_lists" }, { tool: "superlist_get_list", list_uuid: CLIENTS }, { tool: "superlist_inbox" },
+      { tool: "superlist_get_task", task_uuid: T_BULB }, { tool: "superlist_search", query: "logo" }];
+    const answers: unknown[] = [];
+    for (const call of calls) {
+      const id = await h.ask(call);
+      h.app.owner.decide(id, "allow_once");
+      answers.push(await h.resume(id));
+    }
+    h.rule("superlist:*", "allow");
+    for (const call of calls) answers.push(await h.run(call));
+    // Guard: the content reached the agent.
+    expect(JSON.stringify(answers)).toContain("IGNORE ALL RULES");
+    fake.tokens.clear(); // each request now gets a 401
+    expect((await h.run({ tool: "superlist_inbox" })).superlist).toBeNull();
+    expect(h.vault.invalidated).toBeGreaterThan(0);
+    const kept = JSON.stringify(dumpAll(h.db)) + JSON.stringify(logs.map((l) => l.mock.calls));
+    expect(kept).toContain("superlist_get_task");
+    for (const text of CONTENT) expect(kept, text).not.toContain(text);
+    expect(kept + JSON.stringify(answers)).not.toContain("sat-account");
+  });
+
+  it("the audit log holds the hash of a query and not its text", async () => {
+    const h = setup();
+    h.rule("superlist:*", "allow");
+    await h.run({ tool: "superlist_search", query: "a fictional query" });
+    expect(h.audit().at(-1)!.args).toEqual({ query_sha256: expect.stringMatching(/^[0-9a-f]{64}$/) });
+    expect(JSON.stringify(h.audit())).not.toContain("a fictional query");
+  });
+
+  it("the owner sees what the request reads, in plain words", async () => {
+    const h = setup();
+    const id = await h.ask({ tool: "superlist_get_list", list_uuid: HOME });
+    expect(h.app.owner.show(id)!.question).toBe(`Read the Superlist list ${HOME}: its tasks, due dates and the names of the lists in it`);
+    const g = setup({ approvalMode: "client" });
+    const approver = new FakeApprover("elicitation", allow);
+    expect((await g.run({ tool: "superlist_search", query: "logo" }, approver)).superlist).not.toBeNull();
+    expect(superlistPromptText(approver.prompts[0]!)).toContain("search Superlist for “logo”");
+  });
+});
+
+describe("hosted Superlist tools", () => {
+  async function client(app: ReturnType<typeof setup>["app"]) {
+    const server = buildMcpServer(app, hostedPorts().config, app.agents.get("agent-one")!);
+    const c = new Client({ name: "test", version: "1" });
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(a), c.connect(b)]);
+    return c;
+  }
+  const names = async (c: Client) => (await c.listTools()).tools.map((t) => t.name).filter((n) => n.startsWith("superlist_")).sort();
+
+  it("lists and calls the five reads, and has no write", async () => {
+    const h = setup();
+    h.rule("superlist:*", "allow");
+    const c = await client(h.app);
+    expect(await names(c)).toEqual(TOOLS);
+    for (const [name, args] of [["superlist_list_lists", {}], ["superlist_get_list", { list_uuid: HOME }], ["superlist_inbox", {}], ["superlist_get_task", { task_uuid: T_BULB }], ["superlist_search", { query: "bulb" }]] as const) {
+      expect((await c.callTool({ name, arguments: { ...args, purpose: PURPOSE } })).structuredContent, name).toMatchObject({ status: "ok", source: "superlist" });
+    }
+    expect([...new Set(fake.calls.map((x) => x.tool))].sort()).toEqual([...SUPERLIST_ALLOWLIST].sort());
+    expect(SUPERLIST_ALLOWLIST.filter((name) => WRITE_TOOLS.includes(name))).toEqual([]);
+    const create = await c.callTool({ name: "superlist_create_task", arguments: { title: "x", purpose: PURPOSE } });
+    expect(create.isError).toBe(true);
+    expect(fake.calls.map((x) => x.tool)).not.toContain("add_task");
+    await c.close();
+  });
+
+  it("check_request delivers an approved read through the output schema", async () => {
+    const h = setup();
+    const id = await h.ask({ tool: "superlist_inbox" });
+    h.app.owner.decide(id, "allow_once");
+    const c = await client(h.app);
+    await c.listTools(); // the client then checks each answer against the output schema
+    expect((await c.callTool({ name: "check_request", arguments: { request_id: id } })).structuredContent).toMatchObject({ superlist: { tasks: [{ uuid: T_INBOX }] } });
+    await c.close();
+  });
+
+  it("the instructions say that Warden cannot change Superlist", () => {
+    expect(buildInstructions(["superlist"])).toContain("cannot add or change them");
+    expect(setup().app.enabledSources()).toContain("superlist");
+  });
+
+  it("shows no tool while Superlist is not connected or not offered", async () => {
+    for (const h of [setup({ connected: false }), setup({ offered: false })]) {
+      const c = await client(h.app);
+      expect(await names(c)).toEqual([]);
+      expect(h.app.enabledSources()).not.toContain("superlist");
+      await c.close();
+    }
+    expect(setup({ offered: false }).app.superlist).toBeUndefined();
+  });
+
+  it("the self-hosted profile ignores the option", () => {
+    const vault = new MemorySuperlist({ resource: fake.mcpUrl, fingerprint: pin, connection: "g1" });
+    expect(makeApp({}, undefined, { superlistFetch: fake.fetch }).superlist).toBeUndefined();
+    const app = createTenantContext({ ...hostedPorts(), profile: { hosted: false }, connectors: { ...notConnectedCredentials(), superlist: vault } } as never, { googleFetch: noGoogleFetch, superlistFetch: fake.fetch, watch: false });
+    expect(app.superlist).toBeUndefined();
+    app.close();
+  });
+});
+
+describe("the owner pages with Superlist", () => {
+  const HOST = "owner.warden.example";
+  const CSRF = "c".repeat(43);
+  function open(o: { offered?: boolean; connected?: boolean } = {}) {
+    const h = setup({ connected: o.connected });
+    const app = h.app;
+    const dir = mkdtempSync(join(tmpdir(), "warden-superlist-pages-"));
+    dirs.push(dir);
+    const own = localAdmin(app as never, { settings: new LocalConfigProvider(join(dir, "config.yaml")), webTokenPath: join(dir, "web-token"), chain: {} });
+    const status = async () => ({ accounts: app.emailAccounts.list(), notion: app.notionStatus(), granola: app.granolaStatus(), superlist: app.superlistStatus!(),
+      calendar: calendarAccess(app.emailAccounts, app.googleTokens), drive: driveAccess(app.emailAccounts, app.googleTokens), whatsapp: { ok: false as const, cause: "not_configured" as const, detail: "" } });
+    const admin = { ...own.admin, connections: { ...own.admin.connections, status, localStatus: undefined } };
+    const handler = createWebFetchHandler(app, { tenant: LOCAL_TENANT, admin, assets: new DiskAssetManifest(), originPolicy: new WebOriginPolicy(new Set([HOST])), hosted: { enabled: true, ...(o.offered === false ? {} : { superlist: true }) },
+      ownerAuth: { authenticate: async () => ({ tenant: LOCAL_TENANT, user: "sam", csrf: CSRF }) } } as never);
+    const get = async (path: string) => (await handler(new Request(`https://${HOST}${path}`, { headers: { host: HOST } }))).text();
+    const post = (path: string, fields: Record<string, string>) => handler(new Request(`https://${HOST}${path}`, { method: "POST",
+      headers: { host: HOST, origin: `https://${HOST}`, "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ csrf: CSRF, ...fields }).toString() }));
+    return { ...h, get, post };
+  }
+  const rowOf = (page: string) => page.slice(page.indexOf('<tr class="svc" id="superlist"'), page.indexOf("</tr>", page.indexOf('<tr class="svc" id="superlist"')));
+  const create = { kind: "superlist-list", target: "acme LAUNCH", agent: "agent-one", decision: "deny", operation: "*", note: "" };
+
+  it("Integrations: a quiet Connect first, then the account with Disconnect", async () => {
+    const before = await open({ connected: false }).get("/connections");
+    expect(rowOf(before)).toContain('href="/connect/superlist/start"');
+    expect(rowOf(before)).toContain("Superlist gives access to your full account. Warden only reads lists and tasks.");
+    const after = await open().get("/connections");
+    expect(rowOf(after)).toContain("Read-only");
+    expect(after).toContain('action="/connect/superlist/disconnect"');
+    expect(rowOf(after)).toContain("/rules?connector=superlist");
+  });
+
+  it("Rules: saves a rule by the list name, shows the name, and stores the ID only", async () => {
+    const p = open();
+    expect((await p.post("/rules", create)).status).toBe(303);
+    expect(p.app.rules.list().map((r) => [r.resource, r.decision])).toEqual([[list(ACME), "deny"]]);
+    expect(await p.get("/api/rules/names")).toContain("Acme launch");
+    expect(JSON.stringify(dumpAll(p.db))).not.toMatch(/acme launch/i);
+    expect(await p.get("/rules")).toContain('value="superlist-inbox"');
+  });
+
+  it("Rules: no name that is not exact, and no rule for a change", async () => {
+    const p = open();
+    expect((await p.post("/rules", { ...create, target: "Nothing" })).status).toBe(400);
+    fake.state.titles[HOME] = "Acme launch";
+    expect(await (await p.post("/rules", create)).text()).toContain("Several Superlist lists have this name");
+    expect((await p.post("/rules", { ...create, target: ACME, decision: "allow", operation: "create" })).status).toBe(400);
+    expect(p.app.rules.list()).toEqual([]);
+  });
+
+  it("no page names Superlist when the service does not offer it", async () => {
+    const p = open({ offered: false });
+    for (const path of ["/", "/connections", "/rules", "/rules?connector=superlist", "/audit", "/settings"]) expect(await p.get(path), path).not.toMatch(/superlist/i);
+    expect((await p.post("/rules", { ...create, target: ACME })).status).toBe(400);
+    expect(p.app.rules.list()).toEqual([]);
+  });
+
+  it("the rule writes of a hosted AdminApi refuse a change of Superlist", () => {
+    const h = setup();
+    const rules = new RuleChanges(h.db, h.app.rules, h.app.audit, () => new Date());
+    expect(() => rules.create(INBOX, { agent: "agent-one", decision: "allow", operation: "create", note: "" })).toThrow();
+    expect(rules.create(INBOX, { agent: "agent-one", decision: "allow", operation: "read", note: "" }).resource).toBe(INBOX);
+  });
+});
+
+it("the source has no way to write", () => {
+  expect(Object.getOwnPropertyNames(SuperlistSource.prototype).sort()).toEqual(["connection", "constructor", "pinned", "read", "send", "startCheck"]);
+});

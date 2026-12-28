@@ -1,6 +1,6 @@
 import type { ToolChange } from "../../audit.js";
 import type { AgentRow } from "../../agents.js";
-import type { GranolaStatus, NotionStatus } from "../../app.js";
+import type { GranolaStatus, NotionStatus, SuperlistStatus } from "../../app.js";
 import type { CalendarAccess } from "../../calendar/accounts.js";
 import type { DriveAccess } from "../../drive/accounts.js";
 import type { EmailAccountRow } from "../../messages/email/accounts.js";
@@ -22,6 +22,8 @@ export interface ConnectionsView {
   notion: NotionStatus;
   /** local facts only. The page never calls Granola. Absent means not connected. */
   granola?: GranolaStatus;
+  /** local facts only. The page never calls Superlist. Absent: this host does not offer Superlist, and there is no row. */
+  superlist?: SuperlistStatus;
   /** one entry for each Google account. Local facts only: the stored token scopes. */
   calendar: CalendarAccess[];
   /** one entry for each Google account. Local facts only: the stored token scopes. */
@@ -84,7 +86,7 @@ export interface AttentionItem { id: ConnectorId; anchor: string; name: string; 
 /** the icon of each connector, also for the overview. Granola uses its official symbol, as on the public site. */
 export const CONNECTOR_ICON: Record<ConnectorId, string> = {
   gmail: "v3-gmail.svg", "google-calendar": "v3-calendar.svg", "google-drive": "v3-drive.svg",
-  notion: "v3-notion.svg", granola: "v3-granola.svg", whatsapp: "v3-whatsapp.svg",
+  notion: "v3-notion.svg", granola: "v3-granola.svg", superlist: "v3-superlist.svg", whatsapp: "v3-whatsapp.svg",
 };
 export const icon = (file: string, assets: AssetUrls) => html`<span class="tile"><img src="${assets.url(file)}" width="20" height="20" alt=""></span>`;
 
@@ -119,7 +121,7 @@ const bridged = (s: ServiceRow, c: Pick<TableContext, "hosted">) => c.hosted && 
 
 const resource: Record<ConnectorId, string> = {
   gmail: "Email", "google-calendar": "Calendar events", "google-drive": "Files",
-  notion: "Shared pages", granola: "Meeting notes and transcripts", whatsapp: "Chats",
+  notion: "Shared pages", granola: "Meeting notes and transcripts", superlist: "Lists and tasks", whatsapp: "Chats",
 };
 
 function statePill(s: ServiceRow): Raw | "" {
@@ -335,6 +337,20 @@ function granolaService(g: GranolaStatus): ServiceRow {
   return { ...base, state: "error", count: null, problems: [problem] };
 }
 
+const SUPERLIST_PROBLEM: Record<Exclude<SuperlistStatus["state"], "ok" | "not_connected">, string> = {
+  unreadable: "Warden cannot read its Superlist sign-in.",
+  not_checked: "Warden has not checked Superlist's tools yet.",
+  blocked: "Warden paused Superlist because one of its tools changed.",
+};
+
+/** Hosted only, so there is no server command here. A new sign-in checks and pins the tools again. */
+function superlistService(s: SuperlistStatus): ServiceRow {
+  const base = { id: "superlist" as const, iconFile: CONNECTOR_ICON.superlist, about: "Read lists and tasks. Read only.", access: "Read lists and tasks", account: null };
+  if (s.state === "not_connected") return { ...base, state: "new", count: null, problems: [] };
+  if (s.state === "ok") return { ...base, state: "ok", count: "1 account", problems: [], details: facts([["Tools", "Checked and pinned"]]) };
+  return { ...base, state: "error", count: null, problems: [{ name: "Superlist", text: SUPERLIST_PROBLEM[s.state], action: "Reconnect", reauth: true, fix: html`` }] };
+}
+
 const WHATSAPP_PROBLEM: Record<string, string> = {
   missing: "Warden cannot find your WhatsApp messages.",
   permission: "Warden is not allowed to read your WhatsApp messages.",
@@ -362,10 +378,11 @@ function whatsappService(wa: ConnectionsView["whatsapp"], now: number, bridge?: 
 
 /** Rules needs only the local account and credential state of these services. */
 export function cloudConnectors(view: Omit<ConnectionsView, "agents" | "whatsapp">, now: number): ServiceRow[] {
-  return [...googleServices(googleAccounts(view), now), notionService(view.notion, now), granolaService(view.granola ?? { state: "not_connected" })];
+  return [...googleServices(googleAccounts(view), now), notionService(view.notion, now), granolaService(view.granola ?? { state: "not_connected" }),
+    ...(view.superlist ? [superlistService(view.superlist)] : [])];
 }
 
-/** the six connectors, in a fixed order. */
+/** the connectors of this host, in a fixed order. */
 export function connectors(view: Omit<ConnectionsView, "agents">, now: number): ServiceRow[] {
   return [...cloudConnectors(view, now), whatsappService(view.whatsapp, now, view.whatsappBridge)];
 }
@@ -417,7 +434,7 @@ export const needAttention = (view: ConnectionsView, now: number): number => att
 export function connectInfo(id: ConnectorId, hosted: boolean) {
   if (hosted && id === "whatsapp") return info(`connect-info-${id}`, CONNECTOR_NAME[id], html`${BRIDGE_ABOUT}`);
   const readOnly = ["gmail", "granola", "whatsapp"].includes(id);
-  const scope = readOnly ? "Warden requests read-only access." : hosted
+  const scope = id === "superlist" ? "Superlist gives access to your full account. Warden only reads lists and tasks." : readOnly ? "Warden requests read-only access." : hosted
     ? "Check the permissions before you connect. Choose read-only access if you do not want changes."
     : "Check the read and write permissions before you connect.";
   return info(`connect-info-${id}`, CONNECTOR_NAME[id], html`${resource[id]}. ${scope}`);

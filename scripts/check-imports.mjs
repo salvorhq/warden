@@ -36,8 +36,9 @@ const CONNECTORS = {
   drive: ["drive/", "connectors/drive/"],
   notion: ["notion/", "connectors/notion/"],
   granola: ["granola/", "connectors/granola/"],
+  superlist: ["superlist/", "connectors/superlist/"],
 };
-const CONNECTOR_FOLDERS = ["messages/", "calendar/", "drive/", "notion/", "granola/", "google/", "upstream/", "connectors/", "optional/"];
+const CONNECTOR_FOLDERS = ["messages/", "calendar/", "drive/", "notion/", "granola/", "superlist/", "google/", "upstream/", "connectors/", "optional/"];
 const IO_MODULES = /^(node:)?(fs|fs\/promises|http|https|net|child_process|os|path|url|tls|dgram)$|^better-sqlite3$|^@modelcontextprotocol\//;
 
 function files(dir) {

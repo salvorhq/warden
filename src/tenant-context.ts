@@ -43,6 +43,10 @@ import { NOTION_ALLOWLIST, NOTION_TOOLS } from "./notion/mapping.js";
 import { NotionPolicy } from "./notion/policy.js";
 import { NotionMcpSource, type NotionSource } from "./notion/source.js";
 import { notionIdOf, type NotionTool } from "./notion/types.js";
+import { SuperlistFlow } from "./superlist/flow.js";
+import { SUPERLIST_ALLOWLIST } from "./superlist/mapping.js";
+import { SuperlistPolicy } from "./superlist/policy.js";
+import { SuperlistSource } from "./superlist/source.js";
 import { OwnerQueue } from "./owner-queue.js";
 import { WriteExecutionStore } from "./executions.js";
 import { PendingStore } from "./pending.js";
@@ -128,6 +132,10 @@ export interface TenantContext<D extends SqlDatabase = SqlDatabase, G extends Go
   notionTools: () => ReadonlySet<NotionTool>;
   /** local facts for the Connections page. No Notion call. */
   notionStatus: () => NotionStatus;
+  /** Superlist, read only. Absent: this context does not offer Superlist (self-hosted, or hosted without options.superlistFetch). */
+  superlist?: SuperlistFlow;
+  /** local facts for the Connections page. No Superlist call. Absent as `superlist` is. */
+  superlistStatus?: () => SuperlistStatus;
   /** local facts for the Connections page. No Granola call. */
   granolaStatus: () => GranolaStatus;
   /** true when the WhatsApp reader was ever set up: the reader program or its socket exists. Local facts only. */
@@ -195,6 +203,13 @@ export interface AppOptions {
   /** Tests replace the Notion MCP source. */
   notionSource?: NotionSource;
   notionFetch?: typeof fetch;
+  /**
+   * Hosted only: turns Superlist on, and is the one transport for its requests. Absent: this context has no Superlist
+   * tools and sends no Superlist request. The self-hosted profile ignores it.
+   */
+  superlistFetch?: typeof fetch;
+  /** Hosted only: a tool check found a changed Superlist tool and blocked the call. The caller can record it for the owner. No content. */
+  onSuperlistToolChange?: () => void;
   /**
    * buildApp: tests point the Notion credentials at a temporary folder. Then the files decide which tools show.
    * createTenantContext reads no folder: it reads only whether this option is set.
@@ -426,6 +441,23 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
     const state = !options.notionSource && !credentials?.fingerprint ? "not_checked" : notionMcp?.blocked || review?.changed.length ? "blocked" : "ok";
     return { state, workspace: credentials?.workspace?.name ?? null, tools: notionSource.tools().size, hidden: review?.hidden ?? [], changed: review?.changed ?? [], reviewedAt: review?.at ?? null };
   };
+  // Hosted only, and only with its own transport. No fallback to the global fetch (fail closed).
+  const superlistFetch = profile.hosted ? options.superlistFetch : undefined;
+  const superlistVault = connectors.superlist ?? notConnectedCredentials().superlist;
+  const superlistSource = superlistFetch && new SuperlistSource({
+    url: config.superlist.mcp_url,
+    // One client for each operation. Every request asks for the token of the connection that the operation belongs to.
+    upstream: (o) => new UpstreamMcp({ url: config.superlist.mcp_url, allowlist: SUPERLIST_ALLOWLIST, fetchImpl: superlistFetch, ...o }),
+    vault: superlistVault, onToolChange: options.onSuperlistToolChange,
+  });
+  const superlist: SuperlistFlow | undefined = superlistSource && new SuperlistFlow({ source: superlistSource, policy: new SuperlistPolicy(rules), config, now, lifecycle,
+    available: () => toolSet.available("superlist") });
+  const superlistStatus = (): SuperlistStatus => {
+    let credentials;
+    try { credentials = superlistVault.load(); } catch { return { state: "unreadable" }; }
+    if (!credentials) return { state: "not_connected" };
+    return { state: credentials.fingerprint ? "ok" : "not_checked" };
+  };
   // The WhatsApp reader runs on the owner's Mac. The hosted profile has none, except through the bridge of a paired Mac.
   // buildApp passes the file checks (reader socket, reader program). Here the default reads only the source in use.
   const whatsappEnabled = bridge ? () => bridge.paired() : !can.whatsapp ? () => false : options.whatsappEnabled ?? (() => givenSource !== undefined);
@@ -464,7 +496,10 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
     id: `notion:${tool}`, dir: notionVault.dir,
     stamp: notionStamp,
     available: () => notionSource.tools().has(tool),
-  })), {
+  })), ...(superlist ? [{
+    id: "superlist", dir: superlistVault.dir, stamp: () => superlistVault.stamp(),
+    available: () => superlistVault.load()?.fingerprint != null,
+  }] : []), {
     id: "gdrive", dir: tokens.dir, stamp: googleStamp,
     available: () => driveAccess(emailAccounts, tokens).some((a) => a.read),
   }, {
@@ -482,6 +517,7 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
       // a read-only Calendar account turns Calendar on. The write tool has its own tool-set source.
       calendar: () => calendarAccess(emailAccounts, tokens).some((a) => a.read),
       drive: () => toolSet.available("gdrive"),
+      superlist: () => superlist !== undefined && toolSet.available("superlist"),
     };
     return (Object.keys(signals) as SourceId[]).filter((source) => on(signals[source]));
   };
@@ -499,12 +535,18 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
     messages, whatsappMessages, emailMessages, emailAccounts, emailSource, emailPolicy, emailCheckDependencies, emailEnsureReady, attachments,
     granola, granolaPolicy, granolaVault, granolaFolders: () => granolaSource.folders(), granolaEnabled: () => toolSet.available("granola"), granolaStatus, whatsappSetUp, toolSet, enabledSources,
     notion, notionPolicy, notionVault, notionStatus,
+    ...(superlist ? { superlist, superlistStatus } : {}),
     notionTools: () => notionSource.tools(),
     notionTargets: () => notionTargets(rules, notionSource),
     googleTokens: tokens, calendarPolicy, calendar, drivePolicy, drive,
     trust, paths, credentials, extract, profile,
     close: () => { toolSet.close(); credentials.close(); if (db.open) db.close(); },
   };
+}
+
+/** what the Connections page shows about Superlist. Local facts only. A hosted caller can report "blocked" after onSuperlistToolChange. */
+export interface SuperlistStatus {
+  state: "ok" | "not_connected" | "unreadable" | "not_checked" | "blocked";
 }
 
 /** what the Connections page shows about Granola. Local facts only: the vault and its pinned tools. */

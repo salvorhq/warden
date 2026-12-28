@@ -11,7 +11,7 @@
 
 // The context root.
 export { createTenantContext } from "./tenant-context.js";
-export type { AppOptions, GranolaStatus, NotionStatus, TenantContext, TenantCredentialParts, TenantPorts } from "./tenant-context.js";
+export type { AppOptions, GranolaStatus, NotionStatus, SuperlistStatus, TenantContext, TenantCredentialParts, TenantPorts } from "./tenant-context.js";
 
 // The schema, applied to a database that is already open.
 export { initSchema, SCHEMA_VERSION } from "./store/sqlite/migrations/index.js";
@@ -47,6 +47,12 @@ export { HOSTED_OPERATION_FORMAT } from "./messages/types.js";
 export { notConnectedCredentials, type ConnectorCredentials, type ConnectorCredentialSource, type GranolaCredentialSource, type NotionCredentialSource } from "./ports/connector-credentials.js";
 // Review R-MAJ-3: the read-only view and the narrow writes that a broker adapter implements.
 export type { ConnectorView, ExpectedCredential, GranolaConnectorView, NotionConnectorView, NotionToolAcceptance, ToolAcceptance } from "./ports/connector-credentials.js";
+
+// Superlist, read only (options.superlistFetch turns it on). The adapter throws SuperlistConnectionError for another
+// connection. The allowlist is what the hosted caller pins at the connection.
+export type { SuperlistConnectorView, SuperlistCredentialSource } from "./ports/connector-credentials.js";
+export { SuperlistConnectionError } from "./superlist/provider.js";
+export { SUPERLIST_ALLOWLIST } from "./superlist/mapping.js";
 
 // Review M11 (CP-3), round 2 finding 9: the Google API factories. The context gives each class options.googleFetch. A
 // hosted caller that builds its own (calendarApiFor, driveApiFor, emailAdapterFor) uses these factories, which refuse

@@ -252,7 +252,7 @@ if (kind) {
     const target = document.getElementById("target-field");
     const op = document.getElementById("op-field");
     if (target) {
-      target.hidden = k === "email-all" || k === "whatsapp-all" || k === "granola-all" || k === "notion-all" || k === "gcal-all" || k === "gdrive-all";
+      target.hidden = k === "email-all" || k === "whatsapp-all" || k === "granola-all" || k === "notion-all" || k === "gcal-all" || k === "gdrive-all" || k === "superlist-all" || k === "superlist-inbox";
       const option = kind.selectedOptions[0];
       const input = target.querySelector("input");
       if (input && option) input.placeholder = option.getAttribute("data-placeholder") || "";
@@ -375,7 +375,7 @@ if (kind) {
   const services = {
     email: ["gmail", "Gmail"], gcal: ["google-calendar", "Google Calendar"],
     gdrive: ["google-drive", "Google Drive"], whatsapp: ["whatsapp", "WhatsApp"],
-    notion: ["notion", "Notion"], granola: ["granola", "Granola"], label: ["vault", "Label"],
+    notion: ["notion", "Notion"], granola: ["granola", "Granola"], superlist: ["superlist", "Superlist"], label: ["vault", "Label"],
   };
   const preview = () => {
     const key = agent.value === "*" ? "*" : own(clients, agent.value);
@@ -617,6 +617,7 @@ const flashMessages = {
     google: ['Google is disconnected.'],
     granola: ['Granola is disconnected.'],
     notion: ['Notion is disconnected.'],
+    superlist: ['Superlist is disconnected.'],
   },
 };
 

@@ -10,7 +10,7 @@
  */
 import type { AgentIdentity } from "../agent-clients.js";
 import type { AgentRow, ApprovalMode } from "../agents.js";
-import type { GranolaStatus, NotionStatus } from "../app.js";
+import type { GranolaStatus, NotionStatus, SuperlistStatus } from "../app.js";
 import type { ChainStatus } from "../application/audit-chain.js";
 import type { OwnerSummary } from "../application/connector.js";
 import type { ApprovedBy } from "../application/lifecycle.js";
@@ -86,6 +86,8 @@ export interface ConnectionsStatus {
   accounts: EmailAccountRow[];
   notion: NotionStatus;
   granola: GranolaStatus;
+  /** Absent: this host does not offer Superlist. */
+  superlist?: SuperlistStatus;
   calendar: CalendarAccess[];
   drive: DriveAccess[];
 }

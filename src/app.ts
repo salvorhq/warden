@@ -24,7 +24,7 @@ import { createTenantContext, type AppOptions, type TenantContext } from "./tena
 import type { Resolver } from "./types.js";
 
 export { createTenantContext } from "./tenant-context.js";
-export type { AppOptions, GranolaStatus, NotionStatus, TenantContext, TenantCredentialParts, TenantPorts } from "./tenant-context.js";
+export type { AppOptions, GranolaStatus, NotionStatus, SuperlistStatus, TenantContext, TenantCredentialParts, TenantPorts } from "./tenant-context.js";
 
 /**
  * A self-hosted context: the better-sqlite3 Database, the file TokenStore and the local extractor slots. granolaVault

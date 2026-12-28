@@ -45,6 +45,11 @@ export interface ConnectorView {
 
 export type GranolaConnectorView = ConnectorView;
 
+export interface SuperlistConnectorView extends ConnectorView {
+  /** The ID of the connection. It changes at every new connection, so an approval is valid only for one connection. No secret. */
+  connection: string;
+}
+
 export interface NotionConnectorView extends ConnectorView {
   /** The workspace from the token response. The prompts and the Connections page show its name. */
   workspace: WorkspaceInfo | null;
@@ -63,6 +68,8 @@ export interface ExpectedCredential {
   fingerprint?: Fingerprint | null;
   /** The stamp() value that the caller read. */
   version?: string;
+  /** Superlist: the connection (SuperlistConnectorView.connection) that the operation belongs to. */
+  connection?: string;
 }
 
 export interface ConnectorCredentialSource<V extends ConnectorView = ConnectorView, A extends ToolAcceptance = ToolAcceptance> {
@@ -81,19 +88,29 @@ export interface ConnectorCredentialSource<V extends ConnectorView = ConnectorVi
 }
 
 export type GranolaCredentialSource = ConnectorCredentialSource<GranolaConnectorView, ToolAcceptance>;
+/**
+ * The Superlist credentials. Every implementation must honor `expected.connection`: fresh() compares it with the
+ * connection that holds the token, also after a refresh, and throws SuperlistConnectionError when it differs. invalidate()
+ * and acceptTools() do the same and change nothing. So no operation can use the account that replaced its own.
+ */
+export interface SuperlistCredentialSource extends ConnectorCredentialSource<SuperlistConnectorView, ToolAcceptance> {
+  fresh(expected?: ExpectedCredential): Promise<string>;
+}
 export type NotionCredentialSource = ConnectorCredentialSource<NotionConnectorView, NotionToolAcceptance>;
 
 /** The connector credentials of one context. */
 export interface ConnectorCredentials {
   granola: GranolaCredentialSource;
   notion: NotionCredentialSource;
+  /** Hosted only. Absent: Superlist is not connected. The self-hosted profile ignores it. */
+  superlist?: SuperlistCredentialSource;
 }
 
 /**
  * What a hosted context uses when its caller passes no connector credentials: each connector is not connected, as
  * unavailableMessageSource is for WhatsApp. No file, no network call and no error at start; a call fails closed.
  */
-export function notConnectedCredentials(): ConnectorCredentials {
+export function notConnectedCredentials(): Required<ConnectorCredentials> {
   const none = <V extends ConnectorView, A extends ToolAcceptance>(label: string): ConnectorCredentialSource<V, A> => ({
     load: () => null,
     fresh: async () => { throw new Error(`${label} is not connected.`); },
@@ -101,5 +118,6 @@ export function notConnectedCredentials(): ConnectorCredentials {
     acceptTools: () => { throw new Error(`${label} is not connected.`); },
     stamp: () => "not_connected",
   });
-  return { granola: none<GranolaConnectorView, ToolAcceptance>("Granola"), notion: none<NotionConnectorView, NotionToolAcceptance>("Notion") };
+  return { granola: none<GranolaConnectorView, ToolAcceptance>("Granola"), notion: none<NotionConnectorView, NotionToolAcceptance>("Notion"),
+    superlist: none<SuperlistConnectorView, ToolAcceptance>("Superlist") };
 }

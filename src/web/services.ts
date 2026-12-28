@@ -4,21 +4,25 @@ import type { AuditEntry } from "../audit.js";
 
 /** the connectors that Warden supports, in a fixed order. The ids are also the /rules?connector= values. */
 export const CONNECTOR_IDS = ["gmail", "google-calendar", "google-drive", "notion", "granola", "whatsapp"] as const;
-export type ConnectorId = typeof CONNECTOR_IDS[number];
-export const isConnectorId = (value: string): value is ConnectorId => (CONNECTOR_IDS as readonly string[]).includes(value);
+/** Superlist is a connector of the hosted service only, and only when the service offers it (HostedWebOptions.superlist). */
+export type ConnectorId = typeof CONNECTOR_IDS[number] | "superlist";
+const WITH_SUPERLIST: readonly ConnectorId[] = CONNECTOR_IDS.flatMap((id): ConnectorId[] => id === "whatsapp" ? ["superlist", id] : [id]);
+/** The connectors that the pages show, in a fixed order. */
+export const connectorIds = (superlist = false): readonly ConnectorId[] => superlist ? WITH_SUPERLIST : CONNECTOR_IDS;
+export const isConnectorId = (value: string, superlist = false): value is ConnectorId => (connectorIds(superlist) as readonly string[]).includes(value);
 export const CONNECTOR_NAME: Record<ConnectorId, string> = {
-  gmail: "Gmail", "google-calendar": "Google Calendar", "google-drive": "Google Drive", notion: "Notion", granola: "Granola", whatsapp: "WhatsApp",
+  gmail: "Gmail", "google-calendar": "Google Calendar", "google-drive": "Google Drive", notion: "Notion", granola: "Granola", superlist: "Superlist", whatsapp: "WhatsApp",
 };
 
 /** A connector, or a part of Warden itself. */
 export type ServiceId = ConnectorId | "vault" | "label" | "rules" | "warden";
 export const SERVICE_NAME: Record<ServiceId, string> = { ...CONNECTOR_NAME, vault: "Personal Vault", label: "Label", rules: "Rules", warden: "Warden" };
 /** The services that the Activity filter offers. */
-export const ACTIVITY_SERVICES: readonly ServiceId[] = [...CONNECTOR_IDS, "vault", "rules", "warden"];
+export const activityServices = (superlist = false): readonly ServiceId[] => [...connectorIds(superlist), "vault", "rules", "warden"];
 export const isServiceId = (value: string): value is ServiceId => Object.hasOwn(SERVICE_NAME, value);
 
 const SCHEME: Record<string, ServiceId> = {
-  email: "gmail", gcal: "google-calendar", gdrive: "google-drive", notion: "notion", granola: "granola", whatsapp: "whatsapp", label: "label", vault: "vault",
+  email: "gmail", gcal: "google-calendar", gdrive: "google-drive", notion: "notion", granola: "granola", superlist: "superlist", whatsapp: "whatsapp", label: "label", vault: "vault",
 };
 const REQUEST_ITEM: Record<string, ServiceId> = { "warden://request/calendar": "google-calendar", "warden://request/drive": "google-drive" };
 

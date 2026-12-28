@@ -7,6 +7,7 @@ import { html, type Raw } from "./html-core.js";
 import { kindOf, takesOperation, type TargetKind } from "./targets.js";
 import { PEOPLE_ITEM, SEARCH_ITEM, WORKSPACE_ITEM, WRITE_OPS, type NotionOp } from "../notion/types.js";
 import { quoted } from "../notion/summary.js";
+import { LISTS_ITEM, SEARCH_ITEM as SUPERLIST_SEARCH } from "../superlist/types.js";
 
 /** plain words for the owner. Raw IDs, URIs and ISO times stay out of the visible text. */
 
@@ -228,7 +229,7 @@ export function verbTable(): Record<string, string> {
 }
 
 /** WhatsApp chat URI to the contact or group name. The reader gives it; an empty map means numbers only. calendar URIs to calendar names. Drive folder URIs to folder names. */
-export type ChatNames = ReadonlyMap<string, { name: string; kind: ChatKind | "notion" | "calendar" | "folder" }>;
+export type ChatNames = ReadonlyMap<string, { name: string; kind: ChatKind | "notion" | "calendar" | "folder" | "superlist" }>;
 const NO_NAMES: ChatNames = new Map();
 
 function chatPhrase(chat: string, names: ChatNames): string {
@@ -256,6 +257,9 @@ export function targetPhrase(resource: string, names: ChatNames = NO_NAMES, exac
   if (resource === SEARCH_ITEM) return "a Notion search";
   if (resource === PEOPLE_ITEM) return "the people in your Notion workspace";
   if (resource === WORKSPACE_ITEM) return "the top level of your Notion workspace";
+  if (resource === LISTS_ITEM) return "the names of your Superlist lists";
+  if (resource === SUPERLIST_SEARCH) return "a Superlist search";
+  if (resource.startsWith("superlist:task:")) return "one Superlist task";
   if (resource === CALENDAR_REQUEST_ITEM) return "your calendar";
   if (resource === ALL_CALENDARS) return "all your Google calendars";
   const calendar = CALENDAR_URI.exec(resource);
@@ -291,6 +295,13 @@ export function targetPhrase(resource: string, names: ChatNames = NO_NAMES, exac
     case "notion-database": {
       const name = names.get(resource)?.name;
       return `${name ? `the Notion database ${quoted(name)}` : "a Notion database"}${exact ? "" : " and its pages"}`;
+    }
+    case "superlist-all": return "all of Superlist";
+    case "superlist-inbox": return "your Superlist inbox";
+    // a list rule covers the lists inside it.
+    case "superlist-list": {
+      const name = names.get(resource)?.name;
+      return `${name ? `the Superlist list ${quoted(name)}` : "a Superlist list"}${exact ? "" : " and the lists inside it"}`;
     }
     case "gcal-all": return "all your Google calendars";
     case "gcal-calendar": return calendarPhrase(resource.slice("gcal:calendar:".length), names);

@@ -46,6 +46,11 @@ export const SOURCE_WRITES: Readonly<Record<string, SourceWrites>> = Object.free
     writeAllowOn: (resource: string) => /^gdrive:folder:[A-Za-z0-9_-]{1,200}$/.test(resource),
     writeAllowError: "To let an agent change files without asking you, choose one Drive folder.", digest: false,
   },
+  // Warden only reads Superlist, so no rule can name a change of it.
+  superlist: {
+    label: "Superlist", writes: new Set<WriteRuleOperation>(), writeAllowOn: () => false,
+    writeAllowError: "Warden only reads Superlist.", digest: false,
+  },
 });
 
 /** Every write operation that some source has. */
@@ -109,7 +114,7 @@ export function checkRuleInput(resource: string, input: RuleInput): { agent: str
   if (!DECISIONS.has(input.decision)) throw new RuleInputError("Choose what Warden does: allow, deny or ask.");
   const operation = input.operation || "*";
   if (!OPERATIONS.has(operation)) throw new RuleInputError("Choose one kind of request, or any.");
-  if (operation !== "*" && !takesOperation(resource)) throw new RuleInputError("Only email, WhatsApp, Granola, Notion, calendar and Google Drive rules can limit the kind of request.");
+  if (operation !== "*" && !takesOperation(resource)) throw new RuleInputError("Only email, WhatsApp, Granola, Notion, Superlist, calendar and Google Drive rules can limit the kind of request.");
   // Warden never stores 'primary' as a calendar ID. Agent calls use the real ID, so such a rule would never match.
   if (/^gcal:(?:calendar|event):primary(?::|$)/i.test(resource)) throw new RuleInputError("Choose the calendar by its name or ID, not 'primary'.");
   checkWriteRule(resource, operation, input.decision);

@@ -438,7 +438,7 @@ describe("the announcement to the server", () => {
     await connect("telegram");
     const { server } = await online();
     await server.until(() => server.peers.length === 1);
-    expect(server.peers[0]!.hello.capabilities).toEqual([WHATSAPP_CAPABILITY, BEEPER_CAPABILITY]);
+    expect(server.peers[0]!.hello.capabilities).toEqual([WHATSAPP_CAPABILITY, { ...BEEPER_CAPABILITY, connection: loadBeeperConnection(files)!.id }]);
     expect((await server.beeper("beeper_list_chats", list())).chats.map((c) => c.uri)).toEqual([SAM, TEAM]);
     expect((await server.beeper("beeper_search_messages", search())).messages).toHaveLength(2);
     expect((await server.beeper("beeper_read_messages", read())).messages).toHaveLength(1);
@@ -489,6 +489,92 @@ describe("the announcement to the server", () => {
     await vi.waitFor(() => expect(old.states).toContain("offline SOURCE_UNAVAILABLE"));
     expect(old.server.peers).toEqual([]);
     expect(old.server.closes.every((code) => code === 1000)).toBe(true);
+  });
+
+  const connectionOf = (server: Awaited<ReturnType<typeof bridgeServer>>) => server.peers.at(-1)!.hello.capabilities.find((c) => c.provider === "beeper")?.connection;
+  /** Starts the bridge, waits for its hello, and stops it. Gives the Beeper connection of the hello. */
+  const seenBy = async (options: { whatsapp?: boolean } = {}) => {
+    const { server } = await online(options);
+    await server.until(() => server.peers.length === 1);
+    const connection = connectionOf(server);
+    await cleanups.pop()!();
+    return connection;
+  };
+
+  it("a Mac with only Beeper tells the server when every account is off, and comes back as another connection", async () => {
+    await connect("telegram");
+    const { server, states } = await online({ whatsapp: false });
+    await server.until(() => server.peers.length === 1);
+    const before = connectionOf(server);
+    expect(before).toMatch(/^[0-9a-f]{32}$/);
+    await command().run("beeper", "accounts", "--none");
+    await server.until(() => server.peers.length === 2);
+    expect(server.peers[1]!.hello.capabilities).toEqual([]);
+    // The Mac stays connected, and it serves nothing.
+    await vi.waitFor(() => expect(states.at(-1)).toBe("online null"));
+    await expect(server.beeper("beeper_read_messages", read())).rejects.toThrow("FORBIDDEN_OPERATION");
+    await command().run("beeper", "accounts", "telegram");
+    await server.until(() => server.peers.length === 3);
+    expect(connectionOf(server)).toMatch(/^[0-9a-f]{32}$/);
+    expect(connectionOf(server)).not.toBe(before);
+  });
+
+  it.each([["with only Beeper", false], ["with WhatsApp too", true]])("a Mac %s shows a removal that began and ended while the bridge was off", async (_name, whatsapp) => {
+    await connect("telegram");
+    const seen = [await seenBy({ whatsapp })];
+    await command().run("beeper", "disconnect");
+    await connect("telegram");
+    seen.push(await seenBy({ whatsapp }));
+    await command().run("beeper", "accounts", "--none");
+    await command().run("beeper", "accounts", "telegram");
+    seen.push(await seenBy({ whatsapp }));
+    // The owner can also empty the list by hand.
+    limit({ accounts: [] });
+    await command().run("beeper", "accounts", "telegram");
+    seen.push(await seenBy({ whatsapp }));
+    expect(seen.every((id) => /^[0-9a-f]{32}$/.test(id!))).toBe(true);
+    expect(new Set(seen).size).toBe(4);
+  });
+
+  it("keeps the connection over a lost socket, a pause, an outage of Beeper, another choice of accounts and a restart", async () => {
+    await connect("telegram");
+    const { server } = await online({ whatsapp: false });
+    await server.until(() => server.peers.length === 1);
+    const before = connectionOf(server);
+    expect(before).toMatch(/^[0-9a-f]{32}$/);
+    server.peers[0]!.socket.terminate();
+    await server.until(() => server.peers.length === 2);
+    expect(connectionOf(server)).toBe(before);
+    setPaused(files, true);
+    await server.until(() => server.closes.includes(4003));
+    setPaused(files, false);
+    await server.until(() => server.peers.length === 3);
+    expect(connectionOf(server)).toBe(before);
+    await command().run("beeper", "accounts", "telegram", "slack");
+    await command().run("beeper", "accounts", "slack");
+    await cleanups.pop()!();
+    await beeper.stop();
+    expect(await seenBy({ whatsapp: false })).toBe(before);
+    await beeper.start();
+  });
+
+  it("does not announce WhatsApp after a Beeper disconnect on a Mac without the reader", async () => {
+    // Without any Beeper, the announcement of WhatsApp is as before.
+    const never = await online({ whatsapp: false });
+    await never.server.until(() => never.server.peers.length === 1);
+    expect(never.server.peers[0]!.hello.capabilities).toEqual([WHATSAPP_CAPABILITY]);
+    await cleanups.pop()!();
+    await connect("telegram");
+    const { server } = await online({ whatsapp: false });
+    await server.until(() => server.peers.length === 1);
+    await command().run("beeper", "disconnect");
+    await server.until(() => server.peers.length === 2);
+    expect(server.peers[1]!.hello.capabilities).toEqual([]);
+    await cleanups.pop()!();
+    // An old server refuses an empty hello, so it gets none.
+    const old = await online({ old: true, whatsapp: false });
+    await vi.waitFor(() => expect(old.states).toContain("offline SOURCE_UNAVAILABLE"));
+    expect(old.server.peers).toEqual([]);
   });
 });
 

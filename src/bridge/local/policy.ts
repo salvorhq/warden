@@ -43,6 +43,11 @@ export function loadBeeperPolicy(files: BridgeFiles): BeeperPolicy {
   return { accounts: new Map((beeper?.accounts ?? []).map((a) => [a.id, a.user])), allow: beeper?.allowChats ? new Set(beeper.allowChats) : null, deny: new Set(beeper?.denyChats ?? []) };
 }
 
+/** The connect command always saves a choice of accounts, and a disconnect leaves an empty one. So a choice shows that the owner connected Beeper before. */
+export function hasBeeperChoice(files: BridgeFiles): boolean {
+  try { return readPolicy(files).beeper?.accounts !== undefined; } catch { return false; }
+}
+
 /** The account must be on. Then a deny always wins, and a list of permitted chats limits the rest. */
 export function permitsBeeper(policy: BeeperPolicy, chat: string): boolean {
   const target = parseBeeperChat(chat);

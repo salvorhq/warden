@@ -30,11 +30,12 @@ export function errorMessage(id: string, code: BridgeErrorCode): string {
 export class Dispatcher {
   constructor(private readonly deps: DispatchDeps) {}
 
-  /** What this Mac can serve now. A connected Beeper token on a Mac without the WhatsApp reader means that the Mac serves Beeper only. */
+  /** What this Mac can serve now. A Mac without the WhatsApp reader whose owner connected Beeper, now or before, never serves WhatsApp. */
   get capabilities(): readonly ProviderCapability[] {
     const { whatsapp, beeper } = this.deps;
-    const beeperOnly = beeper?.connected() === true && whatsapp.setUp?.() === false;
-    return [...(beeperOnly ? [] : [WHATSAPP_CAPABILITY]), ...(beeper?.ready() ? [BEEPER_CAPABILITY] : [])];
+    const beeperOnly = beeper?.used() === true && whatsapp.setUp?.() === false;
+    const connection = beeper?.serving() ?? null;
+    return [...(beeperOnly ? [] : [WHATSAPP_CAPABILITY]), ...(connection === null ? [] : [{ ...BEEPER_CAPABILITY, connection }])];
   }
 
   /** The encoded answer to one request. It never throws. The caller stops it with `stop`. `limits`: those of the handshake. */

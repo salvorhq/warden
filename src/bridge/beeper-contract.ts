@@ -18,9 +18,15 @@ export const BEEPER_TOOL_OPERATIONS = Object.freeze({
   beeper_read_messages: Object.freeze(["getChat", "read"] as const),
 });
 
-/** The one Beeper capability of version 1. The Mac announces all of it, and only to a server that names it (announcedCapabilities). */
+/**
+ * The one Beeper capability. The Mac announces all of it, and only to a server that names its version (announcedCapabilities).
+ * In a hello it also has `connection`: 32 random hexadecimal characters. The value stays the same during a pause, an outage, a
+ * new socket and a restart. It is another one after the owner disconnected Beeper or turned every account off. So a server that
+ * sees another value knows that Beeper was removed since the last hello, also when no hello came in between.
+ * Version 1 had no `connection`, and its server refused a hello without a provider. No release had it.
+ */
 export const BEEPER_CAPABILITY: ProviderCapability = Object.freeze({
-  provider: "beeper", version: 1, readOnly: true, tools: BEEPER_READ_TOOLS,
+  provider: "beeper", version: 2, readOnly: true, tools: BEEPER_READ_TOOLS,
 });
 
 export const BEEPER_LIMITS = Object.freeze({

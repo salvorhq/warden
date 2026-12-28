@@ -91,6 +91,7 @@ async function online(messages: FixtureMessage[], extract: WhatsAppLocal["text"]
   const answers: string[] = [];
   const source = new WhatsAppSource(async (request, options) => { const answer = await reader.transport(request, options); answers.push(JSON.stringify(answer)); return answer; });
   const whatsapp: WhatsAppLocal = { source, text: { extract, transcribe: async () => ({ status: "unavailable", chars: 0, truncated: false }) }, textLimits: TEXT_DEFAULTS, transcribe: TRANSCRIBE_DEFAULTS };
+  saveDevice(files, DEVICE);
   const daemon = runDaemon({ files, device: DEVICE, bridgeVersion: "0.1.0", whatsapp, disabled: false, connect: server.connect, signals: new EventEmitter(), stop: stop.signal, random: () => 0 });
   await server.until(() => server.peers.length === 1);
   const [message] = await server.call("get_messages", { op: "read", chat: CHATS.marta, range: { limit: 1 } });

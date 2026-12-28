@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { parse } from "yaml";
@@ -246,8 +246,14 @@ export function parseConfig(yamlText: string): Config {
 
 /** The default path is for the edge only. */
 export function loadConfig(path = localPaths().configFile): Config {
-  if (!existsSync(path)) throw new Error(`Config not found: ${path}. Run "warden setup" first.`);
-  return parseConfig(readFileSync(path, "utf8"));
+  let text: string;
+  try { text = readFileSync(path, "utf8"); }
+  catch (error) {
+    // Another error of the system does not say that the file is absent, and it can pass.
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    throw new Error(`Config not found: ${path}. Run "warden setup" first.`);
+  }
+  return parseConfig(text);
 }
 
 /** Edge only. Library code uses `paths.db`. */

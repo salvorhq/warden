@@ -1,6 +1,7 @@
 import { closeSync, constants, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmdirSync, rmSync, statSync, unlinkSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { isBridgeFile, isTokenFile } from "../bridge/local/device.js";
 import { parseConfig, WHATSAPP_DB_RELATIVE } from "../config.js";
 import { localPaths } from "../ports/paths.js";
 import { clientFiles } from "./mcp-scan.js";
@@ -97,9 +98,43 @@ function databaseLocation(path: string) {
   return stat(parent) ? join(realpathSync.native(parent), basename(path)) : path;
 }
 
+const BRIDGE = "bridge";
+/** The entries of the bridge folder: the files that Warden wrote, with their identities, and the names of all other entries. */
+function bridgeEntries(dir: string): { approved: Entry[]; unknown: string[] } {
+  const items = readdirSync(dir, { withFileTypes: true });
+  const known = items.filter(item => item.isFile() && (isBridgeFile(item.name) || item.name === ".DS_Store"));
+  return {
+    approved: known.flatMap(item => entryAt(join(dir, item.name), item.name) ?? []).filter(item => item.kind === "file"),
+    unknown: items.filter(item => !known.includes(item)).map(item => join(BRIDGE, item.name)).sort(),
+  };
+}
+
+/**
+ * Removes only the approved files, and then the folder when it is empty. An entry that came after the inspection stays, and it
+ * keeps the folder. The token goes first, so a start that comes now finds no device. The locks go last.
+ */
+function removeBridge(dir: string, folder: Entry, approved: Entry[]): void {
+  const order = ({ name }: Entry) => isTokenFile(name) ? 0 : name.includes(".lock") ? 2 : 1;
+  for (const item of [...approved].sort((a, b) => order(a) - order(b))) {
+    const path = join(dir, item.name);
+    if (!isDeepStrictEqual(entryAt(dir, folder.name), folder)) throw new DataChangedError();
+    const now = entryAt(path, item.name);
+    if (now && !isDeepStrictEqual(now, item)) throw new DataChangedError();
+    if (now) unlinkSync(path);
+  }
+  try { rmdirSync(dir); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOTEMPTY") throw error;
+    const { unknown } = bridgeEntries(dir);
+    throw unknown.length ? new SharedFolderError(unknown) : new DataChangedError();
+  }
+}
+
 function dataEntries(s: System, names: string[], dev: number, databases: string[], copies: Set<string>) {
   const p = localPaths({ env: { WARDEN_HOME: s.layout.data }, packageRoot: s.layout.root });
   const sidecars = ["-wal", "-shm", "-journal"];
+  // The bridge runs only on macOS.
+  const bridge = s.platform === "darwin";
   const files = new Set([
     p.configFile, p.envFile, p.db, ...sidecars.map(ext => p.db + ext),
     ...Object.values(p.web), ...Object.values(p.funnel), ...Object.values(p.memory), p.signingIdentity,
@@ -107,7 +142,7 @@ function dataEntries(s: System, names: string[], dev: number, databases: string[
   ].map(path => basename(path)));
   const dirs = new Set([
     p.tokensDir, p.googleDir, p.upstreamDir("granola"), p.upstreamDir("notion"),
-    p.runDir, p.binDir, p.logsDir, p.temp, p.pkg.kind === "package" ? dirname(p.readerBuildDir) : "build",
+    ...(bridge ? [BRIDGE] : []), p.runDir, p.binDir, p.logsDir, p.temp, p.pkg.kind === "package" ? dirname(p.readerBuildDir) : "build",
   ].map(path => basename(path)));
   // Legacy token files use AGENT_ID from ports/paths.ts.
   const knownFile = (name: string) => files.has(name) || /^[a-z0-9][a-z0-9_-]{0,63}-token$/.test(name);
@@ -115,6 +150,7 @@ function dataEntries(s: System, names: string[], dev: number, databases: string[
   const unknown: string[] = [];
   const kept: string[] = [];
   const remove: Entry[] = [];
+  let approved: Entry[] = [];
   // Check all top-level names and types before descending into any directory.
   for (const name of names) {
     const item = entryAt(join(p.home, name), name);
@@ -127,10 +163,14 @@ function dataEntries(s: System, names: string[], dev: number, databases: string[
       (item.kind === "file" && (knownFile(name) || (tempFor && knownFile(tempFor)) || name === ".DS_Store")) ||
       (item.kind === "link" && (dirs.has(name) || (files.has(name) && !name.endsWith("-token")))) ||
       (item.kind === "directory" && dirs.has(name))
-    )) candidates.push(item);
-    else unknown.push(name);
+    )) {
+      const inside = bridge && name === BRIDGE && item.kind === "directory" ? bridgeEntries(join(p.home, name)) : undefined;
+      approved = inside?.approved ?? approved;
+      if (inside?.unknown.length) unknown.push(...inside.unknown);
+      else candidates.push(item);
+    } else unknown.push(name);
   }
-  if (unknown.length) return { remove, kept, unknown };
+  if (unknown.length) return { remove, kept, unknown, approved };
 
   const real = realpathSync.native(p.home);
   const dbPaths = new Set(databases.flatMap(db => [db, databaseLocation(db)]));
@@ -146,7 +186,7 @@ function dataEntries(s: System, names: string[], dev: number, databases: string[
   }
   // Keep the config until every other removal succeeds so a retry can recognize the folder.
   remove.sort((a, b) => Number(a.name === "config.yaml") - Number(b.name === "config.yaml"));
-  return { remove, kept, unknown };
+  return { remove, kept, unknown, approved };
 }
 
 interface Data {
@@ -249,6 +289,9 @@ export function removeData(s: System, plan: Data): void {
   for (const item of current.entries.remove) {
     if (!isDeepStrictEqual(planned.get(item.name), item)) throw new DataChangedError();
   }
+  // The bridge changes its other files until it stops. A token that is not in the plan is the one of a new pair, so it stays.
+  const tokens = plan.entries.approved.filter(item => isTokenFile(item.name));
+  if (current.entries.approved.some(item => isTokenFile(item.name) && !tokens.some(token => isDeepStrictEqual(token, item)))) throw new DataChangedError();
   const checkFolder = () => {
     const folder = stat(dir);
     if (!folder?.isDirectory() || folder.dev !== plan.dev || folder.ino !== plan.inode) {
@@ -260,10 +303,12 @@ export function removeData(s: System, plan: Data): void {
     const path = join(dir, item.name);
     try {
       if (!isDeepStrictEqual(entryAt(path, item.name), item)) throw new DataChangedError();
-      if (item.kind === "directory") rmSync(path, { recursive: true });
+      // The approved files come from the inspection above, which compared the ones with a token with the plan.
+      if (item.kind === "directory" && item.name === BRIDGE) removeBridge(path, item, current.entries.approved);
+      else if (item.kind === "directory") rmSync(path, { recursive: true });
       else unlinkSync(path);
     } catch (error) {
-      if (error instanceof DataChangedError) throw error;
+      if (error instanceof DataChangedError || error instanceof SharedFolderError) throw error;
       throw new DataEntryError(item.name, error);
     }
   }

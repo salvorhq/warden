@@ -3,6 +3,7 @@ import { randomBytes } from "node:crypto";
 import { lstatSync, rmSync } from "node:fs";
 import { z } from "zod";
 import { CHAT_URI } from "../../messages/types.js";
+import { releaseAfter } from "../../process-lock.js";
 import { BridgeError } from "../protocol.js";
 import { BridgeBusyError, readPrivate, takePairLock, writePrivate, type BridgeFiles, type BridgeLock } from "./device.js";
 
@@ -45,6 +46,37 @@ export function pauseGeneration(files: BridgeFiles): string | null {
   try { return readPrivate(files, files.generation, "bridge pause generation") ?? ""; } catch { return null; }
 }
 
+/**
+ * What one read of all pause controls proves. "unknown": a control was not readable, or the controls changed or do not agree.
+ * The daemon does not use it: for the daemon, each doubt is a pause (isPaused). A status uses it, so that a doubt is never a pause.
+ */
+export type PauseCheck = "confirmed" | "absent" | "unknown";
+/** `server`: the ID of the last pause of Hosted Warden that no resume ended. "": none. null: not readable. */
+export interface PauseReading { check: PauseCheck; generation: string | null; server: string | null }
+
+/** `mac` false: another system has no daemon, so no pause of Hosted Warden, and each doubt is a pause there. */
+export function readPause(files: BridgeFiles, mac = true): PauseReading {
+  if (!mac) return { check: isPaused(files) ? "confirmed" : "absent", generation: pauseGeneration(files), server: "" };
+  const before = pauseGeneration(files);
+  const flags = [flagCheck(files.paused), flagCheck(files.disconnecting)];
+  let server: string | null;
+  try { server = readPrivate(files, files.serverPause, "bridge server pause")?.trim() ?? ""; } catch { server = null; }
+  const generation = pauseGeneration(files);
+  const on = flags.includes("confirmed");
+  // Each pause writes a generation, so a flag without one is a pause that did not complete.
+  const sure = before !== null && generation === before && server !== null && !flags.includes("unknown") && !(on && !generation);
+  return { check: !sure ? "unknown" : on ? "confirmed" : "absent", generation, server };
+}
+
+/** Hosted Warden paused the bridge. Only the daemon calls it. The new ID goes into its status too, and a resume removes the file. */
+export function saveServerPause(files: BridgeFiles): string {
+  const id = randomBytes(16).toString("hex");
+  writePrivate(files, files.serverPause, `${id}\n`);
+  return id;
+}
+
+export function clearServerPause(files: BridgeFiles): void { rmSync(files.serverPause, { force: true }); }
+
 const newGeneration = (files: BridgeFiles): void => writePrivate(files, files.generation, `${randomBytes(16).toString("hex")}\n`);
 
 /** The flag comes first, so no work can start with the new generation and without the pause. */
@@ -63,24 +95,32 @@ function clearFlags(files: BridgeFiles, ...flags: string[]): void {
   for (const path of flags) rmSync(path, { force: true });
 }
 
-/** Only a sure "it does not exist" gives false. */
-function flagged(path: string): boolean {
-  try { lstatSync(path); return true; } catch (error) { return (error as NodeJS.ErrnoException).code !== "ENOENT"; }
+function flagCheck(path: string): PauseCheck {
+  try { lstatSync(path); return "confirmed"; } catch (error) { return (error as NodeJS.ErrnoException).code === "ENOENT" ? "absent" : "unknown"; }
 }
+/** Only a sure "it does not exist" gives false. */
+const flagged = (path: string): boolean => flagCheck(path) !== "absent";
 
 /**
  * The pause of the owner. The end of it also removes the flag that a failed or stopped disconnect command left. A disconnect command
  * holds the pair lock from its start to its end, so only a resume that gets this lock can remove the flag. While the lock
  * has an owner, the flag stays and the bridge stays paused. A lock that nobody can read is an error, and nothing changes.
+ * `mac` false: another system has no daemon, so the file of a pause of Hosted Warden stays.
  */
-export function setPaused(files: BridgeFiles, paused: boolean): void {
+export function setPaused(files: BridgeFiles, paused: boolean, mac = true): void {
   if (paused) return setFlag(files, files.paused);
+  // The status of a pause of Hosted Warden proves nothing from here on, also when the daemon cannot save a new one.
+  if (mac) clearServerPause(files);
   let lock: BridgeLock | undefined;
   if (flagged(files.disconnecting)) {
     try { lock = takePairLock(files); } catch (error) { if (!(error instanceof BridgeBusyError)) throw error; }
   }
-  try { clearFlags(files, files.paused, ...(lock ? [files.disconnecting] : [])); } finally { lock?.release(); }
+  try { clearFlags(files, files.paused, ...(lock ? [files.disconnecting] : [])); } catch (error) { throw lock ? releaseAfter(lock, error) : error; }
+  lock?.release();
 }
+
+/** True when a disconnect command left its pause, or runs now. */
+export const isDisconnecting = (files: BridgeFiles): boolean => flagged(files.disconnecting);
 
 /** The pause of a disconnect command. Only a complete disconnect ends it here. Its end never removes a pause of the owner. */
 export function setDisconnecting(files: BridgeFiles, on: boolean): void {

@@ -48,7 +48,7 @@ You can put the source before or after the options.
 The report includes `status` (`ok`, `warn` or `fail`), `counts` and `checks`.
 Each check includes `source`, `status`, `detail` and a `fix` if one exists.
 
-`warden service restart` restarts the server, proxy and funnel, and the WhatsApp reader. Add `--no-reader` to leave the reader running.
+`warden service restart` restarts the server, proxy and funnel, the WhatsApp reader, and the bridge to Hosted Warden if this Mac has one. Add `--no-reader` to leave the reader running.
 Use `warden update` to pull, build and install new commits from `main`, then restart the running services of this install. `warden update --check` shows the new commits and does not install them. For a global install, it builds in a temporary folder and keeps `dist/` and `node_modules/` in the checkout. It stops when it cannot confirm where the data of a Warden service is. See [Upgrade](install.md#upgrade).
 Use `warden setup` to update the build and services after a code change.
 Use `--no-service` to omit launchd.
@@ -61,7 +61,7 @@ If another program owns `warden`, setup stops.
 Use `--replace-command` to preserve that program as `warden-map` and install this command.
 If the `warden` command already runs another Warden checkout, setup also stops. Use `--bin-dir` for a second install, or `--replace-command` to point the command at this checkout.
 
-Setup writes the path of the current Node.js binary into the command and the launchd services. For Homebrew it writes the stable link (for example `/opt/homebrew/opt/node/bin/node`), not the versioned Cellar folder, so `brew upgrade` does not break the services. After you switch to another Node.js, run `npm run setup` again.
+Setup writes the path of the current Node.js binary into the command and the launchd services. For Homebrew it writes the stable link (for example `/opt/homebrew/opt/node/bin/node`), not the versioned Cellar folder, so `brew upgrade` does not break the services. After you switch to another Node.js, run `npm run setup` again. `warden bridge pair` writes the same stable path into the service of the bridge. After you switch to another Node.js, run `warden bridge disconnect`, then pair again with a new token.
 
 ### Move from an older install
 
@@ -134,6 +134,17 @@ It lists the first 20 unknown names and gives the count of any others.
 It continues the other uninstall steps and exits with code 1.
 A dry run shows the same refusal and exits with code 1 without changes.
 
+On macOS, there is one exception to both rules.
+If a file with the bridge token can still be in the data folder, Warden stops before it edits the shell files and removes the program.
+The program stays, because its `warden bridge disconnect` command removes the token.
+Warden then prints these steps and exits with code 1.
+
+1. Run `warden bridge disconnect` to revoke this Mac and remove the token.
+2. If the token stays, delete it by hand in the `bridge/` folder of your data folder. Then revoke this Mac in **Integrations** in Hosted Warden.
+3. Run `warden uninstall` again.
+
+With `--keep-data`, Warden does not remove data, so this exception does not apply. Warden then removes the program and keeps the token.
+
 If Warden refuses a shared folder, choose one of these options.
 
 - Remove Warden's own entries by hand.
@@ -148,6 +159,7 @@ Warden recognizes these entries.
 
 - `config.yaml`, `.env`, `warden.db`, `warden.db-wal`, `warden.db-shm` and `warden.db-journal`
 - The folders `tokens/`, `google/`, `granola/`, `notion/`, `bin/`, `build/`, `logs/`, `tmp/` and `run/`, with their contents
+- On macOS, the folder `bridge/`, only if each entry in it is a file that Warden knows. See [Files](bridge.md#files). One other entry makes the data folder shared.
 - `web-token`, `web-session-key` and `web-sessions.json`
 - `funnel.json`, `funnel-token`, `funnel-upstream-token` and `funnel-watchdog.json`
 - `whatsapp-reader.json`, `memory-hmac.key`, `memory-machine-id` and `signing-identity`
@@ -197,6 +209,24 @@ for name in whatsapp server web proxy funnel reboot-check memory; do
 done
 ```
 
+The bridge has its own steps, because another Warden folder can have a bridge with the same label.
+If `bridge/service.json` in your data folder has another `label`, use that label in these commands.
+
+```sh
+label="${WARDEN_SERVICE_PREFIX:-dev.warden}.bridge"
+plist="$HOME/Library/LaunchAgents/$label.plist"
+launchctl print "gui/$(id -u)/$label" | grep -E "WARDEN_HOME|pid ="
+plutil -extract Label raw "$plist"
+plutil -extract EnvironmentVariables.WARDEN_HOME raw "$plist"
+```
+
+1. Check the loaded job and the file. Each one that exists must name your Warden data folder in `WARDEN_HOME`. The `Label` in the file must be the label of the bridge.
+2. If one of them names another folder, or if you cannot read its folder, do not remove it.
+3. If the loaded job is yours, run `launchctl bootout "gui/$(id -u)/$label"`. Run the `launchctl print` command again until it says `Could not find service`.
+4. If the file is yours, run `rm "$plist"`.
+5. If you started `warden bridge start` in a terminal, press Ctrl-C there. If you cannot find the terminal, read `pid` and `started` in `bridge/daemon.lock` in your data folder. Run `ps -p <pid> -o args=`, and make sure that the output shows `bridge start`. Then run `LC_ALL=C TZ=UTC ps -p <pid> -o lstart=`, and compare the start time with `started` in `daemon.lock`. If both are the same, run `kill <pid>`. If the times differ, another process has this number now. Do not stop it.
+6. In Hosted Warden, open **Integrations** and revoke this device. The removal of the files on this Mac does not revoke its token.
+
 On Linux, remove the systemd user units.
 
 ```sh
@@ -212,7 +242,7 @@ systemctl --user daemon-reload
 
 The `memory` label belongs to an older install. See [Removed: GAIA memory](#removed-gaia-memory).
 
-- If you started `warden web serve` or `warden service serve` in a terminal, press Ctrl-C there.
+- If you started `warden web serve`, `warden service serve` or `warden bridge start` in a terminal, press Ctrl-C there.
 - If you used `--funnel-port`, read the port from `publicOrigin` in `funnel.json` before you delete the data. Use 443 for HTTPS without a port. Run `tailscale funnel --https=<port> off` with that port.
 - If you used `--client-rules`, remove each block from `<!-- warden:start -->` through `<!-- warden:end -->`. Check `~/.claude/CLAUDE.md`, `AGENTS.md` and `AGENTS.override.md`. The two agent files use `CODEX_HOME` or `~/.codex`.
 - On macOS, remove Full Disk Access for `warden-whatsapp-reader` in System Settings, Privacy and Security.
@@ -797,11 +827,11 @@ JSON and pipe output keep the stored timestamps, even with `--utc`.
 
 | Command | Result |
 |---|---|
-| `bridge disconnect [--local-only]` | Revoke this Mac in Hosted Warden, then remove the token from this Mac. `--local-only` removes only the token. The token then stays valid until you revoke the device in Integrations. |
-| `bridge pair [--url <origin>] [--label <name>]` | Pair this Mac. The command asks for the token. |
+| `bridge disconnect [--local-only]` | Stop the background service and each bridge process of this Warden folder, revoke this Mac in Hosted Warden, remove the service, then remove the token and the local status from this Mac. `--local-only` does not revoke the token in Hosted Warden. Hosted Warden can then still accept the token until you revoke the device in Integrations. |
+| `bridge pair [--url <origin>] [--label <name>]` | Pair this Mac, then install and start its background service. The command asks for the token. On macOS, the service starts again when you log in. `--label` sets the name that Hosted Warden shows. |
 | `bridge pause` | Stop all bridge access to this Mac. |
 | `bridge resume` | Remove the pause. |
-| `bridge start` | Run the bridge in this terminal. |
+| `bridge start` | Run the bridge in this terminal, without the background service. |
 | `bridge status [--json]` | Show the state, the server, the reader, the last connection and the last error. |
 
 See [Connect WhatsApp to Hosted Warden](bridge.md).
@@ -1637,7 +1667,7 @@ Sign the reader with a certificate instead. The requirement becomes the identifi
 2. Run `npm run build:reader`. It rebuilds and replaces the reader only when the reader source or the identity changed (`--force` rebuilds anyway).
 3. Give the reader Full Disk Access once, then run `warden service restart`.
 
-`warden service restart` restarts the server, proxy and funnel in place, and the reader. Use `--no-reader` to leave the reader running.
+`warden service restart` restarts the server, proxy and funnel in place, the reader, and the bridge if this Mac has one. Use `--no-reader` to leave the reader running.
 
 ### A grant from an older build
 

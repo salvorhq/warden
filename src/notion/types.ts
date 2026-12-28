@@ -47,7 +47,11 @@ export interface NotionMeta extends NotionLinkInfo {
   /** Nearest parent first. null: Notion did not say, so no parent rule can apply. [] is the top of the workspace. */
   ancestors: Ancestor[] | null;
 }
-export interface SearchHit extends NotionMeta { edited: string | null }
+export interface SearchHit extends NotionMeta {
+  edited: string | null;
+  /** Only with unknown ancestors: the parents that the hit itself named. A looked-up chain without one of them is not the full chain. */
+  named?: string[];
+}
 export interface Person { id: string; name: string; email: string | null; kind: "person" | "bot" | "team" }
 
 /** The operation of a Notion request. Every write is one of the last five. */

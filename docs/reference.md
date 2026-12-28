@@ -1403,7 +1403,7 @@ The kind of request (More options) can be:
 - `digest` for `granola_ask`. The tool is off until you add an allow or ask rule for `digest`. It also stops if the agent has a deny rule on a folder or meeting.
 
 The approval prompt shows the title, date, attendees and folder in words.
-Warden caches the list calls for 3 minutes.
+Warden caches the folder list for 3 minutes by default. Each meeting list request reads Granola again.
 It limits each agent to 60 Granola calls a minute.
 Change both limits under `granola:` in `config.yaml`.
 

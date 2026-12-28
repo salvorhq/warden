@@ -85,7 +85,8 @@
       "provider_calls": [
         "list",
         "meta:m-team-1",
-        "get:m-team-1"
+        "get:m-team-1",
+        "list"
       ]
     },
     {
@@ -175,7 +176,8 @@
       "provider_calls": [
         "list",
         "meta:m-team-1",
-        "get:m-team-1"
+        "get:m-team-1",
+        "list"
       ]
     },
     {
@@ -243,7 +245,8 @@
       "provider_calls": [
         "list",
         "meta:m-team-1",
-        "get:m-team-1"
+        "get:m-team-1",
+        "list"
       ]
     },
     {
@@ -319,6 +322,7 @@
         ]
       ],
       "provider_calls": [
+        "list",
         "list"
       ]
     },
@@ -370,7 +374,8 @@
         "list",
         "meta:m-team-1",
         "transcript:m-team-1",
-        "meta:m-team-1"
+        "meta:m-team-1",
+        "list"
       ]
     },
     {
@@ -520,7 +525,8 @@
       "provider_calls": [
         "list",
         "meta:m-team-1",
-        "get:m-team-1"
+        "get:m-team-1",
+        "list"
       ]
     },
     {

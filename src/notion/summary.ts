@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { oneLine } from "../text.js";
 import { isNewName, type NotionCall, type NotionMeta } from "./types.js";
 
@@ -6,7 +7,7 @@ import { isNewName, type NotionCall, type NotionMeta } from "./types.js";
  * `oneLine` (src/text.ts), so it cannot fake a prompt line. `quoted` also turns every quote look-alike into an apostrophe.
  */
 /** every opening or closing quote mark and its look-alikes become an apostrophe, so a name cannot close the quote early. */
-export const quoted = (text: string) => `“${oneLine(text.replace(/[\p{Pi}\p{Pf}"\u201e\u201f\u2033\u2036\u3003\u02dd\u02ba\u275d-\u2760\u276e\u276f\uff02]/gu, "'"), 120) || "Untitled"}”`;
+export const quoted = (text: string, max = 120) => `“${oneLine(text.replace(/[\p{Pi}\p{Pf}"\u201e\u201f\u2033\u2036\u3003\u02dd\u02ba\u275d-\u2760\u276e\u276f\uff02]/gu, "'"), max) || "Untitled"}”`;
 
 const noun = (m: Pick<NotionMeta, "kind">) => (m.kind === "database" ? "database" : "page");
 
@@ -40,25 +41,51 @@ function propsLength(props: Record<string, unknown> | null): number {
 function propertyWords(props: Record<string, unknown> | null): string | null {
   const names = Object.keys(props ?? {}).filter((k) => k !== "title");
   if (!names.length) return null;
-  const shown = names.slice(0, 5).map(quoted).join(", ");
+  const shown = names.slice(0, 5).map((name) => quoted(name)).join(", ");
   return `${count(names.length, "property", "properties")}: ${shown}${names.length > 5 ? ` and ${names.length - 5} more` : ""}`;
+}
+
+/** A column name of the input has at most 200 characters, so each one is complete. A new name has no limit there, so a longer one is cut. */
+const MAX_COLUMN_NAME = 1000;
+/**
+ * The words for the column names of one change. A name is complete. One that is cut gets its length and a code of the exact name. Two
+ * names that are the same text on one line (a zero-width character, another quote mark) get their codes too, so they never look the same.
+ */
+function columnNames(all: readonly string[]): (name: string) => string {
+  const shown = new Map<string, Set<string>>();
+  for (const name of all) shown.set(quoted(name, MAX_COLUMN_NAME), (shown.get(quoted(name, MAX_COLUMN_NAME)) ?? new Set()).add(name));
+  return (name) => {
+    const text = quoted(name, MAX_COLUMN_NAME);
+    const cut = text !== quoted(name, Number.MAX_SAFE_INTEGER);
+    if (!cut && shown.get(text)?.size === 1) return text;
+    return `${text} (${cut ? `${name.length} characters, ` : ""}name code ${createHash("sha256").update(name).digest("hex").slice(0, 20)})`;
+  };
 }
 
 /**
  * What a change of the columns of a database does, the part that removes the most first. A column that goes, one that can lose
  * values and one with a new name each get their own words, and each name is there: the owner must see every column that can lose
  * values. A type or a set of options can also be of a new column. Warden does not read the columns of now, so it cannot tell.
+ * One change can give a column a new name and another type: the new name is then beside the old one.
  */
 function columnWords(columns: Record<string, unknown> | null): string[] {
   const all = Object.entries(columns ?? {});
-  const names = (some: typeof all) => some.map(([name]) => quoted(name)).join(", ");
+  const newName = (column: unknown): string | undefined => {
+    const name = (column as { name?: unknown } | null)?.name;
+    return typeof name === "string" ? name : undefined;
+  };
+  const words = columnNames(all.flatMap(([name, column]) => [name, newName(column) ?? name]));
+  const names = (some: typeof all) => some.map(([name, column]) => {
+    const next = newName(column);
+    return next === undefined || next === name ? words(name) : `${words(name)} with the new name ${words(next)}`;
+  }).join(", ");
   const gone = all.filter(([, column]) => column === null);
   const renamed = all.filter(([, column]) => isNewName(column));
   const set = all.filter(([, column]) => column !== null && !isNewName(column));
   return [
     gone.length ? `delete ${count(gone.length, "property and its values", "properties and their values")}: ${names(gone)}` : "",
     set.length ? `set the type or the options of ${count(set.length, "property", "properties")}, which can remove values: ${names(set)}` : "",
-    renamed.length ? `rename ${count(renamed.length, "property", "properties")}: ${renamed.map(([name, column]) => `${quoted(name)} to ${quoted((column as { name: string }).name)}`).join(", ")}` : "",
+    renamed.length ? `rename ${count(renamed.length, "property", "properties")}: ${renamed.map(([name, column]) => `${words(name)} to ${words(newName(column)!)}`).join(", ")}` : "",
   ].filter(Boolean);
 }
 

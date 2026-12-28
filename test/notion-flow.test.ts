@@ -233,6 +233,30 @@ describe("writes", () => {
     expect(source.writes).toHaveLength(calls.length);
   });
 
+  it("a change of the columns shows each complete name, and two names never look the same (Codex review 3, M4)", async () => {
+    const { ctxFor, run } = setup();
+    const approver = new FakeApprover("elicitation", allow);
+    const ctx = ctxFor("bot", "client", approver);
+    const words = async (properties: Record<string, unknown>) => {
+      await run(ctx, { tool: "notion_update_database", id: TASKS, title: null, properties });
+      return approver.prompts.at(-1)!.items[0]!.description;
+    };
+    const place = "in the database “Tasks”, in the page “Team wiki”";
+    const [one, two] = [`${"x".repeat(199)}1`, `${"x".repeat(199)}2`];
+    expect(await words({ [one]: null, [two]: { type: "number", number: {} } })).toBe(
+      `Delete 1 property and its values: “${one}”; set the type or the options of 1 property, which can remove values: “${two}”, ${place}`);
+    // A new name together with another type.
+    expect(await words({ State: { name: one, type: "number", number: {} } })).toBe(
+      `Set the type or the options of 1 property, which can remove values: “State” with the new name “${one}”, ${place}`);
+    expect(await words({ State: { name: two } })).toBe(`Rename 1 property: “State” to “${two}”, ${place}`);
+    // Names that are the same text on one line get a code of the exact name.
+    const same = /^Delete 2 properties and their values: “Status” \(name code ([0-9a-f]{20})\), “Status” \(name code ([0-9a-f]{20})\), in/.exec(await words({ Status: null, "Status\u200b": null }))!;
+    expect(same[1]).not.toBe(same[2]);
+    // A new name has no limit in the input. A very long one is cut, with its length and its code.
+    const long = async (end: string) => /to “y{999}…” \(5001 characters, name code ([0-9a-f]{20})\), in/.exec(await words({ State: { name: "y".repeat(5000) + end } }))![1];
+    expect(await long("1")).not.toBe(await long("2"));
+  });
+
   it("a broad allow never covers a write", async () => {
     const { app, source, ctxFor, run } = setup();
     app.rules.setOwnerRule("bot", "notion:*", "allow");

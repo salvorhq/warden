@@ -21,6 +21,7 @@ import { bodyContent, checkEmail, emailHash, EmailInputError, exactMessageIds, M
 import type { DraftAgent, OriginQuery } from "./origins.js";
 import type { GmailDecision, GmailTool, GmailWritePolicy } from "./policy.js";
 import { attachmentWords, cardText, emailBody, emailRows, GMAIL_CARD, mailBlocks, mailRows, oldRows, originalText, start, visibleLine, type GmailCard } from "./text.js";
+import type { WriteChange } from "../write-keys.js";
 
 declare module "../types.js" {
   interface ConnectorToolNames extends Record<GmailTool, true> {}
@@ -258,6 +259,19 @@ export const clearedOperation = (value: unknown): ClearedOperation | { cleared: 
   return { version: 1, source: "gmail", cleared: true, tool, account: { id: account.id, created_at: account.created_at },
     call: { kind: call.kind, ...("draftId" in call ? { draftId: call.draftId } : {}), ...("messageId" in call ? { messageId: call.messageId } : {}), hash: contentHash(call as GmailCall) }, publicArgs };
 };
+/**
+ * Which change this is, for Call.once. `given`: the words of the agent for a new email. A reply takes its headers from the newest message
+ * of the thread, and after a send that is the sent reply. So the hash of the email can differ for a retry, and the words cannot.
+ */
+function changeOf({ call, account }: GmailOperation, given: unknown): WriteChange {
+  const about = { account: { id: account.id, created_at: account.created_at }, state: call };
+  switch (call.kind) {
+    case "create_draft": case "send_message": return { ...about, target: "email", change: given };
+    case "update_draft": return { ...about, target: `draft:${call.draftId}`, change: call.hash, edits: true };
+    case "delete_draft": case "send_draft": return { ...about, target: `draft:${call.draftId}`, change: contentHash(call) };
+    case "modify_labels": case "trash_message": return { ...about, target: `message:${call.messageId}`, change: call.hash, edits: true };
+  }
+}
 /** The hash of the approved content is computed again, so a stored row that changed cannot run. */
 const intact = (call: GmailCall): boolean => {
   switch (call.kind) {
@@ -402,7 +416,8 @@ export class GmailFlow {
         ...(partial ? { partial } : {}),
         card: { headline, rows: [this.accountRow(account), ...emailRows(email), ...rows], blocks: emailBody(email) },
         publicArgs: { account: account.id, ...(threadId ? { thread_id: threadId } : {}), ...(replyTo || !forward && mail ? { reply_to_message_id: mail!.id } : {}), ...(forward ? { forward_message_id: forward.id } : {}), ...this.counts(email), content_sha256: hash },
-        need: kind === "send_message" ? "send one email from the owner's Gmail" : "save one draft in the owner's Gmail" });
+        need: kind === "send_message" ? "send one email from the owner's Gmail" : "save one draft in the owner's Gmail" },
+      { ...given, noTo: input.to === undefined, replyTo: replyTo?.id ?? null, forward: forward?.id ?? null });
     });
   }
 
@@ -806,7 +821,7 @@ export class GmailFlow {
     if (write && !write.viaApproval && decision.kind !== "allow") throw new Stopped("rules_changed", decision, op.tool === "gmail_update_draft" ? NO_RULE_NOW : null);
     return { thread, ...(originals === undefined ? {} : { originals }) };
   }
-  private async start(frame: Frame, account: EmailAccountRow, input: Omit<GmailOperation, "version" | "source" | "purposeFit" | "account" | "originals">): Promise<GmailResponse> {
+  private async start(frame: Frame, account: EmailAccountRow, input: Omit<GmailOperation, "version" | "source" | "purposeFit" | "account" | "originals">, given: unknown = null): Promise<GmailResponse> {
     const op: GmailOperation = { version: 1, source: "gmail", ...input, account: accountOf(account), purposeFit: null };
     frame.op = op; frame.entry.args = op.publicArgs;
     const reads = this.deps.apiFor(account).reads();
@@ -815,14 +830,18 @@ export class GmailFlow {
       if (originals !== undefined) op.originals = originals;
     };
     await this.read(gate);
+    const ran = frame.call.once(changeOf(op, given));
+    if (ran) return this.receipt(frame, ran);
     op.purposeFit = await frame.call.purpose(op.need);
     // A deny rule can come during the purpose check. It makes no request.
-    if (this.notDenied(frame, op).kind === "allow") return this.execute(frame, false);
+    if (this.notDenied(frame, op).kind === "allow") return frame.call.byRule(() => this.execute(frame, false), (first) => this.receipt(frame, first));
     // The thread or the draft can change during the purpose check too. The owner then gets no request and no form.
     await this.current(op, gate, reads);
     // The row holds the headline. The payload holds the content, and only the owner's surfaces show it.
-    const request = frame.call.ask({ question: op.card.headline, items: [this.item()], payload: op, reuse: true });
-    frame.op = frame.call.payloadOf<GmailOperation>(request) ?? op;
+    const { request, earlier } = frame.call.askChange({ question: op.card.headline, items: [this.item()], payload: op });
+    if (earlier) return this.receipt(frame, earlier);
+    const stored = frame.call.payloadOf<GmailOperation>(request) ?? op;
+    frame.op = stored; frame.entry.args = stored.publicArgs;
     await this.prompt(frame, request);
     return this.complete(frame);
   }
@@ -935,7 +954,7 @@ export class GmailFlow {
     const op = this.live(frame);
     return frame.call.intent((ledger) => {
       const request = this.request(frame);
-      const earlier = request ? ledger.started(GMAIL_REQUEST_ITEM) : undefined;
+      const earlier = ledger.started(GMAIL_REQUEST_ITEM);
       if (earlier) return { response: this.receipt(frame, earlier) };
       const decision = this.decide(op, frame.ctx.agent);
       if (decision.kind === "deny") {

@@ -3,6 +3,8 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { ToolListChangedNotificationSchema } from "@modelcontextprotocol/sdk/types.js";
 import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -118,6 +120,79 @@ it("ends its session when the client closes", async () => {
   await client.close();
   await done;
   await vi.waitFor(() => expect(app.toolSet.stats.listeners).toBe(0));
+});
+
+/** A server that is not Warden. `answer` can redirect; else it speaks the least MCP that the relay needs. */
+async function stub(answer: (req: IncomingMessage, body: { id?: unknown; method?: string }, res: ServerResponse) => boolean) {
+  const seen: Array<{ url: string; method: string; auth: string | undefined; id: unknown; rpc: string | undefined }> = [];
+  const server = createServer(async (req, res) => {
+    let text = "";
+    for await (const chunk of req) text += String(chunk);
+    const body = text ? JSON.parse(text) as { id?: unknown; method?: string } : {};
+    seen.push({ url: req.url!, method: req.method!, auth: req.headers.authorization, id: body.id, rpc: body.method });
+    if (answer(req, body, res)) return;
+    if (req.method !== "POST") { res.writeHead(req.method === "GET" ? 405 : 200).end(); return; }
+    if (body.id === undefined) { res.writeHead(202).end(); return; }
+    const result = body.method === "initialize" ? { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "stub", version: "1" } } : body.method === "tools/call" ? { content: [] } : {};
+    res.writeHead(200, { "content-type": "application/json", "mcp-session-id": "s1" }).end(JSON.stringify({ jsonrpc: "2.0", id: body.id, result }));
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  cleanup.push(() => new Promise((resolve) => { server.close(resolve); server.closeAllConnections(); }));
+  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  return { seen, url, start: () => {
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    const stop = new AbortController();
+    const got: Array<{ id?: unknown }> = [];
+    a.onmessage = (message) => { got.push(message as { id?: unknown }); };
+    const done = runStdioRelay({ local: b, url: new URL(`${url}/mcp`), token, log: () => undefined, reconnect: { initialMs: 20, maxMs: 40 } }, stop.signal);
+    cleanup.push(() => { stop.abort(); return done; });
+    return { a, got, stop: () => { stop.abort(); return done; } };
+  } };
+}
+const INIT = { jsonrpc: "2.0" as const, id: 0, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "raw", version: "1" } } };
+
+it.each([
+  ["a POST of a call, to the same origin", "tools/call", 307, "same"], ["a POST of a call, to another origin", "tools/call", 308, "other"],
+  ["a POST of a ping", "ping", 307, "same"], ["the GET stream, to the same origin", "GET", 302, "same"], ["the GET stream, to another origin", "GET", 307, "other"],
+  ["the end of the session, to the same origin", "DELETE", 307, "same"], ["the end of the session, to another origin", "DELETE", 307, "other"],
+] as const)("never follows a redirect of %s", async (_name, on, status, where) => {
+  const other = await stub(() => false);
+  const target = () => `${where === "same" ? "" : other.url}/elsewhere`;
+  const warden = await stub((req, body, res) => {
+    if (req.url !== "/mcp" || req.method !== on && body.method !== on) return false;
+    res.writeHead(status, { location: target() }).end();
+    return true;
+  });
+  const { a, got, stop } = warden.start();
+  await a.send(INIT);
+  await vi.waitFor(() => expect(got).toHaveLength(1));
+  await a.send({ jsonrpc: "2.0", method: "notifications/initialized" });
+  await a.send({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "x", arguments: {} } });
+  await vi.waitFor(() => expect(got.some((m) => m.id === 1)).toBe(true), { timeout: 5_000 });
+  await vi.waitFor(() => expect(warden.seen.some((r) => r.method === "GET")).toBe(true));
+  await stop();
+  // The request that got the redirect was there, with the token, and nothing went to its target.
+  expect(warden.seen.some((r) => (r.method === on || r.rpc === on) && r.auth === `Bearer ${token}`)).toBe(true);
+  expect(warden.seen.filter((r) => r.url !== "/mcp")).toEqual([]);
+  expect(other.seen).toEqual([]);
+  if (on === "tools/call") {
+    expect(warden.seen.filter((r) => r.rpc === on)).toHaveLength(1);
+    expect(got.find((m) => m.id === 1)).toMatchObject({ error: { message: expect.stringContaining("The call can have run") } });
+  }
+});
+
+it("each ping has its own ID, and the client gets its answer for every ID that it chose", async () => {
+  const warden = await stub(() => false);
+  const { a, got } = warden.start();
+  await a.send(INIT);
+  await vi.waitFor(() => expect(got).toHaveLength(1));
+  const ids = ["warden-relay-ping", "warden-relay-initialize", 1, "1", 2];
+  await Promise.all(ids.map((id) => a.send({ jsonrpc: "2.0", id, method: "tools/call", params: { name: "x", arguments: {} } })));
+  await vi.waitFor(() => expect(got).toHaveLength(1 + ids.length));
+  expect(new Set(got.map((m) => m.id))).toEqual(new Set([0, ...ids]));
+  const pings = warden.seen.filter((r) => r.rpc === "ping").map((r) => r.id);
+  expect(new Set(pings).size).toBe(ids.length);
+  for (const id of pings) expect(ids).not.toContain(id);
 });
 
 it("accepts only an address that protects the token", () => {

@@ -126,5 +126,17 @@ describe.each(WRITES)("%s %o", (tool, input) => {
     await c.call("check_request", { request_id: id });
     await c.approve(id);
     expect([written(), c.forms()]).toEqual([1, 0]);
+    // A retry of the call itself, after the change. A target that is gone, such as a deleted event, gives a refusal.
+    expect((await quick(c.call(tool, args))).pending).toBeNull();
+    expect([written(), app.owner.list()]).toEqual([1, []]);
+  });
+
+  it("a retry in another session after the approval makes the change one time", async () => {
+    const token = fresh();
+    const [one, two] = [await connect(token, null), await connect(token, null)];
+    const id = (await one.call(tool, args)).pending!.request_id;
+    app.owner.decide(id, "allow_once");
+    await Promise.all([one.call(tool, args), two.call(tool, args), two.call("check_request", { request_id: id })]);
+    expect([state(id), written(), app.owner.list()]).toEqual(["delivered", 1, []]);
   });
 });

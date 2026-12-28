@@ -406,6 +406,7 @@ WARDEN_MCP_TOKEN=<agent-token> warden mcp stdio --url http://<tailscale-ip>:7410
 - It passes each message on, with `notifications/tools/list_changed` from the standalone GET stream.
 - After a restart of Warden, it opens a new session and sends `notifications/tools/list_changed` to the client.
 - If Warden stops during a call, the client gets an error for that call. Check for a pending request before you send a change again.
+- It sends a tool call one time only. It never follows a redirect.
 
 Run the [Codex setup command](install.md#codex-setup-command) to update `~/.codex/config.toml` safely.
 
@@ -442,7 +443,14 @@ You do not select one of them. The first answer wins.
 A change of Google Calendar, Google Drive, Gmail or Notion does not wait and shows no form.
 The call returns `pending` with a request ID and a link as soon as Warden saves the request. Nothing changes before your approval.
 After your answer, the client calls `check_request`. Warden then makes the change one time.
-If the agent repeats the same change while its request still waits, it gets the same request, with the purpose of the first call.
+Warden makes a repeated change one time, also when the copy comes from another session or another relay:
+
+- While the first request waits, or has your approval, the copy gets that request, with the purpose of the first call.
+- For 10 minutes after the change ran, the copy gets the answer that the change is done, or that its result is not known. This also counts for a change that a rule allows. After 10 minutes, the same call is a new change.
+- A denied or expired request never counts. Another agent, another account and other content are always another change.
+- When the agent makes another edit of the same event, file, message or page, it can then repeat the first edit at once.
+- When a rule allows a change that already waits for you, Warden makes it and closes the request.
+
 If the client stops such a call, the audit log shows the request as pending.
 
 The steps for a read:

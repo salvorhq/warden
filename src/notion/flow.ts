@@ -7,7 +7,7 @@ import type { Call, Ledger, Lifecycle } from "../application/lifecycle.js";
 import { ownerBase, pendingItems } from "../application/owner.js";
 import { RateLimit } from "../application/rate-limit.js";
 import type { Config } from "../config.js";
-import { WRITE_DONE_MESSAGE, WRITE_UNKNOWN_NOTE, WRITE_UNRECORDED_MESSAGE, writeUnknownMessage } from "../executions.js";
+import { WRITE_DONE_MESSAGE, WRITE_UNKNOWN_NOTE, WRITE_UNRECORDED_MESSAGE, writeUnknownMessage, type WriteExecution } from "../executions.js";
 import type { PendingRequest } from "../pending.js";
 import type { ApprovalItem, Decision, ItemAnswer } from "../types.js";
 import { tightenOnly } from "../policy.js";
@@ -353,13 +353,15 @@ export class NotionFlow {
    * An unknown result is refused until the owner reconciles it.
    */
   private receipt(handle: Call, request: PendingRequest): NotionResponse | null {
-    const entry = handle.entry;
     const item = request.items[0];
     if (!item || request.items.length !== 1 || item.state !== "delivered") return null;
     const execution = handle.started(item.resource);
-    if (!execution) return null;
+    return execution ? this.receiptOf(handle, item.resource, execution) : null;
+  }
+  private receiptOf(handle: Call, item: string, execution: WriteExecution): NotionResponse {
+    const entry = handle.entry;
     const receipt = handle.receipt(execution);
-    entry.items.push({ resource: item.resource, rule: "approval", decision: "ask", outcome: receipt.unknown ? "outcome_unknown" : "already_delivered" });
+    entry.items.push({ resource: item, rule: "approval", decision: "ask", outcome: receipt.unknown ? "outcome_unknown" : "already_delivered" });
     entry.note = receipt.unknown ? WRITE_UNKNOWN_NOTE : "already_delivered";
     if (receipt.unknown) return this.reply({ message: writeUnknownMessage(PROVIDER) });
     return this.reply({ message: receipt.done ? WRITE_DONE_MESSAGE : "This request was already used. Submit a new request." });
@@ -568,9 +570,16 @@ export class NotionFlow {
     const asked = op.write ? changePath(ctx) : approvalPath(ctx);
     const path = op.write && asked === "chat" ? "owner" : asked;
 
+    const change = !request && op.write ? rows[0] : undefined;
+    // The hash covers the whole call, with its IDs. A copy and a comment add something. Each other change of a page or database edits it.
+    const ran = change && change.decision.kind !== "deny" ? handle.once({ account: this.d.workspace(), target: change.item, change: op.args.call_sha256, state: change.chains,
+      edits: ["notion_update_page", "notion_update_database", "notion_move_page", "notion_delete_page"].includes(op.call.tool) }) : undefined;
+    if (ran) return this.receiptOf(handle, change!.item, ran);
     if (!request && askItems.size) {
       if (op.call.tool === "notion_search") op.shown = rows.filter((r) => r.decision.kind === "ask").map((r) => r.key);
-      request = handle.ask({ question: null, items: [...askItems.values()], payload: op, reuse: op.write });
+      const asked = handle.askChange({ question: null, items: [...askItems.values()], payload: op });
+      if (asked.earlier) return this.receiptOf(handle, rows[0]!.item, asked.earlier);
+      request = asked.request;
     }
     if (request) {
       if (prompt) {
@@ -613,6 +622,7 @@ export class NotionFlow {
       };
       let claimed = new Set<string>();
       let step = false;
+      let earlier: WriteExecution | undefined;
       if (op.write) {
         // check the tool pin first, so a blocked tool does not use up the approval.
         if (deliver.length) await this.d.source.prepare(op.call.tool);
@@ -622,6 +632,8 @@ export class NotionFlow {
         try {
           step = handle.intent((ledger) => {
             handle.assertAuthorized();
+            earlier = rows[0] && ledger.started(rows[0].item);
+            if (earlier) return false;
             // No decision from before an await is used: the rules are read again here.
             for (const row of rows) if (row.targets) row.decision = this.d.policy.write(agent, op.op, row.targets, row.chains);
             const now = ledger.request();
@@ -645,6 +657,7 @@ export class NotionFlow {
           throw error;
         }
       }
+      if (earlier) return this.receiptOf(handle, rows[0]!.item, earlier);
       let body: Awaited<ReturnType<NotionFlow["content"]>>;
       if (step) {
         // Step 2 of the write: the lifecycle sets the outcome. Warden cannot see the moment of the send, so the call counts as sent from its start.

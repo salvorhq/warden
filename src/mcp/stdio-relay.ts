@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { StreamableHTTPClientTransport, StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import { isInitializeRequest, isJSONRPCErrorResponse, isJSONRPCRequest, isJSONRPCResultResponse, type JSONRPCMessage, type RequestId } from "@modelcontextprotocol/sdk/types.js";
@@ -22,9 +23,13 @@ export interface StdioRelayOptions {
 
 const LIST_CHANGED: JSONRPCMessage = { jsonrpc: "2.0", method: "notifications/tools/list_changed" };
 const INITIALIZED: JSONRPCMessage = { jsonrpc: "2.0", method: "notifications/initialized" };
-/** The relay sends these two requests itself, and their answers do not reach the client. */
-const RESTART_ID = "warden-relay-initialize";
-const PING_ID = "warden-relay-ping";
+/** The ID of a request that the relay sends itself. Each one is new and random, so it is never the ID of another open request, also not one of the client. */
+const ownId = (): string => `warden-relay-${randomUUID()}`;
+/**
+ * Warden never redirects its MCP address. A redirect could take the token, or the same call, to another place. The SDK replaces
+ * requestInit.redirect and follows a redirect in the same origin, so the rule is here, for each POST, GET and DELETE.
+ */
+const fetchNoRedirect: typeof fetch = (input, init) => fetch(input, { ...init, redirect: "error" });
 const RESTART_MS = 10_000;
 /** The waits between the pings, while Warden restarts. */
 const RETRY_MS = [50, 250, 1000];
@@ -57,9 +62,12 @@ export async function runStdioRelay({ local, url, token, log, reconnect }: Stdio
   const toClient = (message: JSONRPCMessage) => { if (!ended) void local.send(message).catch(() => log("The client does not read any more.")); };
   const refuse = (id: RequestId, message: string) => { open.delete(id); toClient({ jsonrpc: "2.0", id, error: { code: -32000, message } }); };
 
-  /** One session. `first` takes the answer of an initialize that the relay sent itself. */
-  const connect = async (first?: (message: JSONRPCMessage) => void): Promise<StreamableHTTPClientTransport> => {
+  /** The open requests of the relay itself, in all sessions. Their answers do not reach the client. */
+  const own = new Map<RequestId, (message: JSONRPCMessage) => void>();
+
+  const connect = async (): Promise<StreamableHTTPClientTransport> => {
     const session = new StreamableHTTPClientTransport(url, {
+      fetch: fetchNoRedirect,
       requestInit: { headers: { Authorization: `Bearer ${token}` } },
       // The GET stream comes back after a restart of Warden, however long it takes.
       reconnectionOptions: { initialReconnectionDelay: reconnect?.initialMs ?? 1000, maxReconnectionDelay: reconnect?.maxMs ?? 30_000, reconnectionDelayGrowFactor: 1.5, maxRetries: Number.MAX_SAFE_INTEGER },
@@ -67,8 +75,8 @@ export async function runStdioRelay({ local, url, token, log, reconnect }: Stdio
     session.onmessage = (message) => {
       if (isJSONRPCResultResponse(message) || isJSONRPCErrorResponse(message)) {
         if (isJSONRPCResultResponse(message) && typeof message.result.protocolVersion === "string") session.setProtocolVersion(message.result.protocolVersion);
-        if (first && message.id === RESTART_ID) return first(message);
-        if (message.id === PING_ID) return;
+        const answered = message.id === undefined ? undefined : own.get(message.id);
+        if (answered) { own.delete(message.id!); return answered(message); }
         if (message.id !== undefined) open.delete(message.id);
       }
       toClient(message);
@@ -84,16 +92,16 @@ export async function runStdioRelay({ local, url, token, log, reconnect }: Stdio
     if (remote !== old) return restarting ?? Promise.resolve();
     return restarting ??= (async () => {
       if (!initialize) throw new Error("No session.");
-      let answered!: (message: JSONRPCMessage) => void;
-      const answer = new Promise<JSONRPCMessage>((resolve) => { answered = resolve; });
-      const session = await connect(answered);
+      const id = ownId();
+      const answer = new Promise<JSONRPCMessage>((resolve) => { own.set(id, resolve); });
+      const session = await connect();
       let timer: NodeJS.Timeout | undefined;
       try {
-        await session.send({ ...initialize, id: RESTART_ID } as JSONRPCMessage);
+        await session.send({ ...initialize, id } as JSONRPCMessage);
         const late = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("No answer.")), RESTART_MS); });
         if (!isJSONRPCResultResponse(await Promise.race([answer, late]))) throw new Error("Refused.");
         await session.send(INITIALIZED);
-      } catch (error) { await session.close(); throw error; } finally { clearTimeout(timer); }
+      } catch (error) { own.delete(id); await session.close(); throw error; } finally { clearTimeout(timer); }
       remote = session;
       await old.close();
       log("Warden started a new session.");
@@ -111,7 +119,10 @@ export async function runStdioRelay({ local, url, token, log, reconnect }: Stdio
     for (let attempt = 0; ; attempt++) {
       await restarting?.catch(() => undefined);
       const session = remote!;
-      try { return await session.send({ jsonrpc: "2.0", id: PING_ID, method: "ping" }); } catch (error) {
+      const ping = ownId();
+      own.set(ping, () => undefined);
+      try { return await session.send({ jsonrpc: "2.0", id: ping, method: "ping" }); } catch (error) {
+        own.delete(ping);
         if (error instanceof StreamableHTTPError && !isUnknownSession(error) || attempt >= RETRY_MS.length) throw error;
         if (isUnknownSession(error)) try { return await restart(session); } catch { /* The next ping tries again. */ }
         await new Promise((resolve) => setTimeout(resolve, RETRY_MS[attempt]));

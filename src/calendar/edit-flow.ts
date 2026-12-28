@@ -231,21 +231,26 @@ export class CalendarEditFlow {
 
   private async start(frame: Frame, op: EditOperation): Promise<CalendarEditResponse> {
     op.publicArgs = argsOf(op);
+    frame.op = op; frame.entry.args = op.publicArgs;
+    // Before the card: after the first call, the event has the new text already, and the card would show no change.
+    const ran = frame.call.once({ account: { id: op.account.id, created_at: op.account.created_at }, target: eventUri(op.calendar.id, op.before.id), change: op.change, state: op.before, edits: true });
+    if (ran) return this.receipt(frame, ran);
     let headline: string;
     try { headline = editCard(op).headline; } catch (error) {
       if (error instanceof UnshowableChange) throw bad("The new text looks the same as the text now, so the owner cannot see the change. Warden did not ask the owner.");
       throw error;
     }
-    frame.op = op; frame.entry.args = op.publicArgs;
     op.purposeFit = await frame.call.purpose(NEED[op.tool]);
     // A deny rule can come during the purpose check.
     const decision = this.decide(op, frame.ctx.agent.id);
     if (decision.kind === "deny") throw new Stopped("denied", decision);
-    if (decision.kind === "allow") return this.execute(frame, false);
+    if (decision.kind === "allow") return frame.call.byRule(() => this.execute(frame, false), (first) => this.receipt(frame, first));
     // The event can change during the purpose check too. The owner gets no request for an event that is not the shown one.
     await this.reread(frame);
-    const request = frame.call.ask({ question: headline, items: [requestItem()], payload: op, reuse: true });
+    const { request, earlier } = frame.call.askChange({ question: headline, items: [requestItem()], payload: op });
+    if (earlier) return this.receipt(frame, earlier);
     frame.op = frame.call.payloadOf<EditOperation>(request) ?? op;
+    frame.entry.args = frame.op.publicArgs;
     await this.prompt(frame, request);
     return this.complete(frame);
   }
@@ -347,7 +352,7 @@ export class CalendarEditFlow {
     const op = frame.op!;
     return frame.call.intent((ledger) => {
       const request = this.request(frame);
-      const earlier = request ? ledger.started(CALENDAR_REQUEST_ITEM) : undefined;
+      const earlier = ledger.started(CALENDAR_REQUEST_ITEM);
       if (earlier) return { response: this.receipt(frame, earlier) };
       const decision = this.decide(op, frame.ctx.agent.id);
       if (decision.kind === "deny") {

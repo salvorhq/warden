@@ -539,11 +539,16 @@ export class CalendarFlow {
     if (this.deps.policy.calendar({ agent, operation: op.op, calendar: op.calendar, purposeFit: 1 }).kind === "deny") {
       return this.finish(frame, "denied", op.calendar === null ? null : CALENDAR_UNAVAILABLE);
     }
+    // The hash covers the whole event but not its ID, which comes from the same content.
+    const ran = op.op === "create" ? frame.call.once({ account: { id: op.account.id, created_at: op.account.created_at }, target: calendarUri(op.calendar!), change: op.publicArgs.content_sha256 }) : undefined;
+    if (ran) return this.receipt(frame, ran);
     // The lifecycle runs the purpose check. The fit goes to the policy, which can only keep a rule result or make it stricter.
     op.purposeFit = await frame.call.purpose(op.need);
-    if (!this.needsApproval(agent, op)) return this.execute(frame, false);
-    const request = frame.call.ask({ question: op.summary, items: [requestItem()], payload: op, reuse: op.op === "create" });
+    if (!this.needsApproval(agent, op)) return frame.call.byRule(() => this.execute(frame, false), (first) => this.receipt(frame, first));
+    const { request, earlier } = frame.call.askChange({ question: op.summary, items: [requestItem()], payload: op });
+    if (earlier) return this.receipt(frame, earlier);
     frame.op = frame.call.payloadOf<CalendarOperation>(request) ?? op;
+    frame.entry.args = this.auditArgs(frame.op);
     await this.prompt(frame, request);
     return this.complete(frame);
   }
@@ -659,7 +664,7 @@ export class CalendarFlow {
     return frame.call.intent((ledger) => {
       const request = this.request(frame);
       // Another call or another process started this command. Only a call that Google provably did not make can start again.
-      const earlier = request ? ledger.started(CALENDAR_REQUEST_ITEM) : undefined;
+      const earlier = ledger.started(CALENDAR_REQUEST_ITEM);
       if (earlier) return { response: this.receipt(frame, earlier) };
       const decision = this.deps.policy.calendar({ agent, operation: op.op, calendar: op.calendar, purposeFit: op.purposeFit });
       if (decision.kind === "deny") {

@@ -50,6 +50,7 @@ import { NotionMcpSource, type NotionSource } from "./notion/source.js";
 import { notionIdOf, type NotionTool } from "./notion/types.js";
 import { OwnerQueue } from "./owner-queue.js";
 import { WriteExecutionStore } from "./executions.js";
+import { WriteKeyStore } from "./write-keys.js";
 import { PendingStore } from "./pending.js";
 import { SqlitePolicy } from "./policy.js";
 import type { CalendarEdit, CalendarEditPort } from "./ports/calendar-edit.js";
@@ -352,10 +353,11 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
   const trust = new TrustGate({ read: options.readTrust ?? (() => trustOf(config)), ceiling: trustOf(config), audit, now, publishers: options.trustPublishers });
   const pending = new PendingStore(db, now, audit);
   const executions = new WriteExecutionStore(db, now, audit, (requestId) => { pending.clearFinished(requestId); });
+  const writeKeys = new WriteKeyStore(db, now);
   const transaction = <T>(run: () => T): T => db.transaction(run).immediate();
   const origin = approvalOrigin(config.web);
   // One lifecycle for every connector: approvals, the purpose check, the audit log and the write protocol.
-  const lifecycle = new Lifecycle({ pending, executions, audit, resolver, agents, approvalTtlHours: config.approval_ttl_hours, now, transaction, hosted: profile.hosted,
+  const lifecycle = new Lifecycle({ pending, executions, writeKeys, audit, resolver, agents, approvalTtlHours: config.approval_ttl_hours, now, transaction, hosted: profile.hosted,
     // Hosted: the host of the context holds the stream, so this context has no timer.
     syncWaitMs: profile.hosted ? 0 : config.sync_wait_seconds * 1000,
     // The self-hosted text names the local command. Its link is a path when no public address is configured.

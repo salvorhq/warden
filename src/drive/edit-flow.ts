@@ -213,15 +213,21 @@ export class DriveEditFlow {
   private async start(frame: Frame, op: DriveEditOperation): Promise<DriveEditResponse> {
     op.publicArgs = argsOf(op);
     frame.op = op; frame.entry.args = op.publicArgs;
+    // A copy makes a new file and leaves this one as it is.
+    const ran = frame.call.once({ account: { id: op.account.id, created_at: op.account.created_at }, target: uriOf(op.places.file), change: { ...op.change, dest: op.before.dest?.id ?? null },
+      state: op.publicArgs.content_sha256, edits: op.change.kind !== "copy" });
+    if (ran) return this.receipt(frame, ran);
     op.purposeFit = await frame.call.purpose(NEED[op.tool]);
     // A deny rule can come during the purpose check.
     const decision = this.decide(op, frame.ctx.agent.id);
     if (decision.kind === "deny") throw new Stopped("denied", decision);
-    if (decision.kind === "allow") return this.execute(frame, false);
+    if (decision.kind === "allow") return frame.call.byRule(() => this.execute(frame, false), (first) => this.receipt(frame, first));
     // The file can change during the purpose check too. The owner gets no request for a state that is not the shown one.
     await this.reread(frame);
-    const request = frame.call.ask({ question: driveEditCard(op).headline, items: [requestItem()], payload: op, reuse: true });
+    const { request, earlier } = frame.call.askChange({ question: driveEditCard(op).headline, items: [requestItem()], payload: op });
+    if (earlier) return this.receipt(frame, earlier);
     frame.op = frame.call.payloadOf<DriveEditOperation>(request) ?? op;
+    frame.entry.args = frame.op.publicArgs;
     await this.prompt(frame, request);
     return this.complete(frame);
   }
@@ -328,7 +334,7 @@ export class DriveEditFlow {
     const op = frame.op!;
     return frame.call.intent((ledger) => {
       const request = this.request(frame);
-      const earlier = request ? ledger.started(DRIVE_REQUEST_ITEM) : undefined;
+      const earlier = ledger.started(DRIVE_REQUEST_ITEM);
       if (earlier) return { response: this.receipt(frame, earlier) };
       const decision = this.decide(op, frame.ctx.agent.id);
       if (decision.kind === "deny") {

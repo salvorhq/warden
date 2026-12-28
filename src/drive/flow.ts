@@ -24,6 +24,7 @@ import { fileWords, foldersWords, GOOGLE_DOC, GOOGLE_DRAWING, GOOGLE_SHEET, GOOG
 import { oneLine } from "../text.js";
 import { ALL_DRIVE, DRIVE_ID, driveIdOf, fileUri, FOLDER_MIME, folderUri, SHORTCUT_MIME } from "./uri.js";
 import { chatApprovalText } from "../approvals/wording.js";
+import type { WriteChange } from "../write-keys.js";
 
 export interface FileOut {
   uri: string; id: string; name: string; type: string; mime_type: string | null; size: number | null;
@@ -134,11 +135,16 @@ const isText = (mime: string) => mime.startsWith("text/") || TEXT_MIMES.has(mime
 const BASE64 = /^[A-Za-z0-9+/]*={0,2}$/;
 const PAGE_TOKEN = /^[\x21-\x7e]{1,1000}$/;
 
-/** What a change does. Google gives a new ID for each new file, so the key of its content names it. */
-const changeOf = (payload: unknown): unknown => {
-  const { purposeFit: _fit, publicArgs, call, ...rest } = payload as DriveOperation;
-  return call.kind === "create" ? { ...rest, key: call.key } : { ...rest, call, publicArgs };
-};
+/** What a change does, for Call.once. It leaves out the summary and the ID of a new file: a folder can get a new name, and Google gives a new ID for each call. */
+function changeOf({ call, account, publicArgs }: DriveOperation): WriteChange | null {
+  const about = { account: { id: account.id, created_at: account.created_at } };
+  switch (call.kind) {
+    case "create": return { ...about, target: folderUri(call.folder), change: publicArgs.content_sha256 };
+    case "update": return { ...about, target: fileUri(call.file), change: publicArgs.content_sha256, state: { parents: [...call.parents].sort(), version: call.version }, edits: true };
+    case "move": return { ...about, target: fileUri(call.file), change: { to: call.to }, state: { parents: [...call.parents].sort() }, edits: true };
+    default: return null;
+  }
+}
 const sha256 = (data: Buffer | string) => createHash("sha256").update(data).digest("hex");
 const PROVIDER = "Google Drive";
 /**
@@ -717,11 +723,17 @@ export class DriveFlow {
     if (this.deps.hosted && op.account.generation === undefined) return this.finish(frame, "no_connection_id", NO_CONNECTION_ID_MESSAGE);
     // A current deny ends the call before Jev sees anything.
     if (this.deps.policy.decide({ agent, operation: op.op, target, purposeFit: 1 }).kind === "deny") return this.finish(frame, "denied");
+    const change = changeOf(op);
+    const ran = change ? frame.call.once(change) : undefined;
+    if (ran) return this.receipt(frame, ran);
     // The lifecycle runs the purpose check. The fit goes to the policy, which can only keep a rule result or make it stricter.
     op.purposeFit = await frame.call.purpose(op.need);
-    if (!this.deps.policy.requiresApproval({ agent, operation: op.op, target, purposeFit: op.purposeFit })) return this.execute(frame, false);
-    const request = frame.call.ask({ question: op.summary, items: [this.itemOf(op)], payload: op, reuse: isWrite(op.op) && changeOf });
+    if (!this.deps.policy.requiresApproval({ agent, operation: op.op, target, purposeFit: op.purposeFit })) return frame.call.byRule(() => this.execute(frame, false), (first) => this.receipt(frame, first));
+    const { request, earlier } = frame.call.askChange({ question: op.summary, items: [this.itemOf(op)], payload: op });
+    if (earlier) return this.receipt(frame, earlier);
+    // The open request of the same change has the file ID of its own call.
     frame.op = frame.call.payloadOf<DriveOperation>(request) ?? op;
+    frame.entry.args = frame.op.publicArgs;
     await this.prompt(frame, request);
     return this.complete(frame);
   }
@@ -779,6 +791,13 @@ export class DriveFlow {
 
   /** The answer to a retry of a write that already started. An unknown result is refused until the owner reconciles it. */
   private receipt(frame: Frame, execution: WriteExecution): DriveResponse {
+    const op = frame.op!;
+    // The first call made the file, under its own ID. The new ID of this call names no file.
+    const id = op.call.kind === "create" ? driveIdOf(execution.resource) : null;
+    if (op.call.kind === "create" && id && id !== op.call.id) {
+      frame.op = { ...op, call: { ...op.call, id }, publicArgs: { ...op.publicArgs, file: fileUri(id) } };
+      frame.entry.args = frame.op.publicArgs;
+    }
     const receipt = frame.call.receipt(execution);
     if (receipt.unknown) return this.finish(frame, WRITE_UNKNOWN_NOTE, writeUnknownMessage(PROVIDER));
     return this.finish(frame, "already_delivered", receipt.done ? WRITE_DONE_MESSAGE : null);
@@ -794,7 +813,7 @@ export class DriveFlow {
     return frame.call.intent((ledger) => {
       const request = this.request(frame);
       // Another call or another process started this command. Only a call that Drive provably did not make can start again.
-      const earlier = request ? ledger.started(op.item) : undefined;
+      const earlier = ledger.started(op.item);
       if (earlier) return { response: this.receipt(frame, earlier) };
       const decision = this.deps.policy.decide({ agent, operation: op.op, target, purposeFit: op.purposeFit });
       if (decision.kind === "deny") {

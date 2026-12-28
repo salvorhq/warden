@@ -149,6 +149,7 @@ export class AgentStore {
         }
       }
       statement(this.db, "UPDATE pending_requests SET agent = ? WHERE agent = ?").run(nextId, id);
+      statement(this.db, "UPDATE write_keys SET agent = ? WHERE agent = ?").run(nextId, id);
       return this.get(nextId)!;
     }).immediate();
   }

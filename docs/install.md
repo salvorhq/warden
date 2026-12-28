@@ -165,7 +165,7 @@ The folder has mode 0700: only your user can open it. Each file that holds a sec
 | `tokens/` | One file per agent, such as `tokens/claude-code`, with the agent token. Mode 0600. |
 | `web-token` | The token for the dashboard sign-in. |
 | `logs/` | One log per service, such as `logs/dev.warden.server.log`. Tokens never appear in the logs. |
-| `google/`, `granola/`, `notion/` | The sign-ins of connected sources, when you connect them. |
+| `google/`, `granola/`, `notion/`, `beeper/` | The sign-ins of connected sources, when you connect them. |
 | `bin/`, `run/` | macOS: the WhatsApp reader and its socket, when you build it. |
 
 Set `WARDEN_HOME` or give `--home DIR` to use another folder. Then setup shows the `export WARDEN_HOME="..."` line for your shell profile, and the commands that it prints for you to copy start with `WARDEN_HOME='...'`. Nothing in this folder belongs in git.
@@ -780,7 +780,7 @@ Warden checks the folder again after the prompt. If the folder becomes shared, i
 Warden recognizes these entries.
 
 - `config.yaml`, `.env`, `warden.db`, `warden.db-wal`, `warden.db-shm` and `warden.db-journal`
-- The folders `tokens/`, `google/`, `granola/`, `notion/`, `bin/`, `build/`, `logs/`, `tmp/` and `run/`, with their contents
+- The folders `tokens/`, `google/`, `granola/`, `notion/`, `beeper/`, `bin/`, `build/`, `logs/`, `tmp/` and `run/`, with their contents
 - `web-token`, `web-session-key` and `web-sessions.json`
 - `funnel.json`, `funnel-token`, `funnel-upstream-token` and `funnel-watchdog.json`
 - `whatsapp-reader.json`, `memory-hmac.key`, `memory-machine-id` and `signing-identity`

@@ -3,6 +3,7 @@ import { ALL_CALENDARS, CALENDAR_ID, CALENDAR_URI, calendarUri, EVENT_URI, isCal
 import { ALL_DRIVE, driveIdOf, FILE_URI, fileUri, FOLDER_URI, folderUri as driveFolderUri, isDriveResource } from "../drive/uri.js";
 import type { OwnerCalendars } from "../calendar/flow.js";
 import type { OwnerFolders } from "../drive/flow.js";
+import { ALL_BEEPER, beeperAccountUri, isBeeperId, isBeeperResource, parseBeeperAccount, parseBeeperChat } from "../beeper/uri.js";
 import { ACCOUNT_ID, accountScope, ALL_EMAIL, parseSelector } from "../messages/email/uri.js";
 import { ALL_GRANOLA, folderUri, isGranolaId, isGranolaResource, meetingUri } from "../granola/types.js";
 import { ALL_CHATS, CHAT_URI, LABEL_NAME, isMessageResource } from "../messages/types.js";
@@ -33,6 +34,9 @@ export const TARGET_KINDS = {
   "gdrive-folder": "Google Drive folder",
   "gdrive-file": "Google Drive file",
   "gdrive-all": "All of Google Drive (full access)",
+  "beeper-chat": "Beeper chat",
+  "beeper-account": "Beeper account",
+  "beeper-all": "All Beeper chats",
   label: "Label",
   vault: "Vault item",
 } as const;
@@ -57,6 +61,9 @@ export const TARGET_FORM: Record<TargetKind, { phrase: string; ask: string; plac
   "gdrive-folder": { phrase: "the Drive folder", ask: "Folder name or link", placeholder: "Finance" },
   "gdrive-file": { phrase: "the Drive file", ask: "File link", placeholder: "docs.google.com/document/d/…" },
   "gdrive-all": { phrase: "all your Google Drive", ask: "", placeholder: "" },
+  "beeper-chat": { phrase: "the Beeper chat", ask: "Chat target from Activity", placeholder: "beeper:chat:…" },
+  "beeper-account": { phrase: "the Beeper account", ask: "Account ID or network", placeholder: "Telegram" },
+  "beeper-all": { phrase: "all your Beeper chats", ask: "", placeholder: "" },
   label: { phrase: "anything labelled", ask: "Label", placeholder: "legal" },
   vault: { phrase: "your private detail", ask: "Name of the detail", placeholder: "person_dob" },
 };
@@ -164,7 +171,7 @@ export function exactChat(raw: string): string {
 }
 
 /** Turn form input into one resource URI. A WhatsApp name must match exactly one chat. */
-export async function resolveTarget(app: Pick<App, "vault" | "messageSource"> & Partial<Pick<App, "granolaFolders">>, kind: TargetKind, raw: string,
+export async function resolveTarget(app: Pick<App, "vault" | "messageSource"> & Partial<Pick<App, "granolaFolders" | "beeper">>, kind: TargetKind, raw: string,
   listers: { calendars?: CalendarLister; driveFolders?: FolderLister } = {}): Promise<string> {
   const value = raw.trim();
   switch (kind) {
@@ -176,6 +183,19 @@ export async function resolveTarget(app: Pick<App, "vault" | "messageSource"> & 
       const id = value.includes("/") || value.startsWith("gdrive:") ? driveIdOf(value, "file") : null;
       if (!id) throw new TargetError("Give the file link from Google Drive, such as https://docs.google.com/document/d/….");
       return fileUri(id);
+    }
+    case "beeper-all": return ALL_BEEPER;
+    case "beeper-chat":
+      if (!parseBeeperChat(value)) throw new TargetError("Give the whole chat target, such as beeper:chat:telegram:…. To find it, open a request for the chat in Activity, then open Details.");
+      return value;
+    case "beeper-account": {
+      if (parseBeeperAccount(value) !== null) return value;
+      const accounts = app.beeper?.status().accounts ?? [];
+      const byId = accounts.find((a) => a.id === value && isBeeperId(value));
+      if (byId) return beeperAccountUri(byId.id);
+      const named = accounts.filter((a) => a.network.toLowerCase() === value.toLowerCase());
+      if (named.length === 1) return beeperAccountUri(named[0]!.id);
+      throw new TargetError(named.length ? "Several Beeper accounts use this network. Give the account ID." : "No chosen Beeper account has this ID or network. The Integrations page shows them.");
     }
     case "email-all": return ALL_EMAIL;
     case "whatsapp-all": return ALL_CHATS;
@@ -262,12 +282,15 @@ export function kindOf(resource: string): TargetKind {
   if (resource === ALL_NOTION) return "notion-all";
   if (resource.startsWith("notion:page:")) return "notion-page";
   if (resource.startsWith("notion:database:")) return "notion-database";
+  if (resource === ALL_BEEPER) return "beeper-all";
+  if (resource.startsWith("beeper:account:")) return "beeper-account";
+  if (resource.startsWith("beeper:chat:")) return "beeper-chat";
   if (resource.startsWith("label:")) return "label";
   if (resource.startsWith("whatsapp://")) return "whatsapp-chat";
   return "vault";
 }
 
-/** Only message, Granola, Notion, calendar and Drive targets take an operation. Vault rules use '*'. */
+/** Only message, Granola, Notion, calendar, Drive and Beeper targets take an operation. Vault rules use '*'. */
 export function takesOperation(resource: string): boolean {
-  return isMessageResource(resource) || isGranolaResource(resource) || isNotionResource(resource) || isCalendarResource(resource) || isDriveResource(resource);
+  return isMessageResource(resource) || isGranolaResource(resource) || isNotionResource(resource) || isCalendarResource(resource) || isDriveResource(resource) || isBeeperResource(resource);
 }

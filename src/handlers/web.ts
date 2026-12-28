@@ -26,7 +26,8 @@ import { dashboardPending, overviewPage } from "../web/overview-page.js";
 import { agentsPage, harnessOf, harnessOfAgent, revokeQuestion, rotateQuestion, type AgentForm, type CreatedAgent } from "../web/pages/agents.js";
 import { approvalPage, approvalsPage, queuePreview, withdrawQuestion, type ApprovalSort } from "../web/pages/approvals.js";
 import { AUDIT_KINDS, auditEntryPage, auditPage, auditUrl, matchesKind, type AuditFilter, type AuditKind, type AuditView } from "../web/pages/audit.js";
-import { attentionItems, cloudConnectors, connectionsPage, connectors, isConnectorId, type ConnectionsView } from "../web/pages/connections-core.js";
+import { BeeperSetupError } from "../beeper/errors.js";
+import { attentionItems, BEEPER_DISCONNECT_WARNING, cloudConnectors, connectionsPage, connectors, isConnectorId, type ConnectionsView } from "../web/pages/connections-core.js";
 import { loginPage } from "../web/pages/login.js";
 import { confirmPage, DASHBOARD, noticePage, type Confirmation, type NoticeLink } from "../web/pages/notice.js";
 import { connectorOf, driveAccess, editRulePage, fullDriveQuestion, ruleLabels, ruleRemoval, ruleReturn, rulesPage, vaultDefaultOf, type RuleSource } from "../web/pages/rules.js";
@@ -74,6 +75,10 @@ const FLASH: Readonly<Record<string, string>> = Object.freeze({
   deleted: "The rule is deleted.",
   "drive-folder": "The folder is allowed. Agents can use it and the folders inside it.",
   "drive-full": "Full Drive access is on.",
+});
+const BEEPER_FLASH: Readonly<Record<string, string>> = Object.freeze({
+  "beeper-accounts": "The Beeper accounts are saved.",
+  "beeper-disconnected": "Beeper is disconnected. Its Allow rules are deleted.",
 });
 const APPROVAL_FLASH: Readonly<Record<string, string>> = Object.freeze({
   mixed: "Warden approved a part of the request one time, and denied the other part. A deny rule applies to the denied part, or it is no longer available.",
@@ -285,6 +290,7 @@ const parentPage = (path: string): string => {
   const area = path.split("/")[1] ?? "";
   if (area === "drive") return "/rules";
   if (area === "tool-changes") return "/settings";
+  if (area === "beeper") return "/connections";
   return ["rules", "approvals", "agents", "connections", "settings", "audit", "login"].includes(area) ? `/${area}` : "/";
 };
 /**
@@ -486,6 +492,12 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     return { agent: form.get("agent") ?? "", decision: form.get("decision") ?? "", operation: form.get("operation") ?? "*", note: form.get("note") ?? "" };
   }
 
+  /** Hosted Warden has no Beeper, so its pages do not name it. */
+  const hasBeeper = !hosted && app.beeper !== undefined;
+  /** Read at each use: no command is taken before the owner is known. */
+  const beeper = () => admin.beeper!;
+  const shownConnector = (id: string) => isConnectorId(id) && (id !== "beeper" || hasBeeper) ? id : undefined;
+
   async function connections(): Promise<ConnectionsView> {
     const status = await admin.connections.status();
     return { ...status, whatsappAvailable: bridged || (opts.whatsappAvailable ?? true),
@@ -533,7 +545,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
    */
   async function activity(params: URLSearchParams): Promise<() => Page["body"]> {
     const integration = params.get("integration") ?? "";
-    const extra = { query: activityQuery(params), search: (params.get("q") ?? "").slice(0, 160), decision: params.get("decision") ?? "", integration: isServiceId(integration) ? integration : "" as const };
+    const extra = { query: activityQuery(params), search: (params.get("q") ?? "").slice(0, 160), decision: params.get("decision") ?? "", integration: isServiceId(integration) ? integration : "" as const, beeper: hasBeeper };
     if (params.get("sort") !== "oldest") {
       const list = await auditRows(params);
       const filter: AuditFilter = { ...list.filter, ...extra };
@@ -579,7 +591,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
   const rulesList = async (c: OwnerContext, status: number, flash: Page["flash"], form: { values?: Parameters<typeof rulesPage>[4]; drive?: Parameters<typeof rulesPage>[6]; connector?: Parameters<typeof rulesPage>[7]; query?: URLSearchParams } = {}) =>
     c.show(status, status === 404 ? "Not found" : "Rules", "rules",
       rulesPage(await admin.rules.list(), await agentIds(), c.csrf, now(), form.values, cachedRuleNames(), form.drive, form.connector, form.query, hosted, vaultDefault, await knownAgents(),
-        await connectedForRules(), opts.whatsappAvailable, bridged), flash);
+        await connectedForRules(), opts.whatsappAvailable, bridged, hasBeeper), flash);
   /** The 403 page for a command that the AdminApi refused (isRefusal). `what`: the command in one word. */
   const commandRefused = async (c: OwnerContext, nav: Page["nav"], back: NoticeLink, what: "change" | "check" = "change") => {
     await c.current();
@@ -751,8 +763,8 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
   });
   const toolChangeFlash = (values: URLSearchParams): Page["flash"] => values.get("ok") === "tool-changes"
     ? { kind: "ok", brief: true, text: hosted ? "Saved." : "Saved. Strict works at once. Auto-accept works after warden service restart." } : null;
-  const connectionsView = async (c: OwnerContext, status: number, flash: Page["flash"], retry?: Parameters<typeof driveAccess>[4]) => {
-    const view = await connections();
+  const connectionsView = async (c: OwnerContext, status: number, flash: Page["flash"], retry?: Parameters<typeof driveAccess>[4], beeperForm?: ConnectionsView["beeperForm"]) => {
+    const view = { ...await connections(), ...(beeperForm ? { beeperForm } : {}) };
     const granted = view.drive.some(d => d.read);
     const drive = granted || (retry && status === 400) ? driveAccess(await admin.rules.list(), view.agents.map((a) => a.id), c.csrf, await chatNames(), retry, undefined, await knownAgents(), hosted, "connections") : undefined;
     return c.show(status, "Integrations", "connections", connectionsPage(view, now(), c.csrf, assets, drive, hosted, googleDisconnect, !!retry), flash);
@@ -762,8 +774,58 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     if (ok === "drive-folder" || ok === "drive-full" || ok === "updated" || ok === "deleted") {
       return connectionsView(c, 200, { kind: "ok", brief: true, text: FLASH[ok]! }, { agent: "*", folder: "" });
     }
+    if (hasBeeper && c.url.searchParams.get("beeper") === "accounts") return beeperAccounts(c);
+    if (hasBeeper && Object.hasOwn(BEEPER_FLASH, ok ?? "")) return connectionsView(c, 200, { kind: "ok", brief: true, text: BEEPER_FLASH[ok!]! });
     return connectionsView(c, 200, toolChangeFlash(c.url.searchParams));
   });
+  // Only self-hosted Warden has these commands. A hosted Warden has no such route.
+  /** The Integrations page with the live list of the Beeper accounts in its dialog. */
+  const beeperAccounts = async (c: OwnerContext, status = 200, flash: Page["flash"] = null) => {
+    try {
+      const accounts = await beeper().accounts();
+      // The answer of Beeper can take seconds. The owner must still be the same owner.
+      await c.current();
+      return await connectionsView(c, status, flash, undefined, { accounts });
+    } catch (error) {
+      if (!(error instanceof BeeperSetupError)) throw error;
+      return connectionsView(c, 502, { kind: "error", text: error.message });
+    }
+  };
+  if (hasBeeper) {
+    add("beeper.connect", "POST", "/beeper/connect", "owner", async (c) => {
+      const url = c.form!.get("url") ?? "";
+      try {
+        await c.current();
+        // One connection at a time: a new token must not keep the accounts and the rules of the old one.
+        if ((await beeper().status()).state !== "not_connected") return await connectionsView(c, 409, { kind: "error", text: "Beeper is connected already. Disconnect it first." });
+        await beeper().connect({ url: url.includes("://") ? url : `http://${url}`, token: c.form!.get("token") ?? "" });
+      } catch (error) {
+        if (!(error instanceof BeeperSetupError)) throw error;
+        await c.current();
+        // The page never shows the token again.
+        return connectionsView(c, 400, { kind: "error", text: error.message }, undefined, { retry: { url: url.slice(0, 200) } });
+      }
+      return redirect(c.res, "/connections?beeper=accounts");
+    });
+    add("beeper.accounts", "POST", "/beeper/accounts", "owner", async (c) => {
+      try {
+        await c.current();
+        // The form names the connection that gave its list. A form without it, or from an earlier connection, changes nothing.
+        await beeper().select(c.form!.getAll("account"), c.form!.get("connection") ?? "");
+      } catch (error) {
+        if (!(error instanceof BeeperSetupError)) throw error;
+        await c.current();
+        return connectionsView(c, 400, { kind: "error", text: error.message });
+      }
+      return redirect(c.res, "/connections?ok=beeper-accounts");
+    });
+    add("beeper.disconnect", "POST", "/beeper/disconnect", "owner", async (c) => {
+      if (!isConfirmed(c)) return askFirst(c, "connections", { question: `Disconnect Beeper? ${BEEPER_DISCONNECT_WARNING}`, label: "Disconnect", fields: [] });
+      await c.current();
+      await beeper().disconnect();
+      return redirect(c.res, "/connections?ok=beeper-disconnected");
+    });
+  }
   add("tool-changes", "POST", "/tool-changes", "owner", async (c) => {
     const { res, form } = c;
     // the owner's session and the CSRF token are checked before this handler. The value is validated before config.yaml changes.
@@ -1075,7 +1137,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     const flash = Object.hasOwn(FLASH, ok) ? { kind: "ok" as const, brief: true, text: FLASH[ok]! } : null;
     // ?connector=<id> shows only the rules for one connector. An unknown value shows all rules.
     const connector = c.url.searchParams.get("connector") ?? "";
-    return rulesList(c, 200, flash, { query: c.url.searchParams, connector: isConnectorId(connector) ? connector : undefined });
+    return rulesList(c, 200, flash, { query: c.url.searchParams, connector: shownConnector(connector) });
   });
   add("rules.create", "POST", "/rules", "owner", async (c) => {
     const form = c.form!;
@@ -1083,7 +1145,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     const connector = sourceConnector(c);
     const values = { kind, target: form.get("target") ?? "", ...ruleInput(form) };
     try {
-      if (!isTargetKind(kind)) throw new TargetError("Choose a target type.");
+      if (!isTargetKind(kind) || (kind.startsWith("beeper-") && !hasBeeper)) throw new TargetError("Choose a target type.");
       // The bridge gives no chat names to a page, so the owner gives the exact chat.
       if (bridged && kind === "whatsapp-chat") values.target = exactChat(values.target);
       // a rule target reads the calendars and folders fresh, with the failed accounts, so a name or 'primary' is never a guess.
@@ -1110,7 +1172,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     const source = originPage(c.input);
     const filter = source.startsWith("/rules?") ? new URLSearchParams(source.slice("/rules".length)).get("connector") : null;
     const id = (c.form ?? c.url.searchParams).get("connector") ?? filter ?? "";
-    return isConnectorId(id) ? id : undefined;
+    return shownConnector(id);
   };
   // Accept only a known filter or the fixed Integrations page, never a return URL from the form.
   const ruleSource = (c: Context): RuleSource | undefined => {

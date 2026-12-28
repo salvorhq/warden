@@ -3,6 +3,7 @@ import { activityDecision, majorEvent } from "../activity.js";
 import type { AgentIdentity } from "../../agent-clients.js";
 import { withdrawalVersion } from "../../application/lifecycle.js";
 import { NO_EXACT_RULE, type OwnerSummary } from "../../application/connector.js";
+import { BEEPER_REQUEST_ITEM } from "../../beeper/uri.js";
 import { EVENT_URI } from "../../calendar/uri.js";
 import { fullLine, oneLine } from "../../text.js";
 import { checkRuleInput, isWriteOperation, RuleInputError } from "../rule-changes.js";
@@ -21,9 +22,14 @@ const isApproved = (item: OwnerSummary["items"][number]) => item.state === "appr
 const approved = (request: OwnerSummary) => request.items.filter(isApproved).length;
 const waits = (request: OwnerSummary) => request.items.filter((item) => item.state === "pending").length;
 
+const callArgs = (request: OwnerSummary) => (request.operation?.args ?? {}) as Record<string, unknown>;
+
 /** Only link to targets the form can reproduce. A query placeholder never grants access to a service. */
-function allowRule(request: OwnerSummary, resource: string): string | null {
+function allowRule(request: OwnerSummary, item: string): string | null {
   if (request[NO_EXACT_RULE]) return null;
+  // A Beeper request has one generic item. Its call names the exact chat, when it has one.
+  const chat = item === BEEPER_REQUEST_ITEM ? callArgs(request).chat : undefined;
+  const resource = typeof chat === "string" ? chat : item;
   const params = new URLSearchParams({ open: "add", agent: request.agent, resource });
   if (!request.operation) return resource.startsWith("vault://") ? `/rules?${params}` : null;
   const operation = request.operation.op;
@@ -48,6 +54,10 @@ const moreLines = (request: OwnerSummary): Raw | "" => {
   const rest = headline(request)[1];
   return rest ? html`<p class="lines">${rest}</p>` : "";
 };
+
+/** The exact text of a draft or a message that waits. Each space and line break shows, and nothing is cut. */
+const exactText = (request: OwnerSummary): Raw | "" => request.outgoing ? html`<p class="exact-label">${request.outgoing.kind === "send" ? "Text to send" : "Text of the draft"}</p>
+<div class="exact" tabindex="0" role="region" aria-label="Exact text">${request.outgoing.text}</div>` : "";
 
 /** No card lists more items than this. The text says how many are missing, and the details page has them all. */
 const SHOWN_ITEMS = 5;
@@ -110,7 +120,7 @@ export function heroCard(request: OwnerSummary, csrf: string, now: number, optio
 ${waves}
 <div class="hero-top">${options.select ? pickBox(request, queuePreview(request, options.nameOf).review) : ""}${flow(request.agent, serviceOfRequest(request), options.nameOf)}<span class="hero-time">${when(request.created_at, now)}</span></div>
 <h2>${requestTitle(request, options.nameOf)}</h2>
-${moreLines(request)}${pendingItems(request)}
+${moreLines(request)}${request.outgoing ? exactText(request) : pendingItems(request)}
 ${request.purpose ? html`<p class="purpose">${request.purpose}</p>` : ""}
 ${items > 1 ? html`<p class="purpose">This approval covers ${items} items.</p>` : ""}
 ${request.unreadable ? html`<p class="purpose">This Warden cannot read the request. You can only deny it.</p>` : ""}
@@ -165,7 +175,7 @@ export function queuePreview(r: OwnerSummary, nameOf: AgentNamer = agentName) {
   const [question, details] = headline(r);
   const title = queueLine(requestTitle(r, nameOf), 100);
   const summary = queueLine([details, first?.description || first?.resource, r.purpose].filter(Boolean).join(" · "), 160);
-  const review = isWriteOperation(r.operation?.op) || r.items.length > 1 || title.cut || summary.cut;
+  const review = isWriteOperation(r.operation?.op) || r.operation?.op === "send" || r.items.length > 1 || title.cut || summary.cut;
   const label = question || r.operation ? `${title.text.replace(/\.$/, "")} from ${nameOf(r.agent)}` : title.text;
   return { title: title.text, summary: summary.text, review, label };
 }
@@ -220,6 +230,8 @@ export function approvalPage(request: OwnerSummary, csrf: string, now: number, d
   const nameOf = agentNames([...known, request.agent]);
   const open = waits(request);
   const canWithdraw = approved(request);
+  // The call of a Beeper request has only internal IDs and a hash. The other rows say all of it.
+  const call = request.items.some((item) => item.resource === BEEPER_REQUEST_ITEM) ? null : request.operation;
   return html`${detailHeading("Approval request", `/approvals${sortQuery(sort)}`, "All approvals")}
 <section class="card" data-request>
 <div class="detail-flow">${flow(request.agent, serviceOfRequest(request), nameOf)}</div>
@@ -227,17 +239,24 @@ export function approvalPage(request: OwnerSummary, csrf: string, now: number, d
 ${canWithdraw ? html`<p>${status("allow", `${plural(canWithdraw, "item is", "items are")} approved and not delivered yet.`)}</p>` : ""}
 ${facts([
     ["Agent", nameOf(request.agent)],
-    ["Question", request.question],
+    // The rows below say the other lines of a write in Beeper.
+    ["Question", request.outgoing ? headline(request)[0] : request.question],
     // Hosted only: the names read again from the upstream for this page. They are not stored.
     ["Details", details],
+    ["Account", request.outgoing?.account],
+    ["Chat", request.outgoing?.chat],
+    ["Chat ID", request.outgoing?.chat_id],
+    ["Participants", request.outgoing ? `${request.outgoing.participants.join(", ") || "none named"} (${request.outgoing.participants_total} in all, with you)` : null],
     ["Purpose", request.purpose],
     ["Task", request.task_id],
     ["Request", request.id],
     ["Asked", fullTime(request.created_at)],
     ["Expires", fullTime(request.expires_at)],
-    ["Call", request.operation ? request.operation.op : null],
-    ["Arguments", request.operation ? JSON.stringify(request.operation.args) : null],
+    ["Call", call ? call.op : null],
+    ["Arguments", call ? JSON.stringify(call.args) : null],
   ])}
+${exactText(request)}
+${request.outgoing?.kind === "send" && callArgs(request).draft_id ? html`<p>The draft can stay in Beeper after the send. Clear it there.</p>` : ""}
 ${request.unreadable ? html`<p class="flash error">This Warden cannot read the request. You can only deny it.</p>` : ""}
 <h2>What it covers</h2>
 <ul class="rules">${request.items.map((item) => html`<li><span class="rule-text">${item.description || item.resource}${item.count !== null ? ` (${item.count})` : ""}</span>

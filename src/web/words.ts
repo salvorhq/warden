@@ -1,12 +1,14 @@
 import { clientOf, type AgentClient, type AgentIdentity } from "../agent-clients.js";
 import { ACCOUNT_SCOPE, EMAIL_MESSAGE_URI, EMAIL_THREAD_URI } from "../messages/email/uri.js";
 import { ALL_CALENDARS, CALENDAR_URI, EVENT_URI, isCalendarResource } from "../calendar/uri.js";
+import { BEEPER_REQUEST_ITEM, isBeeperResource, parseBeeperAccount, parseBeeperChat } from "../beeper/uri.js";
 import { ALL_DRIVE, FILE_URI, FOLDER_URI, isDriveResource } from "../drive/uri.js";
 import { CALENDAR_REQUEST_ITEM, DRIVE_REQUEST_ITEM, MESSAGE_QUERY_ITEM, MESSAGE_URI, type ChatKind } from "../messages/types.js";
 import { html, type Raw } from "./html-core.js";
 import { kindOf, takesOperation, type TargetKind } from "./targets.js";
 import { PEOPLE_ITEM, SEARCH_ITEM, WORKSPACE_ITEM, WRITE_OPS, type NotionOp } from "../notion/types.js";
 import { quoted } from "../notion/summary.js";
+import { oneLine } from "../text.js";
 
 /** plain words for the owner. Raw IDs, URIs and ISO times stay out of the visible text. */
 
@@ -198,15 +200,16 @@ const VAULT_VERB: [string, string] = ["get", "gets"];
 /** Source verbs that differ from the Notion words. on a calendar, "create" adds events. on Drive, the writes act on files. */
 const SOURCE_VERB: Record<VerbSource, Record<string, [string, string]>> = {
   gcal: { create: ["add events to", "adds events to"] },
+  beeper: { create: ["write drafts in", "writes drafts in"] },
   gdrive: {
     create: ["add to", "adds to"],
     update: ["change files in", "changes files in"],
     move: ["move files into or out of", "moves files into or out of"],
   },
 };
-export type VerbSource = "gcal" | "gdrive";
+export type VerbSource = "gcal" | "gdrive" | "beeper";
 /** The source whose own verbs a rule on this resource uses, or null. */
-export const verbSourceOf = (resource: string): VerbSource | null => isCalendarResource(resource) ? "gcal" : isDriveResource(resource) ? "gdrive" : null;
+export const verbSourceOf = (resource: string): VerbSource | null => isCalendarResource(resource) ? "gcal" : isDriveResource(resource) ? "gdrive" : isBeeperResource(resource) ? "beeper" : null;
 
 /** The verb after the agent: "to read" (allow), "read" (deny), "reads" (ask). A vault rule uses "get". */
 export function verbPhrase(decision: Decision, operation: string, vault: boolean, source: VerbSource | null = null): string {
@@ -262,6 +265,7 @@ export function targetPhrase(resource: string, names: ChatNames = NO_NAMES, exac
   if (calendar) return calendarPhrase(calendar[1]!, names);
   const event = EVENT_URI.exec(resource);
   if (event) return `an event in ${calendarPhrase(event[1]!, names)}`;
+  if (resource === BEEPER_REQUEST_ITEM) return "this Beeper request";
   if (resource === DRIVE_REQUEST_ITEM) return "your Google Drive";
   if (resource === ALL_DRIVE) return "all your Google Drive";
   if (FOLDER_URI.test(resource)) return folderPhrase(resource, names);
@@ -297,6 +301,10 @@ export function targetPhrase(resource: string, names: ChatNames = NO_NAMES, exac
     case "gdrive-all": return "all your Google Drive";
     case "gdrive-folder": return folderPhrase(resource, names);
     case "gdrive-file": return "a file in your Google Drive";
+    case "beeper-all": return "all your Beeper chats";
+    case "beeper-account": return `your Beeper account “${parseBeeperAccount(resource) ?? "?"}”`;
+    // Warden stores no chat name. The ID tells two rules apart.
+    case "beeper-chat": { const chat = parseBeeperChat(resource); return `the Beeper chat “${oneLine(chat?.chat ?? "?", 60)}” in “${chat?.account ?? "?"}”`; }
     case "label": return `anything labelled ${resource.slice("label:".length)}`;
     case "whatsapp-chat": return chatPhrase(resource, names);
     case "vault": return `your private detail “${resource.replace(/^vault:\/\//, "").replace(/[/_-]+/g, " ")}”`;

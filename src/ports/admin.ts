@@ -15,11 +15,13 @@ import type { ChainStatus } from "../application/audit-chain.js";
 import type { OwnerSummary } from "../application/connector.js";
 import type { ApprovedBy } from "../application/lifecycle.js";
 import type { AuditPageOptions, AuditRow, AuditVerification, AuditVerifyOptions, ToolChange, TrustChange } from "../audit.js";
+import type { BeeperStatus } from "../beeper/manage.js";
 import type { CalendarAccess } from "../calendar/accounts.js";
 import type { DriveAccess } from "../drive/accounts.js";
 import type { EmailAccountRow } from "../messages/email/accounts.js";
 import type { CheckResult } from "../messages/types.js";
 import type { RequestWaitState } from "../pending.js";
+import type { BeeperAdmin } from "./beeper.js";
 import type { RuleRow } from "../rules.js";
 import type { ItemAnswer, ResourceMeta } from "../types.js";
 import type { ToolChangeMode, TrustedUpstream, TrustState } from "../upstream/trust.js";
@@ -88,6 +90,8 @@ export interface ConnectionsStatus {
   granola: GranolaStatus;
   calendar: CalendarAccess[];
   drive: DriveAccess[];
+  /** Only self-hosted Warden has it. */
+  beeper?: BeeperStatus;
 }
 
 export interface ConnectionsAdmin {
@@ -151,4 +155,6 @@ export interface AdminApi {
   readonly trust: TrustAdmin;
   readonly vault: VaultAdmin;
   readonly webToken: WebTokenAdmin;
+  /** Only self-hosted Warden has it. */
+  readonly beeper?: BeeperAdmin;
 }

@@ -16,7 +16,7 @@ import { agentNames, clockTime, fullTime, todayAt, type AgentNamer } from "./wor
 /** The Dashboard reads Approvals, Activity and Integrations without applying expiry. */
 
 /** Entries that are not an agent request: the owner's own actions, rule changes, tool changes and historical GAIA entries. */
-const NOT_A_REQUEST = new Set(["rule_change", "owner_decision", "request_expired", "memory_capture", "memory_forget", "memory_correct", "memory_dedup"]);
+const NOT_A_REQUEST = new Set(["rule_change", "owner_decision", "request_expired", "beeper_draft_ended", "memory_capture", "memory_forget", "memory_correct", "memory_dedup"]);
 const agentRequest = (e: AuditEntry) => !NOT_A_REQUEST.has(e.tool) && !e.tool_change && !e.trust && e.agent !== "owner";
 /** How many entries the Dashboard shows. */
 const RECENT = 6;

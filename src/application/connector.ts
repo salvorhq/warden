@@ -50,6 +50,12 @@ export interface PayloadCodec<Op> {
    * such as a query approval that does not have its one generic item. Nothing is stored then.
    */
   check?(payload: Op, items: ApprovalItem[]): void;
+  /**
+   * Optional, for a payload that holds content, such as the text of a message: the same payload without the content. The store
+   * keeps this form when no item of the request can be used any more: denied, withdrawn, expired or claimed. read() must accept it.
+   * The store keeps null instead when read() cannot read the payload.
+   */
+  finished?(payload: Op): Op;
   /** Reads a payload that this connector wrote in the envelope. Returns null when it cannot read that version: the request then fails closed. */
   read(version: number, payload: unknown, request?: PendingRequest): Op | null;
 }
@@ -98,6 +104,19 @@ export type CheckResponse = WardenResponse & Partial<CheckFields>;
 export const checkShape = <R extends { status: string }>(result: R): Omit<R, "status"> & { status: "ok" | "not_available"; chats: [] } =>
   ({ ...result, status: result.status === "ok" ? "ok" : "not_available", chats: [] });
 
+/** The exact content of a write that waits for the owner. The approval pages show it in full, with its line breaks. */
+export interface OutgoingText {
+  kind: "draft" | "send";
+  account: string;
+  chat: string;
+  /** Only when the name does not tell the chat apart, such as when another chat of the account has the same name. */
+  chat_id: string | null;
+  /** Every participant that the source gave, without the owner. `participants_total` counts the owner too. */
+  participants: string[];
+  participants_total: number;
+  text: string;
+}
+
 /** A rule on the displayed item cannot cover the call. A symbol keeps this hint out of the CLI JSON. */
 export const NO_EXACT_RULE = Symbol("no exact rule");
 
@@ -109,6 +128,8 @@ export interface OwnerSummary extends Pick<PendingRequest, "id" | "agent" | "app
   granola?: null;
   notion?: null;
   items: PendingItemRow[];
+  /** Only while a request with exact text waits. */
+  outgoing?: OutgoingText;
   /** Set by the lifecycle when no registered connector can read the request. The owner can only deny it. */
   unreadable?: true;
   [NO_EXACT_RULE]?: boolean;

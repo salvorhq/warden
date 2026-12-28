@@ -2,12 +2,12 @@
 import type { OwnerSummary } from "../application/connector.js";
 import type { AuditEntry } from "../audit.js";
 
-/** the connectors that Warden supports, in a fixed order. The ids are also the /rules?connector= values. */
-export const CONNECTOR_IDS = ["gmail", "google-calendar", "google-drive", "notion", "granola", "whatsapp"] as const;
+/** the connectors that Warden supports, in a fixed order. Only self-hosted Warden has Beeper, so each page checks that before it names it. The ids are also the /rules?connector= values. */
+export const CONNECTOR_IDS = ["gmail", "google-calendar", "google-drive", "notion", "granola", "beeper", "whatsapp"] as const;
 export type ConnectorId = typeof CONNECTOR_IDS[number];
 export const isConnectorId = (value: string): value is ConnectorId => (CONNECTOR_IDS as readonly string[]).includes(value);
 export const CONNECTOR_NAME: Record<ConnectorId, string> = {
-  gmail: "Gmail", "google-calendar": "Google Calendar", "google-drive": "Google Drive", notion: "Notion", granola: "Granola", whatsapp: "WhatsApp",
+  gmail: "Gmail", "google-calendar": "Google Calendar", "google-drive": "Google Drive", notion: "Notion", granola: "Granola", whatsapp: "WhatsApp", beeper: "Beeper",
 };
 
 /** A connector, or a part of Warden itself. */
@@ -18,9 +18,9 @@ export const ACTIVITY_SERVICES: readonly ServiceId[] = [...CONNECTOR_IDS, "vault
 export const isServiceId = (value: string): value is ServiceId => Object.hasOwn(SERVICE_NAME, value);
 
 const SCHEME: Record<string, ServiceId> = {
-  email: "gmail", gcal: "google-calendar", gdrive: "google-drive", notion: "notion", granola: "granola", whatsapp: "whatsapp", label: "label", vault: "vault",
+  email: "gmail", gcal: "google-calendar", gdrive: "google-drive", notion: "notion", granola: "granola", whatsapp: "whatsapp", label: "label", vault: "vault", beeper: "beeper",
 };
-const REQUEST_ITEM: Record<string, ServiceId> = { "warden://request/calendar": "google-calendar", "warden://request/drive": "google-drive" };
+const REQUEST_ITEM: Record<string, ServiceId> = { "warden://request/calendar": "google-calendar", "warden://request/drive": "google-drive", "warden://request/beeper": "beeper" };
 
 /** The service of a resource URI. null: the URI does not say, such as a message query. */
 export function serviceOf(resource: string): ServiceId | null {

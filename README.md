@@ -66,7 +66,7 @@ The old shared Funnel token is legacy and retired: do not use it for new clients
 
 ## Connect your data
 
-`warden help` lists every command. Setup connects no source by default. Connect one with `warden setup --connect google,notion`, or with `warden google connect`, `warden granola connect` or `warden notion connect`. Check WhatsApp with `warden whatsapp check`. Run `warden doctor` to see the health of each source and the one command that fixes it. The [reference](docs/reference.md) covers each source: Gmail, Google Calendar and Google Drive (you create your own Google Cloud OAuth client), Granola, Notion, WhatsApp and voice notes.
+`warden help` lists every command. Setup connects no source by default. Connect one with `warden setup --connect google,notion`, or with `warden google connect`, `warden granola connect`, `warden notion connect` or `warden connect beeper`. Check WhatsApp with `warden whatsapp check`. Run `warden doctor` to see the health of each source and the one command that fixes it. The [reference](docs/reference.md) covers each source: Gmail, Google Calendar and Google Drive (you create your own Google Cloud OAuth client), Granola, Notion, WhatsApp and voice notes. For Telegram, Signal and other chats through Beeper, see [docs/beeper.md](docs/beeper.md).
 
 The owner web app (the dashboard) runs as a service on a new install. It listens on `127.0.0.1` and your Tailscale address, port 7420. Sign in with the token that `warden token show web` shows. For an older config, `warden setup --dashboard` turns the service on, or `warden web serve` runs it in the foreground.
 

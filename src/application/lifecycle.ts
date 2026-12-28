@@ -247,13 +247,15 @@ export class Call {
   }
 
   /** Creates the pending request with the connector's payload. The purpose and the task come from the audit entry of this call. */
-  ask(input: { question: string | null; items: ApprovalItem[]; payload: unknown }): PendingRequest {
+  ask(input: { question: string | null; items: ApprovalItem[]; payload: unknown;
+    /** Hours until an unanswered request expires. Default: approval_ttl_hours. `approvedMinutes`: minutes from the approval to the expiry. */
+    ttlHours?: number | undefined; approvedMinutes?: number | undefined }): PendingRequest {
     if (input.payload !== undefined) this.connector.payload.check?.(input.payload, input.items);
     const request = this.deps.pending.create({
       agent: this.agent, question: input.question, purpose: this.entry.purpose!, taskId: this.entry.task_id, items: input.items,
       approvalMode: this.ctx.agent.approval_mode,
-      payload: input.payload === undefined ? null : { connector: this.connector.id, version: this.connector.payload.version, payload: input.payload },
-    }, this.deps.approvalTtlHours);
+      payload: input.payload === undefined ? null : { connector: this.connector.id, version: this.connector.payload.version, payload: input.payload, approvedMinutes: input.approvedMinutes },
+    }, input.ttlHours ?? this.deps.approvalTtlHours);
     this.bind(request);
     return request;
   }
@@ -283,7 +285,7 @@ export class Call {
     if (!request.items.some((item) => item.state === "pending")) return pending;
     const path = this.path();
     // The agent asks in its chat, so it needs the pending answer now. Chat cannot approve a change, so a change waits as usual.
-    if (path === "chat" && !(prompt.notion?.write || prompt.calendar?.create || prompt.drive?.write)) return pending;
+    if (path === "chat" && !(prompt.notion?.write || prompt.calendar?.create || prompt.drive?.write || prompt.beeper?.write)) return pending;
     const { signal } = this.ctx;
     const { syncWaitMs = 0, hosted } = this.deps;
     const now = () => (this.deps.now ?? (() => new Date()))().getTime();
@@ -348,9 +350,13 @@ export class Call {
 
   private wakeOthers(): void { if (this.requestId && !this.previewing) this.life.waiters.notify(this.requestId); }
 
-  /** Records answers at once and takes a place in the request's queue. First answer wins. Returns the items that changed. */
-  answer(answers: Record<string, ItemAnswer>): string[] {
-    const changed = this.record(this.deps.pending.answer(this.requestId!, answers));
+  /**
+   * Records answers at once and takes a place in the request's queue. First answer wins. Returns the items that changed.
+   * A function gives the answers by the rules of this moment: it runs in the transaction that records them.
+   */
+  answer(answers: Record<string, ItemAnswer> | (() => Record<string, ItemAnswer>)): string[] {
+    const { pending, transaction } = this.deps;
+    const changed = this.record(typeof answers === "function" ? transaction(() => pending.answer(this.requestId!, answers())) : pending.answer(this.requestId!, answers));
     this.reserve();
     this.wakeOthers();
     return changed;
@@ -636,6 +642,14 @@ export class Lifecycle {
   register<C extends AnyConnector>(connector: C): C {
     if (this.registry.has(connector.id)) throw new Error(`A connector with the id ${connector.id} exists already.`);
     this.registry.set(connector.id, connector as Connector);
+    const { finished } = connector.payload;
+    if (finished) {
+      this.deps.pending.cleanWith(connector.id, (version, payload) => {
+        const op = version === null ? null : connector.payload.read(version, payload);
+        // Nobody can run a request that the connector cannot read, so nothing of it stays.
+        return op === null ? null : finished(op);
+      });
+    }
     return connector;
   }
   connector(id: string): Connector | undefined { return this.registry.get(id); }

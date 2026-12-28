@@ -17,6 +17,34 @@ const items = [
 ];
 const input = { agent: "codex", question: "q", purpose: "p", taskId: null, items };
 
+describe("an approval with a deadline of its own", () => {
+  it.each(["expireDue", "get"] as const)("wins over an expiry that another process started with the old deadline: %s", (read) => {
+    const dir = mkdtempSync(join(tmpdir(), "warden-pending-race-"));
+    const [a, b] = [openDb(join(dir, "w.db")), openDb(join(dir, "w.db"))];
+    try {
+      let now = new Date("2026-10-12T12:00:00Z");
+      const owner = new PendingStore(a, () => now);
+      const { id } = owner.create({ ...input, payload: { connector: "beeper", version: 1, payload: {}, approvedMinutes: 15 } }, 1);
+      // The other process reads the row after the deadline. The approval of a moment earlier commits before its transaction starts.
+      let raced = false;
+      const late = new Proxy(b, { get(db, key) {
+        const value = Reflect.get(db, key) as unknown;
+        if (key === "transaction" && !raced) { raced = true; now = new Date("2026-10-12T12:59:59Z"); expect(owner.answer(id, { [items[0]!.uri]: "allow_once" })).toHaveLength(1); now = new Date("2026-10-12T13:00:01Z"); }
+        return typeof value === "function" ? value.bind(db) as unknown : value;
+      } });
+      const sweeper = new PendingStore(late, () => now, new SqliteAuditLog(b));
+      now = new Date("2026-10-12T13:00:01Z");
+      if (read === "expireDue") expect(sweeper.expireDue("beeper")).toBe(0);
+      else expect(sweeper.get(id)).toMatchObject({ expires_at: "2026-10-12T13:14:59.000Z", items: [{ state: "approved_once" }, {}] });
+      expect(raced).toBe(true);
+      expect(owner.get(id)!.items[0]!.state).toBe("approved_once");
+      expect(new SqliteAuditLog(a).tail(5)).toEqual([]);
+      now = new Date("2026-10-12T13:15:00Z");
+      expect(sweeper.expireDue("beeper")).toBe(1);
+    } finally { a.close(); b.close(); rmSync(dir, { recursive: true, force: true }); }
+  });
+});
+
 describe("PendingStore", () => {
   it("creates a request with all items pending and a TTL", () => {
     const now = new Date("2026-10-12T20:00:00Z");

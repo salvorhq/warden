@@ -19,6 +19,7 @@ import { clockFrom } from "./ports/clock.js";
 import { LocalCredentialStore } from "./ports/credentials.js";
 import { localPorts } from "./ports/local.js";
 import { capabilitiesOf } from "./ports/profile.js";
+import { localBeeper } from "./runtime/beeper.js";
 import { localConnectorFiles } from "./runtime/connector-files.js";
 import { createTenantContext, type AppOptions, type TenantContext } from "./tenant-context.js";
 import type { Resolver } from "./types.js";
@@ -73,6 +74,7 @@ export function buildApp(config: Config, db: Database.Database, resolver: Resolv
     attachmentText: localAttachmentText(),
     whatsapp: options.messageSource ?? new WhatsAppSource(socketTransport(local.paths.readerSocket)),
     connectors: connectors.credentials,
+    ...(profile.hosted ? {} : { beeper: localBeeper({ dir: options.beeperHome ?? local.paths.upstreamDir("beeper"), db, now: clock.now, logger: local.logger, fetchImpl: options.beeperFetch }) }),
     credentialStore: (parts) => new LocalCredentialStore({ google: googleTokens, ...connectors.vaults, ...parts }) }, { ...options, whatsappEnabled, whatsappSetUp });
   // The same vaults that back the ports of the context, so a write through either one is seen by both.
   return { ...context, granolaVault: connectors.vaults.granola, notionVault: connectors.vaults.notion };

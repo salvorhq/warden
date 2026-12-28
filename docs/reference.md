@@ -37,7 +37,7 @@ warden service start
 Use `warden service serve` for a foreground process after `warden service stop`.
 `warden doctor` checks each source and shows how to fix problems.
 Use `warden doctor google` to check only Google.
-You can also select `granola`, `notion`, `whatsapp`, or `service`.
+You can also select `granola`, `notion`, `beeper`, `whatsapp`, or `service`.
 The command exits with code 1 if a check fails. A warning does not change the exit code.
 
 `warden doctor --fix` shows the full steps for each problem. It does not apply the fixes.
@@ -147,7 +147,7 @@ Warden checks the folder again after the prompt. If the folder becomes shared, i
 Warden recognizes these entries.
 
 - `config.yaml`, `.env`, `warden.db`, `warden.db-wal`, `warden.db-shm` and `warden.db-journal`
-- The folders `tokens/`, `google/`, `granola/`, `notion/`, `bin/`, `build/`, `logs/`, `tmp/` and `run/`, with their contents
+- The folders `tokens/`, `google/`, `granola/`, `notion/`, `beeper/`, `bin/`, `build/`, `logs/`, `tmp/` and `run/`, with their contents
 - `web-token`, `web-session-key` and `web-sessions.json`
 - `funnel.json`, `funnel-token`, `funnel-upstream-token` and `funnel-watchdog.json`
 - `whatsapp-reader.json`, `memory-hmac.key`, `memory-machine-id` and `signing-identity`
@@ -479,6 +479,12 @@ An agent that used it keeps its token, and its requests now wait for you. It has
 | `granola_get_transcript` | `id`, `purpose` | Get the transcript of one meeting. Asked for each meeting. |
 | `granola_list_folders` | `purpose` | List Granola folders. |
 | `granola_ask` | `question`, `purpose` | Ask Granola about all meetings. Off until the owner adds a rule. |
+| `beeper_list_chats` | `purpose` | List Beeper chats and their participants. No messages. |
+| `beeper_search_messages` | `query`, `purpose` | Search Beeper messages. |
+| `beeper_read_messages` | `chat`, `purpose` | Read one page of one Beeper chat. |
+| `beeper_create_draft` | `chat`, `text`, `purpose` | Write a text draft in one Beeper chat. It never overwrites a draft. |
+| `beeper_send_draft` | `draft_id`, `purpose` | Send a draft that Warden wrote. The owner approves every send. |
+| `beeper_send_message` | `chat`, `text`, `purpose` | Send a text message in one Beeper chat. The owner approves every send. |
 
 `ask` and `request_data` also accept `task_id`.
 Each result has the same JSON in `structuredContent` and text.
@@ -793,6 +799,16 @@ Use `-f` or `--follow` to show new entries as Warden adds them. Press Ctrl+C to 
 With `--json` or a pipe, Warden prints one JSON object per line.
 JSON and pipe output keep the stored timestamps, even with `--utc`.
 
+**Beeper**
+
+| Command | Result |
+|---|---|
+| `beeper accounts [<id>...] [--none]` | Choose the Beeper accounts that agents can use. |
+| `beeper connect [--url <address>]` | Connect Warden to Beeper on this machine. It asks for the token. |
+| `beeper disconnect` | Delete the Beeper token and each Allow rule for Beeper, and end each open Beeper request. |
+| `beeper resolve <id> --sent\|--not-sent` | Close a send whose result is not known. |
+| `beeper status [--json]` | Show the connection, the accounts and the open sends. |
+
 **Bridge (Hosted Warden)**
 
 | Command | Result |
@@ -889,8 +905,8 @@ See [Connect WhatsApp to Hosted Warden](bridge.md).
 | Command | Result |
 |---|---|
 | `--version` | Show the Warden version. |
-| `connect [google\|granola\|notion\|whatsapp] [args...]` | Choose a source in a terminal or give its name and arguments. |
-| `doctor [service\|google\|granola\|notion\|whatsapp] [--fix] [--json]` | Check each source. `--fix` shows the steps. It does not apply the fixes. `--json` prints the checks for a script. |
+| `connect [google\|granola\|notion\|beeper\|whatsapp] [args...]` | Choose a source in a terminal or give its name and arguments. |
+| `doctor [service\|google\|granola\|notion\|beeper\|whatsapp] [--fix] [--json]` | Check each source. `--fix` shows the steps. It does not apply the fixes. `--json` prints the checks for a script. |
 | `help` | Show the commands in groups, one group for each task. A narrow terminal shows each description below its command. |
 | `setup --name <name> [--alias <alias>]... [--no-tailscale] [--port 7410] [--home <dir>] [--funnel-port 10000]` | Scripted setup: create the config and the database, then build Warden and install the launchd services. Without a saved OpenRouter API key, it asks for one in a terminal. Give `--api-key-file <file>` or `--api-key-from-env` to avoid the question. `setup --help` shows all options. |
 | `setup [--interactive] [--defaults] [--home <dir>] [--skip <step>]...` | Set up Warden step by step. `--home` picks the data folder. `--defaults` asks nothing, and keeps the colors on a terminal. |
@@ -1231,6 +1247,11 @@ For changes:
 The approval prompt shows the title, the parent page, the workspace and the size of the change in words. It never shows the new text.
 Warden caches page facts for 3 minutes and limits each agent to 60 Notion calls a minute.
 Change the limits under `notion:` in `config.yaml`.
+
+## Beeper
+
+Warden reads Beeper chats, writes drafts and sends messages through the local API of Beeper. Every send asks you.
+See [beeper.md](beeper.md) for the setup, the tools, the rules and the limits.
 
 ## Tool changes (trusted upstreams)
 

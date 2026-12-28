@@ -12,6 +12,7 @@ import { agent } from "./cli/agent.js";
 import { approve } from "./cli/approve-interactive.js";
 import { approval } from "./cli/approval.js";
 import { audit } from "./cli/audit.js";
+import { beeper, BEEPER_ACTIONS } from "./cli/beeper.js";
 import { bridge, BRIDGE_ACTIONS } from "./cli/bridge.js";
 import { chat, label } from "./cli/chat.js";
 import { connect } from "./cli/connect.js";
@@ -46,14 +47,15 @@ export { initHome } from "./setup/init.js";
 
 /** Every noun and its command. doctor takes an optional source instead of an action. */
 const NOUNS: Readonly<Record<string, Command>> = {
-  agent, approval, approve, audit, bridge, chat, connect, data, doctor, email, feedback, funnel, google, granola, label, notion, rule, service, token,
+  agent, approval, approve, audit, beeper, bridge, chat, connect, data, doctor, email, feedback, funnel, google, granola, label, notion, rule, service, token,
   trust, vault, web, whatsapp,
 };
 
 /** The words for the Unknown command line. A vault value can be secret, so only "vault <action>" is shown. No control characters. */
 function shownWords(argv: string[]): string {
-  // A pasted device token can stand at any place after the noun.
+  // A pasted token can stand at any place after the noun.
   if (argv[0] === "bridge") return ["warden", "bridge", ...argv.slice(1, 2).filter((word) => BRIDGE_ACTIONS.includes(word))].join(" ");
+  if (argv[0] === "beeper") return ["warden", "beeper", ...argv.slice(1, 2).filter((word) => BEEPER_ACTIONS.includes(word))].join(" ");
   const words = ["vault", "connect", "approve"].includes(argv[0]!) ? argv.slice(0, 2) : argv;
   return ["warden", ...words].join(" ").replace(/[^\x20-\x7e]/g, "?");
 }

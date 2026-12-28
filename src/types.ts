@@ -136,6 +136,8 @@ export interface ApprovalPrompt {
   calendar?: { create: boolean };
   /** a Google Drive request. `question` holds the plain-language summary. */
   drive?: { write: boolean };
+  /** a Beeper request. `question` holds the plain-language summary, and for a write also the exact text with its line breaks. */
+  beeper?: { write: boolean };
 }
 
 export type ApprovalResult =

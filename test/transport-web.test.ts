@@ -97,6 +97,9 @@ const TABLE: Array<[name: string, method: string, path: string, access: string]>
   ["overview", "GET", "/", "owner"],
   ["approvals.pending", "GET", "/approvals/pending", "owner"],
   ["connections", "GET", "/connections", "owner"],
+  ["beeper.connect", "POST", "/beeper/connect", "owner"],
+  ["beeper.accounts", "POST", "/beeper/accounts", "owner"],
+  ["beeper.disconnect", "POST", "/beeper/disconnect", "owner"],
   ["tool-changes", "POST", "/tool-changes", "owner"],
   ["audit", "GET", "/audit", "owner"],
   ["audit.entry", "GET", "/audit/:id", "owner"],
@@ -208,6 +211,9 @@ describe("the route table", () => {
       "overview": async () => { expect((await get("/")).status).toBe(200); },
       "approvals.pending": async () => { expect((await get("/approvals/pending")).body).toContain("No pending requests"); },
       "connections": async () => { expect((await get("/connections")).status).toBe(200); },
+      "beeper.connect": async () => { expect((await post("/beeper/connect", { url: "http://beeper.example", token: "fictional-token" })).status).toBe(400); },
+      "beeper.accounts": async () => { expect((await post("/beeper/accounts")).status).toBe(400); },
+      "beeper.disconnect": async () => { expect((await post("/beeper/disconnect")).body).toContain("Disconnect Beeper?"); },
       "tool-changes": async () => { expect((await post("/tool-changes", { target: "nothing", mode: "strict" })).status).toBe(400); },
       "rules.create": async () => {
         expect((await post("/rules", { kind: "email-domain", target: "bank.example", ...rule })).headers.location).toBe("/rules?ok=created");

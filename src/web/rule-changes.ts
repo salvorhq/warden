@@ -1,3 +1,4 @@
+import { parseBeeperChat } from "../beeper/uri.js";
 import type { SqlDatabase } from "../ports/sql.js";
 import type { AuditLog, RuleSnapshot } from "../audit.js";
 import type { RuleOperation, WriteRuleOperation } from "../messages/types.js";
@@ -28,7 +29,7 @@ export interface SourceWrites {
 /**
  * Shared connector prep: one map from source to its write operations. A source is the part of the resource before the
  * first ':' (notion:page:<id> is "notion"). A source that is not in the map has no write operations.
- * Notion, Google Calendar and Google Drive each keep their own limits here, never a text union.
+ * Notion, Google Calendar, Google Drive and Beeper each keep their own limits here, never a text union.
  */
 export const SOURCE_WRITES: Readonly<Record<string, SourceWrites>> = Object.freeze({
   notion: {
@@ -45,6 +46,12 @@ export const SOURCE_WRITES: Readonly<Record<string, SourceWrites>> = Object.free
     label: "Google Drive", writes: new Set<WriteRuleOperation>(["create", "update", "move"]),
     writeAllowOn: (resource: string) => /^gdrive:folder:[A-Za-z0-9_-]{1,200}$/.test(resource),
     writeAllowError: "To let an agent change files without asking you, choose one Drive folder.", digest: false,
+  },
+  // "create" is a draft. A send is no rule operation, so no rule can allow it.
+  beeper: {
+    label: "Beeper", writes: new Set<WriteRuleOperation>(["create"]),
+    writeAllowOn: (resource: string) => parseBeeperChat(resource) !== null,
+    writeAllowError: "To let an agent write drafts without asking you, choose one Beeper chat.", digest: false,
   },
 });
 
@@ -68,7 +75,8 @@ export function checkWriteRule(resource: string, operation: string, decision: st
   if (operation === "digest" && entry && !entry.digest) throw new RuleInputError(`${entry.label} has no digest. Choose another kind of request.`);
   if (!isWriteOperation(operation)) return;
   if (!entry?.writes.has(operation as WriteRuleOperation)) {
-    const owners = Object.values(SOURCE_WRITES).filter((s) => s.writes.has(operation as WriteRuleOperation)).map((s) => s.label);
+    // Hosted Warden shows this text too, and it has no Beeper.
+    const owners = Object.values(SOURCE_WRITES).filter((s) => s !== SOURCE_WRITES.beeper && s.writes.has(operation as WriteRuleOperation)).map((s) => s.label);
     const names = owners.length > 1 ? `${owners.slice(0, -1).join(", ")} and ${owners.at(-1)}` : owners[0];
     throw new RuleInputError(`Only ${names} rules can limit changes of this kind.`);
   }

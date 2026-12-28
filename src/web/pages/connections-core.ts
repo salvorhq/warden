@@ -1,6 +1,9 @@
 import type { ToolChange } from "../../audit.js";
 import type { AgentRow } from "../../agents.js";
 import type { GranolaStatus, NotionStatus } from "../../app.js";
+import { accountNames, accountParts } from "../../beeper/account-names.js";
+import type { BeeperStatus } from "../../beeper/manage.js";
+import type { BeeperAccountChoice } from "../../ports/beeper.js";
 import type { CalendarAccess } from "../../calendar/accounts.js";
 import type { DriveAccess } from "../../drive/accounts.js";
 import type { EmailAccountRow } from "../../messages/email/accounts.js";
@@ -26,6 +29,10 @@ export interface ConnectionsView {
   calendar: CalendarAccess[];
   /** one entry for each Google account. Local facts only: the stored token scopes. */
   drive: DriveAccess[];
+  /** local facts only. Absent: this Warden has no Beeper (hosted), and the page does not name it. */
+  beeper?: BeeperStatus;
+  /** What the Beeper dialogs show now. `accounts`: the live list, when the owner asked for it. `retry`: the connect form that failed. */
+  beeperForm?: { accounts?: BeeperAccountChoice[]; retry?: { url: string } };
   agents: AgentRow[];
   whatsappAvailable?: boolean;
   /** Only a hosted service with the WhatsApp bridge gives it. `paired`: a Mac is paired, also while it is offline. */
@@ -74,6 +81,8 @@ export interface ServiceRow {
   hasAccountProblem?: boolean;
   /** true: a new sign-in does not repair every problem. The Google rows set it, because their problems show once, on the account. */
   review?: boolean;
+  /** An extra entry in the menu of the row. `dialog`: the dialog that is on the page now. */
+  manage?: { label: string; href: string };
   /** The facts in the Details dialog. */
   details?: Raw;
 }
@@ -84,7 +93,7 @@ export interface AttentionItem { id: ConnectorId; anchor: string; name: string; 
 /** the icon of each connector, also for the overview. Granola uses its official symbol, as on the public site. */
 export const CONNECTOR_ICON: Record<ConnectorId, string> = {
   gmail: "v3-gmail.svg", "google-calendar": "v3-calendar.svg", "google-drive": "v3-drive.svg",
-  notion: "v3-notion.svg", granola: "v3-granola.svg", whatsapp: "v3-whatsapp.svg",
+  notion: "v3-notion.svg", granola: "v3-granola.svg", whatsapp: "v3-whatsapp.svg", beeper: "v3-beeper.svg",
 };
 export const icon = (file: string, assets: AssetUrls) => html`<span class="tile"><img src="${assets.url(file)}" width="20" height="20" alt=""></span>`;
 
@@ -92,7 +101,7 @@ const rulesLink = (id: ConnectorId) =>
   html`<a class="rules-link" href="/rules?connector=${id}" aria-label="${`Rules for ${CONNECTOR_NAME[id]}`}">Rules</a>`;
 
 /** What the table needs to know of the page around it. */
-interface TableContext { assets: AssetUrls; hosted: boolean; csrf: string | undefined; googleDisconnect?: string | undefined; whatsappAvailable?: boolean | undefined; whatsappBridge?: ConnectionsView["whatsappBridge"] }
+interface TableContext { assets: AssetUrls; hosted: boolean; csrf: string | undefined; googleDisconnect?: string | undefined; whatsappAvailable?: boolean | undefined; whatsappBridge?: ConnectionsView["whatsappBridge"]; beeper?: ConnectionsView["beeperForm"] }
 
 const connectLink = (id: ConnectorId, label: string, tone = "") => html`<a class="button small ${tone}" href="${hostedConnect(id)}">${label}</a>`;
 
@@ -119,7 +128,7 @@ const bridged = (s: ServiceRow, c: Pick<TableContext, "hosted">) => c.hosted && 
 
 const resource: Record<ConnectorId, string> = {
   gmail: "Email", "google-calendar": "Calendar events", "google-drive": "Files",
-  notion: "Shared pages", granola: "Meeting notes and transcripts", whatsapp: "Chats",
+  notion: "Shared pages", granola: "Meeting notes and transcripts", whatsapp: "Chats", beeper: "Chats",
 };
 
 function statePill(s: ServiceRow): Raw | "" {
@@ -145,6 +154,7 @@ function disconnectAction(s: ServiceRow, c: TableContext) {
 
 function serviceDialogs(s: ServiceRow, c: TableContext): Raw | "" {
   if (rank(s, c) === 2 || (bridged(s, c) && idle(s))) return "";
+  if (s.id === "beeper") return beeperDialogs(s, c);
   const name = CONNECTOR_NAME[s.id];
   if (idle(s)) return dialog(`connect-${s.id}`, `Connect ${name}`, c.hosted
     ? html`<p>Review the permissions for ${resource[s.id].toLowerCase()} before you connect.</p>
@@ -158,6 +168,33 @@ ${csrfField(c.csrf)}<p>${google ? GOOGLE_DISCONNECT_WARNING : `Your agents lose 
   return html`${!google ? dialog(`${s.id}-details`, name, html`${problemList(s.id, s.problems, c.hosted)}${s.details}${s.checked ? html`<p>${s.checked}</p>` : ""}`) : ""}
 ${disconnect ? dialog(`disconnect-${google ? "google" : s.id}`, `Disconnect ${google ? "Google" : name}?`, disconnect, google ? "svc-dialog" : "") : ""}`;
 }
+
+/** The default address of the Beeper API. The form shows no scheme: a page holds no URL of another server. */
+const BEEPER_URL = "127.0.0.1:23373";
+/** Beeper has a form here, because its API is on the same machine and needs no sign-in page. The token goes only to this Warden. */
+function beeperDialogs(s: ServiceRow, c: TableContext): Raw | "" {
+  if (!c.csrf) return "";
+  const cancel = html`<button type="button" data-dismiss>Cancel</button>`;
+  const retry = c.beeper?.retry;
+  if (idle(s)) return html`<dialog id="connect-beeper"${retry ? html` data-retry` : ""} aria-labelledby="title-connect-beeper">
+<div class="between"><div class="info-title"><h2 id="title-connect-beeper">Connect Beeper</h2>${info("beeper-token-info", "the Beeper token", html`<p>In Beeper Desktop, open Settings, then Integrations. Turn on the API and make a token that can read and write.</p><p>Beeper Server has no such page. Use the session token that the Beeper CLI gives when you sign in. It can read and write.</p><p>Warden talks to Beeper only on this Mac.</p>`)}</div>
+<button class="plain svc-close" type="button" data-dismiss aria-label="Close">${glyph("close")}</button></div>
+<form method="post" action="/beeper/connect">${csrfField(c.csrf)}
+<label>Token <input type="password" name="token" required maxlength="4096" autocomplete="off" spellcheck="false"></label>
+<label>Address <input name="url" value="${retry?.url ?? BEEPER_URL}" required maxlength="200" autocomplete="off" spellcheck="false"></label>
+<div class="actions">${cancel}<button class="gold">Connect</button></div></form></dialog>`;
+  const accounts = c.beeper?.accounts;
+  return html`${dialog("beeper-details", "Beeper", html`${problemList(s.id, s.problems, false)}${s.details}`)}
+${accounts ? html`<dialog id="beeper-accounts" data-retry aria-labelledby="title-beeper-accounts">
+<div class="between"><div class="info-title"><h2 id="title-beeper-accounts">Beeper accounts</h2>${info("beeper-accounts-info", "Beeper accounts", html`<p>Agents can use only the accounts that you choose. Each read still follows your rules, and each send asks you.</p>`)}</div>
+<button class="plain svc-close" type="button" data-dismiss aria-label="Close">${glyph("close")}</button></div>
+<form method="post" action="/beeper/accounts">${csrfField(c.csrf)}${accounts[0] ? html`<input type="hidden" name="connection" value="${accounts[0].connection}">` : ""}
+${accounts.length ? html`<div class="account-choices">${accountParts(accounts).map(({ account: a, network, user }) => html`<label><input type="checkbox" name="account" value="${a.id}"${a.selected ? html` checked` : ""}><span>${network}<span class="count">${user ?? a.id}</span></span></label>`)}</div>` : html`<p>Beeper has no connected account. Add one in Beeper first.</p>`}
+<div class="actions">${cancel}${accounts.length ? html`<button class="gold">Save accounts</button>` : ""}</div></form></dialog>` : ""}
+${dialog("disconnect-beeper", "Disconnect Beeper?", html`<form method="post" action="/beeper/disconnect">${csrfField(c.csrf)}<input type="hidden" name="confirmed" value="1">
+<p>${BEEPER_DISCONNECT_WARNING}</p><div class="actions">${cancel}<button class="danger">Disconnect</button></div></form>`, "svc-dialog")}`;
+}
+export const BEEPER_DISCONNECT_WARNING = "Your agents lose access to Beeper at once. Warden deletes its token and every Allow rule for Beeper, and ends every open Beeper request. Your Deny rules stay.";
 
 function serviceRow(s: ServiceRow, c: TableContext): Raw {
   const panel = googleService(s) ? "google-details" : `${s.id}-details`;
@@ -175,12 +212,13 @@ function serviceRow(s: ServiceRow, c: TableContext): Raw {
 <div class="svc-options">
 <a data-open="${panel}" aria-haspopup="dialog" href="#${panel}">${needsRepair(s) ? "Repair" : "Details"}</a>
 ${c.hosted && !needsRepair(s) && !bridged(s, c) ? connectLink(s.id, "Reauthenticate") : ""}
+${s.manage ? html`<a${c.beeper?.accounts ? html` data-open="beeper-accounts" aria-haspopup="dialog"` : ""} href="${s.manage.href}">${s.manage.label}</a>` : ""}
 ${rulesLink(s.id)}
 ${canDisconnect ? html`<a class="danger" data-open="${disconnectId}" aria-haspopup="dialog" href="#${disconnectId}">Disconnect</a>` : ""}
 </div></details>`;
   return html`<tr class="svc${macOnly ? " unavailable" : ""}" id="${s.id}"${macOnly ? html` aria-disabled="true"` : ""}>
 <td><div class="svc-name">${icon(s.iconFile, c.assets)}<div><h3>${name}</h3>${meta ? html`<p>${meta}</p>` : ""}</div></div></td>
-<td>${macOnly ? "" : googleService(s) ? "Google" : s.id === "whatsapp" ? c.hosted ? "Local bridge" : "Desktop" : name}</td>
+<td>${macOnly ? "" : googleService(s) ? "Google" : s.id === "whatsapp" ? c.hosted ? "Local bridge" : "Desktop" : s.id === "beeper" ? "Local API" : name}</td>
 <td><div class="access">${access}</div></td>
 <td>${macOnly || idle(s) || bridged(s, c) ? "" : s.checked ?? "Unknown"}</td>
 <td><div class="svc-actions">${macOnly || bridged(s, c) ? "" : statePill(s)}${actions}</div></td>
@@ -360,12 +398,30 @@ function whatsappService(wa: ConnectionsView["whatsapp"], now: number, bridge?: 
     fix: html`<p>Run this on the server:</p><p>${command("warden whatsapp check")}</p>${wa.detail ? html`<p class="hint">${wa.detail}</p>` : ""}` }] };
 }
 
-/** Rules needs only the local account and credential state of these services. */
-export function cloudConnectors(view: Omit<ConnectionsView, "agents" | "whatsapp">, now: number): ServiceRow[] {
-  return [...googleServices(googleAccounts(view), now), notionService(view.notion, now), granolaService(view.granola ?? { state: "not_connected" })];
+function beeperService(b: BeeperStatus, now: number): ServiceRow {
+  const chosen = b.accounts;
+  const base = { id: "beeper" as const, iconFile: CONNECTOR_ICON.beeper, about: "Read chats, write drafts and send messages. Every send asks you.", write: true,
+    access: b.drafts ? "Read chats with approval, unless a rule allows it. Each draft asks you, unless a rule allows drafts in that chat. Each send always asks you."
+      : "Read chats with approval, unless a rule allows it. Each send always asks you. This version of Beeper has no drafts for Warden.",
+    account: chosen.length === 1 ? `${chosen[0]!.network}${chosen[0]!.user ? ` (${chosen[0]!.user})` : ""}` : null, count: chosen.length > 1 ? plural(chosen.length, "account", "accounts") : null };
+  if (b.state === "not_connected") return { ...base, state: "new", problems: [] };
+  const again = html`<p>Disconnect Beeper, then connect it again. On the server, you can also run ${command("warden connect beeper")}.</p>`;
+  if (b.state === "unreadable") return { ...base, state: "error", problems: [{ name: "Beeper", text: "Warden cannot read its Beeper token.", action: "Reconnect", reauth: true, fix: again }], disconnect: html`${BEEPER_DISCONNECT_WARNING}` };
+  const details = facts([["Accounts", [...accountNames(chosen).values()].join(", ") || "None"], ["App", [b.app, b.version].filter(Boolean).join(" ")], ["Address", b.url?.replace("http://", "")],
+    ["Drafts", b.drafts ? "On" : "Beeper 4.2.808 or later is needed"], ["Connected", b.connectedAt ? when(b.connectedAt, now) : null]]);
+  const manage = { label: "Accounts", href: "/connections?beeper=accounts" };
+  const on = { ...base, details, manage, disconnect: html`${BEEPER_DISCONNECT_WARNING}`, ...(b.connectedAt ? { checked: clockTime(b.connectedAt, now) } : {}) };
+  if (chosen.length) return { ...on, state: "ok", problems: [] };
+  return { ...on, count: "No account chosen", state: "error", problems: [{ name: "Beeper", text: "Choose the accounts that agents can use.", action: "Choose accounts", reauth: false,
+    fix: html`<p><a class="button small" href="${manage.href}">Choose accounts</a></p>` }] };
 }
 
-/** the six connectors, in a fixed order. */
+/** Rules needs only the local account and credential state of these services. */
+export function cloudConnectors(view: Omit<ConnectionsView, "agents" | "whatsapp">, now: number): ServiceRow[] {
+  return [...googleServices(googleAccounts(view), now), notionService(view.notion, now), granolaService(view.granola ?? { state: "not_connected" }), ...(view.beeper ? [beeperService(view.beeper, now)] : [])];
+}
+
+/** the connectors, in a fixed order. Beeper only when this Warden has it. */
 export function connectors(view: Omit<ConnectionsView, "agents">, now: number): ServiceRow[] {
   return [...cloudConnectors(view, now), whatsappService(view.whatsapp, now, view.whatsappBridge)];
 }
@@ -417,6 +473,7 @@ export const needAttention = (view: ConnectionsView, now: number): number => att
 export function connectInfo(id: ConnectorId, hosted: boolean) {
   if (hosted && id === "whatsapp") return info(`connect-info-${id}`, CONNECTOR_NAME[id], html`${BRIDGE_ABOUT}`);
   const readOnly = ["gmail", "granola", "whatsapp"].includes(id);
+  if (id === "beeper") return info(`connect-info-${id}`, CONNECTOR_NAME[id], html`Chats on this Mac. Agents see only the accounts that you choose. Every send asks you.`);
   const scope = readOnly ? "Warden requests read-only access." : hosted
     ? "Check the permissions before you connect. Choose read-only access if you do not want changes."
     : "Check the read and write permissions before you connect.";
@@ -426,7 +483,7 @@ export function connectInfo(id: ConnectorId, hosted: boolean) {
 /** `assets` gives the URL of each icon. ./connections.ts keeps the old call with the package files as the default. */
 export function connectionsPage(view: ConnectionsView, now: number, csrf: string | undefined, assets: AssetUrls, drive?: Raw, hosted = false, googleDisconnect?: string, openDrive = false): Raw {
   const google = googleAccounts(view);
-  const context: TableContext = { assets, hosted, csrf, googleDisconnect, whatsappAvailable: view.whatsappAvailable, whatsappBridge: view.whatsappBridge };
+  const context: TableContext = { assets, hosted, csrf, googleDisconnect, whatsappAvailable: view.whatsappAvailable, whatsappBridge: view.whatsappBridge, beeper: view.beeperForm };
   const rows = connectors(view, now).sort((a, b) => rank(a, context) - rank(b, context));
   const connected = rows.filter(s => rank(s, context) === 0);
   return html`<div class="heading between"><h1>Integrations</h1><span class="total">${connected.length} connected</span></div>

@@ -30,7 +30,7 @@ export function majorEvent(entry: AuditEntry): boolean {
   // Only a new client answer belongs here. The owner path records its answer in owner_decision.
   if (entry.tool === "check_request") return entry.approval_path === "elicitation" && entry.items.some((i) => i.approval !== undefined);
   if (entry.rule || entry.tool_change || entry.trust || entry.withdrawal) return true;
-  if (["rule_change", "request_expired", "write_reconcile", "owner_decision"].includes(entry.tool)) return true;
+  if (["rule_change", "request_expired", "write_reconcile", "owner_decision", "beeper_draft_ended"].includes(entry.tool)) return true;
   if (accessChange(entry)) return true;
   return auditKind(entry) !== "requests";
 }
@@ -305,6 +305,7 @@ const SOURCE_NOUN: Record<string, [string, string, string]> = {
   notion: ["Notion pages", "Notion page", "Notion pages"],
   gcal: ["calendar", "event", "events"],
   gdrive: ["Google Drive", "file", "files"],
+  beeper: ["Beeper", "Beeper message", "Beeper messages"],
 };
 
 /** [what the agent asks to do, what it did]. */
@@ -323,9 +324,19 @@ const NOTION_SENTENCE: Record<string, [string, string]> = {
   notion_update_database: ["change a Notion database", "changed a Notion database"],
   notion_delete_page: ["delete a Notion page", "deleted a Notion page"],
 };
+/** [what the agent asks to do, what it did]. */
+const BEEPER_SENTENCE: Record<string, [string, string]> = {
+  beeper_list_chats: ["list your Beeper chats", "listed your Beeper chats"],
+  beeper_search_messages: ["search your Beeper messages", "searched your Beeper messages"],
+  beeper_read_messages: ["read a Beeper chat", "read a Beeper chat"],
+  beeper_create_draft: ["write a Beeper draft", "wrote a Beeper draft"],
+  beeper_send_draft: ["send a Beeper draft", "sent a Beeper draft"],
+  beeper_send_message: ["send a Beeper message", "sent a Beeper message"],
+};
+const BEEPER_DONE = new Set(["returned", "drafted", "sent"]);
 const source = (entry: AuditEntry) => SOURCE_NOUN[entry.source ?? ""] ?? ["your messages", "message", "messages"];
-/** a Drive entry repeats the count on its approval item. Count it once. */
-const delivered = (entry: AuditEntry) => entry.items.filter((i) => !(entry.source === "gdrive" && i.rule === "query approval"))
+/** a Drive or Beeper entry repeats the count on its approval item. Count it once. */
+const delivered = (entry: AuditEntry) => entry.items.filter((i) => !((entry.source === "gdrive" || entry.source === "beeper") && i.rule === "query approval"))
   .reduce((sum, i) => sum + (i.delivered_count ?? 0), 0);
 const many = (n: number, [, one, more]: [string, string, string]) => `${n} ${n === 1 ? one : more}`;
 /** the calendar of a calendar entry, as a rule resource for targetPhrase. */
@@ -369,6 +380,13 @@ export function headline(entry: AuditEntry, names?: ChatNames, nameOf: AgentName
     if (waiting(entry)) return `${who} wants to ${notion[0]}`;
     const done = entry.items.some((i) => i.outcome === "returned" || i.outcome === "written");
     return done ? `${who} ${notion[1]}` : `${who} tried to ${notion[0]}`;
+  }
+  const beeper = BEEPER_SENTENCE[entry.tool];
+  if (beeper) {
+    if (denied) return `${who} tried to ${beeper[0]} and was blocked`;
+    if (entry.write?.outcome === "outcome_unknown") return `${who} tried to ${beeper[0]}, and Warden does not know the result`;
+    if (waiting(entry)) return `${who} wants to ${beeper[0]}`;
+    return entry.items.some((i) => BEEPER_DONE.has(i.outcome)) ? `${who} ${beeper[1]}` : `${who} tried to ${beeper[0]}`;
   }
   switch (entry.tool) {
     case "search_messages":
@@ -466,6 +484,7 @@ export function headline(entry: AuditEntry, names?: ChatNames, nameOf: AgentName
       if (waiting(entry)) return `${who} wants to ask Granola about your meetings`;
       return `${who} asked Granola about your meetings`;
     case "check_request": return `${who} checked on an earlier request`;
+    case "beeper_draft_ended": return entry.note === "draft_removed" ? `A Beeper draft from ${who} is gone from its chat` : `A Beeper draft from ${who} changed in Beeper`;
     case "request_expired": return `A request from ${who} expired with no answer`;
     case "approve_request": {
       // The recorded decision, not the call: the answer from the chat can be a denial, and a rule can override it.
@@ -529,6 +548,8 @@ const OUTCOME: Record<string, string> = {
   returned: "Shared with the agent",
   created: "Added to your calendar",
   written: "Saved in your Google Drive",
+  drafted: "Draft written in Beeper",
+  sent: "Beeper accepted the message",
   not_returned: "Nothing was shared",
   approved: "You approved it",
   denied: "Not shared",
@@ -663,6 +684,12 @@ const PLURAL: Partial<Record<AuditEntry["tool"], Plural>> = {
   gdrive_upload_file: { verb: "upload", one: "a file to your Google Drive", many: "files to your Google Drive", past: "uploaded" },
   gdrive_update_file: { verb: "change", one: "a file in your Google Drive", many: "files in your Google Drive", past: "changed" },
   gdrive_move_file: { verb: "move", one: "a file in your Google Drive", many: "files in your Google Drive", past: "moved" },
+  beeper_list_chats: { verb: "list", one: "your Beeper chats", many: "", past: "listed", times: true },
+  beeper_search_messages: { verb: "search", one: "your Beeper messages", many: "", past: "searched", times: true },
+  beeper_read_messages: { verb: "read", one: "a Beeper chat", many: "Beeper chats", past: "read" },
+  beeper_create_draft: { verb: "write", one: "a Beeper draft", many: "Beeper drafts", past: "wrote" },
+  beeper_send_draft: { verb: "send", one: "a Beeper draft", many: "Beeper drafts", past: "sent" },
+  beeper_send_message: { verb: "send", one: "a Beeper message", many: "Beeper messages", past: "sent" },
   notion_search: { verb: "search", one: "your Notion pages", many: "", past: "searched", times: true },
   notion_fetch: { verb: "read", one: "a Notion page", many: "Notion pages", past: "read" },
   notion_get_comments: { verb: "read", one: "the comments on a Notion page", many: "the comments on Notion pages", past: "read" },
@@ -716,7 +743,7 @@ export function groupTag(entries: AuditEntry[], lookup?: WaitLookup): ReturnType
   return tags.find((t) => t?.tone === "deny") ?? tags.find((t) => t !== null) ?? null;
 }
 
-const TOOL_PREFIX: Record<string, string> = { gcal: "Calendar", gdrive: "Drive", granola: "Granola", notion: "Notion", memory: "Memory" };
+const TOOL_PREFIX: Record<string, string> = { gcal: "Calendar", gdrive: "Drive", granola: "Granola", notion: "Notion", memory: "Memory", beeper: "Beeper" };
 /** a short tool name for a group summary. "gdrive_list_folder" becomes "Drive list folder". */
 export function toolName(tool: string): string {
   const [head, ...rest] = tool.split("_");

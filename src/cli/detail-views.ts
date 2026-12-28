@@ -2,6 +2,7 @@
 import type { OwnerSummary } from "../application/connector.js";
 import type { AuditEntry } from "../audit.js";
 import type { Health } from "../doctor.js";
+import { BEEPER_REQUEST_ITEM } from "../beeper/uri.js";
 import { CALENDAR_REQUEST_ITEM } from "../messages/types.js";
 import { agentCells, count, fitAgentText, join, text } from "./list-views.js";
 import { cells, clean, isCommand, pad, statusBadge, type Tone, type Ui } from "./ui.js";
@@ -29,6 +30,34 @@ function block(ui: Ui, value: string | string[], prefix = "  ", tone?: Tone, quo
   const room = Math.max(2, ui.width - agentCells(clean(prefix + rail)));
   const body = Array.isArray(value) ? fitFields(ui, value, room) : fitAgentText(value, room, quote === "approval" ? "  " : "");
   return body.map((s, i) => (i ? indent : prefix) + rail + (tone ? ui.tone(tone, s) : s));
+}
+
+/**
+ * The exact text of a message: each space, tab, line break and character stays, so the owner reads what Warden sends. Each line of
+ * the text starts with "| ". A long line continues without this mark, so the text cannot look like a line of Warden, or like one more line.
+ */
+function exactBlock(ui: Ui, value: string): string[] {
+  const mark = "  | ";
+  const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+  return value.split("\n").flatMap((raw) => {
+    const lines: string[] = [];
+    let line = mark;
+    let used = mark.length;
+    const size = (part: string) => part === "\t" ? 8 - used % 8 : agentCells(part);
+    const wrapLine = () => { lines.push(line); line = " ".repeat(mark.length); used = mark.length; };
+    // Warden refuses control characters in a text. An escape code from a changed database still must not reach the terminal.
+    for (const word of raw.split("\t").map(clean).join("\t").match(/\s+|\S+/gu) ?? []) {
+      const parts = [...graphemes.segment(word)].map((part) => part.segment);
+      const whole = /\s/u.test(word) ? 0 : agentCells(word);
+      if (used > mark.length && used + whole > ui.width && mark.length + whole <= ui.width) wrapLine();
+      for (const part of parts) {
+        if (used > mark.length && used + size(part) > ui.width) wrapLine();
+        used += size(part);
+        line += part;
+      }
+    }
+    return [...lines, line];
+  });
 }
 
 function header(ui: Ui, command: string, summary?: string | string[]): string[] {
@@ -93,7 +122,8 @@ export function approvalDetailParts(ui: Ui, request: OwnerSummary, interactive =
     fixed.push(question[0]!);
     lines.push(...question.slice(1));
   }
-  if (operation) {
+  // The call of a Beeper request has only internal IDs and a hash. The question and the text say all of it.
+  if (operation && !items.some(i => i.resource === BEEPER_REQUEST_ITEM)) {
     lines.push(...field("Operation", operation.op));
     if (operation.args != null) {
       // Clean values before JSON escaping. The field also cleans the serialized keys without merging equal keys.
@@ -104,6 +134,11 @@ export function approvalDetailParts(ui: Ui, request: OwnerSummary, interactive =
   lines.push(...field("Task", request.task_id, true));
   if (!interactive) lines.push(...question);
   lines.push(...field("Purpose", request.purpose, true));
+
+  if (request.outgoing) {
+    lines.push("", "  " + ui.tone("gold", request.outgoing.kind === "send" ? "Text to send" : "Text of the draft"));
+    for (const line of exactBlock(ui, request.outgoing.text)) lines.push(line);
+  }
 
   if (items.length) lines.push("", "  " + ui.tone("gold", "Items"));
   for (const item of items) {
@@ -117,7 +152,9 @@ export function approvalDetailParts(ui: Ui, request: OwnerSummary, interactive =
   if (interactive) return { fixed, body: lines };
   if (!items.some(i => i.state === "pending")) return { fixed, body: [...lines, ""] };
   if (operation) {
-    const guidance = items.some(i => i.resource === CALENDAR_REQUEST_ITEM)
+    const guidance = items.some(i => i.resource === BEEPER_REQUEST_ITEM)
+      ? "Read the request above in full. Use allow or deny for this one Beeper request."
+      : items.some(i => i.resource === CALENDAR_REQUEST_ITEM)
       ? "Read the question above in full. Use allow or deny for this one calendar request."
       : "Use allow or deny for one response to this message query.";
     lines.push("", ...block(ui, guidance, "  ", "dim"));

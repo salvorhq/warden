@@ -37,7 +37,7 @@ export const paths = {
   /** <home>/<agent>-token: where an old install kept a token. Read only. */
   legacyToken: (id: string): string => at().legacyTokenFile(id),
   googleDir: (): string => at().googleDir,
-  upstreamDir: (connector: "granola" | "notion"): string => at().upstreamDir(connector),
+  upstreamDir: (connector: "granola" | "notion" | "beeper"): string => at().upstreamDir(connector),
   webToken: (): string => at().web.token,
   /** The encrypted connector sign-ins. Their presence means "connected". */
   granolaCredentials: (): string => join(at().upstreamDir("granola"), "credentials.enc"),

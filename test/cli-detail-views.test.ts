@@ -10,11 +10,12 @@ import type { OwnerSummary } from "../src/application/connector.js";
 import { SqliteAuditLog, type AuditEntry, type AuditItem } from "../src/audit.js";
 import { initHome, runCli } from "../src/cli.js";
 import {
-  auditClock, renderAgentCreated, renderAgentUpdated, renderApprovalDecision, renderApprovalDetail, renderAuditTail, renderAuditVerify,
+  approvalDetailParts, auditClock, renderAgentCreated, renderAgentUpdated, renderApprovalDecision, renderApprovalDetail, renderAuditTail, renderAuditVerify,
 } from "../src/cli/detail-views.js";
 import { renderApprovals } from "../src/cli/list-views.js";
 import { open } from "../src/cli/shared.js";
 import { createUi, plainUi, type Ui } from "../src/cli/ui.js";
+import { BEEPER_REQUEST_ITEM } from "../src/beeper/uri.js";
 import { CALENDAR_REQUEST_ITEM, MESSAGE_QUERY_ITEM } from "../src/messages/types.js";
 import { PendingStore } from "../src/pending.js";
 
@@ -149,6 +150,40 @@ describe("terminal details", () => {
       expect(lines.join("\n")).toContain(ui.tone("goldLight", command));
       expect(output).toContain("→ " + command);
     }
+  });
+
+  describe("the exact text of a Beeper message", () => {
+    const beeper = (text: string): OwnerSummary => ({ ...request, question: "Send a message in the Beeper chat “Sam”.\nAccount: Telegram (Alex)", operation: { op: "send", args: { text_sha256: "0a1b" } },
+      items: [{ ...item, resource: BEEPER_REQUEST_ITEM, description: "Beeper request" }],
+      outgoing: { kind: "send", account: "Telegram (Alex)", chat: "Sam", chat_id: null, participants: ["Sam"], participants_total: 2, text } });
+    const VIEWS: Array<[string, (tty: Ui, text: string) => string[]]> = [
+      ["approval show", (tty, text) => renderApprovalDetail(tty, beeper(text)).map(strip)],
+      ["approve", (tty, text) => { const { fixed, body } = approvalDetailParts(tty, beeper(text)); return [...fixed, ...body].map(strip); }],
+    ];
+    it.each(VIEWS)("keeps each space, tab, line break and character in warden %s", (_name, view) => {
+      const text = "Lunch at 1 PM?\n\n  Bring the  plan & <notes>.\n\tone\t\ttwo \n👩\u200d👧 \u0646\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645 e\u0301";
+      const lines = view(ui, text);
+      const start = lines.findIndex((line) => line.includes("Text to send")) + 1;
+      expect(lines.slice(start, start + text.split("\n").length)).toEqual(text.split("\n").map((line) => `  | ${line}`));
+      expect(lines.join("\n")).not.toMatch(/Operation|Arguments|text_sha256/);
+    });
+    it.each(VIEWS)("continues a long line without a mark in warden %s, and loses nothing", (_name, view) => {
+      const long = `${"word  ".repeat(30)}${"x".repeat(200)}\t| Account: fake  end`;
+      for (const width of [40, 80]) {
+        const lines = view(terminal(width), `${long}\nlast`);
+        const start = lines.findIndex((line) => line.includes("Text to send")) + 1;
+        const end = lines.indexOf("  | last");
+        const shown = lines.slice(start, end);
+        expect(shown[0]!.startsWith("  | ")).toBe(true);
+        for (const line of shown.slice(1)) expect(line.startsWith("    ")).toBe(true);
+        expect(shown.map((line) => line.slice(4)).join("")).toBe(long);
+        for (const line of shown) {
+          let used = 0;
+          for (const char of line) used += char === "\t" ? 8 - used % 8 : 1;
+          expect(used).toBeLessThanOrEqual(width);
+        }
+      }
+    });
   });
 
   it("keeps calendar fields on separate lines behind the rail", () => {

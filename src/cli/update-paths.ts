@@ -106,7 +106,7 @@ export interface DataSource {
 export class RelativeDatabase extends Error {}
 
 /** The folders in the data folder that hold tokens and credentials. */
-const SECRET_FOLDERS = ["tokens", "google", "granola", "notion"];
+const SECRET_FOLDERS = ["tokens", "google", "granola", "notion", "beeper"];
 
 const linksIn = (folder: string): string[] =>
   existsSync(folder) ? readdirSync(folder, { withFileTypes: true }).filter((entry) => entry.isSymbolicLink()).map((entry) => join(folder, entry.name)) : [];

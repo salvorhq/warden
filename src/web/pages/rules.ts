@@ -4,6 +4,7 @@ import { CalendarPolicy } from "../../calendar/policy.js";
 import { ALL_CALENDARS, calendarUri, EVENT_URI } from "../../calendar/uri.js";
 import { DrivePolicy, type DriveTarget } from "../../drive/policy.js";
 import { ALL_DRIVE, FILE_URI, fileUri, FOLDER_URI, folderUri } from "../../drive/uri.js";
+import { ALL_BEEPER } from "../../beeper/uri.js";
 import { GranolaPolicy } from "../../granola/policy.js";
 import { ALL_GRANOLA } from "../../granola/types.js";
 import { ALL_EMAIL, domainOf, domainUri, EMAIL_ADDR_URI, EMAIL_DOMAIN_URI } from "../../messages/email/uri.js";
@@ -22,6 +23,10 @@ import { addButton, agentIcon, csrfField, detailHeading, dialogHeading, flow, in
 
 const OPERATIONS = [["*", "Any kind of request"], ["search", "Searching"], ["read", "Opening and reading"], ["digest", "Getting a digest"], ["transcript", "Reading transcripts"], ["private_notes", "Reading private notes"],
   ["create", "Adding (Notion pages, calendar events or Drive files)"], ["update", "Changing (Notion or Drive files)"], ["move", "Moving (Notion or Drive files)"], ["comment", "Commenting (Notion)"], ["delete", "Deleting (Notion)"]] as const;
+
+/** The label of one operation. Beeper has only drafts to add, and a page without Beeper does not name it. */
+const operationName = (op: string, label: string, beeper: "only" | "also" | "none"): string =>
+  op !== "create" || beeper === "none" ? label : beeper === "only" ? "Writing drafts" : "Adding (Notion pages, calendar events, Drive files or Beeper drafts)";
 
 /** The default of a vault item, by its sensitivity (config.defaults). It decides when no rule does (SqlitePolicy). undefined: Warden does not know the item. */
 export type VaultDefaultOf = (uri: string) => { sensitivity: Sensitivity; decision: Decision } | undefined;
@@ -43,16 +48,16 @@ const agentSelect = (value: string, agents: string[], nameOf: AgentNamer) => htm
 const verbGlue = (decision: string, operation: string, vault: boolean, source: VerbSource | null = null) =>
   html`<span class="glue" id="verb" data-verbs="${JSON.stringify(verbTable())}"${vault ? raw(" data-vault") : ""}${source ? raw(` data-source="${source}"`) : ""}>${verbPhrase(asDecision(decision), vault ? "*" : operation, vault, source)}</span>`;
 
-function extraFields(rule: RuleFormValues, withOperation: boolean): Raw {
+function extraFields(rule: RuleFormValues, withOperation: boolean, beeper = false): Raw {
   return html`<label><span>Note <span class="optional">(optional)</span></span><input name="note" value="${rule.note}" maxlength="200" placeholder="A reminder for yourself, such as Bank"></label>
 ${withOperation ? html`<details class="more options"${rule.operation !== "*" ? raw(" open") : ""}><summary>More options</summary>
-<label id="op-field">Only apply when the agent is <select name="operation">${OPERATIONS.map(([o, label]) => html`<option value="${o}"${selected(rule.operation === o)}>${label}</option>`)}</select></label></details>`
+<label id="op-field">Only apply when the agent is <select name="operation">${OPERATIONS.map(([o, label]) => html`<option value="${o}"${selected(rule.operation === o)}>${operationName(o, label, beeper ? "only" : "none")}</option>`)}</select></label></details>`
     : html`<input type="hidden" name="operation" value="*">`}`;
 }
 
 const noteText = (r: RuleRow) => r.note ? ` Note: ${r.note}.` : "";
 /** The target types whose words hold the ID itself, when the target has no name (targetPhrase). */
-const ID_IN_WORDS: ReadonlySet<TargetKind> = new Set<TargetKind>(["email-address", "email-domain", "email-account", "gcal-calendar", "whatsapp-chat", "label", "vault"]);
+const ID_IN_WORDS: ReadonlySet<TargetKind> = new Set<TargetKind>(["email-address", "email-domain", "email-account", "gcal-calendar", "whatsapp-chat", "beeper-account", "label", "vault"]);
 /** The ID of the target, when its words do not show it already, such as the ID of a Drive folder. Never the whole address. */
 function targetId(r: RuleRow, names?: ChatNames): string {
   const id = r.resource.replace(/^[a-z]+:(?:\/\/[a-z]+\/|[a-z]+:)?/, "").replace(/@s\.whatsapp\.net$|:\*$/, "");
@@ -153,19 +158,19 @@ const OP_WORD: Record<Op, string> = { search: "searching", read: "reading", dige
 const OP_ORDER = Object.keys(OP_WORD) as Op[];
 
 /** The resource that covers all of one integration. */
-const ALL_OF: Record<ConnectorId, string> = { gmail: ALL_EMAIL, "google-calendar": ALL_CALENDARS, "google-drive": ALL_DRIVE, notion: ALL_NOTION, granola: ALL_GRANOLA, whatsapp: ALL_CHATS };
+const ALL_OF: Record<ConnectorId, string> = { gmail: ALL_EMAIL, "google-calendar": ALL_CALENDARS, "google-drive": ALL_DRIVE, notion: ALL_NOTION, granola: ALL_GRANOLA, whatsapp: ALL_CHATS, beeper: ALL_BEEPER };
 /** The integrations where a Deny on all of it, or for any agent, wins over every Allow rule (see each policy). */
-const DENY_WINS: ReadonlySet<ConnectorId> = new Set(["google-calendar", "google-drive", "notion"]);
+const DENY_WINS: ReadonlySet<ConnectorId> = new Set(["google-calendar", "google-drive", "notion", "beeper"]);
 /** The kinds of request that a rule for any kind covers. A change needs a rule for that exact change. */
 const ANY_KIND: Record<ConnectorId, readonly Op[]> = { gmail: ["search", "read", "digest"], "google-calendar": ["search", "read"], "google-drive": ["search", "read"], notion: ["search", "read"],
-  granola: ["search", "read", "transcript"], whatsapp: ["search", "read", "digest"] };
+  granola: ["search", "read", "transcript"], whatsapp: ["search", "read", "digest"], beeper: ["search", "read"] };
 /** A target with nothing inside it. A rule on one of them never applies to another one. */
-const LEAF: ReadonlySet<string> = new Set(["Drive file rule", "Google calendar rule", "Google calendar event rule", "email address rule", "WhatsApp chat rule", "Granola meeting rule"]);
+const LEAF: ReadonlySet<string> = new Set(["Drive file rule", "Google calendar rule", "Google calendar event rule", "email address rule", "WhatsApp chat rule", "Granola meeting rule", "Beeper chat rule"]);
 /** The target types that decide about a whole search in Gmail and WhatsApp. */
 const WIDE_KINDS: ReadonlySet<TargetKind> = new Set<TargetKind>(["email-all", "email-account", "whatsapp-all"]);
 const RULE_NOUN: Partial<Record<TargetKind, string>> = { "email-address": "email address rule", "email-domain": "email domain rule", "email-account": "email account rule", "whatsapp-chat": "WhatsApp chat rule",
   "granola-folder": "Granola folder rule", "granola-meeting": "Granola meeting rule", "notion-page": "Notion page rule", "notion-database": "Notion database rule", "gcal-calendar": "Google calendar rule",
-  "gdrive-folder": "Drive folder rule", "gdrive-file": "Drive file rule", label: "label rule" };
+  "gdrive-folder": "Drive folder rule", "gdrive-file": "Drive file rule", "beeper-chat": "Beeper chat rule", "beeper-account": "Beeper account rule", label: "label rule" };
 const nounOf = (r: RuleRow, id: ConnectorId): string => EVENT_URI.test(r.resource) ? "Google calendar event rule" : RULE_NOUN[kindOf(r.resource)] ?? `${r.operation === "*" ? "general" : "operation"} rule for all of ${CONNECTOR_NAME[id]}`;
 
 /** The integrations that read the label rules (EmailPolicy, MessagePolicy). The page does not know which chats and addresses have a label. */
@@ -195,8 +200,11 @@ function passes(r: RuleRow, id: ConnectorId): readonly Op[] {
   // A label rule can name a kind of request that its integrations do not have.
   if (kindOf(r.resource) === "label") return ANY_KIND[id].filter((op) => op === r.operation);
   const write = WRITE_OPS.has(r.operation as NotionOp);
-  return write && (r.resource === ALL_OF[id] || FILE_URI.test(r.resource)) ? [] : [r.operation];
+  return write && (r.resource === ALL_OF[id] || FILE_URI.test(r.resource) || kindOf(r.resource) === "beeper-account") ? [] : [r.operation];
 }
+
+/** In Beeper, a Deny for reading also blocks drafts (BeeperPolicy). */
+const blocksDrafts = (resource: string, ops: ReadonlySet<RuleOperation>): boolean => ops.has("read") && connectorOf(resource) === "beeper";
 
 /** Rules of one kind that open the same kinds of request. `digests`: the sum of ruleDigest for each agent. `digest`: the sum of all of them. */
 interface Tally { noun: string; source: RuleRow["source"]; ops: readonly Op[]; count: number; agents: Map<string, number>; named: string[]; digest: bigint; digests: Map<string, bigint> }
@@ -286,8 +294,8 @@ class RuleIndex {
         push(this.rows, `${r.agent} ${r.resource}`, r);
         continue;
       }
-      // The policies of Drive and Calendar read the owner rules only.
-      if (!id || (r.source !== "owner" && (id === "google-drive" || id === "google-calendar"))) continue;
+      // The policies of Drive, Calendar and Beeper read the owner rules only.
+      if (!id || (r.source !== "owner" && (id === "google-drive" || id === "google-calendar" || id === "beeper"))) continue;
       for (const reader of readers) used.push([r, reader]);
       push(this.rows, `${r.agent} ${r.resource}`, r);
       push(this.byResource, r.resource, r);
@@ -395,7 +403,9 @@ class RuleIndex {
   }
   /** The kinds of request that a Deny on one resource blocks, for one agent ID. */
   private denied(agent: string, resource: string, drop?: RuleRow): Set<RuleOperation> {
-    return new Set(this.rowsOf(agent, resource, drop).filter((r) => r.decision === "deny").map((r) => r.operation));
+    const ops = new Set(this.rowsOf(agent, resource, drop).filter((r) => r.decision === "deny").map((r) => r.operation));
+    if (blocksDrafts(resource, ops)) ops.add("create");
+    return ops;
   }
   /** What an Allow rule lets pass next to the Deny rules on the same target. `wide`: and next to its agent's Deny on all of the integration. */
   private open(r: RuleRow, id: ConnectorId, wide = false, drop?: RuleRow): readonly Op[] {
@@ -857,7 +867,8 @@ function removalOf(rules: RuleIndex, r: RuleRow, names?: ChatNames): Removal {
   // An Ask for any kind of request never applies to a change in Notion (NotionPolicy), so its removal opens no change.
   // It never applies to private notes in Granola either (GranolaPolicy), so they count only next to a read.
   const open = r.decision !== "ask" || r.operation !== "*" ? undefined : id === "notion" ? ANY_KIND.notion : id === "granola" ? OP_ORDER.filter((op) => op !== "private_notes") : undefined;
-  const ops = open ?? (r.operation === "*" || (id === "google-drive" && r.decision !== "deny") ? undefined : [r.operation]);
+  const ops: readonly Op[] | undefined = open ?? (r.operation === "*" || (id === "google-drive" && r.decision !== "deny") ? undefined
+    : r.decision === "deny" && blocksDrafts(r.resource, new Set([r.operation])) ? ["read", "create"] : [r.operation]);
   // A digest needs its own check: a Deny on one folder or meeting for any kind of request blocks it.
   const inner = r.decision === "deny" && insideGranola(r);
   const wanted = inner ? (ops ?? OP_ORDER).filter((op) => op !== "digest") : ops;
@@ -1027,12 +1038,12 @@ const CHANGE_ON_RULES = html`<p class="hint">To change this access, open <a href
 export interface DriveForm { agent: string; folder: string }
 
 /** the connector of a rule target, for the Rules page filter. Labels and vault items belong to no connector. */
-const CONNECTOR_OF_KIND: Array<[string, ConnectorId]> = [["email-", "gmail"], ["gcal-", "google-calendar"], ["gdrive-", "google-drive"], ["notion-", "notion"], ["granola-", "granola"], ["whatsapp-", "whatsapp"]];
+const CONNECTOR_OF_KIND: Array<[string, ConnectorId]> = [["email-", "gmail"], ["gcal-", "google-calendar"], ["gdrive-", "google-drive"], ["notion-", "notion"], ["granola-", "granola"], ["whatsapp-", "whatsapp"], ["beeper-", "beeper"]];
 const connectorOfKind = (kind: string): ConnectorId | null => CONNECTOR_OF_KIND.find(([prefix]) => kind.startsWith(prefix))?.[1] ?? null;
 export const connectorOf = (resource: string): ConnectorId | null => connectorOfKind(kindOf(resource));
 const readersOfKind = (kind: TargetKind): readonly ConnectorId[] => (kind === "label" ? LABEL_READERS : CONNECTOR_IDS.filter((id) => connectorOfKind(kind) === id));
 /** The first target type in the rule form when the page shows one connector. */
-const FIRST_KIND: Record<ConnectorId, string> = { gmail: "email-address", "google-calendar": "gcal-calendar", "google-drive": "gdrive-folder", notion: "notion-page", granola: "granola-folder", whatsapp: "whatsapp-chat" };
+const FIRST_KIND: Record<ConnectorId, string> = { gmail: "email-address", "google-calendar": "gcal-calendar", "google-drive": "gdrive-folder", notion: "notion-page", granola: "granola-folder", whatsapp: "whatsapp-chat", beeper: "beeper-chat" };
 
 // Keep the exact selector for the existing resolver. A generic query is not a grant to an entire service.
 function ruleDefaults(query?: URLSearchParams, connector?: ConnectorId) {
@@ -1057,7 +1068,7 @@ function ruleDefaults(query?: URLSearchParams, connector?: ConnectorId) {
 
 /* The default rules: one decision for each agent and integration. Each cell is one owner rule on all of the integration. */
 
-const ALL_KIND: Record<ConnectorId, TargetKind> = { gmail: "email-all", "google-calendar": "gcal-all", "google-drive": "gdrive-all", notion: "notion-all", granola: "granola-all", whatsapp: "whatsapp-all" };
+const ALL_KIND: Record<ConnectorId, TargetKind> = { gmail: "email-all", "google-calendar": "gcal-all", "google-drive": "gdrive-all", notion: "notion-all", granola: "granola-all", whatsapp: "whatsapp-all", beeper: "beeper-all" };
 const DECISION_LABEL: Record<Decision, string> = { ask: "Ask me", allow: "Allow", deny: "Deny" };
 /** The value of the option for an inherited default. It is no decision, so the server refuses it. */
 const INHERITED = "inherited";
@@ -1071,10 +1082,10 @@ function defaultOf(rule: RuleRow): ConnectorId | null {
 
 /**
  * The decision that applies when no custom rule does. The agent's own default wins over the default for any agent.
- * In Calendar, Drive and Notion a deny for any agent also wins over the agent's own rule (see each policy).
+ * In Calendar, Drive, Notion and Beeper a deny for any agent also wins over the agent's own rule (see each policy).
  */
 function effectiveDefault(own: RuleRow | undefined, any: RuleRow | undefined, id: ConnectorId): Decision | null {
-  if (any?.decision === "deny" && (id === "google-calendar" || id === "google-drive" || id === "notion")) return "deny";
+  if (any?.decision === "deny" && (id === "google-calendar" || id === "google-drive" || id === "notion" || id === "beeper")) return "deny";
   return own?.decision ?? any?.decision ?? (id === "google-drive" ? null : "ask");
 }
 
@@ -1132,10 +1143,11 @@ ${unavailable.map((id) => html`<tr class="unavailable" aria-disabled="true"><th 
 /* The custom rules */
 
 const ruleService = (resource: string): ServiceId => connectorOf(resource) ?? (kindOf(resource) === "label" ? "label" : "vault");
-const operationLabel = (operation: string) => OPERATIONS.find(([op]) => op === operation)?.[1] ?? operation.replaceAll("_", " ");
+const operationLabel = (operation: string, resource: string) =>
+  operationName(operation, OPERATIONS.find(([op]) => op === operation)?.[1] ?? operation.replaceAll("_", " "), connectorOf(resource) === "beeper" ? "only" : "none");
 
 const ruleScope = (r: RuleRow, names?: ChatNames) =>
-  `${operationLabel(r.operation)} · ${targetPhrase(r.resource, names, WRITE_OPS.has(r.operation as NotionOp))}`;
+  `${operationLabel(r.operation, r.resource)} · ${targetPhrase(r.resource, names, WRITE_OPS.has(r.operation as NotionOp))}`;
 
 /** Only send names used by rules or folder suggestions. A late reply must match the rule and its removal effect. */
 export function ruleLabels(rules: RuleRow[], names: ChatNames, known: readonly (string | AgentIdentity)[], vaultDefault: VaultDefaultOf) {
@@ -1289,7 +1301,7 @@ function addRuleForm(f: RuleFormValues & { kind: string; target: string }, agent
 <label>Agent <select name="agent"><option value="*"${selected(f.agent === "*" || f.agent === "")}>any agent</option>${[...new Set([...agents, ...(f.agent && f.agent !== "*" ? [f.agent] : [])])].map((a) => html`<option value="${a}"${selected(f.agent === a)}>${index.nameOf(a)}</option>`)}</select></label>
 <label class="needs-script">Integration <select id="integration">${services.map((id) => html`<option value="${id}"${selected(id === service)}>${SERVICE_NAME[id]}</option>`)}</select></label>
 <label>Decision <select name="decision">${(["allow", "deny", "ask"] as const).map((d) => html`<option value="${d}" data-label="${DECISION_LABEL[d]}"${selected(f.decision === d)}>${DECISION_PHRASE[d]}</option>`)}</select></label>
-<label id="op-field">Action <select name="operation">${OPERATIONS.map(([o, label]) => html`<option value="${o}"${selected(f.operation === o)}>${label}</option>`)}</select></label>
+<label id="op-field">Action <select name="operation">${OPERATIONS.map(([o, label]) => html`<option value="${o}"${selected(f.operation === o)}>${operationName(o, label, ids.includes("beeper") ? "also" : "none")}</option>`)}</select></label>
 <label>Applies to <select name="kind" id="kind">${services.map((id) => html`<optgroup label="${SERVICE_NAME[id]}" data-service="${id}">${kinds.filter(([k]) => SERVICE_OF_KIND(k) === id).map(([k, v]) => html`<option value="${k}" data-ask="${v.ask}" data-placeholder="${v.placeholder}"${selected(f.kind === k)}>${v.phrase}</option>`)}</optgroup>`)}</select></label>
 <label id="target-field">Scope <input name="target" value="${f.target}" placeholder="${forms[f.kind as keyof typeof TARGET_FORM]?.placeholder ?? ""}" autocomplete="off"></label>
 </div>
@@ -1302,7 +1314,7 @@ ${hint ? html`<p class="hint" id="add-warning" role="status">${hint}</p>` : ""}
 export function rulesPage(rules: RuleRow[], agents: string[], csrf: string, now: number,
   form?: { kind: string; target: string; agent: string; decision: string; operation: string; note: string }, names?: ChatNames, drive: DriveForm = { agent: "*", folder: "" },
   connector?: ConnectorId, query?: URLSearchParams, hosted = false, vaultDefault?: VaultDefaultOf, known: readonly (string | AgentIdentity)[] = [],
-  connected: ReadonlySet<ConnectorId> | null = new Set(CONNECTOR_IDS), whatsappAvailable = true, whatsappBridge = false): Raw {
+  connected: ReadonlySet<ConnectorId> | null = new Set(CONNECTOR_IDS), whatsappAvailable = true, whatsappBridge = false, beeper = !hosted): Raw {
   // `connected` is null when the lookup failed: the page then claims no state of an integration.
   // /rules?connector=<id> shows only the rules of one connector. The Connections page links here.
   const shown = connector ? rules.filter((r) => connectorOf(r.resource) === connector) : rules;
@@ -1314,7 +1326,9 @@ export function rulesPage(rules: RuleRow[], agents: string[], csrf: string, now:
   const f = { ...given, agent: ruleAgent(given.agent) };
   // The hosted service has WhatsApp only through the bridge. Without it, the table shows WhatsApp last, with no action.
   const offersWhatsApp = hosted ? whatsappBridge : whatsappAvailable;
-  const ids = CONNECTOR_IDS.filter((id) => id !== "whatsapp" || offersWhatsApp);
+  // Hosted Warden has no Beeper, so the page does not name it there.
+  const offered = CONNECTOR_IDS.filter((id) => id !== "beeper" || beeper);
+  const ids = offered.filter((id) => id !== "whatsapp" || offersWhatsApp);
   const only = (list: readonly ConnectorId[]) => (connector ? list.filter((id) => id === connector) : list);
   // The effect of a removal depends on every rule, not only on the rules that show.
   const index = new RuleIndex(rules, names, [...known, ...agents, f.agent, ruleAgent(drive.agent)], vaultDefault);
@@ -1324,7 +1338,7 @@ export function rulesPage(rules: RuleRow[], agents: string[], csrf: string, now:
   const saved = defaults.length ? html`<details class="saved-defaults"><summary>Saved defaults (${defaults.length})</summary>${list(defaults)}</details>` : "";
   return html`<div class="heading between"><h1>Rules</h1>${addButton("rule")}</div>
 ${connector ? html`<p class="filter-note" role="status">${status("ask", "")}Only the rules for <strong>${CONNECTOR_NAME[connector]}</strong>. <a href="/rules">Show all rules</a></p>` : ""}
-${defaultRules(rules, agents, csrf, only(ids), index, connected, names, only(CONNECTOR_IDS.filter((id) => !ids.includes(id))), connector ? `/rules?connector=${connector}` : "/rules", hosted, saved)}
+${defaultRules(rules, agents, csrf, only(ids), index, connected, names, only(offered.filter((id) => !ids.includes(id))), connector ? `/rules?connector=${connector}` : "/rules", hosted, saved)}
 <section class="panel" aria-labelledby="custom-title"><div class="panel-head"><div class="info-title"><h2 id="custom-title">Custom rules</h2>
 ${info("custom-info", "Custom rules", html`<p>These rules apply to a specific action or scope. A Deny rule can still block access.</p>`)}</div></div>
 ${owner.length ? list(owner) : html`<p class="empty">No custom rules${connector ? ` for ${CONNECTOR_NAME[connector]}` : ""} yet.</p>`}</section>
@@ -1372,7 +1386,7 @@ ${agentSelect(v.agent, agents, index.nameOf)}
 ${verbGlue(v.decision, v.operation, !withOperation, verbSourceOf(rule.resource))}
 <span class="phrase">${targetPhrase(rule.resource, names)}</span>
 </div>
-${extraFields(v, withOperation)}
+${extraFields(v, withOperation, connectorOf(rule.resource) === "beeper")}
 ${own ? html`<p class="hint">If you change ${isVault(rule) ? "the agent" : "the decision, the agent or the kind of request"}: ${own}</p>` : ""}${others ? html`<p class="hint">If you choose another agent, the Allow rules of that agent can take effect without your approval.</p>` : ""}
 <p class="hint">To cover something else, add a new rule and delete this one.</p>
 <div class="form-actions"><button>Save</button> <a class="button quiet" href="${ruleReturn(source)}">Cancel</a></div>

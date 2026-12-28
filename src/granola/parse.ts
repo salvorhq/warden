@@ -257,8 +257,49 @@ function transcriptLine(line: unknown): string[] {
   return [who ? `${who}: ${text}` : text];
 }
 
-export function parseTranscriptPage(result: Obj): TranscriptPage {
-  const { transcript, text, id: _id, meeting_id: _meeting, title: _title, ...fields } = jsonRoot(result) ?? result;
+/** The IDs in the JSON that a text starts with, also when that JSON is cut short. It does not look inside a JSON string: those are words. */
+function idsInJson(text: string): string[] {
+  if (!/^\s*[{[]/.test(text)) return [];
+  const jsonToken = /\s*("[^"\\]*(?:\\[\s\S][^"\\]*)*"|[{}[\]:,]|(?:true|false|null|-?\d[\d.eE+-]*)(?!\w))/gy;
+  const tokens = Array.from(text.matchAll(jsonToken), (m) => m[1]!);
+  // A value that is not text, or that is cut short, is an empty ID here. It never equals the requested ID.
+  return tokens.flatMap((token, n) => (/^"(?:meeting_)?id"$/i.test(token) && tokens[n + 1] === ":" && tokens[n + 2] !== "null" ? [/^"(.*)"$/s.exec(tokens[n + 2] ?? "")?.[1] ?? ""] : []));
+}
+
+/**
+ * The IDs in the page data that raw text starts with: its leading elements, and the JSON in or after them.
+ * The search ends at the first words. So JSON or XML that a person quotes is not page data. An `id` attribute counts only on a meeting or a transcript.
+ */
+function idsAtStart(text: string): string[] {
+  const ids: string[] = [];
+  const pattern = /\s*<([/?!]?)([\w:-]*)((?:"[^"]*"|'[^']*'|[^<>"'])*)>/y;
+  let at = 0;
+  for (let tag = pattern.exec(text); tag; pattern.lastIndex = at, tag = pattern.exec(text)) {
+    const [, mark, name, attributes] = tag as unknown as [string, string, string, string];
+    at = pattern.lastIndex;
+    if (mark) continue;
+    for (const [, key, value] of attributes.matchAll(/\s(meeting_id|id)\s*=\s*("[^"]*"|'[^']*'|[^\s"']+)/gi)) {
+      if (key!.toLowerCase() === "meeting_id" || /meeting|transcript/i.test(name)) ids.push(value!.replace(/^(["'])(.*)\1$/s, "$2"));
+    }
+    const end = text.indexOf("<", at), value = text.slice(at, end < 0 ? undefined : end);
+    if (/^(?:meeting_)?id$/i.test(name)) ids.push(value.trim());
+    // An element that holds only text is one step. Page data can follow it.
+    if (end >= 0 && text.startsWith(`</${name}>`, end)) { ids.push(...idsInJson(value)); at = end; }
+  }
+  return [...ids, ...idsInJson(text.slice(at))];
+}
+
+/** Refuses IDs that name another meeting. The error does not name that meeting. */
+function checkIds(ids: unknown[], meetingId: string): void {
+  if (ids.filter(isSet).some((id) => id !== meetingId)) throw new GranolaFormatError("Granola gave a transcript page of another meeting.");
+}
+
+/** One page of get_meeting_transcript. A page that names a meeting other than `meetingId` is an error. A page does not have to name its meeting. */
+export function parseTranscriptPage(result: Obj, meetingId: string): TranscriptPage {
+  const { transcript, text, id, meeting_id, title: _title, ...fields } = jsonRoot(result) ?? result;
+  checkIds([id, meeting_id], meetingId);
+  // `transcript` holds only words. `text` can hold a page in a format of its own.
+  if (typeof text === "string") checkIds(idsAtStart(text), meetingId);
   const places = placesOf(fields);
   let words: string, lines = false;
   if (typeof transcript === "string" && !isSet(text)) words = transcript;
@@ -269,13 +310,15 @@ export function parseTranscriptPage(result: Obj): TranscriptPage {
     const nodes = readXml(text), body = one(nodes, "transcript"), pages = named(nodes, "pagination", "meta");
     if (!body || nodes.length !== 1 + pages.length) return fail();
     words = unescapeXml(body.text);
-    places.push(fieldsOf(body, []), ...pages.map((p) => fieldsOf(p)));
+    const { id: bodyId, meeting_id: bodyMeetingId, ...own } = fieldsOf(body, []);
+    checkIds([bodyId, bodyMeetingId], meetingId);
+    places.push(own, ...pages.map((p) => fieldsOf(p)));
   }
   const page = pageOf(places);
   if (page.count !== undefined || page.total_count !== undefined || page.folders_complete !== undefined) throw new GranolaPageError();
   return { text: words, lines, offset: nextOf(page, "next_offset", false) ?? null, total: page.total_chars ?? null };
 }
-export const parseTranscript = (result: Obj): string => parseTranscriptPage(result).text;
+export const parseTranscript = (result: Obj, meetingId: string): string => parseTranscriptPage(result, meetingId).text;
 
 export function parseAnswer(result: Obj): string {
   return textOf(objectOf(result, ["answer", "response", "text", "result"]), ["answer", "response", "text", "result"]) ?? fail();

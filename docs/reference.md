@@ -1598,7 +1598,7 @@ These changes always ask you. No rule can allow them:
 - Each answer to an invitation. Warden asks Google to notify all guests, and Google decides who gets an email. The organizer can see the answer. The other guests can see it too, unless the event has more than 200 guests. Google does not share the answer with the other guests of such an event.
 - Each change of an event that has a guest before or after the change.
 
-Only `gcal_update_event` on an event without guests can run without a question. It needs an Allow rule for "Changing calendar events" (`update`) on that one calendar. A rule for all calendars, or for any kind of request, does not allow it.
+Only `gcal_update_event` on an event without guests can run without a question. It needs an Allow rule for "Changing events without guests" (`update`) on that one calendar. A rule for all calendars, or for any kind of request, does not allow it.
 
 A Deny rule wins over every Allow rule and over your approval. Warden checks these targets for the agent and for any agent:
 

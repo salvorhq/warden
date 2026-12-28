@@ -230,6 +230,7 @@ export const verbSourceOf = (resource: string, hosted = false): VerbSource | nul
 
 /** The verb after the agent: "to read" (allow), "read" (deny), "reads" (ask). A vault rule uses "get". */
 export function verbPhrase(decision: Decision, operation: string, vault: boolean, source: VerbSource | null = null): string {
+  if (!vault && source === "gcal" && decision === "allow" && operation === "update") return "to change events without guests in";
   if (!vault && GMAIL_SOURCES.has(source) && decision === "deny" && operation === "*") return GMAIL_DENY_ALL;
   if (!vault && GMAIL_SOURCES.has(source) && decision === "deny" && operation === "read") return GMAIL_DENY_READ;
   const [base, third] = vault ? VAULT_VERB : (source ? SOURCE_VERB[source][operation] : undefined) ?? OPERATION_VERB[operation] ?? OPERATION_VERB["*"]!;

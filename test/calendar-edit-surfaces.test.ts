@@ -4,6 +4,9 @@ import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { calendarPromptText } from "../src/approvals/elicitation.js";
+import { EDIT_CARD, type OwnerSummary } from "../src/application/connector.js";
+import { GMAIL_CARD } from "../src/gmail/text.js";
+import { approvalPage, approvalsPage } from "../src/web/pages/approvals.js";
 import type { CalendarEditResponse } from "../src/calendar/edit-flow.js";
 import type { AuditEntry } from "../src/audit.js";
 import { createWebFetchHandler } from "../src/handlers/web.js";
@@ -144,9 +147,25 @@ describe("rules in the web app", () => {
         }
         const all = [await get("/rules"), await get(`/rules/${kept.id}/edit`)].join("\n");
         for (const word of ["change events in", "delete events from", "Changing (Notion, calendar events, Drive files or Gmail drafts)"]) expect(all.includes(word), word).toBe(!hosted);
-        expect(all.includes("Changing calendar events ·")).toBe(!hosted);
+        const rows = all.split("</tr>").filter(row => row.includes('class="rule-row"'));
+        const allow = rows.find(row => row.includes("Changing events without guests ·"));
+        expect(Boolean(allow)).toBe(!hosted);
+        if (allow) expect(allow).toContain("Events with guests always ask");
+        expect(all.includes("deletes an event or answers an invitation")).toBe(!hosted);
+        expect(all).not.toContain("Changing calendar events ·");
       } finally { close(); app.close(); }
     }
+  });
+  it("leaves the scope of Ask and Deny unchanged", async () => {
+    const s = setup();
+    s.rule(`gcal:calendar:${FAMILY}`, "ask", "update");
+    s.rule("gcal:*", "deny", "update");
+    const { get, close } = await web(s.app);
+    try {
+      const page = await get("/rules");
+      expect(page.match(/Changing calendar events ·/g)).toHaveLength(2);
+      expect(page).not.toContain("Events with guests always ask");
+    } finally { close(); }
   });
   it("the default rule changes refuse the new operations", () => {
     const app = makeApp({});
@@ -156,7 +175,10 @@ describe("rules in the web app", () => {
   });
   it("reads naturally", () => {
     const rule = (decision: "allow" | "ask" | "deny", operation: string) => ruleSentence({ agent: "claude-code", resource: `gcal:calendar:${FAMILY}`, operation, decision }, new Map([[`gcal:calendar:${FAMILY}`, { name: "Family", kind: "calendar" as const }]]));
-    expect(rule("allow", "update")).toBe("Always allow Claude Code to change events in your calendar “Family”");
+    expect(rule("allow", "update")).toBe("Always allow Claude Code to change events without guests in your calendar “Family”");
+    expect(rule("ask", "update")).toBe("Always ask before Claude Code changes events in your calendar “Family”");
+    expect(rule("deny", "update")).toBe("Never let Claude Code change events in your calendar “Family”");
+    expect(verbTable()["allow|update|0|gcal"]).toBe("to change events without guests in");
     expect(rule("ask", "delete")).toBe("Always ask before Claude Code deletes events from your calendar “Family”");
     expect(verbTable()["deny|update|0|gcal"]).toBe("change events in");
     expect(verbTable(true)["deny|update|0|gcal"]).toBeUndefined();
@@ -171,17 +193,131 @@ describe("the approval in the web app", () => {
     const id = s.idOf(await CALLS[tool].run(s));
     const { get, close } = await web(s.app);
     try {
-      const page = await get(`/approvals/${id}`);
-      for (const label of ["Calendar", "Guests", "Organizer", "Repeats", "Notifications"]) expect(page).toContain(`<dt>${label}</dt>`);
-      expect(page).toContain(tool === "gcal_update_event" ? "<dt>Title before</dt>" : "<dt>Title</dt>");
-      expect(page).not.toContain("<b>Bold</b>");
-      expect(page).toContain("sam@partner.example");
-      // No rule can cover the request, and the queue has no quick approval without the details.
-      expect(page).not.toContain("open=add");
-      const queue = await get("/approvals");
-      expect(queue).toContain("Notifications: ");
+      const action = { gcal_update_event: "Update", gcal_delete_event: "Delete", gcal_respond_event: "Accept" }[tool];
+      const queue = await get("/approvals?sort=oldest");
+      for (const page of [queue, await get(`/approvals/${id}?sort=oldest`)]) {
+        expect(page).toContain("event-review");
+        expect(page).toContain(action);
+        expect(page).toContain("“&#60;b&#62;Bold&#60;/b&#62;”");
+        expect(page).not.toContain("<b>Bold</b>");
+        expect(page.replace(/<[^>]+>/g, "")).not.toMatch(/req_|Arguments|content_sha256|warden:\/\/request/);
+        for (const word of ["Google Calendar", "Organizer", "Repeats", "sam@partner.example", "Google decides who gets an email.", P.purpose]) expect(page).toContain(word);
+        const form = page.split(`<form method="post" action="/approvals/${id}"`)[1]!.split("</form>")[0]!;
+        expect(form).toContain(`name="csrf" value="${"c".repeat(43)}"`);
+        expect(form).toContain('name="sort" value="oldest"');
+        expect(form).toContain('class="gold" data-choice="once" name="decision" value="allow_once"');
+        expect(form).toContain('data-choice="deny" name="decision" value="deny"');
+        expect(form).not.toContain("open=add");
+        if (tool === "gcal_respond_event") expect(page).toMatch(/Your reply.*Before.*no answer yet.*After.*Yes \(accepted\)/);
+        if (tool === "gcal_delete_event") expect(page).toContain("the event is canceled");
+      }
+      expect(queue).toContain('class="panel feature event-review"');
       expect(queue).toContain("data-deny-only");
     } finally { close(); }
+  });
+
+  it("shows all five changes, both guest lists and the time zone before the answer", async () => {
+    const s = setup();
+    const id = s.idOf(await s.edit.updateEvent(s.ctx(), {
+      event: uri("team"), title: "Budget", location: "", description: "<script>  &\nAgenda",
+      start: "2026-10-17T14:00:00+01:00", end: "2026-10-17T15:00:00+01:00",
+      remove_attendees: ["sam@partner.example"], add_attendees: ["kim@partner.example"], ...P,
+    }));
+    const r = s.app.owner.show(id)!;
+    for (const html of [approvalPage(r, "token", 0), approvalsPage([r], 0, [], "token", 10)]) {
+      const card = html.html.split('class="event-actions"')[0]!;
+      expect(card.match(/class="event-pair"/g)).toHaveLength(5);
+      for (const text of ["Planning", "Budget", "Room 1, Sample Street", "(no location)", "Bring the card", "&#60;script&#62;  &#38;\\nAgenda",
+        "Fri 16 Oct 2026 · 10:00 AM to 11:30 AM", "Sat 17 Oct 2026 · 2:00 PM to 3:00 PM", "Lisbon time (UTC+01:00)",
+        "sam@partner.example", "Sam Example", "Removed", "kim@partner.example", "Added", "https://meet.example/abc", "Notify guests"]) expect(card).toContain(text);
+      expect(card).not.toMatch(/<script>|<details|<summary/);
+    }
+  });
+
+  it("retains both offsets when the same hour occurs twice", async () => {
+    const s = setup();
+    s.google.change("team", { start: { dateTime: "2026-10-25T01:15:00+01:00", timeZone: "Europe/Lisbon" },
+      end: { dateTime: "2026-10-25T01:15:00+00:00", timeZone: "Europe/Lisbon" } });
+    const id = s.idOf(await CALLS.gcal_delete_event.run(s));
+    expect(approvalPage(s.app.owner.show(id)!, "token", 0).html).toContain("1:15 AM UTC+01:00 to 1:15 AM UTC+00:00 (Europe/Lisbon time)");
+  });
+
+  it("keeps other Calendar rows review-only, with their own links and deny forms", async () => {
+    const s = setup();
+    const requests = [];
+    for (const tool of TOOLS) requests.push(s.app.owner.show(s.idOf(await CALLS[tool].run(s)))!);
+    const queue = approvalsPage(requests, 0, [], "token", 10, "oldest").html;
+    expect(queue.match(/data-deny-only/g)).toHaveLength(3);
+    const rows = queue.split("<tbody>")[1]!.split("</tbody>")[0]!;
+    expect(rows).toContain("Delete “Planning”");
+    expect(rows).toContain("Accept “Board dinner”");
+    expect(rows).not.toContain('data-choice="once"');
+    for (const r of requests.slice(1)) {
+      expect(rows).toContain(`class="subject exact" href="/approvals/${r.id}?sort=oldest"`);
+      expect(rows).toContain(`action="/approvals/${r.id}"`);
+    }
+    expect(rows.match(/data-choice="deny"/g)).toHaveLength(2);
+  });
+
+  it("keeps withdrawal, the cleared state, expiry and the deny-only fallback", async () => {
+    const s = setup();
+    const id = s.idOf(await CALLS.gcal_delete_event.run(s));
+    const r = s.app.owner.show(id)!;
+    const card = r[EDIT_CARD]!;
+    const fallback = approvalPage({ ...r, [EDIT_CARD]: { headline: card.headline, rows: card.rows } }, "token", 0).html;
+    expect(fallback).toContain("<dt>Notifications</dt>");
+    expect(fallback).toContain("sam@partner.example");
+    expect(fallback).not.toMatch(/<dt>Request|<dt>Arguments|content_sha256/);
+    const unreadable = approvalPage({ ...r, [EDIT_CARD]: undefined, operation: null, unreadable: true, question: "Calendar change" }, "token", 0).html;
+    expect(unreadable).toContain("You can only deny it");
+    expect(unreadable).toContain('data-choice="deny"');
+    expect(unreadable).not.toMatch(/data-choice="once"|event-review|<dt>Request|warden:\/\/request/);
+    s.app.owner.decide(id, "allow_once");
+    const approved = approvalPage(s.app.owner.show(id)!, "token", 0, null, "oldest").html;
+    expect(approved).toContain(`action="/approvals/${id}/withdraw"`);
+    for (const name of ["csrf", "version", "sort"]) expect(approved).toContain(`name="${name}"`);
+    expect(approved).not.toContain("data-choice");
+    s.app.owner.withdraw(id);
+    const other = s.idOf(await CALLS.gcal_update_event.run(s));
+    s.clock.now = new Date(s.clock.now.getTime() + 2 * 86400000);
+    for (const [key, state] of [[id, "Denied"], [other, "Expired"]] as const) {
+      const done = approvalPage(s.app.owner.show(key)!, "token", 0).html;
+      expect(done).toContain(state);
+      expect(done).toContain("Warden removed the event details");
+      expect(done).not.toMatch(/Planning|event-review|data-choice|req_|Arguments|warden:\/\/request/);
+    }
+  });
+
+  it.each(["gmail", "drive"])("keeps the normal %s details and actions", (service) => {
+    const r: OwnerSummary = {
+      id: "req_other", agent: "codex", approval_mode: "owner", question: "Change a file", purpose: "Test", task_id: null,
+      created_at: "2026-10-15T12:00:00Z", expires_at: "2026-10-16T12:00:00Z", operation: { op: "update", args: { key: "value" } },
+      items: [{ resource: `warden://request/${service}`, state: "pending", description: "Change", reason: "Approval", count: null }],
+    };
+    if (service === "gmail") r[GMAIL_CARD] = { headline: "Change a draft", rows: [], blocks: [{ label: "Body", value: "Hello" }] };
+    else r[EDIT_CARD] = { headline: "Change a file", title: "File", rows: [["File name", "Budget"]] };
+    const detail = approvalPage(r, "token", 0).html;
+    expect(detail).toContain("<dt>Request</dt><dd>req_other</dd>");
+    expect(detail).toContain("<dt>Arguments</dt>");
+    if (service === "gmail") expect(detail).toContain('<div class="email-text">Hello</div>');
+    else {
+      expect(detail).toContain("<h2>File</h2>");
+      expect(detail).toContain("<dt>File name</dt><dd>Budget</dd>");
+    }
+    for (const page of [detail, approvalsPage([r], 0, [], "token", 10).html]) {
+      expect(page).not.toContain("event-review");
+      expect(page).toContain('class="quiet" data-choice="once"');
+    }
+    const cleared = { ...r, [EDIT_CARD]: undefined, [GMAIL_CARD]: undefined };
+    const done = approvalPage({ ...cleared, items: [{ ...r.items[0]!, state: "denied" }] }, "token", 0).html;
+    expect(done).toContain("<dt>Request</dt><dd>req_other</dd>");
+    expect(done).toContain(`warden://request/${service} · Denied`);
+    expect(done).not.toContain("data-choice");
+    const unreadable = approvalPage({ ...cleared, unreadable: true, operation: null }, "token", 0).html;
+    expect(unreadable).toContain("<dt>Request</dt><dd>req_other</dd>");
+    expect(unreadable).toContain("You can only deny it");
+    expect(unreadable).toContain('data-choice="deny"');
+    expect(unreadable).not.toContain('data-choice="once"');
   });
 });
 
@@ -244,14 +380,26 @@ async function exactViews(s: ReturnType<typeof setup>, run: (approver: FakeAppro
   const { get, close } = await web(s.app);
   try {
     const plain = (page: string) => page.replaceAll("&#39;", "'").replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&");
-    const page = plain(await get(`/approvals/${id}`));
-    const card = page.slice(page.indexOf('<h2>Event</h2><div class="exact">'));
+    const card = (await get(`/approvals/${id}`)).split('aria-label="Calendar approval">')[1]!.split("</section>")[0]!;
+    const content = (html: string) => plain(html.replace(/<[^>]*>/g, ""));
+    const webRows: Record<string, string> = {
+      Title: content(card.match(/<h2>.*?<bdi class="exact">(.*?)<\/bdi>/)![1]!),
+      Calendar: content(card.match(/<div class="event-account">(.*?)<\/div>/)![1]!),
+      Notifications: content(card.match(/<div class="event-notice">.*?<p>(.*?)<\/p>/)![1]!),
+    };
+    for (const [, label, value] of card.matchAll(/<dt>(.*?)<\/dt><dd class="exact">(.*?)<\/dd>/gs)) {
+      webRows[label === "Guests now" ? "Guests" : label!] = content(value!);
+    }
+    for (const [, label, before, after] of card.matchAll(/<div class="event-pair"><h3>(.*?)<\/h3><div>.*?Before<\/span>(.*?)<\/div><div>.*?After<\/span>(.*?)<\/div>/gs)) {
+      webRows[`${label} before`] = content(before!);
+      webRows[`${label} after`] = content(after!);
+    }
     const cli = renderApprovalDetail(createUi({ stream: { isTTY: true, write() {} }, columns, env: { NO_COLOR: "1" } }), s.app.owner.show(id)!)
       .map((line) => /^ {13}[│|] (.*)$/.exec(line.replace(/^ {2}Question {3}/, " ".repeat(13)))?.[1]).filter((line) => line !== undefined)
       // The view starts the next part of a wrapped row with two spaces.
       .reduce((all, line) => line.startsWith("  ") ? all + line.slice(2) : `${all}\n${line}`, "");
     const rows = (text: string) => Object.fromEntries(text.split("\n").filter((l) => l.includes(": ")).map((l) => [l.slice(0, l.indexOf(": ")), l.slice(l.indexOf(": ") + 2)]));
-    return { r, queue: plain(await get("/approvals")), web: Object.fromEntries([...card.matchAll(/<dt>(.*?)<\/dt><dd>(.*?)<\/dd>/gs)].map((m) => [m[1]!, m[2]!])),
+    return { r, queue: plain(await get("/approvals")), web: webRows,
       cli: rows(cli), form: rows(calendarPromptText(approver.prompts[0]!)) };
   } finally { close(); }
 }
@@ -293,7 +441,7 @@ describe("the approval shows exactly the text that Google gets", () => {
     s.google.change("invite", { organizer: { email: "boss@corp.example", displayName: name }, attendees: [{ email: ME, self: true }, { email: "sam@partner.example", displayName: name }] });
     const views = await exactViews(s, (a) => CALLS.gcal_respond_event.run(s, a));
     for (const view of VIEWS) for (const label of ["Calendar", "Organizer", "Guests"]) expect(views[view][label], `${view} ${label}`).toContain(`“${name}”`);
-    expect(views.queue).toContain(`<span class="exact">Answer Yes (accepted) to an invitation in your calendar “${name}”.</span>`);
+    expect(views.queue).toContain(`<bdi class="exact">“${name}”</bdi>`);
   });
   it("an unchanged text with a carriage return, a joiner or a control character is readable in each view", async () => {
     const s = setup();

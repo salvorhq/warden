@@ -18,6 +18,7 @@ import { driveAccess, reconsentCommand, type DriveAccess } from "./accounts.js";
 import { NeedsReconnectError } from "../google/oauth.js";
 import { Ancestry } from "./ancestry.js";
 import { DriveForbiddenError, DriveScopeError, sharedWithOwner, type ApiFile, type DriveApi, type NewMedia } from "./api.js";
+import { clearDriveContent, isFinishedDriveOperation, isFinishedFormOf } from "./finished.js";
 import { isWrite, type DrivePolicy, type DriveTarget } from "./policy.js";
 import { fileWords, foldersWords, GOOGLE_DOC, GOOGLE_DRAWING, GOOGLE_SHEET, GOOGLE_SLIDES, quoted, sizeWords, typeWords } from "./summary.js";
 import { oneLine } from "../text.js";
@@ -193,7 +194,8 @@ export class DriveFlow {
       // Hosted (review round 2, finding 18): only a request in the hosted format. An older row is unreadable here, so its
       // summary is never shown, returned or copied.
       payload: { version: 2, check: (op, items) => assertWholeRequestItem(items, op.item), adopt: (stored) => this.readable(stored) ? stored : null,
-        read: (version, payload) => version === 2 && this.readable(payload) ? payload : null },
+        read: (version, payload) => version === 2 && this.readable(payload) ? payload : null,
+        clear: clearDriveContent },
       // check_request has an `items` key. This connector returns its data in its own fields, so the key is empty.
       resume: async (ctx, requestId, answer) => ({ ...(await this.resume(ctx, requestId, answer)), items: [] }),
       owner: {
@@ -618,7 +620,8 @@ export class DriveFlow {
     // The token comes from peek(), with no maintenance write. A port without it gives no names (round 2, finding 8).
     const access = this.access().find((a) => a.account.id === op.account.id);
     const hosted = !!this.deps.hosted;
-    if (!row || !this.bound(row, op) || !access?.read || op.call.kind === "search" || hosted && !this.deps.tokens.peek) return null;
+    // Nothing of a finished change is left to show.
+    if (isFinishedDriveOperation(op) || !row || !this.bound(row, op) || !access?.read || op.call.kind === "search" || hosted && !this.deps.tokens.peek) return null;
     const call = op.call;
     const api = this.deps.apiFor(row);
     const stop: ReadOptions | undefined = hosted ? { signal, readOnly: true } : signal ? { signal } : undefined;
@@ -737,7 +740,9 @@ export class DriveFlow {
     if (!frame.call.requestId) return undefined;
     const request = frame.call.request();
     const stored = frame.call.payloadOf<DriveOperation>(request);
-    if (!request || request.agent !== frame.ctx.agent.id || !stored || JSON.stringify(stored) !== JSON.stringify(frame.op)) {
+    if (!request || request.agent !== frame.ctx.agent.id || !stored || JSON.stringify(stored) !== JSON.stringify(frame.op) &&
+      // The request finished during this call. What stays of it still names this call.
+      !(frame.op && isFinishedFormOf(stored, frame.op))) {
       throw new Error("The approval authority changed.");
     }
     return request;
@@ -761,7 +766,7 @@ export class DriveFlow {
   private complete(frame: Frame): Promise<DriveResponse> {
     return frame.call.exclusive(async () => {
       const state = this.request(frame)?.items[0]?.state ?? "expired";
-      if (approved(state)) return await this.execute(frame, true);
+      if (approved(state) && !isFinishedDriveOperation(frame.op)) return await this.execute(frame, true);
       // A retry of a write reads the first result. It does not claim again and it does not call Drive.
       const earlier = state === "delivered" && frame.op && isWrite(frame.op.op) ? frame.call.started(frame.op.item) : undefined;
       if (earlier) return this.receipt(frame, earlier);

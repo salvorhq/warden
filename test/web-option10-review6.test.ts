@@ -128,7 +128,7 @@ describe("the removal of a specific Calendar or Notion rule names the Allow rule
       .filter((operation) => new CalendarPolicy(store(rules), 0).calendar({ agent: "codex", operation, calendar: id, purposeFit: 1 }).kind === "allow").map((op) => `${id} ${op}`));
     const notion = (rules: RuleRow[]) => [{ id: "a".repeat(32), ancestors: [] }, { id: "b".repeat(32), ancestors: ["a".repeat(32)] }].flatMap((chain) => {
       const policy = new NotionPolicy(store(rules));
-      return [...(["search", "read"] as const).filter((op) => policy.read("codex", op, chain).kind === "allow"), ...(["update"] as const).filter((op) => policy.write("codex", op, [chain], [chain]).kind === "allow")].map((op) => `${chain.id} ${op}`);
+      return [...(["search", "read"] as const).filter((op) => policy.read("codex", op, chain).kind === "allow"), ...(["update"] as const).filter((op) => policy.write("codex", op, [chain], [chain], false).kind === "allow")].map((op) => `${chain.id} ${op}`);
     });
     for (const [targets, change, passed] of [[["gcal:*", HOME, WORK], "create", calendar], [["notion:*", PAGE, CHILD], "update", notion]] as const) {
       let opened = 0;

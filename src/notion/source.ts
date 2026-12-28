@@ -1,5 +1,5 @@
 import type { AuditLog } from "../audit.js";
-import { compareFingerprint, sameFingerprint, UpstreamError, type Fingerprint, type UpstreamMcp, type UpstreamSession } from "../upstream/mcp.js";
+import { compareFingerprint, NotSentError, sameFingerprint, UpstreamError, type Fingerprint, type UpstreamMcp, type UpstreamSession } from "../upstream/mcp.js";
 import { autoAcceptable, toolChangeEntry } from "../upstream/trust.js";
 import { review } from "./connect.js";
 import type { NotionCredentialSource } from "../ports/connector-credentials.js";
@@ -17,8 +17,8 @@ export class NotionToolCheckError extends Error {
   constructor(cause: unknown) { super("The Notion tool check failed before the write was sent.", { cause }); this.name = "NotionToolCheckError"; }
 }
 
-/** A blocked tool or a 429: Notion refused before any change. */
-export const refusedBeforeWrite = (error: unknown) => (error instanceof UpstreamError && error.status === 429) || error instanceof NotionBlockedError;
+/** A blocked tool, a 429, or a request that the transport did not send: no change was made. */
+export const refusedBeforeWrite = (error: unknown) => (error instanceof UpstreamError && error.status === 429) || error instanceof NotionBlockedError || error instanceof NotSentError;
 
 /** The calls that the flow needs. A test can replace this whole interface. */
 export interface NotionSource {

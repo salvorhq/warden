@@ -1410,7 +1410,7 @@ Change both limits under `granola:` in `config.yaml`.
 ## Notion
 
 Warden reads and changes the owner's Notion workspace through the hosted Notion MCP server.
-Every change asks you first, unless you add an exact rule for that change on that page.
+Every change asks you first, unless you add an exact rule for that change on that page. A change that can remove content always asks you.
 Warden keeps no copy of a page.
 
 ### Connect
@@ -1469,6 +1469,10 @@ For changes:
 
 - Every change asks.
 - Only an allow rule with the exact kind of change (More options) on the exact page skips the question. The kinds are `create`, `update`, `move`, `comment` and `delete`.
+- No rule can allow a change that can remove content. Warden asks you each time for these changes:
+  - A deletion.
+  - A replacement of the text of a page, or of a part of it.
+  - A change of the columns of a database, except a new name for a column. Warden does not read the columns before the change, so a new column asks too.
 - To let an agent add pages under a page, allow `create` on that page.
 - A move needs `move` on the page and on its new parent.
 - A rule for "any kind of request", a rule on a parent page and a rule on all of Notion never allow a change. They can deny one.
@@ -1664,6 +1668,8 @@ The database overwrites deleted content in its file (`secure_delete`). The write
 
 Agents can find, read, add, change and move the owner's Google Drive files. In self-hosted Warden, they can also move a file to the trash, restore it, copy it and share it with one person.
 Warden asks the owner before every change, unless a rule allows that one kind of change in that one folder.
+
+A finished request for a new file, an upload or a change of a file keeps no content, no name and no description of the file. The IDs, the type, the size and the hash stay. The same check as for [Calendar](#event-details-of-a-finished-request) removes the rest.
 
 Google Drive uses the Google account of a Gmail connection.
 It needs two more scopes:

@@ -122,7 +122,8 @@ export const DINNER = {
 };
 export const NEW_FILE = { name: "Plan", folder: "gdrive:folder:fldFinance", type: "document" as const, content: "# Plan\n\nFictional.", purpose: PURPOSE };
 export const NOTION_FETCH: NotionCall = { tool: "notion_fetch", id: ROADMAP };
-export const NOTION_UPDATE: NotionCall = { tool: "notion_update_page", id: ROADMAP, command: "replace_content", properties: null, new_str: "New fictional text.", selection: null };
+/** An ordinary change: a rule can allow it. A replacement of text always asks (test/notion-destructive.test.ts). */
+export const NOTION_UPDATE: NotionCall = { tool: "notion_update_page", id: ROADMAP, command: "insert_content_after", properties: null, new_str: "New fictional text.", selection: "Ship...widget." };
 
 const BUILDERS: Record<ConnectorId, (config?: string) => Promise<World>> = {
   async vault(config) {

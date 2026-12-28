@@ -245,11 +245,13 @@ describe("writes", () => {
     app.rules.setOwnerRule("bot", page(ROADMAP), "allow", "update");
     const approver = new FakeApprover("elicitation", deny);
     const ctx = ctxFor("bot", "client", approver);
-    expect((await run(ctx, update(ROADMAP))).write?.done).toBe(true);
+    // An addition. A replacement of the text always asks (notion-destructive.test.ts).
+    const add = (id: string): NotionCall => ({ ...update(id), command: "insert_content_after" } as NotionCall);
+    expect((await run(ctx, add(ROADMAP))).write?.done).toBe(true);
     expect(approver.prompts).toHaveLength(0);
     expect(source.writes).toHaveLength(1);
     // Not for a page below it, and not for another operation.
-    await run(ctx, update(Q4));
+    await run(ctx, add(Q4));
     await run(ctx, { tool: "notion_delete_page", id: ROADMAP });
     expect(approver.prompts).toHaveLength(2);
     expect(source.writes).toHaveLength(1);

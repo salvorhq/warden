@@ -20,7 +20,7 @@ import { NotionBlockedError, NotionToolCheckError, refusedBeforeWrite, type Noti
 import { oneLine } from "../text.js";
 import { quoted, readWords, writeWords } from "./summary.js";
 import {
-  DATA_SOURCE, databaseUri, isNotionOperation, normalizeNotionId, pageUri, PEOPLE_ITEM, SEARCH_ITEM, WORKSPACE_ITEM,
+  DATA_SOURCE, databaseUri, isDestructive, isNotionOperation, normalizeNotionId, pageUri, PEOPLE_ITEM, SEARCH_ITEM, WORKSPACE_ITEM,
   type Ancestor, type Chain, type NotionCall, type NotionMeta, type NotionOperation, type NotionResponse, type NotionResultOut,
   type ParentRef, type Person, type SearchHit,
 } from "./types.js";
@@ -153,8 +153,9 @@ export class NotionFlow {
           ...ownerBase(request), question: `${op.op} Notion ${op.write ? "(change)" : "pages"}`,
           operation: { op: op.op, args: op.args }, items: request.items,
           // Copies need the parent, moves need both ends, and unknown parents always require approval.
+          // No rule allows a change that can remove content.
           // A search asks with unknown parents only while no page rule exists, and a rule can then answer it.
-          [NO_EXACT_RULE]: op.tool === "notion_duplicate_page" || op.tool === "notion_move_page" || op.tool !== "notion_search" &&
+          [NO_EXACT_RULE]: isDestructive(op.call) || op.tool === "notion_duplicate_page" || op.tool === "notion_move_page" || op.tool !== "notion_search" &&
             request.items.some(({ resource }) => op.chains?.[resource]?.some((chain) => chain.ancestors === null)),
         }),
         // One item for each page, or one bulk item. A deny rule that now covers the page wins.
@@ -498,7 +499,7 @@ export class NotionFlow {
         chains = targets;
       }
     }
-    return { key: item, item, chains, targets, decision: policy.write(agent, op.op, targets, chains), describe: writeWords(call, metas, this.d.workspace()) };
+    return { key: item, item, chains, targets, decision: policy.write(agent, op.op, targets, chains, isDestructive(call)), describe: writeWords(call, metas, this.d.workspace()) };
   }
 
   // ---- delivery -----------------------------------------------------------------------------------
@@ -614,7 +615,7 @@ export class NotionFlow {
           step = handle.intent((ledger) => {
             handle.assertAuthorized();
             // No decision from before an await is used: the rules are read again here.
-            for (const row of rows) if (row.targets) row.decision = this.d.policy.write(agent, op.op, row.targets, row.chains);
+            for (const row of rows) if (row.targets) row.decision = this.d.policy.write(agent, op.op, row.targets, row.chains, isDestructive(op.call));
             const now = ledger.request();
             const stateNow = (item: string) => now?.items.find((i) => i.resource === item)?.state;
             deliver = rows.filter((r) => r.decision.kind === "allow" || (r.decision.kind === "ask" && (approved(stateNow(r.item) ?? "") || (stateNow(r.item) === "pending" && answers[r.item] === "allow_once"))));

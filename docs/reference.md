@@ -1501,9 +1501,35 @@ A Deny for the operation, for reading, or for any kind of request counts:
 | `gdrive_copy_file` | `copy` and `read` on the file. `copy`, `create` and `read` on the destination folder. |
 | `gdrive_share_file` | `update`, `read` |
 
-The operation `delete` of a Drive rule is the move to the trash. Only a Deny can name it. A share has no operation of its own: a Deny for `update` or `read` stops it, and no rule can allow it. Warden does not look for a Deny rule on a file inside a folder that you trash, restore or share. You always approve these changes yourself.
+The operation `delete` of a Drive rule is the move to the trash. Only a Deny can name it. A share has no operation of its own: a Deny for `update` or `read` stops it, and no rule can allow it.
 
-Only you can approve, in the web app, with `warden approval`, or in a form of the agent's own app. `approve_request` cannot approve these changes.
+Before a trash, a restore or a share of a folder, Warden also checks every item inside it, at each depth. It looks for a Deny rule on the item, on a folder between the item and the changed folder, and on the owner of the item. The table above gives the operations. All three tools check the items in the trash and the others.
+
+If a Deny rule covers an item, the approval shows a **Warning** row. The row gives the number of these items and the names of the first ten. For a trash and a share, it also says how many of them are in the trash already. A trash does not move these items. A share can still give access to them. Warden always asks you then, and no rule can allow the change. The agent does not learn that there is such an item.
+
+You approve each trash, restore and share of a folder in the web app or with `warden approval` only. The agent's own app gets no form for a folder, because the form would show the blocked items to that app. This is the same for each folder, with and without a blocked item, and also when the agent calls `check_request` again.
+
+If Warden cannot check every item, it refuses the change and asks you nothing. The agent gets the same answer with and without a blocked item. Warden refuses in these cases:
+
+- The folder has more than 1,000 items, or the check needs more than 100 list requests, more than 100 reads of subfolders, or more than about 45 seconds. The reads of subfolders do not count as list requests.
+- The folders are more than 50 levels deep.
+- Google lists an item more than one time during one check. This applies to files and folders. It occurs when an item moves during the check, or when an item is in two folders inside the changed folder.
+- The changed folder appears among its own items.
+- An item is also in a folder outside the changed folder.
+- Google does not give the name, the type or the owner of an item, or does not say if it is in the trash.
+- Google answers a list request with an error, or says that its answer is not complete.
+- Google does not say that the account can list the items in the changed folder and in each folder inside it (`capabilities.canListChildren`). For a folder with limited access, Google can give an empty list and no error. So Warden reads each folder again after it lists the folder. Google must say then too that the account can list it. If this read fails, Warden refuses.
+- A folder inside the changed folder changes during the check. Warden compares the list of its parent folder with the read after its own list. The ID, the name, the type, the parent folders, the owner, the trash state and the shared drive must be the same.
+- The changed folder itself changes during the check. Warden reads it before and after it lists the items, and compares the same facts.
+- A folder is inside the changed folder and also above it, because it moved during the check.
+
+For a copy, Warden follows the folders above the file and the folders above the destination. If it reads the same folder two times and these facts are not the same, it refuses the copy. After you approve, this ends the approval.
+
+Warden cannot see an item that Google hides from the owner's account.
+
+Warden checks the items again before each try to write, also after HTTP 401. If other items are blocked now, if a blocked item went to the trash or came back from it, or if Warden cannot check every item now, the approval does not count any more. This also applies when one list request or one read of a subfolder fails. The agent must submit a new request. A new item without a Deny rule does not end the approval.
+
+Only you can approve, in the web app, with `warden approval`, or, for a file, in a form of the agent's own app. `approve_request` cannot approve these changes.
 
 The approval shows the name, the type, the folder, the owner, everybody with access, and the Google account. It also shows:
 
@@ -1511,7 +1537,8 @@ The approval shows the name, the type, the folder, the owner, everybody with acc
 - For a share of a folder: a warning that the person gets access to this folder. Files and subfolders normally inherit that access. Some subfolders can restrict access.
 - For a restore: everybody with access to the folder that holds the file.
 - For a copy: the new name, the destination folder, its owner, and everybody with access to it.
-- For a share: the address, the role, and whether Warden asks Google to send an email.
+- For a share: the address, the role, and whether Warden asks Google to send an email. The default is an email, as in Google Drive. The agent can give `send_notification_email: false` to send none.
+- For a trash, a restore or a share of a folder: a warning when a Deny rule covers an item inside it.
 
 The new name shows exactly, with the same codes as [a calendar event](#changes-of-existing-events). In a name that Drive has already, a special space shows as a usual space. Warden refuses a new name or an address from the agent with a control character, a line break, a tab or a direction sign. It also refuses a new name with a space at the start or at the end, so the copy gets exactly the name that the agent gave. It does not refuse a file because of its present name.
 
@@ -1538,7 +1565,17 @@ Warden refuses these in this version:
 
 Warden cannot change or remove access, and it cannot add a message to the email of a share.
 
-The stored request holds the names, the owners, the access lists and the address, because the approval and the check before the write need them. The audit holds only IDs, the role, the email choice and a hash. Warden keeps the stored request in its database after the change, like the other write requests. No job removes it. The agent gets no details of the file in the answer.
+While a request waits, or has an approval that is not used yet, the stored request holds the names, the owners, the access lists, the address and the names of blocked items. The approval and the check before the write need them. The agent gets no details of the file in the answer.
+
+Warden removes these details for these four tools only. It removes them when the request ends: you deny it or withdraw the approval, it expires, Google makes or refuses the change, or the result is unknown. After a rate limit, the approval still counts, so the details stay for the next try. The server looks for expired requests at the start and every five minutes. After a crash during a write, the details stay until the request expires.
+
+This stays after the end:
+
+- The request: its ID, the agent, the tool, the account ID, the ID of the file, a first line without a name, the purpose and the task of the agent, the approval mode, the state and the times.
+- The write record: the command ID, the tool, the ID of the file, the state and the times. It stops a second write.
+- The audit: IDs, the role, the email choice, a hash, the rules, the purpose and the task. It holds no name and no address from Google Drive.
+
+The purpose and the task are the agent's own words, and Warden does not change them.
 
 ## Removed: GAIA memory
 

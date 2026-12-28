@@ -67,12 +67,66 @@ const STATE_FOR: Record<ItemAnswer, ItemState> = {
 };
 
 export class PendingStore {
+  /** By connector: what stays of a payload after its request finished. */
+  private readonly clear = new Map<string, (payload: unknown) => unknown>();
+
   constructor(
     private readonly db: SqlDatabase,
     private readonly now: () => Date = () => new Date(),
     /** when set, each expiry that this store applies writes one audit entry in the same transaction. */
     private readonly audit: Pick<AuditLog, "append"> | null = null,
   ) {}
+
+  /**
+   * From now on, each finished request of this connector keeps only what `clear` returns. It also applies to the requests in
+   * the database now. A connector that does not call it keeps its payloads.
+   */
+  clearWhenFinished(connector: string, clear: (payload: unknown) => unknown): void {
+    this.clear.set(connector, clear);
+    // A failure here, such as a read-only database, must not stop the start. Each later read of a request tries again.
+    try { this.sweepFinished(); } catch { /* See above. */ }
+  }
+
+  /** Applies the due expiry of each open request of these connectors, and clears the finished ones that still have a payload. */
+  sweepFinished(): void {
+    for (const connector of this.clear.keys()) {
+      const rows = statement(this.db, `SELECT * FROM pending_requests WHERE CASE WHEN json_valid(operation)
+        THEN json_extract(operation, '$.connector') = ? AND json_extract(operation, '$.finished') IS NULL ELSE 0 END ORDER BY created_at, id`).all(connector) as StoredRequest[];
+      for (const row of rows) this.readRequest(row);
+    }
+  }
+
+  /**
+   * Clears the payload of a request that finished. Finished: no item waits or has an approval, and no write of a delivered item
+   * is in progress. A write that a crash cut off is in progress until the owner reconciles it, or until the request is due.
+   * It changes nothing for another connector, and nothing the second time.
+   * Another process can give an approval back at any time. So the states and the update share one immediate transaction. The
+   * first look takes no write lock, because most reads have nothing to clear.
+   */
+  settle(id: string): void {
+    if (this.settled(id) === undefined) return;
+    this.db.transaction(() => {
+      const operation = this.settled(id);
+      if (operation !== undefined) statement(this.db, "UPDATE pending_requests SET operation = ? WHERE id = ?").run(operation, id);
+    }).immediate();
+  }
+
+  /** The cleared `operation` of a request that finished and still has its payload. undefined: there is nothing to clear. */
+  private settled(id: string): string | undefined {
+    if (!this.clear.size) return undefined;
+    const row = statement(this.db, "SELECT operation, expires_at FROM pending_requests WHERE id = ?").get(id) as Pick<StoredRequest, "operation" | "expires_at"> | undefined;
+    const stored = readPayload(row?.operation ?? null);
+    const clear = stored?.connector ? this.clear.get(stored.connector) : undefined;
+    if (!stored || !clear || (JSON.parse(row!.operation!) as { finished?: true }).finished) return undefined;
+    const states = (statement(this.db, "SELECT state FROM pending_items WHERE request_id = ?").all(id) as Array<{ state: ItemState }>).map((r) => r.state);
+    if (states.some((s) => (OPEN_STATES as readonly string[]).includes(s))) return undefined;
+    if (states.includes("delivered") && this.now().toISOString() < row!.expires_at) {
+      const writes = statement(this.db, "SELECT state FROM write_executions WHERE request_id = ?").all(id) as Array<{ state: string }>;
+      // A delivered item with a write that was not sent is a retry that starts now: the claim comes before the new intent.
+      if (!writes.length || writes.some((w) => w.state === "intent" || w.state === "failed_before_send")) return undefined;
+    }
+    return JSON.stringify({ [ENVELOPE]: 1, connector: stored.connector, version: stored.version, finished: true, payload: clear(stored.payload) });
+  }
 
   create(
     input: {
@@ -146,7 +200,11 @@ export class PendingStore {
   }
 
   private readRequest(req: StoredRequest, applyExpiry = true): PendingRequest {
-    if (applyExpiry && this.now().toISOString() >= req.expires_at) this.expire(req);
+    if (applyExpiry) {
+      if (this.now().toISOString() >= req.expires_at) this.expire(req);
+      this.settle(req.id);
+      if (this.clear.size) req = { ...req, operation: (statement(this.db, "SELECT operation FROM pending_requests WHERE id = ?").get(req.id) as Pick<StoredRequest, "operation">).operation };
+    }
     const items = statement(this.db, "SELECT resource, description, reason, state, count FROM pending_items WHERE request_id = ? ORDER BY rowid")
       .all(req.id) as PendingItemRow[];
     const { native_approval: _native, operation, ...stored } = req;
@@ -202,6 +260,7 @@ export class PendingStore {
         if (!Object.hasOwn(STATE_FOR, answer)) throw new Error("Invalid approval answer");
         if (stmt.run(STATE_FOR[answer], id, uri).changes > 0) changed.push(uri);
       }
+      this.settle(id);
       return changed;
     }).immediate();
   }
@@ -242,7 +301,9 @@ export class PendingStore {
     );
     return this.db.transaction(() => {
       if (!this.get(id)) return [];
-      return uris.filter((uri) => stmt.run(id, uri).changes === 1);
+      const withdrawn = uris.filter((uri) => stmt.run(id, uri).changes === 1);
+      this.settle(id);
+      return withdrawn;
     }).immediate();
   }
 
@@ -255,6 +316,7 @@ export class PendingStore {
       if (!this.get(id)) return [];
       const denied: string[] = [];
       for (const uri of uris) if (stmt.run(id, uri).changes === 1) denied.push(uri);
+      this.settle(id);
       return denied;
     }).immediate();
   }

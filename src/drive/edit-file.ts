@@ -7,7 +7,7 @@ import { z } from "zod";
 import { canonicalJson, type AuditArgs } from "../audit.js";
 import { normalizeAddress } from "../google/address.js";
 import { sharedWithOwner } from "./api.js";
-import type { DriveWrite, RawFile, RawNode, RawState } from "./edit-api.js";
+import type { DriveWrite, RawFile, RawItem, RawNode, RawState } from "./edit-api.js";
 import { fileUri, FOLDER_MIME, folderUri, SHORTCUT_MIME } from "./uri.js";
 
 export type DriveEditTool = "gdrive_trash_file" | "gdrive_restore_file" | "gdrive_copy_file" | "gdrive_share_file";
@@ -53,13 +53,24 @@ const change = z.discriminatedUnion("kind", [
 ]);
 export type DriveChange = z.infer<typeof change>;
 
+/**
+ * The items inside a folder that a deny rule covers, at each depth. The approval shows it, and only the owner reads it: no answer
+ * and no form in the agent's app says that there is such an item. `trashed`: how many of them are in the trash. `shown` has the
+ * first names. `sha256` is over the ID, the name and the trash state of every item.
+ */
+const folderCheck = z.strictObject({ blocked: z.number().int().min(0), trashed: z.number().int().min(0), shown: z.array(z.strictObject({ name: z.string(), folder: z.boolean() })), sha256: z.string() });
+export type FolderCheck = z.infer<typeof folderCheck>;
+
 const operation = z.strictObject({
   version: z.literal(1), source: z.literal("gdrive"), tool: z.enum(["gdrive_trash_file", "gdrive_restore_file", "gdrive_copy_file", "gdrive_share_file"]),
   /** The rule operation. */
   op: z.enum(["copy", "restore", "update", "delete"]),
   /** The approval binds to this account identity. */
   account: z.strictObject({ id: z.string(), address: z.string(), created_at: z.string() }),
-  before: view, places, change, publicArgs: z.record(z.string(), z.union([z.string(), z.number(), z.boolean(), z.null()])), purposeFit: z.number().min(0).max(1).nullable(),
+  before: view, places, change,
+  /** null: not a folder, or a copy. */
+  contents: folderCheck.nullable(),
+  publicArgs: z.record(z.string(), z.union([z.string(), z.number(), z.boolean(), z.null()])), purposeFit: z.number().min(0).max(1).nullable(),
 });
 /** One stored change. The card of the approval and the request to Google both come from `before` and `change`. */
 export type DriveEditOperation = z.infer<typeof operation>;
@@ -73,16 +84,25 @@ export function isStoredDriveEdit(value: unknown): value is DriveEditOperation {
   if (!parsed.success) return false;
   const op = parsed.data;
   return op.change.kind === KIND[op.tool] && op.op === RULE_OP[op.tool] && (op.before.dest !== null) === (op.change.kind === "copy") && (op.places.dest !== null) === (op.change.kind === "copy") &&
+    (op.contents !== null) === (op.places.file.folder && looksInside(op.change)) &&
     canonicalJson(op.publicArgs) === canonicalJson(argsOf(op));
 }
 
+/** What stays of a request after it ended: the tool, the account and the ID of the file. The audit names the same three. */
+const finished = z.strictObject({ finished: z.literal(true), source: z.literal("gdrive"), tool: operation.shape.tool, account: z.string(), file: z.string() });
+export type FinishedDriveEdit = z.infer<typeof finished>;
+export const isFinished = (value: unknown): value is FinishedDriveEdit => finished.safeParse(value).success;
+/** null: a payload that this Warden cannot read. Nothing of it stays. */
+export const finishedOf = (stored: unknown): FinishedDriveEdit | null => isFinished(stored) ? stored
+  : isStoredDriveEdit(stored) ? { finished: true, source: "gdrive", tool: stored.tool, account: stored.account.id, file: uriOf(stored.places.file) } : null;
+
 export const uriOf = (f: { id: string; folder: boolean }): string => f.folder ? folderUri(f.id) : fileUri(f.id);
 /** The audit holds IDs, the role and a hash. It never holds a name or an address. */
-export function argsOf(op: Pick<DriveEditOperation, "account" | "before" | "places" | "change">): AuditArgs {
+export function argsOf(op: Pick<DriveEditOperation, "account" | "before" | "places" | "change" | "contents">): AuditArgs {
   const { change: c, before } = op;
   return { account: op.account.id, file: uriOf(op.places.file), ...(before.dest ? { folder: folderUri(before.dest.id) } : {}),
     ...(c.kind === "share" ? { role: c.role, notify: c.notify } : {}),
-    content_sha256: createHash("sha256").update(canonicalJson({ before, change: c })).digest("hex") };
+    content_sha256: createHash("sha256").update(canonicalJson({ before, change: c, ...(op.contents ? { contents: op.contents } : {}) })).digest("hex") };
 }
 export const sameView = (a: EditView, b: EditView): boolean => canonicalJson(a) === canonicalJson(b);
 /** The request of the approved change. */
@@ -115,6 +135,9 @@ export function accessOf(raw: unknown[] | null | undefined): Permission[] | null
   if (owners.length !== 1 || owners[0]!.type !== "user") return null;
   return list.sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
 }
+/** The addresses of the owners that Google shows. */
+export const ownersOf = (files: RawFile[]): string[] =>
+  [...new Set(files.flatMap((f) => f.owners ?? []).map((o) => o.emailAddress === undefined ? null : normalizeAddress(o.emailAddress)).filter((o) => o !== null))];
 /** True when somebody other than this account has access. */
 export const isShared = (access: Permission[], account: string): boolean =>
   access.some((p) => !(p.type === "user" && p.role === "owner" && p.who === account.trim().toLowerCase()));
@@ -223,12 +246,27 @@ function problemOf(node: RawNode, dest: RawNode | null, c: DriveChange): string 
 /** `state` has a file, and a destination folder for a copy. */
 export function inspect(state: { file: RawNode; dest: RawNode | null }, c: DriveChange, account: string): Inspection {
   const { file, dest } = state;
-  const owners = [file.file, ...(dest ? [dest.file] : [])].flatMap((f) => f.owners ?? []).map((o) => o.emailAddress === undefined ? null : normalizeAddress(o.emailAddress)).filter((o) => o !== null);
-  const found = { places: { file: placeOf(file, account), dest: dest ? placeOf(dest, account) : null }, owners: [...new Set(owners)] };
+  const found = { places: { file: placeOf(file, account), dest: dest ? placeOf(dest, account) : null }, owners: ownersOf([file.file, ...(dest ? [dest.file] : [])]) };
   const problem = problemOf(file, dest, c);
   return problem ? { ...found, problem, view: null } : { ...found, problem: null, view: { file: viewOf(file, c.kind === "restore"), dest: dest ? viewOf(dest, false) : null } };
 }
 /** A copy needs both. */
-export const isWhole = (state: RawState, c: DriveChange): state is { file: RawNode; dest: RawNode | null } => state.file !== null && (c.kind !== "copy" || state.dest !== null);
+export const isWhole = (state: RawState, c: DriveChange): state is RawState & { file: RawNode } => state.file !== null && (c.kind !== "copy" || state.dest !== null);
 /** The rules cannot know who has access to the files inside a folder, so a restore of a folder counts as exposed. */
 export const isExposed = (p: Places, c: DriveChange): boolean => c.kind === "copy" ? p.dest!.exposed : c.kind === "restore" ? p.file.exposed || p.file.folder || p.file.orphan : true;
+
+/* ---------- The items inside a folder ---------- */
+
+/** A trash, a restore and a share of a folder touch every item inside it, also the ones in the trash. Google Drive cannot copy a folder. */
+export const looksInside = (c: DriveChange): boolean => c.kind !== "copy";
+/** The items inside the folder. null: Warden did not read all of them, or not all the facts that a deny rule can name. */
+export const itemsOf = (node: RawNode): RawItem[] | null =>
+  node.items?.every(({ file }) => file.name !== undefined && file.mimeType && file.trashed !== undefined && ownerOf(file)) ? node.items : null;
+const SHOWN = 10;
+/** The order does not depend on the order of Google's answer. The folders come first. */
+export function checkOf(blocked: RawItem[]): FolderCheck {
+  const list = [...new Map(blocked.map(({ file }) => [file.id, { id: file.id, name: file.name!, folder: file.mimeType === FOLDER_MIME, trashed: file.trashed! }])).values()]
+    .sort((a, b) => Number(b.folder) - Number(a.folder) || (a.name < b.name ? -1 : a.name > b.name ? 1 : a.id < b.id ? -1 : 1));
+  return { blocked: list.length, trashed: list.filter((i) => i.trashed).length, shown: list.slice(0, SHOWN).map(({ name, folder }) => ({ name, folder })), sha256: createHash("sha256").update(canonicalJson(list)).digest("hex") };
+}
+export const sameCheck = (a: FolderCheck | null, b: FolderCheck | null): boolean => canonicalJson(a) === canonicalJson(b);

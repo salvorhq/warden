@@ -2,7 +2,7 @@ import type { Call, CallOpening, Lifecycle } from "../application/lifecycle.js";
 import { EDIT_CARD, type Connector } from "../application/connector.js";
 import { approvalPath, approved, textWithin, type CallContext } from "../application/context.js";
 import { assertWholeRequestItem, ownerBase, wholeRequestReview } from "../application/owner.js";
-import type { AuditEntry, AuditItem } from "../audit.js";
+import { canonicalJson, type AuditEntry, type AuditItem } from "../audit.js";
 import { cardText } from "../calendar/edit-card.js";
 import { codePoint, prohibitedSign } from "../calendar/edit-event.js";
 import { WRITE_DONE_MESSAGE, WRITE_UNKNOWN_NOTE, WRITE_UNRECORDED_MESSAGE, writeUnknownMessage, type WriteExecution } from "../executions.js";
@@ -15,7 +15,8 @@ import type { ApprovalItem, ItemAnswer, PendingInfo, ResourceDecision, Status } 
 import { DriveScopeError } from "./api.js";
 import { DriveHttpError, NotSentError, type DriveEditApi, type RawState, type ReadTarget, type Role } from "./edit-api.js";
 import { driveEditCard } from "./edit-card.js";
-import { argsOf, inspect, isExposed, isStoredDriveEdit, isWhole, RULE_OP, sameView, uriOf, writeOf, type DriveChange, type DriveEditOperation, type DriveEditTool, type EditView, type Place, type Places } from "./edit-file.js";
+import { argsOf, checkOf, finishedOf, inspect, isExposed, isFinished, isStoredDriveEdit, isWhole, itemsOf, looksInside, RULE_OP, sameCheck, sameView, uriOf, writeOf,
+  type DriveChange, type DriveEditOperation, type DriveEditTool, type EditView, type FinishedDriveEdit, type FolderCheck, type Place, type Places } from "./edit-file.js";
 import type { DriveEditPolicy } from "./edit-policy.js";
 import { Refusal, type DriveFlow } from "./flow.js";
 import { driveIdOf, fileUri } from "./uri.js";
@@ -42,14 +43,16 @@ interface Dependencies {
   apiFor: (account: EmailAccountRow) => DriveEditApi;
 }
 interface Frame {
-  call: Call; ctx: CallContext; entry: AuditEntry; op?: DriveEditOperation; answer?: ItemAnswer; answerChanged?: boolean;
+  call: Call; ctx: CallContext; entry: AuditEntry; op?: DriveEditOperation;
+  /** In place of `op`, when the request ended before this call and its details are gone. */
+  finished?: FinishedDriveEdit; answer?: ItemAnswer; answerChanged?: boolean;
   /** The ID of the copy, after Google confirmed it. */
   copy?: string;
   /** Set while check_request reads the file again before a repeated form. A final refusal then ends the request. */
   rechecks?: boolean;
 }
 /** What the gate judges. `before`: the state that the approval shows. Absent: no request exists yet. */
-interface Target { tool: DriveEditTool; account: DriveEditOperation["account"]; change: DriveChange; before?: EditView }
+interface Target { tool: DriveEditTool; account: DriveEditOperation["account"]; change: DriveChange; before?: EditView; contents?: FolderCheck | null }
 class Stopped extends Refusal {
   constructor(note: "denied" | "rules_changed", readonly decision: ResourceDecision, message: string | null = null) { super("not_available", note, message); }
 }
@@ -76,6 +79,7 @@ const bad = (message: string | null = null): Refusal => new Refusal("not_availab
 const NEED: Record<DriveEditTool, string> = Object.freeze({ gdrive_trash_file: "Move a file to the trash of the owner's Google Drive", gdrive_restore_file: "Restore a file from the trash of the owner's Google Drive",
   gdrive_copy_file: "Copy a file in the owner's Google Drive", gdrive_share_file: "Share a file of the owner's Google Drive with another person" });
 const ROLES: readonly string[] = Object.freeze(["reader", "commenter", "writer"]);
+const ENDED = "Warden removed the details of the file when this request ended.";
 /** A place that Warden did not read yet. Only the deny rules use it. */
 const unread = (id: string): Place => ({ id, folder: true, levels: [], unresolved: false, orphan: false, foreign: false, exposed: true });
 
@@ -86,9 +90,9 @@ const unread = (id: string): Place => ({ id, folder: true, levels: [], unresolve
  * each try of the write.
  */
 export class DriveEditFlow {
-  readonly connector: Connector<DriveEditOperation>;
+  readonly connector: Connector<DriveEditOperation | FinishedDriveEdit>;
   constructor(private readonly deps: Dependencies) {
-    this.connector = deps.lifecycle.register<Connector<DriveEditOperation>>({
+    this.connector = deps.lifecycle.register<Connector<DriveEditOperation | FinishedDriveEdit>>({
       id: "gdrive_edit", source: "gdrive", needsPurpose: true,
       tools: [
         { name: "gdrive_trash_file", handler: (ctx, input: TrashFileInput) => this.trashFile(ctx, input) },
@@ -99,20 +103,24 @@ export class DriveEditFlow {
       available: () => deps.drive.available(),
       payload: { version: 1, adopt: () => null,
         check: (op, items) => { assertWholeRequestItem(items, DRIVE_REQUEST_ITEM); if (!isStoredDriveEdit(op)) throw new Error("The Google Drive change is not consistent."); },
-        read: (version, payload) => version === 1 && isStoredDriveEdit(payload) ? payload : null },
+        read: (version, payload) => version === 1 && (isStoredDriveEdit(payload) || isFinished(payload)) ? payload : null,
+        finished: finishedOf },
       resume: async (ctx, requestId, answer) => ({ ...(await this.resume(ctx, requestId, answer)), items: [] }),
       owner: {
         // The request row holds the headline only. The owner reads the whole change from the payload.
         summary: (request, op) => {
+          if (isFinished(op)) return { ...ownerBase(request), question: [request.question, ENDED].filter(Boolean).join(" "),
+            operation: { op: RULE_OP[op.tool], args: { account: op.account, file: op.file } }, items: request.items };
           const card = driveEditCard(op);
           return { ...ownerBase(request), question: cardText(card), operation: { op: op.op, args: op.publicArgs },
             items: [{ resource: DRIVE_REQUEST_ITEM, description: requestItem().description, reason: "Allow this one Drive change.",
               state: request.items[0]?.state ?? "expired", count: null }], [EDIT_CARD]: card };
         },
         review: (request, op, answer, resource) => wholeRequestReview({ request, answer, resource, item: DRIVE_REQUEST_ITEM, what: "Google Drive change",
-          question: `${op.change.kind} Google Drive`, source: "gdrive", args: op.publicArgs,
+          // A finished request has no item that waits, so its review never records an answer.
+          question: isFinished(op) ? op.tool : `${op.change.kind} Google Drive`, source: "gdrive", args: isFinished(op) ? {} : op.publicArgs,
           // A deny rule that is newer than the request defeats the approval.
-          answers: (selected) => Object.fromEntries(selected.map((item) => [item.resource, answer === "allow_once" && this.decide(op, request.agent).kind === "deny" ? "deny" : answer])) }),
+          answers: (selected) => Object.fromEntries(selected.map((item) => [item.resource, answer === "allow_once" && (isFinished(op) || this.decide(op, request.agent).kind === "deny") ? "deny" : answer])) }),
       },
     });
   }
@@ -129,7 +137,7 @@ export class DriveEditFlow {
       const email = this.email(input.email);
       if (!ROLES.includes(input.role)) throw bad("Give role as reader, commenter or writer. Warden cannot make another person the owner.");
       if (input.send_notification_email !== undefined && typeof input.send_notification_email !== "boolean") throw bad("Give send_notification_email as true or false.");
-      return { kind: "share", email, role: input.role, notify: input.send_notification_email ?? false };
+      return { kind: "share", email, role: input.role, notify: input.send_notification_email ?? true };
     });
   }
 
@@ -149,11 +157,11 @@ export class DriveEditFlow {
         // A deny on an ID, the account or the new person ends the call before Warden reads the file.
         const known = this.deps.policy.denied({ agent: ctx.agent.id, tool, account: row.id, places: guess, people: this.added(change) });
         if (known) throw new Stopped("denied", known, FILE_UNAVAILABLE);
-        const raw = await this.deps.apiFor(row).read({ file, dest, folderAccess: change.kind === "restore" }).catch((error: unknown) => { throw this.refusalOf(error); });
+        const raw = await this.deps.apiFor(row).read({ file, dest, folderAccess: change.kind === "restore", contents: looksInside(change) }).catch((error: unknown) => { throw this.refusalOf(error); });
         // The first account that can see the file serves it. A copy needs the folder in the same account.
         if (!isWhole(raw, change)) continue;
-        const { view, places } = this.gate(ctx.agent.id, { tool, account, change }, raw);
-        return this.start(frame, { version: 1, source: "gdrive", tool, op: RULE_OP[tool], account, before: view, places, change, publicArgs: {}, purposeFit: null });
+        const { view, places, contents } = this.gate(ctx.agent.id, { tool, account, change }, raw);
+        return this.start(frame, { version: 1, source: "gdrive", tool, op: RULE_OP[tool], account, before: view, places, change, contents, publicArgs: {}, purposeFit: null });
       }
       throw new Refusal("not_available", "unknown_file", FILE_UNAVAILABLE);
     });
@@ -162,12 +170,12 @@ export class DriveEditFlow {
   /* ---------- The gate ---------- */
 
   private added(change: DriveChange): string[] { return change.kind === "share" ? [change.email] : []; }
-  private judge(agent: string, tool: DriveEditTool, account: string, places: Places, owners: string[], change: DriveChange, purposeFit: number | null): ResourceDecision {
-    return this.deps.policy.decide({ agent, tool, account, places, people: [...new Set([...owners, ...this.added(change)])], exposed: isExposed(places, change), purposeFit });
+  private judge(agent: string, tool: DriveEditTool, account: string, places: Places, owners: string[], change: DriveChange, contents: FolderCheck | null, purposeFit: number | null): ResourceDecision {
+    return this.deps.policy.decide({ agent, tool, account, places, people: [...new Set([...owners, ...this.added(change)])], exposed: isExposed(places, change), blocked: !!contents?.blocked, purposeFit });
   }
   /** The rules on the stored change. It uses the folders and the access of the approved state. */
   private decide(op: DriveEditOperation, agent: string): ResourceDecision {
-    return this.judge(agent, op.tool, op.account.id, op.places, [op.before.file.owner.email, ...(op.before.dest ? [op.before.dest.owner.email] : [])], op.change, op.purposeFit);
+    return this.judge(agent, op.tool, op.account.id, op.places, [op.before.file.owner.email, ...(op.before.dest ? [op.before.dest.owner.email] : [])], op.change, op.contents, op.purposeFit);
   }
   /** The account is still the one of the request, and it can still write. Local facts only. */
   private bound(account: DriveEditOperation["account"]): EmailAccountRow {
@@ -178,20 +186,26 @@ export class DriveEditFlow {
   }
   /**
    * The one gate of the four tools. `raw` is a read of this moment. The order is: the account, the rules on the file, the folders and
-   * the people, the version 1 limits, and the approved state. It is synchronous: nothing can change between the gate and the
+   * the people, the version 1 limits, the items inside a folder, and the approved state. It is synchronous: nothing can change between the gate and the
    * request that follows it. `decision` has the rules of now on the folders and the access of now.
    */
-  private gate(agent: string, t: Target, raw: RawState, purposeFit: number | null = 1): { view: EditView; places: Places; decision: ResourceDecision } {
+  private gate(agent: string, t: Target, raw: RawState, purposeFit: number | null = 1): { view: EditView; places: Places; contents: FolderCheck | null; decision: ResourceDecision } {
     this.bound(t.account);
     const changed = () => new Refusal("not_available", "file_changed", FILE_CHANGED);
     if (!isWhole(raw, t.change)) throw t.before ? changed() : new Refusal("not_available", "unknown_file", FILE_UNAVAILABLE);
-    const { places, owners, problem, view } = inspect(raw, t.change, t.account.address);
-    const decision = this.judge(agent, t.tool, t.account.id, places, owners, t.change, purposeFit);
+    const { places, owners, problem: limit, view } = inspect(raw, t.change, t.account.address);
+    const inside = places.file.folder && looksInside(t.change);
+    const items = inside ? itemsOf(raw.file) : null;
+    const contents = items && checkOf(this.deps.policy.blockedInside({ agent, tool: t.tool, account: t.account.id }, items));
+    // The same words with and without a blocked item: the agent must not learn that there is one.
+    const unchecked = looksInside(t.change) ? "it cannot check every item in this folder" : "a folder changed during the check";
+    const problem = limit ?? (raw.changed || inside && !items ? unchecked : null);
+    const decision = this.judge(agent, t.tool, t.account.id, places, owners, t.change, contents, purposeFit);
     if (decision.kind === "deny") throw new Stopped("denied", decision, FILE_UNAVAILABLE);
     if (t.before) {
-      if (problem !== null || !sameView(view!, t.before)) throw changed();
+      if (problem !== null || !sameView(view!, t.before) || !sameCheck(contents, t.contents ?? null)) throw changed();
     } else if (problem !== null) throw new Refusal("not_available", "file_not_supported", `Warden cannot make this change: ${problem}. Tell the owner to make it in Google Drive.`);
-    return { view: view!, places, decision };
+    return { view: view!, places, contents, decision };
   }
 
   /* ---------- Request and approval ---------- */
@@ -214,16 +228,26 @@ export class DriveEditFlow {
     frame.call.assertAuthorized();
     if (!frame.call.requestId) return undefined;
     const request = frame.call.request();
-    const stored = frame.call.payloadOf<DriveEditOperation>(request);
-    if (!request || request.agent !== frame.ctx.agent.id || !stored || JSON.stringify(stored) !== JSON.stringify(frame.op)) throw new Error("The approval authority changed.");
+    const stored = frame.call.payloadOf<DriveEditOperation | FinishedDriveEdit>(request);
+    // The request can end while this call waits, such as with a denial in Warden. Its details are then gone, and it can give nothing.
+    const same = isFinished(stored) ? canonicalJson(stored) === canonicalJson(frame.finished ?? finishedOf(frame.op)) && !["pending", "approved_once", "approved_always"].includes(request!.items[0]?.state ?? "")
+      : JSON.stringify(stored) === JSON.stringify(frame.op);
+    if (!request || request.agent !== frame.ctx.agent.id || !stored || !same) throw new Error("The approval authority changed.");
     return request;
   }
+  /**
+   * Chat approval lets an agent answer for itself, so a change never uses it. The approval of a folder can name items that a deny
+   * rule covers, and a form goes through the agent's app. So each change of a folder is for the web app and the CLI only, also
+   * when it has no such item: a form for some folders only would tell the agent which ones have them.
+   */
+  private path(frame: Frame): "elicitation" | "owner" {
+    return approvalPath(frame.ctx) === "elicitation" && !frame.op?.places.file.folder ? "elicitation" : "owner";
+  }
   private async prompt(frame: Frame, request: PendingRequest): Promise<void> {
-    // Chat approval lets an agent answer for itself, so a change never uses it.
-    const path = approvalPath(frame.ctx);
-    frame.entry.approval_path = path === "chat" ? "owner" : path; frame.entry.weak = false;
+    const path = this.path(frame);
+    frame.entry.approval_path = path; frame.entry.weak = false;
     if (request.items[0]?.state !== "pending") return;
-    const result = await frame.call.prompt({ question: cardText(driveEditCard(frame.op!)), purpose: request.purpose, items: [requestItem()], drive: { write: true, edit: true } });
+    const result = await frame.call.prompt({ question: cardText(driveEditCard(frame.op!)), purpose: request.purpose, items: [requestItem()], drive: { write: true, edit: true } }, { ownerOnly: path === "owner" });
     const answer = result.kind === "answered" ? result.answers[DRIVE_REQUEST_ITEM] : undefined;
     if (answer !== undefined) this.answer(frame, answer === "allow_once" ? "allow_once" : "deny");
   }
@@ -253,7 +277,7 @@ export class DriveEditFlow {
     try {
       const decision = this.decide(op, frame.ctx.agent.id);
       if (decision.kind === "deny") throw new Stopped("denied", decision);
-      if (approvalPath(frame.ctx) === "elicitation") await this.reread(frame);
+      if (this.path(frame) === "elicitation") await this.reread(frame);
     } catch (error) { if (waits()) throw error; }
     frame.rechecks = false;
   }
@@ -263,16 +287,17 @@ export class DriveEditFlow {
     const raw = await this.deps.apiFor(this.bound(op.account)).read(this.readOf(op)).catch((error: unknown) => { throw this.refusalOf(error); });
     this.gate(frame.ctx.agent.id, op, raw);
   }
-  private readOf(op: DriveEditOperation): ReadTarget { return { file: op.before.file.id, dest: op.before.dest?.id ?? null, folderAccess: op.change.kind === "restore" }; }
+  private readOf(op: DriveEditOperation): ReadTarget { return { file: op.before.file.id, dest: op.before.dest?.id ?? null, folderAccess: op.change.kind === "restore", contents: looksInside(op.change) }; }
 
   resume(ctx: CallContext, requestId: string, answer?: "allow_once" | "deny"): Promise<DriveEditResponse> {
     return this.run(ctx, { tool: answer === undefined ? "check_request" : "approve_request", purpose: null, taskId: null }, async (frame) => {
       if (!textWithin(requestId, 100) || answer !== undefined && !["allow_once", "deny"].includes(answer)) throw bad();
       const request = frame.call.stored(requestId);
-      const stored = frame.call.payloadOf<DriveEditOperation>(request);
+      const stored = frame.call.payloadOf<DriveEditOperation | FinishedDriveEdit>(request);
       if (!request || !stored || request.agent !== ctx.agent.id) throw new Refusal("not_available", "unknown_request", null);
-      frame.op = stored; frame.call.adopt(request);
-      Object.assign(frame.entry, { purpose: request.purpose, task_id: request.task_id, args: stored.publicArgs });
+      if (isFinished(stored)) frame.finished = stored; else frame.op = stored;
+      frame.call.adopt(request);
+      Object.assign(frame.entry, { purpose: request.purpose, task_id: request.task_id, args: isFinished(stored) ? { account: stored.account, file: stored.file } : stored.publicArgs });
       // The answer of approve_request is the agent's word. It never approves a change, in each approval mode.
       if (answer === "allow_once") throw new Refusal("not_available", "chat_approval_not_for_writes", CHAT_WRITE);
       if (answer !== undefined) {
@@ -382,12 +407,13 @@ export class DriveEditFlow {
       // The give-back of a write that Google did not make came first. These refusals end the request.
       if ((step?.outcome === "failed_before_send" || frame.rechecks) && FINAL.includes(outcome)) ledger.deny([DRIVE_REQUEST_ITEM]);
       const request = ledger.request();
-      const file = op ? uriOf(op.places.file) : typeof frame.entry.args?.file === "string" ? frame.entry.args.file : null;
+      const about = op ? { account: op.account.id, file: uriOf(op.places.file) } : frame.finished;
+      const file = about ? about.file : typeof frame.entry.args?.file === "string" ? frame.entry.args.file : null;
       if (file && current) {
         frame.entry.items.push({ resource: file, rule: current.reason, rule_source: current.ruleSource, decision: current.kind,
           ...(op ? { account: op.account.id } : {}), outcome: changed ? "written" : outcome === "already_delivered" || outcome === "denied" ? outcome : "not_returned", delivered_count: changed ? 1 : 0 });
       }
-      if (request && op) {
+      if (request && about) {
         const state = request.items[0]!.state;
         const claimed = !!step?.claimed.length;
         const item: AuditItem = { resource: DRIVE_REQUEST_ITEM, rule: "query approval", decision: "ask", delivered_count: changed ? 1 : 0,
@@ -395,7 +421,7 @@ export class DriveEditFlow {
         if (frame.answer) { if (frame.answerChanged) item.approval = frame.answer; else item.ignored_answer = frame.answer; }
         frame.entry.items.push(item);
       }
-      const pending = request && op ? this.pendingInfo(request) : null;
+      const pending = request && about ? this.pendingInfo(request) : null;
       const status: Status = changed || request?.items[0]?.state === "pending" ? "ok" : "not_available";
       const copy = changed && frame.copy !== undefined ? fileUri(frame.copy) : null;
       if (!changed && outcome !== "pending") frame.entry.note = outcome;
@@ -403,8 +429,8 @@ export class DriveEditFlow {
       if (note) frame.entry.note = note;
       frame.entry.status = status;
       // A denial names no account and no file, like a refusal for an unknown file.
-      const known = op && outcome !== "denied";
-      return { status, source: "gdrive", account: known ? op.account.id : null, file_uri: known ? file : null, new_file_uri: copy, changed, pending,
+      const known = outcome !== "denied" ? about : undefined;
+      return { status, source: "gdrive", account: known ? known.account : null, file_uri: known ? file : null, new_file_uri: copy, changed, pending,
         message: message ?? (outcome === "already_delivered" ? "This request was already used. Submit a new request." : null) };
     });
   }

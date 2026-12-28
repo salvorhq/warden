@@ -29,7 +29,7 @@ describe("the write of each tool", () => {
     // No write can reach a shared drive, and no copy takes the default visibility of an organization.
     expect(s.google.writes[0]!.params).not.toHaveProperty("supportsAllDrives");
     expect(s.google.writes[0]!.params.ignoreDefaultVisibility).toBe(tool === "gdrive_copy_file" ? "true" : undefined);
-    expect(s.google.writes[0]!.params.sendNotificationEmail).toBe(tool === "gdrive_share_file" ? "false" : undefined);
+    expect(s.google.writes[0]!.params.sendNotificationEmail).toBe(tool === "gdrive_share_file" ? "true" : undefined);
     expect(s.execution()).toEqual(["succeeded"]);
     // A retry reads the first result.
     expect(await s.check(s.idOf(first))).toMatchObject({ changed: false, message: expect.stringContaining("already") });
@@ -53,6 +53,21 @@ describe("the write of each tool", () => {
     const s = setup();
     expect(await s.approve(await s.edit.shareFile(s.ctx(), { file: file$("budget"), email: "Kim@Partner.example", role, send_notification_email: true, ...P }))).toMatchObject({ changed: true });
     expect(s.google.writes[0]).toMatchObject({ params: { sendNotificationEmail: "true" }, body: { type: "user", role, emailAddress: KIM } });
+  });
+  it("a share sends an email by default, and none when the agent says so. The approval binds the choice", async () => {
+    for (const [given, sent, words] of [[undefined, true, "Warden asks Google to send an email to this person."], [true, true, "Warden asks Google to send an email to this person."], [false, false, "Warden asks Google to send no email."]] as const) {
+      const s = setup();
+      const r = await s.edit.shareFile(s.ctx(), { file: file$("budget"), email: KIM, role: "reader", ...(given === undefined ? {} : { send_notification_email: given }), ...P });
+      expect(s.rows(r).Notification).toBe(words);
+      expect(s.app.owner.show(s.idOf(r)).operation!.args).toMatchObject({ notify: sent });
+      // A stored choice that is not the approved one does not count.
+      const { operation } = s.app.db.prepare("SELECT operation FROM pending_requests").get() as { operation: string };
+      s.app.db.prepare("UPDATE pending_requests SET operation = ?").run(operation.replace(`"notify":${sent}`, `"notify":${!sent}`));
+      expect(s.app.owner.show(s.idOf(r)).unreadable).toBe(true);
+      s.app.db.prepare("UPDATE pending_requests SET operation = ?").run(operation);
+      expect(await s.approve(r)).toMatchObject({ changed: true });
+      expect(s.google.writes[0]!.params.sendNotificationEmail).toBe(String(sent));
+    }
   });
   it("never sends a DELETE request", async () => {
     for (const tool of TOOLS) {
@@ -190,7 +205,8 @@ describe("the result of the write", () => {
     }
   });
   it.each(TOOLS)("%s: a rate limit gives the approval back, and a refusal ends it", async (tool) => {
-    for (const [answer, state] of [[status(429), "approved_once"], [status(403, "userRateLimitExceeded"), "approved_once"], [status(403, "insufficientFilePermissions"), "denied"], [status(400), "denied"], [status(404), "denied"]] as const) {
+    // HTTP 400 to a share with an email is no proof, so it is not in this list for a share.
+    for (const [answer, state] of [[status(429), "approved_once"], [status(403, "userRateLimitExceeded"), "approved_once"], [status(403, "insufficientFilePermissions"), "denied"], ...(tool === "gdrive_share_file" ? [] : [[status(400), "denied"] as const]), [status(404), "denied"]] as const) {
       const s = setup();
       const id = s.idOf(await CALLS[tool].run(s));
       s.app.owner.decide(id, "allow_once");
@@ -207,6 +223,11 @@ describe("the result of the write", () => {
     s.google.nextWrite = [status(400, "invalidSharingRequest")];
     await s.approve(r);
     expect(s.execution()).toEqual(["outcome_unknown"]);
+    const t = setup();
+    const q = await t.edit.shareFile(t.ctx(), { file: file$("budget"), email: KIM, role: "reader", send_notification_email: false, ...P });
+    t.google.nextWrite = [status(400)];
+    await t.approve(q);
+    expect(t.execution()).toEqual(["failed_before_send"]);
   });
   it("an answer with another kind of access is no success", async () => {
     for (const answer of [{ type: "group", role: "reader", emailAddress: KIM }, { type: "user", role: "writer", emailAddress: KIM }, { type: "user", role: "reader", emailAddress: "other@partner.example" },

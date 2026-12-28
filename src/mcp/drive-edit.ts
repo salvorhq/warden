@@ -8,9 +8,12 @@ import { toolReply } from "./reply.js";
 import { shared } from "./tools.js";
 
 const PENDING = "If the result has 'pending', follow its message, then call check_request. approve_request cannot approve this change. ";
-const LIMITS = "Warden refuses shared drives, shortcuts, files with published or limited access, and files for which Google does not show everybody with access. " +
-  "If the file, its folder or the access changes before Warden writes, Warden makes no change, and you must submit a new request. " +
+const REFUSED = "Warden refuses shared drives, shortcuts, files with published or limited access, and files for which Google does not show everybody with access. ";
+const RESULT = "If the file, its folder or the access changes before Warden writes, Warden makes no change, and you must submit a new request. " +
   "The answer holds no details of the file. If Warden does not know the result, do not submit the change again: tell the owner. ";
+const LIMITS = REFUSED + RESULT;
+/** Not for a copy: Google Drive cannot copy a folder, and Warden does not look inside the destination folder. */
+const FOLDER_LIMITS = REFUSED + "Warden also refuses a folder when it cannot check every item in it. " + RESULT;
 
 export const driveEditOutput = {
   status: z.enum(["ok", "not_available", "clarify", "resolver_unavailable"]),
@@ -37,13 +40,13 @@ export function registerDriveEditTools(server: McpServer, flow: DriveEditFlow, c
   return [
     server.registerTool("gdrive_trash_file", {
       description: "Move one Google Drive file or folder to the trash. A folder takes everything in it to the trash. Warden never deletes a file for good. " +
-        "The owner approves each move to the trash. No rule can allow it. " + LIMITS + PENDING,
+        "The owner approves each move to the trash. No rule can allow it. " + FOLDER_LIMITS + PENDING,
       inputSchema: shared("gdrive_trash_file.in", () => common),
       outputSchema: outputSchema(), annotations: { ...annotations, destructiveHint: true },
     }, async (args, extra) => toolReply(await flow.trashFile(await context(extra), args))),
     server.registerTool("gdrive_restore_file", {
       description: "Restore one file or folder from the Google Drive trash. A folder brings back everything in it. " +
-        "The owner approves each restore, unless nobody else has access to the file and the owner made a rule for restores in its folder. " + LIMITS + PENDING,
+        "The owner approves each restore, unless nobody else has access to the file and the owner made a rule for restores in its folder. " + FOLDER_LIMITS + PENDING,
       inputSchema: shared("gdrive_restore_file.in", () => common),
       outputSchema: outputSchema(), annotations: { ...annotations, destructiveHint: false },
     }, async (args, extra) => toolReply(await flow.restoreFile(await context(extra), args))),
@@ -58,11 +61,11 @@ export function registerDriveEditTools(server: McpServer, flow: DriveEditFlow, c
     server.registerTool("gdrive_share_file", {
       description: "Share one Google Drive file or folder with one person, by email address. For a folder, the person gets access to this folder. Files and subfolders normally inherit that access. Some subfolders can restrict access. " +
         "Warden cannot share with a link, a group or a whole domain, and it cannot change the owner. You need access to read the file. " +
-        "The owner approves each share. No rule can allow it. " + LIMITS + PENDING,
+        "The owner approves each share. No rule can allow it. " + FOLDER_LIMITS + PENDING,
       inputSchema: shared("gdrive_share_file.in", () => ({ ...common,
         email: z.string().min(3).max(254).describe("The email address of one person."),
         role: z.enum(["reader", "commenter", "writer"]).describe("reader can view, commenter can comment, writer can edit."),
-        send_notification_email: z.boolean().default(false).describe("Ask Google to send an email about it to this person. Default false.") })),
+        send_notification_email: z.boolean().default(true).describe("Ask Google to send an email about it to this person. Default true, as in Google Drive. Give false to send no email.") })),
       outputSchema: outputSchema(), annotations: { ...annotations, destructiveHint: true },
     }, async (args, extra) => toolReply(await flow.shareFile(await context(extra), args))),
   ];

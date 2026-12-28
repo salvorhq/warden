@@ -1,5 +1,6 @@
 /**
  * The approval text of a trash, a restore, a copy and a share. The web app, the CLI and the MCP form all show the same rows.
+ * A change of a folder has no MCP form, because its text can hold the warning about blocked items.
  * A text that Warden writes (the new name, the address) shows exactly, with codes for the signs that have no clear form.
  * A name that is in Google Drive already is there to recognize the file, so its special spaces are usual spaces here, and a
  * quotation mark in it is '. The check before the write compares the name as Google gives it, not this text.
@@ -7,7 +8,7 @@
 import type { EditCard } from "../application/connector.js";
 import { visible } from "../calendar/edit-card.js";
 import { quotedName } from "../text.js";
-import { isShared, type DriveEditOperation, type FileView, type Permission } from "./edit-file.js";
+import { isShared, type DriveEditOperation, type FileView, type FolderCheck, type Permission } from "./edit-file.js";
 import { typeWords } from "./summary.js";
 import { FOLDER_MIME } from "./uri.js";
 
@@ -40,7 +41,26 @@ const owner = (f: FileView): string => `${f.owner.me ? "you, " : f.owner.name ? 
 /** "Google Doc", or for a type without words of its own also the media type. */
 const type = (f: FileView): string => { const words = typeWords(f.mimeType); return words === "file" ? `file (${visible(f.mimeType)})` : words; };
 
-export function driveEditCard(op: Pick<DriveEditOperation, "before" | "change" | "account">): EditCard {
+/** The warning about the items that a deny rule covers. No row when there are none. */
+function warning(check: FolderCheck | null, effect: (check: FolderCheck) => string): EditCard["rows"] {
+  if (!check?.blocked) return [];
+  const more = check.blocked - check.shown.length;
+  return [["Warning", `Deny rules cover ${check.blocked === 1 ? "1 item" : `${check.blocked} items`} in this folder: ${check.shown.map((i) => `${i.folder ? "the folder " : ""}${known(i.name)}`).join(", ")}${more ? ` and ${more} more` : ""}. ${effect(check)}`]];
+}
+
+/** What a trash does to the blocked items. One that is in the trash already does not move. */
+function trashEffect({ blocked, trashed }: FolderCheck): string {
+  if (!trashed) return "If you approve, they go to the trash too.";
+  if (trashed === blocked) return `${blocked === 1 ? "It is" : "They are all"} in the trash already.`;
+  return `${trashed} of them ${trashed === 1 ? "is" : "are"} in the trash already. If you approve, the others go to the trash too.`;
+}
+/** What a share does to the blocked items. An item in the trash can still get the access of its folder. */
+function shareEffect({ blocked, trashed }: FolderCheck): string {
+  const where = !trashed ? "" : trashed === blocked ? `${blocked === 1 ? "It is" : "They are all"} in the trash. ` : `${trashed} of them ${trashed === 1 ? "is" : "are"} in the trash. `;
+  return `${where}If you approve, this person can get access to ${!trashed ? "them too" : blocked === 1 ? "it too" : "all of them"}.`;
+}
+
+export function driveEditCard(op: Pick<DriveEditOperation, "before" | "change" | "account" | "contents">): EditCard {
   const { before: { file, dest }, change: c, account } = op;
   const isFolder = file.mimeType === FOLDER_MIME;
   const what = isFolder ? "folder" : "file";
@@ -52,11 +72,12 @@ export function driveEditCard(op: Pick<DriveEditOperation, "before" | "change" |
   switch (c.kind) {
     case "trash":
       return card(`Move a ${what} to the trash of your Google Drive.`, [[label, known(file.name)],
-        ...contents("Everything in this folder goes to the trash with it, also the folders inside it."), ...about, ...access,
+        ...contents("Everything in this folder goes to the trash with it, also the folders inside it."), ...warning(op.contents, trashEffect), ...about, ...access,
         ["After the change", "Google deletes a file in the trash after 30 days. Until then, you can restore it."]]);
     case "restore":
       return card(`Restore a ${what} from the trash of your Google Drive.`, [[label, known(file.name)],
-        ...contents("Everything in this folder comes back with it, also the folders inside it. People with access to a file in it can open that file again."), ...about,
+        ...contents("Everything in this folder comes back with it, also the folders inside it. People with access to a file in it can open that file again."),
+        ...warning(op.contents, () => "If you approve, they can come back too."), ...about,
         ["Access after the restore", people(file.access, account.address)],
         ...file.folders.map((f): [string, string] => [`Access to the folder ${known(f.name)}`, people(f.access ?? [], account.address)])]);
     case "copy":
@@ -68,6 +89,7 @@ export function driveEditCard(op: Pick<DriveEditOperation, "before" | "change" |
     case "share":
       return card(`Share a ${what} of your Google Drive with one person.`, [[label, known(file.name)], ["Share with", c.email], ["New role", ROLE[c.role]],
         ...contents("This person gets access to this folder. Files and subfolders normally inherit that access. Some subfolders can restrict access."),
+        ...warning(op.contents, shareEffect),
         ["Notification", c.notify ? "Warden asks Google to send an email to this person." : "Warden asks Google to send no email."], ...about, ...access]);
   }
 }

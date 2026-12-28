@@ -4,9 +4,10 @@ import type { RuleOperation } from "../messages/types.js";
 import { applyPurpose } from "../policy.js";
 import type { RuleStore } from "../rules.js";
 import type { ResourceDecision, RuleSource } from "../types.js";
-import { RULE_OP, uriOf, type DriveEditTool, type Place, type Places } from "./edit-file.js";
+import type { RawItem } from "./edit-api.js";
+import { ownersOf, RULE_OP, uriOf, type DriveEditTool, type Place, type Places } from "./edit-file.js";
 import type { DrivePolicy, DriveTarget } from "./policy.js";
-import { ALL_DRIVE, fileUri, folderUri } from "./uri.js";
+import { ALL_DRIVE, fileUri, FOLDER_MIME, folderUri } from "./uri.js";
 
 export interface DriveEditInput {
   agent: string; tool: DriveEditTool; account: string; places: Places;
@@ -14,6 +15,8 @@ export interface DriveEditInput {
   people: string[];
   /** Somebody other than the owner gets or can get access through this change (isExposed). */
   exposed: boolean;
+  /** A deny rule covers an item inside the folder (blockedInside). */
+  blocked: boolean;
   purposeFit: number | null;
 }
 type Level = { resource: string; own: RuleSource; all: RuleSource; person?: true };
@@ -29,7 +32,8 @@ const targetOf = (p: Place): DriveTarget => ({ ...(p.folder ? {} : { file: p.id 
  * 3. Access: the agent needs the same access as for the other Drive tools (DrivePolicy). Without a rule there is none. A copy needs
  *    access to read the file and to add to the destination folder. A share needs access to read and to change the file.
  *    A trash and a restore need access to change the file.
- * 4. The floor: a trash, a share, a copy into a shared folder and a restore of a file that is shared always ask. No rule can allow them.
+ * 4. The floor: a trash, a share, a copy into a shared folder, a restore of a file that is shared, and a change of a folder with an
+ *    item that a deny rule covers always ask. No rule can allow them.
  * 5. Only the opt-in of the owner can allow: an allow for 'copy' on the destination folder of a copy, together with a file that
  *    the agent can read without a question, and an allow for 'restore' on each direct folder of a restored file. The agent's own
  *    rule comes before the rule for all agents. A rule for another operation (also 'create', 'update' and '*'), on a folder further
@@ -69,6 +73,21 @@ export class DriveEditPolicy {
     return undefined;
   }
 
+  /**
+   * The items inside a folder that a deny rule of step 2 covers: a rule on the item, on a folder between it and the changed folder,
+   * or on its owner. `items` has each folder before the items in it. The rules on the changed folder and above it are in `denied`.
+   */
+  blockedInside(i: Pick<DriveEditInput, "agent" | "tool" | "account">, items: RawItem[]): RawItem[] {
+    const closed = new Set<string>();
+    return items.filter(({ file, parent }) => {
+      const folder = file.mimeType === FOLDER_MIME;
+      const place: Place = { id: file.id, folder, levels: [], unresolved: false, orphan: false, foreign: false, exposed: true };
+      const blocked = closed.has(parent) || this.denied({ ...i, places: { file: place, dest: null }, people: ownersOf([file]) }) !== undefined;
+      if (blocked && folder) closed.add(file.id);
+      return blocked;
+    });
+  }
+
   decide(i: DriveEditInput): ResourceDecision {
     const { agent, tool, places: { file, dest }, purposeFit } = i;
     const resource = uriOf(file);
@@ -86,6 +105,7 @@ export class DriveEditPolicy {
 
     const ask = (why: string): ResourceDecision => ({ resource, kind: "ask", ruleSource: "default", reason: `rule: ask (default; ${why})` });
     if (tool === "gdrive_trash_file" || tool === "gdrive_share_file") return ask("this change of a Drive file always asks");
+    if (i.blocked) return ask("a deny rule covers an item in this folder");
     if (i.exposed) return ask(tool === "gdrive_copy_file" ? "other people can have access to the destination folder" : "other people can have access to the file");
 
     // The agent must be able to read the source of a copy without a question. This also counts the purpose.

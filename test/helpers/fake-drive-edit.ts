@@ -21,8 +21,9 @@ export const published = { id: "anyone-published", type: "anyone", role: "reader
 /** Sam can see the folder, but perhaps not its contents. */
 export const limited = { ...sam, role: "reader", view: "metadata" };
 const ALL = { canTrash: true, canUntrash: true, canCopy: true, canShare: true, canAddChildren: true };
+/** As at Google, canListChildren is false for each item that is not a folder. */
 const file = (id: string, name: string, parents: string[], more: Fields = {}): Fields => ({ id, name, mimeType: DOC, parents, owners: [{ displayName: "Alex Example", emailAddress: ME, me: true }],
-  ownedByMe: true, shared: false, trashed: false, explicitlyTrashed: false, capabilities: ALL, ...more });
+  ownedByMe: true, shared: false, trashed: false, explicitlyTrashed: false, capabilities: { ...ALL, canListChildren: more.mimeType === FOLDER }, ...more });
 
 /** A fictional Google Drive behind `fetch`: files, folders and access lists. */
 export class FakeGoogleDrive {
@@ -35,6 +36,10 @@ export class FakeGoogleDrive {
   readonly files = new Map<string, Fields>();
   readonly access = new Map<string, Fields[]>();
   pageSize = 100;
+  /** The page size of a list of the items in a folder. */
+  listSize = 100;
+  /** Google says that it did not search everywhere. */
+  incomplete = false;
   constructor() {
     const root = file("root0", "My Drive", [], { mimeType: FOLDER }); delete root.parents;
     this.put(root);
@@ -54,6 +59,26 @@ export class FakeGoogleDrive {
   can(id: string, capability: string, value: boolean | undefined): void { this.change(id, { capabilities: { ...this.files.get(id)!.capabilities as Fields, [capability]: value } }); }
   get writes() { return this.calls.filter((c) => c.method !== "GET"); }
 
+  /** What Google sends of a file. It leaves canListChildren and driveId out when the request does not ask for them. */
+  private sent(file: Fields, url: URL): Fields {
+    const { driveId, ...rest } = file;
+    const found = driveId !== undefined && url.searchParams.get("fields")?.includes("driveId") ? file : rest;
+    if (url.searchParams.get("fields")?.includes("canListChildren")) return found;
+    const { canListChildren: _, ...capabilities } = found.capabilities as Fields;
+    return { ...found, capabilities };
+  }
+  /** The items in one folder: files.list with the one form of `q` that Warden uses, so it gives the items in the trash too. The list is empty, without an error, when the account cannot list the folder. onRead gets the path "in/<folder>". */
+  private list(url: URL): Response {
+    const [, folder] = /^'([\w-]+)' in parents$/.exec(url.searchParams.get("q") ?? "") ?? [];
+    if (!folder) return json(400);
+    const given = this.onRead(`in/${folder}`, ++this.reads);
+    if (given) return given;
+    const from = Number(url.searchParams.get("pageToken") ?? 0);
+    const hidden = (this.files.get(folder)?.capabilities as Fields | undefined)?.canListChildren === false;
+    const all = [...this.files.values()].filter((f) => !hidden && (f.parents as string[] | undefined)?.includes(folder));
+    return json(200, { incompleteSearch: this.incomplete, files: all.slice(from, from + this.listSize).map((f) => this.sent(f, url)), ...(from + this.listSize < all.length ? { nextPageToken: String(from + this.listSize) } : {}) });
+  }
+
   fetch: typeof fetch = async (input, init = {}) => {
     const url = new URL(String(input instanceof Request ? input.url : input));
     const method = init.method ?? "GET";
@@ -61,12 +86,13 @@ export class FakeGoogleDrive {
     const body = typeof init.body === "string" ? JSON.parse(init.body) as Fields : null;
     this.calls.push({ method, path, params: Object.fromEntries(url.searchParams), token: (new Headers(init.headers).get("authorization") ?? "").replace("Bearer ", ""), body, redirect: init.redirect });
     const [id, part] = path.split("/") as [string, string | undefined];
+    if (method === "GET" && /\/files$/.test(url.pathname)) return this.list(url);
     if (method === "GET") {
       const given = this.onRead(path, ++this.reads);
       if (given) return given;
       const found = this.files.get(id);
       if (!found) return json(404);
-      if (part !== "permissions") return json(200, found);
+      if (part !== "permissions") return json(200, this.sent(found, url));
       const from = Number(url.searchParams.get("pageToken") ?? 0);
       const list = this.access.get(id)!.filter((p) => p.view !== "published" || url.searchParams.get("includePermissionsForView") === "published");
       return json(200, { permissions: list.slice(from, from + this.pageSize), ...(from + this.pageSize < list.length ? { nextPageToken: String(from + this.pageSize) } : {}) });

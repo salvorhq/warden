@@ -338,7 +338,7 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
   const audit = new SqliteAuditLog(db);
   const trust = new TrustGate({ read: options.readTrust ?? (() => trustOf(config)), ceiling: trustOf(config), audit, now, publishers: options.trustPublishers });
   const pending = new PendingStore(db, now, audit);
-  const executions = new WriteExecutionStore(db, now, audit);
+  const executions = new WriteExecutionStore(db, now, audit, (requestId) => pending.settle(requestId));
   const transaction = <T>(run: () => T): T => db.transaction(run).immediate();
   const origin = approvalOrigin(config.web);
   // One lifecycle for every connector: approvals, the purpose check, the audit log and the write protocol.

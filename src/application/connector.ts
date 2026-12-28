@@ -52,6 +52,11 @@ export interface PayloadCodec<Op> {
   check?(payload: Op, items: ApprovalItem[]): void;
   /** Reads a payload that this connector wrote in the envelope. Returns null when it cannot read that version: the request then fails closed. */
   read(version: number, payload: unknown, request?: PendingRequest): Op | null;
+  /**
+   * Optional: what stays of a stored payload after its request ended (PendingStore.clearWhenFinished). `read` must know this form.
+   * Absent: the payload stays as it is.
+   */
+  finished?(payload: unknown): unknown;
 }
 
 export interface OwnerView<Op> {

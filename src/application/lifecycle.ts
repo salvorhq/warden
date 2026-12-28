@@ -270,8 +270,9 @@ export class Call {
    *  - the request expires first: a form never stays open past the expiry, for each value of syncWaitMs.
    *  - nobody answers: the call stays open until syncWaitMs after the creation of the request, then the result is "pending".
    * It throws when the caller is gone. Nothing is claimed then, and the request stays in the queue.
+   * `ownerOnly`: the client gets no form and no text of the prompt. Only the web page and the local command can answer.
    */
-  async prompt(prompt: Omit<ApprovalPrompt, "requestId" | "agent">): Promise<ApprovalResult> {
+  async prompt(prompt: Omit<ApprovalPrompt, "requestId" | "agent">, { ownerOnly = false }: { ownerOnly?: boolean } = {}): Promise<ApprovalResult> {
     const pending: ApprovalResult = { kind: "pending" };
     const request = this.request();
     if (!request) return pending;
@@ -281,7 +282,7 @@ export class Call {
     const asked = new Set(prompt.items.map((item) => item.uri));
     const start = request.items.filter((item) => item.state === "pending" || asked.has(item.resource)).map((item) => item.resource);
     if (!request.items.some((item) => item.state === "pending")) return pending;
-    const path = this.path();
+    const path = ownerOnly ? "owner" : this.path();
     // The agent asks in its chat, so it needs the pending answer now. Chat cannot approve a change, so a change waits as usual.
     if (path === "chat" && !(prompt.notion?.write || prompt.calendar?.create || prompt.calendar?.edit || prompt.drive?.write)) return pending;
     const { signal } = this.ctx;
@@ -636,8 +637,12 @@ export class Lifecycle {
   register<C extends AnyConnector>(connector: C): C {
     if (this.registry.has(connector.id)) throw new Error(`A connector with the id ${connector.id} exists already.`);
     this.registry.set(connector.id, connector as Connector);
+    const { finished } = connector.payload;
+    if (finished) this.deps.pending.clearWhenFinished(connector.id, finished);
     return connector;
   }
+  /** Applies each due expiry of the connectors that clear a finished payload, and clears it. A server calls it from time to time. */
+  sweepFinished(): void { this.deps.pending.sweepFinished(); }
   connector(id: string): Connector | undefined { return this.registry.get(id); }
   connectors(): Connector[] { return [...this.registry.values()]; }
 

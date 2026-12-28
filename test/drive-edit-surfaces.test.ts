@@ -1,5 +1,6 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { ElicitRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { drivePromptText } from "../src/approvals/elicitation.js";
@@ -8,21 +9,17 @@ import { renderApprovalDetail } from "../src/cli/detail-views.js";
 import { createUi } from "../src/cli/ui.js";
 import type { DriveEditResponse } from "../src/drive/edit-flow.js";
 import { DRIVE_READONLY } from "../src/google/oauth.js";
-import { createWebFetchHandler } from "../src/handlers/web.js";
 import { buildMcpServer } from "../src/mcp/server.js";
-import { LOCAL_TENANT } from "../src/ports/auth.js";
 import { HOSTED } from "../src/ports/profile.js";
-import { localAdmin } from "../src/runtime/local-admin.js";
 import { createTenantContext, type AnyTenantContext } from "../src/tenant-context.js";
-import { WebOriginPolicy } from "../src/transports/origin.js";
 import { headline } from "../src/web/activity.js";
-import { DiskAssetManifest } from "../src/web/assets.js";
 import { ruleRemoval } from "../src/web/pages/rules.js";
 import { RuleChanges, RuleInputError, SELF_HOSTED_WRITES } from "../src/web/rule-changes.js";
 import { ruleSentence, verbTable } from "../src/web/words.js";
 import { FakeApprover, makeApp, noGoogleFetch, testConfig } from "./helpers.js";
 import { allow, CALLS, file$, FOLDER, folder$, KIM, link, ME, own, P, sam, setup, TOOLS, type Setup } from "./helpers/fake-drive-edit.js";
 import { hostedApp, hostedPorts } from "./helpers/hosted-app.js";
+import { ownerWeb } from "./helpers/owner-web.js";
 
 async function connect(app: AnyTenantContext, id = "claude-code") {
   const server = buildMcpServer(app, testConfig(), app.agents.get(id)!);
@@ -70,6 +67,62 @@ describe("the MCP tools", () => {
   });
 });
 
+describe("the messages to an MCP client that shows forms", () => {
+  const FOLDERS = [["gdrive_trash_file", "finance"], ["gdrive_restore_file", "oldfolder"], ["gdrive_share_file", "finance"]] as const;
+  /** Every message from Warden to the client, from the first call to the end of the request. */
+  async function talk(tool: typeof TOOLS[number], target: string, blocked: boolean, answer?: "allow_once") {
+    const s = setup();
+    const inside = { trashed: tool === "gdrive_restore_file" };
+    s.google.add("secret", "Secret plans", [target], { mimeType: FOLDER, ...inside });
+    s.google.add("salary", "Salary list", ["secret"], inside);
+    if (blocked) s.rule(folder$("secret"), "deny");
+    const server = buildMcpServer(s.app, testConfig(), s.app.agents.get("claude-code")!);
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    const sent: unknown[] = [];
+    const send = b.send.bind(b);
+    b.send = (message, options) => { sent.push(structuredClone(message)); return send(message, options); };
+    const client = new Client({ name: "t", version: "1" }, { capabilities: { elicitation: { form: {} } } });
+    client.setRequestHandler(ElicitRequestSchema, async (request) => {
+      if (!answer) return { action: "cancel" as const };
+      const fields = Object.keys((request.params as { requestedSchema: { properties: object } }).requestedSchema.properties);
+      return { action: "accept" as const, content: Object.fromEntries(fields.map((f) => [f, answer])) };
+    });
+    await Promise.all([server.connect(b), client.connect(a)]);
+    const call = async (name: string, args: Record<string, unknown>) => (await client.callTool({ name, arguments: args }) as Result).structuredContent!;
+    const uri = s.google.files.get(target)!.mimeType === FOLDER ? folder$(target) : file$(target);
+    const first = await call(tool, { file: uri, ...ARGS[tool], ...P });
+    const id = (first.pending as { request_id: string } | null)?.request_id;
+    let owner = "";
+    if (id) {
+      owner = s.app.owner.show(id).question!;
+      for (let i = 0; i < 2; i++) expect(await call("check_request", { request_id: id })).toMatchObject({ changed: false, pending: { request_id: id } });
+      s.app.owner.decide(id, "allow_once");
+      expect(await call("check_request", { request_id: id })).toMatchObject({ changed: true });
+    }
+    await client.close(); await server.close();
+    const text = JSON.stringify(sent);
+    return { s, first, owner, text: id ? text.replaceAll(id, "ID") : text, forms: sent.filter((m) => (m as { method?: string }).method === "elicitation/create").length };
+  }
+  it.each(FOLDERS)("%s on a folder: no form and no word about blocked items, also on each check_request", async (tool, target) => {
+    const [with_, without] = [await talk(tool, target, true), await talk(tool, target, false)];
+    expect(with_.owner).toContain("Deny rules cover 2 items in this folder: the folder “Secret plans”, “Salary list”.");
+    expect(without.owner).not.toContain("Deny rules");
+    for (const { text, forms } of [with_, without]) {
+      expect(forms).toBe(0);
+      expect(text).not.toMatch(/Secret plans|Salary|gdrive:\w+:(secret|salary)|Deny rules/);
+    }
+    // The client gets the same messages in the same order.
+    expect(with_.text).toBe(without.text);
+    expect(with_.s.audits().filter((e) => e.request_id).map((e) => e.approval_path)).not.toContain("elicitation");
+  });
+  it.each(TOOLS)("%s on a file still asks in the form", async (tool) => {
+    const { s, first, forms } = await talk(tool, CALLS[tool].file, false, "allow_once");
+    expect(forms).toBe(1);
+    expect(first).toMatchObject({ changed: true });
+    expect(s.google.writes).toHaveLength(1);
+  });
+});
+
 describe("hosted Warden does not change", () => {
   it("has no flow, no connector and no tool, also with the port of self-hosted Warden", async () => {
     const { app } = hostedApp();
@@ -97,26 +150,12 @@ describe("hosted Warden does not change", () => {
   }, 60_000);
 });
 
-const HOST = "owner.warden.example";
-const settings = { load: async () => { throw new Error("no settings"); }, update: async () => { throw new Error("no settings"); } } as never;
-async function web(app: ReturnType<typeof makeApp>, hosted = false) {
-  const { admin, close } = localAdmin(app, { settings, webTokenPath: "/nonexistent/web-token" });
-  const handler = createWebFetchHandler(app, { tenant: LOCAL_TENANT, admin, assets: new DiskAssetManifest(), originPolicy: new WebOriginPolicy(new Set([HOST])), hosted: { enabled: hosted },
-    ownerAuth: { authenticate: async () => ({ tenant: LOCAL_TENANT, user: "sam", csrf: "c".repeat(43) }) } });
-  const get = async (path: string) => {
-    const answer = await handler(new Request(`https://${HOST}${path}`, { headers: { host: HOST } }));
-    expect(answer.status, path).toBe(200);
-    return (await answer.text()).replaceAll("&quot;", '"').replaceAll("&#34;", '"').replaceAll("&#39;", "'");
-  };
-  return { admin, close, get };
-}
-
 describe("rules in the web app", () => {
   it("self-hosted has a Deny for the trash and no Allow or Ask, and hosted has none", async () => {
     for (const hosted of [false, true]) {
       const app = makeApp({}, undefined, { googleFetch: noGoogleFetch, ...(hosted ? { ports: { profile: HOSTED } } : {}) });
       app.agents.add("codex");
-      const { admin, close, get } = await web(app, hosted);
+      const { admin, close, get } = await ownerWeb(app, hosted);
       try {
         const input = (decision: string, operation: string) => ({ agent: "codex", decision, operation, note: "" }) as never;
         const folder = folder$("finance");
@@ -139,7 +178,7 @@ describe("rules in the web app", () => {
     for (const hosted of [false, true]) {
       const app = makeApp({}, undefined, { googleFetch: noGoogleFetch, ...(hosted ? { ports: { profile: HOSTED } } : {}) });
       app.agents.add("codex");
-      const { admin, close, get } = await web(app, hosted);
+      const { admin, close, get } = await ownerWeb(app, hosted);
       try {
         const input = (decision: string, operation: string) => ({ agent: "codex", decision, operation, note: "" }) as never;
         const form = await get("/rules");
@@ -194,7 +233,7 @@ async function views(s: Setup, run: (approver: FakeApprover) => Promise<DriveEdi
   const approver = new FakeApprover("elicitation");
   const r = await run(approver);
   const id = s.idOf(r);
-  const { get, close } = await web(s.app);
+  const { get, close } = await ownerWeb(s.app);
   try {
     const raw = await get(`/approvals/${id}`);
     const plain = raw.replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&");
@@ -205,7 +244,7 @@ async function views(s: Setup, run: (approver: FakeApprover) => Promise<DriveEdi
       .reduce((all, line) => line.startsWith("  ") ? all + line.slice(2) : `${all}\n${line}`, "");
     const rows = (text: string) => Object.fromEntries(text.split("\n").filter((l) => l.includes(": ")).map((l) => [l.slice(0, l.indexOf(": ")), l.slice(l.indexOf(": ") + 2)]));
     return { r, raw, title: card[1], queue: await get("/approvals"), web: Object.fromEntries([...card[0].matchAll(/<dt>(.*?)<\/dt><dd>(.*?)<\/dd>/gs)].map((m) => [m[1]!, m[2]!])) as Record<string, string>,
-      cli: rows(cli) as Record<string, string>, form: rows(drivePromptText(approver.prompts[0]!)) as Record<string, string> };
+      cli: rows(cli) as Record<string, string>, form: (approver.prompts[0] ? rows(drivePromptText(approver.prompts[0])) : null) as Record<string, string> };
   } finally { close(); }
 }
 
@@ -215,7 +254,7 @@ describe("the approval in the web app, the CLI and the form", () => {
     gdrive_trash_file: { "File name": "“Budget”", Type: "Google Doc", Folder: "“Finance”", Owner: `you, ${ME}`, "Current access": YOU, "After the change": "Google deletes a file in the trash after 30 days. Until then, you can restore it.", "Google account": `${ME} (work)` },
     gdrive_restore_file: { "File name": "“Old plan”", Folder: "“Finance”", Owner: `you, ${ME}`, "Access after the restore": YOU, "Access to the folder “Finance”": YOU, "Google account": `${ME} (work)` },
     gdrive_copy_file: { "File name": "“Budget”", "Name of the copy": "“Budget copy”", "Destination folder": "“Private”, inside “My Drive”", "Access to the destination folder": YOU, "Owner of the destination folder": `you, ${ME}`, "Google account": `${ME} (work)` },
-    gdrive_share_file: { "File name": "“Budget”", "Share with": KIM, "New role": "reader, can view", Notification: "Warden asks Google to send no email.", Owner: `you, ${ME}`, "Current access": YOU, "Google account": `${ME} (work)` },
+    gdrive_share_file: { "File name": "“Budget”", "Share with": KIM, "New role": "reader, can view", Notification: "Warden asks Google to send an email to this person.", Owner: `you, ${ME}`, "Current access": YOU, "Google account": `${ME} (work)` },
   };
   it.each(TOOLS)("%s: each view shows the same whole change", async (tool) => {
     const s = setup();
@@ -234,7 +273,9 @@ describe("the approval in the web app, the CLI and the form", () => {
       const s = setup();
       const v = await views(s, (a) => CALLS[tool].run(s, a, id));
       expect(v.title).toBe("Folder");
-      for (const name of VIEWS) expect(v[name], `${tool} ${name}`).toMatchObject({ Contents: warning, "Folder name": expect.any(String) });
+      // A form goes through the agent's app, so a folder has none.
+      expect(v.form).toBeNull();
+      for (const name of ["web", "cli"] as const) expect(v[name], `${tool} ${name}`).toMatchObject({ Contents: warning, "Folder name": expect.any(String) });
     }
   });
   it("shows everybody with access, the widest access first", async () => {
@@ -249,13 +290,13 @@ describe("the approval in the web app, the CLI and the form", () => {
       expect(at).not.toContain(-1);
     }
   });
-  it("a copy into a shared folder says who can open the copy, and an email shows", async () => {
+  it("a copy into a shared folder says who can open the copy, and a share without an email says so", async () => {
     const s = setup();
     const v = await views(s, (a) => s.edit.copyFile(s.ctx(a), { file: file$("budget"), folder: folder$("team"), name: "Copy", ...P }));
     for (const name of VIEWS) expect(v[name]).toMatchObject({ "Who can open the copy": "Everybody with access to the destination folder", "Access to the destination folder": expect.stringContaining("sam@friend.example") });
     const t = setup();
-    const w = await views(t, (a) => t.edit.shareFile(t.ctx(a), { file: file$("budget"), email: KIM, role: "writer", send_notification_email: true, ...P }));
-    for (const name of VIEWS) expect(w[name]).toMatchObject({ "New role": "writer, can edit", Notification: "Warden asks Google to send an email to this person." });
+    const w = await views(t, (a) => t.edit.shareFile(t.ctx(a), { file: file$("budget"), email: KIM, role: "writer", send_notification_email: false, ...P }));
+    for (const name of VIEWS) expect(w[name]).toMatchObject({ "New role": "writer, can edit", Notification: "Warden asks Google to send no email." });
   });
   it("a name in Google Drive cannot add a row or HTML, and a new name keeps every sign", async () => {
     const s = setup();

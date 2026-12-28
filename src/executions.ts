@@ -85,6 +85,8 @@ export class WriteExecutionStore {
     private readonly db: SqlDatabase,
     private readonly now: () => Date = () => new Date(),
     private readonly audit: Pick<AuditLog, "append"> | null = null,
+    /** Runs in the same transaction after a command of a request got a result, or after the owner reconciled it. */
+    private readonly closed: (requestId: string) => void = () => {},
   ) {}
 
   get(commandId: string): WriteExecution | undefined {
@@ -117,8 +119,11 @@ export class WriteExecutionStore {
 
   /** Store the result of the provider call. Only a command in the intent state changes. Returns false when nothing changed. */
   finish(commandId: string, outcome: WriteOutcome, resultSeq: number): boolean {
-    return statement(this.db, "UPDATE write_executions SET state = ?, result_seq = ?, updated_at = ? WHERE command_id = ? AND state = 'intent'")
+    const changed = statement(this.db, "UPDATE write_executions SET state = ?, result_seq = ?, updated_at = ? WHERE command_id = ? AND state = 'intent'")
       .run(outcome, resultSeq, this.now().toISOString(), commandId).changes === 1;
+    const requestId = changed ? this.get(commandId)?.request_id : null;
+    if (requestId) this.closed(requestId);
+    return changed;
   }
 
   /**
@@ -155,6 +160,7 @@ export class WriteExecutionStore {
         items: [{ resource: execution.resource, rule: "owner reconcile", decision: "ask", outcome: resolution }],
         note: `${execution.tool}: ${execution.state}`,
       });
+      if (execution.request_id) this.closed(execution.request_id);
       return true;
     }).immediate();
   }

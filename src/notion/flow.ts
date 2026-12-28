@@ -15,7 +15,7 @@ import { UpstreamError } from "../upstream/mcp.js";
 import { NotionNeedsReconnectError } from "./provider.js";
 import { NOTION_TOOLS } from "./mapping.js";
 import { NotionFormatError } from "./parse.js";
-import type { NotionPolicy } from "./policy.js";
+import type { NotionPolicy, NotionRules } from "./policy.js";
 import { NotionBlockedError, NotionToolCheckError, refusedBeforeWrite, type NotionSource } from "./source.js";
 import { oneLine } from "../text.js";
 import { quoted, readWords, writeWords } from "./summary.js";
@@ -38,7 +38,7 @@ interface Row {
   /** A write row: the places that need an exact rule. The intent transaction decides again with them. */
   targets?: Chain[];
   /** A read row: the decision by the rules now. The delivery transaction calls it, and the result can only tighten `decision`. */
-  current?: (rules: NotionPolicy) => Decision;
+  current?: (rules: NotionRules) => Decision;
   /** Set by the delivery transaction: an allow became a question during the read. The row leaves only under an approval that covers it. */
   raised?: boolean;
   hit?: SearchHit & { parent: string | null };
@@ -384,7 +384,7 @@ export class NotionFlow {
     // A hit that the request covers gets its place before a new one, or its approval would be lost.
     const isCovered = (hit: SearchHit) => approvedOnly?.has(uriOf(hit)) ?? false;
     const hits: MergedHit[] = [...listed.filter(isCovered), ...listed.filter((h) => !isCovered(h))];
-    let rows: Array<{ hit: SearchHit & { parent: string | null }; decision: Decision; chains: Chain[]; current: (rules: NotionPolicy) => Decision }> = [];
+    let rows: Array<{ hit: SearchHit & { parent: string | null }; decision: Decision; chains: Chain[]; current: (rules: NotionRules) => Decision }> = [];
     const found = new Map<string, Ancestor[] | null>();
     // The rules are read once for each pass. A rule can arrive during a lookup, so a pass that waited for one only collects the parents.
     // The next pass decides every hit again by the rules of now. It waits only when those rules need more parents.
@@ -406,11 +406,11 @@ export class NotionFlow {
         const chain: Chain = { id: hit.id, ancestors: ancestors?.map((a) => a.id) ?? null };
         // A hit whose parents Warden cannot see could sit below a denied page. It stays hidden while a page or database rule exists.
         // The chain keeps null. Without such a rule the parents change nothing, so the check alone uses an empty list.
-        const byParents = (now: NotionPolicy): Decision => chain.ancestors !== null ? now.read(agent, "search", chain)
+        const byParents = (now: NotionRules): Decision => chain.ancestors !== null ? now.read(agent, "search", chain)
           : now.needsChain(agent) ? { kind: "deny", ruleSource: "default", reason: "rule: hidden (the parent pages are unknown)" }
           : now.read(agent, "search", { id: chain.id, ancestors: [] });
         // Warden cannot tell which title is right, and each one can come from a place that a rule denies. So none of them leaves.
-        const current = (now: NotionPolicy): Decision => hit.conflict ? { kind: "deny", ruleSource: "default", reason: "rule: hidden (Notion gave different copies of this page)" }
+        const current = (now: NotionRules): Decision => hit.conflict ? { kind: "deny", ruleSource: "default", reason: "rule: hidden (Notion gave different copies of this page)" }
           : hit.seen.reduce((strictest, seen) => tightenOnly(strictest, now.read(agent, "search", seen)).decision, byParents(now));
         const decision = current(rules);
         if (decision.kind === "ask" && approvedOnly && !isCovered(hit)) continue;
@@ -438,7 +438,7 @@ export class NotionFlow {
         // Always a fresh fetch: the parent chain must be current. The text stays in memory and leaves only after the decision.
         const { meta, content } = await source.fetch(call.id);
         const uri = uriOf(meta);
-        const current = (rules: NotionPolicy) => rules.read(agent, "read", chainOf(meta));
+        const current = (rules: NotionRules) => rules.read(agent, "read", chainOf(meta));
         return [{ key: uri, item: uri, meta, chains: [chainOf(meta)], describe: readWords(call, meta, workspace),
           decision: current(policy.snapshot()), current, ...(call.tool === "notion_fetch" ? { content } : {}) }];
       }

@@ -14,7 +14,7 @@ import { quotedName } from "../text.js";
 import { UpstreamError } from "../upstream/mcp.js";
 import { GranolaNeedsReconnectError } from "./oauth.js";
 import { GranolaFormatError } from "./parse.js";
-import type { GranolaPolicy } from "./policy.js";
+import type { GranolaPolicy, GranolaRules } from "./policy.js";
 import { GranolaBlockedError, type GranolaSource } from "./source.js";
 import {
   folderUri, isGranolaId, isGranolaOperation, meetingUri, TOOL_OP, type FolderInfo, type GranolaMeetingOut, type GranolaOp,
@@ -37,14 +37,16 @@ interface Row {
   describe: string;
   decision: Decision;
   /** The decision by these rules and by every folder set that the row has now. The result can only tighten `decision`. */
-  current: (rules: GranolaPolicy) => Decision;
+  current: (rules: GranolaRules) => Decision;
   /**
    * Set for a meeting whose content is read: the rules of every phase of this call, the oldest first. The content read can add a folder set, and
    * `current` decides it by these rules too. An allow that arrives during the call never opens a folder that an earlier phase did not allow.
    */
-  phases?: GranolaPolicy[];
+  phases?: GranolaRules[];
   /** Set by tighten(): an allow became a question during the call. The row leaves only under an approval. */
   raised?: boolean;
+  /** Set for a list row: the decision of the rules alone, by every folder set of `current` and by the ones that the first answer stored (`isCovered`). */
+  byRules?: (rules: GranolaRules) => Decision;
   meeting?: MeetingMeta;
   /**
    * Every folder set that a read of this call gave for the meeting. null: unknown folders. No set replaces another one, and the strictest decision
@@ -84,22 +86,47 @@ function storeSets(rows: Row[]): Pick<GranolaOperation, "folders" | "folderSets"
     ...(several.length ? { folderSets: Object.fromEntries(several) } : {}),
   };
 }
+/** True for a row of the first answer of a list: one of the question, or one that a rule allowed. */
+const wasListed = (op: GranolaOperation, key: string): boolean => Object.hasOwn(op.folders, key) || !!op.listed?.includes(key);
+/** The folder sets of a meeting that a rule allowed in the first answer. A request that names the meeting without its sets gives unknown folders. */
+const listedSets = (op: GranolaOperation, uri: string): Array<string[] | null> => op.listedSets?.[uri] ?? (op.listed?.includes(uri) ? [null] : []);
+/** What a list request stores about its first answer. The sets of the rows of the question are in `folders`, so `listedSets` has the other meetings only. */
+function storeListed(rows: Row[]): Pick<GranolaOperation, "listed" | "listedSets"> {
+  const open = rows.filter((row) => row.decision.kind !== "deny"), allowed = open.filter((row) => row.meeting && row.decision.kind === "allow");
+  return {
+    listed: open.map((row) => row.key),
+    ...(allowed.length ? { listedSets: Object.fromEntries(allowed.map((row) => [row.key, distinctSets(row.sets)])) } : {}),
+  };
+}
+/**
+ * The approval of a list covers the rows of its question, in the first call and in each check. Another row of the first answer had an allow. Hosted
+ * Warden can make an ask of that allow, so that the whole list leaves by the approval. The row is then covered only while the rules alone still allow it
+ * by every folder set, the first ones too: a rule that asks needs its own question. A row that is no list row has its own item, which covers it.
+ */
+const isCovered = (scope: GranolaOperation, row: Row, rules: GranolaRules): boolean =>
+  !row.byRules || Object.hasOwn(scope.folders, row.key) || (wasListed(scope, row.key) && row.byRules(rules).kind === "allow");
+/**
+ * True while an approval still has a use for this row. A list row that is not in the question needs the approval only when it is asked about and
+ * covered: one that a rule allows leaves without it, so it does not keep the approval open.
+ */
+const keepsApproval = (scope: GranolaOperation, row: Row, rules: GranolaRules): boolean =>
+  row.decision.kind !== "deny" && isCovered(scope, row, rules) && (row.decision.kind === "ask" || !row.byRules || Object.hasOwn(scope.folders, row.key));
 /** Add what a later read says about the meeting of a row. */
 function observe(row: Row, m: MeetingMeta): void {
   row.sets.push(...setsOf(m));
   if (m.conflict) row.conflict = true;
 }
-/** Decide the rows again by these rules. A decision can only get stricter. */
-function tighten(rows: Row[], rules: GranolaPolicy): void {
-  for (const row of rows) {
-    const { decision, raised } = tightenOnly(row.decision, row.current(rules));
+/** Apply the decisions by these rules, one for each row (`Row.current`). A decision can only get stricter. */
+function tighten(rows: Row[], rules: GranolaRules, fresh: readonly Decision[]): void {
+  rows.forEach((row, n) => {
+    const { decision, raised } = tightenOnly(row.decision, fresh[n]!);
     row.phases?.push(rules);
     row.decision = decision;
     if (raised && decision.kind === "ask") row.raised = true;
-  }
+  });
 }
 /** The decision for a meeting by every folder set of its row. */
-function decideMeeting(rules: GranolaPolicy, agent: string, op: GranolaOp, id: string, row: Pick<Row, "sets" | "conflict">): Decision {
+function decideMeeting(rules: Pick<GranolaRules, "meeting">, agent: string, op: GranolaOp, id: string, row: Pick<Row, "sets" | "conflict">): Decision {
   if (row.conflict) return { kind: "deny", ruleSource: "default", reason: "rule: deny (Granola gave different copies of this meeting)" };
   return row.sets.map((folders) => rules.meeting(agent, op, id, folders)).reduce((strictest, decision) => tightenOnly(strictest, decision).decision);
 }
@@ -107,16 +134,21 @@ function decideMeeting(rules: GranolaPolicy, agent: string, op: GranolaOp, id: s
  * The strictest decision by the rules of every phase of the call, the oldest first. The folders can be unknown until the metadata arrives, so the
  * earlier rules decide by the folder sets of now. They can only tighten: an allow that arrives during a read opens no earlier ask or deny.
  */
-function decideByPhases(phases: GranolaPolicy[], agent: string, op: GranolaOp, id: string, row: Pick<Row, "sets" | "conflict">): Decision {
+function decideByPhases(phases: GranolaRules[], agent: string, op: GranolaOp, id: string, row: Pick<Row, "sets" | "conflict">): Decision {
   return phases.map((rules) => decideMeeting(rules, agent, op, id, row)).reduce((earlier, current) => tightenOnly(earlier, current).decision);
 }
-/** The deny that these folder sets already give by the rules of any phase, or null. The empty set stands for the rules that need no folder. */
-function denialOf(phases: GranolaPolicy[], agent: string, op: GranolaOp, id: string, seen: Pick<Row, "sets" | "conflict">): Decision | null {
-  const decision = decideByPhases(phases, agent, op, id, { ...seen, sets: [[], ...seen.sets] });
+/**
+ * The deny that these folder sets already give by the rules of any phase, or null. The rules that need no folder are read apart, by the rules alone:
+ * no read gave an empty folder set, so the default ask for it is no decision about the meeting, and a wrapper of `meeting` must not count it.
+ */
+function denialOf(phases: GranolaRules[], agent: string, op: GranolaOp, id: string, seen: Pick<Row, "sets" | "conflict">): Decision | null {
+  const withoutFolder = phases.map((rules) => rules.meetingByRules(agent, op, id, [])).find((decision) => decision.kind === "deny");
+  if (withoutFolder || (!seen.sets.length && !seen.conflict)) return withoutFolder ?? null;
+  const decision = decideByPhases(phases, agent, op, id, seen);
   return decision.kind === "deny" ? decision : null;
 }
 /** The decision for a meeting by every folder set that its request stored. */
-function decideStored(rules: GranolaPolicy, agent: string, op: GranolaOperation, id: string): Decision {
+function decideStored(rules: GranolaRules, agent: string, op: GranolaOperation, id: string): Decision {
   const sets = storedSets(op, meetingUri(id));
   return decideMeeting(rules, agent, op.op, id, { sets: sets.length ? sets : [null] });
 }
@@ -302,7 +334,7 @@ export class GranolaFlow {
    * fails ends the call: nothing is recovered from it, and no meeting gets a read of its own. `before`: the rules from before the first read.
    * `phases`: those rules and the ones that this method read. A deny in any of them counts.
    */
-  private async metas(agent: string, op: GranolaOperation, ids: string[], before: GranolaPolicy): Promise<{ found: Map<string, Pick<Row, "sets" | "conflict"> & { meeting: MeetingMeta }>; denied: Map<string, Decision>; phases: GranolaPolicy[] }> {
+  private async metas(agent: string, op: GranolaOperation, ids: string[], before: GranolaRules): Promise<{ found: Map<string, Pick<Row, "sets" | "conflict"> & { meeting: MeetingMeta }>; denied: Map<string, Decision>; phases: GranolaRules[] }> {
     const found = new Map<string, Pick<Row, "sets" | "conflict"> & { meeting: MeetingMeta }>(), denied = new Map<string, Decision>();
     const phases = [before];
     if (!ids.length) return { found, denied, phases };
@@ -335,7 +367,7 @@ export class GranolaFlow {
   private async rows(agent: string, op: GranolaOperation, request: PendingRequest | undefined): Promise<Row[]> {
     const { policy } = this.d;
     /** False for a row of a list that needs an answer and that the owner was not asked about. */
-    const inScope = (r: Row) => !request || r.decision.kind !== "ask" || Object.hasOwn(op.folders, r.key);
+    const inScope = (r: Row, rules: GranolaRules) => !request || r.decision.kind !== "ask" || isCovered(op, r, rules);
     switch (op.tool) {
       case "granola_list_meetings": {
         const since = typeof op.args.since === "string" ? op.args.since : null;
@@ -352,13 +384,18 @@ export class GranolaFlow {
           .sort((a, b) => (b.at ?? "").localeCompare(a.at ?? ""))
           .map((m): Row => {
             const seen = { sets: [...setsOf(m), ...storedSets(op, meetingUri(m.id))], conflict: !!m.conflict };
-            const current = (now: GranolaPolicy) => decideMeeting(now, agent, "search", m.id, seen);
-            return { key: meetingUri(m.id), item: BULK_MEETINGS, describe: "", decision: current(rules), current, meeting: m, ...seen };
+            const current = (now: GranolaRules) => decideMeeting(now, agent, "search", m.id, seen);
+            const every = { ...seen, sets: [...seen.sets, ...listedSets(op, meetingUri(m.id))] };
+            return { key: meetingUri(m.id), item: BULK_MEETINGS, describe: "", decision: current(rules), current, meeting: m, ...seen,
+              byRules: (now) => decideMeeting({ meeting: now.meetingByRules }, agent, "search", m.id, every) };
           })
-          // Before the limit, so a new meeting never takes the place of one that the owner approved.
-          .filter(inScope);
+          .filter((r) => inScope(r, rules));
         // The limit counts the meetings that may be shown. A denied meeting never uses up a place.
-        const shown = sorted.filter((r) => r.decision.kind !== "deny").slice(0, limit);
+        const open = sorted.filter((r) => r.decision.kind !== "deny");
+        // A meeting of the first answer gets its place before a new one, or the approval would be lost. The answer keeps the order by date.
+        const isFirst = (r: Row) => !!request && wasListed(op, r.key);
+        const places = new Set([...open.filter(isFirst), ...open.filter((r) => !isFirst(r))].slice(0, limit));
+        const shown = open.filter((r) => places.has(r));
         const span = `from ${dateWords(shown.at(-1)?.meeting!.at ?? null)} to ${dateWords(shown[0]?.meeting!.at ?? null)}`;
         const describe = `A list of ${shown.length} meeting${shown.length === 1 ? "" : "s"} ${span}: titles, dates, attendees and folders`;
         return [...shown, ...sorted.filter((r) => r.decision.kind === "deny")].map((r) => ({ ...r, describe }));
@@ -388,10 +425,11 @@ export class GranolaFlow {
         const folders = await this.d.source.folders();
         const rules = policy.snapshot();
         const describe = `A list of your ${folders.length} meeting folder${folders.length === 1 ? "" : "s"}: names and note counts`;
-        return folders.map((f): Row => ({ key: folderUri(f.id), item: BULK_FOLDERS, folder: f, sets: [], decision: rules.folder(agent, f.id), current: (now) => now.folder(agent, f.id), describe })).filter(inScope);
+        return folders.map((f): Row => ({ key: folderUri(f.id), item: BULK_FOLDERS, folder: f, sets: [], decision: rules.folder(agent, f.id), current: (now) => now.folder(agent, f.id), describe,
+          byRules: (now) => now.folderByRules(agent, f.id) })).filter((r) => inScope(r, rules));
       }
       case "granola_ask": {
-        const current = (rules: GranolaPolicy): Decision => {
+        const current = (rules: GranolaRules): Decision => {
           const base = rules.digest(agent);
           return base.kind !== "deny" && rules.hasDenyRule(agent)
             ? { kind: "deny", ruleSource: base.ruleSource, reason: "rule: deny (a deny rule on a folder or meeting cannot limit an answer)" } : base;
@@ -409,7 +447,7 @@ export class GranolaFlow {
   }
 
   /** The private notes may leave only when an exact rule allows them for every folder set of the row, in every phase of the call. */
-  private withoutPrivateNotes(rules: GranolaPolicy, agent: string, rows: Row[], meetings: GranolaMeetingOut[]): GranolaMeetingOut[] {
+  private withoutPrivateNotes(rules: GranolaRules, agent: string, rows: Row[], meetings: GranolaMeetingOut[]): GranolaMeetingOut[] {
     return meetings.map((m) => {
       if (!Object.hasOwn(m, "private_notes")) return m;
       const row = rows.find((r) => r.key === meetingUri(m.id));
@@ -462,24 +500,25 @@ export class GranolaFlow {
 
   /** The center of every call. A first call and a resume both end here. */
   private async settle(
-    call: Call, stored: GranolaOperation, request: PendingRequest | undefined,
+    call: Call, op: GranolaOperation, request: PendingRequest | undefined,
     purpose: string, _taskId: string | null, prompt = true,
   ): Promise<GranolaResponse> {
     const { ctx, entry } = call;
     const agent = ctx.agent.id;
-    // The question of a request fixed its meetings. A stored request never changes.
-    const op: GranolaOperation = request ? { ...stored, ids: stored.ids.filter((id) => request!.items.some((i) => i.resource === meetingUri(id))) } : stored;
     const rows = await this.rows(agent, op, request);
     call.assertAuthorized();
     const asks = rows.filter((row) => row.decision.kind === "ask");
-    // The words of now, with the folder names of now. The stored words of a request can be old.
-    const askItems = new Map<string, ApprovalItem>(asks.map((row) => [row.item, { uri: row.item, description: row.describe, reason: row.decision.reason }]));
+    const askItems = new Map<string, ApprovalItem>();
+    for (const row of asks) if (!askItems.has(row.item)) askItems.set(row.item, { uri: row.item, description: row.describe, reason: row.decision.reason });
     const path = approvalPath(ctx);
 
+    /** The request as it is stored: what its approval covers. */
+    let scope = op;
     if (!request && askItems.size) {
-      request = call.ask({ question: null, items: [...askItems.values()], payload: {
-        ...op, ids: op.ids.filter((id) => askItems.has(meetingUri(id))), ...storeSets(asks),
-      } satisfies GranolaOperation });
+      // `ids` keeps a meeting that a rule allows now, because a check can still give it by that rule. `folders` has the rows of the question only.
+      const isList = op.tool === "granola_list_meetings" || op.tool === "granola_list_folders";
+      scope = { ...op, ...storeSets(asks), ...(isList ? storeListed(rows) : {}) };
+      request = call.ask({ question: null, items: [...askItems.values()], payload: scope });
     }
     if (request) {
       const answers: Record<string, ItemAnswer> = {};
@@ -488,7 +527,9 @@ export class GranolaFlow {
         if (open.length) {
           entry.approval_path = path;
           entry.weak = path === "chat";
-          const result = await call.prompt({ question: null, purpose, items: open.map((i) => askItems.get(i.resource)!) });
+          // The stored words. Hosted Warden stores no title there, so the words of now must not replace them.
+          const result = await call.prompt({ question: null, purpose,
+            items: open.map((i) => ({ uri: i.resource, description: i.description, reason: i.reason })) });
           if (result.kind === "answered") for (const i of open) if (Object.hasOwn(result.answers, i.resource)) answers[i.resource] = result.answers[i.resource]!;
         }
       }
@@ -501,8 +542,11 @@ export class GranolaFlow {
       const current = call.request();
       const state = (item: string) => current?.items.find((i) => i.resource === item)?.state;
       // The form can stay open for a long time, so the rules are read again before the content.
-      tighten(rows, this.d.policy.snapshot());
-      const deliver = rows.filter((r) => r.decision.kind === "allow" || (r.decision.kind === "ask" && approved(state(r.item) ?? "")));
+      const afterForm = this.d.policy.snapshot();
+      tighten(rows, afterForm, rows.map((row) => row.current(afterForm)));
+      /** False for a row that needs an answer and that the approval of this request does not cover: a rule stopped to allow it during the call. */
+      const canLeave = (r: Row, by: GranolaRules) => r.decision.kind === "allow" || (r.decision.kind === "ask" && approved(state(r.item) ?? "") && isCovered(scope, r, by));
+      const deliver = rows.filter((r) => canLeave(r, afterForm));
       const body = await this.content(agent, op, deliver);
       call.assertAuthorized();
 
@@ -511,27 +555,34 @@ export class GranolaFlow {
       const itemsBefore = [...entry.items];
       // The delivery transaction decides again by the rules of now and by every folder set of this call. They can only tighten: a deny, or a
       // question that has no approval, stops the row. An allow that arrives during the read changes nothing.
-      const deliverTransaction = (): GranolaResponse => call.commit(() => this.d.policy.snapshot(), (ledger: Ledger, rules) => {
-        tighten(rows, rules);
+      // `commit` gets the decision of each row, because hosted Warden wraps it and checks these decisions before the delivery.
+      let rules = afterForm;
+      const recheck = (): Decision[] => {
+        const now = rules = this.d.policy.snapshot();
+        return rows.map((row) => row.current(now));
+      };
+      const deliverTransaction = (): GranolaResponse => call.commit(recheck, (ledger: Ledger, fresh) => {
+        tighten(rows, rules, fresh);
         const content = new Map<string, unknown>([
           ...this.withoutPrivateNotes(rules, agent, rows, body.meetings ?? []).map((m) => [meetingUri(m.id), m] as const),
           ...(body.folders ?? []).map((f) => [folderUri(f.id), f] as const), ...(typeof body.answer === "string" ? [[ASK_ITEM, body.answer] as const] : [])]);
-        const ready = deliver.filter((r) => content.has(r.key));
+        const ready = deliver.filter((r) => content.has(r.key) && (r.decision.kind !== "ask" || isCovered(scope, r, rules)));
         const items = new Map<string, AuditItem>();
         let claimed = new Set<string>();
         /** The items that this call approved and that a deny rule of now denies. */
         const overruled = new Set<string>();
         if (request) {
-          // An item is closed when the rules deny all its rows. A meeting that Granola does not give now keeps its approval. A list without a row has nothing to deliver.
+          // An item is closed when no row needs its approval any more: the rules deny its rows, or the meetings of a list question are gone. A single meeting that Granola does not give now keeps its approval.
           const denyItems = request.items.map((i) => i.resource).filter((item) => {
             const own = rows.filter((r) => r.item === item);
-            return own.length ? own.every((r) => r.decision.kind === "deny") : !item.startsWith(meetingUri(""));
+            return own.length ? !own.some((r) => keepsApproval(scope, r, rules)) : !item.startsWith(meetingUri(""));
           });
           // A deny rule of now defeats an approval of this call. The entry then shows the denial only, and the denied rows
-          // keep the answer as ignored_answer, so another call of the request can name the surface that answered.
+          // keep the answer as ignored_answer, so another call of the request can name the surface that answered. Without a denied row, the entry
+          // keeps the approval itself, because nothing else in it would show the answer.
           const defeated = new Set(ledger.deny(denyItems));
           entry.items = entry.items.filter((i) => {
-            if (i.approval !== "allow_once" || !defeated.has(i.resource)) return true;
+            if (i.approval !== "allow_once" || !defeated.has(i.resource) || !rows.some((r) => r.item === i.resource && r.decision.kind === "deny")) return true;
             overruled.add(i.resource);
             return false;
           });
@@ -556,7 +607,7 @@ export class GranolaFlow {
         entry.items.push(...items.values());
 
         const after = ledger.request();
-        const open = (after?.items.filter((i) => i.state === "pending" || approved(i.state)) ?? []).map((i) => ({ ...i, ...(askItems.get(i.resource) ?? {}) }));
+        const open = after?.items.filter((i) => i.state === "pending" || approved(i.state)) ?? [];
         const pending = after && open.length ? { request_id: after.id, expires_at: after.expires_at, items: open.map((i) => i.description), message: this.pendingText(ctx, after, open), ...this.d.lifecycle.pendingFields(after) } : null;
 
         // A bulk answer that the owner approved only for its bulk item: drop rows that were not delivered.

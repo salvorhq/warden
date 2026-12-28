@@ -48,6 +48,13 @@ export interface MeetingMeta {
 }
 export interface MeetingDetail extends MeetingMeta { notes: string | null; privateNotes: string | null }
 export interface FolderInfo { id: string; name: string; count: number | null }
+/** A folder as one response names it. The name is null when Granola gave no name. */
+export interface ReadFolderRef { id: string; name: string | null }
+/**
+ * A meeting as one response gives it. mergeDuplicates() puts the ID in place of a missing folder name after it compared the copies. The folders of a list
+ * that is not complete keep their names until then, because a name that differs is a conflict.
+ */
+export type ReadMeeting = Omit<MeetingDetail, "folders" | "partialFolders"> & { folders: ReadFolderRef[] | null; partialFolders?: ReadFolderRef[] };
 
 /** The request that a pending row stores. It holds no meeting text. */
 export interface GranolaOperation {
@@ -59,15 +66,25 @@ export interface GranolaOperation {
   args: AuditArgs;
   /** The agent's free-text query. Warden needs it to repeat the call after approval. */
   query: string | null;
-  /** Meeting IDs of a read or transcript request. A stored request has only the meetings that its question names. */
+  /** Meeting IDs of a read or transcript request. They can include meetings that the question does not name, because a rule allowed or denied them. */
   ids: string[];
   /**
-   * The rows that the question covers, by resource, and no other row. For a list it is the scope of the approval.
+   * The rows that the question covers, by resource, and no other row. For a list it is the scope of the approval, with the one addition of `listed`.
    * A meeting has its folder IDs at request time, so the owner queue can check the rules again. null: unknown. A folder has [].
    */
   folders: Record<string, string[] | null>;
   /** Every distinct folder set of a meeting for which the call saw more than one, the one in `folders` too. The strictest decision counts. */
   folderSets?: Record<string, Array<string[] | null>>;
+  /**
+   * For a list: every row of the first answer, also the ones that a rule allowed. Such a row stays in the list of a check while the rules still allow it,
+   * also when hosted Warden holds it back until the approval. A request without this field covers the rows of `folders` only.
+   */
+  listed?: string[];
+  /**
+   * For a meeting list: every distinct folder set that the first answer gave for a meeting of `listed` that a rule allowed. It is no part of the approval
+   * scope. The approval covers such a meeting only while the rules allow it by these sets and by the ones of now.
+   */
+  listedSets?: Record<string, Array<string[] | null>>;
 }
 export function isGranolaOperation(op: { op: string } | null | undefined): op is GranolaOperation {
   return !!op && (op as { source?: string }).source === "granola";

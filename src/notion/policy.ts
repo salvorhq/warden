@@ -19,10 +19,26 @@ const strictest = (hits: Array<Hit | null>): Hit | null =>
  *   A `*` rule, a parent rule or `notion:*` can deny a write, but never allow it.
  */
 export class NotionPolicy {
-  constructor(private readonly rules: RuleReader) {}
+  /** The rules that a decision reads: the live ones, or the ones of a snapshot while a method of it runs. */
+  private rules: RuleReader;
+  constructor(private readonly live: RuleReader) { this.rules = live; }
 
-  /** This policy with the rules of now, read once. Use it for one synchronous phase, never across an await. */
-  snapshot(): NotionPolicy { return new NotionPolicy(new RuleSnapshot(this.rules)); }
+  /**
+   * This policy with the rules of now, read once. Use it for one synchronous phase, never across an await.
+   * Each method runs on this instance, so a method that hosted Warden replaced on it decides here too.
+   */
+  snapshot(): NotionRules {
+    const rules = new RuleSnapshot(this.live);
+    const by = <T>(decide: () => T): T => {
+      const before = this.rules;
+      this.rules = rules;
+      try { return decide(); } finally { this.rules = before; }
+    };
+    return {
+      read: (...args) => by(() => this.read(...args)), people: (...args) => by(() => this.people(...args)),
+      denies: (...args) => by(() => this.denies(...args)), needsChain: (...args) => by(() => this.needsChain(...args)),
+    };
+  }
 
   private static readonly STEPS: Array<[string | null, "owner" | "grant", Decision["ruleSource"]]> = [
     [null, "owner", "owner-agent"], [null, "grant", "grant"], ["*", "owner", "owner-all"],
@@ -134,3 +150,6 @@ export class NotionPolicy {
     return this.rules.list().some((r) => (r.agent === agent || r.agent === "*") && /^notion:(?:page|database):/.test(r.resource));
   }
 }
+
+/** The decisions of the policy by the rules of one moment. */
+export type NotionRules = Pick<NotionPolicy, "read" | "people" | "denies" | "needsChain">;

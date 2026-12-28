@@ -240,4 +240,128 @@ describe("a response that is not complete", () => {
     expect(await scripted({ transcript: "ab", next_offset: 2, total_chars: 3 }, { transcript: "c", total_chars: 3 }).source.transcript("m1")).toBe("abc");
     expect(await scripted({ transcript: ["a"], next_offset: 1 }, { transcript: ["b"] }).source.transcript("m1")).toBe("a\nb");
   });
+
+  it.each<[string, Array<Record<string, unknown>>]>([
+    ["a gap", [{ transcript: "ab", next_offset: 4 }, { transcript: "ef" }]],
+    ["an overlap", [{ transcript: "abcd", next_offset: 2 }, { transcript: "cd" }]],
+    ["a gap after the second page", [{ transcript: "ab", next_offset: 2 }, { transcript: "cd", next_offset: 5 }, { transcript: "f" }]],
+    ["an overlap after the second page", [{ transcript: "ab", next_offset: 2 }, { transcript: "cd", next_offset: 3 }, { transcript: "d" }]],
+    ["a gap between list pages", [{ transcript: ["ab"], next_offset: 5 }, { transcript: ["ef"] }]],
+    ["an overlap between list pages", [{ transcript: ["abcd"], next_offset: 2 }, { transcript: ["cd"] }]],
+    ["an empty page before a gap", [{ transcript: "", next_offset: 3 }, { transcript: "d" }]],
+    // The first page counts UTF-16 units (3) and the second one code points (4), so one of them is a gap or an overlap.
+    ["a change of the way to count", [{ transcript: "a\u{1F600}", next_offset: 3 }, { transcript: "bc", next_offset: 4 }, { transcript: "d" }]],
+  ])("refuses a transcript without a total that has %s", async (_name, pages) => {
+    await expect(scripted(...pages).source.transcript("m1")).rejects.toBeInstanceOf(GranolaPageError);
+  });
+
+  it.each<[string, Array<Record<string, unknown>>]>([
+    ["an empty list page that moves the offset", [{ transcript: [], next_offset: 1 }, { transcript: ["b"] }]],
+    ["an empty list page after a page with text", [{ transcript: ["a"], next_offset: 1 }, { transcript: [], next_offset: 2 }, { transcript: ["b"] }]],
+    ["an empty text page after a list page", [{ transcript: ["a"], next_offset: 1 }, { transcript: "", next_offset: 2 }, { transcript: "b" }]],
+    ["two totals", [{ transcript: "a\u{1F600}", next_offset: 3, total_chars: 4 }, { transcript: "b", total_chars: 3 }]],
+    ["two totals before the last page", [{ transcript: "a", next_offset: 1, total_chars: 3 }, { transcript: "b", next_offset: 2, total_chars: 4 }, { transcript: "c" }]],
+    ["an offset in UTF-16 units and a total in code points", [{ transcript: "a\u{1F600}", next_offset: 3 }, { transcript: "b", total_chars: 3 }]],
+    ["an offset in code points and a total in UTF-16 units", [{ transcript: "a\u{1F600}", next_offset: 2, total_chars: 4 }, { transcript: "b" }]],
+  ])("refuses a transcript with %s", async (_name, pages) => {
+    await expect(scripted(...pages).source.transcript("m1")).rejects.toBeInstanceOf(GranolaPageError);
+  });
+
+  it("accepts a transcript whose offsets and total count in one way, and one that is empty", async () => {
+    for (const [next, total] of [[2, 3], [3, 4]]) {
+      expect(await scripted({ transcript: "a\u{1F600}", next_offset: next, total_chars: total }, { transcript: "b", total_chars: total }).source.transcript("m1")).toBe("a\u{1F600}b");
+    }
+    expect(await scripted({ transcript: [], total_chars: 0 }).source.transcript("m1")).toBe("");
+  });
+
+  it("compares the folder names that the copies of a meeting give, and uses the ID only when no copy gives a name", async () => {
+    const named = (name?: string) => ({ id: "m1", title: "One", folders: [{ id: "f1", ...(name ? { name } : {}) }] });
+    const read = async (one: unknown, two: unknown) => (await scripted({ meetings: [one], next_cursor: "c" }, { meetings: [two] }).source.listMeetings(range))[0]!;
+    for (const [one, two] of [["f1", "Team"], ["Team", "f1"]]) expect(await read(named(one), named(two))).toMatchObject({ conflict: true, folders: null });
+    for (const [one, two] of [[undefined, "Team"], ["Team", undefined]]) expect((await read(named(one), named(two))).folders).toEqual([{ id: "f1", name: "Team" }]);
+    expect((await read(named(), named())).folders).toEqual([{ id: "f1", name: "f1" }]);
+  });
+
+  it("joins transcript pages that follow each other, in code points or UTF-16 units, and with the line break of a list page", async () => {
+    for (const next of [2, 3]) expect(await scripted({ transcript: "a\u{1F600}", next_offset: next }, { transcript: "b", next_offset: next + 1 }, { transcript: "c" }).source.transcript("m1")).toBe("a\u{1F600}bc");
+    for (const [one, two] of [[2, 5], [3, 6]]) expect(await scripted({ transcript: ["ab"], next_offset: one }, { transcript: ["cd"], next_offset: two }, { transcript: ["e"] }).source.transcript("m1")).toBe("ab\ncd\ne");
+  });
+
+  it.each<[string, Array<Record<string, unknown>>]>([
+    ["an offset after the total", [{ transcript: ["a"], next_offset: 2, total_chars: 1 }, { transcript: [], total_chars: 1 }]],
+    ["an offset after a total that only the last page gives", [{ transcript: ["a"], next_offset: 2 }, { transcript: [], total_chars: 1 }]],
+    ["a counted line break before an empty list page", [{ transcript: ["a"], next_offset: 2 }, { transcript: [] }]],
+    ["a counted line break before an empty text page", [{ transcript: ["a"], next_offset: 2 }, { transcript: "" }]],
+    ["a counted line break before a text page without it", [{ transcript: ["a"], next_offset: 2 }, { transcript: "b" }]],
+    ["a counted line break before a text page without it, with a total", [{ transcript: ["a"], next_offset: 2, total_chars: 2 }, { transcript: "b", total_chars: 2 }]],
+    ["a counted line break before a text page that is not the last page", [{ transcript: ["a"], next_offset: 2 }, { transcript: "b", next_offset: 3 }, { transcript: "c" }]],
+  ])("refuses a transcript that has %s", async (_name, pages) => {
+    await expect(scripted(...pages).source.transcript("m1")).rejects.toBeInstanceOf(GranolaPageError);
+  });
+
+  it("joins a list page and a text page when the counted line break is there, or when no line break is counted", async () => {
+    expect(await scripted({ transcript: ["a"], next_offset: 2, total_chars: 3 }, { transcript: "\nb", total_chars: 3 }).source.transcript("m1")).toBe("a\nb");
+    expect(await scripted({ transcript: ["a"], next_offset: 1, total_chars: 2 }, { transcript: "b", total_chars: 2 }).source.transcript("m1")).toBe("ab");
+    // The offset 2 is one emoji in UTF-16 units, or one code point and a line break. Only the first way fits an empty last page.
+    expect(await scripted({ transcript: ["\u{1F600}"], next_offset: 2, total_chars: 2 }, { transcript: [], total_chars: 2 }).source.transcript("m1")).toBe("\u{1F600}");
+    await expect(scripted({ transcript: ["\u{1F600}"], next_offset: 2 }, { transcript: [], total_chars: 1 }).source.transcript("m1")).rejects.toBeInstanceOf(GranolaPageError);
+  });
+
+  it("uses the ID as a folder name only after it joined all folder pages, in any order", async () => {
+    const read = (...names: Array<string | undefined>) => scripted(...names.map((name, n) => ({ folders: [{ id: "f1", ...(name ? { name } : {}) }], ...(n < names.length - 1 ? { next_offset: n + 1 } : {}) }))).source.folders();
+    for (const names of [[undefined, "Team"], ["Team", undefined], [undefined, "Team", undefined]]) expect(await read(...names)).toEqual([{ id: "f1", name: "Team", count: null }]);
+    expect(await read(undefined, undefined)).toEqual([{ id: "f1", name: "f1", count: null }]);
+    for (const names of [["f1", "Team"], ["Team", "f1"], ["Team", undefined, "Board"]]) await expect(read(...names)).rejects.toBeInstanceOf(GranolaFormatError);
+  });
+
+  it.each<[string, Array<Record<string, unknown>>]>([
+    ["a gap", [{ folders: [{ id: "f1" }], next_offset: 3 }, { folders: [{ id: "f4" }] }]],
+    ["an overlap", [{ folders: [{ id: "f1" }, { id: "f2" }], next_offset: 1 }, { folders: [{ id: "f2" }] }]],
+    ["a gap after the second page", [{ folders: [{ id: "f1" }], next_offset: 1 }, { folders: [{ id: "f2" }], next_offset: 3 }, { folders: [{ id: "f4" }] }]],
+    ["an overlap after the second page", [{ folders: [{ id: "f1" }], next_offset: 1 }, { folders: [{ id: "f2" }, { id: "f3" }], next_offset: 2 }, { folders: [{ id: "f3" }] }]],
+  ])("refuses a folder list without a total that has %s", async (_name, pages) => {
+    await expect(scripted(...pages).source.folders()).rejects.toBeInstanceOf(GranolaPageError);
+  });
+
+  it("joins folder pages that follow each other, and counts each copy of a folder", async () => {
+    const { source } = scripted({ folders: [{ id: "f1" }, { id: "f1" }], next_offset: 2 }, { folders: [{ id: "f2" }], next_offset: 3 }, { folders: [{ id: "f3" }] });
+    expect((await source.folders()).map((f) => f.id)).toEqual(["f1", "f2", "f3"]);
+  });
+
+  it("compares the total of a folder list with its entries, and not with the folders that are left after the copies are joined", async () => {
+    const pages = (total: number) => [{ folders: [{ id: "f1" }], next_offset: 1, total_count: total }, { folders: [{ id: "f1", name: "Team" }], total_count: total }];
+    expect(await scripted(...pages(2)).source.folders()).toEqual([{ id: "f1", name: "Team", count: null }]);
+    await expect(scripted(...pages(3)).source.folders()).rejects.toBeInstanceOf(GranolaPageError);
+  });
+
+  describe("the folder names of XML pages", () => {
+    const xml = (body: string, cursor?: string) => ({ text: `${cursor ? `<pagination has_more="true" next_cursor="${cursor}" />` : ""}<meetings_data>${body}</meetings_data>` });
+    const block = (name: string) => `<folders><folder id="f1" title="${name}" /></folders>`;
+    const byId = (id: string) => `<meeting id="${id}" title="${id}" folder_ids="f1"></meeting>`;
+    const own = (id: string, name: string) => `<meeting id="${id}" title="${id}">${block(name)}</meeting>`;
+    const names = async (...pages: string[]) => (await scripted(...pages.map((page, n) => xml(page, n < pages.length - 1 ? `c${n}` : undefined))).source.listMeetings(range))
+      .map((m) => m.folders!.map((f) => f.name));
+
+    it.each<[string, string, string]>([
+      ["above the meetings", block("Team") + byId("m1"), byId("m2")],
+      ["above the meetings of a later page", byId("m1"), block("Team") + byId("m2")],
+      ["in a meeting", own("m1", "Team"), byId("m2")],
+      ["in a meeting of a later page", byId("m1"), own("m2", "Team")],
+    ])("are used on every page when a page gives them %s", async (_where, one, two) => {
+      expect(await names(one, two)).toEqual([["Team"], ["Team"]]);
+    });
+
+    it("become the ID only when no page gives a name", async () => {
+      expect(await names(byId("m1"), byId("m2"))).toEqual([["f1"], ["f1"]]);
+    });
+
+    it("are an error when two pages disagree, also when one name is the ID or a page between them gives no name", async () => {
+      for (const [one, two] of [["Team", "Board"], ["f1", "Team"], ["Team", "f1"]] as const) {
+        for (const first of [block(one) + byId("m1"), own("m1", one)]) for (const second of [block(two) + byId("m2"), own("m2", two)]) {
+          await expect(names(first, second)).rejects.toBeInstanceOf(GranolaFormatError);
+          await expect(names(first, byId("m3"), second)).rejects.toBeInstanceOf(GranolaFormatError);
+        }
+      }
+    });
+  });
 });

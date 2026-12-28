@@ -11,7 +11,8 @@ import { authorizationUrl, exchangeCode, fetchProfileAddress, calendarAccessOf, 
 import { TokenStore } from "../google/tokens.js";
 import { gmailAccess } from "../gmail/accounts.js";
 import { CALLBACK_PATH, TAILNET_CALLBACK_PORT, listenLoopback, loopbackCallbackUrl, redirectRegistered, staleCallbackUrl, tailnetCallbackUrl } from "../google/redirect.js";
-import { askOf, serveRoute, sleep, tailscaleDnsName, tailscaleServeStatus, UNKNOWN, validCallbackHost, writeConfigValue, type Command, type IO } from "./shared.js";
+import { disconnectGoogle, endedConnection, googleConnection, replaceCredentials } from "../runtime/disconnect.js";
+import { askOf, deletedRules, removedRules, serveRoute, sleep, tailscaleDnsName, tailscaleServeStatus, UNKNOWN, validCallbackHost, writeConfigValue, type Command, type IO } from "./shared.js";
 import { paths } from "../setup/paths.js";
 
 /**
@@ -198,22 +199,26 @@ export const google: Command = async (sub, rest, { io, openManaged }) => {
     if (!address || !values.id || positionals.length !== 1) throw new Error("Usage: warden google connect <address> --id <id> [--path api|mcp] [--paste]");
     if (!["mcp", "api"].includes(path)) throw new Error("--path must be mcp or api.");
     if (accounts.get(values.id)) throw new Error(`Account "${values.id}" exists. Run warden google disconnect ${values.id} first.`);
+    // An unfinished disconnect, or files that Warden cannot access, stop the command here, before the owner signs in.
+    endedConnection(app, { provider: "google", account: values.id });
     const { client, set } = await googleSignIn(io, config, accounts, { accountId: values.id, address, path, paste: values.paste ?? false, reconsent: false });
     let signedIn: string;
+    let leftover = 0;
     try {
       signedIn = await fetchProfileAddress(config.email.google.gmail_api, set.access_token);
       if (signedIn !== address) throw new Error(`You signed in as ${signedIn}, not ${address}. Nothing was stored.`);
-      app.db.transaction(() => {
+      leftover = replaceCredentials(app, { provider: "google", account: values.id }, set, () => {
         accounts.add(values.id!, signedIn, path);
         accounts.setStatus(values.id!, "unavailable", "check_required");
         tokens.save(values.id!, set);
-      }).immediate();
+      });
     } catch (refusal) {
       try { await revokeToken(client, set.refresh_token); }
       catch (revocation) { throw new TokenRefusalError(refusal, revocation as import("../google/oauth.js").RevocationError); }
       throw refusal;
     }
     io.out(`Connected ${signedIn} as "${values.id}" (path ${path}).`);
+    if (leftover) io.out(`${deletedRules(leftover, "Google")} from an earlier connection.`);
     scopeReport(values.id, set.scope, path);
     return await checkSelected(accounts.get(values.id)!);
   }
@@ -229,6 +234,9 @@ export const google: Command = async (sub, rest, { io, openManaged }) => {
     if (!matches.length) throw new Error(`No Google account "${wanted}". Accounts: ${list.map((a) => a.id).join(", ")}.`);
     if (matches.length > 1) throw new Error(`Several Google accounts. Give one: ${list.map((a) => a.id).join(", ")}.`);
     const account = matches[0]!;
+    // An unfinished disconnect, or files that Warden cannot access, stop the command here, before the owner signs in.
+    endedConnection(app, { provider: "google", account: account.id });
+    const from = googleConnection(app, account);
     const { client, set } = await googleSignIn(io, config, accounts, { accountId: account.id, address: account.address, path: account.path,
       paste: values.paste ?? false, reconsent: true });
     let signedIn: string;
@@ -243,11 +251,23 @@ export const google: Command = async (sub, rest, { io, openManaged }) => {
       catch (revocation) { throw new TokenRefusalError(new Error(`You signed in as ${signedIn}, not ${account.address}. Nothing was changed.`), revocation as import("../google/oauth.js").RevocationError); }
       throw new Error(`You signed in as ${signedIn}, not ${account.address}. Nothing was changed.`);
     }
-    app.db.transaction(() => {
-      tokens.save(account.id, set);
-      accounts.setStatus(account.id, "unavailable", "check_required");
-    }).immediate();
+    // An account without its token is a removal that did not finish, so its old allow rules go.
+    let leftover: number;
+    try {
+      leftover = replaceCredentials(app, { provider: "google", account: account.id }, set, () => {
+        tokens.save(account.id, set);
+        accounts.setStatus(account.id, "unavailable", "check_required");
+      }, from);
+    } catch (refusal) {
+      // The account is gone, so nothing uses the new grant. While an account has this address, a revocation would end its access too.
+      if (!accounts.byAddress(signedIn)) {
+        try { await revokeToken(client, set.refresh_token); }
+        catch (revocation) { throw new TokenRefusalError(refusal, revocation as import("../google/oauth.js").RevocationError); }
+      }
+      throw refusal;
+    }
     io.out(`Signed in again as ${signedIn} for "${account.id}".`);
+    if (leftover) io.out(`${deletedRules(leftover, "Google")} from an earlier connection.`);
     scopeReport(account.id, set.scope, account.path);
     return await checkSelected(accounts.get(account.id)!);
   }
@@ -287,11 +307,11 @@ export const google: Command = async (sub, rest, { io, openManaged }) => {
   if (sub === "disconnect") {
     const id = rest[0];
     if (rest.length !== 1 || !id || !accounts.get(id)) throw new Error("Usage: warden google disconnect <id>");
-    const set = tokens.load(id);
-    if (set) await revokeToken(googleClient(config, loadEnv()), set.refresh_token);
-    tokens.remove(id);
-    accounts.remove(id);
+    const deleted = await disconnectGoogle(app, id, async (set) => { if (set) await revokeToken(googleClient(config, loadEnv()), set.refresh_token); });
     io.out(`Disconnected "${id}". Google access is revoked.`);
+    const last = !accounts.list().length;
+    io.out(removedRules(deleted, last ? "Gmail, Google Calendar and Google Drive" : `the Google account "${id}"`));
+    if (!last) io.out("Always allow rules that name no account stay, because another Google account is connected.");
     return 0;
   }
   if (sub === "check") {

@@ -105,7 +105,7 @@ describe("POST /approvals/bulk", () => {
     }
     const request = (await t.admin.approvals.list())[0]!;
     const resource = request.items[0]!.resource;
-    const link = "/rules?" + new URLSearchParams({ open: "add", agent: request.agent, resource });
+    const link = "/rules?" + new URLSearchParams({ open: "add", agent: request.agent, resource, request: request.id });
     expect(page).toContain(`href="${link.replaceAll("&", "&#38;")}"`);
     const rules = await (await t.get(link)).text();
     expect(rules).toContain(`<option value="${request.agent}" selected>`);
@@ -729,7 +729,7 @@ it("opens the rule form with the exact Notion write and saves a rule that covers
   const t = open(world.app);
   const request = await t.admin.approvals.show(id);
   const resource = request.items[0]!.resource;
-  const link = "/rules?" + new URLSearchParams({ open: "add", agent: request.agent, resource, operation: "update" });
+  const link = "/rules?" + new URLSearchParams({ open: "add", agent: request.agent, resource, request: request.id, operation: "update" });
   for (const path of ["/approvals", `/approvals/${id}`]) {
     expect(await (await t.get(path)).text()).toContain(`href="${link.replaceAll("&", "&#38;")}">Always allow`);
   }

@@ -133,6 +133,8 @@ export async function revokeToken(c: GoogleClient, token: string): Promise<void>
   let result: Awaited<ReturnType<typeof post>>;
   try { result = await post(c, c.revokeUrl, { token }); }
   catch { throw new RevocationError("Google token revocation failed (network error)."); }
+  // The token has no access any more, such as after a disconnect that stopped between the revocation and the removal.
+  if (result.status === 400 && result.json.error === "invalid_token") return;
   if (result.status < 200 || result.status >= 300) {
     throw new RevocationError(`Google token revocation failed (HTTP ${result.status}).`);
   }

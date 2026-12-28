@@ -48,6 +48,8 @@ export interface LifecycleDeps {
    * Default 0: the call does not wait after the form. The hosted profile never waits here: its host holds the stream.
    */
   syncWaitMs?: number;
+  /** Self-hosted: the connection counter (src/runtime/disconnect.ts). Each call takes it at its start and stores it with its request. */
+  connectionMark?: () => string;
 }
 
 /** How often a waiting call looks for an answer from another process: the web service or the local command. */
@@ -170,6 +172,8 @@ export class Call {
   private previewing = false;
   /** The last audit entry before this call took its request. A later answer of another surface has a higher sequence. */
   private boundSeq?: number;
+  /** The connection counter at the start of this call. */
+  private readonly connections?: string;
   /**
    * open: no entry yet. audited: the entry of this call is committed.
    * closed: the entry could not be written, and the call ends with the fixed answer of result() or close() (it holds no data).
@@ -177,7 +181,10 @@ export class Call {
    */
   private state: "open" | "audited" | "closed" | "dropped" = "open";
 
-  constructor(private readonly life: Lifecycle, readonly connector: Connector, readonly ctx: CallContext, readonly entry: AuditEntry) {}
+  constructor(private readonly life: Lifecycle, readonly connector: Connector, readonly ctx: CallContext, readonly entry: AuditEntry) {
+    // Before the call reads a provider: a request must not name a connection that started during the call.
+    try { this.connections = this.deps.connectionMark?.(); } catch { /* A request without the counter saves no rule after a change. */ }
+  }
 
   private get deps(): LifecycleDeps { return depsOf(this.life); }
   get agent(): string { return this.ctx.agent.id; }
@@ -260,6 +267,7 @@ export class Call {
       agent: this.agent, question: input.question, purpose: this.entry.purpose!, taskId: this.entry.task_id, items: input.items,
       approvalMode: this.ctx.agent.approval_mode,
       payload: input.payload === undefined ? null : { connector: this.connector.id, version: this.connector.payload.version, payload: input.payload },
+      ...(this.connections !== undefined ? { connections: this.connections } : {}),
     }, this.deps.approvalTtlHours);
     this.bind(request);
     return request;

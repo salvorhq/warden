@@ -1,10 +1,10 @@
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { FileStamps } from "../runtime/file-stamps.js";
 import type { GoogleTokenSource } from "../ports/google-tokens.js";
 import { silentLogger, type Logger } from "../ports/logger.js";
-import { checkSecretFile, statStamp } from "../ports/secret-files.js";
-import { privateWrite } from "../token-files.js";
+import { checkSecretFile, filePresent, statStamp } from "../ports/secret-files.js";
+import { privateWrite, removeDurably } from "../token-files.js";
 import { checkScopes, NeedsReconnectError, refreshAccess, type GoogleClient, type TokenSet } from "./oauth.js";
 
 const SAFE_ID = /^[a-z0-9][a-z0-9-]{0,31}$/;
@@ -59,6 +59,9 @@ export class TokenStore implements GoogleTokenSource {
   /** The stamp of the token file of one account, or null when it has none. It reads no content. */
   version(id: string): string | null { return statStamp(this.path(id)); }
 
+  /** The account has a token file. It throws when Warden cannot access the folder. */
+  present(id: string): boolean { return filePresent(this.path(id)); }
+
   private path(id: string): string {
     if (!SAFE_ID.test(id)) throw new Error("Invalid account ID.");
     return join(this.dir, `${id}.json`);
@@ -91,7 +94,7 @@ export class TokenStore implements GoogleTokenSource {
     return text;
   }
   remove(id: string): void {
-    rmSync(this.path(id), { force: true });
+    removeDurably(this.path(id));
     this.cache.delete(id);
     this.changed();
   }

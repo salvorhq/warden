@@ -48,6 +48,8 @@ async function bodyOf(req: IncomingMessage): Promise<string> {
 }
 
 export interface FakeGranolaOptions {
+  /** The workspace in the token response. Default: the response names none. A test can change it between sign-ins. */
+  workspaceId?: string;
   expiresIn?: number;
   scopes?: string[];
 }
@@ -130,7 +132,7 @@ export async function startFakeGranola(opts: FakeGranolaOptions = {}) {
       const issue = (refresh: string) => {
         const access = `gat-${++state.issued}`;
         accessTokens.add(access);
-        return json(res, 200, { access_token: access, refresh_token: refresh, expires_in: opts.expiresIn ?? 3600, token_type: "Bearer" });
+        return json(res, 200, { access_token: access, refresh_token: refresh, expires_in: opts.expiresIn ?? 3600, token_type: "Bearer", ...(opts.workspaceId ? { workspace_id: opts.workspaceId } : {}) });
       };
       if (form.get("grant_type") === "authorization_code") {
         const grant = codes.get(form.get("code") ?? "");

@@ -36,7 +36,7 @@ export const HELP_GROUPS: [heading: string, entries: HelpEntry[]][] = [
   ["Google (Gmail, Calendar, Drive)", [
     ["google check", "Compare Gmail tools with the pinned list", "[<id>]", "[--accept]"],
     ["google connect <address> --id <id>", "Add a Google account", "[--path api|mcp]", "[--paste]"],
-    ["google disconnect <id>", "Revoke and remove a Google account"],
+    ["google disconnect <id>", "Remove an account and its allow rules"],
     ["google list", "Show the Google accounts and their state", "[--extended]"],
     ["google path <id> <mcp|api>", "Select the Gmail access path"],
     ["google reconsent", "Sign in again and add missing scopes", "[<id>]", "[--paste]"],
@@ -45,10 +45,10 @@ export const HELP_GROUPS: [heading: string, entries: HelpEntry[]][] = [
   ["Granola, Notion and WhatsApp", [
     ["granola check", "Compare tools with the pinned list", "[--accept]"],
     ["granola connect", "Sign in to Granola (read-only notes)", "[--paste]"],
-    ["granola disconnect", "Delete the stored Granola credentials"],
+    ["granola disconnect", "Delete the sign-in and its allow rules"],
     ["notion check", "Compare tools with the pinned list", "[--accept]"],
     ["notion connect", "Sign in to Notion (every change asks you)", "[--paste]"],
-    ["notion disconnect", "Delete the stored Notion credentials"],
+    ["notion disconnect", "Delete the sign-in and its allow rules"],
     ["whatsapp check", "Check the reader and its macOS access"],
     ["whatsapp enable", "Set up the reader on macOS"],
   ]],

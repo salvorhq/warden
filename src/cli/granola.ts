@@ -6,7 +6,8 @@ import { GranolaVault } from "../granola/credentials.js";
 import { GRANOLA_ALLOWLIST } from "../granola/types.js";
 import { compareFingerprint, fingerprintTools, UpstreamMcp } from "../upstream/mcp.js";
 import { manualChange, toolChangeEntry } from "../upstream/trust.js";
-import { browserOpener, pasteDeps, TOOL_SET_HINT, UNKNOWN, type Command } from "./shared.js";
+import { disconnectIntegration, endedConnection, replaceCredentials } from "../runtime/disconnect.js";
+import { browserOpener, deletedRules, pasteDeps, removedRules, TOOL_SET_HINT, UNKNOWN, type Command } from "./shared.js";
 import { paths } from "../setup/paths.js";
 
 export const granola: Command = async (sub, rest, { io, openManaged }) => {
@@ -15,7 +16,14 @@ export const granola: Command = async (sub, rest, { io, openManaged }) => {
     if (rest.some((a) => a !== "--paste")) return UNKNOWN;
     const config = loadConfig();
     const vault = new GranolaVault(paths.upstreamDir("granola"), Date.now, io.fetch);
+    const { app } = openManaged();
+    // Files that Warden cannot access stop the command here, before the owner signs in.
+    endedConnection(app, { provider: "granola" });
     await connectGranola({ mcpUrl: config.granola.mcp_url, vault, fetchImpl: io.fetch, openUrl: browserOpener(io), out: io.out,
+      store: (credentials, save) => {
+        const deleted = replaceCredentials(app, { provider: "granola" }, credentials, save);
+        if (deleted) io.out(`${deletedRules(deleted, "Granola")} from an earlier connection.`);
+      },
       ...pasteDeps(config, rest.includes("--paste"), io) });
     io.out("Connected Granola (read-only). The granola_* tools are on. Granola's ask tool stays off until you add a rule.");
     io.out(TOOL_SET_HINT);
@@ -24,8 +32,9 @@ export const granola: Command = async (sub, rest, { io, openManaged }) => {
   const config = loadConfig();
   const vault = new GranolaVault(paths.upstreamDir("granola"), Date.now, io.fetch);
   if (sub === "disconnect" && !rest.length) {
-    vault.remove();
+    const deleted = disconnectIntegration(openManaged().app, { provider: "granola" });
     io.out("Granola credentials deleted. Granola access tokens expire on their own. Remove Warden in your Granola settings to end access now.");
+    io.out(removedRules(deleted, "Granola"));
     io.out(TOOL_SET_HINT);
     return 0;
   }

@@ -6,7 +6,7 @@ import { isAgentClient, isAgentLabel } from "./agent-clients.js";
 
 /**
  * A stored setting of the agent. It does not select where the owner answers: every request is in the owner's queue, and a client
- * with forms also shows a form. "owner" only excludes chat approval.
+ * with forms also shows a form. "owner" turns chat approval off. It is the explicit choice of the owner.
  */
 export type ApprovalMode = "client" | "owner";
 
@@ -18,6 +18,8 @@ export interface AgentRow {
   client?: string;
   approval_mode: ApprovalMode;
   chat_approval: boolean;
+  /** Present only on an agent that had the old native mode: its client declines each form by itself, so Warden sends it no form. */
+  skips_forms?: true;
   prompt_wait_s: number | null;
   created_at: string;
 }
@@ -25,7 +27,7 @@ export interface AgentRow {
 interface DbRow {
   id: string;
   approval_mode: ApprovalMode;
-  /** 1: an agent of the removed native mode. That mode turned chat_approval on by itself, so toRow ignores the flag of such a row. */
+  /** 1: an agent of the old native mode. */
   native_approval: number;
   chat_approval: number;
   prompt_wait_s: number | null;
@@ -35,9 +37,6 @@ interface DbRow {
 }
 
 const COLUMNS = "id, approval_mode, native_approval, chat_approval, prompt_wait_s, created_at, label, client";
-const toRow = ({ native_approval, label, client, ...r }: DbRow): AgentRow => ({
-  ...r, chat_approval: r.chat_approval === 1 && native_approval !== 1, ...(label === null ? {} : { label }), ...(client === null ? {} : { client }),
-});
 const ID = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 
 /** The one parser for the local token shape: "wdn_" and 43 base64url characters. */
@@ -69,8 +68,23 @@ function eventIdComesFrom(agent: string, json: string): boolean {
 }
 
 export class AgentStore {
-  constructor(private readonly db: SqlDatabase) {}
+  /**
+   * `chatByDefault`: chat approval is on for each agent, unless its approval mode is "owner". The stored chat_approval cannot
+   * tell the old default from a choice, so it does not count then. Self-hosted Warden sets it. Without it, chat approval
+   * needs its own flag, and the native flag of an old row turns it off.
+   */
+  constructor(private readonly db: SqlDatabase, private readonly options: { chatByDefault?: boolean } = {}) {}
 
+  private row({ native_approval, label, client, ...r }: DbRow): AgentRow {
+    const { chatByDefault } = this.options;
+    return {
+      ...r, chat_approval: chatByDefault ? r.approval_mode !== "owner" : r.chat_approval === 1 && native_approval !== 1,
+      ...(chatByDefault && native_approval === 1 ? { skips_forms: true as const } : {}),
+      ...(label === null ? {} : { label }), ...(client === null ? {} : { client }),
+    };
+  }
+
+  /** `chatApproval: false` is an explicit off, so with chatByDefault it stores the approval mode "owner". */
   add(id: string, opts: { chatApproval?: boolean; promptWaitS?: number; approvalMode?: ApprovalMode; label?: string; client?: string } = {}): { agent: AgentRow; token: string } {
     if (!ID.test(id)) throw new Error(`Invalid agent id "${id}": use a-z, 0-9, - and _`);
     if (opts.promptWaitS !== undefined && (!Number.isFinite(opts.promptWaitS) || opts.promptWaitS <= 0)) {
@@ -83,9 +97,12 @@ export class AgentStore {
     if (opts.client !== undefined && !isAgentClient(opts.client)) throw new Error("Invalid agent client");
     const token = `wdn_${randomBytes(32).toString("base64url")}`;
     const createdAt = new Date().toISOString();
+    const { chatByDefault } = this.options;
+    const mode = chatByDefault && opts.chatApproval === false ? "owner" : opts.approvalMode ?? "client";
+    const chat = opts.chatApproval ?? (chatByDefault === true && mode !== "owner");
     statement(this.db, "INSERT INTO agents (id, token_hash, approval_mode, chat_approval, prompt_wait_s, created_at, label, client) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
-      .run(id, hashToken(token), opts.approvalMode ?? "client",
-        opts.chatApproval ? 1 : 0, opts.promptWaitS ?? null, createdAt, opts.label ?? null, opts.client ?? null);
+      .run(id, hashToken(token), mode,
+        chat ? 1 : 0, opts.promptWaitS ?? null, createdAt, opts.label ?? null, opts.client ?? null);
     return { agent: this.get(id)!, token };
   }
 
@@ -99,19 +116,19 @@ export class AgentStore {
     const r = statement(this.db, `SELECT ${COLUMNS} FROM agents WHERE token_hash = ?`).get(
       hash,
     ) as DbRow | undefined;
-    return r ? toRow(r) : undefined;
+    return r ? this.row(r) : undefined;
   }
 
   get(id: string): AgentRow | undefined {
     const r = statement(this.db, `SELECT ${COLUMNS} FROM agents WHERE id = ?`).get(id) as
       | DbRow
       | undefined;
-    return r ? toRow(r) : undefined;
+    return r ? this.row(r) : undefined;
   }
 
   list(): AgentRow[] {
     return (statement(this.db, `SELECT ${COLUMNS} FROM agents ORDER BY id`).all() as DbRow[]).map(
-      toRow,
+      (r) => this.row(r),
     );
   }
 
@@ -139,6 +156,11 @@ export class AgentStore {
   setApprovalMode(id: string, mode: ApprovalMode): AgentRow {
     if (!["client", "owner"].includes(mode)) throw new Error("Use owner or client for the approval mode");
     if (!this.get(id)) throw new Error(`Agent "${id}" does not exist`);
+    if (this.options.chatByDefault) {
+      // The native flag stays: the client of such an agent still declines forms by itself.
+      statement(this.db, "UPDATE agents SET approval_mode = ?, chat_approval = ? WHERE id = ?").run(mode, mode === "owner" ? 0 : 1, id);
+      return this.get(id)!;
+    }
     statement(this.db, `UPDATE agents SET approval_mode = ?, native_approval = 0, chat_approval =
       CASE WHEN ? = 'owner' OR native_approval = 1 THEN 0 ELSE chat_approval END WHERE id = ?`)
       .run(mode, mode, id);

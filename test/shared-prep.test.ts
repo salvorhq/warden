@@ -20,7 +20,7 @@ import { FakeApprover, lifecycleFor, makeApp, StubResolver, tempDb } from "./hel
 describe("rule operations: one list", () => {
   it("holds every operation that Granola, Notion, Calendar and Drive need", () => {
     expect([...RULE_OPERATIONS].sort()).toEqual(
-      ["*", "comment", "create", "delete", "digest", "move", "private_notes", "read", "search", "transcript", "update"]);
+      ["*", "comment", "copy", "create", "delete", "digest", "move", "private_notes", "read", "restore", "search", "transcript", "update"]);
   });
 
   it("rebuilds a Granola-era rules table once, so every write operation fits, and keeps IDs, notes and the sequence", () => {

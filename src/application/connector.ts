@@ -1,5 +1,5 @@
 import type { AuditEntry } from "../audit.js";
-import type { ClearPayload, PendingItemRow, PendingRequest } from "../pending.js";
+import type { ClearRule, PendingItemRow, PendingRequest } from "../pending.js";
 import type { WriteState } from "../executions.js";
 import type { ApprovalItem, ItemAnswer, WardenResponse } from "../types.js";
 import type { CallContext } from "./context.js";
@@ -60,12 +60,10 @@ export interface PayloadCodec<Op> {
   /** Reads a payload that this connector wrote in the envelope. Returns null when it cannot read that version: the request then fails closed. */
   read(version: number, payload: unknown, request?: PendingRequest): Op | null;
   /**
-   * Optional: what stays of the payload after the request is finished (PendingStore.clearFinished). It must hold no content, and
-   * read() must still take it, so that the finished request shows. Absent: the payload stays as it is.
-   * The purpose and the task ID are free text of the agent, and they can repeat the content. So with this function the finished
-   * request loses them too, and no audit entry of this connector ever has them.
+   * Optional: what stays of a request after it is finished (PendingStore.clearFinished). The payload that stays must hold no
+   * content, and read() must still take it, so that the finished request shows. Absent: the request stays as it is.
    */
-  clear?: ClearPayload;
+  clear?: ClearRule;
 }
 
 export interface OwnerView<Op> {
@@ -122,6 +120,25 @@ export const NO_EXACT_RULE = Symbol("no exact rule");
 export type OwnerItem = Omit<PendingItemRow, "state"> & { state: PendingItemRow["state"] | "outcome_unknown" };
 
 /** One request in the owner's queue. The key order of the value is the printed order. */
+/** The approval of a calendar or Drive change as rows. `question` of the summary has the same text. `title`: the heading of the rows in the web app. Default: "Event". */
+export interface EditCard {
+  headline: string;
+  rows: Array<[label: string, value: string]>;
+  title?: string;
+  // Presentation only. Keep boundaries intact even if a guest name contains punctuation or an address.
+  display?: {
+    action: string;
+    calendar: string;
+    account: string;
+    changes: Array<[field: string, before: string, after: string]>;
+    guests: string[];
+    nextGuests: string[];
+    notify: boolean;
+  };
+}
+/** The card on an owner summary. A symbol keeps it out of the CLI JSON. It is here so the web app shows it without the calendar or Drive code. */
+export const EDIT_CARD = Symbol("calendar edit card");
+
 export interface OwnerSummary extends Pick<PendingRequest, "id" | "agent" | "approval_mode" | "question" | "purpose" | "task_id" | "created_at" | "expires_at"> {
   /** The call in public words: its name and its audit arguments. Null for a vault request. */
   operation: { op: string; args: unknown } | null;
@@ -132,6 +149,7 @@ export interface OwnerSummary extends Pick<PendingRequest, "id" | "agent" | "app
   /** Set by the lifecycle when no registered connector can read the request. The owner can only deny it. */
   unreadable?: true;
   [NO_EXACT_RULE]?: boolean;
+  [EDIT_CARD]?: EditCard;
 }
 
 /** A connector of any payload type, for the registry. */

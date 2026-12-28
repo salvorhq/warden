@@ -249,9 +249,10 @@ function googleState(list: GoogleAccount[], pick: (a: GoogleAccount) => Access):
   return { state: on.length ? "ok" : shown.length ? "error" : "off", count, account, full };
 }
 
-const SCOPE_WORDS: Array<[string, (a: GoogleAccount) => string | null]> = [
+/** `hosted`: Warden there cannot change or delete an event. */
+const SCOPE_WORDS: Array<[string, (a: GoogleAccount, hosted: boolean) => string | null]> = [
   ["Gmail", (a) => !a.gmailWrites || a.problem ? null : a.gmail === "full" ? "Read email, and change drafts, labels and email (each send asks you)" : "Read email only"],
-  ["Calendar", (a) => a.calendar === "full" ? "See events, and add events (each one asks you, unless a custom rule allows it)" : a.calendar === "read" ? "See events only" : "Off"],
+  ["Calendar", (a, hosted) => a.calendar === "full" ? `See events, and ${hosted ? "add" : "add or change"} events (each one asks you, unless a custom rule allows it)` : a.calendar === "read" ? "See events only" : "Off"],
   ["Drive", (a) => a.drive === "full" ? "Read files, and change files (each change asks you, unless a custom rule allows it)" : a.drive === "read" ? "Read files only" : "Off"],
 ];
 
@@ -267,7 +268,7 @@ function accountLine(a: GoogleAccount, now: number, hosted: boolean): Raw {
 <p class="account-name">${a.row.address}</p>
 ${a.problem ? html`<p class="account-problem">${pill("ask", a.problem.reauth ? "Needs reauth" : "Needs attention")}<span class="problem-text">${a.problem.text}</span></p>` : html`<ul class="chips" aria-label="On for this account">${a.gmailWrites ? chip("Gmail", a.gmail) : html`<li>Gmail</li>`}${chip("Calendar", a.calendar)}${chip("Drive", a.drive)}</ul>`}
 <details class="more"><summary>Details</summary>
-${facts([["Account name", a.row.id], ["Gmail connection", a.row.path === "api" ? "Gmail API" : "Gmail through MCP"], ...SCOPE_WORDS.map(([k, f]): [string, unknown] => [k, f(a)]),
+${facts([["Account name", a.row.id], ["Gmail connection", a.row.path === "api" ? "Gmail API" : "Gmail through MCP"], ...SCOPE_WORDS.map(([k, f]): [string, unknown] => [k, f(a, hosted)]),
     ["Last checked", when(a.row.checked_at, now)], ["Added", when(a.row.created_at, now)],
     ["Problem", a.row.status === "ok" ? null : a.row.status.replace(/_/g, " ")], ["More information", a.row.status_detail]])}
 ${more}${path}
@@ -282,7 +283,7 @@ const upstreamConnect = (id: string) => html`<p>Run this on the server:</p><p>${
 const upstreamDisconnect = (id: string) => html`<p>Run this on the server:</p><p>${command(`warden ${id} disconnect`)}</p>
 <p class="hint">This deletes the sign-in that Warden stored.</p>`;
 
-function googleServices(list: GoogleAccount[], now: number, gmailWrites: boolean): ServiceRow[] {
+function googleServices(list: GoogleAccount[], now: number, gmailWrites: boolean, hosted: boolean): ServiceRow[] {
   const checked = list.map((a) => a.row.checked_at).filter((at) => at !== null).sort().at(-1);
   const last = checked ? clockTime(checked, now) : undefined;
   const disconnect = list.length ? html`<p>${GOOGLE_DISCONNECT_WARNING}</p><p>Run this on the server:</p>${list.map((a) => html`<p>${command(`warden google disconnect ${a.row.id}`)}</p>`)}` : undefined;
@@ -299,7 +300,8 @@ function googleServices(list: GoogleAccount[], now: number, gmailWrites: boolean
   return [
     row("gmail", gmailWrites ? "Search and read email. Each send asks you." : "Search and read email. Warden never sends email.", (a) => a.gmail,
       "Read email. Each send, each move to Trash and each deleted draft asks you. Other changes ask you, unless a custom rule allows them.", gmailWrites ? "Read email only" : "Read only"),
-    row("google-calendar", "See events. Each new event asks you, unless a custom rule allows it.", (a) => a.calendar, "Read events, add with approval unless a custom rule allows it", "Read events only"),
+    row("google-calendar", hosted ? "See events. Each new event asks you, unless a custom rule allows it." : "See events. Each new event and each change asks you, unless a custom rule allows it.", (a) => a.calendar,
+      `Read events, ${hosted ? "add" : "add or change"} with approval unless a custom rule allows it`, "Read events only"),
     row("google-drive", "Read files. Each change asks you, unless a folder rule allows it.", (a) => a.drive, "Read files, change with approval unless a custom rule allows it", "Read files only"),
   ];
 }
@@ -395,7 +397,7 @@ function whatsappService(wa: ConnectionsView["whatsapp"], now: number, bridge?: 
 
 /** Rules needs only the local account and credential state of these services. */
 export function cloudConnectors(view: Omit<ConnectionsView, "agents" | "whatsapp">, now: number, hosted = false): ServiceRow[] {
-  return [...googleServices(googleAccounts(view), now, view.gmail !== undefined), notionService(view.notion, now), granolaService(view.granola ?? { state: "not_connected" }),
+  return [...googleServices(googleAccounts(view), now, view.gmail !== undefined, hosted), notionService(view.notion, now), granolaService(view.granola ?? { state: "not_connected" }),
     ...(view.superlist && !hosted ? [superlistService(view.superlist)] : [])];
 }
 

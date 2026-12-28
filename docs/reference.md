@@ -53,7 +53,7 @@ Use `warden update` to pull, build and install new commits from `main`, then res
 Use `warden setup` to update the build and services after a code change.
 Use `--no-service` to omit launchd.
 Use `--agent <id>` to create another agent during setup.
-Add `--owner-approval` to turn chat approval off for that agent. Each request still shows in the owner queue, and a client that supports forms also shows a form.
+Add `--owner-approval` to turn chat approval off for that agent, new or existing. It works in both setups. Each request still shows in the owner queue, and a client that supports forms also shows a form.
 Use `--api-key-file <file> --name <name> --no-prompt` for setup without prompts.
 Use `--home <dir>`, or set `WARDEN_HOME` before setup, to choose a different runtime directory.
 
@@ -413,9 +413,9 @@ Each session writes a line with the agent, client, version, and form capability:
 ```
 
 Each request that needs approval goes to the owner first. See [Approve a request](#approve-a-request).
-When the client also declares form support, Warden shows the same request in a form of that client.
+When the client also declares form support, Warden shows the same request in a form of that client. An agent that had the old native mode gets no form.
 The legacy `elicitation: {}` capability also means form support.
-A URL-only capability does not mean form support. Warden then shows no form, and the call waits for the owner.
+A URL-only capability does not mean form support. Warden then shows no form. A read of an agent with chat approval returns the pending answer at once, and each other call waits for the owner.
 See the [MCP elicitation specification](https://modelcontextprotocol.io/specification/2025-11-25/client/elicitation).
 
 Every approval offers only Allow once and Deny. An agent cannot create a permanent rule.
@@ -429,12 +429,13 @@ You do not select one of them. The first answer wins.
 
 1. Warden saves the request. It shows at once in **Approvals** and in `warden approval list`.
 2. When the client supports forms, Warden opens a form for `prompt_wait_seconds` (default 45). `sync_wait_seconds` also limits the form, unless it is 0. A form never stays open after the request expires.
-3. The tool call stays open for `sync_wait_seconds` (default 120), counted from the creation of the request. A message call that asks WhatsApp and email has one such time for both.
+3. The tool call stays open for `sync_wait_seconds` (default 120), counted from the creation of the request. A message call that asks WhatsApp and email has one such time for both. A read of an agent with [chat approval](#chat-approval-on-by-default) does not wait when no form shows, or when the form is declined.
 4. After your answer, the same call returns the data. An open form closes.
 5. Without an answer, the call returns `pending` with a request ID and a link. The client calls `check_request` later.
 
 The request stays open until you answer it or it expires. A form that times out is not a denial.
-A decline or a cancel in the form is a denial.
+A decline or a cancel in the form is a denial, except for a read of an agent with [chat approval](#chat-approval-on-by-default). That request stays open, and the agent asks you in its chat.
+To deny in the form, choose Deny. An accepted form with a missing or unknown answer is also a denial.
 When you answer only some items of a request, Warden delivers the approved items. The others wait for `check_request`.
 A late form answer changes nothing.
 When the client stops the call, the wait ends. Warden delivers nothing, and the request stays open.
@@ -469,18 +470,17 @@ Agent tokens cannot authorize the local command through MCP or HTTP.
 The local account holds owner authority. An agent with unrestricted shell access has that authority too.
 The audit log records the answer that won in `approval_path`: `owner`, `elicitation` or `chat`.
 
-### Chat approval (off by default)
+### Chat approval (on by default)
 
-With chat approval, the agent asks you in its chat and passes your answer to `approve_request`:
+With chat approval, the agent asks you in its chat and passes your answer to `approve_request`.
+It is on for each agent, new or existing, unless you turned it off. Only an agent with chat approval sees `approve_request`.
 
-```sh
-warden agent add example-chat --chat-approval
-```
+- Without form support, the agent gets the pending answer of a read at once, so it can ask you in the chat.
+- With form support, the client shows the form first. Some clients decline each form and show nothing. A decline or a cancel of a read is therefore no denial: the agent gets the pending answer and asks in the chat.
+- Each request is also in the owner queue. The first answer wins.
 
-Only these agents see `approve_request`. Warden never turns this option on by itself.
-Without form support, such an agent gets the pending answer at once, so it can ask you in the chat.
 Warden trusts the agent to report the answer. It cannot verify it. The audit log records `approval_path: chat` and `weak: true`.
-Chat approval cannot approve a change, such as a new calendar event. Only your own answer can.
+Chat approval cannot approve a change, such as a new calendar event. Only your own answer can. A decline or a cancel in the form of a change is a denial.
 
 To turn chat approval off, run this command. Then reconnect the client:
 
@@ -488,8 +488,13 @@ To turn chat approval off, run this command. Then reconnect the client:
 warden agent approval <agent-id> owner
 ```
 
-An older version had a native approval mode. It does not exist any more.
-An agent that used it keeps its token, and its requests now wait for you. It has no chat approval.
+Warden keeps this choice. To turn chat approval on again, use `client` in place of `owner`. For a new agent, use `warden agent add <id> --owner-approval` to start with it off.
+Warden stores the choice as the approval mode. An agent in the `client` mode has chat approval, also when an older version stored it as off.
+
+A request from before you turned chat approval on still needs your own answer. The agent cannot approve it in its chat.
+
+An older version had a native approval mode. An agent that used it keeps its token and has chat approval.
+Warden still sends no form to such an agent, also when you turn chat approval off.
 
 ## Tools and approval
 
@@ -799,9 +804,9 @@ Run `warden help` to see the same commands in groups by task, from setup to serv
 | Command | Result |
 |---|---|
 | `agent add` | On a terminal, open the interactive agent setup without an ID. |
-| `agent add <id> [--chat-approval] [--prompt-wait <seconds>]` | Create an agent and show its token once. |
+| `agent add <id> [--chat-approval] [--prompt-wait <seconds>]` | Create an agent and show its token once. Chat approval is on, also without the option. |
 | `agent add <id> --owner-approval --save-token` | Create an agent with a private token file. |
-| `agent approval <id> <owner\|client>` | `owner` turns chat approval off. Reconnect the client. |
+| `agent approval <id> <owner\|client>` | `owner` turns chat approval off, and `client` turns it on. Reconnect the client. |
 | `agent list` | Show agents without tokens. |
 | `agent remove <id>` | Revoke the agent token. |
 | `agent rename <old-id> <new-id>` | Keep the token, rules, and pending requests under a new name. Reconnect the client. |
@@ -1639,11 +1644,11 @@ Installs from before this setting auto-accepted every connector without a key. `
 
 ## Google Calendar
 
-Agents can read the owner's calendars and add events.
-Warden asks the owner before every new event, unless a rule allows new events in that one calendar.
+Agents can read the owner's calendars, and add, change, delete and answer events.
+Warden asks the owner before every new event and every change, unless a rule allows it in that one calendar. Some changes always ask. See [Changes of existing events](#changes-of-existing-events).
 
 Google Calendar uses the Google account of a Gmail connection.
-It needs two more scopes: `calendar.readonly` (read) and `calendar.events` (add events).
+It needs two more scopes: `calendar.readonly` (read) and `calendar.events` (add and change events).
 
 To connect:
 
@@ -1658,7 +1663,7 @@ To connect:
 A new `warden google connect` asks for the calendar scopes and the Drive scopes at the same time. One `warden google reconsent <id>` turns on Calendar and Drive together.
 `warden google list` shows `calendar:on`, `calendar:read` or `calendar:off` for each account.
 The `gcal_*` read tools are always in the tool list.
-`gcal_create_event` shows only while one account has the `calendar.events` scope.
+`gcal_create_event`, `gcal_update_event`, `gcal_delete_event` and `gcal_respond_event` show only while one account has the `calendar.events` scope.
 A `gcal_*` call without calendar access returns a tool error.
 If a token has the read scope only, reads work, but a new event on that account returns a read-only tool error.
 The error says that Google Calendar access is not connected.
@@ -1674,6 +1679,9 @@ Agent tools:
 | `gcal_list_events` | The events of one calendar in a time range. Default: primary calendar, next 7 days. |
 | `gcal_get_event` | One event, from its `gcal:event:…` URI. |
 | `gcal_create_event` | One new event. Guests get an invitation only with `send_invitations: true`. Files must be Google Drive links. |
+| `gcal_update_event` | A change of one event: title, time, location, description or guests. Self-hosted Warden only. |
+| `gcal_delete_event` | The deletion of one event. Self-hosted Warden only. |
+| `gcal_respond_event` | An answer to an invitation: accepted, declined or tentative. Self-hosted Warden only. |
 
 Event titles, descriptions, places and guest names are untrusted text from third parties.
 
@@ -1695,12 +1703,84 @@ Who can approve a new event (the same paths as Drive changes):
 - You, in an approval form of the agent's own app.
 - Not the agent itself. `approve_request` cannot approve a new event, on the chat path or with a form-capable client. The agent needs your answer in a form, the owner queue, or a rule for the calendar.
 
-The audit stores a hash of each new event, not its title, text, place or guests.
+The audit stores a hash of each new event and of each change, not its title, text, time, place or guests.
 The update adds `'create'` to the rule operations. The first start rebuilds the rules table once and keeps every rule ID.
+
+### Changes of existing events
+
+`gcal_update_event`, `gcal_delete_event` and `gcal_respond_event` exist only in self-hosted Warden. They have one shared check.
+
+These changes always ask you. No rule can allow them:
+
+- Each deletion, also of an event without guests.
+- Each answer to an invitation. Warden asks Google to notify all guests, and Google decides who gets an email. The organizer can see the answer. The other guests can see it too, unless the event has more than 200 guests. Google does not share the answer with the other guests of such an event.
+- Each change of an event that has a guest before or after the change.
+
+Only `gcal_update_event` on an event without guests can run without a question. It needs an Allow rule for "Changing events without guests" (`update`) on that one calendar. A rule for all calendars, or for any kind of request, does not allow it.
+
+A Deny rule wins over every Allow rule and over your approval. Warden checks these targets for the agent and for any agent:
+
+- The event, the calendar, all calendars and the Google account (`email:<id>:*`).
+- The organizer, each guest now and each new guest: the address, the domain and the label.
+
+A Deny for the operation, for reading, or for any kind of request counts. An answer to an invitation uses the operation `update`.
+
+The approval shows the calendar, the Google account, the title, the time with its zone, the location, the description, the guests, the organizer, and whether Warden asks Google to notify people. A change shows each changed field before and after. For a change or a deletion, Warden asks Google to notify the guests, and Google decides who gets an email. The agent can turn this off with `notify_guests: false`. The approval says which one applies, and Warden sends exactly the approved value.
+
+The approval shows the whole text that Google has or gets. It keeps every usual space, every emoji and every joiner. These codes stand for characters that have no clear form on one line:
+
+| Code | Character |
+|---|---|
+| `\n` | A line break |
+| `\r` | A carriage return |
+| `\t` | A tab |
+| `\u{00A0}` | A space that is not the usual one, a control character, a direction sign or another character with no visible form, with its Unicode number |
+| `\\` | The sign `\` itself |
+
+Warden refuses a new text from the agent with a control character (other than a line break or a tab) or a direction sign. It does not refuse an event because the event has such a character already.
+
+Before each try to write, Warden reads the event again and does all checks again. This also applies after Google refuses a token (HTTP 401). Then it sends the version of the event (`If-Match`). If the event changed after the request started, Warden makes no change, and the approval does not count any more. The agent must submit a new request.
+
+If Warden cannot know whether Google made the change (a time-out, a lost connection or a server error), it does not try again. See [the write protocol](#changes-to-drive-calendar-and-notion-the-write-protocol).
+
+Warden refuses these events in this version:
+
+- An event that repeats, and each single date of it.
+- An event with attachments.
+- Out of office, focus time, working location, birthday and other special events.
+- An event with a guest list that Google does not show completely, or with an address that Warden cannot read.
+- A locked event, or an event without an end time.
+- An event with a start and an end that do not fit together.
+- For a change or a deletion: an event that another person organizes.
+- For an answer: a calendar that is not your primary calendar, an event that you organize, or an event without you in its guest list.
+
+Warden cannot add, change or remove a video meeting link, an attachment or a repeat rule. A change keeps the video meeting link of the event.
+
+The stored request holds the details of the event, because the approval and the check before the write need them. Warden removes them when the [request is finished](#event-details-of-a-finished-request). The agent gets no details of the event in the answer. To read the event, it uses `gcal_get_event`.
+
+### Event details of a finished request
+
+In self-hosted Warden, a request for a new event, a change, a deletion or an answer keeps no event details after it is finished. A request is finished when one of these things happens:
+
+- You deny it, or you withdraw your approval.
+- It expires. If nobody opens it again, the Warden service removes the details at its next start or its next check. The check runs every 5 minutes.
+- The write has a final result: it succeeded, Google refused it for good, or Warden does not know the result.
+
+An approved request keeps its details until then. This also applies after a refusal that gives the approval back, such as a rate limit, because the agent can try again.
+
+If Warden stops during a write, such as after a crash, the result is not known. Warden then keeps the details for 10 minutes, because the write can still be in progress. After that, the next check removes them. A [reconcile](#changes-to-drive-calendar-and-notion-the-write-protocol) of the write removes them at once.
+
+The Warden service removes the details of finished requests at its start and every 5 minutes. Calendar, Gmail and the Drive tools for trash, restore, copy and share use the same check. This includes requests that finished before you installed this version, and nobody has to open them. If a request from an older version has no record of the result of its write, Warden removes its details after the request expires.
+
+These facts stay in the request: the IDs of the calendar, the Google account and the event, the number of guests and files, the names of the changed fields, the answer to an invitation, the notification setting, the result of the purpose check and the hash. The purpose and the task ID that the agent gave stay too. The ID of a primary calendar is the email address of its owner.
+
+The audit log holds the same facts. New audit entries for a new event do not hold its time. Entries from before this change keep it, because the audit log cannot change.
+
+The database overwrites deleted content in its file (`secure_delete`). The write-ahead log (`warden.db-wal`) can hold an old copy until SQLite uses that part of the file again. A backup from before the cleanup still has the details.
 
 ## Google Drive
 
-Agents can find, read, add, change and move the owner's Google Drive files.
+Agents can find, read, add, change and move the owner's Google Drive files. In self-hosted Warden, they can also move a file to the trash, restore it, copy it and share it with one person.
 Warden asks the owner before every change, unless a rule allows that one kind of change in that one folder.
 
 Google Drive uses the Google account of a Gmail connection.
@@ -1737,6 +1817,10 @@ Agent tools:
 | `gdrive_upload_file` | One new file from base64 bytes. At most 5 MiB. |
 | `gdrive_update_file` | A new name, description or content for one file. |
 | `gdrive_move_file` | One file goes into another folder. |
+| `gdrive_trash_file` | One file or folder goes to the trash. Self-hosted Warden only. |
+| `gdrive_restore_file` | One file or folder comes back from the trash. Self-hosted Warden only. |
+| `gdrive_copy_file` | A copy of one file, with a new name, in a folder. Self-hosted Warden only. |
+| `gdrive_share_file` | Access to one file or folder for one person: reader, commenter or writer. Self-hosted Warden only. |
 
 File names and file content are untrusted text from third parties.
 
@@ -1756,6 +1840,128 @@ Each approval covers one call. A read of one file asks about that file. A search
 A repeat of the same new file finds the first file. Warden never makes it twice.
 After a time-out, Warden does not retry the change. See "Changes to Drive, Calendar and Notion".
 The audit stores hashes and sizes, not file names or content.
+
+### Trash, restore, copy and share
+
+`gdrive_trash_file`, `gdrive_restore_file`, `gdrive_copy_file` and `gdrive_share_file` exist only in self-hosted Warden. They have one shared check.
+
+Warden never deletes a file for good. It only moves a file to the trash. Google deletes a file in the trash after 30 days.
+
+An agent without access to a file cannot use these tools on it. Warden answers like an unknown file and asks you nothing.
+
+These changes always ask you. No rule can allow them:
+
+- Each move to the trash.
+- Each share.
+- Each restore of a folder.
+- Each restore of a file that another person can open, or that is below a folder that another person can open.
+- Each copy into a folder that another person can open, or that is below such a folder.
+
+These two changes can run without a question. Each one is off until you turn it on with an Allow rule of its own on that exact folder:
+
+| Change | Rule |
+|---|---|
+| A restore of a file that only you can open | "Restoring from the trash" (`restore`) on the folder that holds the file |
+| A copy into a folder that only you can open | "Copying" (`copy`) on the destination folder. The agent must also have access to read the file without a question. |
+
+To add one, open **Rules** and choose **Add custom rule**. Choose the agent, Google Drive, "Always allow", the action, and one folder. `warden rule list` shows these rules in the CLI. You change and delete rules only in the web app.
+
+No other rule allows these two changes. This includes a rule for "Adding" (`create`) or "Changing" (`update`), a rule on a folder further up, a rule on all of Drive, and a rule for any kind of request. So the rules that you had before this version allow no copy and no restore.
+
+A `copy` or `restore` rule gives no access of its own, and it closes nothing. The agent also needs access to add files to the destination folder of a copy, or to change the file of a restore. That access can be one that asks. An Ask rule for `create` or `update` on the same folder, or an Ask rule on the file, still asks. The rule of the agent comes before the rule for any agent.
+
+A Deny rule wins over every Allow rule and over your approval. Warden checks these targets for the agent and for any agent:
+
+- The file, each folder above it, all of Drive and the Google account (`email:<id>:*`).
+- For a copy: the destination folder and each folder above it.
+- The owner of the file, the owner of the destination folder, and the person who gets access: the address, the domain and the label.
+
+A Deny for the operation, for reading, or for any kind of request counts:
+
+| Tool | Operations of a Deny that stop it |
+|---|---|
+| `gdrive_trash_file` | `delete`, `update`, `move`, `read` |
+| `gdrive_restore_file` | `restore`, `delete`, `update`, `move`, `read` |
+| `gdrive_copy_file` | `copy` and `read` on the file. `copy`, `create` and `read` on the destination folder. |
+| `gdrive_share_file` | `update`, `read` |
+
+The operation `delete` of a Drive rule is the move to the trash. Only a Deny can name it. A share has no operation of its own: a Deny for `update` or `read` stops it, and no rule can allow it.
+
+Before a trash, a restore or a share of a folder, Warden also checks every item inside it, at each depth. It looks for a Deny rule on the item, on a folder between the item and the changed folder, and on the owner of the item. The table above gives the operations. All three tools check the items in the trash and the others.
+
+If a Deny rule covers an item, the approval shows a **Warning** row. The row gives the number of these items and the names of the first ten. For a trash and a share, it also says how many of them are in the trash already. A trash does not move these items. A share can still give access to them. Warden always asks you then, and no rule can allow the change. The agent does not learn that there is such an item.
+
+You approve each trash, restore and share of a folder in the web app or with `warden approval` only. The agent's own app gets no form for a folder, because the form would show the blocked items to that app. This is the same for each folder, with and without a blocked item, and also when the agent calls `check_request` again.
+
+If Warden cannot check every item, it refuses the change and asks you nothing. The agent gets the same answer with and without a blocked item. Warden refuses in these cases:
+
+- The folder has more than 1,000 items, or the check needs more than 100 list requests, more than 100 reads of subfolders, or more than about 45 seconds. The reads of subfolders do not count as list requests.
+- The folders are more than 50 levels deep.
+- Google lists an item more than one time during one check. This applies to files and folders. It occurs when an item moves during the check, or when an item is in two folders inside the changed folder.
+- The changed folder appears among its own items.
+- An item is also in a folder outside the changed folder.
+- Google does not give the name, the type or the owner of an item, or does not say if it is in the trash.
+- Google answers a list request with an error, or says that its answer is not complete.
+- Google does not say that the account can list the items in the changed folder and in each folder inside it (`capabilities.canListChildren`). For a folder with limited access, Google can give an empty list and no error. So Warden reads each folder again after it lists the folder. Google must say then too that the account can list it. If this read fails, Warden refuses.
+- A folder inside the changed folder changes during the check. Warden compares the list of its parent folder with the read after its own list. The ID, the name, the type, the parent folders, the owner, the trash state and the shared drive must be the same.
+- The changed folder itself changes during the check. Warden reads it before and after it lists the items, and compares the same facts.
+- A folder is inside the changed folder and also above it, because it moved during the check.
+
+For a copy, Warden follows the folders above the file and the folders above the destination. If it reads the same folder two times and these facts are not the same, it refuses the copy. After you approve, this ends the approval.
+
+Warden cannot see an item that Google hides from the owner's account.
+
+Warden checks the items again before each try to write, also after HTTP 401. If other items are blocked now, if a blocked item went to the trash or came back from it, or if Warden cannot check every item now, the approval does not count any more. This also applies when one list request or one read of a subfolder fails. The agent must submit a new request. A new item without a Deny rule does not end the approval.
+
+Only you can approve, in the web app, with `warden approval`, or, for a file, in a form of the agent's own app. `approve_request` cannot approve these changes.
+
+The approval shows the name, the type, the folder, the owner, everybody with access, and the Google account. It also shows:
+
+- For the trash or a restore of a folder: a warning that the change applies to everything in it.
+- For a share of a folder: a warning that the person gets access to this folder. Files and subfolders normally inherit that access. Some subfolders can restrict access.
+- For a restore: everybody with access to the folder that holds the file.
+- For a copy: the new name, the destination folder, its owner, and everybody with access to it.
+- For a share: the address, the role, and whether Warden asks Google to send an email. The default is an email, as in Google Drive. The agent can give `send_notification_email: false` to send none.
+- For a trash, a restore or a share of a folder: a warning when a Deny rule covers an item inside it.
+
+The new name shows exactly, with the same codes as [a calendar event](#changes-of-existing-events). In a name that Drive has already, a special space shows as a usual space. Warden refuses a new name or an address from the agent with a control character, a line break, a tab or a direction sign. It also refuses a new name with a space at the start or at the end, so the copy gets exactly the name that the agent gave. It does not refuse a file because of its present name.
+
+Before each try to write, Warden reads the file, its access list, its folders and the destination again, and does all checks again. This also applies after Google refuses a token (HTTP 401). If one of these facts changed after the request started, Warden makes no change, and the approval does not count any more. The agent must submit a new request. Google Drive has no write that depends on a version, so a very short time stays between the last read and the write. Warden does not see a change of the content of the file.
+
+If Warden cannot know whether Google made the change, it does not try again. See [the write protocol](#changes-to-drive-calendar-and-notion-the-write-protocol). This includes HTTP 400 to a share with an email, because Google can share the file and then fail to send the email.
+
+Warden refuses these in this version:
+
+- A file in a shared drive, or a destination in a shared drive.
+- A shortcut.
+- `root` as a file or a folder. The real ID of My Drive works as a destination of a copy.
+- A trash, a restore or a share of My Drive itself.
+- A file with an owner or an access list that Google does not show completely, or with more than 200 entries in the list.
+- A file, a destination folder, or the folder of a restored file with published access (`view=published`). Warden asks Google for this access in each read of an access list, and it cannot show who can open the published version.
+- The same with limited access (`view=metadata`) or another view. Such a person can see the details of a folder, but perhaps not its contents, so Warden cannot tell who can open a file in it.
+- The same when the access list does not have exactly one owner, or has another owner than the file.
+- A copy of a folder.
+- A file in the trash, for a copy or a share.
+- A restore of a file below a folder that is in the trash.
+- A change that the Google account itself cannot make.
+- A share with a person who has access already.
+- A share with a link, a group or a whole domain, more than one address, and a change of the owner. Google decides what an address is, so Warden checks its answer: if Google does not confirm that address and that role for one person, Warden does not report success.
+
+Warden cannot change or remove access, and it cannot add a message to the email of a share.
+
+While a request waits, or has an approval that is not used yet, the stored request holds the names, the owners, the access lists, the address and the names of blocked items. The approval and the check before the write need them. The agent gets no details of the file in the answer.
+
+For Google Drive, Warden removes these details for these four tools only. It removes them when the request ends: you deny it or withdraw the approval, it expires, Google makes or refuses the change, or the result is unknown. After a rate limit, the approval still counts, so the details stay for the next try.
+
+If Warden stops during a write, such as after a crash, the result is not known. Warden then keeps the details for 10 minutes, because the write can still be in progress. After that, the next check removes them. A [reconcile](#changes-to-drive-calendar-and-notion-the-write-protocol) of the write removes them at once. The check runs when the server starts and every 5 minutes. Drive, Calendar and Gmail use the same check.
+
+This stays after the end:
+
+- The request: its ID, the agent, the tool, the account ID, the ID of the file, a first line without a name, the purpose and the task of the agent, the approval mode, the state and the times.
+- The write record: the command ID, the tool, the ID of the file, the state and the times. It stops a second write.
+- The audit: IDs, the role, the email choice, a hash, the rules, the purpose and the task. It holds no name and no address from Google Drive.
+
+The purpose and the task are the agent's own words, and Warden does not change them.
 
 ## Removed: GAIA memory
 

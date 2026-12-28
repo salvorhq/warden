@@ -45,7 +45,7 @@ export type WaitLookup = (entry: AuditEntry) => RequestWaitState;
 const stillWaits = (entry: AuditEntry, lookup?: WaitLookup): boolean => waiting(entry) && (lookup ? lookup(entry) : "waiting") === "waiting";
 
 /** item outcomes that show the request got an answer. */
-const ANSWERED = new Set(["approved", "returned", "denied", "delivered", "already_delivered", "not_returned", "written", "created"]);
+const ANSWERED = new Set(["approved", "returned", "denied", "delivered", "already_delivered", "not_returned", "written", "created", "changed"]);
 
 /**
  * what the later audit entries say about a request, or undefined when they do not say. Expired anywhere wins:
@@ -122,7 +122,7 @@ export function resultTag(entry: AuditEntry, lookup?: WaitLookup): ResultTag | n
 }
 
 /** The outcomes that gave the agent something, or made the change that it asked for. */
-export const GIVEN: ReadonlySet<string> = new Set(["returned", "delivered", "already_delivered", "written", "created"]);
+export const GIVEN: ReadonlySet<string> = new Set(["returned", "delivered", "already_delivered", "written", "created", "changed"]);
 
 export type ActivityTag = { text: string; tone: ResultTag["tone"] | "info" };
 
@@ -423,6 +423,18 @@ export function headline(entry: AuditEntry, names?: ChatNames, nameOf: AgentName
       if (denied) return `${who} tried to add an event to your calendar and was blocked`;
       if (waiting(entry)) return `${who} wants to add an event to your calendar`;
       return entry.args?.created === true ? `${who} added an event to ${targetPhrase(calendarOf(entry), names)}` : `${who} tried to add an event to your calendar`;
+    case "gcal_update_event":
+      if (denied) return `${who} tried to change an event in your calendar and was blocked`;
+      if (waiting(entry)) return `${who} wants to change an event in your calendar`;
+      return entry.args?.changed === true ? `${who} changed an event in ${targetPhrase(calendarOf(entry), names)}` : `${who} tried to change an event in your calendar`;
+    case "gcal_delete_event":
+      if (denied) return `${who} tried to delete an event from your calendar and was blocked`;
+      if (waiting(entry)) return `${who} wants to delete an event from your calendar`;
+      return entry.args?.changed === true ? `${who} deleted an event from ${targetPhrase(calendarOf(entry), names)}` : `${who} tried to delete an event from your calendar`;
+    case "gcal_respond_event":
+      if (denied) return `${who} tried to answer an invitation in your calendar and was blocked`;
+      if (waiting(entry)) return `${who} wants to answer an invitation in your calendar`;
+      return entry.args?.changed === true ? `${who} answered an invitation in ${targetPhrase(calendarOf(entry), names)}` : `${who} tried to answer an invitation in your calendar`;
     case "gdrive_search":
       if (denied) return `${who} tried to search your Google Drive and was blocked`;
       if (waiting(entry)) return `${who} wants to search your Google Drive`;
@@ -460,6 +472,24 @@ export function headline(entry: AuditEntry, names?: ChatNames, nameOf: AgentName
       if (waiting(entry)) return `${who} wants to move a file to ${where}`;
       return written(entry) ? `${who} moved a file to ${where}` : `${who} tried to move a file to ${where}`;
     }
+    case "gdrive_trash_file":
+      if (denied) return `${who} tried to move a file to the Google Drive trash and was blocked`;
+      if (waiting(entry)) return `${who} wants to move a file to the Google Drive trash`;
+      return written(entry) ? `${who} moved a file to the Google Drive trash` : `${who} tried to move a file to the Google Drive trash`;
+    case "gdrive_restore_file":
+      if (denied) return `${who} tried to restore a file from the Google Drive trash and was blocked`;
+      if (waiting(entry)) return `${who} wants to restore a file from the Google Drive trash`;
+      return written(entry) ? `${who} restored a file from the Google Drive trash` : `${who} tried to restore a file from the Google Drive trash`;
+    case "gdrive_copy_file": {
+      const where = targetPhrase(driveFolder(entry, "folder"), names);
+      if (denied) return `${who} tried to copy a file to ${where} and was blocked`;
+      if (waiting(entry)) return `${who} wants to copy a file to ${where}`;
+      return written(entry) ? `${who} copied a file to ${where}` : `${who} tried to copy a file to ${where}`;
+    }
+    case "gdrive_share_file":
+      if (denied) return `${who} tried to share a file in your Google Drive and was blocked`;
+      if (waiting(entry)) return `${who} wants to share a file in your Google Drive`;
+      return written(entry) ? `${who} shared a file in your Google Drive` : `${who} tried to share a file in your Google Drive`;
     case "ask":
     case "request_data": {
       const targets = [...new Set(entry.items.map((i) => i.resource))];
@@ -551,6 +581,7 @@ export const statusText = (status: string) => STATUS[status] ?? humanize(status)
 const OUTCOME: Record<string, string> = {
   returned: "Shared with the agent",
   created: "Added to your calendar",
+  changed: "Changed in your calendar",
   written: "Saved in your Google Drive",
   not_returned: "Nothing was shared",
   approved: "You approved it",
@@ -678,6 +709,9 @@ const PLURAL: Partial<Record<AuditEntry["tool"], Plural>> = {
   gcal_list_events: { verb: "read", one: "your calendar", many: "", past: "read", times: true },
   gcal_get_event: { verb: "open", one: "an event in your calendar", many: "events in your calendar", past: "opened" },
   gcal_create_event: { verb: "add", one: "an event to your calendar", many: "events to your calendar", past: "added" },
+  gcal_update_event: { verb: "change", one: "an event in your calendar", many: "events in your calendar", past: "changed" },
+  gcal_delete_event: { verb: "delete", one: "an event from your calendar", many: "events from your calendar", past: "deleted" },
+  gcal_respond_event: { verb: "answer", one: "an invitation in your calendar", many: "invitations in your calendar", past: "answered" },
   gdrive_search: { verb: "search", one: "your Google Drive", many: "", past: "searched", times: true },
   gdrive_list_folder: { verb: "look in", one: "a Google Drive folder", many: "Google Drive folders", past: "looked in" },
   gdrive_get_file: { verb: "see", one: "a file in your Google Drive", many: "files in your Google Drive", past: "saw" },
@@ -686,6 +720,10 @@ const PLURAL: Partial<Record<AuditEntry["tool"], Plural>> = {
   gdrive_upload_file: { verb: "upload", one: "a file to your Google Drive", many: "files to your Google Drive", past: "uploaded" },
   gdrive_update_file: { verb: "change", one: "a file in your Google Drive", many: "files in your Google Drive", past: "changed" },
   gdrive_move_file: { verb: "move", one: "a file in your Google Drive", many: "files in your Google Drive", past: "moved" },
+  gdrive_trash_file: { verb: "move", one: "a file to the Google Drive trash", many: "files to the Google Drive trash", past: "moved" },
+  gdrive_restore_file: { verb: "restore", one: "a file from the Google Drive trash", many: "files from the Google Drive trash", past: "restored" },
+  gdrive_copy_file: { verb: "copy", one: "a file in your Google Drive", many: "files in your Google Drive", past: "copied" },
+  gdrive_share_file: { verb: "share", one: "a file in your Google Drive", many: "files in your Google Drive", past: "shared" },
   gmail_create_draft: { verb: "save", one: "a draft in your Gmail", many: "drafts in your Gmail", past: "saved" },
   gmail_update_draft: { verb: "change", one: "a draft in your Gmail", many: "drafts in your Gmail", past: "changed" },
   gmail_delete_draft: { verb: "delete", one: "a draft in your Gmail", many: "drafts in your Gmail", past: "deleted" },

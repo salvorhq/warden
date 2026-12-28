@@ -36,13 +36,41 @@ describe("PendingStore", () => {
     expect(states).toEqual({ "vault://person/dob": "approved_once", "vault://home/address": "denied" });
   });
 
+  it("a connector that keeps the text of the agent keeps it next to Superlist, which never does", () => {
+    let now = new Date("2026-10-12T20:00:00Z");
+    const db = tempDb();
+    const log = new SqliteAuditLog(db);
+    const store = new PendingStore(db, () => now, log);
+    store.clearWith("gcal", 1, { clear: () => ({ cleared: true }), question: () => "Finished.", agentText: "keep" });
+    const ask = (connector: "gcal" | "superlist") => store.create({ ...input, purpose: `${connector} purpose`, taskId: "t1", items: [{ uri: `${connector}:request`, description: "d", reason: "r" }],
+      payload: { connector, version: 1, payload: { text: "SECRET" }, ...(connector === "superlist" ? { finished: { text: null } } : {}) } }, 1).id;
+    // A delivery without a write command: a Superlist read is finished then, and a claimed Calendar change waits for its expiry.
+    const [gcal, superlist] = [ask("gcal"), ask("superlist")];
+    for (const id of [gcal, superlist]) {
+      const uris = store.peek(id)!.items.map((i) => i.resource);
+      store.answer(id, Object.fromEntries(uris.map((uri) => [uri, "allow_once" as const])));
+      store.claimDelivery(id, uris);
+    }
+    expect([store.clearFinished(gcal), store.clearFinished(superlist)]).toEqual([false, true]);
+    const late = [ask("gcal"), ask("superlist")] as const;
+    now = new Date("2026-10-12T22:00:00Z");
+    expect(store.sweepFinished()).toBe(2);
+    store.sweep();
+    for (const id of [gcal, late[0]]) expect(store.peek(id)).toMatchObject({ question: "Finished.", purpose: "gcal purpose", task_id: "t1", payload: { payload: { cleared: true } } });
+    for (const id of [superlist, late[1]]) expect(store.peek(id)).toMatchObject({ purpose: "", task_id: null, payload: { payload: { text: null } } });
+    expect(JSON.stringify(db.prepare("SELECT * FROM pending_requests").all())).not.toContain("SECRET");
+    const entry = (id: string) => log.tail(10).map((t) => t.entry).find((e) => e.request_id === id);
+    expect(entry(late[0])).toMatchObject({ tool: "request_expired", purpose: "gcal purpose", task_id: "t1" });
+    expect(entry(late[1])).toMatchObject({ tool: "request_expired", purpose: null, task_id: null });
+  });
+
   it("clears a finished request in the way that its connector chose, and a reset of one integration leaves the other alone", () => {
     let now = new Date("2026-10-12T20:00:00Z");
     const db = tempDb();
     const log = new SqliteAuditLog(db);
     const store = new PendingStore(db, () => now, log);
     // Gmail registers a function for its payload. Superlist gives the metadata with each request.
-    store.clearWith("gmail", () => ({ cleared: true }));
+    store.clearWith("gmail", 1, { clear: () => ({ cleared: true }), agentText: "clear" });
     const ask = (connector: "gmail" | "superlist") => store.create({ ...input, purpose: `${connector} purpose`, taskId: "t1", items: [{ uri: `${connector}:request`, description: "d", reason: "r" }],
       payload: { connector, version: 1, payload: { text: "SECRET" }, ...(connector === "superlist" ? { finished: { text: null } } : {}) } }, 1).id;
     const row = (id: string) => store.peek(id)!;

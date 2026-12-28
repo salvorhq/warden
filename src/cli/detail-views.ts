@@ -1,9 +1,9 @@
 /** Terminal views for owner decisions, the audit timeline and agent changes. */
-import type { OwnerSummary } from "../application/connector.js";
+import { EDIT_CARD, type OwnerSummary } from "../application/connector.js";
 import type { AuditEntry } from "../audit.js";
 import type { Health } from "../doctor.js";
 import { CALENDAR_REQUEST_ITEM, GMAIL_REQUEST_ITEM } from "../messages/types.js";
-import { agentCells, count, fitAgentText, fitExactText, fitSpacedText, join, text } from "./list-views.js";
+import { agentCells, count, fitAgentText, fitCardText, fitExactText, fitSpacedText, join, text } from "./list-views.js";
 import { cells, clean, isCommand, pad, statusBadge, type Tone, type Ui } from "./ui.js";
 
 type Status = Health["status"];
@@ -23,11 +23,11 @@ function fitFields(ui: Ui, fields: string[], width: number): string[] {
 }
 
 // Reserve space for the actual prefix, including wide glyphs. Repeat the rail on every line.
-function block(ui: Ui, value: string | string[], prefix = "  ", tone?: Tone, quote?: "approval" | "exact" | "audit"): string[] {
+function block(ui: Ui, value: string | string[], prefix = "  ", tone?: Tone, quote?: "approval" | "exact" | "card" | "audit"): string[] {
   const rail = quote ? ui.tone("rail", ui.glyphs.rail) + " " : "";
   const indent = " ".repeat(cells(prefix));
   const room = Math.max(2, ui.width - agentCells(clean(prefix + rail)));
-  const body = Array.isArray(value) ? fitFields(ui, value, room) : quote === "exact" ? fitSpacedText(value, room, "  ") : fitAgentText(value, room, quote === "approval" ? "  " : "");
+  const body = Array.isArray(value) ? fitFields(ui, value, room) : quote === "exact" ? fitSpacedText(value, room, "  ") : quote === "card" ? fitCardText(value, room, "  ") : fitAgentText(value, room, quote === "approval" ? "  " : "");
   return body.map((s, i) => (i ? indent : prefix) + rail + (tone ? ui.tone(tone, s) : s));
 }
 
@@ -111,8 +111,11 @@ export function approvalDetailParts(ui: Ui, request: OwnerSummary, interactive =
   const gmail = items.some(i => i.resource === GMAIL_REQUEST_ITEM);
   // The notes of a Superlist task are Markdown, so the owner must see each space.
   const exact = items.some((item) => item.resource.startsWith("superlist:"));
-  const question = gmail ? gmailQuestion(ui, request.question ?? "") : request.question?.split(/\r?\n/).filter(text)
-    .flatMap((line, i) => field(i === 0 ? "Question" : "", exact ? line : text(line), exact ? "exact" : true)) ?? [];
+  // The rows of an event card keep every space and sign, so the owner reads exactly what Google gets.
+  const question = gmail ? gmailQuestion(ui, request.question ?? "") : request[EDIT_CARD]
+    ? request.question!.split("\n").flatMap((line, i) => block(ui, line, "  " + ui.tone("dim", pad(i === 0 ? "Question" : "", 11)), undefined, "card"))
+    : request.question?.split(/\r?\n/).filter(text)
+      .flatMap((line, i) => field(i === 0 ? "Question" : "", exact ? line : text(line), exact ? "exact" : true)) ?? [];
   if (interactive && question.length) {
     // Pin the first question line even if the operation has many arguments.
     fixed.push(question[0]!);

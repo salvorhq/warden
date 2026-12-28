@@ -6,6 +6,8 @@ import { parse } from "yaml";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { runInteractiveSetup, type InteractiveOptions } from "../src/setup/interactive.js";
 import Database from "better-sqlite3";
+import { AgentStore } from "../src/agents.js";
+import { openDb } from "../src/db.js";
 import { profileLineFor, profileTarget, type StepId } from "../src/setup/plan.js";
 
 // test/setup.ts points HOME at an empty temp folder, so ~ is safe here. No test runs the services step:
@@ -141,6 +143,22 @@ describe("interactive setup (redesigned flow)", () => {
     expect(lines).toContain("[5/5] Creating an access token for agent \"codex\"... done");
     expect(existsSync(join(start, "tokens", "codex"))).toBe(true);
     expect(readFileSync(join(start, ".env"), "utf8")).toContain("OPENROUTER_API_KEY=\"sk-test-not-real\"");
+  });
+
+  it("--owner-approval turns chat approval off for a new agent and for an existing one, and the choice stays", async () => {
+    // A new store reads the row each time, as a server does after a restart.
+    const stored = (id: string) => {
+      const d = openDb(join(start, "warden.db"));
+      try { return new AgentStore(d, { chatByDefault: true }).get(id); } finally { d.close(); }
+    };
+    expect(await setup([], { defaults: true, agent: "example", ownerApproval: true })).toBe(0);
+    expect(stored("example")).toMatchObject({ approval_mode: "owner", chat_approval: false });
+    expect(await setup([], { defaults: true, agent: "example" })).toBe(0);
+    expect(stored("example")).toMatchObject({ approval_mode: "owner", chat_approval: false });
+    expect(await setup([], { defaults: true, agent: "other" })).toBe(0);
+    expect(stored("other")).toMatchObject({ approval_mode: "client", chat_approval: true });
+    expect(await setup([], { defaults: true, agent: "other", ownerApproval: true })).toBe(0);
+    expect(stored("other")).toMatchObject({ approval_mode: "owner", chat_approval: false });
   });
 
   it("after install.sh, skips the overview and steps 1 and 2, and adds PATH without a question", async () => {

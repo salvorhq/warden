@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { App } from "../src/app.js";
-import { superlistPromptText } from "../src/approvals/elicitation.js";
+import { ElicitationApprover, superlistPromptText } from "../src/approvals/elicitation.js";
 import type { CallContext } from "../src/core.js";
 import { renderApprovalDetail } from "../src/cli/detail-views.js";
 import { sweepFinished } from "../src/cli/service.js";
@@ -770,6 +770,30 @@ describe("Superlist: stored task text", () => {
       const { ctx, id } = await start({ chat: true });
       await app.superlist.resume(ctx, id, "deny");
       expect(app.pending.get(id)!.items[0]!.state).toBe("denied");
+      clean(id);
+    });
+
+    it.each(["allow_once", "deny"] as const)("a declined form of a read leaves it for the chat, and they go after the chat answer: %s", async (answer) => {
+      const a = agent("bot", { chat: true });
+      const ctx = { ...a.ctx, approver: new ElicitationApprover(async () => ({ action: "decline" }), 1000, () => "item", true) };
+      const r = await app.superlist.run(ctx, REPEATS, { tool: "superlist_search", query: TITLE });
+      const id = r.pending!.request_id;
+      expect(app.pending.get(id)!.items[0]!.state).toBe("pending");
+      // The agent asks in its chat now, so it needs the words of the request.
+      expect(r.pending!.items[0]).toContain(TITLE);
+      const end = await app.lifecycle.resume({ ...a.ctx, approver: new FakeApprover("chat") }, id, answer) as { status: string };
+      expect(end.status).toBe(answer === "deny" ? "not_available" : "ok");
+      expect(app.pending.get(id)!.items[0]!.state).toBe(answer === "deny" ? "denied" : "delivered");
+      clean(id);
+    });
+
+    it.each(["decline", "accept"] as const)("a form that does not allow a new task denies it, also with chat approval (%s), and they go", async (action) => {
+      const a = agent("bot", { chat: true });
+      const ctx = { ...a.ctx, approver: new ElicitationApprover(async () => ({ action, content: {} }), 1000, () => "item", true) };
+      await app.superlist.run(ctx, REPEATS, CREATE);
+      const { id } = app.db.prepare("SELECT id FROM pending_requests").get() as { id: string };
+      expect(app.pending.get(id)!.items[0]!.state).toBe("denied");
+      expect(fake.made).toHaveLength(0);
       clean(id);
     });
 

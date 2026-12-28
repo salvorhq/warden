@@ -183,7 +183,7 @@ The services bind 127.0.0.1, and the Tailscale address when Tailscale runs. Setu
     node = (await import("../dist/node-path.js")).stableNodePath();
     process.exitCode = await runInteractiveSetup({ repo, home, homeFromFlag: values.home !== undefined, packaged, skip, defaults: Boolean(values.defaults), verbose: Boolean(values.verbose),
       ...(!packaged || values["bin-dir"] ? { installCommand } : {}),
-      name: values.name, aliases: values.alias, noTailscale: values["no-tailscale"], agent: values.agent, apiKeyFile: values["api-key-file"] && resolve(values["api-key-file"]), port: values.port,
+      name: values.name, aliases: values.alias, noTailscale: values["no-tailscale"], agent: values.agent, ownerApproval: Boolean(values["owner-approval"]), apiKeyFile: values["api-key-file"] && resolve(values["api-key-file"]), port: values.port,
       useShellKey: Boolean(values["use-shell-key"] || values["api-key-from-env"]), googleAddress: values["google-address"], afterInstall: Boolean(values["after-install"]), noPathEdit: Boolean(values["no-path-edit"]),
       ...(values.connect ? { connect: values.connect.flatMap(v => v.split(",")).map(v => v.trim()).filter(Boolean) } : {}),
       ...(values.linger || values["no-linger"] ? { linger: Boolean(values.linger) && !values["no-linger"] } : {}),
@@ -254,7 +254,8 @@ The services bind 127.0.0.1, and the Tailscale address when Tailscale runs. Setu
   const db = openDb(paths.db(config));
   let funnel;
   try {
-    const agents = new AgentStore(db);
+    // The same option as the self-hosted server: a change of the approval mode then keeps the native flag of an old agent.
+    const agents = new AgentStore(db, { chatByDefault: true });
     const { privateWrite: savePrivate } = await import("../dist/token-files.js");
     const id = values.agent ?? "claude-code";
     if (!skip.has("agent") && !agents.get(id)) {

@@ -63,7 +63,7 @@ export const HELP_GROUPS: [heading: string, entries: HelpEntry[]][] = [
   ["Agents and tokens", [
     ["agent add", "Set up an agent in a terminal"],
     ["agent add <id>", "Create an agent and show its token once", "[--owner-approval | --chat-approval]", "[--save-token]", "[--prompt-wait <seconds>]"],
-    ["agent approval <id>", "owner turns chat approval off", "<owner|client>"],
+    ["agent approval <id>", "owner turns chat approval off, client on", "<owner|client>"],
     ["agent list", "Show agents without tokens"],
     ["agent remove <id>", "Revoke the agent token"],
     ["agent rename <old-id> <new-id>", "Keep the token, rules and requests"],

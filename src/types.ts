@@ -140,6 +140,10 @@ export interface ApprovalPrompt {
   gmail?: true;
 }
 
+/** True for a request to change something. Chat approval never covers it. */
+export const changes = (prompt: Pick<ApprovalPrompt, "notion" | "calendar" | "drive" | "gmail">): boolean =>
+  Boolean(prompt.notion?.write || prompt.calendar?.create || prompt.drive?.write || prompt.gmail);
+
 export type ApprovalResult =
   | { kind: "answered"; answers: Record<string, ItemAnswer> }
   | { kind: "pending" };

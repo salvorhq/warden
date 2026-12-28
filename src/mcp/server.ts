@@ -161,8 +161,9 @@ function buildTracked(app: App, config: Config, agent: AgentRow, session: McpSes
     } catch (error) {
       if (options.signal?.aborted) { report("form_cancelled"); throw error; }
       report("form_error", errorFields(error));
-      // The SDK validates accepted forms. An invalid form cannot authorize data.
-      if ((error as { code?: number }).code === -32602) return { action: "decline" as const };
+      // The SDK validates accepted forms. An invalid form cannot authorize data. It is an answer with no valid choice, so each item
+      // is denied. It is no decline: a decline of a read can leave the request for the chat.
+      if ((error as { code?: number }).code === -32602) return { action: "accept" as const, content: {} };
       throw error;
     }
   };
@@ -170,19 +171,24 @@ function buildTracked(app: App, config: Config, agent: AgentRow, session: McpSes
   // Granola items need distinct field names, and a URI hides the title from the field name.
   const fieldName = (uri: string) => app.vault.getMeta(uri)?.key ?? (/^(granola|notion):/.test(uri) ? `${uri.split(":")[0]}_${createHash("sha256").update(uri).digest("hex").slice(0, 10)}` : "item");
   const approverFor = (extra: { signal: AbortSignal; requestId: string | number }): Approver => {
+    const row = app.agents.get(agent.id);
+    const chat = can.chatApproval && row?.chat_approval === true;
     // Every request is in the owner's queue. A client that declares the form mode also gets a form. A URL mode is no form.
-    if (server.server.getClientCapabilities()?.elicitation?.form) {
+    // An agent that had the native mode gets no form: its client declines each one by itself.
+    if (!row?.skips_forms && server.server.getClientCapabilities()?.elicitation?.form) {
       return new ElicitationApprover(
         (params, o) => elicit(params, o, extra),
         waitMs,
         fieldName,
+        chat,
       );
     }
-    return can.chatApproval && app.agents.get(agent.id)?.chat_approval ? new ChatApprover() : new NoApprover();
+    return chat ? new ChatApprover() : new NoApprover();
   };
 
   // a tool-set change that no standalone stream carried. The next tool call carries it.
-  let toolSetPending = false;
+  // An agent that had the native mode starts with one: its client can keep an old list with no approve_request.
+  let toolSetPending = agent.skips_forms === true && agent.chat_approval;
   const context = async (extra: { signal: AbortSignal; requestId: string | number }) => {
     // use the active tool's POST stream; some clients have no standalone GET stream.
     if (toolSetPending && !signalFor(extra.signal).aborted && session.isAuthorized?.() !== false) {

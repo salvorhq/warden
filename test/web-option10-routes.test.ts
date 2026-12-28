@@ -246,7 +246,7 @@ describe("the Agents page", () => {
     const body = await r.text();
     expect([r.status, r.headers.get("cache-control"), r.headers.get("location")]).toEqual([200, "no-store", null]);
     const token = TOKEN.exec(body)![0];
-    expect(t.app.agents.verify(token)).toMatchObject({ id: "claude-code", approval_mode: "client", chat_approval: false });
+    expect(t.app.agents.verify(token)).toMatchObject({ id: "claude-code", approval_mode: "client", chat_approval: true });
     expect(JSON.stringify([...r.headers])).not.toMatch(TOKEN);
     expect(body).toContain("<code>.mcp.json</code>");
     // The token is in this one answer only.
@@ -383,7 +383,7 @@ describe("the Agents page", () => {
   it("a sent approval mode has no effect: the agent gets the default of the store", async () => {
     const t = open();
     expect((await t.post("/agents", { id: "codex", approval_mode: "owner", chat_approval: "1" })).status).toBe(200);
-    expect(t.app.agents.get("codex")).toMatchObject({ approval_mode: "client", chat_approval: false });
+    expect(t.app.agents.get("codex")).toMatchObject({ approval_mode: "client", chat_approval: true });
   });
 
   it("a bad ID and a second agent with the same ID get 400 with a message", async () => {

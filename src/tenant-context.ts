@@ -328,7 +328,8 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
   const retainToolCheck = !profile.hosted;
   const vault = new VaultSource(db);
   vault.seed(buildCatalog(config.subject.name));
-  const agents = new AgentStore(db);
+  // Hosted has no chat approval, so its rows keep their stored flag.
+  const agents = new AgentStore(db, { chatByDefault: can.chatApproval });
   const rules = new RuleStore(db);
   const policy = new SqlitePolicy(rules, config.defaults, config.thresholds.purpose_fit_min);
   const audit = new SqliteAuditLog(db);

@@ -45,6 +45,8 @@ export interface InteractiveOptions {
   aliases?: string[];
   noTailscale?: boolean;
   agent?: string;
+  /** --owner-approval: turn chat approval off for each agent that this run sets up, new or existing. */
+  ownerApproval?: boolean;
   apiKeyFile?: string;
   port?: string;
   /** --use-shell-key: save OPENROUTER_API_KEY from the shell without the question. */
@@ -625,17 +627,18 @@ async function setupServices(opts: InteractiveOptions, { view, input }: Stage,
 }
 
 /** Create the agent and save its token, or keep the agent that exists. The token is never printed. */
-function ensureAgent(config: Config, id: string, client?: AgentPick["client"]): "created" | "kept" | "token not saved here" {
+function ensureAgent(config: Config, id: string, { ownerApproval = false, client }: { ownerApproval?: boolean; client?: AgentPick["client"] }): "created" | "kept" | "token not saved here" {
   const db = openDb(paths.db(config));
   try {
-    const agents = new AgentStore(db);
+    const agents = new AgentStore(db, { chatByDefault: true });
     if (agents.get(id)) {
+      if (ownerApproval) agents.setApprovalMode(id, "owner");
       try { return agents.verify(savedToken(id).token)?.id === id ? "kept" : "token not saved here"; } catch { return "token not saved here"; }
     }
     db.transaction(() => {
       const path = paths.agentToken(id);
       if (existsSync(path)) throw new Error(`A saved token file already exists for ${id}: ${path}`);
-      privateWrite(path, agents.add(id, { approvalMode: "client", ...(client ? { client } : {}) }).token + "\n");
+      privateWrite(path, agents.add(id, { approvalMode: ownerApproval ? "owner" : "client", ...(client ? { client } : {}) }).token + "\n");
     }).immediate();
     return "created";
   } finally { db.close(); }
@@ -648,7 +651,7 @@ function firstAgent(opts: InteractiveOptions, view: SetupView, agentId: string):
   if (opts.skip.has("agent")) task.end("skipped");
   else if (!config || !existsSync(paths.db(config))) task.end("skipped", ["The data folder is not set up yet."]);
   else {
-    try { task.end(ensureAgent(config, agentId) === "created" ? "done" : "already done"); }
+    try { task.end(ensureAgent(config, agentId, { ownerApproval: opts.ownerApproval }) === "created" ? "done" : "already done"); }
     catch (error) { task.end("failed", [(error as Error).message]); return true; }
   }
   return false;
@@ -725,7 +728,7 @@ async function pickAgents(opts: InteractiveOptions, rich: RichView, prompter: Pr
   let failed = false;
   for (const pick of picks) {
     try {
-      const state = ensureAgent(config, pick.id, pick.client);
+      const state = ensureAgent(config, pick.id, { ownerApproval: opts.ownerApproval, client: pick.client });
       if (state === "token not saved here") {
         rich.step("warn", `${pick.label} has a token, but it is not saved on this computer`);
         rich.notes(["To make a new one (the old one stops):"]);

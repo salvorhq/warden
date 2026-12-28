@@ -1,6 +1,6 @@
 import { clientArgument } from "../messages/operation.js";
 import { fullLine, neutralizeQuoteLookalikes, oneLine } from "../text.js";
-import type { ApprovalPrompt, ApprovalResult, Approver, ItemAnswer } from "../types.js";
+import { changes, type ApprovalPrompt, type ApprovalResult, type Approver, type ItemAnswer } from "../types.js";
 
 export type ElicitFn = (
   params: { message: string; requestedSchema: { type: "object"; properties: Record<string, object>; required: string[] } },
@@ -267,17 +267,27 @@ export function gmailPromptText(p: ApprovalPrompt): string {
 
 /**
  * Spec §9.3. One field per item. Timeout or disconnect → pending; decline/cancel → deny all.
+ * `chatFallback`: the agent has chat approval, and some clients decline each form without showing it. A decline or a cancel of a
+ * read then leaves the request pending, and `path` becomes "chat", so the agent asks in its chat. A change is still denied.
  * `signal`: another surface answered. The form is then cancelled, and the result is pending, never a denial.
  * `timeoutMs`: the time that the call has left. It can only shorten the time of the form.
  */
 export class ElicitationApprover implements Approver {
-  readonly path = "elicitation" as const;
+  path: "elicitation" | "chat" = "elicitation";
 
   constructor(
     private readonly elicit: ElicitFn,
     private readonly waitMs: number,
     private readonly keyOf: (uri: string) => string,
+    private readonly chatFallback = false,
   ) {}
+
+  /** The result of a declined or cancelled form. */
+  private declined(prompt: ApprovalPrompt, denied: ApprovalResult): ApprovalResult {
+    if (!this.chatFallback || changes(prompt)) return denied;
+    this.path = "chat";
+    return { kind: "pending" };
+  }
 
   async request(prompt: ApprovalPrompt, { signal, timeoutMs = this.waitMs }: { signal?: AbortSignal; timeoutMs?: number } = {}): Promise<ApprovalResult> {
     const timeout = Math.min(this.waitMs, timeoutMs);
@@ -306,7 +316,7 @@ export class ElicitationApprover implements Approver {
     } catch {
       return { kind: "pending" };
     }
-    if (result.action !== "accept") return denyAll();
+    if (result.action !== "accept") return this.declined(prompt, denyAll());
 
     const answers: Record<string, ItemAnswer> = {};
     for (const [key, uri] of Object.entries(uriOf)) {
@@ -331,7 +341,7 @@ export class ElicitationApprover implements Approver {
     } catch {
       return { kind: "pending" };
     }
-    if (result.action !== "accept") return every("deny");
+    if (result.action !== "accept") return this.declined(prompt, every("deny"));
     return every(result.content?.["query"] === "allow_once" ? "allow_once" : "deny");
   }
 }

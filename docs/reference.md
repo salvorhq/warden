@@ -53,7 +53,7 @@ Use `warden update` to pull, build and install new commits from `main`, then res
 Use `warden setup` to update the build and services after a code change.
 Use `--no-service` to omit launchd.
 Use `--agent <id>` to create another agent during setup.
-Add `--owner-approval` to turn chat approval off for that agent. Each request still shows in the owner queue, and a client that supports forms also shows a form.
+Add `--owner-approval` to turn chat approval off for that agent, new or existing. It works in both setups. Each request still shows in the owner queue, and a client that supports forms also shows a form.
 Use `--api-key-file <file> --name <name> --no-prompt` for setup without prompts.
 Use `--home <dir>`, or set `WARDEN_HOME` before setup, to choose a different runtime directory.
 
@@ -413,9 +413,9 @@ Each session writes a line with the agent, client, version, and form capability:
 ```
 
 Each request that needs approval goes to the owner first. See [Approve a request](#approve-a-request).
-When the client also declares form support, Warden shows the same request in a form of that client.
+When the client also declares form support, Warden shows the same request in a form of that client. An agent that had the old native mode gets no form.
 The legacy `elicitation: {}` capability also means form support.
-A URL-only capability does not mean form support. Warden then shows no form, and the call waits for the owner.
+A URL-only capability does not mean form support. Warden then shows no form. A read of an agent with chat approval returns the pending answer at once, and each other call waits for the owner.
 See the [MCP elicitation specification](https://modelcontextprotocol.io/specification/2025-11-25/client/elicitation).
 
 Every approval offers only Allow once and Deny. An agent cannot create a permanent rule.
@@ -429,12 +429,13 @@ You do not select one of them. The first answer wins.
 
 1. Warden saves the request. It shows at once in **Approvals** and in `warden approval list`.
 2. When the client supports forms, Warden opens a form for `prompt_wait_seconds` (default 45). `sync_wait_seconds` also limits the form, unless it is 0. A form never stays open after the request expires.
-3. The tool call stays open for `sync_wait_seconds` (default 120), counted from the creation of the request. A message call that asks WhatsApp and email has one such time for both.
+3. The tool call stays open for `sync_wait_seconds` (default 120), counted from the creation of the request. A message call that asks WhatsApp and email has one such time for both. A read of an agent with [chat approval](#chat-approval-on-by-default) does not wait when no form shows, or when the form is declined.
 4. After your answer, the same call returns the data. An open form closes.
 5. Without an answer, the call returns `pending` with a request ID and a link. The client calls `check_request` later.
 
 The request stays open until you answer it or it expires. A form that times out is not a denial.
-A decline or a cancel in the form is a denial.
+A decline or a cancel in the form is a denial, except for a read of an agent with [chat approval](#chat-approval-on-by-default). That request stays open, and the agent asks you in its chat.
+To deny in the form, choose Deny. An accepted form with a missing or unknown answer is also a denial.
 When you answer only some items of a request, Warden delivers the approved items. The others wait for `check_request`.
 A late form answer changes nothing.
 When the client stops the call, the wait ends. Warden delivers nothing, and the request stays open.
@@ -469,18 +470,17 @@ Agent tokens cannot authorize the local command through MCP or HTTP.
 The local account holds owner authority. An agent with unrestricted shell access has that authority too.
 The audit log records the answer that won in `approval_path`: `owner`, `elicitation` or `chat`.
 
-### Chat approval (off by default)
+### Chat approval (on by default)
 
-With chat approval, the agent asks you in its chat and passes your answer to `approve_request`:
+With chat approval, the agent asks you in its chat and passes your answer to `approve_request`.
+It is on for each agent, new or existing, unless you turned it off. Only an agent with chat approval sees `approve_request`.
 
-```sh
-warden agent add example-chat --chat-approval
-```
+- Without form support, the agent gets the pending answer of a read at once, so it can ask you in the chat.
+- With form support, the client shows the form first. Some clients decline each form and show nothing. A decline or a cancel of a read is therefore no denial: the agent gets the pending answer and asks in the chat.
+- Each request is also in the owner queue. The first answer wins.
 
-Only these agents see `approve_request`. Warden never turns this option on by itself.
-Without form support, such an agent gets the pending answer at once, so it can ask you in the chat.
 Warden trusts the agent to report the answer. It cannot verify it. The audit log records `approval_path: chat` and `weak: true`.
-Chat approval cannot approve a change, such as a new calendar event. Only your own answer can.
+Chat approval cannot approve a change, such as a new calendar event. Only your own answer can. A decline or a cancel in the form of a change is a denial.
 
 To turn chat approval off, run this command. Then reconnect the client:
 
@@ -488,8 +488,13 @@ To turn chat approval off, run this command. Then reconnect the client:
 warden agent approval <agent-id> owner
 ```
 
-An older version had a native approval mode. It does not exist any more.
-An agent that used it keeps its token, and its requests now wait for you. It has no chat approval.
+Warden keeps this choice. To turn chat approval on again, use `client` in place of `owner`. For a new agent, use `warden agent add <id> --owner-approval` to start with it off.
+Warden stores the choice as the approval mode. An agent in the `client` mode has chat approval, also when an older version stored it as off.
+
+A request from before you turned chat approval on still needs your own answer. The agent cannot approve it in its chat.
+
+An older version had a native approval mode. An agent that used it keeps its token and has chat approval.
+Warden still sends no form to such an agent, also when you turn chat approval off.
 
 ## Tools and approval
 
@@ -793,9 +798,9 @@ Run `warden help` to see the same commands in groups by task, from setup to serv
 | Command | Result |
 |---|---|
 | `agent add` | On a terminal, open the interactive agent setup without an ID. |
-| `agent add <id> [--chat-approval] [--prompt-wait <seconds>]` | Create an agent and show its token once. |
+| `agent add <id> [--chat-approval] [--prompt-wait <seconds>]` | Create an agent and show its token once. Chat approval is on, also without the option. |
 | `agent add <id> --owner-approval --save-token` | Create an agent with a private token file. |
-| `agent approval <id> <owner\|client>` | `owner` turns chat approval off. Reconnect the client. |
+| `agent approval <id> <owner\|client>` | `owner` turns chat approval off, and `client` turns it on. Reconnect the client. |
 | `agent list` | Show agents without tokens. |
 | `agent remove <id>` | Revoke the agent token. |
 | `agent rename <old-id> <new-id>` | Keep the token, rules, and pending requests under a new name. Reconnect the client. |

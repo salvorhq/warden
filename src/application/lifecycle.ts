@@ -6,7 +6,7 @@ import type { AuditArgs, AuditEntry, AuditItem, AuditLog } from "../audit.js";
 import { commandIdFor, isUnsettled, newCommandId, type WriteExecution, type WriteExecutionStore, type WriteOutcome, type WriteResolution } from "../executions.js";
 import { FinalizationQueues } from "../finalization.js";
 import type { PendingRequest, PendingStore } from "../pending.js";
-import { ResolverUnavailableError, type ApprovalItem, type ApprovalPrompt, type ApprovalResult, type Approver, type ItemAnswer,
+import { changes, ResolverUnavailableError, type ApprovalItem, type ApprovalPrompt, type ApprovalResult, type Approver, type ItemAnswer,
   type Resolver, type ResourceMeta, type ResourceScore, type ToolName, type WardenResponse } from "../types.js";
 import type { AnyConnector, Connector, OwnerReview, OwnerSummary } from "./connector.js";
 import { ownerBase, pendingItems } from "./owner.js";
@@ -290,7 +290,7 @@ export class Call {
     if (!request.items.some((item) => item.state === "pending")) return pending;
     const path = this.path();
     // The agent asks in its chat, so it needs the pending answer now. Chat cannot approve a change, so a change waits as usual.
-    if (path === "chat" && !(prompt.notion?.write || prompt.calendar?.create || prompt.drive?.write || prompt.gmail)) return pending;
+    if (path === "chat" && !changes(prompt)) return pending;
     const { signal } = this.ctx;
     const { syncWaitMs = 0, hosted } = this.deps;
     const now = () => (this.deps.now ?? (() => new Date()))().getTime();
@@ -313,6 +313,11 @@ export class Call {
           }
           logLateElicitation();
         }
+      }
+      // The client declined the form of a read, and the agent has chat approval. It now asks in its chat, so the call does not wait.
+      if (path === "elicitation" && this.path() === "chat") {
+        assertAuthorized(this.ctx);
+        return pending;
       }
       // Without a signal, nobody can end the wait early, so the call does not wait.
       if (!hosted && syncWaitMs > 0 && signal && this.ctx.hold !== false) {
@@ -720,12 +725,17 @@ export class Lifecycle {
   /**
    * check_request and approve_request. The stored request names its connector, and that connector resumes it.
    * An ID that names no request, or a request that no connector can read, ends here with an audit entry and no data.
+   * A request from the time when chat approval was off needs the owner's own answer, also when chat approval is on now. Its
+   * check_request then runs as for an agent with no chat approval, so the agent does not ask in its chat for nothing.
    */
   async resume(ctx: CallContext, requestId: string, answer?: "allow_once" | "deny"): Promise<unknown> {
     const valid = textWithin(requestId, 100);
     const request = valid ? this.deps.pending.get(requestId) : undefined;
     const found = request ? this.resolve(request) : undefined;
-    if (found) return found.connector.resume(ctx, requestId, answer);
+    if (found) {
+      const ownerOnly = answer === undefined && request!.approval_mode === "owner" && ctx.agent.chat_approval;
+      return found.connector.resume(ownerOnly ? { ...ctx, agent: { ...ctx.agent, chat_approval: false } } : ctx, requestId, answer);
+    }
     return this.unknownRequest(ctx, valid, answer);
   }
 

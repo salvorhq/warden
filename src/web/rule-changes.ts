@@ -3,6 +3,7 @@ import type { AuditLog, RuleSnapshot } from "../audit.js";
 import type { DriveOptIn, RuleOperation, WriteRuleOperation } from "../messages/types.js";
 import type { RuleRow, RuleStore } from "../rules.js";
 import type { RuleDecision } from "../types.js";
+import { ACCOUNT_SCOPE } from "../messages/email/uri.js";
 import { ruleAgent, takesOperation } from "./targets.js";
 import { RULE_OPERATIONS, RuleChangedError } from "../rules.js";
 import { removalVersions, type VaultDefaultOf } from "./pages/rules.js";
@@ -52,11 +53,15 @@ export const SOURCE_WRITES: Readonly<Record<string, SourceWrites>> = Object.free
 });
 
 /**
- * Self-hosted Warden can also change an event that exists already (CalendarEditPolicy), and move a Drive file to the trash
- * (DriveEditPolicy). The hosted service cannot, so SOURCE_WRITES is the default. No rule allows a deletion, and an Allow for a
- * change counts only for an event without guests. In Drive, "delete" is the move to the trash. An Ask there would close the
- * folder for each other kind of request (DrivePolicy) and change nothing for the trash, so only a Deny can name it.
- * "copy" and "restore" are opt-ins: without an Allow for them on the exact folder, Warden asks.
+ * What only self-hosted Warden can write. The hosted service cannot, so SOURCE_WRITES is the default.
+ * Calendar: it can also change an event that exists already (CalendarEditPolicy). No rule allows a deletion, and an Allow for a
+ * change counts only for an event without guests.
+ * Drive: it can also move a file to the trash, restore it and copy it (DriveEditPolicy). "delete" is the move to the trash. An Ask
+ * there would close the folder for each other kind of request (DrivePolicy) and change nothing for the trash, so only a Deny can
+ * name it. "copy" and "restore" are opt-ins: without an Allow for them on the exact folder, Warden asks.
+ * Gmail: the hosted service only reads it, so SOURCE_WRITES holds no Gmail entry. In email rules, create and update act on drafts,
+ * move acts on labels, and delete covers Trash and the deletion of a draft. No operation names a send. Only a rule on one exact
+ * account can allow a write (GmailWritePolicy).
  */
 export const SELF_HOSTED_WRITES: Readonly<Record<string, SourceWrites>> = Object.freeze({
   ...SOURCE_WRITES,
@@ -68,6 +73,12 @@ export const SELF_HOSTED_WRITES: Readonly<Record<string, SourceWrites>> = Object
   gdrive: {
     ...SOURCE_WRITES.gdrive!, writes: new Set<Write>(["create", "update", "move", "delete", "copy", "restore"]),
     neverAllow: { operations: new Set<WriteRuleOperation>(["delete"]), denyOnly: true, error: "Warden always asks before an agent moves a Drive file to the trash. Choose Deny." },
+  },
+  email: {
+    label: "Gmail", writes: new Set<WriteRuleOperation>(["create", "update", "move", "delete"]),
+    writeAllowOn: (resource: string) => ACCOUNT_SCOPE.test(resource),
+    writeAllowError: "To let an agent change drafts or labels without asking you, choose one email account.", digest: true,
+    neverAllow: { operations: new Set<WriteRuleOperation>(["delete"]), error: "Warden always asks before an agent deletes a draft or moves an email to Trash. Choose Deny or Ask." },
   },
 });
 

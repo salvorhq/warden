@@ -3,6 +3,7 @@ import type { AgentRow } from "../../agents.js";
 import type { GranolaStatus, NotionStatus } from "../../app.js";
 import type { CalendarAccess } from "../../calendar/accounts.js";
 import type { DriveAccess } from "../../drive/accounts.js";
+import type { GmailAccess } from "../../gmail/accounts.js";
 import type { EmailAccountRow } from "../../messages/email/accounts.js";
 import type { CheckResult } from "../../messages/types.js";
 import type { AssetUrls } from "../asset-urls.js";
@@ -26,6 +27,8 @@ export interface ConnectionsView {
   calendar: CalendarAccess[];
   /** one entry for each Google account. Local facts only: the stored token scopes. */
   drive: DriveAccess[];
+  /** Self-hosted: one entry for each Google account. Absent (hosted): this Warden only reads Gmail. */
+  gmail?: GmailAccess[];
   agents: AgentRow[];
   whatsappAvailable?: boolean;
   /** Only a hosted service with the WhatsApp bridge gives it. `paired`: a Mac is paired, also while it is offline. */
@@ -207,7 +210,8 @@ const calendarAccessLevel = (c: CalendarAccess | undefined): Access => !c ? "non
 const driveAccessLevel = (d: DriveAccess | undefined): Access => !d ? "none" : accessOf(d.problem, d.read, d.write);
 const usable = (a: Access) => a === "full" || a === "read";
 
-interface GoogleAccount { row: EmailAccountRow; problem: Problem | null; gmail: boolean; calendar: Access; drive: Access }
+/** `gmailWrites`: this Warden has the Gmail write tools. `mcpPath`: the sign-in can write, but the account uses the Gmail MCP path. */
+interface GoogleAccount { row: EmailAccountRow; problem: Problem | null; gmail: Access; gmailWrites: boolean; mcpPath: boolean; calendar: Access; drive: Access }
 
 function accountProblem(a: EmailAccountRow, tokenMissing: boolean): Problem | null {
   const fix = (cmd: string, words: string) => html`<p>Run this on the server:</p><p>${command(cmd)}</p><p class="hint">${words}</p>`;
@@ -215,7 +219,8 @@ function accountProblem(a: EmailAccountRow, tokenMissing: boolean): Problem | nu
   if (a.status === "needs_reconnect") return { name: a.address, text: "Google signed this account out.", action: "Reconnect", fix: reconnect, reauth: true };
   if (tokenMissing) return { name: a.address, text: "Warden has no sign-in for this account.", action: "Reconnect", fix: reconnect, reauth: true };
   if (a.status === "unavailable") return { name: a.address, text: "Warden cannot reach this account.", action: "Check", reauth: false, fix: fix(`warden google check ${a.id}`, "Warden tries the account again.") };
-  if (a.tool_blocked) return { name: a.address, text: "Warden paused this account because Gmail changed.", action: "Review", reauth: false,
+  // The block is about the tools of the Gmail MCP server. The API path does not use them, and the block stays for a switch back.
+  if (a.path === "mcp" && a.tool_blocked) return { name: a.address, text: "Warden paused this account because Gmail changed.", action: "Review", reauth: false,
     fix: fix(`warden google check ${a.id}`, "Look at the changed tools. To accept them, run the same command with --accept.") };
   return null;
 }
@@ -225,7 +230,9 @@ function googleAccounts(view: Omit<ConnectionsView, "agents" | "whatsapp">): Goo
     const calendar = calendarAccessLevel(view.calendar.find((c) => c.account.id === row.id));
     const drive = driveAccessLevel(view.drive.find((d) => d.account.id === row.id));
     const problem = accountProblem(row, calendar === "broken" && row.status !== "needs_reconnect");
-    return { row, problem, gmail: problem === null, calendar, drive };
+    // Each Google sign-in of Warden reads Gmail, so a healthy account always has it. The write access comes from the token.
+    const access = view.gmail?.find((g) => g.account.id === row.id);
+    return { row, problem, gmail: problem !== null ? "none" : access?.write ? "full" : "read", gmailWrites: view.gmail !== undefined, mcpPath: access?.problem === "mcp_path", calendar, drive };
   });
 }
 
@@ -241,25 +248,28 @@ function googleState(list: GoogleAccount[], pick: (a: GoogleAccount) => Access):
 }
 
 /** `hosted`: Warden there cannot change or delete an event. */
-const SCOPE_WORDS: Array<[string, (a: GoogleAccount, hosted: boolean) => string]> = [
+const SCOPE_WORDS: Array<[string, (a: GoogleAccount, hosted: boolean) => string | null]> = [
+  ["Gmail", (a) => !a.gmailWrites || a.problem ? null : a.gmail === "full" ? "Read email, and change drafts, labels and email (each send asks you)" : "Read email only"],
   ["Calendar", (a, hosted) => a.calendar === "full" ? `See events, and ${hosted ? "add" : "add or change"} events (each one asks you, unless a custom rule allows it)` : a.calendar === "read" ? "See events only" : "Off"],
   ["Drive", (a) => a.drive === "full" ? "Read files, and change files (each change asks you, unless a custom rule allows it)" : a.drive === "read" ? "Read files only" : "Off"],
 ];
 
 function accountLine(a: GoogleAccount, now: number, hosted: boolean): Raw {
-  const chip = (name: string, access: Access | boolean) => access === true || access === "full" ? html`<li>${name}</li>`
+  const chip = (name: string, access: Access) => access === "full" ? html`<li>${name}</li>`
     : access === "read" ? html`<li>${name} <span class="note">read only</span></li>` : "";
-  const off = [a.calendar === "none" ? "Calendar" : a.calendar === "read" ? "new events" : "", a.drive === "none" ? "Drive" : a.drive === "read" ? "file changes" : ""].filter(Boolean);
+  const off = [a.gmailWrites && a.gmail === "read" && !a.mcpPath ? "email changes" : "", a.calendar === "none" ? "Calendar" : a.calendar === "read" ? "new events" : "", a.drive === "none" ? "Drive" : a.drive === "read" ? "file changes" : ""].filter(Boolean);
   const more = a.problem === null && off.length && !hosted
     ? html`<p class="hint">To turn on ${off.join(" and ")}, run ${command(`warden google reconsent ${a.row.id}`)} on the server. Tick the boxes on the Google page. Gmail keeps working.</p>` : "";
+  const path = a.problem === null && a.gmailWrites && a.mcpPath && !hosted
+    ? html`<p class="hint">Gmail through MCP only reads. To turn on email changes, run ${command(`warden google path ${a.row.id} api`)} on the server.</p>` : "";
   return html`<li class="account">
 <p class="account-name">${a.row.address}</p>
-${a.problem ? html`<p class="account-problem">${pill("ask", a.problem.reauth ? "Needs reauth" : "Needs attention")}<span class="problem-text">${a.problem.text}</span></p>` : html`<ul class="chips" aria-label="On for this account">${chip("Gmail", a.gmail)}${chip("Calendar", a.calendar)}${chip("Drive", a.drive)}</ul>`}
+${a.problem ? html`<p class="account-problem">${pill("ask", a.problem.reauth ? "Needs reauth" : "Needs attention")}<span class="problem-text">${a.problem.text}</span></p>` : html`<ul class="chips" aria-label="On for this account">${a.gmailWrites ? chip("Gmail", a.gmail) : html`<li>Gmail</li>`}${chip("Calendar", a.calendar)}${chip("Drive", a.drive)}</ul>`}
 <details class="more"><summary>Details</summary>
 ${facts([["Account name", a.row.id], ["Gmail connection", a.row.path === "api" ? "Gmail API" : "Gmail through MCP"], ...SCOPE_WORDS.map(([k, f]): [string, unknown] => [k, f(a, hosted)]),
     ["Last checked", when(a.row.checked_at, now)], ["Added", when(a.row.created_at, now)],
     ["Problem", a.row.status === "ok" ? null : a.row.status.replace(/_/g, " ")], ["More information", a.row.status_detail]])}
-${more}
+${more}${path}
 </details>
 </li>`;
 }
@@ -271,7 +281,7 @@ const upstreamConnect = (id: string) => html`<p>Run this on the server:</p><p>${
 const upstreamDisconnect = (id: string) => html`<p>Run this on the server:</p><p>${command(`warden ${id} disconnect`)}</p>
 <p class="hint">This deletes the sign-in that Warden stored.</p>`;
 
-function googleServices(list: GoogleAccount[], now: number, hosted: boolean): ServiceRow[] {
+function googleServices(list: GoogleAccount[], now: number, gmailWrites: boolean, hosted: boolean): ServiceRow[] {
   const checked = list.map((a) => a.row.checked_at).filter((at) => at !== null).sort().at(-1);
   const last = checked ? clockTime(checked, now) : undefined;
   const disconnect = list.length ? html`<p>${GOOGLE_DISCONNECT_WARNING}</p><p>Run this on the server:</p>${list.map((a) => html`<p>${command(`warden google disconnect ${a.row.id}`)}</p>`)}` : undefined;
@@ -282,11 +292,12 @@ function googleServices(list: GoogleAccount[], now: number, hosted: boolean): Se
   const review = list.some((a) => a.problem && !a.problem.reauth);
   const row = (id: ConnectorId, about: string, pick: (a: GoogleAccount) => Access, full: string, read: string): ServiceRow => {
     const { full: all, ...state } = googleState(list, pick);
-    return { id, iconFile: CONNECTOR_ICON[id], about, ...state, write: all && id !== "gmail", access: all ? full : read, connect, problems: [], hasAccountProblem, review,
+    return { id, iconFile: CONNECTOR_ICON[id], about, ...state, write: all, access: all ? full : read, connect, problems: [], hasAccountProblem, review,
       ...(last ? { checked: last } : {}), ...(disconnect ? { disconnect } : {}) };
   };
   return [
-    row("gmail", "Search and read email. Warden never sends email.", (a) => a.gmail ? "full" : "none", "Read only", "Read only"),
+    row("gmail", gmailWrites ? "Search and read email. Each send asks you." : "Search and read email. Warden never sends email.", (a) => a.gmail,
+      "Read email. Each send, each move to Trash and each deleted draft asks you. Other changes ask you, unless a custom rule allows them.", gmailWrites ? "Read email only" : "Read only"),
     row("google-calendar", hosted ? "See events. Each new event asks you, unless a custom rule allows it." : "See events. Each new event and each change asks you, unless a custom rule allows it.", (a) => a.calendar,
       `Read events, ${hosted ? "add" : "add or change"} with approval unless a custom rule allows it`, "Read events only"),
     row("google-drive", "Read files. Each change asks you, unless a folder rule allows it.", (a) => a.drive, "Read files, change with approval unless a custom rule allows it", "Read files only"),
@@ -364,7 +375,7 @@ function whatsappService(wa: ConnectionsView["whatsapp"], now: number, bridge?: 
 
 /** Rules needs only the local account and credential state of these services. */
 export function cloudConnectors(view: Omit<ConnectionsView, "agents" | "whatsapp">, now: number, hosted = false): ServiceRow[] {
-  return [...googleServices(googleAccounts(view), now, hosted), notionService(view.notion, now), granolaService(view.granola ?? { state: "not_connected" })];
+  return [...googleServices(googleAccounts(view), now, view.gmail !== undefined, hosted), notionService(view.notion, now), granolaService(view.granola ?? { state: "not_connected" })];
 }
 
 /** the six connectors, in a fixed order. */
@@ -418,7 +429,7 @@ export const needAttention = (view: ConnectionsView, now: number): number => att
 
 export function connectInfo(id: ConnectorId, hosted: boolean) {
   if (hosted && id === "whatsapp") return info(`connect-info-${id}`, CONNECTOR_NAME[id], html`${BRIDGE_ABOUT}`);
-  const readOnly = ["gmail", "granola", "whatsapp"].includes(id);
+  const readOnly = ["granola", "whatsapp"].includes(id) || (id === "gmail" && hosted);
   const scope = readOnly ? "Warden requests read-only access." : hosted
     ? "Check the permissions before you connect. Choose read-only access if you do not want changes."
     : "Check the read and write permissions before you connect.";

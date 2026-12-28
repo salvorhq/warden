@@ -1,5 +1,5 @@
 import { mkdtempSync, rmSync } from "node:fs";
-import { afterAll, vi } from "vitest";
+import { afterAll, afterEach, beforeEach, vi } from "vitest";
 import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { assertLiveDbAllowed, liveDbRefusal } from "../src/live-db-guard.js";
@@ -16,6 +16,14 @@ afterAll(() => rmSync(testHome, { recursive: true, force: true }));
 delete process.env.WARDEN_ALLOW_LIVE_DB;
 // a second install beside this one must not change the service labels that the tests expect.
 delete process.env.WARDEN_SERVICE_PREFIX;
+// The shell of a developer can have these. A test that needs one sets it itself.
+const BRIDGE_VARIABLES = ["WARDEN_BRIDGE_DISABLED", "WARDEN_BRIDGE_ENV", "WARDEN_BRIDGE_SERVICE", "WARDEN_SERVICE_GENERATION"];
+let shell: [name: string, value: string | undefined][] = [];
+beforeEach(() => {
+  shell = BRIDGE_VARIABLES.map((name) => [name, process.env[name]]);
+  for (const name of BRIDGE_VARIABLES) delete process.env[name];
+});
+afterEach(() => { for (const [name, value] of shell) if (value === undefined) delete process.env[name]; else process.env[name] = value; });
 if (!liveDbRefusal(join(userInfo().homedir, ".config", "warden", "warden.db"))) throw new Error("The live database guard is off in tests.");
 
 // Tests also open SQLite files with "new Database(path)" (fixtures, old schemas). Every such open goes through

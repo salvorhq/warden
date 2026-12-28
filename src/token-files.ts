@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { localPaths, type Paths } from "./ports/paths.js";
 import { checkSecretFile } from "./ports/secret-files.js";
@@ -22,6 +22,16 @@ export function privateWrite(path: string, content: string): void {
     writeFileSync(temporary, content, { mode: 0o600, flag: "wx" });
     renameSync(temporary, path);
   } finally { rmSync(temporary, { force: true }); }
+}
+
+/** The same as privateWrite, but after an error the temporary file stays. It is for a record whose temporary file has the same effect. */
+export function privateWriteKept(path: string, content: string): void {
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  chmodSync(dirname(path), 0o700);
+  const temporary = `${path}.${randomBytes(8).toString("hex")}.tmp`;
+  const fd = openSync(temporary, "wx", 0o600);
+  try { writeFileSync(fd, content); } finally { closeSync(fd); }
+  renameSync(temporary, path);
 }
 
 export function savedToken(id: string, paths: TokenPaths = localPaths()): { path: string; token: string } {

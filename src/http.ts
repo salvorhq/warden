@@ -283,10 +283,13 @@ export async function startHttp(
     await close();
     throw error;
   }
-  sweep = setInterval(() => {
-    sessions.sweep();
-    try { app.lifecycle.sweepFinished(); } catch { console.error("[warden] sweep: failed"); }
-  }, opts.sessions?.sweepMs ?? 5 * 60 * 1000);
+  // The content of a finished request must not wait for somebody to read the request. Diagnostics name no request.
+  const clearRequests = () => {
+    try { app.pending.sweepFinished(); }
+    catch { try { console.error("[warden] request sweep failed"); } catch { /* Diagnostics must not stop the server. */ } }
+  };
+  clearRequests();
+  sweep = setInterval(() => { sessions.sweep(); clearRequests(); }, opts.sessions?.sweepMs ?? 5 * 60 * 1000);
   sweep.unref();
   const urls = configuredSocket ? [`unix:${configuredSocket}`] : config.bind.map((address, i) => `http://${address}:${ports[i]}/mcp`);
   return { urls, ports, close };

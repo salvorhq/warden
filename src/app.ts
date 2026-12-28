@@ -77,6 +77,8 @@ export function buildApp(config: Config, db: Database.Database, resolver: Resolv
     // The tools that change an existing calendar event, and the ones that trash, restore, copy and share a Drive file, exist only here.
     // The hosted root never gives these ports.
     ...(profile.hosted ? {} : { calendarEdit: localCalendarEdit(googleFetch ?? ((input, init) => fetch(input, init))), driveEdit: localDriveEdit(googleFetch ?? ((input, init) => fetch(input, init))) }),
+    // The Gmail write tools exist only here. The hosted root never gives this port.
+    ...(profile.hosted ? {} : { gmailWriteFetch: googleFetch ?? ((input, init) => fetch(input, init)) }),
     connectors: connectors.credentials,
     credentialStore: (parts) => new LocalCredentialStore({ google: googleTokens, ...connectors.vaults, ...parts }) }, { ...options, whatsappEnabled, whatsappSetUp });
   // The same vaults that back the ports of the context, so a write through either one is seen by both.

@@ -31,7 +31,7 @@ const common = {
   purpose: z.string().trim().min(1).max(2000).describe("The task you work on."),
   task_id: z.string().max(200).optional().describe("Your task id, if you have one."),
 };
-const notify = z.boolean().default(false).describe("Ask Google to notify the guests about it. Google decides who gets an email. Default false.");
+const notify = z.boolean().default(true).describe("Ask Google to notify the guests about it. Google decides who gets an email. Default true. With false, Warden does not ask Google.");
 const guests = (what: string) => z.array(z.string().trim().min(3).max(254)).max(50).optional().describe(what);
 const annotations = { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true };
 const reply = (r: CalendarEditResponse) => isMissingAccess(r) && r.message ? calendarNotConnectedError(r.message) : toolReply(r);

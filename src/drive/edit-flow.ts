@@ -15,7 +15,7 @@ import type { ApprovalItem, ItemAnswer, PendingInfo, ResourceDecision, Status } 
 import { DriveScopeError } from "./api.js";
 import { DriveHttpError, NotSentError, type DriveEditApi, type RawState, type ReadTarget, type Role } from "./edit-api.js";
 import { driveEditCard } from "./edit-card.js";
-import { argsOf, checkOf, finishedOf, inspect, isExposed, isFinished, isStoredDriveEdit, isWhole, itemsOf, looksInside, RULE_OP, sameCheck, sameView, uriOf, writeOf,
+import { argsOf, checkOf, clearDriveEdit, finishedOf, inspect, isExposed, isFinished, isStoredDriveEdit, isWhole, itemsOf, looksInside, RULE_OP, sameCheck, sameView, uriOf, writeOf,
   type DriveChange, type DriveEditOperation, type DriveEditTool, type EditView, type FinishedDriveEdit, type FolderCheck, type Place, type Places } from "./edit-file.js";
 import type { DriveEditPolicy } from "./edit-policy.js";
 import { Refusal, type DriveFlow } from "./flow.js";
@@ -104,7 +104,7 @@ export class DriveEditFlow {
       payload: { version: 1, adopt: () => null,
         check: (op, items) => { assertWholeRequestItem(items, DRIVE_REQUEST_ITEM); if (!isStoredDriveEdit(op)) throw new Error("The Google Drive change is not consistent."); },
         read: (version, payload) => version === 1 && (isStoredDriveEdit(payload) || isFinished(payload)) ? payload : null,
-        finished: finishedOf },
+        clear: clearDriveEdit },
       resume: async (ctx, requestId, answer) => ({ ...(await this.resume(ctx, requestId, answer)), items: [] }),
       owner: {
         // The request row holds the headline only. The owner reads the whole change from the payload.

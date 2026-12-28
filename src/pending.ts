@@ -1,3 +1,4 @@
+import { INTENT_RECONCILE_AGE_MS } from "./executions.js";
 import { statement } from "./store/sqlite/statements.js";
 import type { SqlDatabase } from "./ports/sql.js";
 import { randomBytes } from "node:crypto";
@@ -53,6 +54,28 @@ function readPayload(json: string | null): PendingPayload | null {
   return { connector: null, version: null, payload: value };
 }
 
+/**
+ * A connector's rule for the content of its finished requests (PayloadCodec.clear). The store does not read a payload, so it asks
+ * the connector. One rule and one meaning of "finished" serve all connectors. Only what stays is different.
+ */
+export interface ClearRule {
+  /**
+   * What stays of the payload. The answer has `cleared: true`, so the store does not clear it again and no give-back opens it.
+   * It must not throw, also for a payload that the connector cannot read.
+   */
+  clear(payload: unknown): { cleared: true };
+  /** False for a request whose content stays, such as a read. Absent: each request of the connector is covered, but no row from before the envelope. */
+  covers?(stored: PendingPayload): boolean;
+  /** The question that takes the place of the stored one. Absent: the stored question has no content, so it stays. */
+  question?(payload: unknown): string;
+  /**
+   * The purpose and the task ID, which the agent writes. "clear": they go with the content, and no audit entry of this connector
+   * ever has them. "keep": they stay in the request and in the audit log.
+   */
+  agentText: "clear" | "keep";
+}
+const isCleared = (stored: PendingPayload | null): boolean => (stored?.payload as { cleared?: unknown } | null | undefined)?.cleared === true;
+
 /** `native_approval` is a column of an old release. It has no effect. */
 type StoredRequest = Omit<PendingRequest, "items" | "payload"> & { native_approval: number; operation: string | null };
 
@@ -61,14 +84,17 @@ export type RequestWaitState = "waiting" | "expired" | "settled";
 
 const OPEN_STATES = ["pending", "approved_once", "approved_always"] as const;
 
+const envelopeOf = (p: { connector: string; version: number; payload: unknown }): string =>
+  JSON.stringify({ [ENVELOPE]: 1, connector: p.connector, version: p.version, payload: p.payload });
+
 const STATE_FOR: Record<ItemAnswer, ItemState> = {
   allow_once: "approved_once",
   deny: "denied",
 };
 
 export class PendingStore {
-  /** By connector: what stays of a payload after its request finished. */
-  private readonly clear = new Map<string, (payload: unknown) => unknown>();
+  /** The connectors whose content must not stay after the end of a request, by their ID. */
+  private readonly clears = new Map<string, { connector: string; version: number; rule: ClearRule }>();
 
   constructor(
     private readonly db: SqlDatabase,
@@ -77,55 +103,67 @@ export class PendingStore {
     private readonly audit: Pick<AuditLog, "append"> | null = null,
   ) {}
 
-  /**
-   * From now on, each finished request of this connector keeps only what `clear` returns. It also applies to the requests in
-   * the database now. A connector that does not call it keeps its payloads.
-   */
-  clearWhenFinished(connector: string, clear: (payload: unknown) => unknown): void {
-    this.clear.set(connector, clear);
-    // A failure here, such as a read-only database, must not stop the start. Each later read of a request tries again.
-    try { this.sweepFinished(); } catch { /* See above. */ }
-  }
+  /** The lifecycle calls it for each connector that has PayloadCodec.clear. The store itself knows no connector. */
+  clearWith(connector: string, version: number, rule: ClearRule): void { this.clears.set(connector, { connector, version, rule }); }
 
-  /** Applies the due expiry of each open request of these connectors, and clears the finished ones that still have a payload. */
-  sweepFinished(): void {
-    for (const connector of this.clear.keys()) {
-      const rows = statement(this.db, `SELECT * FROM pending_requests WHERE CASE WHEN json_valid(operation)
-        THEN json_extract(operation, '$.connector') = ? AND json_extract(operation, '$.finished') IS NULL ELSE 0 END ORDER BY created_at, id`).all(connector) as StoredRequest[];
-      for (const row of rows) this.readRequest(row);
-    }
+  /** The rule for a stored payload, or undefined: its content stays. A row from before the envelope names no connector, so only a rule with `covers` can take it. */
+  private clearRuleOf(stored: PendingPayload | null): { connector: string; version: number; rule: ClearRule } | undefined {
+    if (!stored) return undefined;
+    if (stored.connector === null) return [...this.clears.values()].find(({ rule }) => rule.covers?.(stored));
+    const found = this.clears.get(stored.connector);
+    return found && (found.rule.covers?.(stored) ?? true) ? found : undefined;
   }
 
   /**
-   * Clears the payload of a request that finished. Finished: no item waits or has an approval, and no write of a delivered item
-   * is in progress. A write that a crash cut off is in progress until the owner reconciles it, or until the request is due.
-   * It changes nothing for another connector, and nothing the second time.
-   * Another process can give an approval back at any time. So the states and the update share one immediate transaction. The
-   * first look takes no write lock, because most reads have nothing to clear.
+   * Clears the content of a finished request, for a connector with PayloadCodec.clear. A request is finished when no item is open
+   * and no provider call of it can be in progress. An approved request that did not run yet keeps its payload, and so does one
+   * that got its approval back. An intent without a result counts as in progress for 10 minutes, as for the reconcile command.
+   * A claimed item with no record of its call, such as one from an older version, keeps its payload until the request expires.
+   * Every change of a state calls it in the same transaction. Returns true when it changed the row.
    */
-  settle(id: string): void {
-    if (this.settled(id) === undefined) return;
-    this.db.transaction(() => {
-      const operation = this.settled(id);
-      if (operation !== undefined) statement(this.db, "UPDATE pending_requests SET operation = ? WHERE id = ?").run(operation, id);
+  clearFinished(id: string): boolean {
+    if (!this.clears.size) return false;
+    return this.db.transaction(() => {
+      const row = statement(this.db, "SELECT operation, expires_at FROM pending_requests WHERE id = ?").get(id) as { operation: string | null; expires_at: string } | undefined;
+      const stored = readPayload(row?.operation ?? null);
+      if (!row || !stored || isCleared(stored)) return false;
+      const found = this.clearRuleOf(stored);
+      if (!found) return false;
+      const states = (statement(this.db, "SELECT state FROM pending_items WHERE request_id = ?").all(id) as Array<{ state: ItemState }>).map((item) => item.state);
+      if (states.some((state) => (OPEN_STATES as readonly string[]).includes(state))) return false;
+      const running = new Date(this.now().getTime() - INTENT_RECONCILE_AGE_MS).toISOString();
+      if (statement(this.db, "SELECT 1 FROM write_executions WHERE request_id = ? AND state = 'intent' AND updated_at > ?").get(id, running)) return false;
+      if (states.includes("delivered") && this.now().toISOString() < row.expires_at &&
+        !statement(this.db, "SELECT 1 FROM write_executions WHERE request_id = ? AND state <> 'failed_before_send'").get(id)) return false;
+      const { rule } = found;
+      const operation = envelopeOf({ connector: found.connector, version: stored.version ?? found.version, payload: rule.clear(stored.payload) });
+      statement(this.db, "UPDATE pending_requests SET operation = ? WHERE id = ?").run(operation, id);
+      if (rule.question) statement(this.db, "UPDATE pending_requests SET question = ? WHERE id = ?").run(rule.question(stored.payload), id);
+      if (rule.agentText === "clear") statement(this.db, "UPDATE pending_requests SET purpose = '', task_id = NULL WHERE id = ?").run(id);
+      return true;
     }).immediate();
   }
 
-  /** The cleared `operation` of a request that finished and still has its payload. undefined: there is nothing to clear. */
-  private settled(id: string): string | undefined {
-    if (!this.clear.size) return undefined;
-    const row = statement(this.db, "SELECT operation, expires_at FROM pending_requests WHERE id = ?").get(id) as Pick<StoredRequest, "operation" | "expires_at"> | undefined;
-    const stored = readPayload(row?.operation ?? null);
-    const clear = stored?.connector ? this.clear.get(stored.connector) : undefined;
-    if (!stored || !clear || (JSON.parse(row!.operation!) as { finished?: true }).finished) return undefined;
-    const states = (statement(this.db, "SELECT state FROM pending_items WHERE request_id = ?").all(id) as Array<{ state: ItemState }>).map((r) => r.state);
-    if (states.some((s) => (OPEN_STATES as readonly string[]).includes(s))) return undefined;
-    if (states.includes("delivered") && this.now().toISOString() < row!.expires_at) {
-      const writes = statement(this.db, "SELECT state FROM write_executions WHERE request_id = ?").all(id) as Array<{ state: string }>;
-      // A delivered item with a write that was not sent is a retry that starts now: the claim comes before the new intent.
-      if (!writes.length || writes.some((w) => w.state === "intent" || w.state === "failed_before_send")) return undefined;
+  /**
+   * Applies each due expiry and clears each finished request, for the connectors with PayloadCodec.clear. So the content of an
+   * expired request does not wait for somebody to read it. The server calls it at its start and every few minutes.
+   */
+  sweepFinished(): number {
+    if (!this.clears.size) return 0;
+    let cleared = 0;
+    const rows = statement(this.db, `SELECT id FROM pending_requests WHERE CASE WHEN json_valid(operation) THEN json_extract(operation, '$.payload.cleared') IS NULL END
+      AND (expires_at <= ? OR id NOT IN (SELECT request_id FROM pending_items WHERE state IN ('pending','approved_once','approved_always')))`)
+      .all(this.now().toISOString()) as Array<{ id: string }>;
+    for (const { id } of rows) {
+      const row = statement(this.db, "SELECT operation, expires_at FROM pending_requests WHERE id = ?").get(id) as { operation: string; expires_at: string };
+      // A request whose content stays, such as one of another connector, needs no write lock.
+      if (!this.clearRuleOf(readPayload(row.operation))) continue;
+      // The expiry clears the row too. A finished row from before this rule, or after a crash, has no open item.
+      if (this.now().toISOString() >= row.expires_at) this.get(id);
+      this.clearFinished(id);
+      if (isCleared(this.peek(id)?.payload ?? null)) cleared++;
     }
-    return JSON.stringify({ [ENVELOPE]: 1, connector: stored.connector, version: stored.version, finished: true, payload: clear(stored.payload) });
+    return cleared;
   }
 
   create(
@@ -146,7 +184,7 @@ export class PendingStore {
       statement(this.db, "INSERT INTO pending_requests (id, agent, approval_mode, question, purpose, task_id, created_at, expires_at, operation) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
         .run(id, input.agent, input.approvalMode ?? "client",
           input.question, input.purpose, input.taskId, created.toISOString(), expires.toISOString(),
-          input.payload ? JSON.stringify({ [ENVELOPE]: 1, connector: input.payload.connector, version: input.payload.version, payload: input.payload.payload }) : null);
+          input.payload ? envelopeOf(input.payload) : null);
       const stmt = statement(this.db,
         "INSERT INTO pending_items (request_id, resource, description, reason, state, count) VALUES (?, ?, ?, ?, 'pending', ?)",
       );
@@ -200,10 +238,9 @@ export class PendingStore {
   }
 
   private readRequest(req: StoredRequest, applyExpiry = true): PendingRequest {
-    if (applyExpiry) {
-      if (this.now().toISOString() >= req.expires_at) this.expire(req);
-      this.settle(req.id);
-      if (this.clear.size) req = { ...req, operation: (statement(this.db, "SELECT operation FROM pending_requests WHERE id = ?").get(req.id) as Pick<StoredRequest, "operation">).operation };
+    // An expiry can clear the payload, so the answer has the row as it is after it.
+    if (applyExpiry && this.now().toISOString() >= req.expires_at && this.expire(req)) {
+      req = statement(this.db, "SELECT * FROM pending_requests WHERE id = ?").get(req.id) as StoredRequest;
     }
     const items = statement(this.db, "SELECT resource, description, reason, state, count FROM pending_items WHERE request_id = ? ORDER BY rowid")
       .all(req.id) as PendingItemRow[];
@@ -216,19 +253,23 @@ export class PendingStore {
    * transaction: when the audit append fails, the expiry rolls back and the error goes up (fail closed). Only the call that
    * changes the items writes the entry, so an expiry is written once.
    * ts is the write time. expired_at holds the time the request expired.
+   * The entry has no purpose and no task ID when the connector clears them (ClearRule.agentText). auditEntry in the lifecycle has the same rule.
    */
-  private expire(req: { id: string; agent: string; purpose: string; task_id: string | null; expires_at: string }): void {
-    this.db.transaction(() => {
+  private expire(req: Pick<StoredRequest, "id" | "agent" | "purpose" | "task_id" | "expires_at" | "operation">): boolean {
+    return this.db.transaction(() => {
       const open = statement(this.db, `SELECT resource FROM pending_items WHERE request_id = ? AND state IN (${OPEN_STATES.map(() => "?").join(",")}) ORDER BY rowid`)
         .all(req.id, ...OPEN_STATES) as Array<{ resource: string }>;
-      if (!open.length) return;
+      if (!open.length) return false;
       statement(this.db, "UPDATE pending_items SET state = 'expired' WHERE request_id = ? AND state IN ('pending','approved_once','approved_always')").run(req.id);
+      const cleared = this.clearRuleOf(readPayload(req.operation))?.rule.agentText === "clear";
       this.audit?.append({
-        ts: this.now().toISOString(), agent: req.agent, tool: "request_expired", question: null, purpose: req.purpose, task_id: req.task_id,
+        ts: this.now().toISOString(), agent: req.agent, tool: "request_expired", question: null, purpose: cleared ? null : req.purpose, task_id: cleared ? null : req.task_id,
         jev: null, approval_path: "none", weak: false, status: "expired", request_id: req.id, expired_at: req.expires_at,
         note: `Expired at ${req.expires_at}`,
         items: open.map(({ resource }) => ({ resource, rule: "approval expiry", decision: "ask" as const, outcome: "expired" })),
       });
+      this.clearFinished(req.id);
+      return true;
     }).immediate();
   }
 
@@ -260,7 +301,7 @@ export class PendingStore {
         if (!Object.hasOwn(STATE_FOR, answer)) throw new Error("Invalid approval answer");
         if (stmt.run(STATE_FOR[answer], id, uri).changes > 0) changed.push(uri);
       }
-      this.settle(id);
+      if (changed.length) this.clearFinished(id);
       return changed;
     }).immediate();
   }
@@ -280,12 +321,13 @@ export class PendingStore {
   /**
    * The only way to give an approval back (plan decision 6). Call it only with proof that the provider did not make the change:
    * Warden did not send the request, or the provider refused it (HTTP 429, a blocked tool).
-   * A time-out or an unknown result is NOT proof. Then the claim stays.
+   * A time-out or an unknown result is NOT proof. Then the claim stays. It also stays when the payload is cleared: nothing can run.
    */
   cancelIfUnsent(id: string, uris: string[]): string[] {
     const stmt = statement(this.db, "UPDATE pending_items SET state = 'approved_once' WHERE request_id = ? AND resource = ? AND state = 'delivered'");
     return this.db.transaction(() => {
-      if (!this.get(id)) return [];
+      const request = this.get(id);
+      if (!request || isCleared(request.payload)) return [];
       return uris.filter((uri) => stmt.run(id, uri).changes === 1);
     }).immediate();
   }
@@ -301,9 +343,9 @@ export class PendingStore {
     );
     return this.db.transaction(() => {
       if (!this.get(id)) return [];
-      const withdrawn = uris.filter((uri) => stmt.run(id, uri).changes === 1);
-      this.settle(id);
-      return withdrawn;
+      const changed = uris.filter((uri) => stmt.run(id, uri).changes === 1);
+      if (changed.length) this.clearFinished(id);
+      return changed;
     }).immediate();
   }
 
@@ -316,7 +358,7 @@ export class PendingStore {
       if (!this.get(id)) return [];
       const denied: string[] = [];
       for (const uri of uris) if (stmt.run(id, uri).changes === 1) denied.push(uri);
-      this.settle(id);
+      if (denied.length) this.clearFinished(id);
       return denied;
     }).immediate();
   }

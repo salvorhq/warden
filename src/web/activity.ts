@@ -305,6 +305,7 @@ const SOURCE_NOUN: Record<string, [string, string, string]> = {
   notion: ["Notion pages", "Notion page", "Notion pages"],
   gcal: ["calendar", "event", "events"],
   gdrive: ["Google Drive", "file", "files"],
+  gmail: ["Gmail", "email", "emails"],
 };
 
 /** [what the agent asks to do, what it did]. */
@@ -323,6 +324,15 @@ const NOTION_SENTENCE: Record<string, [string, string]> = {
   notion_update_database: ["change a Notion database", "changed a Notion database"],
   notion_delete_page: ["delete a Notion page", "deleted a Notion page"],
 };
+const GMAIL_SENTENCE: Record<string, [string, string]> = {
+  gmail_create_draft: ["save a draft in your Gmail", "saved a draft in your Gmail"],
+  gmail_update_draft: ["change a draft in your Gmail", "changed a draft in your Gmail"],
+  gmail_delete_draft: ["delete a draft in your Gmail", "deleted a draft in your Gmail"],
+  gmail_send_draft: ["send a draft from your Gmail", "sent a draft from your Gmail"],
+  gmail_send_message: ["send an email from your Gmail", "sent an email from your Gmail"],
+  gmail_modify_labels: ["change the labels of an email", "changed the labels of an email"],
+  gmail_trash_message: ["move an email to Trash", "moved an email to Trash"],
+};
 const source = (entry: AuditEntry) => SOURCE_NOUN[entry.source ?? ""] ?? ["your messages", "message", "messages"];
 /** a Drive entry repeats the count on its approval item. Count it once. */
 const delivered = (entry: AuditEntry) => entry.items.filter((i) => !(entry.source === "gdrive" && i.rule === "query approval"))
@@ -340,13 +350,13 @@ export const entryAgents = (entry: AuditEntry): string[] =>
   [entry.agent, entry.rule?.before?.agent, entry.rule?.after?.agent].filter((id): id is string => id !== undefined);
 
 /** One sentence: who did what. "Claude Code read 3 emails from x@y.example". `nameOf`: the names on a page with more than one agent (agentNames). */
-export function headline(entry: AuditEntry, names?: ChatNames, nameOf: AgentNamer = agentName): string {
+export function headline(entry: AuditEntry, names?: ChatNames, nameOf: AgentNamer = agentName, hosted = false): string {
   const who = nameOf(entry.agent);
   const r = entry.rule;
   if (r) {
-    if (r.action === "create") return `Rule added: ${ruleSentence(r.after!, names, nameOf)}`;
-    if (r.action === "update") return `Rule changed: ${ruleSentence(r.after!, names, nameOf)}`;
-    return `Rule removed: ${ruleSentence(r.before!, names, nameOf)}`;
+    if (r.action === "create") return `Rule added: ${ruleSentence(r.after!, names, nameOf, hosted)}`;
+    if (r.action === "update") return `Rule changed: ${ruleSentence(r.after!, names, nameOf, hosted)}`;
+    return `Rule removed: ${ruleSentence(r.before!, names, nameOf, hosted)}`;
   }
   if (entry.trust) {
     const name = { granola: "Granola", notion: "Notion", gmail: "Gmail" }[entry.trust.upstream];
@@ -369,6 +379,12 @@ export function headline(entry: AuditEntry, names?: ChatNames, nameOf: AgentName
     if (waiting(entry)) return `${who} wants to ${notion[0]}`;
     const done = entry.items.some((i) => i.outcome === "returned" || i.outcome === "written");
     return done ? `${who} ${notion[1]}` : `${who} tried to ${notion[0]}`;
+  }
+  const gmail = GMAIL_SENTENCE[entry.tool];
+  if (gmail) {
+    if (denied) return `${who} tried to ${gmail[0]} and was blocked`;
+    if (waiting(entry)) return `${who} wants to ${gmail[0]}`;
+    return written(entry) ? `${who} ${gmail[1]}` : `${who} tried to ${gmail[0]}`;
   }
   switch (entry.tool) {
     case "search_messages":
@@ -508,7 +524,7 @@ export function headline(entry: AuditEntry, names?: ChatNames, nameOf: AgentName
       return by === "owner" ? `A request from ${who} was denied in chat` : by === "rule" ? `Your rules denied a request from ${who}` : `A request from ${who} was denied`;
     }
     case "owner_decision": {
-      const about = entry.source === "gcal" ? " about your calendar" : entry.source === "gdrive" ? " about your Google Drive" : entry.source ? ` about ${noun[0]}` : "";
+      const about = entry.source === "gcal" ? " about your calendar" : entry.source === "gdrive" ? " about your Google Drive" : entry.source === "gmail" ? " about your Gmail" : entry.source ? ` about ${noun[0]}` : "";
       if (entry.withdrawal) return `You withdrew your approval of a request from ${who}${about}`;
       if (partlyApproved(entry)) return `You approved a part of a request from ${who}${about}`;
       const refused = entry.items.some((i) => i.approval === "deny") && !entry.items.some((i) => i.approval === "allow_once");
@@ -570,7 +586,7 @@ const OUTCOME: Record<string, string> = {
   operation_failed: "It did not work",
 };
 /** `weak`: the answer came from the chat (weakChat), so the text does not name the owner. */
-export const outcomeText = (outcome: string, weak = false) => weak && outcome === "approved" ? "Approved in the chat" : OUTCOME[outcome] ?? humanize(outcome);
+export const outcomeText = (outcome: string, weak = false, source?: string) => outcome === "written" && source === "gmail" ? "Done in your Gmail" : weak && outcome === "approved" ? "Approved in the chat" : OUTCOME[outcome] ?? humanize(outcome);
 
 const DECISION = { allow: "Your rules allow it", ask: "Your rules say to ask you", deny: "Your rules block it" } as const;
 /** A recorded answer wins over the decision field: some connectors write "deny" there for the owner's own answer. */
@@ -701,6 +717,13 @@ const PLURAL: Partial<Record<AuditEntry["tool"], Plural>> = {
   gdrive_restore_file: { verb: "restore", one: "a file from the Google Drive trash", many: "files from the Google Drive trash", past: "restored" },
   gdrive_copy_file: { verb: "copy", one: "a file in your Google Drive", many: "files in your Google Drive", past: "copied" },
   gdrive_share_file: { verb: "share", one: "a file in your Google Drive", many: "files in your Google Drive", past: "shared" },
+  gmail_create_draft: { verb: "save", one: "a draft in your Gmail", many: "drafts in your Gmail", past: "saved" },
+  gmail_update_draft: { verb: "change", one: "a draft in your Gmail", many: "drafts in your Gmail", past: "changed" },
+  gmail_delete_draft: { verb: "delete", one: "a draft in your Gmail", many: "drafts in your Gmail", past: "deleted" },
+  gmail_send_draft: { verb: "send", one: "a draft from your Gmail", many: "drafts from your Gmail", past: "sent" },
+  gmail_send_message: { verb: "send", one: "an email from your Gmail", many: "emails from your Gmail", past: "sent" },
+  gmail_modify_labels: { verb: "change", one: "the labels of an email", many: "email labels", past: "changed" },
+  gmail_trash_message: { verb: "move", one: "an email to Trash", many: "emails to Trash", past: "moved" },
   notion_search: { verb: "search", one: "your Notion pages", many: "", past: "searched", times: true },
   notion_fetch: { verb: "read", one: "a Notion page", many: "Notion pages", past: "read" },
   notion_get_comments: { verb: "read", one: "the comments on a Notion page", many: "the comments on Notion pages", past: "read" },
@@ -754,7 +777,7 @@ export function groupTag(entries: AuditEntry[], lookup?: WaitLookup): ReturnType
   return tags.find((t) => t?.tone === "deny") ?? tags.find((t) => t !== null) ?? null;
 }
 
-const TOOL_PREFIX: Record<string, string> = { gcal: "Calendar", gdrive: "Drive", granola: "Granola", notion: "Notion", memory: "Memory" };
+const TOOL_PREFIX: Record<string, string> = { gcal: "Calendar", gdrive: "Drive", gmail: "Gmail", granola: "Granola", notion: "Notion", memory: "Memory" };
 /** a short tool name for a group summary. "gdrive_list_folder" becomes "Drive list folder". */
 export function toolName(tool: string): string {
   const [head, ...rest] = tool.split("_");

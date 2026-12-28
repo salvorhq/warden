@@ -17,6 +17,8 @@ import type { Approver } from "../types.js";
 import { CALENDAR_WRITE_TOOLS } from "../calendar/accounts.js";
 import { calendarResumeFields, registerCalendarTools } from "./calendar.js";
 import { driveResumeFields, registerDriveTools } from "./drive.js";
+import { GMAIL_WRITE_TOOLS } from "../gmail/accounts.js";
+import { gmailResumeFields, registerGmailTools } from "./gmail.js";
 import { messageResumeFields, registerMessageTools } from "./messages.js";
 import { granolaResumeFields, registerGranolaTools } from "./granola.js";
 import { notionResumeFields, registerNotionTools } from "./notion.js";
@@ -42,9 +44,9 @@ const output = {
 };
 
 const resumeOutput = { ...output, ...messageResumeFields, ...granolaResumeFields, ...notionResumeFields, ...calendarResumeFields, ...driveResumeFields };
-/** Self-hosted only: hosted Warden cannot change an event, or trash, restore, copy or share a file, so its answer stays as it was. */
-const editResumeOutput = { ...resumeOutput, event_uri: z.string().nullable().optional(), changed: z.boolean().optional(),
-  file_uri: z.string().nullable().optional(), new_file_uri: z.string().nullable().optional() };
+/** Self-hosted only: hosted Warden cannot change an event, cannot trash, restore, copy or share a file, and has no Gmail writes, so its answer stays as it was. */
+const editResumeFields = { event_uri: z.string().nullable().optional(), changed: z.boolean().optional() };
+const driveEditResumeFields = { file_uri: z.string().nullable().optional(), new_file_uri: z.string().nullable().optional(), changed: z.boolean().optional() };
 
 /** What one MCP server knows of its transport. */
 export interface McpSessionOptions {
@@ -71,12 +73,15 @@ function buildTracked(app: App, config: Config, agent: AgentRow, session: McpSes
   // tool enable() and disable() each ask for a list_changed. The SDK sends one per tick.
   const server = new McpServer({ name: "warden", version: WARDEN_VERSION }, {
     // the instructions name the sources that are on when the session starts.
-    instructions: buildInstructions(app.enabledSources(), { calendarWrite: app.toolSet.available(CALENDAR_WRITE_TOOLS), calendarEdit: app.calendarEdit !== null, driveEdit: app.driveEdit !== null }), capabilities: { tools: { listChanged: true } },
+    instructions: buildInstructions(app.enabledSources(), { calendarWrite: app.toolSet.available(CALENDAR_WRITE_TOOLS), calendarEdit: app.calendarEdit !== null, driveEdit: app.driveEdit !== null, gmailWrite: app.toolSet.available(GMAIL_WRITE_TOOLS) }), capabilities: { tools: { listChanged: true } },
     debouncedNotificationMethods: ["notifications/tools/list_changed"],
   });
   // The list handler of this session reads the JSON Schemas that the process keeps. See ./tools.ts.
   const tools = trackTools(server);
-  const resumed = () => app.calendarEdit || app.driveEdit ? shared("editResumeOutput", () => editResumeOutput) : shared("resumeOutput", () => resumeOutput);
+  // The key names the parts, so contexts with other parts in this process never share one schema.
+  const [edits, driveEdits, gmail] = [app.calendarEdit !== null, app.driveEdit !== null, app.gmail !== null];
+  const resumed = () => shared(`resumeOutput${edits ? "+calendarEdit" : ""}${driveEdits ? "+driveEdit" : ""}${gmail ? "+gmail" : ""}`,
+    () => ({ ...resumeOutput, ...(edits ? editResumeFields : {}), ...(driveEdits ? driveEditResumeFields : {}), ...(gmail ? gmailResumeFields : {}) }));
   const reply = (r: CheckResponse) => toolReply(r, app.emailAccounts);
   // Self-hosted: every part is on. The hosted profile only removes parts.
   const can = capabilitiesOf(app.profile);
@@ -268,7 +273,9 @@ function buildTracked(app: App, config: Config, agent: AgentRow, session: McpSes
   // every session registers the tools of each upstream source. The tool set enables them.
   // Notion has one source for each tool, because the pinned tool list decides which of them exist.
   const sourceTools: Record<string, RegisteredTool[]> = {
-    granola: registerGranolaTools(server, app, context), gdrive: [...registerDriveTools(server, app, context), ...(app.driveEdit?.registerTools(server, context) ?? [])], [CALENDAR_WRITE_TOOLS]: [...calendarTools.write, ...(app.calendarEdit?.registerTools(server, context) ?? [])],
+    granola: registerGranolaTools(server, app, context), gdrive: [...registerDriveTools(server, app, context), ...(app.driveEdit?.registerTools(server, context) ?? [])],
+    [CALENDAR_WRITE_TOOLS]: [...calendarTools.write, ...(app.calendarEdit?.registerTools(server, context) ?? [])],
+    ...(app.gmail ? { [GMAIL_WRITE_TOOLS]: registerGmailTools(server, app.gmail, context) } : {}),
   };
   for (const [tool, registered] of Object.entries(registerNotionTools(server, app, context))) sourceTools[`notion:${tool}`] = [registered];
   const applyToolSet = (snapshot: Readonly<Record<string, boolean>>): string[] => {

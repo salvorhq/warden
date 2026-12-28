@@ -598,7 +598,7 @@ warden update
 1. It fetches `main` from `origin` and moves the checkout forward (fast-forward only).
 2. It copies the new commit to a temporary folder. There it builds the new version like `install.sh` (`npm ci`, `npm pack`), and then it runs `npm install -g` into the npm prefix of the current install. It does not change `dist/` and `node_modules/` in the checkout, so a program that runs from the checkout keeps its files. It checks that the package is complete before it replaces the installed Warden. It deletes the temporary folder at the end, also after an error.
 3. It checks that the installed `warden` command shows the version of the new commit, and that the installed files are the files that it built.
-4. It restarts the server and the dashboard, and on macOS the proxy. It restarts a service only if it runs, and if launchd or systemd confirms that it uses this data folder and the program that was updated. It does not change the service files. It does not restart or rebuild the WhatsApp reader.
+4. It restarts the server and the dashboard, and on macOS the proxy and the bridge to Hosted Warden. It restarts a service only if it runs, and if launchd or systemd confirms that it uses this data folder and the program that was updated. It does not change the service files. It does not restart or rebuild the WhatsApp reader.
 
 It does not run `warden setup`. Your config, data and tokens stay as they are. If there are no new commits, it stops without a build or a restart.
 
@@ -767,6 +767,17 @@ It lists the first 20 unknown names and gives the count of any others.
 It continues the other uninstall steps and exits with code 1.
 A dry run shows the same refusal and exits with code 1 without changes.
 
+On macOS, there is one exception to both rules.
+If a file with the bridge token can still be in the data folder, Warden stops before it edits the shell files and removes the program.
+The program stays, because its `warden bridge disconnect` command removes the token.
+Warden then prints these steps and exits with code 1.
+
+1. Run `warden bridge disconnect` to revoke this Mac and remove the token.
+2. If the token stays, delete it by hand in the `bridge/` folder of your data folder. Then revoke this Mac in **Integrations** in Hosted Warden.
+3. Run `warden uninstall` again.
+
+With `--keep-data`, Warden does not remove data, so this exception does not apply. Warden then removes the program and keeps the token.
+
 If Warden refuses a shared folder, choose one of these options.
 
 - Remove Warden's own entries by hand.
@@ -781,6 +792,7 @@ Warden recognizes these entries.
 
 - `config.yaml`, `.env`, `warden.db`, `warden.db-wal`, `warden.db-shm` and `warden.db-journal`
 - The folders `tokens/`, `google/`, `granola/`, `notion/`, `bin/`, `build/`, `logs/`, `tmp/` and `run/`, with their contents
+- On macOS, the folder `bridge/`, only if each entry in it is a file that Warden knows. See [Files](bridge.md#files). One other entry makes the data folder shared.
 - `web-token`, `web-session-key` and `web-sessions.json`
 - `funnel.json`, `funnel-token`, `funnel-upstream-token` and `funnel-watchdog.json`
 - `whatsapp-reader.json`, `memory-hmac.key`, `memory-machine-id` and `signing-identity`
@@ -812,6 +824,7 @@ For a relative path, check the program folder and the folder where you ran the c
 Warden treats `~/` in `db_path` as literal text. The plan also shows the path under your home folder.
 It leaves the WhatsApp database alone. Remove the MCP entries and turn off Funnel by hand.
 Revoke access in Google account permissions, Notion connections and Granola.
+If this Mac has a bridge to Hosted Warden, open **Integrations** in Hosted Warden and revoke this Mac. The uninstall does not revoke its token.
 
 ### By hand (when the warden command is gone)
 
@@ -830,6 +843,24 @@ for name in whatsapp server web proxy funnel reboot-check memory; do
 done
 ```
 
+The bridge has its own steps, because another Warden folder can have a bridge with the same label.
+If `bridge/service.json` in your data folder has another `label`, use that label in these commands.
+
+```sh
+label="${WARDEN_SERVICE_PREFIX:-dev.warden}.bridge"
+plist="$HOME/Library/LaunchAgents/$label.plist"
+launchctl print "gui/$(id -u)/$label" | grep -E "WARDEN_HOME|pid ="
+plutil -extract Label raw "$plist"
+plutil -extract EnvironmentVariables.WARDEN_HOME raw "$plist"
+```
+
+1. Check the loaded job and the file. Each one that exists must name your Warden data folder in `WARDEN_HOME`. The `Label` in the file must be the label of the bridge.
+2. If one of them names another folder, or if you cannot read its folder, do not remove it.
+3. If the loaded job is yours, run `launchctl bootout "gui/$(id -u)/$label"`. Run the `launchctl print` command again until it says `Could not find service`.
+4. If the file is yours, run `rm "$plist"`.
+5. If you started `warden bridge start` in a terminal, press Ctrl-C there. If you cannot find the terminal, read `pid` and `started` in `bridge/daemon.lock` in your data folder. Run `ps -p <pid> -o args=`, and make sure that the output shows `bridge start`. Then run `LC_ALL=C TZ=UTC ps -p <pid> -o lstart=`, and compare the start time with `started` in `daemon.lock`. If both are the same, run `kill <pid>`. If the times differ, another process has this number now. Do not stop it.
+6. In Hosted Warden, open **Integrations** and revoke this device. The removal of the files on this Mac does not revoke its token.
+
 On Linux, remove the systemd user units.
 
 ```sh
@@ -845,7 +876,7 @@ systemctl --user daemon-reload
 
 Then complete these steps on both systems.
 
-1. Stop any Warden process that you started by hand.
+1. Stop any Warden process that you started by hand, also `warden bridge start`.
 2. Run `npm uninstall -g @salvorhq/warden`. For a custom prefix, add `--prefix DIR`, for example `--prefix ~/.local`.
 3. If you used `npm run setup`, check for `# Warden MCP command` in `~/.local/bin/warden`. Remove that file only if it belongs to Warden. You can also delete the checkout.
 4. Remove `# Added by the Warden installer` and its PATH lines from your shell profile.

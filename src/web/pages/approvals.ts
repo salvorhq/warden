@@ -3,6 +3,7 @@ import { activityDecision, majorEvent } from "../activity.js";
 import type { AgentIdentity } from "../../agent-clients.js";
 import { withdrawalVersion } from "../../application/lifecycle.js";
 import { EDIT_CARD, NO_EXACT_RULE, type OwnerSummary } from "../../application/connector.js";
+import { GMAIL_CARD, type GmailCard } from "../../gmail/text.js";
 import { EVENT_URI } from "../../calendar/uri.js";
 import { fullLine, oneLine } from "../../text.js";
 import { checkRuleInput, isWriteOperation, RuleInputError } from "../rule-changes.js";
@@ -14,7 +15,7 @@ import { csrfField, detailHeading, facts, flow, overflow, plural, queueState, se
 /* ---------- Approvals ---------- */
 
 const ITEM_STATE: Record<string, string> = {
-  pending: "Waits for you", approved_once: "Approved one time", approved_always: "Always approved", denied: "Denied", expired: "Expired", delivered: "Delivered",
+  pending: "Waits for you", approved_once: "Approved one time", approved_always: "Always approved", denied: "Denied", expired: "Expired", delivered: "Delivered", outcome_unknown: "Outcome unknown",
 };
 const itemState = (state: string) => ITEM_STATE[state] ?? state;
 const isApproved = (item: OwnerSummary["items"][number]) => item.state === "approved_once" || item.state === "approved_always";
@@ -44,7 +45,12 @@ const headline = (request: Pick<OwnerSummary, "question">): [first: string, rest
   const end = text.indexOf("\n");
   return end < 0 ? [text, ""] : [text.slice(0, end).trim(), text.slice(end + 1).trim()];
 };
+/** Everything that the owner approves in a Gmail change: the account, all recipients, the subject and the full texts. Nothing is cut, and repeated spaces stay. */
+const gmailFacts = (card: GmailCard): Raw => facts([...card.rows.map((row): [string, unknown] => [row.label, html`<span class="email-header">${row.value}</span>`]),
+  ...card.blocks.map((block): [string, unknown] => [block.label, html`<div class="email-text">${block.value}</div>`])]);
 const moreLines = (request: OwnerSummary): Raw | "" => {
+  const card = request[GMAIL_CARD];
+  if (card) return gmailFacts(card);
   const rest = headline(request)[1];
   return rest ? html`<p class="${request[EDIT_CARD] ? "lines exact" : "lines"}">${rest}</p>` : "";
 };
@@ -113,7 +119,7 @@ export function heroCard(request: OwnerSummary, csrf: string, now: number, optio
 ${waves}
 <div class="hero-top">${options.select ? pickBox(request, queuePreview(request, options.nameOf).review) : ""}${flow(request.agent, serviceOfRequest(request), options.nameOf)}<span class="hero-time">${when(request.created_at, now)}</span></div>
 <h2>${titleText(request, requestTitle(request, options.nameOf))}</h2>
-${moreLines(request)}${pendingItems(request)}
+${moreLines(request)}${request[GMAIL_CARD] ? "" : pendingItems(request)}
 ${request.purpose ? html`<p class="purpose">${request.purpose}</p>` : ""}
 ${items > 1 ? html`<p class="purpose">This approval covers ${items} items.</p>` : ""}
 ${request.unreadable ? html`<p class="purpose">This Warden cannot read the request. You can only deny it.</p>` : ""}
@@ -180,7 +186,7 @@ export function queuePreview(r: OwnerSummary, nameOf: AgentNamer = agentName) {
   const line = r[EDIT_CARD] ? exactLine : queueLine;
   const title = line(requestTitle(r, nameOf), 100);
   const summary = line([r[EDIT_CARD] ? details.replaceAll("\n", " · ") : details, first?.description || first?.resource, r.purpose].filter(Boolean).join(" · "), 160);
-  const review = isWriteOperation(r.operation?.op) || r.items.length > 1 || title.cut || summary.cut;
+  const review = isWriteOperation(r.operation?.op) || r[GMAIL_CARD] !== undefined || r.items.length > 1 || title.cut || summary.cut;
   const label = question || r.operation ? `${title.text.replace(/\.$/, "")} from ${nameOf(r.agent)}` : title.text;
   return { title: title.text, summary: summary.text, review, label };
 }
@@ -221,7 +227,7 @@ ${csrfField(csrf)}${sortField(sort)}<strong id="total" aria-live="polite"></stro
 </form>` : ""}
 ${undelivered.length ? html`<section class="card"><h2>Approved, not delivered yet</h2>
 <p class="hint">You can withdraw an approval until delivery starts.</p>
-<ul class="rules">${undelivered.map((r) => html`<li class="between"><div>${subject(r, sort, nameOf)}${moreLines(r)}<p>${nameOf(r.agent)} · ${when(r.created_at, now)}</p></div>${withdraw(r, csrf, sort, nameOf)}</li>`)}</ul></section>` : ""}
+<ul class="rules">${undelivered.map((r) => html`<li class="between"><div>${subject(r, sort, nameOf)}${r[GMAIL_CARD] ? "" : moreLines(r)}<p>${nameOf(r.agent)} · ${when(r.created_at, now)}</p></div>${withdraw(r, csrf, sort, nameOf)}</li>`)}</ul></section>` : ""}
 <section class="panel events decisions"><div class="section-head"><h2>Recent decisions</h2><a href="/audit">View activity ${glyph("arrow")}</a></div>
 ${recent.length ? html`<ol>${recent.map(row => eventRow("", row, now, nameOf, undefined, undefined, "request"))}</ol>` : html`<p class="empty">${history ? "No recent decisions." : "Recent decisions are unavailable."}</p>`}</section>`;
 }
@@ -242,7 +248,7 @@ export function approvalPage(request: OwnerSummary, csrf: string, now: number, d
 ${canWithdraw ? html`<p>${status("allow", `${plural(canWithdraw, "item is", "items are")} approved and not delivered yet.`)}</p>` : ""}
 ${facts([
     ["Agent", nameOf(request.agent)],
-    ["Question", request[EDIT_CARD] ? titleText(request, request[EDIT_CARD].headline) : request.question],
+    ["Question", request[EDIT_CARD] ? titleText(request, request[EDIT_CARD].headline) : request[GMAIL_CARD]?.headline ?? request.question],
     // Hosted only: the names read again from the upstream for this page. They are not stored.
     ["Details", details],
     ["Purpose", request.purpose],
@@ -251,9 +257,10 @@ ${facts([
     ["Asked", fullTime(request.created_at)],
     ["Expires", fullTime(request.expires_at)],
     ["Call", request.operation ? request.operation.op : null],
-    ["Arguments", request.operation ? JSON.stringify(request.operation.args) : null],
+    ["Arguments", request.operation?.args ? JSON.stringify(request.operation.args) : null],
   ])}
 ${request[EDIT_CARD] ? html`<h2>${request[EDIT_CARD].title ?? "Event"}</h2><div class="exact">${facts(request[EDIT_CARD].rows)}</div>` : ""}
+${request[GMAIL_CARD] ? html`<h2>Email</h2>${gmailFacts(request[GMAIL_CARD])}` : ""}
 ${request.unreadable ? html`<p class="flash error">This Warden cannot read the request. You can only deny it.</p>` : ""}
 <h2>What it covers</h2>
 <ul class="rules">${request.items.map((item) => html`<li><span class="rule-text">${item.description || item.resource}${item.count !== null ? ` (${item.count})` : ""}</span>

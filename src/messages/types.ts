@@ -163,6 +163,8 @@ export const MESSAGE_QUERY_ITEM = "warden://request/messages";
 export const CALENDAR_REQUEST_ITEM = "warden://request/calendar";
 /** the generic approval item of a Drive list, search or new file. A call on one file uses the file URI. */
 export const DRIVE_REQUEST_ITEM = "warden://request/drive";
+/** The approval item of a Gmail change. The Gmail connector (src/gmail/flow.ts) keeps its own stored payload. */
+export const GMAIL_REQUEST_ITEM = "warden://request/gmail";
 export function isV2Operation(op: StoredOperation): op is QueryOperation | EmailOperation | CalendarOperation | DriveOperation {
   return "version" in op && op.version === 2;
 }

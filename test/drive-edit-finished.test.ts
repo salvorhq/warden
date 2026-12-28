@@ -19,7 +19,7 @@ const DAY = 86_400_000;
 const row = (s: Setup, id: string) => s.app.db.prepare("SELECT * FROM pending_requests WHERE id = ?").get(id) as Record<string, string | null>;
 const payload = (s: Setup, id: string) => (JSON.parse(row(s, id).operation!) as { payload: unknown }).payload;
 function cleared(s: Setup, id: string, tool: typeof TOOLS[number]): void {
-  expect(payload(s, id)).toEqual({ finished: true, source: "gdrive", tool, account: "work", file: file$(CALLS[tool].file) });
+  expect(payload(s, id)).toEqual({ cleared: true, source: "gdrive", tool, account: "work", file: file$(CALLS[tool].file) });
   const items = s.app.db.prepare("SELECT * FROM pending_items WHERE request_id = ?").all(id);
   const executions = s.app.db.prepare("SELECT * FROM write_executions WHERE request_id = ?").all(id);
   expect(JSON.stringify([row(s, id), items, executions])).not.toMatch(DETAILS);
@@ -67,7 +67,8 @@ describe("the details stay as long as the request needs them", () => {
       mine.answer(id, { "x:1": "allow_once" });
       mine.claimDelivery(id, ["x:1"]);
       executions.begin({ commandId: "cmd", requestId: id, agent: "a", source: "s", tool: "t", resource: "r", intentSeq: 1 });
-      // The other process reads the item as delivered. Right after that read, this process records the rate limit.
+      // The other process starts when the call is old enough to count as stopped. Right after its first read of the request, this
+      // process records the rate limit. The other process must then see the approval that came back.
       let armed = false, ran = 0;
       const giveBack = () => one.transaction(() => { mine.cancelIfUnsent(id, ["x:1"]); executions.finish("cmd", "failed_before_send", 2); }).immediate();
       const spied = new Proxy(two, { get(target, key) {
@@ -75,21 +76,21 @@ describe("the details stay as long as the request needs them", () => {
         if (key !== "prepare") return typeof value === "function" ? value.bind(target) : value;
         return (sql: string) => {
           const stmt = target.prepare(sql);
-          if (sql !== "SELECT state FROM pending_items WHERE request_id = ?") return stmt;
-          const all = stmt.all.bind(stmt);
-          stmt.all = ((...args: unknown[]) => { const rows = all(...args); if (armed) { armed = false; ran++; giveBack(); } return rows; }) as typeof stmt.all;
+          if (!/^SELECT (\*|operation, expires_at) FROM pending_requests WHERE id = \?$/.test(sql)) return stmt;
+          const get = stmt.get.bind(stmt);
+          stmt.get = ((...args: unknown[]) => { const found = get(...args); if (armed) { armed = false; ran++; giveBack(); } return found; }) as typeof stmt.get;
           return stmt;
         };
       } });
-      const other = new PendingStore(spied);
-      other.clearWhenFinished("c", () => ({ gone: true }));
+      const other = new PendingStore(spied, () => new Date(Date.now() + INTENT_RECONCILE_AGE_MS + 60_000));
+      other.clearWith("c", 1, { clear: () => ({ cleared: true }), agentText: "keep" });
       armed = true;
       if (how === "read") other.get(id); else other.sweepFinished();
       expect(ran).toBe(1);
       expect(mine.get(id)).toMatchObject({ payload: { payload: { name: "Keep" } }, items: [{ state: "approved_once" }] });
       // The store still clears it after the end, also inside another transaction.
       two.transaction(() => { other.deny(id, ["x:1"]); }).immediate();
-      expect(mine.get(id)).toMatchObject({ payload: { payload: { gone: true } }, items: [{ state: "denied" }] });
+      expect(mine.get(id)).toMatchObject({ payload: { payload: { cleared: true } }, items: [{ state: "denied" }] });
     } finally { one.close(); two.close(); }
   });
   it("a write that is in progress keeps them", async () => {
@@ -150,29 +151,42 @@ describe("a finished request has no details of the file", () => {
   });
   it("the sweep finds a due request that nobody reads", async () => {
     const { s, id } = await waiting("gdrive_share_file");
-    s.app.lifecycle.sweepFinished();
+    s.app.pending.sweepFinished();
     kept(s, id);
     s.clock.now = new Date(s.clock.now.getTime() + 2 * DAY);
-    s.app.lifecycle.sweepFinished();
+    s.app.pending.sweepFinished();
     cleared(s, id, "gdrive_share_file");
     expect(s.audits().filter((e) => e.tool === "request_expired")).toHaveLength(1);
-    s.app.lifecycle.sweepFinished();
+    s.app.pending.sweepFinished();
     expect(s.audits().filter((e) => e.tool === "request_expired")).toHaveLength(1);
   });
-  it("a write that a crash cut off: the details go when the owner reconciles it, or when the request is due", async () => {
-    for (const how of ["reconcile", "due"]) {
+  it("a write that a crash cut off: the details go when the owner reconciles it, after 10 minutes, or when the request is due", async () => {
+    for (const how of ["reconcile", "10 minutes", "due"]) {
       const { s, id } = await waiting("gdrive_trash_file", true);
       vi.spyOn(WriteExecutionStore.prototype, "finish").mockImplementationOnce(() => { throw new Error("crash"); });
       await s.check(id);
       expect(s.execution()).toEqual(["intent"]);
       expect(row(s, id).operation).toContain('"before"');
-      if (how === "reconcile") {
+      s.clock.now = new Date(s.clock.now.getTime() + INTENT_RECONCILE_AGE_MS - 60_000);
+      s.app.pending.sweepFinished();
+      kept(s, id);
+      if (how === "10 minutes") {
+        s.clock.now = new Date(s.clock.now.getTime() + 2 * 60_000);
+        expect(s.app.pending.sweepFinished()).toBe(1);
+      } else if (how === "reconcile") {
         s.clock.now = new Date(s.clock.now.getTime() + 2 * INTENT_RECONCILE_AGE_MS);
         expect(s.app.executions.reconcile(commandIdFor(id, DRIVE_REQUEST_ITEM), "applied")).toBe(true);
-      } else { s.clock.now = new Date(s.clock.now.getTime() + 2 * DAY); s.app.pending.get(id); }
+      } else { s.clock.now = new Date(s.clock.now.getTime() + 2 * DAY); s.app.pending.sweepFinished(); }
       cleared(s, id, "gdrive_trash_file");
+      expect(await s.check(id)).toMatchObject({ changed: false, pending: null });
       expect(s.google.writes).toHaveLength(1);
     }
+  });
+  it("nothing stays of a payload that this Warden cannot read", async () => {
+    const { s, id } = await waiting("gdrive_trash_file");
+    s.app.db.prepare("UPDATE pending_requests SET operation = json_set(operation, '$.payload.tool', 'gdrive_unknown') WHERE id = ?").run(id);
+    s.app.owner.decide(id, "deny");
+    expect(payload(s, id)).toEqual({ cleared: true });
   });
   it("the names of blocked items go too", async () => {
     const s = setup();

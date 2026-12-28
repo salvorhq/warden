@@ -3,6 +3,7 @@ import { lstatSync, realpathSync } from "node:fs";
 import { homedir, userInfo } from "node:os";
 import { dirname, join } from "node:path";
 import { setTimeout } from "node:timers/promises";
+import { processStart } from "../process-lock.js";
 import { paths } from "../setup/paths.js";
 
 export type Runner = (command: string, args: string[]) => {
@@ -23,8 +24,12 @@ export interface System {
     nodePrefix: string; data: string; root: string; cli: string; proxy: string; funnel: string; reader: string; command: string;
   };
   run: Runner;
+  /** The time between two checks of launchd. Only tests set it. */
+  pollMs?: number;
   processes: {
     list(): string;
+    /** The start time of a process, or null when it does not run. */
+    started(pid: number): string | null;
     kill(pid: number, signal: "SIGTERM" | "SIGKILL"): void;
     sleep(ms: number): Promise<void>;
   };
@@ -58,6 +63,7 @@ export function localSystem(interactive: boolean): System {
         if (result.status !== 0) throw new Error("Cannot list processes.");
         return result.stdout;
       },
+      started: processStart,
       kill(pid, signal) {
         try { process.kill(pid, signal); }
         catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }

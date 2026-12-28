@@ -13,6 +13,11 @@ import { CALENDAR_WRITE_TOOLS, calendarAccess } from "./calendar/accounts.js";
 import { driveAccess } from "./drive/accounts.js";
 import { DriveFlow } from "./drive/flow.js";
 import { DrivePolicy } from "./drive/policy.js";
+import { GMAIL_WRITE_TOOLS, gmailAccess } from "./gmail/accounts.js";
+import { GmailWriteApi } from "./gmail/api.js";
+import { GmailFlow } from "./gmail/flow.js";
+import { currentOrigins, draftOrigins, messageOrigins, ownDraftHash, savedDraftHash } from "./gmail/origins.js";
+import { GmailWritePolicy } from "./gmail/policy.js";
 import { FeedbackStore } from "./feedback.js";
 import { GMAIL_READONLY, grantedScopes } from "./google/oauth.js";
 import type { ReadOptions } from "./google/wait.js";
@@ -146,6 +151,8 @@ export interface TenantContext<D extends SqlDatabase = SqlDatabase, G extends Go
   drive: DriveFlow;
   /** The tools that trash, restore, copy and share a file. null without ports.driveEdit, and always in the hosted profile. */
   driveEdit: DriveEdit | null;
+  /** The Gmail write tools. null without ports.gmailWriteFetch, and always in the hosted profile, which only reads Gmail. */
+  gmail: GmailFlow | null;
   /** which upstreams accept a changed tool on their own. Read from config.yaml at each decision; never written here. */
   trust: TrustGate;
   /** The paths of this context. They are fixed when the context opens. */
@@ -296,6 +303,11 @@ export interface TenantPorts<D extends SqlDatabase = SqlDatabase, G extends Goog
    * Warden gives it. Absent, or with the hosted profile: this context has none of these tools and no connector for them.
    */
   driveEdit?: DriveEditPort;
+  /**
+   * The transport of the Gmail write tools. Only buildApp of self-hosted Warden gives it. Absent, or with the hosted
+   * profile: this context has no Gmail write tool, no Gmail write connector and no Gmail write rule.
+   */
+  gmailWriteFetch?: typeof fetch;
   /** Makes the CredentialStore of this context. close() stops it. Self-hosted: the local file store. */
   credentialStore(parts: TenantCredentialParts): CredentialStore & { close(): void };
 }
@@ -338,7 +350,7 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
   const audit = new SqliteAuditLog(db);
   const trust = new TrustGate({ read: options.readTrust ?? (() => trustOf(config)), ceiling: trustOf(config), audit, now, publishers: options.trustPublishers });
   const pending = new PendingStore(db, now, audit);
-  const executions = new WriteExecutionStore(db, now, audit, (requestId) => pending.settle(requestId));
+  const executions = new WriteExecutionStore(db, now, audit, (requestId) => { pending.clearFinished(requestId); });
   const transaction = <T>(run: () => T): T => db.transaction(run).immediate();
   const origin = approvalOrigin(config.web);
   // One lifecycle for every connector: approvals, the purpose check, the audit log and the write protocol.
@@ -445,6 +457,14 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
   const drive = new DriveFlow({ accounts: emailAccounts, tokens, policy: drivePolicy, config, now, lifecycle, hosted: profile.hosted,
     apiFor: options.driveApiFor ?? ((a) => new GoogleDriveApi({ base: config.email.google.drive_api, upload: config.email.google.drive_upload, account: a.id,
       fetchImpl: googleFetch, bearer: googleBearer(a.id), refresh: () => tokens.invalidate(a.id) })) });
+  // Self-hosted only. A hosted context registers no Gmail connector, so it has no Gmail write path at all.
+  const gmailWriteFetch = profile.hosted ? undefined : ports.gmailWriteFetch;
+  const gmail = !gmailWriteFetch ? null : new GmailFlow({ accounts: emailAccounts, tokens, now, lifecycle, ownerAliases: () => config.email.owner_aliases,
+    savedDraftHash: (accountId, draftId) => savedDraftHash(db, accountId, draftId), ownDraftHash: (agent, accountId, draftId) => ownDraftHash(db, agent, accountId, draftId),
+    originsOf: (draftId) => draftOrigins(db, draftId), originsOfMessage: (messageId, threadId) => messageOrigins(db, messageId, threadId), originsNow: (query) => currentOrigins(db, query),
+    policy: new GmailWritePolicy(rules, labels, emailPolicy, config.thresholds.purpose_fit_min),
+    apiFor: (a) => new GmailWriteApi({ base: config.email.google.gmail_api, fetchImpl: gmailWriteFetch,
+      bearer: () => tokens.fresh(a.id), refresh: () => tokens.invalidate(a.id) }) });
   // A fixture source without a test folder is always on, as before this fix.
   const fixtureOnly = options.granolaSource !== undefined && options.granolaHome === undefined;
   const granolaStatus = (): GranolaStatus => fixtureOnly ? { state: "ok" } : readGranolaStatus(() => granolaVault.load());
@@ -458,7 +478,7 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
   };
   // the Drive tools show while a Google account holds a Drive scope. The CLI changes the token files in another process.
   // gcal_create_event uses the same stamp. It shows while a Google account holds the Calendar write scope.
-  const googleStamp = () => `${tokens.stamp()}#${JSON.stringify(emailAccounts.list().map((a) => [a.id, a.status]))}`;
+  const googleStamp = () => `${tokens.stamp()}#${JSON.stringify(emailAccounts.list().map((a) => [a.id, a.status, a.path]))}`;
   const toolSet = new ToolSet([{
     id: "granola", dir: granolaVault.dir,
     stamp: () => fixtureOnly ? "fixture" : granolaVault.stamp(),
@@ -473,7 +493,10 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
   }, {
     id: CALENDAR_WRITE_TOOLS, dir: tokens.dir, stamp: googleStamp,
     available: () => calendarAccess(emailAccounts, tokens).some((a) => a.write),
-  }], { pollMs: options.toolSetPollMs, watch });
+  }, ...(gmail ? [{
+    id: GMAIL_WRITE_TOOLS, dir: tokens.dir, stamp: googleStamp,
+    available: () => gmailAccess(emailAccounts, tokens).some((a) => a.write),
+  }] : [])], { pollMs: options.toolSetPollMs, watch });
   const enabledSources = (): SourceId[] => {
     const on = (check: () => boolean) => { try { return check(); } catch { return false; } };
     const signals: Record<SourceId, () => boolean> = {
@@ -507,7 +530,7 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
     notion, notionPolicy, notionVault, notionStatus,
     notionTools: () => notionSource.tools(),
     notionTargets: () => notionTargets(rules, notionSource),
-    googleTokens: tokens, calendarPolicy, calendar, calendarEdit, drivePolicy, drive, driveEdit,
+    googleTokens: tokens, calendarPolicy, calendar, calendarEdit, drivePolicy, drive, driveEdit, gmail,
     trust, paths, credentials, extract, profile,
     close: () => { toolSet.close(); credentials.close(); if (db.open) db.close(); },
   };

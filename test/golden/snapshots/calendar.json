@@ -1523,15 +1523,12 @@
         "approval_path": "elicitation",
         "args": {
           "account": "work",
-          "all_day": false,
           "attachment_count": 0,
           "attendee_count": 1,
           "calendar": "family123@group.calendar.google.com",
           "content_sha256": "2e35a33f41f6fe81215da3a61aee237234897512d53c1c3134676ff9fccc0c0b",
-          "end": "2026-10-17T21:00:00+01:00",
           "event": "gcal:event:family123@group.calendar.google.com:gljemv6k7gjclv7bkum75k2c4jp827po",
-          "send_invitations": false,
-          "start": "2026-10-17T19:00:00+01:00"
+          "send_invitations": false
         },
         "items": [
           {
@@ -1574,15 +1571,12 @@
         "approval_path": "elicitation",
         "args": {
           "account": "work",
-          "all_day": false,
           "attachment_count": 0,
           "attendee_count": 1,
           "calendar": "family123@group.calendar.google.com",
           "content_sha256": "2e35a33f41f6fe81215da3a61aee237234897512d53c1c3134676ff9fccc0c0b",
-          "end": "2026-10-17T21:00:00+01:00",
           "event": "gcal:event:family123@group.calendar.google.com:gljemv6k7gjclv7bkum75k2c4jp827po",
-          "send_invitations": false,
-          "start": "2026-10-17T19:00:00+01:00"
+          "send_invitations": false
         },
         "items": [
           {
@@ -1623,16 +1617,13 @@
         "approval_path": "elicitation",
         "args": {
           "account": "work",
-          "all_day": false,
           "attachment_count": 0,
           "attendee_count": 1,
           "calendar": "family123@group.calendar.google.com",
           "content_sha256": "2e35a33f41f6fe81215da3a61aee237234897512d53c1c3134676ff9fccc0c0b",
           "created": true,
-          "end": "2026-10-17T21:00:00+01:00",
           "event": "gcal:event:family123@group.calendar.google.com:gljemv6k7gjclv7bkum75k2c4jp827po",
-          "send_invitations": false,
-          "start": "2026-10-17T19:00:00+01:00"
+          "send_invitations": false
         },
         "items": [
           {
@@ -1678,15 +1669,12 @@
         "approval_path": "elicitation",
         "args": {
           "account": "work",
-          "all_day": false,
           "attachment_count": 0,
           "attendee_count": 1,
           "calendar": "family123@group.calendar.google.com",
           "content_sha256": "2e35a33f41f6fe81215da3a61aee237234897512d53c1c3134676ff9fccc0c0b",
-          "end": "2026-10-17T21:00:00+01:00",
           "event": "gcal:event:family123@group.calendar.google.com:gljemv6k7gjclv7bkum75k2c4jp827po",
-          "send_invitations": false,
-          "start": "2026-10-17T19:00:00+01:00"
+          "send_invitations": false
         },
         "items": [
           {
@@ -1732,15 +1720,12 @@
         "approval_path": "elicitation",
         "args": {
           "account": "work",
-          "all_day": false,
           "attachment_count": 0,
           "attendee_count": 1,
           "calendar": "family123@group.calendar.google.com",
           "content_sha256": "2e35a33f41f6fe81215da3a61aee237234897512d53c1c3134676ff9fccc0c0b",
-          "end": "2026-10-17T21:00:00+01:00",
           "event": "gcal:event:family123@group.calendar.google.com:gljemv6k7gjclv7bkum75k2c4jp827po",
-          "send_invitations": false,
-          "start": "2026-10-17T19:00:00+01:00"
+          "send_invitations": false
         },
         "items": [
           {
@@ -1921,15 +1906,12 @@
         "approval_path": "elicitation",
         "args": {
           "account": "work",
-          "all_day": false,
           "attachment_count": 0,
           "attendee_count": 0,
           "calendar": "family123@group.calendar.google.com",
           "content_sha256": "f556d1105ceeeb1098117e1343ddb5c39d9cf24c454f8c0c63069c5e481927f7",
-          "end": "2026-10-18T10:00:00+01:00",
           "event": "gcal:event:family123@group.calendar.google.com:9c5bdu3qjhi3noplauu7va4hn5mh477k",
-          "send_invitations": false,
-          "start": "2026-10-18T09:00:00+01:00"
+          "send_invitations": false
         },
         "items": [
           {
@@ -1974,16 +1956,13 @@
         "approval_path": "elicitation",
         "args": {
           "account": "work",
-          "all_day": false,
           "attachment_count": 0,
           "attendee_count": 0,
           "calendar": "family123@group.calendar.google.com",
           "content_sha256": "f556d1105ceeeb1098117e1343ddb5c39d9cf24c454f8c0c63069c5e481927f7",
           "created": true,
-          "end": "2026-10-18T10:00:00+01:00",
           "event": "gcal:event:family123@group.calendar.google.com:9c5bdu3qjhi3noplauu7va4hn5mh477k",
-          "send_invitations": false,
-          "start": "2026-10-18T09:00:00+01:00"
+          "send_invitations": false
         },
         "items": [
           {

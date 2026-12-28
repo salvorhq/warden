@@ -1,6 +1,8 @@
 /** Terminal views for the read-only commands. Pipes keep the original command output. */
 import type { AgentRow } from "../agents.js";
 import { EDIT_CARD, type OwnerSummary } from "../application/connector.js";
+import { wholeCharacters } from "../gmail/characters.js";
+import { GMAIL_CARD } from "../gmail/text.js";
 import type { Health } from "../doctor.js";
 import type { EmailAccountRow } from "../messages/email/accounts.js";
 import type { RuleRow } from "../rules.js";
@@ -64,7 +66,7 @@ export function fitAgentText(value: string, width: number, continuation = ""): s
  * Wrap a value of an event card. Every character stays, and no emoji splits. The spaces before a word go with the word to the
  * next line, so a wrapped line shows whether there was a space. The card shows control characters as codes, so the text needs no other care.
  */
-export function fitExactText(value: string, width: number, continuation = ""): string[] {
+export function fitCardText(value: string, width: number, continuation = ""): string[] {
   const lines: string[] = [];
   let line = "";
   let used = 0;
@@ -82,6 +84,40 @@ export function fitExactText(value: string, width: number, continuation = ""): s
       if (!empty && used + size > width) wrapLine();
       line += segment;
       used += size;
+      empty = false;
+    }
+  }
+  return [...lines, line];
+}
+
+/**
+ * One line of an email, exact: every space, indent and tab stays, so the owner reads what Warden sends. Escape codes and control
+ * characters do not reach the terminal. A long line continues on the next one, after `continuation`. Each character that an email of
+ * Warden can have (src/gmail/characters.ts) stays as it is, and a line never breaks inside an emoji.
+ * `column`: the terminal column where the line starts. A tab goes to the next multiple of 8 from there.
+ */
+export function fitExactText(value: string, width: number, column: number, continuation = ""): string[] {
+  const safe = value.split("\t").map((part) => wholeCharacters(clean(part))
+    .map((char) => /^[\n\p{Cf}\p{Zl}\p{Zp}\u115f\u1160\u2800\u3164\uffa0]$/u.test(char) ? " " : char).join("")).join("\t");
+  const lines: string[] = [];
+  let line = "";
+  let used = 0;
+  let empty = true;
+  const size = (char: string) => char === "\t" ? 8 - (column + used) % 8 : agentCells(char);
+  const wrapLine = () => {
+    lines.push(line);
+    line = continuation;
+    used = agentCells(continuation);
+    empty = true;
+  };
+  for (const token of safe.match(/[ \t]+|[^ \t]+/g) ?? []) {
+    // Move a whole word to the next line. A word that is wider than a line breaks.
+    const word = token[0] !== " " && token[0] !== "\t" ? agentCells(token) : 0;
+    if (word && !empty && used + word > width && word <= width - agentCells(continuation)) wrapLine();
+    for (const char of wholeCharacters(token)) {
+      if (!empty && used + size(char) > width) wrapLine();
+      used += size(char);
+      line += char;
       empty = false;
     }
   }
@@ -114,7 +150,7 @@ function view(ui: Ui, title: string, summary: string, rows: Row[], empty?: [stri
     const bodyWidth = row.agentText ? width - agentCells(clean(first + rail)) : room;
     const fitBody = (line: string) => row.agentText ? fitAgentText(line, bodyWidth) : fit(line, room);
     const details = Array.isArray(row.detail) ? row.detail : [row.detail];
-    lines.push(...details.flatMap((line) => row.exact ? fitExactText(line, bodyWidth) : fitBody(line)).map((s, i) => (i ? indent : first) + rail + s));
+    lines.push(...details.flatMap((line) => row.exact ? fitCardText(line, bodyWidth) : fitBody(line)).map((s, i) => (i ? indent : first) + rail + s));
     if (row.note) lines.push(...fitBody(row.note).map(s => indent + rail + ui.tone("dim", s)));
     if (row.command) {
       const gap = cells(row.command) <= room ? indent : " ".repeat(start);
@@ -136,7 +172,9 @@ export function renderAgents(ui: Ui, agents: readonly AgentRow[]): string[] {
 }
 
 export type GoogleRow = Pick<EmailAccountRow, "id" | "address" | "path" | "status" | "status_detail" | "checked_at"> &
-  { calendar: "off" | "read" | "on"; drive: "off" | "read" | "on" };
+  { calendar: "off" | "read" | "on"; drive: "off" | "read" | "on";
+    /** "on": read and write. */
+    gmail: "off" | "read" | "on" };
 
 export function renderGoogle(ui: Ui, accounts: readonly GoogleRow[]): string[] {
   return view(ui, "google list", count(accounts.length, "account"), accounts.map(a => {
@@ -146,14 +184,14 @@ export function renderGoogle(ui: Ui, accounts: readonly GoogleRow[]): string[] {
       status: reconnect ? "warn" : a.status === "unavailable" ? "fail" : "ok",
       name: a.id,
       detail: join(ui, a.address, `Gmail ${a.path.toUpperCase()}`, state),
-      note: join(ui, `Calendar ${a.calendar}`, `Drive ${a.drive}`,
+      note: join(ui, `Gmail ${a.gmail}`, `Calendar ${a.calendar}`, `Drive ${a.drive}`,
         a.checked_at ? `checked ${a.checked_at.slice(0, 10)}` : "not checked", a.status_detail?.replaceAll("_", " ") ?? ""),
       command: state ? `warden google ${reconnect ? "reconsent" : "check"} ${a.id}` : undefined,
     };
   }), ["No Google accounts yet.", "warden google connect <address> --id <id>"]);
 }
 
-type Request = Pick<OwnerSummary, "agent" | "id" | "purpose" | "question" | "unreadable" | typeof EDIT_CARD>;
+type Request = Pick<OwnerSummary, "agent" | "id" | "purpose" | "question" | "unreadable" | typeof EDIT_CARD | typeof GMAIL_CARD>;
 
 export function renderApprovals(ui: Ui, requests: readonly Request[]): string[] {
   return view(ui, "approval list", `${requests.length} pending`, requests.map(r => ({
@@ -161,7 +199,7 @@ export function renderApprovals(ui: Ui, requests: readonly Request[]): string[] 
     name: r.agent,
     agentText: !r.unreadable,
     exact: !r.unreadable && r[EDIT_CARD] !== undefined,
-    detail: r.unreadable ? "Cannot read this request. You can only deny it." : r[EDIT_CARD] ? r.question!.split("\n") : r.question || r.purpose,
+    detail: r.unreadable ? "Cannot read this request. You can only deny it." : r[EDIT_CARD] ? r.question!.split("\n") : r[GMAIL_CARD]?.headline || r.question || r.purpose,
     note: r.question && !r.unreadable ? r.purpose : undefined,
     command: `warden approval show ${r.id}`,
   })), ["No requests need your approval."]);

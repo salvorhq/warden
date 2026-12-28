@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { Call } from "../src/application/lifecycle.js";
 import { ChatApprover } from "../src/approvals/chat.js";
 import { calendarPromptText } from "../src/approvals/elicitation.js";
+import { argsOf, isStoredEdit, type EditOperation } from "../src/calendar/edit-event.js";
 import { EVENT_CHANGED, EVENT_UNAVAILABLE } from "../src/calendar/edit-flow.js";
 import { FakeApprover } from "./helpers.js";
 import { CALLS, FAMILY, ME, P, READ, setup, status, TOOLS, uri } from "./helpers/fake-calendar-edit.js";
@@ -48,11 +49,28 @@ describe("the write of each tool", () => {
     expect(s.google.writes[0]).toMatchObject({ sendUpdates: "all", body: { attendeesOmitted: true, attendees: [{ email: ME, responseStatus: "tentative" }] } });
     expect(s.google.get("invite")!.attendees).toHaveLength(3);
   });
-  it("deletes without an email to the guests, unless the agent asks for it", async () => {
-    for (const [notify_guests, sendUpdates] of [[undefined, "none"], [true, "all"]] as const) {
+  it("asks Google to notify the guests, unless the agent says false", async () => {
+    for (const [notify_guests, sendUpdates] of [[undefined, "all"], [true, "all"], [false, "none"]] as const) {
       const s = setup();
       await s.approve(await s.edit.deleteEvent(s.ctx(), { event: uri("team"), notify_guests, ...P }));
       expect(s.google.writes[0]).toMatchObject({ method: "DELETE", sendUpdates, body: null });
+    }
+  });
+  it.each([[undefined, true, "all"], [true, true, "all"], [false, false, "none"]] as const)("notify_guests %s: the request, its hash and the write all have the same value", async (notify_guests, stored, sendUpdates) => {
+    for (const tool of ["gcal_update_event", "gcal_delete_event"] as const) {
+      const s = setup();
+      const input = { event: uri("team"), notify_guests, ...P };
+      const r = await (tool === "gcal_delete_event" ? s.edit.deleteEvent(s.ctx(), input) : s.edit.updateEvent(s.ctx(), { ...input, title: "New title" }));
+      const row = s.app.db.prepare("SELECT operation FROM pending_requests WHERE id = ?");
+      const { payload } = JSON.parse((row.get(s.idOf(r)) as { operation: string }).operation) as { payload: EditOperation };
+      expect(payload.change).toMatchObject({ notify: stored });
+      expect(payload.publicArgs).toMatchObject({ notify_guests: stored });
+      // The hash covers the value, so another value does not fit the request.
+      const other = { ...payload, change: { ...payload.change, notify: !stored } as EditOperation["change"] };
+      expect(argsOf(other).content_sha256).not.toBe(payload.publicArgs.content_sha256);
+      expect(isStoredEdit({ ...other, publicArgs: { ...payload.publicArgs, notify_guests: !stored } })).toBe(false);
+      await s.approve(r);
+      expect(s.google.writes[0]!.sendUpdates).toBe(sendUpdates);
     }
   });
   it("keeps the time zone of the event for a new time", async () => {
@@ -624,7 +642,7 @@ describe("the approval text", () => {
       "Guests before": `${ME} (you, no answer yet), sam@partner.example (“Sam Example”, accepted)`,
       "Guests after": `${ME} (you, no answer yet), sam@partner.example (“Sam Example”, accepted), kim@partner.example (new)`,
       Organizer: ME, Repeats: "No", "Video meeting": "https://meet.example/abc (stays the same)",
-      Notifications: "Warden does not ask Google to notify the guests. The change can still appear in their calendars.",
+      Notifications: "Warden asks Google to notify the guests about this change. Google decides who gets an email.",
     });
     // The request row holds the headline only.
     expect(s.app.pending.get(s.idOf(r))!.question).toBe("Change an event in your calendar “Work”.");

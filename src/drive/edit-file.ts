@@ -6,6 +6,7 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 import { canonicalJson, type AuditArgs } from "../audit.js";
 import { normalizeAddress } from "../google/address.js";
+import type { ClearRule } from "../pending.js";
 import { sharedWithOwner } from "./api.js";
 import type { DriveWrite, RawFile, RawItem, RawNode, RawState } from "./edit-api.js";
 import { fileUri, FOLDER_MIME, folderUri, SHORTCUT_MIME } from "./uri.js";
@@ -88,13 +89,18 @@ export function isStoredDriveEdit(value: unknown): value is DriveEditOperation {
     canonicalJson(op.publicArgs) === canonicalJson(argsOf(op));
 }
 
-/** What stays of a request after it ended: the tool, the account and the ID of the file. The audit names the same three. */
-const finished = z.strictObject({ finished: z.literal(true), source: z.literal("gdrive"), tool: operation.shape.tool, account: z.string(), file: z.string() });
+/** What stays of a request after it is finished: the tool, the account and the ID of the file. The audit names the same three. */
+const finished = z.strictObject({ cleared: z.literal(true), source: z.literal("gdrive"), tool: operation.shape.tool, account: z.string(), file: z.string() });
 export type FinishedDriveEdit = z.infer<typeof finished>;
 export const isFinished = (value: unknown): value is FinishedDriveEdit => finished.safeParse(value).success;
-/** null: a payload that this Warden cannot read. Nothing of it stays. */
+/** null: a payload that this Warden cannot read. */
 export const finishedOf = (stored: unknown): FinishedDriveEdit | null => isFinished(stored) ? stored
-  : isStoredDriveEdit(stored) ? { finished: true, source: "gdrive", tool: stored.tool, account: stored.account.id, file: uriOf(stored.places.file) } : null;
+  : isStoredDriveEdit(stored) ? { cleared: true, source: "gdrive", tool: stored.tool, account: stored.account.id, file: uriOf(stored.places.file) } : null;
+/**
+ * The rule of gdrive_edit: each of its requests is a write. The stored question is the first line of the card, which has no name, so
+ * it stays. The purpose and the task ID stay too, as for Calendar. Nothing stays of a payload that this Warden cannot read.
+ */
+export const clearDriveEdit: ClearRule = { clear: (payload) => finishedOf(payload) ?? { cleared: true }, agentText: "keep" };
 
 export const uriOf = (f: { id: string; folder: boolean }): string => f.folder ? folderUri(f.id) : fileUri(f.id);
 /** The audit holds IDs, the role and a hash. It never holds a name or an address. */

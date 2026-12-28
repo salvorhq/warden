@@ -257,13 +257,11 @@ function transcriptLine(line: unknown): string[] {
   return [who ? `${who}: ${text}` : text];
 }
 
-const LEADING_TAG = /\s*<([/?!]?)([\w:-]*)((?:"[^"]*"|'[^']*'|[^<>"'])*)>/y;
-const JSON_TOKEN = /\s*("[^"\\]*(?:\\[\s\S][^"\\]*)*"|[{}[\]:,]|(?:true|false|null|-?\d[\d.eE+-]*)(?!\w))/gy;
-
 /** The IDs in the JSON that a text starts with, also when that JSON is cut short. It does not look inside a JSON string: those are words. */
 function idsInJson(text: string): string[] {
   if (!/^\s*[{[]/.test(text)) return [];
-  const tokens = Array.from(text.matchAll(JSON_TOKEN), (m) => m[1]!);
+  const jsonToken = /\s*("[^"\\]*(?:\\[\s\S][^"\\]*)*"|[{}[\]:,]|(?:true|false|null|-?\d[\d.eE+-]*)(?!\w))/gy;
+  const tokens = Array.from(text.matchAll(jsonToken), (m) => m[1]!);
   // A value that is not text, or that is cut short, is an empty ID here. It never equals the requested ID.
   return tokens.flatMap((token, n) => (/^"(?:meeting_)?id"$/i.test(token) && tokens[n + 1] === ":" && tokens[n + 2] !== "null" ? [/^"(.*)"$/s.exec(tokens[n + 2] ?? "")?.[1] ?? ""] : []));
 }
@@ -273,7 +271,8 @@ function idsInJson(text: string): string[] {
  * The search ends at the first words. So JSON or XML that a person quotes is not page data. An `id` attribute counts only on a meeting or a transcript.
  */
 function idsAtStart(text: string): string[] {
-  const ids: string[] = [], pattern = new RegExp(LEADING_TAG);
+  const ids: string[] = [];
+  const pattern = /\s*<([/?!]?)([\w:-]*)((?:"[^"]*"|'[^']*'|[^<>"'])*)>/y;
   let at = 0;
   for (let tag = pattern.exec(text); tag; pattern.lastIndex = at, tag = pattern.exec(text)) {
     const [, mark, name, attributes] = tag as unknown as [string, string, string, string];

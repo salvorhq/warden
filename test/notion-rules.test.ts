@@ -145,6 +145,8 @@ describe("web rules for Notion", () => {
     expect(() => changes.create("notion:*", input("allow", "update"))).toThrow(RuleInputError);
     expect(() => changes.create("email:*", input("deny", "delete"))).toThrow(/Only Notion rules can limit changes/);
     expect(changes.create("notion:*", input("deny", "delete")).operation).toBe("delete");
+    // The floor: no rule allows a deletion.
+    expect(() => changes.create(`notion:page:${WIKI}`, input("allow", "delete"))).toThrow(/always asks before an agent deletes a Notion page/);
     expect(changes.create(`notion:page:${WIKI}`, input("allow", "update")).operation).toBe("update");
   });
 

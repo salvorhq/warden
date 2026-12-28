@@ -39,6 +39,7 @@ export const SOURCE_WRITES: Readonly<Record<string, SourceWrites>> = Object.free
     label: "Notion", writes: new Set<WriteRuleOperation>(["create", "update", "move", "comment", "delete"]),
     writeAllowOn: (resource: string) => /^notion:(?:page|database):/.test(resource),
     writeAllowError: "A change can be allowed only for one Notion page or database. Choose the page.", digest: true,
+    neverAllow: { operations: new Set<WriteRuleOperation>(["delete"]), error: "Warden always asks before an agent deletes a Notion page. Choose Deny or Ask." },
   },
   gcal: {
     label: "Google Calendar", writes: new Set<WriteRuleOperation>(["create"]),

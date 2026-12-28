@@ -44,7 +44,7 @@ const output = {
 };
 
 const resumeOutput = { ...output, ...messageResumeFields, ...granolaResumeFields, ...notionResumeFields, ...calendarResumeFields, ...driveResumeFields };
-/** Self-hosted only: hosted Warden cannot change an event, cannot trash, restore, copy or share a file, and has no Gmail writes, so its answer stays as it was. */
+/** Only for a context with the tools that change an event, a file or an email. Without them the answer stays as it was. */
 const editResumeFields = { event_uri: z.string().nullable().optional(), changed: z.boolean().optional() };
 const driveEditResumeFields = { file_uri: z.string().nullable().optional(), new_file_uri: z.string().nullable().optional(), changed: z.boolean().optional() };
 

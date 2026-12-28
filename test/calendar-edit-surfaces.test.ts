@@ -11,6 +11,7 @@ import { buildMcpServer } from "../src/mcp/server.js";
 import type { AnyTenantContext } from "../src/tenant-context.js";
 import { LOCAL_TENANT } from "../src/ports/auth.js";
 import { HOSTED } from "../src/ports/profile.js";
+import { calendarEditPort } from "../src/hosted-entry.js";
 import { createTenantContext } from "../src/tenant-context.js";
 import { localAdmin } from "../src/runtime/local-admin.js";
 import { WebOriginPolicy } from "../src/transports/origin.js";
@@ -75,12 +76,13 @@ describe("the MCP tools", () => {
   });
 });
 
-describe("a hosted context cannot change an event", () => {
-  it("has no flow, no connector and no tool, also with the port of self-hosted Warden", async () => {
+describe("a hosted context without the port cannot change an event", () => {
+  it("has no flow, no connector and no tool, and it has them only when the root gives the port", async () => {
     const { app } = hostedApp();
     expect(app.calendarEdit).toBeNull();
-    const calendarEdit = () => { throw new Error("The hosted context used the port."); };
-    expect(createTenantContext({ ...hostedPorts(), calendarEdit }, { googleFetch: noGoogleFetch, watch: false }).calendarEdit).toBeNull();
+    const opted = createTenantContext({ ...hostedPorts(), calendarEdit: calendarEditPort(noGoogleFetch) }, { googleFetch: noGoogleFetch, watch: false });
+    expect(opted.calendarEdit).not.toBeNull();
+    expect(opted.lifecycle.connectors().map((c) => c.id)).toContain("gcal_edit");
     expect(app.lifecycle.connectors().map((c) => c.id)).not.toContain("gcal_edit");
     app.toolSet.available = () => true;
     app.agents.add("hosted-bot");
@@ -95,7 +97,7 @@ describe("a hosted context cannot change an event", () => {
 });
 
 describe("the hosted entry", () => {
-  it("does not import the modules that change an event", async () => {
+  it("reaches the modules that change an event, only through the port that the root gives", async () => {
     const script = "../scripts/check-hosted-imports.mjs";
     const { hostedSourceFiles } = await import(script) as { hostedSourceFiles: (entries?: string[], o?: { root: string }) => string[] };
     const root = fileURLToPath(new URL("..", import.meta.url));
@@ -103,9 +105,8 @@ describe("the hosted entry", () => {
     const hosted = hostedSourceFiles(undefined, { root });
     // The walk reaches the modules that use the port.
     expect(hosted).toEqual(expect.arrayContaining(["src/hosted-entry.ts", "src/tenant-context.ts", "src/mcp/server.ts", "src/web/pages/approvals.ts"]));
-    expect(edits(hosted)).toEqual([]);
-    // The self-hosted root reaches each of them.
-    expect(edits(hostedSourceFiles(["src/app.ts"], { root }))).toEqual(["api", "card", "event", "flow", "policy"].map((name) => `src/calendar/edit-${name}.ts`).concat("src/mcp/calendar-edit.ts", "src/runtime/calendar-edit.ts"));
+    // Both roots reach each of them. A hosted context without the port has none of the tools (the test above).
+    for (const files of [hosted, hostedSourceFiles(["src/app.ts"], { root })]) expect(edits(files)).toEqual(["api", "card", "event", "flow", "policy"].map((name) => `src/calendar/edit-${name}.ts`).concat("src/mcp/calendar-edit.ts", "src/runtime/calendar-edit.ts"));
   }, 60_000);
 });
 

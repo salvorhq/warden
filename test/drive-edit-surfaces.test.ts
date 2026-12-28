@@ -1,3 +1,4 @@
+import { driveEditPort } from "../src/hosted-entry.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { ElicitRequestSchema } from "@modelcontextprotocol/sdk/types.js";
@@ -123,12 +124,13 @@ describe("the messages to an MCP client that shows forms", () => {
   });
 });
 
-describe("hosted Warden does not change", () => {
-  it("has no flow, no connector and no tool, also with the port of self-hosted Warden", async () => {
+describe("a hosted context without the port cannot change a file", () => {
+  it("has no flow, no connector and no tool, and it has them only when the root gives the port", async () => {
     const { app } = hostedApp();
     expect(app.driveEdit).toBeNull();
-    const driveEdit = () => { throw new Error("The hosted context used the port."); };
-    expect(createTenantContext({ ...hostedPorts(), driveEdit }, { googleFetch: noGoogleFetch, watch: false }).driveEdit).toBeNull();
+    const opted = createTenantContext({ ...hostedPorts(), driveEdit: driveEditPort(noGoogleFetch) }, { googleFetch: noGoogleFetch, watch: false });
+    expect(opted.driveEdit).not.toBeNull();
+    expect(opted.lifecycle.connectors().map((c) => c.id)).toContain("gdrive_edit");
     expect(app.lifecycle.connectors().map((c) => c.id)).not.toContain("gdrive_edit");
     app.toolSet.available = () => true;
     app.agents.add("hosted-bot");
@@ -140,13 +142,12 @@ describe("hosted Warden does not change", () => {
     expect(client.getInstructions()).not.toContain("gdrive_trash_file");
     await close();
   });
-  it("its entry does not import the modules that change a file", async () => {
+  it("its entry reaches the modules that change a file, only through the port that the root gives", async () => {
     const script = "../scripts/check-hosted-imports.mjs";
     const { hostedSourceFiles } = await import(script) as { hostedSourceFiles: (entries?: string[], o?: { root: string }) => string[] };
     const root = fileURLToPath(new URL("..", import.meta.url));
     const edits = (files: string[]) => files.filter((f) => /^src\/(drive\/edit-|(mcp|runtime)\/drive-edit)/.test(f));
-    expect(edits(hostedSourceFiles(undefined, { root }))).toEqual([]);
-    expect(edits(hostedSourceFiles(["src/app.ts"], { root }))).toEqual(["api", "card", "file", "flow", "policy"].map((name) => `src/drive/edit-${name}.ts`).concat("src/mcp/drive-edit.ts", "src/runtime/drive-edit.ts"));
+    for (const files of [hostedSourceFiles(undefined, { root }), hostedSourceFiles(["src/app.ts"], { root })]) expect(edits(files)).toEqual(["api", "card", "file", "flow", "policy"].map((name) => `src/drive/edit-${name}.ts`).concat("src/mcp/drive-edit.ts", "src/runtime/drive-edit.ts"));
   }, 60_000);
 });
 

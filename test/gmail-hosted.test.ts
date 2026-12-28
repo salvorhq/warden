@@ -14,12 +14,12 @@ import { DiskAssetManifest } from "../src/web/assets.js";
 import { makeApp, noGoogleFetch, testConfig } from "./helpers.js";
 import { ALL_SCOPES, hostedApp, hostedPorts } from "./helpers/hosted-app.js";
 
-describe("a hosted context has no Gmail write path", () => {
+describe("a hosted context without the port has no Gmail write path", () => {
   it("has no flow and no connector, and lists no Gmail write tool, also with gmail.modify", async () => {
     const { app } = hostedApp({ scope: `${ALL_SCOPES} ${GMAIL_MODIFY}` });
     expect(app.gmail).toBeNull();
-    // The hosted profile wins over the port that only self-hosted Warden gives.
-    expect(createTenantContext({ ...hostedPorts(), gmailWriteFetch: noGoogleFetch }, { googleFetch: noGoogleFetch, watch: false }).gmail).toBeNull();
+    // The hosted service opts in with the port.
+    expect(createTenantContext({ ...hostedPorts(), gmailWriteFetch: noGoogleFetch }, { googleFetch: noGoogleFetch, watch: false }).gmail !== null).toBe(true);
     expect(app.lifecycle.connectors().map((c) => c.id)).not.toContain("gmail");
     app.toolSet.available = () => true;
     const server = buildMcpServer(app, testConfig(), app.agents.add("hosted-bot").agent);

@@ -61,6 +61,11 @@ export type { EmailAccountRow } from "./messages/email/accounts.js";
 // Review B2 (CP-2): the AttachmentStore port (ports.attachments) and the keys of a hosted email locator.
 export { AttachmentStore, HOSTED_EMAIL_LOCATOR_KEYS, HOSTED_EMAIL_TYPE, type AttachmentHandleStore, type HandleInput, type HandleRow, type HostedEmailLocator } from "./attachments.js";
 
+// The opt-in Google writes: the wiring of ports.calendarEdit and ports.driveEdit. A hosted caller that gives no port has no
+// tool of them. Each one takes the one Google transport of the caller. ports.gmailWriteFetch needs no wiring.
+export { localCalendarEdit as calendarEditPort } from "./runtime/calendar-edit.js";
+export { localDriveEdit as driveEditPort } from "./runtime/drive-edit.js";
+
 // Review M9 (CP-4): the status detail of an account whose token lacks the Gmail read scope. Calendar and Drive still work.
 export { GMAIL_SCOPE_MISSING } from "./messages/email/check.js";
 

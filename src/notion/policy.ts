@@ -17,6 +17,7 @@ const strictest = (hits: Array<Hit | null>): Hit | null =>
  * - An unknown parent chain allows nothing. Any page or database deny of the agent or of all agents denies it; else it asks.
  * - Writes: only an allow rule with the exact write operation on the exact target can skip the question.
  *   A `*` rule, a parent rule or `notion:*` can deny a write, but never allow it.
+ * - No rule allows a deletion. The owner answers each one.
  */
 export class NotionPolicy {
   /** The rules that a decision reads: the live ones, or the ones of a snapshot while a method of it runs. */
@@ -120,6 +121,7 @@ export class NotionPolicy {
       const unknown = this.unknownChainDeny(agent, op);
       if (unknown) return { kind: "deny", ruleSource: unknown.source, reason: `rule: deny (${unknown.source}, the parent pages are unknown)` };
     }
+    if (op === "delete") return { kind: "ask", ruleSource: "default", reason: "rule: ask (a deletion always asks)" };
     if (!targets.length || chains.some((c) => c.ancestors === null)) return { kind: "ask", ruleSource: "default", reason: "rule: ask (every change asks)" };
     const hits = targets.map((t) => this.lookup(agent, t.id, op, true));
     if (hits.every((h) => h?.decision === "allow")) {

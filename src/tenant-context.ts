@@ -145,13 +145,13 @@ export interface TenantContext<D extends SqlDatabase = SqlDatabase, G extends Go
   googleTokens: G;
   calendarPolicy: CalendarPolicy;
   calendar: CalendarFlow;
-  /** The tools that change an existing event. null without ports.calendarEdit, and always in the hosted profile. */
+  /** The tools that change an existing event. null without ports.calendarEdit. */
   calendarEdit: CalendarEdit | null;
   drivePolicy: DrivePolicy;
   drive: DriveFlow;
-  /** The tools that trash, restore, copy and share a file. null without ports.driveEdit, and always in the hosted profile. */
+  /** The tools that trash, restore, copy and share a file. null without ports.driveEdit. */
   driveEdit: DriveEdit | null;
-  /** The Gmail write tools. null without ports.gmailWriteFetch, and always in the hosted profile, which only reads Gmail. */
+  /** The Gmail write tools. null without ports.gmailWriteFetch. */
   gmail: GmailFlow | null;
   /** which upstreams accept a changed tool on their own. Read from config.yaml at each decision; never written here. */
   trust: TrustGate;
@@ -294,18 +294,18 @@ export interface TenantPorts<D extends SqlDatabase = SqlDatabase, G extends Goog
    */
   attachments?: AttachmentHandleStore;
   /**
-   * The code of gcal_update_event, gcal_delete_event and gcal_respond_event. Only buildApp of self-hosted Warden gives
-   * it. Absent, or with the hosted profile: this context has none of these tools and no connector for them.
+   * The code of gcal_update_event, gcal_delete_event and gcal_respond_event. The root gives
+   * it: always in self-hosted Warden, and in the hosted service only while the owner has writes on. Absent: this context has none of these tools and no connector for them.
    */
   calendarEdit?: CalendarEditPort;
   /**
-   * The code of gdrive_trash_file, gdrive_restore_file, gdrive_copy_file and gdrive_share_file. Only buildApp of self-hosted
-   * Warden gives it. Absent, or with the hosted profile: this context has none of these tools and no connector for them.
+   * The code of gdrive_trash_file, gdrive_restore_file, gdrive_copy_file and gdrive_share_file. The root gives it,
+   * as calendarEdit. Absent: this context has none of these tools and no connector for them.
    */
   driveEdit?: DriveEditPort;
   /**
-   * The transport of the Gmail write tools. Only buildApp of self-hosted Warden gives it. Absent, or with the hosted
-   * profile: this context has no Gmail write tool, no Gmail write connector and no Gmail write rule.
+   * The transport of the Gmail write tools. The root gives it, as calendarEdit. Absent:
+   * this context has no Gmail write tool, no Gmail write connector and no Gmail write rule.
    */
   gmailWriteFetch?: typeof fetch;
   /** Makes the CredentialStore of this context. close() stops it. Self-hosted: the local file store. */
@@ -458,8 +458,8 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
   const drive = new DriveFlow({ accounts: emailAccounts, tokens, policy: drivePolicy, config, now, lifecycle, hosted: profile.hosted,
     apiFor: options.driveApiFor ?? ((a) => new GoogleDriveApi({ base: config.email.google.drive_api, upload: config.email.google.drive_upload, account: a.id,
       fetchImpl: googleFetch, bearer: googleBearer(a.id), refresh: () => tokens.invalidate(a.id) })) });
-  // Self-hosted only. A hosted context registers no Gmail connector, so it has no Gmail write path at all.
-  const gmailWriteFetch = profile.hosted ? undefined : ports.gmailWriteFetch;
+  // Without the port, this context registers no Gmail connector, so it has no Gmail write path at all.
+  const { gmailWriteFetch } = ports;
   const gmail = !gmailWriteFetch ? null : new GmailFlow({ accounts: emailAccounts, tokens, now, lifecycle, ownerAliases: () => config.email.owner_aliases,
     savedDraftHash: (accountId, draftId) => savedDraftHash(db, accountId, draftId), ownDraftHash: (agent, accountId, draftId) => ownDraftHash(db, agent, accountId, draftId),
     originsOf: (draftId) => draftOrigins(db, draftId), originsOfMessage: (messageId, threadId) => messageOrigins(db, messageId, threadId), originsNow: (query) => currentOrigins(db, query),
@@ -516,9 +516,9 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
   const calendar = new CalendarFlow({ accounts: emailAccounts, tokens, policy: calendarPolicy, config, now, lifecycle, hosted: profile.hosted,
     apiFor: options.calendarApiFor ?? ((a) => new GoogleCalendarApi({ base: config.email.google.calendar_api, account: a.id,
       fetchImpl: googleFetch, bearer: googleBearer(a.id), refresh: () => tokens.invalidate(a.id) })) });
-  // Self-hosted only. A hosted context registers no connector for these tools, so it has no path to change an event.
-  const calendarEdit = profile.hosted ? null : ports.calendarEdit?.({ accounts: emailAccounts, tokens, rules, labels, config, lifecycle, calendar }) ?? null;
-  const driveEdit = profile.hosted ? null : ports.driveEdit?.({ accounts: emailAccounts, tokens, rules, labels, config, lifecycle, drive, drivePolicy }) ?? null;
+  // Without the port, this context registers no connector for these tools, so it has no path to change an event.
+  const calendarEdit = ports.calendarEdit?.({ accounts: emailAccounts, tokens, rules, labels, config, lifecycle, calendar }) ?? null;
+  const driveEdit = ports.driveEdit?.({ accounts: emailAccounts, tokens, rules, labels, config, lifecycle, drive, drivePolicy }) ?? null;
   // Calendar and Drive requests resume through the lifecycle. Their status words (such as clarify) and fields pass through unchanged.
   const vaultFlow = new VaultFlow({ source: vault, policy, config, now, lifecycle });
   const warden = new Warden({ vault: vaultFlow, lifecycle });

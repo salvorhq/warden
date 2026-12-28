@@ -104,7 +104,8 @@ describe("--owner-approval", () => {
     expect(second.status, second.out).toBe(0);
     expect(withStore((store) => store.get("bot"))).toMatchObject({ approval_mode: "owner", chat_approval: false, skips_forms: true });
     expect(withStore((store) => store.setApprovalMode("bot", "client"))).toMatchObject({ chat_approval: true, skips_forms: true });
-  });
+  // Two setup runs, and each one builds dist/. One run takes up to 14 s on CI, so the default limit is too short.
+  }, 60_000);
 });
 
 describe("--skip numbers", () => {

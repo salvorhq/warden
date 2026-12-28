@@ -273,6 +273,42 @@ describe("warden superlist", () => {
     }
   });
 
+  /** The owner approves one Inbox task of an agent. */
+  async function approvedTask() {
+    await cli("superlist", "connect");
+    const app = open();
+    const { agent, token } = app.agents.add("bot", { approvalMode: "owner" });
+    const ctx = { agent, approver: { path: "elicitation", request: async () => ({ kind: "pending" }) }, isAuthorized: () => app.agents.verify(token) !== null } as never;
+    const id = (await app.superlist.run(ctx, { purpose: "Add a fictional commitment" }, { tool: "superlist_create_task", title: TITLE, notes: "Fictional notes" })).pending!.request_id;
+    app.owner.decide(id, "allow_once");
+    return { app, id, resume: () => app.superlist.resume(ctx, id), requests: () => JSON.stringify([app.db.prepare("SELECT * FROM pending_requests").all(), app.db.prepare("SELECT * FROM pending_items").all()]) };
+  }
+
+  it.each(["ok", "lost", "refused"] as const)("disconnect clears the text of a task that Warden sends now, and keeps its claim (review 4 M2, %s)", async (mode) => {
+    const { app, id, resume, requests } = await approvedTask();
+    fake.state.add = mode;
+    let during: { code: number; text: string; items: unknown; writes: unknown } | undefined;
+    fake.state.onAdd = async () => {
+      expect(requests()).toContain(TITLE);
+      const code = await cli("superlist", "disconnect");
+      during = { code, text: requests(), items: app.pending.get(id)!.items[0]!.state, writes: app.db.prepare("SELECT state FROM write_executions").all() };
+    };
+    const first = await resume();
+    expect(during).toMatchObject({ code: 0, items: "delivered", writes: [{ state: "intent" }] });
+    for (const text of [during!.text, requests()]) { expect(text).not.toContain(TITLE); expect(text).not.toContain("Fictional notes"); }
+    expect(app.db.prepare("SELECT state FROM write_executions").all()).toEqual([{ state: { ok: "succeeded", lost: "outcome_unknown", refused: "failed_before_send" }[mode] }]);
+    if (mode === "ok") expect(first.superlist?.created).toBeTruthy();
+    else expect(first.superlist).toBeNull();
+    // The same request never makes a second task, also after a new sign-in.
+    fake.state.onAdd = undefined;
+    fake.state.add = "ok";
+    await cli("superlist", "connect");
+    const again = await resume();
+    expect(again.superlist).toBeNull();
+    expect(again.message).toMatch({ ok: /already done/, lost: /Do not submit it again/, refused: /did not approve/ }[mode]);
+    expect(fake.made).toHaveLength(mode === "refused" ? 0 : 1);
+  });
+
   it("disconnect removes the sign-in and the requests together, or nothing (review 3 M3)", async () => {
     await cli("superlist", "connect");
     const app = open();
@@ -321,6 +357,35 @@ describe("the MCP tools", () => {
     await Promise.all([server.connect(b), client.connect(a)]);
     return client;
   }
+
+  it("an open session that asks for an Inbox task right after the disconnect stores nothing and asks nobody (review 4 M1)", async () => {
+    await cli("superlist", "connect");
+    const app = open();
+    const client = await connected(app);
+    try {
+      expect(await cli("superlist", "disconnect")).toBe(0);
+      const run = vi.spyOn(app.superlist, "run");
+      const r = await client.callTool({ name: "superlist_create_task", arguments: { purpose: "Add a fictional commitment", title: TITLE, notes: "Fictional notes" } });
+      // The session still has the tool, so the call reaches the flow.
+      expect(run).toHaveBeenCalledTimes(1);
+      expect(JSON.stringify(r)).toContain("not_available");
+      expect(app.db.prepare("SELECT id FROM pending_requests").all()).toEqual([]);
+      expect(app.owner.list()).toEqual([]);
+    } finally { await client.close(); }
+  });
+
+  it("an Inbox task whose sign-in goes during the call is not stored (review 4 M1)", async () => {
+    await cli("superlist", "connect");
+    const app = open();
+    const { agent } = app.agents.add("bot");
+    const request = vi.fn(async () => ({ kind: "pending" }));
+    const ctx = { agent, approver: { path: "elicitation", request } } as never;
+    const running = app.superlist.run(ctx, { purpose: "Add a fictional commitment" }, { tool: "superlist_create_task", title: TITLE });
+    new SuperlistVault(join(home, "superlist")).remove();
+    expect(await running).toMatchObject({ status: "not_available", pending: null, superlist: null });
+    expect(request).not.toHaveBeenCalled();
+    expect(app.db.prepare("SELECT id FROM pending_requests").all()).toEqual([]);
+  });
 
   it("show only after the connection, and there is no tool to edit, complete, delete, assign or share", async () => {
     const names = async () => {

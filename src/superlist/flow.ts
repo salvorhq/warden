@@ -21,7 +21,7 @@ import { reasonOf, refusedCreate, SuperlistBlockedError, type SuperlistReader, t
 import { CREATE_HEADLINE, createWords, MAX_QUERY, normalizeCreate, readWords, type CreateInput } from "./summary.js";
 import {
   INBOX, INBOX_PLACE, LISTS_ITEM, listUri, normalizeUuid, SEARCH_ITEM, taskUri, UNKNOWN_PLACE,
-  type Place, type SuperlistCall, type SuperlistData, type SuperlistOperation, type SuperlistResponse, type SuperlistTool,
+  type CreateCall, type Place, type SuperlistCall, type SuperlistData, type SuperlistOperation, type SuperlistResponse, type SuperlistTool,
 } from "./types.js";
 
 export interface SuperlistInput { purpose: string; task_id?: string | null }
@@ -155,7 +155,9 @@ export class SuperlistFlow {
       }
       const limited = this.limited(handle);
       if (limited) return limited;
-      return this.close(handle, await this.settle(handle, { source: "superlist", tool: call.tool, op: row.op, write: row.write, item: "", args, connection: this.d.source.connection(), places: [],
+      const connection = this.d.source.connection();
+      if (connection === null) throw new SuperlistBlockedError("Superlist is not connected.");
+      return this.close(handle, await this.settle(handle, { source: "superlist", tool: call.tool, op: row.op, write: row.write, item: "", args, connection, places: [],
         content: { call, words: "", list: null } }, undefined, undefined, true));
     }, failure: (handle, error) => {
       if (ctx.signal?.aborted) throw this.gone(handle, error);
@@ -247,24 +249,23 @@ export class SuperlistFlow {
   /** The end of a call that failed. What happened to its request in the meantime comes first: a result, or another connection. */
   private failure(handle: Call, failed: unknown): SuperlistResponse {
     if (failed instanceof WriteFailure) return this.writeFailure(handle, failed);
-    return this.overtaken(handle) ?? this.failed(handle, failed);
+    return this.ended(handle) ?? this.failed(handle, failed);
   }
 
-  /**
-   * A call that ends before it used its request. When another call used the request, the answer is that result. When the
-   * connection of the request is gone, the request closes here, because no later call can use it. Otherwise null.
-   */
-  private overtaken(handle: Call): SuperlistResponse | null {
+  /** A call that failed before it used its request: stop() can still have an answer for it. Otherwise null, and nothing changes. */
+  private ended(handle: Call): SuperlistResponse | null {
     if (handle.settled) return null;
+    const { items } = handle.entry;
+    const before = items.length;
     try {
-      const request = handle.request();
-      const op = handle.payloadOf<SuperlistOperation>(request);
-      if (!request || !op) return null;
-      const receipt = op.write ? this.receipt(handle, request) : null;
-      if (receipt) return receipt;
-      const state = request.items[0]?.state ?? "expired";
-      return (state === "pending" || approved(state)) && !this.connected(op) ? this.connectionChanged(handle, op) : null;
-    } catch { return null; /* The first failure is the answer. */ }
+      const op = handle.payloadOf<SuperlistOperation>(handle.request());
+      if (!op) return null;
+      return handle.commit(() => undefined, (ledger) => {
+        const stopped = this.stop(handle, op, ledger, op.content?.list ?? null);
+        if (!stopped) throw new Error("The request is still good.");
+        return stopped;
+      });
+    } catch { items.length = before; return null; /* The first failure is the answer. */ }
   }
 
   /** Maps a failure to an answer. No upstream text or secret reaches the agent. */
@@ -299,18 +300,15 @@ export class SuperlistFlow {
     if (unknown) entry.note = WRITE_UNKNOWN_NOTE;
     // The approval of a task that was not sent is open again, but not when its account is gone. Its text then goes too.
     return handle.result(() => handle.commit(() => undefined, (ledger) => {
-      const closed = !unknown && !this.connected(failure.op) && ledger.deny([failure.op.item]).length > 0;
-      if (closed) entry.note = "connection_changed";
-      const answer = closed ? this.reply({ message: "The Superlist connection changed. No task was added. Warden closed the request. Submit a new one." }) : response;
+      const answer = (!unknown && handle.requestId && this.stop(handle, failure.op, ledger, failure.op.content!.list)) || response;
       entry.status = answer.status;
       return answer;
-    }),
-      () => this.reply({ message: WRITE_UNRECORDED_MESSAGE }));
+    }), () => this.reply({ message: WRITE_UNRECORDED_MESSAGE }));
   }
 
-  /** True while the account of the request is still the connected one. An unreadable sign-in is no proof. */
+  /** True while the account of the request is still the connected one. No sign-in, or an unreadable one, is no proof. */
   private connected(op: SuperlistOperation): boolean {
-    try { return this.d.source.connection() === op.connection; } catch { return false; }
+    try { return op.connection !== null && this.d.source.connection() === op.connection; } catch { return false; }
   }
 
   /** The first result of a create that another call started, read in this transaction. The entry then is its receipt. */
@@ -321,38 +319,37 @@ export class SuperlistFlow {
     return receipt;
   }
 
+  /** Why the approval does not fit what Warden would do now, or null. `list`: the name of the list of a new task now. */
+  private misfit(op: SuperlistOperation, list: string | null): { note: string; what: string } | null {
+    if (!this.connected(op)) return { note: "connection_changed", what: "The Superlist connection changed after the request." };
+    if (op.write && op.content && op.content.list !== list) return { note: "list_changed", what: "The name of the list changed after the request." };
+    return null;
+  }
+
   /**
-   * What the owner approved is not what Warden would do now. The request closes, and its text goes. The same transaction
-   * looks for a create that another call started: its result is then the answer, because a new request could make a second task.
+   * The shared check. It runs in the transaction of the write intent, of the delivery of a read, and of each failure.
+   * 1. Another call started the create: its result is the answer, because a new request could make a second task.
+   * 2. The approval does not fit any more: the request closes, and its text goes.
+   * null: the rules and the approval decide.
    */
-  private changed(handle: Call, op: SuperlistOperation, note: string, message: string): SuperlistResponse {
-    const { entry } = handle;
-    const before = entry.items.length;
-    try {
-      return handle.commit(() => undefined, (ledger) => {
-        const used = this.used(handle, op, ledger);
-        if (used) return used;
-        ledger.deny([op.item]);
-        entry.items.push({ resource: op.item, rule: "approval", decision: "deny", outcome: "denied" });
-        entry.note = note;
-        entry.status = "not_available";
-        return this.reply({ message });
-      });
-    } catch (error) { entry.items.length = before; throw error; }
-  }
-  private connectionChanged(handle: Call, op: SuperlistOperation): SuperlistResponse {
-    return this.changed(handle, op, "connection_changed", handle.requestId
-      ? "The Superlist connection changed after the request. Warden closed the request. Submit a new one."
-      : "The Superlist connection changed during the call. Submit the request again.");
-  }
-  private listChanged(handle: Call, op: SuperlistOperation): SuperlistResponse {
-    return this.changed(handle, op, "list_changed", "The name of the list changed after the request. Warden closed the request. Submit a new one.");
+  private stop(handle: Call, op: SuperlistOperation, ledger: Ledger, list: string | null): SuperlistResponse | null {
+    const used = this.used(handle, op, ledger);
+    if (used) return used;
+    const misfit = this.misfit(op, list);
+    if (!misfit) return null;
+    // A call with no request has nothing to close.
+    if (!handle.requestId) throw new SuperlistConnectionError();
+    ledger.deny([op.item]);
+    handle.entry.items.push({ resource: op.item, rule: "approval", decision: "deny", outcome: "denied" });
+    handle.entry.note = misfit.note;
+    handle.entry.status = "not_available";
+    return this.reply({ message: `${misfit.what}${op.write ? " No task was added." : ""} Warden closed the request. Submit a new one.` });
   }
 
   /** The caller is gone. A create that failed after its intent still gets its result entry first. */
   private gone(handle: Call, error: unknown): unknown {
     if (error instanceof WriteFailure) { if (!handle.settled) this.writeFailure(handle, error); }
-    else this.overtaken(handle);
+    else this.ended(handle);
     return error;
   }
 
@@ -472,9 +469,6 @@ export class SuperlistFlow {
     const { ctx, entry } = handle;
     const agent = ctx.agent.id;
     const content = op.content!;
-    // The end of a call whose request does not fit any more. It waits for a call that uses the request now, to know its result.
-    const stop = (end: () => SuperlistResponse) => handle.exclusive(() => { handle.assertAuthorized(); return end(); });
-    if (request && !this.connected(op)) return stop(() => this.connectionChanged(handle, op));
     const rows = new Rows();
     let seen = await this.look(agent, op, rows);
     handle.assertAuthorized();
@@ -484,23 +478,19 @@ export class SuperlistFlow {
       content.words = seen.words;
       content.list = seen.list;
     }
-    if (!this.connected(op)) return stop(() => this.connectionChanged(handle, op));
-    let decision = seen.judge(this.d.policy.snapshot()).decision;
-
-    // The owner approved a task in a list with another name. The approval must show what Warden creates.
-    if (request && op.write && content.list !== seen.list) return stop(() => this.listChanged(handle, op));
-    if (!request) {
-      if (decision.kind === "ask") {
-        const { reason } = decision;
-        // One transaction checks the connection and stores the request. The disconnect command removes the sign-in and closes
-        // the requests in one transaction too, so no request with its text can appear after that cleanup.
-        request = handle.intent(() => (this.connected(op)
-          ? handle.ask({ question: null, items: [{ uri: op.item, description: generic[op.tool], reason }], payload: op }) : undefined));
-        if (!request) return this.connectionChanged(handle, op);
-      }
-    }
     const { item } = op;
-    if (request && prompt && decision.kind === "ask" && handle.request()?.items[0]?.state === "pending") {
+    let { decision } = seen.judge(this.d.policy.snapshot());
+    if (!request && decision.kind === "ask") {
+      const { reason } = decision;
+      // One transaction checks the connection and stores the request. The disconnect command removes the sign-in and clears
+      // the requests in one transaction too, so no request with its text can appear after that cleanup.
+      request = handle.intent(() => {
+        if (!this.connected(op)) throw new SuperlistConnectionError();
+        return handle.ask({ question: null, items: [{ uri: item, description: generic[op.tool], reason }], payload: op });
+      });
+    }
+    // No form opens for a request that the shared check closes below.
+    if (request && prompt && decision.kind === "ask" && !this.misfit(op, seen.list) && handle.request()?.items[0]?.state === "pending") {
       // Chat cannot approve a change, so a change waits for the owner's own answer.
       const path = op.write && approvalPath(ctx) === "chat" ? "owner" : approvalPath(ctx);
       entry.approval_path = path;
@@ -512,114 +502,107 @@ export class SuperlistFlow {
 
     return handle.exclusive(async () => {
       handle.assertAuthorized();
-      // Another call can use the approval while this one waits. Its result is then the answer, also when it is unknown.
-      const used = () => { const now = op.write && request ? handle.request() : undefined; return now ? this.receipt(handle, now) : null; };
-      const earlier = used();
-      if (earlier) return earlier;
-      if (!this.connected(op)) return this.connectionChanged(handle, op);
       // The owner can take a long time to answer, and a list can move or get another name in that time. So Warden reads
-      // everything again before it uses the approval, for a read too. An approval that comes after this check waits for the next call.
-      let checked = !request;
-      if (request && answer !== "deny") {
-        const waits = handle.request()?.items[0]?.state;
-        if (answer === "allow_once" || approved(waits ?? "expired") || seen.judge(this.d.policy.snapshot()).decision.kind === "allow") {
-          seen = await this.look(agent, op, rows);
-          handle.assertAuthorized();
-          if (op.write && content.list !== seen.list) return this.listChanged(handle, op);
-          checked = true;
-        }
+      // everything again before it uses the approval. An approval that comes after this read waits for the next call.
+      let fresh = !request;
+      const state = handle.request()?.items[0]?.state ?? "expired";
+      if (answer !== "deny" && (approved(state) || (state === "pending" && (answer === "allow_once" || seen.judge(this.d.policy.snapshot()).decision.kind === "allow")))) {
+        seen = await this.look(agent, op, rows);
+        fresh = true;
       }
-      if (!this.connected(op)) return this.connectionChanged(handle, op);
+
+      let data: SuperlistData | null = null;
       /** True: a rule approved the request in this call, and the owner did not. */
       let byRule = false;
-      /** Records the answer and uses the approval up. True: the call may deliver. */
-      const claim = (ledger: Ledger): boolean => {
-        // In this transaction, so a new account cannot come between the check and the claim.
-        if (!this.connected(op)) { ledger.deny([item]); return false; }
+      /**
+       * The one way to use a request or a rule. It runs in the transaction of the write intent or of the delivery of a read:
+       * the shared check, the rules of now, the answer, and the single-use claim. True: the call may write or deliver.
+       */
+      const use = (ledger: Ledger): SuperlistResponse | boolean => {
+        handle.assertAuthorized();
+        const stopped = this.stop(handle, op, ledger, seen.list);
+        if (stopped) return stopped;
+        const now = seen.judge(this.d.policy.snapshot());
+        // During a read, the rules can only tighten.
+        decision = op.write ? now.decision : tightenOnly(decision, now.decision).decision;
+        data = now.data;
         if (!request) return decision.kind === "allow";
         if (decision.kind === "deny") { ledger.deny([item]); return false; }
         if (ledger.request()?.items[0]?.state === "pending") {
           // A rule that now allows the call closes the request too, so no later call delivers it again.
-          const given = answer ?? (checked && decision.kind === "allow" ? "allow_once" as const : undefined);
+          const given = answer ?? (fresh && decision.kind === "allow" ? "allow_once" as const : undefined);
           const recorded = given !== undefined && ledger.answer({ [item]: given }).length > 0;
           byRule = recorded && !answer;
           if (recorded && answer) {
             entry.items.push({ resource: item, rule: "approval", decision: "ask", approval: given, outcome: given === "deny" ? "denied" : "approved" });
           }
         }
-        return checked && ledger.claim([item]).length === 1;
+        return fresh && ledger.claim([item]).length === 1;
+      };
+      /** A transaction that rolls back takes its audit items back too. */
+      const whole = <T>(work: () => T): T => {
+        const before = entry.items.length;
+        try { return work(); } catch (error) { entry.items.length = before; throw error; }
       };
 
-      let started = false;
-      if (op.write) {
-        // Step 1 of a create: ONE transaction decides again by the rules of now, claims the approval, appends the intent entry
-        // and stores the command. When any part fails, it rolls back and Superlist is not called.
-        const before = entry.items.length;
-        try {
-          started = handle.intent((ledger) => {
-            handle.assertAuthorized();
-            decision = seen.judge(this.d.policy.snapshot()).decision;
-            if (!claim(ledger)) return false;
-            const intent: AuditItem[] = [{ resource: item, rule: decision.reason, decision: decision.kind, rule_source: decision.ruleSource, outcome: "intent" }];
-            if (request) intent.push({ resource: item, rule: "approval", decision: "ask", outcome: "claimed" });
-            ledger.begin({ item: request ? item : null, claimed: request ? [item] : [], byRule: byRule ? [item] : [], resource: item, tool: op.tool, items: intent });
-            return true;
-          });
-        } catch (error) { entry.items.length = before; throw error; }
+      if (!op.write) {
+        return whole(() => handle.commit(() => undefined, (ledger) => {
+          const used = use(ledger);
+          return typeof used === "object" ? used : this.outcome(handle, op, ledger, decision, used ? data : null);
+        }));
       }
-      let created: string | null = null;
-      if (started) {
-        // Step 2: the provider call, one time.
-        const sent = await handle.send((sending) => this.d.source.create(content.call as Extract<SuperlistCall, { tool: "superlist_create_task" }>, op.connection, sending), refusedCreate,
-          (error) => { const cause = reasonOf(error); return cause instanceof UpstreamError ? cause.status : undefined; });
-        if ("error" in sent) {
-          entry.items.push({ resource: item, rule: decision.reason, decision: decision.kind, rule_source: decision.ruleSource, outcome: "operation_failed" });
-          throw new WriteFailure(sent.error, op);
-        }
-        created = sent.value;
-      }
-      // A task that Superlist made is recorded as made, also when the caller is gone. No data goes to that caller.
-      const gone = !handle.authorized;
-      if (gone && !started) handle.assertAuthorized();
 
-      const before = entry.items.length;
-      // Step 3, or the delivery of a read: the claim or the result commits with its audit entry, or not at all.
-      const deliver = () => handle.commit(() => (op.write ? null : seen.judge(this.d.policy.snapshot())), (ledger, now) => {
-        // Another call can start the create between the intent transaction and this one. Its result is then the answer.
-        const late = op.write && !started ? this.used(handle, op, ledger) : null;
-        if (late) return late;
-        // A read decides again here. The rules of now can only tighten.
-        if (now) ({ decision } = tightenOnly(decision, now.decision));
-        const ok = op.write ? started : claim(ledger);
-        const data: SuperlistData | null = !ok ? null : op.write ? { created: { task_uuid: created! } } : now!.data;
-        const after = ledger.request();
-        const state = after?.items[0]?.state;
-        const outcome = ok ? (op.write ? "written" : "returned") : decision.kind === "deny" || state === "denied" ? "denied"
-          : !request ? "not_returned" : state === "pending" || approved(state ?? "") ? "pending" : state === "delivered" ? "already_delivered" : "expired";
-        if (outcome === "not_returned") entry.note = "rules_changed";
-        entry.items.push({ resource: item, rule: decision.reason, decision: decision.kind, rule_source: decision.ruleSource, outcome,
-          ...(ok ? { content_sha256: sha(op.write ? content.call : data) } : {}) });
-        const pending = after && outcome === "pending" ? {
-          request_id: after.id, expires_at: after.expires_at, items: [this.agentWords(ctx, op)], message: this.pendingText(ctx, after, op), ...this.d.lifecycle.pendingFields(after),
-        } : null;
-        if (gone) entry.note = "caller_gone";
-        const response = this.reply({ status: ok || pending ? "ok" : "not_available", superlist: data, pending,
-          message: ok || pending ? null : outcome === "expired" ? "This request expired. Submit a new request."
-            : outcome === "already_delivered" ? "This request was already used. Submit a new request." : "The owner's rules or answer do not let Warden do this now." });
-        entry.status = response.status;
-        return response;
-      });
-      let response: SuperlistResponse;
-      try { response = deliver(); }
-      catch (error) {
-        entry.items.length = before;
-        // The task exists and Warden could not record it. The claim stays, and a retry is refused as unknown.
-        if (started) return handle.result<SuperlistResponse>(() => { throw error; }, () => this.reply({ message: WRITE_UNRECORDED_MESSAGE }));
-        throw error;
+      // Step 1 of a create: ONE transaction uses the approval, appends the intent entry and stores the command. When any part
+      // fails, it rolls back and Superlist is not called. A call that may not write ends in the same transaction.
+      const ended = whole(() => handle.intent((ledger) => {
+        const used = use(ledger);
+        if (used !== true) return handle.commit(() => undefined, (own) => used || this.outcome(handle, op, own, decision, null));
+        const intent: AuditItem[] = [{ resource: item, rule: decision.reason, decision: decision.kind, rule_source: decision.ruleSource, outcome: "intent" }];
+        if (request) intent.push({ resource: item, rule: "approval", decision: "ask", outcome: "claimed" });
+        ledger.begin({ item: request ? item : null, claimed: request ? [item] : [], byRule: byRule ? [item] : [], resource: item, tool: op.tool, items: intent });
+        return null;
+      }));
+      if (ended) return ended;
+
+      // Step 2: the provider call, one time.
+      const sent = await handle.send((sending) => this.d.source.create(content.call as CreateCall, op.connection, sending), refusedCreate,
+        (error) => { const cause = reasonOf(error); return cause instanceof UpstreamError ? cause.status : undefined; });
+      if ("error" in sent) {
+        entry.items.push({ resource: item, rule: decision.reason, decision: decision.kind, rule_source: decision.ruleSource, outcome: "operation_failed" });
+        throw new WriteFailure(sent.error, op);
       }
-      if (gone) throw new Error("The call is no longer authorized");
+
+      // Step 3: the result commits with its audit entry. A task that Superlist made is recorded as made, also when the caller is
+      // gone. No data goes to that caller. When Warden cannot record it, the claim stays, and a retry is refused as unknown.
+      const gone = !handle.authorized;
+      let recorded = true;
+      const response = handle.result(() => whole(() => handle.commit(() => undefined, (ledger) => {
+        if (gone) entry.note = "caller_gone";
+        return this.outcome(handle, op, ledger, decision, { created: { task_uuid: sent.value } });
+      })), () => { recorded = false; return this.reply({ message: WRITE_UNRECORDED_MESSAGE }); });
+      if (gone && recorded) throw new Error("The call is no longer authorized");
       return response;
     });
+  }
+
+  /** The audit item and the answer of a call that the rules and the approval decided. `data`: what leaves, or null. */
+  private outcome(handle: Call, op: SuperlistOperation, ledger: Ledger, decision: Decision, data: SuperlistData | null): SuperlistResponse {
+    const { ctx, entry } = handle;
+    const request = ledger.request();
+    const state = request?.items[0]?.state;
+    const outcome = data ? (op.write ? "written" : "returned") : decision.kind === "deny" || state === "denied" ? "denied"
+      : !request ? "not_returned" : state === "pending" || approved(state ?? "") ? "pending" : state === "delivered" ? "already_delivered" : "expired";
+    if (outcome === "not_returned") entry.note = "rules_changed";
+    entry.items.push({ resource: op.item, rule: decision.reason, decision: decision.kind, rule_source: decision.ruleSource, outcome,
+      ...(data ? { content_sha256: sha(op.write ? op.content!.call : data) } : {}) });
+    const pending = request && outcome === "pending" ? {
+      request_id: request.id, expires_at: request.expires_at, items: [this.agentWords(ctx, op)], message: this.pendingText(ctx, request, op), ...this.d.lifecycle.pendingFields(request),
+    } : null;
+    const response = this.reply({ status: data || pending ? "ok" : "not_available", superlist: data, pending,
+      message: data || pending ? null : outcome === "expired" ? "This request expired. Submit a new request."
+        : outcome === "already_delivered" ? "This request was already used. Submit a new request." : "The owner's rules or answer do not let Warden do this now." });
+    entry.status = response.status;
+    return response;
   }
 
   /** The agent gets the names only when it must show the request to the owner itself: a read on the chat path. */

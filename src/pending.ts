@@ -189,12 +189,17 @@ export class PendingStore {
    * the approval is open again, so the content stays for the retry. Returns true when it cleared the content.
    */
   clearFinished(id: string): boolean {
-    const row = statement(this.db, "SELECT operation FROM pending_requests WHERE id = ? AND operation LIKE ?").get(id, HOLDS_CONTENT) as { operation: string } | undefined;
-    if (!row) return false;
     const open = statement(this.db, `SELECT 1 FROM pending_items WHERE request_id = ? AND state IN (${OPEN_STATES.map(() => "?").join(",")}) LIMIT 1`).get(id, ...OPEN_STATES);
     if (open) return false;
     const since = new Date(this.now().getTime() - INTENT_RECONCILE_AGE_MS).toISOString();
     if (statement(this.db, "SELECT 1 FROM write_executions WHERE request_id = ? AND state = 'intent' AND updated_at > ? LIMIT 1").get(id, since)) return false;
+    return this.clearContent(id);
+  }
+
+  /** Replaces the content of a request with its metadata, whatever its state. The items and the write commands do not change. */
+  private clearContent(id: string): boolean {
+    const row = statement(this.db, "SELECT operation FROM pending_requests WHERE id = ? AND operation LIKE ?").get(id, HOLDS_CONTENT) as { operation: string } | undefined;
+    if (!row) return false;
     const { [DONE]: done, ...envelope } = JSON.parse(row.operation) as Record<string, unknown>;
     return statement(this.db, "UPDATE pending_requests SET operation = ? WHERE id = ?").run(JSON.stringify({ ...envelope, payload: done }), id).changes === 1;
   }
@@ -287,8 +292,10 @@ export class PendingStore {
   /**
    * The owner removes an integration, or connects another account: every open request on it closes. `prefix` is the scheme
    * of its resources, such as "superlist:". It reads the rows directly, so a request of a removed agent closes too, and
-   * a request that no connector can read. Each request gets one audit entry, and its content goes. All of it is one
-   * transaction: when a part fails, nothing changes and the error goes up. Returns the number of requests that it closed.
+   * a request that no connector can read. Each request that it closes gets one audit entry.
+   * It also clears the content of every other request on the integration, such as one whose provider call is in progress now:
+   * that call has its data in memory. The claim and the write command stay, so the request still cannot run a second time.
+   * All of it is one transaction: when a part fails, nothing changes and the error goes up. Returns the number of requests that it closed.
    */
   closeAll(prefix: `${string}:`, source: string): number {
     return this.db.transaction(() => {
@@ -307,6 +314,9 @@ export class PendingStore {
         });
         closed += 1;
       }
+      const held = statement(this.db, "SELECT id FROM pending_requests WHERE operation LIKE ? AND EXISTS (SELECT 1 FROM pending_items WHERE request_id = pending_requests.id AND substr(resource, 1, ?) = ?)")
+        .all(HOLDS_CONTENT, prefix.length, prefix) as Array<{ id: string }>;
+      for (const { id } of held) this.clearContent(id);
       return closed;
     }).immediate();
   }

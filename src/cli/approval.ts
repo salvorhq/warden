@@ -2,9 +2,8 @@
 import { pickApproval } from "./approve-interactive.js";
 import { terminal } from "./interactive.js";
 import { renderApprovals } from "./list-views.js";
-import { renderApprovalDetail, renderApprovalDecision } from "./detail-views.js";
+import { approvalGuidance, renderApprovalDetail, renderApprovalDecision } from "./detail-views.js";
 import { parseArgs } from "node:util";
-import { CALENDAR_REQUEST_ITEM } from "../messages/types.js";
 import { UNKNOWN, type Command } from "./shared.js";
 
 export const approval: Command = async (sub, rest, { io, openManaged }) => {
@@ -35,8 +34,7 @@ export const approval: Command = async (sub, rest, { io, openManaged }) => {
       return 0;
     }
     io.out(JSON.stringify(request, null, 2));
-    if (!values.json && request.operation) io.out(request.items.some((i) => i.resource === CALENDAR_REQUEST_ITEM)
-      ? "Read the question above in full. Use allow or deny for this one calendar request." : "Use allow or deny for one response to this message query.");
+    if (!values.json && request.operation) io.out(approvalGuidance(request));
     return 0;
   }
   if (sub && ["allow", "deny"].includes(sub)) {

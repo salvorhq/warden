@@ -58,8 +58,8 @@ export async function startFakeSuperlist() {
   const state = { schema: "v1" as "v1" | "v2", drop: [] as string[], add: "ok" as AddMode, truncated: false, titles: { ...TITLES }, parents: { ...PARENTS }, issued: 0,
     /** The account that signs in next. null: whoami does not say who it is. */
     account: "00000000-0000-4000-8000-0000000000a1" as string | null,
-    /** Runs when add_task arrives, before the task exists. */
-    onAdd: undefined as (() => void) | undefined,
+    /** Runs when add_task arrives, before the task exists. A promise delays the answer. */
+    onAdd: undefined as (() => void | Promise<void>) | undefined,
     /** Runs when a tool call arrives, before Superlist reads its data. A promise delays the answer. */
     onCall: undefined as ((tool: string) => void | Promise<void>) | undefined };
   let base = "";
@@ -73,7 +73,7 @@ export async function startFakeSuperlist() {
     const raw = await bodyOf(req);
     const message = (raw ? JSON.parse(raw) : undefined) as { method?: string; params?: { name?: string; arguments?: Record<string, unknown> } } | undefined;
     if (message?.method === "tools/call" && message.params?.name === "add_task") {
-      state.onAdd?.();
+      await state.onAdd?.();
       if (state.add === "401") { res.writeHead(401, { "WWW-Authenticate": "Bearer" }).end(); return; }
       if (state.add === "429") { res.writeHead(429, { "Retry-After": "1" }).end(); return; }
       if (state.add === "lost") {

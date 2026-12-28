@@ -64,6 +64,14 @@ function itemStatus(state: string): Status {
   }
 }
 
+/** What allow and deny do for this request. */
+export function approvalGuidance({ items, operation }: Pick<OwnerSummary, "items" | "operation">): string {
+  if (items.some(i => i.resource === CALENDAR_REQUEST_ITEM)) return "Read the question above in full. Use allow or deny for this one calendar request.";
+  if (items.some(i => i.resource.startsWith("superlist:"))) return operation?.op === "create"
+    ? "Read the question above in full. Use allow or deny for this one new task." : "Use allow or deny for this one Superlist request.";
+  return "Use allow or deny for one response to this message query.";
+}
+
 export function renderApprovalDetail(ui: Ui, request: OwnerSummary): string[] {
   const { fixed, body } = approvalDetailParts(ui, request, false);
   return [...fixed, ...body];
@@ -119,10 +127,7 @@ export function approvalDetailParts(ui: Ui, request: OwnerSummary, interactive =
   if (interactive) return { fixed, body: lines };
   if (!items.some(i => i.state === "pending")) return { fixed, body: [...lines, ""] };
   if (operation) {
-    const guidance = items.some(i => i.resource === CALENDAR_REQUEST_ITEM)
-      ? "Read the question above in full. Use allow or deny for this one calendar request."
-      : "Use allow or deny for one response to this message query.";
-    lines.push("", ...block(ui, guidance, "  ", "dim"));
+    lines.push("", ...block(ui, approvalGuidance(request), "  ", "dim"));
   }
   lines.push("", ...next(ui, `warden approval allow ${id}`), ...next(ui, `warden approval deny ${id}`));
   if (items.length > 1) lines.push(...block(ui, "Add --resource <resource> to decide one item.", "  ", "dim"));

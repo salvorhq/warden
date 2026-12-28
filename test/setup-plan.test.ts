@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { detectOs, gecosName, googleAccountId, isPackagedInstall, keyPlan, LINUX_NOTE, maskKey, nodeMajor, nodeSuitable, ownerNameDefault, parseOsRelease, parseSkip, profileLineFor, profileTarget,
-  parseSourcePicks, parseYesNo, progress, questionsHeader, scriptedNote, serviceAction, setupMode, skippedSteps, sourceList, wardenCommand } from "../src/setup/plan.js";
+  connectSources, parseSourcePicks, parseYesNo, progress, questionsHeader, scriptedNote, serviceAction, setupMode, skippedSteps, sourceList, wardenCommand } from "../src/setup/plan.js";
 
 describe("OS and distro detection", () => {
   it("reads macOS from the platform", () => {
@@ -212,6 +212,12 @@ describe("the optional sources", () => {
     expect(parseSourcePicks("notion,google", mac)!.map((s) => s.id)).toEqual(["google", "notion"]);
     expect(parseSourcePicks("2 2", mac)!.map((s) => s.id)).toEqual(["granola"]);
     expect(parseSourcePicks("", mac)).toEqual([]);
+  });
+  it("keeps the number of each source in --connect, on each OS (review 4 M3)", () => {
+    for (const list of [mac, sourceList("linux", false)]) {
+      expect(["1", "2", "3", "4", "5"].map((n) => parseSourcePicks(n, connectSources(list))![0]!.id)).toEqual(["google", "granola", "notion", "whatsapp", "superlist"]);
+      expect(parseSourcePicks("6", connectSources(list))).toBeNull();
+    }
   });
   it("refuses an unknown pick", () => {
     expect(parseSourcePicks("6", mac)).toBeNull();

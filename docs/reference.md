@@ -1309,10 +1309,11 @@ Run `warden superlist disconnect`. The command does these steps:
 
 1. It deletes every allow rule for Superlist, for each agent, also the rules that you made on the Rules page. The audit log records each one.
 2. It keeps your deny and ask rules.
-3. It closes the open Superlist requests, also those of removed agents, and deletes their stored task text.
+3. It closes the open Superlist requests, also those of removed agents, and deletes all stored task text. This includes the text of a task that Warden sends at that moment. Warden still records its result and never sends it again.
 4. It deletes the stored tokens.
 
-If a step fails, the command shows the error and changes nothing. Run it again.
+If step 1, 2 or 3 fails, the command shows the error and changes nothing. If step 4 fails, the rules and the requests stay, but a part of the sign-in can be gone.
+After an error, run the command again until it succeeds.
 An agent call that is in progress during the disconnect stores no new request.
 
 To end access at once, also remove Warden in your Superlist settings.

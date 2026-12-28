@@ -23,7 +23,7 @@ import { connectSource, isRemote, readerInstalled, readerSpec, serviceBase, type
 import { probeHome, tilde } from "./home.js";
 import { initHome } from "./init.js";
 import { paths } from "./paths.js";
-import { detectOs, gecosName, judgeHome, keyPlan, LINUX_NOTE, ownerNameDefault, parseSourcePicks, parseYesNo, profileLineFor, profileTarget, progress,
+import { connectSources, detectOs, gecosName, judgeHome, keyPlan, LINUX_NOTE, ownerNameDefault, parseSourcePicks, parseYesNo, profileLineFor, profileTarget, progress,
   questionsHeader, resolveHomeInput, serviceAction, shellExportLine, sourceList, wardenCommand, type OsInfo, type ServiceAction, type Source, type StepId } from "./plan.js";
 import { enableLinger, installLaunchdService, installSystemdService, launchdLoaded, launchdOwnership, launchdRunning, lingerEnabled, systemdActive, systemdOwnership,
   type Ownership, type ServiceSpec } from "./services.js";
@@ -657,7 +657,7 @@ function firstAgent(opts: InteractiveOptions, view: SetupView, agentId: string):
 /** --connect: the listed sources, without a question about which. A source that fails does not stop the others. null for an unknown name. */
 async function connectListed(opts: InteractiveOptions, sources: Source[], deps: ConnectDeps): Promise<SourceResult[] | null> {
   // WhatsApp is a known source that only macOS has. Elsewhere it fails by name, and the other sources still connect.
-  const known: Source[] = sources.some((s) => s.id === "whatsapp") ? sources : [...sources, { id: "whatsapp", label: "WhatsApp" }];
+  const known = connectSources(sources);
   const picks = parseSourcePicks(opts.connect!.join(" "), known);
   if (picks === null) {
     deps.view.say("");

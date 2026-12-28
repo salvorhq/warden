@@ -626,6 +626,10 @@ describe("Superlist: what changes during a call (review 3)", () => {
     expect(request.question).toContain("| First line  \n");
     expect(renderApprovalDetail(plainUi(), request).join("\n")).toContain("| First line  \n");
     expect(approvalPage(request, "csrf", clock).html).toContain("| First line  \n");
+    // The words after it are about a task, not about messages.
+    const shown = renderApprovalDetail(plainUi(), request).join(" ");
+    expect(shown).toContain("this one new task");
+    expect(shown).not.toContain("message query");
     app.owner.decide(id, "allow_once");
     await app.superlist.resume(a.ctx, id);
     expect(fake.made[0]!.content).toBe(notes);

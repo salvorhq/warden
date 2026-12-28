@@ -311,6 +311,15 @@ export function sourceList(os: OsKind, readerBuilt: boolean): Source[] {
 }
 
 /**
+ * The sources in the order of their numbers in `--connect`. The order of the menu does not matter here, and the numbers are the
+ * same on each OS. Add a new source at the end: a setup command that uses a number must keep its meaning.
+ */
+const CONNECT_NUMBERS: readonly Source[] = [{ id: "google", label: "Google" }, { id: "granola", label: "Granola" }, { id: "notion", label: "Notion" },
+  { id: "whatsapp", label: "WhatsApp" }, { id: "superlist", label: "Superlist" }];
+/** Every source for `--connect`. A source that this computer offers comes from `offered`. */
+export const connectSources = (offered: readonly Source[]): Source[] => CONNECT_NUMBERS.map((source) => offered.find((s) => s.id === source.id) ?? source);
+
+/**
  * The answer to "Which ones?": numbers or names, split on spaces or commas. Empty means none. An unknown entry gives null,
  * so setup can ask again. Duplicates count once, in list order.
  */

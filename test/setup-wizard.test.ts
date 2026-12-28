@@ -168,6 +168,11 @@ describe("setup wizard", { timeout: 4000 }, () => {
     expect(commands).toEqual([["whatsapp", "check"]]);
   });
 
+  it.each([["4", "whatsapp", "check"], ["5", "superlist", "connect"]])("--connect %s is %s (review 4 M3)", async (number, source, command) => {
+    await wizard([], { defaults: true, connect: [number] }, { connect: { openUrl: () => {}, remote: false, readerBuilt: () => true } });
+    expect(commands).toEqual([[source, command]]);
+  });
+
   it("checks a built WhatsApp reader with --skip services --connect whatsapp", async () => {
     const { code, text } = await wizard([], { defaults: true, skip: new Set<StepId>(["services"]), connect: ["whatsapp"] }, {
       connect: { readerBuilt: () => true },

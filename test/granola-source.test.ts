@@ -90,19 +90,21 @@ describe("GranolaMcpSource", () => {
     await expect(source.folders()).rejects.toBeInstanceOf(GranolaBlockedError);
   });
 
-  it("caches list calls for a few minutes, then asks again", async () => {
+  it("caches the folder list for a few minutes, then asks again", async () => {
     const { source, tick } = await connected();
-    await source.listMeetings({ since: null, until: null });
-    await source.listMeetings({ since: null, until: null });
     await source.folders();
     await source.folders();
-    expect(calls("search_meetings")).toHaveLength(1);
     expect(calls("list_meeting_folders")).toHaveLength(1);
-    await source.listMeetings({ since: "2026-10-01T00:00:00.000Z", until: null });
-    expect(calls("search_meetings")).toHaveLength(2);
     tick(181_000);
+    await source.folders();
+    expect(calls("list_meeting_folders")).toHaveLength(2);
+  });
+
+  it("does not cache the meeting list, because its folders decide what may leave", async () => {
+    const { source } = await connected();
     await source.listMeetings({ since: null, until: null });
-    expect(calls("search_meetings")).toHaveLength(3);
+    await source.listMeetings({ since: null, until: null });
+    expect(calls("search_meetings")).toHaveLength(2);
   });
 
   it("does not cache content: details and transcripts always go to Granola", async () => {

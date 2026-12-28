@@ -616,7 +616,7 @@ describe("denied meetings are not looked up", () => {
     w.app.rules.setOwnerRule("bot", M_TEAM, "deny");
     const ctx = w.ctxFor("bot");
     expect((await w.app.granola.getMeeting(ctx, { ids: ["m-team-1", "m-none-2"], purpose: PURPOSE })).meetings.map((m) => m.id)).toEqual(["m-none-2"]);
-    expect(w.source.calls).toEqual(["list", "meta:m-none-2", "get:m-none-2"]);
+    expect(w.source.calls).toEqual(["list", "meta:m-none-2", "get:m-none-2", "list"]);
     w.source.calls = [];
     expect(await w.app.granola.getMeeting(ctx, { ids: ["m-team-1"], purpose: PURPOSE })).toMatchObject({ status: "not_available", meetings: [] });
     expect(w.source.calls).toEqual([]);
@@ -632,7 +632,7 @@ describe("denied meetings are not looked up", () => {
     w.app.rules.setOwnerRule("grok", TEAM, "allow");
     w.source.calls = [];
     expect((await w.app.granola.resume(ctx, id)).meetings.map((m) => m.id)).toEqual(["m-none-2"]);
-    expect(w.source.calls).toEqual(["list", "meta:m-none-2", "get:m-none-2"]);
+    expect(w.source.calls).toEqual(["list", "meta:m-none-2", "get:m-none-2", "list"]);
   });
 });
 
@@ -850,7 +850,7 @@ describe("a folder denial of the list", () => {
     w.app.rules.setOwnerRule("bot", BOARD, "deny");
     const r = await w.app.granola.getMeeting(w.ctxFor("bot"), { ids: ["m-board-3", "m-none-2"], purpose: PURPOSE });
     expect(r.meetings.map((m) => m.id)).toEqual(["m-none-2"]);
-    expect(w.source.calls).toEqual(["list", "meta:m-none-2", "get:m-none-2"]);
+    expect(w.source.calls).toEqual(["list", "meta:m-none-2", "get:m-none-2", "list"]);
   });
 
   it.each(READS)("closes the approval without a metadata lookup, also when the metadata would omit the meeting (%s)", async (tool) => {

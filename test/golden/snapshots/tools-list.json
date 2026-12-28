@@ -8194,8 +8194,8 @@
           }
         },
         "notify_guests": {
-          "default": false,
-          "description": "Ask Google to notify the guests about it. Google decides who gets an email. Default false.",
+          "default": true,
+          "description": "Ask Google to notify the guests about it. Google decides who gets an email. Default true. With false, Warden does not ask Google.",
           "type": "boolean"
         }
       },
@@ -8330,8 +8330,8 @@
           "maxLength": 200
         },
         "notify_guests": {
-          "default": false,
-          "description": "Ask Google to notify the guests about it. Google decides who gets an email. Default false.",
+          "default": true,
+          "description": "Ask Google to notify the guests about it. Google decides who gets an email. Default true. With false, Warden does not ask Google.",
           "type": "boolean"
         }
       },

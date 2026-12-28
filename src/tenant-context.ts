@@ -5,6 +5,7 @@ import { SqliteAuditLog } from "./audit.js";
 import { buildCatalog } from "./catalog.js";
 import { transcribeConfig, type Config } from "./config.js";
 import { GoogleCalendarApi, type CalendarApi } from "./calendar/api.js";
+import { calendarWriteCleaner } from "./calendar/finished.js";
 import { CalendarFlow } from "./calendar/flow.js";
 import { CalendarPolicy } from "./calendar/policy.js";
 import { Warden } from "./core.js";
@@ -329,8 +330,9 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
   const policy = new SqlitePolicy(rules, config.defaults, config.thresholds.purpose_fit_min);
   const audit = new SqliteAuditLog(db);
   const trust = new TrustGate({ read: options.readTrust ?? (() => trustOf(config)), ceiling: trustOf(config), audit, now, publishers: options.trustPublishers });
-  const pending = new PendingStore(db, now, audit);
-  const executions = new WriteExecutionStore(db, now, audit);
+  // Self-hosted: a finished Calendar write request keeps no event details. Hosted: the stores keep each request, as before.
+  const pending = new PendingStore(db, now, audit, profile.hosted ? null : calendarWriteCleaner);
+  const executions = new WriteExecutionStore(db, now, audit, profile.hosted ? null : (id) => pending.clearFinished(id));
   const transaction = <T>(run: () => T): T => db.transaction(run).immediate();
   const origin = approvalOrigin(config.web);
   // One lifecycle for every connector: approvals, the purpose check, the audit log and the write protocol.

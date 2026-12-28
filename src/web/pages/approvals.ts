@@ -251,7 +251,7 @@ ${facts([
     ["Asked", fullTime(request.created_at)],
     ["Expires", fullTime(request.expires_at)],
     ["Call", request.operation ? request.operation.op : null],
-    ["Arguments", request.operation ? JSON.stringify(request.operation.args) : null],
+    ["Arguments", request.operation?.args ? JSON.stringify(request.operation.args) : null],
   ])}
 ${request[EDIT_CARD] ? html`<h2>Event</h2><div class="exact">${facts(request[EDIT_CARD].rows)}</div>` : ""}
 ${request.unreadable ? html`<p class="flash error">This Warden cannot read the request. You can only deny it.</p>` : ""}

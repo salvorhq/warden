@@ -217,9 +217,12 @@ async function serve({ io, apps }: Ctx): Promise<number> {
       if (current) (current.status === "ok" ? io.out : io.err)(`${current.id}: ${current.status}${current.status_detail ? `: ${current.status_detail}` : ""}`);
     }
   };
+  // A finished Calendar write request loses its event details, also when nobody reads it again or an older version finished it.
+  const sweepFinished = () => { try { app.pending.sweepFinished(); } catch { io.err("The cleanup of finished requests failed."); } };
+  sweepFinished();
   await recheck();
   const http = await startHttp(app, config);
-  const hourly = setInterval(() => { void recheck().catch(() => io.err("The email check failed.")); }, 3_600_000);
+  const hourly = setInterval(() => { sweepFinished(); void recheck().catch(() => io.err("The email check failed.")); }, 3_600_000);
   hourly.unref();
   for (const u of http.urls) io.out(`Warden listens on ${u}`);
   try {

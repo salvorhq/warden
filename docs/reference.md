@@ -1339,7 +1339,7 @@ Who can approve a new event (the same paths as Drive changes):
 - You, in an approval form of the agent's own app.
 - Not the agent itself. `approve_request` cannot approve a new event, on the chat path or with a form-capable client. The agent needs your answer in a form, the owner queue, or a rule for the calendar.
 
-The audit stores a hash of each new event and of each change, not its title, text, place or guests.
+The audit stores a hash of each new event and of each change, not its title, text, time, place or guests.
 The update adds `'create'` to the rule operations. The first start rebuilds the rules table once and keeps every rule ID.
 
 ### Changes of existing events
@@ -1361,7 +1361,7 @@ A Deny rule wins over every Allow rule and over your approval. Warden checks the
 
 A Deny for the operation, for reading, or for any kind of request counts. An answer to an invitation uses the operation `update`.
 
-The approval shows the calendar, the Google account, the title, the time with its zone, the location, the description, the guests, the organizer, and whether Warden asks Google to notify people. A change shows each changed field before and after. With `notify_guests: true`, Warden asks Google to notify the guests, and Google decides who gets an email.
+The approval shows the calendar, the Google account, the title, the time with its zone, the location, the description, the guests, the organizer, and whether Warden asks Google to notify people. A change shows each changed field before and after. For a change or a deletion, Warden asks Google to notify the guests, and Google decides who gets an email. The agent can turn this off with `notify_guests: false`. The approval says which one applies, and Warden sends exactly the approved value.
 
 The approval shows the whole text that Google has or gets. It keeps every usual space, every emoji and every joiner. These codes stand for characters that have no clear form on one line:
 
@@ -1392,7 +1392,25 @@ Warden refuses these events in this version:
 
 Warden cannot add, change or remove a video meeting link, an attachment or a repeat rule. A change keeps the video meeting link of the event.
 
-The stored request holds the details of the event, because the approval and the check before the write need them. The agent gets no details of the event in the answer. To read the event, it uses `gcal_get_event`.
+The stored request holds the details of the event, because the approval and the check before the write need them. Warden removes them when the [request is finished](#event-details-of-a-finished-request). The agent gets no details of the event in the answer. To read the event, it uses `gcal_get_event`.
+
+### Event details of a finished request
+
+In self-hosted Warden, a request for a new event, a change, a deletion or an answer keeps no event details after it is finished. A request is finished when one of these things happens:
+
+- You deny it, or you withdraw your approval.
+- It expires. If nobody opens it again, the Warden service removes the details at its next start or hourly check.
+- The write has a final result: it succeeded, Google refused it for good, or Warden does not know the result.
+
+An approved request keeps its details until then. This also applies after a refusal that gives the approval back, such as a rate limit, because the agent can try again.
+
+The Warden service removes the details of finished requests at its start and each hour. This includes requests that finished before you installed this version, and nobody has to open them. If a request from an older version has no record of the result of its write, Warden removes its details after the request expires.
+
+These facts stay in the request: the IDs of the calendar, the Google account and the event, the number of guests and files, the names of the changed fields, the answer to an invitation, the notification setting, the result of the purpose check and the hash. The purpose and the task ID that the agent gave stay too. The ID of a primary calendar is the email address of its owner.
+
+The audit log holds the same facts. New audit entries for a new event do not hold its time. Entries from before this change keep it, because the audit log cannot change.
+
+The cleanup changes the request, but SQLite can keep the old text in unused space of the database file until it uses that space again.
 
 ## Google Drive
 

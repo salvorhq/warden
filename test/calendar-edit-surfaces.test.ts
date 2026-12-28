@@ -313,10 +313,10 @@ describe("the approval shows exactly the text that Google gets", () => {
 });
 
 describe("the words about notifications", () => {
-  it("a change and a deletion promise no email", async () => {
+  it.each([true, undefined])("a change and a deletion with notify_guests %s ask Google, and promise no email", async (notify_guests) => {
     for (const [tool, what] of [["gcal_update_event", "about this change"], ["gcal_delete_event", "that the event is canceled"]] as const) {
       const s = setup();
-      const input = { event: uri("team"), notify_guests: true, ...P };
+      const input = { event: uri("team"), notify_guests, ...P };
       const views = await exactViews(s, (a) => tool === "gcal_delete_event" ? s.edit.deleteEvent(s.ctx(a), input) : s.edit.updateEvent(s.ctx(a), { ...input, title: "New title" }));
       for (const name of VIEWS) {
         expect(views[name].Notifications, `${tool} ${name}`).toBe(`Warden asks Google to notify the guests ${what}. Google decides who gets an email.`);
@@ -325,9 +325,10 @@ describe("the words about notifications", () => {
       expect(s.google.writes[0]!.sendUpdates).toBe("all");
     }
   });
-  it.each([["gcal_update_event", "change"], ["gcal_delete_event", "removal"]] as const)("%s without notify_guests says only what Warden does", async (tool, what) => {
+  it.each([["gcal_update_event", "change"], ["gcal_delete_event", "removal"]] as const)("%s with notify_guests false says only what Warden does", async (tool, what) => {
     const s = setup();
-    const views = await exactViews(s, (a) => CALLS[tool].run(s, a));
+    const input = { event: uri("team"), notify_guests: false, ...P };
+    const views = await exactViews(s, (a) => tool === "gcal_delete_event" ? s.edit.deleteEvent(s.ctx(a), input) : s.edit.updateEvent(s.ctx(a), { ...input, title: "New title" }));
     for (const name of VIEWS) expect(views[name].Notifications, name).toBe(`Warden does not ask Google to notify the guests. The ${what} can still appear in their calendars.`);
     await s.approve(views.r);
     expect(s.google.writes[0]!.sendUpdates).toBe("none");
@@ -346,7 +347,7 @@ describe("the words about notifications", () => {
     const { tools } = await client.listTools();
     const of = (name: string) => tools.find((t) => t.name === name)!;
     expect(of("gcal_respond_event").description).toContain("Google decides who gets an email. The organizer can see the answer. The other guests can see it too, unless the event has more than 200 guests.");
-    for (const name of ["gcal_update_event", "gcal_delete_event"]) expect(of(name).inputSchema.properties!.notify_guests).toMatchObject({ description: "Ask Google to notify the guests about it. Google decides who gets an email. Default false." });
+    for (const name of ["gcal_update_event", "gcal_delete_event"]) expect(of(name).inputSchema.properties!.notify_guests).toMatchObject({ default: true, description: "Ask Google to notify the guests about it. Google decides who gets an email. Default true. With false, Warden does not ask Google." });
     await close();
   });
 });

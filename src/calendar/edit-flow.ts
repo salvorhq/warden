@@ -2,7 +2,7 @@ import type { Call, CallOpening, Lifecycle } from "../application/lifecycle.js";
 import { EDIT_CARD, type Connector } from "../application/connector.js";
 import { approvalPath, approved, textWithin, type CallContext } from "../application/context.js";
 import { assertWholeRequestItem, ownerBase, wholeRequestReview } from "../application/owner.js";
-import type { AuditEntry, AuditItem } from "../audit.js";
+import type { AuditArgs, AuditEntry, AuditItem } from "../audit.js";
 import type { Config } from "../config.js";
 import { WRITE_DONE_MESSAGE, WRITE_UNKNOWN_NOTE, WRITE_UNRECORDED_MESSAGE, writeUnknownMessage, type WriteExecution } from "../executions.js";
 import { NeedsReconnectError } from "../google/oauth.js";
@@ -17,6 +17,7 @@ import { cardText, editCard, showsChange, UnshowableChange } from "./edit-card.j
 import { argsOf, codePoint, hasGuest, inspect, isGone, isStoredEdit, ownEntry, patchOf, peopleOf, prohibitedSign, sameView, validDate, validDateTime, type Answer, type EditOperation, type EditTool,
   type EventChange, type EventView, type Moment } from "./edit-event.js";
 import type { CalendarEditPolicy } from "./edit-policy.js";
+import { isFinishedFormOf, isFinishedWrite, type FinishedWrite } from "./finished.js";
 import { NOT_CONNECTED, Refusal, type CalendarFlow } from "./flow.js";
 import { validTimeZone } from "./summary.js";
 import { CALENDAR_ID, eventUri, parseEventUri } from "./uri.js";
@@ -43,7 +44,9 @@ interface Dependencies {
   apiFor: (account: EmailAccountRow) => CalendarEditApi;
 }
 interface Frame {
-  call: Call; ctx: CallContext; entry: AuditEntry; op?: EditOperation; answer?: ItemAnswer; answerChanged?: boolean;
+  call: Call; ctx: CallContext; entry: AuditEntry; op?: EditOperation;
+  /** In place of `op`: check_request or approve_request on a finished request. Warden removed the event details, so nothing can run. */
+  done?: FinishedWrite; answer?: ItemAnswer; answerChanged?: boolean;
   /** Set while check_request reads the event again before a repeated form. A final refusal then ends the request. */
   rechecks?: boolean;
 }
@@ -86,6 +89,10 @@ function isUsable(value: unknown): value is EditOperation {
     throw error;
   }
 }
+/** What the store holds: the whole change, or what stays of it after the request finished. */
+type StoredEdit = EditOperation | FinishedWrite;
+const isDone = (op: StoredEdit): op is FinishedWrite => "finished" in op;
+const publicArgsOf = (op: StoredEdit): AuditArgs => isDone(op) ? op.args : op.publicArgs;
 const requestItem = (): ApprovalItem => ({ uri: CALENDAR_REQUEST_ITEM, description: "Google Calendar change", reason: "Approval required." });
 const bad = (message: string | null = null): Refusal => new Refusal("not_available", "invalid_input", message);
 const NEED: Record<EditTool, string> = Object.freeze({ gcal_update_event: "Change an event in the owner's Google Calendar", gcal_delete_event: "Delete an event from the owner's Google Calendar",
@@ -97,9 +104,9 @@ const NEED: Record<EditTool, string> = Object.freeze({ gcal_update_event: "Chang
  * version 1 limits and the approved state of the event. It runs on a fresh read before the approval and before each try of the write.
  */
 export class CalendarEditFlow {
-  readonly connector: Connector<EditOperation>;
+  readonly connector: Connector<StoredEdit>;
   constructor(private readonly deps: Dependencies) {
-    this.connector = deps.lifecycle.register<Connector<EditOperation>>({
+    this.connector = deps.lifecycle.register<Connector<StoredEdit>>({
       id: "gcal_edit", source: "gcal", needsPurpose: true,
       tools: [
         { name: "gcal_update_event", handler: (ctx, input: UpdateEventInput) => this.updateEvent(ctx, input) },
@@ -109,20 +116,22 @@ export class CalendarEditFlow {
       available: () => deps.calendar.available(),
       payload: { version: 1, adopt: () => null,
         check: (op, items) => { assertWholeRequestItem(items, CALENDAR_REQUEST_ITEM); if (!isUsable(op)) throw new Error("The calendar change is not consistent."); },
-        read: (version, payload) => version === 1 && isUsable(payload) ? payload : null },
+        read: (version, payload) => version === 1 && (isUsable(payload) || isFinishedWrite(payload) && payload.tool !== "gcal_create_event") ? payload : null },
       resume: async (ctx, requestId, answer) => ({ ...(await this.resume(ctx, requestId, answer)), items: [] }),
       owner: {
         // The request row holds the headline only. The owner reads the whole change from the payload.
         summary: (request, op) => {
+          const items = [{ resource: CALENDAR_REQUEST_ITEM, description: requestItem().description, reason: "Allow this one calendar change.",
+            state: request.items[0]?.state ?? "expired" as const, count: null }];
+          // The stored question of a finished request says that the details are gone. The audit log has its IDs and its hash.
+          if (isDone(op)) return { ...ownerBase(request), operation: { op: op.op, args: null }, items };
           const card = editCard(op);
-          return { ...ownerBase(request), question: cardText(card), operation: { op: op.op, args: op.publicArgs },
-            items: [{ resource: CALENDAR_REQUEST_ITEM, description: requestItem().description, reason: "Allow this one calendar change.",
-              state: request.items[0]?.state ?? "expired", count: null }], [EDIT_CARD]: card };
+          return { ...ownerBase(request), question: cardText(card), operation: { op: op.op, args: op.publicArgs }, items, [EDIT_CARD]: card };
         },
         review: (request, op, answer, resource) => wholeRequestReview({ request, answer, resource, item: CALENDAR_REQUEST_ITEM, what: "Google Calendar change",
-          question: `${op.op} Google Calendar`, source: "gcal", args: op.publicArgs,
+          question: `${op.op} Google Calendar`, source: "gcal", args: publicArgsOf(op),
           // A deny rule that is newer than the request defeats the approval.
-          answers: (selected) => Object.fromEntries(selected.map((item) => [item.resource, answer === "allow_once" && this.decide(op, request.agent).kind === "deny" ? "deny" : answer])) }),
+          answers: (selected) => Object.fromEntries(selected.map((item) => [item.resource, answer === "allow_once" && !isDone(op) && this.decide(op, request.agent).kind === "deny" ? "deny" : answer])) }),
       },
     });
   }
@@ -178,6 +187,10 @@ export class CalendarEditFlow {
   private decide(op: EditOperation, agent: string): ResourceDecision {
     return this.deps.policy.decide({ agent, tool: op.tool, account: op.account.id, calendar: op.calendar.id, event: op.before.id, people: peopleOf(op),
       mustAsk: hasGuest(op) || !showsChange(editCard(op)), purposeFit: op.purposeFit });
+  }
+  /** The rules for the audit entry of a finished request. The people of the event are gone, and no write can follow. */
+  private decideDone({ tool, args, purposeFit }: FinishedWrite, agent: string): ResourceDecision {
+    return this.deps.policy.decide({ agent, tool: tool as EditTool, account: args.account, calendar: args.calendar, event: parseEventUri(args.event)?.id ?? null, people: [], mustAsk: true, purposeFit });
   }
   /** The account is still the one of the request, and it can still write. Local facts only. */
   private bound(account: EditOperation["account"]): EmailAccountRow {
@@ -239,8 +252,10 @@ export class CalendarEditFlow {
     frame.call.assertAuthorized();
     if (!frame.call.requestId) return undefined;
     const request = frame.call.request();
-    const stored = frame.call.payloadOf<EditOperation>(request);
-    if (!request || request.agent !== frame.ctx.agent.id || !stored || JSON.stringify(stored) !== JSON.stringify(frame.op)) throw new Error("The approval authority changed.");
+    const stored = frame.call.payloadOf<StoredEdit>(request);
+    if (!request || request.agent !== frame.ctx.agent.id || !stored || JSON.stringify(stored) !== JSON.stringify(frame.op ?? frame.done) &&
+      // The request finished during this call. What stays of it still names this change.
+      !(frame.op && isFinishedFormOf(stored, frame.op))) throw new Error("The approval authority changed.");
     return request;
   }
   private async prompt(frame: Frame, request: PendingRequest): Promise<void> {
@@ -259,7 +274,7 @@ export class CalendarEditFlow {
   private complete(frame: Frame): Promise<CalendarEditResponse> {
     return frame.call.exclusive(async () => {
       const state = this.request(frame)?.items[0]?.state ?? "expired";
-      if (approved(state)) return await this.execute(frame, true);
+      if (approved(state) && frame.op) return await this.execute(frame, true);
       // A retry reads the first result. It does not claim again, and it does not call Google.
       const earlier = state === "delivered" ? frame.call.started(CALENDAR_REQUEST_ITEM) : undefined;
       if (earlier) return this.receipt(frame, earlier);
@@ -297,10 +312,11 @@ export class CalendarEditFlow {
     return this.run(ctx, { tool: answer === undefined ? "check_request" : "approve_request", purpose: null, taskId: null }, async (frame) => {
       if (!textWithin(requestId, 100) || answer !== undefined && !["allow_once", "deny"].includes(answer)) throw bad();
       const request = frame.call.stored(requestId);
-      const stored = frame.call.payloadOf<EditOperation>(request);
+      const stored = frame.call.payloadOf<StoredEdit>(request);
       if (!request || !stored || request.agent !== ctx.agent.id) throw new Refusal("not_available", "unknown_request", null);
-      frame.op = stored; frame.call.adopt(request);
-      Object.assign(frame.entry, { purpose: request.purpose, task_id: request.task_id, args: stored.publicArgs });
+      if (isDone(stored)) frame.done = stored; else frame.op = stored;
+      frame.call.adopt(request);
+      Object.assign(frame.entry, { purpose: request.purpose, task_id: request.task_id, args: publicArgsOf(stored) });
       // The answer of approve_request is the agent's word. It never approves a change, in each approval mode.
       if (answer === "allow_once") throw new Refusal("not_available", "chat_approval_not_for_writes", CHAT_WRITE);
       if (answer !== undefined) {
@@ -410,18 +426,19 @@ export class CalendarEditFlow {
   }
   /** One transaction: the result of the write, or the end without one, with its audit entry. */
   private finish(frame: Frame, outcome: string, message: string | null = null, changed = false, decision?: ResourceDecision, note?: string): CalendarEditResponse {
-    const op = frame.op;
+    const { op, done } = frame;
+    const account = op?.account.id ?? done?.args.account;
     const step = frame.call.write?.outcome ? frame.call.write : undefined;
-    return frame.call.commit(() => op ? decision ?? this.decide(op, frame.ctx.agent.id) : decision, (ledger, current): CalendarEditResponse => {
+    return frame.call.commit(() => decision ?? (op ? this.decide(op, frame.ctx.agent.id) : done ? this.decideDone(done, frame.ctx.agent.id) : undefined), (ledger, current): CalendarEditResponse => {
       // The give-back of a write that Google did not make came first. These refusals end the request.
       if ((step?.outcome === "failed_before_send" || frame.rechecks) && FINAL.includes(outcome)) ledger.deny([CALENDAR_REQUEST_ITEM]);
       const request = ledger.request();
       const event = op ? eventUri(op.calendar.id, op.before.id) : typeof frame.entry.args?.event === "string" ? frame.entry.args.event : null;
       if (event && current) {
         frame.entry.items.push({ resource: event, rule: current.reason, rule_source: current.ruleSource, decision: current.kind,
-          ...(op ? { account: op.account.id } : {}), outcome: changed ? "changed" : outcome === "already_delivered" || outcome === "denied" ? outcome : "not_returned", delivered_count: changed ? 1 : 0 });
+          ...(account ? { account } : {}), outcome: changed ? "changed" : outcome === "already_delivered" || outcome === "denied" ? outcome : "not_returned", delivered_count: changed ? 1 : 0 });
       }
-      if (request && op) {
+      if (request && account) {
         const state = request.items[0]!.state;
         const claimed = !!step?.claimed.length;
         const item: AuditItem = { resource: CALENDAR_REQUEST_ITEM, rule: "query approval", decision: "ask", delivered_count: changed ? 1 : 0,
@@ -429,15 +446,15 @@ export class CalendarEditFlow {
         if (frame.answer) { if (frame.answerChanged) item.approval = frame.answer; else item.ignored_answer = frame.answer; }
         frame.entry.items.push(item);
       }
-      const pending = request && op ? this.pendingInfo(request) : null;
+      const pending = request && account ? this.pendingInfo(request) : null;
       const status: Status = changed || request?.items[0]?.state === "pending" ? "ok" : "not_available";
       if (!changed && outcome !== "pending") frame.entry.note = outcome;
       if (op && changed) frame.entry.args = { ...op.publicArgs, changed: true };
       if (note) frame.entry.note = note;
       frame.entry.status = status;
       // A denial names no account and no event, like a refusal for an unknown calendar.
-      const known = op && outcome !== "denied";
-      return { status, source: "gcal", account: known ? op.account.id : null, event_uri: known ? event : null, changed, pending,
+      const known = account !== undefined && outcome !== "denied";
+      return { status, source: "gcal", account: known ? account : null, event_uri: known ? event : null, changed, pending,
         message: message ?? (outcome === "already_delivered" ? "This request was already used. Submit a new request." : null) };
     });
   }
@@ -465,9 +482,10 @@ export class CalendarEditFlow {
 
   /* ---------- Input ---------- */
 
+  /** Warden asks Google to notify the guests, unless the agent says false. */
   private flag(value: unknown): boolean {
     if (value !== undefined && typeof value !== "boolean") throw bad("Give notify_guests as true or false.");
-    return value ?? false;
+    return value ?? true;
   }
   private text(value: unknown, max: number, what: string): string {
     if (typeof value !== "string" || value.length > max) throw bad(`Give ${what} as text of at most ${max} characters.`);

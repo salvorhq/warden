@@ -746,6 +746,11 @@ export class Lifecycle {
 
   /* ---------- The owner ---------- */
 
+  /** The question of a request for the audit log, after the change. A finished Calendar write has a general one, with no event details. */
+  private questionNow(request: PendingRequest): string | null {
+    return (this.deps.pending.peek(request.id) ?? request).question;
+  }
+
   private ownerRequest(id: string): PendingRequest {
     const request = this.deps.pending.get(id);
     if (!request) throw new OwnerDecisionError("not_found", "No owner request has this ID.");
@@ -810,7 +815,7 @@ export class Lifecycle {
       answers: () => Object.fromEntries(selected.map((item) => [item.resource, "deny" as const])),
       record: (changed) => ({
         entry: {
-          question: this.deps.hosted ? HOSTED_UNREADABLE_QUESTION : request.question,
+          question: this.deps.hosted ? HOSTED_UNREADABLE_QUESTION : this.questionNow(request),
           items: changed.map((uri) => ({ resource: uri, rule: "unreadable request", decision: "deny" as const, approval: "deny" as const, outcome: "denied", delivered_count: 0 })),
         },
         result: { changed: changed.length, denied: changed.length },
@@ -871,7 +876,7 @@ export class Lifecycle {
       if (changed.length !== approved.length) throw new OwnerDecisionError("refused", WITHDRAW_TOO_LATE);
       const source = this.resolve(request)?.connector.source;
       this.deps.audit.append({
-        ts: this.now().toISOString(), agent: request.agent, tool: "owner_decision", question: this.deps.hosted ? HOSTED_WITHDRAWN_QUESTION : request.question,
+        ts: this.now().toISOString(), agent: request.agent, tool: "owner_decision", question: this.deps.hosted ? HOSTED_WITHDRAWN_QUESTION : this.questionNow(request),
         purpose: request.purpose, task_id: request.task_id, jev: null,
         items: changed.map((uri) => ({ resource: uri, rule: "approval withdrawn", decision: "deny" as const, approval: "deny" as const, outcome: "denied", delivered_count: 0 })),
         approval_path: "owner", weak: false, status: "approval_withdrawn", request_id: id,

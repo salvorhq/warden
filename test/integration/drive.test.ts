@@ -84,11 +84,16 @@ describe("Drive tools over MCP", () => {
   it("says that file data is untrusted and that writes need approval", async () => {
     const client = await connect("form");
     const tools = (await client.listTools()).tools.filter((t) => t.name.startsWith("gdrive_"));
-    expect(tools).toHaveLength(8);
+    expect(tools).toHaveLength(12);
     for (const name of ["gdrive_search", "gdrive_list_folder", "gdrive_get_file", "gdrive_read_file"]) expect(tools.find((t) => t.name === name)!.description).toMatch(/untrusted/);
     for (const name of ["gdrive_create_file", "gdrive_upload_file", "gdrive_update_file", "gdrive_move_file"]) {
       const tool = tools.find((t) => t.name === name)!;
       expect(tool.description).toMatch(/owner approves every change/);
+      expect(tool.annotations?.readOnlyHint).toBe(false);
+    }
+    for (const name of ["gdrive_trash_file", "gdrive_restore_file", "gdrive_copy_file", "gdrive_share_file"]) {
+      const tool = tools.find((t) => t.name === name)!;
+      expect(tool.description).toMatch(/owner approves each/);
       expect(tool.annotations?.readOnlyHint).toBe(false);
     }
     expect(client.getInstructions()).toContain("gdrive_search");

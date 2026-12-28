@@ -94,7 +94,7 @@ interface Result {
   /** search and list: the place of each file, so the delivery transaction can judge each file again by the current rules. */
   places?: Map<string, DriveTarget>;
 }
-class Refusal extends Error {
+export class Refusal extends Error {
   constructor(readonly status: Status, readonly note: string, readonly agentMessage: string | null) { super(note); }
 }
 
@@ -525,6 +525,15 @@ export class DriveFlow {
     }
     throw new Refusal("not_available", "unknown_file", null);
   }
+  /** For DriveEditFlow (self-hosted): the accounts that a write can use, with the refusals of the other write tools. */
+  editAccounts(account: string | undefined): EmailAccountRow[] { return this.candidates(account, "update"); }
+  /** For DriveEditFlow: the account can still write. It throws the refusal of the missing access. Local facts only. */
+  assertWritable(account: EmailAccountRow): void {
+    const access = this.access().find((a) => a.account.id === account.id) ?? { account, read: false, write: false, missing: [], problem: "no_token" as const };
+    if (!this.usable(access, "update")) throw this.refuseAccess(access, "update");
+  }
+  /** For DriveEditFlow: the refusal of an error of Google Drive. */
+  refusalOf(error: unknown): Refusal { return this.sourceRefusal(error); }
   /** "root" (My Drive) needs one account. Another folder uses the first account that can see it. */
   private async findFolder(value: unknown, account: string | undefined, op: DriveOperationName, agent: string): Promise<{ account: EmailAccountRow; folder: ApiFile; target: DriveTarget }> {
     const id = typeof value === "string" ? (value.trim() === "root" ? "root" : driveIdOf(value)) : null;

@@ -190,7 +190,7 @@ describe("web app with Drive rules", () => {
     const page = await send("GET", "/rules", { cookie });
     expect(page.body).toContain("Always allow Claude Code to add to the Drive folder “Finance”.");
     expect(page.body).toContain('value="gdrive-folder"');
-    expect(page.body).toContain("Changing (Notion, Drive files or Gmail drafts)");
+    expect(page.body).toContain("Changing (Notion, calendar events, Drive files or Gmail drafts)");
 
     for (const kind of ["gdrive-all", "gdrive-file"]) {
       const bad = await create({ kind, target: kind === "gdrive-file" ? "https://docs.google.com/document/d/docBudget/edit" : "", decision: "allow", operation: "update" });

@@ -34,7 +34,7 @@ export interface LocalAdmin {
 
 export function localAdmin(app: App, options: LocalAdminOptions): LocalAdmin {
   const now = options.now ?? Date.now;
-  // The hosted profile only reads Gmail: no Gmail write rule, and no Gmail write access in the status.
+  // The hosted profile only reads Gmail and cannot change an event: no rule for these writes, and no Gmail write access in the status.
   const { hosted } = app.profile;
   const changes = new RuleChanges(app.db, app.rules, app.audit, () => new Date(now()), vaultDefaultOf(app), hosted ? SOURCE_WRITES : SELF_HOSTED_WRITES);
   const chain = new AuditChainMonitor(app.audit, { now, ...options.chain });

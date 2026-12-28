@@ -2,7 +2,7 @@ import { eventRow, requestKey, type AuditRow } from "./audit.js";
 import { activityDecision, majorEvent } from "../activity.js";
 import type { AgentIdentity } from "../../agent-clients.js";
 import { withdrawalVersion } from "../../application/lifecycle.js";
-import { NO_EXACT_RULE, type OwnerSummary } from "../../application/connector.js";
+import { EDIT_CARD, NO_EXACT_RULE, type OwnerSummary } from "../../application/connector.js";
 import { GMAIL_CARD, type GmailCard } from "../../gmail/text.js";
 import { EVENT_URI } from "../../calendar/uri.js";
 import { fullLine, oneLine } from "../../text.js";
@@ -52,7 +52,7 @@ const moreLines = (request: OwnerSummary): Raw | "" => {
   const card = request[GMAIL_CARD];
   if (card) return gmailFacts(card);
   const rest = headline(request)[1];
-  return rest ? html`<p class="lines">${rest}</p>` : "";
+  return rest ? html`<p class="${request[EDIT_CARD] ? "lines exact" : "lines"}">${rest}</p>` : "";
 };
 
 /** No card lists more items than this. The text says how many are missing, and the details page has them all. */
@@ -77,6 +77,9 @@ const sortQuery = (sort: ApprovalSort) => sort === "oldest" ? "?sort=oldest" : "
 /** The question in plain words, or the name of the call when the request has no question. */
 export const requestTitle = (request: Pick<OwnerSummary, "question" | "operation" | "agent">, nameOf: AgentNamer = agentName): string =>
   sentenceCase(headline(request)[0] || (request.operation ? request.operation.op.replaceAll("_", " ") : `Access request from ${nameOf(request.agent)}`));
+
+/** The title on a page. The title of an event card keeps every space. */
+const titleText = (request: OwnerSummary, title: string): Raw | string => request[EDIT_CARD] ? html`<span class="exact">${title}</span>` : title;
 
 /**
  * The real answer forms: one POST with the CSRF token of the session. "Always allow" is never an answer. It opens the
@@ -115,7 +118,7 @@ export function heroCard(request: OwnerSummary, csrf: string, now: number, optio
   return html`<section class="panel feature" data-request aria-label="Pending approval">
 ${waves}
 <div class="hero-top">${options.select ? pickBox(request, queuePreview(request, options.nameOf).review) : ""}${flow(request.agent, serviceOfRequest(request), options.nameOf)}<span class="hero-time">${when(request.created_at, now)}</span></div>
-<h2>${requestTitle(request, options.nameOf)}</h2>
+<h2>${titleText(request, requestTitle(request, options.nameOf))}</h2>
 ${moreLines(request)}${request[GMAIL_CARD] ? "" : pendingItems(request)}
 ${request.purpose ? html`<p class="purpose">${request.purpose}</p>` : ""}
 ${items > 1 ? html`<p class="purpose">This approval covers ${items} items.</p>` : ""}
@@ -147,7 +150,7 @@ function withdrawEffect(request: OwnerSummary): string {
 /** The question before a withdrawal: which request, and what the withdrawal does. `resource`: the withdrawal is only for this item of the request. */
 export function withdrawQuestion(request: OwnerSummary, nameOf: AgentNamer = agentName, resource?: string): string {
   // Without a question or a call, the title has the name of the agent already.
-  const title = `"${fullLine(requestTitle(request, nameOf), NAME_CHARS)}"${headline(request)[0] || request.operation ? ` from ${nameOf(request.agent)}` : ""}`;
+  const title = `"${request[EDIT_CARD] ? requestTitle(request, nameOf) : fullLine(requestTitle(request, nameOf), NAME_CHARS)}"${headline(request)[0] || request.operation ? ` from ${nameOf(request.agent)}` : ""}`;
   const item = resource ? request.items.find((i) => i.resource === resource) : undefined;
   const what = item ? `${itemName(request, item)} in the request ${title}` : title;
   const effect = !item ? withdrawEffect(request) : `This denies only this item.${request.items.length > 1 ? " The other items in the request do not change." : ""}`;
@@ -156,7 +159,7 @@ export function withdrawQuestion(request: OwnerSummary, nameOf: AgentNamer = age
 const withdraw = (request: OwnerSummary, csrf: string, sort: ApprovalSort, nameOf: AgentNamer) => html`<form method="post" action="/approvals/${request.id}/withdraw" class="inline" data-confirm-style="danger" data-confirm="${withdrawQuestion(request, nameOf)}">
 ${csrfField(csrf)}${sortField(sort)}<input type="hidden" name="version" value="${withdrawalVersion(request.items.filter(isApproved))}"><button class="danger">Withdraw approval</button></form>`;
 
-const subject = (request: OwnerSummary, sort: ApprovalSort, nameOf: AgentNamer) => html`<a class="subject" href="/approvals/${request.id}${sortQuery(sort)}">${requestTitle(request, nameOf)}</a>`;
+const subject = (request: OwnerSummary, sort: ApprovalSort, nameOf: AgentNamer) => html`<a class="subject" href="/approvals/${request.id}${sortQuery(sort)}">${titleText(request, requestTitle(request, nameOf))}</a>`;
 
 /** Count the normalized text so that joining whitespace alone does not require review. */
 function queueLine(value: string, limit: number) {
@@ -165,12 +168,24 @@ function queueLine(value: string, limit: number) {
   return { text: cut ? oneLine(full, limit) : full, cut };
 }
 
+/** The same for an event card: only the end can be missing. Every space and sign before it stays, and no emoji splits. */
+function exactLine(value: string, limit: number) {
+  if (value.length <= limit) return { text: value, cut: false };
+  let text = "";
+  for (const { segment } of new Intl.Segmenter("en", { granularity: "grapheme" }).segment(value)) {
+    if (text.length + segment.length >= limit) break;
+    text += segment;
+  }
+  return { text: `${text}…`, cut: true };
+}
+
 /** The queue and the bulk handler must agree on what the owner can see before allowing a request. */
 export function queuePreview(r: OwnerSummary, nameOf: AgentNamer = agentName) {
   const first = r.items.find((item) => item.state === "pending");
   const [question, details] = headline(r);
-  const title = queueLine(requestTitle(r, nameOf), 100);
-  const summary = queueLine([details, first?.description || first?.resource, r.purpose].filter(Boolean).join(" · "), 160);
+  const line = r[EDIT_CARD] ? exactLine : queueLine;
+  const title = line(requestTitle(r, nameOf), 100);
+  const summary = line([r[EDIT_CARD] ? details.replaceAll("\n", " · ") : details, first?.description || first?.resource, r.purpose].filter(Boolean).join(" · "), 160);
   const review = isWriteOperation(r.operation?.op) || r[GMAIL_CARD] !== undefined || r.items.length > 1 || title.cut || summary.cut;
   const label = question || r.operation ? `${title.text.replace(/\.$/, "")} from ${nameOf(r.agent)}` : title.text;
   return { title: title.text, summary: summary.text, review, label };
@@ -183,8 +198,8 @@ function requestRow(r: OwnerSummary, now: number, csrf: string, sort: ApprovalSo
   const count = r.unreadable ? "Deny only" : pending.length > 1 ? plural(pending.length, "item", "items") : "";
   return html`<tr data-request>
 <td>${pickBox(r, review)}</td>
-<td><div class="request${review ? " review-required" : ""}">${serviceIcon(service)}<div><span class="request-title">${SERVICE_NAME[service]} · <a class="subject" href="/approvals/${r.id}${sortQuery(sort)}">${title}</a></span>
-${count ? html`<span class="count">${count}</span>` : ""}<p class="lines">${summary}</p></div></div></td>
+<td><div class="request${review ? " review-required" : ""}">${serviceIcon(service)}<div><span class="request-title">${SERVICE_NAME[service]} · <a class="subject" href="/approvals/${r.id}${sortQuery(sort)}">${titleText(r, title)}</a></span>
+${count ? html`<span class="count">${count}</span>` : ""}<p class="${r[EDIT_CARD] ? "lines exact" : "lines"}">${summary}</p></div></div></td>
 <td>${who(r.agent, nameOf)}</td><td>${when(r.created_at, now)}</td><td><div class="row-actions">${answers(r, csrf, sort, { label, review }, undefined, hosted)}</div></td>
 </tr>`;
 }
@@ -233,7 +248,7 @@ export function approvalPage(request: OwnerSummary, csrf: string, now: number, d
 ${canWithdraw ? html`<p>${status("allow", `${plural(canWithdraw, "item is", "items are")} approved and not delivered yet.`)}</p>` : ""}
 ${facts([
     ["Agent", nameOf(request.agent)],
-    ["Question", request[GMAIL_CARD]?.headline ?? request.question],
+    ["Question", request[EDIT_CARD] ? titleText(request, request[EDIT_CARD].headline) : request[GMAIL_CARD]?.headline ?? request.question],
     // Hosted only: the names read again from the upstream for this page. They are not stored.
     ["Details", details],
     ["Purpose", request.purpose],
@@ -242,8 +257,9 @@ ${facts([
     ["Asked", fullTime(request.created_at)],
     ["Expires", fullTime(request.expires_at)],
     ["Call", request.operation ? request.operation.op : null],
-    ["Arguments", request.operation ? JSON.stringify(request.operation.args) : null],
+    ["Arguments", request.operation?.args ? JSON.stringify(request.operation.args) : null],
   ])}
+${request[EDIT_CARD] ? html`<h2>${request[EDIT_CARD].title ?? "Event"}</h2><div class="exact">${facts(request[EDIT_CARD].rows)}</div>` : ""}
 ${request[GMAIL_CARD] ? html`<h2>Email</h2>${gmailFacts(request[GMAIL_CARD])}` : ""}
 ${request.unreadable ? html`<p class="flash error">This Warden cannot read the request. You can only deny it.</p>` : ""}
 <h2>What it covers</h2>

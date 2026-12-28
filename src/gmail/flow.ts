@@ -249,7 +249,7 @@ const isClearedOperation = (value: unknown): value is ClearedOperation => {
   return !!op && typeof op === "object" && op.cleared === true && op.version === 1 && op.source === "gmail" && typeof op.tool === "string" &&
     !!op.call && op.tool === `gmail_${op.call.kind}` && typeof op.account?.id === "string" && !!op.publicArgs;
 };
-/** PayloadCodec.clear. An operation that this Warden cannot read keeps nothing. */
+/** ClearRule.clear. An operation that this Warden cannot read keeps nothing. */
 export const clearedOperation = (value: unknown): ClearedOperation | { cleared: true } => {
   if (isClearedOperation(value)) return value;
   if (!isStored(value)) return { cleared: true };
@@ -288,7 +288,7 @@ export class GmailFlow {
       ],
       available: () => this.available(),
       payload: { version: 1, check: (_op, items) => assertWholeRequestItem(items, GMAIL_REQUEST_ITEM), adopt: () => null,
-        read: (version, payload) => version === 1 && (isStored(payload) || isClearedOperation(payload)) ? payload : null, clear: clearedOperation },
+        read: (version, payload) => version === 1 && (isStored(payload) || isClearedOperation(payload)) ? payload : null, clear: { clear: clearedOperation, agentText: "clear" } },
       resume: async (ctx, requestId, answer) => ({ ...(await this.resume(ctx, requestId, answer)), items: [] }),
       owner: {
         // The request row and the audit log hold the headline only. The owner reads the full text here.

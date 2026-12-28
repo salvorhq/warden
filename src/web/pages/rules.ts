@@ -2,7 +2,7 @@ import { connectInfo } from "./connections-core.js";
 import type { AgentIdentity } from "../../agent-clients.js";
 import { CalendarPolicy } from "../../calendar/policy.js";
 import { ALL_CALENDARS, calendarUri, EVENT_URI } from "../../calendar/uri.js";
-import { DrivePolicy, type DriveTarget } from "../../drive/policy.js";
+import { DrivePolicy, isOptIn, type DriveTarget } from "../../drive/policy.js";
 import { ALL_DRIVE, FILE_URI, fileUri, FOLDER_URI, folderUri } from "../../drive/uri.js";
 import { GranolaPolicy } from "../../granola/policy.js";
 import { ALL_GRANOLA } from "../../granola/types.js";
@@ -21,18 +21,27 @@ import { addButton, agentIcon, csrfField, detailHeading, dialogHeading, flow, in
 /* ---------- Rules ---------- */
 
 const OPERATIONS = [["*", "Any kind of request"], ["search", "Searching"], ["read", "Opening and reading"], ["digest", "Getting a digest"], ["transcript", "Reading transcripts"], ["private_notes", "Reading private notes"],
-  ["create", "Adding (Notion pages, calendar events or Drive files)"], ["update", "Changing (Notion or Drive files)"], ["move", "Moving (Notion or Drive files)"], ["comment", "Commenting (Notion)"], ["delete", "Deleting (Notion)"]] as const;
-/** The labels of self-hosted Warden, which can also write to Gmail. The one for "delete" says that no rule can allow it there. */
-const GMAIL_OPTIONS: Partial<Record<string, string>> = {
-  create: "Adding (Notion pages, calendar events, Drive files or Gmail drafts)", update: "Changing (Notion, Drive files or Gmail drafts)",
-  move: "Moving (Notion or Drive files), or changing Gmail labels", delete: "Deleting (Notion, or Gmail with Deny or Ask only)",
+  ["create", "Adding (Notion pages, calendar events or Drive files)"], ["update", "Changing (Notion or Drive files)"], ["move", "Moving (Notion or Drive files)"], ["comment", "Commenting (Notion)"], ["delete", "Deleting (Notion)"],
+  ["copy", "Copying (Drive files into one folder)"], ["restore", "Restoring from the trash (Drive files in one folder)"]] as const;
+/**
+ * The labels of self-hosted Warden, which can also change a calendar event, move a Drive file to the trash and write to Gmail. The
+ * one for "delete" says that no rule can allow it in these three.
+ */
+const SELF_HOSTED_LABEL: Partial<Record<string, string>> = {
+  create: "Adding (Notion pages, calendar events, Drive files or Gmail drafts)", update: "Changing (Notion, calendar events, Drive files or Gmail drafts)",
+  move: "Moving (Notion or Drive files), or changing Gmail labels",
+  delete: "Deleting (Notion, calendar events and Gmail with Deny or Ask only, or moving Drive files to the trash with Deny only)",
 };
-/** `readOnly`: the rule is for a source that Warden only reads, so no change of it is a choice. A saved value stays. */
+/** A change. Only a rule for that exact change can allow it. */
+const isChange = (op: string): boolean => WRITE_OPS.has(op as NotionOp) || op === "copy" || op === "restore";
+/** `readOnly`: the rule is for a source that Warden only reads, so no change of it is a choice. A saved value stays. The hosted service has no opt-in for Drive. */
 const operationOptions = (value: string, hosted: boolean, readOnly = false) =>
-  OPERATIONS.filter(([o]) => !readOnly || o === value || !WRITE_OPS.has(o as NotionOp)).map(([o, label]) => html`<option value="${o}"${selected(value === o)}>${(hosted ? undefined : GMAIL_OPTIONS[o]) ?? label}</option>`);
-/** The words for a saved rule on Gmail that names a change. */
+  OPERATIONS.filter(([o]) => !(hosted && isOptIn(o)) && (!readOnly || o === value || !isChange(o))).map(([o, label]) => html`<option value="${o}"${selected(value === o)}>${(hosted ? undefined : SELF_HOSTED_LABEL[o]) ?? label}</option>`);
+/** The words for a saved rule on a calendar, on Google Drive or on Gmail that names a change. */
+const CALENDAR_LABEL: Partial<Record<string, string>> = { update: "Changing calendar events", delete: "Deleting calendar events" };
+const DRIVE_LABEL: Partial<Record<string, string>> = { delete: "Moving Drive files to the trash", copy: "Copying Drive files", restore: "Restoring Drive files from the trash" };
 const GMAIL_LABEL: Partial<Record<string, string>> = { create: "Saving new drafts", update: "Changing drafts", move: "Changing labels", delete: "Trash and deleting drafts" };
-/** The same changes inside a sentence, for a warning about the Allow rules that can apply. */
+/** The same changes of Gmail inside a sentence, for a warning about the Allow rules that can apply. */
 const GMAIL_WORD: Partial<Record<string, string>> = { create: "saving new drafts", update: "changing drafts", move: "changing labels" };
 
 const GMAIL_WRITES = ["create", "update", "move"] as const;
@@ -145,10 +154,12 @@ export function removalVersions(rules: RuleRow[], vaultDefault?: VaultDefaultOf)
 const DRIVE_OPS: readonly DriveOperationName[] = ["search", "read", "create", "update", "move"];
 
 const CALENDAR_OPS: readonly CalendarOperationName[] = ["search", "read", "create"];
+/** The opt-ins that a Deny for another kind of request in Drive also stops. */
+const DENY_STOPS: Partial<Record<RuleOperation, readonly Op[]>> = { read: ["copy", "restore"], create: ["copy"], update: ["restore"], move: ["restore"], delete: ["restore"] };
 const DRIVE_READS: readonly DriveOperationName[] = ["search", "read"];
-const DRIVE_WORD: Partial<Record<DriveOperationName, string>> = { search: "searching", read: "reading", create: "adding files", update: "changing files", move: "moving files" };
+const DRIVE_WORD: Partial<Record<Op, string>> = { search: "searching", read: "reading", create: "adding files", update: "changing files", move: "moving files", copy: "copying files", restore: "restoring files from the trash" };
 const inWords = (words: readonly string[]): string => (words.length > 1 ? `${words.slice(0, -1).join(", ")} and ${words.at(-1)}` : words.join(""));
-const driveWords = (ops: readonly DriveOperationName[]): string => inWords(ops.map((op) => DRIVE_WORD[op] ?? op));
+const driveWords = (ops: readonly Op[]): string => inWords(ops.map((op) => DRIVE_WORD[op] ?? op));
 
 /** The decision for each kind of request. null: no rule opens it and no rule blocks it, so it is closed. */
 type DriveByOperation = Map<DriveOperationName, Decision | null>;
@@ -164,7 +175,7 @@ const NO_EFFECT: Removal = { off: false, text: "", affected: [] };
 
 type Op = Exclude<RuleOperation, "*">;
 const OP_WORD: Record<Op, string> = { search: "searching", read: "reading", digest: "getting a digest", transcript: "reading transcripts", private_notes: "reading private notes",
-  create: "adding", update: "changing", move: "moving", comment: "commenting", delete: "deleting" };
+  create: "adding", update: "changing", move: "moving", comment: "commenting", delete: "deleting", copy: "copying", restore: "restoring" };
 const OP_ORDER = Object.keys(OP_WORD) as Op[];
 
 /** The resource that covers all of one integration. */
@@ -175,13 +186,14 @@ const DENY_WINS: ReadonlySet<ConnectorId> = new Set(["google-calendar", "google-
 const ANY_KIND: Record<ConnectorId, readonly Op[]> = { gmail: ["search", "read", "digest"], "google-calendar": ["search", "read"], "google-drive": ["search", "read"], notion: ["search", "read"],
   granola: ["search", "read", "transcript"], whatsapp: ["search", "read", "digest"] };
 /** A target with nothing inside it. A rule on one of them never applies to another one. */
-const LEAF: ReadonlySet<string> = new Set(["Drive file rule", "Google calendar rule", "Google calendar event rule", "email address rule", "WhatsApp chat rule", "Granola meeting rule"]);
+const LEAF: ReadonlySet<string> = new Set(["Drive file rule", "Google calendar rule", "Google calendar event rule", "email address rule", "WhatsApp chat rule", "Granola meeting rule", "Drive copy or restore rule"]);
 /** The target types that decide about a whole search in Gmail and WhatsApp. */
 const WIDE_KINDS: ReadonlySet<TargetKind> = new Set<TargetKind>(["email-all", "email-account", "whatsapp-all"]);
 const RULE_NOUN: Partial<Record<TargetKind, string>> = { "email-address": "email address rule", "email-domain": "email domain rule", "email-account": "email account rule", "whatsapp-chat": "WhatsApp chat rule",
   "granola-folder": "Granola folder rule", "granola-meeting": "Granola meeting rule", "notion-page": "Notion page rule", "notion-database": "Notion database rule", "gcal-calendar": "Google calendar rule",
   "gdrive-folder": "Drive folder rule", "gdrive-file": "Drive file rule", label: "label rule" };
-const nounOf = (r: RuleRow, id: ConnectorId): string => EVENT_URI.test(r.resource) ? "Google calendar event rule" : RULE_NOUN[kindOf(r.resource)] ?? `${r.operation === "*" ? "general" : "operation"} rule for all of ${CONNECTOR_NAME[id]}`;
+const OPT_IN_NOUN = "Drive copy or restore rule";
+const nounOf = (r: RuleRow, id: ConnectorId): string => EVENT_URI.test(r.resource) ? "Google calendar event rule" : id === "google-drive" && r.decision !== "deny" && isOptIn(r.operation) ? OPT_IN_NOUN : RULE_NOUN[kindOf(r.resource)] ?? `${r.operation === "*" ? "general" : "operation"} rule for all of ${CONNECTOR_NAME[id]}`;
 
 /** The integrations that read the label rules (EmailPolicy, MessagePolicy). The page does not know which chats and addresses have a label. */
 const LABEL_READERS: readonly ConnectorId[] = ["gmail", "whatsapp"];
@@ -209,7 +221,9 @@ function passes(r: RuleRow, id: ConnectorId): readonly Op[] {
   if (r.operation === "*") return ANY_KIND[id];
   // A label rule can name a kind of request that its integrations do not have.
   if (kindOf(r.resource) === "label") return ANY_KIND[id].filter((op) => op === r.operation);
-  const write = WRITE_OPS.has(r.operation as NotionOp);
+  const write = isChange(r.operation);
+  // No rule allows a deletion of a calendar event (CalendarEditPolicy) or a move of a Drive file to the trash (DriveEditPolicy).
+  if ((id === "google-calendar" || id === "google-drive") && r.operation === "delete") return [];
   // Gmail: only a rule on one account can allow a change of drafts or labels. No rule allows a deletion.
   if (write && id === "gmail" && (r.operation === "delete" || kindOf(r.resource) !== "email-account")) return [];
   return write && (r.resource === ALL_OF[id] || FILE_URI.test(r.resource)) ? [] : [r.operation];
@@ -226,9 +240,10 @@ interface AllowRules { affected: string[]; count: number; nouns: Map<string, num
  * same target replaces `drop`, so only the query approval can go away.
  */
 interface AllowQuery { drop?: RuleRow | undefined; removed?: boolean; denied?: boolean; beside?: RuleRow; ops?: readonly Op[] | undefined; noun?: ((noun: string, source: RuleRow["source"]) => boolean) | undefined }
-const isFileRule = (noun: string): boolean => noun === RULE_NOUN["gdrive-file"];
-/** A Drive rule that gives access. A file rule never does (DrivePolicy). */
-const givesAccess = (r: RuleRow): boolean => r.decision !== "deny" && (r.resource === ALL_DRIVE || FOLDER_URI.test(r.resource));
+/** A Drive rule that needs the access of another rule: a file rule, and an opt-in to a copy or a restore. */
+const isFileRule = (noun: string): boolean => noun === RULE_NOUN["gdrive-file"] || noun === OPT_IN_NOUN;
+/** A Drive rule that gives access. A file rule, and a rule for a copy or a restore, never does (DrivePolicy). */
+const givesAccess = (r: RuleRow): boolean => r.decision !== "deny" && !isOptIn(r.operation) && (r.resource === ALL_DRIVE || FOLDER_URI.test(r.resource));
 /** An Ask rule hides this Allow rule on the same target. The agent's own rule, and a rule for the exact kind of request, come first. */
 const hides = (ask: RuleRow, r: RuleRow): boolean => (r.agent === ask.agent && r.source === ask.source ? r.operation === "*" : ask.agent !== "*");
 /** An owner rule that decides about a whole search in Gmail or WhatsApp. */
@@ -330,7 +345,7 @@ class RuleIndex {
             if (who && who !== "*") this.wideAgents.set(`${id} ${op}`, (this.wideAgents.get(`${id} ${op}`) ?? new Set<string>()).add(who));
           }
         }
-      } else if (r.decision === "ask" && FOLDER_URI.test(r.resource)) {
+      } else if (r.decision === "ask" && FOLDER_URI.test(r.resource) && !isOptIn(r.operation)) {
         this.askFolders.set(r.agent, (this.askFolders.get(r.agent) ?? 0) + 1);
         this.askFolderCount++;
         for (const who of [r.agent, ""]) this.askFolderDigests.set(who, (this.askFolderDigests.get(who) ?? 0n) + this.digestOf(r));
@@ -471,7 +486,7 @@ class RuleIndex {
     const anyone = agent === "*";
     const walls = DENY_WINS.has(id) ? [this.denied("*", ALL_OF[id], drop), ...(anyone ? [] : [this.denied(agent, ALL_OF[id], drop)])] : [];
     const leaf = drop && LEAF.has(nounOf(drop, id)) ? nounOf(drop, id) : undefined;
-    const needsAccess = id === "google-drive" && removed && drop?.decision !== "deny" ? drop : undefined;
+    const needsAccess = id === "google-drive" && removed && drop && givesAccess(drop) ? drop : undefined;
     // Without access, no file rule of this agent applies.
     const noFiles = needsAccess !== undefined && !this.keepsAccess(anyone ? "" : agent, needsAccess);
     // The counts do not know `drop` or `beside`, so the rules on that target leave the counts and get an answer of their own.
@@ -713,14 +728,14 @@ class RuleIndex {
 
   /** Another Drive folder has an Ask rule that can apply to this agent ("*": to any agent), without the rule `r`. */
   asksInFolder(agent: string, r: RuleRow): boolean {
-    const here = FOLDER_URI.test(r.resource) ? this.rowsFor(agent, r.resource).filter((x) => x.decision === "ask").length : 0;
+    const here = FOLDER_URI.test(r.resource) ? this.rowsFor(agent, r.resource).filter((x) => x.decision === "ask" && givesAccess(x)).length : 0;
     return (agent === "*" ? this.askFolderCount : (this.askFolders.get(agent) ?? 0) + (this.askFolders.get("*") ?? 0)) > here;
   }
 
   /** Every Ask rule on a Drive folder that asksInFolder counts, as the sum of ruleDigest. */
   asksInFolderDigest(agent: string, r: RuleRow): string {
     const sum = (who: string) => this.askFolderDigests.get(who) ?? 0n;
-    const here = FOLDER_URI.test(r.resource) ? this.rowsFor(agent, r.resource).filter((x) => x.decision === "ask") : [];
+    const here = FOLDER_URI.test(r.resource) ? this.rowsFor(agent, r.resource).filter((x) => x.decision === "ask" && givesAccess(x)) : [];
     return `${here.reduce((left, x) => left - this.digestOf(x), agent === "*" ? sum("") : sum(agent) + sum("*"))}`;
   }
   /** Every rule on all of Drive, as the sum of ruleDigest. nearAgents stops after some agents, and the version must not. */
@@ -776,7 +791,7 @@ function mayAllow(found: AllowRules | null, id: ConnectorId | "vault", agent: st
   if (!found) return "";
   const who = agent !== "*" ? found.nameOf(agent) : found.agents.includes("*") ? "any agent" : found.agents.length > NAMED ? "several agents" : inWords(found.agents.map(found.nameOf));
   const named = found.named.slice(0, NAMED).map((uri) => targetPhrase(uri, names));
-  const ops = id === "google-drive" ? driveWords(found.ops as DriveOperationName[]) : inWords(found.ops.map((op) => (id === "gmail" && !found.hosted ? GMAIL_WORD[op] : undefined) ?? OP_WORD[op]));
+  const ops = id === "google-drive" ? driveWords(found.ops) : inWords(found.ops.map((op) => (id === "gmail" && !found.hosted ? GMAIL_WORD[op] : undefined) ?? OP_WORD[op]));
   const rules = found.count === 1 ? "1 Allow rule" : `${found.count} Allow rules`;
   return `${already ? `${rules} can` : `This can let ${rules}`} take effect for ${who} without your approval: ${nounsOf(found)}${named.length ? `, such as ${inWords(named)}` : ""}.${ops ? ` Without a question: ${ops}.` : ""}`;
 }
@@ -837,13 +852,15 @@ export function fullDriveAccess(rules: RuleRow[] | RuleIndex, agents: string[]):
 function driveEffect(rules: RuleIndex, r: RuleRow, folder?: string): { now: Decision; note: string; except: string } {
   const by = driveByOperation(rules, r.agent, folder);
   const ops = DRIVE_OPS.filter((op) => r.operation === "*" || r.operation === op);
+  // A copy needs access to add files, and a restore needs access to change them (DriveEditPolicy).
+  if (r.decision === "allow" && isOptIn(r.operation) && by.get(r.operation === "copy" ? "create" : "update") === null) return { now: r.decision, note: " It needs another rule that gives access to the folder.", except: "" };
   if (r.decision === "deny" || !ops.length) return { now: r.decision, note: "", except: "" };
   const closed = ops.filter((op) => by.get(op) === "deny" || by.get(op) === null);
   if (closed.length === ops.length) return { now: "deny", note: " Another rule blocks this now.", except: "" };
   const asks = r.decision === "allow" ? ops.filter((op) => DRIVE_READS.includes(op) && by.get(op) === "ask") : [];
   const opens = r.decision === "ask" ? ops.filter((op) => by.get(op) === "allow") : [];
   // The nearest folder with a rule decides, so a rule on all of Drive does not count in a folder with an Ask rule.
-  const passing = r.decision === "ask" ? rules.allows("google-drive", r.agent, { beside: r, ops: ops.filter((op) => !closed.includes(op)), noun: folder ? (noun) => !noun.includes(" for all of ") : undefined }) : null;
+  const passing = r.decision === "ask" ? rules.allows("google-drive", r.agent, { beside: r, ops: [...ops.filter((op) => !closed.includes(op)), ...(r.operation === "*" ? ["copy", "restore"] as const : [])], noun: folder ? (noun) => !noun.includes(" for all of ") : undefined }) : null;
   return {
     except: passing ? `, except where a custom Allow rule applies: ${nounsOf(passing)}` : "",
     now: closed.length || asks.length ? "ask" : r.decision,
@@ -876,9 +893,13 @@ function removalOf(rules: RuleIndex, r: RuleRow, names?: ChatNames): Removal {
   // An Ask for any kind of request never applies to a change in Notion (NotionPolicy), so its removal opens no change.
   // It never applies to private notes in Granola either (GranolaPolicy), so they count only next to a read.
   const open = r.decision !== "ask" || r.operation !== "*" ? undefined : id === "notion" ? ANY_KIND.notion : id === "granola" ? OP_ORDER.filter((op) => op !== "private_notes") : undefined;
-  // A Deny for reading in Gmail also stops each change there (GmailWritePolicy). The hosted service makes no change.
-  const writes: readonly Op[] = !rules.hosted && r.decision === "deny" && r.operation === "read" && readersOf(r).includes("gmail") ? GMAIL_WRITES : [];
-  const ops = open ?? (r.operation === "*" || (id === "google-drive" && r.decision !== "deny") ? undefined : [r.operation, ...writes]);
+  // A Deny for reading in Gmail also stops each change there (GmailWritePolicy), and one in a calendar stops each change of an
+  // event there (CalendarEditPolicy). A Deny for another kind of request in Drive can also stop a copy or a restore (DriveEditPolicy).
+  // The hosted service makes none of them.
+  const writes: readonly Op[] = rules.hosted || r.decision !== "deny" || r.operation === "*" ? []
+    : id === "google-drive" ? DENY_STOPS[r.operation] ?? []
+    : r.operation !== "read" ? [] : readersOf(r).includes("gmail") ? GMAIL_WRITES : connectorOf(r.resource) === "google-calendar" ? ["update"] : [];
+  const ops = open ?? (r.operation === "*" || (id === "google-drive" && r.decision !== "deny" && !isOptIn(r.operation)) ? undefined : [r.operation, ...writes]);
   // A digest needs its own check: a Deny on one folder or meeting for any kind of request blocks it.
   const inner = r.decision === "deny" && insideGranola(r);
   const wanted = inner ? (ops ?? OP_ORDER).filter((op) => op !== "digest") : ops;
@@ -936,7 +957,7 @@ function removalOf(rules: RuleIndex, r: RuleRow, names?: ChatNames): Removal {
     affected.push(rules.allDriveDigest());
   }
   // An Ask rule of a folder gives access too. Only a Deny, or a rule for one kind of request, can hide it.
-  const asksToo = (r.decision === "deny" || r.operation !== "*") && rules.asksInFolder(r.agent, r);
+  const asksToo = (r.decision === "deny" || r.operation !== "*") && !isOptIn(r.operation) && rules.asksInFolder(r.agent, r);
   if (asksToo) affected.push(rules.asksInFolderDigest(r.agent, r));
   if (warning) text.push(warning);
   else if (asksToo) text.push(`This can give ${r.agent === "*" ? "an agent" : rules.nameOf(r.agent)} more access to a Google Drive folder that has an Ask rule.`);
@@ -1153,7 +1174,12 @@ ${unavailable.map((id) => html`<tr class="unavailable" aria-disabled="true"><th 
 /* The custom rules */
 
 const ruleService = (resource: string): ServiceId => connectorOf(resource) ?? (kindOf(resource) === "label" ? "label" : "vault");
-const operationLabel = (operation: string, resource: string) => (connectorOf(resource) === "gmail" ? GMAIL_LABEL[operation] : undefined) ?? OPERATIONS.find(([op]) => op === operation)?.[1] ?? operation.replaceAll("_", " ");
+/** The words of the source for a saved rule that names a change of it. */
+const sourceLabel = (operation: string, resource: string): string | undefined => {
+  const id = connectorOf(resource);
+  return id === "google-calendar" ? CALENDAR_LABEL[operation] : id === "google-drive" ? DRIVE_LABEL[operation] : id === "gmail" ? GMAIL_LABEL[operation] : undefined;
+};
+const operationLabel = (operation: string, resource: string) => sourceLabel(operation, resource) ?? OPERATIONS.find(([op]) => op === operation)?.[1] ?? operation.replaceAll("_", " ");
 
 const ruleScope = (r: RuleRow, names?: ChatNames, hosted = false) =>
   `${r.operation === "read" && deniesGmailWrites(r, hosted) ? "Opening, reading, changing and sending" : operationLabel(r.operation, r.resource)} · ${ruleTarget(r, names, hosted)}`;
@@ -1240,7 +1266,7 @@ function addWarnings(index: RuleIndex, agents: string[], ids: readonly Connector
     // A Deny on all of Granola wins over the new rule and over each meeting rule, unless the new rule takes its place.
     const opsOf = (agent: string) => index.leftOpen(id, agent, index["find"](agent, ALL_GRANOLA, "owner"));
     const warnings = id === "google-drive"
-      ? each((agent) => (["*", ...DRIVE_READS] as const).map((op) => [op, mayAllow(index.allows(id, agent, { noun: isFileRule, ops: op === "*" ? undefined : [op] }), id, agent, names)]))
+      ? each((agent) => ([["*"], ["search", "search"], ["read", "read"], ["create", "copy"], ["update", "restore"]] as const).map(([op, opens]) => [op, mayAllow(index.allows(id, agent, { noun: isFileRule, ops: opens && [opens] }), id, agent, names)]))
       : each((agent) => [["*", mayAllow(index.allows(id, agent, { ops: opsOf(agent) }), id, agent, names, true)]]);
     if (!Object.keys(warnings).length) continue;
     if (id === "google-drive") found["gdrive-folder"] = found["gdrive-all"] = [{ on: ["ask", "allow"], agents: warnings }];
@@ -1252,7 +1278,7 @@ function addWarnings(index: RuleIndex, agents: string[], ids: readonly Connector
     // In Granola, an Allow for reading also opens the private notes of the meetings that it lets pass itself.
     const decisions: Decision[][] = readers.includes("granola") ? [["ask"], ["allow"]] : [["ask", "allow"]];
     for (const on of decisions) {
-      const warnings = each((agent) => (["*", ...OP_ORDER.filter((op) => !WRITE_OPS.has(op as NotionOp))] as const).map((op) => {
+      const warnings = each((agent) => (["*", ...OP_ORDER.filter((op) => !isChange(op))] as const).map((op) => {
         const texts = readers.flatMap((id) => {
           const ops = index.uncovers(id, kind, agent, op);
           const allows = ops.length ? index.allows(id, agent, { ops, noun: (name, source) => nouns.has(name) || (source === "grant" && id !== "granola") }) : null;

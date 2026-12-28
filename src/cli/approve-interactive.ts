@@ -1,4 +1,4 @@
-import type { OwnerSummary } from "../application/connector.js";
+import { EDIT_CARD, type OwnerSummary } from "../application/connector.js";
 import { OwnerDecisionError } from "../application/lifecycle.js";
 import type { OwnerQueue } from "../owner-queue.js";
 import { renderApprovalDecision, approvalDetailParts } from "./detail-views.js";
@@ -6,18 +6,18 @@ import { terminal, type Terminal } from "./interactive.js";
 import { agentCells, count, fitAgentText, text } from "./list-views.js";
 import { Prompter } from "./prompts.js";
 import { UNKNOWN, type Command } from "./shared.js";
-import { cells, pad, wrap, type Ui } from "./ui.js";
+import { cells, clean, pad, wrap, type Ui } from "./ui.js";
 
 type Queue = Pick<OwnerQueue, "list" | "show" | "decide">;
 
 function row(ui: Ui, request: OwnerSummary, selected: boolean): string {
   const { glyphs: g, width } = ui;
   const mark = selected ? ui.tone("gold", g.arrow) : pad("", cells(g.arrow));
-  const short = (value: string, size: number) => {
-    const safe = text(value);
+  const card = request.unreadable ? undefined : request[EDIT_CARD];
+  const short = (value: string, size: number, safe = text(value)) => {
     if (agentCells(safe) <= size) return safe + " ".repeat(size - agentCells(safe));
     let out = "";
-    for (const char of safe) {
+    for (const { segment: char } of new Intl.Segmenter("en", { granularity: "grapheme" }).segment(safe)) {
       if (agentCells(out + char + g.more) > size) break;
       out += char;
     }
@@ -26,12 +26,12 @@ function row(ui: Ui, request: OwnerSummary, selected: boolean): string {
   const date = new Date(request.expires_at);
   const expires = Number.isFinite(date.getTime()) ? date.toISOString().slice(5, 16).replace("T", " ") + " UTC" : "unknown";
   const source = request.operation?.op ?? request.items[0]?.resource.split(":")[0] ?? "";
-  const summary = request.unreadable ? "Deny only" : request.question || request.purpose;
+  const summary = request.unreadable ? "Deny only" : card ? clean(card.headline) : request.question || request.purpose;
   const fields = [short(request.id, 10), short(request.agent, 12), short(source, 9)].join(" ");
   const prefix = mark + " " + fields + " ";
   const suffix = "  " + count(request.items.length, "item") + "  " + expires;
   const room = width - agentCells(g.arrow + " " + fields + " " + suffix);
-  const line = room >= 6 ? prefix + short(summary, room) + ui.tone("dim", suffix)
+  const line = room >= 6 ? prefix + short(summary, room, card ? summary : undefined) + ui.tone("dim", suffix)
     : mark + " " + short([text(request.id).slice(0, 10), request.agent, source, summary, suffix].join(" "), width - agentCells(g.arrow) - 1);
   return selected ? ui.bold(line) : line;
 }

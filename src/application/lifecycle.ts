@@ -143,11 +143,11 @@ const DEPS = new WeakMap<Lifecycle, LifecycleDeps>(); // module-state-ok: keyed 
 const depsOf = (life: Lifecycle): LifecycleDeps => DEPS.get(life)!;
 
 /**
- * The audit log is permanent, and the agent writes the purpose and the task ID itself. So an entry of a connector whose content
- * must not stay (PayloadCodec.clear) has neither. The pending request keeps both for the owner until it is finished.
+ * The audit log is permanent, and the agent writes the purpose and the task ID itself, so they can repeat the content. An entry of
+ * a connector that clears them (ClearRule.agentText) has neither. The pending request keeps both for the owner until it is finished.
  */
 const auditEntry = (connector: AnyConnector | undefined, entry: AuditEntry): AuditEntry =>
-  connector?.payload.clear ? { ...entry, purpose: null, task_id: null } : entry;
+  connector?.payload.clear?.agentText === "clear" ? { ...entry, purpose: null, task_id: null } : entry;
 
 const WARDEN_UNAVAILABLE = (): WardenResponse => ({ status: "not_available", items: [], pending: null, message: null });
 
@@ -277,8 +277,9 @@ export class Call {
    *  - the request expires first: a form never stays open past the expiry, for each value of syncWaitMs.
    *  - nobody answers: the call stays open until syncWaitMs after the creation of the request, then the result is "pending".
    * It throws when the caller is gone. Nothing is claimed then, and the request stays in the queue.
+   * `ownerOnly`: the client gets no form and no text of the prompt. Only the web page and the local command can answer.
    */
-  async prompt(prompt: Omit<ApprovalPrompt, "requestId" | "agent">): Promise<ApprovalResult> {
+  async prompt(prompt: Omit<ApprovalPrompt, "requestId" | "agent">, { ownerOnly = false }: { ownerOnly?: boolean } = {}): Promise<ApprovalResult> {
     const pending: ApprovalResult = { kind: "pending" };
     const request = this.request();
     if (!request) return pending;
@@ -288,7 +289,7 @@ export class Call {
     const asked = new Set(prompt.items.map((item) => item.uri));
     const start = request.items.filter((item) => item.state === "pending" || asked.has(item.resource)).map((item) => item.resource);
     if (!request.items.some((item) => item.state === "pending")) return pending;
-    const path = this.path();
+    const path = ownerOnly ? "owner" : this.path();
     // The agent asks in its chat, so it needs the pending answer now. Chat cannot approve a change, so a change waits as usual.
     if (path === "chat" && !changes(prompt)) return pending;
     const { signal } = this.ctx;
@@ -655,7 +656,7 @@ export class Lifecycle {
   register<C extends AnyConnector>(connector: C): C {
     if (this.registry.has(connector.id)) throw new Error(`A connector with the id ${connector.id} exists already.`);
     this.registry.set(connector.id, connector as Connector);
-    if (connector.payload.clear) this.deps.pending.clearWith(connector.id, connector.payload.clear);
+    if (connector.payload.clear) this.deps.pending.clearWith(connector.id, connector.payload.version, connector.payload.clear);
     return connector;
   }
   connector(id: string): Connector | undefined { return this.registry.get(id); }
@@ -774,6 +775,11 @@ export class Lifecycle {
 
   /* ---------- The owner ---------- */
 
+  /** The question of a request for the audit log, after the change. A finished Calendar write has a general one, with no event details. */
+  private questionNow(request: PendingRequest): string | null {
+    return (this.deps.pending.peek(request.id) ?? request).question;
+  }
+
   private ownerRequest(id: string): PendingRequest {
     const request = this.deps.pending.get(id);
     if (!request) throw new OwnerDecisionError("not_found", "No owner request has this ID.");
@@ -838,7 +844,7 @@ export class Lifecycle {
       answers: () => Object.fromEntries(selected.map((item) => [item.resource, "deny" as const])),
       record: (changed) => ({
         entry: {
-          question: this.deps.hosted ? HOSTED_UNREADABLE_QUESTION : request.question,
+          question: this.deps.hosted ? HOSTED_UNREADABLE_QUESTION : this.questionNow(request),
           items: changed.map((uri) => ({ resource: uri, rule: "unreadable request", decision: "deny" as const, approval: "deny" as const, outcome: "denied", delivered_count: 0 })),
         },
         result: { changed: changed.length, denied: changed.length },
@@ -899,7 +905,7 @@ export class Lifecycle {
       if (changed.length !== approved.length) throw new OwnerDecisionError("refused", WITHDRAW_TOO_LATE);
       const source = this.resolve(request)?.connector.source;
       this.deps.audit.append(auditEntry(this.storedBy(request), {
-        ts: this.now().toISOString(), agent: request.agent, tool: "owner_decision", question: this.deps.hosted ? HOSTED_WITHDRAWN_QUESTION : request.question,
+        ts: this.now().toISOString(), agent: request.agent, tool: "owner_decision", question: this.deps.hosted ? HOSTED_WITHDRAWN_QUESTION : this.questionNow(request),
         purpose: request.purpose, task_id: request.task_id, jev: null,
         items: changed.map((uri) => ({ resource: uri, rule: "approval withdrawn", decision: "deny" as const, approval: "deny" as const, outcome: "denied", delivered_count: 0 })),
         approval_path: "owner", weak: false, status: "approval_withdrawn", request_id: id,

@@ -19,10 +19,11 @@ export type ToolName = keyof ConnectorToolNames
   /** the owner closed an external write whose result Warden did not know. */
   | "write_reconcile"
   /** Google Calendar tools. */
-  | "gcal_list_calendars" | "gcal_list_events" | "gcal_get_event" | "gcal_create_event"
+  | "gcal_list_calendars" | "gcal_list_events" | "gcal_get_event" | "gcal_create_event" | "gcal_update_event" | "gcal_delete_event" | "gcal_respond_event"
   /** Google Drive tools. */
   | "gdrive_search" | "gdrive_list_folder" | "gdrive_get_file" | "gdrive_read_file"
   | "gdrive_create_file" | "gdrive_update_file" | "gdrive_upload_file" | "gdrive_move_file"
+  | "gdrive_trash_file" | "gdrive_restore_file" | "gdrive_copy_file" | "gdrive_share_file"
   /**
    * Historical GAIA audit entries only. Warden no longer writes them, but old audit logs hold them, and the
    * Activity page and the hash chain check must still read them. memory_capture, memory_forget, memory_correct and
@@ -133,16 +134,16 @@ export interface ApprovalPrompt {
   /** a Notion request. Item descriptions hold the plain-language summary. */
   notion?: { write: boolean };
   /** a Google Calendar request. `question` holds the plain-language summary. */
-  calendar?: { create: boolean };
+  calendar?: { create: boolean; edit?: true };
   /** a Google Drive request. `question` holds the plain-language summary. */
-  drive?: { write: boolean };
+  drive?: { write: boolean; edit?: true };
   /** a Gmail change. `question` holds the full text of the change, on several lines. */
   gmail?: true;
 }
 
 /** True for a request to change something. Chat approval never covers it. */
 export const changes = (prompt: Pick<ApprovalPrompt, "notion" | "calendar" | "drive" | "gmail">): boolean =>
-  Boolean(prompt.notion?.write || prompt.calendar?.create || prompt.drive?.write || prompt.gmail);
+  Boolean(prompt.notion?.write || prompt.calendar?.create || prompt.calendar?.edit || prompt.drive?.write || prompt.gmail);
 
 export type ApprovalResult =
   | { kind: "answered"; answers: Record<string, ItemAnswer> }

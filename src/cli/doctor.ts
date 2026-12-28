@@ -124,8 +124,8 @@ export async function doctorRows(only: string | undefined, config: Config, openA
         else rows.push({ source: `gmail ${a.id}`, status: "warn", detail: `not checked or not available (${a.status_detail ?? "unknown"})`, fix: `warden google check ${a.id}` });
         const calendar = calendarAccessOf(set.scope);
         const drive = driveAccessOf(set.scope);
-        rows.push(calendar.write ? { source: `calendar ${a.id}`, status: "ok", detail: "read and new events" }
-          : { source: `calendar ${a.id}`, status: "warn", detail: calendar.read ? "read only, new events are off" : "off", fix: reconsent });
+        rows.push(calendar.write ? { source: `calendar ${a.id}`, status: "ok", detail: "read, new events and changes" }
+          : { source: `calendar ${a.id}`, status: "warn", detail: calendar.read ? "read only, new events and changes are off" : "off", fix: reconsent });
         rows.push(drive.write ? { source: `drive ${a.id}`, status: "ok", detail: "read and write" }
           : { source: `drive ${a.id}`, status: "warn", detail: drive.read ? "read only" : "off", fix: reconsent });
       }

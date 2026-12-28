@@ -216,6 +216,8 @@ export function notionPromptText(p: ApprovalPrompt): string {
 
 export function calendarPromptText(p: ApprovalPrompt): string {
   const summary = p.question ?? "";
+  // A change of an existing event: one line for each field, with the text before and after. editCard makes each value one line.
+  if (p.calendar?.edit) return `${card(p, "change your Google Calendar")}\n\n${summary}`;
   const calendar = (text: string) => fullLine(text).replace(/^(your|the) calendar\b/, "$1 Google Calendar");
   if (summary === "List your Google calendars (names only).") return card(p, "list the names of your Google calendars");
   if (summary.startsWith("List the events in ")) return card(p, `read the events and their files in ${calendar(summary.slice("List the events in ".length))}`);
@@ -239,6 +241,8 @@ export function calendarPromptText(p: ApprovalPrompt): string {
 }
 
 export function drivePromptText(p: ApprovalPrompt): string {
+  // Trash, restore, copy and share: one line for each fact. The card makes each value one line.
+  if (p.drive?.edit) return `${card(p, "change your Google Drive")}\n\n${p.question ?? ""}`;
   const summary = (p.question ?? "").split("\n").map((line) => fullLine(line)).filter(Boolean)
     .map((line) => /[.!?]$/.test(line) ? line : line + ".").join(" ");
   if (!summary) return card(p, `${p.drive?.write ? "change" : "read"} your Google Drive`);

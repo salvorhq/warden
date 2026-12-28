@@ -16,7 +16,9 @@ function fixture() {
 }
 function snapshot(db: Database.Database) {
   const tables = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name != 'schema_version' ORDER BY name").all() as { name: string }[];
-  return Object.fromEntries(tables.map(({ name }) => [name, db.prepare(`SELECT * FROM "${name}" ORDER BY rowid`).all()]));
+  // Version 6 can copy the rules table, and SQLite then writes the ID counter of that table again. Its order, and a counter of 0, mean nothing.
+  const order = (name: string) => name === "sqlite_sequence" ? "WHERE seq > 0 ORDER BY name" : "ORDER BY rowid";
+  return Object.fromEntries(tables.map(({ name }) => [name, db.prepare(`SELECT * FROM "${name}" ${order(name)}`).all()]));
 }
 
 describe("numbered SQLite migrations", () => {
@@ -135,6 +137,35 @@ describe("numbered SQLite migrations", () => {
       expect(new SqliteAuditLog(db).ownerDecided("req_broken", entry.ts)).toBe(false);
       expect(new SqliteAuditLog(db).verify()).toEqual({ ok: false, brokenAt: 2 });
     } finally { db.close(); }
+  });
+
+  it("upgrades version five: a rule can name a copy or a restore, every rule keeps its row, and no rule gets a new operation", () => {
+    const { path } = fixture();
+    const old = openDb(path);
+    old.exec(`DROP TABLE rules;
+      CREATE TABLE rules (id INTEGER PRIMARY KEY AUTOINCREMENT, agent TEXT NOT NULL, resource TEXT NOT NULL,
+        operation TEXT NOT NULL DEFAULT '*' CHECK (operation IN ('*','search','read','digest','transcript','private_notes','create','update','move','comment','delete')),
+        decision TEXT NOT NULL CHECK (decision IN ('allow','ask','deny')), source TEXT NOT NULL CHECK (source IN ('owner','grant')),
+        created_at TEXT NOT NULL, created_by_request TEXT, note TEXT, UNIQUE (agent, resource, source, operation));
+      INSERT INTO rules VALUES (3, '*', 'gdrive:folder:F1', 'create', 'allow', 'owner', '2026-01-01', NULL, 'Fixture'),
+        (9, 'fixture', 'gdrive:folder:F1', 'update', 'allow', 'owner', '2026-01-01', NULL, NULL);
+      UPDATE sqlite_sequence SET seq = 40 WHERE name = 'rules';
+      UPDATE schema_version SET version = 5;`);
+    const before = snapshot(old); old.close();
+    for (let pass = 0; pass < 2; pass++) {
+      const db = openDb(path);
+      try {
+        expect(snapshot(db).rules).toEqual(before.rules);
+        expect(db.prepare("SELECT version FROM schema_version").get()).toEqual({ version: SCHEMA_VERSION });
+        expect(db.prepare("SELECT seq FROM sqlite_sequence WHERE name = 'rules'").get()).toEqual({ seq: 40 });
+        expect(db.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'rules_resource_agent'").get()).toBeDefined();
+        const insert = db.prepare("INSERT INTO rules (agent, resource, operation, decision, source, created_at) VALUES ('*', 'gdrive:folder:F1', ?, 'allow', 'owner', 'x')");
+        db.exec("SAVEPOINT try");
+        for (const op of ["copy", "restore"]) expect(insert.run(op).changes).toBe(1);
+        expect(() => insert.run("erase")).toThrow(/CHECK/);
+        db.exec("ROLLBACK TO try; RELEASE try");
+      } finally { db.close(); }
+    }
   });
 
   it("rolls back both migrations if an index cannot be created", () => {

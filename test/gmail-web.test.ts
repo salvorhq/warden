@@ -244,7 +244,7 @@ describe("the web app", () => {
     expect((await create({ kind: "email-account", target: "work", operation: "delete", decision: "deny" })).status).toBe(303);
     expect(app.rules.list().map((r) => `${r.resource} ${r.operation} ${r.decision}`).sort()).toEqual(["email:work:* create allow", "email:work:* delete deny", "email:work:* move allow", "email:work:* update allow"]);
     const page = (await web.get("/rules")).body;
-    expect(page).toContain("Deleting (Notion, or Gmail with Deny or Ask only)");
+    expect(page).toContain("Deleting (Notion, calendar events and Gmail with Deny or Ask only, or moving Drive files to the trash with Deny only)");
   });
 
   it("the Scope column names the same target as the saved rule and the editor", async () => {

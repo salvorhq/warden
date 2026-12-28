@@ -1380,6 +1380,27 @@
         "notice": {
           "type": "string"
         },
+        "event_uri": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "changed": {
+          "type": "boolean"
+        },
+        "file_uri": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "new_file_uri": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "draft_id": {
           "type": [
             "string",
@@ -8136,6 +8157,1068 @@
     }
   },
   {
+    "name": "gdrive_trash_file",
+    "description": "Move one Google Drive file or folder to the trash. A folder takes everything in it to the trash. Warden never deletes a file for good. The owner approves each move to the trash. No rule can allow it. Warden refuses shared drives, shortcuts, files with published or limited access, and files for which Google does not show everybody with access. Warden also refuses a folder when it cannot check every item in it. If the file, its folder or the access changes before Warden writes, Warden makes no change, and you must submit a new request. The answer holds no details of the file. If Warden does not know the result, do not submit the change again: tell the owner. If the result has 'pending', follow its message, then call check_request. approve_request cannot approve this change. ",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "file": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000,
+          "description": "A uri from an earlier result (gdrive:file:<id> or gdrive:folder:<id>), or a Google Drive link."
+        },
+        "account": {
+          "description": "The Google account name, such as work. Needed when several accounts are connected.",
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]{0,31}$"
+        },
+        "purpose": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000,
+          "description": "The task you work on."
+        },
+        "task_id": {
+          "description": "Your task id, if you have one.",
+          "type": "string",
+          "maxLength": 200
+        }
+      },
+      "required": [
+        "file",
+        "purpose"
+      ],
+      "$schema": "http://json-schema.org/draft-07/schema#"
+    },
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "status": {
+          "type": "string",
+          "enum": [
+            "ok",
+            "not_available",
+            "clarify",
+            "resolver_unavailable"
+          ]
+        },
+        "source": {
+          "type": "string",
+          "const": "gdrive"
+        },
+        "account": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "file_uri": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "new_file_uri": {
+          "description": "The uri of the copy, after gdrive_copy_file made it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "changed": {
+          "type": "boolean"
+        },
+        "pending": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "request_id": {
+                  "type": "string"
+                },
+                "expires_at": {
+                  "type": "string"
+                },
+                "items": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "message": {
+                  "type": "string"
+                },
+                "approval_url": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "request_id",
+                "expires_at",
+                "items",
+                "message"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "message": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "status",
+        "source",
+        "account",
+        "file_uri",
+        "new_file_uri",
+        "changed",
+        "pending",
+        "message"
+      ],
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": true
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    }
+  },
+  {
+    "name": "gdrive_restore_file",
+    "description": "Restore one file or folder from the Google Drive trash. A folder brings back everything in it. The owner approves each restore, unless nobody else has access to the file and the owner made a rule for restores in its folder. Warden refuses shared drives, shortcuts, files with published or limited access, and files for which Google does not show everybody with access. Warden also refuses a folder when it cannot check every item in it. If the file, its folder or the access changes before Warden writes, Warden makes no change, and you must submit a new request. The answer holds no details of the file. If Warden does not know the result, do not submit the change again: tell the owner. If the result has 'pending', follow its message, then call check_request. approve_request cannot approve this change. ",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "file": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000,
+          "description": "A uri from an earlier result (gdrive:file:<id> or gdrive:folder:<id>), or a Google Drive link."
+        },
+        "account": {
+          "description": "The Google account name, such as work. Needed when several accounts are connected.",
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]{0,31}$"
+        },
+        "purpose": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000,
+          "description": "The task you work on."
+        },
+        "task_id": {
+          "description": "Your task id, if you have one.",
+          "type": "string",
+          "maxLength": 200
+        }
+      },
+      "required": [
+        "file",
+        "purpose"
+      ],
+      "$schema": "http://json-schema.org/draft-07/schema#"
+    },
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "status": {
+          "type": "string",
+          "enum": [
+            "ok",
+            "not_available",
+            "clarify",
+            "resolver_unavailable"
+          ]
+        },
+        "source": {
+          "type": "string",
+          "const": "gdrive"
+        },
+        "account": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "file_uri": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "new_file_uri": {
+          "description": "The uri of the copy, after gdrive_copy_file made it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "changed": {
+          "type": "boolean"
+        },
+        "pending": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "request_id": {
+                  "type": "string"
+                },
+                "expires_at": {
+                  "type": "string"
+                },
+                "items": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "message": {
+                  "type": "string"
+                },
+                "approval_url": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "request_id",
+                "expires_at",
+                "items",
+                "message"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "message": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "status",
+        "source",
+        "account",
+        "file_uri",
+        "new_file_uri",
+        "changed",
+        "pending",
+        "message"
+      ],
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": true
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    }
+  },
+  {
+    "name": "gdrive_copy_file",
+    "description": "Copy one Google Drive file to a folder, with a new name. Google Drive cannot copy a folder. You need access to read the file. The owner approves each copy, unless nobody else has access to the destination folder and the owner made a rule for copies into that folder. Warden refuses shared drives, shortcuts, files with published or limited access, and files for which Google does not show everybody with access. If the file, its folder or the access changes before Warden writes, Warden makes no change, and you must submit a new request. The answer holds no details of the file. If Warden does not know the result, do not submit the change again: tell the owner. If the result has 'pending', follow its message, then call check_request. approve_request cannot approve this change. ",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "file": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000,
+          "description": "A uri from an earlier result (gdrive:file:<id> or gdrive:folder:<id>), or a Google Drive link."
+        },
+        "account": {
+          "description": "The Google account name, such as work. Needed when several accounts are connected.",
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]{0,31}$"
+        },
+        "purpose": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000,
+          "description": "The task you work on."
+        },
+        "task_id": {
+          "description": "Your task id, if you have one.",
+          "type": "string",
+          "maxLength": 200
+        },
+        "folder": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000,
+          "description": "The destination folder uri (gdrive:folder:<id>), or a Drive folder link."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255,
+          "description": "The name of the copy, with no space at the start or at the end."
+        }
+      },
+      "required": [
+        "file",
+        "purpose",
+        "folder",
+        "name"
+      ],
+      "$schema": "http://json-schema.org/draft-07/schema#"
+    },
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "status": {
+          "type": "string",
+          "enum": [
+            "ok",
+            "not_available",
+            "clarify",
+            "resolver_unavailable"
+          ]
+        },
+        "source": {
+          "type": "string",
+          "const": "gdrive"
+        },
+        "account": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "file_uri": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "new_file_uri": {
+          "description": "The uri of the copy, after gdrive_copy_file made it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "changed": {
+          "type": "boolean"
+        },
+        "pending": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "request_id": {
+                  "type": "string"
+                },
+                "expires_at": {
+                  "type": "string"
+                },
+                "items": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "message": {
+                  "type": "string"
+                },
+                "approval_url": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "request_id",
+                "expires_at",
+                "items",
+                "message"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "message": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "status",
+        "source",
+        "account",
+        "file_uri",
+        "new_file_uri",
+        "changed",
+        "pending",
+        "message"
+      ],
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": true
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    }
+  },
+  {
+    "name": "gdrive_share_file",
+    "description": "Share one Google Drive file or folder with one person, by email address. For a folder, the person gets access to this folder. Files and subfolders normally inherit that access. Some subfolders can restrict access. Warden cannot share with a link, a group or a whole domain, and it cannot change the owner. You need access to read the file. The owner approves each share. No rule can allow it. Warden refuses shared drives, shortcuts, files with published or limited access, and files for which Google does not show everybody with access. Warden also refuses a folder when it cannot check every item in it. If the file, its folder or the access changes before Warden writes, Warden makes no change, and you must submit a new request. The answer holds no details of the file. If Warden does not know the result, do not submit the change again: tell the owner. If the result has 'pending', follow its message, then call check_request. approve_request cannot approve this change. ",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "file": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000,
+          "description": "A uri from an earlier result (gdrive:file:<id> or gdrive:folder:<id>), or a Google Drive link."
+        },
+        "account": {
+          "description": "The Google account name, such as work. Needed when several accounts are connected.",
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]{0,31}$"
+        },
+        "purpose": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000,
+          "description": "The task you work on."
+        },
+        "task_id": {
+          "description": "Your task id, if you have one.",
+          "type": "string",
+          "maxLength": 200
+        },
+        "email": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 254,
+          "description": "The email address of one person."
+        },
+        "role": {
+          "type": "string",
+          "enum": [
+            "reader",
+            "commenter",
+            "writer"
+          ],
+          "description": "reader can view, commenter can comment, writer can edit."
+        },
+        "send_notification_email": {
+          "default": true,
+          "description": "Ask Google to send an email about it to this person. Default true, as in Google Drive. Give false to send no email.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "file",
+        "purpose",
+        "email",
+        "role"
+      ],
+      "$schema": "http://json-schema.org/draft-07/schema#"
+    },
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "status": {
+          "type": "string",
+          "enum": [
+            "ok",
+            "not_available",
+            "clarify",
+            "resolver_unavailable"
+          ]
+        },
+        "source": {
+          "type": "string",
+          "const": "gdrive"
+        },
+        "account": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "file_uri": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "new_file_uri": {
+          "description": "The uri of the copy, after gdrive_copy_file made it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "changed": {
+          "type": "boolean"
+        },
+        "pending": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "request_id": {
+                  "type": "string"
+                },
+                "expires_at": {
+                  "type": "string"
+                },
+                "items": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "message": {
+                  "type": "string"
+                },
+                "approval_url": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "request_id",
+                "expires_at",
+                "items",
+                "message"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "message": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "status",
+        "source",
+        "account",
+        "file_uri",
+        "new_file_uri",
+        "changed",
+        "pending",
+        "message"
+      ],
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": true
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    }
+  },
+  {
+    "name": "gcal_update_event",
+    "description": "Change one event that the owner organizes. Give only the fields that change. The owner sees each field before and after the change. The owner approves each change, unless the event has no guests before and after it and the owner made a rule for this calendar. Warden refuses events that repeat, events with attachments, and special events such as out of office, focus time, working locations and birthdays. If the event changes before Warden writes, Warden makes no change, and you must submit a new request. The answer holds no details of the event. If Warden does not know the result, do not submit the change again: tell the owner. If the result has 'pending', follow its message, then call check_request. approve_request cannot approve this change. ",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "event": {
+          "type": "string",
+          "pattern": "^gcal:event:([A-Za-z0-9._%+#@-]{1,254}):([A-Za-z0-9_-]{1,256})$",
+          "description": "The event uri from gcal_list_events."
+        },
+        "account": {
+          "description": "The Google account name, such as work. Needed when several accounts are connected.",
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]{0,31}$"
+        },
+        "purpose": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000,
+          "description": "The task you work on."
+        },
+        "task_id": {
+          "description": "Your task id, if you have one.",
+          "type": "string",
+          "maxLength": 200
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 300
+        },
+        "start": {
+          "description": "ISO 8601 with a time zone, or YYYY-MM-DD for an all-day event. Give start and end together.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "end": {
+          "description": "ISO 8601 with a time zone, or the last day (YYYY-MM-DD) of an all-day event.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "time_zone": {
+          "description": "IANA time zone for start and end, such as Europe/Lisbon. Default: the time zone of the event.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "description": {
+          "description": "The whole new description. An empty text removes it.",
+          "type": "string",
+          "maxLength": 8000
+        },
+        "location": {
+          "description": "The new location. An empty text removes it.",
+          "type": "string",
+          "maxLength": 500
+        },
+        "add_attendees": {
+          "description": "Email addresses of new guests.",
+          "maxItems": 50,
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 3,
+            "maxLength": 254
+          }
+        },
+        "remove_attendees": {
+          "description": "Email addresses of guests to remove.",
+          "maxItems": 50,
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 3,
+            "maxLength": 254
+          }
+        },
+        "notify_guests": {
+          "default": true,
+          "description": "Ask Google to notify the guests about it. Google decides who gets an email. Default true. With false, Warden does not ask Google.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "event",
+        "purpose"
+      ],
+      "$schema": "http://json-schema.org/draft-07/schema#"
+    },
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "status": {
+          "type": "string",
+          "enum": [
+            "ok",
+            "not_available",
+            "clarify",
+            "resolver_unavailable"
+          ]
+        },
+        "source": {
+          "type": "string",
+          "const": "gcal"
+        },
+        "account": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "event_uri": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "changed": {
+          "type": "boolean"
+        },
+        "pending": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "request_id": {
+                  "type": "string"
+                },
+                "expires_at": {
+                  "type": "string"
+                },
+                "items": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "message": {
+                  "type": "string"
+                },
+                "approval_url": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "request_id",
+                "expires_at",
+                "items",
+                "message"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "message": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "status",
+        "source",
+        "account",
+        "event_uri",
+        "changed",
+        "pending",
+        "message"
+      ],
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": true
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    }
+  },
+  {
+    "name": "gcal_delete_event",
+    "description": "Delete one event that the owner organizes. The owner approves each deletion. No rule can allow it. Warden refuses events that repeat, events with attachments, and special events such as out of office, focus time, working locations and birthdays. If the event changes before Warden writes, Warden makes no change, and you must submit a new request. The answer holds no details of the event. If Warden does not know the result, do not submit the change again: tell the owner. If the result has 'pending', follow its message, then call check_request. approve_request cannot approve this change. ",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "event": {
+          "type": "string",
+          "pattern": "^gcal:event:([A-Za-z0-9._%+#@-]{1,254}):([A-Za-z0-9_-]{1,256})$",
+          "description": "The event uri from gcal_list_events."
+        },
+        "account": {
+          "description": "The Google account name, such as work. Needed when several accounts are connected.",
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]{0,31}$"
+        },
+        "purpose": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000,
+          "description": "The task you work on."
+        },
+        "task_id": {
+          "description": "Your task id, if you have one.",
+          "type": "string",
+          "maxLength": 200
+        },
+        "notify_guests": {
+          "default": true,
+          "description": "Ask Google to notify the guests about it. Google decides who gets an email. Default true. With false, Warden does not ask Google.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "event",
+        "purpose"
+      ],
+      "$schema": "http://json-schema.org/draft-07/schema#"
+    },
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "status": {
+          "type": "string",
+          "enum": [
+            "ok",
+            "not_available",
+            "clarify",
+            "resolver_unavailable"
+          ]
+        },
+        "source": {
+          "type": "string",
+          "const": "gcal"
+        },
+        "account": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "event_uri": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "changed": {
+          "type": "boolean"
+        },
+        "pending": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "request_id": {
+                  "type": "string"
+                },
+                "expires_at": {
+                  "type": "string"
+                },
+                "items": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "message": {
+                  "type": "string"
+                },
+                "approval_url": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "request_id",
+                "expires_at",
+                "items",
+                "message"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "message": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "status",
+        "source",
+        "account",
+        "event_uri",
+        "changed",
+        "pending",
+        "message"
+      ],
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": true
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    }
+  },
+  {
+    "name": "gcal_respond_event",
+    "description": "Answer an invitation in the owner's primary calendar for the owner. Warden asks Google to notify all guests, and Google decides who gets an email. The organizer can see the answer. The other guests can see it too, unless the event has more than 200 guests. The owner approves each answer. No rule can allow it. Warden refuses events that repeat, events with attachments, and special events such as out of office, focus time, working locations and birthdays. If the event changes before Warden writes, Warden makes no change, and you must submit a new request. The answer holds no details of the event. If Warden does not know the result, do not submit the change again: tell the owner. If the result has 'pending', follow its message, then call check_request. approve_request cannot approve this change. ",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "event": {
+          "type": "string",
+          "pattern": "^gcal:event:([A-Za-z0-9._%+#@-]{1,254}):([A-Za-z0-9_-]{1,256})$",
+          "description": "The event uri from gcal_list_events."
+        },
+        "account": {
+          "description": "The Google account name, such as work. Needed when several accounts are connected.",
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]{0,31}$"
+        },
+        "purpose": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000,
+          "description": "The task you work on."
+        },
+        "task_id": {
+          "description": "Your task id, if you have one.",
+          "type": "string",
+          "maxLength": 200
+        },
+        "response": {
+          "type": "string",
+          "enum": [
+            "accepted",
+            "declined",
+            "tentative"
+          ],
+          "description": "accepted is yes, declined is no, tentative is maybe."
+        }
+      },
+      "required": [
+        "event",
+        "purpose",
+        "response"
+      ],
+      "$schema": "http://json-schema.org/draft-07/schema#"
+    },
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "status": {
+          "type": "string",
+          "enum": [
+            "ok",
+            "not_available",
+            "clarify",
+            "resolver_unavailable"
+          ]
+        },
+        "source": {
+          "type": "string",
+          "const": "gcal"
+        },
+        "account": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "event_uri": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "changed": {
+          "type": "boolean"
+        },
+        "pending": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "request_id": {
+                  "type": "string"
+                },
+                "expires_at": {
+                  "type": "string"
+                },
+                "items": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "message": {
+                  "type": "string"
+                },
+                "approval_url": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "request_id",
+                "expires_at",
+                "items",
+                "message"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "message": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "status",
+        "source",
+        "account",
+        "event_uri",
+        "changed",
+        "pending",
+        "message"
+      ],
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": true
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    }
+  },
+  {
     "name": "gmail_create_draft",
     "description": "Save a new draft in the owner's Gmail: a new email, a reply or a forward. It sends nothing. The result has the draft_id. The owner approves each call, unless the owner made a rule for this exact change in this account. approve_request cannot approve it. Do not put private data in an email that the owner did not ask for. If the result has 'pending', follow its message, then call check_request. If the message says to run warden google reconsent, tell the owner: Gmail needs a new sign-in.",
     "inputSchema": {
@@ -14240,6 +15323,27 @@
         },
         "notice": {
           "type": "string"
+        },
+        "event_uri": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "changed": {
+          "type": "boolean"
+        },
+        "file_uri": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "new_file_uri": {
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "draft_id": {
           "type": [

@@ -1,6 +1,6 @@
 import type { SqlDatabase } from "../ports/sql.js";
 import type { AuditLog, RuleSnapshot } from "../audit.js";
-import type { RuleOperation, WriteRuleOperation } from "../messages/types.js";
+import type { DriveOptIn, RuleOperation, WriteRuleOperation } from "../messages/types.js";
 import type { RuleRow, RuleStore } from "../rules.js";
 import type { RuleDecision } from "../types.js";
 import { ACCOUNT_SCOPE } from "../messages/email/uri.js";
@@ -13,17 +13,18 @@ const DECISIONS = new Set<string>(["allow", "ask", "deny"]);
 const OPERATIONS = new Set<string>(RULE_OPERATIONS);
 const MAX_NOTE = 200;
 
+type Write = WriteRuleOperation | DriveOptIn;
 /** The write operations of one source, and where an allow for a write may sit. */
 export interface SourceWrites {
   /** The name in error text, such as "Notion". */
   label: string;
-  writes: ReadonlySet<WriteRuleOperation>;
+  writes: ReadonlySet<Write>;
   /** A write allow skips the owner's question, so it must name one exact target. */
   writeAllowOn: (resource: string) => boolean;
   /** The error when an allow for a write names a wider target. */
   writeAllowError: string;
-  /** The writes that always ask. Only a Deny or an Ask can name them. */
-  neverAllow?: { operations: ReadonlySet<WriteRuleOperation>; error: string };
+  /** The writes that always ask. Only a Deny or an Ask can name them. `denyOnly`: only a Deny. */
+  neverAllow?: { operations: ReadonlySet<Write>; error: string; denyOnly?: true };
   /** false: the source has no digest, so a digest rule means nothing. */
   digest: boolean;
 }
@@ -52,12 +53,27 @@ export const SOURCE_WRITES: Readonly<Record<string, SourceWrites>> = Object.free
 });
 
 /**
- * Self-hosted Warden can also write to Gmail. The hosted service only reads it, so SOURCE_WRITES is the default and holds no
- * Gmail entry. In email rules, create and update act on drafts, move acts on labels, and delete covers Trash and the deletion
- * of a draft. No operation names a send. Only a rule on one exact account can allow a write (GmailWritePolicy).
+ * What only self-hosted Warden can write. The hosted service cannot, so SOURCE_WRITES is the default.
+ * Calendar: it can also change an event that exists already (CalendarEditPolicy). No rule allows a deletion, and an Allow for a
+ * change counts only for an event without guests.
+ * Drive: it can also move a file to the trash, restore it and copy it (DriveEditPolicy). "delete" is the move to the trash. An Ask
+ * there would close the folder for each other kind of request (DrivePolicy) and change nothing for the trash, so only a Deny can
+ * name it. "copy" and "restore" are opt-ins: without an Allow for them on the exact folder, Warden asks.
+ * Gmail: the hosted service only reads it, so SOURCE_WRITES holds no Gmail entry. In email rules, create and update act on drafts,
+ * move acts on labels, and delete covers Trash and the deletion of a draft. No operation names a send. Only a rule on one exact
+ * account can allow a write (GmailWritePolicy).
  */
 export const SELF_HOSTED_WRITES: Readonly<Record<string, SourceWrites>> = Object.freeze({
   ...SOURCE_WRITES,
+  gcal: {
+    ...SOURCE_WRITES.gcal!, writes: new Set<WriteRuleOperation>(["create", "update", "delete"]),
+    writeAllowError: "To let an agent add or change events without asking you, choose one calendar.",
+    neverAllow: { operations: new Set<WriteRuleOperation>(["delete"]), error: "Warden always asks before an agent deletes an event. Choose Deny or Ask." },
+  },
+  gdrive: {
+    ...SOURCE_WRITES.gdrive!, writes: new Set<Write>(["create", "update", "move", "delete", "copy", "restore"]),
+    neverAllow: { operations: new Set<WriteRuleOperation>(["delete"]), denyOnly: true, error: "Warden always asks before an agent moves a Drive file to the trash. Choose Deny." },
+  },
   email: {
     label: "Gmail", writes: new Set<WriteRuleOperation>(["create", "update", "move", "delete"]),
     writeAllowOn: (resource: string) => ACCOUNT_SCOPE.test(resource),
@@ -66,8 +82,8 @@ export const SELF_HOSTED_WRITES: Readonly<Record<string, SourceWrites>> = Object
   },
 });
 
-/** Every write operation that some source has. */
-const WRITES = new Set<string>(Object.values(SOURCE_WRITES).flatMap((s) => [...s.writes]));
+/** Every write operation that some source has, also only in self-hosted Warden. */
+const WRITES = new Set<string>(Object.values(SELF_HOSTED_WRITES).flatMap((s) => [...s.writes]));
 export const isWriteOperation = (op?: string): boolean => op !== undefined && WRITES.has(op);
 
 /** The map entry for a resource, or null. Own keys only, so "constructor:" or "__proto__:" finds nothing. */
@@ -77,7 +93,7 @@ export function sourceWritesOf(resource: string, sources = SOURCE_WRITES): Sourc
 }
 
 /** The write operations that rules on this resource may name. None for an unknown source. */
-export function writeOperationsOf(resource: string): ReadonlySet<WriteRuleOperation> {
+export function writeOperationsOf(resource: string): ReadonlySet<Write> {
   return sourceWritesOf(resource)?.writes ?? new Set();
 }
 
@@ -85,12 +101,14 @@ export function checkWriteRule(resource: string, operation: string, decision: st
   const entry = sourceWritesOf(resource, sources);
   if (operation === "digest" && entry && !entry.digest) throw new RuleInputError(`${entry.label} has no digest. Choose another kind of request.`);
   if (!isWriteOperation(operation)) return;
-  if (!entry?.writes.has(operation as WriteRuleOperation)) {
-    const owners = Object.values(sources).filter((s) => s.writes.has(operation as WriteRuleOperation)).map((s) => s.label);
+  if (!entry?.writes.has(operation as Write)) {
+    const owners = Object.values(sources).filter((s) => s.writes.has(operation as Write)).map((s) => s.label);
+    // The hosted service has no source for a copy or a restore.
+    if (!owners.length) throw new RuleInputError("Choose one kind of request, or any.");
     const names = owners.length > 1 ? `${owners.slice(0, -1).join(", ")} and ${owners.at(-1)}` : owners[0];
     throw new RuleInputError(`Only ${names} rules can limit changes of this kind.`);
   }
-  if (decision === "allow" && entry.neverAllow?.operations.has(operation as WriteRuleOperation)) throw new RuleInputError(entry.neverAllow.error);
+  if ((decision === "allow" || decision === "ask" && entry.neverAllow?.denyOnly) && entry.neverAllow?.operations.has(operation as Write)) throw new RuleInputError(entry.neverAllow.error);
   if (decision === "allow" && !entry.writeAllowOn(resource)) throw new RuleInputError(entry.writeAllowError);
 }
 
@@ -144,7 +162,8 @@ export function checkRuleInput(resource: string, input: RuleInput, sources = SOU
  */
 export function newFullDriveAgent(resource: string, input: RuleInput, before?: RuleRow): string | undefined {
   if (resource !== "gdrive:*") return undefined;
-  const { agent, decision, operation } = checkRuleInput(resource, input);
+  // RuleChanges checks the operation again with the sources of this Warden. Here a self-hosted operation is no error.
+  const { agent, decision, operation } = checkRuleInput(resource, input, SELF_HOSTED_WRITES);
   if (decision !== "allow" || operation !== "*") return undefined;
   return before?.decision === "allow" && before.operation === "*" && before.agent === agent ? undefined : agent;
 }
@@ -156,7 +175,7 @@ export function newFullDriveAgent(resource: string, input: RuleInput, before?: R
 export class RuleChanges {
   constructor(private readonly db: SqlDatabase, private readonly rules: RuleStore, private readonly audit: AuditLog,
     private readonly now: () => Date = () => new Date(), private readonly vaultDefault?: VaultDefaultOf,
-    /** The sources that rules can let an agent write to. Self-hosted: SELF_HOSTED_WRITES. */
+    /** The writes that rules can name. Self-hosted: SELF_HOSTED_WRITES. */
     private readonly sources = SOURCE_WRITES) {}
 
   create(resource: string, input: RuleInput): RuleRow {

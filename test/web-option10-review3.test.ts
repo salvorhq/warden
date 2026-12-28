@@ -144,9 +144,9 @@ it("no page says that a change always asks, because an exact rule can allow it (
     notion: { state: "ok", workspace: "Example Co", tools: 12, hidden: [], changed: [], reviewedAt: null } }, Date.now()).html;
   const connections = await plain("/connections");
   const rules = await plain("/rules");
-  expect(connections).toContain("Read events, add with approval unless a custom rule allows it");
+  expect(connections).toContain("Read events, add or change with approval unless a custom rule allows it");
   expect(connections).toContain("Read files, change with approval unless a custom rule allows it");
-  expect(connections).toContain("See events, and add events (each one asks you, unless a custom rule allows it)");
+  expect(connections).toContain("See events, and add or change events (each one asks you, unless a custom rule allows it)");
   expect(connections).toContain("Read files, and change files (each change asks you, unless a custom rule allows it)");
   expect(notion).toContain("Read pages, change with approval unless a custom rule allows it");
   expect(rules).toContain("A change to your data still asks you, unless a custom rule allows that exact change.");

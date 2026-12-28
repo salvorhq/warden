@@ -52,6 +52,8 @@ import { OwnerQueue } from "./owner-queue.js";
 import { WriteExecutionStore } from "./executions.js";
 import { PendingStore } from "./pending.js";
 import { SqlitePolicy } from "./policy.js";
+import type { CalendarEdit, CalendarEditPort } from "./ports/calendar-edit.js";
+import type { DriveEdit, DriveEditPort } from "./ports/drive-edit.js";
 import type { Logger } from "./ports/logger.js";
 import type { Paths } from "./ports/paths.js";
 import { capabilitiesOf, type RuntimeProfile } from "./ports/profile.js";
@@ -143,8 +145,12 @@ export interface TenantContext<D extends SqlDatabase = SqlDatabase, G extends Go
   googleTokens: G;
   calendarPolicy: CalendarPolicy;
   calendar: CalendarFlow;
+  /** The tools that change an existing event. null without ports.calendarEdit, and always in the hosted profile. */
+  calendarEdit: CalendarEdit | null;
   drivePolicy: DrivePolicy;
   drive: DriveFlow;
+  /** The tools that trash, restore, copy and share a file. null without ports.driveEdit, and always in the hosted profile. */
+  driveEdit: DriveEdit | null;
   /** The Gmail write tools. null without ports.gmailWriteFetch, and always in the hosted profile, which only reads Gmail. */
   gmail: GmailFlow | null;
   /** which upstreams accept a changed tool on their own. Read from config.yaml at each decision; never written here. */
@@ -287,6 +293,16 @@ export interface TenantPorts<D extends SqlDatabase = SqlDatabase, G extends Goog
    * whatsappBridge, the store must have sourceOf(), or this context throws.
    */
   attachments?: AttachmentHandleStore;
+  /**
+   * The code of gcal_update_event, gcal_delete_event and gcal_respond_event. Only buildApp of self-hosted Warden gives
+   * it. Absent, or with the hosted profile: this context has none of these tools and no connector for them.
+   */
+  calendarEdit?: CalendarEditPort;
+  /**
+   * The code of gdrive_trash_file, gdrive_restore_file, gdrive_copy_file and gdrive_share_file. Only buildApp of self-hosted
+   * Warden gives it. Absent, or with the hosted profile: this context has none of these tools and no connector for them.
+   */
+  driveEdit?: DriveEditPort;
   /**
    * The transport of the Gmail write tools. Only buildApp of self-hosted Warden gives it. Absent, or with the hosted
    * profile: this context has no Gmail write tool, no Gmail write connector and no Gmail write rule.
@@ -500,6 +516,9 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
   const calendar = new CalendarFlow({ accounts: emailAccounts, tokens, policy: calendarPolicy, config, now, lifecycle, hosted: profile.hosted,
     apiFor: options.calendarApiFor ?? ((a) => new GoogleCalendarApi({ base: config.email.google.calendar_api, account: a.id,
       fetchImpl: googleFetch, bearer: googleBearer(a.id), refresh: () => tokens.invalidate(a.id) })) });
+  // Self-hosted only. A hosted context registers no connector for these tools, so it has no path to change an event.
+  const calendarEdit = profile.hosted ? null : ports.calendarEdit?.({ accounts: emailAccounts, tokens, rules, labels, config, lifecycle, calendar }) ?? null;
+  const driveEdit = profile.hosted ? null : ports.driveEdit?.({ accounts: emailAccounts, tokens, rules, labels, config, lifecycle, drive, drivePolicy }) ?? null;
   // Calendar and Drive requests resume through the lifecycle. Their status words (such as clarify) and fields pass through unchanged.
   const vaultFlow = new VaultFlow({ source: vault, policy, config, now, lifecycle });
   const warden = new Warden({ vault: vaultFlow, lifecycle });
@@ -512,7 +531,7 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
     notion, notionPolicy, notionVault, notionStatus,
     notionTools: () => notionSource.tools(),
     notionTargets: () => notionTargets(rules, notionSource),
-    googleTokens: tokens, calendarPolicy, calendar, drivePolicy, drive, gmail,
+    googleTokens: tokens, calendarPolicy, calendar, calendarEdit, drivePolicy, drive, driveEdit, gmail,
     trust, paths, credentials, extract, profile,
     close: () => { toolSet.close(); credentials.close(); if (db.open) db.close(); },
   };

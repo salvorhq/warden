@@ -264,6 +264,13 @@ if (kind) {
   };
   kind.addEventListener("change", sync);
   sync();
+  // The form holds an exact target, and shows its name. Another type needs a new value.
+  const chosen = document.querySelector("#target-field [data-chosen]");
+  if (chosen) kind.addEventListener("change", () => {
+    chosen.type = "text";
+    chosen.defaultValue = chosen.value = "";
+    chosen.nextElementSibling.remove();
+  }, { once: true });
   // the warning of the add form follows each field.
   const warning = document.getElementById("add-warning");
   if (warning) {
@@ -307,9 +314,12 @@ function localizeTimes(root) {
     const date = new Date(t.getAttribute("datetime"));
     if (Number.isNaN(date.getTime())) continue;
     const day = date.toLocaleDateString(undefined, { weekday: "short", day: "numeric", month: "short", year: "numeric" });
-    const local = day + ", " + date.toLocaleTimeString("en-US", { hour12: true, hour: "numeric", minute: "2-digit" });
+    // A search limit keeps its seconds and the UTC offset, because the owner approves the exact time.
+    const exact = t.hasAttribute("data-exact");
+    const local = day + ", " + date.toLocaleTimeString("en-US", { hour12: true, hour: "numeric", minute: "2-digit",
+      ...(exact ? { second: "2-digit", timeZoneName: "longOffset", ...(date.getMilliseconds() ? { fractionalSecondDigits: 3 } : {}) } : {}) }).replace("GMT", "UTC");
     t.title = local;
-    if (t.hasAttribute("data-full")) t.textContent = local;
+    if (exact || t.hasAttribute("data-full")) t.textContent = local;
     else if (t.hasAttribute("data-clock")) {
       const prefix = date.toDateString() === new Date().toDateString() ? "" : date.toLocaleDateString(undefined, { day: "numeric", month: "short" }) + " ";
       t.textContent = prefix + date.toLocaleTimeString("en-US", { hour12: true, hour: "numeric", minute: "2-digit" });

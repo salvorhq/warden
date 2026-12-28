@@ -1,7 +1,7 @@
 import { clientOf, type AgentClient, type AgentIdentity } from "../agent-clients.js";
 import { ACCOUNT_SCOPE, EMAIL_MESSAGE_URI, EMAIL_THREAD_URI } from "../messages/email/uri.js";
 import { ALL_CALENDARS, CALENDAR_URI, EVENT_URI, isCalendarResource } from "../calendar/uri.js";
-import { BEEPER_REQUEST_ITEM, isBeeperResource, parseBeeperAccount, parseBeeperChat } from "../beeper/uri.js";
+import { BEEPER_REQUEST_ITEM, isBeeperResource } from "../beeper/uri.js";
 import { ALL_DRIVE, FILE_URI, FOLDER_URI, isDriveResource } from "../drive/uri.js";
 import { CALENDAR_REQUEST_ITEM, DRIVE_REQUEST_ITEM, MESSAGE_QUERY_ITEM, MESSAGE_URI, type ChatKind } from "../messages/types.js";
 import { html, type Raw } from "./html-core.js";
@@ -121,7 +121,7 @@ function fullFormat(): Intl.DateTimeFormat {
   return full.format;
 }
 // Keep the day before the month and capitalize the English day period.
-const fullText = (t: number) => fullFormat().format(t).replace(/(am|pm)$/, (period) => period.toUpperCase());
+export const fullText = (t: number) => fullFormat().format(t).replace(/(am|pm)$/, (period) => period.toUpperCase());
 
 // module-state-ok: an Intl.DateTimeFormat has no state that a call can change. It is the same for every tenant.
 const SHORT = new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "short" });
@@ -167,6 +167,15 @@ export function clockTime(iso: string, now: number): Raw | string {
 export function fullTime(iso: string): Raw | string {
   const t = Date.parse(iso);
   return Number.isNaN(t) ? "unknown" : html`<time datetime="${iso}" data-full>${fullText(t)}</time>`;
+}
+
+/** A limit of a search, with seconds and the UTC offset. The owner approves this exact time. app.js shows it in the browser's time zone. */
+export function exactTime(iso: string): Raw | string {
+  const t = Date.parse(iso);
+  if (Number.isNaN(t)) return "unknown";
+  const clock = new Date(t).toLocaleTimeString("en-US", { hour12: true, hour: "numeric", minute: "2-digit", second: "2-digit",
+    ...(t % 1000 ? { fractionalSecondDigits: 3 as const } : {}), timeZoneName: "longOffset", timeZone: homeTimeZone() }).replace("GMT", "UTC").replace(/\s/g, " ");
+  return html`<time datetime="${iso}" data-exact>${fullText(t).replace(/[^,]*$/, ` ${clock}`)}</time>`;
 }
 
 /** A time element: relative text, with the full time in the tooltip. app.js sets the tooltip in the browser's time zone. */
@@ -230,8 +239,8 @@ export function verbTable(): Record<string, string> {
   return out;
 }
 
-/** WhatsApp chat URI to the contact or group name. The reader gives it; an empty map means numbers only. calendar URIs to calendar names. Drive folder URIs to folder names. */
-export type ChatNames = ReadonlyMap<string, { name: string; kind: ChatKind | "notion" | "calendar" | "folder" }>;
+/** WhatsApp chat URI to the contact or group name. The reader gives it; an empty map means numbers only. calendar URIs to calendar names. Drive folder URIs to folder names. Beeper targets to the words that tell them apart. */
+export type ChatNames = ReadonlyMap<string, { name: string; kind: ChatKind | "notion" | "calendar" | "folder" | "beeper" }>;
 const NO_NAMES: ChatNames = new Map();
 
 function chatPhrase(chat: string, names: ChatNames): string {
@@ -302,9 +311,13 @@ export function targetPhrase(resource: string, names: ChatNames = NO_NAMES, exac
     case "gdrive-folder": return folderPhrase(resource, names);
     case "gdrive-file": return "a file in your Google Drive";
     case "beeper-all": return "all your Beeper chats";
-    case "beeper-account": return `your Beeper account “${parseBeeperAccount(resource) ?? "?"}”`;
-    // Warden stores no chat name. The ID tells two rules apart.
-    case "beeper-chat": { const chat = parseBeeperChat(resource); return `the Beeper chat “${oneLine(chat?.chat ?? "?", 60)}” in “${chat?.account ?? "?"}”`; }
+    // Warden stores no chat name, and an ID says nothing to the owner. BeeperFlow.targetNames gives the names.
+    case "beeper-account":
+    case "beeper-chat": {
+      const name = names.get(resource)?.name;
+      const what = kind === "beeper-chat" ? "chat" : "account";
+      return name ? `${what === "chat" ? "the" : "your"} Beeper ${what} ${name}` : `a Beeper ${what} whose name is unavailable`;
+    }
     case "label": return `anything labelled ${resource.slice("label:".length)}`;
     case "whatsapp-chat": return chatPhrase(resource, names);
     case "vault": return `your private detail “${resource.replace(/^vault:\/\//, "").replace(/[/_-]+/g, " ")}”`;

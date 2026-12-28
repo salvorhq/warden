@@ -417,9 +417,6 @@ details summary { color: var(--soft); font-weight: 630; font-size: 13px }
 /* Dashboard */
 .feature h2,.feature :is(.purpose,.lines) { max-width: 75% }
 .lines { white-space: pre-line; overflow-wrap: anywhere }
-.exact { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 40vh; overflow-y: auto; margin-top: 8px; padding: 12px 14px; border: 1px solid #ffffff24; border-radius: 10px; background: #0003; color: var(--text); font: inherit; font-size: 15px; line-height: 1.55 }
-.exact-label { margin-top: 14px; color: var(--soft); font-size: 13px }
-.feature :is(.exact,.exact-label) { max-width: 75% }
 .account-choices { display: grid; gap: 4px; max-height: 46vh; overflow-y: auto }
 .account-choices label { display: grid; grid-template-columns: auto minmax(0,1fr); gap: 12px; align-items: center; min-height: 52px; padding: 6px 4px }
 .account-choices span { display: block; overflow-wrap: anywhere }
@@ -573,6 +570,7 @@ dialog form,.builder { grid-template-columns: minmax(0,1fr) }
 .rule-preview { display: flex; align-items: center; flex-wrap: wrap; gap: 11px; min-height: 60px }
 .rule-preview .pill { margin-left: auto }
 .form-grid { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 16px; align-items: start }
+#target-field output { color: var(--text); font-weight: 400; line-height: 1.5; padding-block: 9px; overflow-wrap: anywhere }
 .field > strong { display: block; margin-bottom: 7px; font-size: 13px; color: var(--soft) }
 .copy-box pre { flex: 1 1 200px; min-width: 0 }
 #preview { display: grid; gap: 14px; background: none; padding: 0; border: 0 }
@@ -747,7 +745,7 @@ main .view-switch [aria-current] { color: var(--light); background: #c9a96e1a; b
   h2 .icon { width: 18px }
   .panel { border-radius: 15px }
   .feature { padding: var(--pad) }
-  .feature h2,.feature :is(.purpose,.lines,.exact,.exact-label) { max-width: 100% }
+  .feature h2,.feature :is(.purpose,.lines) { max-width: 100% }
   .hero-top .hero-time { margin-left: 0; flex-basis: 100% }
   .hero-top .tile { width: 30px }
   .hero-top .who { font-size: 14px }
@@ -960,6 +958,7 @@ h2 { font-size: 17px; gap: 6px }
 .scroll .overflow > summary:hover { background: var(--raised); border-color: var(--edge) }
 .custom .rule-scope,.custom small { display: block; max-width: clamp(240px,27vw,400px); white-space: normal }
 .custom .rule-scope { font-size: 12px }
+.rule-limit { color: var(--soft) }
 .agent-id,.custom td:first-child .who { white-space: normal; min-width: 140px; max-width: 235px }
 .saved-defaults > summary { padding: 14px var(--pad); border-top: 1px solid var(--line); font-size: 13px; color: var(--soft) }
 .matrix .connect-button,.matrix .info-wrap { vertical-align: middle }
@@ -1010,4 +1009,60 @@ h2 { font-size: 17px; gap: 6px }
   .preference { flex-wrap: wrap }
   .trust .facts { grid-template-columns: minmax(0,1fr) }
   .trust .inline { flex-basis: auto }
+}
+
+/* Approval of a chat request: the chat, then the message, then the facts */
+.chat-review { --inset: 26px; padding: 0; font-size: 13.5px }
+.chat-review.feature { background: var(--surface) }
+.chat-head { display: flex; align-items: center; gap: 14px; padding: 23px var(--inset) }
+.chat-review.feature .chat-head { background: linear-gradient(110deg,#c59e5612,transparent); border-radius: 15px 15px 0 0 }
+.chat-head > .tile { width: 44px; border-radius: 12px }
+.chat-subject { flex: 1; min-width: 0; overflow-wrap: anywhere }
+.chat-review h2 { display: block; max-width: none; font-size: 25px; letter-spacing: -.035em; margin: 0 0 3px }
+.chat-account { color: var(--muted) }
+.chat-source { display: grid; justify-items: end; gap: 3px; color: var(--muted) }
+.chat-source .tile { width: 28px }
+.chat-source .who { font-size: 13px }
+.chat-message { margin-inline: var(--inset); border: 1px solid var(--edge); border-radius: 11px; overflow: clip }
+.chat-message h3 { padding: 9px 15px; font-size: 12px; font-weight: 720; color: var(--gold); background: #ffffff04; border-bottom: 1px solid var(--line) }
+.chat-text { padding: 14px 15px; font-size: 15px; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; background: #dbb5730a }
+.chat-facts { padding: 18px var(--inset) }
+.chat-head + .chat-facts { border-top: 1px solid var(--line) }
+.chat-facts dl > div { display: grid; grid-template-columns: 106px minmax(0,1fr); gap: 8px; align-items: baseline }
+.chat-facts dl > div + div { margin-top: 10px }
+.chat-facts dt { color: var(--muted) }
+.chat-facts dd { overflow-wrap: anywhere }
+.chat-people { display: flex; flex-wrap: wrap; gap: 6px; margin: 0; padding: 0; list-style: none }
+.chat-people li { padding: 1px 9px; border: 1px solid var(--edge); border-radius: 8px; background: var(--raised); max-width: 100% }
+.chat-total { color: var(--muted); margin-top: 5px }
+.chat-dates { display: flex; flex-wrap: wrap; gap: 6px 26px; margin-top: 12px; font-size: 12px; color: var(--muted) }
+.chat-dates time { color: var(--soft); margin-left: 5px }
+.chat-notice { display: flex; align-items: flex-start; gap: 12px; margin: 0 var(--inset) 14px; padding: 14px 16px; background: var(--raised); border-radius: 10px }
+.chat-message + .chat-notice { margin-top: 14px }
+.chat-message + .chat-notice + .chat-facts { padding-top: 4px }
+.chat-notice h3 { font-size: 14px }
+.chat-notice .icon { margin-top: 2px; color: var(--gold) }
+.chat-notice p { margin: 3px 0 0; color: var(--soft); line-height: 1.6 }
+.chat-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 12px 18px; border-top: 1px solid var(--line); padding: 17px var(--inset) }
+.chat-actions .view-all { margin-left: auto }
+.chat-actions .choices { left: 0; right: auto }
+/* A chat in the queue: always two lines. Each part of line 2 gets half, and a short part gives its rest to the other. */
+.request.chat-row > div { position: relative }
+.chat-row .request-title { overflow: hidden; white-space: nowrap; text-overflow: ellipsis }
+.chat-line { display: flex; min-width: 0; white-space: nowrap }
+.chat-line span { flex: 1 1 0; min-width: 0; max-width: max-content; overflow: hidden; text-overflow: ellipsis }
+.chat-line span + span::before { content: "\00a0·\00a0" }
+.rules li > div:has(> .chat-line) { flex: 1 1 240px; min-width: 0 }
+.chat-row .info-wrap { margin-block: -4px }
+.chat-row .info-panel .chat-notice { margin: 12px 0 0; padding: 0 }
+.chat-row .info-panel .chat-facts { padding: 14px 0 0 }
+@media (scripting: none) { .chat-row .info-wrap { grid-column: 1/-1; margin-block: 0 } }
+@media (max-width: 670px) {
+  .chat-review { --inset: 15px }
+  .chat-review h2 { font-size: 21px }
+  .chat-head { flex-wrap: wrap; gap: 12px }
+  .chat-head > .tile { width: 32px }
+  .chat-source { width: 100%; display: flex; justify-content: space-between; align-items: center }
+  .chat-facts dl > div { display: block }
+  .chat-facts dt { margin-bottom: 3px }
 }

@@ -22,12 +22,14 @@ export interface BeeperParts {
   watch: boolean;
 }
 /** One account in the owner's picker. `connection`: the connection and the list that gave the account. Another one can use the same account ID. */
-export interface BeeperAccountChoice { id: string; network: string; user: string | null; selected: boolean; connection: string }
+export interface BeeperAccountChoice { id: string; network: string; user: string | null; named: boolean; selected: boolean; connection: string }
 /** The owner's commands on the connection. No answer holds the token. */
 export interface BeeperAdmin {
   status(): Promise<BeeperStatus>;
   connect(input: { url: string; token: string }): Promise<BeeperAccountChoice[]>;
   accounts(): Promise<BeeperAccountChoice[]>;
+  /** The names of these rule targets, for the owner's pages. No ID in them. A target without a name is not in the answer. `lastActivity`: set when the name of the chat is not enough. */
+  names(resources: readonly string[]): Promise<Array<{ resource: string; name: string; lastActivity: string | null }>>;
   /** Replaces the selection. `connection`: the one of the list that the owner saw (BeeperAccountChoice). When it is not the current one, nothing changes. */
   select(ids: readonly string[], connection?: string): Promise<number>;
   /** Removes the connection and each Allow rule for Beeper, and ends each open request. Deny and Ask rules stay. */

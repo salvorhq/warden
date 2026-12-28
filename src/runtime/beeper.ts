@@ -33,6 +33,7 @@ export function localBeeper(o: { dir: string; db: SqlDatabase; now: () => Date; 
           status: async () => status(),
           connect: (input) => connectBeeper(vault, input, fetchImpl, o.now()),
           accounts: () => beeperAccounts(vault, fetchImpl),
+          names: (resources) => flow.targetNames(resources),
           select: (ids, connection) => selectBeeperAccounts(vault, ids, fetchImpl, connection),
           disconnect: async () => disconnectBeeper({ vault, db: o.db, rules, audit, pending, now: o.now }),
         },

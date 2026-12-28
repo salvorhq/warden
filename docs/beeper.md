@@ -94,6 +94,10 @@ A `next_cursor` works only for the same agent, the same search and the same acco
 To make a rule for one chat, use **Always allow** on a request for a read or a draft.
 You can also copy the chat target: open a request for the chat in **Activity**, then open **Details**.
 
+- The web app shows the name of the chat and of the account, not the ID. Warden reads the names from Beeper for the page and does not store them.
+- When two chats have the same name, or two accounts look the same, the rule also shows the kind of chat, the participants and the last activity.
+- When Beeper gives only an ID for a person, the web app shows "Unknown person".
+- When Beeper does not answer, or you did not choose the account, or the chat is merged, the page says that the name is unavailable.
 - The default is ask.
 - A Deny rule at any level wins over every Allow rule.
 - A Deny rule for reads also blocks drafts and sends.
@@ -120,8 +124,8 @@ You can also copy the chat target: open a request for the chat in **Activity**, 
 
 - Only you can approve a send: in the web app, with `warden approval`, or in an approval form of the agent's own app. Gmail sends work the same way.
 - An agent with chat approval cannot approve a send or a draft with `approve_request`. It can only pass on a denial.
-- The approval shows the account, the chat, all its participants and the exact text.
-- The approval shows the chat ID only when the name is not enough: another chat of the account has the same name, the chat has no name, or Beeper cannot tell.
+- The approval shows the account, the chat, all its participants and the exact text. The web app also shows the chat type and the last activity.
+- The name is sometimes not enough: another chat of the account has the same name, the chat has no name, or Beeper cannot tell. Then the web app tells you to check the details, and it tells you when another chat can have the same details. The command line and the approval form of the agent's app show the chat ID.
 - If Beeper does not give the full list of participants, Warden sends nothing.
 - Warden sends the text that you approved. It never sends the text that is in the text box of Beeper at that moment.
 - A request ends after 1 hour without an answer. An approval ends after 15 minutes if the agent does not use it.

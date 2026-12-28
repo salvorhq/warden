@@ -1,7 +1,7 @@
 import type { ToolChange } from "../../audit.js";
 import type { AgentRow } from "../../agents.js";
 import type { GranolaStatus, NotionStatus } from "../../app.js";
-import { accountNames, accountParts } from "../../beeper/account-names.js";
+import { accountNames, accountParts, withoutUserId } from "../../beeper/account-names.js";
 import type { BeeperStatus } from "../../beeper/manage.js";
 import type { BeeperAccountChoice } from "../../ports/beeper.js";
 import type { CalendarAccess } from "../../calendar/accounts.js";
@@ -189,7 +189,7 @@ ${accounts ? html`<dialog id="beeper-accounts" data-retry aria-labelledby="title
 <div class="between"><div class="info-title"><h2 id="title-beeper-accounts">Beeper accounts</h2>${info("beeper-accounts-info", "Beeper accounts", html`<p>Agents can use only the accounts that you choose. Each read still follows your rules, and each send asks you.</p>`)}</div>
 <button class="plain svc-close" type="button" data-dismiss aria-label="Close">${glyph("close")}</button></div>
 <form method="post" action="/beeper/accounts">${csrfField(c.csrf)}${accounts[0] ? html`<input type="hidden" name="connection" value="${accounts[0].connection}">` : ""}
-${accounts.length ? html`<div class="account-choices">${accountParts(accounts).map(({ account: a, network, user }) => html`<label><input type="checkbox" name="account" value="${a.id}"${a.selected ? html` checked` : ""}><span>${network}<span class="count">${user ?? a.id}</span></span></label>`)}</div>` : html`<p>Beeper has no connected account. Add one in Beeper first.</p>`}
+${accounts.length ? html`<div class="account-choices">${accountParts(accounts.map(withoutUserId)).map(({ account: a, network, user }) => html`<label><input type="checkbox" name="account" value="${a.id}"${a.selected ? html` checked` : ""}><span>${network}<span class="count">${user ?? a.id}</span></span></label>`)}</div>` : html`<p>Beeper has no connected account. Add one in Beeper first.</p>`}
 <div class="actions">${cancel}${accounts.length ? html`<button class="gold">Save accounts</button>` : ""}</div></form></dialog>` : ""}
 ${dialog("disconnect-beeper", "Disconnect Beeper?", html`<form method="post" action="/beeper/disconnect">${csrfField(c.csrf)}<input type="hidden" name="confirmed" value="1">
 <p>${BEEPER_DISCONNECT_WARNING}</p><div class="actions">${cancel}<button class="danger">Disconnect</button></div></form>`, "svc-dialog")}`;
@@ -399,7 +399,7 @@ function whatsappService(wa: ConnectionsView["whatsapp"], now: number, bridge?: 
 }
 
 function beeperService(b: BeeperStatus, now: number): ServiceRow {
-  const chosen = b.accounts;
+  const chosen = b.accounts.map(withoutUserId);
   const base = { id: "beeper" as const, iconFile: CONNECTOR_ICON.beeper, about: "Read chats, write drafts and send messages. Every send asks you.", write: true,
     access: b.drafts ? "Read chats with approval, unless a rule allows it. Each draft asks you, unless a rule allows drafts in that chat. Each send always asks you."
       : "Read chats with approval, unless a rule allows it. Each send always asks you. This version of Beeper has no drafts for Warden.",

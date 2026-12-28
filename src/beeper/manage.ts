@@ -13,7 +13,7 @@ import { sha256 } from "./text.js";
 /** What the owner pages show. Local facts only, never the token. */
 export interface BeeperStatus {
   state: "ok" | "not_connected" | "unreadable";
-  accounts: Array<{ id: string; network: string; user: string | null }>;
+  accounts: Array<{ id: string; network: string; user: string | null; named?: boolean }>;
   app: string | null; version: string | null; url: string | null; connectedAt: string | null;
   drafts: boolean;
 }
@@ -21,7 +21,7 @@ export function beeperStatus(vault: BeeperVault): BeeperStatus {
   const none = { accounts: [], app: null, version: null, url: null, connectedAt: null, drafts: false };
   let c: BeeperConnection | null;
   try { c = vault.load(); } catch { return { state: "unreadable", ...none }; }
-  return c ? { state: "ok", accounts: c.accounts.map(({ id, network, user }) => ({ id, network, user })), app: c.app, version: c.version, url: c.url, connectedAt: c.connected_at, drafts: supportsDrafts(c.version) } : { state: "not_connected", ...none };
+  return c ? { state: "ok", accounts: c.accounts.map(({ id, network, user, named }) => ({ id, network, user, named: named !== false })), app: c.app, version: c.version, url: c.url, connectedAt: c.connected_at, drafts: supportsDrafts(c.version) } : { state: "not_connected", ...none };
 }
 
 const TOKEN = /^[\x21-\x7e]{8,4096}$/;
@@ -35,7 +35,7 @@ const ownerWords = (error: unknown): Error => {
 /** `connection` of a choice names the connection and the list with its people. When one of them changes, an old list saves nothing. */
 const choicesOf = (connection: string, accounts: readonly BeeperAccount[], chosen: readonly SelectedAccount[]): BeeperAccountChoice[] => {
   const list = `${connection}.${sha256(JSON.stringify(accounts.map((a) => [a.id, a.userId]).sort()))}`;
-  return accounts.map(({ id, network, user, userId }) => ({ id, network, user, selected: chosen.some((a) => a.id === id && a.userId === userId), connection: list }));
+  return accounts.map(({ id, network, user, named, userId }) => ({ id, network, user, named, selected: chosen.some((a) => a.id === id && a.userId === userId), connection: list }));
 };
 
 /** Checks the address and the token, and saves them. Every account starts not selected. */
@@ -86,9 +86,9 @@ export async function selectBeeperAccounts(vault: BeeperVault, ids: readonly str
   if (found.length !== wanted.size) throw new BeeperSetupError("Beeper does not have one of these accounts now. Nothing changed.");
   const current = connected(vault);
   if (current.connection !== before.connection) throw changed();
-  const accounts = found.map(({ id, network, user, userId }) => {
+  const accounts = found.map(({ id, network, user, named, userId }) => {
     if (userId === null) throw new BeeperSetupError("Beeper does not say who uses one of these accounts. Nothing changed.");
-    return { id, network, user, userId };
+    return { id, network, user, named, userId };
   });
   vault.save({ ...current, accounts });
   return found.length;

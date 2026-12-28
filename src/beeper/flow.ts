@@ -4,7 +4,7 @@
  * One approval of a write is one attempt: after a failure the agent makes a new request, so no text stays for a retry.
  */
 import type { AuditItem } from "../audit.js";
-import type { Connector } from "../application/connector.js";
+import { CHAT_REQUEST, type Connector } from "../application/connector.js";
 import { approvalPath, approved, intWithin, textWithin, type CallContext } from "../application/context.js";
 import type { Call, CallOpening, Lifecycle } from "../application/lifecycle.js";
 import { assertWholeRequestItem, ownerBase, wholeRequestReview } from "../application/owner.js";
@@ -12,16 +12,16 @@ import { chatApprovalText } from "../approvals/wording.js";
 import { WRITE_DONE_MESSAGE, WRITE_UNKNOWN_NOTE, WRITE_UNRECORDED_MESSAGE, writeUnknownMessage, type WriteExecution } from "../executions.js";
 import type { PendingRequest } from "../pending.js";
 import { tightenOnly } from "../policy.js";
-import { oneLine } from "../text.js";
+import { oneLine, quotedName } from "../text.js";
 import type { ApprovalItem, ItemAnswer, PendingInfo, ResourceDecision, Status } from "../types.js";
 import { BeeperError, supportsDrafts, type BeeperApi, type BeeperChat, type BeeperMessage } from "./api.js";
-import { accountNames } from "./account-names.js";
+import { accountNames, readableAccountNames, UNKNOWN_PERSON } from "./account-names.js";
 import { bindingOf, type BeeperConnection } from "./credentials.js";
 import { openCursor, sealCursor, type PagePlace } from "./cursor.js";
-import { argsOf, finishedOf, genericWords, isStoredBeeper, isWrite, LIST_GIVES, needOf, opOf, outgoingOf, promptOf, summaryOf, type BeeperCall, type BeeperFacts, type BeeperOperation, type BeeperTool } from "./operation.js";
+import { argsOf, chatRequestOf, finishedOf, genericWords, isStoredBeeper, isWrite, LIST_GIVES, needOf, opOf, outgoingOf, promptOf, summaryOf, type BeeperCall, type BeeperFacts, type BeeperOperation, type BeeperTool, type ChatDetails, type ShownChat } from "./operation.js";
 import type { BeeperInput, BeeperPolicy } from "./policy.js";
 import { checkText, sha256, sourceOf } from "./text.js";
-import { ALL_BEEPER, beeperAccountUri, beeperChatUri, BEEPER_REQUEST_ITEM, isBeeperId, parseBeeperChat } from "./uri.js";
+import { ALL_BEEPER, beeperAccountUri, beeperChatUri, BEEPER_REQUEST_ITEM, isBeeperId, parseBeeperAccount, parseBeeperChat } from "./uri.js";
 
 export interface BeeperChatOut {
   chat: string; account: string; network: string; title: string; type: "single" | "group"; participants: string[]; participant_count: number; last_activity: string | null;
@@ -141,8 +141,24 @@ const draftChange = (chat: BeeperChat, sha: string): DraftChange | null =>
   !chat.draft ? "draft_removed" : chat.draft.attachments || sha256(chat.draft.text) !== sha ? "draft_changed" : null;
 /** The message is one that the owner sees in this chat. */
 const shows = (m: BeeperMessage, chat: BeeperChat): boolean => m.account === chat.account && !m.hidden && !m.deleted;
+/** A rule names at most this many people of a chat. */
+const SHOWN_PEOPLE = 10;
 /** Two names that look the same to the owner. */
 const looksOf = (title: string): string => oneLine(title, 200).normalize("NFKC").toLowerCase();
+/** The details of a chat as the owner sees them. Warden does not cut a person: the phone number at the end can be the only difference. */
+const detailsOf = (chat: BeeperChat): ChatDetails => {
+  const at = Date.parse(chat.lastActivity ?? "");
+  return { type: chat.type, lastActivity: Number.isNaN(at) ? null : new Date(at).toISOString(), total: chat.participants.total,
+    participants: chat.participants.people.filter((p) => !p.self).map((p) => p.named ? oneLine(p.handles.length ? `${p.name} (${p.handles.join(", ")})` : p.name, Number.MAX_SAFE_INTEGER) : UNKNOWN_PERSON) };
+};
+const minuteOf = (time: string | null) => time === null ? null : Math.floor(Date.parse(time) / 60_000);
+/** true: the owner can see a difference. A person compares the last activity to the minute. A list that is not complete proves nothing. */
+function lookDifferent(a: BeeperChat, b: BeeperChat): boolean {
+  const [x, y] = [detailsOf(a), detailsOf(b)];
+  const names = (d: ChatDetails) => JSON.stringify(d.participants.map(looksOf).sort());
+  return x.type !== y.type || x.total !== y.total || x.lastActivity !== null && y.lastActivity !== null && minuteOf(x.lastActivity) !== minuteOf(y.lastActivity) ||
+    a.participants.complete && b.participants.complete && names(x) !== names(y);
+}
 
 export class BeeperFlow {
   readonly connector: Connector<BeeperOperation>;
@@ -165,7 +181,7 @@ export class BeeperFlow {
       owner: {
         summary: (request, op) => {
           const outgoing = outgoingOf(op);
-          return { ...ownerBase(request), question: summaryOf(op), operation: { op: op.op, args: argsOf(op) },
+          return { ...ownerBase(request), question: summaryOf(op), operation: { op: op.op, args: argsOf(op) }, [CHAT_REQUEST]: chatRequestOf(op),
             items: [{ resource: BEEPER_REQUEST_ITEM, description: "Beeper request", reason: "Allow this one Beeper request.", state: request.items[0]?.state ?? "expired", count: null }],
             ...(outgoing ? { outgoing } : {}) };
         },
@@ -216,7 +232,7 @@ export class BeeperFlow {
         chat = await this.open(ctx.agent.id, c, target, "search");
       }
       return this.start(frame, c, "beeper_search_messages", { kind: "search", accounts, chat: chat?.id ?? null, query: input.query.trim(), after, before, limit, cursor: this.cursor(input.cursor) },
-        { ...this.wideFacts(c, accounts), title: chat ? oneLine(chat.title, 200) : null });
+        { ...this.wideFacts(c, accounts), title: chat ? oneLine(chat.title, 200) : null }, chat);
     });
   }
 
@@ -225,7 +241,7 @@ export class BeeperFlow {
       const target = this.target(input.chat);
       const cursor = this.cursor(input.cursor);
       const chat = await this.open(ctx.agent.id, c, target, "read");
-      return this.start(frame, c, "beeper_read_messages", { kind: "messages", ...target, cursor }, { ...this.wideFacts(c, [target.account]), title: oneLine(chat.title, 200) });
+      return this.start(frame, c, "beeper_read_messages", { kind: "messages", ...target, cursor }, { ...this.wideFacts(c, [target.account]), title: oneLine(chat.title, 200) }, chat);
     });
   }
 
@@ -237,7 +253,7 @@ export class BeeperFlow {
       const chat = await this.open(ctx.agent.id, c, target, "create");
       const call: BeeperCall = { kind: "draft", ...target, text, text_sha256: sha256(text), chars: text.length };
       this.fits(chat, call);
-      return this.start(frame, c, "beeper_create_draft", call, this.chatFacts(c, chat), peopleSha(chat));
+      return this.start(frame, c, "beeper_create_draft", call, this.chatFacts(c, chat), chat, peopleSha(chat));
     });
   }
 
@@ -270,7 +286,7 @@ export class BeeperFlow {
     const chat = known ?? await this.open(frame.ctx.agent.id, c, call, "send");
     this.fits(chat, call);
     this.sendable(call);
-    return this.start(frame, c, tool, call, this.chatFacts(c, chat), peopleSha(chat));
+    return this.start(frame, c, tool, call, this.chatFacts(c, chat), chat, peopleSha(chat));
   }
 
   async resume(ctx: CallContext, requestId: string, answer?: "allow_once" | "deny"): Promise<BeeperResponse> {
@@ -339,17 +355,77 @@ export class BeeperFlow {
   }
   private wideFacts(c: BeeperConnection, accounts: readonly string[]): BeeperFacts {
     const names = accountNames(c.accounts);
-    return { accounts: accounts.map((id) => names.get(id) ?? id), title: null, sameTitle: false, participants: [], total: 0 };
+    return { accounts: accounts.map((id) => names.get(id) ?? id), title: null, sameTitle: false, participants: [], total: 0, shown: { accounts: [], chat: null } };
   }
-  /** true: the owner needs the ID to know the chat. The account shows anyway, so only the other chats of the account count. When Beeper cannot tell, the ID shows. */
-  private async sameTitle(c: BeeperConnection, { account, chat }: Found, title: string): Promise<boolean> {
-    if (!title.trim() || title === NO_NAME) return true;
+  /** The names of the chosen accounts for the web pages. Beeper gives the handles only when two of them have the same name. */
+  private async shownAccounts(c: BeeperConnection): Promise<Map<string, string>> {
+    const plain = readableAccountNames(c.accounts);
+    if (new Set(plain.values()).size === c.accounts.length) return plain;
     try {
-      const { items, next } = await this.deps.apiFor(c).titled(account, title);
-      const same = items.filter((i) => i.account === account && looksOf(i.title) === looksOf(title));
-      // The search must also find the chat itself. If not, it cannot find a chat with the same name.
-      return next !== null || same.length !== 1 || same[0]!.id !== chat;
-    } catch { return true; }
+      const live = await this.deps.apiFor(c).accounts();
+      return readableAccountNames(c.accounts, new Map(live.filter((a) => c.accounts.some((b) => b.id === a.id && b.userId === a.userId)).map((a) => [a.id, a.handles])));
+    } catch { return plain; }
+  }
+  /** The other chats of the account with the same name. null: Warden cannot tell. The account shows anyway, so only its chats count. */
+  private async namesakes(c: BeeperConnection, chat: BeeperChat, title: string): Promise<BeeperChat[] | null> {
+    if (!title.trim() || title === NO_NAME) return null;
+    try {
+      const { items, next } = await this.deps.apiFor(c).titled(chat.account, title);
+      const same = items.filter((i) => i.account === chat.account && looksOf(i.title) === looksOf(title));
+      const others = same.filter((i) => i.id !== chat.id);
+      // The search must also find the chat itself, once. If not, it cannot find a chat with the same name.
+      return next !== null || others.length !== same.length - 1 ? null : others;
+    } catch { return null; }
+  }
+  private async sameName(c: BeeperConnection, chat: BeeperChat, title: string): Promise<ShownChat["sameName"]> {
+    const others = await this.namesakes(c, chat, title);
+    return others?.length === 0 ? null : !others || others.some((i) => !lookDifferent(chat, i)) ? "alike" : "distinct";
+  }
+  /**
+   * For the owner's web pages only. No tool reaches it: the names of these rule targets, without an ID. A target that is not chosen,
+   * not found or merged is not in the answer. `lastActivity` is set when the name of the chat is not enough. It only reads. Unlike look(), it ends no draft.
+   */
+  async targetNames(resources: readonly string[]): Promise<Array<{ resource: string; name: string; lastActivity: string | null }>> {
+    const c = this.deps.connection();
+    if (!c?.accounts.length) return [];
+    const api = this.deps.apiFor(c);
+    // Without an answer, the saved names of the accounts are still true, but no chat can have a name.
+    const live = await api.accounts().catch(() => null);
+    const chosen = c.accounts.filter((a) => !live || live.some((b) => b.id === a.id && b.userId === a.userId));
+    const names = readableAccountNames(c.accounts, new Map(live?.map((a) => [a.id, a.handles])));
+    const found = await Promise.all(resources.map(async (resource) => {
+      const target = parseBeeperChat(resource);
+      const account = target?.account ?? parseBeeperAccount(resource);
+      if (account === null || !chosen.some((a) => a.id === account)) return [];
+      const where = names.get(account)!;
+      if (!target) return [{ resource, account, name: where, lastActivity: null }];
+      if (!live) return [];
+      try {
+        const chat = await api.chat(target.chat);
+        if (chat.id !== target.chat || chat.account !== account || chat.merged || chat.inMerged) return [];
+        const { words, lastActivity } = await this.chatWords(c, chat, [...names.values()].filter((name) => name === where).length > 1);
+        return [{ resource, account, name: `${words}, in ${where}`, lastActivity }];
+      } catch { return []; }
+    }));
+    // The owner can change the accounts while Beeper answers.
+    const now = this.deps.connection();
+    return found.flat().filter(({ account }) => now?.accounts.some((a) => a.id === account) && bindingOf(now, [account]) === bindingOf(c, [account])).map(({ resource, name, lastActivity }) => ({ resource, name, lastActivity }));
+  }
+  /** The name of a chat in quotes. The people and the last activity come with it when the name is not enough. `sameAccounts`: another account looks the same as the one of the chat. */
+  private async chatWords(c: BeeperConnection, chat: BeeperChat, sameAccounts: boolean): Promise<{ words: string; lastActivity: string | null }> {
+    const title = oneLine(chat.title, 200);
+    const others = await this.namesakes(c, chat, title);
+    const name = title ? quotedName(title) : "without a name";
+    if (others?.length === 0 && !sameAccounts) return { words: name, lastActivity: null };
+    const people = (of: BeeperChat) => {
+      const { type, participants, total } = detailsOf(of);
+      const more = Math.max(0, total - 1 - Math.min(participants.length, SHOWN_PEOPLE));
+      const who = [...participants.slice(0, SHOWN_PEOPLE), ...(more ? [`${more} more`] : [])];
+      return `a ${type === "group" ? "group" : "direct"} chat${who.length ? ` with ${who.join(", ")}` : ""}`;
+    };
+    const { lastActivity } = detailsOf(chat);
+    const same = others?.some((i) => people(i) === people(chat) && minuteOf(detailsOf(i).lastActivity) === minuteOf(lastActivity));
+    return { words: `${name}, ${people(chat)}${same ? " (another chat looks the same)" : ""}`, lastActivity };
   }
   private chatFacts(c: BeeperConnection, chat: BeeperChat): BeeperFacts {
     return { ...this.wideFacts(c, [chat.account]), title: oneLine(chat.title, 200) || NO_NAME, participants: chat.participants.people.filter((p) => !p.self).map((p) => oneLine(p.name, 100)), total: chat.participants.total };
@@ -414,7 +490,7 @@ export class BeeperFlow {
 
   /* ---------- Authorization ---------- */
 
-  private async start(frame: Frame, c: BeeperConnection, tool: BeeperTool, call: BeeperCall, facts: BeeperFacts, people: string | null = null): Promise<BeeperResponse> {
+  private async start(frame: Frame, c: BeeperConnection, tool: BeeperTool, call: BeeperCall, facts: BeeperFacts, opened: BeeperChat | null = null, people: string | null = null): Promise<BeeperResponse> {
     if (call.kind !== "draft" && call.kind !== "send") this.place(c, frame.ctx.agent.id, call);
     const { accounts, chat } = this.scopeOf(call);
     const op: BeeperOperation = { source: "beeper", tool, op: opOf(tool), connection: bindingOf(c, accounts), call, facts, people, denied: chat === null ? this.deps.policy.deniedTargets(frame.ctx.agent.id, "search", accounts) : [], purposeFit: null, finished: false };
@@ -425,7 +501,13 @@ export class BeeperFlow {
     if (!this.needsApproval(frame)) return frame.call.exclusive(() => this.execute(frame, false));
     // The owner sees the names of these accounts, so they must still be true. open() checked the account of one chat.
     if (chat === null) await this.samePeople(c, accounts);
-    if (chat !== null && facts.title !== null) facts.sameTitle = await this.sameTitle(c, { account: accounts[0]!, chat }, facts.title);
+    if (opened && facts.title !== null) {
+      const sameName = await this.sameName(c, opened, facts.title);
+      facts.sameTitle = sameName !== null;
+      facts.shown.chat = { ...detailsOf(opened), sameName };
+    }
+    const names = await this.shownAccounts(c);
+    facts.shown.accounts = accounts.map((id) => names.get(id) ?? "Beeper");
     // The connection can end while Beeper or the purpose check answers. A request for it would keep its content for nobody.
     if (!this.bound(op)) return this.finish(frame, "stale_beeper_request", { message: CHANGED });
     const send = op.op === "send";

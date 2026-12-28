@@ -1,6 +1,6 @@
 /** What Warden stores with a Beeper request, the owner's words for it, and its public arguments. */
 import type { AuditArgs } from "../audit.js";
-import type { OutgoingText } from "../application/connector.js";
+import type { ChatRequest, OutgoingText } from "../application/connector.js";
 import { hasKeys, hasOneItem, isRecord, type StoredFacts } from "../messages/stored-operation.js";
 import { oneLine, quotedName } from "../text.js";
 import type { BeeperOp } from "./policy.js";
@@ -21,8 +21,16 @@ export type BeeperCall =
   | { kind: "draft"; account: string; chat: string; text: string | null; text_sha256: string; chars: number }
   | { kind: "send"; account: string; chat: string; text: string | null; text_sha256: string; chars: number; draft: { id: string; sha256: string } | null };
 
-/** What the owner sees about the target. Cleared with the text. `sameTitle`: the name does not tell the chat apart, so the owner sees its ID. */
-export interface BeeperFacts { accounts: string[]; title: string | null; sameTitle: boolean; participants: string[]; total: number }
+/** What a person can compare in Beeper. `participants` are without the owner. `total` counts the owner too. */
+export interface ChatDetails { type: "single" | "group"; lastActivity: string | null; participants: string[]; total: number }
+/** `sameName`: as in ChatRequest. */
+export interface ShownChat extends ChatDetails { sameName: "distinct" | "alike" | null }
+/**
+ * What the owner sees about the target. Cleared with the text. `sameTitle`: the name does not tell the chat apart.
+ * Then the other surfaces show the chat ID.
+ * `shown`: only for the web pages, without an ID of a chat, an account or a person. No approval check reads it: the checks and the other surfaces use the rest.
+ */
+export interface BeeperFacts { accounts: string[]; title: string | null; sameTitle: boolean; participants: string[]; total: number; shown: { accounts: string[]; chat: ShownChat | null } }
 
 export interface BeeperOperation {
   source: "beeper"; tool: BeeperTool; op: BeeperOp | "send";
@@ -102,6 +110,17 @@ export function outgoingOf(op: BeeperOperation): OutgoingText | undefined {
   return { kind: call.kind, account: facts.accounts.join(", "), chat: facts.title ?? "", chat_id: facts.sameTitle ? call.chat : null, participants: facts.participants, participants_total: facts.total, text: call.text };
 }
 
+/** The same facts in parts, for the approval pages. They hold no ID of a chat. */
+export function chatRequestOf({ call, facts }: BeeperOperation): ChatRequest {
+  const search = call.kind === "search" ? call : null;
+  const chat = facts?.shown.chat ?? null;
+  const query = call.kind === "chats" || call.kind === "search" ? call.query : null;
+  return { kind: call.kind, fromDraft: call.kind === "send" && call.draft !== null, accounts: facts?.shown.accounts ?? [],
+    chat: facts && facts.title !== null ? quoted(facts.title || "no name") : null, details: chat && { type: chat.type, lastActivity: chat.lastActivity, sameName: chat.sameName },
+    participants: chat?.participants ?? [], total: chat?.total ?? 0, query: query ? quoted(query) : null,
+    after: search?.after ?? null, before: search?.before ?? null, older: call.kind === "messages" && call.cursor !== null, gives: facts && call.kind === "chats" ? LIST_GIVES : null };
+}
+
 /** The form of a client is one text. Each line of the exact text has a mark, so it cannot look like a line of Warden. */
 export function promptOf(op: BeeperOperation): string {
   const outgoing = outgoingOf(op);
@@ -138,6 +157,10 @@ function isCall(v: unknown, finished: boolean): v is BeeperCall {
   }
 }
 
+const isShownChat = (v: unknown): boolean => isRecord(v) && hasKeys(v, ["type", "lastActivity", "participants", "total", "sameName"]) && (v.type === "single" || v.type === "group") &&
+  textOrNull(v.lastActivity) && Array.isArray(v.participants) && v.participants.every(text) && number(v.total) && (v.sameName === null || v.sameName === "distinct" || v.sameName === "alike");
+const isShown = (v: unknown): boolean => isRecord(v) && hasKeys(v, ["accounts", "chat"]) && Array.isArray(v.accounts) && v.accounts.every(text) && (v.chat === null || isShownChat(v.chat));
+
 /** The owner approves what the pages show, so a stored operation counts only when all its parts fit each other. */
 export function isStoredBeeper(v: unknown, request?: StoredFacts): v is BeeperOperation {
   if (!isRecord(v) || !hasKeys(v, ["source", "tool", "op", "connection", "call", "facts", "people", "denied", "purposeFit", "finished"]) || v.source !== "beeper" || typeof v.finished !== "boolean") return false;
@@ -149,5 +172,5 @@ export function isStoredBeeper(v: unknown, request?: StoredFacts): v is BeeperOp
   if (!(v.purposeFit === null || typeof v.purposeFit === "number" && v.purposeFit >= 0 && v.purposeFit <= 1)) return false;
   if (v.finished) return v.facts === null;
   const f = v.facts;
-  return isRecord(f) && hasKeys(f, ["accounts", "title", "sameTitle", "participants", "total"]) && typeof f.sameTitle === "boolean" && Array.isArray(f.accounts) && f.accounts.every(text) && textOrNull(f.title) && Array.isArray(f.participants) && f.participants.every(text) && number(f.total);
+  return isRecord(f) && hasKeys(f, ["accounts", "title", "sameTitle", "participants", "total", "shown"]) && typeof f.sameTitle === "boolean" && isShown(f.shown) && Array.isArray(f.accounts) && f.accounts.every(text) && textOrNull(f.title) && Array.isArray(f.participants) && f.participants.every(text) && number(f.total);
 }

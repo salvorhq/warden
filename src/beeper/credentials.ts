@@ -14,8 +14,8 @@ import { loopbackOrigin } from "./api.js";
 import { sha256 } from "./text.js";
 import { isBeeperId } from "./uri.js";
 
-/** `userId`: the person that the owner chose. The account counts only while Beeper gives this person for it. */
-export interface SelectedAccount { id: string; network: string; user: string | null; userId: string }
+/** `userId`: the person that the owner chose. The account counts only while Beeper gives this person for it. `named`: false when `user` is only an ID. */
+export interface SelectedAccount { id: string; network: string; user: string | null; named?: boolean; userId: string }
 export interface BeeperConnection {
   /** Random for each connection. A request of an earlier connection does not run on a later one. */
   connection: string;

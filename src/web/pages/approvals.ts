@@ -1,3 +1,4 @@
+import { chatHeading, chatView } from "./chat-approval.js";
 import { eventRow, requestKey, type AuditRow } from "./audit.js";
 import { activityDecision, majorEvent } from "../activity.js";
 import type { AgentIdentity } from "../../agent-clients.js";
@@ -55,10 +56,6 @@ const moreLines = (request: OwnerSummary): Raw | "" => {
   return rest ? html`<p class="lines">${rest}</p>` : "";
 };
 
-/** The exact text of a draft or a message that waits. Each space and line break shows, and nothing is cut. */
-const exactText = (request: OwnerSummary): Raw | "" => request.outgoing ? html`<p class="exact-label">${request.outgoing.kind === "send" ? "Text to send" : "Text of the draft"}</p>
-<div class="exact" tabindex="0" role="region" aria-label="Exact text">${request.outgoing.text}</div>` : "";
-
 /** No card lists more items than this. The text says how many are missing, and the details page has them all. */
 const SHOWN_ITEMS = 5;
 /** No description is longer than this. fullLine says how much is missing. */
@@ -79,8 +76,10 @@ const sortField = (sort: ApprovalSort) => sort === "oldest" ? html`<input type="
 const sortQuery = (sort: ApprovalSort) => sort === "oldest" ? "?sort=oldest" : "";
 
 /** The question in plain words, or the name of the call when the request has no question. */
-export const requestTitle = (request: Pick<OwnerSummary, "question" | "operation" | "agent">, nameOf: AgentNamer = agentName): string =>
+const questionTitle = (request: Pick<OwnerSummary, "question" | "operation" | "agent">, nameOf: AgentNamer = agentName): string =>
   sentenceCase(headline(request)[0] || (request.operation ? request.operation.op.replaceAll("_", " ") : `Access request from ${nameOf(request.agent)}`));
+/** The title that the owner sees. A Beeper request has a shorter one, with no ID. */
+export const requestTitle = (request: Pick<OwnerSummary, "question" | "operation" | "agent"> & Partial<OwnerSummary>, nameOf: AgentNamer = agentName): string => chatHeading(request) ?? questionTitle(request, nameOf);
 
 /**
  * The real answer forms: one POST with the CSRF token of the session. "Always allow" is never an answer. It opens the
@@ -93,7 +92,7 @@ function answers(request: OwnerSummary, csrf: string, sort: ApprovalSort, row?: 
     const href = allowRule(request, item.resource);
     return href ? [html`<a href="${href}">Always allow${pending.length > 1 ? ` ${row ? oneLine(item.description || item.resource, 80) : item.description || item.resource}` : ""}</a>`] : [];
   });
-  const once = html`<button class="${row ? "small" : "quiet"}" data-choice="once" name="decision" value="allow_once">${glyph("check")}Allow once</button>`;
+  const once = html`<button class="${row ? "small" : chatHeading(request) !== null ? "gold" : "quiet"}" data-choice="once" name="decision" value="allow_once">${glyph("check")}Allow once</button>`;
   const deny = html`<button class="danger" data-choice="deny" name="decision" value="deny">Deny</button>`;
   const options = row ? overflow(row.label, html`${row.review ? "" : detailsLink(request, sort)}${links}${deny}`) : !links.length ? "" : html`
 <button type="button" class="small" data-options aria-controls="options-${request.id}" aria-expanded="false" aria-label="More allow options">${glyph("down")}</button>
@@ -104,7 +103,7 @@ ${row?.review ? detailsLink(request, sort) : request.unreadable ? "" : once}${op
 }
 
 const pickBox = (r: OwnerSummary, review: boolean) =>
-  html`<input type="checkbox" name="request" form="selection" value="${r.id}" aria-label="Select ${r.id}"${r.unreadable || review ? html` data-deny-only` : ""}>`;
+  html`<input type="checkbox" name="request" form="selection" value="${r.id}" aria-label="Select ${chatHeading(r) ?? r.id}"${r.unreadable || review ? html` data-deny-only` : ""}>`;
 const detailsLink = (r: OwnerSummary, sort: ApprovalSort) => html`<a class="details-link" href="/approvals/${r.id}${sortQuery(sort)}">Details ${glyph("right")}</a>`;
 
 /** Decoration only: gold lines that cross. Static SVG paths, so the CSP needs no change. */
@@ -116,16 +115,20 @@ ${Array.from({ length: 34 }, (_, n) => html`<path d="M0 ${200 + n * 3.4} C130 ${
 export function heroCard(request: OwnerSummary, csrf: string, now: number, options: { total?: number; select?: boolean; sort?: ApprovalSort; nameOf?: AgentNamer; returnTo?: AnswerReturn; hosted?: boolean } = {}): Raw {
   const sort = options.sort ?? "newest";
   const items = waits(request);
+  const total = options.total ? html`<a class="view-all" href="/approvals">${options.total === 1 ? "View approval" : `View all ${options.total} approvals`} ${glyph("arrow")}</a>` : "";
+  const chat = chatView(request);
+  if (chat) return chat.card({ nameOf: options.nameOf ?? agentName, now, select: options.select ? pickBox(request, queuePreview(request, options.nameOf).review) : "",
+    actions: html`${answers(request, csrf, sort, undefined, options.returnTo, options.hosted)}${detailsLink(request, sort)}${total}` });
   return html`<section class="panel feature" data-request aria-label="Pending approval">
 ${waves}
 <div class="hero-top">${options.select ? pickBox(request, queuePreview(request, options.nameOf).review) : ""}${flow(request.agent, serviceOfRequest(request), options.nameOf)}<span class="hero-time">${when(request.created_at, now)}</span></div>
 <h2>${requestTitle(request, options.nameOf)}</h2>
-${moreLines(request)}${request.outgoing ? exactText(request) : pendingItems(request)}
+${moreLines(request)}${pendingItems(request)}
 ${request.purpose ? html`<p class="purpose">${request.purpose}</p>` : ""}
 ${items > 1 ? html`<p class="purpose">This approval covers ${items} items.</p>` : ""}
 ${request.unreadable ? html`<p class="purpose">This Warden cannot read the request. You can only deny it.</p>` : ""}
 <div class="hero-foot">${answers(request, csrf, sort, undefined, options.returnTo, options.hosted)}${detailsLink(request, sort)}
-${options.total ? html`<a class="view-all" href="/approvals">${options.total === 1 ? "View approval" : `View all ${options.total} approvals`} ${glyph("arrow")}</a>` : ""}</div>
+${total}</div>
 </section>`;
 }
 
@@ -173,7 +176,7 @@ function queueLine(value: string, limit: number) {
 export function queuePreview(r: OwnerSummary, nameOf: AgentNamer = agentName) {
   const first = r.items.find((item) => item.state === "pending");
   const [question, details] = headline(r);
-  const title = queueLine(requestTitle(r, nameOf), 100);
+  const title = queueLine(questionTitle(r, nameOf), 100);
   const summary = queueLine([details, first?.description || first?.resource, r.purpose].filter(Boolean).join(" · "), 160);
   const review = isWriteOperation(r.operation?.op) || r.operation?.op === "send" || r.items.length > 1 || title.cut || summary.cut;
   const label = question || r.operation ? `${title.text.replace(/\.$/, "")} from ${nameOf(r.agent)}` : title.text;
@@ -184,12 +187,13 @@ function requestRow(r: OwnerSummary, now: number, csrf: string, sort: ApprovalSo
   const service = serviceOfRequest(r);
   const pending = r.items.filter((item) => item.state === "pending");
   const { title, summary, review, label } = queuePreview(r, nameOf);
+  const chat = chatView(r);
   const count = r.unreadable ? "Deny only" : pending.length > 1 ? plural(pending.length, "item", "items") : "";
   return html`<tr data-request>
 <td>${pickBox(r, review)}</td>
-<td><div class="request${review ? " review-required" : ""}">${serviceIcon(service)}<div><span class="request-title">${SERVICE_NAME[service]} · <a class="subject" href="/approvals/${r.id}${sortQuery(sort)}">${title}</a></span>
-${count ? html`<span class="count">${count}</span>` : ""}<p class="lines">${summary}</p></div></div></td>
-<td>${who(r.agent, nameOf)}</td><td>${when(r.created_at, now)}</td><td><div class="row-actions">${answers(r, csrf, sort, { label, review }, undefined, hosted)}</div></td>
+<td><div class="request${review ? " review-required" : ""}${chat ? " chat-row" : ""}">${serviceIcon(service)}<div><span class="request-title">${chat ? html`<span class="sr">${SERVICE_NAME[service]} </span>` : `${SERVICE_NAME[service]} · `}<a class="subject" href="/approvals/${r.id}${sortQuery(sort)}">${chat?.title ?? title}</a></span>
+${count ? html`<span class="count">${count}</span>` : ""}${chat && !review ? chat.about() : ""}${chat?.line ?? html`<p class="lines">${summary}</p>`}</div></div></td>
+<td>${who(r.agent, nameOf)}</td><td>${when(r.created_at, now)}</td><td><div class="row-actions">${answers(r, csrf, sort, { label: chat ? `${chat.title} from ${nameOf(r.agent)}` : label, review }, undefined, hosted)}</div></td>
 </tr>`;
 }
 
@@ -216,7 +220,7 @@ ${csrfField(csrf)}${sortField(sort)}<strong id="total" aria-live="polite"></stro
 </form>` : ""}
 ${undelivered.length ? html`<section class="card"><h2>Approved, not delivered yet</h2>
 <p class="hint">You can withdraw an approval until delivery starts.</p>
-<ul class="rules">${undelivered.map((r) => html`<li class="between"><div>${subject(r, sort, nameOf)}${moreLines(r)}<p>${nameOf(r.agent)} · ${when(r.created_at, now)}</p></div>${withdraw(r, csrf, sort, nameOf)}</li>`)}</ul></section>` : ""}
+<ul class="rules">${undelivered.map((r) => html`<li class="between"><div>${subject(r, sort, nameOf)}${chatView(r)?.line ?? moreLines(r)}<p>${nameOf(r.agent)} · ${when(r.created_at, now)}</p></div>${withdraw(r, csrf, sort, nameOf)}</li>`)}</ul></section>` : ""}
 <section class="panel events decisions"><div class="section-head"><h2>Recent decisions</h2><a href="/audit">View activity ${glyph("arrow")}</a></div>
 ${recent.length ? html`<ol>${recent.map(row => eventRow("", row, now, nameOf, undefined, undefined, "request"))}</ol>` : html`<p class="empty">${history ? "No recent decisions." : "Recent decisions are unavailable."}</p>`}</section>`;
 }
@@ -230,8 +234,9 @@ export function approvalPage(request: OwnerSummary, csrf: string, now: number, d
   const nameOf = agentNames([...known, request.agent]);
   const open = waits(request);
   const canWithdraw = approved(request);
-  // The call of a Beeper request has only internal IDs and a hash. The other rows say all of it.
-  const call = request.items.some((item) => item.resource === BEEPER_REQUEST_ITEM) ? null : request.operation;
+  const chat = chatView(request);
+  if (chat) return html`${detailHeading("Approvals", `/approvals${sortQuery(sort)}`, "All approvals")}${chat.detail({ nameOf, now, details, actions: html`${open ? answers(request, csrf, sort, undefined, undefined, hosted)
+    : status(canWithdraw ? "allow" : "", canWithdraw ? "Approved, not delivered yet" : itemState(request.items[0]!.state))}${canWithdraw ? withdraw(request, csrf, sort, nameOf) : ""}` })}`;
   return html`${detailHeading("Approval request", `/approvals${sortQuery(sort)}`, "All approvals")}
 <section class="card" data-request>
 <div class="detail-flow">${flow(request.agent, serviceOfRequest(request), nameOf)}</div>
@@ -239,24 +244,17 @@ export function approvalPage(request: OwnerSummary, csrf: string, now: number, d
 ${canWithdraw ? html`<p>${status("allow", `${plural(canWithdraw, "item is", "items are")} approved and not delivered yet.`)}</p>` : ""}
 ${facts([
     ["Agent", nameOf(request.agent)],
-    // The rows below say the other lines of a write in Beeper.
-    ["Question", request.outgoing ? headline(request)[0] : request.question],
+    ["Question", request.question],
     // Hosted only: the names read again from the upstream for this page. They are not stored.
     ["Details", details],
-    ["Account", request.outgoing?.account],
-    ["Chat", request.outgoing?.chat],
-    ["Chat ID", request.outgoing?.chat_id],
-    ["Participants", request.outgoing ? `${request.outgoing.participants.join(", ") || "none named"} (${request.outgoing.participants_total} in all, with you)` : null],
     ["Purpose", request.purpose],
     ["Task", request.task_id],
     ["Request", request.id],
     ["Asked", fullTime(request.created_at)],
     ["Expires", fullTime(request.expires_at)],
-    ["Call", call ? call.op : null],
-    ["Arguments", call ? JSON.stringify(call.args) : null],
+    ["Call", request.operation ? request.operation.op : null],
+    ["Arguments", request.operation ? JSON.stringify(request.operation.args) : null],
   ])}
-${exactText(request)}
-${request.outgoing?.kind === "send" && callArgs(request).draft_id ? html`<p>The draft can stay in Beeper after the send. Clear it there.</p>` : ""}
 ${request.unreadable ? html`<p class="flash error">This Warden cannot read the request. You can only deny it.</p>` : ""}
 <h2>What it covers</h2>
 <ul class="rules">${request.items.map((item) => html`<li><span class="rule-text">${item.description || item.resource}${item.count !== null ? ` (${item.count})` : ""}</span>

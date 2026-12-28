@@ -4,7 +4,7 @@ import { CalendarPolicy } from "../../calendar/policy.js";
 import { ALL_CALENDARS, calendarUri, EVENT_URI } from "../../calendar/uri.js";
 import { DrivePolicy, type DriveTarget } from "../../drive/policy.js";
 import { ALL_DRIVE, FILE_URI, fileUri, FOLDER_URI, folderUri } from "../../drive/uri.js";
-import { ALL_BEEPER } from "../../beeper/uri.js";
+import { ALL_BEEPER, isBeeperResource } from "../../beeper/uri.js";
 import { GranolaPolicy } from "../../granola/policy.js";
 import { ALL_GRANOLA } from "../../granola/types.js";
 import { ALL_EMAIL, domainOf, domainUri, EMAIL_ADDR_URI, EMAIL_DOMAIN_URI } from "../../messages/email/uri.js";
@@ -57,15 +57,15 @@ ${withOperation ? html`<details class="more options"${rule.operation !== "*" ? r
 
 const noteText = (r: RuleRow) => r.note ? ` Note: ${r.note}.` : "";
 /** The target types whose words hold the ID itself, when the target has no name (targetPhrase). */
-const ID_IN_WORDS: ReadonlySet<TargetKind> = new Set<TargetKind>(["email-address", "email-domain", "email-account", "gcal-calendar", "whatsapp-chat", "beeper-account", "label", "vault"]);
+const ID_IN_WORDS: ReadonlySet<TargetKind> = new Set<TargetKind>(["email-address", "email-domain", "email-account", "gcal-calendar", "whatsapp-chat", "label", "vault"]);
 /** The ID of the target, when its words do not show it already, such as the ID of a Drive folder. Never the whole address. */
 function targetId(r: RuleRow, names?: ChatNames): string {
   const id = r.resource.replace(/^[a-z]+:(?:\/\/[a-z]+\/|[a-z]+:)?/, "").replace(/@s\.whatsapp\.net$|:\*$/, "");
   // An ID can be a word of the sentence, such as "folder". So only the name, or the words of a type that holds the ID, count.
   const name = names?.get(r.resource)?.name;
   const shown = name !== undefined ? name === id : ID_IN_WORDS.has(kindOf(r.resource)) && targetPhrase(r.resource).includes(id);
-  // The sentence always names a private detail, in words.
-  return id === "*" || isVault(r) || shown ? "" : ` Target ID: ${id}.`;
+  // The sentence always names a private detail, in words. An ID of Beeper says nothing to the owner.
+  return id === "*" || isVault(r) || isBeeperResource(r.resource) || shown ? "" : ` Target ID: ${id}.`;
 }
 /** `after`: what the removal changes (afterRemoval), for the question. The target and the note tell apart two rules with the same sentence, such as two folders without a name. */
 const removalQuestion = (r: RuleRow, nameOf: AgentNamer, names?: ChatNames, after = "") =>
@@ -1146,8 +1146,11 @@ const ruleService = (resource: string): ServiceId => connectorOf(resource) ?? (k
 const operationLabel = (operation: string, resource: string) =>
   operationName(operation, OPERATIONS.find(([op]) => op === operation)?.[1] ?? operation.replaceAll("_", " "), connectorOf(resource) === "beeper" ? "only" : "none");
 
+/** No rule can allow a send in Beeper, so each Allow rule says it (BeeperPolicy.send). */
+const sendsAsk = (r: RuleRow) => r.decision === "allow" && connectorOf(r.resource) === "beeper";
+/** An Allow rule for any request in Beeper opens only the reads (BeeperPolicy.match). */
 const ruleScope = (r: RuleRow, names?: ChatNames) =>
-  `${operationLabel(r.operation, r.resource)} · ${targetPhrase(r.resource, names, WRITE_OPS.has(r.operation as NotionOp))}`;
+  `${sendsAsk(r) && r.operation === "*" ? "Searching and reading" : operationLabel(r.operation, r.resource)} · ${targetPhrase(r.resource, names, WRITE_OPS.has(r.operation as NotionOp))}`;
 
 /** Only send names used by rules or folder suggestions. A late reply must match the rule and its removal effect. */
 export function ruleLabels(rules: RuleRow[], names: ChatNames, known: readonly (string | AgentIdentity)[], vaultDefault: VaultDefaultOf) {
@@ -1178,7 +1181,7 @@ function ruleItem(r: RuleRow, csrf: string, now: number, index: RuleIndex, names
   return html`<tr class="rule-row" data-name-key="${ruleVersion(r)}"${defaultOf(r) ? html` id="saved-default-${r.id}"` : ""}>
 <td>${who(r.agent, index.nameOf)}</td><td>${pill(r.decision, DECISION_LABEL[r.decision])}</td>
 <td>${serviceChip(ruleService(r.resource))}</td>
-<td><span class="rule-scope">${ruleScope(r, names)}</span><small>${r.note ? html`${r.note} · ` : ""}Added ${when(r.created_at, now)}</small></td>
+<td><span class="rule-scope">${ruleScope(r, names)}</span><small>${sendsAsk(r) ? html`<span class="rule-limit">Sends always ask</span> · ` : ""}${r.note ? html`${r.note} · ` : ""}Added ${when(r.created_at, now)}</small></td>
 <td>${ruleActions(r, csrf, index, names, after, connector)}</td></tr>`;
 }
 
@@ -1291,6 +1294,8 @@ function addRuleForm(f: RuleFormValues & { kind: string; target: string }, agent
   const services: ServiceId[] = [...ids, "vault", "label"];
   // The hosted service never asks the Mac for a chat name, so its form asks for the exact chat ID.
   const forms = exactChats ? { ...TARGET_FORM, "whatsapp-chat": { ...TARGET_FORM["whatsapp-chat"], ask: "Chat ID", placeholder: "15551234567@s.whatsapp.net" } } : TARGET_FORM;
+  // An exact Beeper target shows in words. app.js gives the empty field back when the owner chooses another type.
+  const chosen = isBeeperResource(f.target) && kindOf(f.target) === f.kind;
   const kinds = Object.entries(forms).filter(([k]) => services.includes(SERVICE_OF_KIND(k)));
   return html`<form method="post" action="/rules" class="builder" data-full-drive="${fullDriveQuestions(["*", ...agents, f.agent], index.nameOf)}"${Object.keys(warnings).length ? html` data-add-warnings="${JSON.stringify(warnings)}"` : ""}>${csrfField(csrf)}${sourceField(connector)}
 <div class="rule-preview" aria-live="polite">
@@ -1303,7 +1308,7 @@ function addRuleForm(f: RuleFormValues & { kind: string; target: string }, agent
 <label>Decision <select name="decision">${(["allow", "deny", "ask"] as const).map((d) => html`<option value="${d}" data-label="${DECISION_LABEL[d]}"${selected(f.decision === d)}>${DECISION_PHRASE[d]}</option>`)}</select></label>
 <label id="op-field">Action <select name="operation">${OPERATIONS.map(([o, label]) => html`<option value="${o}"${selected(f.operation === o)}>${operationName(o, label, ids.includes("beeper") ? "also" : "none")}</option>`)}</select></label>
 <label>Applies to <select name="kind" id="kind">${services.map((id) => html`<optgroup label="${SERVICE_NAME[id]}" data-service="${id}">${kinds.filter(([k]) => SERVICE_OF_KIND(k) === id).map(([k, v]) => html`<option value="${k}" data-ask="${v.ask}" data-placeholder="${v.placeholder}"${selected(f.kind === k)}>${v.phrase}</option>`)}</optgroup>`)}</select></label>
-<label id="target-field">Scope <input name="target" value="${f.target}" placeholder="${forms[f.kind as keyof typeof TARGET_FORM]?.placeholder ?? ""}" autocomplete="off"></label>
+<label id="target-field">Scope <input${chosen ? raw(' type="hidden" data-chosen') : ""} name="target" value="${f.target}" placeholder="${forms[f.kind as keyof typeof TARGET_FORM]?.placeholder ?? ""}" autocomplete="off">${chosen ? html`<output>${targetPhrase(f.target, names)}</output>` : ""}</label>
 </div>
 <label><span>Note <span class="optional">(optional)</span></span><input name="note" value="${f.note}" maxlength="200" placeholder="A reminder for yourself, such as Bank"></label>
 ${hint ? html`<p class="hint" id="add-warning" role="status">${hint}</p>` : ""}
@@ -1340,7 +1345,7 @@ export function rulesPage(rules: RuleRow[], agents: string[], csrf: string, now:
 ${connector ? html`<p class="filter-note" role="status">${status("ask", "")}Only the rules for <strong>${CONNECTOR_NAME[connector]}</strong>. <a href="/rules">Show all rules</a></p>` : ""}
 ${defaultRules(rules, agents, csrf, only(ids), index, connected, names, only(offered.filter((id) => !ids.includes(id))), connector ? `/rules?connector=${connector}` : "/rules", hosted, saved)}
 <section class="panel" aria-labelledby="custom-title"><div class="panel-head"><div class="info-title"><h2 id="custom-title">Custom rules</h2>
-${info("custom-info", "Custom rules", html`<p>These rules apply to a specific action or scope. A Deny rule can still block access.</p>`)}</div></div>
+${info("custom-info", "Custom rules", html`<p>These rules apply to a specific action or scope. A Deny rule can still block access.</p>${beeper && (!connector || connector === "beeper") ? html`<p>In Beeper, Warden always asks before an agent sends a message. No rule can allow a send.</p>` : ""}`)}</div></div>
 ${owner.length ? list(owner) : html`<p class="empty">No custom rules${connector ? ` for ${CONNECTOR_NAME[connector]}` : ""} yet.</p>`}</section>
 ${grants.length ? html`<section class="panel" aria-labelledby="grants-title"><div class="panel-head"><div><h2 id="grants-title">Older permissions</h2>
 <p>Earlier versions of Warden saved these when you chose “Always allow”. You can remove them.</p></div></div>${list(grants)}</section>` : ""}

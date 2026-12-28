@@ -117,6 +117,31 @@ export interface OutgoingText {
   text: string;
 }
 
+/** A request about chats, in parts for the approval pages. Presentation only: the text of a write is in `outgoing`. */
+export interface ChatRequest {
+  kind: "chats" | "search" | "messages" | "draft" | "send";
+  /** true: the send is of a draft that Warden wrote. */
+  fromDraft: boolean;
+  /** The network and the user of each account. Empty after the end of the request. */
+  accounts: string[];
+  /** The name in quotes. null: the request names no chat, or it is over. */
+  chat: string | null;
+  /** null: no chat. `sameName`: another chat of the account has the same name. "alike": it can have the same details too, or Warden could not check. */
+  details: { type: "single" | "group"; lastActivity: string | null; sameName: "distinct" | "alike" | null } | null;
+  /** The names without the owner. `total` counts the owner too. It is 0 when the request names no chat. */
+  participants: string[];
+  total: number;
+  /** The search words in quotes. */
+  query: string | null;
+  after: string | null;
+  before: string | null;
+  older: boolean;
+  /** What an approval of a list gives to the agent. */
+  gives: string | null;
+}
+/** A symbol keeps these parts out of the CLI JSON. */
+export const CHAT_REQUEST = Symbol("chat request");
+
 /** A rule on the displayed item cannot cover the call. A symbol keeps this hint out of the CLI JSON. */
 export const NO_EXACT_RULE = Symbol("no exact rule");
 
@@ -133,6 +158,7 @@ export interface OwnerSummary extends Pick<PendingRequest, "id" | "agent" | "app
   /** Set by the lifecycle when no registered connector can read the request. The owner can only deny it. */
   unreadable?: true;
   [NO_EXACT_RULE]?: boolean;
+  [CHAT_REQUEST]?: ChatRequest;
 }
 
 /** A connector of any payload type, for the registry. */

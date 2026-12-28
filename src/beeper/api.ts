@@ -45,7 +45,7 @@ export class BeeperError extends Error {
 
 export interface BeeperInfo { app: string; version: string | null; platform: string | null }
 /** `userId`: the stable ID of the person. An account ID such as "matrix" can get another person. null: Beeper gave no ID. */
-export interface BeeperAccount { id: string; network: string; user: string | null; userId: string | null; connected: boolean }
+export interface BeeperAccount { id: string; network: string; user: string | null; /** As in BeeperChat. */ named: boolean; handles: string[]; userId: string | null; connected: boolean }
 export interface BeeperDraft { text: string; attachments: number }
 export interface BeeperChat {
   id: string; account: string; network: string | null; title: string; type: "single" | "group"; lastActivity: string | null; readOnly: boolean;
@@ -55,7 +55,7 @@ export interface BeeperChat {
   inMerged: boolean;
   maxText: number | null;
   /** `complete`: Beeper gave each participant with an ID. */
-  participants: { total: number; complete: boolean; people: Array<{ id: string; name: string; self: boolean }> };
+  participants: { total: number; complete: boolean; /** `named`: false when `name` is only an ID. `handles`: the user name, phone number and email address that `name` does not show. */ people: Array<{ id: string; name: string; named: boolean; handles: string[]; self: boolean }> };
   draft: BeeperDraft | null;
 }
 export interface BeeperMessage {
@@ -71,7 +71,9 @@ const object = (v: unknown): Json => { if (!isObject(v)) throw invalid(); return
 const list = (v: unknown): unknown[] => { if (!Array.isArray(v)) throw invalid(); return v; };
 const id = (v: unknown): string => { if (!isBeeperId(v)) throw invalid(); return v; };
 const count = (v: unknown): number => Array.isArray(v) ? v.length : isObject(v) ? Object.keys(v).length : 0;
-const personName = (p: Json): string => str(p.fullName) ?? str(p.username) ?? str(p.phoneNumber) ?? str(p.email) ?? str(p.id) ?? "Unknown";
+const knownName = (p: Json): string | null => str(p.fullName) ?? str(p.username) ?? str(p.phoneNumber) ?? str(p.email);
+const personName = (p: Json): string => knownName(p) ?? str(p.id) ?? "Unknown";
+const handlesOf = (p: Json): string[] => [p.username, p.phoneNumber, p.email].map(str).filter((h): h is string => h !== null && h !== personName(p));
 
 function chatOf(value: unknown): BeeperChat {
   const c = object(value);
@@ -90,7 +92,7 @@ function chatOf(value: unknown): BeeperChat {
     merged: c.merge !== undefined && c.merge !== null, inMerged: str(c.mergedIntoChatID) !== null,
     maxText: typeof max === "number" && max > 0 ? max : null,
     participants: { total, complete: people.hasMore === false && items.length >= total && items.every((p) => str(p.id) !== null),
-      people: items.map((p) => ({ id: str(p.id) ?? "", name: personName(p), self: p.isSelf === true })) },
+      people: items.map((p) => ({ id: str(p.id) ?? "", name: personName(p), named: knownName(p) !== null, handles: handlesOf(p), self: p.isSelf === true })) },
     draft: draft && (text || attachments) ? { text, attachments } : null,
   };
 }
@@ -172,7 +174,7 @@ export class BeeperClient implements BeeperApi {
     return list(await this.call("GET", "/v1/accounts")).map((value) => {
       const a = object(value);
       const bridge = isObject(a.bridge) ? a.bridge : {};
-      return { id: id(a.accountID), network: str(a.network) ?? str(bridge.type) ?? "Beeper", user: isObject(a.user) ? personName(a.user) : null,
+      return { id: id(a.accountID), network: str(a.network) ?? str(bridge.type) ?? "Beeper", user: isObject(a.user) ? personName(a.user) : null, named: isObject(a.user) && knownName(a.user) !== null, handles: isObject(a.user) ? handlesOf(a.user) : [],
         userId: isObject(a.user) && isBeeperId(a.user.id) ? a.user.id : null, connected: !OFF.has(String(a.status)) };
     });
   }

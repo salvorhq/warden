@@ -3,7 +3,7 @@ import { compareFingerprint, sameFingerprint, UpstreamError, UpstreamMcp, type F
 import { autoAcceptable, toolChangeEntry } from "../upstream/trust.js";
 import type { GranolaCredentialSource } from "../ports/connector-credentials.js";
 import { mergeDuplicates, mergeFolders } from "./duplicates.js";
-import { GranolaFormatError, GranolaPageError, parseAnswer, parseFolderPage, parseMeetingPage, parseTranscriptPage } from "./parse.js";
+import { GranolaFormatError, GranolaPageError, parseAnswer, parseFolderPage, parseMeetingPage, parseTranscriptPage, refusePrivateNotes } from "./parse.js";
 import { GRANOLA_ALLOWLIST, type FolderInfo, type MeetingDetail, type MeetingMeta } from "./types.js";
 
 export class GranolaBlockedError extends Error { constructor(m: string) { super(m); this.name = "GranolaBlockedError"; } }
@@ -248,6 +248,8 @@ export class GranolaMcpSource implements GranolaSource {
         transcript += read.lines && transcript && read.text ? `\n${read.text}` : read.text;
         if (read.total !== null) totals.push(read.total);
         if (read.offset === null) {
+          // Two pages can split a tag, so no page alone shows it.
+          refusePrivateNotes(transcript);
           // Granola does not say if it counts code points or UTF-16 units.
           if (totals.some((total) => total !== transcript.length && total !== [...transcript].length)) throw new GranolaPageError("Granola did not give the whole transcript.");
           return transcript;

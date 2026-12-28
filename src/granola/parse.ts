@@ -257,6 +257,20 @@ function transcriptLine(line: unknown): string[] {
   return [who ? `${who}: ${text}` : text];
 }
 
+/**
+ * Two forms that people say and that are no tag or JSON field: `the label "my_notes": use blue` (a word before the name, and a word with no
+ * quotes after it on the same line) and `count<my_notes && active` (no `>` closes it). Everything that is less clear is private notes.
+ */
+const ORDINARY_TEXT = String.raw`(?<=\p{L} )"(?:${PRIVATE_NOTES.join("|")})": \p{L}|(?<=\w)<(?:${PRIVATE_NOTES.join("|")}) (?:&&|\|\|) (?![^<]*>)`;
+/** A private notes tag or JSON field in the text of a transcript, also when its `<` or its quote is escaped one or more times. */
+const PRIVATE_NOTES_IN_TEXT = new RegExp(
+  String.raw`(?!${ORDINARY_TEXT})(?:(?:<|&(?:amp;)*(?:lt|#0*60|#x0*3c);|\\u003c)\/?(?:${PRIVATE_NOTES.join("|")})(?=[\s/>&\\])`
+  + String.raw`|(?:"|&(?:amp;)*(?:quot|#0*34|#x0*22);|\\u0022)(?:${PRIVATE_NOTES.join("|")})(?:\\*"|&(?:amp;)*(?:quot|#0*34|#x0*22);|\\+u0022)\s*:)`, "iu");
+/** A transcript rule does not cover private notes, so a transcript that holds them is an error. The words alone are ordinary text. */
+export function refusePrivateNotes(transcript: string): void {
+  if (PRIVATE_NOTES_IN_TEXT.test(transcript)) fail();
+}
+
 export function parseTranscriptPage(result: Obj): TranscriptPage {
   const { transcript, text, id: _id, meeting_id: _meeting, title: _title, ...fields } = jsonRoot(result) ?? result;
   const places = placesOf(fields);
@@ -271,6 +285,7 @@ export function parseTranscriptPage(result: Obj): TranscriptPage {
     words = unescapeXml(body.text);
     places.push(fieldsOf(body, []), ...pages.map((p) => fieldsOf(p)));
   }
+  refusePrivateNotes(words);
   const page = pageOf(places);
   if (page.count !== undefined || page.total_count !== undefined || page.folders_complete !== undefined) throw new GranolaPageError();
   return { text: words, lines, offset: nextOf(page, "next_offset", false) ?? null, total: page.total_chars ?? null };

@@ -783,14 +783,18 @@ Run `warden help` to see the same list. The groups and the commands in each grou
 
 | Command | Result |
 |---|---|
+| `bridge beeper accounts [<id>... \| --none]` | Show the Beeper accounts. With IDs, choose the accounts that agents can read. This replaces the choice. `--none` turns all accounts off. |
+| `bridge beeper chats [<words>]` | Show the ID of each chat of the chosen accounts, for the local limits. |
+| `bridge beeper connect [--url <origin>]` | Connect the local Beeper API. The command asks for the token. |
+| `bridge beeper disconnect` | Remove the Beeper token from this Mac, and turn all accounts off. |
 | `bridge disconnect [--local-only]` | Revoke this Mac in Hosted Warden, then remove the token from this Mac. `--local-only` removes only the token. The token then stays valid until you revoke the device in Integrations. |
 | `bridge pair [--url <origin>] [--label <name>]` | Pair this Mac. The command asks for the token. |
 | `bridge pause` | Stop all bridge access to this Mac. |
 | `bridge resume` | Remove the pause. |
 | `bridge start` | Run the bridge in this terminal. |
-| `bridge status [--json]` | Show the state, the server, the reader, the last connection and the last error. |
+| `bridge status [--json]` | Show the state, the server, the reader, Beeper if it is connected, the last connection and the last error. |
 
-See [Connect WhatsApp to Hosted Warden](bridge.md).
+See [Connect WhatsApp and Beeper to Hosted Warden](bridge.md).
 
 **Chat and label**
 

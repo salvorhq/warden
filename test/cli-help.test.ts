@@ -13,6 +13,10 @@ const NEW_SYNTAX = `
   approval <allow|deny> <request-id> [--resource <uri>]
   approval list | show <request-id>
   audit tail [n] | verify
+  bridge beeper accounts [<id>... | --none]
+  bridge beeper chats [<words>]
+  bridge beeper connect [--url <origin>]
+  bridge beeper disconnect
   bridge disconnect [--local-only] | pause | resume | start | status [--json]
   bridge pair [--url <origin>] [--label <name>]
   chat label <chat> <label> | unlabel <chat> <label>

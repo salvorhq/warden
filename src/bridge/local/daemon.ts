@@ -1,5 +1,6 @@
 /** The process of `warden bridge start`: one lock, one client, the status file, the signals and a clean end. */
 import type { BridgeErrorCode } from "../protocol.js";
+import type { BeeperLocal } from "./beeper.js";
 import { BridgeClient, type ClientEnd, type Connect, type LinkState } from "./client.js";
 import { takeLock, type BridgeDevice, type BridgeFiles, type BridgeLock } from "./device.js";
 import { Dispatcher } from "./dispatch.js";
@@ -18,6 +19,7 @@ export interface DaemonOptions {
   device: BridgeDevice;
   bridgeVersion: string;
   whatsapp: WhatsAppLocal;
+  beeper?: BeeperLocal;
   /** WARDEN_BRIDGE_DISABLED=1: the same as a pause. */
   disabled: boolean;
   /** The owner turned the staging server on in the configuration of this Mac. */
@@ -58,7 +60,7 @@ export async function runDaemon(options: DaemonOptions): Promise<ClientEnd> {
     try { saveStatus(files, { deviceId: device.deviceId, pid: process.pid, state, lastConnectedAt, lastError, updatedAt: new Date().toISOString() }); } catch { /* The command then shows "offline". */ }
   };
   const client = new BridgeClient({
-    device, bridgeVersion: options.bridgeVersion, dispatcher: new Dispatcher({ whatsapp: options.whatsapp, access }), access,
+    device, bridgeVersion: options.bridgeVersion, dispatcher: new Dispatcher({ whatsapp: options.whatsapp, beeper: options.beeper, access }), access,
     staging: options.staging, connect: options.connect, random: options.random,
     onState: (next, error) => {
       state = next;

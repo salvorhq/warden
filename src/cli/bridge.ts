@@ -1,8 +1,10 @@
-/** warden bridge: connects this Mac to Hosted Warden, so its agents can read WhatsApp through the owner's rules. */
+/** warden bridge: connects this Mac to Hosted Warden, so its agents can read WhatsApp and Beeper through the owner's rules. */
+import { existsSync } from "node:fs";
 import { platform } from "node:os";
 import { parseArgs } from "node:util";
 import { BRIDGE_DISCONNECT_PATH, BridgeError, type BridgeErrorCode } from "../bridge/protocol.js";
 import { parseBridgeToken, validDeviceLabel } from "../bridge/validate.js";
+import { localBeeper } from "../bridge/local/beeper.js";
 import { BridgeClient, type Connect, type LinkState } from "../bridge/local/client.js";
 import { runDaemon, WAKE_SIGNAL } from "../bridge/local/daemon.js";
 import {
@@ -15,13 +17,14 @@ import { publicStatus, readStatus, type BridgeState } from "../bridge/local/stat
 import { localWhatsApp, type WhatsAppLocal } from "../bridge/local/whatsapp.js";
 import { loadConfig, transcribeConfig, wardenHome } from "../config.js";
 import { textLimits } from "../ports/attachment-text.js";
+import { localPaths } from "../ports/paths.js";
 import { paths } from "../setup/paths.js";
 import { WARDEN_VERSION } from "../version.js";
-import { CancelledError, Prompter, type InStream } from "./prompts.js";
+import { askSecret, beeperStatus, bridgeBeeper } from "./bridge-beeper.js";
+import { CancelledError } from "./prompts.js";
 import { sleep, UNKNOWN, type Command, type IO } from "./shared.js";
-import { createUi } from "./ui.js";
 
-export const BRIDGE_ACTIONS: readonly string[] = Object.freeze(["pair", "start", "status", "disconnect", "pause", "resume"]);
+export const BRIDGE_ACTIONS: readonly string[] = Object.freeze(["pair", "start", "status", "disconnect", "pause", "resume", "beeper"]);
 
 /** Tests replace these. The product has no option for any of them. */
 export interface BridgeCommandDeps {
@@ -42,6 +45,7 @@ const PROBLEMS: Partial<Record<BridgeErrorCode, string>> = Object.freeze({
   BRIDGE_REVOKED: "Hosted Warden does not accept this token.",
   BRIDGE_REPLACED: "Another bridge process uses this device now.",
   BRIDGE_PAUSED: "The bridge is paused. Run warden bridge resume.",
+  SOURCE_UNAVAILABLE: "This Mac has nothing to serve. Hosted Warden does not support Beeper yet, or no Beeper account is on (warden bridge beeper accounts).",
   PROTOCOL_ERROR: "Hosted Warden sent an answer that the bridge does not accept.",
   PAYLOAD_TOO_LARGE: "A message was too large.",
   BRIDGE_BUSY: "Hosted Warden sent too many requests. The bridge connects again in a few minutes.",
@@ -58,13 +62,16 @@ const localTime = (at: Date, withDate = true): string =>
 
 function reader(): WhatsAppLocal {
   const config = loadConfig();
-  return localWhatsApp(paths.whatsappSocket(config), { textLimits: textLimits(config.attachments.text), transcribe: transcribeConfig(config) });
+  const socket = paths.whatsappSocket(config);
+  // The same sign of a setup as in src/app.ts: the reader program. A socket in the config can belong to a reader in another folder.
+  return { ...localWhatsApp(socket, { textLimits: textLimits(config.attachments.text), transcribe: transcribeConfig(config) }), setUp: () => existsSync(localPaths().readerBinary) || existsSync(socket) };
 }
 
 export function bridgeCommand(deps: BridgeCommandDeps = {}): Command {
   const whatsapp = deps.whatsapp ?? reader;
   return async (sub, rest, { io }) => {
     if (!sub || !BRIDGE_ACTIONS.includes(sub)) return UNKNOWN;
+    if (sub === "beeper") return bridgeBeeper(io, bridgeFiles(wardenHome()), rest);
     let values: { url?: string; label?: string; json?: boolean; "local-only"?: boolean };
     // The message of parseArgs repeats the argument, and an argument can hold a token by mistake.
     try {
@@ -75,7 +82,7 @@ export function bridgeCommand(deps: BridgeCommandDeps = {}): Command {
     // The staging server needs an explicit setting on this Mac. A server or a token can never select it.
     const staging = process.env["WARDEN_BRIDGE_ENV"] === "staging";
     const disabled = process.env["WARDEN_BRIDGE_DISABLED"] === "1";
-    const onMac = () => { if ((deps.platform ?? platform)() !== "darwin") throw new Error("The WhatsApp bridge requires macOS."); };
+    const onMac = () => { if ((deps.platform ?? platform)() !== "darwin") throw new Error("The bridge requires macOS."); };
     switch (sub) {
       case "pair": onMac(); return pair(io, files, { origin: bridgeOrigin(values.url ?? PRODUCTION_ORIGIN, staging), label: values.label ?? DEFAULT_LABEL, disabled, staging }, whatsapp, deps);
       case "start": onMac(); return start(io, files, { disabled, staging }, whatsapp, deps);
@@ -87,39 +94,25 @@ export function bridgeCommand(deps: BridgeCommandDeps = {}): Command {
 }
 export const bridge: Command = bridgeCommand();
 
-/** The token from the hidden prompt, or from a pipe. It never comes from the arguments, and it is never printed. */
-async function askToken(io: IO): Promise<string> {
-  const input = io.in ?? process.stdin as InStream;
-  if (input.isTTY) {
-    if (io.noInput) throw new Error("Run warden bridge pair in a terminal.");
-    const prompt = new Prompter(input, io.ui ?? createUi({ stream: process.stderr }), true);
-    try { return (await prompt.password({ message: "Device token", required: true })).trim(); } finally { prompt.close(); }
-  }
-  let text = "";
-  for await (const chunk of input) {
-    text += String(chunk);
-    if (text.length > 1_024) break;
-  }
-  return text.trim();
-}
-
 async function pair(io: IO, files: BridgeFiles, target: { origin: string; label: string; disabled: boolean; staging: boolean }, whatsapp: () => WhatsAppLocal, deps: BridgeCommandDeps): Promise<number> {
   if (!validDeviceLabel(target.label)) throw new Error("The label must have 1 to 64 characters and no control characters.");
   if (deviceExists(files)) throw new Error(PAIRED_ALREADY);
   if (isPaused(files, target.disabled)) throw new Error(problem("BRIDGE_PAUSED"));
   const local = whatsapp();
-  if (!(await local.source.available())) {
-    io.err("The WhatsApp reader is not available. Run these commands, then pair again.\n  warden setup --connect whatsapp\n  warden whatsapp check");
+  const beeper = localBeeper(files);
+  // One source is enough: a Mac can serve only Beeper.
+  if (!(await local.source.available()) && !beeper.ready()) {
+    io.err("The WhatsApp reader is not available. Run these commands, then pair again.\n  warden setup --connect whatsapp\n  warden whatsapp check\nTo use only Beeper, run these commands, then pair again.\n  warden bridge beeper connect\n  warden bridge beeper accounts <id>...");
     return 1;
   }
   let token: string;
-  try { token = await askToken(io); }
+  try { token = await askSecret(io, "Device token", "Run warden bridge pair in a terminal."); }
   catch (error) { if (!(error instanceof CancelledError)) throw error; io.err("Stopped. Nothing changed."); return 130; }
   const ids = parseBridgeToken(token);
   if (!ids) throw new Error("This is not a device token. Copy the token from Integrations in Hosted Warden.");
   const device: BridgeDevice = { origin: target.origin, ...ids, label: target.label, token };
   const access = localAccess(files, target.disabled);
-  const client = new BridgeClient({ device, bridgeVersion: WARDEN_VERSION, dispatcher: new Dispatcher({ whatsapp: local, access }), access, staging: target.staging, connect: deps.connect });
+  const client = new BridgeClient({ device, bridgeVersion: WARDEN_VERSION, dispatcher: new Dispatcher({ whatsapp: local, beeper, access }), access, staging: target.staging, connect: deps.connect });
   // From here to the saved file, no other pair or disconnect command runs. The prompt is before it, so an open prompt blocks nobody.
   const lock = takePairLock(files);
   try {
@@ -147,7 +140,7 @@ async function start(io: IO, files: BridgeFiles, env: { disabled: boolean; stagi
     io.out(`Warden bridge for ${device.label}. Press Ctrl+C to stop.`);
     let shown: LinkState | undefined;
     // No await here: runDaemon takes the daemon lock before it gives its promise.
-    running = runDaemon({ files, device, bridgeVersion: WARDEN_VERSION, whatsapp: local, ...env, connect: deps.connect, stop: deps.stop, signals: deps.signals,
+    running = runDaemon({ files, device, bridgeVersion: WARDEN_VERSION, whatsapp: local, beeper: localBeeper(files), ...env, connect: deps.connect, stop: deps.stop, signals: deps.signals,
       onState: (state) => { if (state !== shown) io.out(`${localTime(new Date(), false)}  ${STATES[state]}`); shown = state; } });
   } finally { lock.release(); }
   const end = await running;
@@ -161,8 +154,11 @@ async function status(io: IO, files: BridgeFiles, device: BridgeDevice | null, o
   let reader = false;
   try { reader = await whatsapp().source.available(); } catch { /* No setup on this Mac: the reader is not available. */ }
   const s = publicStatus(new Date(), { device, saved: readStatus(files), daemon: runningDaemon(files), paused: isPaused(files, options.disabled), reader });
+  const beeper = await beeperStatus(files);
+  if (beeper) s.beeper = beeper;
   if (options.json) { io.out(JSON.stringify(s, null, 2)); return 0; }
-  const rows: [string, string][] = [["State", STATES[s.state]], ...(s.paired ? [["Device", s.device!], ["Server", s.origin!]] as [string, string][] : []), ["WhatsApp reader", s.reader]];
+  const rows: [string, string][] = [["State", STATES[s.state]], ...(s.paired ? [["Device", s.device!], ["Server", s.origin!]] as [string, string][] : []), ["WhatsApp reader", s.reader],
+    ...(s.beeper ? [["Beeper", `${s.beeper.state}, ${s.beeper.accounts} ${s.beeper.accounts === 1 ? "account" : "accounts"} chosen`]] as [string, string][] : [])];
   if (s.paired) rows.push(["Last connected", s.lastConnectedAt ? localTime(new Date(s.lastConnectedAt)) : "never"], ["Last error", s.lastError ? problem(s.lastError) : "none"]);
   io.out(rows.map(([name, value]) => `${`${name}:`.padEnd(17)}${value}`).join("\n"));
   if (!s.paired) io.out("Run warden bridge pair to connect this Mac.");

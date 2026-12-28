@@ -1403,7 +1403,7 @@ The kind of request (More options) can be:
 - `digest` for `granola_ask`. The tool is off until you add an allow or ask rule for `digest`. It also stops if the agent has a deny rule on a folder or meeting.
 
 The approval prompt shows the title, date, attendees and folder in words.
-Warden caches the list calls for 3 minutes.
+Warden caches the folder list for 3 minutes by default. Each meeting list request reads Granola again.
 It limits each agent to 60 Granola calls a minute.
 Change both limits under `granola:` in `config.yaml`.
 
@@ -1598,7 +1598,7 @@ These changes always ask you. No rule can allow them:
 - Each answer to an invitation. Warden asks Google to notify all guests, and Google decides who gets an email. The organizer can see the answer. The other guests can see it too, unless the event has more than 200 guests. Google does not share the answer with the other guests of such an event.
 - Each change of an event that has a guest before or after the change.
 
-Only `gcal_update_event` on an event without guests can run without a question. It needs an Allow rule for "Changing calendar events" (`update`) on that one calendar. A rule for all calendars, or for any kind of request, does not allow it.
+Only `gcal_update_event` on an event without guests can run without a question. It needs an Allow rule for "Changing events without guests" (`update`) on that one calendar. A rule for all calendars, or for any kind of request, does not allow it.
 
 A Deny rule wins over every Allow rule and over your approval. Warden checks these targets for the agent and for any agent:
 

@@ -30,7 +30,7 @@ const day = (iso: string | null) => (iso ? iso.slice(0, 10) : null);
 interface Operation { session: UpstreamSession; present: Set<string> | null }
 type Call = (tool: string, args: Record<string, unknown>) => Promise<Record<string, unknown>>;
 
-/** caches the list calls for a few minutes. The cache holds metadata only and never skips a policy check. */
+/** caches the folder list for a few minutes. Meetings are never cached: their folders decide what may leave, so each check reads them again. */
 export class GranolaMcpSource implements GranolaSource {
   private readonly cache = new Map<string, { at: number; value: unknown }>();
   private checkedAt: number | null = null;
@@ -208,13 +208,13 @@ export class GranolaMcpSource implements GranolaSource {
   }
 
   async listMeetings(range: { since: string | null; until: string | null }): Promise<MeetingMeta[]> {
-    return this.cached(`list:${range.since}:${range.until}`, () => this.operation(async (call) => {
+    return this.operation(async (call) => {
       // search_meetings replaces list_meetings. No range means the last 30 days, as before.
       const args: Record<string, unknown> = range.since || range.until
         ? { from_date: day(range.since) ?? "2000-01-01", to_date: day(range.until) ?? day(new Date(this.now()).toISOString()) }
         : { from_date: day(new Date(this.now() - 30 * 86_400_000).toISOString()) };
       return mergeDuplicates(await this.allPages(call, "search_meetings", { ...args, limit: 100 })).map(meta);
-    }));
+    });
   }
 
   async getMeetings(ids: string[]): Promise<MeetingDetail[]> {

@@ -1181,8 +1181,13 @@ const sourceLabel = (operation: string, resource: string): string | undefined =>
 };
 const operationLabel = (operation: string, resource: string) => sourceLabel(operation, resource) ?? OPERATIONS.find(([op]) => op === operation)?.[1] ?? operation.replaceAll("_", " ");
 
-const ruleScope = (r: RuleRow, names?: ChatNames, hosted = false) =>
-  `${r.operation === "read" && deniesGmailWrites(r, hosted) ? "Opening, reading, changing and sending" : operationLabel(r.operation, r.resource)} · ${ruleTarget(r, names, hosted)}`;
+const calendarAllow = (r: RuleRow, hosted: boolean) =>
+  !hosted && r.decision === "allow" && r.operation === "update" && kindOf(r.resource) === "gcal-calendar";
+function ruleScope(r: RuleRow, names?: ChatNames, hosted = false) {
+  const action = calendarAllow(r, hosted) ? "Changing events without guests"
+    : r.operation === "read" && deniesGmailWrites(r, hosted) ? "Opening, reading, changing and sending" : operationLabel(r.operation, r.resource);
+  return `${action} · ${ruleTarget(r, names, hosted)}`;
+}
 
 /** Only send names used by rules or folder suggestions. A late reply must match the rule and its removal effect. */
 export function ruleLabels(rules: RuleRow[], names: ChatNames, known: readonly (string | AgentIdentity)[], vaultDefault: VaultDefaultOf, hosted = false) {
@@ -1214,7 +1219,7 @@ function ruleItem(r: RuleRow, csrf: string, now: number, index: RuleIndex, names
   return html`<tr class="rule-row" data-name-key="${ruleVersion(r)}"${defaultOf(r) ? html` id="saved-default-${r.id}"` : ""}>
 <td>${who(r.agent, index.nameOf)}</td><td>${pill(r.decision, DECISION_LABEL[r.decision])}</td>
 <td>${serviceChip(ruleService(r.resource))}</td>
-<td><span class="rule-scope">${ruleScope(r, names, index.hosted)}</span><small>${r.note ? html`${r.note} · ` : ""}Added ${when(r.created_at, now)}</small></td>
+<td><span class="rule-scope">${ruleScope(r, names, index.hosted)}</span><small>${calendarAllow(r, index.hosted) ? html`<span class="rule-limit">Events with guests always ask</span> · ` : ""}${r.note ? html`${r.note} · ` : ""}Added ${when(r.created_at, now)}</small></td>
 <td>${ruleActions(r, csrf, index, names, after, connector)}</td></tr>`;
 }
 
@@ -1378,7 +1383,8 @@ export function rulesPage(rules: RuleRow[], agents: string[], csrf: string, now:
 ${connector ? html`<p class="filter-note" role="status">${status("ask", "")}Only the rules for <strong>${CONNECTOR_NAME[connector]}</strong>. <a href="/rules">Show all rules</a></p>` : ""}
 ${defaultRules(rules, agents, csrf, only(ids), index, connected, names, only(CONNECTOR_IDS.filter((id) => !ids.includes(id))), connector ? `/rules?connector=${connector}` : "/rules", hosted, saved)}
 <section class="panel" aria-labelledby="custom-title"><div class="panel-head"><div class="info-title"><h2 id="custom-title">Custom rules</h2>
-${info("custom-info", "Custom rules", html`<p>These rules apply to a specific action or scope. A Deny rule can still block access.</p>`)}</div></div>
+${info("custom-info", "Custom rules", html`<p>These rules apply to a specific action or scope. A Deny rule can still block access.</p>
+${owner.some(r => calendarAllow(r, hosted)) ? html`<p>A Calendar Allow rule covers changes to events without guests on one calendar. Warden always asks before an agent changes an event with guests or adds guests. It also asks before an agent deletes an event or answers an invitation.</p>` : ""}`)}</div></div>
 ${owner.length ? list(owner) : html`<p class="empty">No custom rules${connector ? ` for ${CONNECTOR_NAME[connector]}` : ""} yet.</p>`}</section>
 ${grants.length ? html`<section class="panel" aria-labelledby="grants-title"><div class="panel-head"><div><h2 id="grants-title">Older permissions</h2>
 <p>Earlier versions of Warden saved these when you chose “Always allow”. You can remove them.</p></div></div>${list(grants)}</section>` : ""}

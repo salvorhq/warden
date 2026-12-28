@@ -364,4 +364,50 @@ describe("a response that is not complete", () => {
       }
     });
   });
+
+  /** Every shape in which a page can name its meeting. The words are fictional. */
+  const naming: Array<[string, (id: string, words: string) => Record<string, unknown>]> = [
+    ["id in JSON", (id, words) => ({ id, transcript: words })],
+    ["meeting_id in JSON", (id, words) => ({ meeting_id: id, transcript: words })],
+    ["meeting_id next to a list of lines", (id, words) => ({ meeting_id: id, transcript: [{ speaker: "Ana", text: words }] })],
+    ["id in JSON in text", (id, words) => ({ text: JSON.stringify({ id, transcript: words }) })],
+    ["meeting_id in JSON in text", (id, words) => ({ text: JSON.stringify({ meeting_id: id, text: words }) })],
+    ["meeting_id next to XML", (id, words) => ({ meeting_id: id, text: `<transcript>${words}</transcript>` })],
+    ["id on the transcript element", (id, words) => ({ text: `<transcript id="${id}">${words}</transcript>` })],
+    ["meeting_id on the transcript element", (id, words) => ({ text: `<transcript meeting_id="${id}">${words}</transcript>` })],
+    ["an element in XML", (id, words) => ({ text: `<transcript><meeting_id>${id}</meeting_id>${words}</transcript>` })],
+    ["an element before plain text", (id, words) => ({ text: `<meeting_id>${id}</meeting_id>\n${words}` })],
+    ["an attribute of an unknown element", (id, words) => ({ text: `<meeting_transcript id="${id}">${words}</meeting_transcript>` })],
+    ["a list in JSON in text", (id, words) => ({ text: JSON.stringify([{ meeting_id: id, text: words }]) })],
+    ["two JSON objects in text", (id, words) => ({ text: `{"title":"Fictional"}\n${JSON.stringify({ meeting_id: id, transcript: words })}` })],
+  ];
+  async function failure(read: Promise<string>): Promise<Error> {
+    return read.then((text) => { throw new Error(`The read gave: ${text}`); }, (error: Error) => error);
+  }
+
+  async function refuses(pages: Array<Record<string, unknown>>, sent: number) {
+    const { source, args } = scripted(...pages, { transcript: "rest" });
+    const error = await failure(source.transcript("m1"));
+    expect(error).toBeInstanceOf(GranolaFormatError);
+    expect(error.message).not.toMatch(/secret|m2/);
+    expect(args).toHaveLength(sent);
+  }
+
+  it.each(naming)("refuses a first transcript page of another meeting: %s", (_name, page) => refuses([page("m2", "Other secret")], 1));
+  it.each(naming)("refuses a later transcript page of another meeting: %s", (_name, page) => refuses([{ id: "m1", transcript: "Ana: ", next_offset: 5 }, page("m2", "Other secret")], 2));
+  it("asks for no more pages after a page of another meeting", () => refuses([{ id: "m2", transcript: "Other secret", next_offset: 12 }], 1));
+
+  it.each(naming)("reads a transcript page that names the requested meeting: %s", async (_name, page) => {
+    expect(await scripted(page("m1", "Hello")).source.transcript("m1")).toContain("Hello");
+  });
+
+  it("keeps quoted JSON and XML in the words of the first and later pages", async () => {
+    const json = 'Ana: The order response was {"id":42}. ', xml = "Bo: Write <meeting_id>m2</meeting_id> there.";
+    expect(await scripted({ transcript: json, next_offset: json.length }, { transcript: xml }).source.transcript("m1")).toBe(json + xml);
+  });
+
+  it("joins pages that name the requested meeting and pages that name none", async () => {
+    const pages = [{ id: "m1", meeting_id: "m1", transcript: "ab", next_offset: 2 }, { id: null, transcript: "cd", next_offset: 4 }, { text: "<transcript>ef</transcript>" }];
+    expect(await scripted(...pages).source.transcript("m1")).toBe("abcdef");
+  });
 });

@@ -247,6 +247,7 @@ export class GranolaMcpSource implements GranolaSource {
    * Granola pages a transcript: about 40,000 characters per call by default (max_chars up to 80,000),
    * with truncated and next_offset on the result. Follow every page so a long meeting is never cut short.
    * A transcript that Warden cannot read to its end is an error, so the approval stays usable.
+   * A page that names another meeting is an error too, so its text never comes back under this approval.
    */
   async transcript(id: string): Promise<string> {
     return this.operation(async (call) => {
@@ -256,7 +257,7 @@ export class GranolaMcpSource implements GranolaSource {
       /** Where the line break after the last list page must be, or null when the last page was text. */
       let breakAt: number | null = null;
       for (let offset: number | null = null, page = 0; page < TRANSCRIPT_MAX_PAGES; page++) {
-        const read = parseTranscriptPage(await call("get_meeting_transcript", { meeting_id: id, max_chars: TRANSCRIPT_PAGE_CHARS, ...(offset !== null ? { offset } : {}) }));
+        const read = parseTranscriptPage(await call("get_meeting_transcript", { meeting_id: id, max_chars: TRANSCRIPT_PAGE_CHARS, ...(offset !== null ? { offset } : {}) }), id);
         // A text page can end inside a word. A list page holds whole lines.
         transcript += read.lines && transcript && read.text ? `\n${read.text}` : read.text;
         // A way to count that includes a line break after a list page fits only when the next page gives that line break.

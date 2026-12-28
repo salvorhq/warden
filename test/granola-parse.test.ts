@@ -50,9 +50,9 @@ describe("Granola response readers", () => {
   });
 
   it("reads transcripts and answers", () => {
-    expect(parseTranscript({ transcript: "Ana: hi" })).toBe("Ana: hi");
-    expect(parseTranscript({ transcript: [{ speaker: "Ana", text: "hi" }, { text: "ok" }] })).toBe("Ana: hi\nok");
-    expect(parseTranscript({ text: "<transcript>Ana: hi</transcript>" })).toBe("Ana: hi");
+    expect(parseTranscript({ transcript: "Ana: hi" }, "m1")).toBe("Ana: hi");
+    expect(parseTranscript({ transcript: [{ speaker: "Ana", text: "hi" }, { text: "ok" }] }, "m1")).toBe("Ana: hi\nok");
+    expect(parseTranscript({ text: "<transcript>Ana: hi</transcript>" }, "m1")).toBe("Ana: hi");
     expect(parseAnswer({ answer: "Yes [1]" })).toBe("Yes [1]");
     expect(parseAnswer({ text: "Yes" })).toBe("Yes");
     expect(() => parseAnswer({})).toThrow(GranolaFormatError);
@@ -287,12 +287,56 @@ describe("strict transcript pages", () => {
     ["a line without text", { transcript: [{ speaker: "Ana" }] }], ["an unknown field on a line", { transcript: [{ text: "a", redacted: true }] }],
     ["an element that does not close", { text: "<transcript>Ana: hi" }], ["private notes next to it", { text: "<private_notes>x</private_notes><transcript>Ana: hi</transcript>" }],
     ["a cut in the XML", { text: '<transcript truncated="true">Ana: hi</transcript>' }], ["a cut next to plain text", { text: 'Ana: hi <pagination has_more="true" />' }],
-  ])("refuses %s", (_name, result) => { expect(() => parseTranscriptPage(result)).toThrow(GranolaFormatError); });
+  ])("refuses %s", (_name, result) => { expect(() => parseTranscriptPage(result, "m1")).toThrow(GranolaFormatError); });
 
   it("gives the text, the next offset and the total", () => {
-    expect(parseTranscriptPage({ transcript: "Ana", truncated: true, next_offset: 3, total_chars: 5 })).toEqual({ text: "Ana", lines: false, offset: 3, total: 5 });
-    expect(parseTranscriptPage({ transcript: [{ speaker: "Ana", text: "hi" }] })).toEqual({ text: "Ana: hi", lines: true, offset: null, total: null });
-    expect(parseTranscriptPage({ text: "Ana: 1 < 2" }).text).toBe("Ana: 1 < 2");
+    expect(parseTranscriptPage({ transcript: "Ana", truncated: true, next_offset: 3, total_chars: 5 }, "m1")).toEqual({ text: "Ana", lines: false, offset: 3, total: 5 });
+    expect(parseTranscriptPage({ transcript: [{ speaker: "Ana", text: "hi" }] }, "m1")).toEqual({ text: "Ana: hi", lines: true, offset: null, total: null });
+    expect(parseTranscriptPage({ text: "Ana: 1 < 2" }, "m1").text).toBe("Ana: 1 < 2");
+  });
+
+  it.each<[string, Record<string, unknown>]>([
+    ["only the id differs", { id: "m2", meeting_id: "m1", transcript: "a" }], ["only the meeting_id differs", { id: "m1", meeting_id: "m2", transcript: "a" }],
+    ["an ID that is not text", { id: 1, transcript: "a" }], ["an empty ID", { meeting_id: "", transcript: "a" }], ["an ID in another case", { id: "M1", transcript: "a" }],
+    ["JSON in text next to a matching ID", { meeting_id: "m1", text: '{"meeting_id":"m2","transcript":"a"}' }],
+    ["an ID on the transcript element", { text: '<transcript meeting_id="m2">a</transcript>' }], ["an ID in the page data", { transcript: "a", meta: { meeting_id: "m2" } }],
+    ["a meeting around the transcript", { text: '<meeting id="m2"><transcript>a</transcript></meeting>' }],
+    ["an ID in single quotes", { text: "<page meeting_id = 'm2'>a</page>" }], ["a number in cut JSON", { text: '{"meeting_id": 2, "transcript": "a' }],
+  ])("refuses a page of another meeting: %s", (_name, result) => { expect(() => parseTranscriptPage(result, "m1")).toThrow(GranolaFormatError); });
+
+  it.each<[string, Record<string, unknown>]>([
+    ["leading elements", { text: "<title>Fictional</title>\n<meeting_id>m2</meeting_id>\nAna: hi" }], ["a tag without quotes", { text: "<page meeting_id=m2>a</page>" }],
+    ["an element after its words", { text: "<words>a</words><meeting_id>m2</meeting_id>" }], ["the transcript after the page data", { text: '<pagination has_more="false" /><transcript id="m2">a</transcript>' }],
+    ["only one attribute differs", { text: '<transcript id="m1" meeting_id="m2">a</transcript>' }], ["JSON in the transcript element", { text: '<transcript>{"meeting_id":"m2","text":"a"}</transcript>' }],
+    ["cut JSON after its words", { text: '{"transcript":"a \\"b\\"","meeting_id":"m2","title":"Fic' }], ["a cut ID", { text: '{"transcript":"a","meeting_id":"m' }],
+  ])("refuses page data of another meeting in text: %s", (_name, result) => { expect(() => parseTranscriptPage(result, "m1")).toThrow(GranolaFormatError); });
+
+  const quoted = ['Ana: The order response was {"id":42}.', 'Ana: It sent {"meeting_id":"m2"} back.', "Ana: Write <meeting_id>m2</meeting_id> there.", 'Ana: Use <page meeting_id="m2"> or <id>7</id>.', '[00:01] Ana: It was {"id":42}.'];
+  it.each(quoted)("keeps quoted JSON and XML in the words of a transcript: %s", (words) => {
+    const pages: Array<Record<string, unknown>> = [
+      { transcript: words }, { meeting_id: "m1", transcript: words }, { transcript: [words] }, { transcript: [{ text: words }] }, { text: words }, { id: "m1", text: words },
+      { text: JSON.stringify({ transcript: words }) }, { text: JSON.stringify({ meeting_id: "m1", text: words }) },
+      { text: `<transcript>${words}</transcript>` }, { text: `<transcript meeting_id="m1">${words}</transcript>` },
+    ];
+    for (const page of pages) expect(parseTranscriptPage(page, "m1").text).toBe(words);
+    // Text that is not one JSON object comes back as it is. The words in its strings are still not page data.
+    for (const text of [JSON.stringify([{ meeting_id: "m1", text: words }]), JSON.stringify({ meeting_id: "m1", transcript: words }).slice(0, -2)]) expect(parseTranscriptPage({ text }, "m1").text).toBe(text);
+  });
+
+  it("keeps a transcript field that starts with quoted JSON or XML", () => {
+    for (const transcript of ['{"id":42} was the response.', "<transcript id='7'>x</transcript> was the response."]) expect(parseTranscriptPage({ transcript }, "m1").text).toBe(transcript);
+  });
+
+  it("reads a transcript element with the requested ID in its attributes", () => {
+    for (const ids of ['id="m1"', 'meeting_id="m1"', "id='m1' meeting_id='m1'"]) {
+      expect(parseTranscriptPage({ text: `<transcript ${ids} truncated="true" next_offset="7">Ana: hi</transcript>` }, "m1")).toEqual({ text: "Ana: hi", lines: false, offset: 7, total: null });
+    }
+    expect(() => parseTranscriptPage({ text: '<transcript id="m1" partial="true">Ana: hi</transcript>' }, "m1")).toThrow(GranolaPageError);
+  });
+
+  it("keeps an ID that does not name a meeting, and escaped text", () => {
+    for (const text of ['<speaker id="7">Ana</speaker>: hi', "Ana: my meeting ID is m2", '{"id": null} hi']) expect(parseTranscriptPage({ text }, "m1").text).toBe(text);
+    expect(parseTranscriptPage({ text: "<transcript>&lt;meeting_id&gt;m2&lt;/meeting_id&gt;</transcript>" }, "m1").text).toBe("<meeting_id>m2</meeting_id>");
   });
 });
 

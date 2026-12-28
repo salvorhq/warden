@@ -2,7 +2,7 @@ import { statement } from "./store/sqlite/statements.js";
 import type { SqlDatabase } from "./ports/sql.js";
 import { randomBytes } from "node:crypto";
 import type { ApprovalMode } from "./agents.js";
-import type { AuditLog } from "./audit.js";
+import type { AuditEntry, AuditLog } from "./audit.js";
 import type { ApprovalItem, ItemAnswer } from "./types.js";
 
 /** "approved_always" stays valid for old rows. No code writes it. */
@@ -39,6 +39,8 @@ export interface PendingPayload {
   connector: string | null;
   version: number | null;
   payload: unknown;
+  /** true: the row holds content that must not stay (PayloadCodec.finished). The row says it, so it needs no registered connector. */
+  temporary?: true;
 }
 
 /** New rows keep the payload in this envelope, in the `operation` column. Old rows hold the connector's JSON with no envelope. */
@@ -50,12 +52,22 @@ const ENVELOPE = "warden_payload";
 const DONE = "done";
 const HELD = `{"${ENVELOPE}":1,"${DONE}":`;
 const HOLDS_CONTENT = `${HELD}%`;
+const holdsContent = (json: string | null): boolean => json?.startsWith(HELD) ?? false;
+
+/**
+ * The one rule for the audit log, which is permanent. The agent writes the purpose and the task ID, so they can repeat content
+ * that must not stay (PayloadCodec.finished). Then the entry has neither. For a stored request, its row decides
+ * (PendingPayload.temporary), also when its connector is not registered.
+ */
+export const auditEntry = (temporary: boolean | undefined, entry: AuditEntry): AuditEntry =>
+  temporary ? { ...entry, purpose: null, task_id: null } : entry;
 
 function readPayload(json: string | null): PendingPayload | null {
   if (!json) return null;
   const value = JSON.parse(json) as Record<string, unknown> | null;
   if (value && typeof value === "object" && value[ENVELOPE] === 1 && typeof value.connector === "string") {
-    return { connector: value.connector, version: typeof value.version === "number" ? value.version : null, payload: value.payload ?? null };
+    return { connector: value.connector, version: typeof value.version === "number" ? value.version : null, payload: value.payload ?? null,
+      ...(holdsContent(json) ? { temporary: true as const } : {}) };
   }
   return { connector: null, version: null, payload: value };
 }
@@ -168,7 +180,6 @@ export class PendingStore {
    * transaction: when the audit append fails, the expiry rolls back and the error goes up (fail closed). Only the call that
    * changes the items writes the entry, so an expiry is written once.
    * ts is the write time. expired_at holds the time the request expired.
-   * The entry has no purpose and no task ID when the content of the request must not stay (auditEntry in the lifecycle has the same rule).
    */
   private expire(req: Pick<StoredRequest, "id" | "agent" | "purpose" | "task_id" | "expires_at" | "operation">): boolean {
     return this.db.transaction(() => {
@@ -176,13 +187,12 @@ export class PendingStore {
         .all(req.id, ...OPEN_STATES) as Array<{ resource: string }>;
       if (!open.length) return false;
       statement(this.db, "UPDATE pending_items SET state = 'expired' WHERE request_id = ? AND state IN ('pending','approved_once','approved_always')").run(req.id);
-      const cleared = req.operation?.startsWith(HELD) ?? false;
-      this.audit?.append({
-        ts: this.now().toISOString(), agent: req.agent, tool: "request_expired", question: null, purpose: cleared ? null : req.purpose, task_id: cleared ? null : req.task_id,
+      this.audit?.append(auditEntry(holdsContent(req.operation), {
+        ts: this.now().toISOString(), agent: req.agent, tool: "request_expired", question: null, purpose: req.purpose, task_id: req.task_id,
         jev: null, approval_path: "none", weak: false, status: "expired", request_id: req.id, expired_at: req.expires_at,
         note: `Expired at ${req.expires_at}`,
         items: open.map(({ resource }) => ({ resource, rule: "approval expiry", decision: "ask" as const, outcome: "expired" })),
-      });
+      }));
       this.clearFinished(req.id);
       return true;
     }).immediate();

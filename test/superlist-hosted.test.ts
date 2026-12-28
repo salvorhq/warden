@@ -417,6 +417,64 @@ describe("hosted Superlist: a finished request keeps no content", () => {
     clean(g);
   });
 
+  describe("in a second context on the same database, without Superlist", () => {
+    /** The host builds this context without superlistFetch, so no connector is registered for the stored request. */
+    const without = (h: Setup) => {
+      const { app } = hostedApp({ db: h.db, setUp: false, now: () => new Date(clock) });
+      expect(app.superlist).toBeUndefined();
+      return app;
+    };
+    const entry = (h: Setup, id: string) => h.audit().filter((e) => e.request_id === id).at(-1);
+
+    it("after a denial by the owner", async () => {
+      const h = make();
+      const id = await open(h);
+      expect(without(h).owner.decide(id, "deny")).toEqual({ changed: 1, denied: 1 });
+      expect(entry(h, id)).toMatchObject({ tool: "owner_decision", status: "decision_recorded", purpose: null, task_id: null });
+      finished(h, id, "denied");
+      await neverRuns(h, id);
+    });
+
+    it("after the owner withdraws the approval", async () => {
+      const h = make();
+      const id = await open(h);
+      h.app.owner.decide(id, "allow_once");
+      expect(without(h).owner.withdraw(id)).toEqual({ changed: 1 });
+      expect(entry(h, id)).toMatchObject({ tool: "owner_decision", status: "approval_withdrawn", purpose: null, task_id: null });
+      finished(h, id, "denied");
+      await neverRuns(h, id);
+    });
+
+    it("after the expiry, and after a disconnect", async () => {
+      const h = make();
+      const expired = await open(h);
+      clock += 1000 * 3_600_000;
+      without(h).pending.sweep();
+      expect(entry(h, expired)).toMatchObject({ tool: "request_expired", purpose: null, task_id: null });
+      finished(h, expired, "expired");
+      const closed = await open(h);
+      expect(without(h).pending.closeAll("superlist:", "superlist")).toBe(1);
+      expect(entry(h, closed)).toMatchObject({ note: "integration_reset", purpose: null, task_id: null });
+      finished(h, closed, "denied");
+    });
+
+    it("a request of another connector keeps its purpose and task ID", async () => {
+      const h = make();
+      const input = { agent: "agent-one", question: null, purpose: "Stays", taskId: "t1", payload: { connector: "gone", version: 1, payload: {} },
+        items: [{ uri: "gone:item", description: "An item", reason: "r" }] };
+      const app = without(h);
+      const denied = app.pending.create(input, 24).id;
+      app.owner.decide(denied, "deny");
+      const withdrawn = app.pending.create(input, 24).id;
+      app.pending.answer(withdrawn, { "gone:item": "allow_once" });
+      app.owner.withdraw(withdrawn);
+      for (const id of [denied, withdrawn]) {
+        expect(entry(h, id)).toMatchObject({ tool: "owner_decision", purpose: "Stays", task_id: "t1" });
+        expect(app.pending.peek(id)).toMatchObject({ purpose: "Stays", task_id: "t1" });
+      }
+    });
+  });
+
   it("a host that opens a finished request again cannot run it", async () => {
     const h = make();
     const id = await open(h);

@@ -3,6 +3,7 @@ import type { AuditLog, RuleSnapshot } from "../audit.js";
 import type { RuleOperation, WriteRuleOperation } from "../messages/types.js";
 import type { RuleRow, RuleStore } from "../rules.js";
 import type { RuleDecision } from "../types.js";
+import { SUPERLIST_RULE_OPERATIONS } from "../superlist/types.js";
 import { ruleAgent, takesOperation } from "./targets.js";
 import { RULE_OPERATIONS, RuleChangedError } from "../rules.js";
 import { removalVersions, type VaultDefaultOf } from "./pages/rules.js";
@@ -23,6 +24,8 @@ export interface SourceWrites {
   writeAllowError: string;
   /** false: the source has no digest, so a digest rule means nothing. */
   digest: boolean;
+  /** Every operation that a rule can name, when the source has fewer than the others. A rule on another one has no effect. */
+  only?: readonly string[];
 }
 
 /**
@@ -49,7 +52,7 @@ export const SOURCE_WRITES: Readonly<Record<string, SourceWrites>> = Object.free
   // Warden only reads Superlist, so no rule can name a change of it.
   superlist: {
     label: "Superlist", writes: new Set<WriteRuleOperation>(), writeAllowOn: () => false,
-    writeAllowError: "Warden only reads Superlist.", digest: false,
+    writeAllowError: "Warden only reads Superlist.", digest: false, only: SUPERLIST_RULE_OPERATIONS,
   },
 });
 
@@ -70,6 +73,7 @@ export function writeOperationsOf(resource: string): ReadonlySet<WriteRuleOperat
 
 export function checkWriteRule(resource: string, operation: string, decision: string): void {
   const entry = sourceWritesOf(resource);
+  if (entry?.only && !entry.only.includes(operation)) throw new RuleInputError(`${entry.label} rules can limit only searching, or opening and reading.`);
   if (operation === "digest" && entry && !entry.digest) throw new RuleInputError(`${entry.label} has no digest. Choose another kind of request.`);
   if (!isWriteOperation(operation)) return;
   if (!entry?.writes.has(operation as WriteRuleOperation)) {

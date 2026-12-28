@@ -8,7 +8,7 @@ import { GranolaPolicy } from "../../granola/policy.js";
 import { ALL_GRANOLA } from "../../granola/types.js";
 import { ALL_EMAIL, domainOf, domainUri, EMAIL_ADDR_URI, EMAIL_DOMAIN_URI } from "../../messages/email/uri.js";
 import { ALL_CHATS, type CalendarOperationName, type DriveOperationName, type RuleOperation } from "../../messages/types.js";
-import { ALL_SUPERLIST } from "../../superlist/types.js";
+import { ALL_SUPERLIST, SUPERLIST_RULE_OPERATIONS } from "../../superlist/types.js";
 import { ALL_NOTION, WRITE_OPS, type NotionOp } from "../../notion/types.js";
 import { removalVersion, ruleDigest, ruleVersion, type RuleRow, type RuleStore } from "../../rules.js";
 import type { Sensitivity } from "../../types.js";
@@ -44,10 +44,20 @@ const agentSelect = (value: string, agents: string[], nameOf: AgentNamer) => htm
 const verbGlue = (decision: string, operation: string, vault: boolean, source: VerbSource | null = null) =>
   html`<span class="glue" id="verb" data-verbs="${JSON.stringify(verbTable())}"${vault ? raw(" data-vault") : ""}${source ? raw(` data-source="${source}"`) : ""}>${verbPhrase(asDecision(decision), vault ? "*" : operation, vault, source)}</span>`;
 
-function extraFields(rule: RuleFormValues, withOperation: boolean): Raw {
+/**
+ * The kinds of request that a rule can name. Superlist has only some of them, and a rule on another one has no effect.
+ * "only": the rule is on Superlist. "mark": the add form also has Superlist, so its script takes the marked options away (app.js).
+ * The server checks it again.
+ */
+const operationOptions = (value: string, superlist?: "only" | "mark") => OPERATIONS.flatMap(([o, label]) => {
+  const has = SUPERLIST_RULE_OPERATIONS.includes(o);
+  return superlist === "only" && !has ? [] : [html`<option value="${o}"${superlist === "mark" && !has ? raw(" data-not-superlist") : ""}${selected(value === o)}>${label}</option>`];
+});
+
+function extraFields(rule: RuleFormValues, withOperation: boolean, resource: string): Raw {
   return html`<label><span>Note <span class="optional">(optional)</span></span><input name="note" value="${rule.note}" maxlength="200" placeholder="A reminder for yourself, such as Bank"></label>
 ${withOperation ? html`<details class="more options"${rule.operation !== "*" ? raw(" open") : ""}><summary>More options</summary>
-<label id="op-field">Only apply when the agent is <select name="operation">${OPERATIONS.map(([o, label]) => html`<option value="${o}"${selected(rule.operation === o)}>${label}</option>`)}</select></label></details>`
+<label id="op-field">Only apply when the agent is <select name="operation">${operationOptions(rule.operation, resource.startsWith("superlist:") ? "only" : undefined)}</select></label></details>`
     : html`<input type="hidden" name="operation" value="*">`}`;
 }
 
@@ -1290,7 +1300,7 @@ function addRuleForm(f: RuleFormValues & { kind: string; target: string }, agent
 <label>Agent <select name="agent"><option value="*"${selected(f.agent === "*" || f.agent === "")}>any agent</option>${[...new Set([...agents, ...(f.agent && f.agent !== "*" ? [f.agent] : [])])].map((a) => html`<option value="${a}"${selected(f.agent === a)}>${index.nameOf(a)}</option>`)}</select></label>
 <label class="needs-script">Integration <select id="integration">${services.map((id) => html`<option value="${id}"${selected(id === service)}>${SERVICE_NAME[id]}</option>`)}</select></label>
 <label>Decision <select name="decision">${(["allow", "deny", "ask"] as const).map((d) => html`<option value="${d}" data-label="${DECISION_LABEL[d]}"${selected(f.decision === d)}>${DECISION_PHRASE[d]}</option>`)}</select></label>
-<label id="op-field">Action <select name="operation">${OPERATIONS.map(([o, label]) => html`<option value="${o}"${selected(f.operation === o)}>${label}</option>`)}</select></label>
+<label id="op-field">Action <select name="operation">${operationOptions(f.operation, ids.includes("superlist") ? "mark" : undefined)}</select></label>
 <label>Applies to <select name="kind" id="kind">${services.map((id) => html`<optgroup label="${SERVICE_NAME[id]}" data-service="${id}">${kinds.filter(([k]) => SERVICE_OF_KIND(k) === id).map(([k, v]) => html`<option value="${k}" data-ask="${v.ask}" data-placeholder="${v.placeholder}"${selected(f.kind === k)}>${v.phrase}</option>`)}</optgroup>`)}</select></label>
 <label id="target-field">Scope <input name="target" value="${f.target}" placeholder="${forms[f.kind as keyof typeof TARGET_FORM]?.placeholder ?? ""}" autocomplete="off"></label>
 </div>
@@ -1328,7 +1338,7 @@ export function rulesPage(rules: RuleRow[], agents: string[], csrf: string, now:
 ${connector ? html`<p class="filter-note" role="status">${status("ask", "")}Only the rules for <strong>${CONNECTOR_NAME[connector]}</strong>. <a href="/rules">Show all rules</a></p>` : ""}
 ${defaultRules(rules, agents, csrf, only(ids), index, connected, names, only(offered.filter((id) => !ids.includes(id))), connector ? `/rules?connector=${connector}` : "/rules", hosted, saved)}
 <section class="panel" aria-labelledby="custom-title"><div class="panel-head"><div class="info-title"><h2 id="custom-title">Custom rules</h2>
-${info("custom-info", "Custom rules", html`<p>These rules apply to a specific action or scope. A Deny rule can still block access.</p>`)}</div></div>
+${info("custom-info", "Custom rules", html`<p>These rules apply to a specific action or scope. A Deny rule can still block access.</p>${superlist ? html`<p>In Superlist, opening and reading includes the notes of a task.</p>` : ""}`)}</div></div>
 ${owner.length ? list(owner) : html`<p class="empty">No custom rules${connector ? ` for ${CONNECTOR_NAME[connector]}` : ""} yet.</p>`}</section>
 ${grants.length ? html`<section class="panel" aria-labelledby="grants-title"><div class="panel-head"><div><h2 id="grants-title">Older permissions</h2>
 <p>Earlier versions of Warden saved these when you chose “Always allow”. You can remove them.</p></div></div>${list(grants)}</section>` : ""}
@@ -1374,7 +1384,7 @@ ${agentSelect(v.agent, agents, index.nameOf)}
 ${verbGlue(v.decision, v.operation, !withOperation, verbSourceOf(rule.resource))}
 <span class="phrase">${targetPhrase(rule.resource, names)}</span>
 </div>
-${extraFields(v, withOperation)}
+${extraFields(v, withOperation, rule.resource)}
 ${own ? html`<p class="hint">If you change ${isVault(rule) ? "the agent" : "the decision, the agent or the kind of request"}: ${own}</p>` : ""}${others ? html`<p class="hint">If you choose another agent, the Allow rules of that agent can take effect without your approval.</p>` : ""}
 <p class="hint">To cover something else, add a new rule and delete this one.</p>
 <div class="form-actions"><button>Save</button> <a class="button quiet" href="${ruleReturn(source)}">Cancel</a></div>

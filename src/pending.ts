@@ -43,6 +43,13 @@ export interface PendingPayload {
 
 /** New rows keep the payload in this envelope, in the `operation` column. Old rows hold the connector's JSON with no envelope. */
 const ENVELOPE = "warden_payload";
+/**
+ * The payload that replaces the stored one when the request is finished (PayloadCodec.finished). It has no private content.
+ * It comes right after the envelope mark, so a query finds each request that still holds content.
+ */
+const DONE = "done";
+const HELD = `{"${ENVELOPE}":1,"${DONE}":`;
+const HOLDS_CONTENT = `${HELD}%`;
 
 function readPayload(json: string | null): PendingPayload | null {
   if (!json) return null;
@@ -79,7 +86,7 @@ export class PendingStore {
       approvalMode?: ApprovalMode; agent: string; question: string | null; purpose: string; taskId: string | null;
       items: ApprovalItem[];
       /** The connector's payload. The store keeps it as JSON and never reads it. A vault request has none. */
-      payload?: { connector: string; version: number; payload: unknown } | null;
+      payload?: { connector: string; version: number; payload: unknown; finished?: unknown } | null;
     },
     ttlHours: number,
   ): PendingRequest {
@@ -92,7 +99,7 @@ export class PendingStore {
       statement(this.db, "INSERT INTO pending_requests (id, agent, approval_mode, question, purpose, task_id, created_at, expires_at, operation) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
         .run(id, input.agent, input.approvalMode ?? "client",
           input.question, input.purpose, input.taskId, created.toISOString(), expires.toISOString(),
-          input.payload ? JSON.stringify({ [ENVELOPE]: 1, connector: input.payload.connector, version: input.payload.version, payload: input.payload.payload }) : null);
+          input.payload ? JSON.stringify({ [ENVELOPE]: 1, ...(input.payload.finished === undefined ? {} : { [DONE]: input.payload.finished }), connector: input.payload.connector, version: input.payload.version, payload: input.payload.payload }) : null);
       const stmt = statement(this.db,
         "INSERT INTO pending_items (request_id, resource, description, reason, state, count) VALUES (?, ?, ?, ?, 'pending', ?)",
       );
@@ -146,7 +153,10 @@ export class PendingStore {
   }
 
   private readRequest(req: StoredRequest, applyExpiry = true): PendingRequest {
-    if (applyExpiry && this.now().toISOString() >= req.expires_at) this.expire(req);
+    // An expiry can clear the content, so the answer has the row as it is after it.
+    if (applyExpiry && this.now().toISOString() >= req.expires_at && this.expire(req)) {
+      req = statement(this.db, "SELECT * FROM pending_requests WHERE id = ?").get(req.id) as StoredRequest;
+    }
     const items = statement(this.db, "SELECT resource, description, reason, state, count FROM pending_items WHERE request_id = ? ORDER BY rowid")
       .all(req.id) as PendingItemRow[];
     const { native_approval: _native, operation, ...stored } = req;
@@ -158,19 +168,80 @@ export class PendingStore {
    * transaction: when the audit append fails, the expiry rolls back and the error goes up (fail closed). Only the call that
    * changes the items writes the entry, so an expiry is written once.
    * ts is the write time. expired_at holds the time the request expired.
+   * The entry has no purpose and no task ID when the content of the request must not stay (auditEntry in the lifecycle has the same rule).
    */
-  private expire(req: { id: string; agent: string; purpose: string; task_id: string | null; expires_at: string }): void {
-    this.db.transaction(() => {
+  private expire(req: Pick<StoredRequest, "id" | "agent" | "purpose" | "task_id" | "expires_at" | "operation">): boolean {
+    return this.db.transaction(() => {
       const open = statement(this.db, `SELECT resource FROM pending_items WHERE request_id = ? AND state IN (${OPEN_STATES.map(() => "?").join(",")}) ORDER BY rowid`)
         .all(req.id, ...OPEN_STATES) as Array<{ resource: string }>;
-      if (!open.length) return;
+      if (!open.length) return false;
       statement(this.db, "UPDATE pending_items SET state = 'expired' WHERE request_id = ? AND state IN ('pending','approved_once','approved_always')").run(req.id);
+      const cleared = req.operation?.startsWith(HELD) ?? false;
       this.audit?.append({
-        ts: this.now().toISOString(), agent: req.agent, tool: "request_expired", question: null, purpose: req.purpose, task_id: req.task_id,
+        ts: this.now().toISOString(), agent: req.agent, tool: "request_expired", question: null, purpose: cleared ? null : req.purpose, task_id: cleared ? null : req.task_id,
         jev: null, approval_path: "none", weak: false, status: "expired", request_id: req.id, expired_at: req.expires_at,
         note: `Expired at ${req.expires_at}`,
         items: open.map(({ resource }) => ({ resource, rule: "approval expiry", decision: "ask" as const, outcome: "expired" })),
       });
+      this.clearFinished(req.id);
+      return true;
+    }).immediate();
+  }
+
+  /**
+   * Clears the content of a request that has no open item. Every change of a state calls it in the same transaction.
+   * An approved request that is not delivered yet keeps its content.
+   */
+  private clearFinished(id: string): void {
+    if (!statement(this.db, "SELECT 1 FROM pending_items WHERE request_id = ? AND state IN ('pending','approved_once','approved_always')").get(id)) this.clearContent(id);
+  }
+
+  /**
+   * The one update that removes content: the metadata of PayloadCodec.finished replaces the payload. The agent writes the
+   * purpose and the task ID, so they can repeat the content and go with it. A request without that metadata does not change.
+   */
+  private clearContent(id: string): void {
+    const row = statement(this.db, "SELECT operation FROM pending_requests WHERE id = ? AND operation LIKE ?").get(id, HOLDS_CONTENT) as { operation: string } | undefined;
+    if (!row) return;
+    const { [DONE]: done, ...envelope } = JSON.parse(row.operation) as Record<string, unknown>;
+    statement(this.db, "UPDATE pending_requests SET operation = ?, purpose = '', task_id = NULL WHERE id = ?").run(JSON.stringify({ ...envelope, payload: done }), id);
+  }
+
+  /**
+   * Applies a due expiry to each request that still holds content of a connector with PayloadCodec.finished, and clears the
+   * finished ones. No later call may come for such a request, and the store has no timer. So the host calls this on a timer.
+   */
+  sweep(): void {
+    const rows = statement(this.db, "SELECT id FROM pending_requests WHERE operation LIKE ?").all(HOLDS_CONTENT) as Array<{ id: string }>;
+    for (const { id } of rows) if (this.get(id)) this.clearFinished(id);
+  }
+
+  /**
+   * The owner removes an integration, or connects another account: every open request on it closes, and the content of every
+   * request on it goes. `prefix` is the scheme of its resources, such as "superlist:". It reads the rows directly, so it also
+   * closes a request of a removed agent and a request that no connector can read. Each closed request gets one audit entry,
+   * without the purpose and the task ID. All of it is one transaction: when a part fails, nothing changes and the error
+   * goes up. Returns the number of requests that it closed. A second call changes nothing.
+   */
+  closeAll(prefix: `${string}:`, source: string): number {
+    return this.db.transaction(() => {
+      const ids = statement(this.db, "SELECT DISTINCT request_id AS id FROM pending_items WHERE substr(resource, 1, ?) = ?").all(prefix.length, prefix) as Array<{ id: string }>;
+      let closed = 0;
+      for (const { id } of ids) {
+        // It applies a due expiry first, with its own entry.
+        const request = this.get(id);
+        const changed = request ? this.deny(id, request.items.map((item) => item.resource)) : [];
+        if (request && changed.length) {
+          this.audit?.append({
+            ts: this.now().toISOString(), agent: request.agent, tool: "owner_decision", question: null, purpose: null, task_id: null,
+            jev: null, approval_path: "owner", weak: false, status: "decision_recorded", request_id: id, source, note: "integration_reset",
+            items: changed.map((uri) => ({ resource: uri, rule: "integration removed or changed", decision: "deny" as const, approval: "deny" as const, outcome: "denied" })),
+          });
+          closed += 1;
+        }
+        this.clearContent(id);
+      }
+      return closed;
     }).immediate();
   }
 
@@ -202,6 +273,7 @@ export class PendingStore {
         if (!Object.hasOwn(STATE_FOR, answer)) throw new Error("Invalid approval answer");
         if (stmt.run(STATE_FOR[answer], id, uri).changes > 0) changed.push(uri);
       }
+      if (changed.length) this.clearFinished(id);
       return changed;
     }).immediate();
   }
@@ -214,6 +286,7 @@ export class PendingStore {
       if (!this.get(id)) return [];
       const claimed: string[] = [];
       for (const uri of uris) if (stmt.run(id, uri).changes === 1) claimed.push(uri);
+      if (claimed.length) this.clearFinished(id);
       return claimed;
     }).immediate();
   }
@@ -242,7 +315,9 @@ export class PendingStore {
     );
     return this.db.transaction(() => {
       if (!this.get(id)) return [];
-      return uris.filter((uri) => stmt.run(id, uri).changes === 1);
+      const changed = uris.filter((uri) => stmt.run(id, uri).changes === 1);
+      if (changed.length) this.clearFinished(id);
+      return changed;
     }).immediate();
   }
 
@@ -255,6 +330,7 @@ export class PendingStore {
       if (!this.get(id)) return [];
       const denied: string[] = [];
       for (const uri of uris) if (stmt.run(id, uri).changes === 1) denied.push(uri);
+      if (denied.length) this.clearFinished(id);
       return denied;
     }).immediate();
   }

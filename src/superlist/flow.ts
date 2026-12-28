@@ -17,10 +17,10 @@ import { SuperlistFormatError } from "./parse.js";
 import type { SuperlistPolicy } from "./policy.js";
 import { SuperlistConnectionError } from "./provider.js";
 import { reasonOf, SuperlistBlockedError, type SuperlistReader, type SuperlistSource } from "./source.js";
-import { MAX_QUERY, readWords } from "./summary.js";
+import { itemWords, MAX_QUERY, readWords } from "./summary.js";
 import {
   INBOX, INBOX_PLACE, LISTS_ITEM, listUri, normalizeUuid, SEARCH_ITEM, taskUri, UNKNOWN_PLACE,
-  type Place, type SuperlistCall, type SuperlistData, type SuperlistOperation, type SuperlistResponse, type SuperlistTool,
+  type OpenSuperlistOperation, type Place, type SuperlistCall, type SuperlistData, type SuperlistOperation, type SuperlistResponse, type SuperlistTool,
 } from "./types.js";
 
 declare module "../types.js" {
@@ -85,7 +85,8 @@ const isPlace = (value: unknown): value is Place => {
 function readPayload(version: number, payload: unknown): SuperlistOperation | null {
   const op = payload as SuperlistOperation | null;
   if (version !== PAYLOAD_VERSION || !op || typeof op !== "object" || op.source !== "superlist" || !Object.hasOwn(SUPERLIST_TOOLS, op.tool)) return null;
-  if (op.op !== SUPERLIST_TOOLS[op.tool].op || op.call?.tool !== op.tool || op.item !== itemOf(op.call)) return null;
+  if (op.op !== SUPERLIST_TOOLS[op.tool].op || typeof op.item !== "string") return null;
+  if (op.call !== null && (op.call?.tool !== op.tool || op.item !== itemOf(op.call))) return null;
   return typeof op.connection === "string" && Array.isArray(op.places) && op.places.every(isPlace) ? op : null;
 }
 
@@ -103,11 +104,12 @@ export class SuperlistFlow {
       tools: (Object.keys(SUPERLIST_TOOLS) as SuperlistTool[]).map((name) => ({
         name, handler: (ctx: CallContext, input: { input: SuperlistInput; request: SuperlistRequest }) => this.run(ctx, input.input, input.request) })),
       available: d.available,
-      payload: { version: PAYLOAD_VERSION, adopt: () => null, read: readPayload, check: (op, items) => assertWholeRequestItem(items, op.item) },
+      payload: { version: PAYLOAD_VERSION, adopt: () => null, read: readPayload, check: (op, items) => assertWholeRequestItem(items, op.item),
+        finished: (op): SuperlistOperation => ({ ...op, places: [], call: null }) },
       resume: async (ctx, requestId, answer) => checkShape(await this.resume(ctx, requestId, answer)),
       owner: {
         summary: (request, op) => ({
-          ...ownerBase(request), question: readWords(op.call), operation: { op: op.op, args: op.args }, items: request.items,
+          ...ownerBase(request), question: readWords(op), operation: { op: op.op, args: op.args }, items: request.items,
           // Superlist does not say in which list a task is. No rule on a list can then answer the request.
           [NO_EXACT_RULE]: op.tool === "superlist_get_task",
         }),
@@ -176,11 +178,12 @@ export class SuperlistFlow {
       const limited = this.limited(handle);
       if (limited) return { ...limited, items: [] as [] };
       const state = request.items[0]?.state ?? "expired";
-      if (state !== "pending" && !approved(state)) return done(handle, this.finished(handle, op, state));
+      const { call } = op;
+      if (!call || (state !== "pending" && !approved(state))) return done(handle, this.finished(handle, op, state));
       if (answer === "deny") return done(handle, this.refuse(handle, op));
       // An approval for one account never reads another one. This closes the request before any call to Superlist.
       if (!this.connected(op)) return done(handle, handle.commit(() => undefined, (ledger) => this.stale(handle, op, ledger)));
-      return done(handle, await this.settle(handle, op, request, answer, !chat));
+      return done(handle, await this.settle(handle, { ...op, call }, request, answer, !chat));
     }, failure: (handle, error) => {
       if (ctx.signal?.aborted) throw error;
       return done(handle, this.failed(handle, error));
@@ -263,7 +266,8 @@ export class SuperlistFlow {
 
   /** A request that no answer can open again. */
   private finished(handle: Call, op: SuperlistOperation, state: string): SuperlistResponse {
-    const outcome = state === "delivered" ? "already_delivered" : state === "expired" ? "expired" : "denied";
+    // An approval on a request without its content cannot run: the content went at its delivery.
+    const outcome = state === "delivered" || approved(state) ? "already_delivered" : state === "expired" ? "expired" : "denied";
     handle.entry.items.push({ resource: op.item, rule: "approval", decision: outcome === "denied" ? "deny" : "ask", outcome });
     return this.reply({ message: outcome === "denied" ? "The owner did not approve this request."
       : outcome === "expired" ? "This request expired. Submit a new request." : "This request was already used. Submit a new request." });
@@ -289,7 +293,7 @@ export class SuperlistFlow {
   }
 
   /** Reads what the call needs, from the connection of the request. The data stays in memory until the rules and the owner let it leave. */
-  private async look(agent: string, { connection, call, op }: SuperlistOperation, rows: Rows): Promise<Seen> {
+  private async look(agent: string, { connection, call, op }: OpenSuperlistOperation, rows: Rows): Promise<Seen> {
     const needsParents = () => this.d.policy.snapshot().needsParents(agent, op);
     // null: the lists above are not known. Without a rule on a list they change nothing, so Warden does not ask for them.
     const place = async (read: SuperlistReader, id: string, needed: boolean): Promise<Place> => ({ own: id, above: needed ? await read.above(id) : null });
@@ -346,11 +350,11 @@ export class SuperlistFlow {
   // ---- delivery -----------------------------------------------------------------------------------
 
   /** The center of every call. A first call and a resume both end here. */
-  private async settle(handle: Call, op: SuperlistOperation, request: PendingRequest | undefined, answer: ItemAnswer | undefined, prompt: boolean): Promise<SuperlistResponse> {
+  private async settle(handle: Call, op: OpenSuperlistOperation, request: PendingRequest | undefined, answer: ItemAnswer | undefined, prompt: boolean): Promise<SuperlistResponse> {
     const { ctx, entry } = handle;
     const agent = ctx.agent.id;
     const { item } = op;
-    const words = readWords(op.call);
+    const words = readWords(op);
     const rows = new Rows();
     let seen = await this.look(agent, op, rows);
     handle.assertAuthorized();
@@ -359,7 +363,7 @@ export class SuperlistFlow {
       // No await comes between this check and the stored request.
       if (!this.connected(op)) throw new SuperlistConnectionError();
       op.places = seen.places;
-      request = handle.ask({ question: null, items: [{ uri: item, description: words, reason: decision.reason }], payload: op });
+      request = handle.ask({ question: null, items: [{ uri: item, description: itemWords(item), reason: decision.reason }], payload: op });
     }
     // No form opens for a request that the delivery closes below.
     if (request && prompt && decision.kind === "ask" && this.connected(op) && handle.request()?.items[0]?.state === "pending") {
@@ -425,7 +429,7 @@ export class SuperlistFlow {
     entry.items.push({ resource: op.item, rule: decision.reason, decision: decision.kind, rule_source: decision.ruleSource, outcome,
       ...(data ? { content_sha256: sha(data) } : {}) });
     const pending = request && outcome === "pending" ? {
-      request_id: request.id, expires_at: request.expires_at, items: [readWords(op.call)], message: this.pendingText(ctx, request, op), ...this.d.lifecycle.pendingFields(request),
+      request_id: request.id, expires_at: request.expires_at, items: [readWords(op)], message: this.pendingText(ctx, request, op), ...this.d.lifecycle.pendingFields(request),
     } : null;
     const response = this.reply({ status: data || pending ? "ok" : "not_available", superlist: data, pending,
       message: data || pending ? null : outcome === "expired" ? "This request expired. Submit a new request."
@@ -438,6 +442,6 @@ export class SuperlistFlow {
     if (approved(request.items[0]?.state ?? "")) return "Approval is saved. Call check_request again to complete delivery.";
     const action = approvalPath(ctx) === "chat" ? chatApprovalText() : this.d.lifecycle.ownerText("ownerReview", request);
     return ["Warden needs the owner's approval.", `Request: ${request.id}`, `Agent: ${request.agent}`, `Purpose: ${oneLine(request.purpose, 2000)}`,
-      `- ${readWords(op.call)}: ${request.items[0]!.reason}`, action].join("\n");
+      `- ${readWords(op)}: ${request.items[0]!.reason}`, action].join("\n");
   }
 }

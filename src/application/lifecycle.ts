@@ -142,6 +142,13 @@ export interface IntentLedger extends Ledger {
 const DEPS = new WeakMap<Lifecycle, LifecycleDeps>(); // module-state-ok: keyed by the Lifecycle instance of one context; no other context holds that key.
 const depsOf = (life: Lifecycle): LifecycleDeps => DEPS.get(life)!;
 
+/**
+ * The audit log is permanent, and the agent writes the purpose and the task ID itself. So an entry of a connector whose content
+ * must not stay (PayloadCodec.finished) has neither. The pending request keeps both for the owner until it is finished.
+ */
+const auditEntry = (connector: AnyConnector | undefined, entry: AuditEntry): AuditEntry =>
+  connector?.payload.finished ? { ...entry, purpose: null, task_id: null } : entry;
+
 const WARDEN_UNAVAILABLE = (): WardenResponse => ({ status: "not_available", items: [], pending: null, message: null });
 
 /**
@@ -252,7 +259,8 @@ export class Call {
     const request = this.deps.pending.create({
       agent: this.agent, question: input.question, purpose: this.entry.purpose!, taskId: this.entry.task_id, items: input.items,
       approvalMode: this.ctx.agent.approval_mode,
-      payload: input.payload === undefined ? null : { connector: this.connector.id, version: this.connector.payload.version, payload: input.payload },
+      payload: input.payload === undefined ? null : { connector: this.connector.id, version: this.connector.payload.version, payload: input.payload,
+        ...(this.connector.payload.finished ? { finished: this.connector.payload.finished(input.payload) } : {}) },
     }, this.deps.approvalTtlHours);
     this.bind(request);
     return request;
@@ -397,7 +405,7 @@ export class Call {
         const requestId = this.requestId ?? null;
         this.stampPath();
         const commandId = requestId && input.item !== null ? commandIdFor(requestId, input.item) : newCommandId();
-        const { seq } = audit.append({ ...this.entry, items: input.items, status: "intent", ts: now().toISOString(), write: { command_id: commandId, phase: "intent" } });
+        const { seq } = audit.append(auditEntry(this.connector, { ...this.entry, items: input.items, status: "intent", ts: now().toISOString(), write: { command_id: commandId, phase: "intent" } }));
         executions.begin({ commandId, requestId, agent: this.agent, source: this.connector.source ?? this.connector.id, tool: input.tool, resource: input.resource, intentSeq: seq });
         this.write = { commandId, requestId, claimed: [...input.claimed], intentSeq: seq, sent: false };
         return this.write;
@@ -427,7 +435,7 @@ export class Call {
         this.entry.ts = now().toISOString();
         if (step) this.entry.write = { command_id: step.commandId, phase: "result", outcome: step.outcome, intent_seq: step.intentSeq,
           ...(step.outcome === "failed_before_send" && step.httpStatus !== undefined ? { http_status: step.httpStatus } : {}) };
-        const { seq } = this.deps.audit.append(this.entry);
+        const { seq } = this.deps.audit.append(auditEntry(this.connector, this.entry));
         // The result entry and the stored result commit together. When the command is no longer in the intent state
         // (the owner reconciled it during the call), everything rolls back, also a give-back.
         if (step && !this.deps.executions.finish(step.commandId, step.outcome!, seq)) throw new Error("The write command is not open.");
@@ -537,7 +545,7 @@ export class Call {
     if (this.state !== "open") return response;
     this.entry.status = response.status;
     this.entry.ts = (this.deps.now ?? (() => new Date()))().toISOString();
-    try { this.deps.transaction(() => { this.stampPath(); this.deps.audit.append(this.entry); }); }
+    try { this.deps.transaction(() => { this.stampPath(); this.deps.audit.append(auditEntry(this.connector, this.entry)); }); }
     catch { this.state = "closed"; return failed(response); }
     this.state = "audited";
     return response;
@@ -549,7 +557,7 @@ export class Call {
    */
   fail<R>(response: R): R {
     if (this.state !== "open") return response;
-    try { this.deps.transaction(() => this.deps.audit.append(this.entry)); this.state = "audited"; }
+    try { this.deps.transaction(() => this.deps.audit.append(auditEntry(this.connector, this.entry))); this.state = "audited"; }
     catch { this.state = "dropped"; /* Never return private data without an audit. */ }
     return response;
   }
@@ -657,6 +665,9 @@ export class Lifecycle {
     return undefined;
   }
 
+  /** The connector that wrote a request, also when it cannot read the payload. undefined: it is not registered, or the row names none. */
+  private storedBy(request: PendingRequest): Connector | undefined { return this.registry.get(request.payload?.connector ?? ""); }
+
   /** The payload of a request, when `connector` wrote it. */
   payloadFor(connector: Connector, request: PendingRequest): unknown {
     const found = this.resolve(request);
@@ -694,7 +705,7 @@ export class Lifecycle {
     if (call.settled) return response;
     // Fail closed: no answer leaves a call that has no audit entry.
     Object.assign(call.entry, { status: "not_available", note: "operation_failed", items: [], ts: this.now().toISOString() });
-    try { this.deps.transaction(() => this.deps.audit.append(call.entry)); } catch { /* Never return private data without an audit. */ }
+    try { this.deps.transaction(() => this.deps.audit.append(auditEntry(connector, call.entry))); } catch { /* Never return private data without an audit. */ }
     call.abandon();
     return stages.unavailable();
   }
@@ -836,12 +847,12 @@ export class Lifecycle {
       const answers = review.answers();
       const changed = this.deps.pending.answer(id, answers);
       const { entry, result } = review.record(changed, answers);
-      this.deps.audit.append({
+      this.deps.audit.append(auditEntry(this.storedBy(request), {
         ts: this.now().toISOString(), agent: request.agent, tool: "owner_decision", purpose: request.purpose, task_id: request.task_id, jev: null,
         approval_path: "owner", weak: false, status: "decision_recorded", request_id: id, ...entry,
         // Only an answer from the web page names its surface. An answer of the local command has no such field, as before.
         ...(by ? { approved_by: { surface: by.surface, user: by.user } } : {}),
-      });
+      }));
       return result;
     });
     this.waiters.notify(id);
@@ -870,7 +881,7 @@ export class Lifecycle {
       // The rows were read in this transaction, so each one changes. A row that did not change means a delivery won.
       if (changed.length !== approved.length) throw new OwnerDecisionError("refused", WITHDRAW_TOO_LATE);
       const source = this.resolve(request)?.connector.source;
-      this.deps.audit.append({
+      this.deps.audit.append(auditEntry(this.storedBy(request), {
         ts: this.now().toISOString(), agent: request.agent, tool: "owner_decision", question: this.deps.hosted ? HOSTED_WITHDRAWN_QUESTION : request.question,
         purpose: request.purpose, task_id: request.task_id, jev: null,
         items: changed.map((uri) => ({ resource: uri, rule: "approval withdrawn", decision: "deny" as const, approval: "deny" as const, outcome: "denied", delivered_count: 0 })),
@@ -878,7 +889,7 @@ export class Lifecycle {
         ...(source !== undefined ? { source } : {}),
         ...(by ? { approved_by: { surface: by.surface, user: by.user } } : {}),
         withdrawal: { items: changed.length },
-      });
+      }));
       return { changed: changed.length };
     });
   }

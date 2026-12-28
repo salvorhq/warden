@@ -44,9 +44,11 @@ const headline = (request: Pick<OwnerSummary, "question">): [first: string, rest
   const end = text.indexOf("\n");
   return end < 0 ? [text, ""] : [text.slice(0, end).trim(), text.slice(end + 1).trim()];
 };
+/** The owner approves the exact words of a Superlist request, so its line breaks and its spaces stay. Other sources keep their own format. */
+const isSuperlist = (request: OwnerSummary): boolean => serviceOfRequest(request) === "superlist";
 const moreLines = (request: OwnerSummary): Raw | "" => {
   const rest = headline(request)[1];
-  return rest ? html`<p class="lines">${rest}</p>` : "";
+  return rest ? html`<p class="${isSuperlist(request) ? "lines exact" : "lines"}">${rest}</p>` : "";
 };
 
 /** No card lists more items than this. The text says how many are missing, and the details page has them all. */
@@ -227,7 +229,7 @@ export function approvalPage(request: OwnerSummary, csrf: string, now: number, d
 ${canWithdraw ? html`<p>${status("allow", `${plural(canWithdraw, "item is", "items are")} approved and not delivered yet.`)}</p>` : ""}
 ${facts([
     ["Agent", nameOf(request.agent)],
-    ["Question", request.question],
+    ["Question", request.question && isSuperlist(request) ? html`<p class="lines exact">${request.question}</p>` : request.question],
     // Hosted only: the names read again from the upstream for this page. They are not stored.
     ["Details", details],
     ["Purpose", request.purpose],

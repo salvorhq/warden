@@ -28,6 +28,8 @@ export const isSuperlistRuleTarget = (resource: string): boolean =>
 
 /** Warden only reads Superlist here. There is no operation that changes it. */
 export type SuperlistOp = "search" | "read";
+/** What a rule on Superlist can name: any request, or one of the operations that exist. A rule on another one has no effect. */
+export const SUPERLIST_RULE_OPERATIONS: readonly string[] = Object.freeze(["*", "search", "read"] satisfies Array<"*" | SuperlistOp>);
 
 /** One agent call, as Warden stores it until the owner answers: identifiers and the words of the agent, never a name or text of Superlist. */
 export type SuperlistCall =
@@ -61,8 +63,11 @@ export interface SuperlistOperation {
   connection: string;
   /** Where the request reads, for the owner's deny rules: list IDs only. */
   places: Place[];
-  call: SuperlistCall;
+  /** null: the request is finished, and Warden removed what the agent asked for. Such a request can never run. */
+  call: SuperlistCall | null;
 }
+/** The request while it can still run. */
+export type OpenSuperlistOperation = SuperlistOperation & { call: SuperlistCall };
 
 export interface TaskOut {
   uuid: string; title: string; status: string | null; due_date: string | null;

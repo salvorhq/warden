@@ -351,7 +351,8 @@ function superlistService(s: SuperlistStatus): ServiceRow {
   if (s.state === "not_connected") return { ...base, state: "new", count: null, problems: [] };
   if (s.state === "ok") return { ...base, state: "ok", count: "1 account", problems: [], details: facts([["Tools", "Checked and pinned"]]) };
   const reauth = s.state === "unreadable";
-  const fix = reauth ? html`<p>Run this on the server:</p><p>${command("warden superlist connect")}</p>`
+  const fix = reauth ? html`<p>Run this on the server:</p><p>${command("warden superlist connect")}</p>
+<p class="hint">For another account, Warden deletes every rule that allows Superlist and closes the open requests. Your Deny and Ask rules stay.</p>`
     : html`<p>Run this on the server:</p><p>${command("warden superlist check")}</p><p class="hint">To accept the tools, run ${command("warden superlist check --accept")}.</p>`;
   return { ...base, state: "error", count: null, problems: [{ name: "Superlist", text: SUPERLIST_PROBLEM[s.state], action: reauth ? "Reconnect" : "Review", reauth, fix }] };
 }

@@ -15,7 +15,7 @@ import { ALL_SUPERLIST } from "../../superlist/types.js";
 import { glyph, html, raw, type Raw } from "../html-core.js";
 import { CONNECTOR_IDS, CONNECTOR_NAME, HOSTED_CONNECTOR_IDS, SERVICE_NAME, type ConnectorId, type ServiceId } from "../services.js";
 import { kindOf, ruleAgent, TARGET_FORM, takesOperation, type TargetKind } from "../targets.js";
-import { agentNames, DECISION_PHRASE, ruleSentence, targetPhrase, verbPhrase, verbSourceOf, verbTable, when, type AgentNamer, type ChatNames, type VerbSource } from "../words.js";
+import { agentNames, coversOnlyTarget, DECISION_PHRASE, ruleSentence, targetPhrase, verbPhrase, verbSourceOf, verbTable, when, type AgentNamer, type ChatNames, type VerbSource } from "../words.js";
 import { notice } from "./notice.js";
 import { addButton, agentIcon, csrfField, detailHeading, dialogHeading, flow, info, overflow, pill, selected, serviceChip, status, table, who } from "./shared.js";
 
@@ -1139,7 +1139,7 @@ const ruleService = (resource: string): ServiceId => connectorOf(resource) ?? (k
 const operationLabel = (operation: string) => OPERATIONS.find(([op]) => op === operation)?.[1] ?? operation.replaceAll("_", " ");
 
 const ruleScope = (r: RuleRow, names?: ChatNames) =>
-  `${operationLabel(r.operation)} · ${targetPhrase(r.resource, names, WRITE_OPS.has(r.operation as NotionOp))}`;
+  `${operationLabel(r.operation)} · ${targetPhrase(r.resource, names, coversOnlyTarget(r))}`;
 
 /** Only send names used by rules or folder suggestions. A late reply must match the rule and its removal effect. */
 export function ruleLabels(rules: RuleRow[], names: ChatNames, known: readonly (string | AgentIdentity)[], vaultDefault: VaultDefaultOf) {

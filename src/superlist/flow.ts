@@ -49,7 +49,7 @@ interface Seen {
 
 /** The call failed after its write intent. The lifecycle holds the outcome. */
 class WriteFailure extends Error {
-  constructor(readonly error: unknown) { super("The Superlist task was not confirmed."); }
+  constructor(readonly error: unknown, readonly op: SuperlistOperation) { super("The Superlist task was not confirmed."); }
 }
 const unwrap = (error: unknown) => (error instanceof SuperlistToolCheckError ? error.cause : error);
 
@@ -67,7 +67,7 @@ function readPayload(version: number, payload: unknown): SuperlistOperation | nu
   const op = payload as SuperlistOperation | null;
   if (version !== PAYLOAD_VERSION || !op || typeof op !== "object" || op.source !== "superlist" || !Object.hasOwn(SUPERLIST_TOOLS, op.tool)) return null;
   const row = SUPERLIST_TOOLS[op.tool];
-  if (op.op !== row.op || op.write !== row.write || typeof op.item !== "string" || !Array.isArray(op.places) || !op.places.every(isPlace)) return null;
+  if (op.op !== row.op || op.write !== row.write || typeof op.item !== "string" || (op.connection !== null && typeof op.connection !== "string") || !Array.isArray(op.places) || !op.places.every(isPlace)) return null;
   if (op.content !== null && (typeof op.content?.words !== "string" || op.content.call?.tool !== op.tool)) return null;
   return op;
 }
@@ -142,7 +142,7 @@ export class SuperlistFlow {
       }
       const limited = this.limited(handle);
       if (limited) return limited;
-      return this.close(handle, await this.settle(handle, { source: "superlist", tool: call.tool, op: row.op, write: row.write, item: "", args, places: [],
+      return this.close(handle, await this.settle(handle, { source: "superlist", tool: call.tool, op: row.op, write: row.write, item: "", args, connection: this.d.source.connection(), places: [],
         content: { call, words: "", list: null } }, undefined, undefined, true));
     }, failure: (handle, error) => {
       if (ctx.signal?.aborted) throw this.gone(handle, error);
@@ -258,8 +258,32 @@ export class SuperlistFlow {
     const unknown = handle.write!.outcome === "outcome_unknown";
     const response = unknown ? this.reply({ status: "upstream_error", message: writeUnknownMessage(PROVIDER) }) : this.failure(handle, failure.error);
     if (unknown) entry.note = WRITE_UNKNOWN_NOTE;
-    return handle.result(() => handle.commit(() => undefined, () => { entry.status = response.status; return response; }),
+    // The approval of a task that was not sent is open again, but not when its account is gone. Its text then goes too.
+    const stale = !unknown && !this.connected(failure.op);
+    return handle.result(() => handle.commit(() => undefined, (ledger) => { if (stale) ledger.deny([failure.op.item]); entry.status = response.status; return response; }),
       () => this.reply({ message: WRITE_UNRECORDED_MESSAGE }));
+  }
+
+  /** True while the account of the request is still the connected one. An unreadable sign-in is no proof. */
+  private connected(op: SuperlistOperation): boolean {
+    try { return this.d.source.connection() === op.connection; } catch { return false; }
+  }
+
+  /** What the owner approved is not what Warden would do now. The request closes, and its text goes. */
+  private changed(handle: Call, op: SuperlistOperation, note: string, message: string): SuperlistResponse {
+    return handle.commit(() => undefined, (ledger) => {
+      ledger.deny([op.item]);
+      handle.entry.items.push({ resource: op.item, rule: "approval", decision: "deny", outcome: "denied" });
+      handle.entry.note = note;
+      handle.entry.status = "not_available";
+      return this.reply({ message });
+    });
+  }
+  private connectionChanged(handle: Call, op: SuperlistOperation): SuperlistResponse {
+    return this.changed(handle, op, "connection_changed", "The Superlist connection changed after the request. Warden closed the request. Submit a new one.");
+  }
+  private listChanged(handle: Call, op: SuperlistOperation): SuperlistResponse {
+    return this.changed(handle, op, "list_changed", "The name of the list changed after the request. Warden closed the request. Submit a new one.");
   }
 
   /** The caller is gone. A create that failed after its intent still gets its result entry first. */
@@ -342,8 +366,12 @@ export class SuperlistFlow {
         const detail = await read.list(call.list);
         const at = await place(read, call.list, needsParents());
         return { item: listUri(call.list), words: readWords.list(detail.list.title), places: [at], list: null, judge: (rules) => {
-          const sublists = detail.sublists.filter((s) => !rules.denied(agent, "read", { own: s.uuid, above: at.above && [call.list, ...at.above] }));
-          return { decision: rules.read(agent, "read", at), data: { list: detail.list, sublists, tasks: detail.tasks, total: detail.total,
+          const inside = detail.sublists.map((list) => ({ list, decision: rules.read(agent, "read", { own: list.uuid, above: at.above && [call.list, ...at.above] }) }));
+          const sublists = inside.filter((s) => s.decision.kind !== "deny").map((s) => s.list);
+          const own = rules.read(agent, "read", at);
+          // The answer names the lists inside. An "ask" on one of them asks for the whole answer.
+          const ask = own.kind === "allow" ? inside.find((s) => s.decision.kind === "ask")?.decision : undefined;
+          return { decision: ask ? { ...ask, reason: `rule: ask (${ask.ruleSource}, a list inside this one)` } : own, data: { list: detail.list, sublists, tasks: detail.tasks, total: detail.total,
             truncated: detail.truncated, withheld: sublists.length < detail.sublists.length } };
         } };
       });
@@ -377,20 +405,13 @@ export class SuperlistFlow {
     const { ctx, entry } = handle;
     const agent = ctx.agent.id;
     const content = op.content!;
-    const seen = await this.look(agent, content.call);
+    if (request && !this.connected(op)) return this.connectionChanged(handle, op);
+    let seen = await this.look(agent, content.call);
     handle.assertAuthorized();
     let decision = seen.judge(this.d.policy.snapshot()).decision;
 
-    if (request && op.write && content.list !== seen.list) {
-      // The owner approved a task in a list with another name. The approval must show what Warden creates.
-      return handle.commit(() => undefined, (ledger) => {
-        ledger.deny([op.item]);
-        entry.items.push({ resource: op.item, rule: "approval", decision: "deny", outcome: "denied" });
-        entry.note = "list_changed";
-        entry.status = "not_available";
-        return this.reply({ message: "The name of the list changed after the request. Warden closed the request. Submit a new one." });
-      });
-    }
+    // The owner approved a task in a list with another name. The approval must show what Warden creates.
+    if (request && op.write && content.list !== seen.list) return this.listChanged(handle, op);
     if (!request) {
       op.item = seen.item;
       op.places = seen.places;
@@ -413,18 +434,37 @@ export class SuperlistFlow {
 
     return handle.exclusive(async () => {
       handle.assertAuthorized();
+      // Another call can use the approval while this one waits. Its result is then the answer, also when it is unknown.
+      const used = () => { const now = op.write && request ? handle.request() : undefined; return now ? this.receipt(handle, now) : null; };
+      const earlier = used();
+      if (earlier) return earlier;
+      // The owner can take a long time to answer, and the list can move or get another name in that time. So Warden reads the
+      // list and the lists above it again before it uses the approval. An approval that comes after this check waits for the next call.
+      let checked = !op.write || !request;
+      if (op.write && request && answer !== "deny") {
+        const waits = handle.request()?.items[0]?.state;
+        if (answer === "allow_once" || approved(waits ?? "expired") || seen.judge(this.d.policy.snapshot()).decision.kind === "allow") {
+          seen = await this.look(agent, content.call);
+          handle.assertAuthorized();
+          if (content.list !== seen.list) return this.listChanged(handle, op);
+          checked = true;
+        }
+      }
+      if (request && !this.connected(op)) return this.connectionChanged(handle, op);
       /** Records the answer and uses the approval up. True: the call may deliver. */
       const claim = (ledger: Ledger): boolean => {
+        // In this transaction, so a new account cannot come between the check and the claim.
+        if (!this.connected(op)) { ledger.deny([item]); return false; }
         if (!request) return decision.kind === "allow";
         if (decision.kind === "deny") { ledger.deny([item]); return false; }
         if (ledger.request()?.items[0]?.state === "pending") {
           // A rule that now allows the call closes the request too, so no later call delivers it again.
-          const given = answer ?? (decision.kind === "allow" ? "allow_once" as const : undefined);
+          const given = answer ?? (checked && decision.kind === "allow" ? "allow_once" as const : undefined);
           if (given && ledger.answer({ [item]: given }).length && answer) {
             entry.items.push({ resource: item, rule: "approval", decision: "ask", approval: given, outcome: given === "deny" ? "denied" : "approved" });
           }
         }
-        return ledger.claim([item]).length === 1;
+        return checked && ledger.claim([item]).length === 1;
       };
 
       let started = false;
@@ -443,15 +483,17 @@ export class SuperlistFlow {
             return true;
           });
         } catch (error) { entry.items.length = before; throw error; }
+        const late = started ? null : used();
+        if (late) return late;
       }
       let created: string | null = null;
       if (started) {
         // Step 2: the provider call, one time.
-        const sent = await handle.send((sending) => this.d.source.create(content.call as Extract<SuperlistCall, { tool: "superlist_create_task" }>, sending), refusedCreate,
+        const sent = await handle.send((sending) => this.d.source.create(content.call as Extract<SuperlistCall, { tool: "superlist_create_task" }>, op.connection, sending), refusedCreate,
           (error) => { const cause = unwrap(error); return cause instanceof UpstreamError ? cause.status : undefined; });
         if ("error" in sent) {
           entry.items.push({ resource: item, rule: decision.reason, decision: decision.kind, rule_source: decision.ruleSource, outcome: "operation_failed" });
-          throw new WriteFailure(sent.error);
+          throw new WriteFailure(sent.error, op);
         }
         created = sent.value;
       }

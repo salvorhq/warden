@@ -416,7 +416,7 @@ details summary { color: var(--soft); font-weight: 630; font-size: 13px }
 
 /* Dashboard */
 .feature h2,.feature :is(.purpose,.lines) { max-width: 75% }
-.lines { white-space: pre-line; overflow-wrap: anywhere }
+.lines { white-space: pre-wrap; overflow-wrap: anywhere }
 .feature .lines { color: var(--soft); font-size: 14px; margin-top: 8px }
 .feature:has([aria-expanded=true]) { z-index: 2 }
 .feature .choices { left: 0; right: auto }

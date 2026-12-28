@@ -56,7 +56,7 @@ export function localConnectorFiles(o: {
   };
   const superlistPort: SuperlistCredentialSource = {
     dir: superlist.folder,
-    load: () => { const c = superlist.load(); return c && { resource: c.resource, fingerprint: c.fingerprint }; },
+    load: () => { const c = superlist.load(); return c && { resource: c.resource, fingerprint: c.fingerprint, connection: c.connection }; },
     fresh: () => superlist.fresh(),
     invalidate: () => superlist.invalidate(),
     acceptTools: ({ fingerprint }) => superlist.acceptTools({ fingerprint }),

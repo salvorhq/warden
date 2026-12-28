@@ -1294,7 +1294,11 @@ Superlist works only on a self-hosted Warden. The hosted service does not offer 
 To sign in from another computer, run `warden superlist connect --paste`. The steps are the same as for [Notion](#notion).
 
 Superlist has no read-only sign-in. The sign-in gives access to your full Superlist account.
-Warden calls only the six Superlist tools that it needs. It never edits, completes, deletes, assigns or shares a task.
+For agents, Warden calls only the six Superlist tools that it needs. During the sign-in it also calls `whoami`, to see the account. It never edits, completes, deletes, assigns or shares a task.
+
+To sign in again, run `warden superlist connect` again. Warden asks Superlist which account signed in.
+For another account, or when Superlist does not say it clearly, Warden first does steps 1 to 3 of [Disconnect](#disconnect).
+A rule or an approval for one account then never applies to another account.
 
 Run `warden superlist check` to see if Superlist changed a tool.
 Run `warden superlist check --accept` after you review the change.
@@ -1305,8 +1309,10 @@ Run `warden superlist disconnect`. The command does these steps:
 
 1. It deletes every allow rule for Superlist, for each agent, also the rules that you made on the Rules page. The audit log records each one.
 2. It keeps your deny and ask rules.
-3. It closes the open Superlist requests and deletes their stored task text.
+3. It closes the open Superlist requests, also those of removed agents, and deletes their stored task text.
 4. It deletes the stored tokens.
+
+If step 1 or 3 fails, the command shows the error and changes nothing. Run it again.
 
 To end access at once, also remove Warden in your Superlist settings.
 
@@ -1342,6 +1348,7 @@ For reading:
 
 - The default is ask.
 - A deny rule wins at any level, and a deny for any agent wins over an allow for one agent.
+- An answer for one list also names the lists inside it. An ask rule on one of these lists then asks for the whole answer.
 - Otherwise the nearest rule applies: the list, then the list above it, then all of Superlist.
 - Superlist does not say in which list a task is, when an agent reads the task by its ID or finds it with a search. A deny rule on any list or on the inbox then also denies that task. An ask rule on any list or on the inbox then also asks.
 
@@ -1355,7 +1362,9 @@ For new tasks:
 ### Approval and stored text
 
 The approval shows the list, the full title, the due date and the full notes. Warden adds exactly that task.
-If the list gets another name before the task is added, Warden closes the request. The agent must ask again.
+The web page and the terminal keep every space of the notes. A tab shows as spaces up to the next column of four.
+After your answer, Warden reads the list and the lists above it again, and applies the rules again.
+If the list has another name, Warden closes the request. The agent must ask again.
 Warden sends each approved task one time. If the connection fails during the call, Warden does not know the result. It does not send the task again. Look in Superlist.
 
 Warden stores the task text only while the request is open. It deletes the text when the request is denied, withdrawn, expired or completed.

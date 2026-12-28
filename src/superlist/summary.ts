@@ -53,10 +53,18 @@ export function dueWords(due: string): string {
   return `${day} at ${hour % 12 || 12}:${due.slice(14, 16)}${seconds} ${hour < 12 ? "AM" : "PM"} (your Superlist time zone, no reminder)`;
 }
 
+/** A tab as spaces up to the next column of four, as Markdown reads it. The "| " before a line would move a real tab. */
+function untab(line: string): string {
+  let out = "";
+  for (const char of line) out += char === "\t" ? " ".repeat(4 - (out.length % 4)) : char;
+  return out;
+}
+
 export const CREATE_HEADLINE = "Create a Superlist task";
 /**
  * The whole task, for the owner. Each field starts on its own line. Each line of the notes starts with "| ", so a note
- * cannot look like another field. Nothing is cut.
+ * cannot look like another field. Nothing is cut,
+ * and every space stays, because spaces decide the structure of Markdown. Each surface must show them all.
  */
 export function createWords(call: CreateCall, listName: string | null): string {
   const checks = (call.notes?.match(/^[ \t]*(?:[-*+]|\d+[.)])[ \t]+\[[ xX]\][ \t]/gm) ?? []).length;
@@ -66,7 +74,7 @@ export function createWords(call: CreateCall, listName: string | null): string {
     `Title: ${call.title}`,
     `Due: ${call.due === null ? "none" : dueWords(call.due)}`,
     ...(call.notes === null ? ["Notes: none"]
-      : [`Notes${checks ? ` (${checks} checklist ${checks === 1 ? "line becomes a subtask" : "lines become subtasks"})` : ""}:`, ...call.notes.split("\n").map((line) => `| ${line}`)]),
+      : [`Notes${checks ? ` (${checks} checklist ${checks === 1 ? "line becomes a subtask" : "lines become subtasks"})` : ""}:`, ...call.notes.split("\n").map((line) => `| ${untab(line)}`)]),
   ].join("\n");
 }
 

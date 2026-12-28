@@ -11,19 +11,15 @@ import { manualChange, toolChangeEntry } from "../upstream/trust.js";
 import { RuleChanges } from "../web/rule-changes.js";
 import { browserOpener, pasteDeps, TOOL_SET_HINT, UNKNOWN, type Command } from "./shared.js";
 
-/** Close each open Superlist request, so its stored task text goes now and not at its expiry. */
-function closeRequests(owner: App["owner"]): number {
-  let closed = 0;
-  const each = (requests: ReturnType<App["owner"]["list"]>, close: (id: string) => void) => {
-    for (const request of requests) {
-      if (!request.items.some((item) => item.resource.startsWith("superlist:"))) continue;
-      // Another surface can answer the same request first. Then it is closed already, or it expires.
-      try { close(request.id); closed += 1; } catch { /* Nothing to close. */ }
-    }
-  };
-  each(owner.list(), (id) => owner.decide(id, "deny"));
-  each(owner.approved(), (id) => owner.withdraw(id));
-  return closed;
+/**
+ * Deletes every Superlist allow rule and closes every open Superlist request, with its stored task text. Deny and ask rules
+ * stay. One transaction: when a part fails, nothing changes and the command stops with the error.
+ */
+function reset(app: App): { rules: number; requests: number } {
+  return app.db.transaction(() => ({
+    rules: new RuleChanges(app.db, app.rules, app.audit).removeAllows("superlist:"),
+    requests: app.pending.closeAll("superlist:", "superlist"),
+  })).immediate();
 }
 
 export const superlist: Command = async (sub, rest, { io, openManaged }) => {
@@ -33,17 +29,18 @@ export const superlist: Command = async (sub, rest, { io, openManaged }) => {
   const config = loadConfig();
   const vault = new SuperlistVault(paths.upstreamDir("superlist"), Date.now, io.fetch);
   if (sub === "connect") {
-    await connectSuperlist({ mcpUrl: config.superlist.mcp_url, vault, fetchImpl: io.fetch, openUrl: browserOpener(io), out: io.out,
+    let old = { rules: 0, requests: 0 };
+    await connectSuperlist({ onNewAccount: () => { old = reset(openManaged().app); }, mcpUrl: config.superlist.mcp_url, vault, fetchImpl: io.fetch, openUrl: browserOpener(io), out: io.out,
       ...pasteDeps(config, rest.includes("--paste"), io) });
+    if (old.rules || old.requests) io.out(`This can be another Superlist account. Allow rules removed: ${old.rules}. Open requests closed: ${old.requests}. Your Deny and Ask rules stay.`);
     io.out("Connected Superlist. The superlist_* tools are on. Each new task asks you, unless a rule allows that exact list or the inbox.");
     io.out(TOOL_SET_HINT);
     return 0;
   }
   if (sub === "disconnect") {
     const { app } = openManaged();
-    // The rules go first. If a later step fails, no Allow rule is left for a new connection.
-    const rules = new RuleChanges(app.db, app.rules, app.audit).removeAllows("superlist:");
-    const requests = closeRequests(app.owner);
+    // The rules and the requests go first. If this fails, the sign-in stays, and the owner sees the error and runs the command again.
+    const { rules, requests } = reset(app);
     vault.remove();
     io.out(`Superlist credentials deleted. Allow rules removed: ${rules}. Open requests closed: ${requests}. Your Deny and Ask rules stay.`);
     io.out("Superlist access tokens expire on their own. To end access now, remove Warden in your Superlist settings.");

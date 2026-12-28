@@ -45,11 +45,17 @@ export async function startFakeSuperlist() {
   const registrations: Array<Record<string, unknown>> = [];
   const codes = new Map<string, { challenge: string; redirect: string }>();
   const accessTokens = new Set<string>();
+  /** The account of each access token. */
+  const accounts = new Map<string, string | null>();
   const refreshTokens = new Set<string>();
   const calls: Array<{ tool: string; args: Record<string, unknown> }> = [];
   /** Each task that Superlist really made. */
   const made: Array<Record<string, unknown>> = [];
-  const state = { schema: "v1" as "v1" | "v2", drop: [] as string[], add: "ok" as AddMode, truncated: false, titles: { ...TITLES }, issued: 0,
+  /** The account of each task in `made`. */
+  const madeIn: Array<string | null> = [];
+  const state = { schema: "v1" as "v1" | "v2", drop: [] as string[], add: "ok" as AddMode, truncated: false, titles: { ...TITLES }, parents: { ...PARENTS }, issued: 0,
+    /** The account that signs in next. null: whoami does not say who it is. */
+    account: "00000000-0000-4000-8000-0000000000a1" as string | null,
     /** Runs when add_task arrives, before the task exists. */
     onAdd: undefined as (() => void) | undefined };
   let base = "";
@@ -58,7 +64,8 @@ export async function startFakeSuperlist() {
   const listOut = (uuid: string) => ({ uuid, title: state.titles[uuid], emoji: "x", ...STAMP });
 
   const mcp = async (req: IncomingMessage, res: ServerResponse) => {
-    if (!accessTokens.has((req.headers.authorization ?? "").replace(/^Bearer /, ""))) { res.writeHead(401, { "WWW-Authenticate": "Bearer" }).end(); return; }
+    const token = (req.headers.authorization ?? "").replace(/^Bearer /, "");
+    if (!accessTokens.has(token)) { res.writeHead(401, { "WWW-Authenticate": "Bearer" }).end(); return; }
     const raw = await bodyOf(req);
     const message = (raw ? JSON.parse(raw) : undefined) as { method?: string; params?: { name?: string; arguments?: Record<string, unknown> } } | undefined;
     if (message?.method === "tools/call" && message.params?.name === "add_task") {
@@ -67,6 +74,7 @@ export async function startFakeSuperlist() {
       if (state.add === "lost") {
         calls.push({ tool: "add_task", args: message.params.arguments! });
         made.push((message.params.arguments!.tasks as Array<Record<string, unknown>>)[0]!);
+        madeIn.push(accounts.get(token) ?? null);
         res.writeHead(500).end();
         return;
       }
@@ -82,7 +90,7 @@ export async function startFakeSuperlist() {
     tool("get_lists", {}, () => { const lists = Object.keys(state.titles).map(listOut); return { lists, count: lists.length, total: lists.length, truncated: state.truncated }; });
     tool("get_list", { list_uuid: z.string() }, ({ list_uuid }) => {
       const tasks = TASKS.filter((t) => t.list === list_uuid).map(taskOut);
-      return { list: listOut(list_uuid), parent_list_uuid: PARENTS[list_uuid], sublists: Object.keys(PARENTS).filter((u) => PARENTS[u] === list_uuid).map(listOut),
+      return { list: listOut(list_uuid), parent_list_uuid: state.parents[list_uuid], sublists: Object.keys(state.parents).filter((u) => state.parents[u] === list_uuid).map(listOut),
         tasks, contents_markdown: "PRIVATE LIST CONTENT", contents_truncated: false, tasks_truncated: state.truncated, total_tasks: tasks.length };
     });
     tool("inbox", {}, () => { const tasks = TASKS.filter((t) => t.list === null).map(taskOut); return { success: true, tasks, count: tasks.length, truncated: state.truncated }; });
@@ -99,10 +107,13 @@ export async function startFakeSuperlist() {
     tool("add_task", { tasks: z.array(newTask) }, ({ tasks }) => {
       if (state.add === "refused") return { success: false, succeeded: 0, failed: 1, results: [{ success: false, error: "secret upstream text", task: null, task_uuid: null }], task: null };
       made.push(tasks[0]!);
+      madeIn.push(accounts.get(token) ?? null);
       const task = { uuid: NEW_TASK, title: tasks[0]!.title };
       if (state.add === "contradiction") return { success: false, succeeded: 0, failed: 1, results: [{ success: false, error: "partial", task, task_uuid: NEW_TASK }], task };
       return { success: true, succeeded: 1, failed: 0, results: [{ success: true, error: null, task, task_uuid: NEW_TASK }], task };
     });
+    // Only the sign-in calls it. No agent gets it.
+    tool("whoami", {}, () => { const uuid = accounts.get(token); return uuid ? { user: { uuid, email: "sam@example.com" } } : { message: "Hello" }; });
     // Tools that Warden must never call or offer.
     for (const name of ["update_task", "complete_task", "delete_task", "assign_task", "share_list"]) tool(name, { task_uuid: z.string() }, () => ({ success: true }));
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
@@ -130,6 +141,7 @@ export async function startFakeSuperlist() {
         const access = `sat-${++state.issued}-${randomBytes(4).toString("hex")}`;
         const refresh = `srt-${randomBytes(4).toString("hex")}`;
         accessTokens.add(access);
+        accounts.set(access, state.account);
         refreshTokens.add(refresh);
         return json(res, 200, { access_token: access, refresh_token: refresh, expires_in: 3600, token_type: "Bearer" });
       };
@@ -148,7 +160,7 @@ export async function startFakeSuperlist() {
   base = `http://127.0.0.1:${(http.address() as AddressInfo).port}`;
 
   return {
-    base, mcpUrl: `${base}/mcp`, registrations, calls, made, state, accessTokens, refreshTokens,
+    base, mcpUrl: `${base}/mcp`, registrations, calls, made, madeIn, state, accessTokens, refreshTokens,
     /** Play the browser: approve, then send the code to the loopback redirect. */
     async approve(authUrl: string) {
       const url = new URL(authUrl);

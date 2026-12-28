@@ -299,7 +299,7 @@ export function targetPhrase(resource: string, names: ChatNames = NO_NAMES, exac
     }
     case "superlist-all": return "all of Superlist";
     case "superlist-inbox": return "your Superlist inbox";
-    // a list rule covers the lists inside it, except for a new task, which is exact.
+    // a list rule covers the lists inside it, except an allow or an ask for new tasks, which is exact.
     case "superlist-list": {
       const name = names.get(resource)?.name;
       return `${name ? `the Superlist list ${quoted(name)}` : "a Superlist list"}${exact ? "" : " and the lists inside it"}`;
@@ -317,9 +317,16 @@ export function targetPhrase(resource: string, names: ChatNames = NO_NAMES, exac
 
 export interface RuleLike { agent: string; resource: string; operation: string; decision: Decision }
 
+/**
+ * True when a rule covers only its own target, and not the things inside it: a rule for one kind of change.
+ * A Superlist Deny for new tasks also covers the lists inside (SuperlistPolicy.denied).
+ */
+export const coversOnlyTarget = (rule: Pick<RuleLike, "resource" | "operation" | "decision">): boolean =>
+  WRITE_OPS.has(rule.operation as NotionOp) && !(rule.decision === "deny" && rule.resource.startsWith("superlist:"));
+
 /** "Always allow any agent to read emails from x@y.example". No full stop, so it fits in a longer line. */
 export function ruleSentence(rule: RuleLike, names: ChatNames = NO_NAMES, nameOf: AgentNamer = agentName): string {
   const vault = !takesOperation(rule.resource);
-  const exact = WRITE_OPS.has(rule.operation as NotionOp);
+  const exact = coversOnlyTarget(rule);
   return `${DECISION_PHRASE[rule.decision]} ${nameOf(rule.agent)} ${verbPhrase(rule.decision, vault ? "*" : rule.operation, vault, verbSourceOf(rule.resource))} ${targetPhrase(rule.resource, names, exact)}`;
 }

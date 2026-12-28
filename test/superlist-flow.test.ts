@@ -1,10 +1,13 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { App } from "../src/app.js";
 import { superlistPromptText } from "../src/approvals/elicitation.js";
 import type { CallContext } from "../src/core.js";
+import { renderApprovalDetail } from "../src/cli/detail-views.js";
+import { sweepFinished } from "../src/cli/service.js";
+import { plainUi } from "../src/cli/ui.js";
 import { connectSuperlist } from "../src/superlist/connect.js";
 import { SuperlistVault } from "../src/superlist/credentials.js";
 import type { SuperlistRequest } from "../src/superlist/flow.js";
@@ -31,7 +34,7 @@ beforeEach(async () => {
   fake = await startFakeSuperlist();
   clock = Date.now();
   const vault = new SuperlistVault(home);
-  await connectSuperlist({ mcpUrl: fake.mcpUrl, vault, out: () => undefined, openUrl: async (url) => { await fake.approve(url); } });
+  await connectSuperlist({ mcpUrl: fake.mcpUrl, vault, onNewAccount: () => undefined, out: () => undefined, openUrl: async (url) => { await fake.approve(url); } });
   app = makeApp({}, () => new Date(clock), { superlistHome: home }, `superlist: { mcp_url: "${fake.mcpUrl}" }`);
   fake.calls.length = 0;
 });
@@ -114,6 +117,21 @@ describe("Superlist reads", () => {
     expect((await a.run({ tool: "superlist_get_list", list_uuid: ORPHAN })).pending).not.toBeNull();
     app.rules.setOwnerRule("bot", list(HOME), "deny");
     expect(await a.run({ tool: "superlist_get_list", list_uuid: ORPHAN })).toMatchObject({ superlist: null, pending: null });
+  });
+
+  it("an ask on a list inside another list asks before the names inside leave (review M1)", async () => {
+    app.rules.setOwnerRule("bot", list(CLIENTS), "allow");
+    app.rules.setOwnerRule("bot", list(ACME), "ask");
+    const a = agent("bot", { mode: "owner" });
+    const r = await a.run({ tool: "superlist_get_list", list_uuid: CLIENTS });
+    expect(r.superlist).toBeNull();
+    expect(r.pending!.message).toContain("a list inside this one");
+    expect(JSON.stringify(r)).not.toMatch(new RegExp(`Acme|${ACME}`));
+    app.owner.decide(r.pending!.request_id, "allow_once");
+    expect((await app.superlist.resume(a.ctx, r.pending!.request_id)).superlist?.sublists).toEqual([{ uuid: ACME, title: "Acme launch" }]);
+    // A deny still holds back only the list inside.
+    app.rules.setOwnerRule("bot", list(ACME), "deny");
+    expect((await a.run({ tool: "superlist_get_list", list_uuid: CLIENTS })).superlist).toMatchObject({ list: { uuid: CLIENTS }, sublists: [], withheld: true });
   });
 
   it("a rule that turns to deny while the owner answers holds the data back", async () => {
@@ -240,6 +258,44 @@ describe("Superlist: a new task", () => {
     expect(holdsText()).toBe(false);
   });
 
+  it("a list that moves under a denied list while the form is open gets no task (review B1)", async () => {
+    app.rules.setOwnerRule("*", list(HOME), "deny", "create");
+    const approver = new FakeApprover("elicitation", (p) => { fake.state.parents[ACME] = HOME; return allow(p); });
+    const r = await agent("bot", { approver }).run(CREATE);
+    expect(approver.prompts).toHaveLength(1);
+    expect(r).toMatchObject({ status: "not_available", superlist: null, pending: null });
+    expect(audit().at(-1)!.items.at(-1)).toMatchObject({ decision: "deny", outcome: "denied" });
+    expect(fake.made).toHaveLength(0);
+    expect(holdsText()).toBe(false);
+  });
+
+  it("a list that gets another name while the form is open gets no task (review B1)", async () => {
+    const approver = new FakeApprover("elicitation", (p) => { fake.state.titles[ACME] = "Public board"; return allow(p); });
+    const r = await agent("bot", { approver }).run(CREATE);
+    expect(r.message).toContain("name of the list changed");
+    expect(audit().at(-1)).toMatchObject({ note: "list_changed" });
+    expect(fake.made).toHaveLength(0);
+    expect(holdsText()).toBe(false);
+  });
+
+  it("shows every space of nested notes, on the web and in the terminal (review M4)", async () => {
+    const a = agent("bot", { mode: "owner" });
+    const notes = "- [ ] Outer\n    - [ ] Four  spaces   in\n\t- [ ] One tab in\n  \tcode\tx";
+    await a.run({ ...CREATE, notes });
+    const request = app.owner.list()[0]!;
+    const lines = ["| - [ ] Outer", "|     - [ ] Four  spaces   in", "|     - [ ] One tab in", "|     code    x"];
+    expect(request.question!.split("\n").slice(-4)).toEqual(lines);
+    const page = approvalPage(request, "csrf", clock).html;
+    expect(page).toContain(lines.join("\n"));
+    // The browser must not join the spaces.
+    expect(readFileSync(new URL("../web/assets/app.css", import.meta.url), "utf8")).toMatch(/^\.lines \{ white-space: pre-wrap;/m);
+    const terminal = renderApprovalDetail(plainUi(), request).join("\n");
+    for (const line of lines) expect(terminal).toContain(line);
+    app.owner.decide(request.id, "allow_once");
+    await app.superlist.resume(a.ctx, request.id);
+    expect(fake.made[0]!.content).toBe(notes);
+  });
+
   it("refuses input that the approval cannot show exactly", async () => {
     const a = agent();
     const task = (over: Partial<Extract<SuperlistRequest, { tool: "superlist_create_task" }>>): SuperlistRequest => ({ tool: "superlist_create_task", title: "A task", ...over });
@@ -267,6 +323,19 @@ describe("Superlist: one execution", () => {
     expect([x, y].filter((r) => r.superlist?.created)).toHaveLength(1);
     expect((await app.superlist.resume(a.ctx, id)).superlist).toBeNull();
     expect(fake.made).toHaveLength(1);
+  });
+
+  it("a call that waits for a lost create hears that the result is unknown, not to submit again (review M2)", async () => {
+    fake.state.add = "lost";
+    const { a, id } = await approved();
+    const both = await Promise.all([app.superlist.resume(a.ctx, id), app.superlist.resume(a.ctx, id)]);
+    for (const r of both) {
+      expect(r.superlist).toBeNull();
+      expect(r.message).toContain("Do not submit it again");
+      expect(r.message).not.toContain("Submit a new request");
+    }
+    expect(fake.made).toHaveLength(1);
+    expect(fake.calls.filter((c) => c.tool === "add_task")).toHaveLength(1);
   });
 
   it("records the intent before the call and the result after it", async () => {
@@ -358,6 +427,24 @@ describe("Superlist: stored task text", () => {
     expect(auditText()).not.toContain(TITLE);
   });
 
+  it("goes with a removed integration, also for a removed agent, with one audit entry for each request (review M3)", async () => {
+    const { a, id } = await open();
+    app.owner.decide(id, "allow_once");
+    const waits = (await a.run(CREATE)).pending!.request_id;
+    app.agents.remove("bot");
+    expect(app.owner.list()).toHaveLength(0);
+    // When the audit entry fails, nothing changes and the error goes up.
+    const append = vi.spyOn(app.audit, "append").mockImplementation(() => { throw new Error("disk full"); });
+    expect(() => app.pending.closeAll("superlist:", "superlist")).toThrow("disk full");
+    append.mockRestore();
+    expect(app.pending.get(id)!.items[0]!.state).toBe("approved_once");
+    expect(holdsText()).toBe(true);
+    expect(app.pending.closeAll("superlist:", "superlist")).toBe(2);
+    expect(holdsText()).toBe(false);
+    for (const closed of [id, waits]) expect(audit().filter((e) => e.note === "integration_reset" && e.request_id === closed)).toHaveLength(1);
+    expect(app.pending.closeAll("superlist:", "superlist")).toBe(0);
+  });
+
   it("goes when the request expires and no agent comes back", async () => {
     const { a, id } = await open();
     clock += 1000 * 3_600_000;
@@ -365,6 +452,20 @@ describe("Superlist: stored task text", () => {
     expect(holdsText()).toBe(false);
     expect((await app.superlist.resume(a.ctx, id)).message).toContain("expired");
     expect(fake.made).toHaveLength(0);
+  });
+
+  it("goes within a minute in the running service, and only the service has the timer", async () => {
+    await open();
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    try {
+      const stop = sweepFinished(app.pending);
+      expect(holdsText()).toBe(true);
+      clock += 1000 * 3_600_000;
+      vi.advanceTimersByTime(60_000);
+      expect(holdsText()).toBe(false);
+      stop();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally { vi.useRealTimers(); }
   });
 
   it("goes after a crash during the call, when the result can no longer arrive", async () => {

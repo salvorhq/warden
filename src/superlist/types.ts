@@ -67,6 +67,8 @@ export interface SuperlistOperation {
   item: string;
   /** Public arguments: counts and hashes. Never text. */
   args: AuditArgs;
+  /** The connection of the request. An answer for one account never applies to another one. */
+  connection: string | null;
   /** Where the request reads or writes, for the owner's deny rules. */
   places: Place[];
   /** The exact call and the words of the approval. null: the request is finished and Warden removed them. */

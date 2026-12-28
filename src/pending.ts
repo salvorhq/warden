@@ -201,7 +201,7 @@ export class PendingStore {
 
   /**
    * Applies a due expiry to each request that still holds content, and clears the finished ones. No later call may come for
-   * such a request, so the host runs this at the start and on a timer. A crash during a provider call is cleared here too.
+   * such a request, so the self-hosted service runs this at the start and on a timer. A crash during a provider call is cleared here too.
    */
   sweep(): void {
     const rows = statement(this.db, "SELECT id FROM pending_requests WHERE operation LIKE ?").all(HOLDS_CONTENT) as Array<{ id: string }>;
@@ -280,6 +280,33 @@ export class PendingStore {
       const changed = uris.filter((uri) => stmt.run(id, uri).changes === 1);
       if (changed.length) this.clearFinished(id);
       return changed;
+    }).immediate();
+  }
+
+  /**
+   * The owner removes an integration, or connects another account: every open request on it closes. `prefix` is the scheme
+   * of its resources, such as "superlist:". It reads the rows directly, so a request of a removed agent closes too, and
+   * a request that no connector can read. Each request gets one audit entry, and its content goes. All of it is one
+   * transaction: when a part fails, nothing changes and the error goes up. Returns the number of requests that it closed.
+   */
+  closeAll(prefix: `${string}:`, source: string): number {
+    return this.db.transaction(() => {
+      const ids = statement(this.db, `SELECT DISTINCT request_id AS id FROM pending_items WHERE substr(resource, 1, ?) = ? AND state IN (${OPEN_STATES.map(() => "?").join(",")})`)
+        .all(prefix.length, prefix, ...OPEN_STATES) as Array<{ id: string }>;
+      let closed = 0;
+      for (const { id } of ids) {
+        // It applies a due expiry first, with its own entry.
+        const request = this.get(id);
+        const changed = request ? this.deny(id, request.items.map((item) => item.resource)) : [];
+        if (!request || !changed.length) continue;
+        this.audit?.append({
+          ts: this.now().toISOString(), agent: request.agent, tool: "owner_decision", question: null, purpose: request.purpose, task_id: request.task_id,
+          jev: null, approval_path: "owner", weak: false, status: "decision_recorded", request_id: id, source, note: "integration_reset",
+          items: changed.map((uri) => ({ resource: uri, rule: "integration removed or changed", decision: "deny" as const, approval: "deny" as const, outcome: "denied" })),
+        });
+        closed += 1;
+      }
+      return closed;
     }).immediate();
   }
 

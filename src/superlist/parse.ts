@@ -25,6 +25,13 @@ const list = (row: Obj): ListOut => ({ ...base(row), created_at: text(row.create
 const task = (row: Obj): TaskOut => ({ ...base(row), status: text(row.status), due_date: text(row.due_date), completed_at: text(row.completed_at),
   created_at: text(row.created_at), updated_at: text(row.updated_at) });
 
+/** The ID of the signed-in account in a whoami answer. null: no clear ID, so nothing proves which account it is. */
+export function parseAccount(raw: Obj): string | null {
+  const user = isObj(raw.user) ? raw.user : raw;
+  const id = text(user.uuid) ?? text(user.id) ?? text(user.user_uuid) ?? text(user.user_id);
+  return id?.trim().toLowerCase() || null;
+}
+
 export function parseLists(raw: Obj): { lists: ListOut[]; total: number | null; truncated: boolean } {
   return { lists: rows(raw.lists, "lists", list), total: count(raw.total), truncated: partial(raw.truncated) };
 }

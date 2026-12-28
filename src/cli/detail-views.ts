@@ -3,7 +3,7 @@ import type { OwnerSummary } from "../application/connector.js";
 import type { AuditEntry } from "../audit.js";
 import type { Health } from "../doctor.js";
 import { CALENDAR_REQUEST_ITEM } from "../messages/types.js";
-import { agentCells, count, fitAgentText, join, text } from "./list-views.js";
+import { agentCells, count, fitAgentText, fitExactText, join, text } from "./list-views.js";
 import { cells, clean, isCommand, pad, statusBadge, type Tone, type Ui } from "./ui.js";
 
 type Status = Health["status"];
@@ -23,11 +23,11 @@ function fitFields(ui: Ui, fields: string[], width: number): string[] {
 }
 
 // Reserve space for the actual prefix, including wide glyphs. Repeat the rail on every line.
-function block(ui: Ui, value: string | string[], prefix = "  ", tone?: Tone, quote?: "approval" | "audit"): string[] {
+function block(ui: Ui, value: string | string[], prefix = "  ", tone?: Tone, quote?: "approval" | "exact" | "audit"): string[] {
   const rail = quote ? ui.tone("rail", ui.glyphs.rail) + " " : "";
   const indent = " ".repeat(cells(prefix));
   const room = Math.max(2, ui.width - agentCells(clean(prefix + rail)));
-  const body = Array.isArray(value) ? fitFields(ui, value, room) : fitAgentText(value, room, quote === "approval" ? "  " : "");
+  const body = Array.isArray(value) ? fitFields(ui, value, room) : quote === "exact" ? fitExactText(value, room, "  ") : fitAgentText(value, room, quote === "approval" ? "  " : "");
   return body.map((s, i) => (i ? indent : prefix) + rail + (tone ? ui.tone(tone, s) : s));
 }
 
@@ -74,9 +74,9 @@ export function approvalDetailParts(ui: Ui, request: OwnerSummary, interactive =
   const fixed = header(ui, "approval show", [...(interactive ? [] : [id, agent]), `${request.approval_mode} approval`,
     "expires " + expiry(request.expires_at), request.unreadable ? "unreadable" : ""]);
   const lines: string[] = [];
-  const field = (label: string, value: string | null, quoted = false) => {
+  const field = (label: string, value: string | null, quoted: boolean | "exact" = false) => {
     if (!value || !text(value)) return [];
-    return block(ui, value, "  " + ui.tone("dim", pad(label, 11)), undefined, quoted ? "approval" : undefined);
+    return block(ui, value, "  " + ui.tone("dim", pad(label, 11)), undefined, quoted === "exact" ? quoted : quoted ? "approval" : undefined);
   };
   if (interactive || !request.unreadable) {
     fixed.push(...field("Agent", agent), ...field("Request", id));
@@ -86,8 +86,10 @@ export function approvalDetailParts(ui: Ui, request: OwnerSummary, interactive =
     return interactive ? { fixed, body: warning }
       : { fixed, body: [...warning, "", ...next(ui, `warden approval deny ${id}`), ""] };
   }
-  const question = request.question?.split(/\r?\n/).map(text).filter(Boolean)
-    .flatMap((line, i) => field(i === 0 ? "Question" : "", line, true)) ?? [];
+  // The notes of a Superlist task are Markdown, so the owner must see each space.
+  const exact = items.some((item) => item.resource.startsWith("superlist:"));
+  const question = request.question?.split(/\r?\n/).filter(text)
+    .flatMap((line, i) => field(i === 0 ? "Question" : "", exact ? line : text(line), exact ? "exact" : true)) ?? [];
   if (interactive && question.length) {
     // Pin the first question line even if the operation has many arguments.
     fixed.push(question[0]!);

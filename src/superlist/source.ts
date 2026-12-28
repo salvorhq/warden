@@ -42,6 +42,9 @@ export class SuperlistSource {
     publisher?: string;
   }) {}
 
+  /** The ID of the connection now, or null when Superlist is not connected. */
+  connection(): string | null { return this.o.vault.load()?.connection ?? null; }
+
   private pinned(): Fingerprint {
     const credentials = this.o.vault.load();
     if (!credentials) throw new SuperlistBlockedError("Superlist is not connected.");
@@ -134,17 +137,20 @@ export class SuperlistSource {
   /**
    * Creates one task and returns its ID. `sending` runs right before the request that changes Superlist, so an error
    * before it proves that no task exists. refusedCreate() names the errors after it that are proof too. Every other error is unknown.
+   * `connection`: the connection that the task belongs to. The task is never sent to another account.
    */
-  async create(call: CreateCall, sending: () => void): Promise<string> {
+  async create(call: CreateCall, connection: string | null, sending: () => void): Promise<string> {
+    const same = () => { if (this.connection() !== connection) throw new SuperlistBlockedError("The Superlist account changed."); };
     return this.o.upstream.session(async (session) => {
       await this.ready(session);
       this.offered(call);
       // A second request starts only after Superlist refused the first one with a 401 or a 429. While the new session is
       // not checked, no second request was sent, so a failure is a refusal too.
       let rechecking = false;
+      same();
       sending();
       let raw: Record<string, unknown>;
-      try { raw = await this.send(session, call, (now) => { rechecking = now; }); }
+      try { raw = await this.send(session, call, (now) => { if (!now) same(); rechecking = now; }); }
       catch (error) { throw rechecking ? new SuperlistToolCheckError(error) : error; }
       return parseCreated(raw);
     });

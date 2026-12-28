@@ -14,6 +14,9 @@ import { LOCAL_TENANT } from "../src/ports/auth.js";
 import { LocalConfigProvider } from "../src/ports/config.js";
 import { RuleStore } from "../src/rules.js";
 import { localAdmin } from "../src/runtime/local-admin.js";
+import { PendingStore } from "../src/pending.js";
+import { connectSuperlist } from "../src/superlist/connect.js";
+import { SuperlistSource } from "../src/superlist/source.js";
 import { SuperlistVault } from "../src/superlist/credentials.js";
 import { WebOriginPolicy } from "../src/transports/origin.js";
 import { headline } from "../src/web/activity.js";
@@ -23,7 +26,7 @@ import { RuleChanges, RuleInputError } from "../src/web/rule-changes.js";
 import { kindOf, resolveTarget } from "../src/web/targets.js";
 import { ruleSentence, targetPhrase } from "../src/web/words.js";
 import { makeApp, StubResolver } from "./helpers.js";
-import { ACME, HOME, startFakeSuperlist } from "./helpers/fake-superlist.js";
+import { ACME, CLIENTS, HOME, startFakeSuperlist } from "./helpers/fake-superlist.js";
 
 const list = (id: string) => `superlist:list:${id}`;
 const TITLE = "Send Priya Example the signed offer";
@@ -91,7 +94,7 @@ describe("warden superlist", () => {
     expect(await cli("superlist", "check")).toBe(1); // not connected
     await cli("superlist", "connect");
     expect(await cli("superlist", "check")).toBe(0);
-    expect(out.join("\n")).toContain("Not offered to agents: update_task, complete_task, delete_task, assign_task, share_list");
+    expect(out.join("\n")).toContain("Not offered to agents: whoami, update_task, complete_task, delete_task, assign_task, share_list");
     fake.state.schema = "v2";
     err = [];
     expect(await cli("superlist", "check")).toBe(1);
@@ -132,6 +135,125 @@ describe("warden superlist", () => {
     expect(app.superlistStatus()).toEqual({ state: "not_connected" });
     // A second run, and a run with no sign-in, also succeed.
     expect(await cli("superlist", "disconnect")).toBe(0);
+  });
+
+  describe("a second sign-in (review B2)", () => {
+    const OTHER = "00000000-0000-4000-8000-0000000000b2";
+    /** Account A, an allow and a deny rule, one request that waits and one that the owner approved. */
+    async function withAccountA() {
+      await cli("superlist", "connect");
+      const app = open();
+      const { agent, token } = app.agents.add("bot", { approvalMode: "owner" });
+      const ctx = { agent, approver: { path: "elicitation", request: async () => ({ kind: "pending" }) }, isAuthorized: () => app.agents.verify(token) !== null } as never;
+      const create = () => app.superlist.run(ctx, { purpose: "Add a fictional commitment" }, { tool: "superlist_create_task", title: TITLE });
+      const ids = [(await create()).pending!.request_id, (await create()).pending!.request_id];
+      app.owner.decide(ids[0]!, "allow_once");
+      app.rules.setOwnerRule("bot", "superlist:inbox", "allow", "create");
+      app.rules.setOwnerRule("bot", list(HOME), "deny");
+      out = [];
+      return { app, ctx, create, ids };
+    }
+    const content = (app: App) => JSON.stringify(app.db.prepare("SELECT * FROM pending_requests").all());
+
+    it("to another account deletes the allow rules and closes the requests, and keeps the deny rules", async () => {
+      const { app, ctx, create, ids } = await withAccountA();
+      fake.state.account = OTHER;
+      expect(await cli("superlist", "connect")).toBe(0);
+      expect(out.join("\n")).toContain("Allow rules removed: 1. Open requests closed: 2. Your Deny and Ask rules stay.");
+      expect(app.rules.list().map((r) => [r.resource, r.decision])).toEqual([[list(HOME), "deny"]]);
+      expect(content(app)).not.toContain(TITLE);
+      for (const id of ids) expect((await app.superlist.resume(ctx, id)).superlist).toBeNull();
+      expect(fake.made).toHaveLength(0);
+      // The new account starts with a question.
+      expect((await create()).pending).not.toBeNull();
+    });
+
+    it("to the same account keeps the rules and the approvals", async () => {
+      const { app, ctx, ids } = await withAccountA();
+      expect(await cli("connect", "superlist")).toBe(0);
+      expect(out.join("\n")).not.toContain("Allow rules removed");
+      expect(app.rules.list()).toHaveLength(2);
+      expect((await app.superlist.resume(ctx, ids[0]!)).superlist?.created).toBeTruthy();
+    });
+
+    it("counts as another account when Superlist does not say who it is", async () => {
+      fake.state.account = null;
+      const { app } = await withAccountA();
+      expect(await cli("superlist", "connect")).toBe(0);
+      expect(app.rules.list().map((r) => r.decision)).toEqual(["deny"]);
+      expect(content(app)).not.toContain(TITLE);
+    });
+
+    it("stores no sign-in when the cleanup fails", async () => {
+      const { app } = await withAccountA();
+      fake.state.account = OTHER;
+      const fail = vi.spyOn(PendingStore.prototype, "closeAll").mockImplementation(() => { throw new Error("database is locked"); });
+      expect(await cli("superlist", "connect")).toBe(1);
+      expect(err.join("\n")).toContain("database is locked");
+      fail.mockRestore();
+      expect(app.superlistStatus()).toEqual({ state: "not_connected" });
+      expect(app.rules.list()).toHaveLength(2);
+      // The next sign-in cleans up, although no old sign-in is left to compare.
+      expect(await cli("superlist", "connect")).toBe(0);
+      expect(app.rules.list().map((r) => r.decision)).toEqual(["deny"]);
+    });
+
+    it("an approval for one connection never reaches another one, also when no cleanup ran", async () => {
+      const { app, ctx, ids } = await withAccountA();
+      fake.state.account = OTHER;
+      await connectSuperlist({ mcpUrl: fake.mcpUrl, vault: new SuperlistVault(join(home, "superlist")), onNewAccount: () => undefined, out: () => undefined, openUrl: async (url) => { await fake.approve(url); } });
+      const r = await app.superlist.resume(ctx, ids[0]!);
+      expect(r.superlist).toBeNull();
+      expect(r.message).toContain("connection changed");
+      expect(fake.made).toHaveLength(0);
+    });
+
+    it("during a call sends no task to the new account, and leaves no text behind", async () => {
+      const { app, ctx, ids } = await withAccountA();
+      const send = SuperlistSource.prototype.create;
+      // The owner connects another account right after Warden claimed the approval.
+      const late = vi.spyOn(SuperlistSource.prototype, "create").mockImplementation(async function (this: SuperlistSource, ...args) {
+        fake.state.account = OTHER;
+        expect(await cli("superlist", "connect")).toBe(0);
+        return send.apply(this, args);
+      });
+      const r = await app.superlist.resume(ctx, ids[0]!);
+      late.mockRestore();
+      expect(r.superlist).toBeNull();
+      expect(fake.madeIn).toEqual([]);
+      expect(content(app)).not.toContain(TITLE);
+      expect(app.pending.get(ids[0]!)!.items[0]!.state).toBe("denied");
+    });
+
+    it("the web pages have no second way to connect: Connect and Reconnect show the same command", async () => {
+      const app = open();
+      const web = pages(app);
+      try { expect(await (await web.get("/connections")).text()).toContain("warden superlist connect"); } finally { web.close(); }
+      const broken = connectionsPage({ ...VIEW, superlist: { state: "unreadable" } } as never, Date.now(), "csrf").html;
+      expect(broken).toContain("warden superlist connect");
+      expect(broken).toContain("For another account, Warden deletes every rule that allows Superlist");
+      expect(broken).not.toMatch(/<form[^>]*superlist/);
+    });
+  });
+
+  it("disconnect closes the approved request of a removed agent, and stops with the error when it cannot (review M3)", async () => {
+    await cli("superlist", "connect");
+    const app = open();
+    const { agent, token } = app.agents.add("bot", { approvalMode: "owner" });
+    const ctx = { agent, approver: { path: "elicitation", request: async () => ({ kind: "pending" }) }, isAuthorized: () => app.agents.verify(token) !== null } as never;
+    const id = (await app.superlist.run(ctx, { purpose: "Add a fictional commitment" }, { tool: "superlist_create_task", title: TITLE })).pending!.request_id;
+    app.owner.decide(id, "allow_once");
+    app.rules.setOwnerRule("*", "superlist:inbox", "allow", "create");
+    app.agents.remove("bot");
+    const fail = vi.spyOn(PendingStore.prototype, "closeAll").mockImplementation(() => { throw new Error("database is locked"); });
+    expect(await cli("superlist", "disconnect")).toBe(1);
+    expect(err.join("\n")).toContain("database is locked");
+    fail.mockRestore();
+    expect(existsSync(file("credentials.enc"))).toBe(true);
+    expect(app.rules.list()).toHaveLength(1);
+    expect(await cli("superlist", "disconnect")).toBe(0);
+    expect(out.join("\n")).toContain("Allow rules removed: 1. Open requests closed: 1.");
+    expect(JSON.stringify(app.db.prepare("SELECT * FROM pending_requests").all())).not.toContain(TITLE);
   });
 
   it("a sign-in for one address is never sent to another one", async () => {
@@ -233,6 +355,14 @@ describe("rules and pages", () => {
     expect(new RuleChanges(app.db, app.rules, app.audit).removeAllows("superlist:")).toBe(2);
     expect(app.rules.list().map((r) => r.resource)).toEqual(["gmail:x"]);
     app.close();
+  });
+
+  it("a deny for new tasks names the lists inside, and an allow does not (review m1)", () => {
+    const rule = (decision: "allow" | "deny" | "ask") => ruleSentence({ agent: "bot", resource: list(CLIENTS), operation: "create", decision });
+    expect(rule("deny")).toContain("a Superlist list and the lists inside it");
+    for (const d of ["allow", "ask"] as const) expect(rule(d)).not.toContain("inside");
+    // A Notion change stays exact.
+    expect(ruleSentence({ agent: "bot", resource: `notion:page:${"a".repeat(32)}`, operation: "create", decision: "deny" })).not.toContain("inside");
   });
 
   it("uses plain words", () => {

@@ -16,11 +16,12 @@ export interface ConnectDeps extends LocalFlowDeps {
 
 /**
  * discover, register, sign in with PKCE, store the tokens encrypted, pin the tool list.
- * `extra` adds source fields to the stored credentials (Notion keeps the workspace name).
+ * `extra` adds source fields to the stored credentials (Notion keeps the workspace name). It runs before the save, so a
+ * source can also look at the new sign-in first (Superlist compares the account). When it throws, nothing is stored.
  */
 export async function connectUpstream<C extends UpstreamCredentials>(
   p: UpstreamProvider, vault: UpstreamVault<C>, allowlist: readonly string[], d: ConnectDeps,
-  extra: (workspace: WorkspaceInfo | null) => Omit<C, keyof UpstreamCredentials> = () => ({}) as Omit<C, keyof UpstreamCredentials>,
+  extra: (workspace: WorkspaceInfo | null, accessToken: string) => Omit<C, keyof UpstreamCredentials> | Promise<Omit<C, keyof UpstreamCredentials>> = () => ({}) as Omit<C, keyof UpstreamCredentials>,
 ): Promise<void> {
   const fetchImpl = d.fetchImpl ?? fetch;
   const state = newState();
@@ -35,7 +36,8 @@ export async function connectUpstream<C extends UpstreamCredentials>(
     d.out(url);
     const authCode = await attempt.receive({ url, bareCode: auth.s256_listed === true });
     const { tokens, workspace } = await exchangeUpstreamCode(p, auth, client, { code: authCode, verifier, resource: d.mcpUrl }, fetchImpl, d.now);
-    vault.save({ resource: d.mcpUrl, server: auth, client, tokens, fingerprint: null, ...extra(workspace) } as C);
+    const more = await extra(workspace, tokens.access_token);
+    vault.save({ resource: d.mcpUrl, server: auth, client, tokens, fingerprint: null, ...more } as C);
     // Trust on first use: pin the tools that the server offers right now. Later changes need `check --accept`.
     const upstream = new UpstreamMcp({ url: d.mcpUrl, allowlist, textResult: true, fetchImpl,
       bearer: () => vault.fresh(), refresh: async () => vault.invalidate() });

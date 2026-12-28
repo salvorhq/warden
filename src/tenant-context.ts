@@ -512,11 +512,6 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
   const warden = new Warden({ vault: vaultFlow, lifecycle });
   const owner = new OwnerQueue(lifecycle);
   const feedback = new FeedbackStore(db, audit, now);
-  // A request that finishes with no later call, such as an expired one, still loses its stored content. Hosted has no timer.
-  const sweep = () => { try { if (db.open) pending.sweep(); } catch { /* The next run tries again. */ } };
-  if (watch) sweep();
-  const sweeping = watch ? setInterval(sweep, SWEEP_MS) : undefined;
-  sweeping?.unref();
   return {
     db, vault, agents, rules, policy, audit, pending, executions, approvalTtlHours: config.approval_ttl_hours, vaultDefaults: config.defaults, warden, lifecycle, owner, feedback, labels, messageSource, messagePolicy,
     messages, whatsappMessages, emailMessages, emailAccounts, emailSource, emailPolicy, emailCheckDependencies, emailEnsureReady, attachments,
@@ -527,12 +522,9 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
     notionTargets: () => notionTargets(rules, notionSource),
     googleTokens: tokens, calendarPolicy, calendar, drivePolicy, drive,
     trust, paths, credentials, extract, profile,
-    close: () => { clearInterval(sweeping); toolSet.close(); credentials.close(); if (db.open) db.close(); },
+    close: () => { toolSet.close(); credentials.close(); if (db.open) db.close(); },
   };
 }
-
-/** How often a self-hosted context clears the content of finished requests. */
-const SWEEP_MS = 60_000;
 
 /** what the Connections page shows about Superlist. */
 export interface SuperlistStatus {

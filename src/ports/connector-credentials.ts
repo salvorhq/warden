@@ -45,6 +45,11 @@ export interface ConnectorView {
 
 export type GranolaConnectorView = ConnectorView;
 
+export interface SuperlistConnectorView extends ConnectorView {
+  /** The ID of the connection. It changes when the owner connects another account. An approval is valid only for one connection. */
+  connection: string;
+}
+
 export interface NotionConnectorView extends ConnectorView {
   /** The workspace from the token response. The prompts and the Connections page show its name. */
   workspace: WorkspaceInfo | null;
@@ -81,7 +86,7 @@ export interface ConnectorCredentialSource<V extends ConnectorView = ConnectorVi
 }
 
 export type GranolaCredentialSource = ConnectorCredentialSource<GranolaConnectorView, ToolAcceptance>;
-export type SuperlistCredentialSource = ConnectorCredentialSource<ConnectorView, ToolAcceptance>;
+export type SuperlistCredentialSource = ConnectorCredentialSource<SuperlistConnectorView, ToolAcceptance>;
 export type NotionCredentialSource = ConnectorCredentialSource<NotionConnectorView, NotionToolAcceptance>;
 
 /** The connector credentials of one context. */
@@ -105,5 +110,5 @@ export function notConnectedCredentials(): Required<ConnectorCredentials> {
     stamp: () => "not_connected",
   });
   return { granola: none<GranolaConnectorView, ToolAcceptance>("Granola"), notion: none<NotionConnectorView, NotionToolAcceptance>("Notion"),
-    superlist: none<ConnectorView, ToolAcceptance>("Superlist") };
+    superlist: none<SuperlistConnectorView, ToolAcceptance>("Superlist") };
 }

@@ -3,7 +3,7 @@ import { parseArgs } from "node:util";
 import type { App } from "../app.js";
 import { loadConfig } from "../config.js";
 import { connectSuperlist } from "../superlist/connect.js";
-import { SuperlistVault } from "../superlist/credentials.js";
+import { boundTo, SuperlistVault } from "../superlist/credentials.js";
 import { SUPERLIST_ALLOWLIST } from "../superlist/mapping.js";
 import { paths } from "../setup/paths.js";
 import { compareFingerprint, fingerprintTools, UpstreamMcp } from "../upstream/mcp.js";
@@ -39,9 +39,10 @@ export const superlist: Command = async (sub, rest, { io, openManaged }) => {
   }
   if (sub === "disconnect") {
     const { app } = openManaged();
-    // The rules and the requests go first. If this fails, the sign-in stays, and the owner sees the error and runs the command again.
-    const { rules, requests } = reset(app);
-    vault.remove();
+    // One transaction. SuperlistFlow checks the sign-in and stores a request in one transaction too. So a request is either
+    // there before this cleanup and closes, or it finds no sign-in and is not stored. When a part fails, the sign-in and the
+    // rules stay, and the owner sees the error and runs the command again.
+    const { rules, requests } = app.db.transaction(() => { const old = reset(app); vault.remove(); return old; }).immediate();
     io.out(`Superlist credentials deleted. Allow rules removed: ${rules}. Open requests closed: ${requests}. Your Deny and Ask rules stay.`);
     io.out("Superlist access tokens expire on their own. To end access now, remove Warden in your Superlist settings.");
     io.out(TOOL_SET_HINT);
@@ -51,8 +52,10 @@ export const superlist: Command = async (sub, rest, { io, openManaged }) => {
   const credentials = vault.load();
   if (!credentials) throw new Error("Superlist is not connected. Run warden superlist connect.");
   if (credentials.resource !== config.superlist.mcp_url) throw new Error("Superlist was connected at another address. Run warden superlist connect.");
+  // The check and the pin belong to the sign-in that was read here, also when another command replaces it.
+  const same = boundTo(credentials.connection);
   const upstream = new UpstreamMcp({ url: config.superlist.mcp_url, allowlist: SUPERLIST_ALLOWLIST, fetchImpl: io.fetch,
-    bearer: () => vault.fresh(), refresh: async () => vault.invalidate() });
+    bearer: () => vault.fresh(same), refresh: async () => vault.invalidate(same) });
   const tools = await upstream.listTools();
   const current = fingerprintTools(tools);
   const { blocked } = compareFingerprint(credentials.fingerprint, current, SUPERLIST_ALLOWLIST);
@@ -67,7 +70,7 @@ export const superlist: Command = async (sub, rest, { io, openManaged }) => {
   if (!values.accept) { io.err("Run warden superlist check --accept to pin the current tools."); return 1; }
   // audit the manual accept first. If the entry cannot be written, the old pin stays.
   openManaged().app.audit.append(toolChangeEntry(manualChange("superlist", credentials.fingerprint, current, SUPERLIST_ALLOWLIST, upstream.url), new Date().toISOString()));
-  vault.pin(current);
+  vault.update({ fingerprint: current }, same);
   io.out("Pinned the current Superlist tools.");
   io.out(TOOL_SET_HINT);
   return 0;

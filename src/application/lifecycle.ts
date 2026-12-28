@@ -98,6 +98,8 @@ export interface WriteStep {
   requestId: string | null;
   /** The approval items that the intent transaction claimed. Empty on the rule path, which has no approval. */
   claimed: string[];
+  /** The claimed items that a rule approved, not the owner. A give-back returns them to "pending", so a removed rule approves nothing. */
+  byRule: string[];
   intentSeq: number;
   /** True from the moment before the request that changes the provider. An error before it proves that the provider made no change. */
   sent: boolean;
@@ -133,9 +135,10 @@ export interface IntentLedger extends Ledger {
   /**
    * Appends the write-intent entry and stores the command, in this transaction. `item`: the claimed approval item that names
    * the command, or null for a write that a rule allows (each call is then a new command). `items`: the audit items of the intent entry.
+   * `byRule`: the claimed items that a rule approved in this transaction, without an answer of the owner.
    * A command starts one time. It starts again only after failed_before_send. Every other state throws, and the transaction rolls back.
    */
-  begin(input: { item: string | null; claimed: string[]; items: AuditItem[]; resource: string; tool: string }): WriteStep;
+  begin(input: { item: string | null; claimed: string[]; byRule?: string[]; items: AuditItem[]; resource: string; tool: string }): WriteStep;
 }
 
 /** The stores of each lifecycle. They are private to this module, so a connector cannot reach them through its Call or its Lifecycle. */
@@ -400,7 +403,7 @@ export class Call {
         const commandId = requestId && input.item !== null ? commandIdFor(requestId, input.item) : newCommandId();
         const { seq } = audit.append({ ...this.entry, items: input.items, status: "intent", ts: now().toISOString(), write: { command_id: commandId, phase: "intent" } });
         executions.begin({ commandId, requestId, agent: this.agent, source: this.connector.source ?? this.connector.id, tool: input.tool, resource: input.resource, intentSeq: seq });
-        this.write = { commandId, requestId, claimed: [...input.claimed], intentSeq: seq, sent: false };
+        this.write = { commandId, requestId, claimed: [...input.claimed], byRule: [...(input.byRule ?? [])], intentSeq: seq, sent: false };
         return this.write;
       },
     };
@@ -422,7 +425,7 @@ export class Call {
     try {
       response = this.deps.transaction(() => {
         // The only give-back (plan decision 6): proof that the provider made no change. An unknown result keeps the claim.
-        if (step?.outcome === "failed_before_send" && step.claimed.length && step.requestId) this.deps.pending.cancelIfUnsent(step.requestId, step.claimed);
+        if (step?.outcome === "failed_before_send" && step.claimed.length && step.requestId) this.deps.pending.cancelIfUnsent(step.requestId, step.claimed, step.byRule);
         const result = record(ledger, decide());
         this.stampPath();
         this.entry.ts = now().toISOString();

@@ -25,7 +25,7 @@ export interface UpstreamCredentials {
  * so a Granola file cannot pass as a Notion file.
  */
 export class UpstreamVault<C extends UpstreamCredentials = UpstreamCredentials> {
-  private refreshing: Promise<string> | null = null;
+  private refreshing: Promise<C> | null = null;
   /** The decrypted text, keyed by the stat stamps of the credentials file and the key file. A changed file is read again. */
   private cache: { stamp: string; text: string } | null = null;
   private readonly listeners = new Set<() => void>();
@@ -129,27 +129,34 @@ export class UpstreamVault<C extends UpstreamCredentials = UpstreamCredentials> 
     this.changed();
   }
 
-  /** An access token with at least 60 s left. One refresh at a time. */
-  async fresh(): Promise<string> {
+  /**
+   * An access token with at least 60 s left. One refresh at a time. `check` gets the same credentials that hold the token,
+   * also after a refresh, and it throws when the caller must not use them.
+   */
+  async fresh(check?: (credentials: C) => void): Promise<string> {
     const credentials = this.load();
     if (!credentials) throw this.p.needsReconnect(`${this.p.label} is not connected. Run ${this.p.connectCommand}.`);
+    check?.(credentials);
     if (credentials.tokens.expires_at - this.now() > 60_000) return credentials.tokens.access_token;
-    if (this.refreshing) return this.refreshing;
+    const token = async (refresh: Promise<C>) => { const next = await refresh; check?.(next); return next.tokens.access_token; };
+    if (this.refreshing) return token(this.refreshing);
     const work = (async () => {
       const next = await refreshUpstreamAccess(this.p, credentials.server, credentials.client, credentials.tokens.refresh_token, credentials.resource, this.fetchImpl, this.now);
       // A reconnect can replace the credentials while the server handles the refresh.
       const current = this.load();
       if (!current || current.tokens.refresh_token !== credentials.tokens.refresh_token) throw this.p.needsReconnect(`The ${this.p.label} credentials changed during the refresh. Retry the request.`);
-      this.save({ ...current, tokens: next });
-      return next.access_token;
+      const saved = { ...current, tokens: next };
+      this.save(saved);
+      return saved;
     })().finally(() => { this.refreshing = null; });
     this.refreshing = work;
-    return work;
+    return token(work);
   }
 
   /** Force a refresh after a 401. */
-  invalidate(): void {
+  invalidate(check?: (credentials: C) => void): void {
     const credentials = this.load();
+    if (credentials) check?.(credentials);
     if (credentials) this.save({ ...credentials, tokens: { ...credentials.tokens, expires_at: 0 } });
   }
 
@@ -165,10 +172,11 @@ export class UpstreamVault<C extends UpstreamCredentials = UpstreamCredentials> 
     this.update(accepted);
   }
 
-  /** Change some fields and keep the rest. */
-  update(fields: Partial<C>): void {
+  /** Change some fields and keep the rest. `check` throws when the stored credentials are not the expected ones. */
+  update(fields: Partial<C>, check?: (credentials: C) => void): void {
     const credentials = this.load();
     if (!credentials) throw this.p.needsReconnect(`${this.p.label} is not connected. Run ${this.p.connectCommand}.`);
+    check?.(credentials);
     this.save({ ...credentials, ...fields });
   }
 }

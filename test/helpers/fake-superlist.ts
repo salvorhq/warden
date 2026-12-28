@@ -38,7 +38,7 @@ async function bodyOf(req: IncomingMessage): Promise<string> {
 }
 
 /** How the next add_task ends. "lost": the task exists, but the answer never arrives. */
-export type AddMode = "ok" | "refused" | "contradiction" | "lost" | "429";
+export type AddMode = "ok" | "refused" | "contradiction" | "lost" | "429" | "401";
 
 /** An HTTP fake on 127.0.0.1: the Superlist MCP server and its OAuth server. */
 export async function startFakeSuperlist() {
@@ -53,11 +53,15 @@ export async function startFakeSuperlist() {
   const made: Array<Record<string, unknown>> = [];
   /** The account of each task in `made`. */
   const madeIn: Array<string | null> = [];
+  /** The account of each entry in `calls`. */
+  const calledBy: Array<string | null> = [];
   const state = { schema: "v1" as "v1" | "v2", drop: [] as string[], add: "ok" as AddMode, truncated: false, titles: { ...TITLES }, parents: { ...PARENTS }, issued: 0,
     /** The account that signs in next. null: whoami does not say who it is. */
     account: "00000000-0000-4000-8000-0000000000a1" as string | null,
     /** Runs when add_task arrives, before the task exists. */
-    onAdd: undefined as (() => void) | undefined };
+    onAdd: undefined as (() => void) | undefined,
+    /** Runs when a tool call arrives, before Superlist reads its data. A promise delays the answer. */
+    onCall: undefined as ((tool: string) => void | Promise<void>) | undefined };
   let base = "";
 
   const taskOut = (t: FakeTask) => ({ uuid: t.uuid, title: t.title, status: "open", due_date: t.due, completed_at: null, assignees: ["sam@example.com"], ...STAMP });
@@ -70,9 +74,11 @@ export async function startFakeSuperlist() {
     const message = (raw ? JSON.parse(raw) : undefined) as { method?: string; params?: { name?: string; arguments?: Record<string, unknown> } } | undefined;
     if (message?.method === "tools/call" && message.params?.name === "add_task") {
       state.onAdd?.();
+      if (state.add === "401") { res.writeHead(401, { "WWW-Authenticate": "Bearer" }).end(); return; }
       if (state.add === "429") { res.writeHead(429, { "Retry-After": "1" }).end(); return; }
       if (state.add === "lost") {
         calls.push({ tool: "add_task", args: message.params.arguments! });
+        calledBy.push(accounts.get(token) ?? null);
         made.push((message.params.arguments!.tasks as Array<Record<string, unknown>>)[0]!);
         madeIn.push(accounts.get(token) ?? null);
         res.writeHead(500).end();
@@ -84,6 +90,8 @@ export async function startFakeSuperlist() {
       if (state.drop.includes(name)) return;
       server.registerTool(name, { description: name, inputSchema: shape }, (async (args: z.infer<z.ZodObject<S>>) => {
         calls.push({ tool: name, args: args as Record<string, unknown> });
+        calledBy.push(accounts.get(token) ?? null);
+        await state.onCall?.(name);
         return { content: [{ type: "text" as const, text: JSON.stringify(run(args)) }] };
       }) as never);
     };
@@ -160,7 +168,7 @@ export async function startFakeSuperlist() {
   base = `http://127.0.0.1:${(http.address() as AddressInfo).port}`;
 
   return {
-    base, mcpUrl: `${base}/mcp`, registrations, calls, made, madeIn, state, accessTokens, refreshTokens,
+    base, mcpUrl: `${base}/mcp`, registrations, calls, calledBy, made, madeIn, state, accessTokens, refreshTokens,
     /** Play the browser: approve, then send the code to the loopback redirect. */
     async approve(authUrl: string) {
       const url = new URL(authUrl);

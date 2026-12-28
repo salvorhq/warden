@@ -20,8 +20,8 @@ export const count = (n: number, noun: string) => `${n} ${noun}${n === 1 ? "" : 
 export const join = (ui: Ui, ...parts: string[]) => parts.filter(Boolean).join(` ${ui.glyphs.dot} `);
 export const text = (value: string) => clean(value).replace(/[\p{Cf}\p{Zl}\p{Zp}\u115f\u1160\u2800\u3164\uffa0]/gu, " ").replace(/\s+/g, " ").trim();
 
-/** text() for the exact words that the owner approves: every space stays, because spaces decide the structure of Markdown. */
-export const exactText = (value: string) => clean(value.replace(/\t/g, "    ")).replace(/[\p{Cf}\p{Zl}\p{Zp}\u115f\u1160\u2800\u3164\uffa0]/gu, " ").trimEnd();
+/** text() for the exact words that the owner approves: every space stays, also at the end of a line, because spaces decide the structure of Markdown. */
+export const exactText = (value: string) => clean(value.replace(/\t/g, "    ")).replace(/[\p{Cf}\p{Zl}\p{Zp}\u115f\u1160\u2800\u3164\uffa0]/gu, " ");
 
 const fit = (value: string, width: number) => wrap(text(value), width);
 

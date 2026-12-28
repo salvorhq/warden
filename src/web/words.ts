@@ -324,6 +324,12 @@ export interface RuleLike { agent: string; resource: string; operation: string; 
 export const coversOnlyTarget = (rule: Pick<RuleLike, "resource" | "operation" | "decision">): boolean =>
   WRITE_OPS.has(rule.operation as NotionOp) && !(rule.decision === "deny" && rule.resource.startsWith("superlist:"));
 
+/** Both target phrases of a resource, when they differ: [with the things inside, the target only]. The rule form changes between them. */
+export function targetPhrases(resource: string, names: ChatNames = NO_NAMES): [wide: string, exact: string] | undefined {
+  const wide = targetPhrase(resource, names), exact = targetPhrase(resource, names, true);
+  return wide === exact ? undefined : [wide, exact];
+}
+
 /** "Always allow any agent to read emails from x@y.example". No full stop, so it fits in a longer line. */
 export function ruleSentence(rule: RuleLike, names: ChatNames = NO_NAMES, nameOf: AgentNamer = agentName): string {
   const vault = !takesOperation(rule.resource);

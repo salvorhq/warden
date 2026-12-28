@@ -15,7 +15,7 @@ import { ALL_SUPERLIST } from "../../superlist/types.js";
 import { glyph, html, raw, type Raw } from "../html-core.js";
 import { CONNECTOR_IDS, CONNECTOR_NAME, HOSTED_CONNECTOR_IDS, SERVICE_NAME, type ConnectorId, type ServiceId } from "../services.js";
 import { kindOf, ruleAgent, TARGET_FORM, takesOperation, type TargetKind } from "../targets.js";
-import { agentNames, coversOnlyTarget, DECISION_PHRASE, ruleSentence, targetPhrase, verbPhrase, verbSourceOf, verbTable, when, type AgentNamer, type ChatNames, type VerbSource } from "../words.js";
+import { agentNames, coversOnlyTarget, DECISION_PHRASE, ruleSentence, targetPhrase, targetPhrases, verbPhrase, verbSourceOf, verbTable, when, type AgentNamer, type ChatNames, type VerbSource } from "../words.js";
 import { notice } from "./notice.js";
 import { addButton, agentIcon, csrfField, detailHeading, dialogHeading, flow, info, overflow, pill, selected, serviceChip, status, table, who } from "./shared.js";
 
@@ -1154,13 +1154,14 @@ export function ruleLabels(rules: RuleRow[], names: ChatNames, known: readonly (
     FOLDER_URI.test(r.resource) ? folderSentence(r, driveEffect(rules, r, r.resource), rules.nameOf, names) : undefined;
 
   const labels = rules.flatMap((r) => {
-    const target = targetPhrase(r.resource, names);
+    const target = targetPhrase(r.resource, names, coversOnlyTarget(r));
+    const targets = targetPhrases(r.resource, names);
     const question = questionOf(r, index, names);
     const folder = folderOf(r, index, names);
-    if (!names.has(r.resource) && target === targetPhrase(r.resource)
+    if (!names.has(r.resource) && target === targetPhrase(r.resource, empty, coversOnlyTarget(r))
       && question === questionOf(r, fallback, empty) && folder === folderOf(r, fallback, empty)) return [];
     const sentence = ruleSentence(r, names, index.nameOf);
-    return [[ruleVersion(r), { scope: ruleScope(r, names), sentence, target, folder, version: index.versionOf(r), question }] as const];
+    return [[ruleVersion(r), { scope: ruleScope(r, names), sentence, target, ...(targets ? { targets } : {}), folder, version: index.versionOf(r), question }] as const];
   });
   return { names: Object.fromEntries(labels), folders: folderNames(names) };
 }
@@ -1368,6 +1369,9 @@ export function editRulePage(rule: RuleRow, agents: string[], csrf: string, inpu
     if (texts.length) replaced[agent] = Object.fromEntries(texts);
   }
   const facts = JSON.stringify({ agent: rule.agent, operation: rule.operation, decision: rule.decision, warnings, denied, replaced, ...(isVault(rule) ? { agentOnly: true, defaultOnly: index.vaultDefault(rule) !== undefined } : {}) });
+  // The form names the things inside the target only for the choices that cover them.
+  const phrases = targetPhrases(rule.resource, names);
+  const exactFor = (["allow", "ask", "deny"] as const).flatMap((decision) => OPERATIONS.filter(([operation]) => coversOnlyTarget({ resource: rule.resource, decision, operation })).map(([operation]) => `${decision}|${operation}`)).join(" ");
   return html`${detailHeading("Change a rule", ruleReturn(source), source === "connections" ? "Back to Integrations" : "Back to rules")}
 <p class="lead" data-name-key="${ruleVersion(rule)}">Now: ${ruleSentence(rule, names, index.nameOf)}.</p>
 <form method="post" action="/rules/${rule.id}" class="card builder"${own || others ? html` data-rule="${facts}"` : ""}${rule.resource === ALL_DRIVE ? html` data-full-drive="${fullDriveQuestions(["*", ...agents, v.agent], index.nameOf)}"` : ""}>${csrfField(csrf)}${sourceField(source)}
@@ -1375,7 +1379,7 @@ export function editRulePage(rule: RuleRow, agents: string[], csrf: string, inpu
 ${decisionSelect(v.decision)}
 ${agentSelect(v.agent, agents, index.nameOf)}
 ${verbGlue(v.decision, v.operation, !withOperation, verbSourceOf(rule.resource))}
-<span class="phrase">${targetPhrase(rule.resource, names)}</span>
+<span class="phrase"${phrases ? html` data-targets="${JSON.stringify(phrases)}" data-exact="${exactFor}"` : ""}>${targetPhrase(rule.resource, names, coversOnlyTarget({ resource: rule.resource, decision: v.decision as typeof rule.decision, operation: v.operation }))}</span>
 </div>
 ${extraFields(v, withOperation)}
 ${own ? html`<p class="hint">If you change ${isVault(rule) ? "the agent" : "the decision, the agent or the kind of request"}: ${own}</p>` : ""}${others ? html`<p class="hint">If you choose another agent, the Allow rules of that agent can take effect without your approval.</p>` : ""}

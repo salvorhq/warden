@@ -11,6 +11,7 @@ import { plainUi } from "../src/cli/ui.js";
 import { connectSuperlist } from "../src/superlist/connect.js";
 import { SuperlistVault } from "../src/superlist/credentials.js";
 import type { SuperlistRequest } from "../src/superlist/flow.js";
+import { SuperlistSource } from "../src/superlist/source.js";
 import type { ApprovalPrompt, ApprovalResult } from "../src/types.js";
 import { approvalPage, heroCard } from "../src/web/pages/approvals.js";
 import { FakeApprover, makeApp } from "./helpers.js";
@@ -391,6 +392,243 @@ describe("Superlist: one execution", () => {
     expect(fake.made).toHaveLength(0);
     fake.state.drop = [];
     expect((await app.superlist.resume(a.ctx, id)).superlist?.created).toBeTruthy();
+  });
+});
+
+/** Stops the first call of a tool until open() runs. */
+function gate(tool: string) {
+  let open!: () => void;
+  const opened = new Promise<void>((r) => { open = r; });
+  const reached = new Promise<void>((hit) => {
+    fake.state.onCall = (name) => { if (name !== tool) return; fake.state.onCall = undefined; hit(); return opened; };
+  });
+  return { open, reached };
+}
+const OTHER = "00000000-0000-4000-8000-0000000000b2";
+/** The sign-in of account B. store() puts it in the place of account A, as another process does. */
+async function accountB(expired = false) {
+  const other = mkdtempSync(join(tmpdir(), "warden-superlist-b-"));
+  try {
+    const vault = new SuperlistVault(other);
+    fake.state.account = OTHER;
+    await connectSuperlist({ mcpUrl: fake.mcpUrl, vault, onNewAccount: () => undefined, out: () => undefined, openUrl: async (url) => { await fake.approve(url); } });
+    const signIn = vault.load()!;
+    if (expired) signIn.tokens.expires_at = 0;
+    fake.calls.length = 0;
+    fake.calledBy.length = 0;
+    return { store: () => new SuperlistVault(home).save(signIn) };
+  } finally { rmSync(other, { recursive: true, force: true }); }
+}
+
+describe("Superlist: what changes during a call (review 3)", () => {
+  const waiting = async (request = CREATE) => { const a = agent("bot", { mode: "owner" }); return { a, id: (await a.run(request)).pending!.request_id }; };
+  const state = (id: string) => app.pending.get(id)!.items[0]!.state;
+
+  it.each(["refused", "429"] as const)("B1: after a refusal (%s), a request that only a rule approved asks the owner again", async (mode) => {
+    const { a, id } = await waiting();
+    const rule = app.rules.setOwnerRule("bot", list(ACME), "allow", "create");
+    fake.state.add = mode;
+    expect((await app.superlist.resume(a.ctx, id)).superlist).toBeNull();
+    expect(state(id)).toBe("pending");
+    app.rules.remove(rule.id);
+    fake.state.add = "ok";
+    expect((await app.superlist.resume(a.ctx, id)).pending).not.toBeNull();
+    expect(fake.made).toHaveLength(0);
+    // The owner can still answer it.
+    app.owner.decide(id, "allow_once");
+    expect((await app.superlist.resume(a.ctx, id)).superlist?.created).toBeTruthy();
+    expect(fake.made).toHaveLength(1);
+  });
+
+  it("B1: after a refusal, the owner's own approval stays, also when a rule allowed the task too", async () => {
+    const { a, id } = await waiting();
+    app.owner.decide(id, "allow_once");
+    const rule = app.rules.setOwnerRule("bot", list(ACME), "allow", "create");
+    fake.state.add = "refused";
+    await app.superlist.resume(a.ctx, id);
+    app.rules.remove(rule.id);
+    expect(state(id)).toBe("approved_once");
+    fake.state.add = "ok";
+    expect((await app.superlist.resume(a.ctx, id)).superlist?.created).toBeTruthy();
+  });
+
+  it.each([false, true])("B2: an account that arrives between the last check and the token gets no task (its token is expired: %s)", async (expired) => {
+    const { a, id } = await waiting({ tool: "superlist_create_task", title: TITLE });
+    app.owner.decide(id, "allow_once");
+    const b = await accountB(expired);
+    const create = SuperlistSource.prototype.create;
+    const swap = vi.spyOn(SuperlistSource.prototype, "create").mockImplementation(function (this: SuperlistSource, call, connection, sending) {
+      return create.call(this, call, connection, () => { sending(); b.store(); });
+    });
+    const r = await app.superlist.resume(a.ctx, id);
+    swap.mockRestore();
+    expect(r.superlist).toBeNull();
+    expect(r.message).toContain("No task was added");
+    expect(fake.made).toHaveLength(0);
+    expect(fake.calledBy).not.toContain(OTHER);
+    // Warden knows that it sent nothing. The request of the old account closes.
+    expect(app.db.prepare("SELECT state FROM write_executions").all()).toEqual([{ state: "failed_before_send" }]);
+    expect(state(id)).toBe("denied");
+    expect(holdsText()).toBe(false);
+  });
+
+  it("B2: an account that arrives while Superlist refuses the token gets no task from the retry", async () => {
+    app.rules.setOwnerRule("bot", INBOX, "allow", "create");
+    const b = await accountB();
+    fake.state.add = "401";
+    // A retry would find a server that takes the task.
+    const first = vi.fn();
+    fake.state.onAdd = () => { if (first.mock.calls.length) fake.state.add = "ok"; else b.store(); first(); };
+    expect((await agent().run({ tool: "superlist_create_task", title: TITLE })).superlist).toBeNull();
+    expect(first).toHaveBeenCalledTimes(1);
+    expect(fake.made).toHaveLength(0);
+    expect(app.db.prepare("SELECT state FROM write_executions").all()).toEqual([{ state: "failed_before_send" }]);
+    // The sign-in of account B is not marked as expired.
+    expect(new SuperlistVault(home).load()!.tokens.expires_at).toBeGreaterThan(Date.now());
+  });
+
+  it("B2: a read never continues in another account", async () => {
+    app.rules.setOwnerRule("bot", "superlist:*", "allow");
+    app.rules.setOwnerRule("bot", list(HOME), "ask");
+    const b = await accountB();
+    fake.state.onCall = () => { fake.state.onCall = undefined; b.store(); };
+    const r = await agent().run({ tool: "superlist_get_list", list_uuid: ACME });
+    expect(r).toMatchObject({ superlist: null, pending: null });
+    expect(audit().at(-1)).toMatchObject({ note: "connection_changed" });
+    expect(fake.calledBy).toHaveLength(1);
+    expect(fake.calledBy).not.toContain(OTHER);
+  });
+
+  it("B2: a read stops when its sign-in is lost between two lists, and does not count the list above as unknown", async () => {
+    app.rules.setOwnerRule("bot", "superlist:*", "allow");
+    app.rules.setOwnerRule("bot", list(HOME), "allow");
+    fake.refreshTokens.clear();
+    fake.state.onCall = () => { fake.state.onCall = undefined; new SuperlistVault(home).invalidate(); };
+    expect((await agent().run({ tool: "superlist_get_list", list_uuid: ACME })).superlist).toBeNull();
+    expect(audit().at(-1)).toMatchObject({ note: "needs_reconnect" });
+  });
+
+  it("B2: a lost sign-in at the send is not an unknown result", async () => {
+    const { a, id } = await waiting({ tool: "superlist_create_task", title: TITLE });
+    app.owner.decide(id, "allow_once");
+    fake.refreshTokens.clear();
+    const create = SuperlistSource.prototype.create;
+    const swap = vi.spyOn(SuperlistSource.prototype, "create").mockImplementation(function (this: SuperlistSource, call, connection, sending) {
+      return create.call(this, call, connection, () => { sending(); new SuperlistVault(home).invalidate(); });
+    });
+    expect((await app.superlist.resume(a.ctx, id)).message).not.toContain("Do not submit it again");
+    swap.mockRestore();
+    expect(audit().at(-1)).toMatchObject({ note: "needs_reconnect" });
+    expect(state(id)).toBe("approved_once");
+    expect(fake.made).toHaveLength(0);
+  });
+
+  it.each(["form", "owner"] as const)("B3: a list that moves under a denied list during a read approval (%s) stays closed", async (by) => {
+    app.rules.setOwnerRule("*", list(HOME), "deny");
+    const read: SuperlistRequest = { tool: "superlist_get_list", list_uuid: ACME };
+    const move = () => { fake.state.parents[ACME] = HOME; };
+    let r;
+    if (by === "form") r = await agent("bot", { approver: new FakeApprover("elicitation", (p) => { move(); return allow(p); }) }).run(read);
+    else {
+      const a = agent("bot", { approver: new FakeApprover("elicitation", (p) => { move(); app.owner.decide(p.requestId, "allow_once"); return { kind: "pending" }; }) });
+      r = await a.run(read);
+    }
+    expect(r).toMatchObject({ status: "not_available", superlist: null, pending: null });
+    expect(JSON.stringify(r)).not.toContain("Send the brief");
+    expect(audit().at(-1)!.items.at(-1)).toMatchObject({ decision: "deny", outcome: "denied" });
+  });
+
+  it("B3: a list that leaves the denied list during the approval opens nothing either", async () => {
+    app.rules.setOwnerRule("*", list(CLIENTS), "deny");
+    const approver = new FakeApprover("elicitation", (p) => { fake.state.parents[ACME] = null; return allow(p); });
+    const r = await agent("bot", { approver }).run({ tool: "superlist_list_lists" });
+    expect(r.superlist?.lists?.map((l) => l.uuid)).toEqual([HOME]);
+    expect(r.superlist).toMatchObject({ withheld: true, total: null });
+  });
+
+  it.each([
+    ["the list names", { tool: "superlist_list_lists" }, HOME],
+    ["a search", { tool: "superlist_search", query: "me" }, HOME],
+    ["the lists inside a list", { tool: "superlist_get_list", list_uuid: CLIENTS }, ACME],
+  ] as Array<[string, SuperlistRequest, string]>)("M1: a new allow rule during the approval of %s opens no row that was held back", async (_name, request, held) => {
+    const rule = app.rules.setOwnerRule("bot", list(held), "deny");
+    const approver = new FakeApprover("elicitation", (p) => { app.rules.remove(rule.id); app.rules.setOwnerRule("bot", list(held), "allow"); return allow(p); });
+    const r = await agent("bot", { approver }).run(request);
+    expect(approver.prompts).toHaveLength(1);
+    expect(r.superlist).toMatchObject({ withheld: true });
+    expect(JSON.stringify(r)).not.toContain(held);
+  });
+
+  it.each(["lost", "ok"] as const)("M2: a late call learns the result of the first one (%s), not to submit again, also when the list got another name", async (mode) => {
+    const { a, id } = await waiting();
+    app.owner.decide(id, "allow_once");
+    fake.state.add = mode;
+    fake.state.onAdd = () => { fake.state.titles[ACME] = "Public board"; };
+    const late = gate("get_list");
+    const second = app.superlist.resume(a.ctx, id);
+    await late.reached;
+    await app.superlist.resume(a.ctx, id);
+    expect(fake.made).toHaveLength(1);
+    late.open();
+    const r = await second;
+    expect(r.superlist).toBeNull();
+    expect(r.message).not.toMatch(/Submit a new/);
+    expect(r.message).toMatch(mode === "lost" ? /Do not submit it again/ : /already|done|made/i);
+    expect(audit().at(-1)!.write).toMatchObject({ phase: "receipt" });
+    expect(fake.made).toHaveLength(1);
+  });
+
+  it("M2: a late call whose lookup fails, or whose account is gone, learns the first result too", async () => {
+    for (const end of ["lookup", "account"] as const) {
+      const a = agent(`bot-${end}`, { mode: "owner" });
+      fake.state.add = "ok";
+      const id = (await a.run(CREATE)).pending!.request_id;
+      app.owner.decide(id, "allow_once");
+      fake.state.add = "lost";
+      const late = gate("get_list");
+      const second = app.superlist.resume(a.ctx, id);
+      await late.reached;
+      await app.superlist.resume(a.ctx, id);
+      if (end === "lookup") delete fake.state.titles[ACME];
+      else new SuperlistVault(home).remove();
+      late.open();
+      expect((await second).message, end).toContain("Do not submit it again");
+      fake.state.titles[ACME] = "Acme launch";
+    }
+  });
+
+  it("M3: a request whose sign-in goes during the second lookup closes, and its text goes", async () => {
+    app.rules.setOwnerRule("bot", list(HOME), "deny", "create");
+    const { a, id } = await waiting();
+    app.owner.decide(id, "allow_once");
+    // The lookup reads the list, and then the list above it. The second request finds no sign-in.
+    fake.state.onCall = () => { fake.state.onCall = undefined; new SuperlistVault(home).remove(); };
+    const r = await app.superlist.resume(a.ctx, id);
+    expect(r.message).toContain("connection changed");
+    expect(state(id)).toBe("denied");
+    expect(holdsText()).toBe(false);
+  });
+
+  it("M3: a caller that leaves does not keep the request of a gone sign-in open", async () => {
+    app.rules.setOwnerRule("bot", list(HOME), "deny", "create");
+    const { a, id } = await waiting();
+    const abort = new AbortController();
+    fake.state.onCall = () => { fake.state.onCall = undefined; new SuperlistVault(home).remove(); abort.abort(); };
+    await expect(app.superlist.resume({ ...a.ctx, signal: abort.signal }, id)).rejects.toThrow();
+    expect(state(id)).toBe("denied");
+    expect(holdsText()).toBe(false);
+  });
+
+  it("M4: the terminal keeps the spaces at the end of a line, which make a Markdown line break", async () => {
+    const notes = "First line  \nSecond line";
+    const { a, id } = await waiting({ ...CREATE, notes });
+    const request = app.owner.list()[0]!;
+    expect(request.question).toContain("| First line  \n");
+    expect(renderApprovalDetail(plainUi(), request).join("\n")).toContain("| First line  \n");
+    expect(approvalPage(request, "csrf", clock).html).toContain("| First line  \n");
+    app.owner.decide(id, "allow_once");
+    await app.superlist.resume(a.ctx, id);
+    expect(fake.made[0]!.content).toBe(notes);
   });
 });
 

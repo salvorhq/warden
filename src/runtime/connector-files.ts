@@ -8,7 +8,7 @@
  */
 import { GranolaVault } from "../granola/credentials.js";
 import { NotionVault } from "../notion/credentials.js";
-import { SuperlistVault } from "../superlist/credentials.js";
+import { boundTo, SuperlistVault } from "../superlist/credentials.js";
 import type { ConnectorCredentials, GranolaCredentialSource, NotionCredentialSource, SuperlistCredentialSource } from "../ports/connector-credentials.js";
 import type { Logger } from "../ports/logger.js";
 import { FileStamps } from "./file-stamps.js";
@@ -57,9 +57,9 @@ export function localConnectorFiles(o: {
   const superlistPort: SuperlistCredentialSource = {
     dir: superlist.folder,
     load: () => { const c = superlist.load(); return c && { resource: c.resource, fingerprint: c.fingerprint, connection: c.connection }; },
-    fresh: () => superlist.fresh(),
-    invalidate: () => superlist.invalidate(),
-    acceptTools: ({ fingerprint }) => superlist.acceptTools({ fingerprint }),
+    fresh: (expected) => superlist.fresh(boundTo(expected?.connection)),
+    invalidate: (expected) => superlist.invalidate(boundTo(expected?.connection)),
+    acceptTools: ({ fingerprint }, expected) => superlist.update({ fingerprint }, boundTo(expected?.connection)),
     stamp: stamp(superlist.folder),
   };
   return { credentials: { granola: granolaPort, notion: notionPort, superlist: superlistPort }, vaults: { granola, notion, superlist } };

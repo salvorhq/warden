@@ -292,6 +292,9 @@ if (verb) {
     const source = kindField ? (kind.startsWith("gcal-") ? "gcal" : kind.startsWith("gdrive-") ? "gdrive" : kind.startsWith("superlist-") ? "superlist" : "") : verb.getAttribute("data-source") || "";
     const text = (source && !vault && verbs[`${decision}|${operation}|0|${source}`]) || verbs[`${decision}|${operation}|${vault ? 1 : 0}`];
     if (text) verb.textContent = text;
+    // An Allow or an Ask rule for a new task covers one list. The other choices also cover the lists inside it.
+    const phrase = form.querySelector(".phrase[data-targets]");
+    if (phrase) phrase.textContent = JSON.parse(phrase.dataset.targets)[(phrase.dataset.exact || "").split(" ").includes(`${decision}|${operation}`) ? 1 : 0];
   };
   form.addEventListener("change", update);
   update();
@@ -731,6 +734,11 @@ async function loadRuleNames() {
       row.textContent = `Now: ${label.sentence}.`;
       const phrase = document.querySelector(".sentence .phrase");
       if (phrase) phrase.textContent = label.target;
+      if (phrase && label.targets) {
+        phrase.dataset.targets = JSON.stringify(label.targets);
+        // The owner can have changed the form since the page opened.
+        phrase.closest("form").dispatchEvent(new Event("change"));
+      }
     } else if (row.matches(".rule-row")) {
       const scope = row.querySelector(".rule-scope");
       if (scope) scope.textContent = label.scope;

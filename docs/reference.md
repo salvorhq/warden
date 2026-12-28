@@ -1312,7 +1312,8 @@ Run `warden superlist disconnect`. The command does these steps:
 3. It closes the open Superlist requests, also those of removed agents, and deletes their stored task text.
 4. It deletes the stored tokens.
 
-If step 1 or 3 fails, the command shows the error and changes nothing. Run it again.
+If a step fails, the command shows the error and changes nothing. Run it again.
+An agent call that is in progress during the disconnect stores no new request.
 
 To end access at once, also remove Warden in your Superlist settings.
 
@@ -1362,9 +1363,12 @@ For new tasks:
 ### Approval and stored text
 
 The approval shows the list, the full title, the due date and the full notes. Warden adds exactly that task.
-The web page and the terminal keep every space of the notes. A tab shows as spaces up to the next column of four.
-After your answer, Warden reads the list and the lists above it again, and applies the rules again.
-If the list has another name, Warden closes the request. The agent must ask again.
+The web page and the terminal keep every space of the notes, also at the end of a line. A tab shows as spaces up to the next column of four.
+After your answer, Warden reads the list and the lists above it again, and applies the rules again. It does this for a read and for a new task.
+During one read, a rule change can hold something back. It never adds something that a rule held back before.
+If the list of a new task has another name, Warden closes the request. The agent must ask again.
+Each request belongs to one Superlist account. Warden never sends it to an account that you connect later.
+If an allow rule approved a task and Superlist refused it, the request asks you again. Your own approval stays after a refusal.
 Warden sends each approved task one time. If the connection fails during the call, Warden does not know the result. It does not send the task again. Look in Superlist.
 
 Warden stores the task text only while the request is open. It deletes the text when the request is denied, withdrawn, expired or completed.

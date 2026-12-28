@@ -68,6 +68,8 @@ export interface ExpectedCredential {
   fingerprint?: Fingerprint | null;
   /** The stamp() value that the caller read. */
   version?: string;
+  /** Superlist: the connection (SuperlistConnectorView.connection) that the operation belongs to. */
+  connection?: string;
 }
 
 export interface ConnectorCredentialSource<V extends ConnectorView = ConnectorView, A extends ToolAcceptance = ToolAcceptance> {
@@ -86,7 +88,14 @@ export interface ConnectorCredentialSource<V extends ConnectorView = ConnectorVi
 }
 
 export type GranolaCredentialSource = ConnectorCredentialSource<GranolaConnectorView, ToolAcceptance>;
-export type SuperlistCredentialSource = ConnectorCredentialSource<SuperlistConnectorView, ToolAcceptance>;
+/**
+ * The Superlist credentials. Every implementation must honor `expected.connection`, also the local file adapter: fresh()
+ * compares it with the credentials that hold the token, also after a refresh, and throws SuperlistConnectionError when it
+ * differs. invalidate() and acceptTools() do the same and change nothing. So no operation can use the account that replaced its own.
+ */
+export interface SuperlistCredentialSource extends ConnectorCredentialSource<SuperlistConnectorView, ToolAcceptance> {
+  fresh(expected?: ExpectedCredential): Promise<string>;
+}
 export type NotionCredentialSource = ConnectorCredentialSource<NotionConnectorView, NotionToolAcceptance>;
 
 /** The connector credentials of one context. */

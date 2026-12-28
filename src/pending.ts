@@ -257,12 +257,13 @@ export class PendingStore {
    * The only way to give an approval back (plan decision 6). Call it only with proof that the provider did not make the change:
    * Warden did not send the request, or the provider refused it (HTTP 429, a blocked tool).
    * A time-out or an unknown result is NOT proof. Then the claim stays.
+   * `byRule`: the items that only a rule approved. The owner did not answer them, so they wait for an answer again.
    */
-  cancelIfUnsent(id: string, uris: string[]): string[] {
-    const stmt = statement(this.db, "UPDATE pending_items SET state = 'approved_once' WHERE request_id = ? AND resource = ? AND state = 'delivered'");
+  cancelIfUnsent(id: string, uris: string[], byRule: readonly string[] = []): string[] {
+    const stmt = statement(this.db, "UPDATE pending_items SET state = ? WHERE request_id = ? AND resource = ? AND state = 'delivered'");
     return this.db.transaction(() => {
       if (!this.get(id)) return [];
-      return uris.filter((uri) => stmt.run(id, uri).changes === 1);
+      return uris.filter((uri) => stmt.run(byRule.includes(uri) ? "pending" : "approved_once", id, uri).changes === 1);
     }).immediate();
   }
 

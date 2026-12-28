@@ -3,6 +3,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { runInNewContext } from "node:vm";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { buildApp, type App } from "../src/app.js";
 import { runCli } from "../src/cli.js";
@@ -256,6 +257,43 @@ describe("warden superlist", () => {
     expect(JSON.stringify(app.db.prepare("SELECT * FROM pending_requests").all())).not.toContain(TITLE);
   });
 
+  it("a request whose first lookup ends after the disconnect is not stored (review 3 M3)", async () => {
+    await cli("superlist", "connect");
+    const app = open();
+    const { agent, token } = app.agents.add("bot", { approvalMode: "owner" });
+    const ctx = { agent, approver: { path: "elicitation", request: async () => ({ kind: "pending" }) }, isAuthorized: () => app.agents.verify(token) !== null } as never;
+    for (const request of [{ tool: "superlist_create_task", title: TITLE, list_uuid: ACME }, { tool: "superlist_get_list", list_uuid: ACME }] as const) {
+      await cli("superlist", "connect");
+      let code: number | undefined;
+      fake.state.onCall = async (tool) => { if (tool !== "get_list") return; fake.state.onCall = undefined; code = await cli("superlist", "disconnect"); };
+      const r = await app.superlist.run(ctx, { purpose: "Add a fictional commitment" }, request);
+      expect(code).toBe(0);
+      expect(r).toMatchObject({ status: "not_available", superlist: null, pending: null });
+      expect(app.db.prepare("SELECT id FROM pending_requests").all()).toEqual([]);
+    }
+  });
+
+  it("disconnect removes the sign-in and the requests together, or nothing (review 3 M3)", async () => {
+    await cli("superlist", "connect");
+    const app = open();
+    app.rules.setOwnerRule("*", "superlist:inbox", "allow", "create");
+    const fail = vi.spyOn(SuperlistVault.prototype, "remove").mockImplementation(() => { throw new Error("read-only folder"); });
+    expect(await cli("superlist", "disconnect")).toBe(1);
+    fail.mockRestore();
+    expect(app.rules.list()).toHaveLength(1);
+    expect(existsSync(file("credentials.enc"))).toBe(true);
+    // The sign-in goes while the database is locked, so no other process can store a request between the two.
+    const remove = SuperlistVault.prototype.remove;
+    const locked = vi.spyOn(SuperlistVault.prototype, "remove").mockImplementation(function (this: SuperlistVault) {
+      app.db.pragma("busy_timeout = 0");
+      expect(() => app.db.exec("BEGIN IMMEDIATE")).toThrow(/locked/);
+      remove.call(this);
+    });
+    expect(await cli("superlist", "disconnect")).toBe(0);
+    expect(locked).toHaveBeenCalledTimes(1);
+    locked.mockRestore();
+  });
+
   it("a sign-in for one address is never sent to another one", async () => {
     await cli("superlist", "connect");
     const other = await startFakeSuperlist();
@@ -363,6 +401,37 @@ describe("rules and pages", () => {
     for (const d of ["allow", "ask"] as const) expect(rule(d)).not.toContain("inside");
     // A Notion change stays exact.
     expect(ruleSentence({ agent: "bot", resource: `notion:page:${"a".repeat(32)}`, operation: "create", decision: "deny" })).not.toContain("inside");
+  });
+
+  it("the rule form names the lists inside only for the choices that cover them (review 3 m1)", async () => {
+    const app = open();
+    const web = pages(app);
+    try {
+      const phraseOf = async (id: number | string) => /<span class="phrase"([^>]*)>([^<]*)<\/span>/.exec(await (await web.get(`/rules/${id}/edit`)).text())!;
+      const allow = app.rules.setOwnerRule("*", list(CLIENTS), "allow", "create");
+      const [, data, words] = await phraseOf(allow.id);
+      expect(words).toBe("a Superlist list");
+      const exact = /data-exact="([^"]*)"/.exec(data!)![1]!.split(" ");
+      expect(exact).toEqual(expect.arrayContaining(["allow|create", "ask|create"]));
+      for (const wide of ["deny|create", "allow|*", "allow|read"]) expect(exact).not.toContain(wide);
+      app.rules.remove(allow.id);
+      expect((await phraseOf(app.rules.setOwnerRule("*", list(CLIENTS), "deny", "create").id))[2]).toBe("a Superlist list and the lists inside it");
+
+      // The script changes the words with the form.
+      const script = readFileSync(new URL("../web/assets/app.js", import.meta.url), "utf8");
+      const fields: Record<string, string> = { decision: "allow", operation: "create" };
+      const phrase = { textContent: "", dataset: { targets: JSON.stringify(["wide", "exact"]), exact: exact.join(" ") } };
+      let change = () => {};
+      const form = { elements: { namedItem: (name: string) => (name in fields ? { value: fields[name] } : null) }, querySelector: () => phrase, addEventListener: (_: string, run: () => void) => { change = run; } };
+      const verb = { getAttribute: () => null, hasAttribute: () => false, closest: () => form, textContent: "" };
+      const document = { addEventListener: () => {}, getElementById: (id: string) => (id === "verb" ? verb : null), querySelector: () => null, querySelectorAll: () => [] };
+      runInNewContext(script, { document, location: { pathname: "/rules/1/edit" }, window: { addEventListener: () => {} }, fetch: vi.fn() });
+      expect(phrase.textContent).toBe("exact");
+      fields.decision = "deny"; change();
+      expect(phrase.textContent).toBe("wide");
+      fields.decision = "allow"; fields.operation = "*"; change();
+      expect(phrase.textContent).toBe("wide");
+    } finally { web.close(); }
   });
 
   it("uses plain words", () => {

@@ -437,8 +437,9 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
   const superlistVault = (profile.hosted ? undefined : connectors.superlist) ?? notConnectedCredentials().superlist;
   const superlistPolicy = new SuperlistPolicy(rules);
   const superlistSource = new SuperlistSource({
-    upstream: new UpstreamMcp({ url: config.superlist.mcp_url, allowlist: SUPERLIST_ALLOWLIST, fetchImpl: options.superlistFetch,
-      bearer: () => superlistVault.fresh(), refresh: async () => superlistVault.invalidate() }),
+    url: config.superlist.mcp_url,
+    // One client for each operation. Every request asks for the token of the connection that the operation belongs to.
+    upstream: (o) => new UpstreamMcp({ url: config.superlist.mcp_url, allowlist: SUPERLIST_ALLOWLIST, fetchImpl: options.superlistFetch, ...o }),
     vault: superlistVault, now: ms, trusted: () => trust.trusted("superlist"), publisher: trust.publisher("superlist"), audit,
   });
   const superlist = new SuperlistFlow({ source: superlistSource, policy: superlistPolicy, config, now, lifecycle, available: () => toolSet.available("superlist") });

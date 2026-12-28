@@ -1,7 +1,8 @@
 /** warden service: the background services, the foreground server and the reboot check. */
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, writeFileSync } from "node:fs";
 import { platform } from "node:os";
+import { join } from "node:path";
 import { buildApp } from "../app.js";
 import { loadConfig, loadEnv, type Config } from "../config.js";
 import { openDb } from "../db.js";
@@ -9,6 +10,7 @@ import { isTailnetIPv4, startHttp } from "../http.js";
 import { WhatsAppSource } from "../messages/whatsapp.js";
 import { JevResolver } from "../resolver/jev.js";
 import { paths } from "../setup/paths.js";
+import { inspectBridge, startBridgeService, stopBridgeService, type BridgeService } from "../setup/bridge-service.js";
 import { launchdPlistPath, systemdOwnership } from "../setup/services.js";
 import { TRUSTED_UPSTREAMS } from "../upstream/trust.js";
 import { renderServices, type ServiceRow } from "./list-views.js";
@@ -117,17 +119,53 @@ async function launchd(cmd: ServiceAction, rest: string[], { io }: Ctx): Promise
   const reader = { label: readerLabel, source: "WhatsApp reader" };
   // Only the terminal status includes the optional dashboard. Keep the legacy service order for all other calls.
   const labels = ui ? [server, { label: paths.serviceLabel("web"), source: "Dashboard" }, reader] : withReader ? [reader, server] : [server];
-  labels.push({ label: paths.serviceLabel("proxy"), source: "Proxy" }, { label: paths.serviceLabel("funnel"), source: "Funnel" });
+  labels.push({ label: paths.serviceLabel("proxy"), source: "Proxy" }, { label: paths.serviceLabel("funnel"), source: "Funnel" }, { label: paths.serviceLabel("bridge"), source: "Bridge" });
+  const bridgeLabel = paths.serviceLabel("bridge");
+  // launchd can also have its job without the file. One answer of launchd counts for the whole command.
+  let answer: BridgeService | undefined;
+  const bridge = () => answer ??= inspectBridge(bridgeLabel, paths.home());
+  // A Mac that only gives WhatsApp to Hosted Warden has the bridge and no server.
+  const bridgeOnly = !existsSync(launchdPlistPath(serverLabel)) && (bridge().file === "ours" || bridge().loaded === "ours");
+  /** A folder that Warden cannot check can be there. */
+  const hadBridge = () => { try { return lstatSync(join(paths.home(), "bridge"), { throwIfNoEntry: false }) !== undefined; } catch { return true; } };
   let failed = false;
-  for (const { label, source } of cmd === "stop" ? labels.toReversed() : labels) {
+  const each = async ({ label, source }: { label: string; source: string }): Promise<void> => {
     const path = launchdPlistPath(label);
-    if (!existsSync(path)) {
-      if (label === serverLabel) {
+    // Without an answer, only a Warden folder that had a bridge can have a bridge job without a file.
+    const bridgeHere = () => label === bridgeLabel && (bridge().file !== "none" || bridge().loaded === "ours" || (bridge().loaded === "unknown" && hadBridge()));
+    if (!existsSync(path) && !bridgeHere()) {
+      if (label === serverLabel && !bridgeOnly) {
         if (ui) rows.push(missingServer);
         else io.err("Run warden setup first.");
         failed = true;
       }
-      continue;
+      return;
+    }
+    // Another Warden folder can have its own bridge with this label, in the file or only in launchd.
+    if (label === bridgeLabel) {
+      const problem = (detail: string): void => {
+        if (ui) rows.push({ source, status: "fail", detail });
+        else io.err(detail);
+        failed = true;
+      };
+      const foreign = `${label} belongs to another Warden install. Check WARDEN_HOME and WARDEN_SERVICE_PREFIX.`;
+      if (cmd === "status") {
+        // One answer of launchd gives the owner and the state, so the two always agree.
+        const { job, owner, problem: reason } = bridge();
+        if (owner !== "ours") return problem(reason || foreign);
+        const state = job.state === "loaded" ? job.detail ?? "loaded" : "not loaded";
+        if (ui) rows.push(serviceRow(source, state, job.pid?.toString()));
+        else io.out(`${label}: ${state}${job.pid === null ? "" : ` (pid ${job.pid})`}`);
+        return;
+      } else {
+        // These hold the lock of the label from the check of the owner until launchd confirms the change.
+        try {
+          const done = cmd === "stop" ? await stopBridgeService(label, paths.home()) : await startBridgeService(label, paths.home(), cmd === "restart");
+          // "none": the job ended by itself, and there is no file.
+          if (!done && inspectBridge(label, paths.home()).owner !== "none") problem(foreign);
+        } catch (error) { problem((error as Error).message); }
+        return;
+      }
     }
     // setup writes the server plist with RunAtLoad false while it waits for the API key. Starting it turns that back on.
     if (cmd !== "status" && cmd !== "stop" && readFileSync(path, "utf8").includes("<key>RunAtLoad</key><false/>")) {
@@ -142,18 +180,18 @@ async function launchd(cmd: ServiceAction, rest: string[], { io }: Ctx): Promise
         rows.push({ source, status: "info", detail: "runs every minute" });
       } else if (ui) rows.push(serviceRow(source, state.trim(), pid, label === paths.serviceLabel("web") ? "warden setup --dashboard" : undefined));
       else io.out(`${label}: ${state}${pid ? ` (pid ${pid})` : ""}`);
-      continue;
+      return;
     }
     // A loaded service restarts in place: no unload, no new launchd registration.
     if (cmd === "restart" && current.status === 0) {
-      if (spawnSync("launchctl", ["kickstart", "-k", `${domain}/${label}`], { stdio: "ignore" }).status === 0) continue;
+      if (spawnSync("launchctl", ["kickstart", "-k", `${domain}/${label}`], { stdio: "ignore" }).status === 0) return;
     }
     if (cmd === "stop" || cmd === "restart") {
       if (current.status === 0) execFileSync("launchctl", ["bootout", `${domain}/${label}`]);
     }
     // A job that login loaded with RunAtLoad false is loaded but not running. Start it in place.
     if (cmd === "start" && current.status === 0 && !/state = running/.test(current.stdout ?? "")) {
-      if (spawnSync("launchctl", ["kickstart", `${domain}/${label}`], { stdio: "ignore" }).status === 0) continue;
+      if (spawnSync("launchctl", ["kickstart", `${domain}/${label}`], { stdio: "ignore" }).status === 0) return;
     }
     if (cmd !== "stop" && (cmd === "restart" || current.status !== 0)) {
       let loaded = false;
@@ -163,7 +201,8 @@ async function launchd(cmd: ServiceAction, rest: string[], { io }: Ctx): Promise
       }
       if (!loaded) throw new Error(`launchd could not load ${label}.`);
     }
-  }
+  };
+  for (const item of cmd === "stop" ? labels.toReversed() : labels) await each(item);
   if ((cmd === "restart" || cmd === "start") && withReader && existsSync(launchdPlistPath(readerLabel))) {
     io.out("If macOS asks \"warden-whatsapp-reader would like to access data from other apps\", its Full Disk Access is missing or stale. Run warden doctor.");
   }
@@ -217,12 +256,9 @@ async function serve({ io, apps }: Ctx): Promise<number> {
       if (current) (current.status === "ok" ? io.out : io.err)(`${current.id}: ${current.status}${current.status_detail ? `: ${current.status_detail}` : ""}`);
     }
   };
-  // A finished Calendar write request loses its event details, also when nobody reads it again or an older version finished it.
-  const sweepFinished = () => { try { app.pending.sweepFinished(); } catch { io.err("The cleanup of finished requests failed."); } };
-  sweepFinished();
   await recheck();
   const http = await startHttp(app, config);
-  const hourly = setInterval(() => { sweepFinished(); void recheck().catch(() => io.err("The email check failed.")); }, 3_600_000);
+  const hourly = setInterval(() => { void recheck().catch(() => io.err("The email check failed.")); }, 3_600_000);
   hourly.unref();
   for (const u of http.urls) io.out(`Warden listens on ${u}`);
   try {

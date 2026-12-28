@@ -147,7 +147,7 @@ describe("a destructive form without the confirmation", () => {
     }
     expect(new Set(asked).size).toBe(rules.length);
     // A target that the sentence names already is not named again.
-    for (const [resource, words] of [["email://domain/bank.example", "emails from anyone at bank.example."], ["email:work2:*", "email in your work2 account."], ["vault://person/home_address", "“person home address”."]] as const) {
+    for (const [resource, words] of [["email://domain/bank.example", "email with anyone at bank.example."], ["email:work2:*", "email in your work2 account."], ["vault://person/home_address", "“person home address”."]] as const) {
       const { id } = await t.admin.rules.create(resource, { agent: "codex", decision: "deny", operation: "*", note: "" });
       const { question } = confirmForm((await t.post(`/rules/${id}/delete`)).body);
       expect(question).toContain(words);

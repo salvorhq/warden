@@ -264,6 +264,18 @@ if (kind) {
   };
   kind.addEventListener("change", sync);
   sync();
+  // An email target has another phrase when the new rule also covers changes, as in the form that changes a rule.
+  const phrased = [...document.querySelectorAll("#kind option[data-phrases]")].map((option) => [option, JSON.parse(option.getAttribute("data-phrases"))]);
+  const name = () => {
+    const key = `${kind.form.elements.namedItem("decision").value}|${kind.form.elements.namedItem("operation").value}`;
+    for (const [option, phrases] of phrased) if (phrases[key]) option.textContent = phrases[key];
+  };
+  if (phrased.length) {
+    kind.form.addEventListener("change", name);
+    // The browser can bring back an earlier choice of the form.
+    window.addEventListener("pageshow", name);
+    name();
+  }
   // the warning of the add form follows each field.
   const warning = document.getElementById("add-warning");
   if (warning) {
@@ -282,6 +294,9 @@ if (verb) {
   let verbs = {};
   try { verbs = JSON.parse(verb.getAttribute("data-verbs") || "{}"); } catch { /* keep the server text */ }
   const form = verb.closest("form");
+  // An email rule has another target phrase when it also covers changes.
+  const phrase = document.querySelector(".sentence .phrase[data-targets]");
+  const targets = phrase ? JSON.parse(phrase.getAttribute("data-targets")) : {};
   const update = () => {
     const kindField = form.elements.namedItem("kind");
     const vault = kindField ? kindField.value === "vault" : verb.hasAttribute("data-vault");
@@ -289,9 +304,11 @@ if (verb) {
     const operation = vault ? "*" : (form.elements.namedItem("operation")?.value || "*");
     // a calendar or Drive target uses its own verbs for the writes.
     const kind = kindField ? kindField.value : "";
-    const source = kindField ? (kind.startsWith("gcal-") ? "gcal" : kind.startsWith("gdrive-") ? "gdrive" : "") : verb.getAttribute("data-source") || "";
+    const source = kindField ? (kind.startsWith("gcal-") ? "gcal" : kind.startsWith("gdrive-") ? "gdrive" : kind.startsWith("email-") ? "gmail" : kind === "label" ? "label" : "") : verb.getAttribute("data-source") || "";
     const text = (source && !vault && verbs[`${decision}|${operation}|0|${source}`]) || verbs[`${decision}|${operation}|${vault ? 1 : 0}`];
     if (text) verb.textContent = text;
+    const target = targets[`${decision}|${operation}`];
+    if (target) phrase.textContent = target;
   };
   form.addEventListener("change", update);
   update();
@@ -729,7 +746,7 @@ async function loadRuleNames() {
     if (form) form.dataset.confirm = label.question;
     if (row.matches(".lead")) {
       row.textContent = `Now: ${label.sentence}.`;
-      const phrase = document.querySelector(".sentence .phrase");
+      const phrase = document.querySelector(".sentence .phrase:not([data-targets])");
       if (phrase) phrase.textContent = label.target;
     } else if (row.matches(".rule-row")) {
       const scope = row.querySelector(".rule-scope");

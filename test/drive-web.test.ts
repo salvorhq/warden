@@ -190,14 +190,14 @@ describe("web app with Drive rules", () => {
     const page = await send("GET", "/rules", { cookie });
     expect(page.body).toContain("Always allow Claude Code to add to the Drive folder “Finance”.");
     expect(page.body).toContain('value="gdrive-folder"');
-    expect(page.body).toContain("Changing (Notion, calendar events or Drive files)");
+    expect(page.body).toContain("Changing (Notion, calendar events, Drive files or Gmail drafts)");
 
     for (const kind of ["gdrive-all", "gdrive-file"]) {
       const bad = await create({ kind, target: kind === "gdrive-file" ? "https://docs.google.com/document/d/docBudget/edit" : "", decision: "allow", operation: "update" });
       expect(bad.status).toBe(400);
       expect(bad.body).toContain("choose one Drive folder");
     }
-    expect((await create({ kind: "email-all", target: "", decision: "allow", operation: "move" })).body).toContain("Only Notion and Google Drive rules can limit changes of this kind.");
+    expect((await create({ kind: "email-all", target: "", decision: "allow", operation: "move" })).body).toContain("choose one email account");
     expect((await create({ kind: "gdrive-all", target: "", decision: "ask", operation: "digest" })).body).toContain("Google Drive has no digest.");
     expect((await create({ kind: "gdrive-all", target: "", decision: "deny", operation: "move" })).status).toBe(303);
 

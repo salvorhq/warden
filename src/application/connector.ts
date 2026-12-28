@@ -1,5 +1,6 @@
 import type { AuditEntry } from "../audit.js";
-import type { PendingItemRow, PendingRequest } from "../pending.js";
+import type { ClearRule, PendingItemRow, PendingRequest } from "../pending.js";
+import type { WriteState } from "../executions.js";
 import type { ApprovalItem, ItemAnswer, WardenResponse } from "../types.js";
 import type { CallContext } from "./context.js";
 
@@ -52,11 +53,19 @@ export interface PayloadCodec<Op> {
   check?(payload: Op, items: ApprovalItem[]): void;
   /** Reads a payload that this connector wrote in the envelope. Returns null when it cannot read that version: the request then fails closed. */
   read(version: number, payload: unknown, request?: PendingRequest): Op | null;
+  /**
+   * Optional: what stays of a request after it is finished (PendingStore.clearFinished). The payload that stays must hold no
+   * content, and read() must still take it, so that the finished request shows. Absent: the request stays as it is.
+   */
+  clear?: ClearRule;
 }
 
 export interface OwnerView<Op> {
-  /** What the owner list and `warden approval show` print. It must not hold private content that the prompt did not show. */
-  summary(request: PendingRequest, op: Op): OwnerSummary;
+  /**
+   * What the owner list and `warden approval show` print. It must not hold private content that the prompt did not show.
+   * `writeState`: the state of the provider call of this request. undefined: there is none.
+   */
+  summary(request: PendingRequest, op: Op, writeState?: () => WriteState | undefined): OwnerSummary;
   /**
    * The first step of an owner answer. It throws when `resource` names an item that this request cannot answer alone.
    * The lifecycle then checks the agent and the selection, records the answers and writes the audit entry, in one transaction.
@@ -101,6 +110,9 @@ export const checkShape = <R extends { status: string }>(result: R): Omit<R, "st
 /** A rule on the displayed item cannot cover the call. A symbol keeps this hint out of the CLI JSON. */
 export const NO_EXACT_RULE = Symbol("no exact rule");
 
+/** An item as the owner sees it. "outcome_unknown": Warden used the approval, and it does not know if the provider made the change. */
+export type OwnerItem = Omit<PendingItemRow, "state"> & { state: PendingItemRow["state"] | "outcome_unknown" };
+
 /** One request in the owner's queue. The key order of the value is the printed order. */
 /** The approval of a calendar change as rows. `question` of the summary has the same text. */
 export interface EditCard { headline: string; rows: Array<[label: string, value: string]> }
@@ -113,7 +125,7 @@ export interface OwnerSummary extends Pick<PendingRequest, "id" | "agent" | "app
   /** Two keys of the old printed shape. A connector that printed them before keeps them, always null. */
   granola?: null;
   notion?: null;
-  items: PendingItemRow[];
+  items: OwnerItem[];
   /** Set by the lifecycle when no registered connector can read the request. The owner can only deny it. */
   unreadable?: true;
   [NO_EXACT_RULE]?: boolean;

@@ -1,9 +1,14 @@
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type Database from "better-sqlite3";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ChatApprover } from "../src/approvals/chat.js";
 import { renderApprovalDetail } from "../src/cli/detail-views.js";
 import { renderApprovals } from "../src/cli/list-views.js";
 import { createUi } from "../src/cli/ui.js";
 import type { CalendarResponse } from "../src/calendar/flow.js";
+import { openDb } from "../src/db.js";
 import { isFinishedWrite } from "../src/calendar/finished.js";
 import { CALENDAR_EVENTS, CALENDAR_READONLY, GMAIL_READONLY } from "../src/google/oauth.js";
 import { createWebFetchHandler } from "../src/handlers/web.js";
@@ -14,6 +19,7 @@ import { localAdmin } from "../src/runtime/local-admin.js";
 import { WebOriginPolicy } from "../src/transports/origin.js";
 import { DiskAssetManifest } from "../src/web/assets.js";
 import { FakeApprover, makeApp, noGoogleFetch } from "./helpers.js";
+import { setup as gmailSetup } from "./helpers/gmail-setup.js";
 import { FakeCalendarApi } from "./helpers/fake-calendar.js";
 import { CALLS, FAMILY, ME, setup, status, TOOLS, type Setup } from "./helpers/fake-calendar-edit.js";
 
@@ -194,8 +200,8 @@ describe.each(KINDS)("%s: a finished request keeps no event details", (kind) => 
     expect(execution(s)).toEqual(["succeeded"]);
     expectCleared(s.app, id);
   });
-  it("a write that a crash cut off keeps the details until the expiry or the owner's answer", async () => {
-    for (const end of ["expiry", "reconcile"]) {
+  it("a write that a crash cut off keeps the details for 10 minutes or until the owner's answer", async () => {
+    for (const end of ["10 minutes", "expiry", "reconcile"]) {
       const s = open(kind);
       const id = await start(s);
       s.app.owner.decide(id, "allow_once");
@@ -204,7 +210,18 @@ describe.each(KINDS)("%s: a finished request keeps no event details", (kind) => 
       finish.mockRestore();
       expect(execution(s)).toEqual(["intent"]);
       expectKept(s.app, id);
+      s.clock.now = new Date(s.clock.now.getTime() + 9 * 60_000);
+      s.app.pending.sweepFinished();
+      expectKept(s.app, id);
       if (end === "expiry") { expire(s); s.app.pending.sweepFinished(); }
+      else if (end === "10 minutes") {
+        s.clock.now = new Date(s.clock.now.getTime() + 2 * 60_000);
+        expect(s.app.pending.sweepFinished()).toBe(1);
+        // A give-back that comes too late cannot open the cleared request again.
+        const { resource } = s.app.pending.peek(id)!.items[0]!;
+        expect(s.app.pending.cancelIfUnsent(id, [resource])).toEqual([]);
+        expect(s.app.pending.peek(id)!.items[0]!.state).toBe("delivered");
+      }
       else {
         expect(s.app.executions.reconcile(s.app.executions.unreconciled()[0]!.command_id, "applied", { intentOlderThanMs: 0 })).toBe(true);
       }
@@ -398,4 +415,36 @@ it("the cleanup of the service leaves a finished request of another connector an
   const before = [request(s.app, read), request(s.app, other)];
   s.app.pending.sweepFinished();
   expect([request(s.app, read), request(s.app, other)]).toEqual(before);
+});
+
+/** Calendar and Gmail use one cleanup (PendingStore.clearFinished). Each connector gives only its own rule for what stays. */
+describe("one cleanup for Calendar and Gmail", () => {
+  const purpose = "Plan the week";
+  it("one sweep clears both, and each keeps what its own rule says", async () => {
+    const s = gmailSetup();
+    const event = s.app.pending.create({ agent: "claude-code", question: "Add Board dinner", purpose, taskId: "week-1", items: [{ uri: CALENDAR_REQUEST_ITEM, description: "d", reason: "r" }],
+      payload: { connector: "gcal", version: 2, payload: { source: "gcal", tool: "gcal_create_event", op: "create", title: "Board dinner" } } }, 24).id;
+    const mail = (await s.gmail.sendMessage(s.ctx(), { to: ["kim@partner.example"], subject: "Board dinner", body: "Menu", purpose, task_id: "week-1" })).pending!.request_id;
+    s.clock.now = new Date(s.clock.now.getTime() + 2 * DAY);
+    expect(s.app.pending.sweepFinished()).toBe(2);
+    expect(s.app.pending.sweepFinished()).toBe(0);
+    expect(detailIn(JSON.stringify([request(s.app, event), request(s.app, mail)]))).toBeNull();
+    expect(s.app.pending.peek(event)).toMatchObject({ purpose, task_id: "week-1" });
+    expect(s.app.pending.peek(mail)).toMatchObject({ purpose: "", task_id: null });
+  });
+  it("the database file has no copy of the event in its free pages", () => {
+    const folder = mkdtempSync(join(tmpdir(), "warden-calendar-clear-"));
+    try {
+      const file = join(folder, "warden.db");
+      const s = gmailSetup({ db: openDb(file) });
+      const text = "Board dinner menu ".repeat(5_000);
+      const { id } = s.app.pending.create({ agent: "claude-code", question: `Change ${text}`, purpose, taskId: null, items: [{ uri: CALENDAR_REQUEST_ITEM, description: "d", reason: "r" }],
+        payload: { connector: "gcal_edit", version: 1, payload: { source: "gcal", tool: "gcal_update_event", op: "update", description: text } } }, 24);
+      const bytes = () => { (s.app.db as unknown as Database.Database).pragma("wal_checkpoint(TRUNCATE)"); return readFileSync(file).toString("latin1"); };
+      expect(bytes()).toContain("Board dinner menu");
+      s.app.pending.deny(id, [CALENDAR_REQUEST_ITEM]);
+      expect(bytes()).not.toContain("Board dinner menu");
+      s.app.close();
+    } finally { rmSync(folder, { recursive: true, force: true }); }
+  });
 });

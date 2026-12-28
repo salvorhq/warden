@@ -1,10 +1,12 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createUi, plainUi } from "../src/cli/ui.js";
 import { runCli } from "../src/cli.js";
-import { systemdUnit } from "../src/setup/services.js";
+import { paths } from "../src/setup/paths.js";
+import { launchdPlist, installSystemdService, systemdUnit } from "../src/setup/services.js";
+import { printed } from "./helpers/launchd.js";
 
 const fake = vi.hoisted(() => ({ platform: "linux", spawn: vi.fn(), exec: vi.fn() }));
 vi.mock("node:child_process", async (original) => ({
@@ -181,6 +183,29 @@ describe("Linux service commands", () => {
   });
 });
 
+describe("the log of a systemd unit", () => {
+  const spec = () => ({ label: "dev.warden.server", args: ["node", "cli.js"], home: data, prefix: "", cwd: home, keepAlive: true });
+  const log = () => join(data, "logs", "dev.warden.server.log");
+
+  it("is new and private when it is absent", () => {
+    installSystemdService(spec(), { quiet: true });
+    expect([statSync(log()).mode & 0o777, readFileSync(log(), "utf8")]).toEqual([0o600, ""]);
+  });
+
+  it("keeps an existing log as it is, also with open modes or as a link", () => {
+    write(log(), "old line\n");
+    chmodSync(log(), 0o644);
+    installSystemdService(spec(), { quiet: true });
+    expect([statSync(log()).mode & 0o777, readFileSync(log(), "utf8")]).toEqual([0o644, "old line\n"]);
+    rmSync(log());
+    write(join(home, "elsewhere.log"), "");
+    symlinkSync(join(home, "elsewhere.log"), log());
+    installSystemdService(spec(), { quiet: true });
+    expect(lstatSync(log()).isSymbolicLink()).toBe(true);
+    expect(calls().map((call) => call[2])).toEqual(["daemon-reload", "enable", "restart", "daemon-reload", "enable", "restart"]);
+  });
+});
+
 describe("Linux doctor", () => {
   it("checks the server and linger in the full report without calling launchctl", async () => {
     vi.stubEnv("WARDEN_SERVICE_PREFIX", "example-2");
@@ -278,7 +303,8 @@ describe("macOS services", () => {
 
   it("keeps launchd status with no memory row", async () => {
     expect(await cli("service", "status")).toBe(0);
-    expect(calls()).toEqual([["launchctl", "print", target]]);
+    // launchd can have a bridge without a file, so the command asks for it. This job names no owner, so it gets no row.
+    expect(calls()).toEqual([["launchctl", "print", target], ["launchctl", "print", target.replace(/server$/, "bridge")]]);
     expect(out).toEqual(["astra3..server: running (pid 42)"]);
   });
 
@@ -312,6 +338,7 @@ describe("macOS services", () => {
     write(join(data, "funnel.json"), "{}");
     fake.spawn.mockReturnValueOnce(result(0, "state = running\n"))
       .mockReturnValueOnce(result(0, "state = not running\n"))
+      .mockReturnValueOnce(result(113))
       .mockReturnValueOnce(result(0, "https://example.test\n|-- / proxy localhost:80\n|-- /api proxy localhost:81\n"));
     expect(await status()).toBe(0);
     const report = out.join("\n");
@@ -324,8 +351,236 @@ describe("macOS services", () => {
     fake.spawn.mockReturnValueOnce(result(0, "state = waiting\n"));
     for (const cmd of ["start", "restart", "stop"]) expect(await cli("service", cmd)).toBe(0);
     const print = ["launchctl", "print", target];
-    expect(calls()).toEqual([print, ["launchctl", "kickstart", target], print, ["launchctl", "kickstart", "-k", target], print]);
+    expect(calls().filter((call) => !call.at(-1)!.endsWith(".bridge"))).toEqual([print, ["launchctl", "kickstart", target], print, ["launchctl", "kickstart", "-k", target], print]);
     expect(fake.exec).toHaveBeenCalledExactlyOnceWith("launchctl", ["bootout", target]);
     expect([...out, ...err]).toEqual([]);
+  });
+
+  describe("the bridge", () => {
+    const bridge = target.replace(/server$/, "bridge");
+    const PROGRAM = [process.execPath, paths.cli(), "bridge", "start"];
+    const agents = () => join(home, "Library", "LaunchAgents");
+    /** The owner of the loaded job. undefined: launchd does not have the job. */
+    let owner: string | null | undefined;
+    let state: string;
+    let query: number | null;
+    const plist = (warden = data) => write(join(agents(), "astra3..bridge.plist"), launchdPlist({ label: "astra3..bridge", args: PROGRAM, home: warden, prefix: "astra3.", cwd: home, keepAlive: "on-failure", env: { WARDEN_BRIDGE_SERVICE: "1", WARDEN_SERVICE_GENERATION: "first" } }, "/log"));
+    const only = () => rmSync(join(agents(), "astra3..server.plist"));
+    const changes = () => [...calls(), ...fake.exec.mock.calls.map(([cmd, args]) => [cmd, ...args])].filter(([cmd, action]) => cmd === "launchctl" && action !== "print").map((call) => call.slice(1).join(" "));
+    /** The arguments of the loaded job. */
+    let job: string[];
+    /** The exit code of a command that fails, such as "kickstart". */
+    let fails: Record<string, number>;
+    beforeEach(() => {
+      fails = {};
+      job = PROGRAM;
+      owner = data;
+      state = "running";
+      query = 0;
+      plist();
+      fake.spawn.mockImplementation((_cmd, args: string[]) => {
+        const action = args[0]!;
+        if (action !== "print" && args.some((arg) => arg === bridge || arg.endsWith("astra3..bridge.plist"))) {
+          if (fails[action] !== undefined) return result(fails[action]);
+          if (action === "bootout") owner = undefined; else [owner, state] = [data, "running"];
+          return result(0);
+        }
+        if (args[0] !== "print" || args[1] !== bridge) return result(0, "state = running\npid = 42\n");
+        if (query !== 0) return result(query);
+        return owner === undefined ? result(113) : result(0, printed(bridge, { state, pid: 43, args: job, env: { ...(owner === null ? {} : { WARDEN_HOME: owner }), WARDEN_BRIDGE_SERVICE: "1", WARDEN_SERVICE_GENERATION: "first" } }));
+      });
+      // The lock of the service asks ps for the start time of this process.
+      fake.exec.mockImplementation((cmd: string) => cmd === "/bin/ps" ? "Sun Dec 27 10:00:00 2026\n" : "");
+    });
+    afterEach(() => { expect(readdirSync(agents()).filter((name) => !name.endsWith(".plist"))).toEqual([]); });
+
+    it("works beside the server", async () => {
+      expect(await cli("service", "status")).toBe(0);
+      expect(out).toEqual(["astra3..server: running (pid 42)", "astra3..bridge: running (pid 43)"]);
+      out.length = 0;
+      expect(await status()).toBe(0);
+      expect(out.join("\n")).toMatch(/ok +Bridge +running \(pid 43\)/);
+      expect(await cli("service", "restart")).toBe(0);
+      expect(changes()).toEqual([`kickstart -k ${target}`, `kickstart -k ${bridge}`]);
+      expect(await cli("service", "stop")).toBe(0);
+      expect(changes().slice(2)).toEqual([`bootout ${bridge}`, `bootout ${target}`]);
+    });
+
+    it("works without a server", async () => {
+      only();
+      expect(await cli("service", "status")).toBe(0);
+      expect(out).toEqual(["astra3..bridge: running (pid 43)"]);
+      out.length = 0;
+      expect(await status()).toBe(0);
+      expect(out.join("\n")).toMatch(/ok +Bridge +running \(pid 43\)/);
+      expect(out.join("\n")).not.toMatch(/Server|not installed|warden setup/);
+      expect(await cli("service", "restart")).toBe(0);
+      expect(await cli("service", "stop")).toBe(0);
+      [owner, state] = [data, "not running"];
+      expect(await cli("service", "start")).toBe(0);
+      owner = undefined;
+      expect(await cli("service", "start")).toBe(0);
+      expect(changes().sort()).toEqual([`bootout ${bridge}`, `bootstrap ${bridge.replace("/astra3..bridge", "")} ${join(agents(), "astra3..bridge.plist")}`, `kickstart ${bridge}`, `kickstart -k ${bridge}`].sort());
+      expect(err).toEqual([]);
+    });
+
+    it.each(["status", "start", "stop", "restart"])("asks for setup when %s finds no service of this install", async (cmd) => {
+      only();
+      rmSync(join(agents(), "astra3..bridge.plist"));
+      owner = undefined;
+      expect(await cli("service", cmd)).toBe(1);
+      expect(err).toEqual(["Run warden setup first."]);
+      expect(changes()).toEqual([]);
+    });
+
+    it.each([["both parts belong", "/another/home", "/another/home", "belongs to another Warden install. Check WARDEN_HOME and WARDEN_SERVICE_PREFIX."], ["only the plist belongs", "/another/home", undefined, "belong to different Warden installs"],
+      ["only the loaded job belongs", undefined, "/another/home", "belong to different Warden installs"]])("changes nothing when %s to another install", async (_name, file, job, message) => {
+      if (file) plist(file);
+      if (job !== undefined) owner = job;
+      for (const cmd of ["start", "stop", "restart"]) expect(await cli("service", cmd)).toBe(1);
+      expect(err).toEqual(Array(3).fill(expect.stringContaining(message)));
+      expect(changes().filter((change) => change.includes("bridge"))).toEqual([]);
+      expect(await status()).toBe(1);
+      expect(out.join("\n").replace(/\s+/g, " ")).toContain(message);
+    });
+
+    it("changes nothing when the loaded job names no owner", async () => {
+      owner = null;
+      for (const cmd of ["start", "stop", "restart", "status"]) expect(await cli("service", cmd)).toBe(1);
+      expect(err).toEqual(Array(4).fill(expect.stringContaining("Warden cannot check which Warden folder owns the loaded job astra3..bridge.")));
+      expect(changes().filter((change) => change.includes("bridge"))).toEqual([]);
+    });
+
+    it.each([["another executable", 0, "/other/tool"], ["another script", 1, "/pkg/dist/other.js"]])("changes nothing when the file or the loaded job has %s", async (_name, index, value) => {
+      const args = PROGRAM.with(index, value);
+      const file = join(agents(), "astra3..bridge.plist");
+      const good = readFileSync(file, "utf8");
+      write(file, good.replace(`<string>${PROGRAM[index]!}</string>`, `<string>${value}</string>`));
+      for (const cmd of ["start", "stop", "restart", "status"]) expect(await cli("service", cmd)).toBe(1);
+      expect(err).toEqual(Array(4).fill(expect.stringContaining("is not a valid definition of the bridge service")));
+      write(file, good);
+      err.length = 0;
+      job = args;
+      for (const cmd of ["start", "stop", "restart", "status"]) expect(await cli("service", cmd)).toBe(1);
+      expect(err).toEqual(Array(4).fill(expect.stringContaining("does not run the bridge service of this Warden installation")));
+      expect(changes().filter((change) => change.includes("bridge"))).toEqual([]);
+    });
+
+    it.each([true, false])("stops, shows and starts a loaded bridge that has no file (with a server: %s)", async (server) => {
+      if (!server) only();
+      rmSync(join(agents(), "astra3..bridge.plist"));
+      expect(await cli("service", "status")).toBe(0);
+      expect(out.at(-1)).toBe("astra3..bridge: running (pid 43)");
+      state = "not running";
+      expect(await cli("service", "start")).toBe(0);
+      expect(changes()).toEqual([`kickstart ${bridge}`]);
+      expect(await cli("service", "stop")).toBe(0);
+      expect(owner).toBeUndefined();
+      expect(changes().slice(1)).toEqual([`bootout ${bridge}`, ...(server ? [`bootout ${target}`] : [])]);
+      expect(err).toEqual([]);
+    });
+
+    it("never unloads a bridge without a file for a restart, because it could not load it again", async () => {
+      rmSync(join(agents(), "astra3..bridge.plist"));
+      fails = { kickstart: 5 };
+      expect(await cli("service", "restart")).toBe(1);
+      expect(err[0]).toContain("launchd could not start astra3..bridge.");
+      expect([owner, changes().filter((change) => change.startsWith("bootout"))]).toEqual([data, []]);
+    });
+
+    it("leaves a bridge of another install without a file alone", async () => {
+      rmSync(join(agents(), "astra3..bridge.plist"));
+      owner = "/another/home";
+      expect(await cli("service", "stop")).toBe(0);
+      expect([owner, changes(), err]).toEqual(["/another/home", [`bootout ${target}`], []]);
+    });
+
+    it.each(["status", "stop"])("%s reports a failed query without a file only when this folder had a bridge", async (cmd) => {
+      rmSync(join(agents(), "astra3..bridge.plist"));
+      query = 5;
+      expect(await cli("service", cmd)).toBe(0);
+      mkdirSync(join(data, "bridge"));
+      expect(await cli("service", cmd)).toBe(1);
+      expect(err).toEqual([expect.stringContaining("launchd does not say whether astra3..bridge runs.")]);
+    });
+
+    it("does not take a service folder that nobody can read for a folder without a bridge", async () => {
+      owner = undefined;
+      chmodSync(agents(), 0);
+      try { expect(await cli("service", "status")).toBe(1); } finally { chmodSync(agents(), 0o700); }
+      expect(err.at(-1)).toContain("Warden cannot check which Warden folder owns");
+    });
+
+    it("takes the owner and the state of a status from one answer of launchd", async () => {
+      const normal = fake.spawn.getMockImplementation()!;
+      let queries = 0;
+      fake.spawn.mockImplementation((cmd, args: string[]) => args[0] === "print" && args[1] === bridge && ++queries > 1 ? result(5) : normal(cmd, args));
+      expect(await cli("service", "status")).toBe(0);
+      expect(out).toEqual(["astra3..server: running (pid 42)", "astra3..bridge: running (pid 43)"]);
+      expect(queries).toBe(1);
+      // The second query is the only one of the next status, and it fails.
+      out.length = 0;
+      expect(await cli("service", "status")).toBe(1);
+      expect(out.join()).not.toContain("not loaded");
+      expect(err[0]).toContain("launchd does not say");
+    });
+
+    it("does not take a query that fails after the check of the owner as a stop", async () => {
+      only();
+      const normal = fake.spawn.getMockImplementation()!;
+      let queries = 0;
+      fake.spawn.mockImplementation((cmd, args: string[]) => args[0] === "print" && args[1] === bridge && ++queries > 1 ? result(null) : normal(cmd, args));
+      expect(await cli("service", "stop")).toBe(1);
+      expect(err[0]).toContain("launchd does not say");
+      expect([owner, changes()]).toEqual([data, []]);
+    });
+
+    it("says that a start failed when kickstart fails", async () => {
+      only();
+      state = "not running";
+      fails = { kickstart: 5 };
+      expect(await cli("service", "start")).toBe(1);
+      expect(err[0]).toContain("launchd could not start astra3..bridge.");
+      expect(changes()).toEqual([`kickstart ${bridge}`]);
+    });
+
+    it("loads the job again when a restart in place fails", async () => {
+      only();
+      fails = { kickstart: 5 };
+      expect(await cli("service", "restart")).toBe(0);
+      expect(changes().map((change) => change.split(" ")[0])).toEqual(["kickstart", "bootout", "bootstrap"]);
+    });
+
+    it("holds the lock of the label until launchd removed the job", async () => {
+      only();
+      const normal = fake.spawn.getMockImplementation()!;
+      let left = 0;
+      const locked: boolean[] = [];
+      fake.spawn.mockImplementation((cmd, args: string[]) => {
+        if (args[0] === "bootout") { left = 2; return result(0); }
+        if (args[0] === "print" && left > 0) { locked.push(readdirSync(agents()).includes(".astra3..bridge.lock")); if (--left === 0) owner = undefined; }
+        return normal(cmd, args);
+      });
+      expect(await cli("service", "stop")).toBe(0);
+      expect(locked).toEqual([true, true]);
+    });
+
+    it("stops the server also when the bridge does not stop", async () => {
+      const normal = fake.spawn.getMockImplementation()!;
+      let queries = 0;
+      fake.spawn.mockImplementation((cmd, args: string[]) => args[0] === "print" && args[1] === bridge && ++queries > 1 ? result(5) : normal(cmd, args));
+      expect(await cli("service", "stop")).toBe(1);
+      expect(changes()).toEqual([`bootout ${target}`]);
+    });
+
+    it("changes nothing when launchd does not say who owns the job", async () => {
+      query = 5;
+      for (const cmd of ["start", "stop", "restart"]) expect(await cli("service", cmd)).toBe(1);
+      expect(err[0]).toContain("launchd does not say");
+      expect(changes().filter((change) => change.includes("bridge"))).toEqual([]);
+      out.length = 0;
+      expect(await cli("service", "status")).toBe(1);
+      expect(out).toEqual(["astra3..server: running (pid 42)"]);
+    });
   });
 });

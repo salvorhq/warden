@@ -136,6 +136,8 @@ export interface ApprovalPrompt {
   calendar?: { create: boolean; edit?: true };
   /** a Google Drive request. `question` holds the plain-language summary. */
   drive?: { write: boolean };
+  /** a Gmail change. `question` holds the full text of the change, on several lines. */
+  gmail?: true;
 }
 
 export type ApprovalResult =

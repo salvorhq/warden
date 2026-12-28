@@ -4,7 +4,7 @@ import { scanClients } from "./mcp-scan.js";
 import type { System } from "./ports.js";
 import { planEdits } from "./profiles.js";
 import { program } from "./program.js";
-import { processes, services } from "./services.js";
+import { bridgeState, mayHaveToken, processes, services } from "./services.js";
 
 export const keychainNote = "Warden keeps no Keychain items.";
 
@@ -24,7 +24,9 @@ export function buildPlan(s: System, keepData: boolean, disableLinger: boolean) 
   const manual: string[] = [];
   const warnings: string[] = [];
   const failures: string[] = [];
-  const jobs = services(s, kept, failures);
+  const jobs = services(s, kept, failures, warnings);
+  const bridge = bridgeState(s, jobs.owned);
+  if (bridge.device === "unreadable") failures.push("Cannot check the bridge device file.");
   let pids = new Map<number, string>();
   if (jobs.shared) warnings.push(`Warning: skipped the process sweep. Another service uses this program: ${jobs.shared}`);
   else if (jobs.skip) warnings.push("Skipped the process check because another install may own a service.");
@@ -82,10 +84,13 @@ export function buildPlan(s: System, keepData: boolean, disableLinger: boolean) 
   const app = program(s, kept, failures, warnings, canChange);
   if (data.funnel) manual.push(data.funnel);
   manual.push("Revoke connector access in Google account permissions, Notion connections and Granola.");
+  if (bridge.device !== "absent" || bridge.services.length || mayHaveToken(s)) {
+    manual.push("Open Integrations in Hosted Warden and revoke this Mac. The uninstall does not revoke its bridge token.");
+  }
   if (s.platform === "darwin" && data.reader) {
     manual.push("Remove Full Disk Access for warden-whatsapp-reader in System Settings, Privacy and Security.");
   }
-  return { jobs, pids, data, edits, temp, linger, app, kept, manual, warnings, failures };
+  return { jobs, bridge, pids, data, edits, temp, linger, app, kept, manual, warnings, failures };
 }
 
 export function keptEntries(names: string[]) {
@@ -106,7 +111,7 @@ export function printPlan(s: System, plan: Plan, dry: boolean, out: (line: strin
   out("It cannot identify a second install that you started by hand in a terminal.");
   group("stop", [...jobs.owned.map(job => job.label), ...[...pids.keys()].map(pid => `Process ${pid}`)]);
   group("remove", [
-    ...jobs.owned.map(job => job.path),
+    ...jobs.owned.filter(job => !job.noFile).map(job => job.path),
     ...(data.action === "unlink" ? [s.layout.data + " (link only)"] : []),
     ...(data.entries?.remove.map(item => join(s.layout.data, item.name)) ?? []),
     ...(data.action === "remove" && !data.entries?.kept.length ? [s.layout.data + " (if empty)"] : []),

@@ -23,7 +23,8 @@ export interface ClientDeps {
   access: PauseSwitch;
   /** The owner turned the staging server on in the configuration of this Mac. Default: production only. */
   staging?: boolean;
-  onState?(state: LinkState, error: BridgeErrorCode | null): void;
+  /** `cause`: "server" when Hosted Warden, and not the owner, paused the bridge. */
+  onState?(state: LinkState, error: BridgeErrorCode | null, cause?: "server"): void;
   connect?: Connect;
   random?: () => number;
 }
@@ -112,7 +113,8 @@ export class BridgeClient {
 
   /**
    * Proves the credentials and the capability, calls `save`, then closes with 1000. It takes no request. After the save the
-   * pair is complete, whatever happens to the connection. An error of the save is the error of the pair.
+   * pair is complete, also when the connection is lost. Only a server that revokes or replaces the device during the close still
+   * makes it fail. An error of the save is the error of the pair.
    */
   async pair(stop: AbortSignal, save: () => void): Promise<void> {
     // The owner can pause while the pair command waits for the token.
@@ -121,6 +123,7 @@ export class BridgeClient {
     const end = await this.connection("pair", stop, () => { try { save(); saved = {}; } catch (error) { saved = { error }; } });
     if (!saved) throw new BridgeError(end.error ?? "BRIDGE_OFFLINE");
     if ("error" in saved) throw saved.error;
+    if (end.error === "BRIDGE_REVOKED" || end.error === "BRIDGE_REPLACED") throw new BridgeError(end.error);
   }
 
   /** Connects and reconnects until `stop`, or until the server ends the use of this device. */
@@ -146,7 +149,8 @@ export class BridgeClient {
       this.state("connecting", error);
       const end = await this.connection("start", stop);
       if (end.retryAfterMs > 0) this.closeFor(end.retryAfterMs);
-      if (stop.aborted) break;
+      // An end that the server confirmed counts also after a stop. The stop can come from a lock error, and a new start would connect again.
+      if (stop.aborted && end.error !== "BRIDGE_REVOKED" && end.error !== "BRIDGE_REPLACED") break;
       // The server ended the use of this device. A pause at the same time must not hide that.
       if (!end.retry) { this.state(end.state, end.error); return { state: end.state, error: end.error }; }
       if (this.deps.access.paused()) continue;
@@ -158,7 +162,7 @@ export class BridgeClient {
       }
       if (end.hold) {
         // The server reports a local pause, but this Mac has no pause flag. Wait for the resume command, which wakes the client.
-        this.state("paused", end.error);
+        this.state("paused", end.error, "server");
         await this.sleep(null, stop);
         attempt = 0;
         error = null;
@@ -174,7 +178,7 @@ export class BridgeClient {
     return { state: "offline", error: null };
   }
 
-  private state(state: LinkState, error: BridgeErrorCode | null): void { this.shown = state; this.deps.onState?.(state, error); }
+  private state(state: LinkState, error: BridgeErrorCode | null, cause?: "server"): void { this.shown = state; this.deps.onState?.(state, error, cause); }
 
   /** Ends after `ms`, at a poke or at `stop`. null: no timer, so only a poke or `stop` ends it. */
   private sleep(ms: number | null, stop: AbortSignal): Promise<void> {
@@ -218,8 +222,11 @@ export class BridgeClient {
         // The close code of the server can cross with a close of this side. A terminal code still wins over a new connection.
         const done = (received?: number) => {
           clearTimeout(closing);
-          const terminal = result.retry && received !== undefined ? terminalEnd(received) : null;
-          resolve(terminal ? { ...result, ...terminal } : result);
+          // A stop has no error, and the server can end the use of this device at the same time.
+          const terminal = received === undefined ? null : terminalEnd(received);
+          // A confirmed end of this device also wins over an error that this side found, but never over an earlier revocation.
+          const confirmed = terminal !== null && terminal.state !== "offline" && result.error !== "BRIDGE_REVOKED";
+          resolve(terminal && (result.retry || !result.error || confirmed) ? { ...result, ...terminal } : result);
         };
         if (socket.readyState === WebSocket.CLOSED) return done();
         socket.once("close", (received: number) => done(received));

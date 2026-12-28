@@ -143,7 +143,7 @@ describe("rules in the web app", () => {
           await expect(admin.rules.create(cal, input("allow", "delete"))).rejects.toThrow("Warden always asks before an agent deletes an event");
         }
         const all = [await get("/rules"), await get(`/rules/${kept.id}/edit`)].join("\n");
-        for (const word of ["change events in", "delete events from", "Changing (Notion, calendar events or Drive files)"]) expect(all.includes(word), word).toBe(!hosted);
+        for (const word of ["change events in", "delete events from", "Changing (Notion, calendar events, Drive files or Gmail drafts)"]) expect(all.includes(word), word).toBe(!hosted);
         expect(all.includes("Changing calendar events ·")).toBe(!hosted);
       } finally { close(); app.close(); }
     }

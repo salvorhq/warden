@@ -227,6 +227,6 @@ describe("the center names no connector", () => {
   it("has every built-in connector in the registry, by id", () => {
     const { app } = setup();
     expect(app.lifecycle.connectors().map((connector) => connector.id).sort())
-      .toEqual(["email", "gcal", "gcal_edit", "gdrive", "granola", "notes", "notion", "vault", "whatsapp"]);
+      .toEqual(["email", "gcal", "gcal_edit", "gdrive", "gmail", "granola", "notes", "notion", "vault", "whatsapp"]);
   });
 });

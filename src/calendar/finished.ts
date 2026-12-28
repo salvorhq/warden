@@ -5,7 +5,7 @@
  */
 import { z } from "zod";
 import { canonicalJson, type AuditArgs } from "../audit.js";
-import type { FinishedRequestCleaner, PendingPayload } from "../pending.js";
+import type { ClearRule, PendingPayload } from "../pending.js";
 
 const WORDS = Object.freeze({
   gcal_create_event: "Add an event to Google Calendar.", gcal_update_event: "Change an event in Google Calendar.",
@@ -20,7 +20,7 @@ const args = z.strictObject({
   fields: z.string().optional(), response: z.string().optional(), notify_guests: z.boolean().optional(), send_invitations: z.boolean().optional(), content_sha256: z.string(),
 });
 const finished = z.strictObject({
-  finished: z.literal(1), tool: z.enum(["gcal_create_event", "gcal_update_event", "gcal_delete_event", "gcal_respond_event"]), op: z.enum(["create", "update", "delete"]), args,
+  cleared: z.literal(true), tool: z.enum(["gcal_create_event", "gcal_update_event", "gcal_delete_event", "gcal_respond_event"]), op: z.enum(["create", "update", "delete"]), args,
   /** The result of the purpose check, so the audit entry of a retry states the same decision. */
   purposeFit: z.number().min(0).max(1).nullable(),
 });
@@ -33,31 +33,33 @@ export function auditArgsOf(publicArgs: AuditArgs): AuditArgs {
   const { start: _start, end: _end, all_day: _allDay, ...rest } = publicArgs;
   return rest;
 }
-/** null: the stored value is damaged, so nothing of it stays. */
+/** null: the value is damaged, so nothing of it stays. */
 function finishedOf(op: Partial<Write>): FinishedWrite | null {
-  const parsed = finished.safeParse({ finished: 1, tool: op.tool, op: op.op, args: auditArgsOf(op.publicArgs ?? {}), purposeFit: op.purposeFit });
+  const parsed = finished.safeParse({ cleared: true, tool: op.tool, op: op.op, args: auditArgsOf(op.publicArgs ?? {}), purposeFit: op.purposeFit });
   return parsed.success ? parsed.data : null;
 }
 /** True when `stored` is what stays of exactly this write. The hash in the arguments binds the content. */
 export const isFinishedFormOf = (stored: unknown, op: Write): boolean =>
   isFinishedWrite(stored) && canonicalJson(stored) === canonicalJson(finishedOf(op));
 
-/** The write tool of a stored Calendar request. undefined: a read, or a request of another connector. */
-function writeToolOf({ connector, payload }: PendingPayload): WriteTool | "unknown" | undefined {
-  const op = (payload !== null && typeof payload === "object" ? payload : {}) as { source?: unknown; tool?: unknown; op?: unknown };
-  const tool = typeof op.tool === "string" && Object.hasOwn(WORDS, op.tool) ? op.tool as WriteTool : undefined;
-  if (connector === "gcal_edit") return tool ?? "unknown";
-  // A row from before the envelope names no connector.
-  if (connector !== "gcal" && !(connector === null && op.source === "gcal")) return undefined;
-  return tool ?? (op.op === "create" ? "unknown" : undefined);
-}
+const opOf = (payload: unknown) => (payload !== null && typeof payload === "object" ? payload : {}) as { source?: unknown; tool?: unknown; op?: unknown };
+/** The write tool of a stored payload. undefined: a read, or a damaged value. */
+const writeToolOf = (payload: unknown): WriteTool | undefined => {
+  const { tool } = opOf(payload);
+  return typeof tool === "string" && Object.hasOwn(WORDS, tool) ? tool as WriteTool : undefined;
+};
 
-/** The Calendar part of PendingStore: which requests it clears, and what it writes in their place. */
-export const calendarWriteCleaner: FinishedRequestCleaner = {
-  applies: (stored) => writeToolOf(stored) !== undefined && stored.payload !== null && !isFinishedWrite(stored.payload),
-  clear: (stored) => {
-    const tool = writeToolOf(stored)!;
-    return { question: `${tool === "unknown" ? "Change Google Calendar." : WORDS[tool]} ${CLEARED}`,
-      payload: { connector: stored.connector ?? "gcal", version: stored.version ?? 2, payload: finishedOf(stored.payload as Partial<Write>) } };
+/** The rule of gcal_edit: each of its requests is a write. The purpose and the task ID stay, as for each other Calendar request. */
+export const clearWrite: ClearRule = {
+  clear: (payload) => isFinishedWrite(payload) ? payload : finishedOf(opOf(payload) as Partial<Write>) ?? { cleared: true },
+  question: (payload) => {
+    const tool = writeToolOf(payload);
+    return `${tool ? WORDS[tool] : "Change Google Calendar."} ${CLEARED}`;
   },
+  agentText: "keep",
+};
+/** The rule of gcal: only a new event. A finished read stays as it is. A row from before the envelope names no connector, but its payload names the source. */
+export const clearNewEvent: ClearRule = {
+  ...clearWrite,
+  covers: ({ connector, payload }) => (connector !== null || opOf(payload).source === "gcal") && (writeToolOf(payload) !== undefined || opOf(payload).op === "create"),
 };

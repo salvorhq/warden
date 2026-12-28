@@ -17,7 +17,7 @@ import { cardText, editCard, showsChange, UnshowableChange } from "./edit-card.j
 import { argsOf, codePoint, hasGuest, inspect, isGone, isStoredEdit, ownEntry, patchOf, peopleOf, prohibitedSign, sameView, validDate, validDateTime, type Answer, type EditOperation, type EditTool,
   type EventChange, type EventView, type Moment } from "./edit-event.js";
 import type { CalendarEditPolicy } from "./edit-policy.js";
-import { isFinishedFormOf, isFinishedWrite, type FinishedWrite } from "./finished.js";
+import { clearWrite, isFinishedFormOf, isFinishedWrite, type FinishedWrite } from "./finished.js";
 import { NOT_CONNECTED, Refusal, type CalendarFlow } from "./flow.js";
 import { validTimeZone } from "./summary.js";
 import { CALENDAR_ID, eventUri, parseEventUri } from "./uri.js";
@@ -91,7 +91,7 @@ function isUsable(value: unknown): value is EditOperation {
 }
 /** What the store holds: the whole change, or what stays of it after the request finished. */
 type StoredEdit = EditOperation | FinishedWrite;
-const isDone = (op: StoredEdit): op is FinishedWrite => "finished" in op;
+const isDone = (op: StoredEdit): op is FinishedWrite => "cleared" in op;
 const publicArgsOf = (op: StoredEdit): AuditArgs => isDone(op) ? op.args : op.publicArgs;
 const requestItem = (): ApprovalItem => ({ uri: CALENDAR_REQUEST_ITEM, description: "Google Calendar change", reason: "Approval required." });
 const bad = (message: string | null = null): Refusal => new Refusal("not_available", "invalid_input", message);
@@ -116,7 +116,7 @@ export class CalendarEditFlow {
       available: () => deps.calendar.available(),
       payload: { version: 1, adopt: () => null,
         check: (op, items) => { assertWholeRequestItem(items, CALENDAR_REQUEST_ITEM); if (!isUsable(op)) throw new Error("The calendar change is not consistent."); },
-        read: (version, payload) => version === 1 && (isUsable(payload) || isFinishedWrite(payload) && payload.tool !== "gcal_create_event") ? payload : null },
+        read: (version, payload) => version === 1 && (isUsable(payload) || isFinishedWrite(payload) && payload.tool !== "gcal_create_event") ? payload : null, clear: clearWrite },
       resume: async (ctx, requestId, answer) => ({ ...(await this.resume(ctx, requestId, answer)), items: [] }),
       owner: {
         // The request row holds the headline only. The owner reads the whole change from the payload.

@@ -12,6 +12,11 @@ import { usesFolder } from "../src/cli/update-command.js";
 import type { KnownService, ServiceState, ServiceStatus, UpdateSystem } from "../src/cli/update-system.js";
 import { lastLines, runUpdate } from "../src/cli/update.js";
 
+/** The system that the update sees. undefined: the real one. */
+const fake = vi.hoisted(() => ({ platform: undefined as NodeJS.Platform | undefined }));
+vi.mock("node:os", async (original) => { const real = await original<typeof import("node:os")>(); return { ...real, platform: () => fake.platform ?? real.platform() }; });
+afterEach(() => { fake.platform = undefined; });
+
 // Git is real and works on temporary repositories, with a local bare repository as origin.
 // npm, the installed warden and the services are fakes: no test installs a package or touches a service.
 const GIT_ENV = {
@@ -74,7 +79,7 @@ const text = () => [...out, ...err].join("\n");
 const restarted = () => calls.filter(c => c.startsWith("restart"));
 const npmCalls = () => calls.filter(c => c.startsWith("npm"));
 const serviceCommand = (name: string) => `launchctl kickstart -k gui/501/dev.warden.${name}`;
-const services = (): ServiceStatus[] => ([["server", "server"], ["web", "dashboard"], ["proxy", "proxy"]] as const)
+const services = (): ServiceStatus[] => ([["server", "server"], ["web", "dashboard"], ["proxy", "proxy"], ["bridge", "bridge"]] as const)
   .map(([name, title]) => ({ name, title, state: states[name] ?? "missing", program: "/opt/other/dist/cli.js", restart: serviceCommand(name).split(" "),
     start: [["launchctl", "bootstrap", "gui/501", `/agents/dev.warden.${name}.plist`], ["launchctl", "kickstart", `gui/501/dev.warden.${name}`]], show: ["launchctl", "print", `gui/501/dev.warden.${name}`] }));
 const knownService = (over: Partial<KnownService>): KnownService => ({ label: "com.example.second.server", active: true, args: [], homes: [], homeUnknown: false, folders: [], ...over });
@@ -518,6 +523,28 @@ describe("warden update", () => {
     expect(restarted()).toEqual([]);
     expect(text()).toContain(words);
     expect(text()).not.toContain("kickstart -k");
+  });
+  it.each([["running", ["restart bridge"]], ["stopped", []], ["unknown", []]] as const)("never says that no service exists when only the bridge is there and is %s", async (value, wanted) => {
+    fake.platform = "darwin";
+    states = { server: "missing", bridge: value };
+    publish("second");
+    expect(await update()).toBe(0);
+    expect(restarted()).toEqual(wanted);
+    expect(text()).not.toContain("No Warden service");
+  });
+  it.each([["linux", true], ["darwin", false]] as const)("on %s, a dashboard without a server gives the message that no service exists: %s", async (platform, wanted) => {
+    fake.platform = platform;
+    states = { server: "missing", web: "running" };
+    publish("second");
+    expect(await update()).toBe(0);
+    expect(restarted()).toEqual(["restart web"]);
+    expect(text().includes("No Warden service is installed")).toBe(wanted);
+  });
+  it("says that no service exists when each one is missing", async () => {
+    states = { server: "missing", bridge: "missing" };
+    publish("second");
+    expect(await update()).toBe(0);
+    expect(text()).toContain("No Warden service is installed");
   });
   it.each([[], ["--dry-run"]])("names an active service with another name that runs this Warden %s", async (...args) => {
     states = {};

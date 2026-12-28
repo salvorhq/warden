@@ -92,7 +92,7 @@ function mergeHits(hits: readonly SearchHit[]): MergedHit[] {
     const conflict = differ(copies.map((c) => [c.title, c.edited]));
     // The titles of the parents count too, because the result names the nearest one.
     const parents = differ(copies.map((c) => c.ancestors?.map((a) => [a.id, a.title]) ?? null));
-    byUri.set(uriOf(h), { ...h, conflict, ...(parents ? { ancestors: null, seen: copies.filter((c) => c.ancestors !== null).map((c) => ({ id: c.id, ancestors: c.ancestors!.map((a) => a.id) })) } : { seen: [] }) });
+    byUri.set(uriOf(h), { ...h, conflict, named: copies.flatMap((c) => c.named ?? []), ...(parents ? { ancestors: null, seen: copies.filter((c) => c.ancestors !== null).map((c) => ({ id: c.id, ancestors: c.ancestors!.map((a) => a.id) })) } : { seen: [] }) });
   }
   return [...byUri.values()];
 }
@@ -400,7 +400,9 @@ export class NotionFlow {
         // A fresh lookup: a cached chain could miss a move below a denied page.
         if (hit.ancestors === null && !hit.conflict && needsChain && !found.has(hit.id)) {
           waited = true;
-          found.set(hit.id, await source.metadata(hit.id, true).then((m) => m.ancestors, () => null));
+          // A chain that leaves out a parent that the hit named contradicts the hit, so the parents stay unknown.
+          found.set(hit.id, await source.metadata(hit.id, true).then((m) =>
+            hit.named?.every((id) => m.ancestors?.some((a) => a.id === id)) === false ? null : m.ancestors, () => null));
         }
         const ancestors = hit.ancestors ?? found.get(hit.id) ?? null;
         const chain: Chain = { id: hit.id, ancestors: ancestors?.map((a) => a.id) ?? null };

@@ -258,6 +258,15 @@ export function drivePromptText(p: ApprovalPrompt): string {
 }
 
 /**
+ * Superlist. The first line of the question is the request. A new task has one line for each other field and for each
+ * line of its notes. They stay whole, because the owner approves exactly this text.
+ */
+export function superlistPromptText(p: ApprovalPrompt): string {
+  const [head = "", ...fields] = (p.question ?? "").split("\n");
+  return [card(p, lowerFirst(head) || "use your Superlist"), ...fields].join("\n");
+}
+
+/**
  * Spec §9.3. One field per item. Timeout or disconnect → pending; decline/cancel → deny all.
  * `signal`: another surface answered. The form is then cancelled, and the result is pending, never a denial.
  * `timeoutMs`: the time that the call has left. It can only shorten the time of the form.
@@ -273,7 +282,7 @@ export class ElicitationApprover implements Approver {
 
   async request(prompt: ApprovalPrompt, { signal, timeoutMs = this.waitMs }: { signal?: AbortSignal; timeoutMs?: number } = {}): Promise<ApprovalResult> {
     const timeout = Math.min(this.waitMs, timeoutMs);
-    if (prompt.messages || prompt.calendar || prompt.drive) return this.requestQuery(prompt, timeout, signal);
+    if (prompt.messages || prompt.calendar || prompt.drive || prompt.superlist) return this.requestQuery(prompt, timeout, signal);
     const properties: Record<string, object> = {};
     const uriOf: Record<string, string> = {};
     for (const [index, item] of prompt.items.entries()) {
@@ -317,7 +326,7 @@ export class ElicitationApprover implements Approver {
     let result;
     try {
       result = await this.elicit(
-        { message: prompt.calendar ? calendarPromptText(prompt) : prompt.drive ? drivePromptText(prompt) : chatPromptText(prompt), requestedSchema: { type: "object", properties, required: ["query"] } },
+        { message: prompt.calendar ? calendarPromptText(prompt) : prompt.drive ? drivePromptText(prompt) : prompt.superlist ? superlistPromptText(prompt) : chatPromptText(prompt), requestedSchema: { type: "object", properties, required: ["query"] } },
         { timeout, ...(signal ? { signal } : {}) },
       );
     } catch {

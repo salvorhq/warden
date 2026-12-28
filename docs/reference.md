@@ -37,7 +37,7 @@ warden service start
 Use `warden service serve` for a foreground process after `warden service stop`.
 `warden doctor` checks each source and shows how to fix problems.
 Use `warden doctor google` to check only Google.
-You can also select `granola`, `notion`, `whatsapp`, or `service`.
+You can also select `granola`, `notion`, `superlist`, `whatsapp`, or `service`.
 The command exits with code 1 if a check fails. A warning does not change the exit code.
 
 `warden doctor --fix` shows the full steps for each problem. It does not apply the fixes.
@@ -158,7 +158,7 @@ Warden checks the folder again after the prompt. If the folder becomes shared, i
 Warden recognizes these entries.
 
 - `config.yaml`, `.env`, `warden.db`, `warden.db-wal`, `warden.db-shm` and `warden.db-journal`
-- The folders `tokens/`, `google/`, `granola/`, `notion/`, `bin/`, `build/`, `logs/`, `tmp/` and `run/`, with their contents
+- The folders `tokens/`, `google/`, `granola/`, `notion/`, `superlist/`, `bin/`, `build/`, `logs/`, `tmp/` and `run/`, with their contents
 - On macOS, the folder `bridge/`, only if each entry in it is a file that Warden knows. See [Files](bridge.md#files). One other entry makes the data folder shared.
 - `web-token`, `web-session-key` and `web-sessions.json`
 - `funnel.json`, `funnel-token`, `funnel-upstream-token` and `funnel-watchdog.json`
@@ -190,7 +190,7 @@ Warden reports MCP entries and leaves them in place. It keeps databases that you
 For a relative path, check the program folder and the folder where you ran the command.
 Warden treats `~/` in `db_path` as literal text. The plan also shows the path under your home folder.
 It leaves the WhatsApp database alone. Remove the MCP entries and turn off Funnel by hand.
-Revoke access in Google account permissions, Notion connections and Granola.
+Revoke access in Google account permissions, Notion connections, Granola and Superlist.
 
 #### By hand (when the warden command is gone)
 
@@ -509,6 +509,12 @@ An agent that used it keeps its token, and its requests now wait for you. It has
 | `granola_get_transcript` | `id`, `purpose` | Get the transcript of one meeting. Asked for each meeting. |
 | `granola_list_folders` | `purpose` | List Granola folders. |
 | `granola_ask` | `question`, `purpose` | Ask Granola about all meetings. Off until the owner adds a rule. |
+| `superlist_list_lists` | `purpose` | List Superlist lists: names and dates. No tasks. |
+| `superlist_get_list` | `list_uuid`, `purpose` | Read one list: its tasks with status and due date, and the names of the lists in it. |
+| `superlist_inbox` | `purpose` | Read the tasks in the Superlist inbox. |
+| `superlist_get_task` | `task_uuid`, `purpose` | Read one task and its notes. |
+| `superlist_search` | `query`, `purpose` | Search the names of tasks and lists. |
+| `superlist_create_task` | `title`, `purpose` | Add one task. Optional: `notes`, `list_uuid`, `due_date`. Every new task asks, unless an exact rule allows it. |
 
 `ask` and `request_data` also accept `task_id`.
 Each result has the same JSON in `structuredContent` and text.
@@ -899,6 +905,14 @@ See [Connect WhatsApp to Hosted Warden](bridge.md).
 | `notion connect [--paste]` | Sign in to Notion in the browser. Warden stores the tokens encrypted. `--paste` signs in from another computer. |
 | `notion disconnect` | Delete the stored Notion credentials. |
 
+**Superlist**
+
+| Command | Result |
+|---|---|
+| `superlist check [--accept]` | Compare Superlist's tools with the pinned list. `--accept` pins the current tools. |
+| `superlist connect [--paste]` | Sign in to Superlist in the browser. Warden stores the tokens encrypted. `--paste` signs in from another computer. |
+| `superlist disconnect` | Delete the stored Superlist credentials and every Superlist allow rule. Close the open Superlist requests. Deny and ask rules stay. |
+
 **Rule**
 
 | Command | Result |
@@ -919,8 +933,8 @@ See [Connect WhatsApp to Hosted Warden](bridge.md).
 | Command | Result |
 |---|---|
 | `--version` | Show the Warden version. |
-| `connect [google\|granola\|notion\|whatsapp] [args...]` | Choose a source in a terminal or give its name and arguments. |
-| `doctor [service\|google\|granola\|notion\|whatsapp] [--fix] [--json]` | Check each source. `--fix` shows the steps. It does not apply the fixes. `--json` prints the checks for a script. |
+| `connect [google\|granola\|notion\|superlist\|whatsapp] [args...]` | Choose a source in a terminal or give its name and arguments. |
+| `doctor [service\|google\|granola\|notion\|superlist\|whatsapp] [--fix] [--json]` | Check each source. `--fix` shows the steps. It does not apply the fixes. `--json` prints the checks for a script. |
 | `help` | Show the commands in groups, one group for each task. A narrow terminal shows each description below its command. |
 | `setup --name <name> [--alias <alias>]... [--no-tailscale] [--port 7410] [--home <dir>] [--funnel-port 10000]` | Scripted setup: create the config and the database, then build Warden and install the launchd services. Without a saved OpenRouter API key, it asks for one in a terminal. Give `--api-key-file <file>` or `--api-key-from-env` to avoid the question. `setup --help` shows all options. |
 | `setup [--interactive] [--defaults] [--home <dir>] [--skip <step>]...` | Set up Warden step by step. `--home` picks the data folder. `--defaults` asks nothing, and keeps the colors on a terminal. |
@@ -941,8 +955,8 @@ See [Connect WhatsApp to Hosted Warden](bridge.md).
 | Command | Result |
 |---|---|
 | `trust log [n]` | Show the tool changes that Warden accepted automatically. |
-| `trust revoke <granola\|notion\|google>` | Stop the automatic accepts for an upstream at once. |
-| `trust set <granola\|notion\|google\|all> <auto\|strict\|default>` | Choose how a connector, or all of them, handles tool changes. |
+| `trust revoke <granola\|notion\|google\|superlist>` | Stop the automatic accepts for an upstream at once. |
+| `trust set <granola\|notion\|google\|superlist\|all> <auto\|strict\|default>` | Choose how a connector, or all of them, handles tool changes. |
 | `trust show` | Show which upstreams accept tool changes automatically. |
 
 **Vault**
@@ -990,7 +1004,7 @@ It cannot relax the rule that applies.
 The web app is the owner's control panel. It is the only place to create, change, or delete rules.
 It has three pages:
 
-- **Connections** lists the connectors (Gmail, Google Calendar, Google Drive, Notion, Granola, WhatsApp) and the agents. Each Google account shows once. "Connect" shows the command to run on the server. "Rules" opens the rules of one connector.
+- **Connections** lists the connectors (Gmail, Google Calendar, Google Drive, Notion, Granola, Superlist, WhatsApp) and the agents. Each Google account shows once. "Connect" shows the command to run on the server. "Rules" opens the rules of one connector.
 - **Audit** shows recent requests, approvals, denials, and rule changes. Filter by type and agent.
 - **Rules** lists the rules and old grants. Add, edit, or delete a rule there.
 
@@ -1262,15 +1276,103 @@ The approval prompt shows the title, the parent page, the workspace and the size
 Warden caches page facts for 3 minutes and limits each agent to 60 Notion calls a minute.
 Change the limits under `notion:` in `config.yaml`.
 
+## Superlist
+
+Warden reads the owner's Superlist lists and tasks, and adds new tasks, through the hosted Superlist MCP server.
+A typical use: an agent reads the commitments in a Granola meeting, looks for duplicates in Superlist, and adds the missing tasks with a due date.
+Every new task asks you first, unless you add an exact rule for new tasks in that list.
+Superlist works only on a self-hosted Warden. The hosted service does not offer it yet.
+
+### Connect
+
+1. Run `warden superlist connect` on the Warden computer.
+2. The command opens your browser. Sign in to Superlist and allow Warden.
+3. The browser goes to `http://127.0.0.1:<port>/callback`. The command then ends.
+4. Warden stores the tokens encrypted in `~/.config/warden/superlist/`.
+5. The `superlist_*` tools appear in connected agent sessions within a few seconds.
+
+To sign in from another computer, run `warden superlist connect --paste`. The steps are the same as for [Notion](#notion).
+
+Superlist has no read-only sign-in. The sign-in gives access to your full Superlist account.
+Warden calls only the six Superlist tools that it needs. It never edits, completes, deletes, assigns or shares a task.
+
+Run `warden superlist check` to see if Superlist changed a tool.
+Run `warden superlist check --accept` after you review the change.
+
+### Disconnect
+
+Run `warden superlist disconnect`. The command does these steps:
+
+1. It deletes every allow rule for Superlist, for each agent, also the rules that you made on the Rules page. The audit log records each one.
+2. It keeps your deny and ask rules.
+3. It closes the open Superlist requests and deletes their stored task text.
+4. It deletes the stored tokens.
+
+To end access at once, also remove Warden in your Superlist settings.
+
+### Tools
+
+- `superlist_list_lists`: the names and dates of up to 100 lists.
+- `superlist_get_list`: up to 100 tasks of one list, with status and due date, and the names of the lists in it.
+- `superlist_inbox`: up to 100 tasks of the inbox.
+- `superlist_get_task`: one task with its notes.
+- `superlist_search`: the names of tasks and lists. Superlist gives no due date here.
+- `superlist_create_task`: one new task with `title`, and optional `notes`, `list_uuid` and `due_date`. Without a list, the task goes to the inbox.
+
+An answer with `truncated: true` is not complete. An answer with `withheld: true` means that a rule holds something back.
+In both cases, a task that is absent can still exist.
+
+A due date has the form `YYYY-MM-DD`, or `YYYY-MM-DD HH:mm` in the time zone of your Superlist account.
+Warden asks Superlist to set no reminder.
+A title has up to 500 characters. Notes have up to 10,000 characters.
+In notes, a line such as `- [ ] text` becomes a subtask. The approval shows the number of these lines.
+Warden refuses text with hidden characters, because the approval cannot show it.
+
+### Rules
+
+| Target | Covers |
+|---|---|
+| All of Superlist (`superlist:*`) | Every list and task. |
+| The inbox (`superlist:inbox`) | The tasks in the inbox. |
+| A Superlist list (`superlist:list:<uuid>`) | The list, its tasks, and every list inside it. |
+
+On the Rules page, give the list name or the list ID. The kinds of request are `search` (list names and search), `read` (a list, the inbox or a task) and `create` (a new task).
+
+For reading:
+
+- The default is ask.
+- A deny rule wins at any level, and a deny for any agent wins over an allow for one agent.
+- Otherwise the nearest rule applies: the list, then the list above it, then all of Superlist.
+- Superlist does not say in which list a task is, when an agent reads the task by its ID or finds it with a search. A deny rule on any list or on the inbox then also denies that task. An ask rule on any list or on the inbox then also asks.
+
+For new tasks:
+
+- Every new task asks.
+- Only an allow rule for `create` on the exact list, or on the inbox, skips the question.
+- A rule for any kind of request, a rule on a list above, and a rule on all of Superlist never allow a new task. They can deny one.
+- A chat answer in the agent's own chat cannot approve a new task.
+
+### Approval and stored text
+
+The approval shows the list, the full title, the due date and the full notes. Warden adds exactly that task.
+If the list gets another name before the task is added, Warden closes the request. The agent must ask again.
+Warden sends each approved task one time. If the connection fails during the call, Warden does not know the result. It does not send the task again. Look in Superlist.
+
+Warden stores the task text only while the request is open. It deletes the text when the request is denied, withdrawn, expired or completed.
+It keeps the request ID, the list ID, the times, the result and a hash of the task. The audit log never has the title or the notes.
+The purpose that the agent gives stays in the audit log, as for every other source. An agent can repeat a title there.
+
+Each agent can make 60 Superlist calls a minute. Change the limit with `calls_per_minute` under `superlist:` in `config.yaml`.
+
 ## Tool changes (trusted upstreams)
 
-Granola, Notion and Gmail can change the schema of a tool.
+Granola, Notion, Superlist and Gmail can change the schema of a tool.
 Warden pins each connector's tools. By default a changed tool blocks that connector until you accept it with `warden <connector> check --accept` (strict pinning).
 
 You can let Warden accept changes on its own, for all connectors or for one:
 
 - In the web app: the Connections page has a setting for all connectors and one for each connector (Use the default, Auto-accept, Strict).
-- On the command line: `warden trust set <granola|notion|google|all> <auto|strict|default>`.
+- On the command line: `warden trust set <granola|notion|google|superlist|all> <auto|strict|default>`.
 - In `config.yaml`:
 
 ```yaml
@@ -1285,7 +1387,7 @@ Strict works at once, also in a running Warden. Auto-accept works after `warden 
 `warden trust revoke <upstream>` is the same as `warden trust set <upstream> strict`.
 
 Auto-accept applies only to the publisher's own server:
-`https://mcp.granola.ai`, `https://mcp.notion.com` and `https://gmailmcp.googleapis.com`.
+`https://mcp.granola.ai`, `https://mcp.notion.com`, `https://app.superlist.com` and `https://gmailmcp.googleapis.com`.
 If you point `mcp_url` or `gmail_mcp` to another server, strict pinning applies.
 
 When a connector that auto-accepts changes an allowlisted tool, Warden does these steps:
@@ -1301,7 +1403,7 @@ These rules do not change with auto-accept:
 - A missing allowlisted tool blocks the connector (for Granola, only the Warden tools that need it).
 - A new tool outside the allowlist stays hidden. Warden does not offer it and does not call it.
 
-A manual accept (`warden granola check --accept`, `warden notion check --accept`, `warden google check <id> --accept`) also writes one audit entry, with status `tool_change_manual_accepted`.
+A manual accept (`warden granola check --accept`, `warden notion check --accept`, `warden superlist check --accept`, `warden google check <id> --accept`) also writes one audit entry, with status `tool_change_manual_accepted`.
 
 Run `warden trust show` to see the state and `warden trust log` to see the changes that Warden accepted.
 The audit log records each change of the setting, with who made it (config, cli or web).

@@ -252,7 +252,8 @@ export class Call {
     const request = this.deps.pending.create({
       agent: this.agent, question: input.question, purpose: this.entry.purpose!, taskId: this.entry.task_id, items: input.items,
       approvalMode: this.ctx.agent.approval_mode,
-      payload: input.payload === undefined ? null : { connector: this.connector.id, version: this.connector.payload.version, payload: input.payload },
+      payload: input.payload === undefined ? null : { connector: this.connector.id, version: this.connector.payload.version, payload: input.payload,
+        ...(this.connector.payload.finished ? { finished: this.connector.payload.finished(input.payload) } : {}) },
     }, this.deps.approvalTtlHours);
     this.bind(request);
     return request;
@@ -283,7 +284,7 @@ export class Call {
     if (!request.items.some((item) => item.state === "pending")) return pending;
     const path = this.path();
     // The agent asks in its chat, so it needs the pending answer now. Chat cannot approve a change, so a change waits as usual.
-    if (path === "chat" && !(prompt.notion?.write || prompt.calendar?.create || prompt.drive?.write)) return pending;
+    if (path === "chat" && !(prompt.notion?.write || prompt.calendar?.create || prompt.drive?.write || prompt.superlist?.write)) return pending;
     const { signal } = this.ctx;
     const { syncWaitMs = 0, hosted } = this.deps;
     const now = () => (this.deps.now ?? (() => new Date()))().getTime();
@@ -431,6 +432,8 @@ export class Call {
         // The result entry and the stored result commit together. When the command is no longer in the intent state
         // (the owner reconciled it during the call), everything rolls back, also a give-back.
         if (step && !this.deps.executions.finish(step.commandId, step.outcome!, seq)) throw new Error("The write command is not open.");
+        // The request can be finished now. Its content then leaves the store in the same transaction as the result.
+        if (this.requestId) this.deps.pending.clearFinished(this.requestId);
         return result;
       });
     } finally { end(); }

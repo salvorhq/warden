@@ -202,10 +202,10 @@ describe("the service start decision", () => {
 describe("the optional sources", () => {
   const mac = sourceList("macos", false);
   it("lists WhatsApp on macOS only", () => {
-    expect(mac.map((s) => s.id)).toEqual(["google", "granola", "notion", "whatsapp"]);
-    expect(mac[3]!.label).toContain("needs Rust");
-    expect(sourceList("macos", true)[3]!.label).toBe("WhatsApp");
-    expect(sourceList("linux", false).map((s) => s.id)).toEqual(["google", "granola", "notion"]);
+    expect(mac.map((s) => s.id)).toEqual(["google", "granola", "notion", "superlist", "whatsapp"]);
+    expect(mac[4]!.label).toContain("needs Rust");
+    expect(sourceList("macos", true)[4]!.label).toBe("WhatsApp");
+    expect(sourceList("linux", false).map((s) => s.id)).toEqual(["google", "granola", "notion", "superlist"]);
   });
   it("reads numbers and names, with spaces or commas", () => {
     expect(parseSourcePicks("1 3", mac)!.map((s) => s.id)).toEqual(["google", "notion"]);
@@ -214,8 +214,8 @@ describe("the optional sources", () => {
     expect(parseSourcePicks("", mac)).toEqual([]);
   });
   it("refuses an unknown pick", () => {
-    expect(parseSourcePicks("5", mac)).toBeNull();
-    expect(parseSourcePicks("4", sourceList("linux", false))).toBeNull();
+    expect(parseSourcePicks("6", mac)).toBeNull();
+    expect(parseSourcePicks("5", sourceList("linux", false))).toBeNull();
     expect(parseSourcePicks("slack", mac)).toBeNull();
   });
   it("derives the Google account ID from the address", () => {

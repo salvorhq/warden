@@ -676,7 +676,7 @@ async function connectListed(opts: InteractiveOptions, sources: Source[], deps: 
 }
 
 const SOURCE_HINT: Readonly<Record<Source["id"], string>> = Object.freeze({
-  google: "Gmail, Calendar and Drive", granola: "meeting notes, read only", notion: "your workspace, every change asks you", whatsapp: "your chats, read only",
+  google: "Gmail, Calendar and Drive", granola: "meeting notes, read only", notion: "your workspace, every change asks you", superlist: "your lists and tasks, every new task asks you", whatsapp: "your chats, read only",
 });
 
 /** The source picker, then each sign-in. A source that fails does not stop the others. */
@@ -845,7 +845,7 @@ async function richSummary(opts: InteractiveOptions, rich: RichView, s: { failed
   return serverDown || serverUnchecked;
 }
 
-const SOURCE_ROW: Readonly<Record<Source["id"], RegExp>> = Object.freeze({ google: /^gmail /, granola: /^granola$/, notion: /^notion$/, whatsapp: /^whatsapp$/ });
+const SOURCE_ROW: Readonly<Record<Source["id"], RegExp>> = Object.freeze({ google: /^gmail /, granola: /^granola$/, notion: /^notion$/, superlist: /^superlist$/, whatsapp: /^whatsapp$/ });
 
 function connectedSources(rows: readonly Health[], sources: readonly Source[]): string[] {
   return sources.filter((s) => rows.some((r) => SOURCE_ROW[s.id].test(r.source) && !r.unset && r.status !== "fail" && r.status !== "info"))

@@ -50,6 +50,11 @@ export interface PayloadCodec<Op> {
    * such as a query approval that does not have its one generic item. Nothing is stored then.
    */
   check?(payload: Op, items: ApprovalItem[]): void;
+  /**
+   * The payload that stays when the request is finished: denied, expired, withdrawn, or delivered with a final result. It must
+   * hold no private content, and read() must accept it. Without this function the store keeps the full payload, as before.
+   */
+  finished?(payload: Op): unknown;
   /** Reads a payload that this connector wrote in the envelope. Returns null when it cannot read that version: the request then fails closed. */
   read(version: number, payload: unknown, request?: PendingRequest): Op | null;
 }

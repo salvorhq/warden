@@ -1,6 +1,6 @@
 /**
- * The ConnectorCredentialSource port (review B-MAJ-2, R-MAJ-3): the credentials of one hosted MCP connector, Granola
- * or Notion, in the shape that the connector sources, the status functions and the tool set use.
+ * The ConnectorCredentialSource port (review B-MAJ-2, R-MAJ-3): the credentials of one hosted MCP connector, Granola,
+ * Notion or Superlist, in the shape that the connector sources, the status functions and the tool set use.
  *
  * The context never holds a refresh token or an OAuth client secret through this port. It gets:
  * - load(): a read-only view (the connected resource, the tool pin, the tool review, the workspace). No token.
@@ -81,19 +81,22 @@ export interface ConnectorCredentialSource<V extends ConnectorView = ConnectorVi
 }
 
 export type GranolaCredentialSource = ConnectorCredentialSource<GranolaConnectorView, ToolAcceptance>;
+export type SuperlistCredentialSource = ConnectorCredentialSource<ConnectorView, ToolAcceptance>;
 export type NotionCredentialSource = ConnectorCredentialSource<NotionConnectorView, NotionToolAcceptance>;
 
 /** The connector credentials of one context. */
 export interface ConnectorCredentials {
   granola: GranolaCredentialSource;
   notion: NotionCredentialSource;
+  /** Self-hosted only. Absent: Superlist is not connected. The hosted profile ignores it. */
+  superlist?: SuperlistCredentialSource;
 }
 
 /**
  * What a hosted context uses when its caller passes no connector credentials: each connector is not connected, as
  * unavailableMessageSource is for WhatsApp. No file, no network call and no error at start; a call fails closed.
  */
-export function notConnectedCredentials(): ConnectorCredentials {
+export function notConnectedCredentials(): Required<ConnectorCredentials> {
   const none = <V extends ConnectorView, A extends ToolAcceptance>(label: string): ConnectorCredentialSource<V, A> => ({
     load: () => null,
     fresh: async () => { throw new Error(`${label} is not connected.`); },
@@ -101,5 +104,6 @@ export function notConnectedCredentials(): ConnectorCredentials {
     acceptTools: () => { throw new Error(`${label} is not connected.`); },
     stamp: () => "not_connected",
   });
-  return { granola: none<GranolaConnectorView, ToolAcceptance>("Granola"), notion: none<NotionConnectorView, NotionToolAcceptance>("Notion") };
+  return { granola: none<GranolaConnectorView, ToolAcceptance>("Granola"), notion: none<NotionConnectorView, NotionToolAcceptance>("Notion"),
+    superlist: none<ConnectorView, ToolAcceptance>("Superlist") };
 }

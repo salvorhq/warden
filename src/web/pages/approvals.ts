@@ -227,7 +227,8 @@ export function approvalPage(request: OwnerSummary, csrf: string, now: number, d
 ${canWithdraw ? html`<p>${status("allow", `${plural(canWithdraw, "item is", "items are")} approved and not delivered yet.`)}</p>` : ""}
 ${facts([
     ["Agent", nameOf(request.agent)],
-    ["Question", request.question],
+    // A write has its exact facts on their own lines, so the line breaks stay.
+    ["Question", request.question && html`<p class="lines">${request.question}</p>`],
     // Hosted only: the names read again from the upstream for this page. They are not stored.
     ["Details", details],
     ["Purpose", request.purpose],

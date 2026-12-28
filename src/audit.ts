@@ -95,7 +95,7 @@ export interface TrustChange {
 }
 
 export interface ToolChange {
-  upstream: "granola" | "notion" | "gmail";
+  upstream: "granola" | "notion" | "gmail" | "superlist";
   /** the publisher origin that Warden called. Trust applies only to this origin. a manual accept holds the origin of the configured URL. */
   origin: string;
   /** The Gmail account name. Gmail pins each account on its own. */

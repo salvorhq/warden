@@ -17,7 +17,7 @@ import { makeApp } from "./helpers.js";
 
 const NOW = Date.parse("2026-10-27T12:00:00Z");
 const NO_NOTION = { state: "not_connected" as const, workspace: null, tools: 0, hidden: [], changed: [], reviewedAt: null };
-const EMPTY: ConnectionsView = { whatsapp: { ok: false, cause: "not_configured", detail: "x" }, accounts: [], calendar: [], drive: [], notion: NO_NOTION, agents: [] };
+const EMPTY: ConnectionsView = { whatsapp: { ok: false, cause: "not_configured", detail: "x" }, accounts: [], calendar: [], drive: [], notion: NO_NOTION, superlist: { state: "not_connected" }, agents: [] };
 const ALL = [GMAIL_READONLY, CALENDAR_READONLY, CALENDAR_EVENTS, DRIVE_READONLY, DRIVE].join(" ");
 const READ = [GMAIL_READONLY, CALENDAR_READONLY, DRIVE_READONLY].join(" ");
 
@@ -52,7 +52,7 @@ const occurrences = (page: string, text: string) => page.split(text).length - 1;
 
 describe("Connections page connectors", () => {
   it("lists only the services that Warden supports, in a fixed order", () => {
-    expect(connectors(EMPTY, NOW).map((c) => c.id)).toEqual(["gmail", "google-calendar", "google-drive", "notion", "granola", "whatsapp"]);
+    expect(connectors(EMPTY, NOW).map((c) => c.id)).toEqual(["gmail", "google-calendar", "google-drive", "notion", "granola", "superlist", "whatsapp"]);
     const page = connectionsPage(EMPTY, NOW).html;
     const order = CONNECTOR_IDS.map((id) => page.indexOf(`id="${id}"`));
     expect(order.every((n) => n > 0)).toBe(true);
@@ -160,7 +160,7 @@ describe("Connections page connectors", () => {
     const page = connectionsPage({ ...EMPTY, granola: { state: "ok" },
       notion: { state: "ok", workspace: "Example Co", tools: 12, hidden: [], changed: [], reviewedAt: null } }, NOW).html;
     expect([...page.matchAll(/<tr class="svc" id="([^"]+)"/g)].map((m) => m[1]))
-      .toEqual(["notion", "granola", "gmail", "google-calendar", "google-drive", "whatsapp"]);
+      .toEqual(["notion", "granola", "gmail", "google-calendar", "google-drive", "superlist", "whatsapp"]);
     const row = rowOf(page, "notion");
     expect(row).toContain('<h3>Notion</h3><p>Example Co · <span class="count">12 tools</span></p>');
     expect(row).toContain('aria-label="Actions for Notion"');

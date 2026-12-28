@@ -31,7 +31,7 @@ describe("terminal lists", () => {
         purpose: "Prepare the agenda for the next project review with the team." }]),
       renderRules(ui, [{ id: 1, agent: "codex", decision: "ask", operation: "read", source: "owner",
         resource, created_by_request: null, created_at: date, note: null }]),
-      renderTrust(ui, { granola: true, notion: false, gmail: false }),
+      renderTrust(ui, { granola: true, notion: false, gmail: false, superlist: false }),
       renderServices(ui, [{ source: "Server", status: "ok", detail: "running (pid 42)" },
         { source: "WhatsApp reader", status: "warn", detail: "stopped", fix: "warden service start" }]),
     ];
@@ -47,7 +47,7 @@ describe("terminal lists", () => {
     const output = strip(views.flat().join("\n"));
     expect(output).toContain(resource);
     expect(output).toContain(id);
-    expect(output).toContain("  · granola  Auto-accept changes");
+    expect(output).toContain("  · granola    Auto-accept changes");
     expect(output).toContain("✗ work");
     expect(output).toContain("· codex");
     expect(output).toContain("warden approval show req_a3WT69mgVtZ1");
@@ -67,13 +67,13 @@ describe("terminal lists", () => {
       ...renderGoogle(ui, [{ id: "work", path: "api", address: "alex@example.com", status: "unavailable",
         status_detail: null, checked_at: null, calendar: "off", drive: "off" }]),
       ...renderApprovals(ui, [{ id: "req", agent: "codex", question: "Question?", purpose: "Task" }]),
-      ...renderTrust(ui, { granola: true, notion: false, gmail: false }),
+      ...renderTrust(ui, { granola: true, notion: false, gmail: false, superlist: false }),
       ...renderServices(ui, [{ source: "Server", status: "ok", detail: "running" },
         { source: "Dashboard", status: "warn", detail: "stopped" }]),
     ].map(strip);
     expect(lines).toContain(`  ${fail} FAIL work  alex@example.com ${dot} Gmail API ${dot} unavailable`);
     expect(lines).toContain(`  ${info} info codex  ${rail} Question?`);
-    expect(lines).toContain(`  ${info} info granola  Auto-accept changes`);
+    expect(lines).toContain(`  ${info} info granola    Auto-accept changes`);
     expect(lines).toContain(`  ${ok} ok   Server     running`);
     expect(lines).toContain("  ! warn Dashboard  stopped");
   });
@@ -170,7 +170,7 @@ describe("terminal lists", () => {
 
   it("explains trust changes in a dim footer without suggesting --accept", () => {
     const ui = terminal(60);
-    const output = renderTrust(ui, { granola: false, notion: false, gmail: false }).join("\n");
+    const output = renderTrust(ui, { granola: false, notion: false, gmail: false, superlist: false }).join("\n");
     expect(output).not.toMatch(/--accept|->|→/);
     expect(output).toContain(ui.tone("dim", "warden trust set <source> <auto|strict|default>"));
     expect(output).toContain(ui.tone("dim", "Auto-accept takes effect after warden service restart."));
@@ -218,8 +218,8 @@ describe("terminal lists", () => {
       for (const [cmd, expected] of Object.entries(records)) {
         const plain = await read(cmd);
         if (cmd === "trust show") {
-          expect(plain.slice(0, 3)).toEqual(expected);
-          expect(plain[3]).toMatch(/^Tool changes are strict by default:/);
+          expect(plain.slice(0, 4)).toEqual(expected);
+          expect(plain[4]).toMatch(/^Tool changes are strict by default:/);
         } else expect(plain).toEqual(expected);
         expect(await read(cmd, plainUi())).toEqual(plain);
         const forcedPipe = createUi({ stream: { isTTY: false, write() {} }, env: { FORCE_COLOR: "1" } });

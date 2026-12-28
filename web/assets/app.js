@@ -252,7 +252,7 @@ if (kind) {
     const target = document.getElementById("target-field");
     const op = document.getElementById("op-field");
     if (target) {
-      target.hidden = k === "email-all" || k === "whatsapp-all" || k === "granola-all" || k === "notion-all" || k === "gcal-all" || k === "gdrive-all";
+      target.hidden = k === "email-all" || k === "whatsapp-all" || k === "granola-all" || k === "notion-all" || k === "gcal-all" || k === "gdrive-all" || k === "superlist-all" || k === "superlist-inbox";
       const option = kind.selectedOptions[0];
       const input = target.querySelector("input");
       if (input && option) input.placeholder = option.getAttribute("data-placeholder") || "";
@@ -289,7 +289,7 @@ if (verb) {
     const operation = vault ? "*" : (form.elements.namedItem("operation")?.value || "*");
     // a calendar or Drive target uses its own verbs for the writes.
     const kind = kindField ? kindField.value : "";
-    const source = kindField ? (kind.startsWith("gcal-") ? "gcal" : kind.startsWith("gdrive-") ? "gdrive" : "") : verb.getAttribute("data-source") || "";
+    const source = kindField ? (kind.startsWith("gcal-") ? "gcal" : kind.startsWith("gdrive-") ? "gdrive" : kind.startsWith("superlist-") ? "superlist" : "") : verb.getAttribute("data-source") || "";
     const text = (source && !vault && verbs[`${decision}|${operation}|0|${source}`]) || verbs[`${decision}|${operation}|${vault ? 1 : 0}`];
     if (text) verb.textContent = text;
   };
@@ -375,7 +375,7 @@ if (kind) {
   const services = {
     email: ["gmail", "Gmail"], gcal: ["google-calendar", "Google Calendar"],
     gdrive: ["google-drive", "Google Drive"], whatsapp: ["whatsapp", "WhatsApp"],
-    notion: ["notion", "Notion"], granola: ["granola", "Granola"], label: ["vault", "Label"],
+    notion: ["notion", "Notion"], granola: ["granola", "Granola"], superlist: ["superlist", "Superlist"], label: ["vault", "Label"],
   };
   const preview = () => {
     const key = agent.value === "*" ? "*" : own(clients, agent.value);

@@ -46,6 +46,7 @@ globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) =>
   if (/(^|\.)(google\.com|googleapis\.com)$/.test(url.hostname)) throw new Error(`Tests must not reach Google: ${url.hostname}`);
   if (/(^|\.)granola\.ai$/.test(url.hostname)) throw new Error(`Tests must not reach Granola: ${url.hostname}`);
   if (/(^|\.)(notion\.com|notion\.so|notion\.site)$/.test(url.hostname)) throw new Error(`Tests must not reach Notion: ${url.hostname}`);
+  if (/(^|\.)superlist\.com$/.test(url.hostname)) throw new Error(`Tests must not reach Superlist: ${url.hostname}`);
   // Fakes do not need redirects. This also blocks a local redirect to a Google host.
   return realFetch(input, { ...init, redirect: "error" });
 }) as typeof fetch;

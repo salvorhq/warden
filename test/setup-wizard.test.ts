@@ -135,7 +135,7 @@ describe("setup wizard", { timeout: 4000 }, () => {
     const { code, text } = await wizard([YES, KEY_ANSWER, pick("Which sources", "a"), pick("Google client ID"), pick("Which agents")], {}, { platform: "linux" });
     expect(code).toBe(0);
     expect(text).toMatch(/· WhatsApp +macOS only/);
-    expect(commands.map(([id]) => id)).toEqual(["granola", "notion"]);
+    expect(commands.map(([id]) => id)).toEqual(["granola", "notion", "superlist"]);
     expect(text).toContain("also after you log out");
     expect(text).not.toMatch(/this Mac/i);
   });

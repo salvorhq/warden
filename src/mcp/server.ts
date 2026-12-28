@@ -20,6 +20,7 @@ import { driveResumeFields, registerDriveTools } from "./drive.js";
 import { messageResumeFields, registerMessageTools } from "./messages.js";
 import { granolaResumeFields, registerGranolaTools } from "./granola.js";
 import { notionResumeFields, registerNotionTools } from "./notion.js";
+import { registerSuperlistTools, superlistResumeFields } from "./superlist.js";
 import { registerFormProbe } from "./form-probe.js";
 import { buildInstructions } from "./instructions.js";
 import { registerFormExperiments, type ProbeTransportInfo } from "./form-experiments.js";
@@ -41,7 +42,7 @@ const output = {
   message: z.string().nullable(),
 };
 
-const resumeOutput = { ...output, ...messageResumeFields, ...granolaResumeFields, ...notionResumeFields, ...calendarResumeFields, ...driveResumeFields };
+const resumeOutput = { ...output, ...messageResumeFields, ...granolaResumeFields, ...notionResumeFields, ...calendarResumeFields, ...driveResumeFields, ...superlistResumeFields };
 
 /** What one MCP server knows of its transport. */
 export interface McpSessionOptions {
@@ -265,6 +266,7 @@ function buildTracked(app: App, config: Config, agent: AgentRow, session: McpSes
   // Notion has one source for each tool, because the pinned tool list decides which of them exist.
   const sourceTools: Record<string, RegisteredTool[]> = {
     granola: registerGranolaTools(server, app, context), gdrive: registerDriveTools(server, app, context), [CALENDAR_WRITE_TOOLS]: calendarTools.write,
+    superlist: registerSuperlistTools(server, app, context),
   };
   for (const [tool, registered] of Object.entries(registerNotionTools(server, app, context))) sourceTools[`notion:${tool}`] = [registered];
   const applyToolSet = (snapshot: Readonly<Record<string, boolean>>): string[] => {

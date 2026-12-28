@@ -136,6 +136,8 @@ export interface ApprovalPrompt {
   calendar?: { create: boolean };
   /** a Google Drive request. `question` holds the plain-language summary. */
   drive?: { write: boolean };
+  /** a Superlist request. `question` holds the whole request; for a new task, one line for each field and each line of the notes. */
+  superlist?: { write: boolean };
 }
 
 export type ApprovalResult =

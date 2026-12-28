@@ -41,6 +41,8 @@ export function openDb(path: string, guard?: LiveDbGuard, options: OpenOptions =
   }
   try {
     db.pragma("busy_timeout = 5000");
+    // SQLite overwrites deleted content with zeros, so the cleared email of a finished request does not stay in free pages.
+    db.pragma("secure_delete = ON");
     assertSchemaSupported(db);
     db.pragma("journal_mode = WAL");
     migrateSchema(db);

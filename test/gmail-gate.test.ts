@@ -484,6 +484,7 @@ describe("the sender of a new email is a person of the change (M48)", () => {
   it.each([["gmail_create_draft", "create"], ["gmail_update_draft", "update"]] as const)("%s: a deny that comes during the write of an allowed change stops it", async (tool, op) => {
     for (const [, moment, writes] of MOMENTS) {
       const s = make();
+      await savedByWarden(s);
       s.rule("email:work:*", "allow", op);
       moment(s, () => s.rule(`email://addr/${OWNER}`, "deny", "read"));
       const r = await call(s, tool);
@@ -495,6 +496,7 @@ describe("the sender of a new email is a person of the change (M48)", () => {
   it("an exact allow rule still works, and an ask rule on the account address does not count", async () => {
     for (const [tool, op] of [["gmail_create_draft", "create"], ["gmail_update_draft", "update"]] as const) {
       const s = make();
+      await savedByWarden(s);
       s.rule("email:work:*", "allow", op);
       s.rule(`email://addr/${OWNER}`, "ask", "*");
       expect(await call(s, tool)).toMatchObject({ written: true, pending: null });

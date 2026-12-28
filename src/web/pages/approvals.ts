@@ -15,7 +15,7 @@ import { csrfField, detailHeading, facts, flow, overflow, plural, queueState, se
 /* ---------- Approvals ---------- */
 
 const ITEM_STATE: Record<string, string> = {
-  pending: "Waits for you", approved_once: "Approved one time", approved_always: "Always approved", denied: "Denied", expired: "Expired", delivered: "Delivered",
+  pending: "Waits for you", approved_once: "Approved one time", approved_always: "Always approved", denied: "Denied", expired: "Expired", delivered: "Delivered", outcome_unknown: "Outcome unknown",
 };
 const itemState = (state: string) => ITEM_STATE[state] ?? state;
 const isApproved = (item: OwnerSummary["items"][number]) => item.state === "approved_once" || item.state === "approved_always";

@@ -17,8 +17,8 @@ import { gmailAccess, type GmailAccess } from "./accounts.js";
 import { allPeople, GMAIL_ID, GmailHttpError, headerAddresses, NotSentError, rawView, sameDraft, type GmailWriteApi, type MailView, type RawDraft, type SavedDraft, type ThreadMessage, type WriteReads } from "./api.js";
 import { withoutHidden } from "./characters.js";
 import { bodyContent, checkEmail, emailHash, EmailInputError, exactMessageIds, MAX_BODY, MAX_SUBJECT, rawMessage, recipients, replyToHeader, replyToValue, subjectText, threadSubject, type EmailContent } from "./mime.js";
-import type { OriginQuery } from "./origins.js";
-import type { GmailTool, GmailWritePolicy } from "./policy.js";
+import type { DraftAgent, OriginQuery } from "./origins.js";
+import type { GmailDecision, GmailTool, GmailWritePolicy } from "./policy.js";
 import { attachmentWords, cardText, emailBody, emailRows, GMAIL_CARD, mailBlocks, mailRows, oldRows, originalText, start, visibleLine, type GmailCard } from "./text.js";
 
 declare module "../types.js" {
@@ -91,11 +91,29 @@ export interface GmailOperation {
   originals?: string[] | null;
   /** The card does not show the whole text of the email or draft, so no rule can allow the change. */
   partial?: boolean;
+  /**
+   * gmail_update_draft only: the SHA-256 of the raw draft, when it is one plain text without attachments and this agent owns it
+   * (Dependencies.ownDraftHash). Without it, no rule allows the change. Each try of a write reads it again.
+   */
+  plain?: string;
   card: GmailCard;
   publicArgs: AuditArgs;
   /** What the purpose check compares with the purpose. It names no address and no text. */
   need: string; purposeFit: number | null;
 }
+
+/**
+ * What stays of the operation after the request is finished: which change it was, on which account, draft or message. It has no
+ * address, no subject and no text. The audit log has the same facts.
+ */
+export interface ClearedOperation {
+  version: 1; source: "gmail"; cleared: true; tool: GmailTool;
+  account: { id: string; created_at: string };
+  call: { kind: GmailCall["kind"]; draftId?: string; messageId?: string; hash: string };
+  publicArgs: AuditArgs;
+}
+type StoredOperation = GmailOperation | ClearedOperation;
+const isCleared = (op: StoredOperation): op is ClearedOperation => "cleared" in op;
 
 interface Dependencies {
   accounts: EmailAccountStore;
@@ -106,6 +124,8 @@ interface Dependencies {
   ownerAliases: () => string[];
   /** The SHA-256 of the raw draft that Gmail stored for the newest save of Warden. null: Warden has none. */
   savedDraftHash: (accountId: string, draftId: string) => string | null;
+  /** The same, but only for a draft that this agent created through Warden and that no other agent changed. null: every other draft. */
+  ownDraftHash: (agent: DraftAgent, accountId: string, draftId: string) => string | null;
   /** The IDs of the messages that a draft of Warden replies to or forwards. */
   originsOf: (draftId: string) => string[];
   /** The same for a draft, or an email that Warden sent, that a call names by its message ID. `threadId`: its thread, or null for a message that is not a draft now. */
@@ -116,17 +136,23 @@ interface Dependencies {
   lifecycle: Lifecycle;
 }
 interface Frame {
-  call: Call; ctx: CallContext; entry: AuditEntry; op?: GmailOperation;
+  call: Call; ctx: CallContext; entry: AuditEntry; op?: StoredOperation;
   answer?: ItemAnswer; answerChanged?: boolean;
+  /** A deny rule turned the owner's "allow" in the form into a denial. */
+  defeated?: boolean;
   /** What the agent must do before it tries an approved request again, after a failed write. */
   retry?: string;
   /** The check before a repeated approval form runs. A deny or a changed draft then ends the request (GmailFlow.finish). */
   rechecks?: boolean;
+  /** Gmail refused the change for good. The request then ends (GmailFlow.finish). */
+  ends?: boolean;
 }
 /** What the gate and the rules read of an operation. */
-type Judged = Pick<GmailOperation, "tool" | "account" | "scope" | "originals" | "partial"> & { purposeFit?: number | null };
+type Judged = Pick<GmailOperation, "tool" | "account" | "scope" | "originals" | "partial" | "plain"> & { purposeFit?: number | null };
 /** The gate before the approval, for the account of the call. It adds the recipients of the call. It gives the thread that it read. */
 type OpenGate = (found: Partial<GmailScope>) => Promise<ThreadMessage[] | null>;
+/** The gate right before a write. `draft`: the draft of the change, as this try read it. */
+type WriteGate = (reads: WriteReads, draft?: MailView) => Promise<void>;
 /** `stored`: the SHA-256 of the raw draft that Gmail holds after a create or an update. Absent: Warden could not read it. */
 interface Result { draftId: string | null; messageId: string | null; threadId: string | null; labelIds: string[] | null; stored?: string }
 
@@ -136,7 +162,7 @@ class Refusal extends Error {
 }
 /** A rule stops the write at the last check. `decision`: the reason for the audit. */
 class Stopped extends Refusal {
-  constructor(note: "denied" | "rules_changed", readonly decision: ResourceDecision) { super("not_available", note, null); }
+  constructor(note: "denied" | "rules_changed", readonly decision: ResourceDecision, message: string | null = null) { super("not_available", note, message); }
 }
 const EMPTY = (): GmailResponse => ({ status: "not_available", source: "gmail", account: null, draft_id: null, message_id: null, thread_id: null,
   label_ids: null, written: false, pending: null, message: null });
@@ -149,6 +175,9 @@ const SEND_DIRECT = "The owner can send this draft directly from Gmail.";
 const ORIGINAL_GONE = "Warden cannot find the original message or the whole thread of this email, so it cannot check the people in it.";
 const NO_ORIGINAL = `${ORIGINAL_GONE} The owner can make this change in Gmail.`;
 const PEOPLE_UNREAD = "Warden cannot read every address in the headers of this email, its thread or its original message, so it cannot check the people in it.";
+const UNREAD_SEND = `${PEOPLE_UNREAD} ${SEND_DIRECT}`;
+const NO_RULE_NOW = "No rule allows this change of the draft now. Warden made no change. Submit a new request, so that the owner can answer it.";
+const CLEARED: GmailCard["rows"] = [{ label: "Content", value: "Cleared, because this request is finished." }];
 const UNREAD_PEOPLE = `${PEOPLE_UNREAD} The owner can make this change in Gmail.`;
 const NO_RECIPIENT = "The draft has no recipient.";
 const DRAFT_SOURCE = "Warden cannot reply to or forward an unsent draft. Use gmail_update_draft to change the draft, or give the id of a message that was sent or received.";
@@ -195,6 +224,8 @@ const answeredId = (mail: Pick<MailView, "inReplyTo" | "references">): string | 
 };
 /** The tools that write a new email or a new text of a draft. Its From is always the address of the account, so that address is a person of the change. */
 const COMPOSES: ReadonlySet<GmailTool> = new Set<GmailTool>(["gmail_create_draft", "gmail_update_draft", "gmail_send_message"]);
+/** The tools that save the text of a draft. */
+const DRAFT_SAVES: ReadonlySet<GmailTool> = new Set<GmailTool>(["gmail_create_draft", "gmail_update_draft"]);
 /** The tools that change a draft and send nothing. The message of the call is then a draft, also without its label. */
 const DRAFT_TOOLS: ReadonlySet<GmailTool> = new Set<GmailTool>(["gmail_update_draft", "gmail_delete_draft"]);
 /**
@@ -213,6 +244,19 @@ const isStored = (value: unknown): value is GmailOperation => {
   return !!op && typeof op === "object" && op.version === 1 && op.source === "gmail" && typeof op.tool === "string" &&
     !!op.call && typeof op.call.kind === "string" && op.tool === `gmail_${op.call.kind}` && !!op.account && !!op.card;
 };
+const isClearedOperation = (value: unknown): value is ClearedOperation => {
+  const op = value as Partial<ClearedOperation> | null;
+  return !!op && typeof op === "object" && op.cleared === true && op.version === 1 && op.source === "gmail" && typeof op.tool === "string" &&
+    !!op.call && op.tool === `gmail_${op.call.kind}` && typeof op.account?.id === "string" && !!op.publicArgs;
+};
+/** PayloadCodec.clear. An operation that this Warden cannot read keeps nothing. */
+export const clearedOperation = (value: unknown): ClearedOperation | { cleared: true } => {
+  if (isClearedOperation(value)) return value;
+  if (!isStored(value)) return { cleared: true };
+  const { tool, account, call, publicArgs } = value;
+  return { version: 1, source: "gmail", cleared: true, tool, account: { id: account.id, created_at: account.created_at },
+    call: { kind: call.kind, ...("draftId" in call ? { draftId: call.draftId } : {}), ...("messageId" in call ? { messageId: call.messageId } : {}), hash: contentHash(call as GmailCall) }, publicArgs };
+};
 /** The hash of the approved content is computed again, so a stored row that changed cannot run. */
 const intact = (call: GmailCall): boolean => {
   switch (call.kind) {
@@ -229,9 +273,9 @@ const intact = (call: GmailCall): boolean => {
  * Before the approval, Warden reads the message or draft that the prompt shows. That text goes to the owner, never to the agent.
  */
 export class GmailFlow {
-  readonly connector: Connector<GmailOperation>;
+  readonly connector: Connector<StoredOperation>;
   constructor(private readonly deps: Dependencies) {
-    this.connector = deps.lifecycle.register<Connector<GmailOperation>>({
+    this.connector = deps.lifecycle.register<Connector<StoredOperation>>({
       id: "gmail", source: "gmail", needsPurpose: true,
       tools: [
         { name: "gmail_create_draft", handler: (ctx, input: EmailInput) => this.createDraft(ctx, input) },
@@ -244,15 +288,23 @@ export class GmailFlow {
       ],
       available: () => this.available(),
       payload: { version: 1, check: (_op, items) => assertWholeRequestItem(items, GMAIL_REQUEST_ITEM), adopt: () => null,
-        read: (version, payload) => version === 1 && isStored(payload) ? payload : null },
+        read: (version, payload) => version === 1 && (isStored(payload) || isClearedOperation(payload)) ? payload : null, clear: clearedOperation },
       resume: async (ctx, requestId, answer) => ({ ...(await this.resume(ctx, requestId, answer)), items: [] }),
       owner: {
         // The request row and the audit log hold the headline only. The owner reads the full text here.
-        summary: (request, op) => ({ ...ownerBase(request), question: cardText(op.card), operation: { op: op.tool, args: op.publicArgs }, granola: null, notion: null,
-          items: [{ resource: GMAIL_REQUEST_ITEM, description: "Gmail change", reason: "Allow this one Gmail change.",
-            state: request.items.find((item) => item.state === "pending")?.state ?? request.items[0]?.state ?? "expired", count: null }], [GMAIL_CARD]: op.card }),
+        summary: (request, op, writeState) => {
+          const state = request.items.find((item) => item.state === "pending")?.state ?? request.items[0]?.state ?? "expired";
+          const finished = state !== "pending" && !approved(state);
+          const card = isCleared(op) ? { headline: request.question ?? "Gmail change", rows: CLEARED, blocks: [] } : op.card;
+          return { ...ownerBase(request), question: cardText(card), operation: { op: op.tool, args: op.publicArgs }, granola: null, notion: null,
+          items: [{ resource: GMAIL_REQUEST_ITEM, description: "Gmail change", reason: finished ? "" : "Allow this one Gmail change.",
+            // The claim of the approval does not prove that Gmail made the change.
+            state: state === "delivered" && ["intent", "outcome_unknown"].includes(writeState?.() ?? "") ? "outcome_unknown" : state, count: null }], [GMAIL_CARD]: card };
+        },
         review: (request, op, answer, resource) => wholeRequestReview({ request, answer, resource, item: GMAIL_REQUEST_ITEM,
-          what: "Gmail request", question: op.card.headline, source: "gmail", args: op.publicArgs }),
+          what: "Gmail request", question: isCleared(op) ? request.question ?? "Gmail change" : op.card.headline, source: "gmail", args: op.publicArgs,
+          // A deny rule of this moment defeats the owner's "allow". The gate checks everything again before the write.
+          answers: (selected) => Object.fromEntries(selected.map((i) => [i.resource, answer === "allow_once" && this.deniedNow(op, { id: request.agent, created_at: "" }) ? "deny" as const : answer])) }),
       },
     });
   }
@@ -374,7 +426,10 @@ export class GmailFlow {
       if (inReplyTo || references.length) this.sameSubject(given.subject, draft.subject);
       const email = checkEmail({ from: account.address, ...given, threadId: draft.threadId, inReplyTo, references, ...(replyTo === undefined ? {} : { replyTo }) }, false);
       const hash = emailHash(email);
-      return this.start(frame, account, { tool: "gmail_update_draft", call: { kind: "update_draft", draftId, before: draft.hash, email, hash },
+      // Only a draft of this agent can go without a question, so only then Warden needs its exact bytes.
+      const own = this.deps.ownDraftHash(frame.ctx.agent, account.id, draftId);
+      const plain = own === null ? null : await this.read(() => this.plainHash(this.deps.apiFor(account), draftId, draft));
+      return this.start(frame, account, { tool: "gmail_update_draft", ...(plain === null ? {} : { plain }), call: { kind: "update_draft", draftId, before: draft.hash, email, hash },
         scope: { ...scope, people: allPeople([[email.from], email.to, email.cc, email.bcc, draft.people]) }, ...partial,
         card: { headline: "Change a draft. The new version replaces the old one.", rows: [this.accountRow(account), ...emailRows(email),
           ...oldRows(draft),
@@ -668,12 +723,27 @@ export class GmailFlow {
     return { mail, scope };
   }
 
+  /** The SHA-256 of the raw draft, when it is the draft of `view` and only one plain text. null: it has HTML, an attachment, another part or another form. */
+  private async plainHash(reads: Pick<WriteReads, "rawDraft">, draftId: string, view: MailView): Promise<string | null> {
+    const whole = (mail: MailView | null) => !!mail && mail.simple && mail.complete && !mail.unreadable && !mail.attachments.length && !mail.inlineFiles.length;
+    if (!whole(view)) return null;
+    const content = await reads.rawDraft(draftId);
+    return content && sameDraft(view, content) && whole(rawView(content)) ? this.rawHash(content) : null;
+  }
+
   /* ---------- Authorization ---------- */
 
-  private decide(op: Judged, agent: string, purposeFit = op.purposeFit ?? null): ResourceDecision {
-    const { people, saved } = op.scope;
-    return this.deps.policy.decide({ agent, tool: op.tool, account: op.account.id, people, saved, own: this.own(op.account.address), ...(op.originals === undefined ? {} : { originals: op.originals }), ...(op.partial ? { partial: true } : {}), purposeFit });
+  private decide(op: Judged, agent: DraftAgent, purposeFit = op.purposeFit ?? null): GmailDecision {
+    const { people, saved, draftId } = op.scope;
+    // A local read of the audit log, so each decision has the owner of the draft at this moment.
+    const ownDraft = op.tool === "gmail_update_draft" && op.plain !== undefined && draftId !== undefined && this.deps.ownDraftHash(agent, op.account.id, draftId) === op.plain;
+    return this.deps.policy.decide({ agent: agent.id, ownDraft, tool: op.tool, account: op.account.id, people, saved, own: this.own(op.account.address), ...(op.originals === undefined ? {} : { originals: op.originals }), ...(op.partial ? { partial: true } : {}), purposeFit });
   }
+  /** True when a deny rule covers the stored people of the change at this moment. Local facts only, so an owner answer can use it in its transaction. */
+  private deniedNow(op: StoredOperation, agent: DraftAgent): boolean { return !isCleared(op) && this.decide(op, agent).kind === "deny"; }
+  /** The end of a call that a rule denies. When Warden only cannot read an address, the owner can still send the draft, so the agent hears how. */
+  private denied(tool: GmailTool, decision: GmailDecision): Stopped { return new Stopped("denied", decision, this.deniedMessage(tool, decision)); }
+  private deniedMessage(tool: GmailTool, decision: GmailDecision): string | null { return decision.unread && tool === "gmail_send_draft" ? UNREAD_SEND : null; }
   /** The account is still the same one, and it can still write. Local facts only, so no request comes between this and a write. */
   private usable(bound: GmailOperation["account"]): EmailAccountRow {
     const account = this.deps.accounts.get(bound.id);
@@ -688,10 +758,10 @@ export class GmailFlow {
    * `write`: how the change is permitted. A repeated form has the same check as the approved write. Absent: before the request exists.
    */
   private async gate(frame: Frame, op: Judged, reads: WriteReads, write?: { viaApproval: boolean }): Promise<{ thread: ThreadMessage[] | null; originals?: string[] | null }> {
-    const judge = (now: Judged): ResourceDecision => {
+    const judge = (now: Judged): GmailDecision => {
       this.usable(op.account);
-      const decision = write ? this.decide(now, frame.ctx.agent.id) : this.decide(now, frame.ctx.agent.id, 1);
-      if (decision.kind === "deny") throw new Stopped("denied", decision);
+      const decision = write ? this.decide(now, frame.ctx.agent) : this.decide(now, frame.ctx.agent, 1);
+      if (decision.kind === "deny") throw this.denied(op.tool, decision);
       return decision;
     };
     // Without a request to Gmail when the known people are enough for a deny.
@@ -728,11 +798,11 @@ export class GmailFlow {
     const decision = judge(originals === undefined ? op : { ...op, originals });
     // An address that Warden cannot read can be one that a rule denies. No approval can replace that check.
     const unread = op.scope.people === null || originals === null;
-    if (unread && !write) throw new Refusal("not_available", "unreadable_people", op.tool === "gmail_send_draft" ? `${PEOPLE_UNREAD} ${SEND_DIRECT}` : UNREAD_PEOPLE);
+    if (unread && !write) throw new Refusal("not_available", "unreadable_people", op.tool === "gmail_send_draft" ? UNREAD_SEND : UNREAD_PEOPLE);
     if (gone && !write && op.tool === "gmail_send_draft" && self !== null && !op.scope.known[self]?.length) throw new Refusal("not_available", "no_recipient", NO_RECIPIENT);
-    if (unread && op.tool === "gmail_send_draft") throw new Refusal("not_available", "stale_gmail_request", `${PEOPLE_UNREAD} ${SEND_DIRECT}`);
+    if (unread && op.tool === "gmail_send_draft") throw new Refusal("not_available", "stale_gmail_request", UNREAD_SEND);
     if (gone || unread) throw write ? new Refusal("not_available", "stale_gmail_request", THREAD_CHANGED) : new Refusal("not_available", "unknown_original", op.tool === "gmail_send_draft" ? `${ORIGINAL_GONE} ${SEND_DIRECT}` : NO_ORIGINAL);
-    if (write && !write.viaApproval && decision.kind !== "allow") throw new Stopped("rules_changed", decision);
+    if (write && !write.viaApproval && decision.kind !== "allow") throw new Stopped("rules_changed", decision, op.tool === "gmail_update_draft" ? NO_RULE_NOW : null);
     return { thread, ...(originals === undefined ? {} : { originals }) };
   }
   private async start(frame: Frame, account: EmailAccountRow, input: Omit<GmailOperation, "version" | "source" | "purposeFit" | "account" | "originals">): Promise<GmailResponse> {
@@ -760,8 +830,8 @@ export class GmailFlow {
   }
   /** The decision of the rules now. A deny ends the call. */
   private notDenied(frame: Frame, op: GmailOperation): ResourceDecision {
-    const decision = this.decide(op, frame.ctx.agent.id);
-    if (decision.kind === "deny") throw new Stopped("denied", decision);
+    const decision = this.decide(op, frame.ctx.agent);
+    if (decision.kind === "deny") throw this.denied(op.tool, decision);
     return decision;
   }
   /**
@@ -769,7 +839,7 @@ export class GmailFlow {
    * the ones of the request, as for the write itself. False: the request has an answer now, so no form opens and `complete` decides.
    */
   private async recheck(frame: Frame): Promise<boolean> {
-    const op = frame.op!;
+    const op = this.live(frame);
     const waits = () => this.request(frame)?.items[0]?.state === "pending";
     frame.rechecks = true;
     try {
@@ -785,13 +855,20 @@ export class GmailFlow {
     frame.rechecks = false;
     return waits();
   }
+  /** The operation with its content. A finished request has none, and it can only give its result. */
+  private live(frame: Frame): GmailOperation {
+    if (!frame.op || isCleared(frame.op)) throw new Refusal("not_available", "stale_gmail_request", null);
+    return frame.op;
+  }
   private item(): ApprovalItem { return { uri: GMAIL_REQUEST_ITEM, description: "Gmail change", reason: "Approval required." }; }
   private request(frame: Frame): PendingRequest | undefined {
     frame.call.assertAuthorized();
     if (!frame.call.requestId) return undefined;
     const request = frame.call.request();
-    const stored = frame.call.payloadOf<GmailOperation>(request);
-    if (!request || request.agent !== frame.ctx.agent.id || !stored || JSON.stringify(stored) !== JSON.stringify(frame.op)) throw new Error("The approval authority changed.");
+    const stored = frame.call.payloadOf<StoredOperation>(request);
+    // Another surface can finish the request during this call. The row then has only the cleared form of the same operation.
+    const known = stored && isCleared(stored) ? clearedOperation(frame.op) : frame.op;
+    if (!request || request.agent !== frame.ctx.agent.id || !stored || JSON.stringify(stored) !== JSON.stringify(known)) throw new Error("The approval authority changed.");
     return request;
   }
   private async prompt(frame: Frame, request: PendingRequest): Promise<void> {
@@ -799,13 +876,17 @@ export class GmailFlow {
     const path = approvalPath(frame.ctx);
     frame.entry.approval_path = path === "chat" ? "owner" : path; frame.entry.weak = false;
     if (request.items[0]?.state !== "pending") return;
-    const result = await frame.call.prompt({ question: cardText(frame.op!.card), purpose: request.purpose, items: [this.item()], gmail: true });
+    const result = await frame.call.prompt({ question: cardText(this.live(frame).card), purpose: request.purpose, items: [this.item()], gmail: true });
     const answer = result.kind === "answered" ? result.answers[GMAIL_REQUEST_ITEM] : undefined;
     if (answer !== undefined) this.answer(frame, answer === "allow_once" ? "allow_once" : "deny");
   }
   private answer(frame: Frame, answer: ItemAnswer): void {
-    frame.answer = answer;
-    frame.answerChanged = frame.call.answer({ [GMAIL_REQUEST_ITEM]: answer }).length > 0;
+    let denied = false;
+    const changed = frame.call.answer(() => {
+      denied = answer === "allow_once" && this.deniedNow(this.live(frame), frame.ctx.agent);
+      return { [GMAIL_REQUEST_ITEM]: denied ? "deny" : answer };
+    }).length > 0;
+    frame.answer = answer; frame.answerChanged = changed && !denied; frame.defeated = changed && denied;
   }
   private complete(frame: Frame): Promise<GmailResponse> {
     return frame.call.exclusive(async () => {
@@ -821,7 +902,7 @@ export class GmailFlow {
     return this.run(ctx, { tool: answer === undefined ? "check_request" : "approve_request", purpose: null, taskId: null }, async (frame) => {
       if (!textWithin(requestId, 100) || answer !== undefined && !["allow_once", "deny"].includes(answer)) throw this.bad();
       const request = frame.call.stored(requestId);
-      const stored = frame.call.payloadOf<GmailOperation>(request);
+      const stored = frame.call.payloadOf<StoredOperation>(request);
       if (!request || !stored || request.agent !== ctx.agent.id) throw new Refusal("not_available", "unknown_request", null);
       frame.op = stored; frame.call.adopt(request);
       Object.assign(frame.entry, { purpose: request.purpose, task_id: request.task_id, args: stored.publicArgs });
@@ -849,17 +930,17 @@ export class GmailFlow {
    * the write-intent entry. When any part fails, nothing is claimed and Gmail is not called.
    */
   private begin(frame: Frame, viaApproval: boolean): { decision: ResourceDecision; account: EmailAccountRow } | { response: GmailResponse } {
-    const op = frame.op!;
+    const op = this.live(frame);
     return frame.call.intent((ledger) => {
       const request = this.request(frame);
       const earlier = request ? ledger.started(GMAIL_REQUEST_ITEM) : undefined;
       if (earlier) return { response: this.receipt(frame, earlier) };
-      const decision = this.decide(op, frame.ctx.agent.id);
+      const decision = this.decide(op, frame.ctx.agent);
       if (decision.kind === "deny") {
         ledger.deny([GMAIL_REQUEST_ITEM]);
-        return { response: this.finish(frame, "denied") };
+        return { response: this.finish(frame, "denied", this.deniedMessage(op.tool, decision)) };
       }
-      if (!viaApproval && decision.kind !== "allow") return { response: this.finish(frame, "rules_changed") };
+      if (!viaApproval && decision.kind !== "allow") return { response: this.finish(frame, "rules_changed", op.tool === "gmail_update_draft" ? NO_RULE_NOW : null) };
       let account: EmailAccountRow;
       try { account = this.usable(op.account); } catch (error) {
         if (error instanceof Refusal) return { response: this.finish(frame, error.note, error.agentMessage) };
@@ -885,10 +966,20 @@ export class GmailFlow {
   private async execute(frame: Frame, viaApproval: boolean): Promise<GmailResponse> {
     const begun = this.begin(frame, viaApproval);
     if ("response" in begun) return begun.response;
-    const op = frame.op!;
+    const op = this.live(frame);
     const { decision } = begun;
+    // A rule allows a change of a draft only while the draft belongs to this agent. So each try reads the exact draft again.
+    const gate: WriteGate = async (reads, draft) => {
+      let now: Judged = op;
+      if (op.call.kind === "update_draft" && !viaApproval) {
+        const { plain: _before, ...rest } = op;
+        const plain = draft ? await this.plainHash(reads, op.call.draftId, draft) : null;
+        now = plain === null ? rest : { ...rest, plain };
+      }
+      await this.gate(frame, now, reads, { viaApproval });
+    };
     const api = this.deps.apiFor(begun.account);
-    const sent = await frame.call.send((sending) => this.write(api, op, async (reads) => { await this.gate(frame, op, reads, { viaApproval }); }, sending), refusedByGmail, statusOfGmail);
+    const sent = await frame.call.send((sending) => this.write(api, op, gate, sending), refusedByGmail, statusOfGmail);
     const record = (work: () => GmailResponse) => frame.call.result(work, () => ({ ...EMPTY(), message: WRITE_UNRECORDED_MESSAGE }));
     if ("error" in sent) {
       // Only proof that Gmail made no change gives the approval back.
@@ -896,7 +987,9 @@ export class GmailFlow {
       let refusal: Refusal;
       try { refusal = this.sourceRefusal(sent.error); } catch { refusal = new Refusal("not_available", "operation_failed", null); }
       frame.retry = refusal.retry;
-      return record(() => this.finish(frame, refusal.note, refusal.agentMessage, undefined, refusal instanceof Stopped ? refusal.decision : undefined));
+      // Gmail refuses the same change each time, so the approval has no more use, and the request ends.
+      frame.ends = refusal.retry === NO_RETRY;
+      return record(() => this.finish(frame, refusal.note, frame.ends ? `${refusal.agentMessage} ${NO_RETRY}` : refusal.agentMessage, undefined, refusal instanceof Stopped ? refusal.decision : undefined));
     }
     if (!frame.call.authorized) {
       // The change is made, and the audit says so. The caller is gone or lost its authority, so it gets nothing.
@@ -922,13 +1015,13 @@ export class GmailFlow {
    * Step 2. A draft is read again right before the change, with the token of the change, and again after HTTP 401.
    * When it is not the one that the owner saw, the check throws, and Gmail gets no change. `gate` is the last request of each check.
    */
-  private async write(api: GmailWriteApi, { call, account }: GmailOperation, gate: (reads: WriteReads) => Promise<void>, sending: () => void): Promise<Result> {
+  private async write(api: GmailWriteApi, { call, account }: GmailOperation, gate: WriteGate, sending: () => void): Promise<Result> {
     const raw = (email: EmailContent) => rawMessage(email, this.deps.now?.());
     const none: Result = { draftId: null, messageId: null, threadId: null, labelIds: null };
     const same = (draftId: string, hash: string) => async (reads: WriteReads) => {
       const draft = await reads.draft(draftId);
       if (draft?.hash !== hash) throw new Refusal("not_available", "stale_gmail_request", DRAFT_CHANGED);
-      await gate(reads);
+      await gate(reads, draft);
     };
     /** The reads with the token of the last try, which is the one that saved the draft. */
     let last: WriteReads | undefined;
@@ -975,8 +1068,8 @@ export class GmailFlow {
 
   /* ---------- Answer and audit ---------- */
 
-  private resourceOf(op: GmailOperation): string {
-    return "messageId" in op.call ? messageUri(op.account.id, op.call.messageId) : accountScope(op.account.id);
+  private resourceOf(op: StoredOperation): string {
+    return "messageId" in op.call && op.call.messageId !== undefined ? messageUri(op.account.id, op.call.messageId) : accountScope(op.account.id);
   }
 
   /** sha256 of the bytes of the raw message. */
@@ -986,20 +1079,23 @@ export class GmailFlow {
   private finish(frame: Frame, outcome: string, message: string | null = null, result?: Result, decision?: ResourceDecision, note?: string): GmailResponse {
     const op = frame.op;
     const step = frame.call.write?.outcome ? frame.call.write : undefined;
-    return frame.call.commit(() => op && !decision ? this.decide(op, frame.ctx.agent.id) : undefined, (ledger, fresh): GmailResponse => {
+    return frame.call.commit(() => op && !decision && !isCleared(op) ? this.decide(op, frame.ctx.agent) : undefined, (ledger, fresh): GmailResponse => {
       // A changed draft never becomes the approved one again, and a deny rule defeats the approval. So the approval ends here.
-      if ((step?.outcome === "failed_before_send" || frame.rechecks) && (outcome === "stale_gmail_request" || outcome === "denied")) ledger.deny([GMAIL_REQUEST_ITEM]);
+      if (frame.ends || (step?.outcome === "failed_before_send" || frame.rechecks) && (outcome === "stale_gmail_request" || outcome === "denied")) ledger.deny([GMAIL_REQUEST_ITEM]);
+      // A deny in the audit also ends the request, also when this call only asked for its state. The owner cannot approve it after that.
+      else if (fresh?.kind === "deny" && ledger.deny([GMAIL_REQUEST_ITEM]).length) { outcome = "denied"; message = this.deniedMessage(op!.tool, fresh); }
       const request = ledger.request();
       if (op) {
-        const current = decision ?? fresh!;
+        // A finished request has no people any more, so no rule can judge it. The entry says only what became of it.
+        const current: ResourceDecision = decision ?? fresh ?? { resource: this.resourceOf(op), kind: "ask", ruleSource: "default", reason: "the request is finished" };
         frame.entry.items.push({ resource: this.resourceOf(op), rule: current.reason, rule_source: current.ruleSource, decision: current.kind, account: op.account.id,
           outcome: result ? "written" : outcome === "already_delivered" || outcome === "denied" ? outcome : "not_returned", delivered_count: result ? 1 : 0,
-          ...(result ? { content_sha256: contentHash(op.call) } : {}) });
+          ...(result && !isCleared(op) ? { content_sha256: contentHash(op.call) } : {}) });
       }
       if (request && op) {
         const state = request.items[0]!.state;
         const claimed = !!step?.claimed.length;
-        const item: AuditItem = { resource: GMAIL_REQUEST_ITEM, rule: "query approval", decision: "ask",
+        const item: AuditItem = { resource: GMAIL_REQUEST_ITEM, rule: "query approval", decision: frame.defeated ? "deny" : "ask",
           outcome: claimed && result ? "written" : claimed && step!.outcome === "outcome_unknown" ? "outcome_unknown" : state === "delivered" ? "already_delivered" : state, delivered_count: result ? 1 : 0 };
         if (frame.answer) { if (frame.answerChanged) item.approval = frame.answer; else item.ignored_answer = frame.answer; }
         frame.entry.items.push(item);
@@ -1010,6 +1106,8 @@ export class GmailFlow {
       if (op && result) frame.entry.args = { ...op.publicArgs, written: true, ...(result.draftId ? { draft_id: result.draftId } : {}), ...(result.messageId ? { message_id: result.messageId } : {}),
         // gmail_send_draft sends only a draft with this exact raw message (savedDraftHash).
         ...(result.stored ? { stored_sha256: result.stored } : {}),
+        // With the agent of the entry, it says which agent owns the draft (ownDraftHash).
+        ...(DRAFT_SAVES.has(op.tool) ? { agent_added_at: frame.ctx.agent.created_at } : {}),
         // The thread finds the original messages again after an edit of a draft in Gmail (messageOrigins).
         ...((result.draftId || op.tool === "gmail_send_message") && result.threadId ? { thread_id: result.threadId } : {}) };
       if (note) frame.entry.note = note;

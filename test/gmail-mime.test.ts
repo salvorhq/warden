@@ -163,13 +163,13 @@ describe("input checks", () => {
 
   it("shows hidden characters to the owner", () => {
     expect(visible("a\u202eb\u200bc\nd")).toBe("a[U+202E]b[U+200B]c\nd");
-    // Each joiner is refused, also in an emoji, in a Persian word and between two Devanagari digits.
-    for (const text of ["\u{1f468}\u200d\u{1f469}", "\u{1f3f3}\ufe0f", "\u0645\u06cc\u200c\u062e", "\u0967\u200d\u0968"]) {
+    // Each joiner is refused outside a whole emoji: between two people that make no emoji, in a Persian word and between two Devanagari digits.
+    for (const text of ["\u{1f468}\u200d\u{1f469}", "\u0645\u06cc\u200c\u062e", "\u0967\u200d\u0968"]) {
       expect(() => bodyContent(text)).toThrow(EmailInputError);
       expect(() => subjectText(text)).toThrow(EmailInputError);
       expect(withoutHidden(text)).toBe(text.replace(/[\u200c\u200d\ufe0f]/g, ""));
     }
-    for (const [text, clean, name] of [["a\u200db", "ab", "U+200D"], ["co\u00adop", "coop", "U+00AD"], ["1\ufe0f", "1", "U+FE0F"], ["a\u3164b", "ab", "U+3164"], ["\u{e000}\u{1f467}", "\u{1f467}", "U+E000"], ["a\u2800b", "ab", "U+2800"], ["x\ufeff", "x", "U+FEFF"]] as const) {
+    for (const [text, clean, name] of [["a\u200db", "ab", "U+200D"], ["co\u00adop", "coop", "U+00AD"], ["b\ufe0f", "b", "U+FE0F"], ["a\u3164b", "ab", "U+3164"], ["\u{e000}\u{1f467}", "\u{1f467}", "U+E000"], ["a\u2800b", "ab", "U+2800"], ["x\ufeff", "x", "U+FEFF"]] as const) {
       expect(withoutHidden(text)).toBe(clean);
       expect(visible(text)).toContain(`[${name}]`);
       expect(() => bodyContent(text)).toThrow(name);

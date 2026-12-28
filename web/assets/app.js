@@ -264,6 +264,18 @@ if (kind) {
   };
   kind.addEventListener("change", sync);
   sync();
+  // An email target has another phrase when the new rule also covers changes, as in the form that changes a rule.
+  const phrased = [...document.querySelectorAll("#kind option[data-phrases]")].map((option) => [option, JSON.parse(option.getAttribute("data-phrases"))]);
+  const name = () => {
+    const key = `${kind.form.elements.namedItem("decision").value}|${kind.form.elements.namedItem("operation").value}`;
+    for (const [option, phrases] of phrased) if (phrases[key]) option.textContent = phrases[key];
+  };
+  if (phrased.length) {
+    kind.form.addEventListener("change", name);
+    // The browser can bring back an earlier choice of the form.
+    window.addEventListener("pageshow", name);
+    name();
+  }
   // the warning of the add form follows each field.
   const warning = document.getElementById("add-warning");
   if (warning) {

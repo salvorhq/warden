@@ -6,6 +6,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { ElicitRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { GmailResponse } from "../src/gmail/flow.js";
 import { buildMcpServer } from "../src/mcp/server.js";
 import { FakeApprover, testConfig } from "./helpers.js";
 import { mail } from "./helpers/fake-gmail-write.js";
@@ -48,6 +49,7 @@ describe.each(TOOLS)("%s: a rule that comes during the purpose check", (tool) =>
     expect((await call(asks, new FakeApprover("elicitation"))).pending).not.toBeNull();
     const operation = OPTIONAL.find(([name]) => name === tool)?.[1];
     const allows = setup();
+    if (tool === "gmail_update_draft") await savedByWarden(allows);
     await duringPurpose(allows, () => allows.rule("email:work:*", "allow", operation ?? "*"));
     expect((await call(allows, new FakeApprover("elicitation"))).written).toBe(operation !== undefined);
   });
@@ -375,6 +377,48 @@ describe("a refused draft send says that the owner can send the draft from Gmail
     expect(s.box.sentRaw).toEqual([]);
     expect(s.state(r)).toBe("denied");
     expect(s.audits().at(-1)).toMatchObject({ note: "stale_gmail_request" });
+  });
+
+  describe("with an unrelated deny rule (M63)", () => {
+    const deny = (s: Setup) => s.rule("email://addr/other@unrelated.example", "deny");
+    const late = (s: Setup) => { s.box.messages.set("m2", mail("m2", { From: "kim@partner.example", To: "alex@salvor.example", Subject: "Draft subject", "Reply-To": "kim at partner" }, "Text", { threadId: "thr2" })); };
+    const ended = (s: Setup, r: GmailResponse, answer: unknown) => {
+      expect(answer).toMatchObject({ status: "not_available", written: false, pending: null, message: expect.stringMatching(UNREAD_SEND) });
+      expect(s.box.sentRaw).toEqual([]);
+      expect(s.state(r)).toBe("denied");
+      const entry = s.audits().at(-1)!;
+      expect(entry).toMatchObject({ note: "denied" });
+      expect(entry.items[0]).toMatchObject({ decision: "deny", rule: expect.stringContaining("Warden cannot read the people") });
+    };
+    it.each(["before a repeated form", "after the approval", "during the token refresh after HTTP 401"])("an unreadable address %s keeps the deny and gives the instruction", async (moment) => {
+      const s = setup();
+      deny(s);
+      await savedByWarden(s);
+      const r = await s.gmail.sendDraft(s.ctx(new FakeApprover("elicitation")), { draftId: "dr1", ...P });
+      if (moment !== "before a repeated form") s.app.owner.decide(r.pending!.request_id, "allow_once");
+      if (moment.startsWith("during")) {
+        s.box.nextWrite = [401];
+        vi.spyOn(s.app.googleTokens, "invalidate").mockImplementation(async () => { late(s); });
+      } else late(s);
+      ended(s, r, await s.check(r.pending!.request_id));
+    });
+    it("a new call gets the instruction too", async () => {
+      const s = setup();
+      deny(s);
+      await savedByWarden(s);
+      late(s);
+      expect(await s.gmail.sendDraft(s.ctx(), { draftId: "dr1", ...P })).toMatchObject({ written: false, pending: null, message: expect.stringMatching(UNREAD_SEND) });
+    });
+    it("a rule that names a person of the email gives no instruction", async () => {
+      const s = setup();
+      await savedByWarden(s);
+      const r = await s.gmail.sendDraft(s.ctx(), { draftId: "dr1", ...P });
+      s.app.owner.decide(r.pending!.request_id, "allow_once");
+      late(s);
+      s.rule("email://addr/kim@partner.example", "deny");
+      expect(await s.check(r.pending!.request_id)).toMatchObject({ written: false, pending: null, message: null });
+      expect(s.state(r)).toBe("denied");
+    });
   });
 
   it("the other draft tools keep their message", async () => {

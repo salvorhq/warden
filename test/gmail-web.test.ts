@@ -2,6 +2,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { runInNewContext } from "node:vm";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { calendarAccess } from "../src/calendar/accounts.js";
 import { driveAccess } from "../src/drive/accounts.js";
@@ -12,7 +13,8 @@ import { connectionsPage, needAttention, type ConnectionsView } from "../src/web
 import { editRulePage, rulesPage, ruleRemoval } from "../src/web/pages/rules.js";
 import { startWeb } from "../src/web/server.js";
 import { headline } from "../src/web/activity.js";
-import { gmailTargets, ruleSentence, verbTable } from "../src/web/words.js";
+import { TARGET_FORM } from "../src/web/targets.js";
+import { gmailTargets, newGmailPhrases, ruleSentence, verbTable } from "../src/web/words.js";
 import { FakeApprover, makeApp } from "./helpers.js";
 import { FakeMailbox, mail } from "./helpers/fake-gmail-write.js";
 
@@ -180,6 +182,20 @@ describe("the web app", () => {
     expect(box.sends).toEqual([]);
   });
 
+  it("an allow on the page is a denial when a deny rule applies now, and the page says so", async () => {
+    const { app, ctx, box } = appWith(GMAIL_MODIFY);
+    const id = (await app.gmail!.sendMessage(ctx, { to: ["kim@partner.example"], subject: "S", body: "x", ...P })).pending!.request_id;
+    const web = await signIn(app);
+    app.rules.setOwnerRule("claude-code", "email://addr/kim@partner.example", "deny", "*");
+    const answered = await web.post(`/approvals/${id}`, { decision: "allow_once" });
+    expect([answered.status, app.pending.get(id)!.items[0]!.state]).toEqual([303, "denied"]);
+    expect(app.audit.tail(1)[0]!.entry).toMatchObject({ tool: "owner_decision", approved_by: { surface: "web" }, items: [{ decision: "deny", ignored_answer: "allow_once" }] });
+    const page = (await web.get(`/approvals/${id}`)).body;
+    expect(page).toContain("Denied");
+    expect(page).not.toMatch(/Allow this one Gmail change|<dt>Purpose|<dt>Task/);
+    expect(box.sends).toEqual([]);
+  });
+
   it("an empty subject and body have their own label, and never look like a placeholder text", async () => {
     const { app, ctx } = appWith(GMAIL_MODIFY);
     const send = (subject: string, body: string) => app.gmail!.sendMessage(ctx, { to: ["kim@partner.example"], subject, body, ...P });
@@ -274,6 +290,70 @@ describe("the web app", () => {
     expect(Object.keys(verbTable(true)).filter((key) => key.endsWith("|label"))).toEqual([]);
     expect(verbTable()).toMatchObject({ "deny|read|0|label": "open, read, change or send", "deny|*|0|label": "read, change or send" });
     app.close();
+  });
+
+  describe("the form for a new rule has the target words of the saved rule (M66)", () => {
+    const DECISIONS = ["allow", "deny", "ask"] as const;
+    const OPERATIONS = ["*", "search", "read", "digest", "create", "update", "move", "delete"] as const;
+    const form = (hosted: boolean) => rulesPage([], ["claude-code"], "csrf", NOW, undefined, undefined, undefined, undefined, undefined, hosted).html;
+    const option = (html: string, kind: string) => {
+      const [, attributes, text] = new RegExp(`<option value="${kind}"([^>]*)>([^<]*)</option>`).exec(html)!;
+      const attribute = (name: string) => new RegExp(` ${name}="([^"]*)"`).exec(attributes!)?.[1]?.replaceAll("&#34;", '"').replaceAll("&quot;", '"') ?? null;
+      return { text, ask: attribute("data-ask"), phrases: attribute("data-phrases") };
+    };
+
+    it.each([["email-address", "email://addr/", "kim@partner.example"], ["email-domain", "email://domain/", "partner.example"]] as const)("%s, for each decision and action", (kind, prefix, value) => {
+      const { app } = appWith(GMAIL_MODIFY);
+      const phrases = JSON.parse(option(form(false), kind).phrases!) as Record<string, string>;
+      expect(phrases).toEqual(newGmailPhrases(kind, false));
+      const edit = gmailTargets(prefix + value, false)!;
+      for (const decision of DECISIONS) for (const operation of OPERATIONS) {
+        const phrase = phrases[`${decision}|${operation}`];
+        expect(`${phrase} ${value}`, `${decision} ${operation}`).toBe(edit[`${decision}|${operation}`]);
+        if (operation === "digest") continue;
+        app.rules.setOwnerRule("claude-code", prefix + value, decision, operation);
+        const rule = app.rules.list()[0]!;
+        expect(ruleSentence(rule), `${decision} ${operation}`).toContain(`${phrase} ${value}`);
+        app.rules.remove(rule.id);
+      }
+      // A deny covers the emails to a person or a domain too, and a rule for reads alone does not.
+      expect(phrases["deny|*"]).not.toBe(phrases["allow|read"]);
+      app.close();
+    });
+    it("the words that the page shows first match the choice of the form", () => {
+      const html = form(false);
+      const chosen = (name: string) => new RegExp(`<select name="${name}">.*?<option value="([^"]*)"[^>]* selected`, "s").exec(html)?.[1];
+      const key = `${chosen("decision")}|${chosen("operation") ?? "*"}`;
+      for (const kind of ["email-address", "email-domain"]) expect(option(html, kind).text).toBe(newGmailPhrases(kind, false)![key]);
+      expect(option(html, "email-domain").ask).toBe("Email domain");
+    });
+    it("no other target and nothing in the hosted service changes", () => {
+      const [local, hosted] = [form(false), form(true)];
+      expect([...local.matchAll(/data-phrases=/g)]).toHaveLength(2);
+      expect(hosted).not.toContain("data-phrases");
+      for (const kind of ["email-address", "email-domain"] as const) expect(option(hosted, kind)).toEqual({ text: TARGET_FORM[kind].phrase, ask: TARGET_FORM[kind].ask, phrases: null });
+      expect(newGmailPhrases("email-account", false)).toBeNull();
+      expect(newGmailPhrases("email-address", true)).toBeNull();
+    });
+    it("the page changes the words with the decision and the action", () => {
+      const phrases = newGmailPhrases("email-domain", false)!;
+      const domain = { textContent: "", getAttribute: () => JSON.stringify(phrases) };
+      const values: Record<string, string> = { decision: "ask", operation: "*" };
+      const runs: Record<string, () => void> = {};
+      const listen = (type: string, run: () => void) => { const before = runs[type]; runs[type] = () => { before?.(); run(); }; };
+      const element = () => ({ replaceChildren: () => undefined, dataset: {}, className: "", textContent: "" });
+      const icon = { dataset: { harness: "custom" }, cloneNode: element };
+      const others: Record<string, object> = { "agent-icons": { content: { children: [icon], querySelector: () => icon } }, "agent-preview": element(), "service-preview": element(), "decision-preview": element() };
+      const kind = { value: "email-domain", form: { elements: { namedItem: (name: string) => ({ value: values[name], selectedOptions: [{ textContent: "", dataset: {}, getAttribute: () => "" }] }) }, addEventListener: listen }, addEventListener: () => undefined, selectedOptions: [{ getAttribute: () => "" }] };
+      const document = { addEventListener: () => undefined, getElementById: (id: string) => id === "kind" ? kind : others[id] ?? null, createElement: element, querySelector: () => null, querySelectorAll: (query: string) => query === "#kind option[data-phrases]" ? [domain] : [] };
+      runInNewContext(readFileSync(new URL("../web/assets/app.js", import.meta.url), "utf8"), { document, window: { addEventListener: listen }, location: { pathname: "/rules", search: "" }, URLSearchParams });
+      expect(domain.textContent).toBe(phrases["ask|*"]);
+      for (const type of ["change", "pageshow"]) for (const decision of DECISIONS) for (const operation of OPERATIONS) {
+        Object.assign(values, { decision, operation });
+        runs[type]!();
+        expect(domain.textContent).toBe(phrases[`${decision}|${operation}`]);
+      }
+    });
   });
 
   it("the removal of a deny rule names the Gmail actions that an Allow rule then permits", () => {

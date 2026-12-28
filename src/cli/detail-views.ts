@@ -72,7 +72,7 @@ function itemStatus(state: string): Status {
   switch (state) {
     case "allow_once": case "allow_always": case "approved_once": case "approved_always": case "delivered": return "ok";
     case "deny": case "denied": return "fail";
-    case "expired": return "warn";
+    case "expired": case "outcome_unknown": return "warn";
     default: return "info";
   }
 }

@@ -3,7 +3,7 @@ import { ChatApprover } from "../src/approvals/chat.js";
 import { type RuleOperation } from "../src/messages/types.js";
 import { FakeApprover } from "./helpers.js";
 import { mail } from "./helpers/fake-gmail-write.js";
-import { P, CALLS, EVERY_OPERATION, FLOOR, OPTIONAL, OWNER_ONLY, setup, type Setup, TOOLS } from "./helpers/gmail-setup.js";
+import { P, CALLS, EVERY_OPERATION, FLOOR, OPTIONAL, OWNER_ONLY, savedByWarden, setup, type Setup, TOOLS } from "./helpers/gmail-setup.js";
 
 describe("rules", () => {
   const SCOPES = ["email:work:*", "email:*", "email://addr/kim@partner.example", "email://domain/partner.example", "label:partners"];
@@ -40,6 +40,8 @@ describe("rules", () => {
 
     for (const who of ["claude-code", "*"]) {
       const exact = setup();
+      // A rule covers only a draft that the same agent created.
+      if (tool === "gmail_update_draft") await savedByWarden(exact);
       exact.rule("email:work:*", "allow", op, who);
       expect(await CALLS[tool](exact)).toMatchObject({ status: "ok", written: true, pending: null });
       expect(exact.box.writes).toHaveLength(1);

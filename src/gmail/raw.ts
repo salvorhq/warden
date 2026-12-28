@@ -220,7 +220,7 @@ export function rawPart(raw: string): { part: Part; hidden: string | null } | nu
     const shown = (name: string, value: string) => ADDRESSES.has(name) ? addressesOf(value) : name === "subject" ? plainOf(value) : value;
     let hidden: string | null = null;
     // Every header, also an encoded word in quotes, which some readers decode. A word that is not valid ends the check here.
-    for (const { value } of root.headers!) { const text = plainOf(value); hidden ??= hiddenCharacter(text); }
+    for (const { name, value } of root.headers!) { const text = plainOf(value); hidden ??= hiddenCharacter(text, name.toLowerCase() === "subject" ? "subject" : "header"); }
     return { part: { ...root, headers: root.headers!.map(({ name, value }) => ({ name, value: shown(name.toLowerCase(), value) })) }, hidden };
   } catch (error) {
     if (error instanceof Unclear) return null;

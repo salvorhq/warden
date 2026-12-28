@@ -32,6 +32,32 @@ export function savedDraftHash(db: SqlDatabase, accountId: string, draftId: stri
   return null;
 }
 
+/** The agent of a call. The ID alone is not enough: an agent can be renamed or removed, and another one can then have its ID. */
+export interface DraftAgent { id: string; created_at: string }
+/**
+ * The same SHA-256, but only for a draft that belongs to this agent: this agent created it through Warden, and each later save
+ * through Warden is from this agent too. An approved update of another draft never makes it a draft of this agent. null: another
+ * agent or nobody in Warden created it, another agent changed it, or Warden cannot tell, such as after a rename of the agent.
+ */
+export function ownDraftHash(db: SqlDatabase, agent: DraftAgent, accountId: string, draftId: string): string | null {
+  // The command says which tool made the change. The audit entry of an approved change has the tool check_request.
+  const rows = statement(db, "SELECT a.entry, w.tool FROM audit a LEFT JOIN write_executions w ON w.result_seq = a.seq AND w.source = 'gmail' WHERE instr(a.entry, ?) > 0 ORDER BY a.seq")
+    .all(JSON.stringify(draftId)) as Array<{ entry: string; tool: string | null }>;
+  let hash: string | null = null;
+  let created = false;
+  for (const { entry, tool } of rows) {
+    let saved: { source?: unknown; agent?: unknown; args?: Args | null } | null;
+    try { saved = JSON.parse(entry) as typeof saved; } catch { continue; }
+    const args = saved?.args;
+    if (saved?.source !== "gmail" || !args || args.written !== true || args.account !== accountId || args.draft_id !== draftId) continue;
+    if (saved.agent !== agent.id || args.agent_added_at !== agent.created_at) return null;
+    if (tool !== (created ? "gmail_update_draft" : "gmail_create_draft")) return null;
+    created = true;
+    hash = typeof args.stored_sha256 === "string" ? args.stored_sha256 : null;
+  }
+  return hash;
+}
+
 /** The messages that one entry names as the original ones. */
 const originalsOf = (args: Args): string[] => [...textOf(args.reply_to_message_id), ...textOf(args.forward_message_id)];
 /** The messages that the audit entries of one draft name as its original messages. */

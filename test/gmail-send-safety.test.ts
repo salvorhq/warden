@@ -335,7 +335,7 @@ describe("the approval covers exact content", () => {
     ["U+00AD in an encoded subject", "Subject: =?UTF-8?Q?co=C2=ADoperate?=\r\n\r\nx", "U+00AD"], ["U+200B in another header", "Comments: A\u200bB\r\n\r\nx", "U+200B"],
     ["a byte order mark at the start of the body", `${UTF8}\ufeffHello`, "U+FEFF"], ["a byte order mark in an encoded subject", "Subject: =?UTF-8?B?77u/SGk=?=\r\n\r\nx", "U+FEFF"],
     ["U+FEFF at the start of a raw subject", "Subject: \ufeffHello\r\n\r\nx", "U+FEFF"], ["U+FEFF before the space of a raw subject", "Subject:\ufeff Hello\r\n\r\nx", "U+FEFF"], ["U+2800 in the body", `${UTF8}A\u2800B`, "U+2800"], ["U+2800 in the subject", "Subject: A\u2800B\r\n\r\nx", "U+2800"],
-    ["U+200D between Devanagari digits", `${UTF8}\u0967\u200d\u0968`, "U+200D"], ["U+200C in a word", `${UTF8}\u0645\u06cc\u200c\u062e`, "U+200C"], ["a no-break space", `${UTF8}A\u00a0B`, "U+00A0"], ["U+202E in an encoded name", "Reply-To: =?UTF-8?B?4oCuS2lt?= <x@y.example>\r\nSubject: S\r\n\r\nx", "U+202E"],
+    ["U+200D between Devanagari digits", `${UTF8}\u0967\u200d\u0968`, "U+200D"], ["U+200C in a word", `${UTF8}\u0645\u06cc\u200c\u062e`, "U+200C"], ["another kind of space", `${UTF8}A\u2009B`, "U+2009"], ["U+202E in an encoded name", "Reply-To: =?UTF-8?B?4oCuS2lt?= <x@y.example>\r\nSubject: S\r\n\r\nx", "U+202E"],
     ["a tab in the subject", "Subject: A\tB\r\n\r\nx", "U+0009"], ["a carriage return alone in the body", `${UTF8}A\rB`, "U+000D"], ["U+200B in a base64 body", `Subject: S\r\nContent-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n${Buffer.from("A\u200bB").toString("base64")}`, "U+200B"],
   ])("does not send a draft with %s", async (_name, rest, name) => {
     const { s } = withRaw(utf8(`${DRAFT_HEADERS}${rest}`));
@@ -601,7 +601,19 @@ describe("no email goes out two times", () => {
     expect((await s.approve(await CALLS.gmail_trash_message(s))).message).toBe(writeUnknownMessage("Gmail"));
   });
 
-  it.each([400, 403, 404, 413, 429])("HTTP %s proves that nothing was sent: the approval comes back, and one retry sends one email", async (status) => {
+  it.each([400, 403, 404, 413])("HTTP %s proves that nothing was sent, and it is final: the request closes, and no retry sends it", async (status) => {
+    const s = setup();
+    s.box.nextWrite = [status];
+    const r = await CALLS.gmail_send_message(s);
+    expect(await s.approve(r)).toMatchObject({ status: "not_available", written: false, pending: null });
+    expect(s.audits().at(-1)).toMatchObject({ write: { phase: "result", outcome: "failed_before_send", http_status: status } });
+    expect(await s.check(r.pending!.request_id)).toMatchObject({ status: "not_available", written: false, pending: null });
+    expect(s.box.sends).toHaveLength(1);
+    expect(s.box.messages.size).toBe(1);
+  });
+
+  it("HTTP 429 proves that nothing was sent: the approval comes back, and one retry sends one email", async () => {
+    const status = 429;
     const s = setup();
     s.box.nextWrite = [status];
     const r = await CALLS.gmail_send_message(s);
@@ -705,8 +717,9 @@ describe("rate limits and refusals", () => {
     s.box.nextWrite = [limited(status, reason, "5")];
     const failed = await s.approve(await CALLS.gmail_send_message(s));
     expect(failed.message).toContain("This is not temporary");
-    expect(failed.pending!.message).toContain("Do not retry this request");
-    expect(`${failed.message} ${failed.pending!.message}`).not.toMatch(/Wait|call check_request/i);
+    expect(failed.message).toContain("Do not retry this request");
+    expect(failed.pending).toBeNull();
+    expect(failed.message).not.toMatch(/Wait|call check_request/i);
     expect(s.audits().at(-1)).toMatchObject({ note: "gmail_refused" });
   });
 

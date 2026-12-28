@@ -35,15 +35,15 @@ const MAX_MESSAGE_ID = 502;
 const isMessageId = (value: string): boolean => value.length <= MAX_MESSAGE_ID && MESSAGE_ID.test(value);
 const CONTROL = /\p{Cc}/u;
 /** The approval must show the exact text that goes out. So Warden refuses each character that is not in the allowlist. */
-function readable(label: string, value: string, where: "line" | "text"): void {
+function readable(label: string, value: string, where: "line" | "subject" | "text"): void {
   const hidden = hiddenCharacter(value, where);
-  if (hidden) throw new EmailInputError(`${label} has a character that the approval cannot show (${hidden}). Remove control characters, invisible characters, joiners and special spaces.`);
+  if (hidden) throw new EmailInputError(`${label} has a character that the approval cannot show (${hidden}). Remove control characters, invisible characters, special spaces, and joiners that are not a part of an emoji.`);
 }
 
 /** One header value on one line. A line break here could add a header. */
-function headerText(label: string, value: string, max: number): string {
+function headerText(label: string, value: string, max: number, where: "line" | "subject" = "line"): string {
   if (CONTROL.test(value)) throw new EmailInputError(`${label} must be one line without control characters.`);
-  readable(label, value, "line");
+  readable(label, value, where);
   if (value.length > max) throw new EmailInputError(`${label} can have at most ${max} characters.`);
   return value;
 }
@@ -60,9 +60,9 @@ export function recipients(label: string, values: readonly string[] | undefined)
   return out;
 }
 
-/** The approval cannot show a space at an end of the subject, so Warden refuses it. */
+/** The approval cannot show a space at an end of the subject, so Warden refuses it. A no-break space is a space here. */
 export function subjectText(value: string): string {
-  const subject = headerText("The subject", value, MAX_SUBJECT);
+  const subject = headerText("The subject", value, MAX_SUBJECT, "subject");
   if (subject.trim() !== subject) throw new EmailInputError("The subject cannot start or end with a space.");
   return subject;
 }

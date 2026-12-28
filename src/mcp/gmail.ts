@@ -51,7 +51,7 @@ const composeInput = {
   to: people("Recipients, one email address in each entry. A reply uses the sender of the original message when you leave it out."),
   cc: people("Cc recipients."), bcc: people("Bcc recipients."),
   subject: subject.optional().describe("One line. A reply or a forward uses the original subject when you leave it out. A reply cannot have another subject."),
-  body: body.optional().describe("Plain text without invisible characters, joiners or special spaces. For a forward, Warden adds the original message below it."),
+  body: body.optional().describe("Plain text. Emoji and no-break spaces are allowed. Other invisible characters, joiners and special spaces are not. For a forward, Warden adds the original message below it."),
   replyToMessageId: messageId.optional().describe("Reply to this message. Warden sets the thread, In-Reply-To and References."),
   forwardMessageId: messageId.optional().describe("Forward this message. Warden adds its text. It does not forward attachments."),
   threadId: threadId.describe("A thread uri from search_messages, or a Gmail thread id. The email answers the newest message of this thread. Warden sets In-Reply-To and References."),
@@ -76,7 +76,7 @@ export function registerGmailTools(server: McpServer, gmail: GmailFlow, context:
 
   add("gmail_update_draft", {
     description: "Replace one Gmail draft. Give the whole new version: a recipient list that you leave out becomes empty, and attachments of the old version are removed. " +
-      `The draft stays in its thread. It sends nothing. ${EXACT} ${PRIVATE} ${PENDING}`,
+      `The draft stays in its thread. It sends nothing. ${EXACT} A rule covers only a plain-text draft without attachments that you created with gmail_create_draft and that nobody else changed. ${PRIVATE} ${PENDING}`,
     inputSchema: shared("gmail_update_draft.in", () => ({
       account, draftId, to: people("Recipients, one email address in each entry."), cc: people("Cc recipients."), bcc: people("Bcc recipients."),
       subject: subject.describe("One line. A draft of a reply keeps its subject."), body: body.describe("Plain text."),
@@ -93,7 +93,7 @@ export function registerGmailTools(server: McpServer, gmail: GmailFlow, context:
   }, async (args, extra) => reply(await gmail.deleteDraft(await context(extra), args)));
 
   add("gmail_send_draft", {
-    description: `Send one Gmail draft that Warden created or updated with gmail_create_draft or gmail_update_draft. Warden refuses every other draft, also one that was edited in Gmail after Warden saved it: the owner can send it directly from Gmail. The owner sees all recipients, the subject and the body first. If the draft changes before the answer, Warden does not send it. Warden sends only a simple plain-text draft without attachments. It refuses a draft with HTML, an attachment, a file name, invisible characters or joiners: the owner can send it from Gmail. ${ALWAYS} ${ONCE} ${PENDING}`,
+    description: `Send one Gmail draft that Warden created or updated with gmail_create_draft or gmail_update_draft. Warden refuses every other draft, also one that was edited in Gmail after Warden saved it: the owner can send it directly from Gmail. The owner sees all recipients, the subject and the body first. If the draft changes before the answer, Warden does not send it. Warden sends only a simple plain-text draft without attachments. It refuses a draft with HTML, an attachment, a file name, or invisible characters outside of an emoji: the owner can send it from Gmail. ${ALWAYS} ${ONCE} ${PENDING}`,
     inputSchema: shared("gmail_send_draft.in", () => ({ account, draftId, purpose, task_id: taskId })),
     outputSchema, annotations: { ...hints, destructiveHint: true },
   }, async (args, extra) => reply(await gmail.sendDraft(await context(extra), args)));

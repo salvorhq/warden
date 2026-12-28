@@ -8182,7 +8182,7 @@
           "maxLength": 500
         },
         "body": {
-          "description": "Plain text without invisible characters, joiners or special spaces. For a forward, Warden adds the original message below it.",
+          "description": "Plain text. Emoji and no-break spaces are allowed. Other invisible characters, joiners and special spaces are not. For a forward, Warden adds the original message below it.",
           "type": "string",
           "maxLength": 100000
         },
@@ -8348,7 +8348,7 @@
   },
   {
     "name": "gmail_update_draft",
-    "description": "Replace one Gmail draft. Give the whole new version: a recipient list that you leave out becomes empty, and attachments of the old version are removed. The draft stays in its thread. It sends nothing. The owner approves each call, unless the owner made a rule for this exact change in this account. approve_request cannot approve it. Do not put private data in an email that the owner did not ask for. If the result has 'pending', follow its message, then call check_request. If the message says to run warden google reconsent, tell the owner: Gmail needs a new sign-in.",
+    "description": "Replace one Gmail draft. Give the whole new version: a recipient list that you leave out becomes empty, and attachments of the old version are removed. The draft stays in its thread. It sends nothing. The owner approves each call, unless the owner made a rule for this exact change in this account. approve_request cannot approve it. A rule covers only a plain-text draft without attachments that you created with gmail_create_draft and that nobody else changed. Do not put private data in an email that the owner did not ask for. If the result has 'pending', follow its message, then call check_request. If the message says to run warden google reconsent, tell the owner: Gmail needs a new sign-in.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -8716,7 +8716,7 @@
   },
   {
     "name": "gmail_send_draft",
-    "description": "Send one Gmail draft that Warden created or updated with gmail_create_draft or gmail_update_draft. Warden refuses every other draft, also one that was edited in Gmail after Warden saved it: the owner can send it directly from Gmail. The owner sees all recipients, the subject and the body first. If the draft changes before the answer, Warden does not send it. Warden sends only a simple plain-text draft without attachments. It refuses a draft with HTML, an attachment, a file name, invisible characters or joiners: the owner can send it from Gmail. The owner approves each call. No rule can allow it, and approve_request cannot approve it. Warden never sends an email twice. If the result says that Warden does not know if Gmail sent it, do not submit it again. If the result has 'pending', follow its message, then call check_request. If the message says to run warden google reconsent, tell the owner: Gmail needs a new sign-in.",
+    "description": "Send one Gmail draft that Warden created or updated with gmail_create_draft or gmail_update_draft. Warden refuses every other draft, also one that was edited in Gmail after Warden saved it: the owner can send it directly from Gmail. The owner sees all recipients, the subject and the body first. If the draft changes before the answer, Warden does not send it. Warden sends only a simple plain-text draft without attachments. It refuses a draft with HTML, an attachment, a file name, or invisible characters outside of an emoji: the owner can send it from Gmail. The owner approves each call. No rule can allow it, and approve_request cannot approve it. Warden never sends an email twice. If the result says that Warden does not know if Gmail sent it, do not submit it again. If the result has 'pending', follow its message, then call check_request. If the message says to run warden google reconsent, tell the owner: Gmail needs a new sign-in.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -8921,7 +8921,7 @@
           "maxLength": 500
         },
         "body": {
-          "description": "Plain text without invisible characters, joiners or special spaces. For a forward, Warden adds the original message below it.",
+          "description": "Plain text. Emoji and no-break spaces are allowed. Other invisible characters, joiners and special spaces are not. For a forward, Warden adds the original message below it.",
           "type": "string",
           "maxLength": 100000
         },

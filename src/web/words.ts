@@ -342,6 +342,16 @@ export function ruleTarget(rule: Omit<RuleLike, "agent">, names: ChatNames = NO_
   return targetPhrase(rule.resource, names, everyWay || WRITE_OPS.has(rule.operation as NotionOp));
 }
 
+/**
+ * The words before the address or the domain in the form for a new email rule, for each "decision|operation". They are the words of
+ * the saved rule without its value (gmailTargets). null: the target has one phrase there, and so has each target of the hosted service.
+ */
+export function newGmailPhrases(kind: string, hosted: boolean): Record<string, string> | null {
+  const start = kind === "email-address" ? "email://addr/" : kind === "email-domain" ? "email://domain/" : null;
+  const targets = start === null ? null : gmailTargets(start, hosted);
+  return targets && Object.fromEntries(Object.entries(targets).map(([key, phrase]) => [key, phrase.trim()]));
+}
+
 /** The target of an email rule for each "decision|operation", for the form that changes the rule. null: the target has one phrase there. */
 export function gmailTargets(resource: string, hosted: boolean): Record<string, string> | null {
   if (verbSourceOf(resource, hosted) !== "gmail") return null;

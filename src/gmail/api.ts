@@ -205,6 +205,8 @@ export function rawView(content: RawDraft): MailView | null {
 
 /** The headers that the approval shows as one line. */
 const SHOWN_HEADERS: ReadonlySet<string> = new Set(["from", "reply-to", "to", "cc", "bcc", "subject"]);
+/** The character policy of a header. Only a subject can have each emoji and a no-break space. */
+const headerKind = (name: string): "subject" | "line" | "header" => name === "subject" ? "subject" : SHOWN_HEADERS.has(name) ? "line" : "header";
 /**
  * The headers that can name a person. This is the one list for the deny rules and for the check that a message is complete.
  * Each sent or received message has an address in at least one of them.
@@ -228,7 +230,7 @@ function viewOf(m: z.infer<typeof messageSchema>): MailView {
     tree.push([part.partId ?? null, type, part.filename ?? "", part.body?.size ?? null, (part.headers ?? []).map((h) => [h.name, h.value]), part.body?.data ?? null]);
     hidden ??= hiddenCharacter(part.filename ?? "", "line");
     // Only a header that the approval does not show can have a tab, such as one between two parameters.
-    for (const h of part.headers ?? []) hidden ??= hiddenCharacter(h.value, SHOWN_HEADERS.has(h.name.toLowerCase()) ? "line" : "text");
+    for (const h of part.headers ?? []) hidden ??= hiddenCharacter(h.value, headerKind(h.name.toLowerCase()));
     const kind = type === "text/plain" ? "text" : type === "text/html" ? "html" : null;
     let body: MailBody | null = null;
     const container = type.startsWith("multipart/");

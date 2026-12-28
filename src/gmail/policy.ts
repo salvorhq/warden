@@ -44,8 +44,13 @@ export interface GmailDecisionInput {
   own: ReadonlySet<string>;
   /** true: the approval cannot show the whole text of the email or draft. */
   partial?: boolean;
+  /** gmail_update_draft only. true: the draft is a plain text without attachments, this agent created it through Warden, and only this agent changed it. */
+  ownDraft?: boolean;
   purposeFit: number | null;
 }
+
+/** `unread`: no rule names a person of the email. Warden refuses it only because it cannot read an address. */
+export type GmailDecision = ResourceDecision & { unread?: true };
 
 /**
  * Gmail writes use the email rules, but in a stricter way than reads:
@@ -57,6 +62,7 @@ export interface GmailDecisionInput {
  *    address, a domain, a label or all email never allow a write.
  * 4. An ask rule on an address, a domain or a label still asks. No rule means "ask".
  * 5. No rule allows a change when Warden cannot show the whole text that the change is about.
+ * 6. A rule allows gmail_update_draft only for a draft of the same agent (GmailDecisionInput.ownDraft). Each other draft asks.
  */
 export class GmailWritePolicy {
   constructor(
@@ -80,7 +86,7 @@ export class GmailWritePolicy {
     ];
   }
 
-  decide(i: GmailDecisionInput): ResourceDecision {
+  decide(i: GmailDecisionInput): GmailDecision {
     const resource = accountScope(i.account);
     const op = GMAIL_OPERATION[i.tool];
     const names: RuleOperation[] = op ? [op, "*"] : ["*"];
@@ -104,7 +110,7 @@ export class GmailWritePolicy {
     if (deny) return result("deny", deny.source, words(deny.row, deny.source));
     // People that Warden cannot read can hide an address that a rule denies.
     const unread = i.people === null || i.originals === null;
-    if (unread && this.deniesPeople(i.agent, denies)) return result("deny", "default", "a rule denies some people, and Warden cannot read the people of this email");
+    if (unread && this.deniesPeople(i.agent, denies)) return { ...result("deny", "default", "a rule denies some people, and Warden cannot read the people of this email"), unread: true };
 
     if (ALWAYS_ASK.has(i.tool) || !op) return result("ask", "default", "Gmail always asks for this change");
     const ask = matches("ask", levels.filter((level) => level.resource !== resource && level.resource !== ALL_EMAIL));
@@ -120,6 +126,7 @@ export class GmailWritePolicy {
       // An ask rule of this agent for all of its email is closer than an allow for every agent.
       const own = who === "*" && row.decision === "allow" ? matches("ask", levels.slice(-2)) : undefined;
       if (own && own.row.agent === i.agent) return result("ask", own.source, words(own.row, own.source));
+      if (row.decision === "allow" && i.tool === "gmail_update_draft" && !i.ownDraft) return result("ask", "default", "a rule covers only an unchanged plain-text draft that the same agent created");
       return result(row.decision, source, words(row, source));
     }
     return result("ask", "default", "default");

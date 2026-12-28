@@ -326,8 +326,9 @@ describe("a draft stays in its thread", () => {
       if (allowed) s.rule("email:work:*", "allow", "update");
       s.box.drafts.get("dr1")!.payload.headers.push({ name: "Reply-To", value });
       const r = await update(s, {});
-      if (!allowed) expect(s.app.owner.show(r.pending!.request_id)!.question).toContain(`\nReply-To: ${value}\n`);
-      expect(allowed ? r : await s.approve(r)).toMatchObject({ written: true });
+      // The draft comes from outside Warden, so the rule does not cover it.
+      expect(s.app.owner.show(r.pending!.request_id)!.question).toContain(`\nReply-To: ${value}\n`);
+      expect(await s.approve(r)).toMatchObject({ written: true });
       // The name goes out as an encoded word, so it reads without the quotes.
       expect(parseRaw((s.box.writes[0]!.body!.message as { raw: string }).raw).headers["Reply-To"]).toBe(value.startsWith('"Zoë') ? "Zoë  Z <a@b.org>" : value);
     }
@@ -549,7 +550,9 @@ describe("the owner sees all of it", () => {
         expect(s.box.drafts.get("dr1")).toBe(before);
         await asksPartial(s, r, why);
       }
-      const readable = withPart("gmail_send_draft");
+      // The rule itself works, for an own draft that Warden can read.
+      const readable = setup();
+      await savedByWarden(readable);
       readable.rule("email:work:*", "allow", "update");
       expect(await CALLS.gmail_update_draft(readable)).toMatchObject({ written: true });
     });
@@ -641,7 +644,8 @@ describe("the owner sees all of it", () => {
         m.payload = { ...group("alternative", leaf("text/plain", "A B"), leaf("text/plain", "A\nB")), headers: m.payload.headers };
         expect(question(s, await CALLS.gmail_delete_draft(s))).toContain("Body in another version:\n| A\n| B");
         const r = await CALLS.gmail_update_draft(s);
-        expect(allowed ? r : await s.approve(r)).toMatchObject({ written: true });
+        expect(question(s, r)).not.toContain("Not complete");
+        expect(await s.approve(r)).toMatchObject({ written: true });
       }
     });
 
@@ -733,8 +737,9 @@ describe("the owner sees all of it", () => {
         expect(question(s, r), tool).not.toContain("Not complete");
         expect(await s.approve(r), tool).toMatchObject({ written: true });
       }
-      // The whole text is there, so an exact allow rule works.
-      for (const tool of ["gmail_modify_labels", "gmail_update_draft"] as const) expect(await CALLS[tool](withBody(parts, "move", "update")), tool).toMatchObject({ written: true, pending: null });
+      // The whole text is there, so an exact allow rule works. For a draft, the rule covers only the own drafts of the agent, and those are plain text.
+      expect(await CALLS.gmail_modify_labels(withBody(parts, "move"))).toMatchObject({ written: true, pending: null });
+      expect((await CALLS.gmail_update_draft(withBody(parts, "update"))).pending).not.toBeNull();
     });
     it.each(HTML_CASES)("a forward of an email with %s sends exactly the plain text of the approval", async (_name, parts, text) => {
       const s = withBody(parts);

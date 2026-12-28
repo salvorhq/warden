@@ -124,12 +124,12 @@ it("ends its session when the client closes", async () => {
 
 /** A server that is not Warden. `answer` can redirect; else it speaks the least MCP that the relay needs. */
 async function stub(answer: (req: IncomingMessage, body: { id?: unknown; method?: string }, res: ServerResponse) => boolean) {
-  const seen: Array<{ url: string; method: string; auth: string | undefined; id: unknown; rpc: string | undefined }> = [];
+  const seen: Array<{ url: string; method: string; auth: string | undefined; id: unknown; rpc: string | undefined; session: unknown }> = [];
   const server = createServer(async (req, res) => {
     let text = "";
     for await (const chunk of req) text += String(chunk);
     const body = text ? JSON.parse(text) as { id?: unknown; method?: string } : {};
-    seen.push({ url: req.url!, method: req.method!, auth: req.headers.authorization, id: body.id, rpc: body.method });
+    seen.push({ url: req.url!, method: req.method!, auth: req.headers.authorization, id: body.id, rpc: body.method, session: req.headers["mcp-session-id"] });
     if (answer(req, body, res)) return;
     if (req.method !== "POST") { res.writeHead(req.method === "GET" ? 405 : 200).end(); return; }
     if (body.id === undefined) { res.writeHead(202).end(); return; }
@@ -253,4 +253,74 @@ it("the command speaks MCP on stdout and ends with stdin", { timeout: 30_000 }, 
   expect(await code).toBe(0);
   for (const line of out.trim().split("\n")) expect(JSON.parse(line)).toMatchObject({ jsonrpc: "2.0" });
   expect(out + err).not.toContain(token);
+});
+
+/** Starts the relay on a server that holds each request with this method until `go()`. */
+async function held(method: string, forget = false) {
+  let go = () => {};
+  const wait = new Promise<void>((resolve) => { go = resolve; });
+  let lost = false;
+  let sessions = 0;
+  const warden = await stub((_req, body, res) => {
+    if (forget && !lost && body.method === "ping") { lost = true; res.writeHead(404).end(); return true; }
+    const n = body.method === "initialize" ? ++sessions : sessions;
+    // Only the new session of a restart waits.
+    if (body.method !== method || forget && n < 2) return false;
+    void wait.then(() => res.writeHead(200, { "content-type": "application/json", "mcp-session-id": `s${n}` }).end(JSON.stringify({ jsonrpc: "2.0", id: body.id,
+      result: method === "initialize" ? { protocolVersion: "2025-06-18", capabilities: {}, serverInfo: { name: "stub", version: "1" } } : {} })));
+    return true;
+  });
+  const relay = warden.start();
+  await relay.a.send(INIT);
+  await vi.waitFor(() => expect(relay.got).toHaveLength(1));
+  await relay.a.send({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "x", arguments: {} } });
+  await vi.waitFor(() => expect(warden.seen.filter((r) => r.rpc === method)).toHaveLength(method === "initialize" ? 2 : 1));
+  return { ...relay, warden, go, calls: () => warden.seen.filter((r) => r.rpc === "tools/call") };
+}
+const settle = () => new Promise((resolve) => setTimeout(resolve, 100));
+
+it("a call that the client cancels during the ping never goes to Warden, and the next call works", async () => {
+  const { a, got, warden, go, calls } = await held("ping");
+  await a.send({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 1 } });
+  go();
+  await settle();
+  expect(calls()).toEqual([]);
+  expect(warden.seen.filter((r) => r.rpc === "notifications/cancelled")).toEqual([]);
+  expect(got).toHaveLength(1);
+  await a.send({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "x", arguments: {} } });
+  await vi.waitFor(() => expect(got.some((m) => m.id === 2)).toBe(true));
+  expect(calls().map((r) => r.id)).toEqual([2]);
+});
+
+it("passes the cancellation of a call that is at Warden on", async () => {
+  const { a, warden } = await (async () => {
+    const warden = await stub((_req, body) => body.method === "tools/call");
+    const relay = warden.start();
+    await relay.a.send(INIT);
+    await relay.a.send({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "x", arguments: {} } });
+    await vi.waitFor(() => expect(warden.seen.some((r) => r.rpc === "tools/call")).toBe(true));
+    return { ...relay, warden };
+  })();
+  await a.send({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 1 } });
+  await vi.waitFor(() => expect(warden.seen.some((r) => r.rpc === "notifications/cancelled")).toBe(true));
+});
+
+it("a stop during a restart forwards no call and leaves no session open", async () => {
+  const { stop, warden, go, calls } = await held("initialize", true);
+  const done = stop();
+  go();
+  await done;
+  await settle();
+  expect(calls()).toEqual([]);
+  // The new session was open at the server, and the relay ended it.
+  expect(warden.seen.filter((r) => r.method === "DELETE").map((r) => r.session)).toContain("s2");
+});
+
+it("a stop during a restart that hangs ends soon", async () => {
+  const { stop, calls } = await held("initialize", true);
+  const from = Date.now();
+  await stop();
+  expect(Date.now() - from).toBeLessThan(5_000);
+  await settle();
+  expect(calls()).toEqual([]);
 });

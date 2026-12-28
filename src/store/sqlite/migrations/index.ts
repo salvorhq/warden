@@ -115,10 +115,9 @@ function migrateInTransaction(db: SqlDatabase, rebuild: boolean): void {
       db.exec("UPDATE schema_version SET version = 6");
       current = 6;
     }
-    if (current === 6) {
-      addWriteKeys(db);
-      db.exec("UPDATE schema_version SET version = 7");
-    }
+    // Also on version 7: a test build left another table (addWriteKeys). It changes nothing on a current one.
+    addWriteKeys(db);
+    if (current === 6) db.exec("UPDATE schema_version SET version = 7");
     // Keep the existing safety repair on every open, including versioned files.
     db.exec("UPDATE memory_forget_gate SET open = 0 WHERE open != 0");
   }).immediate();

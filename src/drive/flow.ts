@@ -87,6 +87,8 @@ interface Frame {
   answer?: ItemAnswer; answerChanged?: boolean;
   /** the place of the call, read fresh from Drive. The audit uses it. */
   target?: DriveTarget;
+  /** A new file under a rule: the key that an older Warden gave to the same file (newFile). */
+  oldKey?: string;
 }
 const isStored = (value: unknown): value is DriveOperation => !!value && typeof value === "object" && isDriveOperation(value as StoredOperation);
 const EMPTY = (): DriveResponse => ({ status: "not_available", source: "gdrive", untrusted: true, account: null, files: [], next_page_token: null,
@@ -140,8 +142,9 @@ function changeOf({ tool, call, account, publicArgs }: DriveOperation): WriteCha
   const about = { tool, account: { id: account.id, created_at: account.created_at } };
   switch (call.kind) {
     case "create": return { ...about, target: folderUri(call.folder), change: { content: publicArgs.content_sha256, media: call.media?.mimeType ?? null } };
-    case "update": return { ...about, target: fileUri(call.file), change: { content: publicArgs.content_sha256, media: call.media?.mimeType ?? null }, state: { parents: [...call.parents].sort(), version: call.version }, replaces: "file" };
-    case "move": return { ...about, target: fileUri(call.file), change: { to: call.to }, state: { parents: [...call.parents].sort() }, replaces: "place" };
+    case "update": return { ...about, target: fileUri(call.file), change: { content: publicArgs.content_sha256, media: call.media?.mimeType ?? null }, state: { parents: [...call.parents].sort(), version: call.version },
+      sets: { ...(call.name !== null ? { name: call.name } : {}), ...(call.description !== null ? { description: call.description } : {}), ...(call.media ? { content: [call.media.sha256, call.media.mimeType] } : {}) } };
+    case "move": return { ...about, target: fileUri(call.file), change: { to: call.to }, state: { parents: [...call.parents].sort() }, sets: { place: call.to } };
     default: return null;
   }
 }
@@ -690,11 +693,12 @@ export class DriveFlow {
     catch (error) { throw this.sourceRefusal(error); }
     const contentSha = sha256(JSON.stringify({ name: o.name, mimeType: o.mimeType, media: o.media?.sha256 ?? null }));
     // The same agent, account, folder, name and content give the same key. A repeat finds the first file by this key.
-    // Google converts the bytes by their media type, so a type that is not the usual one for this file is a part of the key. The usual
-    // type is not, so the key still finds a file from before this rule. The key of the hosted profile stays as it was.
-    const usual = Object.values(CREATE_TYPES).find((t) => t.mime === o.mimeType)?.content[0] ?? o.mimeType;
-    const input = !this.deps.hosted && o.media && o.media.mimeType !== usual ? { input: o.media.mimeType } : {};
-    const key = sha256(JSON.stringify({ agent, account: account.id, folder: folder.id, content: contentSha, ...input })).slice(0, 40);
+    // Google converts the bytes by their media type, so the type is a part of the key. The key of an older Warden did not have it. That
+    // key still counts, but not when the same bytes can have more than one type, as for a document. The hosted profile keeps the old key.
+    const oldKey = sha256(JSON.stringify({ agent, account: account.id, folder: folder.id, content: contentSha })).slice(0, 40);
+    const key = this.deps.hosted ? oldKey : sha256(JSON.stringify(["warden-file-2", agent, frame.ctx.agent.created_at, account.id, account.created_at, folder.id, contentSha, o.media?.mimeType ?? null])).slice(0, 40);
+    const oneType = !o.media || o.media.mimeType === o.mimeType || Object.values(CREATE_TYPES).find((t) => t.mime === o.mimeType)?.content.length === 1;
+    if (!this.deps.hosted && oneType) frame.oldKey = oldKey;
     return this.start(frame, { target, tool: o.tool, op: "create", account, item: DRIVE_REQUEST_ITEM,
       call: { kind: "create", id, key, name: o.name, folder: folder.id, mimeType: o.mimeType, media: o.media },
       publicArgs: { account: account.id, folder: folderUri(folder.id), file: fileUri(id), mime_type: o.mimeType, size: o.media?.size ?? null, content_sha256: contentSha },
@@ -1029,9 +1033,12 @@ export class DriveFlow {
         // A key match counts only in the same folder and when no rule denies the file.
         const keyed: ApiFile[] = [];
         if (!viaApproval) {
-          const found = await api.list(`${literal(call.folder)} in parents and appProperties has { key='warden_key' and value=${literal(call.key)} } and trashed = false`, { limit: 5, pageToken: null });
+          const withKey = async (key: string) => (await api.list(`${literal(call.folder)} in parents and appProperties has { key='warden_key' and value=${literal(key)} } and trashed = false`, { limit: 5, pageToken: null })).files;
+          let found = await withKey(call.key);
+          // The old key has only the ID of the agent. A file from before this agent is one of a removed agent with the same ID.
+          if (!found.length && frame.oldKey) found = (await withKey(frame.oldKey)).filter((f) => Date.parse(f.createdTime ?? "") >= Date.parse(frame.ctx.agent.created_at));
           // The earlier file is judged as this create call is: a create-only folder rule does not cover a search.
-          for (const f of found.files) if (parentsOf(f).includes(call.folder) && (await decideFor(f, "create")).kind !== "deny") keyed.push(f);
+          for (const f of found) if (parentsOf(f).includes(call.folder) && (await decideFor(f, "create")).kind !== "deny") keyed.push(f);
         }
         const earlier = await api.get(call.id) ?? keyed[0];
         if (earlier) return { ...empty, files: [out(earlier)], written: true };

@@ -96,6 +96,11 @@ export interface NotionOperation {
   call: NotionCall;
   /** Deny chains for each pending item. */
   chains: Record<string, Chain[]>;
+  /**
+   * A change of self-hosted Warden: the workspace, or the sign-in when Notion gave no workspace ID, at the time of the call. It
+   * runs only there. Absent: a read, a request of the hosted profile, or a change from before this field.
+   */
+  identity?: string | null;
   /** the search hits that the owner was asked about. A resume never delivers a hit outside this list. */
   shown?: string[];
 }

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { StreamableHTTPClientTransport, StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
-import { isInitializeRequest, isJSONRPCErrorResponse, isJSONRPCRequest, isJSONRPCResultResponse, type JSONRPCMessage, type RequestId } from "@modelcontextprotocol/sdk/types.js";
+import { isInitializeRequest, isJSONRPCErrorResponse, isJSONRPCNotification, isJSONRPCRequest, isJSONRPCResultResponse, type JSONRPCMessage, type RequestId } from "@modelcontextprotocol/sdk/types.js";
 import { isTailnetIPv4 } from "../transports/listen.js";
 
 /**
@@ -35,6 +35,17 @@ const fetchNoRedirect: typeof fetch = (input, init) => fetch(input, { ...init, r
 const RESTART_MS = 10_000;
 /** The waits between the pings, while Warden restarts. */
 const RETRY_MS = [50, 250, 1000];
+/** The most time that the end of the relay waits for a session that starts, and for the end of a session. */
+const STOP_MS = 1000;
+const within = (work: Promise<unknown>, ms: number): Promise<unknown> => {
+  let timer: NodeJS.Timeout | undefined;
+  return Promise.race([work.catch(() => undefined), new Promise((resolve) => { timer = setTimeout(resolve, ms); })]).finally(() => clearTimeout(timer));
+};
+/** Ends the session at Warden too, so Warden does not keep it. */
+const endSession = async (session: StreamableHTTPClientTransport): Promise<void> => {
+  await within(session.terminateSession(), STOP_MS);
+  await session.close();
+};
 
 /**
  * The address must protect the token: HTTPS, or HTTP to this computer or to a Tailscale address (Tailscale encrypts it).
@@ -60,6 +71,10 @@ export async function runStdioRelay({ local, url, token, log, reconnect, restart
   let ended = false;
   /** The requests that Warden accepted and did not answer yet, with the session that has them. */
   const open = new Map<RequestId, StreamableHTTPClientTransport>();
+  /** The requests of the client that the relay still handles. `sent`: it can be at Warden. `cancelled`: it must not go there any more. */
+  const active = new Map<RequestId, { sent: boolean; cancelled: boolean }>();
+  /** The new session of a restart, until it takes the place of the old one. */
+  let starting: StreamableHTTPClientTransport | undefined;
 
   const toClient = (message: JSONRPCMessage) => { if (!ended) void local.send(message).catch(() => log("The client does not read any more.")); };
   const refuse = (id: RequestId, message: string) => { open.delete(id); toClient({ jsonrpc: "2.0", id, error: { code: -32000, message } }); };
@@ -91,21 +106,25 @@ export async function runStdioRelay({ local, url, token, log, reconnect, restart
 
   /** A new session in place of `old`. Calls that fail together share one restart. */
   const restart = (old: StreamableHTTPClientTransport): Promise<void> => {
+    if (ended) return Promise.reject(new Error("The relay stopped."));
     if (remote !== old) return restarting ?? Promise.resolve();
     return restarting ??= (async () => {
       if (!initialize) throw new Error("No session.");
       const id = ownId();
       const answer = new Promise<JSONRPCMessage>((resolve) => { own.set(id, resolve); });
-      const session = await connect();
+      const session = starting = await connect();
       let timer: NodeJS.Timeout | undefined;
       // One time limit for all steps. The close below then stops the request that hangs.
       const late = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("No answer.")), restartMs); });
       const start = async () => {
         await session.send({ ...initialize, id } as JSONRPCMessage);
         if (!isJSONRPCResultResponse(await answer)) throw new Error("Refused.");
+        if (ended) throw new Error("The relay stopped.");
         await session.send(INITIALIZED);
+        // The client can close during each step. This session then has no use, and nothing goes to it.
+        if (ended) throw new Error("The relay stopped.");
       };
-      try { await Promise.race([start(), late]); } catch (error) { own.delete(id); await session.close(); throw error; } finally { clearTimeout(timer); }
+      try { await Promise.race([start(), late]); } catch (error) { own.delete(id); await (ended ? endSession(session) : session.close()); throw error; } finally { clearTimeout(timer); starting = undefined; }
       remote = session;
       await old.close();
       log("Warden started a new session.");
@@ -122,6 +141,7 @@ export async function runStdioRelay({ local, url, token, log, reconnect, restart
   const reach = async (): Promise<void> => {
     for (let attempt = 0; ; attempt++) {
       await restarting?.catch(() => undefined);
+      if (ended) throw new Error("The relay stopped.");
       const session = remote!;
       const ping = ownId();
       own.set(ping, () => undefined);
@@ -134,41 +154,45 @@ export async function runStdioRelay({ local, url, token, log, reconnect, restart
     }
   };
 
-  const deliver = async (message: JSONRPCMessage): Promise<void> => {
+  const deliver = async (message: JSONRPCMessage, state = { sent: false, cancelled: false }): Promise<void> => {
     const id = isJSONRPCRequest(message) ? message.id : undefined;
-    let sent = false;
     try {
       if (id !== undefined && !isInitializeRequest(message)) await reach();
       const send = async () => {
+        // Each wait before this line can see the end of the client or a cancellation.
+        if (ended || state.cancelled) return;
         const session = remote!;
         if (id !== undefined) open.set(id, session);
-        sent = true;
+        state.sent = true;
         try { await session.send(message); } catch (error) {
-          if (isUnknownSession(error)) { sent = false; if (id !== undefined) open.delete(id); }
+          if (isUnknownSession(error)) { state.sent = false; if (id !== undefined) open.delete(id); }
           throw error;
         }
       };
       const first = remote!;
       try { await send(); } catch (error) {
-        if (isInitializeRequest(message) || !isUnknownSession(error)) throw error;
+        if (isInitializeRequest(message) || !isUnknownSession(error) || state.cancelled) throw error;
         await restart(first);
         await send();
       }
     } catch (error) {
+      // MCP: a cancelled request gets no answer.
+      if (ended || state.cancelled) return;
       const refused = error instanceof StreamableHTTPError && error.code === 401;
       log(refused ? "Warden does not accept the token." : "Warden did not answer.");
       // An answer that came before the error stands.
-      if (id === undefined || sent && !open.has(id)) return;
+      if (id === undefined || state.sent && !open.has(id)) return;
       refuse(id, refused ? "Warden does not accept the token of this connection. Tell the owner."
-        : `Warden cannot be reached now. ${sent ? "The call can have run. Check for a pending request before you send it again." : "The call did not run. Try again later."}`);
+        : `Warden cannot be reached now. ${state.sent ? "The call can have run. Check for a pending request before you send it again." : "The call did not run. Try again later."}`);
     }
   };
 
   let order: Promise<unknown> = Promise.resolve();
   const closed = new Promise<void>((resolve) => {
-    local.onclose = resolve;
-    stop?.addEventListener("abort", () => resolve(), { once: true });
-    if (stop?.aborted) resolve();
+    const end = () => { ended = true; resolve(); };
+    local.onclose = end;
+    stop?.addEventListener("abort", end, { once: true });
+    if (stop?.aborted) end();
   });
   local.onerror = () => log("The client sent a message that is not valid.");
   local.onmessage = (message) => {
@@ -177,13 +201,24 @@ export async function runStdioRelay({ local, url, token, log, reconnect, restart
       order = (async () => { const old = remote; remote = await connect(); await old?.close(); await deliver(message); })().catch(() => log("The session did not start."));
       return;
     }
+    if (isJSONRPCNotification(message) && message.method === "notifications/cancelled") {
+      const request = active.get((message.params as { requestId?: RequestId } | undefined)?.requestId ?? "");
+      if (request) request.cancelled = true;
+      // The request did not leave the relay, and now it never does. Warden has nothing to cancel.
+      if (request && !request.sent) return;
+    }
+    const state = { sent: false, cancelled: false };
+    const id = isJSONRPCRequest(message) ? message.id : undefined;
+    if (id !== undefined) active.set(id, state);
     // Every message waits for the initialize, and then for no other message: a call can wait for the owner.
-    void order.then(() => remote ? deliver(message) : isJSONRPCRequest(message) ? refuse(message.id, "Send initialize first.") : undefined);
+    void order.then(() => ended || state.cancelled ? undefined : remote ? deliver(message, state) : id !== undefined ? refuse(id, "Send initialize first.") : undefined)
+      .finally(() => { if (id !== undefined && active.get(id) === state) active.delete(id); });
   };
   await local.start();
   await closed;
-  ended = true;
-  await remote?.terminateSession().catch(() => undefined);
-  await remote?.close();
+  // A session that starts now learns that the relay stopped, and it ends itself. One that hangs is closed.
+  await within(Promise.all([order, restarting?.catch(() => undefined)]), STOP_MS);
+  await starting?.close();
+  if (remote) await endSession(remote);
   await local.close();
 }

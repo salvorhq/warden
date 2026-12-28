@@ -84,7 +84,7 @@ const ENDED = "Warden removed the details of the file when this request ended.";
 /** Which change this is, for Call.once. A copy adds a file. A share replaces only the access of the same person. */
 const changeOf = ({ tool, account, places, before, change, publicArgs }: DriveEditOperation): WriteChange => ({ tool, account: { id: account.id, created_at: account.created_at },
   target: uriOf(places.file), change: { ...change, dest: before.dest?.id ?? null }, state: publicArgs.content_sha256,
-  ...(change.kind === "copy" ? {} : { replaces: change.kind === "share" ? `access:${change.email}` : "trash" }) });
+  ...(change.kind === "copy" ? {} : { sets: change.kind === "share" ? { [`access:${change.email}`]: change.role } : { trash: change.kind === "trash" } }) });
 /** A place that Warden did not read yet. Only the deny rules use it. */
 const unread = (id: string): Place => ({ id, folder: true, levels: [], unresolved: false, orphan: false, foreign: false, exposed: true });
 
@@ -106,7 +106,7 @@ export class DriveEditFlow {
         { name: "gdrive_share_file", handler: (ctx, input: ShareFileInput) => this.shareFile(ctx, input) },
       ],
       available: () => deps.drive.available(),
-      change: (op) => isFinished(op) ? null : changeOf(op),
+      change: (op) => isFinished(op) ? "unknown" : changeOf(op),
       payload: { version: 1, adopt: () => null,
         check: (op, items) => { assertWholeRequestItem(items, DRIVE_REQUEST_ITEM); if (!isStoredDriveEdit(op)) throw new Error("The Google Drive change is not consistent."); },
         read: (version, payload) => version === 1 && (isStoredDriveEdit(payload) || isFinished(payload)) ? payload : null,

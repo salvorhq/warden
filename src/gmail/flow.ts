@@ -21,7 +21,7 @@ import { bodyContent, checkEmail, emailHash, EmailInputError, exactMessageIds, M
 import type { DraftAgent, OriginQuery } from "./origins.js";
 import type { GmailDecision, GmailTool, GmailWritePolicy } from "./policy.js";
 import { attachmentWords, cardText, emailBody, emailRows, GMAIL_CARD, mailBlocks, mailRows, oldRows, originalText, start, visibleLine, type GmailCard } from "./text.js";
-import type { WriteChange } from "../write-keys.js";
+import type { StoredChange } from "../write-keys.js";
 
 declare module "../types.js" {
   interface ConnectorToolNames extends Record<GmailTool, true> {}
@@ -93,8 +93,8 @@ export interface GmailOperation {
   originals?: string[] | null;
   /** The card does not show the whole text of the email or draft, so no rule can allow the change. */
   partial?: boolean;
-  /** A reply only: what the agent named itself. `to`: it gave the recipients. `message`: the message that it answers, or null for the newest one of the thread. */
-  reply?: { to: boolean; message: string | null };
+  /** A reply only: what it answers, for the check of a repeated call (GmailFlow.replyTarget). */
+  reply?: { target: string };
   /**
    * gmail_update_draft only: the SHA-256 of the raw draft, when it is one plain text without attachments and this agent owns it
    * (Dependencies.ownDraftHash). Without it, no rule allows the change. Each try of a write reads it again.
@@ -263,24 +263,24 @@ export const clearedOperation = (value: unknown): ClearedOperation | { cleared: 
 };
 /**
  * Which change this is, for Call.once. A new email or a forward is its exact content. A reply is not: it takes its headers from the
- * newest message of the thread, and after a send that is the sent reply. So a reply counts by its content without these headers, and by
- * what the agent named itself (GmailOperation.reply). null: what is stored of a reply does not say it.
+ * newest message of the thread, and after a send that is the sent reply. So a reply counts by its recipients and its content without
+ * these headers, and by the message that it answers (GmailOperation.reply). "unknown": what is stored of a reply does not say it.
  */
-function changeOf(op: StoredOperation): WriteChange | null {
+function changeOf(op: StoredOperation): Exclude<StoredChange, null> {
   const { tool, call, account, publicArgs } = op;
   const about = { tool, account: { id: account.id, created_at: account.created_at }, ...(isCleared(op) ? {} : { state: op.call }) };
   const hash = isCleared(op) ? op.call.hash : contentHash(op.call);
   switch (call.kind) {
     case "create_draft": case "send_message": {
       if (!publicArgs.thread_id) return { ...about, target: "email", change: hash };
-      if (isCleared(op) || !op.reply || !("email" in op.call)) return null;
-      const { email } = op.call;
-      return { ...about, target: "email", change: { reply: op.reply, content: emailHash({ ...email, to: op.reply.to ? email.to : [], inReplyTo: null, references: [] }) } };
+      if (isCleared(op) || typeof op.reply?.target !== "string" || !("email" in op.call)) return "unknown";
+      return { ...about, target: "email", change: { answers: op.reply.target, content: emailHash({ ...op.call.email, inReplyTo: null, references: [] }) } };
     }
-    case "update_draft": return { ...about, target: `draft:${call.draftId}`, change: hash, replaces: "draft" };
+    case "update_draft": return { ...about, target: `draft:${call.draftId}`, change: hash, sets: { draft: hash } };
     case "delete_draft": case "send_draft": return { ...about, target: `draft:${call.draftId}`, change: hash };
-    case "modify_labels": return { ...about, target: `message:${call.messageId}`, change: hash, replaces: "labels" };
-    case "trash_message": return { ...about, target: `message:${call.messageId}`, change: hash };
+    case "modify_labels": return { ...about, target: messageUri(account.id, call.messageId!), change: hash,
+      sets: Object.fromEntries([["add_labels", true], ["remove_labels", false]].flatMap(([field, on]) => String(publicArgs[field as string] ?? "").split(",").filter(Boolean).map((label) => [`label:${label}`, on]))) };
+    case "trash_message": return { ...about, target: messageUri(account.id, call.messageId!), change: hash };
   }
 }
 /** The hash of the approved content is computed again, so a stored row that changed cannot run. */
@@ -373,7 +373,7 @@ export class GmailFlow {
       // The gate judges the whole thread and the original message before any answer that could show what the mailbox holds.
       const named = replyTo?.id ?? forward?.id;
       const known = named === undefined ? [] : [named];
-      const thread = given.threadId ? await gate({ threadId: given.threadId, origins: known }) : null;
+      let thread = given.threadId ? await gate({ threadId: given.threadId, origins: known }) : null;
       const id = named ?? thread?.filter((m) => !m.labelIds.some((label) => label === "DRAFT" || label === "TRASH")).at(-1)?.id;
       const mail = id ? await this.read(() => api.message(id)) : null;
       if ((id || thread) && !mail) throw new Refusal("not_available", "unknown_message", null);
@@ -382,7 +382,7 @@ export class GmailFlow {
         const unsent = mail.labelIds.includes("DRAFT");
         // The text of an earlier forward has the text of its original message too, so the people of that message count.
         origins = [...new Set([mail.id, ...this.deps.originsOfMessage(mail.id, unsent ? mail.threadId : null)])];
-        if (!thread || origins.length > 1) await gate({ people: mail.people, threadId: forward ? null : mail.threadId, origins, known: knownPeople(mail) });
+        if (!thread || origins.length > 1) thread = await gate({ people: mail.people, threadId: forward ? null : mail.threadId, origins, known: knownPeople(mail) });
         if (unsent) throw new Refusal("not_available", "draft_source", DRAFT_SOURCE);
         if (mail.people === null) throw new Refusal("not_available", "unreadable_people", UNREAD_PEOPLE);
         // The gate read the message again. The text for the approval comes from this answer, so it must be complete too.
@@ -429,7 +429,7 @@ export class GmailFlow {
         card: { headline, rows: [this.accountRow(account), ...emailRows(email), ...rows], blocks: emailBody(email) },
         publicArgs: { account: account.id, ...(threadId ? { thread_id: threadId } : {}), ...(replyTo || !forward && mail ? { reply_to_message_id: mail!.id } : {}), ...(forward ? { forward_message_id: forward.id } : {}), ...this.counts(email), content_sha256: hash },
         need: kind === "send_message" ? "send one email from the owner's Gmail" : "save one draft in the owner's Gmail",
-        ...(mail && !forward ? { reply: { to: input.to !== undefined, message: replyTo?.id ?? null } } : {}) });
+        ...(mail && !forward ? { reply: { target: this.replyTarget(mail, thread ?? []) } } : {}) });
     });
   }
 
@@ -639,6 +639,21 @@ export class GmailFlow {
     if (!to?.length) throw this.bad("Warden cannot read the sender of the original message. Give the recipients in to.");
     return to;
   }
+  /**
+   * The message that a reply answers, for the check of a repeated call. After a send, the newest message of the thread is the sent
+   * reply. So an email from the owner's account does not count: the newest message of somebody else that it answers does. Without
+   * one, such as in a thread that the owner started, the thread counts.
+   */
+  private replyTarget(mail: MailView, thread: ThreadMessage[]): string {
+    const own = (labels: string[]) => labels.includes("SENT") || labels.includes("DRAFT");
+    if (!own(mail.labelIds)) return `message:${mail.id}`;
+    const answered = [...exactMessageIds(mail.references) ?? [], ...exactMessageIds(mail.inReplyTo) ?? []].reverse();
+    for (const id of answered) {
+      const found = thread.find((message) => !own(message.labelIds) && exactMessageIds(message.messageId)?.includes(id));
+      if (found) return `message:${found.id}`;
+    }
+    return `thread:${mail.threadId}`;
+  }
   private oneLine(text: string): string { return withoutHidden(text.replace(/[\p{Cc}\p{Cs}\u2028\u2029]+/gu, " ")).trim(); }
   /** The original subject comes from a third party. It loses the characters that a header cannot hold or that a reader cannot see. A reply never cuts it, because a cut subject can leave the thread. */
   private prefixed(prefix: "Re" | "Fwd", original: string): string {
@@ -843,7 +858,7 @@ export class GmailFlow {
     };
     await this.read(gate);
     const change = changeOf(op);
-    const ran = change ? frame.call.once(change) : undefined;
+    const ran = change === "unknown" ? undefined : frame.call.once(change);
     if (ran) return this.receipt(frame, ran);
     op.purposeFit = await frame.call.purpose(op.need);
     // A deny rule can come during the purpose check. It makes no request.

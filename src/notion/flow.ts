@@ -129,11 +129,18 @@ const genericItem = (op: NotionOperation, item: string) =>
  * Only a change that sets a whole value can end an earlier one. A replaced range is not one: the new text can hold the old text, and a
  * second run would add to it again.
  */
-function changeOf({ call, args }: NotionOperation, item: string, chains: Chain[], identity: string | null): WriteChange {
-  const replaces = call.tool === "notion_update_page" ? (call.command === "update_properties" || call.command === "replace_content" ? call.command : undefined)
-    : call.tool === "notion_move_page" ? "place" : call.tool === "notion_update_database" ? "database" : undefined;
-  return { tool: call.tool, account: item === WORKSPACE_ITEM ? identity : null, target: item, change: args.call_sha256, state: chains, ...(replaces ? { replaces } : {}) };
+function changeOf({ call, args, identity = null }: NotionOperation, item: string, chains: Chain[]): WriteChange {
+  const properties = (values: Record<string, unknown> | null) => Object.fromEntries(Object.entries(values ?? {}).map(([name, value]) => [`property:${name}`, value]));
+  const sets = call.tool === "notion_update_page" ? (call.command === "update_properties" ? properties(call.properties) : call.command === "replace_content" ? { content: call.new_str } : undefined)
+    : call.tool === "notion_move_page" ? { place: call.to }
+    : call.tool === "notion_update_database" ? { ...(call.title === null ? {} : { title: call.title }), ...properties(call.properties) } : undefined;
+  return { tool: call.tool, account: item === WORKSPACE_ITEM ? identity : null, target: item, change: args.call_sha256, state: chains, ...(sets ? { sets } : {}) };
 }
+/** A new object at the top level names no page, so only the workspace says where it goes. */
+const atTop = ({ call }: NotionOperation): boolean => (call.tool === "notion_create_pages" || call.tool === "notion_create_database") && call.parent === null;
+/** The connected workspace is not the one of the change. */
+class WorkspaceChangedError extends Error { constructor() { super("The Notion workspace changed."); } }
+const WORKSPACE_CHANGED = "The connected Notion workspace is not the one of this request, or Warden cannot tell. Warden made no change, and an approval does not count any more. Submit a new request.";
 
 /** the Notion tools. Reads and writes go through rules, approvals and the audit log like every other source. */
 export class NotionFlow {
@@ -148,8 +155,8 @@ export class NotionFlow {
     lifecycle: Lifecycle;
     /** The workspace name for prompts, or null. */
     workspace: () => string | null;
-    /** The ID of the connected workspace, or of the sign-in when Notion gave no workspace ID. null: not known. */
-    identity: () => string | null;
+    /** The ID of the connected workspace, or of the sign-in when Notion gave no workspace ID. null: not known. Absent: the hosted profile. */
+    identity?: () => string | null;
   }) {
     this.now = d.now ?? (() => new Date());
     this.limiter = new RateLimit(d.config.notion.calls_per_minute, () => this.now().getTime());
@@ -161,7 +168,8 @@ export class NotionFlow {
       available: () => d.source.tools().size > 0,
       change: (op, request) => {
         const item = request.items[0]?.resource;
-        return op.write && item !== undefined ? changeOf(op, item, op.chains[item] ?? [], d.identity()) : null;
+        if (!op.write) return null;
+        return item === undefined || atTop(op) && op.identity === undefined ? "unknown" : changeOf(op, item, op.chains[item] ?? []);
       },
       payload: { version: PAYLOAD_VERSION, adopt: readOld,
         read: (version, payload) => version === PAYLOAD_VERSION && isStored(payload) ? payload : version === 1 ? readOld(payload) : null },
@@ -212,7 +220,8 @@ export class NotionFlow {
       }
       const limited = this.limited(handle);
       if (limited) return limited;
-      const op: NotionOperation = { version: PAYLOAD_VERSION, source: "notion", tool: call.tool, op: row.op, write: row.write, args: entry.args ?? {}, call, chains: {} };
+      const op: NotionOperation = { version: PAYLOAD_VERSION, source: "notion", tool: call.tool, op: row.op, write: row.write, args: entry.args ?? {}, call, chains: {},
+        ...(row.write && this.d.identity ? { identity: this.d.identity() } : {}) };
       return this.commit(handle, await this.settle(handle, op, undefined, {}, input.purpose));
     }, failure: (handle, error) => {
       // A caller that is gone gets the error. No answer goes to it.
@@ -248,6 +257,7 @@ export class NotionFlow {
       // A retry of a write reads the first result. It does not claim again and it does not call Notion.
       const receipt = op.write ? this.receipt(handle, request) : null;
       if (receipt) return done(handle, receipt);
+      if (this.elsewhere(op)) return done(handle, this.refuseElsewhere(handle));
       // A change that still waits needs no new read of Notion. The delivery reads the page and the rules again after the approval.
       if (op.write && !isChat && ctx.changesWait === false && request.items.every((i) => i.state === "pending")) {
         entry.approval_path = "owner";
@@ -330,6 +340,26 @@ export class NotionFlow {
     return error;
   }
 
+  /**
+   * True when a change must not run in the workspace that is connected now. A change from before NotionOperation.identity runs when it
+   * names a page, because the ID of a page is unique.
+   */
+  private elsewhere(op: NotionOperation): boolean {
+    if (!op.write || !this.d.identity) return false;
+    return op.identity === undefined ? atTop(op) : op.identity !== this.d.identity();
+  }
+  /** Ends the request of the call. The owner approved a change of another workspace. */
+  private refuseElsewhere(handle: Call): NotionResponse {
+    const { entry } = handle;
+    return handle.commit(() => undefined, (ledger) => {
+      for (const item of ledger.deny(handle.request()?.items.map((i) => i.resource) ?? [])) entry.items.push({ resource: item, rule: "approval", decision: "deny", outcome: "denied" });
+      entry.note = "workspace_changed";
+      const response = this.reply({ message: WORKSPACE_CHANGED });
+      entry.status = response.status;
+      return response;
+    });
+  }
+
   /** counts and hashes only. Never a query, a title or text. */
   private auditArgs(call: NotionCall): AuditArgs {
     switch (call.tool) {
@@ -358,6 +388,10 @@ export class NotionFlow {
     if (error instanceof UpstreamError && error.status === 429) {
       entry.note = "rate_limited_upstream";
       return this.reply({ status: "rate_limited", retry_after_s: Math.max(1, Math.ceil(error.retryAfterMs / 1000)), message: "Notion is busy. Try again after the wait." });
+    }
+    if (error instanceof WorkspaceChangedError) {
+      entry.note = "workspace_changed";
+      return this.reply({ message: WORKSPACE_CHANGED });
     }
     if (error instanceof NotionBlockedError) {
       entry.note = "blocked";
@@ -590,7 +624,7 @@ export class NotionFlow {
     const path = op.write && asked === "chat" ? "owner" : asked;
 
     const change = !request && op.write ? rows[0] : undefined;
-    const ran = change && change.decision.kind !== "deny" ? handle.once(changeOf(op, change.item, change.chains, this.d.identity())) : undefined;
+    const ran = change && change.decision.kind !== "deny" ? handle.once(changeOf(op, change.item, change.chains)) : undefined;
     if (ran) return this.receiptOf(handle, change!.item, ran);
     if (!request && askItems.size) {
       if (op.call.tool === "notion_search") op.shown = rows.filter((r) => r.decision.kind === "ask").map((r) => r.key);
@@ -614,6 +648,9 @@ export class NotionFlow {
     return handle.exclusive(async () => {
       handle.assertAuthorized();
       const current = handle.request();
+      // The open request of the same change can be from before a new sign-in, so its own payload counts.
+      const stored = handle.payloadOf<NotionOperation>(current) ?? op;
+      if (this.elsewhere(stored)) return this.refuseElsewhere(handle);
       const state = (item: string) => current?.items.find((i) => i.resource === item)?.state;
       const answerable = (item: string) => state(item) === "pending" && answers[item] === "allow_once";
       const itemOk = (r: Row) => approved(state(r.item) ?? "") || answerable(r.item);
@@ -651,6 +688,7 @@ export class NotionFlow {
             handle.assertAuthorized();
             earlier = rows[0] && ledger.started(rows[0].item);
             if (earlier) return false;
+            if (this.elsewhere(stored)) throw new WorkspaceChangedError();
             // No decision from before an await is used: the rules are read again here.
             for (const row of rows) if (row.targets) row.decision = this.d.policy.write(agent, op.op, row.targets, row.chains);
             const now = ledger.request();
@@ -671,6 +709,7 @@ export class NotionFlow {
         } catch (error) {
           // The transaction rolled back. The entry must not keep the answers and claims that it lost.
           entry.items.length = itemsBefore;
+          if (error instanceof WorkspaceChangedError) return this.refuseElsewhere(handle);
           throw error;
         }
       }
@@ -678,7 +717,7 @@ export class NotionFlow {
       let body: Awaited<ReturnType<NotionFlow["content"]>>;
       if (step) {
         // Step 2 of the write: the lifecycle sets the outcome. Warden cannot see the moment of the send, so the call counts as sent from its start.
-        const sent = await handle.send((sending) => { sending(); return this.content(op, deliver); }, refusedByNotion,
+        const sent = await handle.send((sending) => { if (this.elsewhere(stored)) throw new WorkspaceChangedError(); sending(); return this.content(op, deliver); }, refusedByNotion,
           (error) => { const cause = unwrap(error); return cause instanceof UpstreamError ? cause.status : undefined; });
         if ("error" in sent) {
           for (const r of deliver) entry.items.push({ resource: r.key, rule: r.decision.reason, decision: r.decision.kind, rule_source: r.decision.ruleSource, outcome: "operation_failed" });

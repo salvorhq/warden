@@ -186,11 +186,11 @@ export class CalendarFlow {
         { name: "gcal_create_event", handler: (ctx, input: CreateEventInput) => this.createEvent(ctx, input) },
       ],
       available: () => this.available(),
-      change: (op) => {
+      change: (op, request) => {
         if (!isDone(op)) return changeOf(op);
-        // What stays of a finished event has the calendar and the hash. The account must still be there.
+        // What stays of a finished event has the calendar and the hash. The account must still be there, and it must be the same one.
         const row = deps.accounts.get(op.args.account);
-        return row ? eventChange(row, calendarUri(op.args.calendar), op.args.content_sha256) : null;
+        return row && row.created_at <= request.created_at ? eventChange(row, calendarUri(op.args.calendar), op.args.content_sha256) : "unknown";
       },
       // Hosted (review round 2, finding 18): only a request in the hosted format. An older row is unreadable here, so its
       // summary is never shown, returned or copied.

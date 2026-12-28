@@ -258,7 +258,7 @@ export class PendingStore {
    * ts is the write time. expired_at holds the time the request expired.
    * The entry has no purpose and no task ID when the connector clears them (ClearRule.agentText). auditEntry in the lifecycle has the same rule.
    */
-  private expire(req: Pick<StoredRequest, "id" | "agent" | "purpose" | "task_id" | "expires_at" | "operation">): boolean {
+  private expire(req: Pick<StoredRequest, "id" | "agent" | "purpose" | "task_id" | "expires_at" | "operation">, note = `Expired at ${req.expires_at}`): boolean {
     return this.db.transaction(() => {
       const open = statement(this.db, `SELECT resource FROM pending_items WHERE request_id = ? AND state IN (${OPEN_STATES.map(() => "?").join(",")}) ORDER BY rowid`)
         .all(req.id, ...OPEN_STATES) as Array<{ resource: string }>;
@@ -268,12 +268,21 @@ export class PendingStore {
       this.audit?.append({
         ts: this.now().toISOString(), agent: req.agent, tool: "request_expired", question: null, purpose: cleared ? null : req.purpose, task_id: cleared ? null : req.task_id,
         jev: null, approval_path: "none", weak: false, status: "expired", request_id: req.id, expired_at: req.expires_at,
-        note: `Expired at ${req.expires_at}`,
+        note,
         items: open.map(({ resource }) => ({ resource, rule: "approval expiry", decision: "ask" as const, outcome: "expired" })),
       });
       this.clearFinished(req.id);
       return true;
     }).immediate();
+  }
+
+  /**
+   * Ends a request that Warden can never run safely (Lifecycle.nameStored). Its open items expire now, with an audit entry that
+   * says why. An approval of it is then gone, so the agent must ask again. Returns false when no item was open.
+   */
+  end(id: string, note: string): boolean {
+    const req = statement(this.db, "SELECT * FROM pending_requests WHERE id = ?").get(id) as StoredRequest | undefined;
+    return !!req && this.expire({ ...req, expires_at: this.now().toISOString() }, note);
   }
 
   /**

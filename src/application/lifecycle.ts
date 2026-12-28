@@ -12,7 +12,7 @@ import type { AnyConnector, Connector, OwnerReview, OwnerSummary } from "./conne
 import { ownerBase, pendingItems } from "./owner.js";
 import { approvalPath, assertAuthorized, textWithin, type CallContext } from "./context.js";
 import { DecisionWatch, RequestWaiters, untilAborted } from "./waiters.js";
-import { writeKeyOf, type WriteChange, type WriteKey, type WriteKeyStore } from "../write-keys.js";
+import { writeKeyOf, type StoredChange, type WriteChange, type WriteKey, type WriteKeyStore } from "../write-keys.js";
 
 /**
  * The shared request lifecycle (refactor plan 3.6 and 3.7). It owns everything that a connector must not skip:
@@ -243,9 +243,13 @@ export class Call {
     return this.requestId ? this.deps.pending.get(this.requestId) : undefined;
   }
 
-  /** A stored request by its ID, for check_request and approve_request. It applies a due expiry. The connector must check the agent. */
+  /**
+   * A stored request by its ID, for check_request and approve_request. It applies a due expiry. The connector must check the agent.
+   * Undefined also for a change that is older than the agent: a removed agent with the same ID asked for it. (Self-hosted only.)
+   */
   stored(requestId: string): PendingRequest | undefined {
-    return this.deps.pending.get(requestId);
+    const request = this.deps.pending.get(requestId);
+    return request && !this.deps.hosted && request.created_at < this.ctx.agent.created_at && this.life.changeOf(request) !== null ? undefined : request;
   }
 
   /** The payload of a stored request, when this call's connector wrote it. Null for a request of another connector. */
@@ -801,28 +805,43 @@ export class Lifecycle {
   }
 
   /**
+   * Which change a stored request makes. null: a read, a vault request, or a request that no connector can read, which never runs.
+   */
+  changeOf(request: PendingRequest): StoredChange {
+    let found: ReturnType<Lifecycle["resolve"]>;
+    try { found = this.resolve(request); } catch { return null; }
+    try { return found?.connector.change?.(found.op, request) ?? null; } catch { return "unknown"; }
+  }
+
+  /**
    * Adds the key of each stored change that has none, so a retry after an upgrade finds the request or the command from before it. It
-   * runs one time for each process, before the first call. The connector names the change from the payload. It cannot do that for a
-   * payload that is cleared, and a write under a rule stored no payload: docs/reference.md has the steps for these.
+   * runs one time for each process, before the first call. The connector names the change from the payload.
+   * An open request ends here, also with an approval, when Warden cannot tell one of these:
+   *  - which change it is, such as a reply of an older Warden or a new Notion page with no workspace;
+   *  - which agent asked for it: the agent with this ID is newer than the request, or there is none;
+   *  - if the change ran already: a command with no key can have made it.
+   * A command with no key does not stop a new call: docs/reference.md has the steps for that.
    */
   private nameStored(): void {
     const { hosted, writeKeys, pending, agents, executions, transaction } = this.deps;
     if (this.named || hosted) return;
     if (writeKeys.unnamed().length) transaction(() => {
+      const named: Array<{ request: PendingRequest; change: WriteChange }> = [];
       for (const id of writeKeys.unnamed()) {
-        let key: WriteKey | undefined;
-        try {
-          const request = pending.peek(id)!;
-          const found = this.resolve(request);
-          const change = found?.connector.change?.(found.op, request);
-          const agent = agents.get(request.agent);
-          if (change && agent) key = writeKeyOf(agent, change);
-        } catch { /* A row that nobody can read has no key. It must not stop each call. */ }
-        if (!key) continue;
+        const request = pending.peek(id)!;
+        const change = this.changeOf(request);
+        if (change === null) continue;
+        const agent = agents.get(request.agent);
+        if (change === "unknown") { pending.end(id, "unknown_change"); continue; }
+        if (!agent || agent.created_at > request.created_at) { pending.end(id, "unknown_agent"); continue; }
+        const key = writeKeyOf(agent, change);
         writeKeys.asked(key, id);
         const command = executions.forRequest(id).at(-1);
         if (command) writeKeys.started(key, command.command_id, id);
+        named.push({ request, change });
       }
+      // After all keys: only the commands that no request names are left.
+      for (const { request, change } of named) if (writeKeys.mayHaveRun(request, change)) pending.end(request.id, "change_may_be_done");
     });
     this.named = true;
   }
@@ -840,7 +859,7 @@ export class Lifecycle {
     let response: R;
     try {
       assertAuthorized(ctx);
-      if (ctx.changesWait === false) this.nameStored();
+      this.nameStored();
       response = await stages.work(call);
     } catch (error) {
       response = await stages.failure(call, error);

@@ -346,7 +346,7 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
   const vault = new VaultSource(db);
   vault.seed(buildCatalog(config.subject.name));
   // Hosted has no chat approval, so its rows keep their stored flag.
-  const agents = new AgentStore(db, { chatByDefault: can.chatApproval });
+  const agents = new AgentStore(db, { chatByDefault: can.chatApproval, now });
   const rules = new RuleStore(db);
   const policy = new SqlitePolicy(rules, config.defaults, config.thresholds.purpose_fit_min);
   const audit = new SqliteAuditLog(db);
@@ -453,7 +453,7 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
     const view = notionVault.load();
     return view?.workspace?.id ? `workspace:${view.workspace.id}` : view?.connection ? `connection:${view.connection}` : null;
   } catch { return null; } };
-  const notion = new NotionFlow({ source: notionSource, policy: notionPolicy, config, now, lifecycle, workspace: notionWorkspace, identity: notionIdentity });
+  const notion = new NotionFlow({ source: notionSource, policy: notionPolicy, config, now, lifecycle, workspace: notionWorkspace, ...(profile.hosted ? {} : { identity: notionIdentity }) });
   const notionStatus = (): NotionStatus => readNotionStatus(() => notionVault.load(), () => notionSource.tools().size, !!options.notionSource, notionMcp?.blocked);
   // The WhatsApp reader runs on the owner's Mac. The hosted profile has none, except through the bridge of a paired Mac.
   // buildApp passes the file checks (reader socket, reader program). Here the default reads only the source in use.

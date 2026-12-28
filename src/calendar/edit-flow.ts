@@ -93,10 +93,16 @@ function isUsable(value: unknown): value is EditOperation {
 /** What the store holds: the whole change, or what stays of it after the request finished. */
 type StoredEdit = EditOperation | FinishedWrite;
 const isDone = (op: StoredEdit): op is FinishedWrite => "cleared" in op;
+/** The fields that an edit sets. A guest that comes or goes is a field of its own. */
+const fieldsSet = (change: EventChange): Record<string, unknown> | undefined => change.kind === "respond" ? { response: change.answer }
+  : change.kind !== "update" ? undefined : {
+    ...(change.title === undefined ? {} : { title: change.title }), ...(change.time ? { time: change.time } : {}),
+    ...(change.location === undefined ? {} : { location: change.location }), ...(change.description === undefined ? {} : { description: change.description }),
+    ...Object.fromEntries([...change.remove.map((email) => [`guest:${email}`, false]), ...change.add.map((email) => [`guest:${email}`, true])]) };
 /** Which change this is, for Call.once. A change that adds a guest can send an invitation, so no later change permits it again. */
-const changeOf = ({ tool, account, calendar, before, change }: EditOperation): WriteChange => ({ tool, account: { id: account.id, created_at: account.created_at },
+const changeOf = ({ tool, account, calendar, before, change }: EditOperation, sets = fieldsSet(change)): WriteChange => ({ tool, account: { id: account.id, created_at: account.created_at },
   target: eventUri(calendar.id, before.id), change, state: before,
-  ...(change.kind === "respond" ? { replaces: "response" } : change.kind === "update" && !change.add.length ? { replaces: "event" } : {}) });
+  ...(sets ? { sets } : {}), ...(change.kind === "update" && change.add.length ? { adds: true } : {}) });
 const publicArgsOf = (op: StoredEdit): AuditArgs => isDone(op) ? op.args : op.publicArgs;
 const requestItem = (): ApprovalItem => ({ uri: CALENDAR_REQUEST_ITEM, description: "Google Calendar change", reason: "Approval required." });
 const bad = (message: string | null = null): Refusal => new Refusal("not_available", "invalid_input", message);
@@ -119,7 +125,7 @@ export class CalendarEditFlow {
         { name: "gcal_respond_event", handler: (ctx, input: RespondEventInput) => this.respondEvent(ctx, input) },
       ],
       available: () => deps.calendar.available(),
-      change: (op) => isDone(op) ? null : changeOf(op),
+      change: (op) => isDone(op) ? "unknown" : changeOf(op),
       payload: { version: 1, adopt: () => null,
         check: (op, items) => { assertWholeRequestItem(items, CALENDAR_REQUEST_ITEM); if (!isUsable(op)) throw new Error("The calendar change is not consistent."); },
         read: (version, payload) => version === 1 && (isUsable(payload) || isFinishedWrite(payload) && payload.tool !== "gcal_create_event") ? payload : null, clear: clearWrite },

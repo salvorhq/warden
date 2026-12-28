@@ -449,19 +449,33 @@ Warden makes a repeated change one time, also when the copy comes from another s
 - For 10 minutes after the change ran, the copy gets the answer that the change is done. This also counts for a change that a rule allows. After 10 minutes, the same call is a new change.
 - If the result of a change is not known, the copy gets that answer until you [reconcile the change](#changes-to-drive-calendar-and-notion-the-write-protocol). There is no time limit.
 - A denied or expired request never counts. Another agent, another account and other content are always another change.
-- When an agent sets a value and then sets another value, it can set the first value again at once. Examples are labels, a title and page properties. An edit of another agent does not count, and neither does an edit that did not succeed.
+- When an agent sets a value and then sets another value for the same field, it can set the first value again at once. Examples are a label, a title and a page property. An edit of another field does not count. An edit of another agent does not count, and neither does an edit that did not succeed.
 - A change that adds something, such as a comment, new page text, a copy or a new guest, stays blocked for the 10 minutes. A later edit does not change this.
 - When a rule allows a change that already waits for you, Warden makes it and closes the request. If the provider refuses the change, the request opens again with its earlier state.
-- In Notion, a new page or database at the top level belongs to the connected workspace. If Notion gives no workspace ID, it belongs to the sign-in. After a new sign-in, the same call is then a new change.
+- A reply to an email belongs to the message that it answers. After a new message in the thread, the same reply is a new change.
+- A request belongs to the agent that made it. A new agent with the ID of a removed agent does not get its requests or approvals.
+- A Notion change belongs to the connected workspace. If Notion gives no workspace ID, it belongs to the sign-in. When you connect another workspace, Warden does not use the old approval. It ends the request, and the agent must ask again.
 
 #### Upgrade from a Warden without this protection
 
 The first MCP call after the upgrade adds the protection to the requests from before it.
-Warden cannot do this for these changes, because it did not store enough:
+Warden ends an old request when it cannot be sure that the change is safe. This also applies to a request that you approved.
+The request then shows as expired, and the agent must ask again. Warden ends these requests:
+
+- a reply to an email;
+- a new Notion page or database at the top level, because the old request does not name the workspace;
+- a request of a removed agent;
+- a request for a change that a command without a request can have made already.
+
+Warden keeps each other request and its approval.
+
+A retry after the upgrade can repeat a change from before it in these cases, because Warden did not store enough:
 
 - a change that a rule allowed without a request;
-- a reply to an email;
-- a finished edit of a calendar event, or a finished trash, restore, copy or share in Drive.
+- a finished reply to an email;
+- a finished new Notion page or database at the top level;
+- a finished edit of a calendar event, or a finished trash, restore, copy or share in Drive;
+- a new Google document that a rule allowed, because the old mark of the file does not name the type of its content.
 
 Do these steps when you upgrade:
 
@@ -469,8 +483,7 @@ Do these steps when you upgrade:
 2. Wait 10 minutes after the last change.
 3. Look for changes with an unknown result, and check each one at the provider.
 4. Upgrade Warden.
-5. Deny each old email reply that still waits.
-6. Start the agents.
+5. Start the agents.
 
 If the client stops such a call, the audit log shows the request as pending.
 

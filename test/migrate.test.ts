@@ -66,7 +66,7 @@ describe("migrateHome", () => {
     expect(result.keptAutoAccept).toEqual(["granola"]);
     expect(result.chainOk).toBe(true);
     const trust = trustOf(parseConfig(readFileSync(join(to, "config.yaml"), "utf8")));
-    expect(trust).toEqual({ granola: true, notion: false, gmail: false });
+    expect(trust).toEqual({ granola: true, notion: false, gmail: false, superlist: false });
   });
 
   it("refuses a folder without a database, the same folder, and nested folders", async () => {

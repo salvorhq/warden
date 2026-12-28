@@ -182,7 +182,7 @@ describe("Superlist: a new task", () => {
     const request = app.owner.list()[0]!;
     expect(request.question).toContain("Due: Friday, January 8, 2027 at 3:00 PM (your Superlist time zone, no reminder)");
     for (const page of [approvalPage(request, "csrf", clock).html, heroCard(request, "csrf", clock).html]) {
-      expect(page).toContain('class="lines"');
+      expect(page).toContain('<p class="lines exact">');
       for (const part of ["Acme launch", TITLE, "3:00 PM", "| - [ ] Attach the PDF"]) expect(page).toContain(part);
     }
     app.owner.decide(request.id, "allow_once");
@@ -287,9 +287,14 @@ describe("Superlist: a new task", () => {
     const lines = ["| - [ ] Outer", "|     - [ ] Four  spaces   in", "|     - [ ] One tab in", "|     code    x"];
     expect(request.question!.split("\n").slice(-4)).toEqual(lines);
     const page = approvalPage(request, "csrf", clock).html;
-    expect(page).toContain(lines.join("\n"));
-    // The browser must not join the spaces.
-    expect(readFileSync(new URL("../web/assets/app.css", import.meta.url), "utf8")).toMatch(/^\.lines \{ white-space: pre-wrap;/m);
+    for (const html of [page, heroCard(request, "csrf", clock).html]) expect(/<p class="lines exact">([^<]*)<\/p>/.exec(html)![1]).toContain(lines.join("\n"));
+    // The browser must not join the spaces of a Superlist request. The other sources keep their own format.
+    const css = readFileSync(new URL("../web/assets/app.css", import.meta.url), "utf8");
+    expect(css).toMatch(/^\.lines\.exact \{ white-space: pre-wrap \}/m);
+    expect(css).toMatch(/^\.lines \{ white-space: pre-line;/m);
+    const other = { ...request, question: "Change a page\nTitle: a  b", items: [{ ...request.items[0]!, resource: "notion:page:x" }] };
+    expect(approvalPage(other, "csrf", clock).html).toContain("<dt>Question</dt><dd>Change a page\nTitle: a  b</dd>");
+    expect(heroCard(other, "csrf", clock).html).toContain('<p class="lines">Title: a  b</p>');
     const terminal = renderApprovalDetail(plainUi(), request).join("\n");
     for (const line of lines) expect(terminal).toContain(line);
     app.owner.decide(request.id, "allow_once");

@@ -416,7 +416,8 @@ details summary { color: var(--soft); font-weight: 630; font-size: 13px }
 
 /* Dashboard */
 .feature h2,.feature :is(.purpose,.lines) { max-width: 75% }
-.lines { white-space: pre-wrap; overflow-wrap: anywhere }
+.lines { white-space: pre-line; overflow-wrap: anywhere }
+.lines.exact { white-space: pre-wrap }
 .email-header { white-space: pre-wrap; overflow-wrap: anywhere }
 .email-text { white-space: pre-wrap; overflow-wrap: anywhere; font-weight: 400 }
 .feature .facts { max-width: 75%; margin-block: 14px 20px; gap: 8px 22px; font-size: 14px }

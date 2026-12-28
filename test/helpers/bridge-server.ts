@@ -4,14 +4,16 @@ import { createServer, type IncomingMessage } from "node:http";
 import type { AddressInfo } from "node:net";
 import { WebSocket, WebSocketServer } from "ws";
 import type { Connect } from "../../src/bridge/local/client.js";
-import { BRIDGE_DISCONNECT_PATH, BRIDGE_WS_PATH, NEGOTIATED_LIMITS, PING, PONG, type HelloAckMessage, type HelloMessage, type NegotiatedLimits } from "../../src/bridge/protocol.js";
-import { decodeFrame, encodeMessage, encodeRequest, parseClientMessage, validateWhatsAppResult, type ResponseEnvelope } from "../../src/bridge/validate.js";
+import { BRIDGE_DISCONNECT_PATH, BRIDGE_PROVIDERS_HEADER, BRIDGE_WS_PATH, NEGOTIATED_LIMITS, PING, PONG, type HelloAckMessage, type HelloMessage, type NegotiatedLimits } from "../../src/bridge/protocol.js";
+import { BRIDGE_PROVIDERS, decodeFrame, encodeMessage, encodeRequest, parseClientMessage, validateBeeperResult, validateWhatsAppResult, type ResponseEnvelope } from "../../src/bridge/validate.js";
+import type { BeeperOperation, BeeperResults, BeeperTool } from "../../src/bridge/beeper-contract.js";
 import type { WhatsAppOperation, WhatsAppResults, WhatsAppTool } from "../../src/bridge/whatsapp-contract.js";
 import { DEVICE_ID, TENANT, TOKEN } from "./bridge.js";
 
 export interface Peer { socket: WebSocket; hello: HelloMessage; request: IncomingMessage }
 
-export async function bridgeServer(options: { limits?: Partial<NegotiatedLimits>; ack?: Partial<HelloAckMessage> } = {}) {
+/** `old`: a server from before Beeper. It names no provider in the upgrade, and it refuses each hello with another provider. */
+export async function bridgeServer(options: { old?: boolean; limits?: Partial<NegotiatedLimits>; ack?: Partial<HelloAckMessage> } = {}) {
   let token: string | null = TOKEN;
   let refuse: { status: number; headers?: Record<string, string> } | null = null;
   let pings = 0;
@@ -22,6 +24,7 @@ export async function bridgeServer(options: { limits?: Partial<NegotiatedLimits>
   const arrivals = new Set<() => void>();
   const wake = () => { for (const check of [...arrivals]) check(); };
   const sockets = new WebSocketServer({ noServer: true, perMessageDeflate: false });
+  if (!options.old) sockets.on("headers", (headers) => headers.push(`${BRIDGE_PROVIDERS_HEADER}: ${BRIDGE_PROVIDERS}`));
   const http = createServer((req, res) => {
     const known = token !== null && req.headers.authorization === `Bearer ${token}`;
     if (req.method !== "POST" || req.url !== BRIDGE_DISCONNECT_PATH) { res.writeHead(404).end(); return; }
@@ -43,6 +46,7 @@ export async function bridgeServer(options: { limits?: Partial<NegotiatedLimits>
       ws.on("message", (data, isBinary) => {
         const message = parseClientMessage(decodeFrame(data as Buffer, isBinary));
         if (message.type === "ping") { pings++; ws.send(PONG); wake(); }
+        else if (message.type === "hello" && options.old && message.capabilities.some((c) => c.provider !== "whatsapp")) ws.close(1002);
         else if (message.type === "hello") {
           ws.send(encodeMessage({ v: 1, type: "hello_ack", tenantId: TENANT, deviceId: DEVICE_ID, connectionId: randomBytes(16).toString("hex"), limits: { ...NEGOTIATED_LIMITS, ...options.limits }, ...options.ack } satisfies HelloAckMessage));
           if (message.mode === "start") peers.push({ socket: ws, hello: message, request: req });
@@ -67,8 +71,19 @@ export async function bridgeServer(options: { limits?: Partial<NegotiatedLimits>
     peers.at(-1)!.socket.send(encodeRequest({ id, provider: "whatsapp", tool, args, deadlineMs: Date.now() + ms } as Parameters<typeof encodeRequest>[0]));
     return { id, answer };
   };
+  const sendBeeper = (tool: BeeperTool, args: BeeperOperation, ms = 10_000) => {
+    const id = randomBytes(16).toString("hex");
+    const answer = new Promise<ResponseEnvelope>((resolve) => waiting.set(id, resolve));
+    peers.at(-1)!.socket.send(encodeRequest({ id, provider: "beeper", tool, args, deadlineMs: Date.now() + ms } as Parameters<typeof encodeRequest>[0]));
+    return { id, answer };
+  };
   return {
-    port, peers, upgrades, closes, until, send,
+    port, peers, upgrades, closes, until, send, sendBeeper,
+    async beeper<A extends BeeperOperation>(tool: BeeperTool, args: A): Promise<BeeperResults[A["op"]]> {
+      const response = await sendBeeper(tool, args).answer;
+      if (!response.ok) throw new Error(response.error.code);
+      return validateBeeperResult(args, response.result);
+    },
     get pings() { return pings; },
     set refuse(value: typeof refuse) { refuse = value; },
     /** The server knows the token again, as after a new pair. */

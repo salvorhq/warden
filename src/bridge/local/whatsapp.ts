@@ -16,6 +16,8 @@ export interface WhatsAppLocal {
   text: Pick<AttachmentText<unknown>, "extract" | "transcribe">;
   textLimits: TextLimits;
   transcribe: TranscribeConfig;
+  /** False when the owner did not set up the reader on this Mac. The bridge then does not announce WhatsApp beside Beeper. Default: true. */
+  setUp?(): boolean;
 }
 
 /** The reader behind its Unix socket, and the sandboxed extractor and transcriber of this Mac. */

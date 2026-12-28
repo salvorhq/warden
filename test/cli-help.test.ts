@@ -26,6 +26,10 @@ const NEW_SYNTAX = `
   beeper disconnect
   beeper resolve <command-id> <--sent | --not-sent>
   beeper status [--json]
+  bridge beeper accounts [<id>... | --none]
+  bridge beeper chats [<words>]
+  bridge beeper connect [--url <origin>]
+  bridge beeper disconnect
   bridge disconnect [--local-only] | pause | resume | start | status [--json]
   bridge pair [--url <origin>] [--label <name>]
   chat label <chat> <label> | unlabel <chat> <label>

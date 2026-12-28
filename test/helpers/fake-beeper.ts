@@ -14,7 +14,7 @@ import { FakeApprover, makeApp } from "../helpers.js";
 export const TOKEN = "fictional-beeper-token-0001";
 export interface FakeChat {
   id: string; accountID: string; network: string; title: string; type: "single" | "group"; participants: { total: number; hasMore: boolean; items: Array<Record<string, unknown>> };
-  lastActivity: string; draft: unknown; merge?: unknown; mergedIntoChatID?: string; isReadOnly?: boolean; capabilities?: unknown;
+  lastActivity: string; draft: unknown; preview?: unknown; merge?: unknown; mergedIntoChatID?: string; isReadOnly?: boolean; capabilities?: unknown;
 }
 export interface Call { method: string; path: string; query: URLSearchParams; body: unknown; auth: string | undefined }
 /** What the server does with the next write: an HTTP status, or a connection that ends without an answer. */
@@ -42,7 +42,7 @@ export class FakeBeeper {
   /** The answer to a message that Beeper took. */
   receipt: Record<string, unknown> = { pendingMessageID: "p1" };
   /** Runs before an answer. A test changes the state here, between two calls of Warden. */
-  before: ((call: Call) => void) | undefined;
+  before: ((call: Call) => void | Promise<void>) | undefined;
   accounts: Array<Record<string, unknown>> = [
     { accountID: "telegram", network: "Telegram", status: "connected", user: { id: "@me", fullName: "Alex Example" } },
     { accountID: "signal", network: "Signal", status: "connected", user: { id: "@me", phoneNumber: "+15550000" } },
@@ -73,7 +73,7 @@ export class FakeBeeper {
   chat(id: string): FakeChat { return this.chats.find((c) => c.id === id)!; }
   writes(): Call[] { return this.calls.filter((c) => c.method !== "GET"); }
 
-  private async answer(req: IncomingMessage): Promise<{ status: number; body: unknown }> {
+  protected async answer(req: IncomingMessage): Promise<{ status: number; body: unknown }> {
     const url = new URL(req.url!, "http://127.0.0.1");
     let raw = "";
     for await (const chunk of req) raw += String(chunk);
@@ -164,4 +164,63 @@ export async function setup(o: { select?: string[] | null; connect?: boolean; ch
       return { id, response: (await app.warden.checkRequest(ctx(), id)) as unknown as Awaited<ReturnType<typeof flow.sendMessage>> };
     },
   };
+}
+
+/* ---------- The fake Beeper of the Local Bridge ---------- */
+
+export const BEEPER_TOKEN = TOKEN;
+/** The Kim of the bridge tests has WhatsApp in Beeper, so the tests can show that the limits of WhatsApp do not count there. */
+export const BRIDGE_KIM = beeperChatUri("whatsapp", "!kim:local");
+/** A chat with a draft and a preview, which must never leave the Mac. */
+export const bridgeChat = (id: string, accountID: string, title: string, over: Partial<FakeChat> = {}): FakeChat =>
+  fakeChat(id, accountID, title, { network: accountID[0]!.toUpperCase() + accountID.slice(1), lastActivity: "2026-12-20T09:00:00Z", draft: { text: "DRAFT-CANARY" }, preview: { text: "PREVIEW-CANARY" }, ...over });
+export const fakeMessage = (id: string, chatID: string, accountID: string, text: string, over: object = {}) =>
+  ({ ...message(id, chatID, accountID, text), timestamp: "2026-12-20T09:00:00Z", ...over });
+
+/** The bridge only reads, so this one answers GET only. It records every call. */
+export class FakeBridgeBeeper extends FakeBeeper {
+  /** The HTTP status of each answer, when it is not 200. */
+  fault: number | undefined;
+  override accounts: Array<Record<string, unknown>> = [
+    { accountID: "telegram", network: "Telegram", status: "connected", user: { id: "@me", fullName: "Alex Example" } },
+    { accountID: "whatsapp", network: "WhatsApp", status: "connected", user: { id: "@wa", phoneNumber: "+15550000" } },
+    { accountID: "slack", network: "Slack", status: "connected", user: { id: "@me", fullName: "Alex Work" } },
+  ];
+  override chats: FakeChat[] = [
+    bridgeChat("!sam:local", "telegram", "Sam"),
+    bridgeChat("!team:local", "telegram", "Team lunch", { type: "group", participants: people("Sam", "Kim") }),
+    bridgeChat("!kim:local", "whatsapp", "Kim"),
+    bridgeChat("!secret:local", "slack", "Secret project"),
+    bridgeChat("!merged:local", "telegram", "Merged Sam", { merge: { chatIDs: ["!sam2:local", "!kim2:local"] } }),
+  ];
+  override messages = [
+    fakeMessage("m1", "!sam:local", "telegram", "Lunch at noon?"), fakeMessage("m2", "!kim:local", "whatsapp", "Lunch on Friday"), fakeMessage("m3", "!secret:local", "slack", "Lunch is secret"),
+    fakeMessage("m4", "!merged:local", "telegram", "Lunch in merge"), fakeMessage("m5", "!team:local", "telegram", "Lunch for all", { attachments: [{ id: "mxc://a", srcURL: "file:///ATTACHMENT-CANARY" }] }),
+  ];
+
+  protected override async answer(req: IncomingMessage): Promise<{ status: number; body: unknown }> {
+    const url = new URL(req.url!, "http://127.0.0.1");
+    const call: Call = { method: req.method!, path: decodeURIComponent(url.pathname), query: url.searchParams, body: undefined, auth: req.headers.authorization };
+    this.calls.push(call);
+    await this.before?.(call);
+    const error = (status: number) => ({ status, body: { message: `failed for ${BEEPER_TOKEN}` } });
+    if (call.method !== "GET") return error(500);
+    if (call.auth !== `Bearer ${BEEPER_TOKEN}`) return error(401);
+    if (this.fault) return error(this.fault);
+    /** One page, by the limit and the cursor of the call. The cursor names the last item of the page, also when the bridge must hide that item. */
+    const paged = (items: Array<{ id: string }>) => {
+      const from = items.findIndex((i) => `at-${i.id}` === call.query.get("cursor")) + 1;
+      const part = items.slice(from, from + Number(call.query.get("limit") ?? 20));
+      const more = from + part.length < items.length;
+      return { items: part, hasMore: more, oldestCursor: more ? `at-${part.at(-1)!.id}` : null, newestCursor: null };
+    };
+    // Like a careless source: the account filter and the chat filter are not applied, so only the filter of the bridge protects the owner.
+    if (call.path === "/v1/accounts") return { status: 200, body: this.accounts };
+    if (call.path === "/v1/chats") return { status: 200, body: paged(this.chats) };
+    if (call.path === "/v1/messages/search") return { status: 200, body: { ...paged(this.messages), chats: Object.fromEntries(this.chats.map((c) => [c.id, c])) } };
+    const [, id, messages] = /^\/v1\/chats\/([^/]+)(\/messages)?$/.exec(call.path) ?? [];
+    const found = this.chats.find((c) => c.id === id);
+    if (!found) return error(404);
+    return { status: 200, body: messages ? paged(this.messages.filter((m) => m.chatID === id)) : found };
+  }
 }

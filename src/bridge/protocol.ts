@@ -88,6 +88,8 @@ export interface ProviderCapability {
   readonly version: number;
   readonly readOnly: true;
   readonly tools: readonly string[];
+  /** Beeper only, and always there: the connection of the owner on this Mac (BEEPER_CAPABILITY in ./beeper-contract.ts). */
+  readonly connection?: string | undefined;
 }
 
 export type BridgeMode = "pair" | "start";
@@ -98,6 +100,7 @@ export interface HelloMessage {
   bridgeVersion: string;
   deviceLabel: string;
   mode: BridgeMode;
+  /** Empty: the Mac serves nothing now, so the owner removed each provider of an earlier hello. */
   capabilities: ProviderCapability[];
 }
 

@@ -88,20 +88,26 @@ describe("the Beeper results", () => {
 });
 
 describe("the negotiation of the providers", () => {
-  const both = [WHATSAPP_CAPABILITY, BEEPER_CAPABILITY];
-  it("accepts WhatsApp, Beeper or both, each one complete and read-only", () => {
-    for (const list of [[WHATSAPP_CAPABILITY], [BEEPER_CAPABILITY], both]) expect(parseCapabilities(list)).toEqual(list);
-    for (const change of [{ readOnly: false }, { version: 2 }, { tools: BEEPER_READ_TOOLS.slice(1) }, { tools: [...BEEPER_READ_TOOLS, "beeper_send_message"] }, { tools: WHATSAPP_CAPABILITY.tools }])
-      expect(codeOf(() => parseCapabilities([{ ...BEEPER_CAPABILITY, ...change }]))).toBe("PROTOCOL_ERROR");
-    expect(codeOf(() => parseCapabilities([BEEPER_CAPABILITY, BEEPER_CAPABILITY]))).toBe("PROTOCOL_ERROR");
+  const served = { ...BEEPER_CAPABILITY, connection: "a".repeat(32) };
+  const both = [WHATSAPP_CAPABILITY, served];
+  it("accepts WhatsApp, Beeper, both or none, each one complete and read-only", () => {
+    for (const list of [[], [WHATSAPP_CAPABILITY], [served], both]) expect(parseCapabilities(list)).toEqual(list);
+    for (const change of [{ readOnly: false }, { version: 1 }, { connection: undefined }, { connection: "a" }, { tools: BEEPER_READ_TOOLS.slice(1) }, { tools: [...BEEPER_READ_TOOLS, "beeper_send_message"] }, { tools: WHATSAPP_CAPABILITY.tools }])
+      expect(codeOf(() => parseCapabilities([{ ...served, ...change }]))).toBe("PROTOCOL_ERROR");
+    expect(codeOf(() => parseCapabilities([served, served]))).toBe("PROTOCOL_ERROR");
+    expect(codeOf(() => parseCapabilities([{ ...WHATSAPP_CAPABILITY, connection: served.connection }]))).toBe("PROTOCOL_ERROR");
   });
 
   it("announces Beeper only to a server that names this version of it, and WhatsApp to every server", () => {
-    expect(BRIDGE_PROVIDERS).toBe("whatsapp/1,beeper/1");
+    expect(BRIDGE_PROVIDERS).toBe("whatsapp/1,beeper/2");
     expect(announcedCapabilities(both, BRIDGE_PROVIDERS)).toEqual(both);
-    expect(announcedCapabilities(both, " beeper/1 , later/3")).toEqual(both);
-    for (const offer of [undefined, "", "whatsapp/1", "beeper/2", "beeper", "xbeeper/1"]) expect(announcedCapabilities(both, offer), String(offer)).toEqual([WHATSAPP_CAPABILITY]);
-    expect(announcedCapabilities([BEEPER_CAPABILITY], undefined)).toEqual([]);
+    expect(announcedCapabilities(both, " beeper/2 , later/3")).toEqual(both);
+    for (const offer of [undefined, "", "whatsapp/1", "beeper/1", "beeper", "xbeeper/2"]) expect(announcedCapabilities(both, offer), String(offer)).toEqual([WHATSAPP_CAPABILITY]);
+  });
+
+  it("gives an empty list only for a Mac that serves nothing, and only to a server that accepts it", () => {
+    expect(announcedCapabilities([], BRIDGE_PROVIDERS)).toEqual([]);
+    for (const offer of [undefined, "whatsapp/1", "whatsapp/1,beeper/1"]) for (const available of [[], [served]]) expect(announcedCapabilities(available, offer), String(offer)).toBeNull();
   });
 });
 

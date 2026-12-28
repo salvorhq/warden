@@ -239,7 +239,7 @@ export class BridgeClient {
         finish({ error: "BRIDGE_PAUSED" }, BRIDGE_CLOSE.paused);
         return true;
       };
-      /** The owner connected or disconnected Beeper, or changed the accounts from none to some. Only a new hello can tell the server. */
+      /** The owner connected or disconnected Beeper, or changed the accounts from none to some or from some to none. Only a new hello can tell the server. */
       const checkOwner = () => {
         if (!checkPause() && limits && JSON.stringify(capabilities()) !== JSON.stringify(announced)) finish({}, BRIDGE_CLOSE.normal);
       };
@@ -299,8 +299,8 @@ export class BridgeClient {
         // The hello of a pair activates the token, so a pause stops it too.
         if (ended || checkPause()) return;
         const list = capabilities();
-        // This Mac has only Beeper, and the server does not support it yet. A hello would end the use of this device.
-        if (!list.length) return finish({ error: "SOURCE_UNAVAILABLE" }, BRIDGE_CLOSE.normal);
+        // The server supports nothing that this Mac has, and a hello would end the use of this device. A pair also needs a provider.
+        if (!list || (mode === "pair" && !list.length)) return finish({ error: "SOURCE_UNAVAILABLE" }, BRIDGE_CLOSE.normal);
         announced = list;
         alive(BRIDGE_LIMITS.helloMs);
         socket.send(encodeMessage({ v: 1, type: "hello", bridgeVersion: this.deps.bridgeVersion, deviceLabel: device.label, mode, capabilities: list } satisfies HelloMessage, BRIDGE_LIMITS.maxHandshakeBytes));

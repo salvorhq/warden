@@ -15,23 +15,25 @@ import { utf8Bytes } from "../validate.js";
 import { BeeperClient, BeeperError, type BeeperChat, type BeeperText } from "./beeper-api.js";
 import { loadBeeperConnection, type BeeperConnection } from "./beeper-credentials.js";
 import type { BridgeFiles } from "./device.js";
-import { loadBeeperPolicy, permitsBeeper, type BeeperPolicy } from "./policy.js";
+import { hasBeeperChoice, loadBeeperPolicy, permitsBeeper, type BeeperPolicy } from "./policy.js";
 
 export { loopbackOrigin } from "./beeper-api.js";
 
 export interface BeeperLocal {
   connection(): BeeperConnection | null;
   policy(): BeeperPolicy;
-  /** The owner connected Beeper, also when its files are not readable now. */
-  connected(): boolean;
-  /** Beeper is connected and an account is on. Local files only. Without it, the bridge does not announce Beeper. */
+  /** The owner connected Beeper, now or before, also when its files are not readable now. */
+  used(): boolean;
+  /** The ID of the connection when Beeper is connected and an account is on, or null. Local files only. With null, the bridge does not announce Beeper. */
+  serving(): string | null;
   ready(): boolean;
 }
 
 export function localBeeper(files: BridgeFiles): BeeperLocal {
   const connection = () => loadBeeperConnection(files);
   const policy = () => loadBeeperPolicy(files);
-  return { connection, policy, connected: () => existsSync(files.beeper), ready: () => { try { return connection() !== null && policy().accounts.size > 0; } catch { return false; } } };
+  const serving = () => { try { return policy().accounts.size > 0 ? connection()?.id ?? null : null; } catch { return null; } };
+  return { connection, policy, used: () => existsSync(files.beeper) || hasBeeperChoice(files), serving, ready: () => serving() !== null };
 }
 
 /** `check` throws after a stop, after the deadline and after a pause since the request arrived. */

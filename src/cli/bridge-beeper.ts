@@ -116,7 +116,9 @@ async function accounts(io: IO, files: BridgeFiles, ids: readonly string[], none
     return { id, user: account.user };
   });
   if (loadBeeperConnection(files)?.id !== connection.id) throw new Error("The Beeper connection changed. Nothing changed. Try again.");
-  policyOf(files);
+  // Every account was off, so this is a new connection for the server. It comes before the choice: no hello ever has the old ID with
+  // the new choice. This also works when the bridge did not run while the accounts were off.
+  if (!policyOf(files).accounts.size) saveBeeperConnection(files, connection);
   saveBeeperAccounts(files, chosen);
   io.out(`The bridge can read ${chosen.length} Beeper ${chosen.length === 1 ? "account" : "accounts"}. Your rules in Hosted Warden still apply.`);
   return 0;

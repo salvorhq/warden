@@ -6,7 +6,10 @@ import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
 import { rmSync } from "node:fs";
 import { BridgeFileError, readPrivate, writePrivate, type BridgeFiles } from "./device.js";
 
-/** `id`: random for each connection, so nothing of an earlier connection fits a later one. */
+/**
+ * `id`: random at each save, so nothing of an earlier connection fits a later one. The server gets it, and it is no secret. A
+ * choice of accounts after none saves the connection again (src/cli/bridge-beeper.ts), so the server sees that Beeper was off.
+ */
 export interface BeeperConnection { id: string; url: string; token: string }
 
 const AAD = Buffer.from("warden-bridge-beeper-v1");
@@ -26,7 +29,7 @@ export function loadBeeperConnection(files: BridgeFiles): BeeperConnection | nul
   } catch { throw new BridgeFileError("Warden cannot read its Beeper connection. Run warden bridge beeper disconnect, then connect again."); }
 }
 
-export function saveBeeperConnection(files: BridgeFiles, connection: Omit<BeeperConnection, "id">): void {
+export function saveBeeperConnection(files: BridgeFiles, connection: Pick<BeeperConnection, "url" | "token">): void {
   const [key, iv] = [randomBytes(32), randomBytes(12)];
   const cipher = createCipheriv("aes-256-gcm", key, iv);
   cipher.setAAD(AAD);

@@ -87,6 +87,7 @@ const unique = (values: readonly string[]) => new Set(values).size === values.le
 const name = z.string().min(1).max(64);
 const capabilitySchema = z.strictObject({
   provider: name, version: z.number().int().positive(), readOnly: z.literal(true), tools: z.array(name).min(1).max(BRIDGE_LIMITS.maxTools).refine(unique),
+  connection: z.string().regex(BRIDGE_ID).optional(),
 });
 const helloSchema = z.strictObject({
   v: z.literal(1), type: z.literal("hello"), bridgeVersion: z.string().regex(/^[0-9A-Za-z.+-]{1,64}$/), deviceLabel: z.string().refine(validDeviceLabel),
@@ -114,20 +115,23 @@ export const BRIDGE_PROVIDERS: string = CAPABILITIES.map((c) => `${c.provider}/$
 
 /**
  * What the Mac announces in hello. `offer`: the value of BRIDGE_PROVIDERS_HEADER. A server from before the header refuses a hello
- * with any other provider than WhatsApp, so WhatsApp needs no offer and each other provider does. The result can be empty: then
- * the Mac has nothing for this server and sends no hello.
+ * with any other provider than WhatsApp, so WhatsApp needs no offer and each other provider does. An empty list tells the server
+ * that the Mac serves nothing now. Only a server that names this version of Beeper accepts it. null: the Mac sends no hello.
  */
-export function announcedCapabilities(available: readonly ProviderCapability[], offer: unknown): ProviderCapability[] {
+export function announcedCapabilities(available: readonly ProviderCapability[], offer: unknown): ProviderCapability[] | null {
   const offered = new Set(typeof offer === "string" ? offer.split(",").map((part) => part.trim()) : []);
-  return available.filter((c) => c.provider === WHATSAPP_CAPABILITY.provider || offered.has(`${c.provider}/${c.version}`));
+  const accepts = (c: ProviderCapability) => offered.has(`${c.provider}/${c.version}`);
+  const list = available.filter((c) => c.provider === WHATSAPP_CAPABILITY.provider || accepts(c));
+  return list.length || accepts(BEEPER_CAPABILITY) ? list : null;
 }
 
-/** Only the capabilities that this version knows, each one complete. An unknown provider, version or tool fails. */
+/** Only the capabilities that this version knows, each one complete. The list can be empty. Only Beeper has a connection, and always. An unknown provider, version or tool fails. */
 export function parseCapabilities(value: unknown): ProviderCapability[] {
-  const list = check(z.array(capabilitySchema).min(1).max(BRIDGE_LIMITS.maxProviders).refine((all) => unique(all.map((c) => c.provider))), value, "PROTOCOL_ERROR");
+  const list = check(z.array(capabilitySchema).max(BRIDGE_LIMITS.maxProviders).refine((all) => unique(all.map((c) => c.provider))), value, "PROTOCOL_ERROR");
   for (const c of list) {
     const known = CAPABILITIES.find((k) => k.provider === c.provider);
-    if (!known || c.version !== known.version || c.tools.length !== known.tools.length || !known.tools.every((tool) => c.tools.includes(tool))) throw new BridgeError("PROTOCOL_ERROR");
+    if (!known || c.version !== known.version || c.tools.length !== known.tools.length || !known.tools.every((tool) => c.tools.includes(tool))
+      || (c.connection !== undefined) !== (c.provider === BEEPER_CAPABILITY.provider)) throw new BridgeError("PROTOCOL_ERROR");
   }
   return list;
 }

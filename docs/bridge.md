@@ -187,9 +187,11 @@ This removes the token from this Mac and turns all accounts off. Your chat limit
 
 Hosted Warden and the bridge can have different versions. The bridge learns what the server supports before it says what it can serve.
 
-1. The server names its providers in the header `warden-bridge-providers` of the WebSocket upgrade, for example `whatsapp/1,beeper/1`.
+1. The server names its providers in the header `warden-bridge-providers` of the WebSocket upgrade, for example `whatsapp/1,beeper/2`.
 2. The bridge announces Beeper in `hello` only if the header names it, Beeper is connected and an account is on.
-3. The bridge announces WhatsApp to every server. On a Mac without the WhatsApp reader and with Beeper, it does not announce WhatsApp.
+3. The bridge announces WhatsApp to every server. On a Mac without the WhatsApp reader, it does not announce WhatsApp after you connected Beeper one time.
+4. With Beeper, the bridge also sends a random connection ID. The ID stays the same during a pause, an outage and a restart. It changes when you connect Beeper again, or when you choose an account after all accounts were off. So Hosted Warden sees each removal, also one from a time when the bridge did not run.
+5. If nothing is left to serve, the bridge sends a `hello` without a provider to a server that supports Beeper. It then stays connected and gives no data.
 
 | Mac | Server | Result |
 |---|---|---|

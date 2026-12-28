@@ -278,13 +278,14 @@ const GMAIL_CONNECT = html`<p>Run this on the server:</p><p>${command("warden go
 <p class="hint">Give the Gmail address and a short name for the account. Over SSH, add ${command("--paste")}. One Google sign-in also asks for Google Calendar and Google Drive.</p>`;
 const upstreamConnect = (id: string) => html`<p>Run this on the server:</p><p>${command(`warden ${id} connect`)}</p>
 <p class="hint">Warden opens the sign-in page in the browser. Over SSH, add ${command("--paste")}.</p>`;
-const upstreamDisconnect = (id: string) => html`<p>Run this on the server:</p><p>${command(`warden ${id} disconnect`)}</p>
-<p class="hint">This deletes the sign-in that Warden stored.</p>`;
+const upstreamDisconnect = (id: "notion" | "granola") => html`<p>Run this on the server:</p><p>${command(`warden ${id} disconnect`)}</p>
+<p class="hint">This deletes the sign-in that Warden stored and all Always allow rules for ${CONNECTOR_NAME[id]}. Deny and ask rules stay.</p>`;
 
 function googleServices(list: GoogleAccount[], now: number, gmailWrites: boolean, hosted: boolean): ServiceRow[] {
   const checked = list.map((a) => a.row.checked_at).filter((at) => at !== null).sort().at(-1);
   const last = checked ? clockTime(checked, now) : undefined;
-  const disconnect = list.length ? html`<p>${GOOGLE_DISCONNECT_WARNING}</p><p>Run this on the server:</p>${list.map((a) => html`<p>${command(`warden google disconnect ${a.row.id}`)}</p>`)}` : undefined;
+  const disconnect = list.length ? html`<p>${GOOGLE_DISCONNECT_WARNING}</p><p>Run this on the server:</p>${list.map((a) => html`<p>${command(`warden google disconnect ${a.row.id}`)}</p>`)}
+<p class="hint">${list.length > 1 ? "This also deletes the Always allow rules for that account. With the last account, it deletes" : "This also deletes"} all Always allow rules for Gmail, Google Calendar and Google Drive. Deny and ask rules stay.</p>` : undefined;
   // The account exists, but the owner did not tick this service on the Google page.
   const consent = list.filter((a) => !a.problem).map((a) => html`<p>${command(`warden google reconsent ${a.row.id}`)}</p>`);
   const connect = consent.length ? html`<p>Run this on the server. Then tick the boxes on the Google page:</p>${consent}` : GMAIL_CONNECT;

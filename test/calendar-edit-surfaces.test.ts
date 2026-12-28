@@ -23,7 +23,7 @@ import { headline } from "../src/web/activity.js";
 import { DiskAssetManifest } from "../src/web/assets.js";
 import { RuleChanges, SELF_HOSTED_WRITES } from "../src/web/rule-changes.js";
 import { ruleSentence, verbTable } from "../src/web/words.js";
-import { FakeApprover, makeApp, noGoogleFetch, testConfig } from "./helpers.js";
+import { connectGoogle, FakeApprover, makeApp, noGoogleFetch, testConfig } from "./helpers.js";
 import { CALLS, FAMILY, ME, P, READ, setup, TOOLS, uri } from "./helpers/fake-calendar-edit.js";
 import { hostedApp, hostedPorts } from "./helpers/hosted-app.js";
 
@@ -129,7 +129,7 @@ async function web(app: ReturnType<typeof makeApp>, hosted = false) {
 describe("rules in the web app", () => {
   it("self-hosted has rules for changes and deletions, and hosted has none", async () => {
     for (const hosted of [false, true]) {
-      const app = makeApp({}, undefined, { googleFetch: noGoogleFetch, ...(hosted ? { ports: { profile: HOSTED } } : {}) });
+      const app = connectGoogle(makeApp({}, undefined, { googleFetch: noGoogleFetch, ...(hosted ? { ports: { profile: HOSTED } } : {}) }));
       app.agents.add("codex");
       const { admin, close, get } = await web(app, hosted);
       try {

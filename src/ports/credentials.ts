@@ -87,6 +87,11 @@ export interface LocalCredentialOptions {
   google: GoogleCredentialFiles;
   notion: UpstreamCredentialFiles;
   granola: UpstreamCredentialFiles;
+  /**
+   * Runs each replace() of a credential. null removes it. `write` changes the files. Self-hosted: src/runtime/disconnect.ts,
+   * which also deletes the allow rules of a connection that ends. Absent: only the files change.
+   */
+  change?: (ref: CredentialRef, value: unknown | null, write: () => void) => void;
   /** The fallback when a file event is missed. Default: 15 seconds. The timer runs only while a listener subscribes. */
   pollMs?: number;
   debounceMs?: number;
@@ -182,11 +187,15 @@ export class LocalCredentialStore implements CredentialStore {
     // Another process can still write between them. The file formats have no lock (decision 10).
     const current = this.versionOf(ref);
     if (expectedVersion !== ANY_VERSION && current !== expectedVersion) throw new PortConflictError("credentials");
-    if (ref.provider === "google") {
-      if (value === null) this.o.google.remove(ref.account);
-      else this.o.google.save(ref.account, value as never);
-    } else if (value === null) this.upstream(ref.provider).remove();
-    else this.upstream(ref.provider).save(value as never);
+    const write = () => {
+      if (ref.provider === "google") {
+        if (value === null) this.o.google.remove(ref.account);
+        else this.o.google.save(ref.account, value as never);
+      } else if (value === null) this.upstream(ref.provider).remove();
+      else this.upstream(ref.provider).save(value as never);
+    };
+    if (this.o.change) this.o.change(ref, value, write);
+    else write();
     const version = this.versionOf(ref);
     return version === null ? null : this.info(ref, version);
   }

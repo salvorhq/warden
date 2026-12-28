@@ -2,8 +2,8 @@ import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
 import { chmodSync, existsSync, readFileSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { silentLogger, type Logger } from "../ports/logger.js";
-import { checkSecretFile, statStamp } from "../ports/secret-files.js";
-import { privateWrite } from "../token-files.js";
+import { checkSecretFile, filePresent, statStamp } from "../ports/secret-files.js";
+import { privateWrite, removeDurably } from "../token-files.js";
 import type { Fingerprint } from "./mcp.js";
 import { refreshUpstreamAccess, type AuthServer, type RegisteredClient, type UpstreamProvider, type UpstreamTokens } from "./oauth.js";
 
@@ -66,6 +66,20 @@ export class UpstreamVault<C extends UpstreamCredentials = UpstreamCredentials> 
   /** True when a credentials file exists. It can still be unreadable. */
   exists(): boolean { return existsSync(this.file); }
 
+  /** As exists(), but it throws when Warden cannot access the folder. */
+  present(): boolean { return filePresent(this.file); }
+
+  /**
+   * What new credentials replace. null: confirmed absent. "damaged": Warden can read the files and cannot use them.
+   * It throws when Warden cannot access the files: then nobody knows what they hold.
+   */
+  previous(): C | "damaged" | null {
+    if (!this.present()) return null;
+    readFileSync(this.file);
+    if (filePresent(this.keyFile)) readFileSync(this.keyFile);
+    try { return this.load(); } catch { return "damaged"; }
+  }
+
   private key(create: boolean, readOnly = false): Buffer | null {
     if (!existsSync(this.keyFile)) {
       if (!create) return null;
@@ -123,7 +137,7 @@ export class UpstreamVault<C extends UpstreamCredentials = UpstreamCredentials> 
   }
 
   remove(): void {
-    rmSync(this.file, { force: true });
+    removeDurably(this.file);
     rmSync(this.keyFile, { force: true });
     this.cache = null;
     this.changed();

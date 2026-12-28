@@ -2,6 +2,7 @@
 import { randomBytes } from "node:crypto";
 import { lstatSync, rmSync } from "node:fs";
 import { z } from "zod";
+import { isBeeperId, parseBeeperChat } from "../../beeper/uri.js";
 import { CHAT_URI } from "../../messages/types.js";
 import { BridgeError } from "../protocol.js";
 import { BridgeBusyError, readPrivate, takePairLock, writePrivate, type BridgeFiles, type BridgeLock } from "./device.js";
@@ -11,17 +12,53 @@ export interface ChatPolicy { allow: ReadonlySet<string> | null; deny: ReadonlyS
 
 /** Exact JIDs only. A contact name can change and can fit several chats. */
 const jids = z.array(z.string().refine((jid) => CHAT_URI.test(`whatsapp://chat/${jid}`))).max(10_000);
-const schema = z.strictObject({ version: z.literal(1), whatsapp: z.strictObject({ allowChats: jids.optional(), denyChats: jids.optional() }).optional() });
+const beeperChats = z.array(z.string().refine((uri) => parseBeeperChat(uri) !== null)).max(10_000);
+/** `user`: the person in the account when the owner chose it. An account ID can get another person in Beeper. */
+const beeperAccounts = z.array(z.strictObject({ id: z.string().refine(isBeeperId), user: z.string().refine(isBeeperId) })).max(200)
+  .refine((list) => new Set(list.map((a) => a.id)).size === list.length);
+const schema = z.strictObject({ version: z.literal(1), whatsapp: z.strictObject({ allowChats: jids.optional(), denyChats: jids.optional() }).optional(),
+  beeper: z.strictObject({ accounts: beeperAccounts.optional(), allowChats: beeperChats.optional(), denyChats: beeperChats.optional() }).optional() });
 const uris = (list: readonly string[]) => new Set(list.map((jid) => `whatsapp://chat/${jid}`));
 
-/** No file: no local limit. A file that is not valid or not readable: no read at all. */
-export function loadPolicy(files: BridgeFiles): ChatPolicy {
+/** No file gives an empty policy. A file that is not valid or not readable: no read at all, for each provider. */
+function readPolicy(files: BridgeFiles): z.infer<typeof schema> {
   try {
     const text = readPrivate(files, files.policy, "bridge policy");
-    if (text === null) return { allow: null, deny: new Set() };
-    const { whatsapp } = schema.parse(JSON.parse(text));
-    return { allow: whatsapp?.allowChats ? uris(whatsapp.allowChats) : null, deny: uris(whatsapp?.denyChats ?? []) };
+    return text === null ? { version: 1 } : schema.parse(JSON.parse(text));
   } catch { throw new BridgeError("LOCAL_POLICY_DENIED"); }
+}
+
+/** No file: no local limit. */
+export function loadPolicy(files: BridgeFiles): ChatPolicy {
+  const { whatsapp } = readPolicy(files);
+  return { allow: whatsapp?.allowChats ? uris(whatsapp.allowChats) : null, deny: uris(whatsapp?.denyChats ?? []) };
+}
+
+/** `accounts`: the chosen accounts, each with its person. Without an entry, an account is off. The WhatsApp part never counts here, and this part never counts for WhatsApp. */
+export interface BeeperPolicy extends ChatPolicy { accounts: ReadonlyMap<string, string> }
+
+export function loadBeeperPolicy(files: BridgeFiles): BeeperPolicy {
+  const { beeper } = readPolicy(files);
+  return { accounts: new Map((beeper?.accounts ?? []).map((a) => [a.id, a.user])), allow: beeper?.allowChats ? new Set(beeper.allowChats) : null, deny: new Set(beeper?.denyChats ?? []) };
+}
+
+/** The connect command always saves a choice of accounts, and a disconnect leaves an empty one. So a choice shows that the owner connected Beeper before. */
+export function hasBeeperChoice(files: BridgeFiles): boolean {
+  try { return readPolicy(files).beeper?.accounts !== undefined; } catch { return false; }
+}
+
+/** The account must be on. Then a deny always wins, and a list of permitted chats limits the rest. */
+export function permitsBeeper(policy: BeeperPolicy, chat: string): boolean {
+  const target = parseBeeperChat(chat);
+  return target !== null && policy.accounts.has(target.account) && !policy.deny.has(chat) && (policy.allow === null || policy.allow.has(chat));
+}
+
+/** Replaces the chosen Beeper accounts, and keeps every other part of the file. It never changes a file that is not valid. */
+export function saveBeeperAccounts(files: BridgeFiles, accounts: ReadonlyArray<{ id: string; user: string }>): void {
+  const policy = readPolicy(files);
+  const next = schema.safeParse({ ...policy, beeper: { ...policy.beeper, accounts } });
+  if (!next.success) throw new Error("Warden cannot save this choice. Choose at most 200 Beeper accounts. Nothing changed.");
+  writePrivate(files, files.policy, `${JSON.stringify(next.data, null, 2)}\n`);
 }
 
 /** A deny always wins. */

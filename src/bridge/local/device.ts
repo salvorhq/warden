@@ -10,10 +10,10 @@ import { basename, join } from "node:path";
 import { privateWrite } from "../../token-files.js";
 import { parseBridgeToken, validDeviceLabel } from "../validate.js";
 
-export interface BridgeFiles { dir: string; device: string; policy: string; paused: string; disconnecting: string; generation: string; status: string; lock: string; pairLock: string }
+export interface BridgeFiles { dir: string; device: string; policy: string; paused: string; disconnecting: string; generation: string; status: string; lock: string; pairLock: string; beeper: string; beeperKey: string }
 export function bridgeFiles(home: string): BridgeFiles {
   const dir = join(home, "bridge");
-  return { dir, device: join(dir, "device.json"), policy: join(dir, "policy.json"), paused: join(dir, "paused"), disconnecting: join(dir, "disconnecting"), generation: join(dir, "pause-generation"), status: join(dir, "status.json"), lock: join(dir, "daemon.lock"), pairLock: join(dir, "pair.lock") };
+  return { dir, device: join(dir, "device.json"), policy: join(dir, "policy.json"), paused: join(dir, "paused"), disconnecting: join(dir, "disconnecting"), generation: join(dir, "pause-generation"), status: join(dir, "status.json"), lock: join(dir, "daemon.lock"), pairLock: join(dir, "pair.lock"), beeper: join(dir, "beeper.enc"), beeperKey: join(dir, "beeper-key") };
 }
 
 /** A private file that Warden refuses to use. The message is safe to print. */
@@ -103,7 +103,7 @@ export function saveDevice(files: BridgeFiles, device: BridgeDevice): void {
   } finally { rmSync(complete, { force: true }); }
 }
 
-/** Removes the credentials and the local status. The chat policy, the pause flag of the owner and the pause generation stay. */
+/** Removes the credentials and the local status. The chat policy, the Beeper connection, the pause flag of the owner and the pause generation stay. */
 export function removeDevice(files: BridgeFiles): void {
   if (!checkDir(files)) return;
   rmSync(files.device, { force: true });

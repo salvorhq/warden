@@ -2,7 +2,7 @@ import { WARDEN_VERSION } from "../version.js";
 import { McpServer, type RegisteredTool } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
-import { EmptyResultSchema, type ElicitRequestFormParams } from "@modelcontextprotocol/sdk/types.js";
+import { CallToolRequestSchema, EmptyResultSchema, PingRequestSchema, type ElicitRequestFormParams } from "@modelcontextprotocol/sdk/types.js";
 import type { AgentRow } from "../agents.js";
 import type { AnyTenantContext as App } from "../tenant-context.js";
 import { ChatApprover, NoApprover } from "../approvals/chat.js";
@@ -53,6 +53,8 @@ export interface McpSessionOptions {
   signal?: AbortSignal; isAuthorized?: () => boolean; probeTransportInfo?: () => ProbeTransportInfo;
   /** true while the client holds the standalone GET stream. Without it, a notification waits for the next tool call. */
   standaloneStream?: () => boolean;
+  /** Takes the function that the transport calls when the client opened the standalone GET stream. A waiting notification then leaves on it. */
+  onStandaloneStream?: (opened: () => void) => void;
   /** Aborts when the client closed the HTTP stream of this tool call. Its answer could not arrive any more. */
   callSignal?: (requestId: string | number) => AbortSignal | undefined;
   /**
@@ -70,10 +72,19 @@ export function buildMcpServer(app: App, config: Config, agent: AgentRow, sessio
 
 /** The server and its tool list. warmToolSchemas reads the list. No module-level table keeps it. */
 function buildTracked(app: App, config: Config, agent: AgentRow, session: McpSessionOptions): { server: McpServer; warm: () => unknown[] } {
+  // Self-hosted: the Google tools are always listed, for every scope and account state (HAR-125). A client can keep an old
+  // tools/list, so a short sign-in problem must not remove a tool. The flow of each call still checks the account and the scope.
+  const selfHosted = !app.profile.hosted;
+  const googleListed = selfHosted;
   // tool enable() and disable() each ask for a list_changed. The SDK sends one per tick.
   const server = new McpServer({ name: "warden", version: WARDEN_VERSION }, {
     // the instructions name the sources that are on when the session starts.
-    instructions: buildInstructions(app.enabledSources(), { calendarWrite: app.toolSet.available(CALENDAR_WRITE_TOOLS), calendarEdit: app.calendarEdit !== null, driveEdit: app.driveEdit !== null, gmailWrite: app.toolSet.available(GMAIL_WRITE_TOOLS) }), capabilities: { tools: { listChanged: true } },
+    instructions: buildInstructions(app.enabledSources(), {
+      googleListed, calendarWrite: googleListed || app.toolSet.available(CALENDAR_WRITE_TOOLS), calendarEdit: app.calendarEdit !== null, driveEdit: app.driveEdit !== null,
+      gmailWrite: googleListed ? app.gmail !== null : app.toolSet.available(GMAIL_WRITE_TOOLS),
+    }),
+    // Self-hosted: the first registerTool declares the same tools.listChanged. The SDK sets its handler of tools/call then, and sendToolChange can come before it.
+    capabilities: selfHosted ? {} : { tools: { listChanged: true } },
     debouncedNotificationMethods: ["notifications/tools/list_changed"],
   });
   // The list handler of this session reads the JSON Schemas that the process keeps. See ./tools.ts.
@@ -193,25 +204,43 @@ function buildTracked(app: App, config: Config, agent: AgentRow, session: McpSes
   // a tool-set change that no standalone stream carried. The next tool call carries it.
   // An agent that had the native mode starts with one: its client can keep an old list with no approve_request.
   let toolSetPending = agent.skips_forms === true && agent.chat_approval;
-  const context = async (extra: { signal: AbortSignal; requestId: string | number }) => {
+  // Self-hosted: a client that uses this session and never asked it for the tools has a list from an earlier session, such as from
+  // before a restart. A relay can start the new session without a word to its client.
+  let listKnown = !selfHosted || session.stateless === true;
+  const sendToolChange = async (extra: { signal: AbortSignal; requestId: string | number }, ping = false) => {
     // use the active tool's POST stream; some clients have no standalone GET stream.
-    if (toolSetPending && !signalFor(extra.signal).aborted && session.isAuthorized?.() !== false) {
+    // A ping says nothing about the list of the client, so it carries only a real change.
+    if (!(toolSetPending || !listKnown && !ping) || signalFor(extra.signal).aborted || session.isAuthorized?.() === false) return;
+    const reason = toolSetPending ? "tool_set" : "new_session";
+    toolSetPending = false; listKnown ||= !ping;
+    try {
+      await server.server.notification({ method: "notifications/tools/list_changed" }, { relatedRequestId: extra.requestId });
+    } catch { toolSetPending = true; return; /* A refresh failure cannot authorize or reject data. */ }
+    // The client closed the stream of the call before its end, so the notification may be lost. The next request carries it again.
+    if (selfHosted) callerOf(extra).addEventListener("abort", () => { toolSetPending = true; }, { once: true });
+    try { console.error(`[warden] tool_refresh_sent: ${JSON.stringify({ agent: agent.id, reason })}`); }
+    catch { /* Diagnostics must not change a request. */ }
+  };
+  if (selfHosted) {
+    // Before the SDK looks at the tool: a call of a tool that is gone never reaches the handler of the tool.
+    const setHandler = server.server.setRequestHandler.bind(server.server) as (schema: unknown, handler: (...args: never[]) => unknown) => void;
+    (server.server as { setRequestHandler: unknown }).setRequestHandler = (schema: unknown, handler: (request: unknown, extra: Parameters<typeof sendToolChange>[0]) => unknown) =>
+      setHandler(schema, schema !== CallToolRequestSchema ? handler : async (request: unknown, extra: Parameters<typeof sendToolChange>[0]) => { await sendToolChange(extra); return handler(request, extra); });
+    server.server.setRequestHandler(PingRequestSchema, async (_request, extra) => { await sendToolChange(extra, true); return {}; });
+    session.onStandaloneStream?.(() => {
+      if (!toolSetPending || session.signal?.aborted || session.isAuthorized?.() === false) return;
       toolSetPending = false;
-      let sent = true;
-      try {
-        await server.server.notification({ method: "notifications/tools/list_changed" }, { relatedRequestId: extra.requestId });
-      } catch { sent = false; /* A refresh failure cannot authorize or reject data. */ }
-      if (!sent) toolSetPending = true;
-      else {
-        try { console.error(`[warden] tool_refresh_sent: ${JSON.stringify({ agent: agent.id, reason: "tool_set" })}`); }
-        catch { /* Diagnostics must not change a request. */ }
-      }
-    }
+      void server.server.notification({ method: "notifications/tools/list_changed" }).catch(() => { toolSetPending = true; });
+    });
+  }
+  const context = async (extra: { signal: AbortSignal; requestId: string | number }) => {
+    await sendToolChange(extra);
     const row = app.agents.get(agent.id) ?? agent;
     return {
       agent: can.chatApproval ? row : { ...row, chat_approval: false }, approver: approverFor(extra), signal: callerOf(extra), isAuthorized: session.isAuthorized,
       // One stateless request has no session that can keep the call open.
       hold: !session.stateless,
+      ...(selfHosted ? { changesWait: false } : {}),
       replyBytes: (r: object) => messageReplyBytes(r as MessageResponse, app.emailAccounts, extra.requestId),
       ...(session.replyRefused ? { replyRefused: session.replyRefused } : {}),
     };
@@ -274,15 +303,17 @@ function buildTracked(app: App, config: Config, agent: AgentRow, session: McpSes
 
   registerMessageTools(server, app, context);
   // the gcal_* read tools are always listed. A call without a calendar scope or a Google account returns the not-connected error.
-  // gcal_create_event is in the tool set. It shows only while a Google account holds the Calendar write scope.
   const calendarTools = registerCalendarTools(server, app, context);
   // every session registers the tools of each upstream source. The tool set enables them.
+  // Hosted: the Drive tools and gcal_create_event follow the scopes and the account state. Self-hosted: they are always on.
   // Notion has one source for each tool, because the pinned tool list decides which of them exist.
-  const sourceTools: Record<string, RegisteredTool[]> = {
-    granola: registerGranolaTools(server, app, context), gdrive: [...registerDriveTools(server, app, context), ...(app.driveEdit?.registerTools(server, context) ?? [])],
+  const granolaTools = registerGranolaTools(server, app, context);
+  const googleTools: Record<string, RegisteredTool[]> = {
+    gdrive: [...registerDriveTools(server, app, context), ...(app.driveEdit?.registerTools(server, context) ?? [])],
     [CALENDAR_WRITE_TOOLS]: [...calendarTools.write, ...(app.calendarEdit?.registerTools(server, context) ?? [])],
     ...(app.gmail ? { [GMAIL_WRITE_TOOLS]: registerGmailTools(server, app.gmail, context) } : {}),
   };
+  const sourceTools: Record<string, RegisteredTool[]> = { granola: granolaTools, ...(googleListed ? {} : googleTools) };
   for (const [tool, registered] of Object.entries(registerNotionTools(server, app, context))) sourceTools[`notion:${tool}`] = [registered];
   const applyToolSet = (snapshot: Readonly<Record<string, boolean>>): string[] => {
     const changed: string[] = [];
@@ -364,7 +395,7 @@ function buildTracked(app: App, config: Config, agent: AgentRow, session: McpSes
         }
       },
     );
-    tools.install();
+    tools.install(selfHosted ? () => { listKnown = true; toolSetPending = false; } : undefined);
   } catch (error) {
     session.signal?.removeEventListener("abort", unsubscribe);
     unsubscribe();

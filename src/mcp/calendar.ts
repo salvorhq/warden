@@ -63,7 +63,7 @@ export function calendarNotConnectedError(message: string) {
 
 const reply = (r: CalendarResponse) => isCalendarNotConnected(r) ? calendarNotConnectedError(r.message ?? calendarNotConnectedMessage()) : toolReply(r);
 
-/** `read` is always listed. `write` shows only while a Google account holds the Calendar write scope. */
+/** `read` is always listed. `write` is always listed in self-hosted Warden. Hosted lists it only while a Google account holds the Calendar write scope. */
 export function registerCalendarTools(server: McpServer, app: App, context: (extra: { signal: AbortSignal; requestId: string | number }) => CallContext | Promise<CallContext>): { read: RegisteredTool[]; write: RegisteredTool[] } {
   const tools: RegisteredTool[] = [];
   const write: RegisteredTool[] = [];

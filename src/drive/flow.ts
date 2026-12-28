@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
 import type { AuditEntry, AuditItem } from "../audit.js";
 import type { Connector } from "../application/connector.js";
-import { approvalPath, approved, intWithin, textWithin, type CallContext } from "../application/context.js";
+import { approvalPath, approved, changePath, intWithin, textWithin, type CallContext } from "../application/context.js";
 import type { Call, CallOpening, Lifecycle } from "../application/lifecycle.js";
+import { GOOGLE_CONNECT } from "../google/account-id.js";
 import { assertWholeRequestItem, ownerBase, wholeRequestReview } from "../application/owner.js";
 import type { Config } from "../config.js";
 import { WRITE_DONE_MESSAGE, WRITE_UNKNOWN_NOTE, WRITE_UNRECORDED_MESSAGE, writeUnknownMessage, type WriteExecution } from "../executions.js";
@@ -133,6 +134,11 @@ const isText = (mime: string) => mime.startsWith("text/") || TEXT_MIMES.has(mime
 const BASE64 = /^[A-Za-z0-9+/]*={0,2}$/;
 const PAGE_TOKEN = /^[\x21-\x7e]{1,1000}$/;
 
+/** What a change does. Google gives a new ID for each new file, so the key of its content names it. */
+const changeOf = (payload: unknown): unknown => {
+  const { purposeFit: _fit, publicArgs, call, ...rest } = payload as DriveOperation;
+  return call.kind === "create" ? { ...rest, key: call.key } : { ...rest, call, publicArgs };
+};
 const sha256 = (data: Buffer | string) => createHash("sha256").update(data).digest("hex");
 const PROVIDER = "Google Drive";
 /**
@@ -482,7 +488,7 @@ export class DriveFlow {
     const usable = all.filter((a) => this.usable(a, op));
     if (!usable.length) {
       if (all.length) throw this.refuseAccess(all[0]!, op);
-      throw new Refusal("not_available", "no_account", "No Google account is connected. Ask the owner to run: warden google connect");
+      throw new Refusal("not_available", "no_account", `No Google account is connected. Ask the owner to run: ${this.deps.hosted ? "warden google connect" : GOOGLE_CONNECT}`);
     }
     return usable.map((a) => a.account);
   }
@@ -714,7 +720,8 @@ export class DriveFlow {
     // The lifecycle runs the purpose check. The fit goes to the policy, which can only keep a rule result or make it stricter.
     op.purposeFit = await frame.call.purpose(op.need);
     if (!this.deps.policy.requiresApproval({ agent, operation: op.op, target, purposeFit: op.purposeFit })) return this.execute(frame, false);
-    const request = frame.call.ask({ question: op.summary, items: [this.itemOf(op)], payload: op });
+    const request = frame.call.ask({ question: op.summary, items: [this.itemOf(op)], payload: op, reuse: isWrite(op.op) && changeOf });
+    frame.op = frame.call.payloadOf<DriveOperation>(request) ?? op;
     await this.prompt(frame, request);
     return this.complete(frame);
   }
@@ -723,8 +730,9 @@ export class DriveFlow {
    * A change is not allowed on it: a prompt-injected agent could approve its own write. So a change waits for the owner's own answer.
    */
   private path(frame: Frame): ReturnType<typeof approvalPath> {
-    const path = approvalPath(frame.ctx);
-    return path === "chat" && isWrite(frame.op!.op) ? "owner" : path;
+    const write = isWrite(frame.op!.op);
+    const path = write ? changePath(frame.ctx) : approvalPath(frame.ctx);
+    return path === "chat" && write ? "owner" : path;
   }
   private itemOf(op: DriveOperation): { uri: string; description: string; reason: string } {
     const write = isWrite(op.op);

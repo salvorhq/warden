@@ -51,8 +51,8 @@ describe("warden doctor --json", () => {
     const report = JSON.parse(text) as Report;
     expect(Object.keys(report)).toEqual(["status", "counts", "checks"]);
     expect(report.status).toBe("warn");
-    expect(report.counts).toEqual({ ok: 1, info: 1, warn: 4, fail: 0 });
-    expect(report.checks.map((c) => [c.source, c.status])).toEqual([["warden", "ok"], ["linger", "warn"], ["google", "warn"], ["granola", "warn"], ["notion", "warn"], ["whatsapp", "info"]]);
+    expect(report.counts).toEqual({ ok: 2, info: 1, warn: 4, fail: 0 });
+    expect(report.checks.map((c) => [c.source, c.status])).toEqual([["warden", "ok"], ["linger", "warn"], ["google", "warn"], ["google-tools", "ok"], ["granola", "warn"], ["notion", "warn"], ["whatsapp", "info"]]);
     for (const check of report.checks) {
       expect(Object.keys(check).filter((k) => !["source", "status", "detail", "fix"].includes(k))).toEqual([]);
       expect(check.detail).toMatch(/\S/);
@@ -67,7 +67,7 @@ describe("warden doctor --json", () => {
     system.activity = "inactive";
     const { code, text } = await doctor("--json");
     const report = JSON.parse(text) as Report;
-    expect(report).toMatchObject({ status: "fail", counts: { ok: 1, info: 1, warn: 3, fail: 1 } });
+    expect(report).toMatchObject({ status: "fail", counts: { ok: 2, info: 1, warn: 3, fail: 1 } });
     expect(report.checks[0]).toEqual({ source: "warden", status: "fail", detail: "the server does not run", fix: "warden service start" });
     expect(code).toBe(1);
   });
@@ -76,8 +76,20 @@ describe("warden doctor --json", () => {
     const before = await doctor("google", "--json");
     const after = await doctor("--json", "google");
     expect(after).toEqual(before);
-    expect((JSON.parse(after.text) as Report).checks.map((c) => c.source)).toEqual(["google"]);
+    expect((JSON.parse(after.text) as Report).checks.map((c) => c.source)).toEqual(["google", "google-tools"]);
     expect(after.code).toBe(0);
+  });
+
+  it("reports the Google tools one time with and without an account, and no scope", async () => {
+    const row = { source: "google-tools", status: "ok", detail: "listed for every agent (calls report a missing scope or a sign-in that needs reconnect)" };
+    const rows = async () => (JSON.parse((await doctor("google", "--json")).text) as Report).checks.filter((c) => c.source === "google-tools");
+    expect(await rows()).toEqual([row]);
+    const { app } = open();
+    try {
+      for (const id of ["home", "work"]) app.emailAccounts.add(id, `${id}@example.com`, "api");
+      app.emailAccounts.setStatus("home", "needs_reconnect");
+      expect(await rows()).toEqual([row]);
+    } finally { app.close(); }
   });
 
   it("reports ok for one healthy part, and refuses an unknown source", async () => {

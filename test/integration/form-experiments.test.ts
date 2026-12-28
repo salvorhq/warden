@@ -1,3 +1,4 @@
+import { GOOGLE_TOOLS } from "../helpers/google-tools.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { ElicitRequestSchema, type JSONRPCMessage } from "@modelcontextprotocol/sdk/types.js";
@@ -148,7 +149,7 @@ describe("form experiments", () => {
 
   it("does not advertise expired experiments", async () => {
     const { client } = await fixture({ until: new Date(Date.now() - 1000).toISOString() });
-    expect((await client.listTools()).tools.map(t => t.name)).toEqual(["ask", "request_data", "check_request", "search_messages", "get_messages", "get_attachment", "message_digest", "gcal_list_calendars", "gcal_list_events", "gcal_get_event", "submit_feedback"]);
+    expect((await client.listTools()).tools.map(t => t.name).sort()).toEqual([...GOOGLE_TOOLS, "ask", "request_data", "check_request", "search_messages", "get_messages", "get_attachment", "message_digest", "submit_feedback"].sort());
   });
 
   it("rejects overlapping experiments and releases the slot after a timeout", async () => {

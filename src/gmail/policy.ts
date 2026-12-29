@@ -134,6 +134,7 @@ export class GmailWritePolicy {
     const unasked = i.tool !== "gmail_create_draft" && i.originals && !i.saved &&
       this.reads.message({ agent: i.agent, operation: "read", account: i.account, purposeFit: 1, participants: others(i.originals), approved: false }).verdict !== "deliver";
     if (unread || unasked) return result("ask", "default", "the original message needs approval");
+    if (i.partial && i.tool !== "gmail_create_draft") return result("ask", "default", "Warden cannot show the whole text");
     /** An allow for a new draft. Without a purpose check in this product, there is no score to wait for. */
     const allowDraft = (ruleSource: RuleSource, reason: string): ResourceDecision => i.noPurposeCheck === true && i.purposeFit === null
       ? { resource, kind: "allow", ruleSource, reason: `${reason}; this Warden has no purpose check` }

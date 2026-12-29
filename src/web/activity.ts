@@ -1,5 +1,6 @@
 import type { AuditEntry, AuditItem } from "../audit.js";
 import type { PendingStore, RequestWaitState } from "../pending.js";
+import { NEW_DRAFT_REASON } from "../policy.js";
 import { agentName, ruleSentence, targetPhrase, type AgentNamer, type ChatNames } from "./words.js";
 
 /** turn an audit entry into plain sentences. The raw entry stays in the "Details" part of the entry page. */
@@ -167,10 +168,13 @@ export const partlyApproved = (entry: AuditEntry): boolean => !partlyAllowed(ent
 /** The entry is a denial, gave the agent nothing, and has no item that waited for an answer. */
 const blocked = (entry: AuditEntry): boolean => hasDenial(entry) && !waiting(entry) && !partlyAllowed(entry);
 
-export type ActivityDecision = "rule" | "withdrawn" | "refused" | "deny" | "denied" | "approved" | "chat" | "chat_denied" | "partial" | "mixed" | "allow" | "waiting" | "expired";
+export type ActivityDecision = "rule" | "withdrawn" | "refused" | "deny" | "denied" | "approved" | "chat" | "chat_denied" | "partial" | "mixed" | "allow" | "no_approval" | "waiting" | "expired";
 
 const denialOf = (entry: AuditEntry, by: ReturnType<typeof itemDenial>): ActivityDecision =>
   by === "owner" ? (weakChat(entry) ? "chat_denied" : "refused") : by === "rule" ? "deny" : "denied";
+/** A new draft that no rule covers. No rule of the owner allowed it, so no text may say that. */
+const isNewDraft = (item: AuditItem): boolean => item.decision === "allow" && item.rule_source === "default" && !!item.rule?.startsWith(NEW_DRAFT_REASON);
+const allowOf = (item: AuditItem | undefined): ActivityDecision => item && isNewDraft(item) ? "no_approval" : "allow";
 const approvalOf = (entry: AuditEntry): ActivityDecision => (weakChat(entry) ? "chat" : "approved");
 
 /**
@@ -178,7 +182,7 @@ const approvalOf = (entry: AuditEntry): ActivityDecision => (weakChat(entry) ? "
  * which starts from it, so a filter always gives the entries that show its label. null: a result with no decision.
  * "refused": the owner denied it. "deny": a rule denied it. "denied": the entry does not say who denied it.
  * "chat" and "chat_denied": the answer came from the chat. "partial": one item was given and another was denied.
- * "mixed": the answer approved one item and denied another.
+ * "mixed": the answer approved one item and denied another. "no_approval": a new draft that no rule covers.
  */
 export function activityDecision(entry: AuditEntry, lookup?: WaitLookup): ActivityDecision | null {
   if (entry.rule) return "rule";
@@ -189,8 +193,8 @@ export function activityDecision(entry: AuditEntry, lookup?: WaitLookup): Activi
     case "Expired": return "expired";
     case "Waiting for you": return "waiting";
   }
-  const byRule = entry.items.every((i) => i.decision === "allow" && i.approval === undefined) && entry.items.some((i) => GIVEN.has(i.outcome));
-  return byRule ? "allow" : null;
+  const given = entry.items.find((i) => GIVEN.has(i.outcome) || isNewDraft(i) && i.outcome === "drafted");
+  return given && entry.items.every((i) => i.decision === "allow" && i.approval === undefined) ? allowOf(given) : null;
 }
 
 /** Every decision of an entry, for the filter. An entry with a denied item next to another result also has the decisions of its items: who allowed and who denied. */
@@ -205,7 +209,7 @@ export function activityDecisions(entry: AuditEntry, lookup?: WaitLookup): Activ
     const denial = itemDenial(item);
     if (denial !== null) { if (!GIVEN.has(item.outcome)) found.add(denialOf(entry, denial)); }
     else if (item.approval !== undefined) found.add(approvalOf(entry));
-    else if (item.decision === "allow" && GIVEN.has(item.outcome)) found.add("allow");
+    else if (item.decision === "allow" && GIVEN.has(item.outcome)) found.add(allowOf(item));
   }
   return [...found];
 }
@@ -229,6 +233,7 @@ const ACTIVITY_TAG: Record<Exclude<ActivityDecision, "rule">, ActivityTag> = {
   partial: { text: "Partially allowed", tone: "ask" },
   mixed: { text: "Partially approved", tone: "ask" },
   allow: { text: "Allowed by rule", tone: "allow" },
+  no_approval: { text: "No approval needed", tone: "allow" },
   waiting: { text: "Waiting for you", tone: "ask" },
   expired: { text: "Expired", tone: "ask" },
 };
@@ -250,7 +255,7 @@ export function activityTag(entry: AuditEntry, lookup?: WaitLookup): ActivityTag
 function itemResult(seen: Array<{ entry: AuditEntry; item: AuditItem }>, lookup?: WaitLookup): { decision: ActivityDecision | null; given: boolean } {
   let given = false;
   let denied = false;
-  let byRule = false;
+  let byRule: ActivityDecision | null = null;
   for (const { entry, item } of seen) {
     const denial = GIVEN.has(item.outcome) ? null : itemDenial(item);
     if (denial !== null) {
@@ -263,13 +268,13 @@ function itemResult(seen: Array<{ entry: AuditEntry; item: AuditItem }>, lookup?
     } else if (approvedItem(item)) return { decision: approvalOf(entry), given: given || GIVEN.has(item.outcome) };
     else if (GIVEN.has(item.outcome)) {
       given = true;
-      byRule ||= item.decision === "allow";
+      if (item.decision === "allow") byRule ??= allowOf(item);
     } else if (!given && (item.outcome === "expired" || item.outcome === "pending")) {
       const state = item.outcome === "expired" ? "expired" : lookup ? lookup(entry) : "waiting";
       if (state !== "settled") return { decision: state, given };
     }
   }
-  return { decision: denied ? "denied" : byRule ? "allow" : null, given };
+  return { decision: denied ? "denied" : byRule, given };
 }
 
 /**
@@ -619,6 +624,7 @@ export const outcomeText = (outcome: string, weak = false, source?: string) => o
 const DECISION = { allow: "Your rules allow it", ask: "Your rules say to ask you", deny: "Your rules block it" } as const;
 /** A recorded answer wins over the decision field: some connectors write "deny" there for the owner's own answer. */
 export const itemDecisionText = (item: AuditItem, weak = false) => {
+  if (isNewDraft(item)) return "A new draft needs no approval";
   if (item.approval !== "deny" && item.rule !== "resource unavailable") return DECISION[item.decision];
   const by = itemDenial(item);
   if (by === null) return DECISION[item.decision];

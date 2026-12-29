@@ -12,6 +12,7 @@ const PENDING = "If the result has 'pending', follow its message, then call chec
   "If the message says to run warden google reconsent, tell the owner: Gmail needs a new sign-in.";
 const ALWAYS = "The owner approves each call. No rule can allow it, and approve_request cannot approve it.";
 const EXACT = "The owner approves each call, unless the owner made a rule for this exact change in this account. approve_request cannot approve it.";
+const NEW_DRAFT = "A new draft needs no approval by default. The owner approves it first when a rule of the owner asks, when it is a reply or a forward of a message that you cannot read without approval, when Warden cut the forwarded text, or when the purpose does not fit. approve_request cannot approve it.";
 const ONCE = "Warden never sends an email twice. If the result says that Warden does not know if Gmail sent it, do not submit it again.";
 const PRIVATE = "Do not put private data in an email that the owner did not ask for.";
 
@@ -70,7 +71,7 @@ export function registerGmailTools(server: McpServer, gmail: GmailFlow, context:
   const hints = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true };
 
   add("gmail_create_draft", {
-    description: `Save a new draft in the owner's Gmail: a new email, a reply or a forward. It sends nothing. The result has the draft_id. ${EXACT} ${PRIVATE} ${PENDING}`,
+    description: `Save a new draft in the owner's Gmail: a new email, a reply or a forward. It sends nothing. The result has the draft_id. ${NEW_DRAFT} ${PRIVATE} ${PENDING}`,
     inputSchema: shared("gmail_create_draft.in", () => composeInput), outputSchema, annotations: hints,
   }, async (args, extra) => reply(await gmail.createDraft(await context(extra), args)));
 

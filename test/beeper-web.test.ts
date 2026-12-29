@@ -14,6 +14,13 @@ const TEXT = "Lunch at 1 PM?\n\n  Bring the  plan & <notes>.";
 const ESCAPED = "Lunch at 1 PM?\n\n  Bring the  plan &#38; &#60;notes&#62;.";
 type Form = Array<[string, string]>;
 
+/** A new draft needs no approval by default. An Ask rule makes the request, and then it goes, so the pages show no extra rule. */
+async function askedDraft(w: Awaited<ReturnType<typeof setup>>, input: Parameters<typeof w.flow.createDraft>[1]) {
+  w.app.rules.setOwnerRule("*", ALL_BEEPER, "ask", "create");
+  const asked = await w.flow.createDraft(w.ctx(), input);
+  for (const rule of w.app.rules.list()) if (rule.agent === "*" && rule.resource === ALL_BEEPER && rule.operation === "create") w.app.rules.remove(rule.id);
+  return asked;
+}
 async function web(options: Parameters<typeof setup>[0] = {}) {
   const s = await setup(options);
   const tokenPath = join(tempDir(), "web-token");
@@ -223,7 +230,7 @@ describe("the approval pages", () => {
     expect(await w.get(`/approvals/${id}`)).toContain(`aria-label="Exact text">${text}</div>`);
     expect(cardOf(await w.get("/approvals"))).toContain(`>${text}</div>`);
     w.pass(1);
-    await w.flow.createDraft(w.ctx(), { chat: TEAM, text: TEXT, ...P });
+    await askedDraft(w, { chat: TEAM, text: TEXT, ...P });
     const queue = between(await w.get("/approvals"), "<tr data-request>", "</tr>");
     expect(queue).toContain(">Send a message to “Sam”</a>");
     expect(queue).toContain("Long line. Long line.");
@@ -241,7 +248,7 @@ describe("the approval pages", () => {
     const OTHER = SAM.replace("sam", "sam7");
     const ids: string[] = [];
     for (const chat of [SAM, OTHER]) for (const ask of [
-      () => w.flow.sendMessage(w.ctx(), { chat, text: TEXT, ...P }), () => w.flow.createDraft(w.ctx(), { chat, text: TEXT, ...P }),
+      () => w.flow.sendMessage(w.ctx(), { chat, text: TEXT, ...P }), () => askedDraft(w, { chat, text: TEXT, ...P }),
       () => w.flow.read(w.ctx(), { chat, ...P }), () => w.flow.search(w.ctx(), { chat, query: "lunch", ...P }),
     ]) {
       const answer = await ask();
@@ -302,7 +309,7 @@ describe("the approval pages", () => {
     w.pass(1);
     await w.flow.sendMessage(w.ctx(), { chat: SAM, text: TEXT, ...P });
     w.pass(1);
-    await w.flow.createDraft(w.ctx(), { chat: TEAM, text: TEXT, ...P });
+    await askedDraft(w, { chat: TEAM, text: TEXT, ...P });
     w.pass(1);
     await w.flow.listChats(w.ctx(), P);
     const [draft, send, asked] = rowsOf(await w.get("/approvals")) as [string, string, string];
@@ -434,7 +441,7 @@ describe("the approval pages", () => {
 
   it("offer an exact rule for a draft", async () => {
     const w = await web();
-    const id = (await w.flow.createDraft(w.ctx(), { chat: SAM, text: TEXT, ...P })).pending!.request_id;
+    const id = (await askedDraft(w, { chat: SAM, text: TEXT, ...P })).pending!.request_id;
     const page = await w.get(`/approvals/${id}`);
     expect(page).toContain("Write a draft for “Sam”");
     expect(page).toContain("Text of the draft");
@@ -447,7 +454,7 @@ describe("the approval pages", () => {
 
   it("warn about the draft that stays in Beeper", async () => {
     const w = await web();
-    const { response } = await w.approved(w.flow.createDraft(w.ctx(), { chat: SAM, text: TEXT, ...P }));
+    const { response } = await w.approved(askedDraft(w, { chat: SAM, text: TEXT, ...P }));
     const id = (await w.flow.sendDraft(w.ctx(), { draft_id: response.beeper!.draft!.draft_id, ...P })).pending!.request_id;
     const page = await w.get(`/approvals/${id}`);
     expect(page).toContain("Send a draft to “Sam”");
@@ -597,7 +604,7 @@ describe("the names on the rules", () => {
     inUtc();
     const w = await twinAccounts();
     for (const [chat, own, other] of w.twins) {
-      for (const ask of [() => w.flow.sendMessage(w.ctx(), { chat, text: TEXT, ...P }), () => w.flow.createDraft(w.ctx(), { chat, text: TEXT, ...P }), () => w.flow.read(w.ctx(), { chat, ...P })]) {
+      for (const ask of [() => w.flow.sendMessage(w.ctx(), { chat, text: TEXT, ...P }), () => askedDraft(w, { chat, text: TEXT, ...P }), () => w.flow.read(w.ctx(), { chat, ...P })]) {
         const answer = await ask();
         expect(JSON.stringify(answer)).not.toContain("+1555");
         const page = await w.get(`/approvals/${answer.pending!.request_id}`);
@@ -663,7 +670,7 @@ describe("the names on the rules", () => {
     const w = await web();
     const query = new URLSearchParams({ open: "add", agent: "claude-code", resource: SAM, operation: "create" });
     // The link of a request names the request, so the form gets its connection counter.
-    query.set("request", (await w.flow.createDraft(w.ctx(), { chat: SAM, text: TEXT, ...P })).pending!.request_id);
+    query.set("request", (await askedDraft(w, { chat: SAM, text: TEXT, ...P })).pending!.request_id);
     const page = await w.get(`/rules?${query}`);
     const field = between(page, '<label id="target-field">', "</label>");
     expect(field).toContain(`type="hidden" data-chosen name="target" value="${SAM}"`);

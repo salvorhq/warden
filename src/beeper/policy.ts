@@ -1,4 +1,4 @@
-import { applyPurpose } from "../policy.js";
+import { applyPurpose, NEW_DRAFT_REASON } from "../policy.js";
 import type { RuleRow, RuleStore } from "../rules.js";
 import type { ResourceDecision, RuleSource } from "../types.js";
 import { ALL_BEEPER, beeperAccountUri, beeperChatUri, parseBeeperAccount, parseBeeperChat } from "./uri.js";
@@ -12,8 +12,9 @@ type Step = [who: string, resource: string, source: RuleSource];
  * Beeper rules use the existing rule table. A deny at any level wins: on the chat, the account or all of Beeper, for the
  * agent or for all agents, for the operation or for '*'. Without a deny, the first match wins: the agent's rules, then the
  * rules for all agents, each from the chat to all of Beeper. No rule means "ask".
- * A draft is stricter: only an allow rule with the operation 'create' on that one chat can allow it, and a deny for reading
- * also blocks it.
+ * A draft has other rules. A deny for reading also blocks it. Without a rule, a new draft in one chat passes, because Warden
+ * sends nothing. An ask rule for 'create' or '*' at any level still asks, and then only an allow rule with the operation
+ * 'create' on that one chat can come before it.
  */
 export class BeeperPolicy {
   constructor(private readonly rules: Pick<RuleStore, "find" | "findFor" | "findByResourcePrefix">, private readonly purposeFitMin: number) {}
@@ -29,10 +30,11 @@ export class BeeperPolicy {
     });
   }
 
-  private denied(steps: Step[], ops: readonly BeeperOp[]): [RuleRow, RuleSource] | undefined {
+  /** The first rule with this decision for one of the operations or for '*'. */
+  private first(decision: "deny" | "ask", steps: Step[], ops: readonly BeeperOp[]): [RuleRow, RuleSource] | undefined {
     for (const [who, resource, source] of steps) {
-      const deny = (["*", ...ops] as const).map((op) => this.rules.find(who, resource, "owner", op)).find((r) => r?.decision === "deny");
-      if (deny) return [deny, source];
+      const row = (["*", ...ops] as const).map((op) => this.rules.find(who, resource, "owner", op)).find((r) => r?.decision === decision);
+      if (row) return [row, source];
     }
     return undefined;
   }
@@ -68,11 +70,16 @@ export class BeeperPolicy {
     const resource = steps[0]![1];
     const result = (row: RuleRow, source: RuleSource): ResourceDecision => applyPurpose({ resource, kind: row.decision, ruleSource: source,
       reason: `rule: ${row.decision} (${source}${row.resource === resource ? "" : ` ${row.resource}`}${row.operation === "*" ? "" : ` ${row.operation}`})` }, i.purposeFit, this.purposeFitMin);
-    const deny = this.denied(steps, i.operation === "create" ? ["read", "create"] : [i.operation]);
+    const deny = this.first("deny", steps, i.operation === "create" ? ["read", "create"] : [i.operation]);
     if (deny) return result(...deny);
     for (const [who, target, source] of steps) {
       const row = this.match(who, target, i.operation);
       if (row) return result(row, source);
+    }
+    if (i.operation === "create" && i.chat !== null) {
+      // match() skips an allow that is too wide for a draft, and that allow can stand before an ask rule on the same target.
+      const ask = this.first("ask", steps, ["create"]);
+      return ask ? result(...ask) : applyPurpose({ resource, kind: "allow", ruleSource: "default", reason: NEW_DRAFT_REASON }, i.purposeFit, this.purposeFitMin);
     }
     return applyPurpose({ resource, kind: "ask", ruleSource: "default", reason: "rule: ask (default)" }, i.purposeFit, this.purposeFitMin);
   }
@@ -80,7 +87,7 @@ export class BeeperPolicy {
   /** A send always asks. A deny for reading or for drafts in the chat, the account or all of Beeper also blocks it. */
   send(agent: string, account: string, chat: string): ResourceDecision {
     const steps = this.steps(agent, account, chat);
-    const deny = this.denied(steps, ["read", "create"]);
+    const deny = this.first("deny", steps, ["read", "create"]);
     return deny ? { resource: steps[0]![1], kind: "deny", ruleSource: deny[1], reason: `rule: deny (${deny[1]})` }
       : { resource: steps[0]![1], kind: "ask", ruleSource: "default", reason: "every send asks" };
   }

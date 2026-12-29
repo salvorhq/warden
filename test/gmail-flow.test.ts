@@ -19,7 +19,7 @@ const asksPartial = async (s: Setup, r: GmailResponse, why: string) => {
 };
 
 describe("each tool asks, then does the approved change one time", () => {
-  it.each(TOOLS)("%s asks by default and changes nothing before the approval", async (tool) => {
+  it.each(TOOLS)("%s asks and changes nothing before the approval", async (tool) => {
     const s = setup();
     const r = await CALLS[tool](s);
     expect(r).toMatchObject({ status: "ok", source: "gmail", account: "work", written: false, draft_id: null, message_id: null });

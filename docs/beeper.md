@@ -73,7 +73,7 @@ A chat that is part of a merged chat can be read, but Warden refuses drafts and 
 | `beeper_list_chats` | Lists chats, with their participants and the time of the last activity. | Your read rules |
 | `beeper_search_messages` | Finds words in messages. | Your read rules |
 | `beeper_read_messages` | Reads one page of one chat. | Your read rules |
-| `beeper_create_draft` | Writes a text draft in one chat. | Asks, unless an exact rule allows it |
+| `beeper_create_draft` | Writes a new text draft in one chat. | Does not ask, unless you have [an Ask rule](#drafts) for it |
 | `beeper_send_draft` | Sends a draft that Warden wrote. | Always asks you |
 | `beeper_send_message` | Sends a text message in one chat. | Always asks you |
 
@@ -98,7 +98,7 @@ You can also copy the chat target: open a request for the chat in **Activity**, 
 - When two chats have the same name, or two accounts look the same, the rule also shows the kind of chat, the participants and the last activity.
 - When Beeper gives only an ID for a person, the web app shows "Unknown person".
 - When Beeper does not answer, or you did not choose the account, or the chat is merged, the page says that the name is unavailable.
-- The default is ask.
+- The default for reads is ask. A new draft needs no approval by default. See [Drafts](#drafts).
 - A Deny rule at any level wins over every Allow rule.
 - A Deny rule for reads also blocks drafts and sends.
 - Warden checks the rules and the accounts again right before each write, and before it gives the results of a read.
@@ -107,11 +107,16 @@ You can also copy the chat target: open a request for the chat in **Activity**, 
 - If you add a Deny rule for one chat or account while a search or a list waits, and then approve it, the request is denied too. The agent can ask again. The new request leaves out that chat or account.
 - A search or a list does not count results from a denied chat, and it does not tell the agent about them.
 - If you delete a Deny rule for reads, the page warns you about the Allow rules for drafts that start to work again.
-- An Allow rule for drafts works only on one exact chat, with the action **Adding**. The Rules page then shows it as **Writing drafts**.
+- An Allow rule for drafts works only on one exact chat, with the action **Adding**. The Rules page then shows it as **Writing drafts**. You need one only when an Ask rule for the account or for all of Beeper also covers the chat.
 - No rule can allow a send. Warden refuses such a rule.
 
 ## Drafts
 
+- A new draft needs no approval. Warden sends nothing, and only you see the draft. The audit log records it.
+- Warden asks you before a new draft in these cases:
+  - An Ask rule covers the chat: on the chat, its account or all of Beeper, for the agent or for any agent. The rule must be for any kind of request or for **Adding**. The **Ask me** choice under **Default rules** is such a rule.
+  - The purpose of the agent does not fit, or Warden cannot check it.
+- A Deny rule for drafts, for reads or for any kind of request blocks the draft.
 - Warden writes a draft only when the chat has no draft. It never overwrites one.
 - Warden changes only the draft. It never changes another setting of the chat.
 - Warden keeps a fingerprint (SHA-256) of the draft, not its text. It uses the fingerprint to check the draft before a send.
@@ -123,7 +128,7 @@ You can also copy the chat target: open a request for the chat in **Activity**, 
 ## Sends
 
 - Only you can approve a send: in the web app or with `warden approval`. Gmail sends work the same way.
-- A draft or a send does not wait for your answer, and the agent's own app shows no approval form for it. See [Approve a request](reference.md#approve-a-request).
+- A draft that needs your approval, or a send, does not wait for your answer, and the agent's own app shows no approval form for it. See [Approve a request](reference.md#approve-a-request).
 - If the agent repeats the same draft or send while its request still waits, it gets the same request. The request still ends at its first time.
 - An agent with chat approval cannot approve a send or a draft with `approve_request`. It can only pass on a denial.
 - The approval shows the account, the chat, all its participants and the exact text. The web app also shows the chat type and the last activity.

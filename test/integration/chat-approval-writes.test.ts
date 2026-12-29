@@ -61,6 +61,8 @@ beforeEach(async () => {
   app.googleTokens.save("work", { access_token: "at-x", refresh_token: "rt-x", expires_at: Date.now() + 86_400_000,
     scope: [GMAIL_READONLY, GMAIL_MODIFY, CALENDAR_READONLY, CALENDAR_EVENTS, DRIVE_READONLY, DRIVE].join(" ") });
   app.rules.setOwnerRule("*", "gdrive:*", "ask", "*");
+  // Without a rule, a new draft needs no approval.
+  app.rules.setOwnerRule("*", "email:work:*", "ask", "create");
   http = await startHttp(app, testConfig(CONFIG), { port: 0 });
 });
 afterEach(async () => {

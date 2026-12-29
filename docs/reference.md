@@ -554,7 +554,7 @@ Warden still sends no form to such an agent, also when you turn chat approval of
 | `beeper_list_chats` | `purpose` | List Beeper chats and their participants. No messages. |
 | `beeper_search_messages` | `query`, `purpose` | Search Beeper messages. |
 | `beeper_read_messages` | `chat`, `purpose` | Read one page of one Beeper chat. |
-| `beeper_create_draft` | `chat`, `text`, `purpose` | Write a text draft in one Beeper chat. It never overwrites a draft. |
+| `beeper_create_draft` | `chat`, `text`, `purpose` | Write a new text draft in one Beeper chat. It needs no approval, unless an Ask rule covers it. It never overwrites a draft. |
 | `beeper_send_draft` | `draft_id`, `purpose` | Send a draft that Warden wrote. The owner approves every send. |
 | `beeper_send_message` | `chat`, `text`, `purpose` | Send a text message in one Beeper chat. The owner approves every send. |
 
@@ -1281,7 +1281,7 @@ Warden always lists the tools below. See [Google tools in the tool list](#google
 
 | Tool | Result | Can a rule allow it? |
 |---|---|---|
-| `gmail_create_draft` | One new draft: a new email, a reply or a forward. | Yes, "Adding" |
+| `gmail_create_draft` | One new draft: a new email, a reply or a forward. | [Needs no approval by default](#new-drafts). If an Ask rule covers it: yes, "Adding" |
 | `gmail_update_draft` | A new version of one draft. It replaces the whole draft. | Yes, "Changing", but only for [an own draft of the agent](#drafts-that-a-rule-can-change) |
 | `gmail_modify_labels` | Labels added to or removed from one email. | Yes, "Moving" |
 | `gmail_delete_draft` | One draft deleted. Gmail keeps no copy. | No |
@@ -1300,7 +1300,7 @@ An email body is plain text. A forward has the text of the original message, wit
 
 How approval works:
 
-1. Without a rule, Warden asks you before each change.
+1. Without a rule, Warden asks you before each change, except [a new draft](#new-drafts).
 2. Four tools always ask you: both sends, the draft deletion and Trash. No rule can allow them.
 3. A rule can allow one of the other three tools, when Warden can show the whole text. It must name that exact change on one email account. A rule for all actions, a read rule, or a rule on an address, a domain, a label or all email never allows a Gmail change. For a draft update, the rule covers only [an own draft of the agent](#drafts-that-a-rule-can-change).
 4. A deny rule always wins, on the account, all email, an address, a domain or a label. No allow rule comes before it. A deny of reads counts too, and so does a deny for all agents. The seven tools use one check, [the same for each](#the-check-before-each-gmail-change).
@@ -1318,6 +1318,20 @@ To send a draft, Warden gives Gmail the exact message that you approved. The app
 Warden also compares the draft with [the version that it saved](#drafts-that-warden-sends), before it asks you and again right before each try of the send.
 The Gmail API cannot make a draft send, change or deletion depend on the version of the draft (`drafts.send` has no `ETag` or `If-Match` check).
 If you edit the draft in the short time after the last check, while the request is on its way to Gmail, that edit can be lost. For a send, Gmail sends the approved message and deletes the draft with your edit.
+
+#### New drafts
+
+`gmail_create_draft` saves a new draft and sends nothing. Without a rule, it needs no approval. To send the draft, the agent always needs your approval.
+All the checks of a Gmail change still apply, also right before the save. The audit log records the draft with the reason "a new draft needs no approval".
+
+Warden still asks you before it saves a new draft in these cases:
+
+1. **An Ask rule covers it.** The rule is on the email account, all email, an address, a domain or a label, for the agent or for any agent. It is for any kind of request or for "Adding". The **Ask me** choice for Gmail under **Default rules** is such a rule. The rule counts for each person of the draft, its thread and its original message, and also for your own addresses. An "Adding" Allow rule on the account can come before an Ask rule on the account or on all email. It never comes before an Ask rule on another recipient.
+2. **The draft is a reply or a forward, and the agent cannot read the original message without a question.** Without a rule, reads ask, so these drafts ask too. The new draft can hold the text, the subject and the people of that message.
+3. **Warden cut the original text of a forward.**
+4. **The purpose of the agent does not fit**, or Warden cannot check it.
+
+A Deny rule blocks a new draft as before. A Deny rule for reads counts too.
 
 #### Drafts that a rule can change
 
@@ -1605,7 +1619,7 @@ Change the limits under `notion:` in `config.yaml`.
 
 ## Beeper
 
-Warden reads Beeper chats, writes drafts and sends messages through the local API of Beeper. Every send asks you.
+Warden reads Beeper chats, writes drafts and sends messages through the local API of Beeper. A new draft needs no approval by default. Every send asks you.
 See [beeper.md](beeper.md) for the setup, the tools, the rules and the limits.
 
 ## Superlist

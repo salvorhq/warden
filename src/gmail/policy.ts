@@ -2,7 +2,7 @@ import type { EmailPolicy } from "../messages/email/policy.js";
 import { accountScope, addrUri, ALL_EMAIL, domainOf, domainUri } from "../messages/email/uri.js";
 import type { LabelStore } from "../messages/labels.js";
 import type { RuleOperation } from "../messages/types.js";
-import { applyPurpose } from "../policy.js";
+import { applyPurpose, NEW_DRAFT_REASON } from "../policy.js";
 import type { RuleRow, RuleStore } from "../rules.js";
 import type { ResourceDecision, RuleSource } from "../types.js";
 
@@ -60,9 +60,12 @@ export type GmailDecision = ResourceDecision & { unread?: true };
  * 2. The four tools of the floor always ask.
  * 3. Only a rule that names the exact operation on this one account can allow. A '*' rule, a read rule, and an allow on an
  *    address, a domain, a label or all email never allow a write.
- * 4. An ask rule on an address, a domain or a label still asks. No rule means "ask".
+ * 4. An ask rule on an address, a domain or a label still asks. No rule means "ask", but not for a new draft (7).
  * 5. No rule allows a change when Warden cannot show the whole text that the change is about.
  * 6. A rule allows gmail_update_draft only for a draft of the same agent (GmailDecisionInput.ownDraft). Each other draft asks.
+ * 7. gmail_create_draft sends nothing, so it passes when only the default would ask. Each ask rule of the owner for 'create' or '*'
+ *    still asks: on the account, all email, or an address, a domain or a label of any person that a deny counts, also of the owner.
+ *    So do the questions of 5, an original message that the agent cannot read without a question, and the purpose check.
  */
 export class GmailWritePolicy {
   constructor(
@@ -106,7 +109,8 @@ export class GmailWritePolicy {
     const words = (row: RuleRow, source: RuleSource) => `${source} ${target(row)}${row.operation === "*" ? "" : ` ${row.operation}`}`;
 
     const denies: RuleOperation[] = [...names, "read"];
-    const deny = matches("deny", this.levels(i, [...new Set([...(i.people ?? []), ...(i.originals ?? [])])]), denies);
+    const everyone = this.levels(i, [...new Set([...(i.people ?? []), ...(i.originals ?? [])])]);
+    const deny = matches("deny", everyone, denies);
     if (deny) return result("deny", deny.source, words(deny.row, deny.source));
     // People that Warden cannot read can hide an address that a rule denies.
     const unread = i.people === null || i.originals === null;
@@ -129,7 +133,11 @@ export class GmailWritePolicy {
       if (row.decision === "allow" && i.tool === "gmail_update_draft" && !i.ownDraft) return result("ask", "default", "a rule covers only an unchanged plain-text draft that the same agent created");
       return result(row.decision, source, words(row, source));
     }
-    return result("ask", "default", "default");
+    if (i.tool !== "gmail_create_draft") return result("ask", "default", "default");
+    // The checks above do not see each ask rule: one for '*' on the account or on all email had the same answer as no rule.
+    const asked = matches("ask", everyone);
+    if (asked) return result("ask", asked.source, words(asked.row, asked.source));
+    return applyPurpose({ resource, kind: "allow", ruleSource: "default", reason: NEW_DRAFT_REASON }, i.purposeFit, this.purposeFitMin);
   }
 
   /** A deny rule on an address, a domain or a label. */

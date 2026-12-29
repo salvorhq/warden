@@ -1063,6 +1063,7 @@ It cannot relax the rule that applies.
 
 When the purpose check gives no usable score, an allow becomes an ask.
 Warden then records why, so that you can fix it.
+For an HTTP error, Warden uses the status and the `WWW-Authenticate` header. It does not read the error body.
 
 - The server writes the latest result to `run/purpose-check.json` in the data folder. The file holds the result, one fixed reason and the times. It never holds the API key or text from OpenRouter.
 - The Dashboard shows a warning while the check fails, with the reason and the start time.
@@ -1081,7 +1082,7 @@ A vault check succeeds only when each resource gets a valid relevance score and 
 | `model_unavailable` | The checker model is not available, or OpenRouter has a server error. |
 | `timeout` | The checker did not answer in time. |
 | `network_error` | Warden could not reach OpenRouter. |
-| `request_refused` | OpenRouter refused the request for another reason. |
+| `request_refused` | OpenRouter refused the request for another reason. For HTTP 403, this can be a budget limit. For HTTP 400, this can be an unknown model. |
 | `bad_response` | The checker gave an answer that Warden cannot use. |
 
 ## Web app

@@ -40,26 +40,32 @@ function resolver(fetchImpl: typeof fetch, onResult?: (r: PurposeCheckResult) =>
 const problem = (code: unknown, text: string, metadata: object = {}) =>
   ({ error: { code, message: `${text} ${MARKER} ${KEY}`, metadata: { raw: MARKER, headers: { Authorization: `Bearer ${KEY}` }, ...metadata } } });
 const reply = (status: number, body: unknown) => async () => new Response(typeof body === "string" ? body : JSON.stringify(body), { status, headers: { "x-echo": MARKER } });
+/** The header that OpenRouter sends with HTTP 401 for an expired key. */
+const EXPIRED = 'Bearer error="invalid_token", error_description="API key expired"';
+const unauthorized = (challenge: string, body: ReadableStream<Uint8Array> | string = "{}") =>
+  new Response(body, { status: 401, headers: { "WWW-Authenticate": challenge } });
 const noul = (value: unknown = 0.9) => ({ type: "noul", noul: value });
 const full = () => Object.fromEntries(catalog.flatMap((m) => [[`r_${m.key}`, noul()], [`f_${m.key}`, noul()]]));
 const thrower = (name: string) => async (): Promise<Response> => { throw Object.assign(new Error(`${MARKER} ${KEY}`), { name }); };
 
 const failures: [string, PurposeCheckReason, () => Promise<Response>][] = [
-  ["401 expired", "key_expired", reply(401, problem(401, "API key expired."))],
-  ["401 invalid", "key_invalid", reply(401, problem(401, "Invalid API key"))],
+  ["401 expired", "key_expired", async () => unauthorized(`${EXPIRED}, realm="${MARKER} ${KEY}"`)],
+  ["401 invalid", "key_invalid", async () => unauthorized('Bearer error="invalid_token", error_description="Invalid API key"')],
+  ["401 with no header", "key_invalid", reply(401, problem(401, "Invalid API key"))],
   ["401 with no JSON", "key_invalid", reply(401, MARKER)],
   ["402", "out_of_credit", reply(402, problem(402, "Insufficient credits"))],
   ["402 with no body", "out_of_credit", async () => new Response(null, { status: 402 })],
-  ["403 guardrail budget", "out_of_credit", reply(403, problem(403, "Contact your admin.", { limit_source: "openrouter_guardrail_budget" }))],
-  ["403 workspace budget", "out_of_credit", reply(403, problem(403, "Contact your admin.", { limit_source: "openrouter_workspace_budget" }))],
-  ["403 key limit", "out_of_credit", reply(403, problem(403, "Contact your admin.", { limit_source: "openrouter_key_limit" }))],
-  ["403 budget in the message only", "out_of_credit", reply(403, problem(403, "Budget limit exceeded (weekly limit)."))],
+  ["200 with error 403 guardrail budget", "out_of_credit", reply(200, problem(403, "Contact your admin.", { limit_source: "openrouter_guardrail_budget" }))],
+  ["200 with error 403 workspace budget", "out_of_credit", reply(200, problem(403, "Contact your admin.", { limit_source: "openrouter_workspace_budget" }))],
+  ["200 with error 403 key limit", "out_of_credit", reply(200, problem(403, "Contact your admin.", { limit_source: "openrouter_key_limit" }))],
+  ["200 with error 403 budget in the message only", "out_of_credit", reply(200, problem(403, "Budget limit exceeded (weekly limit)."))],
+  ["403 budget, which only the body tells", "request_refused", reply(403, problem(403, "Budget limit exceeded (weekly limit)."))],
   ["403 permission", "request_refused", reply(403, problem(403, "You do not have permission."))],
   ["403 moderation", "request_refused", reply(403, problem(403, "Your input was flagged", { reasons: ["x"] }))],
-  ["403 region", "model_unavailable", reply(403, problem(403, "This model is not available in your region."))],
+  ["200 with error 403 region", "model_unavailable", reply(200, problem(403, "This model is not available in your region."))],
   ["429", "rate_limited", reply(429, problem(429, "Slow down", { limit_source: "openrouter_new_account" }))],
   ["404", "model_unavailable", reply(404, problem(404, "Not found"))],
-  ["400 unknown model", "model_unavailable", reply(400, problem(400, "typesafe/jev-0 is not a valid model ID"))],
+  ["200 with error 400 unknown model", "model_unavailable", reply(200, problem(400, "typesafe/jev-0 is not a valid model ID"))],
   ["400 other", "request_refused", reply(400, problem(400, "Missing field"))],
   ["413", "request_refused", reply(413, problem(413, "Too large"))],
   ["500", "model_unavailable", reply(500, problem(500, "Server"))],
@@ -75,6 +81,20 @@ const failures: [string, PurposeCheckReason, () => Promise<Response>][] = [
   ["200 with error 401 expired", "key_expired", reply(200, problem(401, "API key expired"))],
   ["200 with error 402 next to answers", "out_of_credit", reply(200, { ...problem(402, "Credits"), answers: { ...full(), f_messages: noul() } })],
   ["200 with an error and no usable code", "bad_response", reply(200, { ...problem("server_error", "API key expired"), answers: { ...full(), f_messages: noul() } })],
+];
+
+// Before the record existed, Warden called cancel() on each error body, and the error of cancel() went to the caller.
+const completeBody = (error: Error) => new ReadableStream<Uint8Array>({
+  start(c) { c.enqueue(Buffer.from("{}")); c.close(); },
+  cancel() { throw error; },
+});
+const brokenBodies: [string, (error: Error) => ReadableStream<Uint8Array>][] = [
+  ["has already failed", (error) => new ReadableStream({ start(c) { c.error(error); } })],
+  ["refuses the cancel", (error) => new ReadableStream({
+    start(c) { c.enqueue(Buffer.from("{")); },
+    cancel() { throw error; },
+  })],
+  ["is complete and refuses the cancel", completeBody],
 ];
 
 describe("the reason of a failed check", () => {
@@ -130,34 +150,15 @@ describe("the reason of a failed check", () => {
     await expect(resolver(reply(401, ""), boom).checkPurpose(message)).rejects.toThrow("Jev unavailable: HTTP 401");
   });
 
-  it.each(["never ends", "breaks later", "is too long"])("uses the status alone when the error body %s", async (kind) => {
+  it("cancels an error body and does not read it", async () => {
     const seen: PurposeCheckResult[] = [];
-    let cancelled = false;
+    let cancelled = 0;
     let pulls = 0;
-    const start = Buffer.from(JSON.stringify(problem(401, "API key expired")) + " ".repeat(kind === "is too long" ? 20_000 : 0));
-    const body = () => new ReadableStream<Uint8Array>({
-      async pull(c) {
-        if (kind === "never ends") return new Promise(() => undefined);
-        if (kind === "breaks later" && ++pulls > 1) {
-          await new Promise((r) => setTimeout(r, 5));
-          c.error(new Error(MARKER));
-        } else c.enqueue(start);
-      },
-      cancel() { cancelled = true; },
-    });
-    await expect(resolver(async () => new Response(body(), { status: 401 }), (x) => seen.push(x), 30).checkPurpose(message)).rejects.toThrow("Jev unavailable: HTTP 401");
-    expect(seen).toEqual([{ ok: false, reason: "key_invalid" }]);
-    expect(cancelled).toBe(kind !== "breaks later");
+    const body = new ReadableStream<Uint8Array>({ pull() { pulls++; }, cancel() { cancelled++; } }, { highWaterMark: 0 });
+    await expect(resolver(async () => unauthorized(EXPIRED, body), (x) => seen.push(x)).checkPurpose(message)).rejects.toThrow("Jev unavailable: HTTP 401");
+    expect({ seen, cancelled, pulls }).toEqual({ seen: [{ ok: false, reason: "key_expired" }], cancelled: 1, pulls: 0 });
   });
 
-  // Before the record existed, Warden called cancel() on each error body, and the error of cancel() went to the caller.
-  const brokenBodies: [string, (error: Error) => ReadableStream<Uint8Array>][] = [
-    ["has already failed", (error) => new ReadableStream({ start(c) { c.error(error); } })],
-    ["refuses the cancel", (error) => new ReadableStream({
-      start(c) { c.enqueue(Buffer.from("{")); },
-      cancel() { throw error; },
-    })],
-  ];
   it.each(brokenBodies.flatMap(([kind, body]) => ([[401, "key_invalid"], [429, "rate_limited"], [503, "model_unavailable"]] as const)
     .map(([status, reason]) => [status, kind, reason, body] as const)))("HTTP %i with a body that %s: records %s, then gives the original error", async (status, _kind, reason, body) => {
     const error = new Error("fictional stream error");
@@ -177,6 +178,20 @@ describe("the reason of a failed check", () => {
       for (const e of thrown) expect(e).toBe(error);
     }
     expect(seen).toEqual([{ ok: false, reason }, { ok: false, reason }]);
+  });
+});
+
+describe("a retry that also fails", () => {
+  it.each([429, 503])("HTTP %i: gives the cancel error of the second response, with the record on or off", async (status) => {
+    const error = new Error("fictional stream error");
+    const seen: PurposeCheckResult[] = [];
+    for (const onResult of [(x: PurposeCheckResult) => { seen.push(x); }, undefined]) {
+      let calls = 0;
+      const r = resolver(async () => new Response(++calls === 1 ? "{}" : completeBody(error), { status }), onResult);
+      await expect(r.checkPurpose(message)).rejects.toBe(error);
+      expect(calls).toBe(2);
+    }
+    expect(seen).toEqual([{ ok: false, reason: status === 429 ? "rate_limited" : "model_unavailable" }]);
   });
 });
 
@@ -222,6 +237,15 @@ describe("the recorded state", () => {
     record({ ok: true });
     record({ ok: true });
     expect(lines).toEqual(["Warden could not save the state of the purpose check."]);
+  });
+
+  it("writes the state of both transitions when the logger throws", () => {
+    const record = purposeCheckRecorder(file, () => { throw new Error("fictional log error"); }, () => new Date(clock));
+    record({ ok: true });
+    expect(() => record(failing("key_expired"))).not.toThrow();
+    expect(readPurposeCheck(file)).toMatchObject({ status: "failing", reason: "key_expired" });
+    expect(() => record({ ok: true })).not.toThrow();
+    expect(readPurposeCheck(file)).toMatchObject({ status: "ok" });
   });
 
   const good = { version: 1, status: "failing", reason: "timeout", checked_at: "2026-11-14T08:12:00.000Z", failing_since: "2026-11-14T08:12:00.000Z" };
@@ -317,9 +341,9 @@ describe("the decision of a request", () => {
     expect(existsSync(file)).toBe(true);
   });
 
-  it.each([401, 429, 503])("stays the same with the record on: HTTP %i with a body that has already failed gives no data and asks nothing", async (status) => {
+  it.each(brokenBodies.flatMap(([kind, body]) => [401, 429, 503].map((status) => [status, kind, body] as const)))("stays the same with the record on: HTTP %i with a body that %s gives no data and asks nothing", async (status, _kind, body) => {
     const run = async (onResult?: (r: PurposeCheckResult) => void) => {
-      const broken = async () => new Response(new ReadableStream({ start(c) { c.error(new Error("fictional stream error")); } }), { status });
+      const broken = async () => new Response(body(new Error("fictional stream error")), { status });
       const app = buildApp(testConfig(), tempDb(), resolver(broken, onResult));
       for (const [key, value] of Object.entries(FICTIONAL)) app.vault.set(key, value);
       app.rules.setOwnerRule("*", WINES, "allow");

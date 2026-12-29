@@ -13,10 +13,6 @@ export interface JevOptions {
   onResult?: (result: PurposeCheckResult) => void;
 }
 
-/** How much of an error body Warden reads to find the reason, and how long it waits for that. */
-const ERROR_BODY_BYTES = 16 * 1024;
-const ERROR_BODY_MS = 1000;
-
 type Noul = { type: "noul"; instructions: string };
 
 /** Spec §6: two nouls per resource. Only descriptions go out, never values. */
@@ -85,33 +81,6 @@ export function parsePurposeAnswer(body: unknown): PurposeFit {
   const b = body && typeof body === "object" && !Array.isArray(body) ? body as { answers?: unknown; model?: unknown } : null;
   const answers = b?.answers && typeof b.answers === "object" && !Array.isArray(b.answers) ? b.answers as Record<string, unknown> : {};
   return { fit: prob(answers["f_messages"]), ...(typeof b?.model === "string" ? { model: b.model } : {}) };
-}
-
-/** The error object of a failed response, only to classify it. Undefined when the body is long, slow, broken or not JSON. */
-async function readError(reader: ReadableStreamDefaultReader<Uint8Array>, ms: number): Promise<unknown> {
-  let timer: NodeJS.Timeout | undefined;
-  const late = new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), ms); });
-  try {
-    const decoder = new TextDecoder();
-    let text = "";
-    for (let size = 0; ;) {
-      const part = await Promise.race([reader.read(), late]);
-      if (!part) return undefined;
-      if (part.done) break;
-      size += part.value.byteLength;
-      if (size > ERROR_BODY_BYTES) return undefined;
-      text += decoder.decode(part.value, { stream: true });
-    }
-    return (JSON.parse(text) as { error?: unknown } | null)?.error;
-  } catch { return undefined; } finally { clearTimeout(timer); }
-}
-
-/** Cancels the body after readError(). An error of the cancel goes to the caller. A body that broke during the read does not count. */
-async function cancelRead(reader: ReadableStreamDefaultReader<Uint8Array>): Promise<void> {
-  try { await reader.cancel(); } catch (err) {
-    const broke = await reader.closed.then(() => false, () => true);
-    if (!broke) throw err;
-  }
 }
 
 export class JevResolver implements Resolver {
@@ -184,27 +153,18 @@ export class JevResolver implements Resolver {
         }
       }
       lastError = `HTTP ${res.status}`;
-      if (attempt === 1 && (res.status === 408 || res.status === 429 || res.status >= 500)) {
-        try { await res.body?.cancel(); } catch (err) {
-          failed(() => classifyStatus(res.status));
-          throw err;
-        }
+      // Only the status and a header give the reason. A read of the body could change the result of cancel(), and so the request.
+      const reason = () => classifyStatus(res.status, { message: res.headers.get("www-authenticate") });
+      const retry = attempt === 1 && (res.status === 408 || res.status === 429 || res.status >= 500);
+      if (!retry) failed(reason);
+      try { await res.body?.cancel(); } catch (err) {
+        if (retry) failed(reason);
+        throw err;
+      }
+      if (retry) {
         await this.wait(res.headers.get("retry-after"));
         continue;
       }
-      if (reported && this.opts.onResult) {
-        let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
-        let error: unknown;
-        try {
-          reader = res.body?.getReader();
-          if (reader) {
-            // A body that has already failed gives its own error here, as cancel() does. The caller must get that error.
-            await Promise.race([reader.closed, Promise.resolve()]);
-            error = await readError(reader, Math.min(this.opts.timeoutMs, ERROR_BODY_MS));
-          }
-        } finally { failed(() => classifyStatus(res.status, error)); }
-        if (reader) await cancelRead(reader);
-      } else await res.body?.cancel();
       break;
     }
     throw new ResolverUnavailableError(`Jev unavailable: ${lastError}`);

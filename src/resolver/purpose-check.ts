@@ -34,7 +34,10 @@ const SPENT = /^openrouter_(credits|in_flight_budget|key_limit|guardrail_budget|
 const SPENT_WORDS = /\b(budget|credit|key) limit\b|\b(insufficient|out of|not enough) credits?\b/i;
 const MODEL_WORDS = /\b(not a valid|invalid|unknown) model\b|\bmodel\b.{0,120}\b(not found|does not exist|not available|unavailable|no longer available)\b/i;
 
-/** The reason for an HTTP status that is not a success. `error` is the provider's error object, if there is one. */
+/**
+ * The reason for an HTTP status that is not a success. `error` is the provider's error object from a 200 body. For a real
+ * HTTP error, Warden does not read the body, and `error.message` is the WWW-Authenticate header.
+ */
 export function classifyStatus(status: number, error?: unknown): PurposeCheckReason {
   const fields = record(error);
   const message = typeof fields?.message === "string" ? fields.message.slice(0, 2000) : "";

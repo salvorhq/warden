@@ -27,18 +27,20 @@ export function purposeCheckRecorder(file: string, log: (line: string) => void, 
   const stored = readPurposeCheck(file);
   let last = typeof stored === "string" ? null : stored;
   let written = true;
+  // A log that fails must not stop the write of the state.
+  const tell = (line: string) => { try { log(line); } catch { /* The state file still gets the result. */ } };
   return (result) => {
     const at = now().toISOString();
     const before = last?.status === "failing" ? last : null;
     last = result.ok ? { version: 1, status: "ok", checked_at: at }
       : { version: 1, status: "failing", reason: result.reason, checked_at: at, failing_since: before?.failing_since ?? at };
-    if (!result.ok && before?.reason !== result.reason) log(`The purpose check is failing: ${PURPOSE_CHECK_WORDS[result.reason]}.`);
-    else if (result.ok && before) log("The purpose check works again.");
+    if (!result.ok && before?.reason !== result.reason) tell(`The purpose check is failing: ${PURPOSE_CHECK_WORDS[result.reason]}.`);
+    else if (result.ok && before) tell("The purpose check works again.");
     try {
       privateWrite(file, JSON.stringify(last) + "\n");
       written = true;
     } catch {
-      if (written) log("Warden could not save the state of the purpose check.");
+      if (written) tell("Warden could not save the state of the purpose check.");
       written = false;
     }
   };

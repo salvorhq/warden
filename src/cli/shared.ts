@@ -19,7 +19,7 @@ export type IO = {
   /** The terminal of out(). Without it, a command prints the plain layout with no escape codes. */
   ui?: Ui;
   in?: InStream;
-  /** Tests replace the browser and the network for warden granola connect and warden notion connect. */
+  /** Tests replace the browser and the network for the connect commands of Granola, Notion and Superlist. */
   openUrl?(url: string): void | Promise<void>; fetch?: typeof fetch;
 };
 
@@ -38,6 +38,12 @@ export type Command = (sub: string | undefined, rest: string[], ctx: Ctx) => Pro
 
 /** a running Warden sees the change in a few seconds and tells its MCP clients. */
 export const TOOL_SET_HINT = "Connected MCP clients get the new tool list automatically. A client that ignores tools/list_changed must reconnect to see the change.";
+
+/** What a disconnect or a new connection says about the allow rules. `what`: the integration or the account. */
+export const deletedRules = (count: number, what: string): string =>
+  count ? `Deleted ${count} Always allow ${count === 1 ? "rule" : "rules"} for ${what}` : `No Always allow rules for ${what} to delete`;
+/** The line after a disconnect. */
+export const removedRules = (count: number, what: string): string => `${deletedRules(count, what)}.${count ? " Deny and ask rules stay." : ""}`;
 
 export const offline: Resolver = {
   async score() {
@@ -112,7 +118,7 @@ export function writeConfigValue(path: string[], value: string | boolean): void 
   localPorts().configProvider.updateSync(null, [{ op: "set", path, value }], "cli");
 }
 
-/** The --paste sign-in of Granola and Notion: the owner pastes the callback address instead of a browser redirect. */
+/** The --paste sign-in of Granola, Notion and Superlist: the owner pastes the callback address instead of a browser redirect. */
 export function pasteDeps(config: Config, paste: boolean, io: IO) {
   return paste
     ? { paste: true, pasteRedirectUri: `http://127.0.0.1:${config.email.paste_port}/callback`, prompt: askOf(io) }

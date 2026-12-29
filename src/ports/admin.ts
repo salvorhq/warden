@@ -10,7 +10,7 @@
  */
 import type { AgentIdentity } from "../agent-clients.js";
 import type { AgentRow, ApprovalMode } from "../agents.js";
-import type { GranolaStatus, NotionStatus } from "../app.js";
+import type { GranolaStatus, NotionStatus, SuperlistStatus } from "../app.js";
 import type { ChainStatus } from "../application/audit-chain.js";
 import type { OwnerSummary } from "../application/connector.js";
 import type { ApprovedBy } from "../application/lifecycle.js";
@@ -39,8 +39,8 @@ export interface AgentsAdmin {
   remove(id: string): Promise<boolean>;
 }
 
-/** The fields of a rule form, as text. The command validates them. `confirmedDrive`: the owner answered the question about full Drive access. */
-export interface RuleInput { agent: string; decision: string; operation: string; note: string; confirmedDrive?: boolean }
+/** The fields of a rule form, as text. The command validates them. `confirmedDrive`: the owner answered the question about full Drive access. `opened`: the connection counter of the page or the approval request of the form (self-hosted only). */
+export interface RuleInput { agent: string; decision: string; operation: string; note: string; confirmedDrive?: boolean; opened?: string }
 
 export interface RulesAdmin {
   list(): Promise<RuleRow[]>;
@@ -87,6 +87,8 @@ export interface ConnectionsStatus {
   accounts: EmailAccountRow[];
   notion: NotionStatus;
   granola: GranolaStatus;
+  /** Absent: this host has no Superlist connector. */
+  superlist?: SuperlistStatus;
   calendar: CalendarAccess[];
   drive: DriveAccess[];
   /** Self-hosted only. Absent: this Warden only reads Gmail. */
@@ -98,6 +100,8 @@ export interface ConnectionsAdmin {
   enabled(): Promise<string[]>;
   /** Hosts with a live WhatsApp reader supply this local alternative to status(). */
   localStatus?(): Promise<Omit<ConnectionsStatus, "whatsapp">>;
+  /** Self-hosted: the connection counter for RuleInput.opened. A page takes it before it reads the connections. */
+  mark?(): Promise<string>;
   status(): Promise<ConnectionsStatus>;
 }
 
@@ -123,7 +127,7 @@ export interface TrustAdmin {
   /** Which upstreams accept a changed tool on their own, now. A change since the last read is written to the audit log. */
   state(): Promise<TrustState>;
   /** The settings as written in the config: the default, and each connector's own key when it has one. undefined: the config cannot be read. */
-  modes(): Promise<{ auto: boolean; granola?: boolean; notion?: boolean; gmail?: boolean } | undefined>;
+  modes(): Promise<{ auto: boolean; granola?: boolean; notion?: boolean; gmail?: boolean; superlist?: boolean } | undefined>;
   /** Write the setting and record the change in the audit log. Throws SettingRefusedError when the config refuses the value. */
   setMode(target: TrustedUpstream | "all", mode: ToolChangeMode, by: TrustChange["by"]): Promise<TrustState>;
   recentAutoAccepts(limit: number): Promise<Array<{ seq: number; ts: string; change: ToolChange }>>;

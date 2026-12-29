@@ -1,3 +1,4 @@
+import { calendarView } from "./calendar-approval.js";
 import { eventRow, requestKey, type AuditRow } from "./audit.js";
 import { activityDecision, majorEvent } from "../activity.js";
 import type { AgentIdentity } from "../../agent-clients.js";
@@ -5,6 +6,7 @@ import { withdrawalVersion } from "../../application/lifecycle.js";
 import { EDIT_CARD, NO_EXACT_RULE, type OwnerSummary } from "../../application/connector.js";
 import { GMAIL_CARD, type GmailCard } from "../../gmail/text.js";
 import { EVENT_URI } from "../../calendar/uri.js";
+import { CALENDAR_REQUEST_ITEM } from "../../messages/types.js";
 import { fullLine, oneLine } from "../../text.js";
 import { checkRuleInput, isWriteOperation, RuleInputError } from "../rule-changes.js";
 import { glyph, html, type Raw } from "../html-core.js";
@@ -25,7 +27,7 @@ const waits = (request: OwnerSummary) => request.items.filter((item) => item.sta
 /** Only link to targets the form can reproduce. A query placeholder never grants access to a service. */
 function allowRule(request: OwnerSummary, resource: string): string | null {
   if (request[NO_EXACT_RULE]) return null;
-  const params = new URLSearchParams({ open: "add", agent: request.agent, resource });
+  const params = new URLSearchParams({ open: "add", agent: request.agent, resource, request: request.id });
   if (!request.operation) return resource.startsWith("vault://") ? `/rules?${params}` : null;
   const operation = request.operation.op;
   if (!operation || operation === "*" || EVENT_URI.test(resource) || resource === "gdrive:folder:root") return null;
@@ -48,11 +50,13 @@ const headline = (request: Pick<OwnerSummary, "question">): [first: string, rest
 /** Everything that the owner approves in a Gmail change: the account, all recipients, the subject and the full texts. Nothing is cut, and repeated spaces stay. */
 const gmailFacts = (card: GmailCard): Raw => facts([...card.rows.map((row): [string, unknown] => [row.label, html`<span class="email-header">${row.value}</span>`]),
   ...card.blocks.map((block): [string, unknown] => [block.label, html`<div class="email-text">${block.value}</div>`])]);
+/** The owner approves the exact text of a Superlist task, so its line breaks and its spaces stay. Other sources keep their own format. */
+const isSuperlist = (request: OwnerSummary): boolean => serviceOfRequest(request) === "superlist";
 const moreLines = (request: OwnerSummary): Raw | "" => {
   const card = request[GMAIL_CARD];
   if (card) return gmailFacts(card);
   const rest = headline(request)[1];
-  return rest ? html`<p class="${request[EDIT_CARD] ? "lines exact" : "lines"}">${rest}</p>` : "";
+  return rest ? html`<p class="${request[EDIT_CARD] || isSuperlist(request) ? "lines exact" : "lines"}">${rest}</p>` : "";
 };
 
 /** No card lists more items than this. The text says how many are missing, and the details page has them all. */
@@ -103,7 +107,8 @@ function answers(request: OwnerSummary, csrf: string, sort: ApprovalSort, row?: 
     const href = allowRule(request, item.resource);
     return href ? [html`<a href="${href}">Always allow${pending.length > 1 ? ` ${row ? oneLine(item.description || item.resource, 80) : item.description || item.resource}` : ""}</a>`] : [];
   });
-  const once = html`<button class="${row ? "small" : "quiet"}" data-choice="once" name="decision" value="allow_once">${glyph("check")}Allow once</button>`;
+  const primary = request[EDIT_CARD]?.display && returnTo === "/approvals" && !hosted;
+  const once = html`<button class="${row ? "small" : primary ? "gold" : "quiet"}" data-choice="once" name="decision" value="allow_once">${glyph("check")}Allow once</button>`;
   const deny = html`<button class="danger" data-choice="deny" name="decision" value="deny">Deny</button>`;
   const options = row ? overflow(row.label, html`${row.review ? "" : detailsLink(request, sort)}${links}${deny}`) : !links.length ? "" : html`
 <button type="button" class="small" data-options aria-controls="options-${request.id}" aria-expanded="false" aria-label="More allow options">${glyph("down")}</button>
@@ -113,8 +118,13 @@ ${csrfField(csrf)}${sortField(sort)}${returnField(returnTo)}
 ${row?.review || cut ? detailsLink(request, sort) : request.unreadable ? "" : once}${options}${row ? "" : deny}</form>`;
 }
 
-const pickBox = (r: OwnerSummary, review: boolean) =>
-  html`<input type="checkbox" name="request" form="selection" value="${r.id}" aria-label="Select ${r.id}"${r.unreadable || review ? html` data-deny-only` : ""}>`;
+// Finished edits no longer have an event card. Reads and new events use the same resource.
+const calendarEdit = (r: OwnerSummary, hosted = false) => !hosted && r.items.length === 1 && r.items[0]?.resource === CALENDAR_REQUEST_ITEM &&
+  (r[EDIT_CARD] !== undefined || r.unreadable || r.operation?.op === "update" || r.operation?.op === "delete");
+const pickBox = (r: OwnerSummary, review: boolean, hosted = false, heading?: string) => {
+  const label = heading ?? (calendarEdit(r, hosted) ? requestTitle(r) : r.id);
+  return html`<input type="checkbox" name="request" form="selection" value="${r.id}" aria-label="Select ${label}"${r.unreadable || review ? html` data-deny-only` : ""}>`;
+};
 const detailsLink = (r: OwnerSummary, sort: ApprovalSort) => html`<a class="details-link" href="/approvals/${r.id}${sortQuery(sort)}">Details ${glyph("right")}</a>`;
 
 /** Decoration only: gold lines that cross. Static SVG paths, so the CSP needs no change. */
@@ -126,10 +136,15 @@ ${Array.from({ length: 34 }, (_, n) => html`<path d="M0 ${200 + n * 3.4} C130 ${
 export function heroCard(request: OwnerSummary, csrf: string, now: number, options: { total?: number; select?: boolean; sort?: ApprovalSort; nameOf?: AgentNamer; returnTo?: AnswerReturn; hosted?: boolean } = {}): Raw {
   const sort = options.sort ?? "newest";
   const items = waits(request);
+  const calendar = options.select && !options.hosted ? calendarView(request) : null;
+  const select = options.select ? pickBox(request, queuePreview(request, options.nameOf).review, options.hosted, calendar?.heading) : null;
+  if (calendar && items) return calendar.body(options.nameOf ?? agentName, now, select,
+    html`${answers(request, csrf, sort, undefined, options.returnTo, options.hosted)}${detailsLink(request, sort)}`);
+  // The calendar card above shows every value whole, so only this card can cut one.
   const cut = !request.unreadable && cutChange(request);
   return html`<section class="panel feature" data-request aria-label="Pending approval">
 ${waves}
-<div class="hero-top">${options.select ? pickBox(request, queuePreview(request, options.nameOf).review) : ""}${flow(request.agent, serviceOfRequest(request), options.nameOf)}<span class="hero-time">${when(request.created_at, now)}</span></div>
+<div class="hero-top">${select}${flow(request.agent, serviceOfRequest(request), options.nameOf)}<span class="hero-time">${when(request.created_at, now)}</span></div>
 <h2>${titleText(request, requestTitle(request, options.nameOf))}</h2>
 ${moreLines(request)}${request[GMAIL_CARD] ? "" : pendingItems(request)}
 ${request.purpose ? html`<p class="purpose">${request.purpose}</p>` : ""}
@@ -208,12 +223,16 @@ function requestRow(r: OwnerSummary, now: number, csrf: string, sort: ApprovalSo
   const service = serviceOfRequest(r);
   const pending = r.items.filter((item) => item.state === "pending");
   const { title, summary, review, label } = queuePreview(r, nameOf);
+  const calendar = hosted ? null : calendarView(r);
+  const actions = answers(r, csrf, sort, { label: calendar ? `${calendar.heading} from ${nameOf(r.agent)}` : label, review }, undefined, hosted);
   const count = r.unreadable ? "Deny only" : pending.length > 1 ? plural(pending.length, "item", "items") : "";
   return html`<tr data-request>
-<td>${pickBox(r, review)}</td>
-<td><div class="request${review ? " review-required" : ""}">${serviceIcon(service)}<div><span class="request-title">${SERVICE_NAME[service]} · <a class="subject" href="/approvals/${r.id}${sortQuery(sort)}">${titleText(r, title)}</a></span>
-${count ? html`<span class="count">${count}</span>` : ""}<p class="${r[EDIT_CARD] ? "lines exact" : "lines"}">${summary}</p></div></div></td>
-<td>${who(r.agent, nameOf)}</td><td>${when(r.created_at, now)}</td><td><div class="row-actions">${answers(r, csrf, sort, { label, review }, undefined, hosted)}</div></td>
+<td>${pickBox(r, review, hosted, calendar?.heading)}</td>
+<td>${calendar ? html`<div class="request calendar-row">${serviceIcon(service)}<div>
+<span class="request-title"><span class="sr">Google Calendar </span><a class="subject exact" href="/approvals/${r.id}${sortQuery(sort)}">${calendar.heading}</a></span>
+<p class="lines">${calendar.summary}</p></div></div>` : html`<div class="request${review ? " review-required" : ""}">${serviceIcon(service)}<div><span class="request-title">${SERVICE_NAME[service]} · <a class="subject" href="/approvals/${r.id}${sortQuery(sort)}">${titleText(r, title)}</a></span>
+${count ? html`<span class="count">${count}</span>` : ""}<p class="${r[EDIT_CARD] ? "lines exact" : "lines"}">${summary}</p></div></div>`}</td>
+<td>${who(r.agent, nameOf)}</td><td>${when(r.created_at, now)}</td><td><div class="row-actions">${actions}</div></td>
 </tr>`;
 }
 
@@ -254,6 +273,13 @@ export function approvalPage(request: OwnerSummary, csrf: string, now: number, d
   const nameOf = agentNames([...known, request.agent]);
   const open = waits(request);
   const canWithdraw = approved(request);
+  const calendar = hosted ? null : calendarView(request);
+  if (calendar) {
+    const actions = open ? answers(request, csrf, sort, undefined, undefined, hosted)
+      : html`${itemState(request.items[0]!.state)}${canWithdraw ? withdraw(request, csrf, sort, nameOf) : ""}`;
+    return html`${detailHeading("Approvals", `/approvals${sortQuery(sort)}`, "All approvals")}${calendar.body(nameOf, now, null, actions, details)}`;
+  }
+  const calendarFallback = calendarEdit(request, hosted);
   return html`${detailHeading("Approval request", `/approvals${sortQuery(sort)}`, "All approvals")}
 <section class="card" data-request>
 <div class="detail-flow">${flow(request.agent, serviceOfRequest(request), nameOf)}</div>
@@ -261,23 +287,23 @@ export function approvalPage(request: OwnerSummary, csrf: string, now: number, d
 ${canWithdraw ? html`<p>${status("allow", `${plural(canWithdraw, "item is", "items are")} approved and not delivered yet.`)}</p>` : ""}
 ${facts([
     ["Agent", nameOf(request.agent)],
-    ["Question", request[EDIT_CARD] ? titleText(request, request[EDIT_CARD].headline) : request[GMAIL_CARD]?.headline ?? request.question],
+    ["Question", request[EDIT_CARD] ? titleText(request, request[EDIT_CARD].headline) : request[GMAIL_CARD]?.headline ?? (request.question && isSuperlist(request) ? html`<p class="lines exact">${request.question}</p>` : request.question)],
     // Hosted only: the names read again from the upstream for this page. They are not stored.
     ["Details", details],
     ["Purpose", request.purpose],
     ["Task", request.task_id],
-    ["Request", request.id],
+    ["Request", calendarFallback ? null : request.id],
     ["Asked", fullTime(request.created_at)],
     ["Expires", fullTime(request.expires_at)],
-    ["Call", request.operation ? request.operation.op : null],
-    ["Arguments", request.operation?.args ? JSON.stringify(request.operation.args) : null],
+    ["Call", !calendarFallback && request.operation ? request.operation.op : null],
+    ["Arguments", !calendarFallback && request.operation?.args ? JSON.stringify(request.operation.args) : null],
   ])}
 ${request[EDIT_CARD] ? html`<h2>${request[EDIT_CARD].title ?? "Event"}</h2><div class="exact">${facts(request[EDIT_CARD].rows)}</div>` : ""}
 ${request[GMAIL_CARD] ? html`<h2>Email</h2>${gmailFacts(request[GMAIL_CARD])}` : ""}
 ${request.unreadable ? html`<p class="flash error">This Warden cannot read the request. You can only deny it.</p>` : ""}
 <h2>What it covers</h2>
 <ul class="rules">${request.items.map((item) => html`<li><span class="rule-text">${item.description || item.resource}${item.count !== null ? ` (${item.count})` : ""}</span>
-<span class="meta">${item.resource} · ${itemState(item.state)}${item.reason ? ` · ${item.reason}` : ""}</span></li>`)}</ul>
+<span class="meta">${calendarFallback ? "" : `${item.resource} · `}${itemState(item.state)}${item.reason ? ` · ${item.reason}` : ""}</span></li>`)}</ul>
 ${open ? answers(request, csrf, sort, undefined, undefined, hosted) : ""}
 ${canWithdraw ? html`<div class="form-actions">${withdraw(request, csrf, sort, nameOf)}</div>` : ""}
 </section>`;

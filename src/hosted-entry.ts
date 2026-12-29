@@ -11,7 +11,7 @@
 
 // The context root.
 export { createTenantContext } from "./tenant-context.js";
-export type { AppOptions, GranolaStatus, NotionStatus, TenantContext, TenantCredentialParts, TenantPorts } from "./tenant-context.js";
+export type { AppOptions, GranolaStatus, NotionStatus, SuperlistStatus, TenantContext, TenantCredentialParts, TenantPorts } from "./tenant-context.js";
 
 // The schema, applied to a database that is already open.
 export { initSchema, SCHEMA_VERSION } from "./store/sqlite/migrations/index.js";

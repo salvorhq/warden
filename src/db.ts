@@ -22,6 +22,12 @@ export interface OpenOptions {
   foreign?: boolean;
 }
 
+/**
+ * Runs work under the write lock of the database, which covers every process that uses it. A disconnect holds the same lock.
+ * It waits as long as busy_timeout, then it throws and the work does not run.
+ */
+export const underWriteLock = (db: Database.Database) => <T>(work: () => T): T => db.transaction(work).immediate();
+
 export function openDb(path: string, guard?: LiveDbGuard, options: OpenOptions = {}): Database.Database {
   // Check before any file operation, so a refusal leaves the live database untouched.
   assertLiveDbAllowed(path, guard);

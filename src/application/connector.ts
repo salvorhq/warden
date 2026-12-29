@@ -51,6 +51,12 @@ export interface PayloadCodec<Op> {
    * such as a query approval that does not have its one generic item. Nothing is stored then.
    */
   check?(payload: Op, items: ApprovalItem[]): void;
+  /**
+   * The payload that stays when the request is finished: denied, expired, withdrawn, or delivered with a final result. It must
+   * hold no private content, and read() must accept it. The purpose and the task ID go too, as for `clear`.
+   * Without `finished` and `clear` the store keeps the full payload, as before.
+   */
+  finished?(payload: Op): unknown;
   /** Reads a payload that this connector wrote in the envelope. Returns null when it cannot read that version: the request then fails closed. */
   read(version: number, payload: unknown, request?: PendingRequest): Op | null;
   /**
@@ -115,7 +121,21 @@ export type OwnerItem = Omit<PendingItemRow, "state"> & { state: PendingItemRow[
 
 /** One request in the owner's queue. The key order of the value is the printed order. */
 /** The approval of a calendar or Drive change as rows. `question` of the summary has the same text. `title`: the heading of the rows in the web app. Default: "Event". */
-export interface EditCard { headline: string; rows: Array<[label: string, value: string]>; title?: string }
+export interface EditCard {
+  headline: string;
+  rows: Array<[label: string, value: string]>;
+  title?: string;
+  // Presentation only. Keep boundaries intact even if a guest name contains punctuation or an address.
+  display?: {
+    action: string;
+    calendar: string;
+    account: string;
+    changes: Array<[field: string, before: string, after: string]>;
+    guests: string[];
+    nextGuests: string[];
+    notify: boolean;
+  };
+}
 /** The card on an owner summary. A symbol keeps it out of the CLI JSON. It is here so the web app shows it without the calendar or Drive code. */
 export const EDIT_CARD = Symbol("calendar edit card");
 

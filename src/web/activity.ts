@@ -306,10 +306,11 @@ const SOURCE_NOUN: Record<string, [string, string, string]> = {
   gcal: ["calendar", "event", "events"],
   gdrive: ["Google Drive", "file", "files"],
   gmail: ["Gmail", "email", "emails"],
+  superlist: ["Superlist", "Superlist task", "Superlist tasks"],
 };
 
 /** [what the agent asks to do, what it did]. */
-const NOTION_SENTENCE: Record<string, [string, string]> = {
+const TOOL_SENTENCE: Record<string, [string, string]> = {
   notion_search: ["search your Notion pages", "searched your Notion pages"],
   notion_fetch: ["read a Notion page", "read a Notion page"],
   notion_get_comments: ["read the comments on a Notion page", "read the comments on a Notion page"],
@@ -323,6 +324,12 @@ const NOTION_SENTENCE: Record<string, [string, string]> = {
   notion_create_database: ["add a Notion database", "added a Notion database"],
   notion_update_database: ["change a Notion database", "changed a Notion database"],
   notion_delete_page: ["delete a Notion page", "deleted a Notion page"],
+  superlist_list_lists: ["see the names of your Superlist lists", "saw the names of your Superlist lists"],
+  superlist_get_list: ["read a Superlist list", "read a Superlist list"],
+  superlist_inbox: ["read your Superlist inbox", "read your Superlist inbox"],
+  superlist_get_task: ["read a Superlist task", "read a Superlist task"],
+  superlist_search: ["search Superlist", "searched Superlist"],
+  superlist_create_task: ["add a task to Superlist", "added a task to Superlist"],
 };
 const GMAIL_SENTENCE: Record<string, [string, string]> = {
   gmail_create_draft: ["save a draft in your Gmail", "saved a draft in your Gmail"],
@@ -359,12 +366,12 @@ export function headline(entry: AuditEntry, names?: ChatNames, nameOf: AgentName
     return `Rule removed: ${ruleSentence(r.before!, names, nameOf, hosted)}`;
   }
   if (entry.trust) {
-    const name = { granola: "Granola", notion: "Notion", gmail: "Gmail" }[entry.trust.upstream];
+    const name = { granola: "Granola", notion: "Notion", gmail: "Gmail", superlist: "Superlist" }[entry.trust.upstream];
     return entry.trust.trusted ? `Trust granted: Warden accepts ${name} tool changes automatically` : `Trust revoked: a ${name} tool change blocks again`;
   }
   const change = entry.tool_change;
   if (change) {
-    const name = { granola: "Granola", notion: "Notion", gmail: "Gmail" }[change.upstream];
+    const name = { granola: "Granola", notion: "Notion", gmail: "Gmail", superlist: "Superlist" }[change.upstream];
     const what = `${change.changed.length === 1 ? "a" : change.changed.length} ${name} ${change.changed.length === 1 ? "tool" : "tools"}`;
     // a manual accept (check --accept).
     if (!change.auto_accepted) return `You accepted a change to ${what} (check --accept)`;
@@ -373,12 +380,12 @@ export function headline(entry: AuditEntry, names?: ChatNames, nameOf: AgentName
   const noun = source(entry);
   const denied = blocked(entry);
   const n = delivered(entry);
-  const notion = NOTION_SENTENCE[entry.tool];
-  if (notion) {
-    if (denied) return `${who} tried to ${notion[0]} and was blocked`;
-    if (waiting(entry)) return `${who} wants to ${notion[0]}`;
+  const plain = TOOL_SENTENCE[entry.tool];
+  if (plain) {
+    if (denied) return `${who} tried to ${plain[0]} and was blocked`;
+    if (waiting(entry)) return `${who} wants to ${plain[0]}`;
     const done = entry.items.some((i) => i.outcome === "returned" || i.outcome === "written");
-    return done ? `${who} ${notion[1]}` : `${who} tried to ${notion[0]}`;
+    return done ? `${who} ${plain[1]}` : `${who} tried to ${plain[0]}`;
   }
   const gmail = GMAIL_SENTENCE[entry.tool];
   if (gmail) {
@@ -732,6 +739,12 @@ const PLURAL: Partial<Record<AuditEntry["tool"], Plural>> = {
   notion_duplicate_page: { verb: "copy", one: "a Notion page", many: "Notion pages", past: "copied" },
   notion_create_comment: { verb: "comment on", one: "a Notion page", many: "Notion pages", past: "commented on" },
   notion_delete_page: { verb: "delete", one: "a Notion page", many: "Notion pages", past: "deleted" },
+  superlist_list_lists: { verb: "see", one: "the names of your Superlist lists", many: "", past: "saw", times: true },
+  superlist_get_list: { verb: "read", one: "a Superlist list", many: "Superlist lists", past: "read" },
+  superlist_inbox: { verb: "read", one: "your Superlist inbox", many: "", past: "read", times: true },
+  superlist_get_task: { verb: "read", one: "a Superlist task", many: "Superlist tasks", past: "read" },
+  superlist_search: { verb: "search", one: "Superlist", many: "", past: "searched", times: true },
+  superlist_create_task: { verb: "add", one: "a task to Superlist", many: "tasks to Superlist", past: "added" },
   ask: { verb: "ask for", one: "private information", many: "", past: "asked for", times: true },
   request_data: { verb: "ask for", one: "private information", many: "", past: "asked for", times: true },
 };
@@ -777,7 +790,7 @@ export function groupTag(entries: AuditEntry[], lookup?: WaitLookup): ReturnType
   return tags.find((t) => t?.tone === "deny") ?? tags.find((t) => t !== null) ?? null;
 }
 
-const TOOL_PREFIX: Record<string, string> = { gcal: "Calendar", gdrive: "Drive", gmail: "Gmail", granola: "Granola", notion: "Notion", memory: "Memory" };
+const TOOL_PREFIX: Record<string, string> = { gcal: "Calendar", gdrive: "Drive", gmail: "Gmail", granola: "Granola", notion: "Notion", superlist: "Superlist", memory: "Memory" };
 /** a short tool name for a group summary. "gdrive_list_folder" becomes "Drive list folder". */
 export function toolName(tool: string): string {
   const [head, ...rest] = tool.split("_");

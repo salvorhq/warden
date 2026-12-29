@@ -48,6 +48,10 @@ import { NOTION_ALLOWLIST, NOTION_TOOLS } from "./notion/mapping.js";
 import { NotionPolicy } from "./notion/policy.js";
 import { NotionMcpSource, type NotionSource } from "./notion/source.js";
 import { notionIdOf, type NotionTool } from "./notion/types.js";
+import { SuperlistFlow } from "./superlist/flow.js";
+import { SUPERLIST_ALLOWLIST } from "./superlist/mapping.js";
+import { SuperlistPolicy } from "./superlist/policy.js";
+import { SuperlistSource } from "./superlist/source.js";
 import { OwnerQueue } from "./owner-queue.js";
 import { WriteExecutionStore } from "./executions.js";
 import { PendingStore } from "./pending.js";
@@ -59,7 +63,7 @@ import type { Paths } from "./ports/paths.js";
 import { capabilitiesOf, type RuntimeProfile } from "./ports/profile.js";
 import { textLimits, type AttachmentText } from "./ports/attachment-text.js";
 import type { Clock } from "./ports/clock.js";
-import { notConnectedCredentials, type ConnectorCredentials, type GranolaCredentialSource, type NotionCredentialSource } from "./ports/connector-credentials.js";
+import { notConnectedCredentials, type ConnectorCredentials, type GranolaCredentialSource, type NotionCredentialSource, type SuperlistCredentialSource } from "./ports/connector-credentials.js";
 import type { CredentialStore } from "./ports/credentials.js";
 import { connectionOf, type GoogleTokenSource } from "./ports/google-tokens.js";
 import type { SqlDatabase } from "./ports/sql.js";
@@ -135,6 +139,13 @@ export interface TenantContext<D extends SqlDatabase = SqlDatabase, G extends Go
   notionTools: () => ReadonlySet<NotionTool>;
   /** local facts for the Connections page. No Notion call. */
   notionStatus: () => NotionStatus;
+  /** Self-hosted only. The hosted profile keeps the flow, but Superlist is never connected there. */
+  superlist: SuperlistFlow;
+  superlistPolicy: SuperlistPolicy;
+  /** local facts for the Connections page. No Superlist call. */
+  superlistStatus: () => SuperlistStatus;
+  /** The names of the lists for the owner's own rule form. Never for an agent. `truncated`: Superlist cut the answer. */
+  superlistLists: () => Promise<{ lists: Array<{ resource: string; name: string }>; truncated: boolean }>;
   /** local facts for the Connections page. No Granola call. */
   granolaStatus: () => GranolaStatus;
   /** true when the WhatsApp reader was ever set up: the reader program or its socket exists. Local facts only. */
@@ -208,6 +219,9 @@ export interface AppOptions {
   /** Tests replace the Notion MCP source. */
   notionSource?: NotionSource;
   notionFetch?: typeof fetch;
+  superlistFetch?: typeof fetch;
+  /** buildApp: tests point the Superlist credentials at a temporary folder. */
+  superlistHome?: string;
   /**
    * buildApp: tests point the Notion credentials at a temporary folder. Then the files decide which tools show.
    * createTenantContext reads no folder: it reads only whether this option is set.
@@ -308,6 +322,8 @@ export interface TenantPorts<D extends SqlDatabase = SqlDatabase, G extends Goog
    * this context has no Gmail write tool, no Gmail write connector and no Gmail write rule.
    */
   gmailWriteFetch?: typeof fetch;
+  /** The connection counter for approval requests (LifecycleDeps.connectionMark). Hosted: absent, because the host owns the connections. */
+  connectionMark?: () => string;
   /** Makes the CredentialStore of this context. close() stops it. Self-hosted: the local file store. */
   credentialStore(parts: TenantCredentialParts): CredentialStore & { close(): void };
 }
@@ -356,6 +372,7 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
   const origin = approvalOrigin(config.web);
   // One lifecycle for every connector: approvals, the purpose check, the audit log and the write protocol.
   const lifecycle = new Lifecycle({ pending, executions, audit, resolver, agents, approvalTtlHours: config.approval_ttl_hours, now, transaction, hosted: profile.hosted,
+    ...(ports.connectionMark ? { connectionMark: ports.connectionMark } : {}),
     // Hosted: the host of the context holds the stream, so this context has no timer.
     syncWaitMs: profile.hosted ? 0 : config.sync_wait_seconds * 1000,
     // The self-hosted text names the local command. Its link is a path when no public address is configured.
@@ -448,6 +465,20 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
   const notionWorkspace = () => { try { return notionVault.load()?.workspace?.name ?? null; } catch { return null; } };
   const notion = new NotionFlow({ source: notionSource, policy: notionPolicy, config, now, lifecycle, workspace: notionWorkspace });
   const notionStatus = (): NotionStatus => readNotionStatus(() => notionVault.load(), () => notionSource.tools().size, !!options.notionSource, notionMcp?.blocked);
+  // Self-hosted only for now. A hosted context never connects Superlist, whatever its caller passes.
+  const superlistVault = (profile.hosted ? undefined : connectors.superlist) ?? notConnectedCredentials().superlist;
+  const superlistPolicy = new SuperlistPolicy(rules);
+  const superlistSource = new SuperlistSource({
+    url: config.superlist.mcp_url,
+    // One client for each operation. Every request asks for the token of the connection that the operation belongs to.
+    upstream: (o) => new UpstreamMcp({ url: config.superlist.mcp_url, allowlist: SUPERLIST_ALLOWLIST, fetchImpl: options.superlistFetch, ...o }),
+    vault: superlistVault, now: ms, trusted: () => trust.trusted("superlist"), publisher: trust.publisher("superlist"), audit,
+  });
+  const superlist = new SuperlistFlow({ source: superlistSource, policy: superlistPolicy, config, now, lifecycle, available: () => toolSet.available("superlist") });
+  const superlistStatus = (): SuperlistStatus => {
+    const { state } = readGranolaStatus(() => superlistVault.load());
+    return { state: state === "ok" && superlistSource.blocked ? "blocked" : state };
+  };
   // The WhatsApp reader runs on the owner's Mac. The hosted profile has none, except through the bridge of a paired Mac.
   // buildApp passes the file checks (reader socket, reader program). Here the default reads only the source in use.
   const whatsappEnabled = bridge ? () => bridge.paired() : !can.whatsapp ? () => false : options.whatsappEnabled ?? (() => givenSource !== undefined);
@@ -489,6 +520,9 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
     stamp: notionStamp,
     available: () => notionSource.tools().has(tool),
   })), {
+    id: "superlist", dir: superlistVault.dir, stamp: () => superlistVault.stamp(),
+    available: () => superlistVault.load()?.fingerprint != null,
+  }, {
     id: "gdrive", dir: tokens.dir, stamp: googleStamp,
     available: () => driveAccess(emailAccounts, tokens).some((a) => a.read),
   }, {
@@ -509,6 +543,7 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
       // a read-only Calendar account turns Calendar on. The write tool has its own tool-set source.
       calendar: () => calendarAccess(emailAccounts, tokens).some((a) => a.read),
       drive: () => toolSet.available("gdrive"),
+      superlist: () => toolSet.available("superlist"),
     };
     return (Object.keys(signals) as SourceId[]).filter((source) => on(signals[source]));
   };
@@ -529,12 +564,18 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
     messages, whatsappMessages, emailMessages, emailAccounts, emailSource, emailPolicy, emailCheckDependencies, emailEnsureReady, attachments,
     granola, granolaPolicy, granolaVault, granolaFolders: () => granolaSource.folders(), granolaEnabled: () => toolSet.available("granola"), granolaStatus, whatsappSetUp, toolSet, enabledSources,
     notion, notionPolicy, notionVault, notionStatus,
+    superlist, superlistPolicy, superlistStatus, superlistLists: () => superlist.ownerLists(),
     notionTools: () => notionSource.tools(),
     notionTargets: () => notionTargets(rules, notionSource),
     googleTokens: tokens, calendarPolicy, calendar, calendarEdit, drivePolicy, drive, driveEdit, gmail,
     trust, paths, credentials, extract, profile,
     close: () => { toolSet.close(); credentials.close(); if (db.open) db.close(); },
   };
+}
+
+/** what the Connections page shows about Superlist. */
+export interface SuperlistStatus {
+  state: "ok" | "not_connected" | "unreadable" | "not_checked" | "blocked";
 }
 
 /** what the Connections page shows about Granola. Local facts only: the vault and its pinned tools. */

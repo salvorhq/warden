@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { localPaths, type Paths } from "./ports/paths.js";
 import { checkSecretFile } from "./ports/secret-files.js";
@@ -32,6 +32,14 @@ export function privateWriteKept(path: string, content: string): void {
   const fd = openSync(temporary, "wx", 0o600);
   try { writeFileSync(fd, content); } finally { closeSync(fd); }
   renameSync(temporary, path);
+}
+
+/** Deletes a file and waits for the disk, so a power loss cannot bring it back after a later database commit. */
+export function removeDurably(path: string): void {
+  rmSync(path, { force: true });
+  let folder: number | undefined;
+  try { folder = openSync(dirname(path), "r"); fsyncSync(folder); } catch { /* No folder, or a file system that cannot sync one. */ }
+  finally { if (folder !== undefined) closeSync(folder); }
 }
 
 export function savedToken(id: string, paths: TokenPaths = localPaths()): { path: string; token: string } {

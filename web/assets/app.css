@@ -411,11 +411,13 @@ details summary { color: var(--soft); font-weight: 630; font-size: 13px }
 .tile[data-service=whatsapp] { background-image: url('/static/v3-whatsapp.svg') }
 .tile[data-service=notion] { background-image: url('/static/v3-notion.svg') }
 .tile[data-service=granola] { background-image: url('/static/v3-granola.svg') }
+.tile[data-service=superlist] { background-image: url('/static/v3-superlist.svg') }
 .tile[data-service=vault] { background-image: url('/static/v3-vault.svg') }
 
 /* Dashboard */
 .feature h2,.feature :is(.purpose,.lines) { max-width: 75% }
 .lines { white-space: pre-line; overflow-wrap: anywhere }
+.lines.exact { white-space: pre-wrap }
 .exact { white-space: pre-wrap; overflow-wrap: anywhere }
 .email-header { white-space: pre-wrap; overflow-wrap: anywhere }
 .email-text { white-space: pre-wrap; overflow-wrap: anywhere; font-weight: 400 }
@@ -957,6 +959,7 @@ h2 { font-size: 17px; gap: 6px }
 .scroll .overflow > summary:hover { background: var(--raised); border-color: var(--edge) }
 .custom .rule-scope,.custom small { display: block; max-width: clamp(240px,27vw,400px); white-space: normal }
 .custom .rule-scope { font-size: 12px }
+.rule-limit { color: var(--soft) }
 .agent-id,.custom td:first-child .who { white-space: normal; min-width: 140px; max-width: 235px }
 .saved-defaults > summary { padding: 14px var(--pad); border-top: 1px solid var(--line); font-size: 13px; color: var(--soft) }
 .matrix .connect-button,.matrix .info-wrap { vertical-align: middle }
@@ -1007,4 +1010,68 @@ h2 { font-size: 17px; gap: 6px }
   .preference { flex-wrap: wrap }
   .trust .facts { grid-template-columns: minmax(0,1fr) }
   .trust .inline { flex-basis: auto }
+}
+
+/* Calendar approvals */
+.event-review { --inset: 26px; font-size: 13.5px }
+.feature.event-review { padding: 0; background: var(--surface) }
+.event-head { display: flex; align-items: center; gap: 14px; padding: 23px var(--inset) }
+.event-head > .tile { width: 44px; border-radius: 12px }
+.event-subject { flex: 1 }
+.event-source { display: grid; justify-items: end; gap: 3px }
+.feature.event-review .event-head { background: linear-gradient(110deg,#c59e5612,transparent); border-radius: 15px 15px 0 0 }
+.event-actions,.event-dates { display: flex; align-items: center; flex-wrap: wrap; gap: 12px }
+.event-source .tile { width: 28px }
+.event-source .who { font-size: 13px }
+.event-review h2 { display: block; max-width: none; font-size: 25px; letter-spacing: -.035em; margin: 0 0 3px }
+.event-account { color: var(--muted) }
+.event-diff { margin-inline: var(--inset); border: 1px solid var(--edge); border-radius: 11px; overflow: clip }
+.event-columns,.event-pair { display: grid; grid-template-columns: 15% 42.5% 42.5% }
+.event-columns { color: var(--muted); font-size: 12px; font-weight: 720; background: #ffffff04 }
+.event-pair { border-top: 1px solid var(--line) }
+.event-pair > * { padding: 11px 15px }
+.event-columns > * { padding: 9px 15px }
+.event-pair h3 { font-size: 13px; font-weight: 600; color: var(--muted) }
+.event-pair > :nth-child(2) { color: var(--soft) }
+.event-pair > :last-child,.event-columns > :last-child { background: #dbb5730a; border-left: 1px solid var(--line) }
+.event-columns > :last-child { color: var(--gold) }
+.event-side { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden }
+.event-zone { font-size: 12.5px; display: block; color: var(--muted); margin-top: 3px }
+.event-context { display: grid; grid-template-columns: 1fr 1fr; gap: 22px; padding: 20px var(--inset); border-top: 1px solid var(--line) }
+.event-diff + .event-context { border: 0 }
+.event-context dl > div,.event-meta dl > div { display: grid; grid-template-columns: 106px minmax(0,1fr); gap: 8px }
+.event-context dl + dl > div { grid-template-columns: 80px minmax(0,1fr) }
+.event-context dl > div + div,.event-meta dl > div + div { margin-top: 10px }
+.event-guests { padding: 0; margin: 0; list-style: none }
+.event-guests li + li { margin-top: 7px }
+.event-guests strong { font-size: 12px; margin-left: 4px }
+.event-notice { display: flex; align-items: flex-start; gap: 12px }
+.event-notice { margin: 0 var(--inset); padding: 14px 16px; background: var(--raised); border-radius: 10px }
+.event-notice h3 { font-size: 14px }
+.event-notice .icon { margin-top: 2px; color: var(--gold) }
+.event-notice p { margin: 3px 0 0; color: var(--soft); line-height: 1.6 }
+.event-meta { padding: 18px var(--inset) }
+.event-dates { margin-top: 10px; font-size: 12px; gap: 6px 26px; color: var(--muted) }
+.event-dates time { color: var(--soft); margin-left: 5px }
+.event-actions { border-top: 1px solid var(--line); padding: 17px var(--inset); gap: 18px }
+.calendar-row > div { grid-template-columns: minmax(0,1fr) }
+@media (max-width: 840px),(min-width: 900px) and (max-width: 1150px) {
+  .event-context { grid-template-columns: minmax(0,1fr); gap: 10px }
+  .event-context dl + dl > div { grid-template-columns: 106px minmax(0,1fr) }
+}
+@media (max-width: 670px) {
+  .event-review { --inset: 15px }
+  .event-review h2 { font-size: 21px }
+  .event-head { flex-wrap: wrap; gap: 12px }
+  .event-head > .tile { width: 32px }
+  .event-source { width: 100%; display: flex; justify-content: space-between; align-items: center }
+  .event-source .tile { width: 23px }
+  .event-columns { display: none }
+  .event-pair { display: block }
+  .event-pair > :last-child { border: 0 }
+  .event-pair h3 { color: var(--text); background: #ffffff08 }
+  .event-side { position: static; clip-path: none; width: auto; height: auto; display: block; margin-bottom: 3px; font-size: 12px; color: var(--muted) }
+  .event-pair > :last-child .event-side { color: var(--gold) }
+  .event-context dl > div,.event-context dl + dl > div,.event-meta dl > div { display: block }
+  .event-review dt { margin-bottom: 3px }
 }

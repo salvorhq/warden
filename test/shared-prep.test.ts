@@ -65,7 +65,7 @@ describe("rule changes: one map from source to write operations", () => {
   it("refuses a write that the source does not have, and names the sources that have it", () => {
     expect(() => checkWriteRule("gdrive:folder:F1", "comment", "deny")).toThrow("Only Notion rules can limit changes of this kind.");
     expect(() => checkWriteRule("gcal:calendar:c1", "move", "deny")).toThrow("Only Notion and Google Drive rules can limit changes of this kind.");
-    expect(() => checkWriteRule("email:*", "create", "ask")).toThrow("Only Notion, Google Calendar and Google Drive rules can limit changes of this kind.");
+    expect(() => checkWriteRule("email:*", "create", "ask")).toThrow("Only Notion, Google Calendar, Google Drive and Superlist rules can limit changes of this kind.");
     expect(() => checkWriteRule("dropbox:folder:x", "update", "deny")).toThrow(RuleInputError);
   });
 

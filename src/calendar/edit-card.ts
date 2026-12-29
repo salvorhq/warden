@@ -71,7 +71,6 @@ function guest(a: Attendee, owner: string): string {
   const extra = extraGuests(a);
   return `${normalizeAddress(a.email) ?? visible(a.email)} (${details.join(", ")})${extra ? ` (+${extra} additional ${extra === 1 ? "guest" : "guests"})` : ""}`;
 }
-const guests = (list: Attendee[], owner: string) => list.length ? list.map((a) => guest(a, owner)).join(", ") : "none";
 
 /** Google: with more than 200 guests, "response status is not propagated to the guests". */
 const MANY_GUESTS = 200;
@@ -94,26 +93,42 @@ export function editCard(op: EditOperation): EditCard {
   const { before, change: c, calendar, account } = op;
   const then = after(before, c);
   const owner = normalizeAddress(account.address) ?? account.address;
+  const guests = before.attendees.map((a) => guest(a, owner));
+  const nextGuests = then === before ? guests : then.attendees.map((a) => guest(a, owner));
+  const changes: NonNullable<EditCard["display"]>["changes"] = [];
   const words = `your calendar ${quote(visible(calendar.name))}`;
   const rows: EditCard["rows"] = [["Calendar", `${quote(visible(calendar.name))} (${visible(calendar.id)}), in the Google account ${account.address} (${account.id})`]];
   /** One row for a field that stays, and a row for each side of a field that changes. */
   const field = (label: string, show: (v: EventView) => string, raw: (v: EventView) => string) => {
     const [a, b] = [show(before), show(then)];
-    if (a !== b) rows.push([`${label} before`, a], [`${label} after`, b]);
-    else if (raw(before) !== raw(then)) throw new UnshowableChange(label);
+    if (a !== b) {
+      rows.push([`${label} before`, a], [`${label} after`, b]);
+      changes.push([label, a, b]);
+    } else if (raw(before) !== raw(then)) throw new UnshowableChange(label);
     else rows.push([label, a]);
   };
-  if (c.kind === "respond") rows.push(["Your answer now", RESPONSE[ownEntry(before)?.responseStatus ?? "needsAction"] ?? "unknown"], ["Your new answer", ANSWER[c.answer]]);
+  if (c.kind === "respond") {
+    const current = RESPONSE[ownEntry(before)?.responseStatus ?? "needsAction"] ?? "unknown";
+    rows.push(["Your answer now", current], ["Your new answer", ANSWER[c.answer]]);
+    changes.push(["Your reply", current, ANSWER[c.answer]]);
+  }
   field("Title", (v) => text(v.title, "(no title)"), (v) => v.title);
   field("Time", (v) => when(v.start, v.end, calendar.zone), (v) => `${momentFacts(v.start)} ${momentFacts(v.end)}`);
   field("Location", (v) => text(v.location, "(no location)"), (v) => v.location);
   field("Description", (v) => text(v.description, "(no description)"), (v) => v.description);
-  field("Guests", (v) => guests(v.attendees, owner), (v) => JSON.stringify(v.attendees));
+  field("Guests", (v) => (v === before ? guests : nextGuests).join(", ") || "none", (v) => JSON.stringify(v.attendees));
   rows.push(["Organizer", `${before.organizer.email}${before.organizer.name ? ` (${personName(before.organizer.name)})` : ""}`], ["Repeats", "No"]);
   if (before.meeting) rows.push(["Video meeting", `${visible(before.meeting)}${c.kind === "delete" ? "" : " (stays the same)"}`]);
   rows.push(["Notifications", notifications(op)]);
   const headline = c.kind === "respond" ? `Answer ${ANSWER[c.answer]} to an invitation in ${words}.` : c.kind === "delete" ? `Delete an event from ${words}.` : `Change an event in ${words}.`;
-  return { headline, rows };
+  const action = c.kind === "respond" ? { accepted: "Accept", declined: "Decline", tentative: "Reply maybe to" }[c.answer]
+    : c.kind === "delete" ? "Delete" : "Update";
+  return { headline, rows, display: {
+    action, calendar: quote(visible(calendar.name)) + (calendar.id === account.address ? "" : ` (${visible(calendar.id)})`),
+    account: `${visible(account.address)} (${visible(account.id)})`,
+    changes, guests, nextGuests,
+    notify: c.kind === "respond" || (c.notify && hasGuest(op)),
+  } };
 }
 /** True when the owner would see a difference between the two sides of an update. */
 export const showsChange = (card: EditCard): boolean => card.rows.some(([label]) => label.endsWith(" after"));

@@ -48,6 +48,8 @@ export interface LifecycleDeps {
    * Default 0: the call does not wait after the form. The hosted profile never waits here: its host holds the stream.
    */
   syncWaitMs?: number;
+  /** Self-hosted: the connection counter (src/runtime/disconnect.ts). Each call takes it at its start and stores it with its request. */
+  connectionMark?: () => string;
 }
 
 /** How often a waiting call looks for an answer from another process: the web service or the local command. */
@@ -98,6 +100,8 @@ export interface WriteStep {
   requestId: string | null;
   /** The approval items that the intent transaction claimed. Empty on the rule path, which has no approval. */
   claimed: string[];
+  /** The claimed items that a rule approved, not the owner. A give-back returns them to "pending", so a removed rule approves nothing. */
+  byRule: string[];
   intentSeq: number;
   /** True from the moment before the request that changes the provider. An error before it proves that the provider made no change. */
   sent: boolean;
@@ -133,9 +137,10 @@ export interface IntentLedger extends Ledger {
   /**
    * Appends the write-intent entry and stores the command, in this transaction. `item`: the claimed approval item that names
    * the command, or null for a write that a rule allows (each call is then a new command). `items`: the audit items of the intent entry.
+   * `byRule`: the claimed items that a rule approved in this transaction, without an answer of the owner.
    * A command starts one time. It starts again only after failed_before_send. Every other state throws, and the transaction rolls back.
    */
-  begin(input: { item: string | null; claimed: string[]; items: AuditItem[]; resource: string; tool: string }): WriteStep;
+  begin(input: { item: string | null; claimed: string[]; byRule?: string[]; items: AuditItem[]; resource: string; tool: string }): WriteStep;
 }
 
 /** The stores of each lifecycle. They are private to this module, so a connector cannot reach them through its Call or its Lifecycle. */
@@ -144,10 +149,11 @@ const depsOf = (life: Lifecycle): LifecycleDeps => DEPS.get(life)!;
 
 /**
  * The audit log is permanent, and the agent writes the purpose and the task ID itself, so they can repeat the content. An entry of
- * a connector that clears them (ClearRule.agentText) has neither. The pending request keeps both for the owner until it is finished.
+ * a connector that clears them (ClearRule.agentText, or PayloadCodec.finished) has neither. The pending request keeps both for the
+ * owner until it is finished.
  */
 const auditEntry = (connector: AnyConnector | undefined, entry: AuditEntry): AuditEntry =>
-  connector?.payload.clear?.agentText === "clear" ? { ...entry, purpose: null, task_id: null } : entry;
+  connector?.payload.clear?.agentText === "clear" || connector?.payload.finished ? { ...entry, purpose: null, task_id: null } : entry;
 
 const WARDEN_UNAVAILABLE = (): WardenResponse => ({ status: "not_available", items: [], pending: null, message: null });
 
@@ -170,6 +176,8 @@ export class Call {
   private previewing = false;
   /** The last audit entry before this call took its request. A later answer of another surface has a higher sequence. */
   private boundSeq?: number;
+  /** The connection counter at the start of this call. */
+  private readonly connections?: string;
   /**
    * open: no entry yet. audited: the entry of this call is committed.
    * closed: the entry could not be written, and the call ends with the fixed answer of result() or close() (it holds no data).
@@ -177,7 +185,10 @@ export class Call {
    */
   private state: "open" | "audited" | "closed" | "dropped" = "open";
 
-  constructor(private readonly life: Lifecycle, readonly connector: Connector, readonly ctx: CallContext, readonly entry: AuditEntry) {}
+  constructor(private readonly life: Lifecycle, readonly connector: Connector, readonly ctx: CallContext, readonly entry: AuditEntry) {
+    // Before the call reads a provider: a request must not name a connection that started during the call.
+    try { this.connections = this.deps.connectionMark?.(); } catch { /* A request without the counter saves no rule after a change. */ }
+  }
 
   private get deps(): LifecycleDeps { return depsOf(this.life); }
   get agent(): string { return this.ctx.agent.id; }
@@ -259,7 +270,9 @@ export class Call {
     const request = this.deps.pending.create({
       agent: this.agent, question: input.question, purpose: this.entry.purpose!, taskId: this.entry.task_id, items: input.items,
       approvalMode: this.ctx.agent.approval_mode,
-      payload: input.payload === undefined ? null : { connector: this.connector.id, version: this.connector.payload.version, payload: input.payload },
+      payload: input.payload === undefined ? null : { connector: this.connector.id, version: this.connector.payload.version, payload: input.payload,
+        ...(this.connector.payload.finished ? { finished: this.connector.payload.finished(input.payload) } : {}) },
+      ...(this.connections !== undefined ? { connections: this.connections } : {}),
     }, this.deps.approvalTtlHours);
     this.bind(request);
     return request;
@@ -416,7 +429,7 @@ export class Call {
         const commandId = requestId && input.item !== null ? commandIdFor(requestId, input.item) : newCommandId();
         const { seq } = audit.append(auditEntry(this.connector, { ...this.entry, items: input.items, status: "intent", ts: now().toISOString(), write: { command_id: commandId, phase: "intent" } }));
         executions.begin({ commandId, requestId, agent: this.agent, source: this.connector.source ?? this.connector.id, tool: input.tool, resource: input.resource, intentSeq: seq });
-        this.write = { commandId, requestId, claimed: [...input.claimed], intentSeq: seq, sent: false };
+        this.write = { commandId, requestId, claimed: [...input.claimed], byRule: [...(input.byRule ?? [])], intentSeq: seq, sent: false };
         return this.write;
       },
     };
@@ -438,7 +451,7 @@ export class Call {
     try {
       response = this.deps.transaction(() => {
         // The only give-back (plan decision 6): proof that the provider made no change. An unknown result keeps the claim.
-        if (step?.outcome === "failed_before_send" && step.claimed.length && step.requestId) this.deps.pending.cancelIfUnsent(step.requestId, step.claimed);
+        if (step?.outcome === "failed_before_send" && step.claimed.length && step.requestId) this.deps.pending.cancelIfUnsent(step.requestId, step.claimed, step.byRule);
         const result = record(ledger, decide());
         this.stampPath();
         this.entry.ts = now().toISOString();
@@ -448,9 +461,9 @@ export class Call {
         // The result entry and the stored result commit together. When the command is no longer in the intent state
         // (the owner reconciled it during the call), everything rolls back, also a give-back.
         if (step && !this.deps.executions.finish(step.commandId, step.outcome!, seq)) throw new Error("The write command is not open.");
-        // The provider call is over, so a request without an open item needs its content no more. A failure must not undo the
-        // result of the call: the next sweep clears the row then.
-        if (step?.requestId) try { this.deps.pending.clearFinished(step.requestId); } catch { /* PendingStore.sweepFinished tries again. */ }
+        // The request can be finished now, also after a read. Its content then leaves the store in the same transaction as the result.
+        // A failure must not undo the result of a provider call: the next sweep of the store clears the row then.
+        if (this.requestId) try { this.deps.pending.clearFinished(this.requestId); } catch { /* PendingStore.sweep and sweepFinished try again. */ }
         return result;
       });
     } finally { end(); }

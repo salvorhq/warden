@@ -5,8 +5,8 @@ import { compareFingerprint, type Fingerprint } from "./mcp.js";
 
 export type TrustedUpstream = ToolChange["upstream"];
 export type TrustState = Record<TrustedUpstream, boolean>;
-export const TRUSTED_UPSTREAMS: readonly TrustedUpstream[] = ["granola", "notion", "gmail"];
-export const UNTRUSTED: Readonly<TrustState> = Object.freeze({ granola: false, notion: false, gmail: false });
+export const TRUSTED_UPSTREAMS: readonly TrustedUpstream[] = ["granola", "notion", "gmail", "superlist"];
+export const UNTRUSTED: Readonly<TrustState> = Object.freeze({ granola: false, notion: false, gmail: false, superlist: false });
 
 /**
  * the publisher of each upstream. Trust applies only while Warden talks to this exact origin.
@@ -16,6 +16,7 @@ export const PUBLISHER_ORIGINS: Readonly<Record<TrustedUpstream, string>> = Obje
   granola: "https://mcp.granola.ai",
   notion: "https://mcp.notion.com",
   gmail: "https://gmailmcp.googleapis.com",
+  superlist: "https://app.superlist.com",
 });
 
 /** The config path of each trust key. */
@@ -23,6 +24,7 @@ export const TRUST_KEYS: Readonly<Record<TrustedUpstream, string[]>> = Object.fr
   granola: ["granola", "trusted"],
   notion: ["notion", "trusted"],
   gmail: ["email", "google", "trusted"],
+  superlist: ["superlist", "trusted"],
 });
 
 /** A connector's own `trusted` key wins. Unset, it follows tool_changes.auto_accept, which is false (strict) by default. */
@@ -32,6 +34,7 @@ export function trustOf(config: Config): TrustState {
     granola: (config.granola.trusted ?? fallback) === true,
     notion: (config.notion.trusted ?? fallback) === true,
     gmail: (config.email.google.trusted ?? fallback) === true,
+    superlist: (config.superlist.trusted ?? fallback) === true,
   };
 }
 
@@ -177,7 +180,7 @@ export class TrustGate {
     try {
       const read = this.o.read();
       const allowed = (upstream: TrustedUpstream) => read[upstream] === true && (this.o.ceiling?.[upstream] ?? true) === true;
-      current = { granola: allowed("granola"), notion: allowed("notion"), gmail: allowed("gmail") };
+      current = { granola: allowed("granola"), notion: allowed("notion"), gmail: allowed("gmail"), superlist: allowed("superlist") };
     } catch { return { ...UNTRUSTED }; }
     try {
       const audited = auditedTrust(this.o.audit);

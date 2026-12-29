@@ -24,6 +24,9 @@ export const count = (n: number, noun: string) => `${n} ${noun}${n === 1 ? "" : 
 export const join = (ui: Ui, ...parts: string[]) => parts.filter(Boolean).join(` ${ui.glyphs.dot} `);
 export const text = (value: string) => clean(value).replace(/[\p{Cf}\p{Zl}\p{Zp}\u115f\u1160\u2800\u3164\uffa0]/gu, " ").replace(/\s+/g, " ").trim();
 
+/** text() for the exact words that the owner approves: every space stays, also at the end of a line, because spaces decide the structure of Markdown. */
+export const exactText = (value: string) => clean(value.replace(/\t/g, "    ")).replace(/[\p{Cf}\p{Zl}\p{Zp}\u115f\u1160\u2800\u3164\uffa0]/gu, " ");
+
 const fit = (value: string, width: number) => wrap(text(value), width);
 
 // Terminals disagree on Unicode widths. Reserve two cells per non-ASCII code point.
@@ -57,6 +60,24 @@ export function fitAgentText(value: string, width: number, continuation = ""): s
       if (used + size > width) wrapLine();
       line += char;
       used += size;
+    }
+  }
+  return [...lines, line];
+}
+
+/** fitAgentText for exactText: it breaks before a word when it can, and it drops no space. */
+export function fitSpacedText(value: string, width: number, continuation = ""): string[] {
+  const lines: string[] = [];
+  let line = "";
+  let used = 0;
+  const wrapLine = () => { lines.push(line); line = continuation; used = agentCells(continuation); };
+  for (const part of exactText(value).match(/ +|[^ ]+/g) ?? []) {
+    const size = agentCells(part);
+    if (part[0] !== " " && used + size > width && size <= width - agentCells(continuation) && line.trim()) wrapLine();
+    for (const char of part) {
+      if (used + agentCharWidth(char) > width) wrapLine();
+      line += char;
+      used += agentCharWidth(char);
     }
   }
   return [...lines, line];

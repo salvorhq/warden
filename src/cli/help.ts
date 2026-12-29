@@ -26,12 +26,16 @@ export const HELP_GROUPS: [heading: string, entries: HelpEntry[]][] = [
     ["audit verify", "Check the hash chain"],
   ]],
   ["Bridge to Hosted Warden", [
+    ["bridge beeper accounts [<id>... | --none]", "Show or choose the Beeper accounts that agents can read"],
+    ["bridge beeper chats [<words>]", "Show the chat IDs for the local limits"],
+    ["bridge beeper connect [--url <origin>]", "Connect the local Beeper API. It asks for the token"],
+    ["bridge beeper disconnect", "Remove the Beeper token from this Mac"],
     ["bridge disconnect [--local-only]", "Revoke this Mac and remove its token"],
     ["bridge pair [--url <origin>] [--label <name>]", "Pair this Mac. It asks for the token"],
     ["bridge pause", "Stop all bridge access to this Mac"],
     ["bridge resume", "Let the bridge connect again"],
     ["bridge start", "Run the bridge in this terminal"],
-    ["bridge status [--json]", "Show the pair, reader and connection"],
+    ["bridge status [--json]", "Show the pair, sources and connection"],
   ]],
   ["Chat and label", [
     ["chat label <chat> <label>", "Add a label to a chat"],

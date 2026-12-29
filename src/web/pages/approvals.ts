@@ -4,6 +4,7 @@ import type { AgentIdentity } from "../../agent-clients.js";
 import { withdrawalVersion } from "../../application/lifecycle.js";
 import { NO_EXACT_RULE, type OwnerSummary } from "../../application/connector.js";
 import { EVENT_URI } from "../../calendar/uri.js";
+import { listIdOf } from "../../superlist/types.js";
 import { fullLine, oneLine } from "../../text.js";
 import { checkRuleInput, isWriteOperation, RuleInputError } from "../rule-changes.js";
 import { glyph, html, type Raw } from "../html-core.js";
@@ -243,7 +244,7 @@ ${facts([
 ${request.unreadable ? html`<p class="flash error">This Warden cannot read the request. You can only deny it.</p>` : ""}
 <h2>What it covers</h2>
 <ul class="rules">${request.items.map((item) => html`<li><span class="rule-text">${item.description || item.resource}${item.count !== null ? ` (${item.count})` : ""}</span>
-<span class="meta">${item.resource} · ${itemState(item.state)}${item.reason ? ` · ${item.reason}` : ""}</span></li>`)}</ul>
+<span class="meta">${listIdOf(item.resource) ? "" : `${item.resource} · `}${itemState(item.state)}${item.reason ? ` · ${item.reason}` : ""}</span></li>`)}</ul>
 ${open ? answers(request, csrf, sort, undefined, undefined, hosted) : ""}
 ${canWithdraw ? html`<div class="form-actions">${withdraw(request, csrf, sort, nameOf)}</div>` : ""}
 </section>`;

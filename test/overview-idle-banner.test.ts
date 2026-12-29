@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { overviewPage, type OverviewView } from "../src/web/overview.js";
 
 const now = Date.parse("2026-11-11T12:00:00Z");
-const banner = "No pending requests.";
+const banner = "No pending requests";
 const granola: OverviewView["connectors"] = [{ id: "granola", state: "ok" }];
 
 function dashboard(view: Partial<OverviewView>) {
@@ -12,21 +12,21 @@ function dashboard(view: Partial<OverviewView>) {
 }
 
 describe("Dashboard idle banner", () => {
-  it("hides the banner without agents or integrations", () => {
-    expect(dashboard({})).not.toContain(banner);
+  it("shows the banner without agents or integrations", () => {
+    expect(dashboard({})).toContain(banner);
   });
 
-  it("hides the banner with an agent but no connected integration", () => {
-    expect(dashboard({ agents: 1, connectors: [{ id: "granola", state: "off" }] })).not.toContain(banner);
+  it("shows the banner with an agent but no connected integration", () => {
+    expect(dashboard({ agents: 1, connectors: [{ id: "granola", state: "off" }] })).toContain(banner);
   });
 
-  it("hides the banner with a connected integration but no agent", () => {
-    expect(dashboard({ connectors: granola })).not.toContain(banner);
+  it("shows the banner with a connected integration but no agent", () => {
+    expect(dashboard({ connectors: granola })).toContain(banner);
   });
 
   it("shows the banner with an agent, a connected integration and no approvals", () => {
     const page = dashboard({ agents: 1, connectors: granola });
-    expect(page).toContain('<section class="panel"><div class="empty"><svg aria-hidden="true" class="icon verified"');
+    expect(page).toContain('<span class="queue-state"><svg aria-hidden="true" class="icon verified"');
     expect(page).toContain(banner);
   });
 
@@ -53,7 +53,7 @@ describe("Dashboard idle banner", () => {
 
   it("counts WhatsApp only in self-hosted mode", () => {
     const connectors: OverviewView["connectors"] = [{ id: "whatsapp", state: "ok" }];
-    expect(dashboard({ agents: 1, connectors, hosted: true })).not.toContain(banner);
-    expect(dashboard({ agents: 1, connectors, hosted: false })).toContain(banner);
+    expect(dashboard({ agents: 1, connectors, hosted: true })).toContain("0 healthy integrations");
+    expect(dashboard({ agents: 1, connectors, hosted: false })).toContain("1 healthy integration");
   });
 });

@@ -337,8 +337,10 @@ describe("a warning about a Granola read includes the private notes (m2)", () =>
 
 /** Sends the form of one default through app.js. The answer is the question, or "" when there is none. */
 function saveDefault(rules: Rule[], service: string, decision: string, agents = ["codex"]): { question: string; note: string } {
-  const label = `aria-label="${service} for ${agents.length ? "Codex" : "Any agent"}"`;
-  const cell = page(rows(rules), agents).split("<td>").find((part) => part.includes(label))!.split("</td>")[0]!;
+  const title = `${service} for ${agents.length ? "Codex" : "Any agent"}`;
+  const label = `aria-label="${title}"`;
+  const html = page(rows(rules), agents);
+  const cell = html.split("<td>").find((part) => part.includes(label))!.split("</td>")[0]!;
   const attributes = new Map([...cell.matchAll(/ (data-confirm[a-z-]*)="([^"]*)"/g)].map((m) => [m[1]!, m[2]!]));
   let submit!: (e: object) => void;
   const confirm = vi.fn((_: string) => false);
@@ -347,7 +349,8 @@ function saveDefault(rules: Rule[], service: string, decision: string, agents = 
   runInNewContext(readFileSync(new URL("../web/assets/app.js", import.meta.url), "utf8"), { document, window: { addEventListener: () => undefined }, location: { pathname: "/rules", search: "" }, URLSearchParams });
   submit({ preventDefault, target: { elements: { namedItem: () => ({ value: decision }) }, getAttribute: (name: string) => attributes.get(name) ?? null } });
   expect(preventDefault).toHaveBeenCalledTimes(confirm.mock.calls.length);
-  return { question: confirm.mock.calls[0]?.[0] ?? "", note: /<p class="inherited">If you choose Deny: ([^<]*)<\/p>/.exec(cell)?.[1] ?? "" };
+  const note = html.split(`<b>${title}.</b> If you choose Deny: `)[1]?.split("</p>")[0] ?? "";
+  return { question: confirm.mock.calls[0]?.[0] ?? "", note };
 }
 
 describe("a default asks before Ask becomes Deny (round 10, M1)", () => {
@@ -515,7 +518,7 @@ describe("a default without a rule is not a saved Ask (round 11, M2)", () => {
       expect(none).toContain('class="decision ask"');
       const saved = cellOf([[agent, narrow, "allow"], [agent, all, "ask"]], service, agents);
       expect(chosen(saved)).toBe("ask");
-      expect(saved).not.toContain("No default");
+      expect(saved).toContain('<option value="remove">No default</option>');
     }
     // The default for any agent is a saved rule too, but not a rule of this agent (round 12, M2).
     expect(chosen(cellOf([["*", all, "ask"]], service))).toBe("inherited");
@@ -626,7 +629,7 @@ describe("an inherited default has an option of its own (round 12, M2)", () => {
 
   it("a shared Deny that wins over the agent's own rule is inherited too", () => {
     const cell = cellOf([["*", "gcal:*", "deny"], ["codex", "gcal:*", "allow"]], "Google Calendar");
-    expect(cell).toContain('<option value="inherited" selected>Inherited (Deny)</option>');
+    expect(cell).toContain('<option value="inherited" selected aria-label="Inherited (Deny), from any agent">Inherited (Deny)</option>');
     for (const choice of ["ask", "allow", "deny"]) expect(saves(cell, choice), choice).toBe(true);
   });
 

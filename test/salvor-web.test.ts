@@ -103,8 +103,8 @@ describe("Warden dashboard", () => {
       expect(navs, path).toHaveLength(1);
       for (const nav of navs) {
         expect([...nav.matchAll(/<a href="([^"]+)"[^>]*><svg[^>]*>.*?<\/svg>([^<]+)(?:<span class="badge">.*?<\/span><\/span>)?<\/a>/g)].map((m) => m.slice(1))).toEqual([
-          ["/", "Dashboard"], ["/approvals", "Approvals"], ["/rules", "Rules"], ["/agents", "Agents"],
-          ["/connections", "Integrations"], ["/audit", "Activity"], ["/settings", "Settings"],
+          ["/", "Dashboard"], ["/approvals", "Approvals"], ["/audit", "Activity"], ["/agents", "Agents"],
+          ["/connections", "Integrations"], ["/rules", "Rules"], ["/settings", "Settings"],
         ]);
         // GAIA is removed: no GAIA group and no Memory page in the navigation.
         expect(nav).not.toContain("GAIA");
@@ -161,9 +161,9 @@ describe("Warden dashboard", () => {
     // The request that waits, with its real answers. The statistics use audit entries.
     expect(body).toMatch(/<section class="panel feature"[^>]*>[\s\S]*action="\/approvals\/req_[\w-]+"[\s\S]*href="\/approvals">View approval /);
     expect(body).toContain("Recent activity");
-    expect(body).toContain('<section class="panel stats"');
+    expect(body).toContain('<section class="panel breakdown"');
     for (const old of [ "Last 7 days", "Audit activity", "0 Blocked"]) expect(body, old).not.toContain(old);
-    expect(body).toContain('id="attention-title"');
+    expect(body).toContain('class="panel health"');
     expect(body).toContain('id="getting-started"');
     expect(body).not.toContain("GAIA");
     expect(body).not.toContain("sources-title");
@@ -190,8 +190,8 @@ describe("Warden dashboard", () => {
     app.agents.add("demo-agent", { approvalMode: "owner" });
     const cookie = await serve(app);
     const body = (await send("GET", "/", { cookie })).body;
-    expect(body).toContain('<section class="panel"><div class="empty"><svg aria-hidden="true" class="icon verified"');
-    expect(body).toContain("No pending requests.");
+    expect(body).toContain('<span class="queue-state"><svg aria-hidden="true" class="icon verified"');
+    expect(body).toContain("No pending requests");
     expect(body).not.toContain('<section class="needs"');
     expect(body).not.toContain("No scan yet.");
   });
@@ -270,6 +270,6 @@ describe("Warden dashboard", () => {
     expect(body).toContain("<h2>Which wine 1?</h2>");
     expect(body).not.toContain("Which wine 0?");
     expect(body).toContain("View all 2 approvals ");
-    expect(body).not.toContain("No pending requests.");
+    expect(body).not.toContain("No pending requests");
   });
 });

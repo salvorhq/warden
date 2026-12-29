@@ -210,14 +210,14 @@ describe("an answer that approves one item and denies another (M4)", () => {
     expect(e.tool).toBe("owner_decision");
     expect(activityTag(e)?.text).toBe("Partially approved");
     expect(headline(e)).toBe("You approved a part of a request from Codex");
-    expect(filters(e)).toEqual(["ask", "deny", "approved"]);
+    expect(filters(e)).toEqual(["ask", "deny", "approved", "mixed"]);
     for (const query of ["decision=approved", "decision=deny", "kind=approvals", "kind=denials"]) expect(await t.listed(query, seq), query).toBe(true);
   });
 
   it("an answer from the chat keeps its own filters", () => {
     const e = entry([{ rule: "approval", approval: "allow_once", outcome: "approved" }, { rule: "approval", approval: "deny", outcome: "denied" }], { tool: "approve_request", approval_path: "chat", weak: true });
     expect(activityTag(e)?.text).toBe("Partially approved");
-    expect(filters(e)).toEqual(["ask", "chat", "chat_denied"]);
+    expect(filters(e)).toEqual(["ask", "chat", "chat_denied", "mixed"]);
   });
 });
 

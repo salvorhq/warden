@@ -140,7 +140,7 @@ const LOGIN_HTML = [
   "</form>",
   "</div>",
   "</main>",
-  "<div role=\"status\" id=\"toast\"></div>",
+  "<div class=\"salvor-toasts\"></div>",
   "</body></html>",
 ].join("\n");
 

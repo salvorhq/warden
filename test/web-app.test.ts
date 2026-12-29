@@ -82,11 +82,11 @@ it("selects all, restricts a mixed selection to Deny and clears the bulk bar", (
   q.unreadable.fire("change");
   expect([q.all.checked, q.all.indeterminate, q.allow.disabled]).toEqual([false, true, false]);
   expect(q.total.textContent).toBe("1 selected");
-  expect(q.hero.classList.toggle).toHaveBeenLastCalledWith("gold", false);
+  expect(q.hero.classList.toggle).not.toHaveBeenCalled();
   q.clear.fire("click");
   expect([q.normal.checked, q.all.indeterminate, q.selection.hidden]).toEqual([false, false, true]);
   expect(q.all.focus).toHaveBeenCalledOnce();
-  expect(q.hero.classList.toggle).toHaveBeenLastCalledWith("gold", true);
+  expect(q.hero.classList.toggle).not.toHaveBeenCalled();
 });
 
 it.each(["create", "update", "move", "comment", "delete"])("disables bulk Allow once for a selected Notion %s", (op) => {
@@ -275,7 +275,7 @@ it("cancels or confirms the original form with its submitter exactly once", () =
   expect(form.fields).toEqual([]);
   const rotate = { ...form, getAttribute: (name: string) => name === "data-confirm" ? "Make a new token?" : null };
   document.fire("submit", { target: rotate, submitter: { textContent: "New token" }, preventDefault });
-  expect(accept.className).toBe("gold");
+  expect(accept.className).toBe("quiet");
   expect(script).not.toMatch(/\b(?:confirm|alert)\s*\(/);
 });
 

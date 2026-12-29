@@ -63,11 +63,11 @@ describe("who decided (M1, M2)", () => {
     ["a rule overrides an approval of a query", entry({ decision: "deny", rule: "query approval", approval: "deny", ignored_answer: "allow_once" }), "Denied by rule", ["ask", "deny"]],
     ["a rule overrides an approval of a vault item", entry({ decision: "deny", rule: "rule: deny (owner-all)", approval: "deny" }), "Denied by rule", ["ask", "deny"]],
     ["a rule overrides an approval of a Notion page", entry({ rule: "rule: deny (current rule)", approval: "deny" }), "Denied by rule", ["ask", "deny"]],
-    ["the item is gone", entry({ decision: "deny", rule: "resource unavailable", approval: "deny" }), "Denied", ["ask"]],
-    ["a later check finds a denied request", entry({}, { tool: "check_request" }), "Denied", ["ask"]],
+    ["the item is gone", entry({ decision: "deny", rule: "resource unavailable", approval: "deny" }), "Denied", ["ask", "denied"]],
+    ["a later check finds a denied request", entry({}, { tool: "check_request" }), "Denied", ["ask", "denied"]],
     ["the owner approves", entry({ approval: "allow_once", outcome: "approved" }), "Approved by you", ["ask", "approved"]],
     ["a rule allows", entry({ decision: "allow", rule: "rule: allow (owner-all)", outcome: "returned" }, { tool: "ask" }), "Allowed by rule", ["allow"]],
-    ["the owner withdraws", entry({ decision: "deny", rule: "approval withdrawn", approval: "deny" }, { withdrawal: { items: 1 } }), "Withdrawn by you", ["ask"]],
+    ["the owner withdraws", entry({ decision: "deny", rule: "approval withdrawn", approval: "deny" }, { withdrawal: { items: 1 } }), "Withdrawn by you", ["ask", "withdrawn"]],
   ];
   it.each(cases)("%s", (_name, e, label, expected) => {
     expect(activityTag(e)?.text).toBe(label);

@@ -36,6 +36,15 @@ const PAYLOAD_VERSION = 1;
 const FINISHED = " (Warden removed the text when the request finished)";
 const sha = (value: unknown) => createHash("sha256").update(typeof value === "string" ? value : canonicalJson(value)).digest("hex");
 
+/**
+ * What a new task does: the exact call, the connection and the name of its list. The words come from these, only for the owner, and
+ * another version of Warden can write them in another way. So an open request from before an update still matches a repeated call.
+ */
+const changeOf = (payload: unknown): unknown => {
+  const op = payload as SuperlistOperation;
+  return { ...op, content: op.content && { ...op.content, words: null } };
+};
+
 /** What one call found. It stays in memory for this call only. */
 interface Seen {
   item: string;
@@ -489,7 +498,7 @@ export class SuperlistFlow {
       // the requests in one transaction too, so no request with its text can appear after that cleanup.
       request = handle.intent(() => {
         if (!this.connected(op)) throw new SuperlistConnectionError();
-        return handle.ask({ question: null, items: [{ uri: item, description: generic[op.tool], reason }], payload: op, reuse: op.write });
+        return handle.ask({ question: null, items: [{ uri: item, description: generic[op.tool], reason }], payload: op, reuse: op.write && changeOf });
       });
     }
     // No form opens for a request that the shared check closes below.

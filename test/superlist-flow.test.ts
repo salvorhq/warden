@@ -513,6 +513,44 @@ describe("Superlist: a new task in self-hosted Warden does not wait (HAR-125)", 
     expect(fake.made).toHaveLength(1);
   });
 
+  it.each(["new", "older"])("a repeated task keeps its %s request, and every owner view shows the list name", async (age) => {
+    const { a, run } = start();
+    const id = (await run(CREATE)).pending!.request_id;
+    if (age === "older") {
+      // Before the list names, the stored words had the ID after the name.
+      const legacy = app.owner.show(id).question!.replace("List: “Acme launch”", `List: “Acme launch” (${ACME})`);
+      app.db.prepare("UPDATE pending_requests SET operation = json_set(operation, '$.payload.content.words', ?) WHERE id = ?").run(legacy, id);
+    }
+    const before = stored();
+    expect((await run(CREATE)).pending!.request_id).toBe(id);
+    expect(stored()).toBe(before);
+    const queue = app.owner.list();
+    expect(queue).toHaveLength(1);
+    const request = app.owner.show(id);
+    const visible = (html: string) => html.replace(/<[^>]*>/g, "");
+    for (const text of [visible(approvalPage(request, "csrf", clock).html), visible(heroCard(request, "csrf", clock).html), JSON.stringify(queuePreview(queue[0]!)),
+      renderApprovalDetail(plainUi(), request).join("\n"), renderApprovals(plainUi(), queue).join("\n")]) {
+      expect(text).toContain("“Acme launch”");
+      expect(text).not.toContain(ACME);
+    }
+    // A client that waits for the owner opens the form on the same request.
+    const approver = new FakeApprover("elicitation", allow);
+    expect((await app.superlist.resume({ ...a.ctx, approver }, id)).superlist?.created).toBeTruthy();
+    const form = superlistPromptText(approver.prompts[0]!);
+    expect(form).toContain("List: “Acme launch”\n");
+    expect(form).not.toContain(ACME);
+    expect(fake.made).toHaveLength(1);
+  });
+
+  it("a repeated task gets a new request when the list has another name now", async () => {
+    const { run } = start();
+    const id = (await run(CREATE)).pending!.request_id;
+    fake.state.titles[ACME] = "Renamed";
+    const next = (await run(CREATE)).pending!.request_id;
+    expect(next).not.toBe(id);
+    expect(app.owner.show(next).question).toContain("List: “Renamed”\n");
+  });
+
   it("two equal reads get two requests", async () => {
     const { run } = start();
     const read = async () => (await run({ tool: "superlist_inbox" })).pending!.request_id;

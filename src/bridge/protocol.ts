@@ -1,21 +1,27 @@
 /**
  * The wire protocol between Hosted Warden and the local bridge on the owner's Mac: message types, limits, error codes
  * and close codes. This file is portable. It has no Node module, no socket and no state, so the hosted entry can load
- * it. The validators are in ./validate.ts. The WhatsApp operations are in ./whatsapp-contract.ts.
+ * it. The validators are in ./validate.ts. The operations are in ./whatsapp-contract.ts and ./beeper-contract.ts.
  */
+import type { BeeperArgs, BeeperResult, BeeperTool } from "./beeper-contract.js";
 import type { WhatsAppArgs, WhatsAppResult, WhatsAppTool } from "./whatsapp-contract.js";
 
 export const BRIDGE_PROTOCOL_VERSION = 1;
 /** The path of the WebSocket route and of the device revocation route on the Hosted Warden origin. */
 export const BRIDGE_WS_PATH = "/bridge/v1/ws";
 export const BRIDGE_DISCONNECT_PATH = "/bridge/v1/disconnect";
+/**
+ * The header of the 101 response with the providers that the server accepts in hello (BRIDGE_PROVIDERS in ./validate.ts). An
+ * earlier server does not send it, and an earlier Mac ignores it.
+ */
+export const BRIDGE_PROVIDERS_HEADER = "warden-bridge-providers";
 
 /** Every byte limit counts encoded UTF-8 bytes, never the length of a JavaScript string. */
 export const BRIDGE_LIMITS = Object.freeze({
   /** hello and hello_ack. */
   maxHandshakeBytes: 8_192,
   maxRequestBytes: 245_760,
-  /** The shortest valid request: listChats with a deadline of 13 digits. A lower request limit permits no request. */
+  /** The shortest WhatsApp request: listChats with a deadline of 13 digits. The server can set no lower request limit. */
   minRequestBytes: 188,
   /** Any complete WebSocket message. */
   maxMessageBytes: 1_048_576,
@@ -82,6 +88,8 @@ export interface ProviderCapability {
   readonly version: number;
   readonly readOnly: true;
   readonly tools: readonly string[];
+  /** Beeper only, and always there: the connection of the owner on this Mac (BEEPER_CAPABILITY in ./beeper-contract.ts). */
+  readonly connection?: string | undefined;
 }
 
 export type BridgeMode = "pair" | "start";
@@ -92,6 +100,7 @@ export interface HelloMessage {
   bridgeVersion: string;
   deviceLabel: string;
   mode: BridgeMode;
+  /** Empty: the Mac serves nothing now, so the owner removed each provider of an earlier hello. */
   capabilities: ProviderCapability[];
 }
 
@@ -122,11 +131,13 @@ export const PONG = '{"v":1,"type":"pong"}';
 /** The arguments belong to the tool: a request with another combination is not valid. */
 export type RpcRequest = {
   [T in WhatsAppTool]: { v: 1; type: "rpc_request"; id: string; provider: "whatsapp"; tool: T; args: WhatsAppArgs<T>; deadlineMs: number }
-}[WhatsAppTool];
+}[WhatsAppTool] | {
+  [T in BeeperTool]: { v: 1; type: "rpc_request"; id: string; provider: "beeper"; tool: T; args: BeeperArgs<T>; deadlineMs: number }
+}[BeeperTool];
 
 export interface RpcErrorBody { code: BridgeErrorCode; retryable: boolean }
 export type RpcResponse =
-  | { v: 1; type: "rpc_response"; id: string; ok: true; result: WhatsAppResult }
+  | { v: 1; type: "rpc_response"; id: string; ok: true; result: WhatsAppResult | BeeperResult }
   | { v: 1; type: "rpc_response"; id: string; ok: false; error: RpcErrorBody };
 
 /** A message from the Mac, and a message from Hosted Warden. */

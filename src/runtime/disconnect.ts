@@ -1,6 +1,7 @@
 /**
  * The one way to end a connection of self-hosted Warden, and the rule that an "Always allow" rule needs a connected
  * integration. Every change of stored credentials goes through this file: the CLI commands and the CredentialStore port.
+ * Beeper keeps its own vault, and src/runtime/beeper.ts gives each start and each end of its connection to startBeeper and endBeeper.
  * A disconnect and a sign-in to another workspace or Superlist account both end a connection, and its allow rules go with it.
  * For Superlist, its open requests close too, and the content of every request on it goes (PendingStore.closeAll).
  *
@@ -19,6 +20,7 @@
  */
 import { randomUUID } from "node:crypto";
 import type { App } from "../app.js";
+import type { ConnectionRecord } from "../beeper/credentials.js";
 import { ACCOUNT_SCOPE, EMAIL_MESSAGE_URI, EMAIL_THREAD_URI } from "../messages/email/uri.js";
 import type { CredentialRef } from "../ports/credentials.js";
 import type { TokenSet } from "../google/oauth.js";
@@ -27,9 +29,9 @@ import { RuleChanges } from "../web/rule-changes.js";
 
 type FilesApp = Pick<App, "emailAccounts" | "googleTokens" | "notionVault" | "granolaVault" | "superlistVault">;
 type RemovalApp = FilesApp & Pick<App, "db" | "rules" | "audit" | "pending">;
-type StateApp = FilesApp & Pick<App, "db" | "profile" | "notionStatus" | "granolaStatus" | "superlistStatus" | "whatsappSetUp">;
+type StateApp = FilesApp & Pick<App, "db" | "profile" | "notionStatus" | "granolaStatus" | "superlistStatus" | "whatsappSetUp" | "beeper">;
 
-const NAME = { google: "Google", notion: "Notion", granola: "Granola", superlist: "Superlist", whatsapp: "WhatsApp" } as const;
+const NAME = { google: "Google", notion: "Notion", granola: "Granola", superlist: "Superlist", whatsapp: "WhatsApp", beeper: "Beeper" } as const;
 
 /** The integration of a rule target. undefined: a target of no integration, or of several (a label, a vault item, '*'). */
 function integrationOf(resource: string): keyof typeof NAME | undefined {
@@ -40,6 +42,7 @@ function integrationOf(resource: string): keyof typeof NAME | undefined {
     case "granola": return "granola";
     case "superlist": return "superlist";
     case "whatsapp": return "whatsapp";
+    case "beeper": return "beeper";
     default: return undefined;
   }
 }
@@ -71,6 +74,7 @@ function connected(app: FilesApp, ref: CredentialRef): boolean {
  * Local only: the hosted schema has no such tables.
  * integration_changes: the number of the last start or end of a connection, for each integration ("notion") and each Google
  * account ("google:work"). One counter gives all numbers. "google" changes when no other Google account is connected.
+ * Beeper has two more kinds of row: the last end ("beeper_ended"), and the start of each connection ("beeper:<connection ID>"). See beeperRecord.
  * google_disconnects: a disconnect that started and did not finish. The random ID binds it to one connection, because a later
  * connection can have the same account ID.
  * superlist_ended: the random ID of each Superlist connection that ended. No later connection can use it (endedConnection).
@@ -114,9 +118,10 @@ function scopeOf(app: FilesApp, ref: CredentialRef): { keys: string[]; owns: (re
 }
 
 /** Counts the start or the end of a connection. The caller holds the transaction. */
-function recordChange(app: RemovalApp, ref: CredentialRef): void {
+function recordChange(app: RemovalApp, ref: CredentialRef): void { countChange(app, scopeOf(app, ref).keys); }
+function countChange(app: Pick<App, "db">, keys: string[]): void {
   const next = Number(connectionMark(tables(app))) + 1;
-  for (const key of scopeOf(app, ref).keys) app.db.prepare("INSERT OR REPLACE INTO integration_changes VALUES (?, ?)").run(key, next);
+  for (const key of keys) app.db.prepare("INSERT OR REPLACE INTO integration_changes VALUES (?, ?)").run(key, next);
 }
 
 /** Deletes the allow rules of a connection that ends, and counts the change. The caller holds the transaction. */
@@ -131,7 +136,7 @@ function takeAllows(app: RemovalApp, ref: CredentialRef, note: string): number {
  * can undo the last commits, and new credentials would then meet the old rules. On macOS, a normal fsync leaves the data in the
  * cache of the drive, so fullfsync is also on. Other systems ignore it. Never call it inside a transaction.
  */
-function durably<T>(app: RemovalApp, work: () => T): T {
+function durably<T>(app: Pick<App, "db">, work: () => T): T {
   const before = app.db.pragma("synchronous", { simple: true }) as number;
   const fullfsync = app.db.pragma("fullfsync", { simple: true }) as number;
   try {
@@ -313,6 +318,72 @@ export function replaceCredentials(app: RemovalApp, ref: CredentialRef, value: u
   }
 }
 
+type RulesApp = Pick<App, "db" | "rules" | "audit"> & { now: () => Date };
+const BEEPER_ENDED = "beeper_ended";
+const beeperStart = (connection: string): string => `beeper:${connection}`;
+
+/** Counts the end of every Beeper connection until now and deletes their allow rules. `next`: more keys with the same number. The caller holds the transaction. */
+function takeBeeperAllows(app: RulesApp, note: string, next: string[] = []): number {
+  countChange(app, ["beeper", BEEPER_ENDED, ...next]);
+  return new RuleChanges(app.db, app.rules, app.audit, app.now).removeAllows((resource) => integrationOf(resource) === "beeper", note);
+}
+
+/**
+ * What this database knows about the Beeper connection with this ID (ConnectionRecord). "ended": it did not start after the last end.
+ * "unknown": it has no start here, so another database started it. Without an ID: about the last connection of this database. The end
+ * needs no ID, so it also counts for a connection that Warden could not read then. It is one read, it creates no table, and it never
+ * waits for a writer.
+ */
+export function beeperRecord(db: { prepare(sql: string): { all(...values: string[]): unknown[] } }, connection?: string): ReturnType<ConnectionRecord> {
+  let rows: Array<{ integration: string; change: number }>;
+  const start = connection === undefined ? "beeper" : beeperStart(connection);
+  try {
+    rows = db.prepare("SELECT integration, change FROM integration_changes WHERE integration IN (?, ?)").all(BEEPER_ENDED, start) as typeof rows;
+  } catch (error) {
+    // No connection has started or ended yet.
+    if (/no such table/.test((error as Error).message)) return "unknown";
+    throw error;
+  }
+  const change = (key: string) => rows.find((row) => row.integration === key)?.change;
+  const started = change(start);
+  if (started === undefined) return "unknown";
+  return started <= (change(BEEPER_ENDED) ?? 0) ? "ended" : "live";
+}
+
+/** Ends the Beeper connection: its allow rules, then `finish`, which removes the credential file as its last step. It returns the number of deleted rules. */
+export function endBeeper(app: RulesApp, note: string, finish: () => void): number {
+  return durably(app, () => {
+    const deleted = takeBeeperAllows(app, note);
+    finish();
+    return deleted;
+  });
+}
+
+/**
+ * Starts a Beeper connection. As in replaceCredentials, the allow rules of an earlier connection go first, in a transaction of
+ * their own, and only then the credentials are saved. It returns false, and saves nothing, when Beeper is connected already or when
+ * another command changed the connection between the two. `connected` reads the vault under the write lock, before any rule goes:
+ * a slow command can come here after another command connected, and the rules then belong to that connection.
+ * It throws when Warden cannot tell, and then no rule goes.
+ * The first transaction already names the new connection, with the number of the end, so it counts as ended until it starts. When the
+ * second commit fails after the save, the saved files are then not connected, and this database still knows that they are its own.
+ * The save goes before the count. Until the count, files that came back from an ended connection do not stop the save (beeperRecord).
+ */
+export function startBeeper(app: RulesApp, connection: string, connected: () => boolean, save: () => void): boolean {
+  const change = durably(app, () => {
+    if (connected()) return undefined;
+    takeBeeperAllows(app, "Left from an earlier connection to Beeper", [beeperStart(connection)]);
+    return changeOf(app, "beeper");
+  });
+  if (change === undefined) return false;
+  return durably(app, () => {
+    if (connected() || changeOf(app, "beeper") !== change) return false;
+    save();
+    countChange(app, ["beeper", beeperStart(connection)]);
+    return true;
+  });
+}
+
 /**
  * Why an allow rule on this target cannot be saved now, or undefined. Local facts only. An integration with an outage, an
  * ended sign-in or an unreadable file is still connected. Hosted: the host owns the connections, so this gives no reason.
@@ -331,6 +402,7 @@ export function allowRefusal(app: StateApp, resource: string, opened = ""): stri
     granola: () => app.granolaStatus().state !== "not_connected" || connected(app, { provider: "granola" }),
     superlist: () => app.superlistStatus().state !== "not_connected" || connected(app, { provider: "superlist" }),
     whatsapp: () => app.whatsappSetUp(),
+    beeper: () => app.beeper !== undefined && app.beeper.status().state !== "not_connected",
   }[integration]();
   const name = account === undefined ? NAME[integration] : `The Google account "${account}"`;
   if (isConnected) {

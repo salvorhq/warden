@@ -2,6 +2,7 @@
 import { EDIT_CARD, type OwnerSummary } from "../application/connector.js";
 import type { AuditEntry } from "../audit.js";
 import type { Health } from "../doctor.js";
+import { BEEPER_REQUEST_ITEM } from "../beeper/uri.js";
 import { approvalResource } from "../superlist/summary.js";
 import { CALENDAR_REQUEST_ITEM, GMAIL_REQUEST_ITEM } from "../messages/types.js";
 import { agentCells, count, fitAgentText, fitCardText, fitExactText, fitSpacedText, join, text } from "./list-views.js";
@@ -30,6 +31,34 @@ function block(ui: Ui, value: string | string[], prefix = "  ", tone?: Tone, quo
   const room = Math.max(2, ui.width - agentCells(clean(prefix + rail)));
   const body = Array.isArray(value) ? fitFields(ui, value, room) : quote === "exact" ? fitSpacedText(value, room, "  ") : quote === "card" ? fitCardText(value, room, "  ") : fitAgentText(value, room, quote === "approval" ? "  " : "");
   return body.map((s, i) => (i ? indent : prefix) + rail + (tone ? ui.tone(tone, s) : s));
+}
+
+/**
+ * The exact text of a message: each space, tab, line break and character stays, so the owner reads what Warden sends. Each line of
+ * the text starts with "| ". A long line continues without this mark, so the text cannot look like a line of Warden, or like one more line.
+ */
+function exactBlock(ui: Ui, value: string): string[] {
+  const mark = "  | ";
+  const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+  return value.split("\n").flatMap((raw) => {
+    const lines: string[] = [];
+    let line = mark;
+    let used = mark.length;
+    const size = (part: string) => part === "\t" ? 8 - used % 8 : agentCells(part);
+    const wrapLine = () => { lines.push(line); line = " ".repeat(mark.length); used = mark.length; };
+    // Warden refuses control characters in a text. An escape code from a changed database still must not reach the terminal.
+    for (const word of raw.split("\t").map(clean).join("\t").match(/\s+|\S+/gu) ?? []) {
+      const parts = [...graphemes.segment(word)].map((part) => part.segment);
+      const whole = /\s/u.test(word) ? 0 : agentCells(word);
+      if (used > mark.length && used + whole > ui.width && mark.length + whole <= ui.width) wrapLine();
+      for (const part of parts) {
+        if (used > mark.length && used + size(part) > ui.width) wrapLine();
+        used += size(part);
+        line += part;
+      }
+    }
+    return [...lines, line];
+  });
 }
 
 /** The question of a Gmail change, line by line and exact. An empty line stays, and no space or tab is dropped. */
@@ -80,6 +109,7 @@ function itemStatus(state: string): Status {
 
 /** What allow and deny do for this request. */
 export function approvalGuidance({ items, operation }: Pick<OwnerSummary, "items" | "operation">): string {
+  if (items.some(i => i.resource === BEEPER_REQUEST_ITEM)) return "Read the request above in full. Use allow or deny for this one Beeper request.";
   if (items.some(i => i.resource === CALENDAR_REQUEST_ITEM)) return "Read the question above in full. Use allow or deny for this one calendar request.";
   if (items.some(i => i.resource === GMAIL_REQUEST_ITEM)) return "Read the question above in full. Use allow or deny for this one Gmail change.";
   if (items.some(i => i.resource.startsWith("superlist:"))) return operation?.op === "create"
@@ -123,7 +153,8 @@ export function approvalDetailParts(ui: Ui, request: OwnerSummary, interactive =
     // A long email has more lines than one call can take as arguments.
     for (const line of question.slice(1)) lines.push(line);
   }
-  if (operation) {
+  // The call of a Beeper request has only internal IDs and a hash. The question and the text say all of it.
+  if (operation && !items.some(i => i.resource === BEEPER_REQUEST_ITEM)) {
     lines.push(...field("Operation", operation.op));
     if (operation.args != null) {
       // Clean values before JSON escaping. The field also cleans the serialized keys without merging equal keys.
@@ -134,6 +165,11 @@ export function approvalDetailParts(ui: Ui, request: OwnerSummary, interactive =
   lines.push(...field("Task", request.task_id, true));
   if (!interactive) for (const line of question) lines.push(line);
   lines.push(...field("Purpose", request.purpose, true));
+
+  if (request.outgoing) {
+    lines.push("", "  " + ui.tone("gold", request.outgoing.kind === "send" ? "Text to send" : "Text of the draft"));
+    for (const line of exactBlock(ui, request.outgoing.text)) lines.push(line);
+  }
 
   if (items.length) lines.push("", "  " + ui.tone("gold", "Items"));
   for (const item of items) {

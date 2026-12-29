@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { ChatRef } from "../src/messages/types.js";
 import { chatNameCache, lookupChatNames } from "../src/web/chat-names.js";
-import { fullTime, homeTimeZone, ruleSentence, targetPhrase, verbPhrase, verbTable, when, type ChatNames } from "../src/web/words.js";
+import { exactTime, fullTime, homeTimeZone, ruleSentence, targetPhrase, verbPhrase, verbTable, when, type ChatNames } from "../src/web/words.js";
 
 /** Every name, number and address here is fictional. */
 const MUM = "whatsapp://chat/447700900001@s.whatsapp.net";
@@ -170,6 +170,15 @@ describe("times", () => {
   it("shows the full time in Lisbon time, marked for the script", () => {
     expect((fullTime(ISO) as { html: string }).html).toBe('<time datetime="2026-06-30T23:30:00.000Z" data-full>Wed, 1 Jul 2026, 12:30 AM</time>');
     expect(fullTime("not a time")).toBe("unknown");
+  });
+
+  it("shows the seconds, a fraction and the UTC offset of an exact time", () => {
+    const text = (iso: string) => (exactTime(iso) as { html: string }).html.replace(/<[^>]*>/g, "");
+    expect(text("2026-06-30T23:30:59.000Z")).toBe("Wed, 1 Jul 2026, 12:30:59 AM UTC+01:00");
+    expect(text("2026-06-30T23:30:59.007Z")).toBe("Wed, 1 Jul 2026, 12:30:59.007 AM UTC+01:00");
+    process.env.WARDEN_TIME_ZONE = "UTC";
+    expect(text("2026-10-01T09:00:00.000Z")).toBe("Thu, 1 Oct 2026, 9:00:00 AM UTC+00:00");
+    expect(exactTime("not a time")).toBe("unknown");
   });
 
   it("follows WARDEN_TIME_ZONE when it changes", () => {

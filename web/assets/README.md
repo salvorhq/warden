@@ -8,7 +8,7 @@ The owner web app serves these files at `/static/<name>`. The list of served fil
 | `manrope-latin.woff2`, `manrope-OFL.txt` | [Manrope project](https://github.com/googlefonts/manrope), Latin subset and licence | SIL OFL 1.1 |
 | `jetbrains-mono-latin.woff2`, `JetBrainsMono-OFL.txt` | [JetBrains Mono project](https://github.com/JetBrains/JetBrainsMono), Latin subset and licence | SIL OFL 1.1 |
 | `mascot.svg`, `salvor-mark.svg` | Salvor brand artwork | Salvor owns the Salvor brand marks. The Warden code licence does not cover these marks. |
-| `v3-calendar.svg`, `v3-chevron.svg`, `v3-notion.svg`, `v3-vault.svg` | Warden icons for the calendar, menu, Notion and vault | Apache License 2.0 |
+| `v3-beeper.svg`, `v3-calendar.svg`, `v3-chevron.svg`, `v3-notion.svg`, `v3-vault.svg` | Warden icons for Beeper (not the Beeper logo), the calendar, menu, Notion and vault | Apache License 2.0 |
 | `v3-gmail.svg`, `v3-whatsapp.svg` | Simple Icons 16, with Warden colours | CC0 1.0, `simple-icons-LICENSE.txt` |
 | `v3-claude.svg`, `v3-codex.svg`, `v3-grok.svg` | [Claude](https://thesvg.org/icons/claude/mono.svg), [OpenAI](https://thesvg.org/icons/openai-chatgpt/mono.svg) and [Grok](https://thesvg.org/icons/grok/default.svg) via thesvg.org | Each owner retains the rights to its mark. |
 | `v3-granola.svg` | Symbol from the [Granola wordmark](https://www.granola.ai/) | Granola retains the rights to its mark. |

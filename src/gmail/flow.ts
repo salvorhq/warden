@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
 import type { AuditArgs, AuditEntry, AuditItem } from "../audit.js";
 import type { Connector } from "../application/connector.js";
-import { approvalPath, approved, textWithin, type CallContext } from "../application/context.js";
+import { approved, changePath, textWithin, type CallContext } from "../application/context.js";
 import type { Call, CallOpening, Lifecycle } from "../application/lifecycle.js";
+import { GOOGLE_CONNECT } from "../google/account-id.js";
 import { assertWholeRequestItem, ownerBase, wholeRequestReview } from "../application/owner.js";
 import { WRITE_DONE_MESSAGE, WRITE_UNKNOWN_NOTE, WRITE_UNRECORDED_MESSAGE, writeUnknownMessage, type WriteExecution } from "../executions.js";
 import { reconsentCommand } from "../drive/accounts.js";
@@ -663,7 +664,7 @@ export class GmailFlow {
     const usable = all.filter((a) => a.write);
     if (!usable.length) {
       if (all.length) throw this.refuseAccess(all[0]!);
-      throw new Refusal("not_available", "no_account", "No Google account is connected. Ask the owner to run: warden google connect");
+      throw new Refusal("not_available", "no_account", `No Google account is connected. Ask the owner to run: ${GOOGLE_CONNECT}`);
     }
     if (usable.length > 1) throw new Refusal("clarify", "several_accounts", `Several Google accounts are connected. Give account: ${usable.map((a) => a.account.id).join(", ")}.`);
     return usable[0]!.account;
@@ -820,7 +821,8 @@ export class GmailFlow {
     // The thread or the draft can change during the purpose check too. The owner then gets no request and no form.
     await this.current(op, gate, reads);
     // The row holds the headline. The payload holds the content, and only the owner's surfaces show it.
-    const request = frame.call.ask({ question: op.card.headline, items: [this.item()], payload: op });
+    const request = frame.call.ask({ question: op.card.headline, items: [this.item()], payload: op, reuse: true });
+    frame.op = frame.call.payloadOf<GmailOperation>(request) ?? op;
     await this.prompt(frame, request);
     return this.complete(frame);
   }
@@ -873,7 +875,7 @@ export class GmailFlow {
   }
   private async prompt(frame: Frame, request: PendingRequest): Promise<void> {
     // Chat approval lets an agent answer for itself, so a Gmail write never uses it.
-    const path = approvalPath(frame.ctx);
+    const path = changePath(frame.ctx);
     frame.entry.approval_path = path === "chat" ? "owner" : path; frame.entry.weak = false;
     if (request.items[0]?.state !== "pending") return;
     const result = await frame.call.prompt({ question: cardText(this.live(frame).card), purpose: request.purpose, items: [this.item()], gmail: true });
@@ -912,7 +914,7 @@ export class GmailFlow {
         if (!ctx.agent.chat_approval || request.approval_mode === "owner") throw new Refusal("not_available", "unknown_request", null);
         frame.entry.approval_path = "chat"; frame.entry.weak = true;
         this.answer(frame, answer);
-      } else if (request.items[0]?.state !== "pending" || approvalPath(ctx) !== "elicitation" || await this.recheck(frame)) await this.prompt(frame, request);
+      } else if (request.items[0]?.state !== "pending" || changePath(ctx) !== "elicitation" || await this.recheck(frame)) await this.prompt(frame, request);
       return this.complete(frame);
     });
   }

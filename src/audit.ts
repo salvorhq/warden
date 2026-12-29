@@ -218,7 +218,7 @@ export interface AuditLog {
   agents(window: { afterSeq: number; beforeSeq?: number }): string[];
   tail(n: number): Array<{ seq: number; hash: string; entry: AuditEntry }>;
   /**
-   * True when the log has an owner answer for the request. `since`: the creation time of the request.
+   * True when the log has an owner answer for the request. `since`: the earliest time of the answer, or "" for each time.
    * Optional: without it, an entry keeps the path of its own call.
    */
   ownerDecided?(requestId: string, since: string): boolean;

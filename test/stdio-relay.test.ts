@@ -292,6 +292,59 @@ it("a call that the client cancels during the ping never goes to Warden, and the
   expect(calls().map((r) => r.id)).toEqual([2]);
 });
 
+it.each(["before its status", "in its stream"])("a cancelled call ends its open ping %s", async (when) => {
+  const pings = { sent: 0, open: 0 };
+  const warden = await stub((_req, body, res) => {
+    // Warden holds the call, so the client can cancel it also after the status of the ping.
+    if (body.method === "tools/call") return true;
+    if (body.method !== "ping") return false;
+    pings.sent++; pings.open++;
+    res.on("close", () => { pings.open--; });
+    if (when === "in its stream") res.writeHead(200, { "content-type": "text/event-stream" }).flushHeaders();
+    return true;
+  });
+  const { a, got } = warden.start();
+  await a.send(INIT);
+  await a.send({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "x", arguments: {} } });
+  await vi.waitFor(() => expect(warden.seen.at(-1)!.rpc).toBe(when === "in its stream" ? "tools/call" : "ping"));
+  expect(pings.open).toBe(1);
+  await a.send({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 1 } });
+  await vi.waitFor(() => expect(pings.open).toBe(0));
+  await settle();
+  // No new ping for a cancelled call, and no answer to it.
+  expect(pings.sent).toBe(1);
+  expect(got).toHaveLength(1);
+});
+
+it.each([["an error status", 503], ["a lost connection", 0]])("tries the first GET stream again after %s, with no request of the client", async (_name, status) => {
+  let gets = 0;
+  const warden = await stub((req, _body, res) => {
+    if (req.method !== "GET") return false;
+    if (++gets <= 2) { if (status) res.writeHead(status).end(); else res.destroy(); return true; }
+    res.writeHead(200, { "content-type": "text/event-stream" }).write(`event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", method: "notifications/tools/list_changed" })}\n\n`);
+    return true;
+  });
+  const { a, got } = warden.start();
+  await a.send(INIT);
+  await a.send({ jsonrpc: "2.0", method: "notifications/initialized" });
+  await vi.waitFor(() => expect(got).toContainEqual({ jsonrpc: "2.0", method: "notifications/tools/list_changed" }));
+  expect(gets).toBe(3);
+  expect(warden.seen.filter((r) => r.method === "POST").map((r) => r.rpc)).toEqual(["initialize", "notifications/initialized"]);
+});
+
+it("a stop ends the tries of the first GET stream", async () => {
+  const warden = await stub((req, _body, res) => { if (req.method !== "GET") return false; res.writeHead(503).end(); return true; });
+  const { a, stop } = warden.start();
+  await a.send(INIT);
+  await a.send({ jsonrpc: "2.0", method: "notifications/initialized" });
+  const gets = () => warden.seen.filter((r) => r.method === "GET").length;
+  await vi.waitFor(() => expect(gets()).toBeGreaterThan(1));
+  await stop();
+  const before = gets();
+  await settle();
+  expect(gets()).toBe(before);
+});
+
 it("passes the cancellation of a call that is at Warden on", async () => {
   const { a, warden } = await (async () => {
     const warden = await stub((_req, body) => body.method === "tools/call");

@@ -6,7 +6,7 @@ import { UpstreamError } from "../src/upstream/mcp.js";
 import type { NotionCall } from "../src/notion/types.js";
 import type { ApprovalPrompt, ApprovalResult } from "../src/types.js";
 import { countReads, FakeApprover, StubResolver, tempDb, testConfig } from "./helpers.js";
-import { DIARY, FILE_URL, MemoryNotionSource, ORPHAN, Q4, ROADMAP, SNEAKY, TASK, TASKS, WIKI } from "./helpers/fake-notion.js";
+import { DIARY, FILE_URL, NODES, MemoryNotionSource, ORPHAN, Q4, ROADMAP, SNEAKY, TASK, TASKS, WIKI } from "./helpers/fake-notion.js";
 
 const PURPOSE = "Prepare a fictional project update";
 const page = (id: string) => `notion:page:${id}`;
@@ -589,6 +589,23 @@ describe("review fixes", () => {
     expect(source.writes).toHaveLength(rule === "allow" ? 1 : 0);
     // No form in any case.
     expect(approver.prompts).toHaveLength(0);
+  });
+
+  it.each(["a comment", "a copy"] as const)("without a wait, a page that moved follows the rules of its new place at check_request: %s", async (what) => {
+    const { app, source, ctxFor, run } = setup();
+    const ctx = { ...ctxFor("bot"), changesWait: false };
+    const node = NODES.find((n) => n.id === ROADMAP)!;
+    const id = (await run(ctx, what === "a copy" ? { tool: "notion_duplicate_page", id: ROADMAP } : { tool: "notion_create_comment", id: ROADMAP, text: "Hi" })).pending!.request_id;
+    try {
+      node.parent = DIARY;
+      // The new parent denies the comment. For the copy, it has the exact allow that the old parent did not have.
+      app.rules.setOwnerRule("bot", page(DIARY), what === "a copy" ? "allow" : "deny", ...(what === "a copy" ? ["create" as const] : []));
+      const next = await app.notion.resume(ctx, id);
+      const state = app.pending.get(id)!.items[0]!.state;
+      if (what === "a copy") expect([next, state]).toMatchObject([{ write: { done: true }, pending: null }, "delivered"]);
+      else expect([next, state]).toMatchObject([{ status: "not_available", write: null, pending: null }, "denied"]);
+      expect(source.writes).toHaveLength(what === "a copy" ? 1 : 0);
+    } finally { node.parent = WIKI; }
   });
 
   it("without a wait, the exact rules of a copy and a move count at check_request too", async () => {

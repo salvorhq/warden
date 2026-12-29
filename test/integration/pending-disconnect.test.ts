@@ -1,5 +1,9 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CALENDAR_EVENTS, CALENDAR_READONLY, DRIVE, DRIVE_READONLY, GMAIL_READONLY } from "../../src/google/oauth.js";
+import { openDb } from "../../src/db.js";
 import { FakeApprover, makeApp } from "../helpers.js";
 import { FakeCalendarApi } from "../helpers/fake-calendar.js";
 import { FakeDriveApi } from "../helpers/fake-drive.js";
@@ -92,6 +96,47 @@ describe("a repeated change", () => {
     const second = await id(s.app.calendar.createEvent(s.ctx(), EVENT));
     expect(second).not.toBe(first);
     expect(await id(s.app.calendar.createEvent(s.ctx(), EVENT))).toBe(second);
+  });
+
+  it.each([["stands still", 0], ["goes back", -3_600_000]])("a replacement agent gets its own waiting request when the clock %s", async (_how, ms) => {
+    const s = setup();
+    const first = await id(s.app.calendar.createEvent(s.ctx(), EVENT));
+    s.app.agents.remove("bot");
+    s.app.agents.add("bot");
+    s.clock.now = new Date(s.clock.now.getTime() + ms);
+    const second = await id(s.app.calendar.createEvent(s.ctx(), EVENT));
+    expect(second).not.toBe(first);
+    expect(await id(s.app.calendar.createEvent(s.ctx(), EVENT))).toBe(second);
+    const stored = s.app.pending.get(second)!;
+    expect(stored.created_at >= s.app.agents.get("bot")!.created_at).toBe(true);
+    // The owner still has the whole time to answer, by the clock, and the audit log names the owner's answer.
+    expect(Date.parse(stored.expires_at) - s.clock.now.getTime()).toBe(24 * 3_600_000);
+    s.app.owner.decide(second, "allow_once");
+    expect(await s.app.warden.checkRequest(s.ctx(), second)).toMatchObject({ created: true });
+    expect(s.last()).toMatchObject({ tool: "check_request", approval_path: "owner", weak: false });
+  });
+
+  it("two processes that share the database store one request for the same change", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "warden-two-"));
+    cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+    const file = join(dir, "warden.db");
+    const [db, other] = [openDb(file), openDb(file)];
+    cleanup.push(() => { db.close(); other.close(); });
+    other.pragma("busy_timeout = 0");
+    const app = makeApp({}, undefined, { notionSource: new MemoryNotionSource() }, "", db);
+    const { agent } = app.agents.add("bot");
+    const ctx = { agent, approver: new FakeApprover("none"), changesWait: false };
+    // Between the lookup and the creation, the other process cannot write.
+    const list = app.pending.listWaiting.bind(app.pending);
+    let blocked: unknown;
+    vi.spyOn(app.pending, "listWaiting").mockImplementationOnce((...args) => {
+      const found = list(...args);
+      try { other.exec("BEGIN IMMEDIATE"); other.exec("ROLLBACK"); } catch (error) { blocked = error; }
+      return found;
+    });
+    const first = await id(app.notion.run(ctx, { purpose: EVENT.purpose }, COMMENT));
+    expect(blocked).toMatchObject({ code: "SQLITE_BUSY" });
+    expect(await id(app.notion.run(ctx, { purpose: EVENT.purpose }, COMMENT))).toBe(first);
   });
 
   it("a repeated new Drive file names the file of the waiting request in the audit log", async () => {

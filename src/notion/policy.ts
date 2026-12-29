@@ -129,6 +129,12 @@ export class NotionPolicy {
     return chains.some((chain) => this.denyIn(agent, op, chain, write) !== null);
   }
 
+  /** True when a page or database rule can allow or deny this write. The place of the object must then be read now, because it can move. */
+  placeDecides(agent: string, op: NotionOp): boolean {
+    return this.rules.list().some((r) => (r.agent === agent || r.agent === "*") && /^notion:(?:page|database):/.test(r.resource) &&
+      (r.operation === op ? r.decision !== "ask" : r.operation === "*" && r.decision === "deny"));
+  }
+
   /** True when a page or database rule exists for this agent. Only then do search results need their parent chain. */
   needsChain(agent: string): boolean {
     return this.rules.list().some((r) => (r.agent === agent || r.agent === "*") && /^notion:(?:page|database):/.test(r.resource));

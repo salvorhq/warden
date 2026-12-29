@@ -275,13 +275,19 @@ export class Call {
    */
   ask(input: { question: string | null; items: ApprovalItem[]; payload: unknown; reuse?: boolean | ((payload: unknown) => unknown) }): PendingRequest {
     if (input.payload !== undefined) this.connector.payload.check?.(input.payload, input.items);
-    const request = (input.reuse && this.ctx.changesWait === false ? this.waitingFor(input.payload, input.reuse === true ? undefined : input.reuse) : undefined) ?? this.deps.pending.create({
+    const { reuse } = input;
+    const create = () => this.deps.pending.create({
       agent: this.agent, question: input.question, purpose: this.entry.purpose!, taskId: this.entry.task_id, items: input.items,
       approvalMode: this.ctx.agent.approval_mode,
       payload: input.payload === undefined ? null : { connector: this.connector.id, version: this.connector.payload.version, payload: input.payload,
         ...(this.connector.payload.finished ? { finished: this.connector.payload.finished(input.payload) } : {}) },
       ...(this.connections !== undefined ? { connections: this.connections } : {}),
+      // The creation time of an agent can be ahead of the clock (AgentStore.add). Its own request must not look older than the agent.
+      ...(reuse ? { notBefore: this.ctx.agent.created_at } : {}),
     }, this.deps.approvalTtlHours);
+    // One transaction finds or stores the request, so two processes that share the database cannot both store it.
+    const request = reuse && this.ctx.changesWait === false
+      ? this.deps.transaction(() => this.waitingFor(input.payload, reuse === true ? undefined : reuse) ?? create()) : create();
     this.bind(request);
     return request;
   }
@@ -380,7 +386,8 @@ export class Call {
     if (!request?.items.some((item) => item.state !== "pending")) return;
     const other = this.otherAnswer(request.id);
     if (other) { entry.approval_path = other.approval_path; entry.weak = other.weak; return; }
-    if (this.deps.audit.ownerDecided?.(request.id, request.created_at)) { entry.approval_path = "owner"; entry.weak = false; }
+    // No time bound: the creation time of a change can be ahead of the clock, and the ID alone names the request.
+    if (this.deps.audit.ownerDecided?.(request.id, "")) { entry.approval_path = "owner"; entry.weak = false; }
   }
 
   /**

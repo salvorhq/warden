@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { setTimeout as sleep } from "node:timers/promises";
 import { StreamableHTTPClientTransport, StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import { isInitializeRequest, isJSONRPCErrorResponse, isJSONRPCNotification, isJSONRPCRequest, isJSONRPCResultResponse, type JSONRPCMessage, type RequestId } from "@modelcontextprotocol/sdk/types.js";
@@ -130,8 +131,8 @@ export async function runStdioRelay({ local, url, token, log, reconnect, restart
     }
   };
 
-  /** The open requests of the relay itself, in all sessions. Their answers do not reach the client. */
-  const own = new Map<RequestId, (message: JSONRPCMessage) => void>();
+  /** The open requests of the relay itself, in all sessions. Their answers do not reach the client. `signal`: the cancellation of the call that a ping is for. */
+  const own = new Map<RequestId, { answered: (message: JSONRPCMessage) => void; signal?: AbortSignal }>();
 
   /**
    * The SDK gives a request back when its response stream starts, and it does not say which request a broken stream had. So the relay
@@ -142,10 +143,13 @@ export async function runStdioRelay({ local, url, token, log, reconnect, restart
     // An answer of the client to a request of Warden has an ID too, but no method. It is no call.
     const { id, method } = init?.method === "POST" && typeof init.body === "string" ? JSON.parse(init.body) as { id?: RequestId; method?: string } : {};
     const call = id === undefined || method === undefined ? undefined : calls.get(id);
-    if (!call) return fetchNoRedirect(input, init);
-    const response = await fetchNoRedirect(input, { ...init, signal: init?.signal ? AbortSignal.any([init.signal, call.stream.signal]) : call.stream.signal });
+    const signal = call?.stream.signal ?? (id === undefined ? undefined : own.get(id)?.signal);
+    if (!signal) return fetchNoRedirect(input, init);
+    const response = await fetchNoRedirect(input, { ...init, signal: init?.signal ? AbortSignal.any([init.signal, signal]) : signal });
     if (!response.body || !isEventStream(response)) return response;
     const check = () => {
+      // A ping whose stream is over gets no answer any more.
+      if (!call) return void own.delete(id!);
       if (ended || call.done) return;
       log("Warden did not answer.");
       refuse(call, NO_ANSWER);
@@ -153,18 +157,38 @@ export async function runStdioRelay({ local, url, token, log, reconnect, restart
     return new Response(watched(response.body, () => { setTimeout(check, LAST_BYTES_MS).unref(); }), { status: response.status, statusText: response.statusText, headers: response.headers });
   };
 
+  /** The waits before a new try of the GET stream. */
+  const initialMs = reconnect?.initialMs ?? 1000, maxMs = reconnect?.maxMs ?? 30_000, growth = 1.5;
+  /** The SDK opens a GET stream again only after it was open one time. So the first GET of a session is tried here until Warden answers it. */
+  const fetchFirstGet = async (input: Parameters<typeof fetch>[0], init: RequestInit): Promise<Response> => {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        const response = await fetchNoRedirect(input, init);
+        // Every other status is final: 404 starts a new session, and 405 means that there is no stream.
+        if (response.status < 500 && response.status !== 408 && response.status !== 429) return response;
+        await response.body?.cancel();
+      } catch (error) { if (init.signal?.aborted) throw error; }
+      await sleep(Math.min(initialMs * growth ** attempt, maxMs), undefined, init.signal ? { signal: init.signal } : {});
+    }
+  };
+
   const connect = async (): Promise<StreamableHTTPClientTransport> => {
+    let firstGet = true;
     const session = new StreamableHTTPClientTransport(url, {
-      fetch: fetchWatched,
+      fetch: (input, init) => {
+        if (init?.method !== "GET" || !firstGet) return fetchWatched(input, init);
+        firstGet = false;
+        return fetchFirstGet(input, init);
+      },
       requestInit: { headers: { Authorization: `Bearer ${token}` } },
       // The GET stream comes back after a restart of Warden, however long it takes.
-      reconnectionOptions: { initialReconnectionDelay: reconnect?.initialMs ?? 1000, maxReconnectionDelay: reconnect?.maxMs ?? 30_000, reconnectionDelayGrowFactor: 1.5, maxRetries: Number.MAX_SAFE_INTEGER },
+      reconnectionOptions: { initialReconnectionDelay: initialMs, maxReconnectionDelay: maxMs, reconnectionDelayGrowFactor: growth, maxRetries: Number.MAX_SAFE_INTEGER },
     });
     session.onmessage = (message) => {
       if (isJSONRPCResultResponse(message) || isJSONRPCErrorResponse(message)) {
         if (isJSONRPCResultResponse(message) && typeof message.result.protocolVersion === "string") session.setProtocolVersion(message.result.protocolVersion);
         const answered = message.id === undefined ? undefined : own.get(message.id);
-        if (answered) { own.delete(message.id!); return answered(message); }
+        if (answered) { own.delete(message.id!); return answered.answered(message); }
         if (message.id !== undefined) {
           const call = calls.get(message.id);
           // MCP: a cancelled request gets no answer. One that is not here is cancelled, or it has its answer or its error already.
@@ -200,7 +224,7 @@ export async function runStdioRelay({ local, url, token, log, reconnect, restart
     return restarting ??= (async () => {
       if (!initialize) throw new Error("No session.");
       const id = ownId();
-      const answer = new Promise<JSONRPCMessage>((resolve) => { own.set(id, resolve); });
+      const answer = new Promise<JSONRPCMessage>((resolve) => { own.set(id, { answered: resolve }); });
       const session = starting = await connect();
       let timer: NodeJS.Timeout | undefined;
       // One time limit for all steps. The close below then stops the request that hangs.
@@ -226,17 +250,19 @@ export async function runStdioRelay({ local, url, token, log, reconnect, restart
 
   /**
    * A ping before each request finds a restart, or a connection that Warden closed. A ping can go again. A call cannot,
-   * because nobody knows if Warden started it.
+   * because nobody knows if Warden started it. When the client cancels the call, its ping ends too.
    */
-  const reach = async (): Promise<void> => {
+  const reach = async (call: ClientCall): Promise<void> => {
     for (let attempt = 0; ; attempt++) {
       await restarting?.catch(() => undefined);
       if (ended) throw new Error("The relay stopped.");
+      if (call.done) throw new Error("The call is over.");
       const session = remote!;
       const ping = ownId();
-      own.set(ping, () => undefined);
+      own.set(ping, { answered: () => undefined, signal: call.stream.signal });
       try { return await session.send({ jsonrpc: "2.0", id: ping, method: "ping" }); } catch (error) {
         own.delete(ping);
+        if (call.done) throw error;
         if (error instanceof StreamableHTTPError && !isUnknownSession(error) || attempt >= RETRY_MS.length) throw error;
         if (isUnknownSession(error)) try { return await restart(session); } catch { /* The next ping tries again. */ }
         await new Promise((resolve) => setTimeout(resolve, RETRY_MS[attempt]));
@@ -246,7 +272,7 @@ export async function runStdioRelay({ local, url, token, log, reconnect, restart
 
   const deliver = async (message: JSONRPCMessage, call?: ClientCall): Promise<void> => {
     try {
-      if (call && !isInitializeRequest(message)) await reach();
+      if (call && !isInitializeRequest(message)) await reach(call);
       const send = async () => {
         // Each wait before this line can see the end of the client, a cancellation, or the error of the call.
         if (ended || call?.done) return;
@@ -300,8 +326,8 @@ export async function runStdioRelay({ local, url, token, log, reconnect, restart
       const cancelled = calls.get((message.params as { requestId?: RequestId } | undefined)?.requestId ?? "");
       if (cancelled) {
         finish(cancelled);
-        // The request did not leave the relay, and now it never does. Warden has nothing to cancel.
-        if (!cancelled.session) return;
+        // The request did not leave the relay, and now it never does. Warden has nothing to cancel. An open ping for it ends.
+        if (!cancelled.session) return cancelled.stream.abort();
         // Warden sends no answer to a cancelled request and can leave its stream open. So the relay closes it, after Warden got the cancellation.
         void order.then(() => within(deliver(message), STOP_MS)).finally(() => cancelled.stream.abort());
         return;

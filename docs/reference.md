@@ -442,7 +442,7 @@ Cloud clients that require OAuth on the MCP endpoint are not supported yet.
 The owner can answer in three places: the web app, the local command, and, for a read, a form of the client.
 You do not select one of them. The first answer wins.
 
-A change of Google Calendar, Google Drive, Gmail, Notion or Superlist does not wait and shows no form.
+A change of Google Calendar, Google Drive, Gmail, Notion, Superlist or Beeper does not wait and shows no form.
 The call returns `pending` with a request ID and a link as soon as Warden saves the request. Nothing changes before your approval.
 After your answer, the client calls `check_request`. Warden then makes the change one time.
 If the client stops such a call, the audit log shows the request as pending.
@@ -1252,7 +1252,7 @@ The list does not depend on the scopes or the state of an account. It is the sam
 A listed tool gives no access. Each call still checks the account, the scope, the rules and the approval.
 If the sign-in must be renewed, a scope is missing or no account is connected, the call returns the reason and what the owner must do.
 
-The Granola, Notion and Superlist tools still change with their connection. Warden then sends `notifications/tools/list_changed`.
+The Granola, Notion, Superlist and Beeper tools still change with their connection. Warden then sends `notifications/tools/list_changed`.
 A client without a standalone GET stream gets it with its next tool call or ping.
 A client that uses a new session and does not ask for the tool list also gets it, because its list can be from before a restart.
 

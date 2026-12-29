@@ -60,8 +60,8 @@ interface Problem {
   reauth: boolean;
 }
 
-/** The one format of the label under each integration name. The names of the accounts and other facts are in Details. */
-const accountLabel = (n: number) => plural(n, "account", "accounts");
+/** The one format of the label under each integration name. One account needs no label. The names of the accounts and other facts are in Details. */
+const accountLabel = (n: number) => n > 1 ? plural(n, "account", "accounts") : null;
 
 /** one row for each connector. */
 export interface ServiceRow {
@@ -71,7 +71,8 @@ export interface ServiceRow {
   /** One line: what agents can do with it. */
   about: string;
   state: State;
-  /** The label under the name, from accountLabel(). null: not connected, or Warden does not know the number. */
+  /** The label under the name, from accountLabel(). null: fewer than two accounts, or Warden does not know the number.
+   *  Notion, Granola, Superlist and WhatsApp have one account at most. */
   count: string | null;
   /** What agents can do now, in a few words. Only for a connector that is on. */
   access?: string;
@@ -281,7 +282,7 @@ function googleAccounts(view: Omit<ConnectionsView, "agents" | "whatsapp">): Goo
 function googleState(list: GoogleAccount[], pick: (a: GoogleAccount) => Access): Pick<ServiceRow, "state" | "count" | "checked"> & { full: boolean } {
   const on = list.filter((a) => usable(pick(a)));
   const shown = on.length ? on : list.filter((a) => a.problem);
-  const count = shown.length ? accountLabel(shown.length) : null;
+  const count = accountLabel(shown.length);
   const full = on.some((a) => pick(a) === "full");
   if (!list.length) return { state: "new", count, full };
   return { state: on.length ? "ok" : shown.length ? "error" : "off", count, full };
@@ -370,23 +371,23 @@ function notionService(n: NotionStatus, now: number): ServiceRow {
   const review = n.hidden.length ? `${plural(n.hidden.length, "new tool is", "new tools are")} hidden until you review ${n.hidden.length === 1 ? "it" : "them"}` : "No new tools";
   const details = facts([["Workspace", n.workspace ?? "not named"], ["Tools that agents can use", n.tools], ["Tool review", review],
     ["Changed tools", n.changed.length ? n.changed.join(", ") : null], ["Hidden tools", n.hidden.length ? n.hidden.join(", ") : null], ["Last review", n.reviewedAt ? when(n.reviewedAt, now) : null]]);
-  if (n.state === "ok") return { ...base, state: "ok", count: accountLabel(1), problems: [], details,
+  if (n.state === "ok") return { ...base, state: "ok", count: null, problems: [], details,
     ...(n.reviewedAt ? { checked: clockTime(n.reviewedAt, now) } : {}) };
   const fix = n.state === "unreadable" ? html`<p>Run this on the server:</p><p>${command("warden notion connect")}</p>`
     : html`<p>Run this on the server:</p><p>${command("warden notion check")}</p><p class="hint">To accept the tools, run ${command("warden notion check --accept")}.</p>`;
-  return { ...base, state: "error", count: accountLabel(1), problems: [{ name: n.workspace ?? "Notion", text: NOTION_PROBLEM[n.state], action: n.state === "unreadable" ? "Reconnect" : "Review", reauth: n.state === "unreadable", fix }] };
+  return { ...base, state: "error", count: null, problems: [{ name: n.workspace ?? "Notion", text: NOTION_PROBLEM[n.state], action: n.state === "unreadable" ? "Reconnect" : "Review", reauth: n.state === "unreadable", fix }] };
 }
 
 function granolaService(g: GranolaStatus): ServiceRow {
   const base = { id: "granola" as const, iconFile: CONNECTOR_ICON.granola, about: "Read meeting notes and transcripts. Read only.", connect: upstreamConnect("granola"), disconnect: upstreamDisconnect("granola"),
     access: "Read meetings" };
   if (g.state === "not_connected") return { ...base, state: "new", count: null, problems: [] };
-  if (g.state === "ok") return { ...base, state: "ok", count: accountLabel(1), problems: [], details: facts([["Tools", "Checked and pinned"]]) };
+  if (g.state === "ok") return { ...base, state: "ok", count: null, problems: [], details: facts([["Tools", "Checked and pinned"]]) };
   const problem: Problem = g.state === "unreadable"
     ? { name: "Granola", text: "Warden cannot read its Granola sign-in.", action: "Reconnect", reauth: true, fix: html`<p>Run this on the server:</p><p>${command("warden granola connect")}</p>` }
     : { name: "Granola", text: "Warden has not checked Granola's tools yet.", action: "Review", reauth: false,
       fix: html`<p>Run this on the server:</p><p>${command("warden granola check")}</p><p class="hint">To accept the tools, run ${command("warden granola check --accept")}.</p>` };
-  return { ...base, state: "error", count: accountLabel(1), problems: [problem] };
+  return { ...base, state: "error", count: null, problems: [problem] };
 }
 
 const SUPERLIST_PROBLEM: Record<Exclude<SuperlistStatus["state"], "ok" | "not_connected">, string> = {
@@ -401,12 +402,12 @@ function superlistService(s: SuperlistStatus): ServiceRow {
 <p class="hint">This deletes the sign-in that Warden stored, and every rule that allows Superlist. Your Deny and Ask rules stay.</p>`,
     write: true, access: "Read lists and tasks, add a task with approval unless a custom rule allows it" };
   if (s.state === "not_connected") return { ...base, state: "new", count: null, problems: [] };
-  if (s.state === "ok") return { ...base, state: "ok", count: accountLabel(1), problems: [], details: facts([["Tools", "Checked and pinned"]]) };
+  if (s.state === "ok") return { ...base, state: "ok", count: null, problems: [], details: facts([["Tools", "Checked and pinned"]]) };
   const reauth = s.state === "unreadable";
   const fix = reauth ? html`<p>Run this on the server:</p><p>${command("warden superlist connect")}</p>
 <p class="hint">For another account, Warden deletes every rule that allows Superlist and closes the open requests. Your Deny and Ask rules stay.</p>`
     : html`<p>Run this on the server:</p><p>${command("warden superlist check")}</p><p class="hint">To accept the tools, run ${command("warden superlist check --accept")}.</p>`;
-  return { ...base, state: "error", count: accountLabel(1), problems: [{ name: "Superlist", text: SUPERLIST_PROBLEM[s.state], action: reauth ? "Reconnect" : "Review", reauth, fix }] };
+  return { ...base, state: "error", count: null, problems: [{ name: "Superlist", text: SUPERLIST_PROBLEM[s.state], action: reauth ? "Reconnect" : "Review", reauth, fix }] };
 }
 
 const WHATSAPP_PROBLEM: Record<string, string> = {
@@ -421,14 +422,14 @@ const BRIDGE_ABOUT = "The bridge reads WhatsApp messages and attachments from yo
 
 function whatsappService(wa: ConnectionsView["whatsapp"], now: number, bridge?: ConnectionsView["whatsappBridge"]): ServiceRow {
   // Pairing decides the row. The page makes no request to the Mac.
-  if (bridge) return { id: "whatsapp", iconFile: CONNECTOR_ICON["whatsapp"], about: BRIDGE_ABOUT, access: "Read only", count: bridge.paired ? accountLabel(1) : null,
+  if (bridge) return { id: "whatsapp", iconFile: CONNECTOR_ICON["whatsapp"], about: BRIDGE_ABOUT, access: "Read only", count: null,
     state: bridge.paired ? "ok" : "new", problems: [], details: html`<p>${BRIDGE_ABOUT}</p>` };
   const base = { id: "whatsapp" as const, iconFile: CONNECTOR_ICON["whatsapp"], about: "Search and read chats on this Mac. Read only.", access: "Read only",
     connect: html`<p>WhatsApp uses the WhatsApp desktop app on the server. Run this on the server:</p><p>${command("warden setup")}</p>
 <p class="hint">Give the WhatsApp reader Full Disk Access in System Settings. Then run ${command("warden service restart")} and ${command("warden whatsapp check")}.</p>` };
   // never set up is "Not set up" with Connect. Only a reader that was set up and now fails needs attention.
   if (!wa.ok && wa.cause === "not_configured") return { ...base, state: "new", count: null, problems: [] };
-  if (wa.ok) return { ...base, state: "ok", count: accountLabel(1), problems: [],
+  if (wa.ok) return { ...base, state: "ok", count: null, problems: [],
     details: facts([["Chats", wa.chats], ["Newest message", wa.lastMessageAt ? when(wa.lastMessageAt, now) : "none yet"]]) };
   return { ...base, state: "error", count: null, problems: [{ name: "WhatsApp", text: WHATSAPP_PROBLEM[wa.cause] ?? "Warden cannot read WhatsApp.", action: "Check", reauth: false,
     fix: html`<p>Run this on the server:</p><p>${command("warden whatsapp check")}</p>${wa.detail ? html`<p class="hint">${wa.detail}</p>` : ""}` }] };

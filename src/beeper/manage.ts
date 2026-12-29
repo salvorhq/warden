@@ -10,8 +10,8 @@ import { sha256 } from "./text.js";
 
 /** Runs the end of a connection (src/runtime/disconnect.ts): it deletes the Allow rules with this audit note, then runs `finish`, in one transaction. It returns the number of deleted rules. */
 export type EndConnection = (note: string, finish: () => void) => number;
-/** Runs the start of a connection (src/runtime/disconnect.ts). false: Beeper is connected already, or another command changed the connection, and nothing was saved. */
-export type StartConnection = (save: () => void) => boolean;
+/** Runs the start of the connection with this ID (src/runtime/disconnect.ts). false: Beeper is connected already, or another command changed the connection, and nothing was saved. */
+export type StartConnection = (connection: string, save: () => void) => boolean;
 /** Runs work under the write lock that a disconnect holds too (underWriteLock in src/db.ts). */
 export type UnderLock = <T>(work: () => T) => T;
 
@@ -45,7 +45,7 @@ const choicesOf = (connection: string, accounts: readonly BeeperAccount[], chose
 
 /** Checks the address and the token, and saves them. Every account starts not selected. `start` deletes the Allow rules that an earlier connection left. */
 export async function connectBeeper(vault: BeeperVault, input: { url: string; token: string }, fetchImpl: typeof fetch, now: Date,
-  start: StartConnection = (save) => { save(); return true; }): Promise<BeeperAccountChoice[]> {
+  start: StartConnection = (_connection, save) => { save(); return true; }): Promise<BeeperAccountChoice[]> {
   const url = loopbackOrigin(input.url);
   const token = input.token.trim();
   if (!TOKEN.test(token)) throw new BeeperSetupError("This is not a Beeper token. Copy the token from Beeper and try again.");
@@ -54,7 +54,7 @@ export async function connectBeeper(vault: BeeperVault, input: { url: string; to
     const info = await client.info();
     const accounts = await client.accounts();
     const connection = randomBytes(16).toString("hex");
-    const saved = start(() => vault.save({ connection, url, token, accounts: [], app: info.app.slice(0, 100), version: info.version?.slice(0, 50) ?? null, connected_at: now.toISOString() }));
+    const saved = start(connection, () => vault.save({ connection, url, token, accounts: [], app: info.app.slice(0, 100), version: info.version?.slice(0, 50) ?? null, connected_at: now.toISOString() }));
     if (!saved) throw new BeeperSetupError("Another command changed the Beeper connection first, so Warden did not store this one. Connect again.");
     return choicesOf(connection, accounts, []);
   } catch (error) { throw ownerWords(error); }

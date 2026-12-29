@@ -52,29 +52,42 @@ function isConnection(v: unknown): v is BeeperConnection {
     loopbackOrigin(c.url) === c.url && Array.isArray(c.accounts) && c.accounts.every(isAccount) && typeof c.app === "string" && (c.version === null || typeof c.version === "string") && typeof c.connected_at === "string";
 }
 
+/**
+ * Whether the database says that a connection ended (beeperEnded in src/runtime/disconnect.ts). With an ID: that connection. Without
+ * one: every connection that ever started, so stored files have no use, whatever they hold.
+ */
+export type ConnectionEnded = (connection?: string) => boolean;
+
+/**
+ * The files alone do not make a connection: a power loss can bring the files of an ended connection back. `ended` finds them, and
+ * the vault then acts as if they were absent. The next connection replaces them, and the next disconnect deletes them.
+ */
 export class BeeperVault {
   private cache: { stamp: string; value: BeeperConnection } | null = null;
-  constructor(readonly folder: string, private readonly logger: Logger = silentLogger) {}
+  constructor(readonly folder: string, private readonly logger: Logger = silentLogger, private readonly ended: ConnectionEnded = () => false) {}
   private get file(): string { return join(this.folder, "credentials.enc"); }
   private get keyFile(): string { return join(this.folder, "key"); }
 
   exists(): boolean { return existsSync(this.file); }
-  /** As exists(), but it throws when Warden cannot tell, such as for a folder without access. A new connection needs this check. */
+  /** A connection is stored and did not end, also when Warden cannot read it. As exists(), but it throws when Warden cannot tell, such as for a folder without access. A new connection needs this check. */
   present(): boolean {
-    try { return filePresent(this.file); } catch (error) {
+    try { if (!filePresent(this.file)) return false; } catch (error) {
       throw new BeeperSetupError(`Warden cannot access its Beeper files (${codeOf(error)}). The connection did not change. Check the permissions of ${this.folder} and try again.`);
     }
+    try { return this.load() !== null; } catch { return true; }
   }
   /** Changes with each save and removal. It reads no content. */
   version(): string {
     return `${statStamp(this.file) ?? "-"}|${statStamp(this.keyFile) ?? "-"}`;
   }
 
+  /** null: no connection is stored, or the stored one ended. */
   load(): BeeperConnection | null {
     if (!this.exists()) { this.cache = null; return null; }
     try {
+      if (this.ended()) { this.cache = null; return null; }
       const stamp = this.version();
-      if (this.cache?.stamp === stamp) return structuredClone(this.cache.value);
+      if (this.cache?.stamp === stamp) return this.ended(this.cache.value.connection) ? null : structuredClone(this.cache.value);
       this.keepKeyPrivate();
       checkSecretFile(this.file, { kind: "beeper_credentials", onBad: "warn", logger: this.logger });
       const key = Buffer.from(readFileSync(this.keyFile, "utf8").trim(), "hex");
@@ -86,7 +99,7 @@ export class BeeperVault {
       const value: unknown = JSON.parse(Buffer.concat([decipher.update(Buffer.from(box.data, "base64")), decipher.final()]).toString("utf8"));
       if (!isConnection(value)) throw new BeeperVaultError();
       if (this.version() === stamp) this.cache = { stamp, value };
-      return structuredClone(value);
+      return this.ended(value.connection) ? null : structuredClone(value);
     } catch { throw new BeeperVaultError(); /* The cause can quote a file, so it stays out. */ }
   }
 
@@ -133,7 +146,7 @@ export class BeeperVault {
   remove(): void {
     rmSync(this.file, { force: true });
     this.cache = null;
-    // The file is gone. Without this sync, a power loss can bring it back.
+    // The file is gone. Without this sync, a power loss can bring it back. The database then still knows that the connection ended.
     try { this.syncFolder(); } catch (error) { this.logger.event("beeper_removal_not_synced", { code: codeOf(error) }); }
     try { rmSync(this.keyFile, { force: true }); } catch (error) { this.logger.event("beeper_key_not_deleted", { code: codeOf(error) }); }
   }

@@ -18,6 +18,7 @@ import type { InStream } from "../src/cli/prompts.js";
 import { openDb } from "../src/db.js";
 import { startHttp } from "../src/http.js";
 import { localBeeper } from "../src/runtime/beeper.js";
+import { allowRefusal, connectionMark } from "../src/runtime/disconnect.js";
 import { memoryLogger, silentLogger } from "../src/ports/logger.js";
 import { createTenantContext } from "../src/hosted-entry.js";
 import { FakeBeeper, KIM, onCleanup, P, SAM, setup, tempDir, TOKEN } from "./helpers/fake-beeper.js";
@@ -477,6 +478,121 @@ describe("disconnect", () => {
   });
 });
 
+describe("the files of an ended connection that come back", () => {
+  const NAMES = ["credentials.enc", "key"];
+  type Files = Array<[string, string]>;
+  const copy = (home: string): Files => NAMES.map((name) => [name, readFileSync(join(home, name), "utf8")]);
+  const restore = (home: string, files: Files) => { for (const [name, text] of files) writeFileSync(join(home, name), text, { mode: 0o600 }); };
+  /** Warden after a restart: a new process on the same database file and the same folder. */
+  const restarted = (s: Awaited<ReturnType<typeof setup>>) => {
+    const app = makeApp({}, () => s.clock.now, { beeperHome: s.home }, "", openDb(s.app.db.name));
+    onCleanup(() => app.close());
+    return app;
+  };
+  const expectEnded = async (s: Awaited<ReturnType<typeof setup>>, app: typeof s.app) => {
+    const beeper = app.beeper!;
+    const refused = { status: "not_available", message: expect.stringContaining("Beeper is not connected") };
+    s.beeper.calls.length = 0;
+    expect(beeper.status()).toMatchObject({ state: "not_connected", accounts: [], url: null });
+    expect(await beeper.flow.listChats(s.ctx(), { ...P })).toMatchObject(refused);
+    expect(await beeper.flow.read(s.ctx(), { chat: SAM, ...P })).toMatchObject(refused);
+    expect(await beeper.flow.sendMessage(s.ctx(s.allow()), { chat: SAM, text: "Hi", ...P })).toMatchObject(refused);
+    expect(app.toolSet.available("beeper")).toBe(false);
+    expect(allowRefusal(app, ALL_BEEPER, connectionMark(app.db))).toContain("Beeper is not connected");
+    await expect(beeper.admin.accounts()).rejects.toThrow("Beeper is not connected");
+    for (const ids of [["telegram"], []]) await expect(beeper.admin.select(ids)).rejects.toThrow("Beeper is not connected");
+    expect(s.beeper.calls).toEqual([]);
+  };
+  const expectConnects = async (s: Awaited<ReturnType<typeof setup>>, app: typeof s.app) => {
+    await app.beeper!.admin.connect({ url: s.beeper.url, token: TOKEN });
+    expect(await app.beeper!.admin.select(["telegram"])).toBe(1);
+    // Also after one more restart.
+    for (const each of [app, restarted(s)]) {
+      expect(each.beeper!.status()).toMatchObject({ state: "ok", accounts: [{ id: "telegram" }] });
+      expect(each.toolSet.available("beeper")).toBe(true);
+      expect(allowRefusal(each, ALL_BEEPER, connectionMark(each.db))).toBeUndefined();
+      expect((await each.beeper!.flow.listChats(s.ctx(s.allow()), { ...P })).beeper.chats.map((c) => c.chat)).toContain(SAM);
+    }
+  };
+
+  it.each([
+    ["EIO", (_home: string) => { fault.sync = true; }],
+    ["EMFILE", (home: string) => { fault.open = home; }],
+  ])("stay not connected after a disconnect whose sync failed with %s, and Beeper connects again", async (code, breakIt) => {
+    const s = await setup({ file: true });
+    s.rule(SAM, "allow");
+    s.rule(KIM, "deny");
+    const files = copy(s.home);
+    const lines = vi.spyOn(console, "error").mockImplementation(() => {});
+    onCleanup(() => lines.mockRestore());
+    breakIt(s.home);
+    expect(await s.app.beeper!.admin.disconnect()).toEqual({ rules: 1 });
+    expect(lines.mock.calls.flat()).toContain(`[warden] beeper_removal_not_synced code="${code}"`);
+    Object.assign(fault, { sync: false, open: "" });
+    restore(s.home, files);
+    const app = restarted(s);
+    for (const each of [s.app, app]) await expectEnded(s, each);
+    expect(app.rules.list().map((r) => [r.resource, r.decision])).toEqual([[KIM, "deny"]]);
+    await expectConnects(s, app);
+  });
+
+  it("stay not connected when only the token file comes back, and Beeper connects again with a new key", async () => {
+    const s = await setup({ file: true });
+    const files = copy(s.home);
+    await s.app.beeper!.admin.disconnect();
+    restore(s.home, files.slice(0, 1));
+    const app = restarted(s);
+    await expectEnded(s, app);
+    await expectConnects(s, app);
+  });
+
+  it("stay not connected when Warden could not read the connection at the disconnect", async () => {
+    const s = await setup({ file: true });
+    const files = copy(s.home);
+    writeFileSync(join(s.home, "key"), "not a key", { mode: 0o600 });
+    const app = restarted(s);
+    expect(app.beeper!.status().state).toBe("unreadable");
+    await app.beeper!.admin.disconnect();
+    restore(s.home, files);
+    await expectEnded(s, restarted(s));
+  });
+
+  it("stay not connected when they replace the files of a later connection", async () => {
+    const s = await setup({ file: true });
+    const files = copy(s.home);
+    await s.app.beeper!.admin.disconnect();
+    await s.app.beeper!.admin.connect({ url: s.beeper.url, token: TOKEN });
+    await s.app.beeper!.admin.select(["telegram"]);
+    restore(s.home, files);
+    await expectEnded(s, restarted(s));
+    await expectConnects(s, s.app);
+  });
+
+  it("go with the next disconnect", async () => {
+    const s = await setup({ file: true });
+    const files = copy(s.home);
+    await s.app.beeper!.admin.disconnect();
+    restore(s.home, files);
+    await restarted(s).beeper!.admin.disconnect();
+    expect(readdirSync(s.home)).toEqual([]);
+  });
+
+  it("do not end a connection when the disconnect did not finish", async () => {
+    const s = await setup({ file: true });
+    s.rule(SAM, "allow");
+    const files = copy(s.home);
+    // The files go, and then the database takes nothing. The rules stay, so the connection may come back with them.
+    const remove = BeeperVault.prototype.remove;
+    const spy = vi.spyOn(BeeperVault.prototype, "remove").mockImplementation(function (this: BeeperVault) { remove.call(this); throw new Error("database full"); });
+    await expect(s.app.beeper!.admin.disconnect()).rejects.toThrow("database full");
+    spy.mockRestore();
+    restore(s.home, files);
+    const app = restarted(s);
+    expect(app.beeper!.status().state).toBe("ok");
+    expect(app.rules.list()).toHaveLength(1);
+  });
+});
+
 describe("the tools over MCP", () => {
   it("shows the six tools only after an account is chosen", async () => {
     const s = await setup({ select: null });
@@ -542,6 +658,19 @@ describe("warden beeper", () => {
     expect((await step(["beeper", "disconnect"])).text).toContain("0 Allow rules");
     expect(existsSync(join(home, "beeper", "credentials.enc"))).toBe(false);
     expect(all.join("\n")).not.toContain(TOKEN);
+  });
+
+  it("shows Beeper as not connected in status and doctor when the files of an ended connection come back", async () => {
+    const { beeper, home, run } = await cli();
+    await run(["connect", "beeper", "--url", beeper.url], TOKEN);
+    await run(["beeper", "accounts", "telegram"]);
+    const files = ["credentials.enc", "key"].map((name) => [join(home, "beeper", name), readFileSync(join(home, "beeper", name))] as const);
+    for (const words of [["doctor", "beeper"], ["doctor", "beeper", "--fix"]]) expect((await run(words)).text, words.join(" ")).not.toContain("not connected");
+    await run(["beeper", "disconnect"]);
+    for (const [path, content] of files) writeFileSync(path, content, { mode: 0o600 });
+    for (const words of [["beeper", "status"], ["doctor", "beeper"], ["doctor", "beeper", "--fix"]]) expect((await run(words)).text, words.join(" ")).toContain("not connected");
+    expect((await run(["connect", "beeper", "--url", beeper.url], TOKEN)).code).toBe(0);
+    expect((await run(["doctor", "beeper"])).text).toContain("no account chosen");
   });
 
   it("refuses a remote address and a token in the arguments, and does not repeat the token", async () => {

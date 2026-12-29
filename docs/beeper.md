@@ -160,6 +160,7 @@ Use **Disconnect** in the `...` menu of the Beeper row, or run `warden beeper di
 
 Warden deletes its token and every Allow rule for Beeper, also the rules from approval cards. Deny and Ask rules stay.
 Warden also ends each open Beeper request and clears its text.
+A disconnected connection stays disconnected, also when a power loss or a disk failure brings its files back.
 
 You cannot save an Allow rule for Beeper while it is not connected. You can save a Deny or Ask rule at any time.
 A page or an approval request from before you disconnect or connect Beeper cannot create an Allow rule either. Open the Rules page again and add the rule there.

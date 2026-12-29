@@ -10,7 +10,7 @@ import { ensureWebToken, LoginLimiter, rotateWebToken } from "../src/web/auth.js
 import { startWeb, validatePublicOrigins, validateWebHostNames, validateWebHosts } from "../src/web/server.js";
 import { removalVersions } from "../src/web/pages/rules.js";
 import { CHATS } from "./fixtures/whatsapp.js";
-import { FakeApprover, makeApp, makeMessagesApp } from "./helpers.js";
+import { connectGoogle, FakeApprover, makeApp, makeMessagesApp } from "./helpers.js";
 
 type Reply = { status: number; headers: Record<string, string | string[] | undefined>; body: string };
 
@@ -408,7 +408,7 @@ describe("CSRF", () => {
 describe("rule management", () => {
   let app: ReturnType<typeof makeApp>;
   beforeEach(async () => {
-    app = makeApp();
+    app = connectGoogle(makeApp({}, undefined, { whatsappSetUp: () => true }));
     app.agents.add("claude-code");
     await serve(app);
   });
@@ -538,7 +538,7 @@ describe("rules from the web app apply to approval flows", () => {
   });
 
   it("an email domain deny and an address allow decide each correspondent", async () => {
-    const app = makeApp();
+    const app = connectGoogle(makeApp());
     await serve(app);
     const { cookie, csrf } = await login();
     const base = { csrf, agent: "*", operation: "*", note: "" };

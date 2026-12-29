@@ -10,6 +10,7 @@ import type Database from "better-sqlite3";
 import { pathsFor, type Config } from "./config.js";
 import { localAttachmentText, type LocalTextSlots } from "./extract/local.js";
 import { removeStaleJobs } from "./extract/transcribe.js";
+import { underWriteLock } from "./db.js";
 import { googleClientFrom } from "./google/oauth.js";
 import { TokenStore } from "./google/tokens.js";
 import type { GranolaVault } from "./granola/credentials.js";
@@ -23,6 +24,7 @@ import { capabilitiesOf } from "./ports/profile.js";
 import { localCalendarEdit } from "./runtime/calendar-edit.js";
 import { localDriveEdit } from "./runtime/drive-edit.js";
 import { localConnectorFiles } from "./runtime/connector-files.js";
+import { connectionMark, disconnectIntegration, replaceCredentials } from "./runtime/disconnect.js";
 import { createTenantContext, type AppOptions, type TenantContext } from "./tenant-context.js";
 import type { Resolver } from "./types.js";
 
@@ -72,7 +74,9 @@ export function buildApp(config: Config, db: Database.Database, resolver: Resolv
     notionDir: options.notionHome ?? local.paths.upstreamDir("notion"),
     superlistDir: options.superlistHome ?? local.paths.upstreamDir("superlist"), now: clock.ms, logger: local.logger,
     granolaFetch: options.granolaFetch, notionFetch: options.notionFetch, superlistFetch: options.superlistFetch });
-  const context = createTenantContext({ config, db, resolver, paths: local.paths, secrets, clock, logger: local.logger,
+  // A token refresh or a tool pin of Superlist cannot undo a disconnect that another process runs.
+  connectors.vaults.superlist.useLock(underWriteLock(db));
+  const context: TenantContext<Database.Database, TokenStore, LocalTextSlots> = createTenantContext({ config, db, resolver, paths: local.paths, secrets, clock, logger: local.logger,
     profile,
     googleTokens,
     attachmentText: localAttachmentText(),
@@ -83,7 +87,10 @@ export function buildApp(config: Config, db: Database.Database, resolver: Resolv
     // The Gmail write tools exist only here. The hosted root never gives this port.
     ...(profile.hosted ? {} : { gmailWriteFetch: googleFetch ?? ((input, init) => fetch(input, init)) }),
     connectors: connectors.credentials,
-    credentialStore: (parts) => new LocalCredentialStore({ google: googleTokens, ...connectors.vaults, ...parts }) }, { ...options, whatsappEnabled, whatsappSetUp });
+    ...(profile.hosted ? {} : { connectionMark: () => connectionMark(db) }),
+    credentialStore: (parts) => new LocalCredentialStore({ google: googleTokens, ...connectors.vaults, ...parts,
+      ...(profile.hosted ? {} : { change: (ref, value, write) => { if (value === null) disconnectIntegration(app, ref); else replaceCredentials(app, ref, value, write); } }) }) }, { ...options, whatsappEnabled, whatsappSetUp });
   // The same vaults that back the ports of the context, so a write through either one is seen by both.
-  return { ...context, granolaVault: connectors.vaults.granola, notionVault: connectors.vaults.notion, superlistVault: connectors.vaults.superlist };
+  const app: App = { ...context, granolaVault: connectors.vaults.granola, notionVault: connectors.vaults.notion, superlistVault: connectors.vaults.superlist };
+  return app;
 }

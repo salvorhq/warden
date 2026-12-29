@@ -322,6 +322,8 @@ export interface TenantPorts<D extends SqlDatabase = SqlDatabase, G extends Goog
    * profile: this context has no Gmail write tool, no Gmail write connector and no Gmail write rule.
    */
   gmailWriteFetch?: typeof fetch;
+  /** The connection counter for approval requests (LifecycleDeps.connectionMark). Hosted: absent, because the host owns the connections. */
+  connectionMark?: () => string;
   /** Makes the CredentialStore of this context. close() stops it. Self-hosted: the local file store. */
   credentialStore(parts: TenantCredentialParts): CredentialStore & { close(): void };
 }
@@ -370,6 +372,7 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
   const origin = approvalOrigin(config.web);
   // One lifecycle for every connector: approvals, the purpose check, the audit log and the write protocol.
   const lifecycle = new Lifecycle({ pending, executions, audit, resolver, agents, approvalTtlHours: config.approval_ttl_hours, now, transaction, hosted: profile.hosted,
+    ...(ports.connectionMark ? { connectionMark: ports.connectionMark } : {}),
     // Hosted: the host of the context holds the stream, so this context has no timer.
     syncWaitMs: profile.hosted ? 0 : config.sync_wait_seconds * 1000,
     // The self-hosted text names the local command. Its link is a path when no public address is configured.

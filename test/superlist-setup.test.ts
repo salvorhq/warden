@@ -1,5 +1,7 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -188,22 +190,36 @@ describe("warden superlist", () => {
 
     it("stores no sign-in when the cleanup fails", async () => {
       const { app } = await withAccountA();
+      const before = new SuperlistVault(join(home, "superlist")).load()!.connection;
       fake.state.account = OTHER;
       const fail = vi.spyOn(PendingStore.prototype, "closeAll").mockImplementation(() => { throw new Error("database is locked"); });
       expect(await cli("superlist", "connect")).toBe(1);
       expect(err.join("\n")).toContain("database is locked");
       fail.mockRestore();
-      expect(app.superlistStatus()).toEqual({ state: "not_connected" });
+      // The end of the old connection is one transaction, so the old account keeps its sign-in, its rules and its requests.
+      expect(new SuperlistVault(join(home, "superlist")).load()!.connection).toBe(before);
       expect(app.rules.list()).toHaveLength(2);
-      // The next sign-in cleans up, although no old sign-in is left to compare.
+      expect(content(app)).toContain(TITLE);
+      // The next sign-in cleans up.
       expect(await cli("superlist", "connect")).toBe(0);
       expect(app.rules.list().map((r) => r.decision)).toEqual(["deny"]);
+      expect(content(app)).not.toContain(TITLE);
+    });
+
+    it("deletes the rules and the requests that a power loss left without a sign-in", async () => {
+      const { app } = await withAccountA();
+      new SuperlistVault(join(home, "superlist")).remove();
+      expect(await cli("superlist", "connect")).toBe(0);
+      expect(out.join("\n")).toContain("Allow rules removed: 1. Open requests closed: 2.");
+      expect(app.rules.list().map((r) => r.decision)).toEqual(["deny"]);
+      expect(content(app)).not.toContain(TITLE);
+      expect(JSON.stringify(app.audit.tail(200))).not.toContain(TITLE);
     });
 
     it("an approval for one connection never reaches another one, also when no cleanup ran", async () => {
       const { app, ctx, ids } = await withAccountA();
       fake.state.account = OTHER;
-      await connectSuperlist({ mcpUrl: fake.mcpUrl, vault: new SuperlistVault(join(home, "superlist")), onNewAccount: () => undefined, out: () => undefined, openUrl: async (url) => { await fake.approve(url); } });
+      await connectSuperlist({ mcpUrl: fake.mcpUrl, vault: new SuperlistVault(join(home, "superlist")), store: (_credentials, save) => save(), out: () => undefined, openUrl: async (url) => { await fake.approve(url); } });
       const r = await app.superlist.resume(ctx, ids[0]!);
       expect(r.superlist).toBeNull();
       expect(r.message).toContain("connection changed");
@@ -227,6 +243,22 @@ describe("warden superlist", () => {
       expect(app.pending.get(ids[0]!)!.items[0]!.state).toBe("denied");
     });
 
+    it("that ends during the first tool check of another sign-in keeps its own tokens and pin (review 4 m1)", async () => {
+      const vault = new SuperlistVault(join(home, "superlist"));
+      let late = false;
+      await expect(connectSuperlist({ mcpUrl: fake.mcpUrl, vault, store: (_credentials, save) => save(), out: () => undefined, openUrl: async (url) => { await fake.approve(url); },
+        fetchImpl: async (input, init) => {
+          const response = await fetch(input, init);
+          if (typeof init?.body === "string" && init.body.includes('"tools/list"')) {
+            late = true;
+            vault.save({ ...vault.load()!, account: "hash-b", connection: "conn-b" });
+          }
+          return response;
+        } })).rejects.toThrow("The Superlist connection changed.");
+      expect(late).toBe(true);
+      expect(vault.load()).toMatchObject({ connection: "conn-b", fingerprint: null });
+    });
+
     it("the web pages have no second way to connect: Connect and Reconnect show the same command", async () => {
       const app = open();
       const web = pages(app);
@@ -236,6 +268,42 @@ describe("warden superlist", () => {
       expect(broken).toContain("For another account, Warden deletes every rule that allows Superlist");
       expect(broken).not.toMatch(/<form[^>]*superlist/);
     });
+  });
+
+  it.each(["invalidate", "update", "refresh"] as const)("a disconnect in another process during %s is not undone (review 4 M2)", async (step) => {
+    await cli("superlist", "connect");
+    const app = open();
+    const vault = app.superlistVault;
+    if (step === "refresh") vault.update({ tokens: { ...vault.load()!.tokens, expires_at: 0 } });
+    // The other process takes the write lock as disconnectIntegration does, and deletes the files before it commits.
+    const [go, done] = [join(home, "go"), join(home, "done")];
+    const child = spawn(process.execPath, ["--input-type=module", "-e", `
+      import Database from "better-sqlite3";
+      import { existsSync, rmSync, writeFileSync } from "node:fs";
+      const [db, go, done, ...files] = process.argv.slice(1);
+      const open = new Database(db);
+      open.pragma("busy_timeout = 10000");
+      console.log("ready");
+      while (!existsSync(go)) await new Promise((r) => setTimeout(r, 5));
+      open.transaction(() => { for (const file of files) rmSync(file); }).immediate();
+      writeFileSync(done, "");`, join(home, "warden.db"), go, done, file("credentials.enc"), file("key")], { stdio: ["ignore", "pipe", "inherit"] });
+    const exit = once(child, "exit");
+    await once(child.stdout!, "data");
+    const save = vault.save.bind(vault);
+    let early: boolean | undefined;
+    // The vault has read the credentials and did not save them yet. The disconnect must wait for the save.
+    vi.spyOn(vault, "save").mockImplementationOnce((credentials) => {
+      writeFileSync(go, "");
+      for (let i = 0; i < 25 && !existsSync(done); i++) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+      early = existsSync(done);
+      save(credentials);
+    });
+    if (step === "invalidate") vault.invalidate();
+    else if (step === "update") vault.update({ fingerprint: null });
+    else await vault.fresh();
+    expect(await exit).toEqual([0, null]);
+    expect(early).toBe(false);
+    expect(vault.exists()).toBe(false);
   });
 
   it("disconnect closes the approved request of a removed agent, and stops with the error when it cannot (review M3)", async () => {
@@ -455,9 +523,9 @@ describe("rules and pages", () => {
     app.rules.setOwnerRule("*", "gmail:x", "allow");
     app.rules.setOwnerRule("bot", "superlist:*", "allow");
     const failing = { append: vi.fn().mockImplementationOnce(() => undefined).mockImplementation(() => { throw new Error("disk full"); }) };
-    expect(() => new RuleChanges(app.db, app.rules, failing as never).removeAllows("superlist:")).toThrow("disk full");
+    expect(() => new RuleChanges(app.db, app.rules, failing as never).removeAllows((r) => r.startsWith("superlist:"), "test")).toThrow("disk full");
     expect(new RuleStore(app.db).list()).toHaveLength(3);
-    expect(new RuleChanges(app.db, app.rules, app.audit).removeAllows("superlist:")).toBe(2);
+    expect(new RuleChanges(app.db, app.rules, app.audit).removeAllows((r) => r.startsWith("superlist:"), "test")).toBe(2);
     expect(app.rules.list().map((r) => r.resource)).toEqual(["gmail:x"]);
     app.close();
   });

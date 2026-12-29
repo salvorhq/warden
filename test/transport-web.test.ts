@@ -15,7 +15,7 @@ import { RuleChanges } from "../src/web/rule-changes.js";
 import { startWeb, type WebOptions, type WebServer } from "../src/web/server.js";
 import { WebOriginPolicy } from "../src/transports/origin.js";
 import { approvedRequest, contextFor, itemStates, openWorld, type World } from "./golden/worlds.js";
-import { FakeApprover, makeApp, noGoogleFetch, testConfig } from "./helpers.js";
+import { connectGoogle, FakeApprover, makeApp, noGoogleFetch, testConfig } from "./helpers.js";
 import type { CallContext } from "../src/core.js";
 import { removalVersions } from "../src/web/pages/rules.js";
 
@@ -190,7 +190,7 @@ describe("the route table", () => {
   });
 
   it("every route answers the owner", async () => {
-    const app = makeApp();
+    const app = connectGoogle(makeApp());
     const server = await serve(app);
     const s = await login();
     const get = (path: string) => send("GET", path, { cookie: s.cookie });
@@ -313,7 +313,7 @@ describe("the owner sign-in seam", () => {
   });
 
   it("an adapter from outside replaces the sign-in form: the server has no /login and no /logout", async () => {
-    const app = makeApp();
+    const app = connectGoogle(makeApp());
     const ownerAuth: OwnerAuth = {
       authenticate: async (request) => request.headers["x-test-owner"] === "yes" ? { tenant: "local", user: "sam", csrf: "c".repeat(43) } : null,
     };
@@ -349,7 +349,7 @@ describe("the owner sign-in seam", () => {
 
 describe("the web origin policy", () => {
   it("is the check that the server runs: host first, then the origin of each POST", async () => {
-    const app = makeApp();
+    const app = connectGoogle(makeApp());
     await serve(app);
     const s = await login();
     const port = web!.port;

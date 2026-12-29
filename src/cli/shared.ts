@@ -39,6 +39,12 @@ export type Command = (sub: string | undefined, rest: string[], ctx: Ctx) => Pro
 /** a running Warden sees the change in a few seconds and tells its MCP clients. */
 export const TOOL_SET_HINT = "Connected MCP clients get the new tool list automatically. A client that ignores tools/list_changed must reconnect to see the change.";
 
+/** What a disconnect or a new connection says about the allow rules. `what`: the integration or the account. */
+export const deletedRules = (count: number, what: string): string =>
+  count ? `Deleted ${count} Always allow ${count === 1 ? "rule" : "rules"} for ${what}` : `No Always allow rules for ${what} to delete`;
+/** The line after a disconnect. */
+export const removedRules = (count: number, what: string): string => `${deletedRules(count, what)}.${count ? " Deny and ask rules stay." : ""}`;
+
 export const offline: Resolver = {
   async score() {
     throw new ResolverUnavailableError("offline");

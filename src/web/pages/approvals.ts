@@ -27,7 +27,7 @@ const waits = (request: OwnerSummary) => request.items.filter((item) => item.sta
 /** Only link to targets the form can reproduce. A query placeholder never grants access to a service. */
 function allowRule(request: OwnerSummary, resource: string): string | null {
   if (request[NO_EXACT_RULE]) return null;
-  const params = new URLSearchParams({ open: "add", agent: request.agent, resource });
+  const params = new URLSearchParams({ open: "add", agent: request.agent, resource, request: request.id });
   if (!request.operation) return resource.startsWith("vault://") ? `/rules?${params}` : null;
   const operation = request.operation.op;
   if (!operation || operation === "*" || EVENT_URI.test(resource) || resource === "gdrive:folder:root") return null;

@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { connectUpstream, type ConnectDeps as BaseDeps } from "../upstream/connect.js";
 import { UpstreamMcp } from "../upstream/mcp.js";
-import type { SuperlistCredentials, SuperlistVault } from "./credentials.js";
+import { boundTo, type SuperlistCredentials, type SuperlistVault } from "./credentials.js";
 import { SUPERLIST_ALLOWLIST } from "./mapping.js";
 import { parseAccount } from "./parse.js";
 import { SUPERLIST_PROVIDER } from "./provider.js";
@@ -9,10 +9,10 @@ import { SUPERLIST_PROVIDER } from "./provider.js";
 export interface ConnectDeps extends BaseDeps {
   vault: SuperlistVault;
   /**
-   * Deletes the allow rules and closes the open requests of the account before. It runs before the new sign-in is stored,
-   * unless Superlist proves that the account is the same. When it throws, Warden stays disconnected.
+   * Stores the sign-in with `save` (replaceCredentials in src/runtime/disconnect.ts). It is required here: a sign-in with a new
+   * connection ID can be another account, so the allow rules and the open requests of the account before must go first.
    */
-  onNewAccount: () => void;
+  store: NonNullable<BaseDeps["store"]>;
 }
 
 /**
@@ -38,9 +38,6 @@ export function connectSuperlist(d: ConnectDeps): Promise<void> {
     const account = await accountOf(d, accessToken);
     const before = stored(d.vault);
     if (account && before?.connection && before.account === account && before.resource === d.mcpUrl) return { account, connection: before.connection };
-    // The old sign-in goes first, so no agent can make a new request for the old account after the cleanup.
-    d.vault.remove();
-    d.onNewAccount();
     return { account, connection: randomUUID() };
-  });
+  }, ({ connection }) => boundTo(connection));
 }

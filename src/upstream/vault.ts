@@ -2,8 +2,8 @@ import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
 import { chmodSync, existsSync, readFileSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { silentLogger, type Logger } from "../ports/logger.js";
-import { checkSecretFile, statStamp } from "../ports/secret-files.js";
-import { privateWrite } from "../token-files.js";
+import { checkSecretFile, filePresent, statStamp } from "../ports/secret-files.js";
+import { privateWrite, removeDurably } from "../token-files.js";
 import type { Fingerprint } from "./mcp.js";
 import { refreshUpstreamAccess, type AuthServer, type RegisteredClient, type UpstreamProvider, type UpstreamTokens } from "./oauth.js";
 
@@ -30,6 +30,7 @@ export class UpstreamVault<C extends UpstreamCredentials = UpstreamCredentials> 
   private cache: { stamp: string; text: string } | null = null;
   private readonly listeners = new Set<() => void>();
   private logger: Logger = silentLogger;
+  private locked: <T>(work: () => T) => T = (work) => work();
   constructor(
     private readonly dir: string,
     private readonly p: UpstreamProvider & { aad: string },
@@ -42,6 +43,13 @@ export class UpstreamVault<C extends UpstreamCredentials = UpstreamCredentials> 
 
   /** The context gives its Logger. The file-mode rule warns through it. */
   useLogger(logger: Logger): this { this.logger = logger; return this; }
+
+  /**
+   * Runs the last read and the save of a refresh, an invalidate and an update as one step under `lock`, so a disconnect in another
+   * process cannot come between them. save() and remove() do not take it: their caller already holds it. Without this call there
+   * is no lock. Only Superlist uses it.
+   */
+  useLock(lock: <T>(work: () => T) => T): this { this.locked = lock; return this; }
 
   /** Called after each save and remove in this process. Returns the function that stops it. */
   onChange(listener: () => void): () => void {
@@ -65,6 +73,20 @@ export class UpstreamVault<C extends UpstreamCredentials = UpstreamCredentials> 
 
   /** True when a credentials file exists. It can still be unreadable. */
   exists(): boolean { return existsSync(this.file); }
+
+  /** As exists(), but it throws when Warden cannot access the folder. */
+  present(): boolean { return filePresent(this.file); }
+
+  /**
+   * What new credentials replace. null: confirmed absent. "damaged": Warden can read the files and cannot use them.
+   * It throws when Warden cannot access the files: then nobody knows what they hold.
+   */
+  previous(): C | "damaged" | null {
+    if (!this.present()) return null;
+    readFileSync(this.file);
+    if (filePresent(this.keyFile)) readFileSync(this.keyFile);
+    try { return this.load(); } catch { return "damaged"; }
+  }
 
   private key(create: boolean, readOnly = false): Buffer | null {
     if (!existsSync(this.keyFile)) {
@@ -123,7 +145,7 @@ export class UpstreamVault<C extends UpstreamCredentials = UpstreamCredentials> 
   }
 
   remove(): void {
-    rmSync(this.file, { force: true });
+    removeDurably(this.file);
     rmSync(this.keyFile, { force: true });
     this.cache = null;
     this.changed();
@@ -143,11 +165,13 @@ export class UpstreamVault<C extends UpstreamCredentials = UpstreamCredentials> 
     const work = (async () => {
       const next = await refreshUpstreamAccess(this.p, credentials.server, credentials.client, credentials.tokens.refresh_token, credentials.resource, this.fetchImpl, this.now);
       // A reconnect can replace the credentials while the server handles the refresh.
-      const current = this.load();
-      if (!current || current.tokens.refresh_token !== credentials.tokens.refresh_token) throw this.p.needsReconnect(`The ${this.p.label} credentials changed during the refresh. Retry the request.`);
-      const saved = { ...current, tokens: next };
-      this.save(saved);
-      return saved;
+      return this.locked(() => {
+        const current = this.load();
+        if (!current || current.tokens.refresh_token !== credentials.tokens.refresh_token) throw this.p.needsReconnect(`The ${this.p.label} credentials changed during the refresh. Retry the request.`);
+        const saved = { ...current, tokens: next };
+        this.save(saved);
+        return saved;
+      });
     })().finally(() => { this.refreshing = null; });
     this.refreshing = work;
     return token(work);
@@ -155,13 +179,15 @@ export class UpstreamVault<C extends UpstreamCredentials = UpstreamCredentials> 
 
   /** Force a refresh after a 401. */
   invalidate(check?: (credentials: C) => void): void {
-    const credentials = this.load();
-    if (credentials) check?.(credentials);
-    if (credentials) this.save({ ...credentials, tokens: { ...credentials.tokens, expires_at: 0 } });
+    this.locked(() => {
+      const credentials = this.load();
+      if (credentials) check?.(credentials);
+      if (credentials) this.save({ ...credentials, tokens: { ...credentials.tokens, expires_at: 0 } });
+    });
   }
 
-  pin(fingerprint: Fingerprint | null): void {
-    this.update({ fingerprint } as Partial<C>);
+  pin(fingerprint: Fingerprint | null, check?: (credentials: C) => void): void {
+    this.update({ fingerprint } as Partial<C>, check);
   }
 
   /**
@@ -174,9 +200,11 @@ export class UpstreamVault<C extends UpstreamCredentials = UpstreamCredentials> 
 
   /** Change some fields and keep the rest. `check` throws when the stored credentials are not the expected ones. */
   update(fields: Partial<C>, check?: (credentials: C) => void): void {
-    const credentials = this.load();
-    if (!credentials) throw this.p.needsReconnect(`${this.p.label} is not connected. Run ${this.p.connectCommand}.`);
-    check?.(credentials);
-    this.save({ ...credentials, ...fields });
+    this.locked(() => {
+      const credentials = this.load();
+      if (!credentials) throw this.p.needsReconnect(`${this.p.label} is not connected. Run ${this.p.connectCommand}.`);
+      check?.(credentials);
+      this.save({ ...credentials, ...fields });
+    });
   }
 }

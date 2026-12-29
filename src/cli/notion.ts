@@ -7,7 +7,8 @@ import { NOTION_ALLOWLIST, NOTION_TOOLS, upstreamFor } from "../notion/mapping.j
 import type { NotionTool } from "../notion/types.js";
 import { compareFingerprint, fingerprintTools, UpstreamMcp } from "../upstream/mcp.js";
 import { manualChange, toolChangeEntry } from "../upstream/trust.js";
-import { browserOpener, pasteDeps, UNKNOWN, type Command } from "./shared.js";
+import { disconnectIntegration, endedConnection, replaceCredentials } from "../runtime/disconnect.js";
+import { browserOpener, deletedRules, pasteDeps, removedRules, UNKNOWN, type Command } from "./shared.js";
 import { paths } from "../setup/paths.js";
 
 export const notion: Command = async (sub, rest, { io, openManaged }) => {
@@ -16,7 +17,14 @@ export const notion: Command = async (sub, rest, { io, openManaged }) => {
     if (rest.some((a) => a !== "--paste")) return UNKNOWN;
     const config = loadConfig();
     const vault = new NotionVault(paths.upstreamDir("notion"), Date.now, io.fetch);
+    const { app } = openManaged();
+    // Files that Warden cannot access stop the command here, before the owner signs in.
+    endedConnection(app, { provider: "notion" });
     await connectNotion({ mcpUrl: config.notion.mcp_url, vault, fetchImpl: io.fetch, openUrl: browserOpener(io), out: io.out,
+      store: (credentials, save) => {
+        const deleted = replaceCredentials(app, { provider: "notion" }, credentials, save);
+        if (deleted) io.out(`${deletedRules(deleted, "Notion")} from an earlier connection.`);
+      },
       ...pasteDeps(config, rest.includes("--paste"), io) });
     const saved = vault.load();
     io.out(`Connected Notion${saved?.workspace?.name ? ` (workspace ${saved.workspace.name})` : ""}. The notion_* tools are on. Every change asks you unless you add an exact rule.`);
@@ -26,8 +34,9 @@ export const notion: Command = async (sub, rest, { io, openManaged }) => {
   const config = loadConfig();
   const vault = new NotionVault(paths.upstreamDir("notion"), Date.now, io.fetch);
   if (sub === "disconnect" && !rest.length) {
-    vault.remove();
+    const deleted = disconnectIntegration(openManaged().app, { provider: "notion" });
     io.out("Notion credentials deleted. Remove Warden under Settings > Connections in Notion to end access now.");
+    io.out(removedRules(deleted, "Notion"));
     return 0;
   }
   if (sub === "check") {

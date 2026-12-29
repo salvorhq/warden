@@ -39,7 +39,7 @@ interface Row {
   /** The decision by these rules and by every folder set that the row has now. The result can only tighten `decision`. */
   current: (rules: GranolaPolicy) => Decision;
   /**
-   * Set for a meeting whose content is read: the rules of every phase of this call, the oldest first. The content read can add a folder set, and
+   * Set for a meeting: the rules of every phase of this call, the oldest first. A later read can add a folder set, and
    * `current` decides it by these rules too. An allow that arrives during the call never opens a folder that an earlier phase did not allow.
    */
   phases?: GranolaPolicy[];
@@ -53,6 +53,8 @@ interface Row {
   sets: Array<string[] | null>;
   /** A read of this call gave copies of the meeting that disagree. */
   conflict?: boolean;
+  /** The first list of a content read confirmed the folders. When the last list does not, the meeting can have moved, so its folders are unknown. */
+  listed?: boolean;
   folder?: FolderInfo;
 }
 
@@ -70,6 +72,8 @@ const readOld = (stored: unknown): GranolaOperation | null =>
 const folderIds = (m: MeetingMeta): string[] | null => m.folders?.map((f) => f.id) ?? null;
 /** The folder sets that one read gave: the folders, and the IDs that it named while the folders were unknown. */
 const setsOf = (m: MeetingMeta): Array<string[] | null> => [folderIds(m), ...(m.partialFolders ? [m.partialFolders] : [])];
+/** The folder sets that a list named for a meeting. A list often leaves out the folders, so only the folders that it names count. */
+const namedSets = (m: MeetingMeta): string[][] => setsOf(m).filter((folders) => folders !== null);
 /** The folder sets, each one once. The order of the IDs in a set has no meaning. */
 const distinctSets = (sets: Array<string[] | null>): Array<string[] | null> =>
   [...new Map(sets.map((folders) => [canonicalJson(folders && [...folders].sort()), folders])).values()];
@@ -120,6 +124,10 @@ function decideStored(rules: GranolaPolicy, agent: string, op: GranolaOperation,
   const sets = storedSets(op, meetingUri(id));
   return decideMeeting(rules, agent, op.op, id, { sets: sets.length ? sets : [null] });
 }
+/** The dates of a list request. */
+const rangeOf = ({ args }: GranolaOperation) => ({ since: typeof args.since === "string" ? args.since : null, until: typeof args.until === "string" ? args.until : null });
+/** False for a meeting that a list request leaves out, because it asked for one folder and this read does not name that folder. */
+const inRequestedFolder = ({ args }: GranolaOperation, m: MeetingMeta) => typeof args.folder !== "string" || !args.folder || (m.folders ?? []).some((f) => f.id === args.folder);
 const dateWords = (iso: string | null) => (iso ? new Date(iso).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" }) : "no date");
 
 /** plain words for the owner. Never an ID. */
@@ -302,15 +310,14 @@ export class GranolaFlow {
    * fails ends the call: nothing is recovered from it, and no meeting gets a read of its own. `before`: the rules from before the first read.
    * `phases`: those rules and the ones that this method read. A deny in any of them counts.
    */
-  private async metas(agent: string, op: GranolaOperation, ids: string[], before: GranolaPolicy): Promise<{ found: Map<string, Pick<Row, "sets" | "conflict"> & { meeting: MeetingMeta }>; denied: Map<string, Decision>; phases: GranolaPolicy[] }> {
-    const found = new Map<string, Pick<Row, "sets" | "conflict"> & { meeting: MeetingMeta }>(), denied = new Map<string, Decision>();
+  private async metas(agent: string, op: GranolaOperation, ids: string[], before: GranolaPolicy): Promise<{ found: Map<string, Pick<Row, "sets" | "conflict" | "listed"> & { meeting: MeetingMeta }>; denied: Map<string, Decision>; phases: GranolaPolicy[] }> {
+    const found = new Map<string, Pick<Row, "sets" | "conflict" | "listed"> & { meeting: MeetingMeta }>(), denied = new Map<string, Decision>();
     const phases = [before];
     if (!ids.length) return { found, denied, phases };
     const listed = new Map((await this.d.source.listMeetings({ since: null, until: null })).map((m) => [m.id, m]));
-    // A list often leaves out the folders, so only the folders that it names count.
     const seen = new Map(ids.map((id): [string, Pick<Row, "sets" | "conflict">] => {
       const known = listed.get(id);
-      return [id, { sets: [...(known ? setsOf(known).filter((folders) => folders !== null) : []), ...storedSets(op, meetingUri(id))], conflict: !!known?.conflict }];
+      return [id, { sets: [...(known ? namedSets(known) : []), ...storedSets(op, meetingUri(id))], conflict: !!known?.conflict }];
     }));
     const deny = (among: string[]) => {
       phases.push(this.d.policy.snapshot());
@@ -324,7 +331,7 @@ export class GranolaFlow {
     if (!open.length) return { found, denied, phases };
     for (const m of await this.d.source.metadata(open)) {
       const known = listed.get(m.id), earlier = seen.get(m.id);
-      if (earlier) found.set(m.id, { meeting: { ...m, folders: m.folders ?? known?.folders ?? null }, sets: [...setsOf(m), ...earlier.sets], conflict: !!(m.conflict || earlier.conflict) });
+      if (earlier) found.set(m.id, { meeting: { ...m, folders: m.folders ?? known?.folders ?? null }, sets: [...setsOf(m), ...earlier.sets], conflict: !!(m.conflict || earlier.conflict), listed: !!known?.folders });
     }
     // The metadata can leave out a meeting. What the list and the request said about it still counts by the rules.
     deny(open.filter((id) => !found.has(id)));
@@ -338,22 +345,22 @@ export class GranolaFlow {
     const inScope = (r: Row) => !request || r.decision.kind !== "ask" || Object.hasOwn(op.folders, r.key);
     switch (op.tool) {
       case "granola_list_meetings": {
-        const since = typeof op.args.since === "string" ? op.args.since : null;
-        const until = typeof op.args.until === "string" ? op.args.until : null;
-        const folder = typeof op.args.folder === "string" ? op.args.folder : null;
+        const { since, until } = rangeOf(op);
         const needle = op.query?.toLowerCase();
         const limit = typeof op.args.limit === "number" ? op.args.limit : 20;
+        const before = policy.snapshot();
         const listed = await this.d.source.listMeetings({ since, until });
-        const rules = policy.snapshot();
+        const phases = [before, policy.snapshot()];
         const sorted = listed
           .filter((m) => (!since || !m.at || m.at >= since) && (!until || !m.at || m.at <= until))
-          .filter((m) => !folder || (m.folders ?? []).some((f) => f.id === folder))
+          .filter((m) => inRequestedFolder(op, m))
           .filter((m) => !needle || m.title.toLowerCase().includes(needle) || m.attendees.some((a) => a.name.toLowerCase().includes(needle)))
           .sort((a, b) => (b.at ?? "").localeCompare(a.at ?? ""))
           .map((m): Row => {
             const seen = { sets: [...setsOf(m), ...storedSets(op, meetingUri(m.id))], conflict: !!m.conflict };
-            const current = (now: GranolaPolicy) => decideMeeting(now, agent, "search", m.id, seen);
-            return { key: meetingUri(m.id), item: BULK_MEETINGS, describe: "", decision: current(rules), current, meeting: m, ...seen };
+            const row: Row = { key: meetingUri(m.id), item: BULK_MEETINGS, describe: "", decision: decideByPhases(phases, agent, "search", m.id, seen),
+              phases: [...phases], current: (now) => decideByPhases([...row.phases!, now], agent, "search", m.id, row), meeting: m, ...seen };
+            return row;
           })
           // Before the limit, so a new meeting never takes the place of one that the owner approved.
           .filter(inScope);
@@ -361,7 +368,10 @@ export class GranolaFlow {
         const shown = sorted.filter((r) => r.decision.kind !== "deny").slice(0, limit);
         const span = `from ${dateWords(shown.at(-1)?.meeting!.at ?? null)} to ${dateWords(shown[0]?.meeting!.at ?? null)}`;
         const describe = `A list of ${shown.length} meeting${shown.length === 1 ? "" : "s"} ${span}: titles, dates, attendees and folders`;
-        return [...shown, ...sorted.filter((r) => r.decision.kind === "deny")].map((r) => ({ ...r, describe }));
+        const rows = [...shown, ...sorted.filter((r) => r.decision.kind === "deny")];
+        // Never a copy of a row: `current` reads the row itself, so it sees a conflict that the second list finds.
+        for (const row of rows) row.describe = describe;
+        return rows;
       }
       case "granola_get_meeting":
       case "granola_get_transcript": {
@@ -420,13 +430,24 @@ export class GranolaFlow {
   }
 
   /**
-   * Fetch the content of the rows that may leave. Each row also gets the folders that Granola names at the end of the read, so the delivery
-   * transaction decides by them. A meeting that Granola does not give any more has no content, and its approval stays usable.
+   * Fetch the content of the rows that may leave. Each row also gets the folders that Granola names at the end of the read, in the metadata and
+   * in the list, so the delivery transaction decides by them. The first list can be old: a form can stay open for a long time.
+   * A meeting that Granola does not give any more has no content, and its approval stays usable.
    */
   private async content(agent: string, op: GranolaOperation, rows: Row[]): Promise<Pick<Partial<GranolaResponse>, "meetings" | "folders" | "answer">> {
     if (!rows.length) return {};
     switch (op.tool) {
-      case "granola_list_meetings": return { meetings: rows.map((r) => this.meetingOut(r.meeting!)) };
+      case "granola_list_meetings": {
+        const listed = new Map((await this.d.source.listMeetings(rangeOf(op))).map((m) => [m.id, m]));
+        return { meetings: rows.flatMap((row) => {
+          const m = listed.get(row.meeting!.id);
+          if (!m) return [];
+          // First the rules, so a denied meeting is closed as denied also when it left the requested folder.
+          observe(row, m);
+          if (!inRequestedFolder(op, m)) return [];
+          return [this.meetingOut({ ...row.meeting!, folders: m.folders ?? row.meeting!.folders })];
+        }) };
+      }
       case "granola_get_meeting": {
         // An allow for private notes that arrives during the read changes nothing.
         const rules = this.d.policy.snapshot();
@@ -437,6 +458,7 @@ export class GranolaFlow {
           observe(row, m);
           return [this.meetingOut({ ...row.meeting!, folders: m.folders ?? row.meeting!.folders }, { notes: m.notes, private_notes: m.privateNotes })];
         });
+        await this.observeList(rows);
         return { meetings: this.withoutPrivateNotes(rules, agent, rows, meetings) };
       }
       case "granola_get_transcript": {
@@ -446,10 +468,27 @@ export class GranolaFlow {
         const m = (await this.d.source.metadata([id])).find((found) => found.id === id);
         if (!m) return {};
         observe(row, m);
+        await this.observeList(rows);
         return { meetings: [this.meetingOut({ ...row.meeting!, folders: m.folders ?? row.meeting!.folders }, { transcript })] };
       }
       case "granola_list_folders": return { folders: rows.map((r) => ({ id: r.folder!.id, name: r.folder!.name, count: r.folder!.count })) };
       case "granola_ask": return { answer: await this.d.source.ask(op.query ?? "") };
+    }
+  }
+
+  /**
+   * Read the list again and add the folders that it names now. Only the list can name the new folder of a meeting that moved during the call.
+   * A list that never confirmed the folders says nothing: it often leaves them out, and it has no older meetings. But when the first list of this
+   * call confirmed them and this one does not, the folders are unknown, and a deny or ask rule on any folder counts.
+   */
+  private async observeList(rows: Row[]): Promise<void> {
+    const listed = new Map((await this.d.source.listMeetings({ since: null, until: null })).map((m) => [m.id, m]));
+    for (const row of rows) {
+      const m = listed.get(row.meeting!.id);
+      if (row.listed && !m?.folders) row.sets.push(null);
+      if (!m) continue;
+      row.sets.push(...namedSets(m));
+      if (m.conflict) row.conflict = true;
     }
   }
 

@@ -125,6 +125,11 @@ export interface RuleInput {
   note: string;
   /** The owner answered the question about full Drive access. Only RuleChanges.update reads it. */
   confirmedDrive?: boolean;
+  /**
+   * The connection counter that the page of this form took, or the approval request of its link. Self-hosted: an allow rule must
+   * not come from before the last start or end of its connection (src/runtime/disconnect.ts). Hosted: absent.
+   */
+  opened?: string;
 }
 
 export class RuleInputError extends Error {
@@ -182,11 +187,20 @@ export class RuleChanges {
   constructor(private readonly db: SqlDatabase, private readonly rules: RuleStore, private readonly audit: AuditLog,
     private readonly now: () => Date = () => new Date(), private readonly vaultDefault?: VaultDefaultOf,
     /** The writes that rules can name. Self-hosted: SELF_HOSTED_WRITES. */
-    private readonly sources = SOURCE_WRITES) {}
+    private readonly sources = SOURCE_WRITES,
+    /** Why an allow rule on this target cannot be saved now, such as a disconnected integration. undefined: it can. Absent: no such check. */
+    private readonly allowRefusal?: (resource: string, opened?: string) => string | undefined) {}
+
+  /** Runs inside the transaction of the change, so a disconnect of another process is before it or after it, never between. */
+  private checkAllow(resource: string, decision: RuleDecision, opened?: string): void {
+    const refusal = decision === "allow" ? this.allowRefusal?.(resource, opened) : undefined;
+    if (refusal !== undefined) throw new RuleInputError(refusal);
+  }
 
   create(resource: string, input: RuleInput): RuleRow {
     const value = checkRuleInput(resource, input, this.sources);
     return this.db.transaction(() => {
+      this.checkAllow(resource, value.decision, input.opened);
       const row = this.rules.createOwnerRule(value.agent, resource, value.decision, value.operation, value.note);
       this.log("create", row.id, undefined, row);
       return row;
@@ -202,7 +216,9 @@ export class RuleChanges {
       const before = this.rules.get(id);
       if (!before || before.source !== "owner") return undefined;
       if (input.confirmedDrive !== true && newFullDriveAgent(before.resource, input, before) !== undefined) throw new FullDriveUnconfirmedError();
-      const row = this.rules.updateOwnerRule(id, checkRuleInput(before.resource, input, this.sources));
+      const value = checkRuleInput(before.resource, input, this.sources);
+      this.checkAllow(before.resource, value.decision, input.opened);
+      const row = this.rules.updateOwnerRule(id, value);
       if (row) this.log("update", id, before, row);
       return row;
     }).immediate();
@@ -220,26 +236,26 @@ export class RuleChanges {
   }
 
   /**
-   * The owner removes an integration: every Allow rule on it goes, for each agent and from each source (owner rules and
-   * old grants). `prefix` is the scheme of its resources, such as "superlist:". Deny and Ask rules stay, so a later
-   * connection starts closed or with a question. All of it, with one audit entry for each rule, is one transaction.
+   * Deletes every allow rule whose target matches: owner rules and old grants, for each agent and operation. Deny and ask rules
+   * stay. Each deleted rule has its own audit entry with `note`. It returns the number of deleted rules.
    */
-  removeAllows(prefix: `${string}:`): number {
+  removeAllows(matches: (resource: string) => boolean, note: string): number {
     return this.db.transaction(() => {
-      const gone = this.rules.list().filter((r) => r.decision === "allow" && r.resource.startsWith(prefix));
-      for (const row of gone) {
+      const rows = this.rules.list().filter((row) => row.decision === "allow" && matches(row.resource));
+      for (const row of rows) {
         if (!this.rules.remove(row.id)) throw new Error("A rule could not be removed.");
-        this.log("delete", row.id, row, undefined);
+        this.log("delete", row.id, row, undefined, note);
       }
-      return gone.length;
+      return rows.length;
     }).immediate();
   }
 
-  private log(action: "create" | "update" | "delete", id: number, before: RuleRow | undefined, after: RuleRow | undefined): void {
+  private log(action: "create" | "update" | "delete", id: number, before: RuleRow | undefined, after: RuleRow | undefined, note?: string): void {
     this.audit.append({
       ts: this.now().toISOString(), agent: "owner", tool: "rule_change", question: null, purpose: null, task_id: null, jev: null,
       items: [], approval_path: "owner", weak: false, status: `rule_${action}d`, request_id: null,
       rule: { action, id, ...(before ? { before: snapshot(before) } : {}), ...(after ? { after: snapshot(after) } : {}) },
+      ...(note !== undefined ? { note } : {}),
     });
   }
 }

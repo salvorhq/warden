@@ -888,7 +888,7 @@ See [Connect WhatsApp to Hosted Warden](bridge.md).
 |---|---|
 | `google check [<id>] [--accept]` | Compare Gmail's tools with the pinned list. `--accept` pins the current tools. |
 | `google connect <address> --id <id> [--path api\|mcp] [--paste]` | Sign in to a new Google account for Gmail, Calendar and Drive. Warden uses the Gmail API by default. |
-| `google disconnect <id>` | Revoke the Google access and remove the account. |
+| `google disconnect <id>` | Revoke the Google access, remove the account and delete its Always allow rules. See [Rules and disconnected integrations](#rules-and-disconnected-integrations). |
 | `google list [--extended]` | Show the Google accounts and their state. `--extended` adds the Gmail access to the plain output. See [Email (Gmail)](#email-gmail). |
 | `google path <id> <mcp\|api>` | Select the access path of an account, then check it. |
 | `google reconsent [<id>] [--paste]` | Sign in again to an account. The id is optional when there is one account. It adds the [Gmail changes](#gmail-changes), [Google Calendar](#google-calendar) and [Google Drive](#google-drive) scopes. |
@@ -900,7 +900,7 @@ See [Connect WhatsApp to Hosted Warden](bridge.md).
 |---|---|
 | `granola check [--accept]` | Compare Granola's tools with the pinned list. `--accept` pins the current tools. |
 | `granola connect [--paste]` | Sign in to Granola in the browser. Warden stores the tokens encrypted. `--paste` signs in from another computer. |
-| `granola disconnect` | Delete the stored Granola credentials. |
+| `granola disconnect` | Delete the stored Granola credentials and all Always allow rules for Granola. |
 
 **Notion**
 
@@ -908,7 +908,7 @@ See [Connect WhatsApp to Hosted Warden](bridge.md).
 |---|---|
 | `notion check [--accept]` | Compare Notion's tools with the pinned list. `--accept` pins the current tools. |
 | `notion connect [--paste]` | Sign in to Notion in the browser. Warden stores the tokens encrypted. `--paste` signs in from another computer. |
-| `notion disconnect` | Delete the stored Notion credentials. |
+| `notion disconnect` | Delete the stored Notion credentials and all Always allow rules for Notion. |
 
 **Superlist**
 
@@ -1021,6 +1021,40 @@ For example, deny the domain `bank.example` for all agents, or allow `friend@mai
 A WhatsApp contact name must match exactly one chat. Otherwise, give the chat URI.
 Attachments follow the rule of their message.
 Each rule change writes an audit entry with the old and new rule.
+
+#### Rules and disconnected integrations
+
+When you disconnect an integration, Warden deletes all of its Always allow rules. It does not matter where a rule came from.
+Each deleted rule has its own audit entry.
+
+- Deny and ask rules stay.
+- Rules for labels and vault items stay. Rules for other integrations stay.
+- Gmail, Google Calendar and Google Drive share one Google sign-in. When you disconnect one of several accounts, Warden deletes only the Always allow rules that name that account, such as the email account `work`.
+- Other Google rules do not name an account: an email address, a domain, a calendar, a Drive folder, or all email. They stay until you disconnect the last account. Then Warden deletes all Always allow rules for Gmail, Google Calendar and Google Drive.
+- `warden google reconsent`, a repeated `connect` to the same workspace or Superlist account, a token refresh, a paused tool and an outage delete no rule.
+
+When you connect Notion or Granola to another workspace, Warden also deletes the Always allow rules of that integration.
+Warden does the same when it cannot confirm that the workspace is the same one:
+
+- Only one of the two sign-ins gives a workspace ID.
+- The stored sign-in is damaged.
+
+If neither sign-in gives a workspace ID, the rules stay.
+
+When you connect Superlist, Warden compares the account. It deletes the Always allow rules unless Superlist confirms the same account.
+When Warden deletes these rules, it also closes the open Superlist requests and deletes their text. See [Superlist](#superlist).
+
+If Warden cannot access the credential files, it stops and changes nothing.
+
+Warden deletes the old sign-in and its rules before it stores the sign-in for another workspace or Superlist account.
+If Warden stops between these steps, the integration is not connected. Connect it again.
+
+You cannot save an Always allow rule for an integration that is not connected. Connect it first. You can save a deny or ask rule at any time.
+An approval request or a page from before you disconnect or connect an integration cannot create such a rule either.
+In that case, open the Rules page again and add the rule there.
+
+Earlier versions of Warden kept the Always allow rules after a disconnect. These rules have no effect while the integration is disconnected.
+Warden deletes them when you connect that integration again, before the sign-in starts to work. You can also delete them on the Rules page.
 
 Start the app:
 
@@ -1142,7 +1176,18 @@ Other approvals appear in `more_pending`.
 
 Run `warden google check <id> --accept` only after you review a changed tool schema.
 A path change preserves a schema block.
-If disconnect revocation fails, Warden keeps the token and account for retry.
+If disconnect revocation fails, Warden keeps the token, the account and its rules for retry.
+If Warden stops during the disconnect, one of these two states can remain:
+
+- The token, the account and its rules remain. Run `warden google disconnect <id>` again to finish. Until then, Warden accepts no `google reconsent` for that account and no new Google account.
+- The token is gone, and the account and its rules remain. The account has no access. Run `warden google disconnect <id>` to remove the account and its Always allow rules, or `warden google reconsent <id>` to sign in again without the old Always allow rules.
+
+If the token file is damaged, `warden google disconnect <id>` still removes the account and its Always allow rules.
+Warden cannot revoke its access at Google in that case. Remove Warden's access in your [Google account](https://myaccount.google.com/connections).
+If Warden cannot access the token file, the disconnect stops and changes nothing.
+
+If the account was disconnected or connected again during a `google reconsent`, Warden does not store the new sign-in.
+If another command already finished the disconnect, a late disconnect changes no account and no rule.
 
 The Gmail API path is the tested path. The Google MCP path is optional.
 Google's preview terms apply to the MCP path.
@@ -1417,7 +1462,7 @@ The kind of request (More options) can be:
 - `digest` for `granola_ask`. The tool is off until you add an allow or ask rule for `digest`. It also stops if the agent has a deny rule on a folder or meeting.
 
 The approval prompt shows the title, date, attendees and folder in words.
-Warden caches the list calls for 3 minutes.
+Warden caches the folder list for 3 minutes by default. Each meeting list request reads Granola again.
 It limits each agent to 60 Granola calls a minute.
 Change both limits under `granola:` in `config.yaml`.
 
@@ -1454,7 +1499,7 @@ Run `warden notion check` to see if Notion changed or added a tool.
 Run `warden notion check --accept` after you review the change.
 Warden does not call a new Notion tool until you review it.
 Warden never calls account, session or agent tools, such as `notion-get-self`.
-Run `warden notion disconnect` to delete the stored tokens.
+Run `warden notion disconnect` to delete the stored tokens and all Always allow rules for Notion.
 To end access at once, also remove Warden under Settings > Connections in Notion.
 
 ### Tools
@@ -1513,7 +1558,8 @@ Superlist has no read-only sign-in. The sign-in gives access to your full Superl
 For agents, Warden calls only the six Superlist tools that it needs. During the sign-in it also calls `whoami`, to see the account. It never edits, completes, deletes, assigns or shares a task.
 
 To sign in again, run `warden superlist connect` again. Warden asks Superlist which account signed in.
-For another account, or when Superlist does not say it clearly, Warden first does steps 1 to 3 of [Disconnect](#disconnect).
+For another account, or when Superlist does not say it clearly, Warden first does all steps of [Disconnect](#disconnect). Then it stores the new sign-in.
+If one of these steps fails, Warden does not store the new sign-in.
 A rule or an approval for one account then never applies to another account.
 
 Run `warden superlist check` to see if Superlist changed a tool.

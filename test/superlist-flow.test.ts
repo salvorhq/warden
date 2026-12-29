@@ -35,7 +35,7 @@ beforeEach(async () => {
   fake = await startFakeSuperlist();
   clock = Date.now();
   const vault = new SuperlistVault(home);
-  await connectSuperlist({ mcpUrl: fake.mcpUrl, vault, onNewAccount: () => undefined, out: () => undefined, openUrl: async (url) => { await fake.approve(url); } });
+  await connectSuperlist({ mcpUrl: fake.mcpUrl, vault, store: (_credentials, save) => save(), out: () => undefined, openUrl: async (url) => { await fake.approve(url); } });
   app = makeApp({}, () => new Date(clock), { superlistHome: home }, `superlist: { mcp_url: "${fake.mcpUrl}" }`);
   fake.calls.length = 0;
 });
@@ -416,7 +416,7 @@ async function accountB(expired = false) {
   try {
     const vault = new SuperlistVault(other);
     fake.state.account = OTHER;
-    await connectSuperlist({ mcpUrl: fake.mcpUrl, vault, onNewAccount: () => undefined, out: () => undefined, openUrl: async (url) => { await fake.approve(url); } });
+    await connectSuperlist({ mcpUrl: fake.mcpUrl, vault, store: (_credentials, save) => save(), out: () => undefined, openUrl: async (url) => { await fake.approve(url); } });
     const signIn = vault.load()!;
     if (expired) signIn.tokens.expires_at = 0;
     fake.calls.length = 0;

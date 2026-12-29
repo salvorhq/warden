@@ -32,6 +32,8 @@ export interface PendingRequest {
    * and the old JSON as its payload. A vault request has no payload.
    */
   payload: PendingPayload | null;
+  /** The connection counter at the start of the call that made this request (self-hosted: connectionMark). Absent: an old row, hosted Warden or a vault request. */
+  connections?: string;
   items: PendingItemRow[];
 }
 
@@ -84,17 +86,24 @@ export interface ClearRule {
 }
 const isCleared = (stored: PendingPayload | null): boolean => (stored?.payload as { cleared?: unknown } | null | undefined)?.cleared === true;
 
+/** The counter sits next to the payload in the envelope, so the connector never sees it. */
+function readConnections(json: string | null): string | undefined {
+  const value = json ? JSON.parse(json) as Record<string, unknown> | null : null;
+  return value?.[ENVELOPE] === 1 && typeof value.connections === "string" ? value.connections : undefined;
+}
+
 /** `native_approval` is a column of an old release. It has no effect. */
-type StoredRequest = Omit<PendingRequest, "items" | "payload"> & { native_approval: number; operation: string | null };
+type StoredRequest = Omit<PendingRequest, "items" | "payload" | "connections"> & { native_approval: number; operation: string | null };
 
 /** what a request is now, for the web pages. Read only: it never applies expiry. */
 export type RequestWaitState = "waiting" | "expired" | "settled";
 
 const OPEN_STATES = ["pending", "approved_once", "approved_always"] as const;
 
-/** `finished` comes right after the envelope mark, so HELD finds it. */
-const envelopeOf = (p: { connector: string; version: number; payload: unknown; finished?: unknown }): string =>
-  JSON.stringify({ [ENVELOPE]: 1, ...(p.finished === undefined ? {} : { [DONE]: p.finished }), connector: p.connector, version: p.version, payload: p.payload });
+/** `finished` comes right after the envelope mark, so HELD finds it. `connections` is no content, so it stays when the content goes. */
+const envelopeOf = (p: { connector: string; version: number; payload: unknown; finished?: unknown }, connections?: string): string =>
+  JSON.stringify({ [ENVELOPE]: 1, ...(p.finished === undefined ? {} : { [DONE]: p.finished }), connector: p.connector, version: p.version, payload: p.payload,
+    ...(connections !== undefined ? { connections } : {}) });
 
 const STATE_FOR: Record<ItemAnswer, ItemState> = {
   allow_once: "approved_once",
@@ -150,7 +159,7 @@ export class PendingStore {
       if (states.includes("delivered") && this.now().toISOString() < row.expires_at &&
         !statement(this.db, "SELECT 1 FROM write_executions WHERE request_id = ? AND state <> 'failed_before_send'").get(id)) return false;
       const { rule } = found;
-      const operation = envelopeOf({ connector: found.connector, version: stored.version ?? found.version, payload: rule.clear(stored.payload) });
+      const operation = envelopeOf({ connector: found.connector, version: stored.version ?? found.version, payload: rule.clear(stored.payload) }, readConnections(row.operation));
       statement(this.db, "UPDATE pending_requests SET operation = ? WHERE id = ?").run(operation, id);
       if (rule.question) statement(this.db, "UPDATE pending_requests SET question = ? WHERE id = ?").run(rule.question(stored.payload), id);
       if (rule.agentText === "clear") statement(this.db, "UPDATE pending_requests SET purpose = '', task_id = NULL WHERE id = ?").run(id);
@@ -186,6 +195,7 @@ export class PendingStore {
       items: ApprovalItem[];
       /** The connector's payload. The store keeps it as JSON and never reads it. A vault request has none. */
       payload?: { connector: string; version: number; payload: unknown; finished?: unknown } | null;
+      connections?: string;
     },
     ttlHours: number,
   ): PendingRequest {
@@ -198,7 +208,7 @@ export class PendingStore {
       statement(this.db, "INSERT INTO pending_requests (id, agent, approval_mode, question, purpose, task_id, created_at, expires_at, operation) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
         .run(id, input.agent, input.approvalMode ?? "client",
           input.question, input.purpose, input.taskId, created.toISOString(), expires.toISOString(),
-          input.payload ? envelopeOf(input.payload) : null);
+          input.payload ? envelopeOf(input.payload, input.connections) : null);
       const stmt = statement(this.db,
         "INSERT INTO pending_items (request_id, resource, description, reason, state, count) VALUES (?, ?, ?, ?, 'pending', ?)",
       );
@@ -259,7 +269,8 @@ export class PendingStore {
     const items = statement(this.db, "SELECT resource, description, reason, state, count FROM pending_items WHERE request_id = ? ORDER BY rowid")
       .all(req.id) as PendingItemRow[];
     const { native_approval: _native, operation, ...stored } = req;
-    return { ...stored, payload: readPayload(operation), items };
+    const connections = readConnections(operation);
+    return { ...stored, payload: readPayload(operation), ...(connections !== undefined ? { connections } : {}), items };
   }
 
   /**

@@ -87,7 +87,7 @@ export interface ConnectionsStatus {
   accounts: EmailAccountRow[];
   notion: NotionStatus;
   granola: GranolaStatus;
-  /** Absent: this host has no Superlist connector. */
+  /** Absent: this host does not offer Superlist. */
   superlist?: SuperlistStatus;
   calendar: CalendarAccess[];
   drive: DriveAccess[];

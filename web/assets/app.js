@@ -259,7 +259,14 @@ if (kind) {
     }
     if (op) {
       op.hidden = k === "vault";
-      if (k === "vault") op.querySelector("select").value = "*";
+      const select = op.querySelector("select");
+      // Superlist has only some kinds of request. The server refuses the others.
+      const superlist = k.startsWith("superlist-");
+      for (const option of op.querySelectorAll?.("[data-not-superlist]") ?? []) {
+        option.hidden = option.disabled = superlist;
+        if (superlist && option.selected) select.value = "*";
+      }
+      if (k === "vault") select.value = "*";
     }
   };
   kind.addEventListener("change", sync);
@@ -635,6 +642,7 @@ const flashMessages = {
     google: ['Google is disconnected.'],
     granola: ['Granola is disconnected.'],
     notion: ['Notion is disconnected.'],
+    superlist: ['Superlist is disconnected.'],
   },
 };
 

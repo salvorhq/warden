@@ -4,6 +4,7 @@ import type { DriveOptIn, RuleOperation, WriteRuleOperation } from "../messages/
 import type { RuleRow, RuleStore } from "../rules.js";
 import type { RuleDecision } from "../types.js";
 import { ACCOUNT_SCOPE } from "../messages/email/uri.js";
+import { SUPERLIST_RULE_OPERATIONS } from "../superlist/hosted/types.js";
 import { INBOX, listIdOf } from "../superlist/types.js";
 import { ruleAgent, takesOperation } from "./targets.js";
 import { RULE_OPERATIONS, RuleChangedError } from "../rules.js";
@@ -28,6 +29,8 @@ export interface SourceWrites {
   neverAllow?: { operations: ReadonlySet<Write>; error: string; denyOnly?: true };
   /** false: the source has no digest, so a digest rule means nothing. */
   digest: boolean;
+  /** Every operation that a rule can name, when the source has fewer than the others. A rule on another one has no effect. */
+  only?: readonly string[];
 }
 
 /**
@@ -52,15 +55,16 @@ export const SOURCE_WRITES: Readonly<Record<string, SourceWrites>> = Object.free
     writeAllowOn: (resource: string) => /^gdrive:folder:[A-Za-z0-9_-]{1,200}$/.test(resource),
     writeAllowError: "To let an agent change files without asking you, choose one Drive folder.", digest: false,
   },
+  // Hosted Warden only reads Superlist, so no rule there can name a change of it. Self-hosted: SELF_HOSTED_WRITES.
   superlist: {
-    label: "Superlist", writes: new Set<WriteRuleOperation>(["create"]),
-    writeAllowOn: (resource: string) => resource === INBOX || listIdOf(resource) !== null,
-    writeAllowError: "To let an agent add tasks without asking you, choose one Superlist list or the inbox.", digest: false,
+    label: "Superlist", writes: new Set<WriteRuleOperation>(), writeAllowOn: () => false,
+    writeAllowError: "Warden only reads Superlist.", digest: false, only: SUPERLIST_RULE_OPERATIONS,
   },
 });
 
 /**
  * What only self-hosted Warden can write. The hosted service cannot, so SOURCE_WRITES is the default.
+ * Superlist: it can also add a task (SuperlistPolicy.create).
  * Calendar: it can also change an event that exists already (CalendarEditPolicy). No rule allows a deletion, and an Allow for a
  * change counts only for an event without guests.
  * Drive: it can also move a file to the trash, restore it and copy it (DriveEditPolicy). "delete" is the move to the trash. An Ask
@@ -72,6 +76,11 @@ export const SOURCE_WRITES: Readonly<Record<string, SourceWrites>> = Object.free
  */
 export const SELF_HOSTED_WRITES: Readonly<Record<string, SourceWrites>> = Object.freeze({
   ...SOURCE_WRITES,
+  superlist: {
+    label: "Superlist", writes: new Set<WriteRuleOperation>(["create"]),
+    writeAllowOn: (resource: string) => resource === INBOX || listIdOf(resource) !== null,
+    writeAllowError: "To let an agent add tasks without asking you, choose one Superlist list or the inbox.", digest: false,
+  },
   gcal: {
     ...SOURCE_WRITES.gcal!, writes: new Set<WriteRuleOperation>(["create", "update", "delete"]),
     writeAllowError: "To let an agent add or change events without asking you, choose one calendar.",
@@ -106,6 +115,7 @@ export function writeOperationsOf(resource: string): ReadonlySet<Write> {
 
 export function checkWriteRule(resource: string, operation: string, decision: string, sources = SOURCE_WRITES): void {
   const entry = sourceWritesOf(resource, sources);
+  if (entry?.only && !entry.only.includes(operation)) throw new RuleInputError(`${entry.label} rules can limit only searching, or opening and reading.`);
   if (operation === "digest" && entry && !entry.digest) throw new RuleInputError(`${entry.label} has no digest. Choose another kind of request.`);
   if (!isWriteOperation(operation)) return;
   if (!entry?.writes.has(operation as Write)) {

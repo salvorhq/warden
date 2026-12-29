@@ -48,6 +48,12 @@ export { notConnectedCredentials, type ConnectorCredentials, type ConnectorCrede
 // Review R-MAJ-3: the read-only view and the narrow writes that a broker adapter implements.
 export type { ConnectorView, ExpectedCredential, GranolaConnectorView, NotionConnectorView, NotionToolAcceptance, ToolAcceptance } from "./ports/connector-credentials.js";
 
+// Superlist, read only (options.superlistFetch turns it on). The adapter throws SuperlistConnectionError for another
+// connection. The allowlist is what the hosted caller pins at the connection.
+export type { SuperlistConnectorView, SuperlistCredentialSource } from "./ports/connector-credentials.js";
+export { SuperlistConnectionError } from "./superlist/provider.js";
+export { SUPERLIST_ALLOWLIST } from "./superlist/hosted/mapping.js";
+
 // Review M11 (CP-3), round 2 finding 9: the Google API factories. The context gives each class options.googleFetch. A
 // hosted caller that builds its own (calendarApiFor, driveApiFor, emailAdapterFor) uses these factories, which refuse
 // to build without fetchImpl. The classes themselves are not exported here, so their global fetch default is not.

@@ -845,7 +845,9 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
       try {
         await c.current();
         // One connection at a time: a new token must not keep the accounts and the rules of the old one.
-        if ((await beeper().status()).state !== "not_connected") return await connectionsView(c, 409, { kind: "error", text: "Beeper is connected already. Disconnect it first." });
+        const { state, problem } = await beeper().status();
+        if (problem) return await connectionsView(c, 409, { kind: "error", text: `${problem.detail}. ${problem.fix}` });
+        if (state !== "not_connected") return await connectionsView(c, 409, { kind: "error", text: "Beeper is connected already. Disconnect it first." });
         await beeper().connect({ url: url.includes("://") ? url : `http://${url}`, token: c.form!.get("token") ?? "" });
       } catch (error) {
         if (!(error instanceof BeeperSetupError)) throw error;
@@ -870,7 +872,10 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     add("beeper.disconnect", "POST", "/beeper/disconnect", "owner", async (c) => {
       if (!isConfirmed(c)) return askFirst(c, "connections", { question: `Disconnect Beeper? ${BEEPER_DISCONNECT_WARNING}`, label: "Disconnect", fields: [] });
       await c.current();
-      await beeper().disconnect();
+      try { await beeper().disconnect(); } catch (error) {
+        if (!(error instanceof BeeperSetupError)) throw error;
+        return connectionsView(c, 409, { kind: "error", text: error.message });
+      }
       return redirect(c.res, "/connections?ok=beeper-disconnected");
     });
   }

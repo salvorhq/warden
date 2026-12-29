@@ -68,7 +68,9 @@ export const beeper: Command = async (sub, rest, { io, openManaged }) => {
   try {
     switch (sub) {
       case "connect": {
-        if (part.status().state !== "not_connected") throw new Error("Beeper is connected already. Run warden beeper disconnect first.");
+        const { state, problem } = part.status();
+        if (problem) throw new Error(`${problem.detail}. ${problem.fix}`);
+        if (state !== "not_connected") throw new Error("Beeper is connected already. Run warden beeper disconnect first.");
         const accounts = await part.admin.connect({ url: values.url ?? DEFAULT_BEEPER_URL, token: await askToken(io) });
         const { app: name, version } = part.status();
         io.out(`Connected to ${oneLine([name, version].filter(Boolean).join(" "), 100)}. No account is on until you choose it.`);
@@ -98,6 +100,7 @@ export const beeper: Command = async (sub, rest, { io, openManaged }) => {
         const open = openSends(app.executions).map((e) => ({ id: e.command_id, tool: e.tool, chat: parseBeeperChat(e.resource)?.chat ?? "?", at: e.updated_at }));
         if (values.json) { io.out(JSON.stringify({ ...status, open }, null, 2)); return 0; }
         io.out(status.state === "ok" ? `Beeper is connected: ${oneLine([status.app, status.version].filter(Boolean).join(" "), 100)} at ${status.url}`
+          : status.problem ? `${status.problem.detail}. ${status.problem.fix}`
           : status.state === "unreadable" ? "Warden cannot read its Beeper token. Run warden beeper disconnect, then warden connect beeper." : "Beeper is not connected. Run warden connect beeper.");
         if (status.state === "ok") {
           io.out(status.accounts.length ? `Accounts: ${[...accountNames(status.accounts).values()].join(", ")}` : "No account is chosen. Run warden beeper accounts.");

@@ -442,6 +442,7 @@ function beeperService(b: BeeperStatus, now: number): ServiceRow {
     account: chosen.length === 1 ? `${chosen[0]!.network}${chosen[0]!.user ? ` (${chosen[0]!.user})` : ""}` : null, count: chosen.length > 1 ? plural(chosen.length, "account", "accounts") : null };
   if (b.state === "not_connected") return { ...base, state: "new", problems: [] };
   const again = html`<p>Disconnect Beeper, then connect it again. On the server, you can also run ${command("warden connect beeper")}.</p>`;
+  if (b.problem) return { ...base, state: "error", problems: [{ name: "Beeper", text: `${b.problem.detail}.`, action: "Check", reauth: false, fix: html`<p>${b.problem.fix}</p>` }] };
   if (b.state === "unreadable") return { ...base, state: "error", problems: [{ name: "Beeper", text: "Warden cannot read its Beeper token.", action: "Reconnect", reauth: true, fix: again }], disconnect: html`${BEEPER_DISCONNECT_WARNING}` };
   const details = facts([["Accounts", [...accountNames(chosen).values()].join(", ") || "None"], ["App", [b.app, b.version].filter(Boolean).join(" ")], ["Address", b.url?.replace("http://", "")],
     ["Drafts", b.drafts ? "On" : "Beeper 4.2.808 or later is needed"], ["Connected", b.connectedAt ? when(b.connectedAt, now) : null]]);

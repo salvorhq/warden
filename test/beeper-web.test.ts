@@ -62,6 +62,25 @@ const openedIn = (page: string): [string, string] => ["opened", /name="opened" v
 const connectionOf = (page: string): [string, string] => ["connection", /name="connection" value="([^"]+)"/.exec(dialogOf(page, "beeper-accounts"))![1]!];
 
 describe("the Integrations page", () => {
+  it("names a problem that a disconnect does not solve, and offers no disconnect", async () => {
+    const w = await web();
+    // The database has no record of a connection, as another database would.
+    w.app.db.exec("DELETE FROM integration_changes");
+    const page = await w.get("/connections");
+    expect(row(page)).not.toMatch(/Disconnect|Reconnect|Reauthenticate/);
+    const details = dialogOf(page, "beeper-details");
+    expect(details).toContain("Warden has no record of the stored Beeper connection in this database.");
+    expect(details).toContain("db_path");
+    expect(details).not.toMatch(/Disconnect|Reconnect|Reauthenticate/);
+    const refused = await w.post("/beeper/disconnect", [["confirmed", "1"]]);
+    const again = await w.post("/beeper/connect", [["token", TOKEN], ["url", w.beeper.url]]);
+    for (const { status, body } of [refused, again]) {
+      expect(status).toBe(409);
+      expect(seen(body)).toMatch(/Warden has no record of the stored Beeper connection in this database\..*db_path/);
+      expect(body).not.toContain("Disconnect it first");
+    }
+  });
+
   it("refuses an account form of an earlier connection, and one without a connection", async () => {
     const w = await web({ select: null });
     const old = connectionOf(await w.get("/connections?beeper=accounts"));

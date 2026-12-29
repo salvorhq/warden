@@ -5,7 +5,7 @@ import type { PendingStore } from "../pending.js";
 import type { BeeperAccountChoice } from "../ports/beeper.js";
 import { BeeperClient, BeeperError, loopbackOrigin, supportsDrafts, type BeeperAccount, type BeeperApi } from "./api.js";
 import type { BeeperConnection, BeeperVault, SelectedAccount } from "./credentials.js";
-import { BeeperSetupError } from "./errors.js";
+import { BeeperSetupError, BeeperStateError } from "./errors.js";
 import { sha256 } from "./text.js";
 
 /** Runs the end of a connection (src/runtime/disconnect.ts): it deletes the Allow rules with this audit note, then runs `finish`, in one transaction. It returns the number of deleted rules. */
@@ -21,11 +21,15 @@ export interface BeeperStatus {
   accounts: Array<{ id: string; network: string; user: string | null; named?: boolean }>;
   app: string | null; version: string | null; url: string | null; connectedAt: string | null;
   drafts: boolean;
+  /** With "unreadable": the token is not the cause, and a disconnect does not help. */
+  problem?: { detail: string; fix: string };
 }
 export function beeperStatus(vault: BeeperVault): BeeperStatus {
   const none = { accounts: [], app: null, version: null, url: null, connectedAt: null, drafts: false };
   let c: BeeperConnection | null;
-  try { c = vault.load(); } catch { return { state: "unreadable", ...none }; }
+  try { c = vault.load(); } catch (error) {
+    return { state: "unreadable", ...none, ...(error instanceof BeeperStateError ? { problem: { detail: error.detail, fix: error.fix } } : {}) };
+  }
   return c ? { state: "ok", accounts: c.accounts.map(({ id, network, user, named }) => ({ id, network, user, named: named !== false })), app: c.app, version: c.version, url: c.url, connectedAt: c.connected_at, drafts: supportsDrafts(c.version) } : { state: "not_connected", ...none };
 }
 
@@ -109,6 +113,8 @@ export async function selectBeeperAccounts(vault: BeeperVault, ids: readonly str
  * The rules and the requests go first, each with an audit entry, and the credential file goes last, in one transaction. When it fails, the connection stays too.
  */
 export function disconnectBeeper(o: { vault: BeeperVault; end: EndConnection; pending: Pick<PendingStore, "listOpen" | "deny">; audit: Pick<AuditLog, "append">; now: () => Date }): { rules: number } {
+  // It throws when Warden cannot tell, or when another database started the connection. Only that database can end it and its rules.
+  o.vault.present();
   const rules = o.end("beeper_disconnected", () => {
     for (const request of o.pending.listOpen("beeper")) {
       const denied = o.pending.deny(request.id, request.items.map((item) => item.resource));

@@ -9,13 +9,13 @@ import { beeperResumeFields, registerBeeperTools } from "../mcp/beeper.js";
 import type { BeeperPort } from "../ports/beeper.js";
 import type { Logger } from "../ports/logger.js";
 import type { App } from "../app.js";
-import { beeperEnded, endBeeper, startBeeper } from "./disconnect.js";
+import { beeperRecord, endBeeper, startBeeper } from "./disconnect.js";
 
 /** A request that ends clears its text. This timer ends the requests that nobody opens again. It starts with the first open request. */
 const SWEEP_MS = 60_000;
 
 export function localBeeper(o: { dir: string; db: App["db"]; now: () => Date; logger: Logger; fetchImpl?: typeof fetch }): BeeperPort {
-  const vault = new BeeperVault(o.dir, o.logger, (connection) => beeperEnded(o.db, connection));
+  const vault = new BeeperVault(o.dir, o.logger, (connection) => beeperRecord(o.db, connection));
   const fetchImpl = o.fetchImpl ?? fetch;
   return {
     open({ lifecycle, rules, executions, audit, pending, purposeFitMin, watch }) {

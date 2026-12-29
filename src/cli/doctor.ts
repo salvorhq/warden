@@ -9,7 +9,7 @@ import { staleCallbackUrl } from "../google/redirect.js";
 import { TokenStore } from "../google/tokens.js";
 import { BeeperVault } from "../beeper/credentials.js";
 import { beeperStatus, type BeeperStatus } from "../beeper/manage.js";
-import { beeperEnded } from "../runtime/disconnect.js";
+import { beeperRecord } from "../runtime/disconnect.js";
 import { GranolaVault } from "../granola/credentials.js";
 import { SuperlistVault } from "../superlist/credentials.js";
 import { LIST_EMAIL_ACCOUNTS, type EmailAccountRow } from "../messages/email/accounts.js";
@@ -68,7 +68,7 @@ function readOnlyChecks(config: Config): Checks {
   };
 }
 
-/** The database knows which connections ended. Without a database, no connection has ended. A database that Warden cannot read gives "unreadable". */
+/** The database knows which connections started and ended. An absent database knows none. A database that Warden cannot read gives "unreadable" with a problem. */
 async function readBeeperStatus(config: Config): Promise<BeeperStatus> {
   let db: Awaited<ReturnType<typeof openDiagnosticDb>>;
   let failed: unknown;
@@ -76,7 +76,7 @@ async function readBeeperStatus(config: Config): Promise<BeeperStatus> {
   try {
     return beeperStatus(new BeeperVault(paths.upstreamDir("beeper"), undefined, (connection) => {
       if (failed) throw failed;
-      return db ? beeperEnded(db, connection) : false;
+      return db ? beeperRecord(db, connection) : "unknown";
     }));
   } finally { db?.close(); }
 }
@@ -178,7 +178,8 @@ export async function doctorRows(only: string | undefined, config: Config, openA
   }
   if (want("beeper")) {
     const b = await readBeeperStatus(config);
-    if (b.state === "unreadable") rows.push({ source: "beeper", status: "fail", detail: "the stored token cannot be read", fix: "warden beeper disconnect" });
+    if (b.problem) rows.push({ source: "beeper", status: "fail", ...b.problem });
+    else if (b.state === "unreadable") rows.push({ source: "beeper", status: "fail", detail: "the stored token cannot be read", fix: "warden beeper disconnect" });
     else if (b.state === "not_connected") rows.push({ source: "beeper", status: "warn", detail: "not connected", fix: "warden connect beeper", unset: true });
     else rows.push(b.accounts.length ? { source: "beeper", status: "ok", detail: `connected, ${b.accounts.length} ${b.accounts.length === 1 ? "account" : "accounts"}` }
       : { source: "beeper", status: "warn", detail: "connected, no account chosen", fix: "warden beeper accounts" });

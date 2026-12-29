@@ -3,12 +3,12 @@
  * One encrypted file (AES-256-GCM, mode 0600) and its key in <home>/beeper, as for the other connectors (src/upstream/vault.ts).
  * Beeper has no refresh token and no OAuth client, so it has its own small vault.
  */
-import { BeeperSetupError } from "./errors.js";
+import { BeeperSetupError, BeeperStateError } from "./errors.js";
 import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
 import { chmodSync, closeSync, existsSync, fsyncSync, openSync, readFileSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { silentLogger, type Logger } from "../ports/logger.js";
-import { checkSecretFile, filePresent, statStamp } from "../ports/secret-files.js";
+import { checkSecretFile, statStamp } from "../ports/secret-files.js";
 import { privateWrite } from "../token-files.js";
 import { loopbackOrigin } from "./api.js";
 import { sha256 } from "./text.js";
@@ -42,6 +42,9 @@ export class BeeperVaultError extends BeeperSetupError {
 
 const codeOf = (error: unknown): string => (error as { code?: string }).code ?? "error";
 
+/** The token file. `connection`: the ID, which is no secret. A file of an earlier version has it only in the encrypted part. */
+interface Box { v: number; connection?: unknown; iv: string; tag: string; data: string }
+
 const isAccount = (v: unknown): v is SelectedAccount => {
   const a = v as SelectedAccount | null;
   return !!a && isBeeperId(a.id) && isBeeperId(a.userId) && typeof a.network === "string" && (a.user === null || typeof a.user === "string");
@@ -53,54 +56,92 @@ function isConnection(v: unknown): v is BeeperConnection {
 }
 
 /**
- * Whether the database says that a connection ended (beeperEnded in src/runtime/disconnect.ts). With an ID: that connection. Without
- * one: every connection that ever started, so stored files have no use, whatever they hold.
+ * What the database knows about a connection (beeperRecord in src/runtime/disconnect.ts). "live": it started and did not end. "ended".
+ * "unknown": this database never started it, so another database can have its rules and its end. Without an ID, for files that name no
+ * connection: "live" while the last connection of this database did not end, and "unknown" when this database never had one.
  */
-export type ConnectionEnded = (connection?: string) => boolean;
+export type ConnectionRecord = (connection?: string) => "live" | "ended" | "unknown";
 
 /**
- * The files alone do not make a connection: a power loss can bring the files of an ended connection back. `ended` finds them, and
+ * The files alone do not make a connection: a power loss can bring the files of an ended connection back. `record` finds them, and
  * the vault then acts as if they were absent. The next connection replaces them, and the next disconnect deletes them.
  */
 export class BeeperVault {
   private cache: { stamp: string; value: BeeperConnection } | null = null;
-  constructor(readonly folder: string, private readonly logger: Logger = silentLogger, private readonly ended: ConnectionEnded = () => false) {}
+  constructor(readonly folder: string, private readonly logger: Logger = silentLogger, private readonly record: ConnectionRecord = () => "live") {}
   private get file(): string { return join(this.folder, "credentials.enc"); }
   private get keyFile(): string { return join(this.folder, "key"); }
 
-  exists(): boolean { return existsSync(this.file); }
-  /** A connection is stored and did not end, also when Warden cannot read it. As exists(), but it throws when Warden cannot tell, such as for a folder without access. A new connection needs this check. */
+  /**
+   * A connection is stored and did not end, also when Warden cannot read it. It throws BeeperStateError when Warden cannot tell, such as
+   * for a folder without access, and for the connection of another database. A new connection and a disconnect need this check.
+   */
   present(): boolean {
-    try { if (!filePresent(this.file)) return false; } catch (error) {
-      throw new BeeperSetupError(`Warden cannot access its Beeper files (${codeOf(error)}). The connection did not change. Check the permissions of ${this.folder} and try again.`);
+    try { return this.load() !== null; } catch (error) {
+      if (error instanceof BeeperVaultError) return true;
+      throw error;
     }
-    try { return this.load() !== null; } catch { return true; }
   }
   /** Changes with each save and removal. It reads no content. */
   version(): string {
     return `${statStamp(this.file) ?? "-"}|${statStamp(this.keyFile) ?? "-"}`;
   }
 
-  /** null: no connection is stored, or the stored one ended. */
+  /**
+   * null: no connection is stored, or the stored one ended. BeeperVaultError: one is stored, and Warden cannot read it.
+   * BeeperStateError: Warden cannot tell, or another database started the connection.
+   */
   load(): BeeperConnection | null {
-    if (!this.exists()) { this.cache = null; return null; }
+    const stored = this.stored();
+    if (!stored) { this.cache = null; return null; }
+    let record: ReturnType<ConnectionRecord>;
+    try { record = this.record(stored.connection); } catch (error) {
+      throw new BeeperStateError(`Warden cannot read its database (${codeOf(error)})`, "Check the database path, file permissions and Warden version.");
+    }
+    if (record === "ended") return null;
+    if (record === "unknown") {
+      throw new BeeperStateError("Warden has no record of the stored Beeper connection in this database",
+        `Another database probably has it. Write the full path of that database as db_path in the config. If that database is gone, delete the folder ${this.folder}, then connect Beeper again.`);
+    }
+    if (!stored.value) throw new BeeperVaultError();
+    return structuredClone(stored.value);
+  }
+
+  /**
+   * What the files hold. null: the token file is confirmed absent. The one read decides that: a second check could fail and look like
+   * an absent file. `value` is null for files that Warden cannot use. The ID is also outside the encrypted part, so a damaged key does not hide it.
+   */
+  private stored(): { connection?: string | undefined; value: BeeperConnection | null } | null {
+    const stamp = this.version();
+    if (this.cache?.stamp === stamp) return { connection: this.cache.value.connection, value: this.cache.value };
+    let text: string;
+    try { text = readFileSync(this.file, "utf8"); } catch (error) {
+      if (codeOf(error) === "ENOENT") return null;
+      throw new BeeperStateError(`Warden cannot access its Beeper files (${codeOf(error)})`, `Check the permissions of ${this.folder} and try again.`);
+    }
+    let connection: string | undefined;
+    // The cause can quote a file, so it stays out.
     try {
-      if (this.ended()) { this.cache = null; return null; }
-      const stamp = this.version();
-      if (this.cache?.stamp === stamp) return this.ended(this.cache.value.connection) ? null : structuredClone(this.cache.value);
-      this.keepKeyPrivate();
-      checkSecretFile(this.file, { kind: "beeper_credentials", onBad: "warn", logger: this.logger });
-      const key = Buffer.from(readFileSync(this.keyFile, "utf8").trim(), "hex");
-      const box = JSON.parse(readFileSync(this.file, "utf8")) as { v: number; iv: string; tag: string; data: string };
-      if (box.v !== 1) throw new BeeperVaultError();
-      const decipher = createDecipheriv("aes-256-gcm", key, Buffer.from(box.iv, "base64"));
-      decipher.setAAD(Buffer.from(AAD));
-      decipher.setAuthTag(Buffer.from(box.tag, "base64"));
-      const value: unknown = JSON.parse(Buffer.concat([decipher.update(Buffer.from(box.data, "base64")), decipher.final()]).toString("utf8"));
-      if (!isConnection(value)) throw new BeeperVaultError();
-      if (this.version() === stamp) this.cache = { stamp, value };
-      return this.ended(value.connection) ? null : structuredClone(value);
-    } catch { throw new BeeperVaultError(); /* The cause can quote a file, so it stays out. */ }
+      const box = JSON.parse(text) as Box;
+      if (typeof box.connection === "string") connection = box.connection;
+      const value = this.decrypt(box);
+      if (connection !== undefined && connection !== value.connection) return { connection, value: null };
+      // Without a stamp of the token file, the cache could outlive the file.
+      if (!stamp.startsWith("-") && this.version() === stamp) this.cache = { stamp, value };
+      return { connection: value.connection, value };
+    } catch { return { connection, value: null }; }
+  }
+  private decrypt(box: Box): BeeperConnection {
+    this.keepKeyPrivate();
+    checkSecretFile(this.file, { kind: "beeper_credentials", onBad: "warn", logger: this.logger });
+    const key = Buffer.from(readFileSync(this.keyFile, "utf8").trim(), "hex");
+    if (box.v !== 1) throw new BeeperVaultError();
+    const decipher = createDecipheriv("aes-256-gcm", key, Buffer.from(box.iv, "base64"));
+    decipher.setAAD(Buffer.from(AAD));
+    decipher.setAuthTag(Buffer.from(box.tag, "base64"));
+    const value: unknown = JSON.parse(Buffer.concat([decipher.update(Buffer.from(box.data, "base64")), decipher.final()]).toString("utf8"));
+    if (!isConnection(value)) throw new BeeperVaultError();
+    return value;
   }
 
   save(value: BeeperConnection): void {
@@ -110,7 +151,7 @@ export class BeeperVault {
     const cipher = createCipheriv("aes-256-gcm", key, iv);
     cipher.setAAD(Buffer.from(AAD));
     const data = Buffer.concat([cipher.update(JSON.stringify(value), "utf8"), cipher.final()]);
-    privateWrite(this.file, JSON.stringify({ v: 1, iv: iv.toString("base64"), tag: cipher.getAuthTag().toString("base64"), data: data.toString("base64") }));
+    privateWrite(this.file, JSON.stringify({ v: 1, connection: value.connection, iv: iv.toString("base64"), tag: cipher.getAuthTag().toString("base64"), data: data.toString("base64") }));
   }
 
   /** It throws when Warden cannot change the mode, such as for a key file of another user. */

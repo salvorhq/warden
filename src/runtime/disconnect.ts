@@ -20,6 +20,7 @@
  */
 import { randomUUID } from "node:crypto";
 import type { App } from "../app.js";
+import type { ConnectionRecord } from "../beeper/credentials.js";
 import { ACCOUNT_SCOPE, EMAIL_MESSAGE_URI, EMAIL_THREAD_URI } from "../messages/email/uri.js";
 import type { CredentialRef } from "../ports/credentials.js";
 import type { TokenSet } from "../google/oauth.js";
@@ -73,7 +74,7 @@ function connected(app: FilesApp, ref: CredentialRef): boolean {
  * Local only: the hosted schema has no such tables.
  * integration_changes: the number of the last start or end of a connection, for each integration ("notion") and each Google
  * account ("google:work"). One counter gives all numbers. "google" changes when no other Google account is connected.
- * Beeper has two more kinds of row: the last end ("beeper_ended"), and the start of each connection ("beeper:<connection ID>"). See beeperEnded.
+ * Beeper has two more kinds of row: the last end ("beeper_ended"), and the start of each connection ("beeper:<connection ID>"). See beeperRecord.
  * google_disconnects: a disconnect that started and did not finish. The random ID binds it to one connection, because a later
  * connection can have the same account ID.
  * superlist_ended: the random ID of each Superlist connection that ended. No later connection can use it (endedConnection).
@@ -321,30 +322,32 @@ type RulesApp = Pick<App, "db" | "rules" | "audit"> & { now: () => Date };
 const BEEPER_ENDED = "beeper_ended";
 const beeperStart = (connection: string): string => `beeper:${connection}`;
 
-/** Counts the end of every Beeper connection until now and deletes their allow rules. The caller holds the transaction. */
-function takeBeeperAllows(app: RulesApp, note: string): number {
-  countChange(app, ["beeper", BEEPER_ENDED]);
+/** Counts the end of every Beeper connection until now and deletes their allow rules. `next`: more keys with the same number. The caller holds the transaction. */
+function takeBeeperAllows(app: RulesApp, note: string, next: string[] = []): number {
+  countChange(app, ["beeper", BEEPER_ENDED, ...next]);
   return new RuleChanges(app.db, app.rules, app.audit, app.now).removeAllows((resource) => integrationOf(resource) === "beeper", note);
 }
 
 /**
- * Whether the Beeper connection with this ID ended: it did not start after the last end. Without an ID: no connection started after
- * the last end. The end needs no ID, so it also counts for a connection that Warden could not read then. Before the first end that
- * the database knows, nothing ended. It is one read, it creates no table, and it never waits for a writer.
+ * What this database knows about the Beeper connection with this ID (ConnectionRecord). "ended": it did not start after the last end.
+ * "unknown": it has no start here, so another database started it. Without an ID: about the last connection of this database. The end
+ * needs no ID, so it also counts for a connection that Warden could not read then. It is one read, it creates no table, and it never
+ * waits for a writer.
  */
-export function beeperEnded(db: { prepare(sql: string): { all(...values: string[]): unknown[] } }, connection?: string): boolean {
+export function beeperRecord(db: { prepare(sql: string): { all(...values: string[]): unknown[] } }, connection?: string): ReturnType<ConnectionRecord> {
   let rows: Array<{ integration: string; change: number }>;
   const start = connection === undefined ? "beeper" : beeperStart(connection);
   try {
     rows = db.prepare("SELECT integration, change FROM integration_changes WHERE integration IN (?, ?)").all(BEEPER_ENDED, start) as typeof rows;
   } catch (error) {
     // No connection has started or ended yet.
-    if (/no such table/.test((error as Error).message)) return false;
+    if (/no such table/.test((error as Error).message)) return "unknown";
     throw error;
   }
-  const change = (key: string) => rows.find((row) => row.integration === key)?.change ?? 0;
-  const end = change(BEEPER_ENDED);
-  return end > 0 && change(start) <= end;
+  const change = (key: string) => rows.find((row) => row.integration === key)?.change;
+  const started = change(start);
+  if (started === undefined) return "unknown";
+  return started <= (change(BEEPER_ENDED) ?? 0) ? "ended" : "live";
 }
 
 /** Ends the Beeper connection: its allow rules, then `finish`, which removes the credential file as its last step. It returns the number of deleted rules. */
@@ -362,13 +365,14 @@ export function endBeeper(app: RulesApp, note: string, finish: () => void): numb
  * another command changed the connection between the two. `connected` reads the vault under the write lock, before any rule goes:
  * a slow command can come here after another command connected, and the rules then belong to that connection.
  * It throws when Warden cannot tell, and then no rule goes.
- * The save goes before the count. Until the count, files that came back from an ended connection do not stop the save (beeperEnded).
- * When the commit fails after the save, the saved connection never started, so it is not connected.
+ * The first transaction already names the new connection, with the number of the end, so it counts as ended until it starts. When the
+ * second commit fails after the save, the saved files are then not connected, and this database still knows that they are its own.
+ * The save goes before the count. Until the count, files that came back from an ended connection do not stop the save (beeperRecord).
  */
 export function startBeeper(app: RulesApp, connection: string, connected: () => boolean, save: () => void): boolean {
   const change = durably(app, () => {
     if (connected()) return undefined;
-    takeBeeperAllows(app, "Left from an earlier connection to Beeper");
+    takeBeeperAllows(app, "Left from an earlier connection to Beeper", [beeperStart(connection)]);
     return changeOf(app, "beeper");
   });
   if (change === undefined) return false;

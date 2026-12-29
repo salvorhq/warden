@@ -28,12 +28,22 @@ import { hostedApp, hostedPorts } from "./helpers/hosted-app.js";
 /**
  * close: the next closeSync closes the file and then reports an error, as a disk with a fault can. sync: each fsyncSync fails.
  * open: openSync of this path fails. chmod: chmodSync of this path fails, as for a file of another user.
+ * denied: the access number `deniedAt` to this path fails, and the ones before and after it work. existsSync then says false, as the real one does.
  */
-const fault = vi.hoisted(() => ({ close: false, sync: false, open: "", chmod: "" }));
+const NO_FAULT = vi.hoisted(() => ({ close: false, sync: false, open: "", chmod: "", denied: "", deniedAt: 0 }));
+const fault = vi.hoisted(() => ({ close: false, sync: false, open: "", chmod: "", denied: "", deniedAt: 0 }));
 vi.mock("node:fs", async (original) => {
   const fs = await original<typeof import("node:fs")>();
   const failed = (code: string, call: string) => Object.assign(new Error(`${code}: ${call}`), { code });
+  const denied = (path: unknown) => path === fault.denied && --fault.deniedAt === 0;
+  const checked = <T extends (...args: never[]) => unknown>(call: T, name: string): T => ((...args: Parameters<T>) => {
+    if (denied(args[0])) throw failed("EACCES", name);
+    return call(...args);
+  }) as T;
   return { ...fs,
+    existsSync: (path: string) => !denied(path) && fs.existsSync(path),
+    statSync: checked(fs.statSync as never, "stat"),
+    readFileSync: checked(fs.readFileSync as never, "read"),
     closeSync: (fd: number) => {
       fs.closeSync(fd);
       if (fault.close) { fault.close = false; throw failed("EIO", "close"); }
@@ -47,7 +57,7 @@ vi.mock("node:fs", async (original) => {
 const BEEPER_TOOLS = ["beeper_create_draft", "beeper_list_chats", "beeper_read_messages", "beeper_search_messages", "beeper_send_draft", "beeper_send_message"];
 const TEXT = "A text that nobody else may see";
 
-afterEach(() => { Object.assign(fault, { close: false, sync: false, open: "", chmod: "" }); vi.unstubAllEnvs(); vi.unstubAllGlobals(); });
+afterEach(() => { Object.assign(fault, NO_FAULT); vi.unstubAllEnvs(); vi.unstubAllGlobals(); });
 
 describe("the address", () => {
   it("takes only a loopback address", () => {
@@ -237,6 +247,31 @@ describe("two commands at the same time", () => {
     await expect(slow).rejects.toThrow("Another command changed the Beeper connection first");
     expect(new BeeperVault(s.home).load()).toEqual(before);
     expect(s.app.rules.list().map((r) => [r.resource, r.decision])).toEqual([[SAM, "allow"]]);
+    expect(s.audits()).toHaveLength(entries);
+  });
+
+  it.each([1, 2, 3, 4, 5, 6])("a slow connect keeps a newer connection, its rules and the counter when access %i to the token file fails", async (at) => {
+    const s = await setup({ connect: false, file: true });
+    let release!: () => void;
+    const held = new Promise<void>((done) => { release = done; });
+    const slowFetch = (async (...args: Parameters<typeof fetch>) => { await held; return fetch(...args); }) as typeof fetch;
+    const slowApp = makeApp({}, () => s.clock.now, { beeperHome: s.home, beeperFetch: slowFetch }, "", openDb(s.app.db.name));
+    onCleanup(() => slowApp.close());
+    const slow = slowApp.beeper!.admin.connect({ url: s.beeper.url, token: TOKEN });
+    await s.app.beeper!.admin.connect({ url: s.beeper.url, token: TOKEN });
+    await s.app.beeper!.admin.select(["telegram"]);
+    s.rule(SAM, "allow");
+    const before = new BeeperVault(s.home).load()!;
+    const mark = connectionMark(s.app.db);
+    const entries = s.audits().length;
+    Object.assign(fault, { denied: join(s.home, "credentials.enc"), deniedAt: at });
+    release();
+    await expect(slow).rejects.toThrow(BeeperSetupError);
+    Object.assign(fault, NO_FAULT);
+    expect(new BeeperVault(s.home).load()).toEqual(before);
+    expect(s.app.beeper!.status()).toMatchObject({ state: "ok", accounts: [{ id: "telegram" }] });
+    expect(s.app.rules.list().map((r) => [r.resource, r.decision])).toEqual([[SAM, "allow"]]);
+    expect(connectionMark(s.app.db)).toBe(mark);
     expect(s.audits()).toHaveLength(entries);
   });
 
@@ -593,6 +628,112 @@ describe("the files of an ended connection that come back", () => {
   });
 });
 
+describe("two databases with the same Beeper files", () => {
+  const OTHER = "Warden has no record of the stored Beeper connection in this database";
+  const files = (home: string) => ["credentials.enc", "key"].map((name) => [name, readFileSync(join(home, name), "utf8")] as const);
+  const restore = (home: string, old: ReturnType<typeof files>) => { for (const [name, text] of old) writeFileSync(join(home, name), text, { mode: 0o600 }); };
+  /** Warden with the same files and another database, as with a relative db_path and another working folder. */
+  const elsewhere = (s: Awaited<ReturnType<typeof setup>>) => {
+    const app = makeApp({}, () => s.clock.now, { beeperHome: s.home }, "", openDb(join(tempDir(), "warden.db")));
+    onCleanup(() => app.close());
+    return app;
+  };
+  /** The other database also had a connection of its own, and it ended. */
+  const withHistory = async (s: Awaited<ReturnType<typeof setup>>, app: typeof s.app) => {
+    await app.beeper!.admin.connect({ url: s.beeper.url, token: TOKEN });
+    await app.beeper!.admin.disconnect();
+  };
+  const expectRefused = async (s: Awaited<ReturnType<typeof setup>>, app: typeof s.app) => {
+    const before = files(s.home);
+    const mark = connectionMark(app.db);
+    const rules = app.rules.list();
+    s.beeper.calls.length = 0;
+    expect(app.beeper!.status()).toMatchObject({ state: "unreadable", accounts: [], problem: { detail: OTHER } });
+    expect(app.toolSet.available("beeper")).toBe(false);
+    expect((await app.beeper!.flow.listChats(s.ctx(s.allow()), { ...P }))).toMatchObject({ status: "not_available" });
+    await expect(app.beeper!.admin.accounts()).rejects.toThrow(OTHER);
+    await expect(app.beeper!.admin.select([])).rejects.toThrow(OTHER);
+    expect(s.beeper.calls).toEqual([]);
+    await expect(app.beeper!.admin.connect({ url: s.beeper.url, token: TOKEN })).rejects.toThrow(OTHER);
+    await expect(app.beeper!.admin.disconnect()).rejects.toThrow(OTHER);
+    expect(files(s.home)).toEqual(before);
+    expect(connectionMark(app.db)).toBe(mark);
+    expect(app.rules.list()).toEqual(rules);
+  };
+
+  it.each([["a new database", false], ["a database with an ended connection of its own", true]])("%s does not accept, replace or end the connection", async (_name, history) => {
+    const s = await setup({ connect: false, file: true });
+    const other = elsewhere(s);
+    if (history) await withHistory(s, other);
+    await s.app.beeper!.admin.connect({ url: s.beeper.url, token: TOKEN });
+    await s.app.beeper!.admin.select(["telegram"]);
+    s.rule(SAM, "allow");
+    other.rules.setOwnerRule("*", KIM, "deny");
+    await expectRefused(s, other);
+    expect(s.app.beeper!.status()).toMatchObject({ state: "ok", accounts: [{ id: "telegram" }] });
+    expect(s.app.rules.list()).toHaveLength(1);
+  });
+
+  it.each([["a new database", false], ["a database with an ended connection of its own", true]])("%s does not accept an ended connection whose files come back", async (_name, history) => {
+    const s = await setup({ connect: false, file: true });
+    const other = elsewhere(s);
+    if (history) await withHistory(s, other);
+    await s.app.beeper!.admin.connect({ url: s.beeper.url, token: TOKEN });
+    await s.app.beeper!.admin.select(["telegram"]);
+    const old = files(s.home);
+    await s.app.beeper!.admin.disconnect();
+    restore(s.home, old);
+    await expectRefused(s, other);
+    expect(s.app.beeper!.status().state).toBe("not_connected");
+  });
+
+  it("does not replace or end the connection of the other database when the key is damaged", async () => {
+    const s = await setup({ connect: false, file: true });
+    const other = elsewhere(s);
+    await withHistory(s, other);
+    await s.app.beeper!.admin.connect({ url: s.beeper.url, token: TOKEN });
+    writeFileSync(join(s.home, "key"), "not a key", { mode: 0o600 });
+    await expectRefused(s, other);
+    // The database that started it can still end it.
+    await s.app.beeper!.admin.disconnect();
+    expect(readdirSync(s.home)).toEqual([]);
+  });
+
+  it("finds the other database also for a token file without the ID outside the encrypted part", async () => {
+    const s = await setup({ connect: false, file: true });
+    const other = elsewhere(s);
+    await withHistory(s, other);
+    await s.app.beeper!.admin.connect({ url: s.beeper.url, token: TOKEN });
+    const token = join(s.home, "credentials.enc");
+    const { connection: id, ...old } = JSON.parse(readFileSync(token, "utf8")) as Record<string, unknown>;
+    expect(id).toBe(new BeeperVault(s.home).load()!.connection);
+    writeFileSync(token, JSON.stringify(old), { mode: 0o600 });
+    await expectRefused(s, other);
+    expect(s.app.beeper!.status().state).toBe("ok");
+  });
+
+  it("a connection whose start failed after the save is not one of another database", async () => {
+    const s = await setup({ connect: false, file: true });
+    const save = BeeperVault.prototype.save;
+    const spy = vi.spyOn(BeeperVault.prototype, "save").mockImplementation(function (this: BeeperVault, value) { save.call(this, value); throw new Error("database full"); });
+    await expect(s.app.beeper!.admin.connect({ url: s.beeper.url, token: TOKEN })).rejects.toThrow("database full");
+    spy.mockRestore();
+    expect(files(s.home)).toHaveLength(2);
+    expect(s.app.beeper!.status().state).toBe("not_connected");
+    await s.app.beeper!.admin.connect({ url: s.beeper.url, token: TOKEN });
+    expect(s.app.beeper!.status().state).toBe("ok");
+  });
+
+  it("connects again after the owner deletes the files of a database that is gone", async () => {
+    const s = await setup({ file: true });
+    const other = elsewhere(s);
+    rmSync(s.home, { recursive: true });
+    await other.beeper!.admin.connect({ url: s.beeper.url, token: TOKEN });
+    expect(other.beeper!.status().state).toBe("ok");
+    await expectRefused(s, s.app);
+  });
+});
+
 describe("the tools over MCP", () => {
   it("shows the six tools only after an account is chosen", async () => {
     const s = await setup({ select: null });
@@ -671,6 +812,64 @@ describe("warden beeper", () => {
     for (const words of [["beeper", "status"], ["doctor", "beeper"], ["doctor", "beeper", "--fix"]]) expect((await run(words)).text, words.join(" ")).toContain("not connected");
     expect((await run(["connect", "beeper", "--url", beeper.url], TOKEN)).code).toBe(0);
     expect((await run(["doctor", "beeper"])).text).toContain("no account chosen");
+  });
+
+  /** A connected Warden whose database is in a folder of its own, so a test can take the access to it away. */
+  async function ownDatabase() {
+    const { beeper, home, run } = await cli();
+    const folder = tempDir();
+    const config = join(home, "config.yaml");
+    const text = readFileSync(config, "utf8");
+    const use = (db: string) => writeFileSync(config, `${text}\ndb_path: ${JSON.stringify(db)}\n`);
+    const db = join(folder, "warden.db");
+    use(db);
+    expect((await run(["connect", "beeper", "--url", beeper.url], TOKEN)).code).toBe(0);
+    await run(["beeper", "accounts", "telegram"]);
+    return { beeper, home, run, folder, db, use };
+  }
+  const DATABASE_FIX = "Check the database path, file permissions and Warden version.";
+  const beeperRow = (text: string) => (JSON.parse(text) as { checks: Array<{ source: string; status: string; detail: string; fix?: string }> }).checks.find((c) => c.source === "beeper")!;
+
+  it("doctor reports a database that it cannot read, and does not recommend a disconnect", async () => {
+    const { run, db } = await ownDatabase();
+    for (const suffix of ["-wal", "-shm"]) rmSync(db + suffix, { force: true });
+    writeFileSync(db, "This is not a database. ".repeat(100));
+    expect(beeperRow((await run(["doctor", "beeper", "--json"])).text)).toEqual({ source: "beeper", status: "fail", detail: expect.stringContaining("Warden cannot read its database"), fix: DATABASE_FIX });
+    for (const words of [["doctor", "beeper"], ["doctor", "beeper", "--fix"]]) expect((await run(words)).text, words.join(" ")).not.toContain("disconnect");
+  });
+
+  it.skipIf(process.getuid?.() === 0)("doctor does not take a database without access as absent, and does not accept restored files", async () => {
+    const { run, folder, home } = await ownDatabase();
+    const old = ["credentials.enc", "key"].map((name) => [join(home, "beeper", name), readFileSync(join(home, "beeper", name))] as const);
+    await run(["beeper", "disconnect"]);
+    for (const [path, content] of old) writeFileSync(path, content, { mode: 0o600 });
+    chmodSync(folder, 0o000);
+    try {
+      expect(beeperRow((await run(["doctor", "beeper", "--json"])).text)).toEqual({ source: "beeper", status: "fail", detail: "Warden cannot read its database (EACCES)", fix: DATABASE_FIX });
+    } finally { chmodSync(folder, 0o700); }
+  });
+
+  it("doctor still recommends a disconnect for a token that it cannot read", async () => {
+    const { run, home } = await ownDatabase();
+    writeFileSync(join(home, "beeper", "key"), "not a key", { mode: 0o600 });
+    expect(beeperRow((await run(["doctor", "beeper", "--json"])).text)).toEqual({ source: "beeper", status: "fail", detail: "the stored token cannot be read", fix: "warden beeper disconnect" });
+  });
+
+  it("status, connect, disconnect and doctor name the problem when the config has another database", async () => {
+    const { beeper, home, run, folder, db, use } = await ownDatabase();
+    const token = join(home, "beeper", "credentials.enc");
+    const before = readFileSync(token, "utf8");
+    use(join(folder, "other.db"));
+    // Doctor runs first, so the other database does not exist yet.
+    for (const words of [["doctor", "beeper"], ["beeper", "status"], ["connect", "beeper", "--url", beeper.url], ["beeper", "disconnect"], ["doctor", "beeper"]]) {
+      const { text } = await run(words, TOKEN);
+      expect(text, words.join(" ")).toContain("Warden has no record of the stored Beeper connection in this database");
+      expect(text, words.join(" ")).toContain("db_path");
+      expect(text, words.join(" ")).not.toContain("Run warden beeper disconnect");
+    }
+    expect(readFileSync(token, "utf8")).toBe(before);
+    use(db);
+    expect((await run(["doctor", "beeper"])).text).toContain("1 account");
   });
 
   it("refuses a remote address and a token in the arguments, and does not repeat the token", async () => {

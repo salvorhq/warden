@@ -395,6 +395,12 @@ url = "http://<tailscale-ip>:7410/mcp"
 http_headers = { Authorization = "Bearer <codex-agent-token>" }
 ```
 
+Run the [Codex setup command](install.md#codex-setup-command) to update `~/.codex/config.toml` safely.
+
+If Warden has no tool timeout, the command sets it to 150 seconds. This permits a resolver retry and the 120-second approval wait of a read. A change does not wait.
+When the timeout of your client is shorter, set `sync_wait_seconds` below it. The client then gets the request ID before it stops.
+See the [official OpenAI documentation](https://learn.chatgpt.com/docs/extend/mcp#streamable-http-servers).
+
 For a client that starts a local stdio server, or that sends only POST requests, use the relay of Warden:
 
 ```sh
@@ -409,12 +415,6 @@ WARDEN_MCP_TOKEN=<agent-token> warden mcp stdio --url http://<tailscale-ip>:7410
 - If Warden stops during a call, or the answer of the call is lost, the client gets an error for that call. The call can have run. Check for a pending request before you send a change again.
 - It never sends a call again after such an error. It never follows a redirect.
 - It does not send a call that the client cancelled before the call left the relay. For a later cancellation, it tells Warden and closes the response of the call. When the client stops, it sends no more calls and ends its session at Warden.
-
-Run the [Codex setup command](install.md#codex-setup-command) to update `~/.codex/config.toml` safely.
-
-If Warden has no tool timeout, the command sets it to 150 seconds. This permits a resolver retry and the 120-second approval wait of a read. A change does not wait.
-When the timeout of your client is shorter, set `sync_wait_seconds` below it. The client then gets the request ID before it stops.
-See the [official OpenAI documentation](https://learn.chatgpt.com/docs/extend/mcp#streamable-http-servers).
 
 ## Client support
 

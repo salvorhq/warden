@@ -2,6 +2,7 @@
 import { EDIT_CARD, type OwnerSummary } from "../application/connector.js";
 import type { AuditEntry } from "../audit.js";
 import type { Health } from "../doctor.js";
+import { approvalResource } from "../superlist/summary.js";
 import { CALENDAR_REQUEST_ITEM, GMAIL_REQUEST_ITEM } from "../messages/types.js";
 import { agentCells, count, fitAgentText, fitCardText, fitExactText, fitSpacedText, join, text } from "./list-views.js";
 import { cells, clean, isCommand, pad, statusBadge, type Tone, type Ui } from "./ui.js";
@@ -136,7 +137,7 @@ export function approvalDetailParts(ui: Ui, request: OwnerSummary, interactive =
 
   if (items.length) lines.push("", "  " + ui.tone("gold", "Items"));
   for (const item of items) {
-    const detail = [item.resource, item.state.replaceAll("_", " "), item.count == null ? "" : count(item.count, "item")];
+    const detail = [approvalResource(item.resource, request.question), item.state.replaceAll("_", " "), item.count == null ? "" : count(item.count, "item")];
     const { prefix, indent } = statusBadge(ui, itemStatus(item.state));
     lines.push(...block(ui, detail, prefix));
     for (const value of [item.description, item.reason]) {

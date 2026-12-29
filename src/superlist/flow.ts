@@ -18,7 +18,7 @@ import { SuperlistFormatError, SuperlistRefusedError } from "./parse.js";
 import type { SuperlistPolicy } from "./policy.js";
 import { SuperlistConnectionError, SuperlistNeedsReconnectError } from "./provider.js";
 import { reasonOf, refusedCreate, SuperlistBlockedError, type SuperlistReader, type SuperlistSource } from "./source.js";
-import { CREATE_HEADLINE, createWords, MAX_QUERY, normalizeCreate, readWords, type CreateInput } from "./summary.js";
+import { approvalWords, CREATE_HEADLINE, createWords, MAX_QUERY, normalizeCreate, readWords, type CreateInput } from "./summary.js";
 import {
   INBOX, INBOX_PLACE, LISTS_ITEM, listUri, normalizeUuid, SEARCH_ITEM, taskUri, UNKNOWN_PLACE,
   type CreateCall, type Place, type SuperlistCall, type SuperlistData, type SuperlistOperation, type SuperlistResponse, type SuperlistTool,
@@ -139,7 +139,9 @@ export class SuperlistFlow {
   }
 
   private ownerWords(op: SuperlistOperation): string {
-    return op.content?.words ?? `${op.write ? CREATE_HEADLINE : generic[op.tool]}${FINISHED}`;
+    if (!op.content) return `${op.write ? CREATE_HEADLINE : generic[op.tool]}${FINISHED}`;
+    const { call, list, words } = op.content;
+    return call.tool === "superlist_create_task" ? approvalWords(words, call, list) : words;
   }
 
   /** The one entry for every Superlist tool. */
@@ -429,7 +431,7 @@ export class SuperlistFlow {
       case "superlist_get_list": return this.d.source.read(connection, async (read) => {
         const detail = await read.list(call.list);
         const at = await place(read, call.list, needsParents());
-        return { item: listUri(call.list), words: readWords.list(detail.list.title), places: [at], list: null, judge: (rules) => {
+        return { item: listUri(call.list), words: readWords.list(detail.list.title, call.list), places: [at], list: null, judge: (rules) => {
           const inside = detail.sublists.map((list) => ({ list, decision: rows.tighten(list.uuid, rules.read(agent, "read", { own: list.uuid, above: at.above && [call.list, ...at.above] })) }));
           const sublists = inside.filter((s) => s.decision.kind !== "deny").map((s) => s.list);
           const own = rules.read(agent, "read", at);
@@ -495,7 +497,7 @@ export class SuperlistFlow {
       const path = op.write && approvalPath(ctx) === "chat" ? "owner" : approvalPath(ctx);
       entry.approval_path = path;
       entry.weak = path === "chat";
-      const result = await handle.prompt({ question: content.words, purpose: request.purpose, superlist: { write: op.write },
+      const result = await handle.prompt({ question: this.ownerWords(op), purpose: request.purpose, superlist: { write: op.write },
         items: [{ uri: item, description: generic[op.tool], reason: decision.reason }] });
       if (result.kind === "answered") answer = result.answers[item];
     }

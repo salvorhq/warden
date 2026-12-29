@@ -1,11 +1,16 @@
 import { neutralizeQuoteLookalikes, oneLine } from "../text.js";
-import { normalizeUuid, type CreateCall } from "./types.js";
+import { listIdOf, normalizeUuid, type CreateCall } from "./types.js";
 
 export const MAX_TITLE = 500;
 export const MAX_NOTES = 10_000;
 export const MAX_QUERY = 500;
 
-const quoted = (value: string) => `“${oneLine(neutralizeQuoteLookalikes(value).replaceAll('"', "'"), 500) || "Untitled"}”`;
+const cleanName = (value: string) => oneLine(neutralizeQuoteLookalikes(value).replaceAll('"', "'"), 500);
+const quoted = (value: string) => `“${cleanName(value) || "Untitled"}”`;
+const listLabel = (name: string | null, id: string) => {
+  const clean = cleanName(name ?? "");
+  return clean ? `“${clean}”` : id;
+};
 
 /**
  * Text that a person cannot see or that changes the order of the words. The approval must show exactly what Warden creates,
@@ -61,6 +66,9 @@ function untab(line: string): string {
 }
 
 export const CREATE_HEADLINE = "Create a Superlist task";
+const CREATE_LIST = `${CREATE_HEADLINE}\nList: `;
+const READ_LIST = "Read the Superlist list ";
+
 /**
  * The whole task, for the owner. Each field starts on its own line. Each line of the notes starts with "| ", so a note
  * cannot look like another field. Nothing is cut,
@@ -69,8 +77,7 @@ export const CREATE_HEADLINE = "Create a Superlist task";
 export function createWords(call: CreateCall, listName: string | null): string {
   const checks = (call.notes?.match(/^[ \t]*(?:[-*+]|\d+[.)])[ \t]+\[[ xX]\][ \t]/gm) ?? []).length;
   return [
-    CREATE_HEADLINE,
-    `List: ${call.list === null ? "Inbox" : `${quoted(listName ?? "")} (${call.list})`}`,
+    `${CREATE_LIST}${call.list === null ? "Inbox" : listLabel(listName, call.list)}`,
     `Title: ${call.title}`,
     `Due: ${call.due === null ? "none" : dueWords(call.due)}`,
     ...(call.notes === null ? ["Notes: none"]
@@ -80,8 +87,26 @@ export function createWords(call: CreateCall, listName: string | null): string {
 
 export const readWords = {
   lists: "List your Superlist lists: names and dates only, no tasks",
-  list: (name: string) => `Read the Superlist list ${quoted(name)}: its tasks, due dates and the names of the lists in it`,
+  list: (name: string, id: string) => `${READ_LIST}${listLabel(name, id)}: its tasks, due dates and the names of the lists in it`,
   inbox: "Read your Superlist inbox: its tasks and due dates",
   task: (name: string) => `Read the Superlist task ${quoted(name)} and its notes`,
   search: (query: string) => `Search Superlist for ${quoted(query)}: names of tasks and lists only`,
 };
+
+/** Older requests included the ID on the list line. Keep every byte after that line. */
+export function approvalWords(words: string, call: CreateCall, name: string | null): string {
+  if (!call.list || !words.startsWith(CREATE_LIST)) return words;
+  const end = words.indexOf("\n", CREATE_LIST.length);
+  if (end < 0 || !words.slice(0, end).endsWith(` (${call.list})`)) return words;
+  return CREATE_LIST + listLabel(name, call.list) + words.slice(end);
+}
+
+/** The stored question already has the quoted, single-line name. Only read the list field, never the task text. */
+export function approvalResource(resource: string, question: string | null): string {
+  const id = listIdOf(resource);
+  if (!id) return resource;
+  for (const prefix of [CREATE_LIST, READ_LIST]) {
+    if (question?.startsWith(prefix)) return question.slice(prefix.length).match(/^“[^”\n]+”/u)?.[0] ?? id;
+  }
+  return id;
+}

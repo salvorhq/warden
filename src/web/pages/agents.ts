@@ -87,7 +87,7 @@ function setupParts(harness: Harness, url: string): readonly SetupPart[] {
 const copyBox = (label: string | Raw, text: string, button = "Copy", primary = false, name?: string, summary?: string) => {
   const block = html`<pre${name ? html` tabindex="0" role="group" aria-label="${name}"` : ""}><code>${text}</code></pre>`;
   return html`<div class="field${summary ? " more" : ""}"><strong>${label}</strong><div class="copy-box">${summary ? html`<details class="word"><summary>${summary}</summary>${block}</details>` : block}
-<button type="button"${primary ? raw(' class="gold"') : ""} data-copy${name ? html` aria-label="${button}: ${name}"` : ""}>${glyph("copy")}${button}</button></div></div>`;
+<button type="button"${raw(primary ? ' class="gold"' : ' class="ghost"')} data-copy${name ? html` aria-label="${button}: ${name}"` : ""}>${glyph("copy")}${button}</button></div></div>`;
 };
 
 const setupPart = (part: SetupPart) => part.command ? html`<div class="tab-part">
@@ -201,6 +201,6 @@ ${offered.map((key) => html`<label>
 <ol class="setup-steps"><li>Select Add agent.</li><li>Copy the token. Warden shows it only once.</li><li>${part.where}</li><li>Start ${key === "custom" ? "your client" : HARNESS_LABEL[key]} again.</li></ol>
 ${copyBox(part.name ?? "Configuration", part.text)}</div>`)}
 ${copyBox("MCP URL", url)}</div>
-<div class="actions"><button type="button" data-dismiss>Cancel</button><button class="gold">Add agent</button></div>
+<div class="actions"><button type="button" class="ghost" data-dismiss>Cancel</button><button class="gold">Add agent</button></div>
 </form></dialog>`;
 }

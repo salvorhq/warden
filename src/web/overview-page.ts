@@ -63,7 +63,7 @@ function gettingStarted(v: OverviewView, assets: AssetUrls): Raw | "" {
   const called = v.approvals.length > 0 || v.audit.some(({ entry }) => agentRequest(entry));
   const steps = [connected, v.agents > 0, called];
   if (steps.every(Boolean)) return "";
-  const links = offered(v).map((c) => html`<a class="button" href="${(v.hosted && hostedConnect(c.id)) || `/connections#${c.id}`}">${icon(CONNECTOR_ICON[c.id], assets)}${CONNECTOR_NAME[c.id]}</a>`);
+  const links = offered(v).map((c) => html`<a class="button ghost" href="${(v.hosted && hostedConnect(c.id)) || `/connections#${c.id}`}">${icon(CONNECTOR_ICON[c.id], assets)}${CONNECTOR_NAME[c.id]}</a>`);
   return html`<section class="panel onboarding" id="getting-started" aria-labelledby="start-title">
 <div class="between"><div><h2 id="start-title">Getting started</h2><p>${steps.filter(Boolean).length} of 3 steps done</p></div>
 <button type="button" class="plain" data-dismiss-onboarding aria-label="Dismiss Getting started">${glyph("close")}</button></div>
@@ -71,7 +71,7 @@ function gettingStarted(v: OverviewView, assets: AssetUrls): Raw | "" {
 ${step(1, connected, "Connect your first integration", html`<p>Choose where your private data is. Your agents get nothing until you allow it.</p>
 <div class="connect-links">${links}</div>${v.hosted && !v.whatsappBridge ? html`<p class="hint">WhatsApp works only with self-hosted Warden on macOS.</p>` : ""}`)}
 ${step(2, v.agents > 0, "Connect your first AI agent", html`<p>Give Claude Code, Codex or another MCP client its own token.</p>
-<a class="button" href="/agents?add=1">Connect an agent</a>`)}
+<a class="button secondary" href="/agents?add=1">Connect an agent</a>`)}
 ${step(3, called, "See your first protected call", html`<p>Ask your agent to check your inbox or calendar. Warden pauses the call until you approve it. The request shows on this Dashboard. A client that supports forms also asks you there.</p>`)}
 </ol></section>`;
 }
@@ -81,7 +81,7 @@ ${step(3, called, "See your first protected call", html`<p>Ask your agent to che
 function attentionPanel(v: OverviewView, assets: AssetUrls): Raw {
   const body = v.attention.length ? html`<ul class="attention">${v.attention.map((a) => html`<li>${icon(CONNECTOR_ICON[a.id], assets)}
 <div class="attention-text"><strong>${a.name}</strong><p>${a.account ? html`<span class="attention-account">${a.account}</span> ` : ""}${a.text}</p></div>
-<a class="button small" href="${(v.hosted && a.reauth && hostedConnect(a.id)) || `/connections#${a.anchor}`}">${a.reauth ? "Reauthenticate" : "Review"}</a></li>`)}</ul>`
+<a class="button small ghost" href="${(v.hosted && a.reauth && hostedConnect(a.id)) || `/connections#${a.anchor}`}">${a.reauth ? "Reauthenticate" : "Review"}</a></li>`)}</ul>`
     : "";
   return html`<section class="panel needs-attention" aria-labelledby="attention-title">
 <h2 id="attention-title">${glyph(v.attention.length ? "alert" : "clock")}Needs attention</h2>

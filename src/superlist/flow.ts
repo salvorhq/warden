@@ -85,22 +85,29 @@ function readPayload(version: number, payload: unknown): SuperlistOperation | nu
   return op;
 }
 
-/** The Superlist tools: reads, and one write that adds a task. Rules, approvals and the audit log are those of every other source. */
+/**
+ * The Superlist tools: reads, and one write that adds a task. Rules, approvals and the audit log are those of every other source.
+ * `createOnly`: hosted Warden, which has its own reads (./hosted/flow.ts). The flow then has only the new task, as a connector of
+ * its own, and its texts name no local command.
+ */
 export class SuperlistFlow {
   private readonly limiter: RateLimit;
+  private readonly tools: readonly SuperlistTool[];
   readonly connector: Connector<SuperlistOperation>;
 
-  constructor(private readonly d: { source: SuperlistSource; policy: SuperlistPolicy; config: Config; now?: () => Date; lifecycle: Lifecycle; available: () => boolean }) {
+  constructor(private readonly d: { source: SuperlistSource; policy: SuperlistPolicy; config: Config; now?: () => Date; lifecycle: Lifecycle; available: () => boolean; createOnly?: boolean }) {
+    this.tools = d.createOnly ? ["superlist_create_task"] : Object.keys(SUPERLIST_TOOLS) as SuperlistTool[];
     const now = d.now ?? (() => new Date());
     this.limiter = new RateLimit(d.config.superlist.calls_per_minute, () => now().getTime());
     this.connector = d.lifecycle.register<Connector<SuperlistOperation>>({
       // Like Granola and Notion: rules and approvals decide alone, with no purpose check.
-      id: "superlist", source: "superlist", needsPurpose: false,
-      tools: (Object.keys(SUPERLIST_TOOLS) as SuperlistTool[]).map((name) => ({
+      id: d.createOnly ? "superlist_create" : "superlist", source: "superlist", needsPurpose: false,
+      tools: this.tools.map((name) => ({
         name, handler: (ctx: CallContext, input: { input: SuperlistInput; request: SuperlistRequest }) => this.run(ctx, input.input, input.request) })),
       available: d.available,
       payload: {
-        version: PAYLOAD_VERSION, adopt: () => null, read: readPayload,
+        version: PAYLOAD_VERSION, adopt: () => null,
+        read: (version, payload) => { const op = readPayload(version, payload); return op && this.tools.includes(op.tool) ? op : null; },
         check: (op, items) => assertWholeRequestItem(items, op.item),
         finished: (op) => ({ ...op, content: null }),
       },
@@ -144,6 +151,7 @@ export class SuperlistFlow {
 
   /** The one entry for every Superlist tool. */
   async run(ctx: CallContext, input: SuperlistInput, request: SuperlistRequest): Promise<SuperlistResponse> {
+    if (!this.tools.includes(request.tool)) throw new Error("This Superlist flow does not have this tool.");
     const row = SUPERLIST_TOOLS[request.tool];
     const call = this.normalize(request);
     const args = typeof call === "string" ? {} : this.auditArgs(call);
@@ -282,7 +290,7 @@ export class SuperlistFlow {
     }
     if (error instanceof SuperlistBlockedError) {
       entry.note = "blocked";
-      return this.reply({ message: "Superlist is not ready. Tell the owner to run warden superlist check." });
+      return this.reply({ message: `Superlist is not ready. Tell the owner to ${this.d.createOnly ? "check Superlist in Warden" : "run warden superlist check"}.` });
     }
     if (error instanceof SuperlistRefusedError) {
       entry.note = "refused_upstream";

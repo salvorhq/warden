@@ -114,7 +114,7 @@ export interface HostedOptions {
   /** The connector credentials of the context. Default: none, so each connector is not connected. */
   connectors?: ConnectorCredentials;
   /** The Superlist options of the context. Default: none, so the context does not offer Superlist. */
-  superlist?: Pick<AppOptions, "superlistFetch" | "onSuperlistToolChange">;
+  superlist?: Pick<AppOptions, "superlistFetch" | "onSuperlistToolChange" | "onSuperlistCreateToolChange" | "superlistWrites">;
   /** Add the agent and the account (default true). A second context on the same database sets it to false. */
   setUp?: boolean;
 }

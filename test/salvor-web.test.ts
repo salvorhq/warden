@@ -170,7 +170,7 @@ describe("Warden dashboard", () => {
     expect(body).not.toContain("/memory");
     expect(body).not.toContain("Memory item");
     for (const name of ["Gmail", "Google Calendar", "Google Drive", "Notion", "Granola", "WhatsApp"]) {
-      expect(body).toMatch(new RegExp(`<a class="button" href="/connections#[a-z-]+"><span class="tile"[^>]*><img src="/static/[a-z0-9-]+\\.svg\\?v=[^"]+"[^>]*></span>${name}</a>`));
+      expect(body).toMatch(new RegExp(`<a class="button ghost" href="/connections#[a-z-]+"><span class="tile"[^>]*><img src="/static/[a-z0-9-]+\\.svg\\?v=[^"]+"[^>]*></span>${name}</a>`));
     }
     expect(body).not.toContain("Private data access");
     expect(body).not.toContain("Universal memory");

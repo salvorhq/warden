@@ -36,7 +36,7 @@ export type PillTone = "allow" | "ask" | "deny" | "info" | "";
 export const pill = (tone: PillTone, text: string) => html`<span class="pill ${tone}">${text}</span>`;
 
 /** The steps behind a button. A native details element, so it needs no script. */
-export const popover = (label: unknown, tone: "" | " quiet" | " gold" | " icon-only", steps: Raw, aria?: string) => html`<details class="connect">
+export const popover = (label: unknown, tone: "" | " ghost" | " quiet" | " gold" | " icon-only", steps: Raw, aria?: string) => html`<details class="connect">
 <summary class="button small${tone}"${aria ? html` aria-label="${aria}"` : ""}>${label}</summary>
 <div class="connect-panel">${steps}</div>
 </details>`;

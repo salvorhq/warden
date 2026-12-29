@@ -6,7 +6,7 @@ import { csrfField } from "./shared.js";
 export interface NoticeLink { href: string; label: string; primary?: boolean }
 
 const links = (list: readonly NoticeLink[]) => list.length
-  ? html`<div class="actions">${list.map((link) => html`<a class="button${link.primary ? " gold" : ""}" href="${link.href}">${link.label}</a>`)}</div>` : "";
+  ? html`<div class="actions">${list.map((link) => html`<a class="button${link.primary ? " gold" : " ghost"}" href="${link.href}">${link.label}</a>`)}</div>` : "";
 
 /** What happened, in the same weight as an empty state, and the way out. */
 export const notice = (text: string, list: readonly NoticeLink[]): Raw =>
@@ -40,4 +40,4 @@ export const confirmPage = ({ question, action, label, fields, cancel, danger = 
   html`<div class="heading between"><h1>Confirm action</h1></div>
 <section class="card" id="confirm-step"><p>${question}</p>
 <form method="post" action="${action}" class="actions">${csrfField(csrf)}${fields.map(([name, value]) => html`<input type="hidden" name="${name}" value="${value}">`)}<input type="hidden" name="confirmed" value="1">
-<a class="button" href="${cancel}">Cancel</a><button class="${danger ? "danger" : "gold"}">${label}</button></form></section>`;
+<a class="button ghost" href="${cancel}">Cancel</a><button class="${danger ? "danger" : "gold"}">${label}</button></form></section>`;

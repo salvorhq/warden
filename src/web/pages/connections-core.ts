@@ -111,15 +111,15 @@ interface TableContext { assets: AssetUrls; hosted: boolean; csrf: string | unde
 const connectLink = (id: ConnectorId, label: string, tone = "") => html`<a class="button small ${tone}" href="${hostedConnect(id)}">${label}</a>`;
 
 /** The hosted page has no server commands. A lost sign-in starts again. For a changed tool the owner opens the tool settings, and for another failure the account facts. */
-const hostedFix = (s: ConnectorId, p: Problem) => p.reauth ? connectLink(s, "Reauthenticate")
-  : p.action === "Review" ? html`<a class="button small" href="/settings#tool-changes">Review</a>`
-    : html`<a class="button small" href="${s === "gmail" ? "#google" : `#${s}`}">Manage</a>`;
+const hostedFix = (s: ConnectorId, p: Problem) => p.reauth ? connectLink(s, "Reauthenticate", "ghost")
+  : p.action === "Review" ? html`<a class="button small ghost" href="/settings#tool-changes">Review</a>`
+    : html`<a class="button small ghost" href="${s === "gmail" ? "#google" : `#${s}`}">Manage</a>`;
 
 function problemList(s: ServiceRow["id"], problems: Problem[], hosted: boolean): Raw | "" {
   return problems.length ? html`<ul class="problems">${problems.map((p) => html`<li>
 <span class="dot error" aria-hidden="true"></span>
 <p><span class="problem-name">${p.name}</span> <span class="problem-text">${p.text}</span></p>
-${hosted ? hostedFix(s, p) : popover(p.reauth ? "Reauthenticate" : p.action, "", p.fix)}
+${hosted ? hostedFix(s, p) : popover(p.reauth ? "Reauthenticate" : p.action, " ghost", p.fix)}
 </li>`)}</ul>` : "";
 }
 
@@ -163,13 +163,13 @@ function serviceDialogs(s: ServiceRow, c: TableContext): Raw | "" {
   const name = CONNECTOR_NAME[s.id];
   if (idle(s)) return dialog(`connect-${s.id}`, `Connect ${name}`, c.hosted
     ? html`<p>Review the permissions for ${resource[s.id].toLowerCase()} before you connect.</p>
-<div class="actions"><button type="button" data-dismiss>Cancel</button>${connectLink(s.id, "Continue")}</div>` : html`<p>${s.about}</p>${s.connect}`);
+<div class="actions"><button type="button" class="ghost" data-dismiss>Cancel</button>${connectLink(s.id, "Continue", "secondary")}</div>` : html`<p>${s.about}</p>${s.connect}`);
   const google = googleService(s);
   if (google && s.id !== "gmail") return "";
   const action = disconnectAction(s, c);
   const disconnect = !c.hosted ? s.disconnect : action && c.csrf ? html`<form method="post" action="${action}">
 ${csrfField(c.csrf)}<p>${google ? GOOGLE_DISCONNECT_WARNING : `Your agents lose access to ${name} at once.`}</p>
-<div class="actions"><button type="button" data-dismiss>Cancel</button><button class="danger">Disconnect</button></div></form>` : "";
+<div class="actions"><button type="button" class="ghost" data-dismiss>Cancel</button><button class="danger">Disconnect</button></div></form>` : "";
   return html`${!google ? dialog(`${s.id}-details`, name, html`${problemList(s.id, s.problems, c.hosted)}${s.details}${s.checked ? html`<p>${s.checked}</p>` : ""}`) : ""}
 ${disconnect ? dialog(`disconnect-${google ? "google" : s.id}`, `Disconnect ${google ? "Google" : name}?`, disconnect, google ? "svc-dialog" : "") : ""}`;
 }
@@ -179,7 +179,7 @@ const BEEPER_URL = "127.0.0.1:23373";
 /** Beeper has a form here, because its API is on the same machine and needs no sign-in page. The token goes only to this Warden. */
 function beeperDialogs(s: ServiceRow, c: TableContext): Raw | "" {
   if (!c.csrf) return "";
-  const cancel = html`<button type="button" data-dismiss>Cancel</button>`;
+  const cancel = html`<button type="button" class="ghost" data-dismiss>Cancel</button>`;
   const retry = c.beeper?.retry;
   if (idle(s)) return html`<dialog id="connect-beeper"${retry ? html` data-retry` : ""} aria-labelledby="title-connect-beeper">
 <div class="between"><div class="info-title"><h2 id="title-connect-beeper">Connect Beeper</h2>${info("beeper-token-info", "the Beeper token", html`<p>In Beeper Desktop, open Settings, then Integrations. Turn on the API and make a token that can read and write.</p><p>Beeper Server has no such page. Use the session token that the Beeper CLI gives when you sign in. It can read and write.</p><p>Warden talks to Beeper only on this Mac.</p>`)}</div>
@@ -212,7 +212,7 @@ function serviceRow(s: ServiceRow, c: TableContext): Raw {
   const disconnectId = googleService(s) ? "disconnect-google" : `disconnect-${s.id}`;
   const canDisconnect = c.hosted ? c.csrf && disconnectAction(s, c) : s.disconnect;
   const actions = macOnly ? "" : idle(s)
-    ? html`<a class="button connect-button" ${connectAttributes(s.id, c.hosted)} aria-label="Connect ${name}">Connect</a>${connectInfo(s.id, c.hosted)}`
+    ? html`<a class="button ghost connect-button" ${connectAttributes(s.id, c.hosted)} aria-label="Connect ${name}">Connect</a>${connectInfo(s.id, c.hosted)}`
     : html`<details class="svc-menu" name="services"><summary class="button" aria-label="Actions for ${name}">${glyph("ellipsis")}</summary>
 <div class="svc-options">
 <a data-open="${panel}" aria-haspopup="dialog" href="#${panel}">${needsRepair(s) ? "Repair" : "Details"}</a>
@@ -352,7 +352,7 @@ function googleDetails(list: GoogleAccount[], now: number, hosted: boolean): Raw
   return dialog("google-details", "Google accounts", html`<div id="google">
 ${problemList("gmail", broken, hosted)}
 <ul class="accounts" id="google-accounts">${list.map((a) => accountLine(a, now, hosted))}</ul>
-${hosted ? connectLink("gmail", "Add account") : popover("Add account", "", GMAIL_CONNECT, "Add a Google account")}</div>`);
+${hosted ? connectLink("gmail", "Add account", "ghost") : popover("Add account", " ghost", GMAIL_CONNECT, "Add a Google account")}</div>`);
 }
 
 /* Notion, Granola, Superlist and WhatsApp: one connection each. */
@@ -450,7 +450,7 @@ function beeperService(b: BeeperStatus, now: number): ServiceRow {
   const on = { ...base, details, manage, disconnect: html`${BEEPER_DISCONNECT_WARNING}`, ...(b.connectedAt ? { checked: clockTime(b.connectedAt, now) } : {}) };
   if (chosen.length) return { ...on, state: "ok", problems: [] };
   return { ...on, count: "No account chosen", state: "error", problems: [{ name: "Beeper", text: "Choose the accounts that agents can use.", action: "Choose accounts", reauth: false,
-    fix: html`<p><a class="button small" href="${manage.href}">Choose accounts</a></p>` }] };
+    fix: html`<p><a class="button small ghost" href="${manage.href}">Choose accounts</a></p>` }] };
 }
 
 /** Rules needs only the local account and credential state of these services. */
@@ -474,7 +474,7 @@ export function trustControls(t: Omit<NonNullable<ConnectionsView["trust"]>, "ac
   const choice = (target: string, options: Array<[string, string]>, current: string) => csrf ? html`<form method="post" action="/tool-changes" class="inline">
 <input type="hidden" name="csrf" value="${csrf}"><input type="hidden" name="target" value="${target}">${returnTo ? html`<input type="hidden" name="return_to" value="${returnTo}">` : ""}
 <select name="mode" aria-label="Tool changes for ${target}">${options.map(([v, label]) => v === current ? html`<option value="${v}" selected>${label}</option>` : html`<option value="${v}">${label}</option>`)}</select>
-<button>Save</button></form>` : html``;
+<button class="ghost">Save</button></form>` : html``;
   const own = (value: boolean | undefined) => value === undefined ? "default" : value ? "auto" : "strict";
   const row = (upstream: ToolChange["upstream"], trusted: boolean) => html`<dt>${UPSTREAM_NAME[upstream]}</dt><dd>${trusted
     ? status("allow", "Trusted: changes auto-accepted") : status("ask", "Strict pinning")}${t.modes ? choice(upstream, [["default", "Use the default"], ["auto", "Auto-accept"], ["strict", "Strict"]], own(t.modes[upstream])) : ""}</dd>`;

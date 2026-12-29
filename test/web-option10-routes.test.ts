@@ -335,7 +335,7 @@ describe("the Agents page", () => {
     const body = await (await open().post("/agents", { id: "codex", harness: "codex" })).text();
     const panel = /<div class="tab-panel" data-tab="codex">.*?<\/p><\/div><\/div>/s.exec(body)![0];
     // Copy must remain outside the closed disclosure, in the same copy box as the command.
-    expect(panel).toMatch(/<div class="copy-box"><details class="word"><summary>Setup command<\/summary><pre[^>]*><code>[^<]+<\/code><\/pre><\/details>\s*<button type="button" data-copy aria-label="Copy: Codex command">/);
+    expect(panel).toMatch(/<div class="copy-box"><details class="word"><summary>Setup command<\/summary><pre[^>]*><code>[^<]+<\/code><\/pre><\/details>\s*<button type="button" class="ghost" data-copy aria-label="Copy: Codex command">/);
     expect([...panel.matchAll(/<button[^>]* data-copy aria-label="([^"]+)">/g)].map((m) => m[1])).toEqual(["Copy: Codex configuration", "Copy: Codex command"]);
     expect([...panel.matchAll(/<pre tabindex="0" role="group" aria-label="([^"]+)">/g)].map((m) => m[1])).toEqual(["Codex configuration", "Codex command"]);
   });

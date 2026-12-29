@@ -25,6 +25,16 @@
   --red: #fb9099;
   --amber: #e2b76f;
   --indigo: #a9b6f5;
+  /* Secondary button: light grey with dark text. */
+  --secondary: #dcdfe6;
+  --secondary-hover: #f6f7f9;
+  --secondary-text: #14161b;
+  /* Tertiary ghost button: black with a faint grey outline. */
+  --ghost: #050608;
+  --ghost-hover: #181b22;
+  --ghost-edge: #ffffff30;
+  --ghost-edge-hover: #ffffff66;
+  --ghost-text: #dfe1e7;
   --side: 244px;
   --top: 32px;
   --heading-height: 43px;
@@ -84,6 +94,14 @@ main a.gold:hover,.button.gold:hover,button.gold:hover {
   color: #201a10;
   border-color: #d7b97e;
 }
+/* One gold button leads a view. Secondary leads where no gold button is in view, one per view. Ghost is for the quiet and the repeated actions. */
+:is(button,.button).secondary { background: var(--secondary); border-color: var(--secondary); color: var(--secondary-text); font-weight: 700; box-shadow: none }
+:is(button,.button).secondary:hover { background: var(--secondary-hover); border-color: var(--secondary-hover); color: var(--secondary-text) }
+:is(button,.button).ghost { background: var(--ghost); border-color: var(--ghost-edge); color: var(--ghost-text); box-shadow: none }
+:is(button,.button).ghost:hover { background: var(--ghost-hover); border-color: var(--ghost-edge-hover); color: white }
+/* A disabled button does not react to the pointer. */
+:is(button,.button).secondary:is(:disabled,[aria-disabled=true]) { background: var(--secondary); border-color: var(--secondary); transform: none }
+:is(button,.button).ghost:is(:disabled,[aria-disabled=true]) { background: var(--ghost); border-color: var(--ghost-edge); color: var(--ghost-text); transform: none }
 button.small,.button.small { min-height: 31px; font-size: 12px; padding-inline: 10px }
 button.danger,.button.danger { color: var(--red); border-color: #ff808038; background: #ff808008 }
 button.danger:hover,.button.danger:hover,button.trash-button:hover { color: var(--red); background: #ff808010; border-color: #ff80804d }
@@ -521,10 +539,8 @@ main a.subject:hover { color: var(--light) }
 .decision.allow { color: var(--green) }
 .decision.ask { color: var(--amber) }
 .decision.deny { color: var(--red) }
-/* Connect is a button: a solid raised surface, a bright edge and an icon. The fields have a decision color, and the badges are flat. */
-main a.connect-button { background-color: #30343f; border-color: #ffffff6b; color: white; font-weight: 700; gap: 7px; padding-inline: 12px 15px;
-  background-image: linear-gradient(#ffffff1f,transparent); box-shadow: inset 0 1px #ffffff2e, 0 2px 6px #0008 }
-main a.connect-button:hover { background-color: #424753; border-color: #ffffffb3; color: white }
+/* Connect is a ghost button. The row repeats it, so it stays quiet. */
+main a.connect-button { gap: 7px }
 main a.connect-button .icon { width: 15px; height: 15px }
 .matrix .unavailable .pill { color: var(--muted) }
 /* The same height as a row with a field: 37px, the padding and the line. */

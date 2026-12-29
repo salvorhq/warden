@@ -1035,12 +1035,20 @@ h2 { font-size: 17px; gap: 6px }
   .scroll .matrix .who { white-space: normal }
   .agent-id,.custom td:first-child .who { max-width: 135px; min-width: 105px }
 }
+/* The sticky first cell is opaque and covers the row ring. It draws the ring on top instead, as wide as the visible
+   table: the viewport less the main padding (2 x 24px) and the panel border (2 x 1px). */
+@media (720px < width < 900px) {
+  tr.svc:has(.svc-open:focus-visible) > :first-child::after {
+    content: ""; position: absolute; inset: 0 auto 0 0; width: calc(100vw - 50px);
+    box-shadow: inset 0 0 0 2px var(--light); pointer-events: none;
+  }
+}
 @media (max-width: 720px) {
   .svcs { min-width: 0 }
   .svcs tr > :not(:first-child,:last-child) { display: none }
   .svcs th:first-child { width: auto }
   .svcs th:last-child { width: 184px }
-  .svcs tr > :first-child { position: static; box-shadow: none }
+  .svcs tr > :first-child { position: static; background: none; box-shadow: none }
   .svcs tr > :last-child { padding-left: 0 }
   .svc-actions { gap: 4px }
   .unavailable .svc-name p { white-space: normal }

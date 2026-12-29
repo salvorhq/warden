@@ -743,6 +743,14 @@ describe("Integrations row click opens Details", () => {
     const focusRule = /button\.svc-open:focus-visible\s*\{([^}]*)\}/.exec(css)?.[1];
     expect(focusRule).toMatch(/outline:\s*2px solid transparent\b/);
     expect(focusRule).toMatch(/outline-offset:\s*-2px/);
+    // Below 900px the opaque first cell covers the row ring. While the cell is sticky, it draws the ring itself.
+    const sticky = /@media \(720px < width < 900px\)\s*\{([\s\S]*?)\n\}/.exec(css)?.[1];
+    const cellRing = /tr\.svc:has\(\.svc-open:focus-visible\) > :first-child::after\s*\{([^}]*)\}/.exec(sticky ?? "")?.[1];
+    expect(cellRing).toMatch(/position:\s*absolute\b/);
+    expect(cellRing).toMatch(/box-shadow:\s*inset 0 0 0 2px var\(--light\)/);
+    expect(cellRing).toMatch(/pointer-events:\s*none\b/);
+    // At 720px and below the cell does not stick, so it has no background and the row ring shows through.
+    expect(/\.svcs tr > :first-child\s*\{([^}]*position:\s*static[^}]*)\}/.exec(css)?.[1]).toMatch(/background:\s*none\b/);
     const noScript = /@media \(scripting: none\)\s*\{([\s\S]*?)\n\}/.exec(css)?.[1];
     expect(noScript).not.toContain("data-row-open");
     expect(noScript).toContain("tr.svc:has(.svc-open), button.svc-open { cursor: default }");

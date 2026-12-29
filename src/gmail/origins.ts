@@ -1,6 +1,5 @@
-import type { AuditLog } from "../audit.js";
+import { mayBeDraft } from "../messages/email/adapter.js";
 import type { SqlDatabase } from "../ports/sql.js";
-import type { SavedDraft } from "./api.js";
 import { statement } from "../store/sqlite/statements.js";
 
 const textOf = (value: unknown): string[] => typeof value === "string" ? [value] : [];
@@ -70,8 +69,12 @@ const recorded = (find: Find, draftId: string): string[] => find(draftId).filter
  */
 const recordedFor = (find: Find, messageId: string): string[] => find(messageId).filter((args) => args.message_id === messageId)
   .flatMap((args) => typeof args.draft_id === "string" ? recorded(find, args.draft_id) : originalsOf(args));
-/** Only a forward starts a thread of its own. The original message of a reply is in the thread, and the gate reads it there. */
-const recordedIn = (find: Find, threadId: string): string[] => find(threadId).filter((args) => args.thread_id === threadId && typeof args.forward_message_id === "string").flatMap(originalsOf);
+/**
+ * Only a forward starts a thread of its own. The original message of a reply is in the thread, and the gate reads it there.
+ * A draft that Warden deleted or sent says nothing about another draft in its thread.
+ */
+const recordedIn = (find: Find, threadId: string, ended: ReadonlySet<string>): string[] => find(threadId)
+  .filter((args) => args.thread_id === threadId && typeof args.forward_message_id === "string" && !(typeof args.draft_id === "string" && ended.has(args.draft_id))).flatMap(originalsOf);
 
 /** These messages, and each earlier one that they come from, through drafts and direct sends of Warden. */
 function chain(find: Find, first: string[]): string[] {
@@ -81,139 +84,150 @@ function chain(find: Find, first: string[]): string[] {
   return [...origins];
 }
 
+/* ---------- The drafts and the unresolved saves (migration 007) ---------- */
+
+interface DraftRow { draft_id: string; created_by_warden: number; origins_json: string }
+interface SaveRow { thread_id: string | null; origins_json: string; started_at: string }
+const listOf = (row: { origins_json: string }): string[] => JSON.parse(row.origins_json) as string[];
+
+/** What Warden learns from its own changes. Each method runs in the transaction of the audit entry of the change. */
+export class DraftRecords {
+  constructor(private readonly db: SqlDatabase) {}
+
+  /**
+   * Right before Warden asks Gmail for a new draft with content of other messages. `id`: the command of the save. The row stays until
+   * this one save has a result, so also after a crash or a lost answer. No other draft and no list of Gmail ever closes it.
+   */
+  started(save: { id: string; account: string; threadId: string | null; origins: readonly string[]; at: string }): void {
+    if (!save.origins.length) return;
+    statement(this.db, "INSERT OR REPLACE INTO gmail_unresolved_saves (id, account, thread_id, origins_json, started_at) VALUES (?, ?, ?, ?, ?)")
+      .run(save.id, save.account, save.threadId, JSON.stringify(chain(entriesIn(this.db), [...save.origins])), save.at);
+  }
+  /** Proof that Gmail did not make the draft of this save. */
+  failed(id: string): void { statement(this.db, "DELETE FROM gmail_unresolved_saves WHERE id = ?").run(id); }
+  /** Gmail gave the ID of the new draft of this save. Only this method says that Warden created a draft. */
+  created(id: string, draft: { account: string; draftId: string; messageId: string | null; threadId: string | null; origins: readonly string[] }): void {
+    // A row of this draft is there only when an update came first, and the update then has the newer message ID.
+    statement(this.db, `INSERT INTO gmail_drafts (account, draft_id, created_by_warden, message_id, thread_id, origins_json) VALUES (?, ?, 1, ?, ?, ?)
+      ON CONFLICT (account, draft_id) DO UPDATE SET created_by_warden = 1, origins_json = excluded.origins_json`)
+      .run(draft.account, draft.draftId, draft.messageId, draft.threadId, JSON.stringify(chain(entriesIn(this.db), [...draft.origins])));
+    this.failed(id);
+  }
+  /** An update proves who changed the draft, not who created it. So the creator and the original messages stay, and each unresolved save too. */
+  updated(draft: { account: string; draftId: string; messageId: string | null; threadId: string | null }): void {
+    statement(this.db, `INSERT INTO gmail_drafts (account, draft_id, created_by_warden, message_id, thread_id) VALUES (?, ?, 0, ?, ?)
+      ON CONFLICT (account, draft_id) DO UPDATE SET message_id = COALESCE(excluded.message_id, message_id), thread_id = COALESCE(excluded.thread_id, thread_id)`)
+      .run(draft.account, draft.draftId, draft.messageId, draft.threadId);
+  }
+  /** Gmail confirmed that the draft is gone. Another draft in its thread is then not this one. */
+  ended(account: string, draftId: string, state: "deleted" | "sent"): void {
+    statement(this.db, "UPDATE gmail_drafts SET state = ? WHERE account = ? AND draft_id = ?").run(state, account, draftId);
+  }
+}
+
+const COLUMNS = "SELECT draft_id, created_by_warden, origins_json FROM gmail_drafts";
+const draftBy = (db: SqlDatabase, account: string, draftId: string | null, messageId: string | null): DraftRow | undefined =>
+  (draftId !== null ? statement(db, `${COLUMNS} WHERE account = ? AND draft_id = ?`).get(account, draftId)
+    : statement(db, `${COLUMNS} WHERE account = ? AND message_id = ?`).get(account, messageId)) as DraftRow | undefined;
+/** The drafts in this thread that Warden deleted or sent. */
+const endedIn = (db: SqlDatabase, account: string, threadId: string | null): ReadonlySet<string> => new Set(threadId === null ? []
+  : (statement(db, `${COLUMNS} WHERE account = ? AND thread_id = ? AND state <> 'active'`).all(account, threadId) as DraftRow[]).map((row) => row.draft_id));
+
+/** The clock of Gmail and the clock of Warden can differ by this much. */
+const CLOCK_SKEW_MS = 300_000;
+/** The saves of this account with no known result. When the owner says that a change did not happen (reconcile), its save is over too. */
+const unresolvedIn = (db: SqlDatabase, account: string): SaveRow[] =>
+  statement(db, `SELECT s.thread_id, s.origins_json, s.started_at FROM gmail_unresolved_saves s LEFT JOIN write_executions w ON w.command_id = s.id
+    WHERE s.account = ? AND NOT (w.state IS 'reconciled' AND w.resolution IS 'not_applied')`).all(account) as SaveRow[];
+/**
+ * The original messages of each save that can have made this draft. A reply is in the thread of its save. A forward starts a thread that
+ * only the result names. So nothing but the time tells a lost forward from another draft, and Warden never compares their text.
+ * `threadId` null: unknown. `at`: the time of the draft in Gmail, or null when Gmail gave none.
+ */
+const possibleOrigins = (saves: readonly SaveRow[], { threadId, at }: { threadId: string | null; at: number | null }): string[] =>
+  saves.filter((save) => (save.thread_id === null || threadId === null || save.thread_id === threadId) &&
+    !(at !== null && at < Date.parse(save.started_at) - CLOCK_SKEW_MS)).flatMap(listOf);
+
+/** A message that is a draft now, or that can be one (mayBeDraft). `at`: as in possibleOrigins. */
+export interface DraftNow { id: string; threadId: string; at: number | null }
+/** The original messages of the unresolved saves that can have made this draft. None when Warden knows which save created it. */
+function unsureOrigins(db: SqlDatabase, account: string, draftId: string | null, draft: DraftNow | null): string[] {
+  const saves = draft ? unresolvedIn(db, account) : [];
+  return !draft || !saves.length || draftBy(db, account, draftId, draft.id)?.created_by_warden === 1 ? [] : possibleOrigins(saves, draft);
+}
+
+/* ---------- The original messages, for a change ---------- */
+
 /**
  * The messages that a draft of Warden replies to or forwards. An original message can come from Warden too, such as a
  * forward that went out. Its own original messages are then in the list, because their text can be in the draft. The audit entry of each new draft has their IDs, also when a rule
  * allowed the draft without a request. Warden never deletes an audit entry. A draft keeps its ID when its content changes.
+ * A draft that an unresolved save can have made has the original messages of that save too.
  */
-export function draftOrigins(db: SqlDatabase, draftId: string): string[] { const find = entriesIn(db); return chain(find, recorded(find, draftId)); }
+export function draftOrigins(db: SqlDatabase, account: string, draftId: string, draft: DraftNow): string[] {
+  const find = entriesIn(db);
+  return chain(find, [...recorded(find, draftId), ...unsureOrigins(db, account, draftId, draft)]);
+}
 
 /**
  * The same messages for a draft or a sent email that a call names by its message ID. Each change of a draft gives it another
  * message ID, and the audit entry of each change by Warden has the new one. After an edit in Gmail, no entry has the message ID,
- * but a draft keeps its thread. `threadId`: the thread of a message that is a draft now. null: only the message ID counts.
+ * but a draft keeps its thread. `draft`: the message when it can be a draft now. null: only the message ID counts.
  */
-export function messageOrigins(db: SqlDatabase, messageId: string, threadId: string | null): string[] {
+export function messageOrigins(db: SqlDatabase, account: string, messageId: string, draft: DraftNow | null): string[] {
   const find = entriesIn(db);
-  return chain(find, [...recordedFor(find, messageId), ...(threadId === null ? [] : recordedIn(find, threadId))]);
+  return chain(find, [...recordedFor(find, messageId), ...(draft === null ? [] : recordedIn(find, draft.threadId, endedIn(db, account, draft.threadId))), ...unsureOrigins(db, account, null, draft)]);
 }
 
-/** What a change names now: its draft, its thread, and its messages with every message of the thread. */
-export interface OriginQuery { draftId: string | null; threadId: string | null; messageIds: string[] }
+/** What a change names now: its draft, its thread, and its messages with every message of the thread. `draft`: the message that the call changes, when it can be a draft. */
+export interface OriginQuery { account: string; draftId: string | null; threadId: string | null; messageIds: string[]; draft: DraftNow | null }
 /**
- * The original messages of all of them, as the audit log has them now. Another call can record one at any moment. A thread can have
+ * The original messages of all of them, as Warden knows them now. Another call can record one at any moment. A thread can have
  * many messages, so this reads the audit log one time for all of them.
  */
-export function currentOrigins(db: SqlDatabase, { draftId, threadId, messageIds }: OriginQuery): string[] {
+export function currentOrigins(db: SqlDatabase, { account, draftId, threadId, messageIds, draft }: OriginQuery): string[] {
   if (draftId === null && threadId === null && !messageIds.length) return [];
   // An entry without one of these names gives no original message.
   const entries = argsOf(statement(db, "SELECT entry FROM audit WHERE instr(entry, '\"draft_id\"') > 0 OR instr(entry, '\"reply_to_message_id\"') > 0 OR instr(entry, '\"forward_message_id\"') > 0").all() as Array<{ entry: string }>);
   const find: Find = () => entries;
-  return chain(find, [...(draftId === null ? [] : recorded(find, draftId)), ...(threadId === null ? [] : recordedIn(find, threadId)), ...messageIds.flatMap((id) => recordedFor(find, id))]);
+  return chain(find, [...(draftId === null ? [] : recorded(find, draftId)), ...(threadId === null ? [] : recordedIn(find, threadId, endedIn(db, account, threadId))),
+    ...messageIds.flatMap((id) => recordedFor(find, id)), ...unsureOrigins(db, account, draftId, draft)]);
 }
 
-/** A message as an email read finds it. A draft of the Gmail MCP path has the ID "d-" and its draft ID. */
-export interface FoundMessage { id: string; threadId: string; labelIds: string[]; at: string }
-/** The clock of Gmail and the clock of Warden can differ by this much. */
-export const CLOCK_SKEW_MS = 300_000;
-interface Save { command: string; tool: string; state: string; open: boolean; started: number; changed: number; intent: number; agent: string; request: string | null; args: Args }
+/* ---------- The original messages, for a read ---------- */
 
-/** Each Gmail change has one row here, so this reads only their audit entries. */
-function savesIn(db: SqlDatabase): Save[] {
-  const rows = statement(db, "SELECT a.entry, w.* FROM write_executions w JOIN audit a ON a.seq = COALESCE(w.result_seq, w.intent_seq) WHERE w.source = 'gmail'")
-    .all() as Array<{ entry: string; command_id: string; request_id: string | null; agent: string; tool: string; state: string; resolution: string | null; intent_seq: number; created_at: string; updated_at: string }>;
-  return rows.flatMap((row): Save[] => argsOf([row]).map((args) => ({ command: row.command_id, request: row.request_id, agent: row.agent, tool: row.tool, state: row.state, args,
-    started: Date.parse(row.created_at), changed: Date.parse(row.updated_at), intent: row.intent_seq,
-    open: row.state === "intent" || row.state === "outcome_unknown" || row.state === "reconciled" && row.resolution !== "not_applied" })));
-}
-
-/** The note of the audit entry that ends the search for the draft of a save (LostDrafts). */
-const LOST_DRAFT = "lost_draft";
-/** A new forward starts its own thread, and only the result of the save names that thread. Here Warden never got the result. */
-const isLost = ({ tool, state, args }: Save): boolean =>
-  tool === "gmail_create_draft" && state !== "failed_before_send" && args.written !== true && args.thread_id === undefined && typeof args.forward_message_id === "string";
-/** What Warden found out later about the lost forwards, by command. `draft_id`: the draft itself. `possible`: the drafts that can be it. */
-function settledIn(db: SqlDatabase, saves: readonly Save[]): Map<string, Args> {
-  const found = new Map<string, Args>();
-  if (!saves.some(isLost)) return found;
-  for (const { entry } of statement(db, "SELECT entry FROM audit WHERE instr(entry, ?) > 0 ORDER BY seq").all(`"note":"${LOST_DRAFT}"`) as Array<{ entry: string }>) {
-    const { note, args, write } = JSON.parse(entry) as { note?: unknown; args?: Args | null; write?: { command_id?: unknown } };
-    if (note === LOST_DRAFT && args && typeof write?.command_id === "string") found.set(write.command_id, args);
-  }
-  return found;
-}
-/** The IDs of the drafts in `possible`: each thread, and each draft in the form of the Gmail MCP path. */
-const possibleIn = (args: Args): string[] => typeof args.possible === "string" ? JSON.parse(args.possible) as string[] : [];
-
-/** A forward whose draft Warden still looks for. `hash`: emailHash of its content. `changed`: the time of its last known state. */
-export interface LostSave { command: string; request: string | null; agent: string; intent: number; account: string; original: string; hash: string | null; started: number; changed: number }
-export function lostSaves(db: SqlDatabase, accountId: string): LostSave[] {
-  const saves = savesIn(db);
-  const settled = settledIn(db, saves);
-  return saves.filter((save) => isLost(save) && save.open && save.args.account === accountId && !settled.has(save.command))
-    .map(({ command, request, agent, intent, started, changed, args }) => ({ command, request, agent, intent, started, changed, account: accountId,
-      original: args.forward_message_id as string, hash: typeof args.content_sha256 === "string" ? args.content_sha256 : null }))
-    .sort((a, b) => a.started - b.started);
-}
-/** The drafts of this account that belong to a save already. No lost save made them. */
-export function placedDrafts(db: SqlDatabase, accountId: string): Set<string> {
-  const saves = savesIn(db);
-  return new Set([...saves.filter(({ args }) => args.written === true).map(({ args }) => args), ...settledIn(db, saves).values()]
-    .filter((args) => args.account === accountId).flatMap((args) => textOf(args.draft_id)));
-}
-/**
- * Ends the search: `draft` is the draft of the save, or null and each of `possible` can be it. The result of the write stays unknown.
- * The entry has the IDs only, and the owner sees it with the other steps of the request. Another call can be first, and its entry stays.
- */
-export function settleLostSave({ db, audit, now }: { db: SqlDatabase; audit: Pick<AuditLog, "append">; now: () => Date }, save: LostSave, draft: SavedDraft | null, possible: readonly SavedDraft[]): void {
-  db.transaction(() => {
-    if (!lostSaves(db, save.account).some(({ command }) => command === save.command) || draft && placedDrafts(db, save.account).has(draft.id)) return;
-    audit.append({ ts: now().toISOString(), agent: save.agent, tool: "gmail_create_draft", question: null, purpose: null, task_id: null, jev: null, items: [], approval_path: "none", weak: false,
-      status: "ok", request_id: save.request, source: "gmail", note: LOST_DRAFT, write: { command_id: save.command, phase: "receipt", outcome: "outcome_unknown", intent_seq: save.intent },
-      args: { account: save.account, forward_message_id: save.original, ...(draft ? { draft_id: draft.id, message_id: draft.messageId, thread_id: draft.threadId }
-        : { possible: JSON.stringify([...new Set(possible.flatMap(({ id, threadId }) => [threadId, `d-${id}`]))]) }) } });
-  }).immediate();
-}
+/** A message as an email read finds it. A draft of the Gmail MCP path has the ID "d-" and its draft ID. `inThread`: as in MessageMeta. */
+export interface FoundMessage { id: string; threadId: string; labelIds: string[]; at: string; inThread?: string | null }
 
 /**
  * The original messages of each of these messages that is a draft of Warden, by message ID. The text or the subject of an original
  * message is in the draft, so a read of the draft needs the rules for both. A message that is not in the answer has none.
- * - A draft that Warden saved: its recorded original messages, and the ones that these come from.
- * - Another draft in the thread of such a draft: the same ones, because an edit in Gmail gives a draft a new message ID.
- * - Another draft that can be a save with no known result, such as a lost answer or a call that still runs: the original messages
- *   of that save. LostDrafts looks for the draft of such a save. After that, only the draft that it found counts, or the ones that can
- *   be it, also when the owner confirmed the save.
- * A sent email has none here: the owner approved its whole text, or sent it.
+ * - A draft that Warden saved: its original messages, and the ones that these come from.
+ * - Another draft in the thread of such a draft: the same ones, because an edit in Gmail gives a draft a new message ID. This ends
+ *   when Warden deletes or sends its draft.
+ * - A draft that an unresolved save can have made: the original messages of that save. Only a draft that Warden created with a known
+ *   result is free of them. An update through Warden does not show who created the draft.
+ * A message without any label can be a draft too. A sent email has none here: the owner approved its whole text, or sent it.
+ * This reads two indexed tables, for this account only. It never reads the audit log, and it makes no request to Gmail.
  */
-export function readOrigins(db: SqlDatabase, accountId: string, messages: readonly FoundMessage[]): Map<string, string[]> {
+export function readOrigins(db: SqlDatabase, account: string, messages: readonly FoundMessage[]): Map<string, string[]> {
   const found = new Map<string, string[]>();
   const candidates = messages.filter(({ labelIds }) => labelIds.includes("DRAFT") || !labelIds.includes("SENT"));
   if (!candidates.length) return found;
-  const saves = savesIn(db);
-  const settled = settledIn(db, saves);
-  const every = [...saves.map((save) => save.args), ...settled.values()];
-  const find: Find = () => every;
-  const here = (args: Args) => args.account === accountId;
-  const drafts = saves.filter(({ tool, command, args }) => (tool === "gmail_create_draft" || tool === "gmail_update_draft") && here(args) && !settled.has(command));
-  const known = [...drafts.map(({ args }) => args).filter((args) => args.written === true), ...[...settled.values()].filter(here)].filter((args) => typeof args.draft_id === "string");
-  const unsure = [...settled.values()].filter(here).map((args) => ({ args, ids: new Set(possibleIn(args)) }));
+  const saves = unresolvedIn(db, account);
+  // Most accounts end here.
+  if (!saves.length && !statement(db, "SELECT 1 FROM gmail_drafts WHERE account = ? AND origins_json <> '[]' LIMIT 1").get(account)) return found;
   for (const message of candidates) {
-    const isDraft = message.labelIds.includes("DRAFT");
-    const named = message.id.startsWith("d-") ? message.id.slice(2) : undefined;
-    const own = known.find((args) => named === undefined ? args.message_id === message.id : args.draft_id === named);
-    let first: string[] = [];
-    if (own) first = recorded(find, own.draft_id as string);
-    else if (isDraft) {
+    const own = draftBy(db, account, message.id.startsWith("d-") ? message.id.slice(2) : null, message.id);
+    const first = own ? listOf(own) : [];
+    if (own?.created_by_warden !== 1 && mayBeDraft(message)) {
+      const threadId = message.inThread === undefined ? message.threadId : message.inThread;
+      // A draft with an own row is not another draft of the thread.
+      if (!own && threadId !== null) first.push(...(statement(db, `${COLUMNS} WHERE account = ? AND thread_id = ? AND state = 'active'`).all(account, threadId) as DraftRow[]).flatMap(listOf));
       const at = Date.parse(message.at);
-      const saved = drafts.filter(({ tool, open, started, args }) => {
-        if (args.thread_id === message.threadId) return open;
-        // The thread of a new forward is not known before its result. An older draft is not that forward. Gmail gave no time: 0.
-        return open && tool === "gmail_create_draft" && args.thread_id === undefined && !(at > 0 && at < started - CLOCK_SKEW_MS);
-      }).map(({ args }) => args);
-      first = [...saved, ...known.filter((args) => args.thread_id === message.threadId),
-        ...unsure.filter(({ ids }) => ids.has(message.threadId) || ids.has(message.id)).map(({ args }) => args)].flatMap(originalsOf);
+      first.push(...possibleOrigins(saves, { threadId, at: at > 0 ? at : null }));
     }
-    const origins = chain(find, first).filter((id) => id !== message.id);
+    const origins = [...new Set(first)].filter((id) => id !== message.id);
     if (origins.length) found.set(message.id, origins);
   }
   return found;

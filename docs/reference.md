@@ -1327,7 +1327,7 @@ All the checks of a Gmail change still apply, also right before the save. The au
 
 Warden still asks you before it saves a new draft in these cases:
 
-1. **An Ask rule for new drafts covers it.** Its action is "Adding". It is on the email account, all email, an address or a domain, for the agent or for any agent. The rule counts for each person of the draft, its thread and its original message, and also for your own addresses. An "Adding" Allow rule on the account can come before an Ask rule on the account or on all email. It never comes before an Ask rule on another recipient or on another person of the original message.
+1. **An Ask rule for new drafts covers it.** Its action is "Adding". It is on the email account, all email, an address or a domain, for the agent or for any agent. The rule counts for each person of the draft, its thread and its original message, and also for your own addresses. An "Adding" Allow rule on the account can come before an Ask rule on the account or on all email. It never comes before an Ask rule on a recipient, on a person of the original message or on your own address.
 2. **The purpose of the agent does not fit**, or Warden cannot check it.
 
 An Ask rule for any kind of request does not ask before a new draft. The **Ask me** choice for Gmail under **Default rules** is such a rule. An Ask rule for another action, such as "Opening and reading", does not count either.
@@ -1338,7 +1338,11 @@ A Deny rule blocks a new draft as before. It counts for each person of the draft
 
 - If the original message needs your approval, the draft needs it too. If a Deny rule covers a person of the original message, the agent never gets the draft.
 - This stays after an edit in Gmail and after an update through Warden.
-- The result of a save can be lost. Warden then looks for the draft in Gmail by its exact content, right after the save and at each read, and records its IDs in the audit log. Until Warden finds the draft of a forward, it applies the rules of the original message to each newer draft. The search ends 10 minutes after the save or later. When the exact draft is not there, each draft from the time between the save and the end of the search keeps these rules, because it can be the lost draft after an edit. This does not apply to a draft that Warden saved with a known result. A draft that comes after the search is not affected.
+- The result of a save can be lost, such as after a time-out or a crash. Warden then does not know which draft in Gmail has the content of the original message. So it applies the rules of the original message to each draft that this save can have made. For a reply, these are the drafts in the thread of the original message. For a forward, these are all drafts of the account that Warden did not create itself. A draft from more than 5 minutes before the save is not affected.
+- Warden never compares the text of two drafts, and it does not look for the lost draft in Gmail. An update of the draft through Warden does not end this protection. It ends only when you check Gmail and [reconcile](#changes-to-drive-calendar-and-notion-the-write-protocol) the change as `not_applied`.
+- These rules also count when an agent changes, sends or deletes such a draft.
+- An edit in Gmail gives a draft a new message ID. So Warden applies the rules of the original message to each other draft in the thread of its draft. This ends when Warden deletes or sends its draft.
+- Gmail can give a message without labels. Warden then handles the message as a possible draft. An archived email can also have no labels, so the same rules can apply to it.
 - If Gmail fails when Warden reads the original message, the agent does not get this draft. It still gets the other messages. An approved read gives nothing then and keeps its approval, so the agent can try again.
 - Warden reads the original message only for a draft that has a place in the answer. The number of messages in an answer does not count a draft that Warden did not check.
 - If Warden cannot find the original message, the agent gets the draft only after you approve the read. If you also have a Deny rule for an address, a domain or a label, the agent does not get it.

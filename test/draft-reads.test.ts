@@ -1,4 +1,9 @@
-import { describe, expect, it } from "vitest";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { openDb } from "../src/db.js";
+import { readOrigins } from "../src/gmail/origins.js";
 import { MESSAGE_QUERY_ITEM } from "../src/messages/types.js";
 import { FakeApprover } from "./helpers.js";
 import { mail, parseRaw } from "./helpers/fake-gmail-write.js";
@@ -229,116 +234,365 @@ const NOW = Date.parse("2026-10-15T12:00:00Z");
 const ownDraft = (s: Setup, id: string, at: number, text = "Lunch on Friday?", subject = "Lunch") =>
   s.box.drafts.set(id, mail(`m-${id}`, { From: "alex@salvor.example", To: NEW, Subject: subject }, text, { threadId: `t-${id}`, labelIds: ["DRAFT"], internalDate: String(at) }));
 const subjects = (r: Awaited<ReturnType<Read>>) => shown(r).map((m) => m.subject).sort();
-const found = (s: Setup) => s.audits().filter((entry) => entry.note === "lost_draft");
-/** Saves a forward without a known result. `kept`: Gmail made the draft. `lookup`: Gmail answers right after the save. */
-const lose = async (s: Setup, { kept = true, lookup = true } = {}) => {
+/** Saves a reply or a forward without a known result. `kept`: Gmail made the draft. It gives the command of the save. */
+const lose = async (s: Setup, { kept = true, source = FORWARD as object } = {}) => {
   s.box.nextWrite = [kept ? "lost" : 503];
-  let down = false;
-  s.box.before = (call) => { if (call.method === "POST") down = true; else if (down && !lookup) s.box.nextRead = [Response.json({}, { status: 500 })]; };
-  expect(await s.gmail.createDraft(s.ctx(), { body: "My words", ...FORWARD, ...P })).toMatchObject({ written: false, draft_id: null });
-  s.box.before = undefined; s.box.nextRead = [];
-  for (const draft of s.box.drafts.values()) draft.internalDate ??= String(NOW);
-  return s.app.executions.unreconciled()[0]!.command_id;
+  expect(await s.gmail.createDraft(s.ctx(), { body: "My words", ...source, ...P })).toMatchObject({ written: false, draft_id: null });
+  dated(s);
+  return s.app.executions.unreconciled().at(-1)!.command_id;
 };
+/** Gmail gives each draft a time. */
+const dated = (s: Setup) => { for (const draft of s.box.drafts.values()) draft.internalDate ??= String(NOW); };
+const update = async (s: Setup, draftId: string, subject = "Fwd: Fictional budget") => {
+  const r = await s.gmail.updateDraft(s.ctx(), { draftId, to: [NEW], subject, body: "New words", ...P });
+  return r.pending ? await s.approve(r) : r;
+};
+/** An edit in Gmail: the draft keeps its ID and its thread, and gets another message ID and a newer time. */
+const edit = (s: Setup, draftId: string, over: Partial<ReturnType<typeof mail>> = {}) => {
+  const draft = { ...s.box.drafts.get(draftId)!, id: `edited-${draftId}`, internalDate: String(NOW + 60_000), ...over };
+  s.box.drafts.set(draftId, draft);
+};
+const everything = (r: Awaited<ReturnType<Read>>) => r.chats.flatMap((c) => c.messages).map((m) => m.subject).sort();
+const unresolved = (s: Setup) => s.app.db.prepare("SELECT id, account, thread_id, origins_json FROM gmail_unresolved_saves ORDER BY started_at, id").all();
+const tracked = (s: Setup) => s.app.db.prepare("SELECT draft_id, created_by_warden, message_id, origins_json, state FROM gmail_drafts ORDER BY draft_id").all();
 
-describe("a forward whose save has no known result", () => {
-  for (const confirmed of [false, true]) for (const lookup of [true, false]) {
-    it(`${confirmed ? "a confirmed" : "an unknown"} save does not affect a later draft in another thread, when Warden finds the draft ${lookup ? "at once" : "at the next read"}`, async () => {
-      const s = setup();
-      const command = await lose(s, { lookup });
-      expect(found(s)).toHaveLength(lookup ? 1 : 0);
-      s.clock.now = new Date(NOW + 10 * DAY);
-      if (confirmed) expect(s.app.executions.reconcile(command, "applied")).toBe(true);
-      ownDraft(s, "later", NOW + 10 * DAY);
-      s.rule(PARTNER, "ask", "*");
-      expect(subjects(await read(s))).toEqual(["Lunch"]);
-      // The audit log has the draft now, one time.
-      const [draftId, draft] = [...s.box.drafts].find(([id]) => id !== "later")!;
-      await read(s);
-      expect(found(s).map((entry) => entry.args)).toEqual([{ account: "work", forward_message_id: "msg1", draft_id: draftId, message_id: draft.id, thread_id: draft.threadId }]);
-      expect(JSON.stringify(found(s))).not.toMatch(/fictional numbers|Fictional budget|@/);
-      expect(s.app.audit.verify().ok).toBe(true);
-      // An edit in Gmail gives the draft another message ID and other text. It keeps the rules of the original.
-      s.box.drafts.set(draftId, { ...draft, id: "edited1", internalDate: String(NOW + 10 * DAY) });
-      expect(subjects(await read(s))).toEqual(["Lunch"]);
-      s.rule(PARTNER, "deny", "*");
-      s.rule(`email://addr/${NEW}`, "ask", "*");
-      const approved = await read(s, yes());
-      expect(subjects(approved)).toEqual(["Lunch"]);
-      expect(JSON.stringify(approved)).not.toMatch(COPIED);
-    });
-  }
-
-  it("Gmail never made the draft: nothing is recorded while the save can still arrive, and a draft that comes after the search is free", async () => {
+describe("a save with no known result", () => {
+  it.each([false, true])("holds back each newer draft that it can have made, at any later time (the owner confirmed the save: %s)", async (confirmed) => {
     const s = setup();
-    await lose(s, { kept: false });
-    ownDraft(s, "soon", NOW + 60_000);
+    const command = await lose(s);
+    if (confirmed) expect(s.app.executions.reconcile(command, "applied")).toBe(true);
+    s.clock.now = new Date(NOW + 30 * DAY);
+    ownDraft(s, "later", NOW + 29 * DAY);
+    ownDraft(s, "older", NOW - DAY, "Old words", "Older");
+    expect(subjects(await read(s))).toEqual(["Fwd: Fictional budget", "Lunch", "Older"]);
     s.rule(PARTNER, "ask", "*");
-    s.clock.now = new Date(NOW + 2 * 60_000);
-    expect(shown(await read(s))).toEqual([]);
-    expect(found(s)).toEqual([]);
-    s.clock.now = new Date(NOW + 11 * 60_000);
-    // The draft of that time can be the lost one after an edit, so it keeps the rules of the original.
-    expect(shown(await read(s))).toEqual([]);
-    expect(found(s).map((entry) => entry.args)).toEqual([{ account: "work", forward_message_id: "msg1", possible: JSON.stringify(["t-soon", "d-soon"]) }]);
-    ownDraft(s, "later", NOW + 12 * 60_000, "See you there", "Dinner");
-    ownDraft(s, "last", NOW + DAY, "Fictional budget: Can you send the fictional numbers?", "My own copy");
-    expect(subjects(await read(s))).toEqual(["Dinner", "My own copy"]);
-    expect(found(s)).toHaveLength(1);
+    s.box.calls.length = 0;
+    for (let i = 0; i < 2; i++) expect(subjects(await read(s))).toEqual(["Older"]);
+    // A read never looks for the draft in Gmail, and never ends the protection.
+    expect(s.box.calls.filter((call) => call.path.startsWith("/drafts"))).toEqual([]);
+    expect(unresolved(s)).toEqual([{ id: command, account: "work", thread_id: null, origins_json: JSON.stringify(["msg1"]) }]);
+    s.rule(PARTNER, "deny", "*");
+    s.rule(`email://addr/${NEW}`, "ask", "*");
+    expect(subjects(await read(s, yes()))).toEqual(["Older"]);
   });
 
-  it.each(["ask", "deny"] as const)("an edit before Warden finds the draft keeps a new %s rule for the original, whatever text is left", async (decision) => {
-    for (const text of ["Can you send the fictional numbers?", "Kim", "Nothing of it"]) {
-      const s = setup();
-      await lose(s, { lookup: false });
-      const [draftId, draft] = [...s.box.drafts][0]!;
-      s.box.drafts.set(draftId, mail("edited1", { From: "alex@salvor.example", To: NEW, Subject: "Other" }, text, { threadId: draft.threadId, labelIds: ["DRAFT"], internalDate: String(NOW + 2 * DAY) }));
-      s.clock.now = new Date(NOW + 10 * DAY);
-      s.rule(PARTNER, decision, "*");
-      expect(shown(await read(s)), text).toEqual([]);
-      expect(found(s)[0]!.args).toEqual({ account: "work", forward_message_id: "msg1", possible: JSON.stringify([draft.threadId, `d-${draftId}`]) });
-      // The search ended. Another edit changes nothing, and an unrelated draft that comes later is free.
-      s.box.drafts.get(draftId)!.id = "edited2";
-      ownDraft(s, "later", NOW + 11 * DAY);
-      expect(subjects(await read(s)), text).toEqual(["Lunch"]);
-      if (decision === "deny") {
-        s.rule(`email://addr/${NEW}`, "ask", "*");
-        expect(subjects(await read(s, yes())), text).toEqual(["Lunch"]);
-      }
-    }
-  });
-
-  it("the drafts stay held back while Gmail cannot list them", async () => {
+  it("ends when the owner says that the change did not happen", async () => {
     const s = setup();
-    await lose(s, { lookup: false });
-    ownDraft(s, "later", NOW + 10 * DAY);
-    s.clock.now = new Date(NOW + 10 * DAY);
+    const command = await lose(s, { kept: false });
+    ownDraft(s, "own", NOW + 1000);
     s.rule(PARTNER, "ask", "*");
-    s.box.before = (call) => { if (call.path === "/drafts") s.box.nextRead = [Response.json({}, { status: 500 })]; };
-    expect(shown(await read(s))).toEqual([]);
-    expect(found(s)).toEqual([]);
-    s.box.before = undefined;
+    expect(subjects(await read(s))).toEqual([]);
+    expect(s.app.executions.reconcile(command, "not_applied")).toBe(true);
     expect(subjects(await read(s))).toEqual(["Lunch"]);
   });
 
-  it("two lost saves of the same forward each find their own draft", async () => {
+  it("a refused save leaves nothing", async () => {
     const s = setup();
-    await lose(s);
-    s.box.nextWrite = ["lost"];
-    await s.gmail.createDraft(s.ctx(), { body: "My words", ...FORWARD, ...P });
-    expect(new Set(found(s).map((entry) => entry.args!.draft_id))).toEqual(new Set(s.box.drafts.keys()));
-    s.rule(PARTNER, "ask", "*");
-    expect(shown(await read(s))).toEqual([]);
+    s.box.nextWrite = [400];
+    expect(await s.gmail.createDraft(s.ctx(), { body: "My words", ...FORWARD, ...P })).toMatchObject({ written: false });
+    expect(unresolved(s)).toEqual([]);
+    expect(tracked(s)).toEqual([]);
   });
 
-  it("a draft of that time that Warden saved with a known result is free", async () => {
+  it("a save of a new email without an original message leaves nothing", async () => {
+    const s = setup();
+    await lose(s, { source: { to: [NEW], subject: "Fresh" } });
+    expect(unresolved(s)).toEqual([]);
+  });
+
+  it("an identical draft of the owner never takes the place of the lost one", async () => {
+    const s = setup();
+    await lose(s);
+    const [lostId, lost] = [...s.box.drafts][0]!;
+    // The copy comes first or last in each list of Gmail.
+    for (const id of ["a-copy", "z-copy"]) s.box.drafts.set(id, { ...lost, id: `m-${id}`, threadId: `t-${id}`, internalDate: String(NOW + 1000) });
+    s.rule(PARTNER, "ask", "*");
+    hidden(await read(s));
+    s.box.drafts.delete("a-copy");
+    edit(s, lostId);
+    hidden(await read(s));
+  });
+
+  it("identical concurrent saves: a known result closes only its own save", async () => {
+    const s = setup();
+    // The second save gets its result while the first one still waits for Gmail, and the answer of the first one is then lost.
+    let second: Awaited<ReturnType<typeof save>> | undefined;
+    s.box.nextWrite = [];
+    s.box.before = async (call) => {
+      if (call.method !== "POST" || second) return;
+      s.box.before = undefined;
+      second = await save(s);
+      s.box.nextWrite = ["lost"];
+    };
+    expect(await s.gmail.createDraft(s.ctx(), { body: "My words", ...FORWARD, ...P })).toMatchObject({ written: false });
+    dated(s);
+    expect(s.box.drafts.size).toBe(2);
+    expect(unresolved(s)).toHaveLength(1);
+    s.rule(PARTNER, "ask", "*");
+    hidden(await read(s));
+    // The draft of the lost save is alone now.
+    s.box.drafts.delete(second!.draft_id!);
+    expect(s.box.drafts.size).toBe(1);
+    hidden(await read(s));
+  });
+
+  it("two lost saves stay two saves", async () => {
+    const s = setup();
+    await lose(s);
+    await lose(s);
+    expect(unresolved(s)).toHaveLength(2);
+    s.rule(PARTNER, "ask", "*");
+    hidden(await read(s));
+  });
+
+  it("a draft that Warden created with a known result is free", async () => {
     const s = setup();
     await lose(s, { kept: false });
     await save(s, { to: [NEW], subject: "Fresh" });
-    s.clock.now = new Date(NOW + 10 * DAY);
+    dated(s);
     s.rule(PARTNER, "ask", "*");
     expect(subjects(await read(s))).toEqual(["Fresh"]);
-    expect(found(s)[0]!.args).toMatchObject({ possible: "[]" });
+  });
+
+  it("a lost reply holds back only the drafts in its thread", async () => {
+    const s = setup();
+    await lose(s, { source: REPLY });
+    ownDraft(s, "other", NOW + 1000);
+    s.rule(PARTNER, "ask", "*");
+    expect(subjects(await read(s))).toEqual(["Lunch"]);
+  });
+
+  it("a draft without a time is held back", async () => {
+    const s = setup();
+    await lose(s, { kept: false });
+    ownDraft(s, "own", NOW - DAY);
+    delete s.box.drafts.get("own")!.internalDate;
+    s.rule(PARTNER, "ask", "*");
+    expect(subjects(await read(s))).toEqual([]);
+  });
+
+  it("an update through Warden does not show who created the draft, so the rules of the original stay for reads and changes", async () => {
+    for (const source of [FORWARD, REPLY]) {
+      const s = setup();
+      await lose(s, { source });
+      const draftId = [...s.box.drafts.keys()][0]!;
+      expect(await update(s, draftId, source === FORWARD ? "Fwd: Fictional budget" : "Re: Fictional budget")).toMatchObject({ written: true });
+      dated(s);
+      expect(tracked(s)).toMatchObject([{ draft_id: draftId, created_by_warden: 0, message_id: s.box.drafts.get(draftId)!.id }]);
+      expect(unresolved(s)).toHaveLength(1);
+      s.rule(PARTNER, "ask", "*");
+      expect(shown(await read(s))).toEqual([]);
+      // The rules for changes look at the original too: no update, no send and no deletion after a Deny rule for it.
+      s.rule(PARTNER, "deny", "*");
+      const writes = s.box.writes.length;
+      const calls = [() => s.gmail.updateDraft(s.ctx(), { draftId, to: [NEW], subject: "x", body: "x", ...P }), () => s.gmail.sendDraft(s.ctx(), { draftId, ...P }), () => s.gmail.deleteDraft(s.ctx(), { draftId, ...P }),
+        () => s.gmail.modifyLabels(s.ctx(), { messageId: s.box.drafts.get(draftId)!.id, addLabels: ["STARRED"], ...P })];
+      for (const call of calls) expect(await call()).toMatchObject({ status: "not_available", written: false, pending: null });
+      expect(s.box.writes).toHaveLength(writes);
+      expect(s.audits().at(-1)!.note).toBe("denied");
+    }
+  });
+
+  it("a Deny rule for the original of a lost forward stops a change of a draft that it can be, and of no older draft", async () => {
+    const s = setup();
+    await lose(s);
+    ownDraft(s, "older", NOW - DAY);
+    s.rule(PARTNER, "deny", "*");
+    const lostId = [...s.box.drafts.keys()][0]!;
+    expect(await s.gmail.updateDraft(s.ctx(), { draftId: lostId, to: [NEW], subject: "x", body: "x", ...P })).toMatchObject({ status: "not_available", pending: null });
+    expect((await s.gmail.updateDraft(s.ctx(), { draftId: "older", to: [NEW], subject: "x", body: "x", ...P })).pending).not.toBeNull();
+  });
+});
+
+describe("a draft that Gmail gives without its label", () => {
+  it.each([["no labelIds", undefined], ["an empty list", []]] as const)("%s: an edited forward or reply keeps the rules of the original", async (_name, labels) => {
+    const labelIds = labels && [...labels];
+    for (const source of [FORWARD, REPLY]) for (const lost of [false, true]) {
+      const s = setup();
+      if (lost) await lose(s, { source }); else await save(s, source);
+      edit(s, [...s.box.drafts.keys()][0]!, { labelIds });
+      expect(JSON.stringify(await read(s))).toMatch(COPIED);
+      s.rule(PARTNER, "ask", "*");
+      for (const [name, run] of READS.filter(([each]) => each !== "digest")) expect(everything(await run(s)), name).toEqual([]);
+      s.rule(PARTNER, "deny", "*");
+      s.rule(`email://addr/${NEW}`, "ask", "*");
+      expect(everything(await read(s, yes()))).toEqual([]);
+      const messageId = [...s.box.drafts.values()][0]!.id;
+      expect(await s.gmail.modifyLabels(s.ctx(), { messageId, addLabels: ["STARRED"], ...P })).toMatchObject({ status: "not_available", pending: null });
+    }
+  });
+
+  it("a message without a label stays free in another thread, and before the save", async () => {
+    const s = setup();
+    await save(s);
+    const plain = (id: string, at: number) => s.box.messages.set(id, mail(id, { From: NEW, To: "alex@salvor.example", Subject: id }, "Plain", { labelIds: undefined, internalDate: String(at) }));
+    plain("later", NOW + DAY);
+    s.rule(PARTNER, "ask", "*");
+    expect(everything(await read(s))).toEqual(["later"]);
+    await lose(s, { kept: false });
+    plain("before", NOW - DAY);
+    expect(everything(await read(s))).toEqual(["before"]);
+  });
+});
+
+describe("another draft in the thread of a draft of Warden", () => {
+  const other = (s: Setup, threadId: string) => { ownDraft(s, "own", NOW + 1000); s.box.drafts.get("own")!.threadId = threadId; };
+
+  it("has the rules of the original while that draft is there, and is free after Warden deleted or sent it", async () => {
+    for (const source of [FORWARD, REPLY]) for (const end of ["deleted", "sent"] as const) {
+      const s = setup();
+      const { draft_id, thread_id } = await save(s, source);
+      dated(s);
+      other(s, thread_id!);
+      const run = end === "deleted" ? () => s.gmail.deleteDraft(s.ctx(), { draftId: draft_id!, ...P }) : () => s.gmail.sendDraft(s.ctx(), { draftId: draft_id!, ...P });
+      const request = await run();
+      s.rule(PARTNER, "ask", "*");
+      expect(subjects(await read(s))).toEqual([]);
+      expect(await s.approve(request)).toMatchObject({ written: true });
+      expect(tracked(s)).toMatchObject([{ draft_id, state: end, origins_json: JSON.stringify(["msg1"]) }]);
+      expect(subjects(await read(s)), end).toEqual(["Lunch"]);
+      // The audit log keeps the whole history.
+      expect(s.audits().some((entry) => entry.args?.written === true && entry.args.draft_id === draft_id && (entry.args.forward_message_id ?? entry.args.reply_to_message_id) === "msg1")).toBe(true);
+    }
+  });
+
+  it("a deletion with a lost answer changes nothing", async () => {
+    const s = setup();
+    const { draft_id, thread_id } = await save(s);
+    const request = await s.gmail.deleteDraft(s.ctx(), { draftId: draft_id!, ...P });
+    s.box.nextWrite = ["lost"];
+    expect(await s.approve(request)).toMatchObject({ written: false });
+    other(s, thread_id!);
+    s.rule(PARTNER, "ask", "*");
+    expect(subjects(await read(s))).toEqual([]);
+  });
+
+  it("two drafts of Warden in one thread: the end of one keeps the rules of the other", async () => {
+    const s = setup();
+    const first = await save(s, REPLY);
+    const second = await save(s, REPLY);
+    dated(s);
+    expect(second.thread_id).toBe(first.thread_id);
+    expect(await s.approve(await s.gmail.deleteDraft(s.ctx(), { draftId: first.draft_id!, ...P }))).toMatchObject({ written: true });
+    edit(s, second.draft_id!);
+    other(s, first.thread_id!);
+    s.rule(PARTNER, "ask", "*");
+    expect(subjects(await read(s))).toEqual([]);
+    expect(tracked(s)).toMatchObject([{ state: "deleted" }, { state: "active" }]);
+  });
+
+  it("a deletion while a read runs does not free the draft for that read", async () => {
+    const s = setup();
+    const { draft_id } = await save(s);
+    edit(s, draft_id!);
+    const text = s.box.drafts.get(draft_id!)!;
+    let done = false;
+    s.box.before = async (call) => {
+      if (done || call.path !== `/messages/${text.id}`) return;
+      done = true;
+      // Gmail still answers this read with the text.
+      s.app.db.prepare("UPDATE gmail_drafts SET state = 'deleted' WHERE draft_id = ?").run(draft_id);
+      s.rule(PARTNER, "ask", "*");
+    };
+    hidden(await read(s));
+    expect(done).toBe(true);
+  });
+});
+
+describe("after a restart with the same database", () => {
+  const dirs: string[] = [];
+  afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
+  /** The first app works with a database file and stops. The next app opens the file again, with the same mailbox. */
+  const restarted = async (work: (s: Setup) => Promise<unknown>, between: (db: ReturnType<typeof openDb>) => void = () => {}) => {
+    const dir = mkdtempSync(join(tmpdir(), "warden-draft-restart-")); dirs.push(dir);
+    const file = join(dir, "warden.db");
+    const first = withAsk({ draftsAsk: false, db: openDb(file) });
+    first.box.drafts.clear();
+    first.rule(`email://addr/${NEW}`, "allow", "*");
+    first.rule(PARTNER, "allow", "*");
+    await work(first);
+    dated(first);
+    between(first.app.db as ReturnType<typeof openDb>);
+    first.app.close();
+    const next = withAsk({ draftsAsk: false, db: openDb(file), restart: true });
+    next.box.drafts = first.box.drafts;
+    next.box.messages = first.box.messages;
+    return next;
+  };
+  /** The database as an earlier version left it: the audit log and the commands, without the tables of the drafts. */
+  const earlier = (db: ReturnType<typeof openDb>) => { db.exec("DROP TABLE gmail_drafts; DROP TABLE gmail_unresolved_saves; UPDATE schema_version SET version = 6"); };
+
+  for (const [version, between] of [["this version", undefined], ["an earlier version", earlier]] as const) {
+    it.each(SOURCES)(`a known %s keeps the rules of the original (${version})`, async (_name, source) => {
+      const s = await restarted((first) => save(first, source), between);
+      s.rule(PARTNER, "ask", "*");
+      hidden(await read(s));
+      edit(s, [...s.box.drafts.keys()][0]!);
+      hidden(await read(s));
+      edit(s, [...s.box.drafts.keys()][0]!, { labelIds: undefined });
+      expect(everything(await read(s))).toEqual([]);
+      s.app.close();
+    });
+
+    it(`an unresolved save keeps its protection, also after an update and in a later draft (${version})`, async () => {
+      const s = await restarted(async (first) => { await lose(first); await update(first, [...first.box.drafts.keys()][0]!); }, between);
+      expect(unresolved(s)).toMatchObject([{ account: "work", thread_id: null, origins_json: JSON.stringify(["msg1"]) }]);
+      ownDraft(s, "later", NOW + DAY);
+      s.rule(PARTNER, "ask", "*");
+      expect(subjects(await read(s))).toEqual([]);
+      s.rule(PARTNER, "deny", "*");
+      const draftId = [...s.box.drafts.keys()][0]!;
+      expect(await s.gmail.sendDraft(s.ctx(), { draftId, ...P })).toMatchObject({ status: "not_available", pending: null });
+      s.app.close();
+    });
+
+    it(`a deleted draft stays deleted (${version})`, async () => {
+      let thread = "";
+      const s = await restarted(async (first) => {
+        const { draft_id, thread_id } = await save(first);
+        thread = thread_id!;
+        await first.approve(await first.gmail.deleteDraft(first.ctx(), { draftId: draft_id!, ...P }));
+      }, between);
+      ownDraft(s, "own", NOW + 1000);
+      s.box.drafts.get("own")!.threadId = thread;
+      s.rule(PARTNER, "ask", "*");
+      expect(subjects(await read(s))).toEqual(["Lunch"]);
+      s.app.close();
+    });
+  }
+
+  it("a save that a crash cut off is unresolved", async () => {
+    const s = await restarted(async (first) => {
+      // The process stops after Gmail made the draft and before Warden records the result.
+      first.box.before = (call) => call.method === "GET" && call.path.startsWith("/drafts/") ? new Promise(() => {}) : undefined;
+      void first.gmail.createDraft(first.ctx(), { body: "My words", ...FORWARD, ...P });
+      await vi.waitFor(() => expect(first.box.drafts.size).toBe(1));
+    });
+    expect(s.app.executions.unreconciled()).toMatchObject([{ tool: "gmail_create_draft", state: "intent" }]);
+    s.rule(PARTNER, "ask", "*");
+    hidden(await read(s));
+    s.app.close();
+  });
+});
+
+describe("the lookup for a read", () => {
+  it("uses the two indexed tables only, for one account", async () => {
+    const s = setup();
+    await save(s);
+    await lose(s);
+    const db = s.app.db;
+    const sql: string[] = [];
+    const spied = new Proxy(db, { get: (target, name) => name === "prepare" ? (text: string) => { sql.push(text); return target.prepare(text); } : Reflect.get(target, name) });
+    const at = new Date(NOW + 1000).toISOString();
+    const meta = (id: string) => ({ id, threadId: `t-${id}`, labelIds: ["DRAFT"], at });
+    expect(readOrigins(spied, "work", [meta("x")]).get("x")).toEqual(["msg1"]);
+    expect(readOrigins(spied, "home", [meta("x")]).size).toBe(0);
+    expect(sql.length).toBeGreaterThan(2);
+    for (const text of sql) {
+      expect(text).not.toMatch(/audit/);
+      const plan = db.prepare(`EXPLAIN QUERY PLAN ${text}`).all(...Array(text.split("?").length - 1).fill("x")) as Array<{ detail: string }>;
+      for (const { detail } of plan) expect(detail, text).toMatch(/^SEARCH .* USING (COVERING )?INDEX/);
+    }
   });
 });
 

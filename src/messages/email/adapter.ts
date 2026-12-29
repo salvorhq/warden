@@ -2,7 +2,11 @@ import type { Folder } from "../types.js";
 import { parseAddressList } from "./uri.js";
 
 export interface Addr { address: string; name: string | null }
-export interface MessageMeta { id: string; threadId: string; from: Addr | null; to: Addr[]; cc: Addr[]; participantsValid: boolean; at: string; labelIds: string[] }
+export interface MessageMeta {
+  id: string; threadId: string; from: Addr | null; to: Addr[]; cc: Addr[]; participantsValid: boolean; at: string; labelIds: string[];
+  /** The Gmail MCP path only, when the message names no thread and threadId is the message ID: the thread that Gmail listed it in, or null. */
+  inThread?: string | null;
+}
 export interface ThreadMeta { id: string; messages: MessageMeta[] }
 export interface MessageBody {
   id: string; subject: string; text: string; html: string | null; attachments: Array<{ name: string; type: string; size: number | null }>;
@@ -81,6 +85,9 @@ export function participantFields(fromRaw: string, toRaw: string[], ccRaw: strin
   if (!valid) return { from: null, to: [], cc: [], participantsValid: false };
   return { from: from![0] ?? null, to: to.flat() as Addr[], cc: cc.flat() as Addr[], participantsValid: true };
 }
+
+/** A message is a draft when it has the label. Gmail can leave the labels out, so a message without any label can be a draft too. */
+export const mayBeDraft = ({ labelIds }: { labelIds?: readonly string[] }): boolean => !labelIds?.length || labelIds.includes("DRAFT");
 
 /** Spec §4.4: system labels decide the folder. */
 export function folderOf(labelIds: string[], spam: boolean): Folder {

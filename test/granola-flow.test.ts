@@ -1,8 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 import { buildApp, type App } from "../src/app.js";
 import type { CallContext } from "../src/core.js";
-import { GranolaBlockedError, GranolaPageError } from "../src/granola/source.js";
-import type { GranolaOperation, MeetingDetail, MeetingMeta } from "../src/granola/types.js";
+import { GranolaBlockedError, GranolaMcpSource, GranolaPageError } from "../src/granola/source.js";
+import { GRANOLA_ALLOWLIST, type GranolaOperation, type MeetingDetail, type MeetingMeta } from "../src/granola/types.js";
 import { UpstreamError } from "../src/upstream/mcp.js";
 import type { ApprovalPrompt, ApprovalResult } from "../src/types.js";
 import { FakeApprover, StubResolver, tempDb, testConfig } from "./helpers.js";
@@ -1013,4 +1013,65 @@ it("reads the rules a fixed number of times for any number of meetings", async (
   };
   expect(await count(5)).toEqual(await count(300));
   expect((await count(5))[1]).toBe(0);
+});
+
+describe("private notes inside a transcript", () => {
+  const SECRET = "Fictional secret";
+  /** The real source and parser. Granola gives these transcript pages, one for each call. */
+  async function read(...pages: Array<Record<string, unknown>>) {
+    const fingerprint = { tools: Object.fromEntries(GRANOLA_ALLOWLIST.map((t) => [t, "h"])) };
+    const meetings = MEETINGS.map((m) => ({ id: m.id, title: m.title, date: m.at, folders: m.folders }));
+    const sent: unknown[] = [];
+    const session = { fingerprint: async () => fingerprint, call: async (tool: string, args: Record<string, unknown>) => {
+      if (tool !== "get_meeting_transcript") return { meetings: tool === "get_meetings" ? meetings.filter((m) => (args.meeting_ids as string[]).includes(m.id)) : meetings };
+      sent.push(args.offset);
+      return pages[sent.length - 1]!;
+    } };
+    const source = new GranolaMcpSource({ upstream: { url: "http://127.0.0.1", session: (work: (s: unknown) => unknown) => work(session) } as never,
+      vault: { load: () => ({ fingerprint }), acceptTools: async () => undefined } as never, cacheMs: 180_000 });
+    const app = buildApp(testConfig(""), tempDb(), new StubResolver(), undefined, { granolaSource: source });
+    app.rules.setOwnerRule("bot", TEAM, "allow", "transcript");
+    app.rules.setOwnerRule("bot", TEAM, "deny", "private_notes");
+    const { agent, token } = app.agents.add("bot", { approvalMode: "client", chatApproval: false });
+    const approver = new FakeApprover("elicitation", deny);
+    const ctx = { agent, approver, isAuthorized: () => app.agents.verify(token)?.id === "bot" } as never;
+    const reply = await app.granola.getTranscript(ctx, { id: "m-team-1", purpose: PURPOSE });
+    expect(approver.prompts).toHaveLength(0);
+    return { app, reply, sent };
+  }
+  const xml = (body: string, next?: number) => ({ text: `<transcript${next ? ` truncated="true" next_offset="${next}"` : ""}>${body}</transcript>` });
+
+  it.each<[string, Array<Record<string, unknown>>]>([
+    ["an XML element", [xml(`Ana: hi <private_notes>${SECRET}</private_notes>`)]],
+    ["an escaped XML element", [xml(`Ana: hi &lt;private_notes&gt;${SECRET}&lt;/private_notes&gt;`)]],
+    ["a JSON string", [{ transcript: `<private_notes>${SECRET}</private_notes>` }]],
+    ["JSON text", [{ text: JSON.stringify({ transcript: `<my_notes>${SECRET}</my_notes>` }) }]],
+    ["a list of lines", [{ transcript: [{ speaker: "Ana", text: `<user_notes>${SECRET}</user_notes>` }] }]],
+    ["an element next to the transcript", [{ text: `<private_notes>${SECRET}</private_notes><transcript>Ana: hi</transcript>` }]],
+    ["a later JSON page", [{ transcript: "Ana: hi ", next_offset: 8 }, { transcript: `<private_notes>${SECRET}</private_notes>` }]],
+    ["a later XML page", [xml("Ana: hi ", 8), xml(`&lt;private_notes&gt;${SECRET}`)]],
+    ["a later page of lines", [{ transcript: ["Ana: hi"], next_offset: 1 }, { transcript: ["Bo: ok"], next_offset: 2 }, { transcript: [`<private_notes>${SECRET}</private_notes>`] }]],
+    ["a tag that two JSON pages split", [{ transcript: "Ana: hi <priv", next_offset: 13 }, { transcript: `ate_notes>${SECRET}` }]],
+    ["a tag that three pages split", [{ transcript: "<", next_offset: 1 }, { transcript: "my_no", next_offset: 6 }, { transcript: `tes>${SECRET}` }]],
+    ["an escape that two XML pages split", [xml("Ana: hi &l", 10), xml(`t;private_notes&gt;${SECRET}`)]],
+    ["a JSON field after a word that two pages split", [{ transcript: 'Ana: hi "private_no', next_offset: 19 }, { transcript: `tes": "${SECRET}"` }]],
+    ["a JSON field that two pages split", [{ transcript: '{"private_', next_offset: 10 }, { transcript: `notes": "${SECRET}"}` }]],
+  ])("never leave under a transcript allow rule and a private_notes deny rule: %s", async (_name, pages) => {
+    const { app, reply, sent } = await read(...pages);
+    expect(sent).toHaveLength(pages.length);
+    expect(JSON.stringify(reply)).not.toContain(SECRET);
+    expect(reply).toMatchObject({ status: "upstream_error", meetings: [] });
+    const audit = app.audit.tail(1)[0]!.entry;
+    expect(audit).toMatchObject({ tool: "granola_get_transcript", note: "unreadable_response" });
+    expect(JSON.stringify(audit)).not.toContain(SECRET);
+  });
+
+  it.each<[string, Array<Record<string, unknown>>, string]>([
+    ["JSON pages", [{ transcript: "Ana: 1 < 2, ", next_offset: 12 }, { transcript: "<b>my_notes</b> > 3?" }], "Ana: 1 < 2, <b>my_notes</b> > 3?"],
+    ["XML pages", [xml("Ana: Q&amp;A, ", 10), xml("a &lt; b &gt; c.")], "Ana: Q&A, a < b > c."],
+    ["a field name that people say", [{ transcript: 'Ana: Rename "private_', next_offset: 21 }, { transcript: 'notes": use "notes" instead.' }], 'Ana: Rename "private_notes": use "notes" instead.'],
+    ["pages of lines", [{ transcript: ["Ana: private notes?"], next_offset: 1 }, { transcript: [{ speaker: "Bo", text: "No." }] }], "Ana: private notes?\nBo: No."],
+  ])("do not stop an ordinary transcript: %s", async (_name, pages, transcript) => {
+    expect((await read(...pages)).reply).toMatchObject({ status: "ok", meetings: [{ id: "m-team-1", transcript }] });
+  });
 });

@@ -270,3 +270,88 @@ it("refuses an answer that is cut short or has an unknown shape", () => {
   expect(() => parseAnswer({ answer: "Yes", truncated: true })).toThrow(GranolaFormatError);
   expect(() => parseAnswer({ answer: { text: "Yes" } })).toThrow(GranolaFormatError);
 });
+
+describe("private notes inside a transcript", () => {
+  const SECRET = "Fictional secret";
+  /** The same result as a page that is not the last one. A JSON object in text holds its own page fields. */
+  function paged(result: Record<string, unknown>): Record<string, unknown> {
+    const page = { next_offset: 5, truncated: true };
+    if (typeof result.text === "string" && result.text.startsWith("{")) return { text: JSON.stringify({ ...JSON.parse(result.text), ...page }) };
+    return { ...result, ...page };
+  }
+  it.each<[string, Record<string, unknown>]>([
+    ["an element in the XML body", { text: `<transcript>Ana: hi <private_notes>${SECRET}</private_notes></transcript>` }],
+    ["an escaped element in the XML body", { text: `<transcript>Ana: hi &lt;private_notes&gt;${SECRET}&lt;/private_notes&gt;</transcript>` }],
+    ["an element that is escaped two times", { text: `<transcript>&amp;lt;private_notes&amp;gt;${SECRET}</transcript>` }],
+    ["an element with numeric escapes", { text: `<transcript>&#60;private_notes&#62;${SECRET} &#x3C;/private_notes&#x3E;</transcript>` }],
+    ["an escaped element in plain text", { text: `Ana: hi &lt;private_notes&gt;${SECRET}` }],
+    ["an element in JSON", { transcript: `Ana: hi\n<private_notes>${SECRET}</private_notes>` }],
+    ["an escaped element in JSON", { transcript: `&lt;private_notes&gt;${SECRET}` }],
+    ["an element with an attribute", { transcript: `<private_notes id="n1">${SECRET}</private_notes>` }],
+    ["an element with a line break in the tag", { transcript: `<private_notes\n>${SECRET}</private_notes>` }],
+    ["an element in upper case", { transcript: `<PRIVATE_NOTES>${SECRET}</PRIVATE_NOTES>` }],
+    ["the alias my_notes", { transcript: `<my_notes>${SECRET}</my_notes>` }],
+    ["the alias user_notes", { transcript: `<user_notes>${SECRET}</user_notes>` }],
+    ["an element in JSON text", { text: JSON.stringify({ transcript: `<private_notes>${SECRET}</private_notes>` }) }],
+    ["an element in a line of text", { transcript: ["Ana: hi", `<private_notes>${SECRET}</private_notes>`] }],
+    ["an element over many lines", { transcript: ["<private_notes>", SECRET, "</private_notes>"] }],
+    ["an element in the text of a line", { transcript: [{ speaker: "Ana", text: `<private_notes>${SECRET}</private_notes>` }] }],
+    ["an element in the content of a line", { transcript: [{ source: "mic", content: `<my_notes>${SECRET}</my_notes>` }] }],
+    ["an element as the speaker", { transcript: [{ speaker: "<private_notes>", text: SECRET }] }],
+    ["an element in the lines of JSON text", { text: JSON.stringify({ transcript: [{ text: `<private_notes>${SECRET}</private_notes>` }] }) }],
+    ["a field on a line", { transcript: [{ text: "hi", private_notes: SECRET }] }],
+    ["a field next to the transcript", { transcript: "hi", private_notes: SECRET }],
+    ["a JSON list as text", { text: JSON.stringify([{ text: "hi", private_notes: SECRET }]) }],
+    ["JSON in the XML body", { text: `<transcript>${JSON.stringify({ text: "hi", my_notes: SECRET })}</transcript>` }],
+    ["escaped JSON in the XML body", { text: `<transcript>{&quot;private_notes&quot;: &quot;${SECRET}&quot;}</transcript>` }],
+    ["JSON in a JSON string", { transcript: JSON.stringify({ text: "hi", user_notes: SECRET }) }],
+    ["JSON that is encoded two times", { transcript: JSON.stringify(JSON.stringify({ private_notes: SECRET })) }],
+    ["a tag with JSON escapes", { transcript: `["\\u003cprivate_notes\\u003e${SECRET}"]` }],
+    ["a field next to the transcript in JSON text", { text: JSON.stringify({ transcript: "hi", private_notes: SECRET }) }],
+    ["a JSON field after a word", { transcript: `Ana: hi "private_notes": "${SECRET}"` }],
+    ["a JSON field with a list after a word", { transcript: `Ana: hi "private_notes": ["${SECRET}"]` }],
+    ["a JSON field with an object after a word", { transcript: `Ana: hi "private_notes": {"text": "${SECRET}"}` }],
+    ["a JSON field with no quotes on its value", { transcript: `{"private_notes": ${SECRET}}` }],
+    ["a later JSON field with no quotes on its value", { transcript: `{"text": "hi", "my_notes": ${SECRET}}` }],
+    ["a field at the start of a line", { transcript: `Ana: hi\n"private_notes": ${SECRET}` }],
+    ["a field with its value on the next line", { transcript: `Ana: hi "private_notes":\n${SECRET}` }],
+    ["a JSON field after ordinary text about the field", { transcript: `Ana: Rename "private_notes": use this. {"private_notes": "${SECRET}"}` }],
+    ["a tag directly after a word", { transcript: `Ana: hi<private_notes>${SECRET}` }],
+    ["a tag that is not closed", { transcript: `Ana: hi<private_notes ${SECRET}` }],
+    ["a malformed tag that looks like a comparison", { transcript: `Ana: hi<private_notes && x>${SECRET}` }],
+    ["an end tag after a comparison", { transcript: `Ana: hi<private_notes && ${SECRET}</private_notes>` }],
+  ])("refuses %s", (_name, result) => {
+    expect(() => parseTranscriptPage(result, "m1")).toThrow(GranolaFormatError);
+    expect(() => parseTranscriptPage(paged(result), "m1")).toThrow(GranolaFormatError);
+  });
+
+  it("reads the text and the next offset of a page of JSON text", () => {
+    const page = paged({ text: JSON.stringify({ transcript: "Ana: \"hi\"" }) });
+    expect(Object.keys(page)).toEqual(["text"]);
+    expect(parseTranscriptPage(page, "m1")).toMatchObject({ text: "Ana: \"hi\"", lines: false, offset: 5 });
+  });
+
+  // Not as raw XML-like text: there readXml() refuses a bare `<my_notes`, because it cannot tell it from a part of the structure.
+  it.each(["Bo: if count<my_notes && active, show the count.", "Bo: if count<my_notes || active, show the count."])("keeps a comparison: %s", (words) => {
+    const escaped = words.replaceAll("&", "&amp;").replaceAll("<", "&lt;");
+    expect(parseTranscriptPage({ transcript: words }, "m1").text).toBe(words);
+    expect(parseTranscriptPage({ transcript: [words] }, "m1").text).toBe(words);
+    expect(parseTranscriptPage(paged({ text: JSON.stringify({ transcript: words }) }), "m1")).toMatchObject({ text: words, offset: 5 });
+    expect(parseTranscriptPage({ text: `<transcript>${escaped}</transcript>` }, "m1").text).toBe(words);
+  });
+
+  it.each([
+    "Ana: 1 < 2, and 3 > 2; a <b and c> d.", "Ana: my_notes < 5 && user_notes > 3", "Ana: private notes, my notes & user_notes?", "Bo: the private_notes field, or \"private_notes\".",
+    "Bo: use <b>bold</b> and <private_notes_v2> or <my_notebook>.", "Bo: \"notes\": none, 'fine' (really)!", "Ana: x <- private_notes", "",
+    "Ana: Rename \"private_notes\": use \"notes\" instead.", "Ana: For the label \"my_notes\": use blue.",
+  ])("keeps ordinary text: %s", (words) => {
+    const escaped = words.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
+    expect(parseTranscriptPage({ transcript: words }, "m1").text).toBe(words);
+    expect(parseTranscriptPage({ transcript: [words] }, "m1").text).toBe(words);
+    expect(parseTranscriptPage({ transcript: [{ speaker: "Ana", text: `${words}.` }] }, "m1").text).toBe(`Ana: ${words}.`);
+    expect(parseTranscriptPage({ text: JSON.stringify({ transcript: words }) }, "m1").text).toBe(words);
+    expect(parseTranscriptPage({ text: words }, "m1").text).toBe(words);
+    expect(parseTranscriptPage({ text: `<transcript>${words}</transcript>` }, "m1").text).toBe(words);
+    expect(parseTranscriptPage({ text: `<transcript>${escaped}</transcript>` }, "m1").text).toBe(words);
+  });
+});

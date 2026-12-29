@@ -87,12 +87,10 @@ interface Dependencies {
    */
   connection?: (accountId: string) => string | null | undefined;
   /**
-   * The original messages of each message that is a reply or forward draft of Warden (readOrigins), as the audit log has them now.
+   * The original messages of each message that is or can be a reply or forward draft of Warden (readOrigins), as Warden knows them now.
    * Absent: this Warden saves no drafts.
    */
   originsOf?: (accountId: string, messages: readonly MessageMeta[]) => Map<string, string[]>;
-  /** Looks for the draft of each forward whose save has no known result (LostDrafts.find), before originsOf. It never throws. */
-  findLostDrafts?: (accountId: string) => Promise<void>;
   /** without a store the flow lists attachments but issues no handles. */
   attachments?: AttachmentHandleStore;
   now?: () => Date;
@@ -423,16 +421,14 @@ export class EmailFlow {
   private peopleDecision(frame: Frame, account: string, meta: MessageMeta) {
     return this.deps.policy.message({ ...this.input(frame, account), participants: this.deps.source.participants(meta), approved: frame.preparedApproval });
   }
-  /** Reads the audit log only, so the delivery can do it again in its transaction. */
+  /** Local reads only, so the delivery can do it again in its transaction. A message never loses an original message during one call. */
   private findOrigins(frame: Frame, account: string, messages: readonly MessageMeta[]): void {
     if (!this.deps.originsOf || !messages.length) return;
     const found = this.deps.originsOf(account, messages);
-    for (const meta of messages) frame.origins.set(messageKey(account, meta.id), found.get(meta.id) ?? []);
-  }
-  /** The original messages of these messages, as the audit log has them after the search for a draft with a lost result. */
-  private async lookUpOrigins(frame: Frame, account: string, messages: readonly MessageMeta[]): Promise<void> {
-    if (messages.some((meta) => meta.labelIds.includes("DRAFT") && this.peopleDecision(frame, account, meta).verdict === "deliver")) await this.deps.findLostDrafts?.(account);
-    this.findOrigins(frame, account, messages);
+    for (const meta of messages) {
+      const key = messageKey(account, meta.id);
+      frame.origins.set(key, [...new Set([...(frame.origins.get(key) ?? []), ...(found.get(meta.id) ?? [])])]);
+    }
   }
   /** The original messages of this message that this call did not read. Without them, only its own people are known, and they must allow it. */
   private unread(frame: Frame, account: string, meta: MessageMeta): string[] {
@@ -539,7 +535,7 @@ export class EmailFlow {
           const named = found.messages.filter((meta) => meta.participantsValid).map((meta) => ({ meta, people: [meta.from, ...meta.to, ...meta.cc].filter((a): a is Addr => a !== null)
             .filter((addr) => !this.deps.source.owners().has(addr.address) && normalize(`${addr.name ?? ""} ${addr.address}`).includes(normalize(selector.name.trim()))) }))
             .filter(({ people }) => people.length);
-          await this.lookUpOrigins(frame, account.id, named.map(({ meta }) => meta));
+          this.findOrigins(frame, account.id, named.map(({ meta }) => meta));
           const failed: Array<{ people: Addr[]; error: unknown }> = [];
           for (const { meta, people } of named) {
             try { await this.loadOrigins(frame, account, meta, found.messages); }
@@ -577,7 +573,7 @@ export class EmailFlow {
           messages = thread ? await this.deps.source.thread(account, thread) : [];
           near.set(account.id, messages);
           account = this.currentAccounts(frame).find((a) => a.id === original.id); if (!account) return [];
-          await this.lookUpOrigins(frame, account.id, messages);
+          this.findOrigins(frame, account.id, messages);
           const target = messages.find((m) => m.id === around.id);
           // Without the target there is no answer, so a failed check of it ends the read.
           if (target) await this.loadOrigins(frame, account, target, messages);
@@ -594,7 +590,7 @@ export class EmailFlow {
           spam = found.spam;
           near.set(account.id, found.messages);
           messages = found.messages.filter((meta) => this.matches(frame, meta));
-          await this.lookUpOrigins(frame, account.id, messages);
+          this.findOrigins(frame, account.id, messages);
         }
         frame.metadataSuccess.add(account.id);
         return messages.filter((meta) => this.matches(frame, meta)).map((meta): PreparedEmail => ({ accountId: account!.id, meta,

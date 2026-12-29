@@ -1270,7 +1270,11 @@ A reply or a forward does not ask only because a read of the original message wo
 
 - If the original message needs your approval, the draft needs it too. If a Deny rule covers a person of the original message, the agent never gets the draft.
 - This stays after an edit in Gmail and after an update through Warden.
-- The result of a save can be lost. Warden then looks for the draft in Gmail by its exact content, right after the save and at each read, and records its IDs in the audit log. Until Warden finds the draft of a forward, it applies the rules of the original message to each newer draft. The search ends 10 minutes after the save or later. When the exact draft is not there, each draft from the time between the save and the end of the search keeps these rules, because it can be the lost draft after an edit. This does not apply to a draft that Warden saved with a known result. A draft that comes after the search is not affected.
+- The result of a save can be lost, such as after a time-out or a crash. Warden then does not know which draft in Gmail has the content of the original message. So it applies the rules of the original message to each draft that this save can have made. For a reply, these are the drafts in the thread of the original message. For a forward, these are all drafts of the account that Warden did not create itself. A draft from more than 5 minutes before the save is not affected.
+- Warden never compares the text of two drafts, and it does not look for the lost draft in Gmail. An update of the draft through Warden does not end this protection. It ends only when you check Gmail and [reconcile](#changes-to-drive-calendar-and-notion-the-write-protocol) the change as `not_applied`.
+- These rules also count when an agent changes, sends or deletes such a draft.
+- An edit in Gmail gives a draft a new message ID. So Warden applies the rules of the original message to each other draft in the thread of its draft. This ends when Warden deletes or sends its draft.
+- Gmail can give a message without labels. Warden then handles the message as a possible draft. An archived email can also have no labels, so the same rules can apply to it.
 - If Gmail fails when Warden reads the original message, the agent does not get this draft. It still gets the other messages. An approved read gives nothing then and keeps its approval, so the agent can try again.
 - Warden reads the original message only for a draft that has a place in the answer. The number of messages in an answer does not count a draft that Warden did not check.
 - If Warden cannot find the original message, the agent gets the draft only after you approve the read. If you also have a Deny rule for an address, a domain or a label, the agent does not get it.
@@ -1280,7 +1284,7 @@ A reply or a forward does not ask only because a read of the original message wo
 When the original text of a forward is too long, Warden cuts it and saves the draft without a question. The last line of the draft says that the text is cut. The draft does not have the attachments of the original message.
 
 In Warden Cloud, you can add an Ask rule or a Deny rule for new drafts. An Allow rule is not necessary there, so Warden refuses it. An Allow rule for Google still asks there.
-An exact "Adding" Allow rule on the account comes before an Ask rule on the same account, on all email or on your own address, as before. It does not come before an Ask rule on another person of the draft or of the original message. An Ask rule of one agent comes before an Allow rule for any agent.
+An exact "Adding" Allow rule on the account comes before an Ask rule on the same account or on all email. It does not come before an Ask rule on a person of the draft or of the original message, or on your own address. An Ask rule of one agent comes before an Allow rule for any agent.
 An Ask rule only for another kind of request, such as "Opening and reading" or "Changing", does not cover a new draft.
 A Deny rule stops the draft, also a Deny of reads and a Deny that comes while the call runs.
 If an Ask rule comes while the call runs, Warden saves nothing, and the agent must make a new request.

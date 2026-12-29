@@ -21,15 +21,16 @@ function parse<T>(schema: z.ZodType<T>, value: unknown): T {
   if (!result.success) throw new SourceUnavailableError("Gmail MCP returned an invalid response.");
   return result.data;
 }
-function toMeta(m: McpMessage): MessageMeta {
+/** `thread`: the thread that Gmail listed the message in. */
+function toMeta(m: McpMessage, thread: string | null): MessageMeta {
   const at = new Date(m.date ?? 0);
   if (!Number.isFinite(at.getTime())) throw new SourceUnavailableError("Gmail MCP returned an invalid date.");
-  return { id: m.id, threadId: m.threadId ?? m.id,
+  return { id: m.id, threadId: m.threadId ?? m.id, ...(m.threadId === undefined ? { inThread: thread } : {}),
     ...participantFields(m.sender ?? "", m.toRecipients ?? [], m.ccRecipients ?? []),
     at: at.toISOString(), labelIds: m.labelIds ?? [] };
 }
 function draftMeta(d: McpMessage): MessageMeta {
-  const meta = toMeta({ ...d, id: `d-${d.id}` });
+  const meta = toMeta({ ...d, id: `d-${d.id}` }, null);
   return { ...meta, labelIds: [...new Set([...meta.labelIds, "DRAFT"])] };
 }
 const cursorSchema = z.object({ t: z.string().nullable(), d: z.string().nullable() });
@@ -70,7 +71,7 @@ export class GmailMcpAdapter implements GmailAdapter {
         view: "THREAD_VIEW_METADATA_ONLY", ...(cursor.t ? { pageToken: cursor.t } : {}) });
       const r = parse(z.object({ threads: z.array(threadSchema).optional(), nextPageToken: z.string().optional() }), response);
       if ((r.threads?.length ?? 0) > pageSize) throw new SourceUnavailableError("Gmail exceeded the requested page size.");
-      threads.push(...(r.threads ?? []).map((t) => ({ id: t.id, messages: (t.messages ?? []).map(toMeta) })));
+      threads.push(...(r.threads ?? []).map((t) => ({ id: t.id, messages: (t.messages ?? []).map((m) => toMeta(m, t.id)) })));
       cursor.t = r.nextPageToken || null;
     }
     const remaining = size - threads.length;
@@ -99,7 +100,7 @@ export class GmailMcpAdapter implements GmailAdapter {
     const response = await this.call("get_thread", { threadId: id, messageFormat: "METADATA_ONLY" }, true);
     if (response === null) return null;
     const r = parse(threadSchema, response);
-    return { id: r.id, messages: (r.messages ?? []).map(toMeta) };
+    return { id: r.id, messages: (r.messages ?? []).map((m) => toMeta(m, r.id)) };
   }
 
   async threadOf(messageId: string): Promise<string | null> {

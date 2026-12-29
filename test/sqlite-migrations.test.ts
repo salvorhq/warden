@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { openDb } from "../src/db.js";
-import { SqliteAuditLog } from "../src/audit.js";
+import { SqliteAuditLog, type AuditEntry } from "../src/audit.js";
 import { SCHEMA_VERSION } from "../src/store/sqlite/migrations/index.js";
 
 const ddl = readFileSync(new URL("./fixtures/schema-2c5b855.sql", import.meta.url), "utf8");
@@ -54,9 +54,9 @@ describe("numbered SQLite migrations", () => {
     for (let pass = 0; pass < 2; pass++) {
       const db = openDb(path);
       try {
-        // Version 3 adds one new, empty table, and version 4 two empty columns. Every table of the old file keeps its rows.
-        const { write_executions: added, ...kept } = snapshot(db);
-        expect(added).toEqual([]);
+        // Versions 3 and 7 add new, empty tables, and version 4 two empty columns. Every table of the old file keeps its rows.
+        const { write_executions, gmail_drafts, gmail_unresolved_saves, ...kept } = snapshot(db);
+        expect([write_executions, gmail_drafts, gmail_unresolved_saves]).toEqual([[], [], []]);
         expect(kept).toEqual({ ...before, agents: before.agents!.map((row) => ({ ...row as object, label: null, client: null })) });
         expect(db.prepare("SELECT version FROM schema_version").get()).toEqual({ version: SCHEMA_VERSION });
         expect(new SqliteAuditLog(db).verify({ batch: 1 })).toEqual({ ok: true, lastVerifiedSeq: 3 });
@@ -108,8 +108,8 @@ describe("numbered SQLite migrations", () => {
     for (let pass = 0; pass < 2; pass++) {
       const db = openDb(path);
       try {
-        const { write_executions: added, ...kept } = snapshot(db);
-        expect(added).toEqual([]);
+        const { write_executions, gmail_drafts, gmail_unresolved_saves, ...kept } = snapshot(db);
+        expect([write_executions, gmail_drafts, gmail_unresolved_saves]).toEqual([[], [], []]);
         expect(kept).toEqual(before);
         expect(db.prepare("SELECT version FROM schema_version").get()).toEqual({ version: SCHEMA_VERSION });
         expect(new SqliteAuditLog(db).head()).toEqual({ seq: 1, hash });
@@ -164,6 +164,44 @@ describe("numbered SQLite migrations", () => {
         for (const op of ["copy", "restore"]) expect(insert.run(op).changes).toBe(1);
         expect(() => insert.run("erase")).toThrow(/CHECK/);
         db.exec("ROLLBACK TO try; RELEASE try");
+      } finally { db.close(); }
+    }
+  });
+
+  it("upgrades version six: finds the drafts and the open saves of the earlier version, and changes no other row", () => {
+    const { path } = fixture();
+    const old = openDb(path);
+    old.exec("DROP TABLE gmail_drafts; DROP TABLE gmail_unresolved_saves; UPDATE schema_version SET version = 6");
+    const log = new SqliteAuditLog(old);
+    let n = 0;
+    const write = (tool: AuditEntry["tool"], state: string, args: Record<string, string | boolean>, resolution: string | null = null) => {
+      const at = `2026-01-01T00:00:0${++n}.000Z`;
+      const { seq } = log.append({ ts: at, agent: "fixture", tool, question: null, purpose: null, task_id: null, jev: null, items: [], approval_path: "none", weak: false, status: "ok", request_id: null, source: "gmail", args });
+      old.prepare("INSERT INTO write_executions VALUES (?, NULL, 'fixture', 'gmail', ?, 'x', ?, 1, ?, ?, ?, ?, ?)").run(`cmd${n}`, tool, state, seq, state === "intent" ? null : seq, resolution, at, at);
+    };
+    const done = { account: "work", written: true };
+    write("gmail_send_message", "succeeded", { ...done, forward_message_id: "deep", message_id: "sent1" });
+    write("gmail_create_draft", "succeeded", { ...done, forward_message_id: "sent1", draft_id: "d1", message_id: "m1", thread_id: "t1" });
+    write("gmail_update_draft", "succeeded", { ...done, draft_id: "d1", message_id: "m2", thread_id: "t1" });
+    write("gmail_update_draft", "succeeded", { ...done, draft_id: "d2", message_id: "m3", thread_id: "t2" });
+    write("gmail_create_draft", "succeeded", { ...done, draft_id: "d3", message_id: "m4", thread_id: "t3" });
+    write("gmail_delete_draft", "succeeded", { ...done, draft_id: "d3" });
+    write("gmail_create_draft", "outcome_unknown", { account: "work", reply_to_message_id: "sent1", thread_id: "t9" });
+    write("gmail_create_draft", "intent", { account: "home", forward_message_id: "o1" });
+    write("gmail_create_draft", "outcome_unknown", { account: "work" });
+    old.exec("INSERT INTO write_executions VALUES ('broken', NULL, 'fixture', 'gmail', 'gmail_create_draft', 'x', 'intent', 1, 99, NULL, NULL, 'x', 'x'); INSERT INTO audit VALUES (99, 'x', '{not json', 'x', 'x')");
+    const before = snapshot(old); old.close();
+    for (let pass = 0; pass < 2; pass++) {
+      const db = openDb(path);
+      try {
+        const { gmail_drafts, gmail_unresolved_saves, ...kept } = snapshot(db);
+        expect(kept).toEqual(before);
+        const draft = (draft_id: string, created_by_warden: number, message_id: string, thread_id: string, origins: string[], state = "active") => ({ account: "work", draft_id, created_by_warden, message_id, thread_id, origins_json: JSON.stringify(origins), state });
+        expect(gmail_drafts).toEqual([draft("d1", 1, "m2", "t1", ["sent1", "deep"]), draft("d2", 0, "m3", "t2", []), draft("d3", 1, "m4", "t3", [], "deleted")]);
+        expect(gmail_unresolved_saves).toEqual([
+          { id: "cmd7", account: "work", thread_id: "t9", origins_json: JSON.stringify(["sent1", "deep"]), started_at: "2026-01-01T00:00:07.000Z" },
+          { id: "cmd8", account: "home", thread_id: null, origins_json: JSON.stringify(["o1"]), started_at: "2026-01-01T00:00:08.000Z" }]);
+        expect(db.prepare("SELECT version FROM schema_version").get()).toEqual({ version: SCHEMA_VERSION });
       } finally { db.close(); }
     }
   });

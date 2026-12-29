@@ -48,9 +48,6 @@ async function httpError(res: Response): Promise<GmailHttpError> {
   return new GmailHttpError(res.status, limited, retryAfter(res.headers.get("retry-after")));
 }
 
-/** draftsSince reads this many pages of 500 drafts at most. */
-const MAX_DRAFT_PAGES = 10;
-
 /** The ID of a Gmail message, draft, thread or label. */
 export const GMAIL_ID = /^[A-Za-z0-9_-]{1,128}$/;
 
@@ -66,7 +63,8 @@ const partSchema: z.ZodType<Part> = z.lazy(() => z.object({
   parts: z.array(partSchema).optional(),
 }));
 const id = z.string().regex(GMAIL_ID);
-const messageSchema = z.object({ id, threadId: id, labelIds: z.array(z.string()).optional(), snippet: z.string().optional(), payload: partSchema.optional() });
+const messageSchema = z.object({ id, threadId: id, labelIds: z.array(z.string()).optional(), snippet: z.string().optional(),
+  internalDate: z.string().regex(/^\d+$/).optional().catch(undefined), payload: partSchema.optional() });
 const draftSchema = z.object({ id, message: messageSchema });
 const sentSchema = z.object({ id, threadId: id, labelIds: z.array(z.string()).optional() });
 const rawDraftSchema = z.object({ id, message: z.object({ id, threadId: id, raw: z.string().min(1) }) });
@@ -88,6 +86,8 @@ export interface MailView {
   id: string;
   threadId: string;
   labelIds: string[];
+  /** The time of the message in Gmail, in milliseconds. An edit of a draft gives a newer one. null: Gmail gave none. */
+  at: number | null;
   snippet: string;
   /** The header values as Gmail gives them. A missing header is "". */
   from: string; replyTo: string; to: string; cc: string; bcc: string; subject: string; date: string;
@@ -284,7 +284,7 @@ function viewOf(m: z.infer<typeof messageSchema>): MailView {
     if (body && versionCount(body) > MAX_VERSIONS) complete = false;
   }
   return {
-    id: m.id, threadId: m.threadId, labelIds: m.labelIds ?? [], snippet: m.snippet ?? "",
+    id: m.id, threadId: m.threadId, labelIds: m.labelIds ?? [], at: Number(m.internalDate) || null, snippet: m.snippet ?? "",
     from: header("from"), replyTo: header("reply-to"), to: header("to"), cc: header("cc"), bcc: header("bcc"), subject: header("subject"),
     date: header("date"), messageId: maybe("message-id"), inReplyTo: maybe("in-reply-to"), references: maybe("references"),
     people, addressed: !!people?.length,
@@ -396,19 +396,6 @@ export class GmailWriteApi {
     if (d.id !== draftId) throw new SourceUnavailableError("Gmail returned another draft.");
     if (base64UrlBytes(d.message.raw) === null) throw new SourceUnavailableError("Gmail returned an invalid draft.");
     return { raw: d.message.raw, messageId: d.message.id, threadId: d.message.threadId };
-  }
-  /** Each draft that is not older than this time, the newest first. An incomplete list is an error. */
-  async draftsSince(since: Date): Promise<SavedDraft[]> {
-    const q = encodeURIComponent(`after:${Math.floor(since.getTime() / 1000)}`);
-    const page = z.object({ drafts: z.array(savedDraftSchema).optional(), nextPageToken: z.string().min(1).optional() });
-    const drafts: SavedDraft[] = [];
-    let next: string | undefined;
-    for (let pages = 0; pages < MAX_DRAFT_PAGES; pages++) {
-      const found = parse(page, await this.request("GET", `/drafts?maxResults=500&q=${q}${next ? `&pageToken=${encodeURIComponent(next)}` : ""}`));
-      drafts.push(...(found.drafts ?? []).map((draft) => saved(draft)));
-      if (!(next = found.nextPageToken)) return drafts;
-    }
-    throw new SourceUnavailableError("Gmail has too many drafts.");
   }
   /**
    * Every message of a thread, the oldest first, also a draft and a message in Trash. null: no such thread.

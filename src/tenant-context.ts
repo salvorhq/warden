@@ -16,7 +16,7 @@ import { DrivePolicy } from "./drive/policy.js";
 import { GMAIL_WRITE_TOOLS, gmailAccess } from "./gmail/accounts.js";
 import { GmailWriteApi } from "./gmail/api.js";
 import { GmailFlow } from "./gmail/flow.js";
-import { currentOrigins, draftOrigins, messageOrigins, ownDraftHash, savedDraftHash } from "./gmail/origins.js";
+import { answeredMessage, currentOrigins, draftOrigins, messageOrigins, ownDraftHash, savedDraftHash } from "./gmail/origins.js";
 import { GmailWritePolicy } from "./gmail/policy.js";
 import { FeedbackStore } from "./feedback.js";
 import { GMAIL_READONLY, grantedScopes } from "./google/oauth.js";
@@ -46,7 +46,7 @@ import { ToolSet, type ToolSource } from "./mcp/tool-set-core.js";
 import { NotionFlow } from "./notion/flow.js";
 import { NOTION_ALLOWLIST, NOTION_TOOLS } from "./notion/mapping.js";
 import { NotionPolicy } from "./notion/policy.js";
-import { NotionMcpSource, type NotionSource } from "./notion/source.js";
+import { NotionMcpSource, notionIdentityOf, type NotionSource } from "./notion/source.js";
 import { notionIdOf, type NotionTool } from "./notion/types.js";
 import { SuperlistFlow } from "./superlist/flow.js";
 import { SUPERLIST_ALLOWLIST } from "./superlist/mapping.js";
@@ -54,6 +54,7 @@ import { SuperlistPolicy } from "./superlist/policy.js";
 import { SuperlistSource } from "./superlist/source.js";
 import { OwnerQueue } from "./owner-queue.js";
 import { WriteExecutionStore } from "./executions.js";
+import { WriteKeyStore } from "./write-keys.js";
 import { PendingStore } from "./pending.js";
 import { SqlitePolicy } from "./policy.js";
 import type { CalendarEdit, CalendarEditPort } from "./ports/calendar-edit.js";
@@ -67,6 +68,7 @@ import { notConnectedCredentials, type ConnectorCredentials, type GranolaCredent
 import type { CredentialStore } from "./ports/credentials.js";
 import { connectionOf, type GoogleTokenSource } from "./ports/google-tokens.js";
 import type { SqlDatabase } from "./ports/sql.js";
+import { statement } from "./store/sqlite/statements.js";
 import { approvalOrigin, noApprovalNotifier, webApprovalNotifier } from "./ports/approval-notify.js";
 import { hostedWording, selfHostedWording } from "./approvals/wording.js";
 import type { SecretStore } from "./ports/secrets.js";
@@ -361,17 +363,23 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
   const vault = new VaultSource(db);
   vault.seed(buildCatalog(config.subject.name));
   // Hosted has no chat approval, so its rows keep their stored flag.
-  const agents = new AgentStore(db, { chatByDefault: can.chatApproval });
+  // Self-hosted: nothing of an agent stays for the next one with the same ID. A rename moves the requests, but not the attachment handles.
+  const leaves = (id: string, how: "removed" | "renamed") => {
+    if (how === "removed") pending.endAgent(id);
+    statement(db, "DELETE FROM attachment_handles WHERE agent = ?").run(id);
+  };
+  const agents = new AgentStore(db, { chatByDefault: can.chatApproval, now, ...(profile.hosted ? {} : { leaves }) });
   const rules = new RuleStore(db);
   const policy = new SqlitePolicy(rules, config.defaults, config.thresholds.purpose_fit_min);
   const audit = new SqliteAuditLog(db);
   const trust = new TrustGate({ read: options.readTrust ?? (() => trustOf(config)), ceiling: trustOf(config), audit, now, publishers: options.trustPublishers });
   const pending = new PendingStore(db, now, audit);
   const executions = new WriteExecutionStore(db, now, audit, (requestId) => { pending.clearFinished(requestId); });
+  const writeKeys = new WriteKeyStore(db, now);
   const transaction = <T>(run: () => T): T => db.transaction(run).immediate();
   const origin = approvalOrigin(config.web);
   // One lifecycle for every connector: approvals, the purpose check, the audit log and the write protocol.
-  const lifecycle = new Lifecycle({ pending, executions, audit, resolver, agents, approvalTtlHours: config.approval_ttl_hours, now, transaction, hosted: profile.hosted,
+  const lifecycle = new Lifecycle({ pending, executions, writeKeys, audit, resolver, agents, approvalTtlHours: config.approval_ttl_hours, now, transaction, hosted: profile.hosted,
     ...(ports.connectionMark ? { connectionMark: ports.connectionMark } : {}),
     // Hosted: the host of the context holds the stream, so this context has no timer.
     syncWaitMs: profile.hosted ? 0 : config.sync_wait_seconds * 1000,
@@ -389,7 +397,7 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
   const givenSource = profile.hosted ? bridge?.source : ports.whatsapp ?? options.messageSource;
   const messageSource = givenSource ?? unavailableMessageSource();
   const messagePolicy = new MessagePolicy(rules, labels, config.thresholds.purpose_fit_min);
-  const attachmentStore = ports.attachments ?? new AttachmentStore(db, now, config.attachments.handle_ttl_minutes);
+  const attachmentStore = ports.attachments ?? new AttachmentStore(db, now, config.attachments.handle_ttl_minutes, { byUid: !profile.hosted });
   const replyBytes: ReplyBytes = (response) => messageReplyBytes(response as MessageResponse, emailAccounts);
   const whatsappMessages = new MessageFlow({ source: messageSource, policy: messagePolicy, config, now, lifecycle, attachments: attachmentStore, hosted: profile.hosted,
     ...(bridge ? { bridge, replyBytes } : {}) });
@@ -463,7 +471,9 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
   });
   const notionSource: NotionSource = options.notionSource ?? notionMcp!;
   const notionWorkspace = () => { try { return notionVault.load()?.workspace?.name ?? null; } catch { return null; } };
-  const notion = new NotionFlow({ source: notionSource, policy: notionPolicy, config, now, lifecycle, workspace: notionWorkspace });
+  // The name of a workspace can change, and two workspaces can have the same name. Some servers give no workspace ID.
+  const notionIdentity = () => { try { return notionIdentityOf(notionVault.load()); } catch { return null; } };
+  const notion = new NotionFlow({ source: notionSource, policy: notionPolicy, config, now, lifecycle, workspace: notionWorkspace, ...(profile.hosted ? {} : { identity: notionIdentity }) });
   const notionStatus = (): NotionStatus => readNotionStatus(() => notionVault.load(), () => notionSource.tools().size, !!options.notionSource, notionMcp?.blocked);
   // Self-hosted only for now. A hosted context never connects Superlist, whatever its caller passes.
   const superlistVault = (profile.hosted ? undefined : connectors.superlist) ?? notConnectedCredentials().superlist;
@@ -493,7 +503,7 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
   const gmailWriteFetch = profile.hosted ? undefined : ports.gmailWriteFetch;
   const gmail = !gmailWriteFetch ? null : new GmailFlow({ accounts: emailAccounts, tokens, now, lifecycle, ownerAliases: () => config.email.owner_aliases,
     savedDraftHash: (accountId, draftId) => savedDraftHash(db, accountId, draftId), ownDraftHash: (agent, accountId, draftId) => ownDraftHash(db, agent, accountId, draftId),
-    originsOf: (draftId) => draftOrigins(db, draftId), originsOfMessage: (messageId, threadId) => messageOrigins(db, messageId, threadId), originsNow: (query) => currentOrigins(db, query),
+    originsOf: (draftId) => draftOrigins(db, draftId), originsOfMessage: (messageId, threadId) => messageOrigins(db, messageId, threadId), originsNow: (query) => currentOrigins(db, query), answeredBy: (query) => answeredMessage(db, query),
     policy: new GmailWritePolicy(rules, labels, emailPolicy, config.thresholds.purpose_fit_min),
     apiFor: (a) => new GmailWriteApi({ base: config.email.google.gmail_api, fetchImpl: gmailWriteFetch,
       bearer: () => tokens.fresh(a.id), refresh: () => tokens.invalidate(a.id) }) });
@@ -508,8 +518,8 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
     if (!notionMark || Date.now() - notionMark.at > 20) notionMark = { at: Date.now(), stamp: notionVault.stamp() };
     return notionMark.stamp;
   };
-  // the Drive tools show while a Google account holds a Drive scope. The CLI changes the token files in another process.
-  // gcal_create_event uses the same stamp. It shows while a Google account holds the Calendar write scope.
+  // the Google sources say what an account can do now. The CLI changes the token files in another process.
+  // Only the hosted profile hides tools with them. Self-hosted Warden always lists its Google tools (src/mcp/server.ts).
   const googleStamp = () => `${tokens.stamp()}#${JSON.stringify(emailAccounts.list().map((a) => [a.id, a.status, a.path]))}`;
   const toolSet = new ToolSet([{
     id: "granola", dir: granolaVault.dir,

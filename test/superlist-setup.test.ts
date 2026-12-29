@@ -314,7 +314,8 @@ describe("warden superlist", () => {
     const id = (await app.superlist.run(ctx, { purpose: "Add a fictional commitment" }, { tool: "superlist_create_task", title: TITLE })).pending!.request_id;
     app.owner.decide(id, "allow_once");
     app.rules.setOwnerRule("*", "superlist:inbox", "allow", "create");
-    app.agents.remove("bot");
+    // As a Warden from before version 8 removed an agent: its request stays open. Now the removal ends it (PendingStore.endAgent).
+    app.db.prepare("DELETE FROM agents WHERE id = 'bot'").run();
     const fail = vi.spyOn(PendingStore.prototype, "closeAll").mockImplementation(() => { throw new Error("database is locked"); });
     expect(await cli("superlist", "disconnect")).toBe(1);
     expect(err.join("\n")).toContain("database is locked");

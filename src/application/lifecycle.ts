@@ -1,17 +1,18 @@
 import { createHash } from "node:crypto";
 import { selfHostedWording, type Wording } from "../approvals/wording.js";
 import { noApprovalNotifier, type ApprovalNotifier } from "../ports/approval-notify.js";
-import type { AgentStore } from "../agents.js";
-import type { AuditArgs, AuditEntry, AuditItem, AuditLog } from "../audit.js";
+import type { AgentRow, AgentStore } from "../agents.js";
+import { canonicalJson, type AuditArgs, type AuditEntry, type AuditItem, type AuditLog } from "../audit.js";
 import { commandIdFor, isUnsettled, newCommandId, type WriteExecution, type WriteExecutionStore, type WriteOutcome, type WriteResolution } from "../executions.js";
 import { FinalizationQueues } from "../finalization.js";
-import type { PendingRequest, PendingStore } from "../pending.js";
+import type { PendingRequest, PendingStore, UsedItem } from "../pending.js";
 import { changes, ResolverUnavailableError, type ApprovalItem, type ApprovalPrompt, type ApprovalResult, type Approver, type ItemAnswer,
   type Resolver, type ResourceMeta, type ResourceScore, type ToolName, type WardenResponse } from "../types.js";
 import type { AnyConnector, Connector, OwnerReview, OwnerSummary } from "./connector.js";
 import { ownerBase, pendingItems } from "./owner.js";
 import { approvalPath, assertAuthorized, textWithin, type CallContext } from "./context.js";
 import { DecisionWatch, RequestWaiters, untilAborted } from "./waiters.js";
+import { writeKeyOf, type StoredChange, type WriteChange, type WriteKey, type WriteKeyStore } from "../write-keys.js";
 
 /**
  * The shared request lifecycle (refactor plan 3.6 and 3.7). It owns everything that a connector must not skip:
@@ -26,6 +27,7 @@ import { DecisionWatch, RequestWaiters, untilAborted } from "./waiters.js";
 export interface LifecycleDeps {
   pending: PendingStore;
   executions: WriteExecutionStore;
+  writeKeys: WriteKeyStore;
   audit: AuditLog;
   resolver: Resolver;
   agents: Pick<AgentStore, "get">;
@@ -100,12 +102,16 @@ export interface WriteStep {
   requestId: string | null;
   /** The approval items that the intent transaction claimed. Empty on the rule path, which has no approval. */
   claimed: string[];
+  /** The open request for the same change that a write under a rule used up. It opens again when the provider made no change. */
+  usedUp?: { id: string; items: UsedItem[] };
   /** The claimed items that a rule approved, not the owner. A give-back returns them to "pending", so a removed rule approves nothing. */
   byRule: string[];
   intentSeq: number;
   /** True from the moment before the request that changes the provider. An error before it proves that the provider made no change. */
   sent: boolean;
   outcome?: WriteOutcome;
+  /** What the provider changed, when a success names another resource than the intent, such as a file that existed already. */
+  resource?: string;
   /** The HTTP status of the provider's answer, when the call failed with one. Only a failed_before_send result entry records it. */
   httpStatus?: number;
 }
@@ -122,8 +128,13 @@ export interface WriteReceipt {
 export interface Ledger {
   /** The stored request of this call, read now. It applies a due expiry. */
   request(): PendingRequest | undefined;
-  /** A current deny rule defeats pending and approved items. Returns the items that changed. */
+  /**
+   * A current deny rule defeats pending and approved items. Returns the items that changed. After a write under a rule that the
+   * provider refused, it ends the request that the write used up (WriteStep.usedUp), because this call has none of its own.
+   */
   deny(items: string[]): string[];
+  /** Ends the request of deny() with all its open items, such as after a refusal that no retry can change. */
+  end(): string[];
   /** First answer wins: only items that still wait change. Returns the items that changed. */
   answer(answers: Record<string, ItemAnswer>): string[];
   /** The single-use claim: a guarded update. A second caller changes no row. Returns the items that this call claimed. */
@@ -132,11 +143,16 @@ export interface Ledger {
 
 /** The ledger of the intent transaction of a write (plan 3.6, step 2). */
 export interface IntentLedger extends Ledger {
-  /** The command of this request and item, when it started before and cannot start again. Undefined: the write can start. */
+  /**
+   * The command of this request and item, when it started before and cannot start again. Undefined: the write can start.
+   * It also finds the command of the same change from another call (Call.once). When that command made the change, the request of
+   * this call is used up.
+   */
   started(item: string): WriteExecution | undefined;
   /**
    * Appends the write-intent entry and stores the command, in this transaction. `item`: the claimed approval item that names
    * the command, or null for a write that a rule allows (each call is then a new command). `items`: the audit items of the intent entry.
+   * A write that a rule allows also uses up an open request for the same change (Call.once), so no later approval repeats it.
    * `byRule`: the claimed items that a rule approved in this transaction, without an answer of the owner.
    * A command starts one time. It starts again only after failed_before_send. Every other state throws, and the transaction rolls back.
    */
@@ -176,6 +192,10 @@ export class Call {
   private previewing = false;
   /** The last audit entry before this call took its request. A later answer of another surface has a higher sequence. */
   private boundSeq?: number;
+  /** This call asked the owner about a change, and it did not wait (CallContext.changesWait). */
+  private asked = false;
+  /** Set by once(). */
+  private key?: WriteKey;
   /** The connection counter at the start of this call. */
   private readonly connections?: string;
   /**
@@ -191,6 +211,14 @@ export class Call {
   }
 
   private get deps(): LifecycleDeps { return depsOf(this.life); }
+  /** Without it, Warden cannot tell whose a request is, so a call that needs it fails. (Self-hosted only.) */
+  private get uid(): string {
+    const { uid } = this.ctx.agent;
+    if (uid === undefined) throw new Error("The agent has no stored identity.");
+    return uid;
+  }
+  /** Undefined for the hosted profile: it has no duplicate check, and its database can be from before the write_keys table. */
+  private get keys(): WriteKeyStore | undefined { return this.deps.hosted ? undefined : this.deps.writeKeys; }
   get agent(): string { return this.ctx.agent.id; }
   /** True when this call has an audit entry, or when the lifecycle closed it without one. */
   get settled(): boolean { return this.state !== "open"; }
@@ -239,9 +267,13 @@ export class Call {
     return this.requestId ? this.deps.pending.get(this.requestId) : undefined;
   }
 
-  /** A stored request by its ID, for check_request and approve_request. It applies a due expiry. The connector must check the agent. */
+  /**
+   * A stored request by its ID, for check_request and approve_request. It applies a due expiry. The connector must check the agent ID.
+   * Undefined also when another agent had the same ID and asked for it, for a read and for a change (Lifecycle.isOf).
+   */
   stored(requestId: string): PendingRequest | undefined {
-    return this.deps.pending.get(requestId);
+    const request = this.deps.pending.get(requestId);
+    return request && request.agent === this.agent && !this.life.isOf(request, this.ctx.agent) ? undefined : request;
   }
 
   /** The payload of a stored request, when this call's connector wrote it. Null for a request of another connector. */
@@ -254,7 +286,7 @@ export class Call {
    * This guard fails closed when it did not: the request must belong to the agent of this call and to this connector.
    */
   adopt(request: PendingRequest): void {
-    if (request.agent !== this.agent || this.life.payloadFor(this.connector, request) === null) throw new Error("This call cannot use the request.");
+    if (!this.life.isOf(request, this.ctx.agent) || this.life.payloadFor(this.connector, request) === null) throw new Error("This call cannot use the request.");
     this.bind(request);
   }
 
@@ -268,7 +300,7 @@ export class Call {
   ask(input: { question: string | null; items: ApprovalItem[]; payload: unknown }): PendingRequest {
     if (input.payload !== undefined) this.connector.payload.check?.(input.payload, input.items);
     const request = this.deps.pending.create({
-      agent: this.agent, question: input.question, purpose: this.entry.purpose!, taskId: this.entry.task_id, items: input.items,
+      agent: this.agent, agentUid: this.deps.hosted ? null : this.uid, question: input.question, purpose: this.entry.purpose!, taskId: this.entry.task_id, items: input.items,
       approvalMode: this.ctx.agent.approval_mode,
       payload: input.payload === undefined ? null : { connector: this.connector.id, version: this.connector.payload.version, payload: input.payload,
         ...(this.connector.payload.finished ? { finished: this.connector.payload.finished(input.payload) } : {}) },
@@ -276,6 +308,57 @@ export class Call {
     }, this.deps.approvalTtlHours);
     this.bind(request);
     return request;
+  }
+
+  /**
+   * Names the change of this call, so a retry of the agent, of its client or of a relay does not make it again. Call it before the
+   * purpose check. The answer is the command that already made the same change: the caller gives its receipt.
+   * It does nothing for a call that can wait (CallContext.changesWait), such as each call of the hosted profile.
+   */
+  once(change: WriteChange): WriteExecution | undefined {
+    if (this.ctx.changesWait !== false || !this.keys) return undefined;
+    this.key = writeKeyOf(this.uid, change);
+    return this.keys.ran(this.key);
+  }
+
+  /**
+   * As ask(), for a change that once() named. One immediate transaction holds the lookup and the insert, so two calls never make two
+   * requests, also from two processes. `earlier`: the change ran already. `request`: a new request, or the open one of the same change:
+   * it waits for the owner, or its approval waits for the write. That one keeps its own purpose and payload, so the caller must
+   * read the payload from the request (payloadOf). A denied, expired or used request never counts.
+   */
+  askChange(input: Parameters<Call["ask"]>[0]): { request: PendingRequest; earlier?: undefined } | { request?: undefined; earlier: WriteExecution } {
+    const { key, keys } = this;
+    if (!key || !keys) return { request: this.ask(input) };
+    return this.deps.transaction(() => {
+      const earlier = keys.ran(key);
+      if (earlier) return { earlier };
+      const open = this.openRequest(key);
+      if (open) { this.bind(open); return { request: open }; }
+      const request = this.ask(input);
+      keys.asked(key, request.id);
+      return { request };
+    });
+  }
+
+  /**
+   * A write that a rule allows. The copies of one change (once) run one after the other, so a copy that comes during the first
+   * write waits for its result. `receipt` answers when the change ran already, before the copy reads the changed target.
+   */
+  byRule<R>(write: () => Promise<R>, receipt: (earlier: WriteExecution) => R): Promise<R> {
+    return this.exclusive(() => {
+      const earlier = this.key && this.keys?.ran(this.key);
+      return earlier ? receipt(earlier) : write();
+    });
+  }
+
+  private openRequest(key: WriteKey): PendingRequest | undefined {
+    for (const id of this.keys?.requests(key) ?? []) {
+      const request = this.deps.pending.peek(id);
+      if (request && this.life.isOf(request, this.ctx.agent) && request.items.length && request.items.every((item) => ["pending", "approved_once", "approved_always"].includes(item.state)) &&
+        this.payloadOf(request) !== null) return request;
+    }
+    return undefined;
   }
 
   /**
@@ -302,6 +385,8 @@ export class Call {
     const asked = new Set(prompt.items.map((item) => item.uri));
     const start = request.items.filter((item) => item.state === "pending" || asked.has(item.resource)).map((item) => item.resource);
     if (!request.items.some((item) => item.state === "pending")) return pending;
+    // The request is stored, and the owner can answer it now. The agent gets its ID at once and calls check_request later.
+    if (this.ctx.changesWait === false && changes(prompt)) { this.asked = true; return pending; }
     const path = ownerOnly ? "owner" : this.path();
     // The agent asks in its chat, so it needs the pending answer now. Chat cannot approve a change, so a change waits as usual.
     if (path === "chat" && !changes(prompt)) return pending;
@@ -391,12 +476,13 @@ export class Call {
     return this.requestId ? this.deps.pending.deny(this.requestId, items) : [];
   }
 
-  /** Takes a place in the request's queue now, in the continuation that received an answer. */
+  /** Takes a place in the request's queue now, in the continuation that received an answer. Without a request, the queue is the one of the change (once). */
   reserve(): void {
-    if (this.requestId && !this.turn) this.turn = this.life.queues.reserve(this.requestId);
+    const id = this.requestId ?? (this.key && `${this.agent} ${this.key.key}`);
+    if (id && !this.turn) this.turn = this.life.queues.reserve(id);
   }
 
-  /** Runs the rest of the call in queue order for its request: one caller at a time reads the provider and commits. */
+  /** Runs the rest of the call in queue order for its request or its change: one caller at a time reads the provider and commits. */
   async exclusive<R>(work: () => Promise<R> | R): Promise<R> {
     if (this.holding) return work();
     this.reserve();
@@ -411,25 +497,44 @@ export class Call {
     let live = true;
     const use = () => { if (!live) throw new Error("The ledger is used outside its transaction."); };
     const { pending, executions, audit } = this.deps;
+    const { keys } = this;
     const now = () => (this.deps.now ?? (() => new Date()))();
+    const deny = (items?: string[]): string[] => {
+      const usedUp = this.requestId ? undefined : this.write?.usedUp;
+      const id = this.requestId ?? usedUp?.id;
+      return id ? pending.deny(id, (usedUp ? undefined : items) ?? pending.peek(id)?.items.map((item) => item.resource) ?? []) : [];
+    };
     const ledger: IntentLedger = {
       request: () => { use(); return this.request(); },
-      deny: (items) => { use(); return this.requestId ? pending.deny(this.requestId, items) : []; },
+      deny: (items) => { use(); return deny(items); },
+      end: () => { use(); return deny(); },
       answer: (answers) => { use(); return this.requestId ? this.record(pending.answer(this.requestId, answers)) : []; },
       claim: (items) => { use(); return this.requestId ? pending.claimDelivery(this.requestId, items) : []; },
       started: (item) => {
         use();
         const earlier = this.requestId ? executions.get(commandIdFor(this.requestId, item)) : undefined;
-        return earlier && earlier.state !== "failed_before_send" ? earlier : undefined;
+        if (earlier && earlier.state !== "failed_before_send") return earlier;
+        const key = this.requestId ? keys?.ofRequest(this.requestId) : this.key;
+        // Another command can have made the change at any time since this request was stored, also before the repeat window.
+        const same = key && keys?.ran(key, this.requestId ? pending.peek(this.requestId)?.created_at : undefined);
+        // Without a known result, the request stays open: the provider can still refuse the other command.
+        if (same && this.requestId && !isUnsettled(same)) pending.useUp(this.requestId, same.command_id);
+        return same;
       },
       begin: (input) => {
         use();
-        const requestId = this.requestId ?? null;
+        const key = this.requestId ? keys?.ofRequest(this.requestId) : this.key;
+        const open = !this.requestId && key ? this.openRequest(key) : undefined;
+        const usedUp = open && { id: open.id, items: pending.useUp(open.id) };
+        if (open) this.entry.request_id = open.id;
+        const requestId = this.requestId ?? open?.id ?? null;
+        const item = open ? open.items[0]!.resource : input.item;
         this.stampPath();
-        const commandId = requestId && input.item !== null ? commandIdFor(requestId, input.item) : newCommandId();
+        const commandId = requestId && item !== null ? commandIdFor(requestId, item) : newCommandId();
         const { seq } = audit.append(auditEntry(this.connector, { ...this.entry, items: input.items, status: "intent", ts: now().toISOString(), write: { command_id: commandId, phase: "intent" } }));
         executions.begin({ commandId, requestId, agent: this.agent, source: this.connector.source ?? this.connector.id, tool: input.tool, resource: input.resource, intentSeq: seq });
-        this.write = { commandId, requestId, claimed: [...input.claimed], byRule: [...(input.byRule ?? [])], intentSeq: seq, sent: false };
+        if (key) keys?.started(key, commandId, requestId);
+        this.write = { commandId, requestId, claimed: [...input.claimed], byRule: [...(input.byRule ?? [])], ...(usedUp ? { usedUp } : {}), intentSeq: seq, sent: false };
         return this.write;
       },
     };
@@ -452,6 +557,9 @@ export class Call {
       response = this.deps.transaction(() => {
         // The only give-back (plan decision 6): proof that the provider made no change. An unknown result keeps the claim.
         if (step?.outcome === "failed_before_send" && step.claimed.length && step.requestId) this.deps.pending.cancelIfUnsent(step.requestId, step.claimed, step.byRule);
+        if (step?.outcome === "failed_before_send" && step.usedUp) this.deps.pending.restore(step.usedUp.id, step.usedUp.items);
+        // The owner can remove the agent during the provider call. Its approval then does not come back.
+        if (step?.outcome === "failed_before_send" && step.requestId && !this.deps.hosted) this.deps.pending.endStranger(step.requestId);
         const result = record(ledger, decide());
         this.stampPath();
         this.entry.ts = now().toISOString();
@@ -460,10 +568,12 @@ export class Call {
         const { seq } = this.deps.audit.append(auditEntry(this.connector, this.entry));
         // The result entry and the stored result commit together. When the command is no longer in the intent state
         // (the owner reconciled it during the call), everything rolls back, also a give-back.
-        if (step && !this.deps.executions.finish(step.commandId, step.outcome!, seq)) throw new Error("The write command is not open.");
-        // The request can be finished now, also after a read. Its content then leaves the store in the same transaction as the result.
+        if (step && !this.deps.executions.finish(step.commandId, step.outcome!, seq, step.outcome === "succeeded" ? step.resource : undefined)) throw new Error("The write command is not open.");
+        // The request can be finished now, also after a read, and also the request that a write under a rule used up. Its content then
+        // leaves the store in the same transaction as the result.
         // A failure must not undo the result of a provider call: the next sweep of the store clears the row then.
-        if (this.requestId) try { this.deps.pending.clearFinished(this.requestId); } catch { /* PendingStore.sweep and sweepFinished try again. */ }
+        const finished = step?.requestId ?? this.requestId;
+        if (finished) try { this.deps.pending.clearFinished(finished); } catch { /* PendingStore.sweep and sweepFinished try again. */ }
         return result;
       });
     } finally { end(); }
@@ -501,30 +611,36 @@ export class Call {
    */
   intent<R>(work: (ledger: IntentLedger) => R): R {
     const { ledger, end } = this.ledger();
-    const before = { state: this.state, write: this.write };
+    const before = { state: this.state, write: this.write, request: this.entry.request_id };
     try {
       const result = this.deps.transaction(() => work(ledger));
       this.wakeOthers();
+      // A rule used up the request of another call, which can still show it.
+      if (!this.requestId && this.write?.requestId) this.life.waiters.notify(this.write.requestId);
       return result;
     } catch (error) {
       // The rollback removed the entry of a nested commit() and the command of begin(). The call must not keep their marks:
       // it has no entry again, and send() has no intent to run on.
       this.state = before.state;
       this.write = before.write;
+      this.entry.request_id = before.request;
       throw error;
     }
     finally { end(); }
   }
 
-  /** A command of this request that already started, for a retry outside a transaction. Read only. */
+  /** A command of this request that already started, or the one of another request that made the same change, for a retry outside a transaction. Read only. */
   started(item: string): WriteExecution | undefined {
-    return this.requestId ? this.deps.executions.get(commandIdFor(this.requestId, item)) : undefined;
+    if (!this.requestId) return undefined;
+    const other = this.deps.pending.peek(this.requestId)?.satisfied_by;
+    return this.deps.executions.get(other ?? commandIdFor(this.requestId, item));
   }
 
   /** Marks this call's entry as the receipt of a write that already started, and says what the first call learned. */
   receipt(execution: WriteExecution): WriteReceipt {
     const unknown = isUnsettled(execution);
     const outcome = unknown ? "outcome_unknown" : execution.state === "reconciled" ? execution.resolution ?? "applied" : execution.state as WriteOutcome;
+    this.entry.request_id ??= execution.request_id;
     this.entry.write = { command_id: execution.command_id, phase: "receipt", outcome, intent_seq: execution.intent_seq };
     return { unknown, outcome, done: outcome === "succeeded" || outcome === "applied" };
   }
@@ -582,9 +698,24 @@ export class Call {
    */
   fail<R>(response: R): R {
     if (this.state !== "open") return response;
+    this.leftWaiting();
     try { this.deps.transaction(() => this.deps.audit.append(auditEntry(this.connector, this.entry))); this.state = "audited"; }
     catch { this.state = "dropped"; /* Never return private data without an audit. */ }
     return response;
+  }
+
+  /**
+   * The caller of a change went away, but its request still waits for the owner. The entry then says "pending", because nothing
+   * failed. A caller that lost its authority keeps the failure entry. The answer of the call stays empty in both cases.
+   */
+  leftWaiting(): boolean {
+    if (!this.asked || this.write || !this.ctx.signal?.aborted || this.ctx.isAuthorized?.() === false) return false;
+    let request: PendingRequest | undefined;
+    try { request = this.request(); } catch { return false; }
+    if (!request?.items.length || request.items.some((item) => item.state !== "pending")) return false;
+    Object.assign(this.entry, { status: "ok", note: "caller_gone",
+      items: request.items.map((item) => ({ resource: item.resource, rule: "query approval", decision: "ask" as const, outcome: "pending", delivered_count: 0 })) });
+    return true;
   }
 
   /** Ends the call with no entry. The lifecycle returns the connector's empty answer, whatever the handler returns. */
@@ -636,6 +767,8 @@ export class Lifecycle {
   readonly waiters = new RequestWaiters();
   private readonly registry = new Map<string, Connector>();
   private readonly now: () => Date;
+  /** nameStored() ran. */
+  private named = false;
 
   /** The sentences that depend on where Warden runs. A connector builds its pending message with them. */
   readonly wording: Wording;
@@ -680,12 +813,15 @@ export class Lifecycle {
     const stored = request.payload;
     if (stored?.connector) {
       const connector = this.registry.get(stored.connector);
-      const op = connector && stored.version !== null ? connector.payload.read(stored.version, stored.payload, request) : null;
+      let op: unknown = null;
+      // A payload that breaks its connector is one that no connector can read. It must not stop the other requests.
+      try { if (connector && stored.version !== null) op = connector.payload.read(stored.version, stored.payload, request); } catch { /* unreadable */ }
       return connector && op !== null ? { connector, op } : undefined;
     }
     // A row from before the envelope: the first connector that knows the old shape takes it.
     for (const connector of this.registry.values()) {
-      const op = connector.payload.adopt(stored ? stored.payload : null, request);
+      let op: unknown = null;
+      try { op = connector.payload.adopt(stored ? stored.payload : null, request); } catch { /* This connector cannot read it. */ }
       if (op !== null) return { connector, op };
     }
     return undefined;
@@ -710,6 +846,65 @@ export class Lifecycle {
   }
 
   /**
+   * True when this agent asked for the request. The ID is not enough: an agent can take the ID of a removed or renamed one. The hosted
+   * profile compares the ID only, as before.
+   */
+  isOf(request: Pick<PendingRequest, "agent" | "agent_uid">, agent: Pick<AgentRow, "id" | "uid">): boolean {
+    return request.agent === agent.id && (this.deps.hosted === true || agent.uid !== undefined && request.agent_uid === agent.uid);
+  }
+  /** The agent that asked for the request still exists. */
+  private hasAgent(request: PendingRequest): boolean {
+    const agent = this.deps.agents.get(request.agent);
+    return agent !== undefined && this.isOf(request, agent);
+  }
+
+  /**
+   * Which change a stored request makes. null: a read, a vault request, or a request that no connector can read, which never runs.
+   */
+  changeOf(request: PendingRequest): StoredChange {
+    let found: ReturnType<Lifecycle["resolve"]>;
+    try { found = this.resolve(request); } catch { return null; }
+    try { return found?.connector.change?.(found.op, request) ?? null; } catch { return "unknown"; }
+  }
+
+  /**
+   * Adds the key of each stored change that has none, so a retry after an upgrade finds the request or the command from before it. It
+   * runs one time for each process, before the first call. The connector names the change from the payload.
+   * An open request ends here, also with an approval, when Warden cannot tell one of these:
+   *  - which agent asked for it, for a read too: the agent with this ID is not older than the request, or there is none;
+   *  - which change it is, such as a reply of an older Warden or a new Notion page with no workspace, and for a read of a whole
+   *    Notion workspace which one;
+   *  - if the change ran already: a command with no key can have made it.
+   * A command with no key does not stop a new call: docs/reference.md has the steps for that.
+   */
+  private nameStored(): void {
+    const { hosted, writeKeys, pending, executions, transaction } = this.deps;
+    if (this.named || hosted) return;
+    if (writeKeys.unnamed().length || pending.strangers().length) transaction(() => {
+      for (const id of pending.strangers()) pending.end(id, "unknown_agent");
+      const named: Array<{ request: PendingRequest; change: WriteChange }> = [];
+      for (const id of writeKeys.unnamed()) {
+        const request = pending.peek(id)!;
+        const change = this.changeOf(request);
+        if (change === null) continue;
+        if (change === "unknown") { pending.end(id, "unknown_change"); continue; }
+        // An agent that nobody knows gets no key. Its open request ended above.
+        if (!request.agent_uid) continue;
+        let key: WriteKey;
+        // Values that no hash can hold come from a damaged row. It must not stop the scan.
+        try { key = writeKeyOf(request.agent_uid, change); } catch { pending.end(id, "unknown_change"); continue; }
+        writeKeys.asked(key, id);
+        const command = executions.forRequest(id).at(-1);
+        if (command) writeKeys.started(key, command.command_id, id);
+        named.push({ request, change });
+      }
+      // After all keys: only the commands that no request names are left.
+      for (const { request, change } of named) if (writeKeys.mayHaveRun(request, change)) pending.end(request.id, "change_may_be_done");
+    });
+    this.named = true;
+  }
+
+  /**
    * One tool call from its first check to its audit entry. The handler works through the Call.
    * A handler that returns without a committed audit entry gets no say: the lifecycle writes a failure entry and returns the empty answer.
    */
@@ -722,6 +917,7 @@ export class Lifecycle {
     let response: R;
     try {
       assertAuthorized(ctx);
+      this.nameStored();
       response = await stages.work(call);
     } catch (error) {
       response = await stages.failure(call, error);
@@ -801,7 +997,7 @@ export class Lifecycle {
 
   /** The owner's queue: every waiting request of an agent that still exists, in the words of its connector. */
   ownerList(options?: { readOnly?: boolean }): OwnerSummary[] {
-    return this.deps.pending.listOwner(options).filter((request) => this.deps.agents.get(request.agent)).map((request) => this.ownerSummary(request));
+    return this.deps.pending.listOwner(options).filter((request) => this.hasAgent(request)).map((request) => this.ownerSummary(request));
   }
 
   ownerShow(id: string): OwnerSummary {
@@ -835,7 +1031,7 @@ export class Lifecycle {
 
   /** The owner requests with an approval that the owner can still withdraw: approved, not delivered, and no item waits. */
   ownerApproved(): OwnerSummary[] {
-    return this.deps.pending.listOwnerApproved().filter((request) => this.deps.agents.get(request.agent)).map((request) => this.ownerSummary(request));
+    return this.deps.pending.listOwnerApproved().filter((request) => this.hasAgent(request)).map((request) => this.ownerSummary(request));
   }
 
   /**
@@ -878,7 +1074,7 @@ export class Lifecycle {
       const request = this.ownerRequest(id);
       const found = this.resolve(request);
       const review = found ? ownerRefusal(() => found.connector.owner.review(request, found.op, answer, resource)) : this.unreadableReview(request, answer, resource);
-      if (!this.deps.agents.get(request.agent)) throw new OwnerDecisionError("refused", "The request's agent no longer exists.");
+      if (!this.hasAgent(request)) throw new OwnerDecisionError("refused", "The request's agent no longer exists.");
       if (!review.selected.length) throw new OwnerDecisionError("answered", "No item awaits a decision. The request can be expired or already answered.");
       const answers = review.answers();
       const changed = this.deps.pending.answer(id, answers);

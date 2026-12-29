@@ -88,6 +88,8 @@ export function safeWhatsAppName(name: string): string {
 
 export interface HandleInput {
   agent: string;
+  /** The identity of that agent (AgentRow.uid). Absent: the hosted profile. */
+  agentUid?: string;
   requestId: string | null;
   source: SourceName;
   operation: Operation;
@@ -98,7 +100,7 @@ export interface HandleInput {
   /** Source facts that the fetch needs. Never returned to the agent. */
   locator: Record<string, unknown>;
 }
-export interface HandleRow extends Omit<HandleInput, "locator"> { id: string; locator: Record<string, unknown>; createdAt: string; expiresAt: string }
+export interface HandleRow extends Omit<HandleInput, "locator" | "agentUid"> { id: string; locator: Record<string, unknown>; createdAt: string; expiresAt: string }
 
 /**
  * The email locator of the hosted profile (review B2): identifiers only. `part` is the stable Gmail part (the part ID,
@@ -206,7 +208,14 @@ export type AttachmentHandleStore = Pick<AttachmentStore, "mint" | "get" | "sour
 
 /** Unguessable, agent-bound, short-lived references to attachments of delivered messages. */
 export class AttachmentStore {
-  constructor(private readonly db: SqlDatabase, private readonly now: () => Date, readonly ttlMinutes: number) {}
+  /**
+   * `byUid`: a handle belongs to the identity of its agent (AgentRow.uid), and not only to its ID, which another agent can get.
+   * A handle with no identity then works for nobody. Self-hosted Warden sets it. The hosted profile stores no identity.
+   */
+  constructor(private readonly db: SqlDatabase, private readonly now: () => Date, readonly ttlMinutes: number, private readonly options: { byUid?: boolean } = {}) {}
+
+  /** The condition that a handle belongs to the agent with this ID now. */
+  private get owned(): string { return this.options.byUid ? "agent = ? AND agent_uid = (SELECT uid FROM agents WHERE id = agent)" : "agent = ?"; }
 
   mint(input: HandleInput): string {
     const id = `att_${randomBytes(18).toString("base64url")}`;
@@ -215,18 +224,19 @@ export class AttachmentStore {
     statement(this.db, `INSERT INTO attachment_handles (id, agent, request_id, source, operation, via, type, size, locator, created_at, expires_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(id, input.agent, input.requestId, input.source, input.operation, input.via, input.type,
       input.size, JSON.stringify(input.locator), now.toISOString(), new Date(now.getTime() + this.ttlMinutes * 60_000).toISOString());
+    if (this.options.byUid) statement(this.db, "UPDATE attachment_handles SET agent_uid = ? WHERE id = ?").run(input.agentUid ?? null, id);
     return id;
   }
 
   /** The source of a handle of this agent, also after its expiry. It gives no access. Another agent's handle looks unknown. */
   sourceOf(id: string, agent: string): SourceName | undefined {
-    const row = statement(this.db, "SELECT source FROM attachment_handles WHERE id = ? AND agent = ?").get(id, agent) as { source: SourceName } | undefined;
+    const row = statement(this.db, `SELECT source FROM attachment_handles WHERE id = ? AND ${this.owned}`).get(id, agent) as { source: SourceName } | undefined;
     return row?.source;
   }
 
   /** Another agent's handle and an expired handle look the same as an unknown handle. */
   get(id: string, agent: string): HandleRow | undefined {
-    const row = statement(this.db, "SELECT * FROM attachment_handles WHERE id = ?").get(id) as
+    const row = statement(this.db, `SELECT * FROM attachment_handles WHERE id = ? AND ${this.owned}`).get(id, agent) as
       (Record<string, unknown> & { agent: string; expires_at: string }) | undefined;
     if (!row || row.agent !== agent || row.expires_at <= this.now().toISOString()) return undefined;
     return { id, agent, requestId: (row.request_id as string | null) ?? null, source: row.source as SourceName, operation: row.operation as Operation,

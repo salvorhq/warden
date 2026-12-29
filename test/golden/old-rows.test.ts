@@ -29,6 +29,8 @@ function asOldRow(app: App, requestId: string): { id: string; stored: unknown } 
   const id = `req_old_${requestId.slice(4, 12)}`;
   app.db.prepare(OLD_REQUEST_SQL).run(id, row.agent, row.approval_mode, row.native_approval, row.question, row.purpose, row.task_id, row.created_at, row.expires_at,
     stored === null ? null : JSON.stringify(stored));
+  // As the migration to version 8: the agent is older than the request.
+  app.db.prepare("UPDATE pending_requests SET agent_uid = (SELECT uid FROM agents WHERE id = agent) WHERE id = ?").run(id);
   const insert = app.db.prepare(OLD_ITEM_SQL);
   for (const item of items) insert.run(id, item.resource, item.description, item.reason, item.count);
   return { id, stored };

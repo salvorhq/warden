@@ -1,6 +1,6 @@
 import type { Call, CallOpening, Lifecycle } from "../application/lifecycle.js";
 import { EDIT_CARD, type Connector } from "../application/connector.js";
-import { approvalPath, approved, textWithin, type CallContext } from "../application/context.js";
+import { approved, changePath, textWithin, type CallContext } from "../application/context.js";
 import { assertWholeRequestItem, ownerBase, wholeRequestReview } from "../application/owner.js";
 import type { AuditArgs, AuditEntry, AuditItem } from "../audit.js";
 import type { Config } from "../config.js";
@@ -10,6 +10,7 @@ import type { EmailAccountRow, EmailAccountStore } from "../messages/email/accou
 import { ACCOUNT_ID, normalizeAddress } from "../messages/email/uri.js";
 import { CALENDAR_REQUEST_ITEM } from "../messages/types.js";
 import type { PendingRequest } from "../pending.js";
+import type { WriteChange } from "../write-keys.js";
 import type { ApprovalItem, ItemAnswer, PendingInfo, ResourceDecision, Status } from "../types.js";
 import { CalendarScopeError } from "./api.js";
 import { CalendarHttpError, NotSentError, type CalendarEditApi, type RawEvent } from "./edit-api.js";
@@ -92,6 +93,16 @@ function isUsable(value: unknown): value is EditOperation {
 /** What the store holds: the whole change, or what stays of it after the request finished. */
 type StoredEdit = EditOperation | FinishedWrite;
 const isDone = (op: StoredEdit): op is FinishedWrite => "cleared" in op;
+/** The fields that an edit sets. A guest that comes or goes is a field of its own. */
+const fieldsSet = (change: EventChange): Record<string, unknown> | undefined => change.kind === "respond" ? { response: change.answer }
+  : change.kind !== "update" ? undefined : {
+    ...(change.title === undefined ? {} : { title: change.title }), ...(change.time ? { time: change.time } : {}),
+    ...(change.location === undefined ? {} : { location: change.location }), ...(change.description === undefined ? {} : { description: change.description }),
+    ...Object.fromEntries([...change.remove.map((email) => [`guest:${email}`, false]), ...change.add.map((email) => [`guest:${email}`, true])]) };
+/** Which change this is, for Call.once. A change that adds a guest can send an invitation, so no later change permits it again. */
+const changeOf = ({ tool, account, calendar, before, change }: EditOperation, sets = fieldsSet(change)): WriteChange => ({ tool, account: { id: account.id, created_at: account.created_at },
+  target: eventUri(calendar.id, before.id), change, state: before,
+  ...(sets ? { sets } : {}), ...(change.kind === "update" && change.add.length ? { adds: true } : {}) });
 const publicArgsOf = (op: StoredEdit): AuditArgs => isDone(op) ? op.args : op.publicArgs;
 const requestItem = (): ApprovalItem => ({ uri: CALENDAR_REQUEST_ITEM, description: "Google Calendar change", reason: "Approval required." });
 const bad = (message: string | null = null): Refusal => new Refusal("not_available", "invalid_input", message);
@@ -114,6 +125,7 @@ export class CalendarEditFlow {
         { name: "gcal_respond_event", handler: (ctx, input: RespondEventInput) => this.respondEvent(ctx, input) },
       ],
       available: () => deps.calendar.available(),
+      change: (op) => isDone(op) ? "unknown" : changeOf(op),
       payload: { version: 1, adopt: () => null,
         check: (op, items) => { assertWholeRequestItem(items, CALENDAR_REQUEST_ITEM); if (!isUsable(op)) throw new Error("The calendar change is not consistent."); },
         read: (version, payload) => version === 1 && (isUsable(payload) || isFinishedWrite(payload) && payload.tool !== "gcal_create_event") ? payload : null, clear: clearWrite },
@@ -231,20 +243,26 @@ export class CalendarEditFlow {
 
   private async start(frame: Frame, op: EditOperation): Promise<CalendarEditResponse> {
     op.publicArgs = argsOf(op);
+    frame.op = op; frame.entry.args = op.publicArgs;
+    // Before the card: after the first call, the event has the new text already, and the card would show no change.
+    const ran = frame.call.once(changeOf(op));
+    if (ran) return this.receipt(frame, ran);
     let headline: string;
     try { headline = editCard(op).headline; } catch (error) {
       if (error instanceof UnshowableChange) throw bad("The new text looks the same as the text now, so the owner cannot see the change. Warden did not ask the owner.");
       throw error;
     }
-    frame.op = op; frame.entry.args = op.publicArgs;
     op.purposeFit = await frame.call.purpose(NEED[op.tool]);
     // A deny rule can come during the purpose check.
     const decision = this.decide(op, frame.ctx.agent.id);
     if (decision.kind === "deny") throw new Stopped("denied", decision);
-    if (decision.kind === "allow") return this.execute(frame, false);
+    if (decision.kind === "allow") return frame.call.byRule(() => this.execute(frame, false), (first) => this.receipt(frame, first));
     // The event can change during the purpose check too. The owner gets no request for an event that is not the shown one.
     await this.reread(frame);
-    const request = frame.call.ask({ question: headline, items: [requestItem()], payload: op });
+    const { request, earlier } = frame.call.askChange({ question: headline, items: [requestItem()], payload: op });
+    if (earlier) return this.receipt(frame, earlier);
+    frame.op = frame.call.payloadOf<EditOperation>(request) ?? op;
+    frame.entry.args = frame.op.publicArgs;
     await this.prompt(frame, request);
     return this.complete(frame);
   }
@@ -260,7 +278,7 @@ export class CalendarEditFlow {
   }
   private async prompt(frame: Frame, request: PendingRequest): Promise<void> {
     // Chat approval lets an agent answer for itself, so a change never uses it.
-    const path = approvalPath(frame.ctx);
+    const path = changePath(frame.ctx);
     frame.entry.approval_path = path === "chat" ? "owner" : path; frame.entry.weak = false;
     if (request.items[0]?.state !== "pending") return;
     const result = await frame.call.prompt({ question: cardText(editCard(frame.op!)), purpose: request.purpose, items: [requestItem()], calendar: { create: false, edit: true } });
@@ -293,7 +311,7 @@ export class CalendarEditFlow {
     try {
       const decision = this.decide(op, frame.ctx.agent.id);
       if (decision.kind === "deny") throw new Stopped("denied", decision);
-      if (approvalPath(frame.ctx) === "elicitation") await this.reread(frame);
+      if (changePath(frame.ctx) === "elicitation") await this.reread(frame);
     } catch (error) { if (waits()) throw error; }
     frame.rechecks = false;
   }
@@ -346,7 +364,7 @@ export class CalendarEditFlow {
     const op = frame.op!;
     return frame.call.intent((ledger) => {
       const request = this.request(frame);
-      const earlier = request ? ledger.started(CALENDAR_REQUEST_ITEM) : undefined;
+      const earlier = ledger.started(CALENDAR_REQUEST_ITEM);
       if (earlier) return { response: this.receipt(frame, earlier) };
       const decision = this.decide(op, frame.ctx.agent.id);
       if (decision.kind === "deny") {

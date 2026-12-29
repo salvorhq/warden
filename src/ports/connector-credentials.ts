@@ -55,6 +55,8 @@ export interface NotionConnectorView extends ConnectorView {
   workspace: WorkspaceInfo | null;
   /** The last tool review. Names only. */
   review: ToolReview | null;
+  /** Self-hosted: an opaque ID of the sign-in. A token refresh keeps it, and a new sign-in gets another one. No token. */
+  connection?: string;
 }
 
 /** The accepted tool pin. */
@@ -88,6 +90,13 @@ export interface ConnectorCredentialSource<V extends ConnectorView = ConnectorVi
 }
 
 export type GranolaCredentialSource = ConnectorCredentialSource<GranolaConnectorView, ToolAcceptance>;
+export interface NotionCredentialSource extends ConnectorCredentialSource<NotionConnectorView, NotionToolAcceptance> {
+  /**
+   * Self-hosted: an access token as fresh() gives it, with the view of the same stored sign-in. So a write knows the workspace of the
+   * token that it sends, also when the owner signs in to another workspace at that moment.
+   */
+  authorization?(): Promise<{ token: string; view: NotionConnectorView }>;
+}
 /**
  * The Superlist credentials. Every implementation must honor `expected.connection`, also the local file adapter: fresh()
  * compares it with the credentials that hold the token, also after a refresh, and throws SuperlistConnectionError when it
@@ -96,7 +105,6 @@ export type GranolaCredentialSource = ConnectorCredentialSource<GranolaConnector
 export interface SuperlistCredentialSource extends ConnectorCredentialSource<SuperlistConnectorView, ToolAcceptance> {
   fresh(expected?: ExpectedCredential): Promise<string>;
 }
-export type NotionCredentialSource = ConnectorCredentialSource<NotionConnectorView, NotionToolAcceptance>;
 
 /** The connector credentials of one context. */
 export interface ConnectorCredentials {

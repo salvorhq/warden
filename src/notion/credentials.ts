@@ -11,6 +11,8 @@ export interface NotionCredentials extends UpstreamCredentials {
   /** the workspace from the token response. The prompts and the Connections page show its name. */
   workspace: WorkspaceInfo | null;
   review: ToolReview | null;
+  /** A random ID of this sign-in. A refresh keeps it, and a new sign-in gets another one. Absent in a file from before it. */
+  connection_id?: string;
 }
 
 /** AES-256-GCM in ~/.config/warden/notion/, the same code as Granola (src/upstream/vault.ts). */

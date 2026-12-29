@@ -422,10 +422,10 @@ describe("one cleanup for Calendar, Gmail and Drive", () => {
   const purpose = "Plan the week";
   it("one sweep clears all of them, and each keeps what its own rule says", async () => {
     const s = gmailSetup();
-    const event = s.app.pending.create({ agent: "claude-code", question: "Add Board dinner", purpose, taskId: "week-1", items: [{ uri: CALENDAR_REQUEST_ITEM, description: "d", reason: "r" }],
+    const event = s.app.pending.create({ agent: "claude-code", agentUid: s.app.agents.get("claude-code")!.uid, question: "Add Board dinner", purpose, taskId: "week-1", items: [{ uri: CALENDAR_REQUEST_ITEM, description: "d", reason: "r" }],
       payload: { connector: "gcal", version: 2, payload: { source: "gcal", tool: "gcal_create_event", op: "create", title: "Board dinner" } } }, 24).id;
     const mail = (await s.gmail.sendMessage(s.ctx(), { to: ["kim@partner.example"], subject: "Board dinner", body: "Menu", purpose, task_id: "week-1" })).pending!.request_id;
-    const file = s.app.pending.create({ agent: "claude-code", question: "Move a file to the trash of your Google Drive.", purpose, taskId: "week-1", items: [{ uri: DRIVE_REQUEST_ITEM, description: "d", reason: "r" }],
+    const file = s.app.pending.create({ agent: "claude-code", agentUid: s.app.agents.get("claude-code")!.uid, question: "Move a file to the trash of your Google Drive.", purpose, taskId: "week-1", items: [{ uri: DRIVE_REQUEST_ITEM, description: "d", reason: "r" }],
       payload: { connector: "gdrive_edit", version: 1, payload: { source: "gdrive", tool: "gdrive_trash_file", before: { file: { name: "Menu" } } } } }, 24).id;
     s.clock.now = new Date(s.clock.now.getTime() + 2 * DAY);
     expect(s.app.pending.sweepFinished()).toBe(3);

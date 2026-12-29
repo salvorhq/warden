@@ -1,15 +1,17 @@
 import { safeName } from "../attachments.js";
 import type { AuditArgs, AuditEntry, AuditItem } from "../audit.js";
 import type { Connector } from "../application/connector.js";
-import { approvalPath, approved, intWithin, textWithin, type CallContext } from "../application/context.js";
+import { approvalPath, approved, changePath, intWithin, textWithin, type CallContext } from "../application/context.js";
 import type { Call, CallOpening, Lifecycle } from "../application/lifecycle.js";
 import { assertWholeRequestItem, ownerBase, wholeRequestReview } from "../application/owner.js";
 import type { Config } from "../config.js";
 import { WRITE_DONE_MESSAGE, WRITE_UNKNOWN_NOTE, WRITE_UNRECORDED_MESSAGE, writeUnknownMessage, type WriteExecution } from "../executions.js";
 import { eventIdOf, WARDEN_EVENT_ID } from "../event-id.js";
+import { GOOGLE_CONNECT } from "../google/account-id.js";
 import { NeedsReconnectError } from "../google/oauth.js";
 import { hostedConnectionOf, NO_CONNECTION_ID_MESSAGE, sameHostedConnection, type GoogleTokenSource } from "../ports/google-tokens.js";
 import type { EmailAccountRow, EmailAccountStore } from "../messages/email/accounts.js";
+import type { WriteChange } from "../write-keys.js";
 import { ACCOUNT_ID, normalizeAddress } from "../messages/email/uri.js";
 import { CALENDAR_REQUEST_ITEM, HOSTED_OPERATION_FORMAT, SourceUnavailableError, type CalendarCall, type CalendarOperation,
   type CalendarOperationName, type NewEvent } from "../messages/types.js";
@@ -88,9 +90,9 @@ export const isCalendarNotConnected = (r: CalendarResponse): boolean => notConne
  * One message for every missing scope, missing token and missing account. It names the Connections page.
  * it never names the Google account ID. `account` true means that an account exists but lacks Calendar access.
  */
-export function calendarNotConnectedMessage(account = false): string {
+export function calendarNotConnectedMessage(account = false, hosted = false): string {
   if (!account) return "Google Calendar access is not connected. Tell the owner to connect a Google account and Google Calendar " +
-    "on the Connections page of the Warden web app, or to run: warden google connect. Then try again.";
+    "on the Connections page of the Warden web app, or to run: " + (hosted ? "warden google connect" : GOOGLE_CONNECT) + ". Then try again.";
   return "Google Calendar access is not connected for a Google account. " +
     "Tell the owner to connect Google Calendar again (sign in and allow the calendar permissions) on the Connections page of the Warden web app, " +
     "or to run: warden google reconsent <account>. Then try again.";
@@ -121,6 +123,10 @@ const calendarUnavailable = (note: "unknown_calendar" | "read_only_calendar") =>
 /** What the store holds: the whole call, or what stays of a new event after its request finished (self-hosted). */
 type StoredCall = CalendarOperation | FinishedWrite;
 const isDone = (op: StoredCall): op is FinishedWrite => "cleared" in op;
+/** Which change a new event is, for Call.once. The hash covers the whole event but not its ID, which comes from the same content. */
+const eventChange = (account: { id: string; created_at: string }, calendar: string, hash: unknown): WriteChange =>
+  ({ tool: "gcal_create_event", account: { id: account.id, created_at: account.created_at }, target: calendar, change: hash });
+const changeOf = (op: CalendarOperation): WriteChange | null => op.op === "create" ? eventChange(op.account, calendarUri(op.calendar!), op.publicArgs.content_sha256) : null;
 /** A new item for each request and each prompt, because tenants share this module and an approver can change the item. */
 const requestItem = (): ApprovalItem => ({ uri: CALENDAR_REQUEST_ITEM, description: "Google Calendar request", reason: "Approval required." });
 const ISO_WITH_ZONE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:\d{2})$/;
@@ -180,6 +186,12 @@ export class CalendarFlow {
         { name: "gcal_create_event", handler: (ctx, input: CreateEventInput) => this.createEvent(ctx, input) },
       ],
       available: () => this.available(),
+      change: (op, request) => {
+        if (!isDone(op)) return changeOf(op);
+        // What stays of a finished event has the calendar and the hash. The account must still be there, and it must be the same one.
+        const row = deps.accounts.get(op.args.account);
+        return row && row.created_at <= request.created_at ? eventChange(row, calendarUri(op.args.calendar), op.args.content_sha256) : "unknown";
+      },
       // Hosted (review round 2, finding 18): only a request in the hosted format. An older row is unreadable here, so its
       // summary is never shown, returned or copied.
       payload: { version: 2, adopt: (stored, request) => this.readable(stored, request) ? stored : null,
@@ -458,7 +470,7 @@ export class CalendarFlow {
     const usable = all.filter((a) => this.usable(a, op));
     if (!usable.length) {
       if (all.length) throw this.refuseAccess(all.find((a) => a.read) ?? all[0]!, op);
-      throw new Refusal("not_available", "no_account", calendarNotConnectedMessage());
+      throw new Refusal("not_available", "no_account", calendarNotConnectedMessage(false, this.deps.hosted));
     }
     return usable.map((a) => a.account);
   }
@@ -538,10 +550,16 @@ export class CalendarFlow {
     if (this.deps.policy.calendar({ agent, operation: op.op, calendar: op.calendar, purposeFit: 1 }).kind === "deny") {
       return this.finish(frame, "denied", op.calendar === null ? null : CALENDAR_UNAVAILABLE);
     }
+    const change = changeOf(op);
+    const ran = change ? frame.call.once(change) : undefined;
+    if (ran) return this.receipt(frame, ran);
     // The lifecycle runs the purpose check. The fit goes to the policy, which can only keep a rule result or make it stricter.
     op.purposeFit = await frame.call.purpose(op.need);
-    if (!this.needsApproval(agent, op)) return this.execute(frame, false);
-    const request = frame.call.ask({ question: op.summary, items: [requestItem()], payload: op });
+    if (!this.needsApproval(agent, op)) return frame.call.byRule(() => this.execute(frame, false), (first) => this.receipt(frame, first));
+    const { request, earlier } = frame.call.askChange({ question: op.summary, items: [requestItem()], payload: op });
+    if (earlier) return this.receipt(frame, earlier);
+    frame.op = frame.call.payloadOf<CalendarOperation>(request) ?? op;
+    frame.entry.args = this.auditArgs(frame.op);
     await this.prompt(frame, request);
     return this.complete(frame);
   }
@@ -597,8 +615,9 @@ export class CalendarFlow {
    * its own change. So chat covers reads only, and a new event waits for the owner's own answer (same rule as Drive).
    */
   private path(frame: Frame): ReturnType<typeof approvalPath> {
-    const path = approvalPath(frame.ctx);
-    return path === "chat" && (frame.op ?? frame.done)!.op === "create" ? "owner" : path;
+    const create = (frame.op ?? frame.done)!.op === "create";
+    const path = create ? changePath(frame.ctx) : approvalPath(frame.ctx);
+    return path === "chat" && create ? "owner" : path;
   }
 
   private request(frame: Frame): PendingRequest | undefined {
@@ -656,7 +675,7 @@ export class CalendarFlow {
     return frame.call.intent((ledger) => {
       const request = this.request(frame);
       // Another call or another process started this command. Only a call that Google provably did not make can start again.
-      const earlier = request ? ledger.started(CALENDAR_REQUEST_ITEM) : undefined;
+      const earlier = ledger.started(CALENDAR_REQUEST_ITEM);
       if (earlier) return { response: this.receipt(frame, earlier) };
       const decision = this.deps.policy.calendar({ agent, operation: op.op, calendar: op.calendar, purposeFit: op.purposeFit });
       if (decision.kind === "deny") {
@@ -815,7 +834,7 @@ export class CalendarFlow {
     return frame.call.commit(() => about && !decision ? this.deps.policy.calendar({ agent: frame.ctx.agent.id, operation: about.op, calendar: about.calendar, purposeFit: about.purposeFit }) : undefined,
     (ledger, fresh): CalendarResponse => {
       // An event ID that is taken uses up the approval: a retry cannot work. The give-back came first.
-      if (step?.outcome === "failed_before_send" && step.claimed.length && frame.call.requestId && ID_TAKEN.includes(outcome)) ledger.deny([CALENDAR_REQUEST_ITEM]);
+      if (step?.outcome === "failed_before_send" && ID_TAKEN.includes(outcome)) ledger.deny([CALENDAR_REQUEST_ITEM]);
       if (result && op && fresh && !step) {
         if (fresh.kind === "deny") {
           ledger.deny([CALENDAR_REQUEST_ITEM]);

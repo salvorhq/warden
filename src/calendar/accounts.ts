@@ -14,7 +14,7 @@ export interface CalendarAccess {
   problem: "ok" | "missing_scopes" | "needs_reconnect" | "no_token";
 }
 
-/** the tool-set source of the Calendar write tools. The read tools are always listed. */
+/** the tool-set source of the Calendar write tools. The read tools are always listed. Self-hosted Warden always lists the write tools too. */
 export const CALENDAR_WRITE_TOOLS = "gcal:write";
 
 /** Local facts only: the account row and the stored token scope. No Google call. */

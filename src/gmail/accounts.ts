@@ -18,7 +18,7 @@ export interface GmailAccess {
   problem: "ok" | "missing_scopes" | "mcp_path" | "unavailable" | "needs_reconnect" | "no_token";
 }
 
-/** the tool-set source of the Gmail write tools. */
+/** the tool-set source of the Gmail write tools. Warden lists the tools also when no account can write. */
 export const GMAIL_WRITE_TOOLS = "gmail:write";
 
 /** Local facts only: the account row and the stored token scope. No Google call. */

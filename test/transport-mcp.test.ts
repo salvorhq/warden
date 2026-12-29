@@ -1,3 +1,4 @@
+import { GOOGLE_TOOLS } from "./helpers/google-tools.js";
 import { request, type IncomingHttpHeaders } from "node:http";
 import { chmodSync, existsSync, lstatSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
@@ -440,7 +441,9 @@ describe("the hosted flag", () => {
     };
     const local = await tools(SELF_HOSTED);
     const hosted = await tools(HOSTED);
-    const removed = ["test_approval_form", "list_form_experiments", "test_form_experiment", "test_form_unannotated", "approve_request", "submit_feedback"];
+    const removed = ["test_approval_form", "list_form_experiments", "test_form_experiment", "test_form_unannotated", "approve_request", "submit_feedback",
+      // Without a Google account, self-hosted Warden lists every Google tool. The hosted profile lists the Calendar reads only.
+      ...GOOGLE_TOOLS.filter((name) => !["gcal_list_calendars", "gcal_list_events", "gcal_get_event"].includes(name))];
     for (const name of removed) expect(local).toContain(name);
     expect(hosted).toEqual(local.filter((name) => !removed.includes(name)));
   });

@@ -9,6 +9,11 @@ export interface CallContext {
   /** false: the transport cannot keep a call open for the owner's answer, such as one stateless HTTP request. */
   hold?: boolean;
   /**
+   * false: a call that changes something returns its pending request at once. It opens no form and it does not wait for the
+   * owner, because a client can stop a long call and then lose the request ID (HAR-125). Self-hosted MCP sessions set it.
+   */
+  changesWait?: boolean;
+  /**
    * The start of a call that asks several sources in turn, in milliseconds on the clock of the lifecycle. All sources then share
    * one sync_wait_seconds. Absent: the call asks one source.
    */
@@ -77,6 +82,9 @@ export function approvalPath(ctx: CallContext): "elicitation" | "chat" | "owner"
   if (ctx.approver.path === "elicitation") return "elicitation";
   return ctx.approver.path === "chat" && ctx.agent.chat_approval ? "chat" : "owner";
 }
+
+/** The approval path of a change. Without a wait, only the owner's own answer in Warden counts. */
+export const changePath = (ctx: CallContext): ReturnType<typeof approvalPath> => ctx.changesWait === false ? "owner" : approvalPath(ctx);
 
 /** True for an approval that can still deliver. "approved_always" stays valid for old rows. No code writes it. */
 export const approved = (state: string): boolean => state === "approved_once" || state === "approved_always";

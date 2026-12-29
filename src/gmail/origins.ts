@@ -33,7 +33,7 @@ export function savedDraftHash(db: SqlDatabase, accountId: string, draftId: stri
 }
 
 /** The agent of a call. The ID alone is not enough: an agent can be renamed or removed, and another one can then have its ID. */
-export interface DraftAgent { id: string; created_at: string }
+export interface DraftAgent { id: string; created_at: string; uid?: string }
 /**
  * The same SHA-256, but only for a draft that belongs to this agent: this agent created it through Warden, and each later save
  * through Warden is from this agent too. An approved update of another draft never makes it a draft of this agent. null: another
@@ -51,6 +51,8 @@ export function ownDraftHash(db: SqlDatabase, agent: DraftAgent, accountId: stri
     const args = saved?.args;
     if (saved?.source !== "gmail" || !args || args.written !== true || args.account !== accountId || args.draft_id !== draftId) continue;
     if (saved.agent !== agent.id || args.agent_added_at !== agent.created_at) return null;
+    // An entry from before version 8 has no identity. Two agents can have the same ID and the same time, so the owner decides.
+    if (typeof args.agent_uid !== "string" || args.agent_uid !== agent.uid) return null;
     if (tool !== (created ? "gmail_update_draft" : "gmail_create_draft")) return null;
     created = true;
     hash = typeof args.stored_sha256 === "string" ? args.stored_sha256 : null;
@@ -108,4 +110,35 @@ export function currentOrigins(db: SqlDatabase, { draftId, threadId, messageIds 
   const entries = argsOf(statement(db, "SELECT entry FROM audit WHERE instr(entry, '\"draft_id\"') > 0 OR instr(entry, '\"reply_to_message_id\"') > 0 OR instr(entry, '\"forward_message_id\"') > 0").all() as Array<{ entry: string }>);
   const find: Find = () => entries;
   return chain(find, [...(draftId === null ? [] : recorded(find, draftId)), ...(threadId === null ? [] : recordedIn(find, threadId)), ...messageIds.flatMap((id) => recordedFor(find, id))]);
+}
+
+/** A sent email in a thread. `isSent`: true for another message of the thread that went out from this account. */
+export interface AnswerQuery { accountId: string; threadId: string; messageId: string; isSent: (messageId: string) => boolean }
+/**
+ * The message that a reply to this message is about, for the check of a repeated reply. When Warden sent the message as a reply, that
+ * is the message that Warden answered, so a retry after the send finds the first reply. An email that the owner sent stays itself.
+ * A send whose answer Warden lost can be the sent message too, also when the owner reconciled it as applied: nobody told Warden its
+ * message ID. The owner can also have sent that message. `unsure` then says that `id` is only a guess.
+ */
+export function answeredMessage(db: SqlDatabase, { accountId, threadId, messageId, isSent }: AnswerQuery): { id: string; unsure: boolean } {
+  const find: Find = (id) => entriesIn(db)(id).filter((args) => args.account === accountId);
+  /** What an entry says that it answers. A send of a draft does not say it, but the entry that created the draft does. */
+  const answers = (args: Args): string | undefined => typeof args.draft_id !== "string" ? textOf(args.reply_to_message_id)[0]
+    : find(args.draft_id).filter((each) => each.draft_id === args.draft_id).flatMap((each) => textOf(each.reply_to_message_id))[0];
+  const lost = argsOf(statement(db, `SELECT a.entry FROM write_executions w JOIN audit a ON a.seq = w.intent_seq WHERE w.source = 'gmail' AND w.tool IN ('gmail_send_message','gmail_send_draft')
+    AND (w.state IN ('intent','outcome_unknown') OR w.resolution = 'applied') ORDER BY w.intent_seq DESC`).all() as Array<{ entry: string }>)
+    .filter((args) => args.account === accountId && args.thread_id === threadId).map(answers);
+  const seen = new Set<string>();
+  let id = messageId;
+  let unsure = false;
+  while (isSent(id) && !seen.has(id)) {
+    seen.add(id);
+    const sent = find(id).filter((args) => args.message_id === id && args.written === true && args.thread_id === threadId); // Not a change of labels, which names no thread.
+    let next = sent.map(answers).find((each) => each !== undefined);
+    // The newest lost send first. One that answers this message cannot be this message.
+    while (next === undefined && !sent.length && lost.length) { const each = lost.shift(); if (each !== id) { next = each; unsure ||= each !== undefined; } }
+    if (next === undefined) break;
+    id = next;
+  }
+  return { id, unsure };
 }

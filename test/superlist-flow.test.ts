@@ -678,7 +678,8 @@ describe("Superlist: stored task text", () => {
     const { a, id } = await open();
     app.owner.decide(id, "allow_once");
     const waits = (await a.run(CREATE)).pending!.request_id;
-    app.agents.remove("bot");
+    // As a Warden from before version 8 removed an agent: its requests stay open. Now the removal ends them (PendingStore.endAgent).
+    app.db.prepare("DELETE FROM agents WHERE id = 'bot'").run();
     expect(app.owner.list()).toHaveLength(0);
     // When the audit entry fails, nothing changes and the error goes up.
     const append = vi.spyOn(app.audit, "append").mockImplementation(() => { throw new Error("disk full"); });

@@ -5,6 +5,7 @@ import { AgentStore } from "../src/agents.js";
 import { buildApp, type App, type AppOptions } from "../src/app.js";
 import { Lifecycle, type LifecycleDeps } from "../src/application/lifecycle.js";
 import { WriteExecutionStore } from "../src/executions.js";
+import { WriteKeyStore } from "../src/write-keys.js";
 import type { PendingRequest, PendingStore } from "../src/pending.js";
 import { buildCatalog } from "../src/catalog.js";
 import { parseConfig, type Config } from "../src/config.js";
@@ -71,7 +72,7 @@ export function oldShapeRequest(db: Database.Database, store: PendingStore, inpu
 export function lifecycleFor(db: Database.Database, deps: Pick<LifecycleDeps, "pending" | "audit" | "resolver"> & Partial<LifecycleDeps>): Lifecycle {
   const now = deps.now ?? (() => new Date());
   return new Lifecycle({
-    executions: new WriteExecutionStore(db, now, deps.audit), agents: new AgentStore(db), approvalTtlHours: 24, now,
+    executions: new WriteExecutionStore(db, now, deps.audit), writeKeys: new WriteKeyStore(db, now), agents: new AgentStore(db), approvalTtlHours: 24, now,
     transaction: <T>(work: () => T): T => db.transaction(work).immediate(), ...deps,
   });
 }

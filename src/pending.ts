@@ -18,9 +18,16 @@ export interface PendingItemRow {
   count: number | null;
 }
 
+/** An open item that PendingStore.useUp closed, with its state from before. */
+export type UsedItem = Pick<PendingItemRow, "resource" | "state">;
+
 export interface PendingRequest {
   id: string;
   agent: string;
+  /** The agent that asked (AgentRow.uid). null or absent: not known, or a request of the hosted profile, which does not store it. */
+  agent_uid?: string | null;
+  /** The command of another request that made the same change, so this request was used up (PendingStore.useUp). */
+  satisfied_by?: string | null;
   approval_mode: ApprovalMode;
   question: string | null;
   purpose: string;
@@ -55,9 +62,19 @@ const DONE = "done";
 const HELD = `{"${ENVELOPE}":1,"${DONE}":`;
 const HOLDS_CONTENT = `${HELD}%`;
 
+/**
+ * What a row says when its JSON is broken. No connector has this ID, so nothing can deliver the request. The owner can deny it, it can
+ * expire, and the removal of its agent ends it. One such row must not stop another request.
+ */
+const UNREADABLE: PendingPayload = Object.freeze({ connector: "unreadable", version: null, payload: null });
+function parsed(json: string): Record<string, unknown> | null | undefined {
+  try { return JSON.parse(json) as Record<string, unknown> | null; } catch { return undefined; }
+}
+
 function readPayload(json: string | null): PendingPayload | null {
   if (!json) return null;
-  const value = JSON.parse(json) as Record<string, unknown> | null;
+  const value = parsed(json);
+  if (value === undefined) return UNREADABLE;
   if (value && typeof value === "object" && value[ENVELOPE] === 1 && typeof value.connector === "string") {
     return { connector: value.connector, version: typeof value.version === "number" ? value.version : null, payload: value.payload ?? null };
   }
@@ -88,7 +105,7 @@ const isCleared = (stored: PendingPayload | null): boolean => (stored?.payload a
 
 /** The counter sits next to the payload in the envelope, so the connector never sees it. */
 function readConnections(json: string | null): string | undefined {
-  const value = json ? JSON.parse(json) as Record<string, unknown> | null : null;
+  const value = json ? parsed(json) : null;
   return value?.[ENVELOPE] === 1 && typeof value.connections === "string" ? value.connections : undefined;
 }
 
@@ -97,6 +114,9 @@ type StoredRequest = Omit<PendingRequest, "items" | "payload" | "connections"> &
 
 /** what a request is now, for the web pages. Read only: it never applies expiry. */
 export type RequestWaitState = "waiting" | "expired" | "settled";
+
+/** The agent that has the ID of the request now is not the one that asked, or nobody has it, or Warden cannot tell. */
+const STRANGER = "NOT EXISTS (SELECT 1 FROM agents a WHERE a.id = r.agent AND a.uid = r.agent_uid)";
 
 const OPEN_STATES = ["pending", "approved_once", "approved_always"] as const;
 
@@ -141,14 +161,16 @@ export class PendingStore {
    * as in progress for 10 minutes, as for the reconcile command.
    * With PayloadCodec.clear, a claimed item with no record of its call, such as one from an older version, keeps its payload until
    * the request expires. With PayloadCodec.finished it does not: a read has no such record, and its content goes with the delivery.
+   * A row with broken JSON does not say which rule it has, so its content goes too.
+   * A request that another command satisfied has a known result: useUp() stores only such a command.
    * Every change of a state calls it in the same transaction. Returns true when it changed the row.
    */
   clearFinished(id: string): boolean {
     return this.db.transaction(() => {
-      const row = statement(this.db, "SELECT operation, expires_at FROM pending_requests WHERE id = ?").get(id) as { operation: string | null; expires_at: string } | undefined;
+      const row = statement(this.db, "SELECT * FROM pending_requests WHERE id = ?").get(id) as StoredRequest | undefined;
       const stored = readPayload(row?.operation ?? null);
       if (!row || !stored || isCleared(stored)) return false;
-      const held = row.operation!.startsWith(HELD);
+      const held = stored === UNREADABLE || row.operation!.startsWith(HELD);
       const found = held ? undefined : this.clearRuleOf(stored);
       if (!held && !found) return false;
       const states = (statement(this.db, "SELECT state FROM pending_items WHERE request_id = ?").all(id) as Array<{ state: ItemState }>).map((item) => item.state);
@@ -156,7 +178,7 @@ export class PendingStore {
       const running = new Date(this.now().getTime() - INTENT_RECONCILE_AGE_MS).toISOString();
       if (statement(this.db, "SELECT 1 FROM write_executions WHERE request_id = ? AND state = 'intent' AND updated_at > ?").get(id, running)) return false;
       if (!found) return this.clearContent(id);
-      if (states.includes("delivered") && this.now().toISOString() < row.expires_at &&
+      if (states.includes("delivered") && !row.satisfied_by && this.now().toISOString() < row.expires_at &&
         !statement(this.db, "SELECT 1 FROM write_executions WHERE request_id = ? AND state <> 'failed_before_send'").get(id)) return false;
       const { rule } = found;
       const operation = envelopeOf({ connector: found.connector, version: stored.version ?? found.version, payload: rule.clear(stored.payload) }, readConnections(row.operation));
@@ -191,7 +213,7 @@ export class PendingStore {
 
   create(
     input: {
-      approvalMode?: ApprovalMode; agent: string; question: string | null; purpose: string; taskId: string | null;
+      approvalMode?: ApprovalMode; agent: string; /** The identity of the agent that asks. Absent: the agent that has this ID now. null: do not store one (the hosted profile). */ agentUid?: string | null; question: string | null; purpose: string; taskId: string | null;
       items: ApprovalItem[];
       /** The connector's payload. The store keeps it as JSON and never reads it. A vault request has none. */
       payload?: { connector: string; version: number; payload: unknown; finished?: unknown } | null;
@@ -209,6 +231,9 @@ export class PendingStore {
         .run(id, input.agent, input.approvalMode ?? "client",
           input.question, input.purpose, input.taskId, created.toISOString(), expires.toISOString(),
           input.payload ? envelopeOf(input.payload, input.connections) : null);
+      // "*": a database from before version 8 has no uid, and no agent_uid to write.
+      const uid = input.agentUid === undefined ? (statement(this.db, "SELECT * FROM agents WHERE id = ?").get(input.agent) as { uid?: string } | undefined)?.uid : input.agentUid;
+      if (uid) statement(this.db, "UPDATE pending_requests SET agent_uid = ? WHERE id = ?").run(uid, id);
       const stmt = statement(this.db,
         "INSERT INTO pending_items (request_id, resource, description, reason, state, count) VALUES (?, ?, ?, ?, 'pending', ?)",
       );
@@ -280,17 +305,18 @@ export class PendingStore {
    * ts is the write time. expired_at holds the time the request expired.
    * The entry has no purpose and no task ID when the connector clears them (ClearRule.agentText, or PayloadCodec.finished). auditEntry in the lifecycle has the same rule.
    */
-  private expire(req: Pick<StoredRequest, "id" | "agent" | "purpose" | "task_id" | "expires_at" | "operation">): boolean {
+  private expire(req: Pick<StoredRequest, "id" | "agent" | "purpose" | "task_id" | "expires_at" | "operation">, note = `Expired at ${req.expires_at}`): boolean {
     return this.db.transaction(() => {
       const open = statement(this.db, `SELECT resource FROM pending_items WHERE request_id = ? AND state IN (${OPEN_STATES.map(() => "?").join(",")}) ORDER BY rowid`)
         .all(req.id, ...OPEN_STATES) as Array<{ resource: string }>;
       if (!open.length) return false;
       statement(this.db, "UPDATE pending_items SET state = 'expired' WHERE request_id = ? AND state IN ('pending','approved_once','approved_always')").run(req.id);
-      const cleared = req.operation?.startsWith(HELD) || this.clearRuleOf(readPayload(req.operation))?.rule.agentText === "clear";
+      const stored = readPayload(req.operation);
+      const cleared = stored === UNREADABLE || req.operation?.startsWith(HELD) || this.clearRuleOf(stored)?.rule.agentText === "clear";
       this.audit?.append({
         ts: this.now().toISOString(), agent: req.agent, tool: "request_expired", question: null, purpose: cleared ? null : req.purpose, task_id: cleared ? null : req.task_id,
         jev: null, approval_path: "none", weak: false, status: "expired", request_id: req.id, expired_at: req.expires_at,
-        note: `Expired at ${req.expires_at}`,
+        note,
         items: open.map(({ resource }) => ({ resource, rule: "approval expiry", decision: "ask" as const, outcome: "expired" })),
       });
       this.clearFinished(req.id);
@@ -298,11 +324,33 @@ export class PendingStore {
     }).immediate();
   }
 
+  /** The requests with an open item that do not belong to the agent that has their ID now: it is another one, there is none, or Warden cannot tell. */
+  strangers(): string[] { return this.openOf(STRANGER); }
+  /** Ends this request when it is one of them. For a give-back: the owner can remove the agent during the provider call. */
+  endStranger(id: string): void { for (const each of this.openOf(`r.id = ? AND ${STRANGER}`, id)) this.end(each, "agent_removed"); }
+  /** The owner removes an agent. Its open requests end in the same transaction, so no agent with the same ID finds them, and the owner's queue does not keep them. */
+  endAgent(agent: string): void { for (const id of this.openOf("r.agent = ?", agent)) this.end(id, "agent_removed"); }
+  private openOf(where: string, ...params: string[]): string[] {
+    return (statement(this.db, `SELECT r.id FROM pending_requests r WHERE ${where}
+      AND EXISTS (SELECT 1 FROM pending_items i WHERE i.request_id = r.id AND i.state IN ('pending','approved_once','approved_always')) ORDER BY r.created_at, r.id`)
+      .all(...params) as Array<{ id: string }>).map((row) => row.id);
+  }
+
+  /**
+   * Ends a request that Warden can never run safely (Lifecycle.nameStored). Its open items expire now, with an audit entry that
+   * says why. An approval of it is then gone, so the agent must ask again. Returns false when no item was open.
+   */
+  end(id: string, note: string): boolean {
+    const req = statement(this.db, "SELECT * FROM pending_requests WHERE id = ?").get(id) as StoredRequest | undefined;
+    return !!req && this.expire({ ...req, expires_at: this.now().toISOString() }, note);
+  }
+
   /** Replaces the content of a request with its metadata (PayloadCodec.finished), whatever its state. The items and the write commands do not change. */
   private clearContent(id: string): boolean {
-    const row = statement(this.db, "SELECT operation FROM pending_requests WHERE id = ? AND operation LIKE ?").get(id, HOLDS_CONTENT) as { operation: string } | undefined;
-    if (!row) return false;
-    const { [DONE]: done, ...envelope } = JSON.parse(row.operation) as Record<string, unknown>;
+    const row = statement(this.db, "SELECT operation FROM pending_requests WHERE id = ?").get(id) as { operation: string | null } | undefined;
+    const value = row?.operation ? parsed(row.operation) : null;
+    if (value !== undefined && !row?.operation?.startsWith(HELD)) return false;
+    const { [DONE]: done, ...envelope } = value ?? { [ENVELOPE]: 1, [DONE]: null, connector: UNREADABLE.connector, version: null };
     // The agent writes the purpose and the task ID, so they can repeat the content and go with it.
     return statement(this.db, "UPDATE pending_requests SET operation = ?, purpose = '', task_id = NULL WHERE id = ?").run(JSON.stringify({ ...envelope, payload: done }), id).changes === 1;
   }
@@ -358,6 +406,37 @@ export class PendingStore {
       const claimed: string[] = [];
       for (const uri of uris) if (stmt.run(id, uri).changes === 1) claimed.push(uri);
       return claimed;
+    }).immediate();
+  }
+
+  /**
+   * The same change runs, or ran, without this request. So its open items are used up, and no later approval can run the change
+   * again. No approval is recorded. The caller writes the audit entry. Returns the items as they were, for restore().
+   * `satisfiedBy`: the command that made the change, when it is one of another request. Its result is known, so the content goes now.
+   */
+  useUp(id: string, satisfiedBy?: string): UsedItem[] {
+    return this.db.transaction(() => {
+      const open = statement(this.db, "SELECT resource, state FROM pending_items WHERE request_id = ? AND state IN ('pending','approved_once','approved_always')").all(id) as UsedItem[];
+      statement(this.db, "UPDATE pending_items SET state = 'delivered' WHERE request_id = ? AND state IN ('pending','approved_once','approved_always')").run(id);
+      if (satisfiedBy !== undefined) {
+        statement(this.db, "UPDATE pending_requests SET satisfied_by = ? WHERE id = ?").run(satisfiedBy, id);
+        this.clearFinished(id);
+      }
+      return open;
+    }).immediate();
+  }
+
+  /**
+   * Takes useUp() back, with the same proof as cancelIfUnsent. Each item gets its own state again, so an item that waited for the
+   * owner still has no approval. A due expiry then applies. A request with a cleared payload stays as it is.
+   */
+  restore(id: string, items: readonly UsedItem[]): void {
+    this.db.transaction(() => {
+      if (isCleared(this.peek(id)?.payload ?? null)) return;
+      for (const { resource, state } of items) {
+        statement(this.db, "UPDATE pending_items SET state = ? WHERE request_id = ? AND resource = ? AND state = 'delivered'").run(state, id, resource);
+      }
+      this.get(id);
     }).immediate();
   }
 

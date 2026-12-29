@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
 import type { AuditEntry, AuditItem } from "../audit.js";
 import type { Connector } from "../application/connector.js";
-import { approvalPath, approved, intWithin, textWithin, type CallContext } from "../application/context.js";
+import { approvalPath, approved, changePath, intWithin, textWithin, type CallContext } from "../application/context.js";
 import type { Call, CallOpening, Lifecycle } from "../application/lifecycle.js";
+import { GOOGLE_CONNECT } from "../google/account-id.js";
 import { assertWholeRequestItem, ownerBase, wholeRequestReview } from "../application/owner.js";
 import type { Config } from "../config.js";
 import { WRITE_DONE_MESSAGE, WRITE_UNKNOWN_NOTE, WRITE_UNRECORDED_MESSAGE, writeUnknownMessage, type WriteExecution } from "../executions.js";
@@ -23,6 +24,7 @@ import { fileWords, foldersWords, GOOGLE_DOC, GOOGLE_DRAWING, GOOGLE_SHEET, GOOG
 import { oneLine } from "../text.js";
 import { ALL_DRIVE, DRIVE_ID, driveIdOf, fileUri, FOLDER_MIME, folderUri, SHORTCUT_MIME } from "./uri.js";
 import { chatApprovalText } from "../approvals/wording.js";
+import type { WriteChange } from "../write-keys.js";
 
 export interface FileOut {
   uri: string; id: string; name: string; type: string; mime_type: string | null; size: number | null;
@@ -85,6 +87,8 @@ interface Frame {
   answer?: ItemAnswer; answerChanged?: boolean;
   /** the place of the call, read fresh from Drive. The audit uses it. */
   target?: DriveTarget;
+  /** A new file under a rule: the key that an older Warden gave to the same file (newFile). */
+  oldKey?: string;
 }
 const isStored = (value: unknown): value is DriveOperation => !!value && typeof value === "object" && isDriveOperation(value as StoredOperation);
 const EMPTY = (): DriveResponse => ({ status: "not_available", source: "gdrive", untrusted: true, account: null, files: [], next_page_token: null,
@@ -133,6 +137,19 @@ const isText = (mime: string) => mime.startsWith("text/") || TEXT_MIMES.has(mime
 const BASE64 = /^[A-Za-z0-9+/]*={0,2}$/;
 const PAGE_TOKEN = /^[\x21-\x7e]{1,1000}$/;
 
+/** Both make the same file from the same name, bytes and media type, so a file that one of them made is not made again by the other one. */
+const NEW_FILE_TOOLS = ["gdrive_create_file", "gdrive_upload_file"] as const;
+/** What a change does, for Call.once. The media type counts: Google makes another file from the same bytes as text and as HTML. It leaves out the summary and the ID of a new file: a folder can get a new name, and Google gives a new ID for each call. */
+function changeOf({ tool, call, account, publicArgs }: DriveOperation): WriteChange | null {
+  const about = { tool, account: { id: account.id, created_at: account.created_at } };
+  switch (call.kind) {
+    case "create": return { ...about, target: folderUri(call.folder), change: { content: publicArgs.content_sha256, media: call.media?.mimeType ?? null }, tool: NEW_FILE_TOOLS[0], tools: NEW_FILE_TOOLS };
+    case "update": return { ...about, target: fileUri(call.file), change: { content: publicArgs.content_sha256, media: call.media?.mimeType ?? null }, state: { parents: [...call.parents].sort(), version: call.version },
+      sets: { ...(call.name !== null ? { name: call.name } : {}), ...(call.description !== null ? { description: call.description } : {}), ...(call.media ? { content: [call.media.sha256, call.media.mimeType] } : {}) } };
+    case "move": return { ...about, target: fileUri(call.file), change: { to: call.to }, state: { parents: [...call.parents].sort() }, sets: { place: call.to } };
+    default: return null;
+  }
+}
 const sha256 = (data: Buffer | string) => createHash("sha256").update(data).digest("hex");
 const PROVIDER = "Google Drive";
 /**
@@ -178,7 +195,7 @@ export class DriveFlow {
   constructor(private readonly deps: Dependencies) {
     this.now = deps.now ?? (() => new Date());
     this.connector = deps.lifecycle.register<Connector<DriveOperation>>({
-      id: "gdrive", source: "gdrive", needsPurpose: true,
+      id: "gdrive", source: "gdrive", needsPurpose: true, change: changeOf,
       tools: [
         { name: "gdrive_search", handler: (ctx, input: SearchInput) => this.search(ctx, input) },
         { name: "gdrive_list_folder", handler: (ctx, input: ListFolderInput) => this.listFolder(ctx, input) },
@@ -482,7 +499,7 @@ export class DriveFlow {
     const usable = all.filter((a) => this.usable(a, op));
     if (!usable.length) {
       if (all.length) throw this.refuseAccess(all[0]!, op);
-      throw new Refusal("not_available", "no_account", "No Google account is connected. Ask the owner to run: warden google connect");
+      throw new Refusal("not_available", "no_account", `No Google account is connected. Ask the owner to run: ${this.deps.hosted ? "warden google connect" : GOOGLE_CONNECT}`);
     }
     return usable.map((a) => a.account);
   }
@@ -678,7 +695,12 @@ export class DriveFlow {
     catch (error) { throw this.sourceRefusal(error); }
     const contentSha = sha256(JSON.stringify({ name: o.name, mimeType: o.mimeType, media: o.media?.sha256 ?? null }));
     // The same agent, account, folder, name and content give the same key. A repeat finds the first file by this key.
-    const key = sha256(JSON.stringify({ agent, account: account.id, folder: folder.id, content: contentSha })).slice(0, 40);
+    // Google converts the bytes by their media type, so the type is a part of the key. The key of an older Warden did not have it. That
+    // key still counts, but not when the same bytes can have more than one type, as for a document. The hosted profile keeps the old key.
+    const oldKey = sha256(JSON.stringify({ agent, account: account.id, folder: folder.id, content: contentSha })).slice(0, 40);
+    const key = this.deps.hosted ? oldKey : sha256(JSON.stringify(["warden-file-2", frame.ctx.agent.uid, account.id, account.created_at, folder.id, contentSha, o.media?.mimeType ?? null])).slice(0, 40);
+    const oneType = !o.media || o.media.mimeType === o.mimeType || Object.values(CREATE_TYPES).find((t) => t.mime === o.mimeType)?.content.length === 1;
+    if (!this.deps.hosted && oneType) frame.oldKey = oldKey;
     return this.start(frame, { target, tool: o.tool, op: "create", account, item: DRIVE_REQUEST_ITEM,
       call: { kind: "create", id, key, name: o.name, folder: folder.id, mimeType: o.mimeType, media: o.media },
       publicArgs: { account: account.id, folder: folderUri(folder.id), file: fileUri(id), mime_type: o.mimeType, size: o.media?.size ?? null, content_sha256: contentSha },
@@ -711,10 +733,17 @@ export class DriveFlow {
     if (this.deps.hosted && op.account.generation === undefined) return this.finish(frame, "no_connection_id", NO_CONNECTION_ID_MESSAGE);
     // A current deny ends the call before Jev sees anything.
     if (this.deps.policy.decide({ agent, operation: op.op, target, purposeFit: 1 }).kind === "deny") return this.finish(frame, "denied");
+    const change = changeOf(op);
+    const ran = change ? frame.call.once(change) : undefined;
+    if (ran) return this.receipt(frame, ran);
     // The lifecycle runs the purpose check. The fit goes to the policy, which can only keep a rule result or make it stricter.
     op.purposeFit = await frame.call.purpose(op.need);
-    if (!this.deps.policy.requiresApproval({ agent, operation: op.op, target, purposeFit: op.purposeFit })) return this.execute(frame, false);
-    const request = frame.call.ask({ question: op.summary, items: [this.itemOf(op)], payload: op });
+    if (!this.deps.policy.requiresApproval({ agent, operation: op.op, target, purposeFit: op.purposeFit })) return frame.call.byRule(() => this.execute(frame, false), (first) => this.receipt(frame, first));
+    const { request, earlier } = frame.call.askChange({ question: op.summary, items: [this.itemOf(op)], payload: op });
+    if (earlier) return this.receipt(frame, earlier);
+    // The open request of the same change has the file ID of its own call.
+    frame.op = frame.call.payloadOf<DriveOperation>(request) ?? op;
+    frame.entry.args = frame.op.publicArgs;
     await this.prompt(frame, request);
     return this.complete(frame);
   }
@@ -723,8 +752,9 @@ export class DriveFlow {
    * A change is not allowed on it: a prompt-injected agent could approve its own write. So a change waits for the owner's own answer.
    */
   private path(frame: Frame): ReturnType<typeof approvalPath> {
-    const path = approvalPath(frame.ctx);
-    return path === "chat" && isWrite(frame.op!.op) ? "owner" : path;
+    const write = isWrite(frame.op!.op);
+    const path = write ? changePath(frame.ctx) : approvalPath(frame.ctx);
+    return path === "chat" && write ? "owner" : path;
   }
   private itemOf(op: DriveOperation): { uri: string; description: string; reason: string } {
     const write = isWrite(op.op);
@@ -771,6 +801,13 @@ export class DriveFlow {
 
   /** The answer to a retry of a write that already started. An unknown result is refused until the owner reconciles it. */
   private receipt(frame: Frame, execution: WriteExecution): DriveResponse {
+    const op = frame.op!;
+    // The first call made the file, under its own ID. The new ID of this call names no file.
+    const id = op.call.kind === "create" ? driveIdOf(execution.resource) : null;
+    if (op.call.kind === "create" && id && id !== op.call.id) {
+      frame.op = { ...op, call: { ...op.call, id }, publicArgs: { ...op.publicArgs, file: fileUri(id) } };
+      frame.entry.args = frame.op.publicArgs;
+    }
     const receipt = frame.call.receipt(execution);
     if (receipt.unknown) return this.finish(frame, WRITE_UNKNOWN_NOTE, writeUnknownMessage(PROVIDER));
     return this.finish(frame, "already_delivered", receipt.done ? WRITE_DONE_MESSAGE : null);
@@ -786,7 +823,7 @@ export class DriveFlow {
     return frame.call.intent((ledger) => {
       const request = this.request(frame);
       // Another call or another process started this command. Only a call that Drive provably did not make can start again.
-      const earlier = request ? ledger.started(op.item) : undefined;
+      const earlier = ledger.started(op.item);
       if (earlier) return { response: this.receipt(frame, earlier) };
       const decision = this.deps.policy.decide({ agent, operation: op.op, target, purposeFit: op.purposeFit });
       if (decision.kind === "deny") {
@@ -897,6 +934,12 @@ export class DriveFlow {
       const sent = await frame.call.send((sending) => this.call(frame, api, row, file, viaApproval, ancestry, sending), refusedByDrive, statusOfDrive);
       if ("error" in sent) return this.writeFailed(frame, sent.error);
       result = sent.value;
+      // A file with the same key existed already. The command and the audit then name that file, not the ID of this call.
+      const made = op.call.kind === "create" ? result.files[0]?.id : undefined;
+      if (op.call.kind === "create" && made !== undefined && made !== op.call.id) {
+        frame.op = { ...op, call: { ...op.call, id: made }, publicArgs: { ...op.publicArgs, file: fileUri(made) } };
+        frame.call.write!.resource = fileUri(made);
+      }
     } else {
       try {
         result = await this.call(frame, api, row, file, viaApproval, ancestry);
@@ -998,9 +1041,15 @@ export class DriveFlow {
         // A key match counts only in the same folder and when no rule denies the file.
         const keyed: ApiFile[] = [];
         if (!viaApproval) {
-          const found = await api.list(`${literal(call.folder)} in parents and appProperties has { key='warden_key' and value=${literal(call.key)} } and trashed = false`, { limit: 5, pageToken: null });
+          const withKey = async (key: string) => (await api.list(`${literal(call.folder)} in parents and appProperties has { key='warden_key' and value=${literal(key)} } and trashed = false`, { limit: 5, pageToken: null })).files;
+          let found = await withKey(call.key);
+          // The old key has only the IDs of the agent and the account. A file that is not newer than both can be one of a removed agent or account with the same ID.
+          if (!found.length && frame.oldKey) {
+            const since = Math.max(Date.parse(frame.ctx.agent.created_at), Date.parse(account.created_at));
+            found = (await withKey(frame.oldKey)).filter((f) => Date.parse(f.createdTime ?? "") > since);
+          }
           // The earlier file is judged as this create call is: a create-only folder rule does not cover a search.
-          for (const f of found.files) if (parentsOf(f).includes(call.folder) && (await decideFor(f, "create")).kind !== "deny") keyed.push(f);
+          for (const f of found) if (parentsOf(f).includes(call.folder) && (await decideFor(f, "create")).kind !== "deny") keyed.push(f);
         }
         const earlier = await api.get(call.id) ?? keyed[0];
         if (earlier) return { ...empty, files: [out(earlier)], written: true };

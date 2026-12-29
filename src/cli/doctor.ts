@@ -93,6 +93,10 @@ function lingerHealth(): Health {
   return { source: "linger", status: "warn", detail: "off, services can stop after logout", fix: `sudo loginctl enable-linger ${user}` };
 }
 
+/** Self-hosted Warden lists its Google tools for every scope and account state, so this row reads nothing. */
+const GOOGLE_TOOLS: Health = { source: "google-tools", status: "ok",
+  detail: "listed for every agent (calls report a missing scope or a sign-in that needs reconnect)" };
+
 /** Every check, or the checks of one source. The setup wizard uses the same rows after it connects a source. */
 export async function doctorRows(only: string | undefined, config: Config, openApp: () => { app: Checks }): Promise<Health[]> {
   const rows: Health[] = [];
@@ -112,6 +116,7 @@ export async function doctorRows(only: string | undefined, config: Config, openA
       }
       const tokens = new TokenStore(paths.googleDir(), () => googleClient(config, loadEnv()));
       if (accounts?.length === 0) rows.push({ source: "google", status: "warn", detail: "no Google account", fix: "warden google connect <address> --id <id>", unset: true });
+      if (accounts) rows.push(GOOGLE_TOOLS);
       const one = accounts?.length === 1;
       for (const a of accounts ?? []) {
         // One command signs in again and adds missing scopes.

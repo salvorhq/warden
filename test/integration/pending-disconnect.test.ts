@@ -1,0 +1,99 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { CALENDAR_EVENTS, CALENDAR_READONLY, GMAIL_READONLY } from "../../src/google/oauth.js";
+import { FakeApprover, makeApp } from "../helpers.js";
+import { FakeCalendarApi } from "../helpers/fake-calendar.js";
+import { MemoryNotionSource, WIKI } from "../helpers/fake-notion.js";
+
+/** HAR-125: a client that goes away after Warden stored a change, and which repeated change gets the waiting request. */
+const EVENT = { title: "Fictional call", start: "2026-10-20T12:00:00Z", end: "2026-10-20T12:30:00Z", purpose: "A fictional change" };
+const COMMENT = { tool: "notion_create_comment" as const, id: WIKI, text: "Fictional comment" };
+const cleanup: Array<() => unknown> = [];
+afterEach(async () => { vi.restoreAllMocks(); for (const end of cleanup.splice(0).reverse()) await end(); });
+
+function setup() {
+  const api = new FakeCalendarApi();
+  const notion = new MemoryNotionSource();
+  const clock = { now: new Date("2026-10-15T12:00:00Z") };
+  const app = makeApp({}, () => clock.now, { calendarApiFor: () => api, notionSource: notion }, "sync_wait_seconds: 20");
+  cleanup.push(() => app.close());
+  app.emailAccounts.add("work", "alex@salvor.example", "api");
+  app.emailAccounts.setStatus("work", "ok");
+  app.googleTokens.save("work", { access_token: "at-x", refresh_token: "rt-x", expires_at: Date.now() + 86_400_000 * 3650, scope: `${GMAIL_READONLY} ${CALENDAR_READONLY} ${CALENDAR_EVENTS}` });
+  app.agents.add("bot"); app.agents.add("other");
+  const ctx = (o: { agent?: string; signal?: AbortSignal; isAuthorized?: () => boolean } = {}) =>
+    ({ agent: app.agents.get(o.agent ?? "bot")!, approver: new FakeApprover("none"), changesWait: false, ...(o.signal ? { signal: o.signal } : {}), ...(o.isAuthorized ? { isAuthorized: o.isAuthorized } : {}) });
+  /** The caller goes away in the moment after the request is stored. */
+  const leaveAfterAsk = (left: () => void) => {
+    const create = app.pending.create.bind(app.pending);
+    vi.spyOn(app.pending, "create").mockImplementation((...args) => { const request = create(...args); left(); return request; });
+  };
+  const last = () => app.audit.tail(1)[0]!.entry;
+  return { app, api, notion, clock, ctx, leaveAfterAsk, last };
+}
+
+describe("a caller that goes away while its change waits", () => {
+  it.each(["gcal_create_event", "notion_create_comment"])("%s: the audit log says pending, and a repeated call finds the request", async (tool) => {
+    const s = setup();
+    const gone = new AbortController();
+    s.leaveAfterAsk(() => gone.abort());
+    const run = (ctx: ReturnType<typeof s.ctx>) => tool === "gcal_create_event" ? s.app.calendar.createEvent(ctx, EVENT) : s.app.notion.run(ctx, { purpose: EVENT.purpose }, COMMENT);
+    const r = await run(s.ctx({ signal: gone.signal })).catch(() => null);
+    expect(r?.pending ?? null).toBeNull();
+    const [request] = s.app.owner.list();
+    expect(s.last()).toMatchObject({ tool, status: "ok", note: "caller_gone", request_id: request!.id });
+    expect(s.last().items).toMatchObject([{ decision: "ask", outcome: "pending" }]);
+    expect((await run(s.ctx())).pending!.request_id).toBe(request!.id);
+    expect(s.app.owner.list()).toHaveLength(1);
+    expect([s.api.inserted.length, s.notion.writes.length]).toEqual([0, 0]);
+  });
+
+  it("a caller that lost its authority keeps the failure entry", async () => {
+    const s = setup();
+    const gone = new AbortController();
+    let authorized = true;
+    s.leaveAfterAsk(() => { authorized = false; gone.abort(); });
+    expect(await s.app.calendar.createEvent(s.ctx({ signal: gone.signal, isAuthorized: () => authorized }), EVENT)).toMatchObject({ status: "not_available", pending: null });
+    expect(s.last()).toMatchObject({ status: "not_available", note: "operation_failed", items: [] });
+  });
+});
+
+describe("a repeated change", () => {
+  const id = async (r: Promise<{ pending: { request_id: string } | null }>) => (await r).pending!.request_id;
+
+  it("gets the waiting request when only the purpose or its score differs", async () => {
+    const s = setup();
+    s.app.resolver.purposeFit = 0.9;
+    const first = await id(s.app.calendar.createEvent(s.ctx(), EVENT));
+    s.app.resolver.purposeFit = 0.1;
+    expect(await id(s.app.calendar.createEvent(s.ctx(), { ...EVENT, purpose: "Other words", task_id: "t2" }))).toBe(first);
+    s.app.owner.decide(first, "allow_once");
+    expect(await s.app.warden.checkRequest(s.ctx(), first)).toMatchObject({ created: true });
+    expect(s.api.inserted).toHaveLength(1);
+  });
+
+  it("gets a new request for another change, for another agent, and after an answer or the expiry", async () => {
+    const s = setup();
+    const first = await id(s.app.calendar.createEvent(s.ctx(), EVENT));
+    const ids = [first, await id(s.app.calendar.createEvent(s.ctx(), { ...EVENT, title: "Another call" })), await id(s.app.calendar.createEvent(s.ctx({ agent: "other" }), EVENT))];
+    s.app.owner.decide(first, "deny");
+    ids.push(await id(s.app.calendar.createEvent(s.ctx(), EVENT)));
+    s.clock.now = new Date(s.clock.now.getTime() + 25 * 3_600_000);
+    ids.push(await id(s.app.calendar.createEvent(s.ctx(), EVENT)));
+    expect(new Set(ids).size).toBe(5);
+  });
+
+  it("two reads get two requests", async () => {
+    const s = setup();
+    const read = () => id(s.app.calendar.listCalendars(s.ctx(), { purpose: "A fictional read" }));
+    expect(await read()).not.toBe(await read());
+  });
+});
+
+it("a pending Notion change is checked without a read of Notion", async () => {
+  const s = setup();
+  const { pending } = await s.app.notion.run(s.ctx(), { purpose: EVENT.purpose }, COMMENT);
+  s.notion.calls.length = 0;
+  expect(await s.app.warden.checkRequest(s.ctx(), pending!.request_id)).toMatchObject({ status: "ok", pending });
+  expect(s.notion.calls).toEqual([]);
+  expect(s.last()).toMatchObject({ tool: "check_request", status: "ok", request_id: pending!.request_id, items: [{ outcome: "pending" }] });
+});

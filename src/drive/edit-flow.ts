@@ -1,6 +1,6 @@
 import type { Call, CallOpening, Lifecycle } from "../application/lifecycle.js";
 import { EDIT_CARD, type Connector } from "../application/connector.js";
-import { approvalPath, approved, textWithin, type CallContext } from "../application/context.js";
+import { approved, changePath, textWithin, type CallContext } from "../application/context.js";
 import { assertWholeRequestItem, ownerBase, wholeRequestReview } from "../application/owner.js";
 import { canonicalJson, type AuditEntry, type AuditItem } from "../audit.js";
 import { cardText } from "../calendar/edit-card.js";
@@ -11,6 +11,7 @@ import type { EmailAccountRow, EmailAccountStore } from "../messages/email/accou
 import { ACCOUNT_ID, normalizeAddress } from "../messages/email/uri.js";
 import { DRIVE_REQUEST_ITEM } from "../messages/types.js";
 import type { PendingRequest } from "../pending.js";
+import type { WriteChange } from "../write-keys.js";
 import type { ApprovalItem, ItemAnswer, PendingInfo, ResourceDecision, Status } from "../types.js";
 import { DriveScopeError } from "./api.js";
 import { DriveHttpError, NotSentError, type DriveEditApi, type RawState, type ReadTarget, type Role } from "./edit-api.js";
@@ -80,6 +81,10 @@ const NEED: Record<DriveEditTool, string> = Object.freeze({ gdrive_trash_file: "
   gdrive_copy_file: "Copy a file in the owner's Google Drive", gdrive_share_file: "Share a file of the owner's Google Drive with another person" });
 const ROLES: readonly string[] = Object.freeze(["reader", "commenter", "writer"]);
 const ENDED = "Warden removed the details of the file when this request ended.";
+/** Which change this is, for Call.once. A copy adds a file. A share replaces only the access of the same person. */
+const changeOf = ({ tool, account, places, before, change, publicArgs }: DriveEditOperation): WriteChange => ({ tool, account: { id: account.id, created_at: account.created_at },
+  target: uriOf(places.file), change: { ...change, dest: before.dest?.id ?? null }, state: publicArgs.content_sha256,
+  ...(change.kind === "copy" ? {} : { sets: change.kind === "share" ? { [`access:${change.email}`]: change.role } : { trash: change.kind === "trash" } }) });
 /** A place that Warden did not read yet. Only the deny rules use it. */
 const unread = (id: string): Place => ({ id, folder: true, levels: [], unresolved: false, orphan: false, foreign: false, exposed: true });
 
@@ -101,6 +106,7 @@ export class DriveEditFlow {
         { name: "gdrive_share_file", handler: (ctx, input: ShareFileInput) => this.shareFile(ctx, input) },
       ],
       available: () => deps.drive.available(),
+      change: (op) => isFinished(op) ? "unknown" : changeOf(op),
       payload: { version: 1, adopt: () => null,
         check: (op, items) => { assertWholeRequestItem(items, DRIVE_REQUEST_ITEM); if (!isStoredDriveEdit(op)) throw new Error("The Google Drive change is not consistent."); },
         read: (version, payload) => version === 1 && (isStoredDriveEdit(payload) || isFinished(payload)) ? payload : null,
@@ -213,14 +219,19 @@ export class DriveEditFlow {
   private async start(frame: Frame, op: DriveEditOperation): Promise<DriveEditResponse> {
     op.publicArgs = argsOf(op);
     frame.op = op; frame.entry.args = op.publicArgs;
+    const ran = frame.call.once(changeOf(op));
+    if (ran) return this.receipt(frame, ran);
     op.purposeFit = await frame.call.purpose(NEED[op.tool]);
     // A deny rule can come during the purpose check.
     const decision = this.decide(op, frame.ctx.agent.id);
     if (decision.kind === "deny") throw new Stopped("denied", decision);
-    if (decision.kind === "allow") return this.execute(frame, false);
+    if (decision.kind === "allow") return frame.call.byRule(() => this.execute(frame, false), (first) => this.receipt(frame, first));
     // The file can change during the purpose check too. The owner gets no request for a state that is not the shown one.
     await this.reread(frame);
-    const request = frame.call.ask({ question: driveEditCard(op).headline, items: [requestItem()], payload: op });
+    const { request, earlier } = frame.call.askChange({ question: driveEditCard(op).headline, items: [requestItem()], payload: op });
+    if (earlier) return this.receipt(frame, earlier);
+    frame.op = frame.call.payloadOf<DriveEditOperation>(request) ?? op;
+    frame.entry.args = frame.op.publicArgs;
     await this.prompt(frame, request);
     return this.complete(frame);
   }
@@ -241,7 +252,7 @@ export class DriveEditFlow {
    * when it has no such item: a form for some folders only would tell the agent which ones have them.
    */
   private path(frame: Frame): "elicitation" | "owner" {
-    return approvalPath(frame.ctx) === "elicitation" && !frame.op?.places.file.folder ? "elicitation" : "owner";
+    return changePath(frame.ctx) === "elicitation" && !frame.op?.places.file.folder ? "elicitation" : "owner";
   }
   private async prompt(frame: Frame, request: PendingRequest): Promise<void> {
     const path = this.path(frame);
@@ -327,7 +338,7 @@ export class DriveEditFlow {
     const op = frame.op!;
     return frame.call.intent((ledger) => {
       const request = this.request(frame);
-      const earlier = request ? ledger.started(DRIVE_REQUEST_ITEM) : undefined;
+      const earlier = ledger.started(DRIVE_REQUEST_ITEM);
       if (earlier) return { response: this.receipt(frame, earlier) };
       const decision = this.decide(op, frame.ctx.agent.id);
       if (decision.kind === "deny") {

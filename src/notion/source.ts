@@ -1,8 +1,8 @@
 import type { AuditLog } from "../audit.js";
-import { compareFingerprint, sameFingerprint, UpstreamError, type Fingerprint, type UpstreamMcp, type UpstreamSession } from "../upstream/mcp.js";
+import { AuthorizationRefused, compareFingerprint, sameFingerprint, UpstreamError, type Fingerprint, type UpstreamMcp, type UpstreamSession } from "../upstream/mcp.js";
 import { autoAcceptable, toolChangeEntry } from "../upstream/trust.js";
 import { review } from "./connect.js";
-import type { NotionCredentialSource } from "../ports/connector-credentials.js";
+import type { NotionConnectorView, NotionCredentialSource } from "../ports/connector-credentials.js";
 import { NOTION_ALLOWLIST, upstreamArgs, upstreamFor } from "./mapping.js";
 import { NotionFormatError, parseComments, parseFetch, parsePeople, parseSearch, parseWrite } from "./parse.js";
 import type { NotionCall, NotionMeta, NotionTool, Person, SearchHit } from "./types.js";
@@ -17,8 +17,15 @@ export class NotionToolCheckError extends Error {
   constructor(cause: unknown) { super("The Notion tool check failed before the write was sent.", { cause }); this.name = "NotionToolCheckError"; }
 }
 
-/** A blocked tool or a 429: Notion refused before any change. */
-export const refusedBeforeWrite = (error: unknown) => (error instanceof UpstreamError && error.status === 429) || error instanceof NotionBlockedError;
+/** The connected workspace is not the one of the call, or Warden cannot tell. The request with the call was not sent. */
+export class NotionWorkspaceError extends AuthorizationRefused { constructor() { super("The Notion workspace changed."); this.name = "NotionWorkspaceError"; } }
+
+/** The ID of the connected workspace, or of the sign-in when Notion gave no workspace ID. null: not known. */
+export const notionIdentityOf = (view: Pick<NotionConnectorView, "workspace" | "connection"> | null): string | null =>
+  view?.workspace?.id ? `workspace:${view.workspace.id}` : view?.connection ? `connection:${view.connection}` : null;
+
+/** A blocked tool, a 429 or another workspace: Notion refused, or Warden stopped, before any change. */
+export const refusedBeforeWrite = (error: unknown) => (error instanceof UpstreamError && error.status === 429) || error instanceof NotionBlockedError || error instanceof NotionWorkspaceError;
 
 /** The calls that the flow needs. A test can replace this whole interface. */
 export interface NotionSource {
@@ -32,11 +39,15 @@ export interface NotionSource {
   metadata(id: string, fresh?: boolean): Promise<NotionMeta>;
   fetch(id: string): Promise<{ meta: NotionMeta; content: string }>;
   comments(id: string): Promise<string>;
-  people(teams: boolean, query: string | null): Promise<Person[]>;
+  /** `identity`: the workspace of the read, as for write(). It also keeps the people of two workspaces apart in the cache. */
+  people(teams: boolean, query: string | null, identity?: string | null): Promise<Person[]>;
   /** Check the tool pin and the tool, without a call that changes anything. A write runs this before it uses up its approval. */
   prepare(tool: NotionTool): Promise<void>;
-  /** Run one write. Returns the IDs that Notion names in its answer. */
-  write(call: NotionCall): Promise<string[]>;
+  /**
+   * Run one write. Returns the IDs that Notion names in its answer. `identity`: the workspace of the change (notionIdentityOf). Each
+   * request, also of a retry, must have a token of it, or the write stops with NotionWorkspaceError. Absent: the hosted profile.
+   */
+  write(call: NotionCall, identity?: string | null): Promise<string[]>;
 }
 
 /**
@@ -57,7 +68,7 @@ export class NotionMcpSource implements NotionSource {
   blocked = false;
 
   constructor(private readonly o: {
-    upstream: UpstreamMcp; vault: Pick<NotionCredentialSource, "load" | "acceptTools">; cacheMs: number; now?: () => number;
+    upstream: UpstreamMcp; vault: Pick<NotionCredentialSource, "load" | "acceptTools" | "authorization">; cacheMs: number; now?: () => number;
     /**
      * notion.trusted. A changed allowlisted tool is pinned at once and audited. read at each check. Unset (no
      * function) means no automatic accept; the context passes the trust policy, which falls back to
@@ -218,11 +229,11 @@ export class NotionMcpSource implements NotionSource {
   }
 
   /** The tool check, then the call, on one MCP session. */
-  private async call(call: NotionCall): Promise<Record<string, unknown>> {
+  private async call(call: NotionCall, identity?: string | null): Promise<Record<string, unknown>> {
     return this.o.upstream.session(async (session) => {
       const name = await this.upstreamName(call.tool, session);
       return this.send(session, name, call);
-    });
+    }, identity === undefined ? undefined : () => this.tokenFor(identity));
   }
 
   async search(query: string): Promise<SearchHit[]> {
@@ -244,12 +255,26 @@ export class NotionMcpSource implements NotionSource {
     return parseComments(await this.call({ tool: "notion_get_comments", id }));
   }
 
-  async people(teams: boolean, query: string | null): Promise<Person[]> {
-    return this.cached(`people:${teams}:${query}`, async () =>
-      parsePeople(await this.call(teams ? { tool: "notion_get_teams", query } : { tool: "notion_get_users", query }), teams));
+  async people(teams: boolean, query: string | null, identity?: string | null): Promise<Person[]> {
+    // The cache answers with no request, so the check of the workspace comes before it.
+    if (identity !== undefined) { this.pinned(); this.belongs(identity); }
+    return this.cached(`people:${JSON.stringify([identity ?? null, teams, query])}`, async () =>
+      parsePeople(await this.call(teams ? { tool: "notion_get_teams", query } : { tool: "notion_get_users", query }, identity), teams));
   }
 
-  async write(call: NotionCall): Promise<string[]> {
+  private belongs(identity: string | null): void {
+    if (identity === null || notionIdentityOf(this.o.vault.load()) !== identity) throw new NotionWorkspaceError();
+  }
+  /** The token of one request, only when it belongs to the workspace of the call. */
+  private async tokenFor(identity: string | null): Promise<string> {
+    // First with no request: a refresh of the token of another workspace has no use here.
+    this.belongs(identity);
+    const found = await this.o.vault.authorization?.();
+    if (!found || notionIdentityOf(found.view) !== identity) throw new NotionWorkspaceError();
+    return found.token;
+  }
+
+  async write(call: NotionCall, identity?: string | null): Promise<string[]> {
     try {
       // The tool check runs again here when the source keeps no check result (hosted). A failure of it comes before the write
       // request, so it is a refusal and not an unknown outcome. A failure of the write request itself stays unknown.
@@ -262,7 +287,7 @@ export class NotionMcpSource implements NotionSource {
         let rechecking = false;
         try { return await this.send(session, name, call, (now) => { rechecking = now; }); }
         catch (error) { throw rechecking ? new NotionToolCheckError(error) : error; }
-      }));
+      }, identity === undefined ? undefined : () => this.tokenFor(identity)));
     }
     // A write can move a page or change a title. The next decision must read the new facts.
     finally { this.cache.clear(); }

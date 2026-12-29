@@ -86,7 +86,7 @@ export interface AttentionItem { id: ConnectorId; anchor: string; name: string; 
 /** the icon of each connector, also for the overview. Granola uses its official symbol, as on the public site. */
 export const CONNECTOR_ICON: Record<ConnectorId, string> = {
   gmail: "v3-gmail.svg", "google-calendar": "v3-calendar.svg", "google-drive": "v3-drive.svg",
-  notion: "v3-notion.svg", granola: "v3-granola.svg", superlist: "v3-superlist.svg", whatsapp: "v3-whatsapp.svg",
+  notion: "v3-notion.svg", granola: "v3-granola.svg", superlist: "v3-superlist.png", whatsapp: "v3-whatsapp.svg",
 };
 export const icon = (file: string, assets: AssetUrls) => html`<span class="tile"><img src="${assets.url(file)}" width="20" height="20" alt=""></span>`;
 

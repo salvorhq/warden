@@ -48,21 +48,21 @@ describe("trust config", () => {
     const config = testConfig();
     expect(config.granola.trusted).toBeUndefined();
     expect(config.tool_changes.auto_accept).toBe(false);
-    expect(trustOf(config)).toEqual({ granola: false, notion: false, gmail: false });
+    expect(trustOf(config)).toEqual({ granola: false, notion: false, gmail: false, superlist: false });
   });
 
   it("tool_changes.auto_accept trusts every upstream without its own key", () => {
-    expect(trustOf(testConfig(AUTO))).toEqual({ granola: true, notion: true, gmail: true });
+    expect(trustOf(testConfig(AUTO))).toEqual({ granola: true, notion: true, gmail: true, superlist: true });
   });
 
   it("an explicit false keeps strict pinning, key by key", () => {
-    expect(trustOf(testConfig(STRICT))).toEqual({ granola: false, notion: false, gmail: false });
-    expect(trustOf(testConfig(AUTO + "notion: { trusted: false }\n"))).toEqual({ granola: true, notion: false, gmail: true });
-    expect(trustOf(testConfig(AUTO + "email: { google: { trusted: false } }\n"))).toEqual({ granola: true, notion: true, gmail: false });
+    expect(trustOf(testConfig(STRICT))).toEqual({ granola: false, notion: false, gmail: false, superlist: false });
+    expect(trustOf(testConfig(AUTO + "notion: { trusted: false }\n"))).toEqual({ granola: true, notion: false, gmail: true, superlist: true });
+    expect(trustOf(testConfig(AUTO + "email: { google: { trusted: false } }\n"))).toEqual({ granola: true, notion: true, gmail: false, superlist: true });
     // An empty section is the same as no section.
-    expect(trustOf(testConfig(AUTO + "granola: {}\nnotion: {}\nemail: { google: {} }\n"))).toEqual({ granola: true, notion: true, gmail: true });
+    expect(trustOf(testConfig(AUTO + "granola: {}\nnotion: {}\nemail: { google: {} }\n"))).toEqual({ granola: true, notion: true, gmail: true, superlist: true });
     const app = buildApp(testConfig(STRICT), tempDb(), new StubResolver({}), undefined, { whatsappEnabled: () => false });
-    try { expect(app.trust.state()).toEqual({ granola: false, notion: false, gmail: false }); } finally { app.close(); }
+    try { expect(app.trust.state()).toEqual({ granola: false, notion: false, gmail: false, superlist: false }); } finally { app.close(); }
   });
 
   it("reads the three keys and refuses a value that is not a boolean", () => {
@@ -181,7 +181,7 @@ describe("Granola trust", () => {
       expect(await app.granolaFolders()).toHaveLength(2);
       expect(app.granolaVault.load()!.fingerprint).toEqual(await upstream.fingerprint());
       expect(autoEntries(app.audit)).toHaveLength(1);
-      expect(app.trust.state()).toEqual({ granola: true, notion: false, gmail: false });
+      expect(app.trust.state()).toEqual({ granola: true, notion: false, gmail: false, superlist: false });
       // the grant is in the audit log before the automatic accept.
       expect(app.audit.tail(10).map((t) => t.entry.status)).toEqual(["trust_granted", "tool_change_auto_accepted"]);
     } finally { app.close(); }
@@ -475,7 +475,8 @@ describe("warden trust show, log, set and revoke", () => {
       "granola: strict pinning: a changed tool blocks until warden granola check --accept",
       "notion: trusted: changes auto-accepted (a missing tool still blocks)",
       "google (Gmail MCP path): strict pinning: a changed tool blocks until warden google check --accept",
-      "Tool changes are strict by default: a changed tool blocks until check --accept. Use warden trust set <granola|notion|google|all> <auto|strict|default>, " +
+      "superlist: trusted: changes auto-accepted (a missing tool still blocks)",
+      "Tool changes are strict by default: a changed tool blocks until check --accept. Use warden trust set <granola|notion|google|superlist|all> <auto|strict|default>, " +
         "the Connections page of the web app, or tool_changes.auto_accept and <connector>.trusted in config.yaml. Strict works at once. Auto-accept works after warden service restart.",
     ]);
   });
@@ -533,6 +534,7 @@ describe("warden trust show, log, set and revoke", () => {
     db.close();
     expect(trust).toEqual([
       { upstream: "granola", trusted: true, by: "config" }, { upstream: "notion", trusted: true, by: "config" }, { upstream: "gmail", trusted: true, by: "config" },
+      { upstream: "superlist", trusted: true, by: "config" },
       { upstream: "granola", trusted: false, by: "cli" }, { upstream: "gmail", trusted: false, by: "cli" },
     ]);
     expect(await cli("trust", "revoke", "Granola")).toBe(1);
@@ -605,7 +607,7 @@ describe("owner surfaces", () => {
 
 describe("TrustGate", () => {
   function gate(initial: Partial<TrustState> = {}) {
-    let state: TrustState = { granola: false, notion: false, gmail: false, ...initial };
+    let state: TrustState = { granola: false, notion: false, gmail: false, superlist: false, ...initial };
     let fail = false;
     const audit = new SqliteAuditLog(tempDb());
     const g = new TrustGate({ read: () => { if (fail) throw new Error("bad yaml"); return state; }, audit, now: () => new Date("2026-10-27T10:00:00Z") });
@@ -615,7 +617,7 @@ describe("TrustGate", () => {
 
   it("is off by default and writes nothing", () => {
     const { g, trustLog } = gate();
-    expect(g.state()).toEqual({ granola: false, notion: false, gmail: false });
+    expect(g.state()).toEqual({ granola: false, notion: false, gmail: false, superlist: false });
     expect(trustLog()).toEqual([]);
   });
 
@@ -627,30 +629,30 @@ describe("TrustGate", () => {
     set({ notion: false });
     expect(g.trusted("notion")).toBe(false);
     set({ gmail: true });
-    expect(g.state("cli")).toEqual({ granola: false, notion: false, gmail: true });
+    expect(g.state("cli")).toEqual({ granola: false, notion: false, gmail: true, superlist: false });
     expect(trustLog()).toEqual([["trust_granted", "notion", "config"], ["trust_revoked", "notion", "config"], ["trust_granted", "gmail", "cli"]]);
   });
 
   it("a live read can lower trust but never raise it above the state at start", () => {
     const audit = new SqliteAuditLog(tempDb());
-    let live: TrustState = { granola: true, notion: true, gmail: false };
-    const g = new TrustGate({ read: () => live, ceiling: { granola: true, notion: false, gmail: false }, audit });
-    expect(g.state()).toEqual({ granola: true, notion: false, gmail: false });
-    live = { granola: false, notion: true, gmail: true };
-    expect(g.state()).toEqual({ granola: false, notion: false, gmail: false });
+    let live: TrustState = { granola: true, notion: true, gmail: false, superlist: false };
+    const g = new TrustGate({ read: () => live, ceiling: { granola: true, notion: false, gmail: false, superlist: false }, audit });
+    expect(g.state()).toEqual({ granola: true, notion: false, gmail: false, superlist: false });
+    live = { granola: false, notion: true, gmail: true, superlist: false };
+    expect(g.state()).toEqual({ granola: false, notion: false, gmail: false, superlist: false });
     expect(audit.tail(10).map((t) => [t.entry.status, t.entry.source])).toEqual([["trust_granted", "granola"], ["trust_revoked", "granola"]]);
   });
 
   it("buildApp: a grant in the live config needs a restart", () => {
     const app = buildApp(testConfig(STRICT), tempDb(), new StubResolver({}), undefined,
-      { whatsappEnabled: () => false, readTrust: () => ({ granola: true, notion: true, gmail: true }) });
-    try { expect(app.trust.state()).toEqual({ granola: false, notion: false, gmail: false }); } finally { app.close(); }
+      { whatsappEnabled: () => false, readTrust: () => ({ granola: true, notion: true, gmail: true, superlist: false }) });
+    try { expect(app.trust.state()).toEqual({ granola: false, notion: false, gmail: false, superlist: false }); } finally { app.close(); }
   });
 
   it("only a strict true grants trust", () => {
     const { g, set } = gate();
     set({ granola: "true" as unknown as boolean, notion: 1 as unknown as boolean });
-    expect(g.state()).toEqual({ granola: false, notion: false, gmail: false });
+    expect(g.state()).toEqual({ granola: false, notion: false, gmail: false, superlist: false });
   });
 
   it("fails closed when the config cannot be read", () => {
@@ -670,7 +672,7 @@ describe("TrustGate", () => {
   it("uses the fixed publisher origins unless a test passes its own", () => {
     const { g } = gate();
     expect(g.publisher("granola")).toBe("https://mcp.granola.ai");
-    expect(new TrustGate({ read: () => ({ granola: true, notion: false, gmail: false }), audit: new SqliteAuditLog(tempDb()), publishers: { notion: "http://127.0.0.1:9" } })
+    expect(new TrustGate({ read: () => ({ granola: true, notion: false, gmail: false, superlist: false }), audit: new SqliteAuditLog(tempDb()), publishers: { notion: "http://127.0.0.1:9" } })
       .publisher("notion")).toBe("http://127.0.0.1:9");
   });
 
@@ -679,7 +681,7 @@ describe("TrustGate", () => {
     closers.push(() => fake.close());
     const vault = new GranolaVault(join(home, "granola"));
     await connectGranola({ mcpUrl: fake.mcpUrl, vault, out: () => undefined, openUrl: async (url) => { await fake.approve(url); } });
-    let trust: TrustState = { granola: true, notion: false, gmail: false };
+    let trust: TrustState = { granola: true, notion: false, gmail: false, superlist: false };
     let clock = Date.parse("2026-10-27T10:00:00Z");
     const app = buildApp(testConfig(`granola: { mcp_url: "${fake.mcpUrl}", trusted: true, cache_seconds: 0 }\n`), tempDb(), new StubResolver({}), () => new Date(clock),
       { granolaHome: join(home, "granola"), whatsappEnabled: () => false, readTrust: () => trust, trustPublishers: { granola: new URL(fake.mcpUrl).origin } });
@@ -732,7 +734,7 @@ describe("trust on by default", () => {
         hashes: { search_meetings: { before: before.tools.search_meetings, after: after.tools.search_meetings } } });
       // The default counts as a grant in config.yaml: one trust_granted entry for each upstream, before the accept.
       expect(a.audit.tail(10).map((t) => [t.entry.status, t.entry.source])).toEqual([
-        ["trust_granted", "granola"], ["trust_granted", "notion"], ["trust_granted", "gmail"], ["tool_change_auto_accepted", "granola"]]);
+        ["trust_granted", "granola"], ["trust_granted", "notion"], ["trust_granted", "gmail"], ["trust_granted", "superlist"], ["tool_change_auto_accepted", "granola"]]);
     } finally { a.close(); }
   });
 
@@ -775,7 +777,7 @@ describe("trust on by default", () => {
     // No publisher override: the fake server is not https://mcp.granola.ai.
     const { app: a } = app(fake.mcpUrl, "", null);
     try {
-      expect(a.trust.state()).toEqual({ granola: true, notion: true, gmail: true });
+      expect(a.trust.state()).toEqual({ granola: true, notion: true, gmail: true, superlist: true });
       fake.state.schema = "v2";
       await expect(a.granolaFolders()).rejects.toBeInstanceOf(GranolaBlockedError);
       expect(a.granolaVault.load()!.fingerprint).toEqual(pin);

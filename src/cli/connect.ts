@@ -3,6 +3,7 @@ import { TokenRefusalError } from "../google/oauth.js";
 import { freeAccountId, isRemote } from "../setup/connect.js";
 import type { RichView } from "../setup/wizard-view.js";
 import type { Source } from "../setup/plan.js";
+import { beeper } from "./beeper.js";
 import { google } from "./google.js";
 import { granola } from "./granola.js";
 import { guided, terminal } from "./interactive.js";
@@ -10,13 +11,16 @@ import { fitAgentText, text } from "./list-views.js";
 import { notion } from "./notion.js";
 import { CancelledError, Prompter } from "./prompts.js";
 import { browserOpener, UNKNOWN, type Command, type Ctx, type IO } from "./shared.js";
+import { superlist } from "./superlist.js";
 import { enableWhatsApp, whatsapp } from "./whatsapp.js";
 
 export function chooseSource(prompt: Prompter, macos: boolean) {
-  return prompt.select<Source["id"]>({ message: "Choose an integration", options: [
+  return prompt.select<Source["id"] | "beeper">({ message: "Choose an integration", options: [
     { value: "google", label: "Google", hint: "Gmail, Calendar, Drive" },
     { value: "granola", label: "Granola", hint: "Meeting notes" },
     { value: "notion", label: "Notion", hint: "Pages and databases" },
+    { value: "superlist", label: "Superlist", hint: "Lists and tasks" },
+    { value: "beeper", label: "Beeper", hint: "Telegram, Signal, Slack and more" },
     { value: "whatsapp", label: "WhatsApp", hint: macos ? "Chats on this Mac" : "macOS only", disabled: !macos },
   ] });
 }
@@ -34,7 +38,7 @@ async function googleArgs(prompt: Prompter, accounts: { id: string; address: str
   return { action: "connect", args: [address, "--id", id, "--path", "api"] };
 }
 
-const sources = { google, granola, notion };
+const sources = { google, granola, notion, superlist };
 
 // Only fixed local diagnostics may pass through. Provider errors can contain private data.
 function localProblem(error: Error): string | undefined {
@@ -57,7 +61,7 @@ function localProblem(error: Error): string | undefined {
   if (/^Timed out after \d+ minutes? waiting for the pasted redirect URL or code; run the command again\.$/.test(message)) {
     return "The sign-in timed out. Run the command again.";
   }
-  if (/^No sign-in arrived in (?:\d+ minutes|time\. Run warden (?:granola|notion) connect again)\.$/.test(message)) return message;
+  if (/^No sign-in arrived in (?:\d+ minutes|time\. Run warden (?:granola|notion|superlist) connect again)\.$/.test(message)) return message;
   if ([
     "Usage: warden google connect <address> --id <id> [--path api|mcp] [--paste]",
     "Google refused the sign-in.",
@@ -111,21 +115,26 @@ export const connect: Command = async (sub, rest, ctx) => {
   const { io } = ctx;
   if (sub !== undefined) {
     if (sub === "whatsapp") return whatsapp("enable", rest, ctx);
+    if (sub === "beeper") return beeper("connect", rest, ctx);
     if (!Object.hasOwn(sources, sub)) return UNKNOWN;
     return signIn(sub as keyof typeof sources, "connect", rest, ctx);
   }
   const tty = terminal(io);
   if (!tty) {
-    io.err("Interactive setup requires a terminal. Use warden google connect,\nwarden granola connect, warden notion connect or warden whatsapp enable.");
+    io.err("Interactive setup requires a terminal. Use warden google connect,\nwarden granola connect, warden notion connect, warden superlist connect or warden whatsapp enable.");
     return 1;
   }
-  return guided(tty, "warden connect", async (prompt, view) => {
+  let next = false;
+  const done = await guided(tty, "warden connect", async (prompt, view) => {
     const source = await chooseSource(prompt, platform() === "darwin");
     if (source === "whatsapp") return enableWhatsApp(ctx, { prompt, view });
+    // It has its own prompts, so it starts after this one closed the terminal.
+    if (source === "beeper") { next = true; return 0; }
     const opened = source === "google" ? ctx.openManaged() : undefined;
     const { action, args } = opened ? await googleArgs(prompt, opened.app.emailAccounts.list()) : { action: "connect", args: [] };
     if (isRemote()) args.push("--paste");
     const code = await signIn(source, action, args, { ...ctx, openManaged: () => opened ?? ctx.openManaged() }, { prompt, view });
     return code === UNKNOWN ? 1 : code;
   });
+  return next ? beeper("connect", [], ctx) : done;
 };

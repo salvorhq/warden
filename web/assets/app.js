@@ -252,7 +252,7 @@ if (kind) {
     const target = document.getElementById("target-field");
     const op = document.getElementById("op-field");
     if (target) {
-      target.hidden = k === "email-all" || k === "whatsapp-all" || k === "granola-all" || k === "notion-all" || k === "gcal-all" || k === "gdrive-all";
+      target.hidden = k === "email-all" || k === "whatsapp-all" || k === "granola-all" || k === "notion-all" || k === "gcal-all" || k === "gdrive-all" || k === "superlist-all" || k === "superlist-inbox" || k === "beeper-all";
       const option = kind.selectedOptions[0];
       const input = target.querySelector("input");
       if (input && option) input.placeholder = option.getAttribute("data-placeholder") || "";
@@ -276,6 +276,13 @@ if (kind) {
     window.addEventListener("pageshow", name);
     name();
   }
+  // The form holds an exact target, and shows its name. Another type needs a new value.
+  const chosen = document.querySelector("#target-field [data-chosen]");
+  if (chosen) kind.addEventListener("change", () => {
+    chosen.type = "text";
+    chosen.defaultValue = chosen.value = "";
+    chosen.nextElementSibling.remove();
+  }, { once: true });
   // the warning of the add form follows each field.
   const warning = document.getElementById("add-warning");
   if (warning) {
@@ -294,9 +301,8 @@ if (verb) {
   let verbs = {};
   try { verbs = JSON.parse(verb.getAttribute("data-verbs") || "{}"); } catch { /* keep the server text */ }
   const form = verb.closest("form");
-  // An email rule has another target phrase when it also covers changes.
-  const phrase = document.querySelector(".sentence .phrase[data-targets]");
-  const targets = phrase ? JSON.parse(phrase.getAttribute("data-targets")) : {};
+  // An email rule has another target phrase when it also covers changes. A rule for a page or a list has another one when it
+  // also covers the things inside.
   const update = () => {
     const kindField = form.elements.namedItem("kind");
     const vault = kindField ? kindField.value === "vault" : verb.hasAttribute("data-vault");
@@ -304,10 +310,12 @@ if (verb) {
     const operation = vault ? "*" : (form.elements.namedItem("operation")?.value || "*");
     // a calendar or Drive target uses its own verbs for the writes.
     const kind = kindField ? kindField.value : "";
-    const source = kindField ? (kind.startsWith("gcal-") ? "gcal" : kind.startsWith("gdrive-") ? "gdrive" : kind.startsWith("email-") ? "gmail" : kind === "label" ? "label" : "") : verb.getAttribute("data-source") || "";
+    const source = kindField ? (kind.startsWith("gcal-") ? "gcal" : kind.startsWith("gdrive-") ? "gdrive" : kind.startsWith("superlist-") ? "superlist" : kind.startsWith("email-") ? "gmail" : kind === "label" ? "label" : kind.startsWith("beeper-") ? "beeper" : "") : verb.getAttribute("data-source") || "";
     const text = (source && !vault && verbs[`${decision}|${operation}|0|${source}`]) || verbs[`${decision}|${operation}|${vault ? 1 : 0}`];
     if (text) verb.textContent = text;
-    const target = targets[`${decision}|${operation}`];
+    // Read the phrases each time: loadRuleNames can replace them with the names from the service.
+    const phrase = document.querySelector(".sentence .phrase[data-targets]");
+    const target = phrase && JSON.parse(phrase.getAttribute("data-targets"))[`${decision}|${operation}`];
     if (target) phrase.textContent = target;
   };
   form.addEventListener("change", update);
@@ -324,9 +332,12 @@ function localizeTimes(root) {
     const date = new Date(t.getAttribute("datetime"));
     if (Number.isNaN(date.getTime())) continue;
     const day = date.toLocaleDateString(undefined, { weekday: "short", day: "numeric", month: "short", year: "numeric" });
-    const local = day + ", " + date.toLocaleTimeString("en-US", { hour12: true, hour: "numeric", minute: "2-digit" });
+    // A search limit keeps its seconds and the UTC offset, because the owner approves the exact time.
+    const exact = t.hasAttribute("data-exact");
+    const local = day + ", " + date.toLocaleTimeString("en-US", { hour12: true, hour: "numeric", minute: "2-digit",
+      ...(exact ? { second: "2-digit", timeZoneName: "longOffset", ...(date.getMilliseconds() ? { fractionalSecondDigits: 3 } : {}) } : {}) }).replace("GMT", "UTC");
     t.title = local;
-    if (t.hasAttribute("data-full")) t.textContent = local;
+    if (exact || t.hasAttribute("data-full")) t.textContent = local;
     else if (t.hasAttribute("data-clock")) {
       const prefix = date.toDateString() === new Date().toDateString() ? "" : date.toLocaleDateString(undefined, { day: "numeric", month: "short" }) + " ";
       t.textContent = prefix + date.toLocaleTimeString("en-US", { hour12: true, hour: "numeric", minute: "2-digit" });
@@ -392,7 +403,7 @@ if (kind) {
   const services = {
     email: ["gmail", "Gmail"], gcal: ["google-calendar", "Google Calendar"],
     gdrive: ["google-drive", "Google Drive"], whatsapp: ["whatsapp", "WhatsApp"],
-    notion: ["notion", "Notion"], granola: ["granola", "Granola"], label: ["vault", "Label"],
+    notion: ["notion", "Notion"], granola: ["granola", "Granola"], superlist: ["superlist", "Superlist"], label: ["vault", "Label"], beeper: ["beeper", "Beeper"],
   };
   const preview = () => {
     const key = agent.value === "*" ? "*" : own(clients, agent.value);
@@ -619,6 +630,8 @@ const flashMessages = {
     deleted: ['The rule is deleted.'],
     'drive-folder': ['The folder is allowed. Agents can use it and the folders inside it.'],
     'drive-full': ['Full Drive access is on.'],
+    'beeper-accounts': ['The Beeper accounts are saved.'],
+    'beeper-disconnected': ['Beeper is disconnected. Its Allow rules are deleted.'],
     'tool-changes': ['Saved. Strict works at once. Auto-accept works after warden service restart.'],
     approved: ['Approved once'],
     denied: ['Denied'],
@@ -746,8 +759,13 @@ async function loadRuleNames() {
     if (form) form.dataset.confirm = label.question;
     if (row.matches(".lead")) {
       row.textContent = `Now: ${label.sentence}.`;
-      const phrase = document.querySelector(".sentence .phrase:not([data-targets])");
+      const phrase = document.querySelector(".sentence .phrase");
       if (phrase) phrase.textContent = label.target;
+      if (phrase && label.targets) {
+        phrase.dataset.targets = JSON.stringify(label.targets);
+        // The owner can have changed the form since the page opened.
+        phrase.closest("form").dispatchEvent(new Event("change"));
+      }
     } else if (row.matches(".rule-row")) {
       const scope = row.querySelector(".rule-scope");
       if (scope) scope.textContent = label.scope;

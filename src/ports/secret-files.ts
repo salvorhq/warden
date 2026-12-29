@@ -15,7 +15,7 @@ import type { Logger } from "./logger.js";
 
 export type SecretFileKind =
   | "agent_token" | "web_token" | "web_session_key" | "web_sessions" | "funnel_token"
-  | "google_token" | "upstream_key" | "upstream_credentials" | "env";
+  | "google_token" | "upstream_key" | "upstream_credentials" | "beeper_credentials" | "env";
 
 export const SECRET_FILE_MODE = 0o600;
 
@@ -41,6 +41,17 @@ export function checkSecretFile(path: string, rule: SecretFileRule): boolean {
   if ((mode & 0o077) === 0) return true;
   rule.logger.event("secret_file_mode", { kind: rule.kind, file: basename(path), mode: octal(mode), wanted: octal(SECRET_FILE_MODE), action: "warn" });
   return false;
+}
+
+/** False only when the file is confirmed absent. It throws when Warden cannot tell, such as for a folder without access. */
+export function filePresent(path: string): boolean {
+  try {
+    statSync(path);
+    return true;
+  } catch (error) {
+    if ((error as { code?: string }).code === "ENOENT") return false;
+    throw error;
+  }
 }
 
 /**

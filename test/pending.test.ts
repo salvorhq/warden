@@ -17,6 +17,54 @@ const items = [
 ];
 const input = { agent: "codex", question: "q", purpose: "p", taskId: null, items };
 
+describe("an approval with a deadline of its own", () => {
+  it.each(["expireDue", "get"] as const)("wins over an expiry that another process started with the old deadline: %s", (read) => {
+    const dir = mkdtempSync(join(tmpdir(), "warden-pending-race-"));
+    const [a, b] = [openDb(join(dir, "w.db")), openDb(join(dir, "w.db"))];
+    try {
+      let now = new Date("2026-10-12T12:00:00Z");
+      const owner = new PendingStore(a, () => now);
+      const { id } = owner.create({ ...input, payload: { connector: "beeper", version: 1, payload: {}, approvedMinutes: 15 } }, 1);
+      // The other process reads the row after the deadline. The approval of a moment earlier commits before its transaction starts.
+      let raced = false;
+      const late = new Proxy(b, { get(db, key) {
+        const value = Reflect.get(db, key) as unknown;
+        if (key === "transaction" && !raced) { raced = true; now = new Date("2026-10-12T12:59:59Z"); expect(owner.answer(id, { [items[0]!.uri]: "allow_once" })).toHaveLength(1); now = new Date("2026-10-12T13:00:01Z"); }
+        return typeof value === "function" ? value.bind(db) as unknown : value;
+      } });
+      const sweeper = new PendingStore(late, () => now, new SqliteAuditLog(b));
+      now = new Date("2026-10-12T13:00:01Z");
+      if (read === "expireDue") expect(sweeper.expireDue("beeper")).toBe(0);
+      else expect(sweeper.get(id)).toMatchObject({ expires_at: "2026-10-12T13:14:59.000Z", items: [{ state: "approved_once" }, {}] });
+      expect(raced).toBe(true);
+      expect(owner.get(id)!.items[0]!.state).toBe("approved_once");
+      expect(new SqliteAuditLog(a).tail(5)).toEqual([]);
+      now = new Date("2026-10-12T13:15:00Z");
+      expect(sweeper.expireDue("beeper")).toBe(1);
+    } finally { a.close(); b.close(); rmSync(dir, { recursive: true, force: true }); }
+  });
+});
+
+describe("the content of a request that ends at its claim", () => {
+  it.each(["claim", "deny", "withdraw", "expiry"] as const)("goes, and the connection counter stays: %s", (end) => {
+    let now = new Date("2026-10-12T12:00:00Z");
+    const store = new PendingStore(tempDb(), () => now);
+    store.cleanWith("beeper", () => ({ finished: true }));
+    // Another connector clears its requests in its own way. Neither one touches the other.
+    store.clearWith("gmail", 1, { clear: () => ({ cleared: true }), agentText: "clear" });
+    const { id } = store.create({ ...input, items: items.slice(0, 1), connections: "7", payload: { connector: "beeper", version: 1, payload: { text: "secret" }, approvedMinutes: 15 } }, 1);
+    const uris = [items[0]!.uri];
+    if (end === "claim" || end === "withdraw") store.answer(id, { [uris[0]!]: "allow_once" });
+    expect(store.peek(id)).toMatchObject({ connections: "7", payload: { payload: { text: "secret" }, approvedMinutes: 15 } });
+    if (end === "claim") store.claimDelivery(id, uris);
+    else if (end === "deny") store.deny(id, uris);
+    else if (end === "withdraw") store.withdraw(id, uris);
+    else { now = new Date("2026-10-12T13:00:00Z"); expect(store.expireDue("beeper")).toBe(1); }
+    expect(store.sweepFinished()).toBe(0);
+    expect(store.peek(id)).toMatchObject({ connections: "7", purpose: "p", payload: { connector: "beeper", version: 1, payload: { finished: true } } });
+  });
+});
+
 describe("PendingStore", () => {
   it("creates a request with all items pending and a TTL", () => {
     const now = new Date("2026-10-12T20:00:00Z");
@@ -34,6 +82,72 @@ describe("PendingStore", () => {
     expect(store.answer(req.id, { "vault://person/dob": "deny", "vault://home/address": "deny" })).toEqual(["vault://home/address"]);
     const states = Object.fromEntries(store.get(req.id)!.items.map((i) => [i.resource, i.state]));
     expect(states).toEqual({ "vault://person/dob": "approved_once", "vault://home/address": "denied" });
+  });
+
+  it("a connector that keeps the text of the agent keeps it next to Superlist, which never does", () => {
+    let now = new Date("2026-10-12T20:00:00Z");
+    const db = tempDb();
+    const log = new SqliteAuditLog(db);
+    const store = new PendingStore(db, () => now, log);
+    store.clearWith("gcal", 1, { clear: () => ({ cleared: true }), question: () => "Finished.", agentText: "keep" });
+    const ask = (connector: "gcal" | "superlist") => store.create({ ...input, purpose: `${connector} purpose`, taskId: "t1", items: [{ uri: `${connector}:request`, description: "d", reason: "r" }],
+      payload: { connector, version: 1, payload: { text: "SECRET" }, ...(connector === "superlist" ? { finished: { text: null } } : {}) } }, 1).id;
+    // A delivery without a write command: a Superlist read is finished then, and a claimed Calendar change waits for its expiry.
+    const [gcal, superlist] = [ask("gcal"), ask("superlist")];
+    for (const id of [gcal, superlist]) {
+      const uris = store.peek(id)!.items.map((i) => i.resource);
+      store.answer(id, Object.fromEntries(uris.map((uri) => [uri, "allow_once" as const])));
+      store.claimDelivery(id, uris);
+    }
+    expect([store.clearFinished(gcal), store.clearFinished(superlist)]).toEqual([false, true]);
+    const late = [ask("gcal"), ask("superlist")] as const;
+    now = new Date("2026-10-12T22:00:00Z");
+    expect(store.sweepFinished()).toBe(2);
+    store.sweep();
+    for (const id of [gcal, late[0]]) expect(store.peek(id)).toMatchObject({ question: "Finished.", purpose: "gcal purpose", task_id: "t1", payload: { payload: { cleared: true } } });
+    for (const id of [superlist, late[1]]) expect(store.peek(id)).toMatchObject({ purpose: "", task_id: null, payload: { payload: { text: null } } });
+    expect(JSON.stringify(db.prepare("SELECT * FROM pending_requests").all())).not.toContain("SECRET");
+    const entry = (id: string) => log.tail(10).map((t) => t.entry).find((e) => e.request_id === id);
+    expect(entry(late[0])).toMatchObject({ tool: "request_expired", purpose: "gcal purpose", task_id: "t1" });
+    expect(entry(late[1])).toMatchObject({ tool: "request_expired", purpose: null, task_id: null });
+  });
+
+  it("clears a finished request in the way that its connector chose, and a reset of one integration leaves the other alone", () => {
+    let now = new Date("2026-10-12T20:00:00Z");
+    const db = tempDb();
+    const log = new SqliteAuditLog(db);
+    const store = new PendingStore(db, () => now, log);
+    // Gmail registers a function for its payload. Superlist gives the metadata with each request.
+    store.clearWith("gmail", 1, { clear: () => ({ cleared: true }), agentText: "clear" });
+    const ask = (connector: "gmail" | "superlist") => store.create({ ...input, purpose: `${connector} purpose`, taskId: "t1", items: [{ uri: `${connector}:request`, description: "d", reason: "r" }],
+      payload: { connector, version: 1, payload: { text: "SECRET" }, ...(connector === "superlist" ? { finished: { text: null } } : {}) } }, 1).id;
+    const row = (id: string) => store.peek(id)!;
+    const cleared = (gmail: string, superlist: string) => {
+      expect(row(gmail)).toMatchObject({ purpose: "", task_id: null, payload: { payload: { cleared: true } } });
+      expect(row(superlist)).toMatchObject({ purpose: "", task_id: null, payload: { payload: { text: null } } });
+      expect(JSON.stringify([row(gmail), row(superlist)])).not.toContain("SECRET");
+    };
+
+    const denied = [ask("gmail"), ask("superlist")] as const;
+    for (const id of denied) { store.deny(id, row(id).items.map((i) => i.resource)); expect(store.clearFinished(id)).toBe(false); }
+    cleared(...denied);
+
+    const open = [ask("gmail"), ask("superlist")] as const;
+    expect(store.closeAll("superlist:", "superlist")).toBe(1);
+    expect(JSON.stringify(row(open[1]))).not.toContain("SECRET");
+    expect(row(open[0])).toMatchObject({ purpose: "gmail purpose", payload: { payload: { text: "SECRET" } }, items: [{ state: "pending" }] });
+
+    // Each sweep serves its own connector, after the expiry.
+    const late = ask("superlist");
+    now = new Date("2026-10-12T22:00:00Z");
+    expect(store.sweepFinished()).toBe(1);
+    store.sweep();
+    cleared(open[0], late);
+    // The entries of the reset and of both expiries have no text of the agent, and the chain holds.
+    const entries = log.tail(10).map((t) => t.entry);
+    expect(entries.map((e) => e.tool).sort()).toEqual(["owner_decision", "request_expired", "request_expired"]);
+    for (const entry of entries) expect(entry).toMatchObject({ purpose: null, task_id: null });
+    expect(log.verify().ok).toBe(true);
   });
 
   it("expires pending items after the TTL", () => {

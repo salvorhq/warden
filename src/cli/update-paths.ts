@@ -106,7 +106,7 @@ export interface DataSource {
 export class RelativeDatabase extends Error {}
 
 /** The folders in the data folder that hold tokens and credentials. */
-const SECRET_FOLDERS = ["tokens", "google", "granola", "notion"];
+const SECRET_FOLDERS = ["tokens", "google", "granola", "notion", "superlist", "beeper"];
 
 const linksIn = (folder: string): string[] =>
   existsSync(folder) ? readdirSync(folder, { withFileTypes: true }).filter((entry) => entry.isSymbolicLink()).map((entry) => join(folder, entry.name)) : [];
@@ -132,7 +132,7 @@ function databases(source: DataSource, config: string, unsure: boolean): string[
 /** The names in a data folder that the package of Warden and its dependencies do not use. "claude-code-token" is a token of an old install. */
 const DATA_FILE = /^(?:config\.yaml|\.env|web-(?:session-key|sessions\.json)|funnel(?:-watchdog)?\.json|memory-(?:hmac\.key|machine-id)|credentials\.enc|signing-identity|reboot-(?:baseline|report)\.json|whatsapp-reader\.json|[a-z0-9][a-z0-9_-]{0,63}-token)$|\.(?:db|sqlite3?)(?:-(?:wal|shm|journal))?$/;
 /** The files in the folders for tokens and credentials. Outside such a folder, another program can have these names. */
-const SECRET_FILE: Record<string, RegExp> = { tokens: /^[a-z0-9][a-z0-9_-]{0,63}$/, google: /^[a-z0-9][a-z0-9-]{0,31}\.json$/, granola: /^key$/, notion: /^key$/ };
+const SECRET_FILE: Record<string, RegExp> = { tokens: /^[a-z0-9][a-z0-9_-]{0,63}$/, google: /^[a-z0-9][a-z0-9-]{0,31}\.json$/, granola: /^key$/, notion: /^key$/, superlist: /^key$/ };
 /** Warden writes a private file with this ending first, and then renames it. */
 const TEMPORARY = /\.[a-f0-9]{16}\.tmp$/;
 const isDataName = (folder: string, name: string) => { const file = name.replace(TEMPORARY, ""); return DATA_FILE.test(file) || (Object.hasOwn(SECRET_FILE, folder) && SECRET_FILE[folder]!.test(file)); };

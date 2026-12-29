@@ -178,7 +178,7 @@ if (scene === "lists" || scene === "all") {
     { id: 12, source: "owner", agent: "codex", operation: "read", decision: "ask", resource: "vault://work/address" },
     { id: 18, source: "grant", agent: "claude-code", operation: "search", decision: "allow", resource: "email://work", created_by_request: "req_hD2Z7gX6Knq4" },
   ]));
-  show(renderTrust(ui, { granola: false, notion: true, gmail: false }));
+  show(renderTrust(ui, { granola: false, notion: true, gmail: false, superlist: false }));
   show(renderApprovals(ui, []));
 }
 if (scene === "status" || scene === "all") {

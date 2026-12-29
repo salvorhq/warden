@@ -11,7 +11,7 @@
 
 // The context root.
 export { createTenantContext } from "./tenant-context.js";
-export type { AppOptions, GranolaStatus, NotionStatus, TenantContext, TenantCredentialParts, TenantPorts } from "./tenant-context.js";
+export type { AppOptions, GranolaStatus, NotionStatus, SuperlistStatus, TenantContext, TenantCredentialParts, TenantPorts } from "./tenant-context.js";
 
 // The schema, applied to a database that is already open.
 export { initSchema, SCHEMA_VERSION } from "./store/sqlite/migrations/index.js";
@@ -26,12 +26,14 @@ export type { AttachmentText, AttachmentTextRun, ExtractTextFn, TextLimits, Text
 export { unavailableMessageSource } from "./messages/unavailable.js";
 export type { MessageSource } from "./messages/types.js";
 
-// The WhatsApp bridge to the owner's Mac: the port of the core, and the portable protocol that both sides check. The
+// The bridge to the owner's Mac: the port of the core, and the portable protocol that both sides check. The
 // local side (src/bridge/local/) is never exported here.
 export type { BridgeAttachmentText, HostedWhatsAppBridge } from "./ports/whatsapp-bridge.js";
 export * from "./bridge/protocol.js";
 export * from "./bridge/validate.js";
 export * from "./bridge/whatsapp-contract.js";
+export * from "./bridge/beeper-contract.js";
+export { ALL_BEEPER, beeperAccountUri, beeperChatUri, isBeeperId, isBeeperResource, parseBeeperAccount, parseBeeperChat } from "./beeper/uri.js";
 export { HOSTED_WHATSAPP_LOCATOR_KEYS, HOSTED_WHATSAPP_TYPE, hostedWhatsAppLocator, isSupportedMedia, mediaType, safeName, safeWhatsAppName, type HostedWhatsAppLocator } from "./attachments.js";
 export type { ChatRef, CheckResult, DigestEntry, Message, QueryOperation, ReadRange, SearchFilter } from "./messages/types.js";
 export { CHAT_URI, chatOfMessage, isQueryOperation, MESSAGE_QUERY_ITEM, MESSAGE_URI, SourceUnavailableError } from "./messages/types.js";

@@ -10,10 +10,10 @@ import { acquireLock, parseOwner, processStart as startOfProcess, type LockOwner
 import { privateWrite, privateWriteKept } from "../../token-files.js";
 import { BRIDGE_ID, parseBridgeToken, validDeviceLabel } from "../validate.js";
 
-export interface BridgeFiles { dir: string; device: string; policy: string; paused: string; disconnecting: string; generation: string; serverPause: string; status: string; revoked: string; replaced: string; replacedFallback: string; service: string; writeCheck: string; lock: string; pairLock: string; serviceLock: string }
+export interface BridgeFiles { dir: string; device: string; policy: string; paused: string; disconnecting: string; generation: string; serverPause: string; status: string; revoked: string; replaced: string; replacedFallback: string; service: string; writeCheck: string; lock: string; pairLock: string; serviceLock: string; beeper: string; beeperKey: string }
 export function bridgeFiles(home: string): BridgeFiles {
   const dir = join(home, "bridge");
-  return { dir, device: join(dir, "device.json"), policy: join(dir, "policy.json"), paused: join(dir, "paused"), disconnecting: join(dir, "disconnecting"), generation: join(dir, "pause-generation"), serverPause: join(dir, "server-pause"), status: join(dir, "status.json"), revoked: join(dir, "revoked"), replaced: join(dir, "replaced"), replacedFallback: join(dir, "replaced.fallback"), service: join(dir, "service.json"), writeCheck: join(dir, "write-check"), lock: join(dir, "daemon.lock"), pairLock: join(dir, "pair.lock"), serviceLock: join(dir, "service.lock") };
+  return { dir, device: join(dir, "device.json"), policy: join(dir, "policy.json"), paused: join(dir, "paused"), disconnecting: join(dir, "disconnecting"), generation: join(dir, "pause-generation"), serverPause: join(dir, "server-pause"), status: join(dir, "status.json"), revoked: join(dir, "revoked"), replaced: join(dir, "replaced"), replacedFallback: join(dir, "replaced.fallback"), service: join(dir, "service.json"), writeCheck: join(dir, "write-check"), lock: join(dir, "daemon.lock"), pairLock: join(dir, "pair.lock"), serviceLock: join(dir, "service.lock"), beeper: join(dir, "beeper.enc"), beeperKey: join(dir, "beeper-key") };
 }
 
 /** The marker of one pair: bridge/revoked.<key> or bridge/replaced.<key>. The key is a pair ID, or the device ID of a pair without one. */
@@ -358,7 +358,7 @@ export function bridgeLabels(record: ServiceRecord | null, current: string): str
 
 /**
  * Removes the credentials, also the copies of an interrupted pair, and the local status. It throws when a token file is still
- * there. The chat policy, the pause flag of the owner and the pause generation stay. The caller holds the pair lock. `mac` false:
+ * there. The chat policy, the Beeper connection, the pause flag of the owner and the pause generation stay. The caller holds the pair lock. `mac` false:
  * another system has no pair and no daemon, so only the device file and the status go.
  */
 export function removeDevice(files: BridgeFiles, mac = true): void {

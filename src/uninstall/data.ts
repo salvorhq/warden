@@ -141,7 +141,7 @@ function dataEntries(s: System, names: string[], dev: number, databases: string[
     "reboot-baseline.json", "reboot-report.json", "funnel-watchdog.json", "whatsapp-reader.json",
   ].map(path => basename(path)));
   const dirs = new Set([
-    p.tokensDir, p.googleDir, p.upstreamDir("granola"), p.upstreamDir("notion"),
+    p.tokensDir, p.googleDir, p.upstreamDir("granola"), p.upstreamDir("notion"), p.upstreamDir("superlist"), p.upstreamDir("beeper"),
     ...(bridge ? [BRIDGE] : []), p.runDir, p.binDir, p.logsDir, p.temp, p.pkg.kind === "package" ? dirname(p.readerBuildDir) : "build",
   ].map(path => basename(path)));
   // Legacy token files use AGENT_ID from ports/paths.ts.

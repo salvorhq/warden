@@ -30,7 +30,7 @@ export function majorEvent(entry: AuditEntry): boolean {
   // Only a new client answer belongs here. The owner path records its answer in owner_decision.
   if (entry.tool === "check_request") return entry.approval_path === "elicitation" && entry.items.some((i) => i.approval !== undefined);
   if (entry.rule || entry.tool_change || entry.trust || entry.withdrawal) return true;
-  if (["rule_change", "request_expired", "write_reconcile", "owner_decision"].includes(entry.tool)) return true;
+  if (["rule_change", "request_expired", "write_reconcile", "owner_decision", "beeper_draft_ended"].includes(entry.tool)) return true;
   if (accessChange(entry)) return true;
   return auditKind(entry) !== "requests";
 }
@@ -306,10 +306,12 @@ const SOURCE_NOUN: Record<string, [string, string, string]> = {
   gcal: ["calendar", "event", "events"],
   gdrive: ["Google Drive", "file", "files"],
   gmail: ["Gmail", "email", "emails"],
+  superlist: ["Superlist", "Superlist task", "Superlist tasks"],
+  beeper: ["Beeper", "Beeper message", "Beeper messages"],
 };
 
 /** [what the agent asks to do, what it did]. */
-const NOTION_SENTENCE: Record<string, [string, string]> = {
+const TOOL_SENTENCE: Record<string, [string, string]> = {
   notion_search: ["search your Notion pages", "searched your Notion pages"],
   notion_fetch: ["read a Notion page", "read a Notion page"],
   notion_get_comments: ["read the comments on a Notion page", "read the comments on a Notion page"],
@@ -323,6 +325,12 @@ const NOTION_SENTENCE: Record<string, [string, string]> = {
   notion_create_database: ["add a Notion database", "added a Notion database"],
   notion_update_database: ["change a Notion database", "changed a Notion database"],
   notion_delete_page: ["delete a Notion page", "deleted a Notion page"],
+  superlist_list_lists: ["see the names of your Superlist lists", "saw the names of your Superlist lists"],
+  superlist_get_list: ["read a Superlist list", "read a Superlist list"],
+  superlist_inbox: ["read your Superlist inbox", "read your Superlist inbox"],
+  superlist_get_task: ["read a Superlist task", "read a Superlist task"],
+  superlist_search: ["search Superlist", "searched Superlist"],
+  superlist_create_task: ["add a task to Superlist", "added a task to Superlist"],
 };
 const GMAIL_SENTENCE: Record<string, [string, string]> = {
   gmail_create_draft: ["save a draft in your Gmail", "saved a draft in your Gmail"],
@@ -333,9 +341,19 @@ const GMAIL_SENTENCE: Record<string, [string, string]> = {
   gmail_modify_labels: ["change the labels of an email", "changed the labels of an email"],
   gmail_trash_message: ["move an email to Trash", "moved an email to Trash"],
 };
+/** [what the agent asks to do, what it did]. */
+const BEEPER_SENTENCE: Record<string, [string, string]> = {
+  beeper_list_chats: ["list your Beeper chats", "listed your Beeper chats"],
+  beeper_search_messages: ["search your Beeper messages", "searched your Beeper messages"],
+  beeper_read_messages: ["read a Beeper chat", "read a Beeper chat"],
+  beeper_create_draft: ["write a Beeper draft", "wrote a Beeper draft"],
+  beeper_send_draft: ["send a Beeper draft", "sent a Beeper draft"],
+  beeper_send_message: ["send a Beeper message", "sent a Beeper message"],
+};
+const BEEPER_DONE = new Set(["returned", "drafted", "sent"]);
 const source = (entry: AuditEntry) => SOURCE_NOUN[entry.source ?? ""] ?? ["your messages", "message", "messages"];
-/** a Drive entry repeats the count on its approval item. Count it once. */
-const delivered = (entry: AuditEntry) => entry.items.filter((i) => !(entry.source === "gdrive" && i.rule === "query approval"))
+/** a Drive or Beeper entry repeats the count on its approval item. Count it once. */
+const delivered = (entry: AuditEntry) => entry.items.filter((i) => !((entry.source === "gdrive" || entry.source === "beeper") && i.rule === "query approval"))
   .reduce((sum, i) => sum + (i.delivered_count ?? 0), 0);
 const many = (n: number, [, one, more]: [string, string, string]) => `${n} ${n === 1 ? one : more}`;
 /** the calendar of a calendar entry, as a rule resource for targetPhrase. */
@@ -359,12 +377,12 @@ export function headline(entry: AuditEntry, names?: ChatNames, nameOf: AgentName
     return `Rule removed: ${ruleSentence(r.before!, names, nameOf, hosted)}`;
   }
   if (entry.trust) {
-    const name = { granola: "Granola", notion: "Notion", gmail: "Gmail" }[entry.trust.upstream];
+    const name = { granola: "Granola", notion: "Notion", gmail: "Gmail", superlist: "Superlist" }[entry.trust.upstream];
     return entry.trust.trusted ? `Trust granted: Warden accepts ${name} tool changes automatically` : `Trust revoked: a ${name} tool change blocks again`;
   }
   const change = entry.tool_change;
   if (change) {
-    const name = { granola: "Granola", notion: "Notion", gmail: "Gmail" }[change.upstream];
+    const name = { granola: "Granola", notion: "Notion", gmail: "Gmail", superlist: "Superlist" }[change.upstream];
     const what = `${change.changed.length === 1 ? "a" : change.changed.length} ${name} ${change.changed.length === 1 ? "tool" : "tools"}`;
     // a manual accept (check --accept).
     if (!change.auto_accepted) return `You accepted a change to ${what} (check --accept)`;
@@ -373,18 +391,25 @@ export function headline(entry: AuditEntry, names?: ChatNames, nameOf: AgentName
   const noun = source(entry);
   const denied = blocked(entry);
   const n = delivered(entry);
-  const notion = NOTION_SENTENCE[entry.tool];
-  if (notion) {
-    if (denied) return `${who} tried to ${notion[0]} and was blocked`;
-    if (waiting(entry)) return `${who} wants to ${notion[0]}`;
+  const plain = TOOL_SENTENCE[entry.tool];
+  if (plain) {
+    if (denied) return `${who} tried to ${plain[0]} and was blocked`;
+    if (waiting(entry)) return `${who} wants to ${plain[0]}`;
     const done = entry.items.some((i) => i.outcome === "returned" || i.outcome === "written");
-    return done ? `${who} ${notion[1]}` : `${who} tried to ${notion[0]}`;
+    return done ? `${who} ${plain[1]}` : `${who} tried to ${plain[0]}`;
   }
   const gmail = GMAIL_SENTENCE[entry.tool];
   if (gmail) {
     if (denied) return `${who} tried to ${gmail[0]} and was blocked`;
     if (waiting(entry)) return `${who} wants to ${gmail[0]}`;
     return written(entry) ? `${who} ${gmail[1]}` : `${who} tried to ${gmail[0]}`;
+  }
+  const beeper = BEEPER_SENTENCE[entry.tool];
+  if (beeper) {
+    if (denied) return `${who} tried to ${beeper[0]} and was blocked`;
+    if (entry.write?.outcome === "outcome_unknown") return `${who} tried to ${beeper[0]}, and Warden does not know the result`;
+    if (waiting(entry)) return `${who} wants to ${beeper[0]}`;
+    return entry.items.some((i) => BEEPER_DONE.has(i.outcome)) ? `${who} ${beeper[1]}` : `${who} tried to ${beeper[0]}`;
   }
   switch (entry.tool) {
     case "search_messages":
@@ -512,6 +537,7 @@ export function headline(entry: AuditEntry, names?: ChatNames, nameOf: AgentName
       if (waiting(entry)) return `${who} wants to ask Granola about your meetings`;
       return `${who} asked Granola about your meetings`;
     case "check_request": return `${who} checked on an earlier request`;
+    case "beeper_draft_ended": return entry.note === "draft_removed" ? `A Beeper draft from ${who} is gone from its chat` : `A Beeper draft from ${who} changed in Beeper`;
     case "request_expired": return `A request from ${who} expired with no answer`;
     case "approve_request": {
       // The recorded decision, not the call: the answer from the chat can be a denial, and a rule can override it.
@@ -576,6 +602,8 @@ const OUTCOME: Record<string, string> = {
   created: "Added to your calendar",
   changed: "Changed in your calendar",
   written: "Saved in your Google Drive",
+  drafted: "Draft written in Beeper",
+  sent: "Beeper accepted the message",
   not_returned: "Nothing was shared",
   approved: "You approved it",
   denied: "Not shared",
@@ -724,6 +752,12 @@ const PLURAL: Partial<Record<AuditEntry["tool"], Plural>> = {
   gmail_send_message: { verb: "send", one: "an email from your Gmail", many: "emails from your Gmail", past: "sent" },
   gmail_modify_labels: { verb: "change", one: "the labels of an email", many: "email labels", past: "changed" },
   gmail_trash_message: { verb: "move", one: "an email to Trash", many: "emails to Trash", past: "moved" },
+  beeper_list_chats: { verb: "list", one: "your Beeper chats", many: "", past: "listed", times: true },
+  beeper_search_messages: { verb: "search", one: "your Beeper messages", many: "", past: "searched", times: true },
+  beeper_read_messages: { verb: "read", one: "a Beeper chat", many: "Beeper chats", past: "read" },
+  beeper_create_draft: { verb: "write", one: "a Beeper draft", many: "Beeper drafts", past: "wrote" },
+  beeper_send_draft: { verb: "send", one: "a Beeper draft", many: "Beeper drafts", past: "sent" },
+  beeper_send_message: { verb: "send", one: "a Beeper message", many: "Beeper messages", past: "sent" },
   notion_search: { verb: "search", one: "your Notion pages", many: "", past: "searched", times: true },
   notion_fetch: { verb: "read", one: "a Notion page", many: "Notion pages", past: "read" },
   notion_get_comments: { verb: "read", one: "the comments on a Notion page", many: "the comments on Notion pages", past: "read" },
@@ -732,6 +766,12 @@ const PLURAL: Partial<Record<AuditEntry["tool"], Plural>> = {
   notion_duplicate_page: { verb: "copy", one: "a Notion page", many: "Notion pages", past: "copied" },
   notion_create_comment: { verb: "comment on", one: "a Notion page", many: "Notion pages", past: "commented on" },
   notion_delete_page: { verb: "delete", one: "a Notion page", many: "Notion pages", past: "deleted" },
+  superlist_list_lists: { verb: "see", one: "the names of your Superlist lists", many: "", past: "saw", times: true },
+  superlist_get_list: { verb: "read", one: "a Superlist list", many: "Superlist lists", past: "read" },
+  superlist_inbox: { verb: "read", one: "your Superlist inbox", many: "", past: "read", times: true },
+  superlist_get_task: { verb: "read", one: "a Superlist task", many: "Superlist tasks", past: "read" },
+  superlist_search: { verb: "search", one: "Superlist", many: "", past: "searched", times: true },
+  superlist_create_task: { verb: "add", one: "a task to Superlist", many: "tasks to Superlist", past: "added" },
   ask: { verb: "ask for", one: "private information", many: "", past: "asked for", times: true },
   request_data: { verb: "ask for", one: "private information", many: "", past: "asked for", times: true },
 };
@@ -777,7 +817,7 @@ export function groupTag(entries: AuditEntry[], lookup?: WaitLookup): ReturnType
   return tags.find((t) => t?.tone === "deny") ?? tags.find((t) => t !== null) ?? null;
 }
 
-const TOOL_PREFIX: Record<string, string> = { gcal: "Calendar", gdrive: "Drive", gmail: "Gmail", granola: "Granola", notion: "Notion", memory: "Memory" };
+const TOOL_PREFIX: Record<string, string> = { gcal: "Calendar", gdrive: "Drive", gmail: "Gmail", granola: "Granola", notion: "Notion", superlist: "Superlist", memory: "Memory", beeper: "Beeper" };
 /** a short tool name for a group summary. "gdrive_list_folder" becomes "Drive list folder". */
 export function toolName(tool: string): string {
   const [head, ...rest] = tool.split("_");

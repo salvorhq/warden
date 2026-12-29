@@ -137,13 +137,17 @@ export interface ApprovalPrompt {
   calendar?: { create: boolean; edit?: true };
   /** a Google Drive request. `question` holds the plain-language summary. */
   drive?: { write: boolean; edit?: true };
+  /** a Superlist request. `question` holds the whole request; for a new task, one line for each field and each line of the notes. */
+  superlist?: { write: boolean };
   /** a Gmail change. `question` holds the full text of the change, on several lines. */
   gmail?: true;
+  /** a Beeper request. `question` holds the plain-language summary, and for a write also the exact text with its line breaks. */
+  beeper?: { write: boolean };
 }
 
 /** True for a request to change something. Chat approval never covers it. */
-export const changes = (prompt: Pick<ApprovalPrompt, "notion" | "calendar" | "drive" | "gmail">): boolean =>
-  Boolean(prompt.notion?.write || prompt.calendar?.create || prompt.calendar?.edit || prompt.drive?.write || prompt.gmail);
+export const changes = (prompt: Pick<ApprovalPrompt, "notion" | "calendar" | "drive" | "superlist" | "gmail" | "beeper">): boolean =>
+  Boolean(prompt.notion?.write || prompt.calendar?.create || prompt.calendar?.edit || prompt.drive?.write || prompt.superlist?.write || prompt.gmail || prompt.beeper?.write);
 
 export type ApprovalResult =
   | { kind: "answered"; answers: Record<string, ItemAnswer> }

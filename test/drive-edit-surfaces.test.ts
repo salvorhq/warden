@@ -16,7 +16,7 @@ import { headline } from "../src/web/activity.js";
 import { ruleRemoval } from "../src/web/pages/rules.js";
 import { RuleChanges, RuleInputError, SELF_HOSTED_WRITES } from "../src/web/rule-changes.js";
 import { ruleSentence, verbTable } from "../src/web/words.js";
-import { FakeApprover, makeApp, noGoogleFetch, testConfig } from "./helpers.js";
+import { connectGoogle, FakeApprover, makeApp, noGoogleFetch, testConfig } from "./helpers.js";
 import { allow, CALLS, file$, FOLDER, folder$, KIM, link, ME, own, P, sam, setup, TOOLS, type Setup } from "./helpers/fake-drive-edit.js";
 import { hostedApp, hostedPorts } from "./helpers/hosted-app.js";
 import { ownerWeb } from "./helpers/owner-web.js";
@@ -153,7 +153,7 @@ describe("hosted Warden does not change", () => {
 describe("rules in the web app", () => {
   it("self-hosted has a Deny for the trash and no Allow or Ask, and hosted has none", async () => {
     for (const hosted of [false, true]) {
-      const app = makeApp({}, undefined, { googleFetch: noGoogleFetch, ...(hosted ? { ports: { profile: HOSTED } } : {}) });
+      const app = connectGoogle(makeApp({}, undefined, { googleFetch: noGoogleFetch, ...(hosted ? { ports: { profile: HOSTED } } : {}) }));
       app.agents.add("codex");
       const { admin, close, get } = await ownerWeb(app, hosted);
       try {
@@ -176,7 +176,7 @@ describe("rules in the web app", () => {
   });
   it("self-hosted has an Allow for a copy and a restore on one folder only, off by default, and hosted shows neither", async () => {
     for (const hosted of [false, true]) {
-      const app = makeApp({}, undefined, { googleFetch: noGoogleFetch, ...(hosted ? { ports: { profile: HOSTED } } : {}) });
+      const app = connectGoogle(makeApp({}, undefined, { googleFetch: noGoogleFetch, ...(hosted ? { ports: { profile: HOSTED } } : {}) }));
       app.agents.add("codex");
       const { admin, close, get } = await ownerWeb(app, hosted);
       try {

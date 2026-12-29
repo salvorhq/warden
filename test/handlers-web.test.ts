@@ -16,7 +16,7 @@ import { ensureWebToken } from "../src/web/auth.js";
 import { LocalOwnerAuth } from "../src/web/owner-auth.js";
 import { RuleInputError } from "../src/web/rule-changes.js";
 import { requestBody, startWeb } from "../src/web/server.js";
-import { makeApp } from "./helpers.js";
+import { connectGoogle, makeApp } from "./helpers.js";
 
 interface Reply { status: number; headers: Record<string, string | string[]>; body: string }
 interface Send { cookie?: string; form?: Record<string, string>; raw?: string; headers?: Record<string, string> }
@@ -408,7 +408,7 @@ describe("review fixes of the web fetch handler", () => {
   const CSRF = "c".repeat(43);
   /** A hosted handler whose AdminApi records each use. `owner` decides the session of each call. */
   function hostedWith(owner: () => { tenant: string } | null, extra: Partial<Parameters<typeof createWebFetchHandler>[1]> = {}) {
-    const app = makeApp();
+    const app = connectGoogle(makeApp());
     const dir = mkdtempSync(join(tmpdir(), "warden-handlers-web-fix-"));
     cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
     const own = localAdmin(app, { settings: new LocalConfigProvider(join(dir, "config.yaml")), webTokenPath: join(dir, "web-token"), now });
@@ -755,7 +755,7 @@ describe("review round 2 of the web fetch handler: the owner again before each c
   const manifest: AssetManifest = { url: (name) => `/static/${name}`, get: () => undefined, names: () => [] };
   /** A hosted handler. `owner()` gives the session of each check. */
   function hosted(owner: () => { tenant: string; user?: string; csrf?: string } | null) {
-    const app = makeApp();
+    const app = connectGoogle(makeApp());
     const dir = mkdtempSync(join(tmpdir(), "warden-handlers-web-v3-"));
     cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
     const own = localAdmin(app, { settings: new LocalConfigProvider(join(dir, "config.yaml")), webTokenPath: join(dir, "web-token"), now });

@@ -109,7 +109,7 @@ describe("warden CLI", () => {
   it("trust set takes google and refuses gmail", async () => {
     initHome({ name: "Alex", noTailscale: true }, io);
     expect(await cli("trust", "set", "gmail", "auto")).toBe(1);
-    expect(err.join("\n")).toContain("Usage: warden trust set <granola|notion|google|all> <auto|strict|default>");
+    expect(err.join("\n")).toContain("Usage: warden trust set <granola|notion|google|superlist|all> <auto|strict|default>");
     out = [];
     expect(await cli("trust", "set", "google", "auto")).toBe(0);
     expect(readFileSync(join(home, "config.yaml"), "utf8")).toMatch(/email:\n {2}google:\n {4}trusted: true/);

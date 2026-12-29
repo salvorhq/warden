@@ -93,7 +93,7 @@ export function fetchText(n: Node): string {
   return `<${n.kind} url="https://www.notion.so/${dashed(n.id)}">\n${path}<content>\n${n.text}\n</content>\n</${n.kind}>`;
 }
 
-export async function startFakeNotion(opts: { workspace?: string | null } = {}) {
+export async function startFakeNotion(opts: { workspace?: string | null; workspaceId?: string } = {}) {
   const registrations: Array<Record<string, unknown>> = [];
   const codes = new Map<string, { challenge: string; redirect: string }>();
   const accessTokens = new Set<string>();
@@ -170,7 +170,7 @@ export async function startFakeNotion(opts: { workspace?: string | null } = {}) 
       const issue = (refresh: string) => {
         const access = `nat-${++state.issued}`;
         accessTokens.add(access);
-        const workspace = opts.workspace === null ? {} : { workspace_id: "ws-1", workspace_name: opts.workspace ?? "Example Co", workspace_icon: "https://files.example/i.png", owner: { user: { name: "Ana" } } };
+        const workspace = opts.workspace === null ? {} : { workspace_id: opts.workspaceId ?? "ws-1", workspace_name: opts.workspace ?? "Example Co", workspace_icon: "https://files.example/i.png", owner: { user: { name: "Ana" } } };
         return json(res, 200, { access_token: access, refresh_token: refresh, expires_in: 3600, token_type: "Bearer", ...workspace });
       };
       if (form.get("grant_type") === "authorization_code") {
@@ -204,12 +204,13 @@ export async function startFakeNotion(opts: { workspace?: string | null } = {}) 
       return code;
     },
     /** Play the browser: approve, then send the code to the loopback redirect. */
-    async approve(authUrl: string) {
+    async approve(authUrl: string, mutate: (redirect: URL) => void = () => undefined) {
       const url = new URL(authUrl);
       const code = this.issueCode(authUrl);
       const redirect = new URL(url.searchParams.get("redirect_uri")!);
       redirect.searchParams.set("code", code);
       redirect.searchParams.set("state", url.searchParams.get("state")!);
+      mutate(redirect);
       return fetch(redirect);
     },
     expireAccess() { accessTokens.clear(); },

@@ -15,6 +15,7 @@ import { ensureWebToken, rotateWebToken } from "../web/auth.js";
 import { gmailAccess } from "../gmail/accounts.js";
 import { vaultDefaultOf } from "../web/pages/rules.js";
 import { RuleChanges, SELF_HOSTED_WRITES, SOURCE_WRITES } from "../web/rule-changes.js";
+import { allowRefusal, connectionMark } from "./disconnect.js";
 
 const WHATSAPP_PAGE_WAIT_MS = 750;
 
@@ -41,7 +42,8 @@ export function localAdmin(app: App, options: LocalAdminOptions): LocalAdmin {
   const now = options.now ?? Date.now;
   // The hosted profile only reads Gmail and cannot change an event: no rule for these writes, and no Gmail write access in the status.
   const { hosted } = app.profile;
-  const changes = new RuleChanges(app.db, app.rules, app.audit, () => new Date(now()), vaultDefaultOf(app), hosted ? SOURCE_WRITES : SELF_HOSTED_WRITES);
+  const changes = new RuleChanges(app.db, app.rules, app.audit, () => new Date(now()), vaultDefaultOf(app), hosted ? SOURCE_WRITES : SELF_HOSTED_WRITES,
+    (resource, opened) => allowRefusal(app, resource, opened));
   const chain = new AuditChainMonitor(app.audit, { now, ...options.chain });
   const tokenPath = options.webTokenPath ?? app.paths.web.token;
 
@@ -86,9 +88,10 @@ export function localAdmin(app: App, options: LocalAdminOptions): LocalAdmin {
   }
 
   const localStatus = async () => ({
-    accounts: app.emailAccounts.list(), notion: app.notionStatus(), granola: app.granolaStatus(),
+    accounts: app.emailAccounts.list(), notion: app.notionStatus(), granola: app.granolaStatus(), superlist: app.superlistStatus(),
     calendar: calendarAccess(app.emailAccounts, app.googleTokens), drive: driveAccess(app.emailAccounts, app.googleTokens),
     ...(hosted ? {} : { gmail: gmailAccess(app.emailAccounts, app.googleTokens) }),
+    ...(app.beeper ? { beeper: app.beeper.status() } : {}),
   });
 
   const admin: AdminApi = {
@@ -119,6 +122,7 @@ export function localAdmin(app: App, options: LocalAdminOptions): LocalAdmin {
     connections: {
       enabled: async () => app.enabledSources(),
       localStatus,
+      mark: async () => connectionMark(app.db),
       status: async () => ({ whatsapp: await whatsapp(), ...await localStatus() }),
     },
     audit: {
@@ -136,7 +140,7 @@ export function localAdmin(app: App, options: LocalAdminOptions): LocalAdmin {
       modes: async () => {
         try {
           const c = (await options.settings.load()).config;
-          return { auto: c.tool_changes.auto_accept, granola: c.granola.trusted, notion: c.notion.trusted, gmail: c.email.google.trusted };
+          return { auto: c.tool_changes.auto_accept, granola: c.granola.trusted, notion: c.notion.trusted, gmail: c.email.google.trusted, superlist: c.superlist.trusted };
         } catch { return undefined; }
       },
       setMode: async (target, mode, by) => {
@@ -163,6 +167,7 @@ export function localAdmin(app: App, options: LocalAdminOptions): LocalAdmin {
       ensure: async () => ensureWebToken(tokenPath),
       rotate: async () => rotateWebToken(tokenPath),
     },
+    ...(app.beeper ? { beeper: app.beeper.admin } : {}),
   };
   return {
     admin,

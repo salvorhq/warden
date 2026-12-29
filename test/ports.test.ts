@@ -9,6 +9,7 @@ import { TokenStore } from "../src/google/tokens.js";
 import { GranolaVault } from "../src/granola/credentials.js";
 import { FileStamps, fileStamp } from "../src/mcp/tool-set.js";
 import { NotionVault } from "../src/notion/credentials.js";
+import { SuperlistVault } from "../src/superlist/credentials.js";
 import { clockFrom, systemClock } from "../src/ports/clock.js";
 import { LocalConfigProvider } from "../src/ports/config.js";
 import { ANY_VERSION, LocalCredentialStore, type CredentialChange } from "../src/ports/credentials.js";
@@ -336,7 +337,8 @@ describe("CredentialStore, local files", () => {
     const google = new TokenStore(join(home, "google"), () => fake!.client, now).useLogger(logger);
     const notion = new NotionVault(join(home, "notion"), now).useLogger(logger);
     const granola = new GranolaVault(join(home, "granola"), now).useLogger(logger);
-    const store = new LocalCredentialStore({ google, notion, granola, pollMs: 20, debounceMs: 5 });
+    const superlist = new SuperlistVault(join(home, "superlist"), now).useLogger(logger);
+    const store = new LocalCredentialStore({ google, notion, granola, superlist, pollMs: 20, debounceMs: 5 });
     return { home, logger, google, notion, granola, store };
   };
   const tokens = (access: string, expiresAt: number, refresh = "rt-1") => ({ access_token: access, refresh_token: refresh, expires_at: expiresAt, scope: GMAIL_READONLY });

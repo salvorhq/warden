@@ -7,13 +7,17 @@ import { READER_CHECK_TIMEOUT_MS, checkReader, formatHealth, readFdaGrant, servi
 import { calendarAccessOf, driveAccessOf, gmailAccessOf, googleClient, type TokenSet } from "../google/oauth.js";
 import { staleCallbackUrl } from "../google/redirect.js";
 import { TokenStore } from "../google/tokens.js";
+import { BeeperVault } from "../beeper/credentials.js";
+import { beeperStatus, type BeeperStatus } from "../beeper/manage.js";
+import { beeperRecord } from "../runtime/disconnect.js";
 import { GranolaVault } from "../granola/credentials.js";
+import { SuperlistVault } from "../superlist/credentials.js";
 import { LIST_EMAIL_ACCOUNTS, type EmailAccountRow } from "../messages/email/accounts.js";
 import { WhatsAppSource, socketTransport } from "../messages/whatsapp.js";
 import { NotionVault } from "../notion/credentials.js";
 import { paths } from "../setup/paths.js";
 import { lingerEnabled, systemdActivity, systemdOwnership } from "../setup/services.js";
-import { readGranolaStatus, readNotionStatus, type GranolaStatus, type NotionStatus } from "../tenant-context.js";
+import { readGranolaStatus, readNotionStatus, type GranolaStatus, type NotionStatus, type SuperlistStatus } from "../tenant-context.js";
 import { WARDEN_VERSION } from "../version.js";
 import { countHealth, renderFixGuide, renderHealth, worst } from "./health-view.js";
 import { UNKNOWN, type Command } from "./shared.js";
@@ -24,7 +28,7 @@ export const doctor: Command = async (first, more, { io, openManaged }) => {
   const json = words.includes("--json");
   const fix = words.includes("--fix");
   const [sub, ...rest] = words.filter((w) => w !== "--json" && w !== "--fix");
-  if (sub && !["service", "google", "granola", "notion", "whatsapp"].includes(sub) || rest.length) return UNKNOWN;
+  if (sub && !["service", "google", "granola", "notion", "superlist", "beeper", "whatsapp"].includes(sub) || rest.length) return UNKNOWN;
   loadEnv();
   const ui = io.ui?.tty ? io.ui : createUi({ stream: { write() {} }, env: { ...process.env, NO_COLOR: "1" } });
   const busy = json ? undefined : spinner(ui, "Checking Warden...");
@@ -45,6 +49,7 @@ interface Checks {
   emailAccounts: { list(): EmailAccountRow[] | Promise<EmailAccountRow[]> };
   granolaStatus(): GranolaStatus;
   notionStatus(): NotionStatus;
+  superlistStatus(): SuperlistStatus;
 }
 
 // Normal app startup can migrate the database, seed the catalog and remove stale jobs.
@@ -59,7 +64,21 @@ function readOnlyChecks(config: Config): Checks {
     },
     granolaStatus: () => readGranolaStatus(() => new GranolaVault(paths.upstreamDir("granola")).load({ readOnly: true })),
     notionStatus: () => readNotionStatus(() => new NotionVault(paths.upstreamDir("notion")).load({ readOnly: true }), () => 0),
+    superlistStatus: () => readGranolaStatus(() => new SuperlistVault(paths.upstreamDir("superlist")).load({ readOnly: true })),
   };
+}
+
+/** The database knows which connections started and ended. An absent database knows none. A database that Warden cannot read gives "unreadable" with a problem. */
+async function readBeeperStatus(config: Config): Promise<BeeperStatus> {
+  let db: Awaited<ReturnType<typeof openDiagnosticDb>>;
+  let failed: unknown;
+  try { db = await openDiagnosticDb(paths.db(config)); } catch (error) { failed = error; }
+  try {
+    return beeperStatus(new BeeperVault(paths.upstreamDir("beeper"), undefined, (connection) => {
+      if (failed) throw failed;
+      return db ? beeperRecord(db, connection) : "unknown";
+    }));
+  } finally { db?.close(); }
 }
 
 function serverHealth(): Health {
@@ -98,7 +117,7 @@ export async function doctorRows(only: string | undefined, config: Config, openA
     rows.push(serverHealth());
     if (platform() === "linux") rows.push(lingerHealth());
   }
-  if (want("google") || want("granola") || want("notion")) {
+  if (want("google") || want("granola") || want("notion") || want("superlist")) {
     const { app } = openApp();
     if (want("google")) {
       let accounts: EmailAccountRow[] | undefined;
@@ -148,6 +167,22 @@ export async function doctorRows(only: string | undefined, config: Config, openA
         : n === "not_connected" ? { source: "notion", status: "warn", detail: "not connected", fix: "warden notion connect", unset: true }
         : { source: "notion", status: "fail", detail: "the stored sign-in cannot be read", fix: "warden notion connect" });
     }
+    if (want("superlist")) {
+      const s = app.superlistStatus().state;
+      rows.push(s === "ok" ? { source: "superlist", status: "ok", detail: "connected" }
+        : s === "blocked" ? { source: "superlist", status: "fail", detail: "a Superlist tool changed", fix: "warden superlist check" }
+        : s === "not_checked" ? { source: "superlist", status: "warn", detail: "connected, tools not checked", fix: "warden superlist check" }
+        : s === "not_connected" ? { source: "superlist", status: "warn", detail: "not connected", fix: "warden superlist connect", unset: true }
+        : { source: "superlist", status: "fail", detail: "the stored sign-in cannot be read", fix: "warden superlist connect" });
+    }
+  }
+  if (want("beeper")) {
+    const b = await readBeeperStatus(config);
+    if (b.problem) rows.push({ source: "beeper", status: "fail", ...b.problem });
+    else if (b.state === "unreadable") rows.push({ source: "beeper", status: "fail", detail: "the stored token cannot be read", fix: "warden beeper disconnect" });
+    else if (b.state === "not_connected") rows.push({ source: "beeper", status: "warn", detail: "not connected", fix: "warden connect beeper", unset: true });
+    else rows.push(b.accounts.length ? { source: "beeper", status: "ok", detail: `connected, ${b.accounts.length} ${b.accounts.length === 1 ? "account" : "accounts"}` }
+      : { source: "beeper", status: "warn", detail: "connected, no account chosen", fix: "warden beeper accounts" });
   }
   if (want("whatsapp") && platform() === "linux") {
     rows.push({ source: "whatsapp", status: "info", detail: "macOS only, not available on Linux" });

@@ -51,6 +51,20 @@ export interface PayloadCodec<Op> {
    * such as a query approval that does not have its one generic item. Nothing is stored then.
    */
   check?(payload: Op, items: ApprovalItem[]): void;
+  /**
+   * Optional, for a payload that holds content, such as the text of a message: the same payload without the content. The store
+   * keeps this form when no item of the request can be used any more: denied, withdrawn, expired or claimed. read() must accept it.
+   * The store keeps null instead when read() cannot read the payload.
+   * The content goes at the claim, before the provider call, and the purpose and the task ID stay. `finished` and `clear` take the
+   * content only after the call. A connector uses only one of `clean`, `finished` and `clear`.
+   */
+  clean?(payload: Op): Op;
+  /**
+   * The payload that stays when the request is finished: denied, expired, withdrawn, or delivered with a final result. It must
+   * hold no private content, and read() must accept it. The purpose and the task ID go too, as for `clear`.
+   * Without `clean`, `finished` and `clear` the store keeps the full payload, as before.
+   */
+  finished?(payload: Op): unknown;
   /** Reads a payload that this connector wrote in the envelope. Returns null when it cannot read that version: the request then fails closed. */
   read(version: number, payload: unknown, request?: PendingRequest): Op | null;
   /**
@@ -107,6 +121,44 @@ export type CheckResponse = WardenResponse & Partial<CheckFields>;
 export const checkShape = <R extends { status: string }>(result: R): Omit<R, "status"> & { status: "ok" | "not_available"; chats: [] } =>
   ({ ...result, status: result.status === "ok" ? "ok" : "not_available", chats: [] });
 
+/** The exact content of a write that waits for the owner. The approval pages show it in full, with its line breaks. */
+export interface OutgoingText {
+  kind: "draft" | "send";
+  account: string;
+  chat: string;
+  /** Only when the name does not tell the chat apart, such as when another chat of the account has the same name. */
+  chat_id: string | null;
+  /** Every participant that the source gave, without the owner. `participants_total` counts the owner too. */
+  participants: string[];
+  participants_total: number;
+  text: string;
+}
+
+/** A request about chats, in parts for the approval pages. Presentation only: the text of a write is in `outgoing`. */
+export interface ChatRequest {
+  kind: "chats" | "search" | "messages" | "draft" | "send";
+  /** true: the send is of a draft that Warden wrote. */
+  fromDraft: boolean;
+  /** The network and the user of each account. Empty after the end of the request. */
+  accounts: string[];
+  /** The name in quotes. null: the request names no chat, or it is over. */
+  chat: string | null;
+  /** null: no chat. `sameName`: another chat of the account has the same name. "alike": it can have the same details too, or Warden could not check. */
+  details: { type: "single" | "group"; lastActivity: string | null; sameName: "distinct" | "alike" | null } | null;
+  /** The names without the owner. `total` counts the owner too. It is 0 when the request names no chat. */
+  participants: string[];
+  total: number;
+  /** The search words in quotes. */
+  query: string | null;
+  after: string | null;
+  before: string | null;
+  older: boolean;
+  /** What an approval of a list gives to the agent. */
+  gives: string | null;
+}
+/** A symbol keeps these parts out of the CLI JSON. */
+export const CHAT_REQUEST = Symbol("chat request");
+
 /** A rule on the displayed item cannot cover the call. A symbol keeps this hint out of the CLI JSON. */
 export const NO_EXACT_RULE = Symbol("no exact rule");
 
@@ -140,9 +192,12 @@ export interface OwnerSummary extends Pick<PendingRequest, "id" | "agent" | "app
   granola?: null;
   notion?: null;
   items: OwnerItem[];
+  /** Only while a request with exact text waits. */
+  outgoing?: OutgoingText;
   /** Set by the lifecycle when no registered connector can read the request. The owner can only deny it. */
   unreadable?: true;
   [NO_EXACT_RULE]?: boolean;
+  [CHAT_REQUEST]?: ChatRequest;
   [EDIT_CARD]?: EditCard;
 }
 

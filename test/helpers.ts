@@ -9,6 +9,7 @@ import type { PendingRequest, PendingStore } from "../src/pending.js";
 import { buildCatalog } from "../src/catalog.js";
 import { parseConfig, type Config } from "../src/config.js";
 import { openDb } from "../src/db.js";
+import { GMAIL_READONLY } from "../src/google/oauth.js";
 import { VaultSource } from "../src/vault.js";
 import { WhatsAppSource, socketTransport } from "../src/messages/whatsapp.js";
 import { buildWhatsAppFixture } from "./fixtures/whatsapp.js";
@@ -134,6 +135,13 @@ export function makeApp(table: StubResolver["table"] = {}, now?: () => Date, opt
   const app = buildApp(testConfig(config), db, resolver, now, { ...options, messageSource, whatsappEnabled: options.whatsappEnabled ?? (() => options.messageSource !== undefined) });
   for (const [key, value] of Object.entries(FICTIONAL)) app.vault.set(key, value);
   return { ...app, resolver };
+}
+
+/** An Always allow rule needs a connected integration. This account has a fictional token. */
+export function connectGoogle<T extends Pick<App, "emailAccounts" | "googleTokens">>(app: T, id = "work"): T {
+  app.emailAccounts.add(id, `alex@${id}.example`, "api");
+  app.googleTokens.save(id, { access_token: "at-fictional", refresh_token: "rt-fictional", expires_at: Date.now() + 3_600_000, scope: GMAIL_READONLY });
+  return app;
 }
 
 /** Tests use a fictional database through the real Rust reader socket. */

@@ -262,6 +262,25 @@ export function drivePromptText(p: ApprovalPrompt): string {
 }
 
 /**
+ * The lines after the first one say what a list gives to the agent, or show the exact text of a write with its line breaks.
+ * So this form does not join or drop them. The connector refuses hidden and direction characters in the text, and each line
+ * of it has a mark, so it cannot fake another line of the form.
+ */
+export function beeperPromptText(p: ApprovalPrompt): string {
+  const [action = "", ...rest] = (p.question ?? "use Beeper").split("\n");
+  return [card(p, lowerFirst(action)), ...rest].join("\n");
+}
+
+/**
+ * Superlist. The first line of the question is the request. A new task has one line for each other field and for each
+ * line of its notes. They stay whole, because the owner approves exactly this text.
+ */
+export function superlistPromptText(p: ApprovalPrompt): string {
+  const [head = "", ...fields] = (p.question ?? "").split("\n");
+  return [card(p, lowerFirst(head) || "use your Superlist"), ...fields].join("\n");
+}
+
+/**
  * The question is the full text of the change. Each value of it is on its own line, and each line of a body starts with "| "
  * (cardText), so no text of the email can look like a line of Warden. Nothing of it is cut.
  */
@@ -295,7 +314,7 @@ export class ElicitationApprover implements Approver {
 
   async request(prompt: ApprovalPrompt, { signal, timeoutMs = this.waitMs }: { signal?: AbortSignal; timeoutMs?: number } = {}): Promise<ApprovalResult> {
     const timeout = Math.min(this.waitMs, timeoutMs);
-    if (prompt.messages || prompt.calendar || prompt.drive || prompt.gmail) return this.requestQuery(prompt, timeout, signal);
+    if (prompt.messages || prompt.calendar || prompt.drive || prompt.superlist || prompt.gmail || prompt.beeper) return this.requestQuery(prompt, timeout, signal);
     const properties: Record<string, object> = {};
     const uriOf: Record<string, string> = {};
     for (const [index, item] of prompt.items.entries()) {
@@ -339,7 +358,7 @@ export class ElicitationApprover implements Approver {
     let result;
     try {
       result = await this.elicit(
-        { message: prompt.calendar ? calendarPromptText(prompt) : prompt.drive ? drivePromptText(prompt) : prompt.gmail ? gmailPromptText(prompt) : chatPromptText(prompt), requestedSchema: { type: "object", properties, required: ["query"] } },
+        { message: prompt.calendar ? calendarPromptText(prompt) : prompt.drive ? drivePromptText(prompt) : prompt.superlist ? superlistPromptText(prompt) : prompt.gmail ? gmailPromptText(prompt) : prompt.beeper ? beeperPromptText(prompt) : chatPromptText(prompt), requestedSchema: { type: "object", properties, required: ["query"] } },
         { timeout, ...(signal ? { signal } : {}) },
       );
     } catch {

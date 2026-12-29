@@ -15,7 +15,7 @@ import { RuleChanges } from "../src/web/rule-changes.js";
 import { startWeb, type WebOptions, type WebServer } from "../src/web/server.js";
 import { WebOriginPolicy } from "../src/transports/origin.js";
 import { approvedRequest, contextFor, itemStates, openWorld, type World } from "./golden/worlds.js";
-import { FakeApprover, makeApp, noGoogleFetch, testConfig } from "./helpers.js";
+import { connectGoogle, FakeApprover, makeApp, noGoogleFetch, testConfig } from "./helpers.js";
 import type { CallContext } from "../src/core.js";
 import { removalVersions } from "../src/web/pages/rules.js";
 
@@ -97,6 +97,9 @@ const TABLE: Array<[name: string, method: string, path: string, access: string]>
   ["overview", "GET", "/", "owner"],
   ["approvals.pending", "GET", "/approvals/pending", "owner"],
   ["connections", "GET", "/connections", "owner"],
+  ["beeper.connect", "POST", "/beeper/connect", "owner"],
+  ["beeper.accounts", "POST", "/beeper/accounts", "owner"],
+  ["beeper.disconnect", "POST", "/beeper/disconnect", "owner"],
   ["tool-changes", "POST", "/tool-changes", "owner"],
   ["audit", "GET", "/audit", "owner"],
   ["audit.entry", "GET", "/audit/:id", "owner"],
@@ -190,7 +193,7 @@ describe("the route table", () => {
   });
 
   it("every route answers the owner", async () => {
-    const app = makeApp();
+    const app = connectGoogle(makeApp());
     const server = await serve(app);
     const s = await login();
     const get = (path: string) => send("GET", path, { cookie: s.cookie });
@@ -208,6 +211,9 @@ describe("the route table", () => {
       "overview": async () => { expect((await get("/")).status).toBe(200); },
       "approvals.pending": async () => { expect((await get("/approvals/pending")).body).toContain("No pending requests"); },
       "connections": async () => { expect((await get("/connections")).status).toBe(200); },
+      "beeper.connect": async () => { expect((await post("/beeper/connect", { url: "http://beeper.example", token: "fictional-token" })).status).toBe(400); },
+      "beeper.accounts": async () => { expect((await post("/beeper/accounts")).status).toBe(400); },
+      "beeper.disconnect": async () => { expect((await post("/beeper/disconnect")).body).toContain("Disconnect Beeper?"); },
       "tool-changes": async () => { expect((await post("/tool-changes", { target: "nothing", mode: "strict" })).status).toBe(400); },
       "rules.create": async () => {
         expect((await post("/rules", { kind: "email-domain", target: "bank.example", ...rule })).headers.location).toBe("/rules?ok=created");
@@ -313,7 +319,7 @@ describe("the owner sign-in seam", () => {
   });
 
   it("an adapter from outside replaces the sign-in form: the server has no /login and no /logout", async () => {
-    const app = makeApp();
+    const app = connectGoogle(makeApp());
     const ownerAuth: OwnerAuth = {
       authenticate: async (request) => request.headers["x-test-owner"] === "yes" ? { tenant: "local", user: "sam", csrf: "c".repeat(43) } : null,
     };
@@ -349,7 +355,7 @@ describe("the owner sign-in seam", () => {
 
 describe("the web origin policy", () => {
   it("is the check that the server runs: host first, then the origin of each POST", async () => {
-    const app = makeApp();
+    const app = connectGoogle(makeApp());
     await serve(app);
     const s = await login();
     const port = web!.port;

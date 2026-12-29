@@ -65,13 +65,12 @@ export const CREATE_HEADLINE = "Create a Superlist task";
  * The whole task, for the owner. Each field starts on its own line. Each line of the notes starts with "| ", so a note
  * cannot look like another field. Nothing is cut,
  * and every space stays, because spaces decide the structure of Markdown. Each surface must show them all.
- * `listName` undefined: hosted Warden, which stores no name from Superlist. The list then has its ID only.
  */
-export function createWords(call: CreateCall, listName: string | null | undefined): string {
+export function createWords(call: CreateCall, listName: string | null): string {
   const checks = (call.notes?.match(/^[ \t]*(?:[-*+]|\d+[.)])[ \t]+\[[ xX]\][ \t]/gm) ?? []).length;
   return [
     CREATE_HEADLINE,
-    `List: ${call.list === null ? "Inbox" : listName === undefined ? call.list : `${quoted(listName ?? "")} (${call.list})`}`,
+    `List: ${call.list === null ? "Inbox" : `${quoted(listName ?? "")} (${call.list})`}`,
     `Title: ${call.title}`,
     `Due: ${call.due === null ? "none" : dueWords(call.due)}`,
     ...(call.notes === null ? ["Notes: none"]

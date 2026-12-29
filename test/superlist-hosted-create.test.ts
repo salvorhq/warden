@@ -80,9 +80,10 @@ describe("a new task in hosted Superlist", () => {
     expect(first).toMatchObject({ status: "ok", superlist: null });
     const id = first.pending!.request_id;
     expect(JSON.stringify(first)).not.toMatch(/Acme launch|Attach the PDF/);
-    expect(h.app.owner.show(id)!.question).toBe(`Create a Superlist task\nList: ${ACME}\nTitle: ${TITLE}\nDue: Friday, January 8, 2027\nNotes (1 checklist line becomes a subtask):\n| Agreed in the weekly call.\n| - [ ] Attach the PDF`);
-    // The name of the list comes from Superlist, so no table has it, also while the request is open.
-    expect(h.holds()).toEqual([TITLE, "Attach the PDF"]);
+    expect(h.app.owner.show(id)!.question).toBe(`Create a Superlist task\nList: “Acme launch” (${ACME})\nTitle: ${TITLE}\nDue: Friday, January 8, 2027\nNotes (1 checklist line becomes a subtask):\n| Agreed in the weekly call.\n| - [ ] Attach the PDF`);
+    // The open request has the name of the list, for the owner's approval. No other table has it, and no audit entry.
+    expect(h.holds()).toEqual([TITLE, "Attach the PDF", "Acme launch"]);
+    expect(new Set(dumpAll(h.db).filter((cell) => cell.value.includes("Acme launch")).map((cell) => `${cell.table}.${cell.column}`))).toEqual(new Set(["pending_requests.operation"]));
     expect(fake.made).toEqual([]);
     h.app.owner.decide(id, "allow_once");
     expect(await h.resume(id)).toMatchObject({ status: "ok", superlist: { created: { task_uuid: NEW_TASK } } });

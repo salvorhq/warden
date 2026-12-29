@@ -78,11 +78,6 @@ export interface SuperlistOperation {
     words: string;
     /** A create in a list, or a read of one: its name in the approval. An older request to read a list has null. */
     list: string | null;
-    /**
-     * Only for the words. false: the name was unique when Warden stored the request. true: another list could have the same name,
-     * so the words have the ID too. Absent, as in an older request: no proof, so the ID shows.
-     */
-    shared?: boolean;
   } | null;
 }
 

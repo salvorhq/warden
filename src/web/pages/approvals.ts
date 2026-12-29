@@ -8,7 +8,7 @@ import { EDIT_CARD, NO_EXACT_RULE, type OwnerSummary } from "../../application/c
 import { GMAIL_CARD, type GmailCard } from "../../gmail/text.js";
 import { BEEPER_REQUEST_ITEM } from "../../beeper/uri.js";
 import { EVENT_URI } from "../../calendar/uri.js";
-import { approvalResource } from "../../superlist/summary.js";
+import { approvalResource, previewQuestion } from "../../superlist/summary.js";
 import { CALENDAR_REQUEST_ITEM } from "../../messages/types.js";
 import { fullLine, oneLine } from "../../text.js";
 import { checkRuleInput, isWriteOperation, RuleInputError } from "../rule-changes.js";
@@ -210,9 +210,10 @@ function exactLine(value: string, limit: number) {
 /** The queue and the bulk handler must agree on what the owner can see before allowing a request. */
 export function queuePreview(r: OwnerSummary, nameOf: AgentNamer = agentName) {
   const first = r.items.find((item) => item.state === "pending");
-  const [question, details] = headline(r);
+  const shown = { ...r, question: previewQuestion(first?.resource, r.question) };
+  const [question, details] = headline(shown);
   const line = r[EDIT_CARD] ? exactLine : queueLine;
-  const title = line(questionTitle(r, nameOf), 100);
+  const title = line(questionTitle(shown, nameOf), 100);
   const summary = line([r[EDIT_CARD] ? details.replaceAll("\n", " · ") : details, first?.description || first?.resource, r.purpose].filter(Boolean).join(" · "), 160);
   const review = isWriteOperation(r.operation?.op) || r.operation?.op === "send" || r[GMAIL_CARD] !== undefined || r.items.length > 1 || title.cut || summary.cut;
   const label = question || r.operation ? `${title.text.replace(/\.$/, "")} from ${nameOf(r.agent)}` : title.text;

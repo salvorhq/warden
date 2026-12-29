@@ -60,8 +60,6 @@ export async function startFakeSuperlist() {
     account: "00000000-0000-4000-8000-0000000000a1" as string | null,
     /** Runs when add_task arrives, before the task exists. A promise delays the answer. */
     onAdd: undefined as (() => void | Promise<void>) | undefined,
-    /** The HTTP status of each get_lists call. undefined: it works. */
-    failLists: undefined as number | undefined,
     /** Runs when a tool call arrives, before Superlist reads its data. A promise delays the answer. */
     onCall: undefined as ((tool: string) => void | Promise<void>) | undefined };
   let base = "";
@@ -87,7 +85,6 @@ export async function startFakeSuperlist() {
         return;
       }
     }
-    if (state.failLists && message?.method === "tools/call" && message.params?.name === "get_lists") { res.writeHead(state.failLists, { "Retry-After": "0" }).end(); return; }
     const server = new McpServer({ name: "fake-superlist", version: "1" });
     const tool = <S extends z.ZodRawShape>(name: string, shape: S, run: (args: z.infer<z.ZodObject<S>>) => unknown) => {
       if (state.drop.includes(name)) return;

@@ -35,13 +35,14 @@ const FAMILY = "family123@group.calendar.google.com";
 const PAGE = "0123456789abcdef0123456789abcdef";
 const NOTION = ["notion:*", `notion:page:${PAGE}`, `notion:database:${PAGE}`];
 const GRANOLA = ["granola:*", "granola:folder:team", "granola:meeting:11111111-1111-4111-8111-111111111111"];
+const SUPERLIST = ["superlist:*", "superlist:inbox", "superlist:list:11111111-1111-4111-8111-111111111111"];
 const GOOGLE_SHARED = ["email:*", "email://addr/friend@mail.example", "email://domain/bank.example",
   "gcal:*", "gcal:calendar:family@group.calendar.google.com", "gcal:event:family@group.calendar.google.com:ev1",
   "gdrive:*", "gdrive:folder:finance", "gdrive:file:budget"];
 const accountRules = (id: string) => [`email:${id}:*`, `email://${id}/msg/m1`, `email://${id}/thread/t1`];
 /** Global rules, vault items and an integration without a disconnect. No removal touches them. */
 const OTHER = ["*", "label:*", "label:legal", "vault:*", "vault://person/dob", "whatsapp:*", "whatsapp://chat/15551234567@s.whatsapp.net"];
-const EVERY = [...NOTION, ...GRANOLA, ...GOOGLE_SHARED, ...accountRules("work"), ...accountRules("home"), ...OTHER];
+const EVERY = [...NOTION, ...GRANOLA, ...SUPERLIST, ...GOOGLE_SHARED, ...accountRules("work"), ...accountRules("home"), ...OTHER];
 
 /** One allow of each source, one deny and one ask on each resource. */
 function seedRules(app: Pick<App, "rules" | "db">, resources = EVERY) {
@@ -69,9 +70,12 @@ const credentials = () => ({
 });
 const googleToken = (refresh = "rt-fictional") => ({ access_token: "at-fictional", refresh_token: refresh, expires_at: Date.now() + 3_600_000,
   scope: `${GMAIL_READONLY} ${CALENDAR_READONLY} ${DRIVE}` });
+/** Superlist credentials of one account and one connection. */
+const superlistOf = (account: string | null, connection: string) => ({ ...credentials(), account, connection });
 function connectAll(app: App, accounts = ["work", "home"]) {
   app.notionVault.save({ ...credentials(), workspace: { id: "w", name: "Example Co" } as never, review: null });
   app.granolaVault.save(credentials());
+  app.superlistVault.save(superlistOf("hash-a", "conn-a"));
   for (const id of accounts) {
     app.emailAccounts.add(id, `sam@${id}.example`, "api");
     app.googleTokens.save(id, googleToken());
@@ -83,7 +87,7 @@ beforeEach(() => { dir = mkdtempSync(join(tmpdir(), "warden-removal-")); process
 afterEach(() => { vi.restoreAllMocks(); delete process.env.WARDEN_HOME; rmSync(dir, { recursive: true, force: true }); });
 
 /** One self-hosted context with its own credential folders. */
-const newApp = (options: Parameters<typeof makeApp>[2] = {}) => makeApp({}, undefined, { notionHome: join(dir, "notion"), granolaHome: join(dir, "granola"), googleHome: join(dir, "google"), ...options });
+const newApp = (options: Parameters<typeof makeApp>[2] = {}) => makeApp({}, undefined, { notionHome: join(dir, "notion"), granolaHome: join(dir, "granola"), superlistHome: join(dir, "superlist"), googleHome: join(dir, "google"), ...options });
 const noSettings = { load: async () => { throw new Error("no config in this test"); }, update: async () => { throw new Error("read-only"); } } as unknown as ConfigProvider;
 const adminOf = (app: App) => localAdmin(app, { settings: noSettings, webTokenPath: join(dir, "web-token") }).admin;
 const allow = (over: Partial<{ agent: string; decision: string; operation: string; note: string; confirmedDrive: boolean }> = {}) =>
@@ -93,6 +97,7 @@ describe("disconnectIntegration", () => {
   it.each([
     ["notion", { provider: "notion" }, NOTION],
     ["granola", { provider: "granola" }, GRANOLA],
+    ["superlist", { provider: "superlist" }, SUPERLIST],
   ] as Array<[string, CredentialRef, string[]]>)("%s: deletes the allow rules of every source and keeps all other rules", (_name, ref, own) => {
     const app = newApp();
     connectAll(app);
@@ -102,7 +107,7 @@ describe("disconnectIntegration", () => {
     expect(disconnectIntegration(app, ref)).toBe(own.length * 3);
     expect(allowed(app)).toEqual(without(own));
     expect(kept(app)).toBe(others);
-    expect((ref.provider === "notion" ? app.notionVault : app.granolaVault).exists()).toBe(false);
+    expect(vault(app, ref.provider as UpstreamId).exists()).toBe(false);
   });
 
   it("Google, another account stays: deletes only the allow rules that name the removed account", () => {
@@ -195,6 +200,8 @@ describe("disconnectIntegration", () => {
     await app.credentials.replace({ provider: "google", account: "work" }, ANY_VERSION, null);
     expect(allowed(app)).toEqual(without(NOTION, GRANOLA, accountRules("work")));
     expect(app.emailAccounts.get("work")).toBeUndefined();
+    await app.credentials.replace({ provider: "superlist" }, ANY_VERSION, null);
+    expect(allowed(app)).toEqual(without(NOTION, GRANOLA, accountRules("work"), SUPERLIST));
   });
 });
 
@@ -209,7 +216,7 @@ describe("events that are not a removal", () => {
     app.googleTokens.save("work", googleToken("rt-new"));
     const version = (await app.credentials.describe()).find((c) => c.ref.provider === "granola")!.version;
     await app.credentials.replace({ provider: "granola" }, version, credentials());
-    for (const ref of [{ provider: "notion" }, { provider: "granola" }, { provider: "google", account: "work" }] as CredentialRef[]) await app.credentials.invalidate(ref);
+    for (const ref of [{ provider: "notion" }, { provider: "granola" }, { provider: "superlist" }, { provider: "google", account: "work" }] as CredentialRef[]) await app.credentials.invalidate(ref);
     app.notionVault.update({ review: { at: "2026-12-28T00:00:00.000Z", hidden: [], missing: [], changed: ["notion-search"] } });
     app.granolaVault.pin(null);
     for (const status of ["needs_reconnect", "unavailable", "ok"] as const) for (const id of ["work", "home"]) app.emailAccounts.setStatus(id, status);
@@ -223,14 +230,15 @@ describe("events that are not a removal", () => {
     connectAll(app);
     writeFileSync(join(dir, "notion", "credentials.enc"), "broken");
     writeFileSync(join(dir, "granola", "credentials.enc"), "broken");
+    writeFileSync(join(dir, "superlist", "credentials.enc"), "broken");
     writeFileSync(join(dir, "google", "work.json"), "broken");
     const admin = adminOf(app);
-    for (const resource of ["notion:*", "granola:*", "email:work:*"]) expect(await admin.rules.create(resource, allow())).toMatchObject({ decision: "allow" });
+    for (const resource of ["notion:*", "granola:*", "superlist:*", "email:work:*"]) expect(await admin.rules.create(resource, allow())).toMatchObject({ decision: "allow" });
   });
 });
 
 describe("an Always allow rule needs a connected integration", () => {
-  const TARGETS = ["notion:*", "granola:*", "email:*", "email:work:*", "email://addr/friend@mail.example", "gcal:*", "gdrive:folder:finance", "whatsapp:*"];
+  const TARGETS = ["notion:*", "granola:*", "superlist:*", "superlist:inbox", "email:*", "email:work:*", "email://addr/friend@mail.example", "gcal:*", "gdrive:folder:finance", "whatsapp:*"];
 
   it.each(TARGETS)("refuses a new allow on %s when it is not connected, and saves deny and ask", async (resource) => {
     const app = newApp({ whatsappSetUp: () => false });
@@ -290,7 +298,7 @@ describe("an Always allow rule needs a connected integration", () => {
     await expect(admin.rules.create("gcal:*", allow())).rejects.toThrow("Google is not connected");
   });
 
-  it.skipIf(process.getuid?.() === 0).each(["notion", "granola"] as const)("a %s folder that Warden cannot access counts as connected, and a missing one does not", async (provider) => {
+  it.skipIf(process.getuid?.() === 0).each(["notion", "granola", "superlist"] as const)("a %s folder that Warden cannot access counts as connected, and a missing one does not", async (provider) => {
     const app = newApp();
     connectAll(app);
     const admin = adminOf(app);
@@ -313,7 +321,8 @@ describe("an Always allow rule needs a connected integration", () => {
 /** Notion or Granola credentials of one workspace. */
 const inWorkspace = (id: string | null) => ({ ...credentials(), workspace: id === null ? null : { id, name: "Example Co" }, review: null });
 const UPSTREAM = [["notion", NOTION], ["granola", GRANOLA]] as Array<["notion" | "granola", string[]]>;
-const vault = (app: App, provider: "notion" | "granola") => provider === "notion" ? app.notionVault : app.granolaVault;
+type UpstreamId = "notion" | "granola" | "superlist";
+const vault = <P extends UpstreamId>(app: App, provider: P) => ({ notion: app.notionVault, granola: app.granolaVault, superlist: app.superlistVault })[provider];
 
 describe.each(UPSTREAM)("another workspace of %s (M1, M2)", (provider, own) => {
   it.each([
@@ -385,6 +394,151 @@ describe.each(UPSTREAM)("another workspace of %s (M1, M2)", (provider, own) => {
     } finally { chmodSync(join(dir, provider), 0o700); }
     expect(app.rules.list()).toEqual(before);
     expect(vault(app, provider).load()!.workspace!.id).toBe("ws-a");
+  });
+});
+
+describe("another account of Superlist", () => {
+  const REF: CredentialRef = { provider: "superlist" };
+  const SECRET = "Send Priya Example the signed offer";
+  /** One request that waits, one that the owner approved, and a waiting Notion request. */
+  function seedRequests(app: App) {
+    const ask = (source: string) => app.pending.create({ agent: "claude", question: null, purpose: `Add ${SECRET}`, taskId: SECRET,
+      items: [{ uri: `${source}:inbox`, description: "d", reason: "r" }], connections: connectionMark(app.db),
+      payload: { connector: source, version: 1, payload: { text: SECRET }, ...(source === "superlist" ? { finished: { text: null } } : {}) } }, 24).id;
+    const ids = [ask("superlist"), ask("superlist")];
+    app.pending.answer(ids[1]!, { "superlist:inbox": "allow_once" });
+    return { ids, notion: ask("notion") };
+  }
+  const superlistRows = (app: App) => JSON.stringify(app.db.prepare("SELECT * FROM pending_requests WHERE id IN (SELECT request_id FROM pending_items WHERE resource LIKE 'superlist:%')").all());
+
+  it.each([
+    ["the same connection", superlistOf("hash-a", "conn-a"), false], ["another account", superlistOf("hash-b", "conn-b"), true],
+    ["the same account with another connection", superlistOf("hash-a", "conn-b"), true], ["no account any more", superlistOf(null, "conn-b"), true],
+    ["another address", { ...superlistOf("hash-a", "conn-b"), resource: "https://other.example/mcp" }, true],
+  ] as Array<[string, ReturnType<typeof superlistOf>, boolean]>)("the credential port, %s", async (_name, next, removed) => {
+    const app = newApp();
+    connectAll(app);
+    seedRules(app);
+    const others = kept(app);
+    const { ids, notion } = seedRequests(app);
+    const mark = connectionMark(app.db);
+    await app.credentials.replace(REF, ANY_VERSION, next);
+    expect(allowed(app)).toEqual(removed ? without(SUPERLIST) : [...EVERY].sort());
+    expect(kept(app)).toBe(others);
+    expect(app.superlistVault.load()).toMatchObject({ account: next.account, connection: next.connection, resource: next.resource });
+    expect(ids.map((id) => app.pending.peek(id)!.items[0]!.state)).toEqual(removed ? ["denied", "denied"] : ["pending", "approved_once"]);
+    expect(superlistRows(app).includes(SECRET)).toBe(!removed);
+    expect(connectionMark(app.db) === mark).toBe(!removed);
+    // The request of another integration stays as it is.
+    expect(app.pending.peek(notion)).toMatchObject({ purpose: `Add ${SECRET}`, task_id: SECRET, items: [{ state: "pending" }] });
+  });
+
+  it.each([
+    ["another account", "hash-a", superlistOf("hash-b", "conn-a")], ["no account any more", "hash-a", superlistOf(null, "conn-a")],
+    ["another address", "hash-a", { ...superlistOf("hash-a", "conn-a"), resource: "https://other.example/mcp" }],
+    ["no account on both sides and another grant", null, { ...superlistOf(null, "conn-a"), tokens: { ...credentials().tokens, refresh_token: "other-refresh" } }],
+  ] as Array<[string, string | null, ReturnType<typeof superlistOf>]>)("the credential port refuses the old connection ID and changes nothing, %s", async (_name, account, next) => {
+    const app = newApp();
+    connectAll(app);
+    app.superlistVault.save(superlistOf(account, "conn-a"));
+    seedRules(app);
+    seedRequests(app);
+    const state = () => [app.rules.list(), superlistRows(app), connectionMark(app.db), app.superlistVault.load(), app.audit.tail(500)];
+    const before = state();
+    await expect(app.credentials.replace(REF, ANY_VERSION, next)).rejects.toThrow("have the connection ID of another connection");
+    expect(state()).toEqual(before);
+  });
+
+  it("new tokens of the same account or the same grant keep the connection ID", async () => {
+    const app = newApp();
+    connectAll(app);
+    seedRules(app);
+    await app.credentials.replace(REF, ANY_VERSION, { ...superlistOf("hash-a", "conn-a"), tokens: { ...credentials().tokens, refresh_token: "newer" } });
+    expect(app.superlistVault.load()!.tokens.refresh_token).toBe("newer");
+    app.superlistVault.save(superlistOf(null, "conn-a"));
+    await app.credentials.replace(REF, ANY_VERSION, { ...superlistOf(null, "conn-a"), tokens: { ...credentials().tokens, access_token: "newer" } });
+    expect(app.superlistVault.load()!.tokens.access_token).toBe("newer");
+    expect(allowed(app)).toEqual([...EVERY].sort());
+  });
+
+  it("no later sign-in gets the connection ID of a connection that ended", async () => {
+    const app = newApp();
+    connectAll(app);
+    disconnectIntegration(app, REF);
+    await expect(app.credentials.replace(REF, null, superlistOf("hash-b", "conn-a"))).rejects.toThrow("have the connection ID of another connection");
+    expect(app.superlistVault.exists()).toBe(false);
+    await app.credentials.replace(REF, null, superlistOf("hash-b", "conn-b"));
+    await app.credentials.replace(REF, ANY_VERSION, superlistOf("hash-c", "conn-c"));
+    for (const id of ["conn-a", "conn-b"]) await expect(app.credentials.replace(REF, ANY_VERSION, superlistOf("hash-d", id))).rejects.toThrow("have the connection ID of another connection");
+    expect(app.superlistVault.load()!.connection).toBe("conn-c");
+  });
+
+  it("a disconnect still removes a damaged file", () => {
+    const app = newApp();
+    connectAll(app);
+    writeFileSync(join(dir, "superlist", "credentials.enc"), "broken");
+    disconnectIntegration(app, REF);
+    expect(app.superlistVault.exists()).toBe(false);
+  });
+
+  it("a disconnect clears the requests, keeps the connection number, and writes no text of the agent to the audit log", () => {
+    const app = newApp();
+    connectAll(app);
+    seedRules(app, SUPERLIST);
+    const { ids, notion } = seedRequests(app);
+    const closed = vi.fn();
+    expect(disconnectIntegration(app, REF, closed)).toBe(SUPERLIST.length * 3);
+    expect(closed.mock.calls).toEqual([[2]]);
+    for (const id of ids) expect(app.pending.peek(id)).toMatchObject({ purpose: "", task_id: null, connections: "0", payload: { payload: { text: null } }, items: [{ state: "denied" }] });
+    expect(app.pending.peek(notion)!.items[0]!.state).toBe("pending");
+    const entries = app.audit.tail(50).map((row) => row.entry);
+    expect(entries.filter((e) => e.status === "rule_deleted" && e.note === "Superlist was disconnected")).toHaveLength(SUPERLIST.length * 3);
+    expect(entries.filter((e) => e.note === "integration_reset")).toHaveLength(2);
+    for (const entry of entries) expect(entry).toMatchObject({ purpose: null, task_id: null });
+    expect(JSON.stringify(entries)).not.toContain(SECRET);
+    expect(app.audit.verify().ok).toBe(true);
+  });
+
+  it("a disconnect of another integration closes no Superlist request", () => {
+    const app = newApp();
+    connectAll(app);
+    const { ids } = seedRequests(app);
+    for (const ref of [{ provider: "notion" }, { provider: "granola" }, { provider: "google", account: "work" }] as CredentialRef[]) disconnectIntegration(app, ref);
+    expect(ids.map((id) => app.pending.peek(id)!.items[0]!.state)).toEqual(["pending", "approved_once"]);
+    expect(superlistRows(app)).toContain(SECRET);
+  });
+
+  it.each(["remove", "closeAll"] as const)("when %s fails, the sign-in, the rules and the requests stay", (step) => {
+    const app = newApp();
+    connectAll(app);
+    seedRules(app);
+    const { ids } = seedRequests(app);
+    const [rules, rows, mark] = [app.rules.list(), superlistRows(app), connectionMark(app.db)];
+    const fail = () => { throw new Error("disk"); };
+    if (step === "remove") vi.spyOn(app.superlistVault, "remove").mockImplementation(fail);
+    else vi.spyOn(app.pending, "closeAll").mockImplementation(fail);
+    const save = vi.fn();
+    expect(() => disconnectIntegration(app, REF)).toThrow("disk");
+    expect(() => replaceCredentials(app, REF, superlistOf("hash-b", "conn-b"), save)).toThrow("disk");
+    expect(save).not.toHaveBeenCalled();
+    expect(app.rules.list()).toEqual(rules);
+    expect(superlistRows(app)).toBe(rows);
+    expect(connectionMark(app.db)).toBe(mark);
+    expect(app.pending.peek(ids[1]!)!.items[0]!.state).toBe("approved_once");
+    expect(app.superlistVault.load()!.connection).toBe("conn-a");
+  });
+
+  it("a damaged file names no account, and a folder without a sign-in has only leftovers", async () => {
+    for (const leave of [() => writeFileSync(join(dir, "superlist", "credentials.enc"), "broken"), () => rmSync(join(dir, "superlist"), { recursive: true })]) {
+      const app = newApp();
+      connectAll(app);
+      seedRules(app);
+      seedRequests(app);
+      leave();
+      await app.credentials.replace(REF, ANY_VERSION, superlistOf("hash-a", "conn-a"));
+      expect(allowed(app)).toEqual(without(SUPERLIST));
+      expect(superlistRows(app)).not.toContain(SECRET);
+    }
   });
 });
 
@@ -492,13 +646,14 @@ describe("a page or a request from the time of a removal (review 3, M2)", () => 
   function twoProcesses() {
     const file = join(dir, "two.db");
     const [cli, web] = [openDb(file), openDb(file)];
-    const options = { notionHome: join(dir, "notion"), granolaHome: join(dir, "granola"), googleHome: join(dir, "google") };
+    const options = { notionHome: join(dir, "notion"), granolaHome: join(dir, "granola"), superlistHome: join(dir, "superlist"), googleHome: join(dir, "google") };
     const make = (db: typeof cli) => buildApp(testConfig(), db, new StubResolver({}), undefined, { ...options, calendarApiFor: () => new FakeCalendarApi() });
     return { cli: make(cli), web: make(web), close: () => { cli.close(); web.close(); } };
   }
-  const REFS = [["notion", { provider: "notion" }], ["granola", { provider: "granola" }], ["email", { provider: "google", account: "work" }]] as Array<[string, CredentialRef]>;
+  const REFS = [["notion", { provider: "notion" }], ["granola", { provider: "granola" }], ["superlist", { provider: "superlist" }], ["email", { provider: "google", account: "work" }]] as Array<[string, CredentialRef]>;
   const connectAgain = (app: App, ref: CredentialRef) => ref.provider === "google"
     ? replaceCredentials(app, ref, googleToken("rt-kim"), () => { app.emailAccounts.add("work", "kim@work.example", "api"); app.googleTokens.save("work", googleToken("rt-kim")); })
+    : ref.provider === "superlist" ? replaceCredentials(app, ref, superlistOf("hash-b", "conn-b"), () => app.superlistVault.save(superlistOf("hash-b", "conn-b")))
     : replaceCredentials(app, ref, inWorkspace("ws-b"), () => vault(app, ref.provider as "notion" | "granola").save(inWorkspace("ws-b") as never));
 
   it.each(REFS)("%s: a page that opens during the removal, or before the new connection, saves no allow rule for it", async (source, ref) => {

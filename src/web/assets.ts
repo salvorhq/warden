@@ -26,6 +26,7 @@ const TYPES: Record<string, string> = {
   "v3-notion.svg": "image/svg+xml",
   "v3-whatsapp.svg": "image/svg+xml",
   "v3-granola.svg": "image/svg+xml",
+  "v3-superlist.svg": "image/svg+xml",
   "v3-github.svg": "image/svg+xml",
   "v3-slack.svg": "image/svg+xml",
   "v3-vault.svg": "image/svg+xml",

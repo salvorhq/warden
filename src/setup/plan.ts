@@ -138,7 +138,7 @@ export function scriptedNote(flags: Record<string, unknown>): string | undefined
   const unused = ["connect", "google-address", "linger", "no-linger", "no-path-edit", "dashboard"].filter((f) => flags[f] !== undefined).map((f) => `--${f}`);
   if (parseSkip(Array.isArray(flags.skip) ? flags.skip as string[] : []).has("home")) unused.push("--skip home");
   if (!unused.length) return undefined;
-  return `Note: the scripted setup does not use ${unused.join(", ")}.${flags.connect === undefined ? "" : " Connect a source later with warden google connect, warden granola connect or warden notion connect."}`;
+  return `Note: the scripted setup does not use ${unused.join(", ")}.${flags.connect === undefined ? "" : " Connect a source later with warden google connect, warden granola connect, warden notion connect or warden superlist connect."}`;
 }
 
 /** True for a package install (npm install -g): compiled code is present and the TypeScript source is not. */
@@ -302,13 +302,22 @@ export function serviceAction(s: { owner: "free" | "ours" | "other"; running: bo
 }
 
 /** The optional sources at the end of setup. WhatsApp is macOS only. */
-export interface Source { id: "google" | "granola" | "notion" | "whatsapp"; label: string }
+export interface Source { id: "google" | "granola" | "notion" | "superlist" | "whatsapp"; label: string }
 
 export function sourceList(os: OsKind, readerBuilt: boolean): Source[] {
-  const list: Source[] = [{ id: "google", label: "Google" }, { id: "granola", label: "Granola" }, { id: "notion", label: "Notion" }];
+  const list: Source[] = [{ id: "google", label: "Google" }, { id: "granola", label: "Granola" }, { id: "notion", label: "Notion" }, { id: "superlist", label: "Superlist" }];
   if (os === "macos") list.push({ id: "whatsapp", label: readerBuilt ? "WhatsApp" : "WhatsApp (builds a reader, needs Rust, takes a few minutes)" });
   return list;
 }
+
+/**
+ * The sources in the order of their numbers in `--connect`. The order of the menu does not matter here, and the numbers are the
+ * same on each OS. Add a new source at the end: a setup command that uses a number must keep its meaning.
+ */
+const CONNECT_NUMBERS: readonly Source[] = [{ id: "google", label: "Google" }, { id: "granola", label: "Granola" }, { id: "notion", label: "Notion" },
+  { id: "whatsapp", label: "WhatsApp" }, { id: "superlist", label: "Superlist" }];
+/** Every source for `--connect`. A source that this computer offers comes from `offered`. */
+export const connectSources = (offered: readonly Source[]): Source[] => CONNECT_NUMBERS.map((source) => offered.find((s) => s.id === source.id) ?? source);
 
 /**
  * The answer to "Which ones?": numbers or names, split on spaces or commas. Empty means none. An unknown entry gives null,

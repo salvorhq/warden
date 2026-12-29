@@ -3,7 +3,7 @@ import { EDIT_CARD, type OwnerSummary } from "../application/connector.js";
 import type { AuditEntry } from "../audit.js";
 import type { Health } from "../doctor.js";
 import { CALENDAR_REQUEST_ITEM, GMAIL_REQUEST_ITEM } from "../messages/types.js";
-import { agentCells, count, fitAgentText, fitCardText, fitExactText, join, text } from "./list-views.js";
+import { agentCells, count, fitAgentText, fitCardText, fitExactText, fitSpacedText, join, text } from "./list-views.js";
 import { cells, clean, isCommand, pad, statusBadge, type Tone, type Ui } from "./ui.js";
 
 type Status = Health["status"];
@@ -23,11 +23,11 @@ function fitFields(ui: Ui, fields: string[], width: number): string[] {
 }
 
 // Reserve space for the actual prefix, including wide glyphs. Repeat the rail on every line.
-function block(ui: Ui, value: string | string[], prefix = "  ", tone?: Tone, quote?: "approval" | "audit", exact = false): string[] {
+function block(ui: Ui, value: string | string[], prefix = "  ", tone?: Tone, quote?: "approval" | "exact" | "card" | "audit"): string[] {
   const rail = quote ? ui.tone("rail", ui.glyphs.rail) + " " : "";
   const indent = " ".repeat(cells(prefix));
   const room = Math.max(2, ui.width - agentCells(clean(prefix + rail)));
-  const body = Array.isArray(value) ? fitFields(ui, value, room) : exact ? fitCardText(value, room, "  ") : fitAgentText(value, room, quote === "approval" ? "  " : "");
+  const body = Array.isArray(value) ? fitFields(ui, value, room) : quote === "exact" ? fitSpacedText(value, room, "  ") : quote === "card" ? fitCardText(value, room, "  ") : fitAgentText(value, room, quote === "approval" ? "  " : "");
   return body.map((s, i) => (i ? indent : prefix) + rail + (tone ? ui.tone(tone, s) : s));
 }
 
@@ -77,6 +77,15 @@ function itemStatus(state: string): Status {
   }
 }
 
+/** What allow and deny do for this request. */
+export function approvalGuidance({ items, operation }: Pick<OwnerSummary, "items" | "operation">): string {
+  if (items.some(i => i.resource === CALENDAR_REQUEST_ITEM)) return "Read the question above in full. Use allow or deny for this one calendar request.";
+  if (items.some(i => i.resource === GMAIL_REQUEST_ITEM)) return "Read the question above in full. Use allow or deny for this one Gmail change.";
+  if (items.some(i => i.resource.startsWith("superlist:"))) return operation?.op === "create"
+    ? "Read the question above in full. Use allow or deny for this one new task." : "Use allow or deny for this one Superlist request.";
+  return "Use allow or deny for one response to this message query.";
+}
+
 export function renderApprovalDetail(ui: Ui, request: OwnerSummary): string[] {
   const { fixed, body } = approvalDetailParts(ui, request, false);
   return [...fixed, ...body];
@@ -87,9 +96,9 @@ export function approvalDetailParts(ui: Ui, request: OwnerSummary, interactive =
   const fixed = header(ui, "approval show", [...(interactive ? [] : [id, agent]), `${request.approval_mode} approval`,
     "expires " + expiry(request.expires_at), request.unreadable ? "unreadable" : ""]);
   const lines: string[] = [];
-  const field = (label: string, value: string | null, quoted = false) => {
+  const field = (label: string, value: string | null, quoted: boolean | "exact" = false) => {
     if (!value || !text(value)) return [];
-    return block(ui, value, "  " + ui.tone("dim", pad(label, 11)), undefined, quoted ? "approval" : undefined);
+    return block(ui, value, "  " + ui.tone("dim", pad(label, 11)), undefined, quoted === "exact" ? quoted : quoted ? "approval" : undefined);
   };
   if (interactive || !request.unreadable) {
     fixed.push(...field("Agent", agent), ...field("Request", id));
@@ -100,11 +109,13 @@ export function approvalDetailParts(ui: Ui, request: OwnerSummary, interactive =
       : { fixed, body: [...warning, "", ...next(ui, `warden approval deny ${id}`), ""] };
   }
   const gmail = items.some(i => i.resource === GMAIL_REQUEST_ITEM);
+  // The notes of a Superlist task are Markdown, so the owner must see each space.
+  const exact = items.some((item) => item.resource.startsWith("superlist:"));
   // The rows of an event card keep every space and sign, so the owner reads exactly what Google gets.
   const question = gmail ? gmailQuestion(ui, request.question ?? "") : request[EDIT_CARD]
-    ? request.question!.split("\n").flatMap((line, i) => block(ui, line, "  " + ui.tone("dim", pad(i === 0 ? "Question" : "", 11)), undefined, "approval", true))
-    : request.question?.split(/\r?\n/).map(text).filter(Boolean)
-      .flatMap((line, i) => field(i === 0 ? "Question" : "", line, true)) ?? [];
+    ? request.question!.split("\n").flatMap((line, i) => block(ui, line, "  " + ui.tone("dim", pad(i === 0 ? "Question" : "", 11)), undefined, "card"))
+    : request.question?.split(/\r?\n/).filter(text)
+      .flatMap((line, i) => field(i === 0 ? "Question" : "", exact ? line : text(line), exact ? "exact" : true)) ?? [];
   if (interactive && question.length) {
     // Pin the first question line even if the operation has many arguments.
     fixed.push(question[0]!);
@@ -135,11 +146,7 @@ export function approvalDetailParts(ui: Ui, request: OwnerSummary, interactive =
   if (interactive) return { fixed, body: lines };
   if (!items.some(i => i.state === "pending")) return { fixed, body: [...lines, ""] };
   if (operation) {
-    const guidance = items.some(i => i.resource === CALENDAR_REQUEST_ITEM)
-      ? "Read the question above in full. Use allow or deny for this one calendar request."
-      : gmail ? "Read the question above in full. Use allow or deny for this one Gmail change."
-      : "Use allow or deny for one response to this message query.";
-    lines.push("", ...block(ui, guidance, "  ", "dim"));
+    lines.push("", ...block(ui, approvalGuidance(request), "  ", "dim"));
   }
   lines.push("", ...next(ui, `warden approval allow ${id}`), ...next(ui, `warden approval deny ${id}`));
   if (items.length > 1) lines.push(...block(ui, "Add --resource <resource> to decide one item.", "  ", "dim"));

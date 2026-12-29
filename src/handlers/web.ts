@@ -385,24 +385,33 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
   const names = (list: TargetLister) => targetCache(list, now, undefined, cache);
   // Notion page titles for rule sentences come from Notion with the owner's token. These web name caches write none to storage.
   const notionNames = names(() => app.notionStatus().state === "ok" ? app.notionTargets() : Promise.resolve([]));
+  // Superlist list names come from Superlist with the owner's token, only when a rule names a list.
+  // The check stays outside the cache: an empty answer from before the first list rule must not hide the name of that rule.
+  const superlistLists = names(async () => (await app.superlistLists()).lists.map((l) => ({ ...l, detail: null })));
+  const listsNamed = () => app.superlistStatus().state === "ok" && app.rules.list().some((r) => kindOf(r.resource) === "superlist-list");
+  const superlistNames = Object.assign(async () => listsNamed() ? superlistLists() : [], {
+    forRules: async () => listsNamed() ? superlistLists.forRules() : [],
+    peek: superlistLists.peek,
+  });
   // calendar names come from Google with the owner's token, for rule targets and sentences. These web name caches write none to storage.
   const calendars = names(async () => (await app.calendar.ownerCalendars()).calendars);
   // Drive folder names come from Google with the owner's token, for rule targets and sentences. These web name caches write none to storage.
   const driveFolders = names(async () => (await app.drive.ownerFolders()).folders);
   // a rule target reads the folders fresh, with the failed and cut-off accounts, so a name is never a guess from a partial list.
   const folderReport = () => app.drive.ownerFolders();
-  const mergeNames = (chats: ChatNames = new Map(), pages: TargetOption[] = [], found: TargetOption[] = [], folders: TargetOption[] = []): ChatNames => {
-    if (!pages.length && !found.length && !folders.length) return chats;
+  const mergeNames = (chats: ChatNames = new Map(), pages: TargetOption[] = [], found: TargetOption[] = [], folders: TargetOption[] = [], lists: TargetOption[] = []): ChatNames => {
+    if (!pages.length && !found.length && !folders.length && !lists.length) return chats;
     const merged = new Map(chats);
     for (const p of pages) merged.set(p.resource, { name: p.name, kind: "notion" });
     for (const c of found) merged.set(c.resource, { name: c.name, kind: "calendar" });
     for (const f of folders) merged.set(f.resource, { name: f.name, kind: "folder" });
+    for (const l of lists) merged.set(l.resource, { name: l.name, kind: "superlist" });
     return merged;
   };
 
-  const chatNames = async () => mergeNames(...await Promise.all([chatNamesOnly(), notionNames(), calendars(), driveFolders()]));
+  const chatNames = async () => mergeNames(...await Promise.all([chatNamesOnly(), notionNames(), calendars(), driveFolders(), superlistNames()]));
   // The Rules list and edit pages only inspect completed answers. The confirmation page has no client refresh.
-  const cachedRuleNames = () => mergeNames(chatNamesOnly.peek(), notionNames.peek(), calendars.peek(), driveFolders.peek());
+  const cachedRuleNames = () => mergeNames(chatNamesOnly.peek(), notionNames.peek(), calendars.peek(), driveFolders.peek(), superlistNames.peek());
 
   function send(res: Reply, status: number, body: string | Uint8Array, type: string, headers: Record<string, string | string[]> = {}): void {
     const out = new Headers();
@@ -1068,16 +1077,18 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
       const pages = kinds.has("notion-page") || kinds.has("notion-database");
       const events = kinds.has("gcal-calendar");
       const folders = kinds.has("gdrive-folder");
+      const lists = kinds.has("superlist-list");
       const names = mergeNames(...await Promise.all([
         chats ? chatNamesOnly.forRules() : undefined,
         pages ? notionNames.forRules() : undefined,
         events ? calendars.forRules() : undefined,
         // The folder form needs suggestions even before the first rule.
         driveFolders.forRules(),
+        lists ? superlistNames.forRules() : undefined,
       ]));
       const labels = ruleLabels(rules, names, [...await knownAgents(), ...await agentIds()], vaultDefault, hosted);
       // The bounded lookups report outages as empty results. Keep useful partial answers.
-      if ((chats || pages || events || folders) && !labels.folders.length && !Object.keys(labels.names).length) return unavailable();
+      if ((chats || pages || events || folders || lists) && !labels.folders.length && !Object.keys(labels.names).length) return unavailable();
       return json(res, 200, labels);
     } catch {
       return unavailable();

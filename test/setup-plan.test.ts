@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { detectOs, gecosName, googleAccountId, isPackagedInstall, keyPlan, LINUX_NOTE, maskKey, nodeMajor, nodeSuitable, ownerNameDefault, parseOsRelease, parseSkip, profileLineFor, profileTarget,
-  parseSourcePicks, parseYesNo, progress, questionsHeader, scriptedNote, serviceAction, setupMode, skippedSteps, sourceList, wardenCommand } from "../src/setup/plan.js";
+  connectSources, parseSourcePicks, parseYesNo, progress, questionsHeader, scriptedNote, serviceAction, setupMode, skippedSteps, sourceList, wardenCommand } from "../src/setup/plan.js";
 
 describe("OS and distro detection", () => {
   it("reads macOS from the platform", () => {
@@ -202,10 +202,10 @@ describe("the service start decision", () => {
 describe("the optional sources", () => {
   const mac = sourceList("macos", false);
   it("lists WhatsApp on macOS only", () => {
-    expect(mac.map((s) => s.id)).toEqual(["google", "granola", "notion", "whatsapp"]);
-    expect(mac[3]!.label).toContain("needs Rust");
-    expect(sourceList("macos", true)[3]!.label).toBe("WhatsApp");
-    expect(sourceList("linux", false).map((s) => s.id)).toEqual(["google", "granola", "notion"]);
+    expect(mac.map((s) => s.id)).toEqual(["google", "granola", "notion", "superlist", "whatsapp"]);
+    expect(mac[4]!.label).toContain("needs Rust");
+    expect(sourceList("macos", true)[4]!.label).toBe("WhatsApp");
+    expect(sourceList("linux", false).map((s) => s.id)).toEqual(["google", "granola", "notion", "superlist"]);
   });
   it("reads numbers and names, with spaces or commas", () => {
     expect(parseSourcePicks("1 3", mac)!.map((s) => s.id)).toEqual(["google", "notion"]);
@@ -213,9 +213,15 @@ describe("the optional sources", () => {
     expect(parseSourcePicks("2 2", mac)!.map((s) => s.id)).toEqual(["granola"]);
     expect(parseSourcePicks("", mac)).toEqual([]);
   });
+  it("keeps the number of each source in --connect, on each OS (review 4 M3)", () => {
+    for (const list of [mac, sourceList("linux", false)]) {
+      expect(["1", "2", "3", "4", "5"].map((n) => parseSourcePicks(n, connectSources(list))![0]!.id)).toEqual(["google", "granola", "notion", "whatsapp", "superlist"]);
+      expect(parseSourcePicks("6", connectSources(list))).toBeNull();
+    }
+  });
   it("refuses an unknown pick", () => {
-    expect(parseSourcePicks("5", mac)).toBeNull();
-    expect(parseSourcePicks("4", sourceList("linux", false))).toBeNull();
+    expect(parseSourcePicks("6", mac)).toBeNull();
+    expect(parseSourcePicks("5", sourceList("linux", false))).toBeNull();
     expect(parseSourcePicks("slack", mac)).toBeNull();
   });
   it("derives the Google account ID from the address", () => {

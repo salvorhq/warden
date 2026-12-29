@@ -1,6 +1,6 @@
 import type { ToolChange } from "../../audit.js";
 import type { AgentRow } from "../../agents.js";
-import type { GranolaStatus, NotionStatus } from "../../app.js";
+import type { GranolaStatus, NotionStatus, SuperlistStatus } from "../../app.js";
 import type { CalendarAccess } from "../../calendar/accounts.js";
 import type { DriveAccess } from "../../drive/accounts.js";
 import type { GmailAccess } from "../../gmail/accounts.js";
@@ -23,6 +23,8 @@ export interface ConnectionsView {
   notion: NotionStatus;
   /** local facts only. The page never calls Granola. Absent means not connected. */
   granola?: GranolaStatus;
+  /** local facts only. The page never calls Superlist. Absent, or a hosted page: there is no row. */
+  superlist?: SuperlistStatus;
   /** one entry for each Google account. Local facts only: the stored token scopes. */
   calendar: CalendarAccess[];
   /** one entry for each Google account. Local facts only: the stored token scopes. */
@@ -34,9 +36,9 @@ export interface ConnectionsView {
   /** Only a hosted service with the WhatsApp bridge gives it. `paired`: a Mac is paired, also while it is offline. */
   whatsappBridge?: { paired: boolean };
   /** trust from config.yaml, and the newest automatic accepts from the audit log. Read-only. */
-  trust?: { granola: boolean; notion: boolean; gmail: boolean; accepted: Array<{ seq: number; ts: string; change: ToolChange }>;
+  trust?: { granola: boolean; notion: boolean; gmail: boolean; superlist?: boolean; accepted: Array<{ seq: number; ts: string; change: ToolChange }>;
     /** The settings in config.yaml: the default (auto) and each connector's own key. undefined: follows the default. */
-    modes?: { auto: boolean; granola?: boolean | undefined; notion?: boolean | undefined; gmail?: boolean | undefined } | undefined };
+    modes?: { auto: boolean; granola?: boolean | undefined; notion?: boolean | undefined; gmail?: boolean | undefined; superlist?: boolean | undefined } | undefined };
 }
 
 export { CONNECTOR_IDS, CONNECTOR_NAME, isConnectorId, type ConnectorId } from "../services.js";
@@ -87,7 +89,7 @@ export interface AttentionItem { id: ConnectorId; anchor: string; name: string; 
 /** the icon of each connector, also for the overview. Granola uses its official symbol, as on the public site. */
 export const CONNECTOR_ICON: Record<ConnectorId, string> = {
   gmail: "v3-gmail.svg", "google-calendar": "v3-calendar.svg", "google-drive": "v3-drive.svg",
-  notion: "v3-notion.svg", granola: "v3-granola.svg", whatsapp: "v3-whatsapp.svg",
+  notion: "v3-notion.svg", granola: "v3-granola.svg", superlist: "v3-superlist.svg", whatsapp: "v3-whatsapp.svg",
 };
 export const icon = (file: string, assets: AssetUrls) => html`<span class="tile"><img src="${assets.url(file)}" width="20" height="20" alt=""></span>`;
 
@@ -122,7 +124,7 @@ const bridged = (s: ServiceRow, c: Pick<TableContext, "hosted">) => c.hosted && 
 
 const resource: Record<ConnectorId, string> = {
   gmail: "Email", "google-calendar": "Calendar events", "google-drive": "Files",
-  notion: "Shared pages", granola: "Meeting notes and transcripts", whatsapp: "Chats",
+  notion: "Shared pages", granola: "Meeting notes and transcripts", superlist: "Lists and tasks", whatsapp: "Chats",
 };
 
 function statePill(s: ServiceRow): Raw | "" {
@@ -315,7 +317,7 @@ ${problemList("gmail", broken, hosted)}
 ${hosted ? connectLink("gmail", "Add account") : popover("Add account", "", GMAIL_CONNECT, "Add a Google account")}</div>`);
 }
 
-/* Notion, Granola and WhatsApp: one connection each. */
+/* Notion, Granola, Superlist and WhatsApp: one connection each. */
 
 const NOTION_PROBLEM: Record<Exclude<NotionStatus["state"], "ok" | "not_connected">, string> = {
   unreadable: "Warden cannot read its Notion sign-in.",
@@ -349,6 +351,26 @@ function granolaService(g: GranolaStatus): ServiceRow {
   return { ...base, state: "error", count: null, problems: [problem] };
 }
 
+const SUPERLIST_PROBLEM: Record<Exclude<SuperlistStatus["state"], "ok" | "not_connected">, string> = {
+  unreadable: "Warden cannot read its Superlist sign-in.",
+  not_checked: "Warden has not checked Superlist's tools yet.",
+  blocked: "Warden paused Superlist because one of its tools changed.",
+};
+
+function superlistService(s: SuperlistStatus): ServiceRow {
+  const base = { id: "superlist" as const, iconFile: CONNECTOR_ICON.superlist, about: "Read lists and tasks. Each new task asks you, unless a custom rule allows it.", connect: upstreamConnect("superlist"),
+    disconnect: html`<p>Run this on the server:</p><p>${command("warden superlist disconnect")}</p>
+<p class="hint">This deletes the sign-in that Warden stored, and every rule that allows Superlist. Your Deny and Ask rules stay.</p>`,
+    write: true, access: "Read lists and tasks, add a task with approval unless a custom rule allows it", account: null };
+  if (s.state === "not_connected") return { ...base, state: "new", count: null, problems: [] };
+  if (s.state === "ok") return { ...base, state: "ok", count: "1 account", problems: [], details: facts([["Tools", "Checked and pinned"]]) };
+  const reauth = s.state === "unreadable";
+  const fix = reauth ? html`<p>Run this on the server:</p><p>${command("warden superlist connect")}</p>
+<p class="hint">For another account, Warden deletes every rule that allows Superlist and closes the open requests. Your Deny and Ask rules stay.</p>`
+    : html`<p>Run this on the server:</p><p>${command("warden superlist check")}</p><p class="hint">To accept the tools, run ${command("warden superlist check --accept")}.</p>`;
+  return { ...base, state: "error", count: null, problems: [{ name: "Superlist", text: SUPERLIST_PROBLEM[s.state], action: reauth ? "Reconnect" : "Review", reauth, fix }] };
+}
+
 const WHATSAPP_PROBLEM: Record<string, string> = {
   missing: "Warden cannot find your WhatsApp messages.",
   permission: "Warden is not allowed to read your WhatsApp messages.",
@@ -376,15 +398,16 @@ function whatsappService(wa: ConnectionsView["whatsapp"], now: number, bridge?: 
 
 /** Rules needs only the local account and credential state of these services. */
 export function cloudConnectors(view: Omit<ConnectionsView, "agents" | "whatsapp">, now: number, hosted = false): ServiceRow[] {
-  return [...googleServices(googleAccounts(view), now, view.gmail !== undefined, hosted), notionService(view.notion, now), granolaService(view.granola ?? { state: "not_connected" })];
+  return [...googleServices(googleAccounts(view), now, view.gmail !== undefined, hosted), notionService(view.notion, now), granolaService(view.granola ?? { state: "not_connected" }),
+    ...(view.superlist && !hosted ? [superlistService(view.superlist)] : [])];
 }
 
-/** the six connectors, in a fixed order. */
+/** the connectors of this host, in a fixed order. */
 export function connectors(view: Omit<ConnectionsView, "agents">, now: number, hosted = false): ServiceRow[] {
   return [...cloudConnectors(view, now, hosted), whatsappService(view.whatsapp, now, view.whatsappBridge)];
 }
 
-const UPSTREAM_NAME: Record<ToolChange["upstream"], string> = { granola: "Granola", notion: "Notion", gmail: "Gmail (MCP)" };
+const UPSTREAM_NAME: Record<ToolChange["upstream"], string> = { granola: "Granola", notion: "Notion", gmail: "Gmail (MCP)", superlist: "Superlist" };
 
 /**
  * the tool change settings. A form writes config.yaml (POST /tool-changes, CSRF-checked). Strict by default.
@@ -406,7 +429,7 @@ ${info("trust-info", "Tool changes", html`${intro}${details}`)}</div>` : ""}
 ${returnTo === "/settings" && !t.modes ? html`<p class="hint">The settings cannot be read.</p>` : ""}
 ${compact ? "" : intro}
 ${t.modes ? html`<dl class="facts"><dt>Default for all connectors</dt><dd>${choice("all", [["strict", "Strict"], ["auto", "Auto-accept"]], t.modes.auto ? "auto" : "strict")}</dd></dl>` : ""}
-<dl class="facts">${row("granola", t.granola)}${row("notion", t.notion)}${row("gmail", t.gmail)}</dl>
+<dl class="facts">${row("granola", t.granola)}${row("notion", t.notion)}${row("gmail", t.gmail)}${hosted || t.superlist === undefined ? "" : row("superlist", t.superlist)}</dl>
 ${compact ? "" : details}
 </section>`;
 }
@@ -431,7 +454,7 @@ export const needAttention = (view: ConnectionsView, now: number): number => att
 export function connectInfo(id: ConnectorId, hosted: boolean) {
   if (hosted && id === "whatsapp") return info(`connect-info-${id}`, CONNECTOR_NAME[id], html`${BRIDGE_ABOUT}`);
   const readOnly = ["granola", "whatsapp"].includes(id) || (id === "gmail" && hosted);
-  const scope = readOnly ? "Warden requests read-only access." : hosted
+  const scope = id === "superlist" ? "Superlist gives access to your full account. Warden only reads lists and tasks, and adds a task when you or a custom rule allow it." : readOnly ? "Warden requests read-only access." : hosted
     ? "Check the permissions before you connect. Choose read-only access if you do not want changes."
     : "Check the read and write permissions before you connect.";
   return info(`connect-info-${id}`, CONNECTOR_NAME[id], html`${resource[id]}. ${scope}`);

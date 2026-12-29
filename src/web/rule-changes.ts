@@ -4,6 +4,7 @@ import type { DriveOptIn, RuleOperation, WriteRuleOperation } from "../messages/
 import type { RuleRow, RuleStore } from "../rules.js";
 import type { RuleDecision } from "../types.js";
 import { ACCOUNT_SCOPE } from "../messages/email/uri.js";
+import { INBOX, listIdOf } from "../superlist/types.js";
 import { ruleAgent, takesOperation } from "./targets.js";
 import { RULE_OPERATIONS, RuleChangedError } from "../rules.js";
 import { removalVersions, type VaultDefaultOf } from "./pages/rules.js";
@@ -32,7 +33,7 @@ export interface SourceWrites {
 /**
  * Shared connector prep: one map from source to its write operations. A source is the part of the resource before the
  * first ':' (notion:page:<id> is "notion"). A source that is not in the map has no write operations.
- * Notion, Google Calendar and Google Drive each keep their own limits here, never a text union.
+ * Notion, Google Calendar, Google Drive and Superlist each keep their own limits here, never a text union.
  */
 export const SOURCE_WRITES: Readonly<Record<string, SourceWrites>> = Object.freeze({
   notion: {
@@ -49,6 +50,11 @@ export const SOURCE_WRITES: Readonly<Record<string, SourceWrites>> = Object.free
     label: "Google Drive", writes: new Set<WriteRuleOperation>(["create", "update", "move"]),
     writeAllowOn: (resource: string) => /^gdrive:folder:[A-Za-z0-9_-]{1,200}$/.test(resource),
     writeAllowError: "To let an agent change files without asking you, choose one Drive folder.", digest: false,
+  },
+  superlist: {
+    label: "Superlist", writes: new Set<WriteRuleOperation>(["create"]),
+    writeAllowOn: (resource: string) => resource === INBOX || listIdOf(resource) !== null,
+    writeAllowError: "To let an agent add tasks without asking you, choose one Superlist list or the inbox.", digest: false,
   },
 });
 
@@ -151,7 +157,7 @@ export function checkRuleInput(resource: string, input: RuleInput, sources = SOU
   if (!DECISIONS.has(input.decision)) throw new RuleInputError("Choose what Warden does: allow, deny or ask.");
   const operation = input.operation || "*";
   if (!OPERATIONS.has(operation)) throw new RuleInputError("Choose one kind of request, or any.");
-  if (operation !== "*" && !takesOperation(resource)) throw new RuleInputError("Only email, WhatsApp, Granola, Notion, calendar and Google Drive rules can limit the kind of request.");
+  if (operation !== "*" && !takesOperation(resource)) throw new RuleInputError("Only email, WhatsApp, Granola, Notion, Superlist, calendar and Google Drive rules can limit the kind of request.");
   // Warden never stores 'primary' as a calendar ID. Agent calls use the real ID, so such a rule would never match.
   if (/^gcal:(?:calendar|event):primary(?::|$)/i.test(resource)) throw new RuleInputError("Choose the calendar by its name or ID, not 'primary'.");
   checkWriteRule(resource, operation, input.decision, sources);
@@ -237,7 +243,7 @@ export class RuleChanges {
     return this.db.transaction(() => {
       const rows = this.rules.list().filter((row) => row.decision === "allow" && matches(row.resource));
       for (const row of rows) {
-        this.rules.remove(row.id);
+        if (!this.rules.remove(row.id)) throw new Error("A rule could not be removed.");
         this.log("delete", row.id, row, undefined, note);
       }
       return rows.length;

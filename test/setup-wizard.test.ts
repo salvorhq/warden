@@ -135,7 +135,7 @@ describe("setup wizard", { timeout: 4000 }, () => {
     const { code, text } = await wizard([YES, KEY_ANSWER, pick("Which sources", "a"), pick("Google client ID"), pick("Which agents")], {}, { platform: "linux" });
     expect(code).toBe(0);
     expect(text).toMatch(/· WhatsApp +macOS only/);
-    expect(commands.map(([id]) => id)).toEqual(["granola", "notion"]);
+    expect(commands.map(([id]) => id)).toEqual(["granola", "notion", "superlist"]);
     expect(text).toContain("also after you log out");
     expect(text).not.toMatch(/this Mac/i);
   });
@@ -166,6 +166,11 @@ describe("setup wizard", { timeout: 4000 }, () => {
     expect(code).toBe(0);
     expect(installed.filter(label => label === "dev.warden.whatsapp")).toHaveLength(1);
     expect(commands).toEqual([["whatsapp", "check"]]);
+  });
+
+  it.each([["4", "whatsapp", "check"], ["5", "superlist", "connect"]])("--connect %s is %s (review 4 M3)", async (number, source, command) => {
+    await wizard([], { defaults: true, connect: [number] }, { connect: { openUrl: () => {}, remote: false, readerBuilt: () => true } });
+    expect(commands).toEqual([[source, command]]);
   });
 
   it("checks a built WhatsApp reader with --skip services --connect whatsapp", async () => {

@@ -48,6 +48,9 @@ async function httpError(res: Response): Promise<GmailHttpError> {
   return new GmailHttpError(res.status, limited, retryAfter(res.headers.get("retry-after")));
 }
 
+/** draftsSince reads this many pages of 500 drafts at most. */
+const MAX_DRAFT_PAGES = 10;
+
 /** The ID of a Gmail message, draft, thread or label. */
 export const GMAIL_ID = /^[A-Za-z0-9_-]{1,128}$/;
 
@@ -393,6 +396,19 @@ export class GmailWriteApi {
     if (d.id !== draftId) throw new SourceUnavailableError("Gmail returned another draft.");
     if (base64UrlBytes(d.message.raw) === null) throw new SourceUnavailableError("Gmail returned an invalid draft.");
     return { raw: d.message.raw, messageId: d.message.id, threadId: d.message.threadId };
+  }
+  /** Each draft that is not older than this time, the newest first. An incomplete list is an error. */
+  async draftsSince(since: Date): Promise<SavedDraft[]> {
+    const q = encodeURIComponent(`after:${Math.floor(since.getTime() / 1000)}`);
+    const page = z.object({ drafts: z.array(savedDraftSchema).optional(), nextPageToken: z.string().min(1).optional() });
+    const drafts: SavedDraft[] = [];
+    let next: string | undefined;
+    for (let pages = 0; pages < MAX_DRAFT_PAGES; pages++) {
+      const found = parse(page, await this.request("GET", `/drafts?maxResults=500&q=${q}${next ? `&pageToken=${encodeURIComponent(next)}` : ""}`));
+      drafts.push(...(found.drafts ?? []).map((draft) => saved(draft)));
+      if (!(next = found.nextPageToken)) return drafts;
+    }
+    throw new SourceUnavailableError("Gmail has too many drafts.");
   }
   /**
    * Every message of a thread, the oldest first, also a draft and a message in Trash. null: no such thread.

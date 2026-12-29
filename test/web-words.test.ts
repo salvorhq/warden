@@ -16,7 +16,7 @@ const s = (resource: string, decision: Decision, agent = "*", operation = "*", n
 
 describe("rule sentences", () => {
   it("reads naturally for the examples", () => {
-    expect(s("email:personal:*", "ask", "grok-bot")).toBe("Always ask before Grok Bot reads email in your personal account");
+    expect(s("email:personal:*", "ask", "grok-bot")).toBe("Always ask before Grok Bot reads or saves a new draft in email in your personal account");
     expect(s("email://addr/x@y.example", "allow")).toBe("Always allow any agent to read emails from x@y.example");
     expect(s(MUM, "deny", "claude")).toBe("Never let Claude read the WhatsApp chat with Mum");
   });
@@ -40,12 +40,15 @@ describe("rule sentences", () => {
   for (const [resource, phrase, kind] of TARGETS) {
     for (const decision of ["allow", "deny", "ask"] as const) {
       it(`${kind}, ${decision}`, () => {
-        // A Gmail or label Deny for all actions has its own words. The hosted service only reads Gmail, so it keeps these.
-        if (decision !== "deny" || !kind.startsWith("email-") && kind !== "label") {
+        const mail = kind.startsWith("email-") || kind === "label";
+        // A Gmail or label Deny or Ask for all actions has its own words.
+        if (decision === "allow" || !kind.startsWith("email-") && kind !== "label") {
           expect(s(resource, decision)).toBe(`${LEAD[decision]("any agent")} ${phrase}`);
           expect(s(resource, decision, "claude-code")).toBe(`${LEAD[decision]("Claude Code")} ${phrase}`);
         }
-        expect(ruleSentence({ agent: "*", resource, operation: "*", decision }, NAMES, undefined, true)).toBe(`${LEAD[decision]("any agent")} ${phrase}`);
+        // The forms of the hosted service name no Gmail change, but an Ask there also covers a new draft.
+        const lead = mail && decision === "ask" ? "Always ask before any agent reads or saves a new draft in" : LEAD[decision]("any agent");
+        expect(ruleSentence({ agent: "*", resource, operation: "*", decision }, NAMES, undefined, true)).toBe(`${lead} ${phrase}`);
       });
     }
   }
@@ -53,7 +56,9 @@ describe("rule sentences", () => {
   it.each([
     ["email:*", "all your email"], ["email:work:*", "email in your work account"],
     ["email://addr/x@y.example", "email with x@y.example"], ["email://domain/bank.example", "email with anyone at bank.example"], ["label:legal", "anything labelled legal"],
-  ])("a Gmail Deny for all actions on %s names reads, changes and sends", (resource, phrase) => {
+  ])("a Gmail Deny for all actions on %s names reads, changes and sends, and an Ask names reads and new drafts", (resource, phrase) => {
+    expect(s(resource, "ask")).toBe(`Always ask before any agent reads or saves a new draft in ${phrase}`);
+    expect(s(resource, "ask", "claude-code")).toBe(`Always ask before Claude Code reads or saves a new draft in ${phrase}`);
     expect(s(resource, "deny")).toBe(`Never let any agent read, change or send ${phrase}`);
     expect(s(resource, "deny", "claude-code")).toBe(`Never let Claude Code read, change or send ${phrase}`);
   });
@@ -94,6 +99,14 @@ describe("rule sentences", () => {
     expect(s(MUM, "allow", "claude-code", "read")).toBe("Always allow Claude Code to open and read the WhatsApp chat with Mum");
     expect(s("label:legal", "deny", "*", "digest")).toBe("Never let any agent get a digest of anything labelled legal");
     expect(s("whatsapp:*", "ask", "*", "search")).toBe("Always ask before any agent searches all your WhatsApp chats");
+  });
+
+  it("the form script has the same words for an Ask that covers new drafts, and an Ask for one kind of request keeps its words", () => {
+    const words = "reads or saves a new draft in";
+    expect(verbTable()).toMatchObject({ "ask|*|0": "reads", "ask|*|0|gmail": words, "ask|*|0|label": words, "allow|*|0|gmail": "to read" });
+    expect(verbTable(true)).toMatchObject({ "ask|*|0": "reads", "ask|*|0|mail": words });
+    for (const operation of ["read", "search", "digest"]) expect(s("email:*", "ask", "*", operation)).not.toContain("draft");
+    expect(s("notion:*", "ask")).toBe("Always ask before any agent reads all your Notion pages");
   });
 
   it("gives the form script one verb for each decision and operation", () => {

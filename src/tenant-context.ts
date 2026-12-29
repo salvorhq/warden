@@ -16,6 +16,7 @@ import { DrivePolicy } from "./drive/policy.js";
 import { GMAIL_WRITE_TOOLS, gmailAccess } from "./gmail/accounts.js";
 import { GmailWriteApi } from "./gmail/api.js";
 import { GmailFlow } from "./gmail/flow.js";
+import { LostDrafts } from "./gmail/lost-drafts.js";
 import { currentOrigins, draftOrigins, messageOrigins, ownDraftHash, readOrigins, savedDraftHash } from "./gmail/origins.js";
 import { GmailWritePolicy } from "./gmail/policy.js";
 import { FeedbackStore } from "./feedback.js";
@@ -444,8 +445,13 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
   const emailPolicy = new EmailPolicy(rules, labels, config.thresholds.purpose_fit_min);
   // Hosted: requests and handles bind the connection ID of the token port (GoogleTokenInfo.generation, review round 1, M5).
   const connection = (id: string) => connectionOf(tokens, id);
+  // Without the Gmail writes, Warden saves no draft, so it never looks for one.
+  const gmailWrites = ports.gmailWriteFetch;
+  const gmailWriteApi = !gmailWrites ? null : (a: EmailAccountRow) => new GmailWriteApi({ base: config.email.google.gmail_api, fetchImpl: gmailWrites,
+    bearer: () => tokens.fresh(a.id), refresh: () => tokens.invalidate(a.id) });
+  const lostDrafts = gmailWriteApi && new LostDrafts({ db, audit, now, account: (id) => emailAccounts.get(id), apiFor: gmailWriteApi });
   const emailMessages = new EmailFlow({ source: emailSource, policy: emailPolicy, config, now, lifecycle, attachments: attachmentStore, hosted: profile.hosted,
-    originsOf: (accountId, messages) => readOrigins(db, accountId, messages), ...(profile.hosted ? { connection } : {}) });
+    originsOf: (accountId, messages) => readOrigins(db, accountId, messages), ...(lostDrafts ? { findLostDrafts: (accountId: string) => lostDrafts.find(accountId) } : {}), ...(profile.hosted ? { connection } : {}) });
   const extract = ports.attachmentText.slots;
   const attachments = new AttachmentService({ store: attachmentStore, audit, maxBytes: config.attachments.max_bytes, now, transaction, hosted: profile.hosted,
     text: textLimits(config.attachments.text),
@@ -514,13 +520,11 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
     apiFor: options.driveApiFor ?? ((a) => new GoogleDriveApi({ base: config.email.google.drive_api, upload: config.email.google.drive_upload, account: a.id,
       fetchImpl: googleFetch, bearer: googleBearer(a.id), refresh: () => tokens.invalidate(a.id) })) });
   // Without the port, this context registers no Gmail connector, so it has no Gmail write path at all.
-  const { gmailWriteFetch } = ports;
-  const gmail = !gmailWriteFetch ? null : new GmailFlow({ accounts: emailAccounts, tokens, now, lifecycle, ownerAliases: () => config.email.owner_aliases,
+  const gmail = !gmailWriteApi || !lostDrafts ? null : new GmailFlow({ accounts: emailAccounts, tokens, now, lifecycle, ownerAliases: () => config.email.owner_aliases,
     savedDraftHash: (accountId, draftId) => savedDraftHash(db, accountId, draftId), ownDraftHash: (agent, accountId, draftId) => ownDraftHash(db, agent, accountId, draftId),
     originsOf: (draftId) => draftOrigins(db, draftId), originsOfMessage: (messageId, threadId) => messageOrigins(db, messageId, threadId), originsNow: (query) => currentOrigins(db, query),
     policy: new GmailWritePolicy(rules, labels, emailPolicy, config.thresholds.purpose_fit_min),
-    apiFor: (a) => new GmailWriteApi({ base: config.email.google.gmail_api, fetchImpl: gmailWriteFetch,
-      bearer: () => tokens.fresh(a.id), refresh: () => tokens.invalidate(a.id) }) });
+    apiFor: gmailWriteApi, findLostDrafts: (accountId) => lostDrafts.find(accountId) });
   // A fixture source without a test folder is always on, as before this fix.
   const fixtureOnly = options.granolaSource !== undefined && options.granolaHome === undefined;
   const granolaStatus = (): GranolaStatus => fixtureOnly ? { state: "ok" } : readGranolaStatus(() => granolaVault.load());

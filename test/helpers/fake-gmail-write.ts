@@ -111,7 +111,7 @@ export class FakeMailbox {
     const call: GmailCallRecord = { method, path, body: init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : null, token: new Headers(init?.headers).get("authorization") };
     this.calls.push(call);
     await this.before?.(call);
-    if (method === "GET") return this.nextRead.shift() ?? this.read(path, url.searchParams.get("format"));
+    if (method === "GET") return this.nextRead.shift() ?? this.read(path, url.searchParams.get("format"), url.searchParams.get("q"));
     const mode = this.nextWrite.shift();
     if (mode instanceof Response) return mode;
     if (typeof mode === "number") return Response.json({ error: { code: mode } }, { status: mode });
@@ -120,8 +120,13 @@ export class FakeMailbox {
     return mode === "invalid" ? Response.json({ unexpected: true }) : answer;
   };
 
-  private read(path: string, format: string | null): Response {
+  private read(path: string, format: string | null, q: string | null): Response {
     const [, kind, id] = path.split("/");
+    // As Gmail: the newest one first. Only `after:` counts here. A draft of the fake without a time always matches.
+    if (path === "/drafts") {
+      const after = Number(/^after:(\d+)$/.exec(q ?? "")?.[1] ?? 0) * 1000;
+      return Response.json({ drafts: [...this.drafts].filter(([, m]) => !m.internalDate || Number(m.internalDate) >= after).reverse().map(([draft, m]) => ({ id: draft, message: { id: m.id, threadId: m.threadId } })) });
+    }
     if (kind === "labels") return Response.json({ labels: this.labels });
     // As Gmail: a draft is also a message, with a message ID of its own.
     const found = kind === "drafts" ? this.drafts.get(id!) : this.messages.get(id!) ?? [...this.drafts.values()].find((m) => m.id === id);

@@ -216,25 +216,30 @@ const SOURCE_VERB: Record<VerbSource, Record<string, [string, string]>> = {
     delete: ["delete drafts or trash messages in", "deletes drafts or trashes messages in"],
   },
   label: {},
+  mail: {},
 };
 /** "label": a rule on a label of self-hosted Warden. Its Deny also stops each change and each send in Gmail (GmailWritePolicy). */
-export type VerbSource = "gcal" | "gdrive" | "gmail" | "label" | "superlist";
+/** "mail": an email or label rule of the hosted service. Its forms offer no Gmail change, but an Ask for all actions also asks before a new draft there. */
+export type VerbSource = "gcal" | "gdrive" | "gmail" | "label" | "mail" | "superlist";
 const GMAIL_SOURCES: ReadonlySet<VerbSource | null> = new Set<VerbSource | null>(["gmail", "label"]);
 /** A Gmail Deny for all actions also stops each change and each send. An Allow for all actions is about reads only. An Ask for all actions also asks before a new draft (GmailWritePolicy). */
 const GMAIL_DENY_ALL = "read, change or send";
 /** A Gmail Deny for reads stops the same changes and sends (GmailWritePolicy). Its words differ, because searches stay open. */
 const GMAIL_DENY_READ = "open, read, change or send";
+/** An Ask for all actions also asks before a new draft (GmailWritePolicy). Without a rule, a new draft needs no approval. */
+const ASK_ALL_DRAFTS = "reads or saves a new draft in";
 /** A Deny on Gmail or on a label that also stops each change and each send. */
 export const deniesGmailWrites = (rule: Omit<RuleLike, "agent">, hosted = false): boolean =>
   GMAIL_SOURCES.has(verbSourceOf(rule.resource, hosted)) && rule.decision === "deny" && (rule.operation === "*" || rule.operation === "read");
-/** The source whose own verbs a rule on this resource uses, or null. `hosted`: the hosted service only reads Gmail, so it has no Gmail verbs. */
-export const verbSourceOf = (resource: string, hosted = false): VerbSource | null => isCalendarResource(resource) ? "gcal" : isDriveResource(resource) ? "gdrive" : resource.startsWith("superlist:") ? "superlist" : hosted ? null : /^email:/.test(resource) ? "gmail" : kindOf(resource) === "label" ? "label" : null;
+/** The source whose own verbs a rule on this resource uses, or null. `hosted`: the rules of the hosted service name no Gmail change, so it has no Gmail verbs. */
+export const verbSourceOf = (resource: string, hosted = false): VerbSource | null => isCalendarResource(resource) ? "gcal" : isDriveResource(resource) ? "gdrive" : resource.startsWith("superlist:") ? "superlist" : /^email:/.test(resource) ? hosted ? "mail" : "gmail" : kindOf(resource) === "label" ? hosted ? "mail" : "label" : null;
 
 /** The verb after the agent: "to read" (allow), "read" (deny), "reads" (ask). A vault rule uses "get". */
 export function verbPhrase(decision: Decision, operation: string, vault: boolean, source: VerbSource | null = null): string {
   if (!vault && source === "gcal" && decision === "allow" && operation === "update") return "to change events without guests in";
   if (!vault && GMAIL_SOURCES.has(source) && decision === "deny" && operation === "*") return GMAIL_DENY_ALL;
   if (!vault && GMAIL_SOURCES.has(source) && decision === "deny" && operation === "read") return GMAIL_DENY_READ;
+  if (!vault && decision === "ask" && operation === "*" && (source === "mail" || GMAIL_SOURCES.has(source))) return ASK_ALL_DRAFTS;
   const [base, third] = vault ? VAULT_VERB : (source ? SOURCE_VERB[source][operation] : undefined) ?? OPERATION_VERB[operation] ?? OPERATION_VERB["*"]!;
   return decision === "allow" ? `to ${base}` : decision === "deny" ? base : third;
 }
@@ -249,8 +254,9 @@ export function verbTable(hosted = false): Record<string, string> {
       for (const op of Object.keys(SOURCE_VERB[source])) if (!(hosted && (source === "gcal" ? op !== "create" : op === "delete"))) out[`${d}|${op}|0|${source}`] = verbPhrase(d, op, false, source);
     }
     if (!hosted) for (const op of ["*", "read"]) out[`${d}|${op}|0|gmail`] = verbPhrase(d, op, false, "gmail");
-    // Only the Deny of a label has its own words. The form uses the usual ones for each other choice.
+    // Only the Deny of a label and its Ask for all actions have their own words. The form uses the usual ones for each other choice.
     if (!hosted && d === "deny") for (const op of ["*", "read"]) out[`${d}|${op}|0|label`] = verbPhrase(d, op, false, "label");
+    if (d === "ask") { const source = hosted ? "mail" : "label"; out[`${d}|*|0|${source}`] = verbPhrase(d, "*", false, source); }
     out[`${d}|*|1`] = verbPhrase(d, "*", true);
   }
   return out;
@@ -352,7 +358,7 @@ export interface RuleLike { agent: string; resource: string; operation: string; 
 const coversOnlyTarget = (rule: Pick<RuleLike, "resource" | "operation" | "decision">): boolean =>
   WRITE_OPS.has(rule.operation as NotionOp) && !(rule.decision === "deny" && rule.resource.startsWith("superlist:"));
 
-/** "Always allow any agent to read emails from x@y.example". No full stop, so it fits in a longer line. `hosted`: Warden there only reads Gmail. */
+/** "Always allow any agent to read emails from x@y.example". No full stop, so it fits in a longer line. `hosted`: the rules there name no Gmail change. */
 export function ruleSentence(rule: RuleLike, names: ChatNames = NO_NAMES, nameOf: AgentNamer = agentName, hosted = false): string {
   const vault = !takesOperation(rule.resource);
   const source = verbSourceOf(rule.resource, hosted);
@@ -361,8 +367,9 @@ export function ruleSentence(rule: RuleLike, names: ChatNames = NO_NAMES, nameOf
 
 /** The target in the sentence of a rule, and in the Scope column of the Rules page. */
 export function ruleTarget(rule: Omit<RuleLike, "agent">, names: ChatNames = NO_NAMES, hosted = false): string {
-  // Such a Deny also stops email to an address, so "emails from" is too narrow. An account keeps its words: "email in your work account".
-  const everyWay = deniesGmailWrites(rule, hosted) && kindOf(rule.resource) !== "email-account";
+  // Such a Deny also stops email to an address, and such an Ask also covers a draft to it, so "emails from" is too narrow. An account keeps its words: "email in your work account".
+  const asksDrafts = rule.decision === "ask" && rule.operation === "*" && verbSourceOf(rule.resource, hosted) === "gmail";
+  const everyWay = (asksDrafts || deniesGmailWrites(rule, hosted)) && kindOf(rule.resource) !== "email-account";
   return targetPhrase(rule.resource, names, everyWay || coversOnlyTarget(rule));
 }
 

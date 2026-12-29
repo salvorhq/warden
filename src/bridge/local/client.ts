@@ -4,6 +4,7 @@
  */
 import WebSocket, { type ClientOptions, type RawData } from "ws";
 import { BRIDGE_CLOSE, BRIDGE_LIMITS, BRIDGE_PROVIDERS_HEADER, BRIDGE_TIMEOUTS, BRIDGE_WS_PATH, BridgeError, PING, type BridgeErrorCode, type BridgeMode, type HelloMessage, type NegotiatedLimits, type ProviderCapability } from "../protocol.js";
+import { BEEPER_CAPABILITY } from "../beeper-contract.js";
 import { announcedCapabilities, decodeFrame, encodeMessage, parseServerMessage, utf8Bytes, type RequestEnvelope } from "../validate.js";
 import { bridgeOrigin, type BridgeDevice } from "./device.js";
 import { errorMessage, type Dispatcher } from "./dispatch.js";
@@ -250,6 +251,20 @@ export class BridgeClient {
       const checkOwner = () => {
         if (!checkPause() && limits && JSON.stringify(capabilities()) !== JSON.stringify(announced)) finish({}, BRIDGE_CLOSE.normal);
       };
+      /**
+       * True when the request is for Beeper and the Beeper connection of this Mac is not the one in the hello. The poll can be late,
+       * and until the next hello the server still applies the rules of the old connection. So each Beeper request checks it itself.
+       */
+      const outdated = (request: RequestEnvelope): boolean => {
+        if (request.provider !== BEEPER_CAPABILITY.provider) return false;
+        const connection = (list: readonly ProviderCapability[] | null) => list?.find((c) => c.provider === request.provider)?.connection;
+        return connection(capabilities()) !== connection(announced);
+      };
+      /** No data leaves the Mac. The client connects again, and the new hello tells the server. */
+      const refuseOutdated = (request: RequestEnvelope) => {
+        socket.send(errorMessage(request.id, "SOURCE_UNAVAILABLE"));
+        finish({}, BRIDGE_CLOSE.normal);
+      };
       const violation = (error: unknown) => {
         const code = error instanceof BridgeError ? error.code : "PROTOCOL_ERROR";
         if (code === "PAYLOAD_TOO_LARGE") finish({ error: code }, BRIDGE_CLOSE.tooLarge);
@@ -262,8 +277,11 @@ export class BridgeClient {
         active.add(request.id);
         let text = await dispatcher.handle(request, work.signal, agreed);
         active.delete(request.id);
+        if (ended) return;
+        const refused = outdated(request);
         // The pause check is the last step before the answer leaves the Mac.
-        if (ended || checkPause()) return;
+        if (checkPause()) return;
+        if (refused) return refuseOutdated(request);
         if (utf8Bytes(text) > agreed.maxMessageBytes) text = errorMessage(request.id, "PAYLOAD_TOO_LARGE");
         socket.send(text);
       };
@@ -295,6 +313,7 @@ export class BridgeClient {
           if (!kept) return finish({ error: "BRIDGE_BUSY" }, BRIDGE_CLOSE.serverFailure);
           if (active.size >= limits.maxInflight) return;
           if (!announced.some((c) => c.provider === request.provider)) return socket.send(errorMessage(request.id, "FORBIDDEN_OPERATION"));
+          if (outdated(request)) return refuseOutdated(request);
           void answer(request, limits);
         } catch (error) { violation(error); }
       };

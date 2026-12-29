@@ -17,7 +17,7 @@ export const matchesKind = (entry: AuditEntry, kind: AuditKind, wait?: WaitLooku
   kind === "all" || auditKind(entry, wait) === kind || ((kind === "approvals" || kind === "denials") && partlyApproved(entry)) || (kind === "partial" && partlyAllowed(entry));
 
 /** The "Decision or status" filter. Each key is an ActivityDecision, the value behind the label of an entry. "ask" is wider: every entry that asked the owner. An entry with more than one result also matches the decisions of its items. */
-export const AUDIT_DECISIONS = { allow: "Allowed by a rule", ask: "Asked you", deny: "Denied by a rule", approved: "Approved by you", refused: "Denied by you", chat: "Approved in chat", chat_denied: "Denied in chat", partial: "Partially allowed", waiting: "Waiting", expired: "Expired", denied: "Denied", mixed: "Partially approved", withdrawn: "Withdrawn", rule: "Rule changes" } as const;
+export const AUDIT_DECISIONS = { allow: "Allowed by a rule", no_approval: "No approval needed", ask: "Asked you", deny: "Denied by a rule", approved: "Approved by you", refused: "Denied by you", chat: "Approved in chat", chat_denied: "Denied in chat", partial: "Partially allowed", waiting: "Waiting", expired: "Expired", denied: "Denied", mixed: "Partially approved", withdrawn: "Withdrawn", rule: "Rule changes" } as const;
 export type AuditDecision = keyof typeof AUDIT_DECISIONS;
 export const isAuditDecision = (value: string): value is AuditDecision => Object.hasOwn(AUDIT_DECISIONS, value);
 

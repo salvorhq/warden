@@ -1,8 +1,8 @@
 import type { EmailPolicy } from "../messages/email/policy.js";
 import { accountScope, addrUri, ALL_EMAIL, domainOf, domainUri } from "../messages/email/uri.js";
 import type { LabelStore } from "../messages/labels.js";
-import type { Operation, RuleOperation } from "../messages/types.js";
-import { applyPurpose } from "../policy.js";
+import type { RuleOperation } from "../messages/types.js";
+import { applyPurpose, NEW_DRAFT_REASON } from "../policy.js";
 import type { RuleRow, RuleStore } from "../rules.js";
 import type { ResourceDecision, RuleSource } from "../types.js";
 
@@ -24,11 +24,11 @@ export const GMAIL_OPERATION: Readonly<Record<GmailTool, GmailWriteOperation | n
 /** The floor: no rule can allow these tools. The owner answers each call. */
 export const ALWAYS_ASK: ReadonlySet<GmailTool> = new Set<GmailTool>(["gmail_send_message", "gmail_send_draft", "gmail_trash_message", "gmail_delete_draft"]);
 
-/** Each kind of read gives the text of a message. */
-const READS: readonly Operation[] = ["read", "search", "digest"];
-
 /** The start of a rule resource that names one address (addrUri). */
 const ADDRESS_RULE = addrUri("");
+
+/** From, To and Cc of a message, as a read of it counts them: `participants` has no address of the owner (EmailPolicy.readable). */
+export interface MailReaders { addresses: string[]; participants: string[] }
 
 export interface GmailDecisionInput {
   agent: string;
@@ -46,16 +46,16 @@ export interface GmailDecisionInput {
   /** The addresses of the owner. A rule that asks about people does not ask about them, as for reads. A deny rule still counts. */
   own: ReadonlySet<string>;
   /**
-   * gmail_create_draft only, for a reply or a forward: who decides about a read of the saved draft, and about a read of the message
-   * that its subject or its text comes from. Both lists are as EmailPolicy.message needs them, so without the addresses of the owner.
+   * gmail_create_draft only, for a reply or a forward: who decides about a read of the saved draft, and about a read of each message
+   * that its subject or its text comes from. null: a read never gives this message, because Warden cannot read its From, To or Cc.
    */
-  copy?: { readers: string[]; source: string[] };
+  copy?: { draft: MailReaders; sources: Array<MailReaders | null> };
   /** true: the approval cannot show the whole text of the email or draft. */
   partial?: boolean;
   /** gmail_update_draft only. true: the draft is a plain text without attachments, this agent created it through Warden, and only this agent changed it. */
   ownDraft?: boolean;
   purposeFit: number | null;
-  /** true: `purposeFit` is null because this product has no purpose check (Resolver.noPurposeCheck). Only step 7 of the policy reads it. */
+  /** true: `purposeFit` is null because this product has no purpose check (Resolver.noPurposeCheck). Only a new draft reads it: steps 7 and 8, and an exact allow rule. */
   noPurposeCheck?: boolean;
 }
 
@@ -78,15 +78,17 @@ export type GmailDecision = ResourceDecision & { unread?: true };
  *    gets only IDs, so an original message that it cannot read without a question is no reason to ask. Each ask rule of the owner for
  *    'create' or '*' still asks: on the account, all email, or an address, a domain or a label of any person that a deny counts, also
  *    of the owner. The purpose check can still ask too: a low score, and a check that
- *    is unavailable. A product without a purpose check has nothing to wait for, so there this default passes. No other step does that.
+ *    is unavailable. A product without a purpose check has nothing to wait for, so there this default passes, and so does an
+ *    exact allow rule for new drafts. No other tool does that.
  * 8. A reply or a forward copies text of the original message into the draft, and the people of the draft decide who reads it. So a
  *    new draft asks when this agent could read the draft without a question, but not the original message (GmailDecisionInput.copy).
+ *    EmailPolicy.readable has the checks of a real read. A later read of the draft checks the original message again (EmailFlow).
  */
 export class GmailWritePolicy {
   constructor(
     private readonly rules: Pick<RuleStore, "find" | "list">,
     private readonly labels: Pick<LabelStore, "labelsOf">,
-    private readonly reads: Pick<EmailPolicy, "message">,
+    private readonly reads: Pick<EmailPolicy, "message" | "readable">,
     private readonly purposeFitMin: number,
   ) {}
 
@@ -137,13 +139,18 @@ export class GmailWritePolicy {
     const ask = matches("ask", asked.filter((level) => level.resource !== resource && level.resource !== ALL_EMAIL));
     if (ask) return result("ask", ask.source, words(ask.row, ask.source));
     // Every deny of reads is found above, so this answer is "allow" or "ask".
-    const reads = (operation: Operation, participants: string[]) =>
-      this.reads.message({ agent: i.agent, operation, account: i.account, purposeFit: 1, participants, approved: false }).verdict === "deliver";
-    const unasked = i.tool !== "gmail_create_draft" && i.originals && !i.saved && !reads("read", others(i.originals));
+    const unasked = i.tool !== "gmail_create_draft" && i.originals && !i.saved &&
+      this.reads.message({ agent: i.agent, operation: "read", account: i.account, purposeFit: 1, participants: others(i.originals), approved: false }).verdict !== "deliver";
     if (unread || unasked) return result("ask", "default", "the original message needs approval");
-    const { copy } = i;
-    if (copy && READS.some((op) => reads(op, copy.readers)) && !READS.some((op) => reads(op, copy.source))) return result("ask", "default", "the agent could read the original message in the draft");
+    // The purpose of a later read is not known, so the best score counts for the draft and for the original. A product without a purpose check gives no
+    // score, so there each read asks.
+    const readable = (mail: MailReaders) => this.reads.readable({ agent: i.agent, account: i.account, purposeFit: i.noPurposeCheck === true ? null : 1, ...mail });
+    if (i.copy && readable(i.copy.draft) && !i.copy.sources.every((mail) => mail !== null && readable(mail))) return result("ask", "default", "the agent could read the original message in the draft");
     if (i.partial && i.tool !== "gmail_create_draft") return result("ask", "default", "Warden cannot show the whole text");
+    /** An allow for a new draft. Without a purpose check in this product, there is no score to wait for. */
+    const allowDraft = (ruleSource: RuleSource, reason: string): ResourceDecision => i.noPurposeCheck === true && i.purposeFit === null
+      ? { resource, kind: "allow", ruleSource, reason: `${reason}; this Warden has no purpose check` }
+      : applyPurpose({ resource, kind: "allow", ruleSource, reason }, i.purposeFit, this.purposeFitMin);
     // Only the exact operation on this exact account. The rule of the agent wins over the rule for all agents.
     for (const [who, source] of [[i.agent, "owner-agent-account"], ["*", "owner-all-account"]] as const) {
       const row = this.rules.find(who, resource, "owner", op);
@@ -152,14 +159,13 @@ export class GmailWritePolicy {
       const own = who === "*" && row.decision === "allow" ? matches("ask", levels.slice(-2)) : undefined;
       if (own && own.row.agent === i.agent) return result("ask", own.source, words(own.row, own.source));
       if (row.decision === "allow" && i.tool === "gmail_update_draft" && !i.ownDraft) return result("ask", "default", "a rule covers only an unchanged plain-text draft that the same agent created");
+      if (row.decision === "allow" && i.tool === "gmail_create_draft") return allowDraft(source, `rule: allow (${words(row, source)})`);
       return result(row.decision, source, words(row, source));
     }
     if (i.tool === "gmail_create_draft") {
       const set = matches("ask", everyone);
       if (set) return result("ask", set.source, words(set.row, set.source));
-      const why = "no rule asks, and a new draft sends nothing";
-      if (i.noPurposeCheck === true && i.purposeFit === null) return { resource, kind: "allow", ruleSource: "default", reason: `rule: allow (${why}); this Warden has no purpose check` };
-      return result("allow", "default", why);
+      return allowDraft("default", NEW_DRAFT_REASON);
     }
     return result("ask", "default", "default");
   }

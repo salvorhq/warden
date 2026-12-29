@@ -16,7 +16,7 @@ import { DrivePolicy } from "./drive/policy.js";
 import { GMAIL_WRITE_TOOLS, gmailAccess } from "./gmail/accounts.js";
 import { GmailWriteApi } from "./gmail/api.js";
 import { GmailFlow } from "./gmail/flow.js";
-import { currentOrigins, draftOrigins, messageOrigins, ownDraftHash, savedDraftHash } from "./gmail/origins.js";
+import { currentOrigins, draftOrigins, messageOrigins, ownDraftHash, readOrigins, savedDraftHash } from "./gmail/origins.js";
 import { GmailWritePolicy } from "./gmail/policy.js";
 import { FeedbackStore } from "./feedback.js";
 import { GMAIL_READONLY, grantedScopes } from "./google/oauth.js";
@@ -445,7 +445,7 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
   // Hosted: requests and handles bind the connection ID of the token port (GoogleTokenInfo.generation, review round 1, M5).
   const connection = (id: string) => connectionOf(tokens, id);
   const emailMessages = new EmailFlow({ source: emailSource, policy: emailPolicy, config, now, lifecycle, attachments: attachmentStore, hosted: profile.hosted,
-    ...(profile.hosted ? { connection } : {}) });
+    originsOf: (accountId, messages) => readOrigins(db, accountId, messages), ...(profile.hosted ? { connection } : {}) });
   const extract = ports.attachmentText.slots;
   const attachments = new AttachmentService({ store: attachmentStore, audit, maxBytes: config.attachments.max_bytes, now, transaction, hosted: profile.hosted,
     text: textLimits(config.attachments.text),

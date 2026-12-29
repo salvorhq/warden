@@ -1,10 +1,13 @@
 import { describe, expect, it, vi } from "vitest";
+import type { AuditEntry } from "../src/audit.js";
 import { calendarAccess } from "../src/calendar/accounts.js";
 import { driveAccess } from "../src/drive/accounts.js";
 import { gmailAccess } from "../src/gmail/accounts.js";
 import { buildInstructions } from "../src/mcp/instructions.js";
 import type { RuleOperation } from "../src/messages/types.js";
 import { connectors } from "../src/web/pages/connections-core.js";
+import { activityGroupTag, activityTag, itemDecisionText } from "../src/web/activity.js";
+import { AUDIT_DECISIONS, matchesDecision } from "../src/web/pages/audit.js";
 import { rulesPage } from "../src/web/pages/rules.js";
 import { mail } from "./helpers/fake-gmail-write.js";
 import { CALLS, P, setup as withAsk, TOOLS, type Setup } from "./helpers/gmail-setup.js";
@@ -250,7 +253,7 @@ describe("a reply draft and a forward draft", () => {
 
   it.each(SOURCES)("asks when the agent could read the original in the draft, but not in the mailbox: %j", async (source) => {
     // The people of the draft decide who can read it. This person is open for reads, and the people of the original are not.
-    for (const op of ["read", "search", "digest"] as const) for (const allowed of [false, true]) {
+    for (const op of ["read", "search"] as const) for (const allowed of [false, true]) {
       const s = make();
       s.rule("email://addr/new@third.example", "allow", op);
       if (allowed) s.rule("email:work:*", "allow", "create");
@@ -263,6 +266,47 @@ describe("a reply draft and a forward draft", () => {
       expect(await draft(s, { ...open, cc: ["else@fourth.example"] })).toMatchObject({ written: true, pending: null });
       // A new email takes nothing from another message.
       expect(await draft(s, { to: ["new@third.example"] })).toMatchObject({ written: true, pending: null });
+    }
+  });
+
+  it("counts a digest as a digest does: only with a permission for the account, and only when no Ask rule makes each digest ask", async () => {
+    const input = { subject: undefined, forwardMessageId: "msg1", to: ["new@third.example"] };
+    // A rule for one person never lets a digest run without a question, so the agent cannot read the draft.
+    const person = make();
+    person.rule("email://addr/new@third.example", "allow", "digest");
+    expect(await draft(person, input)).toMatchObject({ written: true, pending: null });
+    const account = make();
+    account.rule("email:work:*", "allow", "digest");
+    account.rule("email://addr/kim@partner.example", "deny", "digest");
+    expect((await draft(account, input)).pending).not.toBeNull();
+    expect(account.box.writes).toEqual([]);
+    // Now each digest asks first, for the draft too.
+    account.rule("email://addr/else@fourth.example", "ask", "digest");
+    expect(await draft(account, input)).toMatchObject({ written: true, pending: null });
+  });
+
+  it("looks at From, To and Cc of the original, as a read does. The other people of it count for a Deny or an Ask for drafts", async () => {
+    const headers = { From: "kim@partner.example", To: "alex@salvor.example", Bcc: "bcc@fourth.example", "Reply-To": "reply@fourth.example", Sender: "sender@fourth.example", "Delivered-To": "delivered@fourth.example", Subject: "More", "Message-ID": "<more@partner.example>" };
+    const start = () => {
+      const s = make();
+      s.box.messages.set("more", mail("more", headers, "Text", { threadId: "thr-more" }));
+      s.rule("email://addr/new@third.example", "allow", "read");
+      return s;
+    };
+    for (const source of [{ replyToMessageId: "more" }, { forwardMessageId: "more" }]) {
+      const input = { subject: undefined, to: ["new@third.example"], ...source };
+      const open = start();
+      open.rule("email://addr/kim@partner.example", "allow", "read");
+      expect(await draft(open, input)).toMatchObject({ written: true, pending: null });
+      expect((await draft(start(), input)).pending).not.toBeNull();
+      for (const person of ["bcc", "reply", "sender", "delivered"]) for (const decision of ["deny", "ask"] as const) {
+        const s = start();
+        s.rule("email://addr/kim@partner.example", "allow", "read");
+        s.rule(`email://addr/${person}@fourth.example`, decision, "create");
+        const r = await draft(s, input);
+        expect(r, `${person} ${decision}`).toMatchObject({ status: decision === "deny" ? "not_available" : "ok", written: false });
+        expect(r.pending === null).toBe(decision === "deny");
+      }
     }
   });
 
@@ -333,10 +377,39 @@ describe("a Warden without a purpose check, as Warden Cloud", () => {
     }
   });
 
-  it("an Allow rule still asks, for a new draft and for each other change", async () => {
+  it("an Allow rule for new drafts passes as the default does, and shows the rule", async () => {
+    for (const who of WHO) {
+      const s = cloud();
+      s.rule("email:work:*", "allow", "create", who);
+      saves(s, await draft(s));
+      expect(s.audits().at(-1)!.items[0]).toMatchObject({ decision: "allow", rule_source: who === "*" ? "owner-all-account" : "owner-agent-account", rule: expect.stringContaining("this Warden has no purpose check") });
+      expect(activityTag(s.audits().at(-1)!)!.text).toBe("Allowed by rule");
+    }
+  });
+
+  it("an Allow rule for new drafts still asks on a low score, on an outage, and on no score without the statement", async () => {
+    for (const change of [(s: Setup) => { s.app.resolver.purposeFit = 0.1; }, (s: Setup) => { s.app.resolver.purposeFit = null; }, (s: Setup) => { s.app.resolver.fail = true; },
+      (s: Setup) => { Object.assign(s.app.resolver, { noPurposeCheck: true, purposeFit: 0.1 }); }, (s: Setup) => { Object.assign(s.app.resolver, { noPurposeCheck: true }); s.app.resolver.fail = true; }]) {
+      const s = make();
+      s.rule("email:work:*", "allow", "create");
+      change(s);
+      asks(s, await draft(s));
+    }
+  });
+
+  it("does not ask because of a read of the draft: there, each read asks", async () => {
+    for (const source of [{ replyToMessageId: "msg1" }, { forwardMessageId: "msg1" }]) {
+      const s = cloud();
+      s.rule("email://addr/new@third.example", "allow", "*");
+      saves(s, await draft(s, { ...source, subject: undefined, to: ["new@third.example"] }));
+      expect((await s.app.emailMessages.read(s.ctx(), { chat: "new@third.example", ...P })).pending).not.toBeNull();
+    }
+  });
+
+  it("an Allow rule still asks for each other change", async () => {
     const s = cloud();
     for (const op of ["*", "create", "update", "move", "delete"] as const) for (const who of WHO) s.rule("email:work:*", "allow", op, who);
-    for (const tool of TOOLS) {
+    for (const tool of TOOLS.filter((t) => t !== "gmail_create_draft")) {
       const before = s.box.writes.length;
       const r = await CALLS[tool](s);
       expect(r, tool).toMatchObject({ status: "ok", written: false, pending: expect.anything() });
@@ -412,6 +485,35 @@ describe("a request from before this change", () => {
     const r = await draft(s);
     expect(await s.gmail.resume(s.ctx(), r.pending!.request_id, "allow_once")).toMatchObject({ written: false, message: expect.stringContaining("needs the owner's own answer") });
     expect(s.box.writes).toEqual([]);
+  });
+});
+
+describe("Activity", () => {
+  const filters = (entry: AuditEntry) => Object.keys(AUDIT_DECISIONS).filter((d) => matchesDecision(entry, d as keyof typeof AUDIT_DECISIONS));
+
+  it("says that a new draft needs no approval, in the detail, the grouped entries and the filter", async () => {
+    for (const noPurposeCheck of [false, true]) {
+      const s = make();
+      if (noPurposeCheck) Object.assign(s.app.resolver, { noPurposeCheck: true, purposeFit: null });
+      await draft(s);
+      await draft(s);
+      const done = s.audits().filter((e) => e.write?.phase === "result");
+      expect(done).toHaveLength(2);
+      expect(activityTag(done[0]!)).toEqual({ text: "No approval needed", tone: "allow" });
+      expect(itemDecisionText(done[0]!.items[0]!)).toBe("A new draft needs no approval");
+      expect(activityGroupTag(done)).toEqual({ text: "No approval needed", tone: "allow" });
+      expect(filters(done[0]!)).toEqual(["no_approval"]);
+    }
+  });
+
+  it("still names the rule for a draft that an Allow rule covers", async () => {
+    const s = make();
+    s.rule("email:work:*", "allow", "create");
+    await draft(s);
+    const done = s.audits().at(-1)!;
+    expect(activityTag(done)!.text).toBe("Allowed by rule");
+    expect(itemDecisionText(done.items[0]!)).toBe("Your rules allow it");
+    expect(filters(done)).toEqual(["allow"]);
   });
 });
 

@@ -8,6 +8,8 @@ import {
 } from "./uri.js";
 
 const STRICT: Record<RuleDecision, number> = { deny: 0, ask: 1, allow: 2 };
+/** Each kind of read gives the text of a message. */
+const READS: readonly Operation[] = ["read", "search", "digest"];
 type Step = [() => RuleRow | undefined, RuleSource];
 
 export interface EmailDecisionInput { agent: string; operation: Operation; account: string; purposeFit: number | null }
@@ -104,6 +106,26 @@ export class EmailPolicy {
     return this.rules.list().some((row) => row.source === "owner" && (row.agent === i.agent || row.agent === "*") &&
       isEmailResource(row.resource) && this.labelCoversEmail(row.resource) &&
       this.rules.findFor(row.agent, row.resource, "owner", i.operation)?.decision === "ask");
+  }
+  /**
+   * True when at least one kind of read gives this message to the agent without a question, with the rules of now. These are the
+   * checks of EmailFlow: first for the query and then for the message. A query for one address or one domain of the message needs
+   * a permission for that one only. Each other query, and each digest, needs the one for the account (requiresQueryApproval).
+   * `addresses`: From, To and Cc. `participants`: the same without the owner, as EmailSource.participants gives them.
+   */
+  readable(i: Omit<EmailDecisionInput, "operation"> & { addresses: string[]; participants: string[] }): boolean {
+    return READS.some((operation) => {
+      const input = { agent: i.agent, operation, account: i.account, purposeFit: i.purposeFit };
+      if (this.message({ ...input, participants: i.participants, approved: false }).verdict !== "deliver") return false;
+      if (!this.requiresQueryApproval({ agent: i.agent, operation, purposeFit: i.purposeFit, accounts: [i.account] })) return true;
+      return operation !== "digest" && i.addresses.some((address) =>
+        this.correspondent({ ...input, address }).kind === "allow" || this.domain({ ...input, domain: domainOf(address) }).kind === "allow");
+    });
+  }
+  /** True when a rule of the owner denies this kind of read for some address, domain or label. */
+  deniesPeople(agent: string, operation: Operation): boolean {
+    return this.rules.list().some((row) => row.source === "owner" && row.decision === "deny" && (row.agent === agent || row.agent === "*") &&
+      (row.operation === "*" || row.operation === operation) && (row.resource.startsWith("email://") || row.resource.startsWith("label:")));
   }
   private labelCoversEmail(resource: string): boolean {
     if (!resource.startsWith("label:")) return true;

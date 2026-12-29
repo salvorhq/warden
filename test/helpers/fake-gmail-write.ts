@@ -1,6 +1,6 @@
 /** A fictional mailbox behind a mocked fetch. It makes no network call and holds synthetic data only. */
 export interface StoredMail {
-  id: string; threadId: string; labelIds: string[]; snippet: string;
+  id: string; threadId: string; labelIds: string[]; snippet: string; internalDate?: string;
   payload: { partId?: string; mimeType: string; filename?: string; headers: Array<{ name: string; value: string }>; body: { size: number; data?: string; attachmentId?: string }; parts?: unknown[] };
 }
 export interface GmailCallRecord { method: string; path: string; body: Record<string, unknown> | null; token: string | null }
@@ -123,10 +123,13 @@ export class FakeMailbox {
   private read(path: string, format: string | null): Response {
     const [, kind, id] = path.split("/");
     if (kind === "labels") return Response.json({ labels: this.labels });
-    const found = kind === "drafts" ? this.drafts.get(id!) : this.messages.get(id!);
+    // As Gmail: a draft is also a message, with a message ID of its own.
+    const found = kind === "drafts" ? this.drafts.get(id!) : this.messages.get(id!) ?? [...this.drafts.values()].find((m) => m.id === id);
+    // A search of the email reads. The fake finds each thread, so Warden itself must hold back what the agent must not see.
+    if (kind === "threads" && !id) return Response.json({ threads: [...new Set([...this.messages.values(), ...this.drafts.values()].map((m) => m.threadId))].map((each) => ({ id: each })) });
     if (kind === "threads") {
       const messages = [...this.messages.values(), ...this.drafts.values()].filter((m) => m.threadId === id)
-        .map((m) => ({ id: m.id, threadId: m.threadId, labelIds: m.labelIds, ...(m.payload ? { payload: { mimeType: m.payload.mimeType, headers: m.payload.headers } } : {}) }));
+        .map((m) => ({ id: m.id, threadId: m.threadId, labelIds: m.labelIds, ...(m.internalDate ? { internalDate: m.internalDate } : {}), ...(m.payload ? { payload: { mimeType: m.payload.mimeType, headers: m.payload.headers } } : {}) }));
       return messages.length ? Response.json({ id, messages }) : Response.json({}, { status: 404 });
     }
     if (!found) return Response.json({}, { status: 404 });

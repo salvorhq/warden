@@ -8,6 +8,7 @@ import { WRITE_DONE_MESSAGE, WRITE_UNKNOWN_NOTE, WRITE_UNRECORDED_MESSAGE, write
 import { reconsentCommand } from "../drive/accounts.js";
 import { NeedsReconnectError } from "../google/oauth.js";
 import type { EmailAccountRow, EmailAccountStore } from "../messages/email/accounts.js";
+import { participantFields } from "../messages/email/adapter.js";
 import { ACCOUNT_ID, accountScope, EMAIL_MESSAGE_URI, EMAIL_THREAD_URI, messageUri } from "../messages/email/uri.js";
 import { GMAIL_REQUEST_ITEM, SourceUnavailableError } from "../messages/types.js";
 import type { PendingRequest } from "../pending.js";
@@ -18,7 +19,7 @@ import { allPeople, GMAIL_ID, GmailHttpError, headerAddresses, NotSentError, raw
 import { withoutHidden } from "./characters.js";
 import { bodyContent, checkEmail, emailHash, EmailInputError, exactMessageIds, MAX_BODY, MAX_SUBJECT, rawMessage, recipients, replyToHeader, replyToValue, subjectText, threadSubject, type EmailContent } from "./mime.js";
 import type { DraftAgent, OriginQuery } from "./origins.js";
-import type { GmailDecision, GmailDecisionInput, GmailTool, GmailWritePolicy } from "./policy.js";
+import type { GmailDecision, GmailDecisionInput, GmailTool, GmailWritePolicy, MailReaders } from "./policy.js";
 import { attachmentWords, cardText, emailBody, emailRows, GMAIL_CARD, mailBlocks, mailRows, oldRows, originalText, start, visibleLine, type GmailCard } from "./text.js";
 
 declare module "../types.js" {
@@ -89,6 +90,11 @@ export interface GmailOperation {
   scope: GmailScope;
   /** The people of the thread and of the original messages, as the gate found them before the approval. */
   originals?: string[] | null;
+  /**
+   * gmail_create_draft only: From, To and Cc of each message that the text or the subject comes from, by message ID, as the gate
+   * found them (GmailDecisionInput.copy). null: a read of this message cannot tell who is in it.
+   */
+  sources?: Record<string, string[] | null>;
   /** The card does not show the whole text of the email or draft, so no rule can allow the change. A new draft still passes. */
   partial?: boolean;
   /**
@@ -150,7 +156,7 @@ interface Frame {
   ends?: boolean;
 }
 /** What the gate and the rules read of an operation. */
-type Judged = Pick<GmailOperation, "tool" | "account" | "scope" | "originals" | "partial" | "plain" | "noPurposeCheck"> & { purposeFit?: number | null; call?: GmailCall };
+type Judged = Pick<GmailOperation, "tool" | "account" | "scope" | "originals" | "sources" | "partial" | "plain" | "noPurposeCheck"> & { purposeFit?: number | null; call?: GmailCall };
 /** The gate before the approval, for the account of the call. It adds the recipients of the call. It gives the thread that it read. */
 type OpenGate = (found: Partial<GmailScope>) => Promise<ThreadMessage[] | null>;
 /** The gate right before a write. `draft`: the draft of the change, as this try read it. */
@@ -243,6 +249,11 @@ const namesPeople = (op: Pick<GmailOperation, "tool" | "scope">, message: Pick<M
   return message.addressed || message.id === op.scope.self && known?.length === 0 && op.tool !== "gmail_send_draft" && (DRAFT_TOOLS.has(op.tool) || message.labelIds.includes("DRAFT"));
 };
 const knownPeople = (mail: MailView): GmailScope["known"] => ({ [mail.id]: mail.people ?? [] });
+/** The people that a read of this message counts, from the same parser. null: a read never gives the message. */
+const readPeople = (mail: Pick<MailView, "from" | "to" | "cc">): string[] | null => {
+  const { from, to, cc, participantsValid } = participantFields(mail.from, [mail.to], [mail.cc]);
+  return participantsValid ? [...new Set([...(from ? [from] : []), ...to, ...cc].map((each) => each.address))] : null;
+};
 const hasMessage = (thread: ThreadMessage[], messageId: string): boolean => thread.some((message) => exactMessageIds(message.messageId)?.includes(messageId));
 const isStored = (value: unknown): value is GmailOperation => {
   const op = value as Partial<GmailOperation> | null;
@@ -404,6 +415,7 @@ export class GmailFlow {
       const email = checkEmail({ from: account.address, to, cc: given.cc, bcc: given.bcc, subject: subject ?? "", body, threadId, inReplyTo, references }, kind === "send_message");
       const hash = emailHash(email);
       return this.start(frame, account, { tool, call: { kind, email, hash }, scope: { people: allPeople([[email.from], email.to, email.cc, email.bcc]), threadId, self: null, answers: inReplyTo, origins, known: mail ? knownPeople(mail) : {}, saved: false },
+        ...(kind === "create_draft" && mail ? { sources: { [mail.id]: readPeople(mail) } } : {}),
         ...(partial ? { partial } : {}),
         card: { headline, rows: [this.accountRow(account), ...emailRows(email), ...rows], blocks: emailBody(email) },
         publicArgs: { account: account.id, ...(threadId ? { thread_id: threadId } : {}), ...(replyTo || !forward && mail ? { reply_to_message_id: mail!.id } : {}), ...(forward ? { forward_message_id: forward.id } : {}), ...this.counts(email), content_sha256: hash },
@@ -746,13 +758,12 @@ export class GmailFlow {
     return this.deps.policy.decide({ agent: agent.id, ownDraft, tool: op.tool, account: op.account.id, people, saved, own: this.own(op.account.address), ...this.copyOf(op), ...(op.originals === undefined ? {} : { originals: op.originals }), ...(op.partial ? { partial: true } : {}), ...(op.noPurposeCheck ? { noPurposeCheck: true } : {}), purposeFit });
   }
   /** GmailDecisionInput.copy. A read of a message looks at From, To and Cc, and no address of the owner in any account counts (EmailSource.participants). */
-  private copyOf({ call, scope, account, originals }: Judged): Pick<GmailDecisionInput, "copy"> {
-    const known = Object.values(scope.known).flat();
-    if (call?.kind !== "create_draft" || !known.length) return {};
+  private copyOf({ call, account, sources }: Judged): Pick<GmailDecisionInput, "copy"> {
+    if (call?.kind !== "create_draft" || !sources) return {};
     const own = new Set([...this.own(account.address), ...this.deps.accounts.addresses().map((each) => each.toLowerCase())]);
-    const others = (people: string[]) => [...new Set(people)].filter((address) => !own.has(address));
-    // A forward has a thread of its own, so its originals are only the messages that its text comes from. A reply takes the subject of one message.
-    return { copy: { readers: others([...call.email.to, ...call.email.cc]), source: others([...known, ...(scope.threadId === null ? originals ?? [] : [])]) } };
+    const readers = (addresses: string[]): MailReaders => ({ addresses, participants: addresses.filter((address) => !own.has(address)) });
+    const { from, to, cc } = call.email;
+    return { copy: { draft: readers([...new Set([from, ...to, ...cc])]), sources: Object.values(sources).map((addresses) => addresses && readers(addresses)) } };
   }
   /** True when a deny rule covers the stored people of the change at this moment. Local facts only, so an owner answer can use it in its transaction. */
   private deniedNow(op: StoredOperation, agent: DraftAgent): boolean { return !isCleared(op) && this.decide(op, agent).kind === "deny"; }
@@ -772,7 +783,7 @@ export class GmailFlow {
    * a write, with the token of that try. It checks the account, finds every person of the change now, and applies every deny rule to all of them.
    * `write`: how the change is permitted. A repeated form has the same check as the approved write. Absent: before the request exists.
    */
-  private async gate(frame: Frame, op: Judged, reads: WriteReads, write?: { viaApproval: boolean }): Promise<{ thread: ThreadMessage[] | null; originals?: string[] | null }> {
+  private async gate(frame: Frame, op: Judged, reads: WriteReads, write?: { viaApproval: boolean }): Promise<{ thread: ThreadMessage[] | null; originals?: string[] | null } & Pick<GmailOperation, "sources">> {
     const judge = (now: Judged): GmailDecision => {
       this.usable(op.account);
       const decision = write ? this.decide(now, frame.ctx.agent) : this.decide(now, frame.ctx.agent, 1);
@@ -783,6 +794,7 @@ export class GmailFlow {
     judge(op);
     const { threadId, self, draftId, answers, origins } = op.scope;
     const found: Array<string[] | null> = [];
+    const sources = op.sources && { ...op.sources };
     let thread: ThreadMessage[] | null = null;
     let gone = false;
     if (threadId) {
@@ -804,13 +816,15 @@ export class GmailFlow {
         seen.add(id);
         const original = await reads.message(id);
         if (original) found.push(original.people);
+        // A forward has a thread of its own, so each message here gave some of its text. A reply takes the subject of one message only.
+        if (sources && (threadId === null || Object.hasOwn(sources, id))) sources[id] = original && readPeople(original);
         // Without a person, the answer is not complete, and a rule could deny someone that it does not name.
         if (!original || !namesPeople(op, original)) gone = true;
       }
     }
     // No request comes after this line. The rules and the account of this moment decide.
     const originals = found.length ? allPeople([op.originals === undefined ? [] : op.originals, ...found]) : op.originals;
-    const decision = judge(originals === undefined ? op : { ...op, originals });
+    const decision = judge({ ...op, ...(originals === undefined ? {} : { originals }), ...(sources ? { sources } : {}) });
     // An address that Warden cannot read can be one that a rule denies. No approval can replace that check.
     const unread = op.scope.people === null || originals === null;
     if (unread && !write) throw new Refusal("not_available", "unreadable_people", op.tool === "gmail_send_draft" ? UNREAD_SEND : UNREAD_PEOPLE);
@@ -818,15 +832,16 @@ export class GmailFlow {
     if (unread && op.tool === "gmail_send_draft") throw new Refusal("not_available", "stale_gmail_request", UNREAD_SEND);
     if (gone || unread) throw write ? new Refusal("not_available", "stale_gmail_request", THREAD_CHANGED) : new Refusal("not_available", "unknown_original", op.tool === "gmail_send_draft" ? `${ORIGINAL_GONE} ${SEND_DIRECT}` : NO_ORIGINAL);
     if (write && !write.viaApproval && decision.kind !== "allow") throw new Stopped("rules_changed", decision, rulesChanged(op.tool));
-    return { thread, ...(originals === undefined ? {} : { originals }) };
+    return { thread, ...(originals === undefined ? {} : { originals }), ...(sources ? { sources } : {}) };
   }
   private async start(frame: Frame, account: EmailAccountRow, input: Omit<GmailOperation, "version" | "source" | "purposeFit" | "account" | "originals">): Promise<GmailResponse> {
     const op: GmailOperation = { version: 1, source: "gmail", ...input, account: accountOf(account), purposeFit: null };
     frame.op = op; frame.entry.args = op.publicArgs;
     const reads = this.deps.apiFor(account).reads();
     const gate = async () => {
-      const { originals } = await this.gate(frame, op, reads);
+      const { originals, sources } = await this.gate(frame, op, reads);
       if (originals !== undefined) op.originals = originals;
+      if (sources) op.sources = sources;
     };
     await this.read(gate);
     op.purposeFit = await frame.call.purpose(op.need);

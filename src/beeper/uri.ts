@@ -1,4 +1,4 @@
-/** Beeper rule targets: all of Beeper, one account, or one chat. Every ID is percent-encoded, so a ':' in it cannot fake a level. */
+/** Beeper rule targets: all of Beeper, one account, or one chat. Every ID is percent-encoded, so a ':' in it cannot fake a level. Portable. */
 export const ALL_BEEPER = "beeper:*";
 /** The one approval item of a Beeper request. */
 export const BEEPER_REQUEST_ITEM = "warden://request/beeper";

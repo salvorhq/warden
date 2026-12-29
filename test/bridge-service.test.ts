@@ -3026,7 +3026,7 @@ describe("another system", () => {
   it("disconnects without launchd, and refuses pair and start as before", async () => {
     const plist = installed();
     const linux = { platform: () => "linux" };
-    for (const command of ["pair", "start"]) await expect(setup({}, linux).run(command)).rejects.toThrow("The WhatsApp bridge requires macOS.");
+    for (const command of ["pair", "start"]) await expect(setup({}, linux).run(command)).rejects.toThrow("The bridge requires macOS.");
     expect(await setup({}, linux).run("disconnect")).toBe(0);
     saveDevice(files, DEVICE);
     setPaused(files, false);

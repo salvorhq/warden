@@ -3,8 +3,9 @@
  * the device token in the Authorization header only, follows no redirect and never repeats an interrupted request.
  */
 import WebSocket, { type ClientOptions, type RawData } from "ws";
-import { BRIDGE_CLOSE, BRIDGE_LIMITS, BRIDGE_TIMEOUTS, BRIDGE_WS_PATH, BridgeError, PING, type BridgeErrorCode, type BridgeMode, type HelloMessage, type NegotiatedLimits } from "../protocol.js";
-import { decodeFrame, encodeMessage, parseServerMessage, utf8Bytes, type RequestEnvelope } from "../validate.js";
+import { BRIDGE_CLOSE, BRIDGE_LIMITS, BRIDGE_PROVIDERS_HEADER, BRIDGE_TIMEOUTS, BRIDGE_WS_PATH, BridgeError, PING, type BridgeErrorCode, type BridgeMode, type HelloMessage, type NegotiatedLimits, type ProviderCapability } from "../protocol.js";
+import { BEEPER_CAPABILITY } from "../beeper-contract.js";
+import { announcedCapabilities, decodeFrame, encodeMessage, parseServerMessage, utf8Bytes, type RequestEnvelope } from "../validate.js";
 import { bridgeOrigin, type BridgeDevice } from "./device.js";
 import { errorMessage, type Dispatcher } from "./dispatch.js";
 import { watchPause, type PauseSwitch } from "./policy.js";
@@ -209,6 +210,11 @@ export class BridgeClient {
       let closing: NodeJS.Timeout | undefined;
       let poll: NodeJS.Timeout | undefined;
       let socket: WebSocket;
+      /** The providers that the server named in the upgrade. */
+      let offer: unknown;
+      /** The capabilities in the hello of this connection. */
+      let announced: readonly ProviderCapability[] = [];
+      const capabilities = () => announcedCapabilities(dispatcher.capabilities, offer);
 
       /** The first call decides. Nothing leaves this connection after it. */
       const finish = (end: Partial<Ended>, code?: number) => {
@@ -241,6 +247,24 @@ export class BridgeClient {
         finish({ error: "BRIDGE_PAUSED" }, BRIDGE_CLOSE.paused);
         return true;
       };
+      /** The owner connected or disconnected Beeper, or changed the accounts from none to some or from some to none. Only a new hello can tell the server. */
+      const checkOwner = () => {
+        if (!checkPause() && limits && JSON.stringify(capabilities()) !== JSON.stringify(announced)) finish({}, BRIDGE_CLOSE.normal);
+      };
+      /**
+       * True when the request is for Beeper and the Beeper connection of this Mac is not the one in the hello. The poll can be late,
+       * and until the next hello the server still applies the rules of the old connection. So each Beeper request checks it itself.
+       */
+      const outdated = (request: RequestEnvelope): boolean => {
+        if (request.provider !== BEEPER_CAPABILITY.provider) return false;
+        const connection = (list: readonly ProviderCapability[] | null) => list?.find((c) => c.provider === request.provider)?.connection;
+        return connection(capabilities()) !== connection(announced);
+      };
+      /** No data leaves the Mac. The client connects again, and the new hello tells the server. */
+      const refuseOutdated = (request: RequestEnvelope) => {
+        socket.send(errorMessage(request.id, "SOURCE_UNAVAILABLE"));
+        finish({}, BRIDGE_CLOSE.normal);
+      };
       const violation = (error: unknown) => {
         const code = error instanceof BridgeError ? error.code : "PROTOCOL_ERROR";
         if (code === "PAYLOAD_TOO_LARGE") finish({ error: code }, BRIDGE_CLOSE.tooLarge);
@@ -253,8 +277,11 @@ export class BridgeClient {
         active.add(request.id);
         let text = await dispatcher.handle(request, work.signal, agreed);
         active.delete(request.id);
+        if (ended) return;
+        const refused = outdated(request);
         // The pause check is the last step before the answer leaves the Mac.
-        if (ended || checkPause()) return;
+        if (checkPause()) return;
+        if (refused) return refuseOutdated(request);
         if (utf8Bytes(text) > agreed.maxMessageBytes) text = errorMessage(request.id, "PAYLOAD_TOO_LARGE");
         socket.send(text);
       };
@@ -285,17 +312,24 @@ export class BridgeClient {
           if (!kept || active.size >= limits.maxInflight) socket.send(errorMessage(request.id, "BRIDGE_BUSY"));
           if (!kept) return finish({ error: "BRIDGE_BUSY" }, BRIDGE_CLOSE.serverFailure);
           if (active.size >= limits.maxInflight) return;
+          if (!announced.some((c) => c.provider === request.provider)) return socket.send(errorMessage(request.id, "FORBIDDEN_OPERATION"));
+          if (outdated(request)) return refuseOutdated(request);
           void answer(request, limits);
         } catch (error) { violation(error); }
       };
 
       try { socket = (this.deps.connect ?? ((address, options) => new WebSocket(address, options)))(url, socketOptions(device.token)); }
       catch { return resolve({ retry: true, state: "offline", error: "BRIDGE_OFFLINE", retryAfterMs: 0, stableMs: 0 }); }
+      socket.on("upgrade", (response) => { offer = response.headers[BRIDGE_PROVIDERS_HEADER]; });
       socket.on("open", () => {
         // The hello of a pair activates the token, so a pause stops it too.
         if (ended || checkPause()) return;
+        const list = capabilities();
+        // The server supports nothing that this Mac has, and a hello would end the use of this device. A pair also needs a provider.
+        if (!list || (mode === "pair" && !list.length)) return finish({ error: "SOURCE_UNAVAILABLE" }, BRIDGE_CLOSE.normal);
+        announced = list;
         alive(BRIDGE_LIMITS.helloMs);
-        socket.send(encodeMessage({ v: 1, type: "hello", bridgeVersion: this.deps.bridgeVersion, deviceLabel: device.label, mode, capabilities: [...dispatcher.capabilities] } satisfies HelloMessage, BRIDGE_LIMITS.maxHandshakeBytes));
+        socket.send(encodeMessage({ v: 1, type: "hello", bridgeVersion: this.deps.bridgeVersion, deviceLabel: device.label, mode, capabilities: list } satisfies HelloMessage, BRIDGE_LIMITS.maxHandshakeBytes));
       });
       socket.on("message", onMessage);
       socket.on("unexpected-response", (request, response) => {
@@ -321,7 +355,7 @@ export class BridgeClient {
         else finish({ error: code === BRIDGE_CLOSE.tooLarge ? "PAYLOAD_TOO_LARGE" : "BRIDGE_OFFLINE" });
       });
       this.wakers.add(checkPause);
-      poll = setInterval(checkPause, PAUSE_POLL_MS);
+      poll = setInterval(checkOwner, PAUSE_POLL_MS);
       stop.addEventListener("abort", onStop, { once: true });
       if (stop.aborted) onStop();
     });

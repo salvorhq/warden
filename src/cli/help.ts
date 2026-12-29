@@ -61,12 +61,16 @@ export const HELP_GROUPS: [heading: string, entries: HelpEntry[]][] = [
     ["whatsapp enable", "Set up the reader on macOS"],
   ]],
   ["Hosted Warden bridge", [
+    ["bridge beeper accounts", "Choose the accounts that agents can read", "[<id>... | --none]"],
+    ["bridge beeper chats", "Show the chat IDs for the local limits", "[<words>]"],
+    ["bridge beeper connect", "Connect to Beeper. It asks for the token", "[--url <origin>]"],
+    ["bridge beeper disconnect", "Remove the Beeper token from this Mac"],
     ["bridge disconnect", "Revoke Mac, remove its token and service", "[--local-only (does not revoke)]"],
     ["bridge pair", "Pair this Mac and start its service", "[--url <origin>]", "[--label <name>]"],
     ["bridge pause", "Stop all bridge access to this Mac"],
     ["bridge resume", "Let the bridge connect again"],
     ["bridge start", "Run the bridge in this terminal"],
-    ["bridge status", "Show the pair, reader and connection", "[--json]"],
+    ["bridge status", "Show the pair, sources and connection", "[--json]"],
   ]],
   ["Agents and tokens", [
     ["agent add", "Set up an agent in a terminal"],

@@ -42,6 +42,8 @@ export interface PendingPayload {
   connector: string | null;
   version: number | null;
   payload: unknown;
+  /** Minutes from the approval to the expiry. Absent: an approval keeps the expiry of the request. */
+  approvedMinutes?: number;
 }
 
 /** New rows keep the payload in this envelope, in the `operation` column. Old rows hold the connector's JSON with no envelope. */
@@ -59,7 +61,8 @@ function readPayload(json: string | null): PendingPayload | null {
   if (!json) return null;
   const value = JSON.parse(json) as Record<string, unknown> | null;
   if (value && typeof value === "object" && value[ENVELOPE] === 1 && typeof value.connector === "string") {
-    return { connector: value.connector, version: typeof value.version === "number" ? value.version : null, payload: value.payload ?? null };
+    return { connector: value.connector, version: typeof value.version === "number" ? value.version : null, payload: value.payload ?? null,
+      ...(typeof value.approved_minutes === "number" ? { approvedMinutes: value.approved_minutes } : {}) };
   }
   return { connector: null, version: null, payload: value };
 }
@@ -101,18 +104,23 @@ export type RequestWaitState = "waiting" | "expired" | "settled";
 const OPEN_STATES = ["pending", "approved_once", "approved_always"] as const;
 
 /** `finished` comes right after the envelope mark, so HELD finds it. `connections` is no content, so it stays when the content goes. */
-const envelopeOf = (p: { connector: string; version: number; payload: unknown; finished?: unknown }, connections?: string): string =>
+const envelopeOf = (p: { connector: string; version: number | null; payload: unknown; finished?: unknown; approvedMinutes?: number | undefined }, connections?: string): string =>
   JSON.stringify({ [ENVELOPE]: 1, ...(p.finished === undefined ? {} : { [DONE]: p.finished }), connector: p.connector, version: p.version, payload: p.payload,
-    ...(connections !== undefined ? { connections } : {}) });
+    ...(connections !== undefined ? { connections } : {}), ...(p.approvedMinutes !== undefined ? { approved_minutes: p.approvedMinutes } : {}) });
 
 const STATE_FOR: Record<ItemAnswer, ItemState> = {
   allow_once: "approved_once",
   deny: "denied",
 };
 
+/** The content-free form of a payload, for a request that is over. null: the connector cannot read the payload, so all of it goes. */
+export type PayloadCleaner = (version: number | null, payload: unknown) => unknown;
+
 export class PendingStore {
   /** The connectors whose content must not stay after the end of a request, by their ID. */
   private readonly clears = new Map<string, { connector: string; version: number; rule: ClearRule }>();
+  /** By connector. The lifecycle registers one for a connector whose content goes when its last item closes (PayloadCodec.clean). */
+  private readonly cleaners = new Map<string, PayloadCleaner>();
 
   constructor(
     private readonly db: SqlDatabase,
@@ -194,7 +202,7 @@ export class PendingStore {
       approvalMode?: ApprovalMode; agent: string; question: string | null; purpose: string; taskId: string | null;
       items: ApprovalItem[];
       /** The connector's payload. The store keeps it as JSON and never reads it. A vault request has none. */
-      payload?: { connector: string; version: number; payload: unknown; finished?: unknown } | null;
+      payload?: { connector: string; version: number; payload: unknown; finished?: unknown; approvedMinutes?: number | undefined } | null;
       connections?: string;
       /** The request is not older than this time, also when the clock is behind it. The expiry still counts from the clock. */
       notBefore?: string;
@@ -219,6 +227,37 @@ export class PendingStore {
     })();
     return this.get(id)!;
   }
+
+  /** Clears the content of each request of this connector when no item of it can be used any more, in the transaction of that change. */
+  cleanWith(connector: string, cleaner: PayloadCleaner): void { this.cleaners.set(connector, cleaner); }
+
+  /** Call it in the transaction that changed an item. */
+  private clean(id: string): void {
+    if (!this.cleaners.size) return;
+    const row = statement(this.db, "SELECT operation FROM pending_requests WHERE id = ?").get(id) as { operation: string | null } | undefined;
+    const stored = readPayload(row?.operation ?? null);
+    const cleaner = stored?.connector ? this.cleaners.get(stored.connector) : undefined;
+    if (!cleaner || statement(this.db, "SELECT 1 FROM pending_items WHERE request_id = ? AND state IN ('pending','approved_once','approved_always')").get(id)) return;
+    const payload = cleaner(stored!.version, stored!.payload);
+    statement(this.db, "UPDATE pending_requests SET operation = ? WHERE id = ?").run(envelopeOf({ connector: stored!.connector!, version: stored!.version, payload }, readConnections(row!.operation)), id);
+  }
+
+  /** Applies each due expiry of one connector now. Expiry is lazy, so without this call the content of a forgotten request stays. */
+  expireDue(connector: string): number {
+    const rows = statement(this.db, `SELECT r.* FROM pending_requests r WHERE r.expires_at <= ? AND r.operation IS NOT NULL
+      AND r.id IN (SELECT request_id FROM pending_items WHERE state IN ('pending','approved_once','approved_always'))`).all(this.now().toISOString()) as StoredRequest[];
+    const due = rows.filter((row) => readPayload(row.operation)?.connector === connector);
+    return due.filter((row) => this.expire(row.id)).length;
+  }
+
+  /** The requests of this connector with an item that waits or that is approved and not delivered. It applies no expiry. */
+  listOpen(connector: string): PendingRequest[] {
+    const rows = statement(this.db, `SELECT r.* FROM pending_requests r WHERE r.operation IS NOT NULL
+      AND r.id IN (SELECT request_id FROM pending_items WHERE state IN ('pending','approved_once','approved_always')) ORDER BY r.created_at, r.rowid`).all() as StoredRequest[];
+    return rows.filter((row) => readPayload(row.operation)?.connector === connector).map((row) => this.readRequest(row, false));
+  }
+  /** true: a request of this connector is still open, or its expiry is not applied yet. */
+  hasOpen(connector: string): boolean { return this.listOpen(connector).length > 0; }
 
   /** The items that wait for an answer, as stored. Read only: it applies no expiry. A waiting call reads it often. */
   waitingItems(id: string): string[] {
@@ -273,8 +312,9 @@ export class PendingStore {
   }
 
   private readRequest(req: StoredRequest, applyExpiry = true): PendingRequest {
-    // An expiry can clear the payload, so the answer has the row as it is after it.
-    if (applyExpiry && this.now().toISOString() >= req.expires_at && this.expire(req)) {
+    // An expiry can clear the payload, and another process can set a later deadline with an approval. So the answer has the row as it is after it.
+    if (applyExpiry && this.now().toISOString() >= req.expires_at) {
+      this.expire(req.id);
       req = statement(this.db, "SELECT * FROM pending_requests WHERE id = ?").get(req.id) as StoredRequest;
     }
     const items = statement(this.db, "SELECT resource, description, reason, state, count FROM pending_items WHERE request_id = ? ORDER BY rowid")
@@ -290,14 +330,19 @@ export class PendingStore {
    * changes the items writes the entry, so an expiry is written once.
    * ts is the write time. expired_at holds the time the request expired.
    * The entry has no purpose and no task ID when the connector clears them (ClearRule.agentText, or PayloadCodec.finished). auditEntry in the lifecycle has the same rule.
+   * It reads the deadline again in the transaction: another process can approve the request after the read of the caller, and an
+   * approval can set a later deadline (approvedMinutes). Returns true when the request expired now.
    */
-  private expire(req: Pick<StoredRequest, "id" | "agent" | "purpose" | "task_id" | "expires_at" | "operation">): boolean {
+  private expire(id: string): boolean {
     return this.db.transaction(() => {
+      const req = statement(this.db, "SELECT * FROM pending_requests WHERE id = ?").get(id) as StoredRequest | undefined;
+      if (!req || this.now().toISOString() < req.expires_at) return false;
       const open = statement(this.db, `SELECT resource FROM pending_items WHERE request_id = ? AND state IN (${OPEN_STATES.map(() => "?").join(",")}) ORDER BY rowid`)
         .all(req.id, ...OPEN_STATES) as Array<{ resource: string }>;
       if (!open.length) return false;
       statement(this.db, "UPDATE pending_items SET state = 'expired' WHERE request_id = ? AND state IN ('pending','approved_once','approved_always')").run(req.id);
       const cleared = req.operation?.startsWith(HELD) || this.clearRuleOf(readPayload(req.operation))?.rule.agentText === "clear";
+      this.clean(req.id);
       this.audit?.append({
         ts: this.now().toISOString(), agent: req.agent, tool: "request_expired", question: null, purpose: cleared ? null : req.purpose, task_id: cleared ? null : req.task_id,
         jev: null, approval_path: "none", weak: false, status: "expired", request_id: req.id, expired_at: req.expires_at,
@@ -355,6 +400,11 @@ export class PendingStore {
         if (!Object.hasOwn(STATE_FOR, answer)) throw new Error("Invalid approval answer");
         if (stmt.run(STATE_FOR[answer], id, uri).changes > 0) changed.push(uri);
       }
+      const minutes = request.payload?.approvedMinutes;
+      if (minutes !== undefined && changed.some((uri) => answers[uri] === "allow_once")) {
+        statement(this.db, "UPDATE pending_requests SET expires_at = ? WHERE id = ?").run(new Date(this.now().getTime() + minutes * 60_000).toISOString(), id);
+      }
+      if (changed.length) this.clean(id);
       if (changed.length) this.clearFinished(id);
       return changed;
     }).immediate();
@@ -368,6 +418,7 @@ export class PendingStore {
       if (!this.get(id)) return [];
       const claimed: string[] = [];
       for (const uri of uris) if (stmt.run(id, uri).changes === 1) claimed.push(uri);
+      if (claimed.length) this.clean(id);
       return claimed;
     }).immediate();
   }
@@ -399,7 +450,7 @@ export class PendingStore {
     return this.db.transaction(() => {
       if (!this.get(id)) return [];
       const changed = uris.filter((uri) => stmt.run(id, uri).changes === 1);
-      if (changed.length) this.clearFinished(id);
+      if (changed.length) { this.clean(id); this.clearFinished(id); }
       return changed;
     }).immediate();
   }
@@ -445,7 +496,7 @@ export class PendingStore {
       if (!this.get(id)) return [];
       const denied: string[] = [];
       for (const uri of uris) if (stmt.run(id, uri).changes === 1) denied.push(uri);
-      if (denied.length) this.clearFinished(id);
+      if (denied.length) { this.clean(id); this.clearFinished(id); }
       return denied;
     }).immediate();
   }

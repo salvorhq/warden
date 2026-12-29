@@ -283,7 +283,7 @@ describe("web app with calendar rules", () => {
     const page = await send("GET", "/rules", { cookie });
     expect(page.body).toContain("Always allow Claude Code to add events to your calendar “Family”.");
     expect(page.body).toContain('value="gcal-calendar"');
-    expect(page.body).toContain("Adding (Notion pages, calendar events, Drive files, Gmail drafts or Superlist tasks)");
+    expect(page.body).toContain("Adding (Notion pages, calendar events, Drive files, Gmail drafts, Superlist tasks or Beeper drafts)");
 
     const bad = await create({ kind: "gcal-all", target: "", decision: "allow", operation: "create" });
     expect(bad.status).toBe(400);

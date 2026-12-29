@@ -4,6 +4,7 @@
  * request fails. Each failure is a BridgeError with a fixed code, so no part of a bad message reaches a log or a reply.
  */
 import { z } from "zod";
+import { isBeeperId, parseBeeperChat } from "../beeper/uri.js";
 import { isSupportedMedia, mediaType, safeWhatsAppName } from "../attachments.js";
 import { normalize } from "../messages/query.js";
 import { parseTimeArg } from "../messages/time.js";
@@ -12,6 +13,10 @@ import {
   BRIDGE_ERRORS, BRIDGE_LIMITS, BRIDGE_TIMEOUTS, BridgeError,
   type BridgeErrorCode, type HelloAckMessage, type HelloMessage, type NegotiatedLimits, type PingMessage, type PongMessage, type ProviderCapability, type RpcErrorBody, type RpcRequest,
 } from "./protocol.js";
+import {
+  BEEPER_CAPABILITY, BEEPER_LIMITS, BEEPER_TOOL_OPERATIONS,
+  type BeeperChatRef, type BeeperMessage, type BeeperOperation, type BeeperResults, type BeeperTool,
+} from "./beeper-contract.js";
 import {
   WHATSAPP_CAPABILITY, WHATSAPP_LIMITS, WHATSAPP_TOOL_OPERATIONS,
   type WhatsAppOperation, type WhatsAppResults, type WhatsAppTool, type WireAttachment,
@@ -82,6 +87,7 @@ const unique = (values: readonly string[]) => new Set(values).size === values.le
 const name = z.string().min(1).max(64);
 const capabilitySchema = z.strictObject({
   provider: name, version: z.number().int().positive(), readOnly: z.literal(true), tools: z.array(name).min(1).max(BRIDGE_LIMITS.maxTools).refine(unique),
+  connection: z.string().regex(BRIDGE_ID).optional(),
 });
 const helloSchema = z.strictObject({
   v: z.literal(1), type: z.literal("hello"), bridgeVersion: z.string().regex(/^[0-9A-Za-z.+-]{1,64}$/), deviceLabel: z.string().refine(validDeviceLabel),
@@ -102,17 +108,35 @@ const ackSchema = z.strictObject({
   }).refine(compatible),
 });
 
-/** Only the capabilities that this version knows, each one complete. An unknown provider, version or tool fails. */
+/** Every capability that this version knows. */
+const CAPABILITIES: readonly ProviderCapability[] = Object.freeze([WHATSAPP_CAPABILITY, BEEPER_CAPABILITY]);
+/** The value of BRIDGE_PROVIDERS_HEADER for a server that accepts all of them. */
+export const BRIDGE_PROVIDERS: string = CAPABILITIES.map((c) => `${c.provider}/${c.version}`).join(",");
+
+/**
+ * What the Mac announces in hello. `offer`: the value of BRIDGE_PROVIDERS_HEADER. A server from before the header refuses a hello
+ * with any other provider than WhatsApp, so WhatsApp needs no offer and each other provider does. An empty list tells the server
+ * that the Mac serves nothing now. Only a server that names this version of Beeper accepts it. null: the Mac sends no hello.
+ */
+export function announcedCapabilities(available: readonly ProviderCapability[], offer: unknown): ProviderCapability[] | null {
+  const offered = new Set(typeof offer === "string" ? offer.split(",").map((part) => part.trim()) : []);
+  const accepts = (c: ProviderCapability) => offered.has(`${c.provider}/${c.version}`);
+  const list = available.filter((c) => c.provider === WHATSAPP_CAPABILITY.provider || accepts(c));
+  return list.length || accepts(BEEPER_CAPABILITY) ? list : null;
+}
+
+/** Only the capabilities that this version knows, each one complete. The list can be empty. Only Beeper has a connection, and always. An unknown provider, version or tool fails. */
 export function parseCapabilities(value: unknown): ProviderCapability[] {
-  const list = check(z.array(capabilitySchema).min(1).max(BRIDGE_LIMITS.maxProviders).refine((all) => unique(all.map((c) => c.provider))), value, "PROTOCOL_ERROR");
+  const list = check(z.array(capabilitySchema).max(BRIDGE_LIMITS.maxProviders).refine((all) => unique(all.map((c) => c.provider))), value, "PROTOCOL_ERROR");
   for (const c of list) {
-    if (c.provider !== WHATSAPP_CAPABILITY.provider || c.version !== WHATSAPP_CAPABILITY.version || c.tools.length !== WHATSAPP_CAPABILITY.tools.length
-      || !WHATSAPP_CAPABILITY.tools.every((tool) => c.tools.includes(tool))) throw new BridgeError("PROTOCOL_ERROR");
+    const known = CAPABILITIES.find((k) => k.provider === c.provider);
+    if (!known || c.version !== known.version || c.tools.length !== known.tools.length || !known.tools.every((tool) => c.tools.includes(tool))
+      || (c.connection !== undefined) !== (c.provider === BEEPER_CAPABILITY.provider)) throw new BridgeError("PROTOCOL_ERROR");
   }
   return list;
 }
 
-/** A response of the Mac before the check of its result. validateWhatsAppResult checks the result against the request. */
+/** A response of the Mac before the check of its result. validateWhatsAppResult and validateBeeperResult check the result against the request. */
 export type ResponseEnvelope = { id: string } & ({ ok: true; result: unknown } | { ok: false; error: RpcErrorBody });
 
 const errorSchema = z.strictObject({ code: z.string().refine((code): code is BridgeErrorCode => Object.hasOwn(BRIDGE_ERRORS, code)), retryable: z.boolean() })
@@ -189,7 +213,7 @@ const operationSchema = z.discriminatedUnion("op", [
   z.strictObject({ op: z.literal("attachment"), message: z.string().regex(MESSAGE_URI), item: positive, maxBytes: positive.max(BRIDGE_LIMITS.maxAttachmentBytes), format: z.literal("text").optional() }),
 ]);
 
-/** A read-only tool with one of its own operations and valid arguments. The static lists decide first, then the arguments. */
+/** A read-only WhatsApp tool with one of its own operations and valid arguments. The static lists decide first, then the arguments. */
 export function parseOperation(provider: string, tool: string, args: unknown): { tool: WhatsAppTool; args: WhatsAppOperation } {
   if (provider !== WHATSAPP_CAPABILITY.provider || !Object.hasOwn(WHATSAPP_TOOL_OPERATIONS, tool)) throw new BridgeError("FORBIDDEN_OPERATION");
   const op = args && typeof args === "object" ? (args as { op?: unknown }).op : undefined;
@@ -199,12 +223,12 @@ export function parseOperation(provider: string, tool: string, args: unknown): {
 }
 
 /** The longest time of one operation. A text request can be an audio file, and only the Mac knows its type. */
-export function maxDurationMs(args: WhatsAppOperation): number {
+export function maxDurationMs(args: WhatsAppOperation | BeeperOperation): number {
   return args.op === "attachment" && args.format === "text" ? BRIDGE_TIMEOUTS.audioMs : BRIDGE_TIMEOUTS.rpcMs;
 }
 
 /** The time that remains, by the clock of the caller. An expired deadline and one that is too far away fail. */
-export function remainingMs(args: WhatsAppOperation, deadlineMs: number, now: number): number {
+export function remainingMs(args: WhatsAppOperation | BeeperOperation, deadlineMs: number, now: number): number {
   const max = maxDurationMs(args);
   const left = deadlineMs - now;
   if (left <= 0) throw new BridgeError("DEADLINE_EXCEEDED");
@@ -215,7 +239,7 @@ export function remainingMs(args: WhatsAppOperation, deadlineMs: number, now: nu
 /** A checked request as JSON text, for Hosted Warden. */
 export function encodeRequest(request: Omit<RpcRequest, "v" | "type">): string {
   if (!BRIDGE_ID.test(request.id)) throw new BridgeError("INVALID_REQUEST");
-  const { tool, args } = parseOperation(request.provider, request.tool, request.args);
+  const { tool, args } = request.provider === "beeper" ? parseBeeperOperation(request.tool, request.args) : parseOperation(request.provider, request.tool, request.args);
   return encodeMessage({ v: 1, type: "rpc_request", id: request.id, provider: request.provider, tool, args, deadlineMs: request.deadlineMs }, BRIDGE_LIMITS.maxRequestBytes);
 }
 
@@ -295,4 +319,73 @@ export function validateWhatsAppResult<A extends WhatsAppOperation>(args: A, res
   if (!fits(args, value)) throw new BridgeError("PROTOCOL_ERROR");
   if ((args.op === "search" || args.op === "read" || args.op === "since") && utf8Bytes(JSON.stringify(value)) > BRIDGE_LIMITS.maxResultBytes) throw new BridgeError("PAYLOAD_TOO_LARGE");
   return value as WhatsAppResults[A["op"]];
+}
+
+/* ---------- Beeper ---------- */
+
+const beeperId = z.string().refine(isBeeperId);
+const beeperChat = z.string().refine((uri) => parseBeeperChat(uri) !== null);
+const accounts = z.array(beeperId).max(BEEPER_LIMITS.maxAccounts).refine(unique);
+const denyChats = z.array(beeperChat).max(BEEPER_LIMITS.maxDenyChats).refine(unique);
+const words = z.string().max(BEEPER_LIMITS.maxQueryChars).refine((v) => v.trim().length > 0);
+const cursor = z.string().max(BEEPER_LIMITS.maxCursorChars).regex(/^[A-Za-z0-9_-]+$/);
+
+const beeperSchema = z.discriminatedUnion("op", [
+  z.strictObject({ op: z.literal("listAccounts") }),
+  z.strictObject({ op: z.literal("listChats"), accounts, denyChats, query: words.optional(), limit: positive.max(BEEPER_LIMITS.maxChats), cursor: cursor.optional() }),
+  z.strictObject({ op: z.literal("getChat"), chat: beeperChat }),
+  z.strictObject({ op: z.literal("search"), accounts, denyChats, chat: beeperChat.optional(), query: words, after: time.optional(), before: time.optional(), limit: positive.max(BEEPER_LIMITS.maxSearch), cursor: cursor.optional() })
+    .refine((args) => ordered({ since: args.after, until: args.before }) && (args.chat === undefined || args.accounts.includes(parseBeeperChat(args.chat)?.account ?? ""))),
+  z.strictObject({ op: z.literal("read"), chat: beeperChat, limit: positive.max(BEEPER_LIMITS.maxRead), cursor: cursor.optional() }),
+]);
+
+/** A read-only Beeper tool with one of its own operations and valid arguments. The static lists decide first, then the arguments. */
+export function parseBeeperOperation(tool: string, args: unknown): { tool: BeeperTool; args: BeeperOperation } {
+  const op = args && typeof args === "object" ? (args as { op?: unknown }).op : undefined;
+  const allowed: readonly string[] = Object.hasOwn(BEEPER_TOOL_OPERATIONS, tool) ? BEEPER_TOOL_OPERATIONS[tool as BeeperTool] : [];
+  if (typeof op !== "string" || !allowed.includes(op)) throw new BridgeError("FORBIDDEN_OPERATION");
+  return { tool: tool as BeeperTool, args: check(beeperSchema, args, "INVALID_REQUEST") as BeeperOperation };
+}
+
+const shortName = z.string().max(BEEPER_LIMITS.maxNameChars);
+const beeperChatSchema = z.strictObject({ uri: beeperChat, network: shortName, title: shortName, kind: z.enum(["person", "group"]), participants: z.array(shortName).max(BEEPER_LIMITS.maxParticipants),
+  participantCount: count, lastActivityAt: time.nullable() });
+const beeperMessages = z.strictObject({ next: cursor.nullable(), messages: z.array(z.strictObject({ chat: beeperChat, chatTitle: shortName, from: shortName, fromOwner: z.boolean(), at: time.nullable(),
+  text: z.string().max(BEEPER_LIMITS.maxTextChars).nullable(), textTruncated: z.boolean(), type: shortName.nullable(), attachments: count })) });
+const BEEPER_RESULT_SCHEMA = Object.freeze({
+  listAccounts: z.array(z.strictObject({ account: beeperId, network: shortName })), listChats: z.strictObject({ chats: z.array(beeperChatSchema), next: cursor.nullable() }),
+  getChat: beeperChatSchema, search: beeperMessages, read: beeperMessages,
+});
+
+/** A result must answer its own request, as for WhatsApp. */
+function beeperFits(args: BeeperOperation, result: unknown): boolean {
+  const inScope = (scope: { accounts: string[]; denyChats: string[] }) => {
+    const [open, denied] = [new Set(scope.accounts), new Set(scope.denyChats)];
+    return (uri: string) => open.has(parseBeeperChat(uri)!.account) && !denied.has(uri);
+  };
+  switch (args.op) {
+    case "listAccounts": return unique((result as BeeperResults["listAccounts"]).map((a) => a.account));
+    case "listChats": {
+      const uris = (result as { chats: BeeperChatRef[] }).chats.map((c) => c.uri);
+      return uris.length <= args.limit && unique(uris) && uris.every(inScope(args));
+    }
+    case "getChat": return (result as BeeperChatRef).uri === args.chat;
+    case "search": {
+      const { messages } = result as { messages: BeeperMessage[] };
+      const open = inScope(args);
+      return messages.length <= args.limit && messages.every((m) => open(m.chat) && (args.chat === undefined || m.chat === args.chat));
+    }
+    case "read": {
+      const { messages } = result as { messages: BeeperMessage[] };
+      return messages.length <= args.limit && messages.every((m) => m.chat === args.chat);
+    }
+  }
+}
+
+/** The result of one Beeper request, checked against that request. A result over the byte limit gives PAYLOAD_TOO_LARGE. */
+export function validateBeeperResult<A extends BeeperOperation>(args: A, result: unknown): BeeperResults[A["op"]] {
+  const value = check(BEEPER_RESULT_SCHEMA[args.op] as z.ZodType, result, "PROTOCOL_ERROR");
+  if (!beeperFits(args, value)) throw new BridgeError("PROTOCOL_ERROR");
+  if (utf8Bytes(JSON.stringify(value)) > BRIDGE_LIMITS.maxResultBytes) throw new BridgeError("PAYLOAD_TOO_LARGE");
+  return value as BeeperResults[A["op"]];
 }

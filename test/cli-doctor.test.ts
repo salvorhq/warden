@@ -51,8 +51,8 @@ describe("warden doctor --json", () => {
     const report = JSON.parse(text) as Report;
     expect(Object.keys(report)).toEqual(["status", "counts", "checks"]);
     expect(report.status).toBe("warn");
-    expect(report.counts).toEqual({ ok: 2, info: 1, warn: 5, fail: 0 });
-    expect(report.checks.map((c) => [c.source, c.status])).toEqual([["warden", "ok"], ["linger", "warn"], ["google", "warn"], ["google-tools", "ok"], ["granola", "warn"], ["notion", "warn"], ["superlist", "warn"], ["whatsapp", "info"]]);
+    expect(report.counts).toEqual({ ok: 2, info: 1, warn: 6, fail: 0 });
+    expect(report.checks.map((c) => [c.source, c.status])).toEqual([["warden", "ok"], ["linger", "warn"], ["google", "warn"], ["google-tools", "ok"], ["granola", "warn"], ["notion", "warn"], ["superlist", "warn"], ["beeper", "warn"], ["whatsapp", "info"]]);
     for (const check of report.checks) {
       expect(Object.keys(check).filter((k) => !["source", "status", "detail", "fix"].includes(k))).toEqual([]);
       expect(check.detail).toMatch(/\S/);
@@ -67,7 +67,7 @@ describe("warden doctor --json", () => {
     system.activity = "inactive";
     const { code, text } = await doctor("--json");
     const report = JSON.parse(text) as Report;
-    expect(report).toMatchObject({ status: "fail", counts: { ok: 2, info: 1, warn: 4, fail: 1 } });
+    expect(report).toMatchObject({ status: "fail", counts: { ok: 2, info: 1, warn: 5, fail: 1 } });
     expect(report.checks[0]).toEqual({ source: "warden", status: "fail", detail: "the server does not run", fix: "warden service start" });
     expect(code).toBe(1);
   });
@@ -183,7 +183,7 @@ describe("doctor guide", () => {
     expect(report.checks.filter(row => row.source === "google")).toEqual([
       expect.objectContaining({ status: "fail", detail: "cannot read Google accounts from the database" }),
     ]);
-    expect(report.checks.map(row => row.source)).toEqual(["warden", "linger", "google", "granola", "notion", "superlist", "whatsapp"]);
+    expect(report.checks.map(row => row.source)).toEqual(["warden", "linger", "google", "granola", "notion", "superlist", "beeper", "whatsapp"]);
     const guide = await doctor("--fix");
     expect(stripVTControlCharacters(guide.text)).toContain("  ✗ google\n");
     expect(guide.text).toContain("warden notion connect");

@@ -77,7 +77,7 @@ it("skips WhatsApp outside macOS and starts the local Notion command", async () 
   vi.stubEnv("SSH_CONNECTION", "");
   vi.stubEnv("SSH_TTY", "");
   vi.stubEnv("DISPLAY", ":1");
-  const { io, screen } = terminal(choose(up, up, enter));
+  const { io, screen } = terminal(choose(up, up, up, enter));
   expect(await runCli(["connect"], io)).toBe(0);
   expect(screen.text).toContain("macOS only");
   expect(mocks.notion).toHaveBeenCalledWith("connect", [], expect.anything());

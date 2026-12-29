@@ -21,6 +21,7 @@ import { clockFrom } from "./ports/clock.js";
 import { LocalCredentialStore } from "./ports/credentials.js";
 import { localPorts } from "./ports/local.js";
 import { capabilitiesOf } from "./ports/profile.js";
+import { localBeeper } from "./runtime/beeper.js";
 import { localCalendarEdit } from "./runtime/calendar-edit.js";
 import { localDriveEdit } from "./runtime/drive-edit.js";
 import { localConnectorFiles } from "./runtime/connector-files.js";
@@ -87,6 +88,7 @@ export function buildApp(config: Config, db: Database.Database, resolver: Resolv
     // The Gmail write tools exist only here. The hosted root never gives this port.
     ...(profile.hosted ? {} : { gmailWriteFetch: googleFetch ?? ((input, init) => fetch(input, init)) }),
     connectors: connectors.credentials,
+    ...(profile.hosted ? {} : { beeper: localBeeper({ dir: options.beeperHome ?? local.paths.upstreamDir("beeper"), db, now: clock.now, logger: local.logger, fetchImpl: options.beeperFetch }) }),
     ...(profile.hosted ? {} : { connectionMark: () => connectionMark(db) }),
     credentialStore: (parts) => new LocalCredentialStore({ google: googleTokens, ...connectors.vaults, ...parts,
       ...(profile.hosted ? {} : { change: (ref, value, write) => { if (value === null) disconnectIntegration(app, ref); else replaceCredentials(app, ref, value, write); } }) }) }, { ...options, whatsappEnabled, whatsappSetUp });

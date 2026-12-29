@@ -37,7 +37,7 @@ warden service start
 Use `warden service serve` for a foreground process after `warden service stop`.
 `warden doctor` checks each source and shows how to fix problems.
 Use `warden doctor google` to check only Google.
-You can also select `granola`, `notion`, `superlist`, `whatsapp`, or `service`.
+You can also select `granola`, `notion`, `superlist`, `beeper`, `whatsapp`, or `service`.
 The command exits with code 1 if a check fails. A warning does not change the exit code.
 
 `warden doctor --fix` shows the full steps for each problem. It does not apply the fixes.
@@ -158,7 +158,7 @@ Warden checks the folder again after the prompt. If the folder becomes shared, i
 Warden recognizes these entries.
 
 - `config.yaml`, `.env`, `warden.db`, `warden.db-wal`, `warden.db-shm` and `warden.db-journal`
-- The folders `tokens/`, `google/`, `granola/`, `notion/`, `superlist/`, `bin/`, `build/`, `logs/`, `tmp/` and `run/`, with their contents
+- The folders `tokens/`, `google/`, `granola/`, `notion/`, `superlist/`, `beeper/`, `bin/`, `build/`, `logs/`, `tmp/` and `run/`, with their contents
 - On macOS, the folder `bridge/`, only if each entry in it is a file that Warden knows. See [Files](bridge.md#files). One other entry makes the data folder shared.
 - `web-token`, `web-session-key` and `web-sessions.json`
 - `funnel.json`, `funnel-token`, `funnel-upstream-token` and `funnel-watchdog.json`
@@ -551,6 +551,12 @@ Warden still sends no form to such an agent, also when you turn chat approval of
 | `superlist_get_task` | `task_uuid`, `purpose` | Read one task and its notes. |
 | `superlist_search` | `query`, `purpose` | Search the names of tasks and lists. |
 | `superlist_create_task` | `title`, `purpose` | Add one task. Optional: `notes`, `list_uuid`, `due_date`. Every new task asks, unless an exact rule allows it. |
+| `beeper_list_chats` | `purpose` | List Beeper chats and their participants. No messages. |
+| `beeper_search_messages` | `query`, `purpose` | Search Beeper messages. |
+| `beeper_read_messages` | `chat`, `purpose` | Read one page of one Beeper chat. |
+| `beeper_create_draft` | `chat`, `text`, `purpose` | Write a text draft in one Beeper chat. It never overwrites a draft. |
+| `beeper_send_draft` | `draft_id`, `purpose` | Send a draft that Warden wrote. The owner approves every send. |
+| `beeper_send_message` | `chat`, `text`, `purpose` | Send a text message in one Beeper chat. The owner approves every send. |
 
 `ask` and `request_data` also accept `task_id`.
 Each result has the same JSON in `structuredContent` and text.
@@ -866,18 +872,32 @@ Use `-f` or `--follow` to show new entries as Warden adds them. Press Ctrl+C to 
 With `--json` or a pipe, Warden prints one JSON object per line.
 JSON and pipe output keep the stored timestamps, even with `--utc`.
 
+**Beeper**
+
+| Command | Result |
+|---|---|
+| `beeper accounts [<id>...] [--none]` | Choose the Beeper accounts that agents can use. |
+| `beeper connect [--url <address>]` | Connect Warden to Beeper on this machine. It asks for the token. |
+| `beeper disconnect` | Delete the Beeper token and each Allow rule for Beeper, and end each open Beeper request. |
+| `beeper resolve <id> --sent\|--not-sent` | Close a send whose result is not known. |
+| `beeper status [--json]` | Show the connection, the accounts and the open sends. |
+
 **Bridge (Hosted Warden)**
 
 | Command | Result |
 |---|---|
+| `bridge beeper accounts [<id>... \| --none]` | Show the Beeper accounts. With IDs, choose the accounts that agents can read. This replaces the choice. `--none` turns all accounts off. |
+| `bridge beeper chats [<words>]` | Show the ID of each chat of the chosen accounts, for the local limits. |
+| `bridge beeper connect [--url <origin>]` | Connect the local Beeper API. The command asks for the token. |
+| `bridge beeper disconnect` | Remove the Beeper token from this Mac, and turn all accounts off. |
 | `bridge disconnect [--local-only]` | Stop the background service and each bridge process of this Warden folder, revoke this Mac in Hosted Warden, remove the service, then remove the token and the local status from this Mac. `--local-only` does not revoke the token in Hosted Warden. Hosted Warden can then still accept the token until you revoke the device in Integrations. |
 | `bridge pair [--url <origin>] [--label <name>]` | Pair this Mac, then install and start its background service. The command asks for the token. On macOS, the service starts again when you log in. `--label` sets the name that Hosted Warden shows. |
 | `bridge pause` | Stop all bridge access to this Mac. |
 | `bridge resume` | Remove the pause. |
 | `bridge start` | Run the bridge in this terminal, without the background service. |
-| `bridge status [--json]` | Show the state, the server, the reader, the last connection and the last error. |
+| `bridge status [--json]` | Show the state, the server, the reader, Beeper if it is connected, the last connection and the last error. |
 
-See [Connect WhatsApp to Hosted Warden](bridge.md).
+See [Connect WhatsApp and Beeper to Hosted Warden](bridge.md).
 
 **Chat and label**
 
@@ -970,8 +990,8 @@ See [Connect WhatsApp to Hosted Warden](bridge.md).
 | Command | Result |
 |---|---|
 | `--version` | Show the Warden version. |
-| `connect [google\|granola\|notion\|superlist\|whatsapp] [args...]` | Choose a source in a terminal or give its name and arguments. |
-| `doctor [service\|google\|granola\|notion\|superlist\|whatsapp] [--fix] [--json]` | Check each source. `--fix` shows the steps. It does not apply the fixes. `--json` prints the checks for a script. |
+| `connect [google\|granola\|notion\|superlist\|beeper\|whatsapp] [args...]` | Choose a source in a terminal or give its name and arguments. |
+| `doctor [service\|google\|granola\|notion\|superlist\|beeper\|whatsapp] [--fix] [--json]` | Check each source. `--fix` shows the steps. It does not apply the fixes. `--json` prints the checks for a script. |
 | `help` | Show the commands in groups, one group for each task. A narrow terminal shows each description below its command. |
 | `setup --name <name> [--alias <alias>]... [--no-tailscale] [--port 7410] [--home <dir>] [--funnel-port 10000]` | Scripted setup: create the config and the database, then build Warden and install the launchd services. Without a saved OpenRouter API key, it asks for one in a terminal. Give `--api-key-file <file>` or `--api-key-from-env` to avoid the question. `setup --help` shows all options. |
 | `setup [--interactive] [--defaults] [--home <dir>] [--skip <step>]...` | Set up Warden step by step. `--home` picks the data folder. `--defaults` asks nothing, and keeps the colors on a terminal. |
@@ -1582,6 +1602,11 @@ For changes:
 The approval prompt shows the title, the parent page, the workspace and the size of the change in words. It never shows the new text.
 Warden caches page facts for 3 minutes and limits each agent to 60 Notion calls a minute.
 Change the limits under `notion:` in `config.yaml`.
+
+## Beeper
+
+Warden reads Beeper chats, writes drafts and sends messages through the local API of Beeper. Every send asks you.
+See [beeper.md](beeper.md) for the setup, the tools, the rules and the limits.
 
 ## Superlist
 

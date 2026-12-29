@@ -4,7 +4,9 @@ import type WebSocket from "ws";
 import type { ClientOptions } from "ws";
 import { backoffMs, BridgeClient, MAX_REQUEST_IDS, retryAfterMs, socketOptions, socketUrl, type LinkState } from "../src/bridge/local/client.js";
 import { bridgeOrigin, type BridgeDevice } from "../src/bridge/local/device.js";
-import { NEGOTIATED_LIMITS, PING, PONG, type BridgeErrorCode } from "../src/bridge/protocol.js";
+import { BEEPER_CAPABILITY } from "../src/bridge/beeper-contract.js";
+import { BRIDGE_PROVIDERS_HEADER, NEGOTIATED_LIMITS, PING, PONG, type BridgeErrorCode, type ProviderCapability } from "../src/bridge/protocol.js";
+import { BRIDGE_PROVIDERS } from "../src/bridge/validate.js";
 import { WHATSAPP_CAPABILITY } from "../src/bridge/whatsapp-contract.js";
 import { ARGS, DEVICE, DEVICE_ID, requestOf, TENANT, TOKEN } from "./helpers/bridge.js";
 
@@ -30,14 +32,14 @@ class FakeSocket extends EventEmitter {
 beforeEach(() => { vi.useFakeTimers(); });
 afterEach(() => { vi.useRealTimers(); });
 
-function setup(options: { device?: BridgeDevice; staging?: boolean; random?: () => number; paused?: () => boolean; generation?: () => string | null; handle?: (id: string, stop: AbortSignal, limits?: { maxAttachmentBytes: number; maxMessageBytes: number }) => Promise<string> } = {}) {
+function setup(options: { device?: BridgeDevice; staging?: boolean; random?: () => number; paused?: () => boolean; generation?: () => string | null; capabilities?: () => readonly ProviderCapability[]; handle?: (id: string, stop: AbortSignal, limits?: { maxAttachmentBytes: number; maxMessageBytes: number }) => Promise<string> } = {}) {
   const sockets: FakeSocket[] = [];
   const states: Array<[LinkState, BridgeErrorCode | null]> = [];
   const handled: string[] = [];
   const stop = new AbortController();
   const client = new BridgeClient({
     device: options.device ?? DEVICE, staging: options.staging, bridgeVersion: "0.1.0", access: { paused: options.paused ?? (() => false), generation: options.generation ?? (() => "") }, random: options.random ?? (() => 0.5),
-    dispatcher: { capabilities: [WHATSAPP_CAPABILITY], handle: async (request, signal, limits) => { handled.push(request.id); return options.handle ? options.handle(request.id, signal, limits) : `answer ${request.id}`; } },
+    dispatcher: { get capabilities() { return options.capabilities?.() ?? [WHATSAPP_CAPABILITY]; }, handle: async (request, signal, limits) => { handled.push(request.id); return options.handle ? options.handle(request.id, signal, limits) : `answer ${request.id}`; } },
     connect: (url, socketOptions) => { const socket = new FakeSocket(url, socketOptions); sockets.push(socket); return socket as unknown as WebSocket; },
     onState: (state, error) => states.push([state, error]),
   });
@@ -325,6 +327,68 @@ describe("the bridge connection", () => {
     t.last().message(rpc());
     await t.tick();
     expect(JSON.parse(t.last().sent.at(-1)!)).toMatchObject({ ok: false, error: { code: "PAYLOAD_TOO_LARGE" } });
+    t.stop.abort();
+  });
+});
+
+describe("a Beeper connection that changes between two checks of the owner's files", () => {
+  const [OLD, NEW] = ["a".repeat(32), "b".repeat(32)];
+  const beeperRpc = () => ({ ...rpc(), provider: "beeper", tool: "beeper_list_chats", args: { op: "listAccounts" } });
+  /** One client that is online with the connection OLD. The test changes the connection without a tick of the clock, so the poll does not see it. */
+  const online = (handle?: (id: string) => Promise<string>) => {
+    const mac: { connection: string | null } = { connection: OLD };
+    const t = setup({ handle, capabilities: () => [WHATSAPP_CAPABILITY, ...(mac.connection === null ? [] : [{ ...BEEPER_CAPABILITY, connection: mac.connection }])] });
+    const open = () => { t.last().emit("upgrade", { headers: { [BRIDGE_PROVIDERS_HEADER]: BRIDGE_PROVIDERS } }); t.last().online(); };
+    /** The Beeper connection in the hello of the last socket. */
+    const announced = () => (JSON.parse(t.last().sent[0]!) as { capabilities: ProviderCapability[] }).capabilities.find((c) => c.provider === "beeper")?.connection;
+    void t.run();
+    open();
+    expect(announced()).toBe(OLD);
+    return { ...t, mac, open, announced };
+  };
+
+  it.each([["another connection", NEW], ["no connection", null]])("refuses a request when Beeper has %s now, and tells the server in a new hello", async (_name, now) => {
+    const t = online();
+    const first = t.last();
+    t.mac.connection = now;
+    const request = beeperRpc();
+    first.message(request);
+    await t.tick();
+    expect(t.handled).toEqual([]);
+    expect(first.sent.slice(1).map((text) => JSON.parse(text))).toEqual([{ v: 1, type: "rpc_response", id: request.id, ok: false, error: { code: "SOURCE_UNAVAILABLE", retryable: true } }]);
+    expect(first.closed).toBe(1000);
+    await t.tick(500);
+    expect(t.sockets).toHaveLength(2);
+    t.open();
+    expect(t.announced()).toBe(now ?? undefined);
+    t.stop.abort();
+  });
+
+  it("drops an answer when the connection changed during the request", async () => {
+    let release!: () => void;
+    const t = online((id) => new Promise((resolve) => { release = () => resolve(`answer ${id}`); }));
+    const request = beeperRpc();
+    t.last().message(request);
+    expect(t.handled).toEqual([request.id]);
+    t.mac.connection = NEW;
+    release();
+    await t.tick();
+    expect(t.last().sent.slice(1).map((text) => text.startsWith("answer") ? text : JSON.parse(text))).toEqual([{ v: 1, type: "rpc_response", id: request.id, ok: false, error: { code: "SOURCE_UNAVAILABLE", retryable: true } }]);
+    expect(t.last().closed).toBe(1000);
+    t.stop.abort();
+  });
+
+  it("answers a Beeper request on the announced connection, and a WhatsApp request also after a change of Beeper", async () => {
+    const t = online();
+    const beeper = beeperRpc();
+    t.last().message(beeper);
+    await t.tick();
+    t.mac.connection = NEW;
+    const whatsapp = rpc();
+    t.last().message(whatsapp);
+    await t.tick();
+    expect(t.last().sent.slice(1)).toEqual([`answer ${beeper.id}`, `answer ${whatsapp.id}`]);
+    expect(t.last().closed).toBeNull();
     t.stop.abort();
   });
 });

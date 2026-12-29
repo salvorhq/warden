@@ -269,22 +269,24 @@ export class Call {
   /**
    * Creates the pending request with the connector's payload. The purpose and the task come from the audit entry of this call.
    * `reuse`: the payload is a change. An equal change of the same agent that already waits for the owner then keeps its request, with
-   * its own purpose and payload, so a repeated call does not ask the owner again. The caller must read the payload from the answer
+   * its own purpose, payload and expiry, so a repeated call does not ask the owner again. The caller must read the payload from the answer
    * (payloadOf), because its purpose fit can differ. A function gives the part of a payload that names the change.
    * A call that can wait (CallContext.changesWait) always makes a new request.
    */
-  ask(input: { question: string | null; items: ApprovalItem[]; payload: unknown; reuse?: boolean | ((payload: unknown) => unknown) }): PendingRequest {
+  ask(input: { question: string | null; items: ApprovalItem[]; payload: unknown; reuse?: boolean | ((payload: unknown) => unknown);
+    /** Hours until an unanswered request expires. Default: approval_ttl_hours. `approvedMinutes`: minutes from the approval to the expiry. */
+    ttlHours?: number | undefined; approvedMinutes?: number | undefined }): PendingRequest {
     if (input.payload !== undefined) this.connector.payload.check?.(input.payload, input.items);
     const { reuse } = input;
     const create = () => this.deps.pending.create({
       agent: this.agent, question: input.question, purpose: this.entry.purpose!, taskId: this.entry.task_id, items: input.items,
       approvalMode: this.ctx.agent.approval_mode,
-      payload: input.payload === undefined ? null : { connector: this.connector.id, version: this.connector.payload.version, payload: input.payload,
+      payload: input.payload === undefined ? null : { connector: this.connector.id, version: this.connector.payload.version, payload: input.payload, approvedMinutes: input.approvedMinutes,
         ...(this.connector.payload.finished ? { finished: this.connector.payload.finished(input.payload) } : {}) },
       ...(this.connections !== undefined ? { connections: this.connections } : {}),
       // The creation time of an agent can be ahead of the clock (AgentStore.add). Its own request must not look older than the agent.
       ...(reuse ? { notBefore: this.ctx.agent.created_at } : {}),
-    }, this.deps.approvalTtlHours);
+    }, input.ttlHours ?? this.deps.approvalTtlHours);
     // One transaction finds or stores the request, so two processes that share the database cannot both store it.
     const request = reuse && this.ctx.changesWait === false
       ? this.deps.transaction(() => this.waitingFor(input.payload, reuse === true ? undefined : reuse) ?? create()) : create();
@@ -714,6 +716,14 @@ export class Lifecycle {
   register<C extends AnyConnector>(connector: C): C {
     if (this.registry.has(connector.id)) throw new Error(`A connector with the id ${connector.id} exists already.`);
     this.registry.set(connector.id, connector as Connector);
+    const { clean } = connector.payload;
+    if (clean) {
+      this.deps.pending.cleanWith(connector.id, (version, payload) => {
+        const op = version === null ? null : connector.payload.read(version, payload);
+        // Nobody can run a request that the connector cannot read, so nothing of it stays.
+        return op === null ? null : clean(op);
+      });
+    }
     if (connector.payload.clear) this.deps.pending.clearWith(connector.id, connector.payload.version, connector.payload.clear);
     return connector;
   }

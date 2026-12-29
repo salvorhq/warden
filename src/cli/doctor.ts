@@ -7,6 +7,9 @@ import { READER_CHECK_TIMEOUT_MS, checkReader, formatHealth, readFdaGrant, servi
 import { calendarAccessOf, driveAccessOf, gmailAccessOf, googleClient, type TokenSet } from "../google/oauth.js";
 import { staleCallbackUrl } from "../google/redirect.js";
 import { TokenStore } from "../google/tokens.js";
+import { BeeperVault } from "../beeper/credentials.js";
+import { beeperStatus, type BeeperStatus } from "../beeper/manage.js";
+import { beeperRecord } from "../runtime/disconnect.js";
 import { GranolaVault } from "../granola/credentials.js";
 import { SuperlistVault } from "../superlist/credentials.js";
 import { LIST_EMAIL_ACCOUNTS, type EmailAccountRow } from "../messages/email/accounts.js";
@@ -25,7 +28,7 @@ export const doctor: Command = async (first, more, { io, openManaged }) => {
   const json = words.includes("--json");
   const fix = words.includes("--fix");
   const [sub, ...rest] = words.filter((w) => w !== "--json" && w !== "--fix");
-  if (sub && !["service", "google", "granola", "notion", "superlist", "whatsapp"].includes(sub) || rest.length) return UNKNOWN;
+  if (sub && !["service", "google", "granola", "notion", "superlist", "beeper", "whatsapp"].includes(sub) || rest.length) return UNKNOWN;
   loadEnv();
   const ui = io.ui?.tty ? io.ui : createUi({ stream: { write() {} }, env: { ...process.env, NO_COLOR: "1" } });
   const busy = json ? undefined : spinner(ui, "Checking Warden...");
@@ -63,6 +66,19 @@ function readOnlyChecks(config: Config): Checks {
     notionStatus: () => readNotionStatus(() => new NotionVault(paths.upstreamDir("notion")).load({ readOnly: true }), () => 0),
     superlistStatus: () => readGranolaStatus(() => new SuperlistVault(paths.upstreamDir("superlist")).load({ readOnly: true })),
   };
+}
+
+/** The database knows which connections started and ended. An absent database knows none. A database that Warden cannot read gives "unreadable" with a problem. */
+async function readBeeperStatus(config: Config): Promise<BeeperStatus> {
+  let db: Awaited<ReturnType<typeof openDiagnosticDb>>;
+  let failed: unknown;
+  try { db = await openDiagnosticDb(paths.db(config)); } catch (error) { failed = error; }
+  try {
+    return beeperStatus(new BeeperVault(paths.upstreamDir("beeper"), undefined, (connection) => {
+      if (failed) throw failed;
+      return db ? beeperRecord(db, connection) : "unknown";
+    }));
+  } finally { db?.close(); }
 }
 
 function serverHealth(): Health {
@@ -164,6 +180,14 @@ export async function doctorRows(only: string | undefined, config: Config, openA
         : s === "not_connected" ? { source: "superlist", status: "warn", detail: "not connected", fix: "warden superlist connect", unset: true }
         : { source: "superlist", status: "fail", detail: "the stored sign-in cannot be read", fix: "warden superlist connect" });
     }
+  }
+  if (want("beeper")) {
+    const b = await readBeeperStatus(config);
+    if (b.problem) rows.push({ source: "beeper", status: "fail", ...b.problem });
+    else if (b.state === "unreadable") rows.push({ source: "beeper", status: "fail", detail: "the stored token cannot be read", fix: "warden beeper disconnect" });
+    else if (b.state === "not_connected") rows.push({ source: "beeper", status: "warn", detail: "not connected", fix: "warden connect beeper", unset: true });
+    else rows.push(b.accounts.length ? { source: "beeper", status: "ok", detail: `connected, ${b.accounts.length} ${b.accounts.length === 1 ? "account" : "accounts"}` }
+      : { source: "beeper", status: "warn", detail: "connected, no account chosen", fix: "warden beeper accounts" });
   }
   if (want("whatsapp") && platform() === "linux") {
     rows.push({ source: "whatsapp", status: "info", detail: "macOS only, not available on Linux" });

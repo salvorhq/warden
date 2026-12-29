@@ -5,15 +5,23 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { App } from "../src/app.js";
 import { ElicitationApprover, superlistPromptText } from "../src/approvals/elicitation.js";
 import type { CallContext } from "../src/core.js";
+import { approvalFrame } from "../src/cli/approve-interactive.js";
 import { renderApprovalDetail } from "../src/cli/detail-views.js";
+import { renderApprovals } from "../src/cli/list-views.js";
 import { sweepFinished } from "../src/cli/service.js";
 import { plainUi } from "../src/cli/ui.js";
+import { createWebFetchHandler } from "../src/handlers/web.js";
+import { LOCAL_TENANT } from "../src/ports/auth.js";
+import { LocalConfigProvider } from "../src/ports/config.js";
+import { localAdmin } from "../src/runtime/local-admin.js";
 import { connectSuperlist } from "../src/superlist/connect.js";
 import { SuperlistVault } from "../src/superlist/credentials.js";
 import type { SuperlistRequest } from "../src/superlist/flow.js";
 import { SuperlistSource } from "../src/superlist/source.js";
+import { WebOriginPolicy } from "../src/transports/origin.js";
 import type { ApprovalPrompt, ApprovalResult } from "../src/types.js";
-import { approvalPage, heroCard } from "../src/web/pages/approvals.js";
+import { DiskAssetManifest } from "../src/web/assets.js";
+import { approvalPage, approvalsPage, heroCard, queuePreview, withdrawQuestion } from "../src/web/pages/approvals.js";
 import { FakeApprover, makeApp } from "./helpers.js";
 import { ACME, CLIENTS, HOME, NEW_TASK, ORPHAN, startFakeSuperlist, T_BRIEF, T_BULB, T_INBOX } from "./helpers/fake-superlist.js";
 
@@ -54,6 +62,304 @@ const stored = () => JSON.stringify([app.db.prepare("SELECT * FROM pending_reque
 const auditText = () => JSON.stringify(audit());
 const SECRET_TEXT = [TITLE, "Agreed in the weekly call", "Attach the PDF"];
 const holdsText = () => SECRET_TEXT.some((s) => stored().includes(s));
+/** Makes a stored request look like one from before the list names: other words, and for a read no name. */
+const makeOlder = (id: string, words: string, read = false) => app.db.prepare(`UPDATE pending_requests SET operation = json_set(operation, '$.payload.content.words', ?${
+  read ? ", '$.payload.content.list', NULL" : ""}) WHERE id = ?`).run(words, id);
+
+describe("Superlist list names on approvals", () => {
+  const read = { tool: "superlist_get_list", list_uuid: ACME } as const;
+  for (const call of [read, CREATE]) {
+    it.each(["Acme launch", " \n\u200b "])(`${call.tool} shows the stored name and the ID for %j without a lookup`, async (name) => {
+      fake.state.titles[ACME] = name;
+      const r = await agent("bot", { mode: "owner" }).run(call);
+      const id = r.pending!.request_id;
+      expect(JSON.stringify(r)).not.toContain("Acme launch");
+      expect(JSON.stringify(r)).not.toContain(ACME);
+      const calls = upstream();
+      fake.state.titles[ACME] = "Renamed";
+      const request = app.owner.show(id);
+      expect(request.items[0]!.resource).toBe(list(ACME));
+      const label = name === "Acme launch" ? `“Acme launch” (${ACME})` : ACME;
+      const detail = approvalPage(request, "csrf", clock).html;
+      expect(detail).toContain(encodeURIComponent(list(ACME)));
+      for (const text of views(id)) {
+        expect(text).toContain(label);
+        expect(text).not.toContain("Untitled");
+      }
+      expect(upstream()).not.toContain("get_lists");
+      expect(await app.owner.display(id)).toBeNull();
+      app.owner.decide(id, "deny", list(ACME));
+      expect(upstream()).toEqual(calls);
+      expect(stored() + auditText()).not.toContain("Acme launch");
+    });
+  }
+
+  it("keeps every byte of an older open request, with the ID", async () => {
+    const repeated = `List: “Acme launch” (${ACME})`;
+    const notes = `  ${repeated}  \n    - [ ] Keep  both  spaces`;
+    const a = agent("bot", { mode: "owner" });
+    const id = (await a.run({ ...CREATE, title: repeated, notes })).pending!.request_id;
+    const words = app.owner.show(id).question!;
+    expect(words).toContain(`${repeated}\nTitle: ${repeated}\n`);
+    // Also a request that stored only the name shows the ID. The text of the task stays the same.
+    makeOlder(id, words.replace(repeated, "List: “Acme launch”"));
+    const before = stored();
+    expect(app.owner.show(id).question).toBe(words);
+    expect(app.owner.list()[0]!.question).toBe(words);
+    expect(stored()).toBe(before);
+    app.owner.decide(id, "allow_once");
+    await app.superlist.resume(a.ctx, id);
+    expect(fake.made[0]).toMatchObject({ title: repeated, content: notes, list_uuid: ACME });
+  });
+
+  /** The text that the owner sees in each view of one request: its page, the web queue and the terminal. Line breaks and table borders become spaces. */
+  const views = (id: string): string[] => {
+    const visible = (html: string) => html.replace(/<[^>]*>/g, "");
+    const request = app.owner.show(id);
+    const row = app.owner.list().find((r) => r.id === id)!;
+    const page = visible(approvalPage(request, "csrf", clock).html);
+    const cli = renderApprovalDetail(plainUi(), request).join("\n");
+    return [page, page.split("What it covers")[1]!, visible(heroCard(request, "csrf", clock).html), JSON.stringify(queuePreview(row)),
+      cli, cli.split("Items")[1]!, renderApprovals(plainUi(), [row]).join("\n")].map((text) => text.replace(/[\s│]+/g, " "));
+  };
+
+  for (const call of [read, CREATE]) {
+    it.each(["Acme launch", " acme \u200b LAUNCH "])(`${call.tool} shows the ID of two lists with the same name (%j)`, async (other) => {
+      fake.state.titles[HOME] = other;
+      const a = agent("bot", { mode: "owner" });
+      const first = (await a.run(call)).pending!.request_id;
+      const second = (await a.run({ ...call, list_uuid: HOME })).pending!.request_id;
+      const calls = upstream();
+      for (const [id, own, not] of [[first, ACME, HOME], [second, HOME, ACME]] as const) {
+        for (const text of views(id)) {
+          expect(text).toMatch(new RegExp(`“acme launch” \\(${own}\\)`, "i"));
+          expect(text).not.toContain(not);
+        }
+      }
+      expect(upstream()).toEqual(calls);
+    });
+
+    it(`${call.tool} shows the ID after a long list name`, async () => {
+      fake.state.titles[ACME] = "Acme · " + "Launch".repeat(75);
+      const id = (await agent("bot", { mode: "owner" }).run(call)).pending!.request_id;
+      for (const text of views(id)) expect(text.replaceAll(" ", "")).toContain(`(${ACME})`);
+      const request = app.owner.show(id);
+      const first = { ...request, id: "first", created_at: new Date(clock + 1000).toISOString() };
+      const queue = approvalsPage([first, request], clock, [], "csrf", 10).html;
+      const row = queue.split("<tbody>")[1]!.split("</tbody>")[0]!;
+      expect(row).toContain(call.tool === "superlist_get_list" ? "Read “Acme" : "Create task in “Acme");
+      // The ID must be outside both elements that can end in an ellipsis.
+      expect(row).toContain(`</a></span>\n<bdi class="list-id">${ACME}</bdi>\n<p class="lines">`);
+      if (call.tool === "superlist_create_task") expect(row).toContain(`Title: ${TITLE}`);
+      const css = readFileSync(new URL("../web/assets/app.css", import.meta.url), "utf8");
+      expect(css).toMatch(/^\.list-id \{[^}]*white-space: normal;[^}]*overflow-wrap: anywhere/m);
+      for (const page of [heroCard(request, "csrf", clock), approvalPage(request, "csrf", clock)]) {
+        expect(page.html).toContain(`</strong> <bdi class="list-id">(${ACME})</bdi>`);
+      }
+      expect(withdrawQuestion(request)).toContain(`(${ACME})`);
+      const others = Array.from({ length: 10 }, (_, n) => ({ ...request, id: `other-${n}`,
+        items: [{ ...request.items[0]!, resource: list(HOME) }] }));
+      for (const width of [32, 48, 80, 96]) {
+        const ui = { ...plainUi(), width, rows: 14 };
+        const frame = approvalFrame(ui, [...others, request, ...others], others.length);
+        expect(frame.length).toBeLessThanOrEqual(ui.rows);
+        expect(frame.join("").replaceAll(" ", "")).toContain(ACME);
+      }
+    });
+
+    it(`${call.tool} works when Superlist does not offer get_lists`, async () => {
+      const vault = new SuperlistVault(home);
+      const credentials = vault.load()!;
+      const { get_lists: _missing, ...tools } = credentials.fingerprint!.tools;
+      vault.save({ ...credentials, fingerprint: { ...credentials.fingerprint!, tools } });
+      fake.state.drop = ["get_lists"];
+      const r = await agent("bot", { mode: "owner" }).run(call);
+      expect(r).toMatchObject({ status: "ok", pending: { request_id: expect.any(String) } });
+      for (const text of views(r.pending!.request_id)) expect(text).toContain(`“Acme launch” (${ACME})`);
+      expect(upstream()).not.toContain("get_lists");
+    });
+
+    it(`${call.tool} stores no request when the account changes during the read of the list`, async () => {
+      fake.state.onCall = () => {
+        fake.state.onCall = undefined;
+        const vault = new SuperlistVault(home);
+        vault.save({ ...vault.load()!, connection: "another-connection" });
+      };
+      const r = await agent("bot", { mode: "owner" }).run(call);
+      expect(fake.state.onCall).toBeUndefined();
+      expect(r).toMatchObject({ superlist: null, pending: null });
+      expect(app.owner.list()).toHaveLength(0);
+    });
+  }
+
+  it("the form shows the name and the ID, and Warden still adds the task", async () => {
+    const approver = new FakeApprover("elicitation", allow);
+    const r = await agent("bot", { approver }).run(CREATE);
+    expect(superlistPromptText(approver.prompts[0]!)).toContain(`List: “Acme launch” (${ACME})\n`);
+    expect(r.superlist?.created).toBeTruthy();
+    expect(upstream()).not.toContain("get_lists");
+  });
+
+  it("a repeated task keeps its open request when another list gets or loses the same name", async () => {
+    const a = agent("bot", { mode: "owner" });
+    const run = () => app.superlist.run({ ...a.ctx, changesWait: false }, { purpose: PURPOSE }, CREATE);
+    const unique = (await run()).pending!.request_id;
+    fake.state.titles[HOME] = "Acme launch";
+    expect((await run()).pending!.request_id).toBe(unique);
+    app.owner.decide(unique, "deny");
+    const same = (await run()).pending!.request_id;
+    expect(same).not.toBe(unique);
+    for (const text of views(same)) expect(text).toContain(`“Acme launch” (${ACME})`);
+    fake.state.titles[HOME] = "Home";
+    expect((await run()).pending!.request_id).toBe(same);
+    expect(app.owner.list()).toHaveLength(1);
+  });
+
+  it("a repeated task gets a new request for another list with the same name", async () => {
+    fake.state.titles[HOME] = "Acme launch";
+    const a = agent("bot", { mode: "owner" });
+    const run = (list_uuid: string) => app.superlist.run({ ...a.ctx, changesWait: false }, { purpose: PURPOSE }, { ...CREATE, list_uuid } as SuperlistRequest);
+    expect((await run(HOME)).pending!.request_id).not.toBe((await run(ACME)).pending!.request_id);
+  });
+
+  it.each([read, CREATE])("two older $tool requests with the same list name show their IDs", async (call) => {
+    const a = agent("bot", { mode: "owner" });
+    fake.state.titles[HOME] = "Acme launch";
+    for (const id of [ACME, HOME]) {
+      const request = (await a.run({ ...call, list_uuid: id })).pending!.request_id;
+      const words = app.owner.show(request).question!;
+      // An older read had only the name. An older new task had the ID too.
+      makeOlder(request, call.tool === read.tool ? words.replace(` (${id})`, "") : words, call.tool === read.tool);
+      for (const text of views(request)) expect(text).toContain(`“Acme launch” (${id})`);
+    }
+  });
+
+  it("shows only the ID for an older new task in a list with no name", async () => {
+    fake.state.titles[ACME] = " ";
+    const id = (await agent("bot", { mode: "owner" }).run(CREATE)).pending!.request_id;
+    const words = app.owner.show(id).question!;
+    makeOlder(id, words.replace(`List: ${ACME}`, `List: “Untitled” (${ACME})`));
+    expect(app.owner.show(id).question).toBe(words);
+  });
+
+  it("the chat of the agent shows the name and the ID of a list", async () => {
+    const a = agent("bot", { approver: new FakeApprover("chat"), chat: true });
+    const first = await a.run(read);
+    const again = await app.superlist.resume(a.ctx, first.pending!.request_id);
+    for (const r of [first, again]) for (const text of [r.pending!.message, r.pending!.items[0]]) expect(text).toContain(`“Acme launch” (${ACME})`);
+  });
+
+  it("keeps the ID of an older request to read a list with no name", async () => {
+    fake.state.titles[ACME] = " ";
+    const a = agent("bot", { approver: new FakeApprover("chat"), chat: true });
+    const id = (await a.run(read)).pending!.request_id;
+    // Before the list names, the words had "Untitled" and the request had no name.
+    const legacy = app.owner.show(id).question!.replace(ACME, "“Untitled”");
+    expect(legacy).toContain("Read the Superlist list “Untitled”:");
+    makeOlder(id, legacy, true);
+    for (const text of [...views(id), (await app.superlist.resume(a.ctx, id)).pending!.message]) {
+      expect(text).toContain(ACME);
+      expect(text).not.toContain("Untitled");
+    }
+  });
+
+  it("shows the name and the ID of a list that is really called Untitled", async () => {
+    fake.state.titles[ACME] = "Untitled";
+    const id = (await agent("bot", { mode: "owner" }).run(read)).pending!.request_id;
+    for (const text of views(id)) expect(text).toContain(`“Untitled” (${ACME})`);
+  });
+
+  it("quotes the list name in a chat read and escapes it on the owner page", async () => {
+    fake.state.titles[ACME] = 'Acme “team”\n<b>"launch"</b>';
+    const r = await agent("bot", { approver: new FakeApprover("chat"), chat: true }).run(read);
+    expect(r.pending!.message).toContain(`“Acme 'team' <b>'launch'</b>” (${ACME})`);
+    const page = approvalPage(app.owner.show(r.pending!.request_id), "csrf", clock).html;
+    expect(page).toContain("&#60;b&#62;");
+    expect(page).not.toContain("<b>");
+  });
+});
+
+describe("Superlist lists in the approval queue", () => {
+  const READ = { tool: "superlist_get_list", list_uuid: ACME } as const;
+  const SCOPE = "Its tasks, due dates and the names of the lists in it";
+  /** The queue row of one request, below a newer request that takes the large card. */
+  const rowOf = (id: string) => {
+    const request = app.owner.show(id);
+    const newer = { ...request, id: "newer", created_at: new Date(clock + 1000).toISOString() };
+    return approvalsPage([newer, request], clock, [], "csrf", 10).html.split("<tbody>")[1]!.split("</tbody>")[0]!;
+  };
+  /** Sends the bulk form of the owner with "Allow once". */
+  const bulkAllow = async (id: string) => {
+    const own = localAdmin(app, { settings: new LocalConfigProvider(join(home, "config.yaml")), webTokenPath: join(home, "web-token"), chain: {} });
+    const host = "owner.warden.example";
+    const csrf = "c".repeat(43);
+    try {
+      const handler = createWebFetchHandler(app, { tenant: LOCAL_TENANT, ownerAuth: { authenticate: async () => ({ tenant: LOCAL_TENANT, user: "sam", csrf }) },
+        admin: own.admin, assets: new DiskAssetManifest(), originPolicy: new WebOriginPolicy(new Set([host])) });
+      return await handler(new Request(`https://${host}/approvals/bulk`, { method: "POST",
+        headers: { host, origin: `https://${host}`, "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ csrf, decision: "allow_once", request: id }).toString() }));
+    } finally { own.close(); }
+  };
+  const expectInline = async (id: string) => {
+    const row = rowOf(id);
+    expect(row).toContain('value="allow_once"');
+    expect(row).not.toContain("data-deny-only");
+    // Without this class, no style cuts the texts of the row.
+    expect(row).not.toContain("review-required");
+    expect(row.split("</div></div></td>")[0]).not.toContain("…");
+    expect((await bulkAllow(id)).headers.get("location")).toBe("/approvals?ok=bulk-decided");
+    expect(app.owner.show(id).items[0]!.state).toBe("approved_once");
+  };
+  const expectDetails = async (id: string) => {
+    const row = rowOf(id);
+    expect(row).not.toContain('value="allow_once"');
+    expect(row).toContain("data-deny-only");
+    expect(row).toContain('class="request list-row review-required"');
+    const answer = await bulkAllow(id);
+    expect(answer.status).toBe(409);
+    expect(await answer.text()).toContain("Open Details");
+    expect(app.owner.show(id).items[0]!.state).toBe("pending");
+  };
+
+  it.each([["Acme launch", "Read “Acme launch”"], [" ", "Read a Superlist list"], ["N".repeat(93), `Read “${"N".repeat(93)}”`]])(
+    "a read of the list %j shows everything in its row, and allows it there and in bulk", async (name, title) => {
+      fake.state.titles[ACME] = name;
+      const id = (await agent("bot", { mode: "owner" }).run(READ)).pending!.request_id;
+      const row = rowOf(id);
+      for (const text of [`>${title}</a>`, `<bdi class="list-id">${ACME}</bdi>`, `<p class="lines">${SCOPE}</p>`, PURPOSE]) expect(row).toContain(text);
+      await expectInline(id);
+    });
+
+  it("a read requires Details when its row cannot show the full name or the full purpose", async () => {
+    const a = agent("bot", { mode: "owner" });
+    fake.state.titles[ACME] = "N".repeat(94);
+    await expectDetails((await a.run(READ)).pending!.request_id);
+    fake.state.titles[ACME] = "Acme launch";
+    await expectDetails((await app.superlist.run(a.ctx, { purpose: "p".repeat(161) }, READ)).pending!.request_id);
+  });
+
+  it("a read requires Details when its question does not say what it covers", async () => {
+    const id = (await agent("bot", { mode: "owner" }).run(READ)).pending!.request_id;
+    makeOlder(id, "Read the Superlist list “Acme launch”: other words");
+    await expectDetails(id);
+  });
+
+  it("a new task requires Details, and its row shows the purpose also after long notes", async () => {
+    const a = agent("bot", { mode: "owner" });
+    for (const notes of [null, "n".repeat(500)]) {
+      const id = (await a.run({ ...CREATE, notes })).pending!.request_id;
+      expect(rowOf(id)).toContain(`<p class="lines">${PURPOSE}</p>`);
+      await expectDetails(id);
+    }
+  });
+
+  it("the style sheet cuts the texts of a list row only when the owner must open Details", () => {
+    const css = readFileSync(new URL("../web/assets/app.css", import.meta.url), "utf8");
+    expect(css).toMatch(/^\.request\.review-required :is\(\.request-title,\.lines\) \{[^}]*text-overflow: ellipsis/m);
+    expect(css).not.toMatch(/\.list-row[^{]*\{[^}]*(nowrap|hidden|ellipsis|line-clamp)/);
+  });
+});
 
 describe("Superlist reads", () => {
   it("asks once by default, and returns the data only after the owner's answer", async () => {
@@ -289,7 +595,7 @@ describe("Superlist: a new task", () => {
     const lines = ["| - [ ] Outer", "|     - [ ] Four  spaces   in", "|     - [ ] One tab in", "|     code    x"];
     expect(request.question!.split("\n").slice(-4)).toEqual(lines);
     const page = approvalPage(request, "csrf", clock).html;
-    for (const html of [page, heroCard(request, "csrf", clock).html]) expect(/<p class="lines exact">([^<]*)<\/p>/.exec(html)![1]).toContain(lines.join("\n"));
+    for (const html of [page, heroCard(request, "csrf", clock).html]) expect(/<p class="lines exact">([\s\S]*?)<\/p>/.exec(html)![1]).toContain(lines.join("\n"));
     // The browser must not join the spaces of a Superlist request. The other sources keep their own format.
     const css = readFileSync(new URL("../web/assets/app.css", import.meta.url), "utf8");
     expect(css).toMatch(/^\.lines\.exact \{ white-space: pre-wrap \}/m);
@@ -447,6 +753,41 @@ describe("Superlist: a new task in self-hosted Warden does not wait (HAR-125)", 
     app.owner.decide(request_id, "allow_once");
     expect((await app.superlist.resume({ ...a.ctx, changesWait: false }, request_id)).superlist?.created).toBeTruthy();
     expect(fake.made).toHaveLength(1);
+  });
+
+  it.each(["new", "older"])("a repeated task keeps its %s request, and every owner view shows the list name and the ID", async (age) => {
+    const { a, run } = start();
+    const id = (await run(CREATE)).pending!.request_id;
+    if (age === "older") {
+      // Another version stored other words for the same task.
+      makeOlder(id, app.owner.show(id).question!.replace(` (${ACME})`, ""));
+    }
+    const before = stored();
+    expect((await run(CREATE)).pending!.request_id).toBe(id);
+    expect(stored()).toBe(before);
+    const queue = app.owner.list();
+    expect(queue).toHaveLength(1);
+    const request = app.owner.show(id);
+    const visible = (html: string) => html.replace(/<[^>]*>/g, "");
+    for (const text of [visible(approvalPage(request, "csrf", clock).html), visible(heroCard(request, "csrf", clock).html), JSON.stringify(queuePreview(queue[0]!)),
+      renderApprovalDetail(plainUi(), request).join("\n"), renderApprovals(plainUi(), queue).join("\n")]) {
+      expect(text.replace(/[\s│]+/g, " ")).toContain(`“Acme launch” (${ACME})`);
+    }
+    // A client that waits for the owner opens the form on the same request.
+    const approver = new FakeApprover("elicitation", allow);
+    expect((await app.superlist.resume({ ...a.ctx, approver }, id)).superlist?.created).toBeTruthy();
+    const form = superlistPromptText(approver.prompts[0]!);
+    expect(form).toContain(`List: “Acme launch” (${ACME})\n`);
+    expect(fake.made).toHaveLength(1);
+  });
+
+  it("a repeated task gets a new request when the list has another name now", async () => {
+    const { run } = start();
+    const id = (await run(CREATE)).pending!.request_id;
+    fake.state.titles[ACME] = "Renamed";
+    const next = (await run(CREATE)).pending!.request_id;
+    expect(next).not.toBe(id);
+    expect(app.owner.show(next).question).toContain(`List: “Renamed” (${ACME})\n`);
   });
 
   it("two equal reads get two requests", async () => {

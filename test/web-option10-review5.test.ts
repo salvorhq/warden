@@ -195,7 +195,8 @@ describe("a new default for any integration warns about its custom Allow rules (
     const warning = `This can let 1 Allow rule take effect for Codex without your approval: ${text}`;
     expect(attr(part, "data-confirm-ask")).toContain(warning);
     expect(attr(part, "data-confirm-allow")).toContain(warning);
-    expect(part).toContain(`If you choose Ask me or Allow: ${warning}`);
+    expect(part).not.toContain("If you choose");
+    expect(html).toContain(`<b>${name} for Codex.</b> If you choose Ask me or Allow: ${warning}`);
     // The removal of the default opens the same rules.
     expect(removals(html)[0]).toContain(warning);
   });

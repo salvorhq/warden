@@ -396,7 +396,7 @@ describe("the Agents page", () => {
     expect(t.app.agents.verify(token)).toBeUndefined();
     const page = await (await t.get("/agents?ok=agent-removed")).text();
     expect(page).toContain("<h1>Agents</h1>");
-    expect(page).toContain('role="status" data-toast>The agent is removed.');
+    expect(page).toContain('role="status" data-toast data-toast-kind="success">The agent is removed.');
     expect(page).toContain('<dialog id="confirmation"');
     const unknown = await (await t.get("/agents?ok=%3Cimg%3E")).text();
     expect(unknown).not.toMatch(/data-toast|<img>/);
@@ -608,7 +608,9 @@ it("offers the eight clients, Drive access and tool change controls", async () =
     .toEqual(["codex", "claude", "claude-desktop", "chatgpt", "cursor", "grok", "muse", "custom"]);
   expect(agents).toMatch(/class="icon custom"[^>]*stroke="currentColor"/);
   const integrations = await (await t.get("/connections")).text();
-  for (const path of ["folder", "full"]) expect(integrations).toContain(`action="/drive/access/${path}"`);
+  expect(integrations).not.toContain('action="/drive/access/');
+  const rules = await (await t.get("/rules")).text();
+  for (const path of ["folder", "full"]) expect(rules).toContain(`action="/drive/access/${path}"`);
   vi.spyOn(t.admin.trust, "modes").mockResolvedValue({ auto: false });
   const settings = await (await t.get("/settings")).text();
   expect(settings).toContain('action="/tool-changes"');
@@ -671,7 +673,7 @@ it("skips expired requests on the Dashboard without changing the audit log or th
   const head = await t.admin.audit.head();
   now = new Date("2026-10-02T12:00:00Z");
   const page = await (await t.get("/")).text();
-  expect(page).toContain("No pending requests.");
+  expect(page).toContain("No pending requests");
   expect(page).not.toContain("approval in the client");
   expect(await t.admin.audit.head()).toEqual(head);
   for (const request of requests) expect(t.app.pending.peek(request.id)).toEqual(request);

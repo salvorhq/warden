@@ -79,7 +79,8 @@ describe("the shell", () => {
     const page = await open().text("/rules");
     const [main, foot] = between(page, '<nav class="side-nav"', "</nav>").split('<div class="nav-foot">') as [string, string];
     const links = (part: string) => [...part.matchAll(/<a href="([^"]+)"/g)].map((m) => m[1]);
-    expect(links(main)).toEqual(["/", "/approvals", "/rules", "/agents", "/connections", "/audit"]);
+    expect(main).toMatch(/<h2>Monitor<\/h2>[^]*Dashboard[^]*Approvals[^]*Activity[^]*<h2>Access<\/h2>[^]*Agents[^]*Integrations[^]*Rules/);
+    expect(links(main)).toEqual(["/", "/approvals", "/audit", "/agents", "/connections", "/rules"]);
     expect(links(foot)).toEqual(["/settings"]);
     const css = readFileSync(join(import.meta.dirname, "../web/assets/app.css"), "utf8");
     expect(css).toMatch(/\.nav-foot \{[^}]*margin-top: auto/);
@@ -104,7 +105,7 @@ describe("the shell", () => {
 });
 
 describe("the Dashboard", () => {
-  it("shows the newest request large, with the real answers, and the Stats pane", async () => {
+  it("shows the newest request large, with the real answers, and the decision chart", async () => {
     const { app, tick } = clocked();
     ask(app, "Which vase?");
     tick();
@@ -120,40 +121,48 @@ describe("the Dashboard", () => {
     expect(hero).toContain('value="deny">Deny</button>');
     expect(hero).toContain("View all 2 approvals ");
     expect(hero).toContain('class="contours" aria-hidden="true"');
-    expect(page).toContain('class="panel stats"');
+    expect(page).toContain('class="panel breakdown"');
   });
 
   it("Needs attention: no integration, all healthy, and a broken account", async () => {
     const app = makeApp();
     const t = open(app);
-    const panel = async () => between(await t.text("/"), '<section class="panel needs-attention"', "</section>");
-    expect(await panel()).toMatch(/<a class="button gold" href="\/connections">Connect integration<\/a>/);
+    const panel = async () => between(await t.text("/"), '<div class="panel health">', "</div>");
+    expect(await panel()).toContain('href="/connections"');
+    expect(await panel()).toContain("0 healthy integrations");
     google(app, "home");
-    expect(await panel()).toContain("All connected integrations are healthy");
-    expect(await panel()).not.toContain("Manage integrations");
+    expect(await panel()).toContain("3 healthy integrations");
+    expect(await t.text("/")).not.toContain("needs-attention");
     google(app, "old", "needs_reconnect");
-    const broken = await panel();
+    const broken = between(await t.text("/"), '<section class="panel needs-attention"', "</section>");
     expect(broken).toContain("sam@old.example");
     expect(broken).not.toContain("sam@home.example");
     expect(broken).toContain('<a class="button small" href="/connections#google-problems">Reauthenticate</a>');
     expect(broken).not.toContain("healthy");
     expect(broken).not.toContain("gold");
     ask(app, "May I read this?");
-    expect(between(await t.text("/"), "<main", "</main>").match(/class="(?:button )?gold"/g)).toHaveLength(1);
+    const dashboard = await t.text("/");
+    expect(dashboard).not.toContain("Connect your first integration");
+    expect(dashboard).not.toContain("2 of 3 steps done");
+    expect(dashboard).toContain("0 healthy integrations");
+    expect(dashboard).toContain("sam@old.example");
+    expect(between(dashboard, "<main", "</main>").match(/class="(?:button )?gold"/g)).toBeNull();
   });
 
   it("Getting started marks each finished step and goes away after the third", async () => {
     const app = makeApp();
     const t = open(app);
     const card = async () => /<section class="panel onboarding"[\s\S]*?<\/section>/.exec(await t.text("/"))?.[0];
-    expect((await t.text("/")).match(/class="button gold"/g)).toHaveLength(1);
+    expect((await t.text("/")).match(/class="button gold"/g)).toBeNull();
     const first = (await card())!;
     expect(first).toContain("0 of 3 steps done");
-    expect(first).toContain('href="/agents">Connect an agent</a>');
+    expect(first).toContain('class="button" href="/agents?add=1">Connect an agent</a>');
     for (const id of ["gmail", "google-calendar", "google-drive", "notion", "granola", "whatsapp"]) expect(first).toContain(`href="/connections#${id}"`);
     expect(first).toContain("data-dismiss-onboarding");
     google(app, "home");
-    expect(await card()).toContain("1 of 3 steps done");
+    const second = (await card())!;
+    expect(second).toContain("1 of 3 steps done");
+    expect(second).toContain('class="button" href="/agents?add=1">Connect an agent</a>');
     app.agents.add("codex");
     expect(await card()).toContain("2 of 3 steps done");
     // The owner's own changes are not a protected call.
@@ -237,8 +246,8 @@ describe("two agents with the same name show their agent ID on each page (round 
     expect(between(page, '<section class="panel feature"', "</section>")).toContain("Work Bot (work-bot)</span>");
     const recent = between(page, '<ul class="recent-list">', "</ul>");
     for (const id of ["work-bot", "work_bot"]) {
-      expect(recent).toContain(`Work Bot (${id})</span>`);
-      expect(recent).toContain(`Work Bot (${id}) asked for`);
+      const row = recent.split("</li>").find(part => part.includes(`Work Bot (${id}) · Personal Vault`));
+      expect(row).toContain("Asked for");
     }
     expect(page).not.toMatch(BARE);
   });
@@ -344,7 +353,9 @@ describe("the default rules", () => {
     // Gmail: the agent's own rule wins. Calendar: a deny for any agent wins.
     expect(cell(page, "Gmail for Codex")).toBe("allow");
     expect(cell(page, "Google Calendar for Codex")).toBe("deny");
-    expect(page).toContain('<p class="inherited">From any agent</p>');
+    // The inherited option says where the decision comes from. The field has no description that stays after another choice.
+    expect(page).toContain('aria-label="Google Calendar for Codex" required><option value="inherited" selected aria-label="Inherited (Deny), from any agent">Inherited (Deny)</option>');
+    expect(page).not.toContain('aria-describedby="inherited-');
   });
 
   it("an agent can save its own Ask next to the same shared default, and the inherited option saves nothing", async () => {
@@ -353,13 +364,13 @@ describe("the default rules", () => {
     app.agents.add("codex");
     app.rules.setOwnerRule("*", "email:*", "ask");
     const t = open(app);
-    expect(await t.text("/rules")).toContain('<option value="inherited" selected>Inherited (Ask me)</option>');
+    expect(await t.text("/rules")).toContain('<option value="inherited" selected aria-label="Inherited (Ask me), from any agent">Inherited (Ask me)</option>');
     const fields = { kind: "email-all", target: "", agent: "codex", operation: "*", note: "" };
     expect((await t.post("/rules", { ...fields, decision: "inherited" })).status).toBe(400);
     expect(await t.admin.rules.list()).toHaveLength(1);
     expect((await t.post("/rules", { ...fields, decision: "ask" })).status).toBe(303);
     expect((await t.admin.rules.list()).map((r) => [r.agent, r.decision])).toEqual([["*", "ask"], ["codex", "ask"]]);
-    expect(await t.text("/rules")).not.toContain("Inherited");
+    expect(await t.text("/rules")).not.toContain("Inherited (");
   });
 
   it("a cell saves a rule and changes it, with no second rule", async () => {
@@ -396,16 +407,16 @@ describe("the Agents page", () => {
     expect(rows([row({ id: HOST_ID, label: "ChatGPT" })])).not.toContain("Ag 515fb3d9");
   });
 
-  it("a row has the badge, the rule count, Copy MCP URL, Manage and Revoke, in plain words", () => {
+  it("an agent row shows the status, rule count and actions", () => {
     const rule = (agent: string) => ({ agent }) as RuleRow;
     const page = rows([row({})], [rule("codex"), rule("*")]);
-    const line = between(page, '<li class="agent-row">', "</li>");
+    const line = between(page, '<tr>\n<td><div class="agent-id">', "</tr>");
     expect(line).toContain('<span class="pill allow">Active</span>');
     expect(line).toContain('<a class="agent-rules" href="/rules">1 rule</a>');
     expect(line).toMatch(/<button type="button" data-copy="[^"]+" aria-label="Copy the MCP URL for Codex">.*Copy MCP URL<\/button>/);
-    expect(line).toMatch(/Copy MCP URL<\/button>[^]*<details class="overflow">[^]*More actions for Codex[^]*>Manage<\/summary>[^]*>Revoke<\/button>[^]*<\/details>/);
+    expect(line).toMatch(/<details class="overflow">[^]*More actions for Codex[^]*Copy MCP URL<\/button>[^]*>Details<\/summary>[^]*>Rotate token<\/button>[^]*>Remove agent<\/button>[^]*<\/details>/);
     expect(between(page, 'id="agent-rules-info" hidden>', "</div>")).toContain("When you revoke an agent, its rules stay");
-    expect(line).toContain('<summary class="button" aria-label="Manage Codex">Manage</summary>');
+    expect(line).toContain('<summary class="button" aria-label="Manage Codex">Details</summary>');
     expect(line).toContain('data-confirm="Revoke Codex? Its token stops at once."');
     expect(between(line, 'action="/agents/remove"', "</form>")).toContain('data-confirm-style="danger"');
     expect(between(line, 'action="/agents/rotate"', "</form>")).not.toContain('data-confirm-style="danger"');
@@ -425,8 +436,8 @@ describe("the Agents page", () => {
     expect(page).not.toContain("/account/tokens");
     const created = await (await t.post("/agents", { id: "work-laptop", harness: "cursor" })).text();
     expect(page).toContain('class="gold" type="button" data-open="add-agent"');
-    expect(created).toContain('class="quiet" type="button" data-open="add-agent"');
-    expect(created).toMatch(/class="gold" data-copy>.*Copy token<\/button>/);
+    expect(created).toContain('class="gold" type="button" data-open="add-agent"');
+    expect(created).toMatch(/<button type="button" data-copy>.*Copy token<\/button>/);
     expect(created).toContain("Token for Work Laptop</h2>");
     expect(created).toContain("Set up your client");
     expect([...created.matchAll(/data-tab="([\w-]+)"/g)].map((m) => m[1])).toEqual(["codex", "claude", "claude-desktop", "chatgpt", "cursor", "grok", "muse", "custom"]);
@@ -441,7 +452,7 @@ describe("the Agents page", () => {
     const app = makeApp();
     const { token } = app.agents.add("codex");
     const page = await open(app, { mcpUrl: MCP }).text("/agents");
-    expect(page).toContain('<h2 id="agents-title">Connected agents</h2>');
+    expect(page).toContain('<h2 class="sr" id="agents-title">Connected agents</h2>');
     expect(page).toContain(`data-copy="${MCP}"`);
     expect(page).not.toContain("wdn_");
     const revoke = between(page, '<form method="post" action="/agents/remove"', "</form>");
@@ -460,8 +471,8 @@ describe("the Agents page", () => {
     const body = await r.text();
     expect([r.status, r.headers.get("cache-control")]).toEqual([200, "no-store"]);
     expect(body.match(new RegExp(TOKEN, "g"))).toHaveLength(1);
-    expect(body).toContain('class="quiet" type="button" data-open="add-agent"');
-    expect(body).toMatch(/class="gold" data-copy>.*Copy token<\/button>/);
+    expect(body).toContain('class="gold" type="button" data-open="add-agent"');
+    expect(body).toMatch(/<button type="button" data-copy>.*Copy token<\/button>/);
     const next = TOKEN.exec(body)![0];
     expect(app.agents.verify(token)).toBeUndefined();
     expect(app.agents.verify(next)).toMatchObject({ id: "codex", approval_mode: "owner" });
@@ -510,10 +521,11 @@ describe("the Activity page", () => {
 });
 
 describe("the Settings page", () => {
-  it("has the account, preferences, export and shortcut cards", async () => {
+  it("shows the account, tool changes, audit export and keyboard shortcuts", async () => {
     const page = await open().text("/settings");
-    for (const title of ["Account &amp; Profile", "Audit Log Export", "Keyboard Shortcuts"]) expect(page).toContain(`<h2>${title}</h2>`);
+    for (const title of ["Account", "Audit log", "Account data"]) expect(page).toContain(`<h2>${title}</h2>`);
     expect(page).toContain('<h2 id="trust-title">Tool changes</h2>');
+    expect(page).toContain("<summary>Keyboard shortcuts</summary>");
     expect(page).not.toContain("Notification Preferences");
     const info = between(page, 'id="trust-info" hidden>', "</div>");
     expect(info).toContain("When a trusted service changes");
@@ -553,7 +565,8 @@ describe("the hosted option", () => {
 
   it("Integrations: each service starts at its hosted address, and WhatsApp has no Connect", async () => {
     const page = await open(makeApp(), hosted).text("/connections");
-    const menu = between(page, '<ul class="add-list">', "</ul>");
+    const menu = between(page, '<tr class="svc" id="gmail">', "</tr>");
+    expect(page).not.toContain("Add integration");
     expect(menu).toContain('data-open="connect-gmail" aria-haspopup="dialog" href="/connect/google/start?connector=gmail"');
     for (const link of ["/connect/google/start?connector=gmail", "/connect/google/start?connector=calendar", "/connect/google/start?connector=drive", "/connect/notion/start", "/connect/granola/start"]) {
       expect(page).toContain(`href="${link}"`);
@@ -577,7 +590,7 @@ describe("the hosted option", () => {
     const app = makeApp();
     const t = open(app, hosted);
     const start = between(await t.text("/"), 'id="getting-started"', "</section>");
-    expect(start).toContain('href="/agents">Connect an agent</a>');
+    expect(start).toContain('href="/agents?add=1">Connect an agent</a>');
     expect(start).toContain('href="/connect/google/start?connector=gmail"');
     expect(start).toContain("WhatsApp works only with self-hosted Warden on macOS.");
     expect(start).not.toContain("whatsapp");
@@ -678,8 +691,8 @@ describe("core web UI", () => {
     expect(recent).toContain("You withdrew");
     expect(recent).not.toMatch(/checked on an earlier request|wants to read/);
     const audit = await t.text("/audit?view=flat");
-    expect(audit).toContain("checked on an earlier request");
-    expect(audit).toContain("wants to read");
+    expect(audit).toContain("Checked on an earlier request");
+    expect(audit).toContain("Asked to read");
   });
 
   it("shows a client answer from check_request in Recent activity and Stats", async () => {
@@ -910,7 +923,7 @@ describe("core web UI", () => {
     const table = between(page, '<table class="matrix">', "</table>");
     expect(table.indexOf("Notion")).toBeLessThan(table.indexOf("Gmail"));
     expect(table.match(/class="default-cell"/g)).toHaveLength(2);
-    expect(table.match(/<td colspan="2"><a [^>]+>Connect<\/a>/g)).toHaveLength(5);
+    expect(table.match(/<td colspan="2"><a [^>]+><svg [^>]+><path [^>]+><\/svg>Connect<\/a>/g)).toHaveLength(5);
     expect(table).not.toContain("Gmail for Codex");
     expect(page).toContain('<table class="matrix drive-table">');
     for (const id of ["defaults", "custom", "drive", "drive-full"]) {
@@ -920,8 +933,9 @@ describe("core web UI", () => {
     const connections = await t.text("/connections");
     const row = between(connections, '<tr class="svc" id="notion">', "</tr>");
     expect(row).toMatch(/class="svc-menu"[^]*href="\/rules\?connector=notion"/);
-    expect(connections).toContain('class="info-panel" tabindex="0" id="trust-info" hidden>');
-    const menu = between(connections, '<ul class="add-list">', "</ul>");
+    expect(connections).not.toContain('id="trust-info"');
+    expect(await t.text("/settings")).toContain('class="info-panel" tabindex="0" id="trust-info" hidden>');
+    const menu = between(connections, '<tr class="svc" id="gmail">', "</tr>");
     expect(menu).toContain('data-open="connect-gmail" aria-haspopup="dialog" href="#connect-gmail"');
   });
 
@@ -938,7 +952,8 @@ describe("core web UI", () => {
     const t = open();
     for (const [path, label] of [["/audit", "Grouped"], ["/audit?view=flat", "Every entry"]] as const) {
       const page = await t.text(path);
-      const filters = between(page, '<form method="get" action="/audit" class="filters">', "</form>");
+      const filters = between(page, '<form method="get" action="/audit" class="filters" role="search">', "</form>");
+      expect(filters).toContain('type="search" name="q"');
       expect(filters.match(/<select [^>]*aria-label=/g)).toHaveLength(6);
       expect(filters).not.toMatch(/<label>(Agent|Integration|Decision or status|Sort by)/);
       const row = filters.slice(0, filters.indexOf("<details"));
@@ -994,7 +1009,7 @@ describe("page titles and return links", () => {
       expect(css).toMatch(new RegExp(`h${level} \\{ font-size: ${size}px;[^}]*font-weight: ${weight}`));
     }
     expect(css).toContain(".button.small { min-height: 31px; font-size: 12px");
-    expect(css).toMatch(/@media \(min-width: 900px\) and \(max-width: 1240px\) \{\s*form.filters \{ grid-template-columns: (minmax\([^)]+\) ){4}auto/);
+    expect(css).toMatch(/@media \(min-width: 900px\) and \(max-width: 1240px\) \{\s*form.filters \{ grid-template-columns: (minmax\([^)]+\) ){5}auto/);
   });
 });
 
@@ -1010,7 +1025,7 @@ it("keeps a short queue row with one direct answer and a menu for the other acti
   expect(row).not.toContain("gold");
   expect(row.match(/Allow once/g)).toHaveLength(1);
   expect(row).toMatch(/Allow once<\/button><details class="overflow">[^]*>Details [^]*Always allow[^]*>Deny<\/button><\/div><\/details>/);
-  expect(page).toMatch(/id="selection"[^]*class="gold" name="decision" value="allow_once"/);
+  expect(page).toMatch(/id="selection"[^]*class="quiet" name="decision" value="allow_once"/);
 });
 
 it("clips queue text only when the owner must open Details", async () => {

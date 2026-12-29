@@ -95,6 +95,7 @@ const TABLE: Array<[name: string, method: string, path: string, access: string]>
   ["services.redirect", "GET", "/services", "public"],
   ["logout", "POST", "/logout", "owner"],
   ["overview", "GET", "/", "owner"],
+  ["approvals.pending", "GET", "/approvals/pending", "owner"],
   ["connections", "GET", "/connections", "owner"],
   ["tool-changes", "POST", "/tool-changes", "owner"],
   ["audit", "GET", "/audit", "owner"],
@@ -112,6 +113,7 @@ const TABLE: Array<[name: string, method: string, path: string, access: string]>
   ["settings.verify-audit", "POST", "/settings/verify-audit", "owner"],
   ["settings.audit-export", "GET", "/settings/audit-export", "owner"],
   ["api.rules", "GET", "/api/rules", "owner"],
+  ["api.rules.names", "GET", "/api/rules/names", "owner"],
   ["api.audit", "GET", "/api/audit", "owner"],
   ["rules", "GET", "/rules", "owner"],
   ["rules.create", "POST", "/rules", "owner"],
@@ -204,6 +206,7 @@ describe("the route table", () => {
       },
       "services.redirect": async () => { expect((await send("GET", "/services")).headers.location).toBe("/connections"); },
       "overview": async () => { expect((await get("/")).status).toBe(200); },
+      "approvals.pending": async () => { expect((await get("/approvals/pending")).body).toContain("No pending requests"); },
       "connections": async () => { expect((await get("/connections")).status).toBe(200); },
       "tool-changes": async () => { expect((await post("/tool-changes", { target: "nothing", mode: "strict" })).status).toBe(400); },
       "rules.create": async () => {
@@ -238,12 +241,13 @@ describe("the route table", () => {
         expect((await get("/audit/1")).status).toBe(200);
         expect((await get("/audit/9999")).status).toBe(404);
       },
+      "api.rules.names": async () => { expect(JSON.parse((await get("/api/rules/names")).body)).toEqual({ names: {}, folders: [] }); },
       "api.audit": async () => {
         const body = JSON.parse((await get("/api/audit")).body) as { entries: unknown[]; next?: number };
         expect(body.entries.length).toBeGreaterThan(0);
         expect(body).not.toHaveProperty("next");
       },
-      "approvals": async () => { expect((await get("/approvals")).body).toContain("No pending requests."); },
+      "approvals": async () => { expect((await get("/approvals")).body).toContain("No pending requests"); },
       "approvals.show": async () => { expect((await get("/approvals/req_AAAAAAAAAAAA")).status).toBe(404); },
       "approvals.decide": async () => {
         expect((await post("/approvals/req_AAAAAAAAAAAA", { decision: "deny" })).status).toBe(404);
@@ -443,7 +447,7 @@ describe("the approval page", () => {
     // The approval works one time.
     expect(world.hasData(await check(world, ctx, requestId))).toBe(true);
     expect(world.hasData(await check(world, ctx, requestId))).toBe(false);
-    expect((await send("GET", "/approvals", { cookie: s.cookie })).body).toContain("No pending requests.");
+    expect((await send("GET", "/approvals", { cookie: s.cookie })).body).toContain("No pending requests");
     expect(world.app.audit.verify().ok).toBe(true);
   });
 

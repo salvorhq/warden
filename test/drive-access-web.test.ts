@@ -74,6 +74,7 @@ describe("Google Drive access on the Rules page", () => {
     const done = await s.post("/drive/access/folder", { agent: "claude-code", folder: "Finance" });
     expect(done.status).toBe(303);
     expect(s.app.rules.list().map((r) => [r.agent, r.resource, r.operation, r.decision, r.source])).toEqual([["claude-code", "gdrive:folder:fldFinance", "*", "allow", "owner"]]);
+    expect((await send("GET", "/api/rules/names", { cookie: s.cookie })).status).toBe(200);
     const page = (await s.page()).body;
     expect(page).toContain("Claude Code can use the Drive folder “Finance”, and the folders inside it.");
     expect(page).not.toContain("No folder is allowed.");

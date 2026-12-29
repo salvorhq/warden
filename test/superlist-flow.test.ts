@@ -206,7 +206,9 @@ describe("Superlist: a new task", () => {
     const id = r.pending!.request_id;
     const refused = await app.superlist.resume(a.ctx, id, "allow_once");
     expect(refused.superlist).toBeNull();
-    expect(refused.message).toContain("Chat approval cannot approve it");
+    expect(refused.message).toContain("in Warden or in a form, or an exact rule. Chat approval cannot approve it");
+    // Without a wait, a change shows no form.
+    expect((await app.superlist.resume({ ...a.ctx, changesWait: false }, id, "allow_once")).message).toContain("in Warden, or an exact rule. Chat approval cannot approve it");
     expect(audit().at(-1)).toMatchObject({ note: "write_needs_owner" });
     expect(upstream()).not.toContain("add_task");
     expect(app.owner.list()).toHaveLength(1);

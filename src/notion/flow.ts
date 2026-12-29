@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import type { AuditArgs, AuditItem } from "../audit.js";
 import { canonicalJson } from "../audit.js";
 import { checkShape, NO_EXACT_RULE, type Connector } from "../application/connector.js";
-import { approvalPath, approved, changePath, type CallContext } from "../application/context.js";
+import { approvalPath, approved, changeFormWords, changePath, type CallContext } from "../application/context.js";
 import type { Call, Ledger, Lifecycle } from "../application/lifecycle.js";
 import { ownerBase, pendingItems } from "../application/owner.js";
 import { RateLimit } from "../application/rate-limit.js";
@@ -220,7 +220,7 @@ export class NotionFlow {
       // a chat answer is the agent's word, not the owner's. It cannot approve a change.
       if (isChat && op.write && answer === "allow_once") {
         entry.note = "write_needs_owner";
-        return done(handle, this.reply({ message: "A Notion change needs the owner's own answer in Warden or in a form, or an exact rule. Chat approval cannot approve it." }));
+        return done(handle, this.reply({ message: `A Notion change needs the owner's own answer in Warden${changeFormWords(ctx)}, or an exact rule. Chat approval cannot approve it.` }));
       }
       handle.adopt(request);
       Object.assign(entry, { purpose: request.purpose, task_id: request.task_id, args: op.args });
@@ -229,8 +229,8 @@ export class NotionFlow {
       // A retry of a write reads the first result. It does not claim again and it does not call Notion.
       const receipt = op.write ? this.receipt(handle, request) : null;
       if (receipt) return done(handle, receipt);
-      // A change that still waits needs no new read of Notion. The delivery reads the page and the rules again after the approval.
-      if (op.write && !isChat && ctx.changesWait === false && request.items.every((i) => i.state === "pending")) {
+      // A change that still waits needs no new read of Notion. A rule of now that allows or denies it goes on below, with a fresh read.
+      if (op.write && !isChat && ctx.changesWait === false && request.items.every((i) => i.state === "pending" && this.stillAsks(ctx.agent.id, op, i.resource))) {
         entry.approval_path = "owner";
         for (const i of request.items) entry.items.push({ resource: i.resource, rule: "approval", decision: "ask", outcome: "pending" });
         return done(handle, this.reply({ status: "ok", pending: this.pendingOf(ctx, request, op) }));
@@ -243,6 +243,20 @@ export class NotionFlow {
       if (ctx.signal?.aborted) throw this.gone(handle, error);
       return done(handle, this.failure(handle, error));
     }, unavailable: () => ({ ...this.reply({}), items: [] as [] }) });
+  }
+
+  /**
+   * The rules of now still ask about this stored change, by the parents that Warden saw when it asked. It only saves a read:
+   * false is no permission, because settle() then reads the parents again and decides. It must name the same targets as writeRow().
+   */
+  private stillAsks(agent: string, op: NotionOperation, item: string): boolean {
+    const chains = op.chains?.[item] ?? [];
+    // Parents that were unknown can be known now.
+    if (!chains.length && item !== WORKSPACE_ITEM || chains.some((c) => c.ancestors === null)) return false;
+    let targets = chains;
+    if (op.call.tool === "notion_move_page" && !op.call.to) targets = [];
+    if (op.call.tool === "notion_duplicate_page") targets = chains.flatMap(({ ancestors }) => ancestors?.length ? [{ id: ancestors[0]!, ancestors: ancestors.slice(1) }] : []);
+    return this.d.policy.write(agent, op.op, targets, chains).kind === "ask";
   }
 
   // ---- input --------------------------------------------------------------------------------------

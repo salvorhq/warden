@@ -56,7 +56,7 @@ export interface McpSessionOptions {
   standaloneStream?: () => boolean;
   /** Takes the function that the transport calls when the client opened the standalone GET stream. A waiting notification then leaves on it. */
   onStandaloneStream?: (opened: () => void) => void;
-  /** Aborts when the client closed the HTTP stream of this tool call. Its answer could not arrive any more. */
+  /** Aborts when the client closed the HTTP stream of this tool call or ping. Its answer could not arrive any more. */
   callSignal?: (requestId: string | number) => AbortSignal | undefined;
   /**
    * true: one server for one HTTP request (the fetch handler). The per-session log line is then left out: a fresh
@@ -212,13 +212,17 @@ function buildTracked(app: App, config: Config, agent: AgentRow, session: McpSes
     // use the active tool's POST stream; some clients have no standalone GET stream.
     // A ping says nothing about the list of the client, so it carries only a real change.
     if (!(toolSetPending || !listKnown && !ping) || signalFor(extra.signal).aborted || session.isAuthorized?.() === false) return;
+    const caller = callerOf(extra);
     const reason = toolSetPending ? "tool_set" : "new_session";
     toolSetPending = false; listKnown ||= !ping;
     try {
       await server.server.notification({ method: "notifications/tools/list_changed" }, { relatedRequestId: extra.requestId });
     } catch { toolSetPending = true; return; /* A refresh failure cannot authorize or reject data. */ }
-    // The client closed the stream of the call before its end, so the notification may be lost. The next request carries it again.
-    if (selfHosted) callerOf(extra).addEventListener("abort", () => { toolSetPending = true; }, { once: true });
+    // The client closed the stream of the call or the ping before its end, so the notification may be lost. The next request carries it again.
+    if (selfHosted) {
+      if (caller.aborted) toolSetPending = true;
+      else caller.addEventListener("abort", () => { toolSetPending = true; }, { once: true });
+    }
     try { console.error(`[warden] tool_refresh_sent: ${JSON.stringify({ agent: agent.id, reason })}`); }
     catch { /* Diagnostics must not change a request. */ }
   };

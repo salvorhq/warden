@@ -85,6 +85,8 @@ export function approvalPath(ctx: CallContext): "elicitation" | "chat" | "owner"
 
 /** The approval path of a change. Without a wait, only the owner's own answer in Warden counts. */
 export const changePath = (ctx: CallContext): ReturnType<typeof approvalPath> => ctx.changesWait === false ? "owner" : approvalPath(ctx);
+/** The form as a place for the owner's answer to a change, for a refusal text. Without a wait, a change shows no form. */
+export const changeFormWords = (ctx: CallContext): string => ctx.changesWait === false ? "" : " or in a form";
 
 /** True for an approval that can still deliver. "approved_always" stays valid for old rows. No code writes it. */
 export const approved = (state: string): boolean => state === "approved_once" || state === "approved_always";

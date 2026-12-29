@@ -1,5 +1,6 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { LATEST_PROTOCOL_VERSION, ToolListChangedNotificationSchema } from "@modelcontextprotocol/sdk/types.js";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -198,6 +199,30 @@ describe("a client without a standalone GET stream", () => {
     const gone = await post({ jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "granola_list_folders", arguments: { purpose: "A fictional test" } } }, sid).then((r) => r.text());
     expect(gone).toContain(CHANGED);
     expect(gone).toContain('"isError":true');
+  });
+
+  it("gets it again when the stream of the ping closed before its end", async () => {
+    const sid = await start();
+    await list(sid, 2);
+    change();
+    // The answer of the ping waits until the client is gone.
+    let go = () => {};
+    const gone = new Promise<void>((resolve) => { go = resolve; });
+    const send = StreamableHTTPServerTransport.prototype.send;
+    const spy = vi.spyOn(StreamableHTTPServerTransport.prototype, "send").mockImplementation(async function (this: StreamableHTTPServerTransport, message, options) {
+      if ("result" in message && message.id === 3) await gone;
+      return send.call(this, message, options);
+    });
+    try {
+      const stop = new AbortController();
+      const response = await fetch(http.urls[0]!, { method: "POST", signal: stop.signal, body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "ping" }),
+        headers: { Authorization: `Bearer ${tokens.client}`, Accept: "application/json, text/event-stream", "Content-Type": "application/json", "mcp-session-id": sid, "mcp-protocol-version": LATEST_PROTOCOL_VERSION } });
+      expect(response.status).toBe(200);
+      stop.abort();
+      await settle();
+    } finally { go(); spy.mockRestore(); }
+    expect(await call(sid, 4)).toContain(CHANGED);
+    expect(await call(sid, 5)).not.toContain(CHANGED);
   });
 
   it("gets no notification after it read the changed list itself", async () => {

@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { canonicalJson, type AuditArgs, type AuditItem } from "../audit.js";
 import { checkShape, NO_EXACT_RULE, type Connector } from "../application/connector.js";
-import { approvalPath, approved, changePath, type CallContext } from "../application/context.js";
+import { approvalPath, approved, changeFormWords, changePath, type CallContext } from "../application/context.js";
 import type { Call, Ledger, Lifecycle } from "../application/lifecycle.js";
 import { assertWholeRequestItem, ownerBase, pendingItems } from "../application/owner.js";
 import { RateLimit } from "../application/rate-limit.js";
@@ -180,7 +180,7 @@ export class SuperlistFlow {
       // A chat answer is the word of the agent, not of the owner. It cannot approve a change.
       if (op.write && answer === "allow_once") {
         entry.note = "write_needs_owner";
-        return done(handle, this.reply({ message: "A new Superlist task needs the owner's own answer in Warden or in a form, or an exact rule. Chat approval cannot approve it." }));
+        return done(handle, this.reply({ message: `A new Superlist task needs the owner's own answer in Warden${changeFormWords(ctx)}, or an exact rule. Chat approval cannot approve it.` }));
       }
       handle.adopt(request);
       Object.assign(entry, { purpose: request.purpose, task_id: request.task_id, args: op.args });

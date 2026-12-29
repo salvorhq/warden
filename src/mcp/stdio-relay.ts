@@ -5,8 +5,8 @@ import { isInitializeRequest, isJSONRPCErrorResponse, isJSONRPCNotification, isJ
 import { isTailnetIPv4 } from "../transports/listen.js";
 
 /**
- * A relay between a local stdio client and the MCP address of a self-hosted Warden. It changes no message, and it gives no
- * approval. It passes each notification of Warden on, also from the standalone GET stream.
+ * A relay between a local stdio client and the MCP address of a self-hosted Warden. It gives no approval, and it changes only
+ * the IDs of the requests of Warden. It passes each notification of Warden on, also from the standalone GET stream.
  * Warden forgets its sessions when it restarts. The relay then opens a new session with the initialize request of the client,
  * and it tells the client that the tool list may have changed.
  */
@@ -78,6 +78,19 @@ export function relayUrl(value: string | undefined): URL {
   return url;
 }
 
+const isEventStream = (response: Response): boolean => response.headers.get("content-type")?.split(";")[0]!.trim().toLowerCase() === "text/event-stream";
+
+/** A request of the client. */
+interface ClientCall {
+  id: RequestId;
+  /** The session that can have it. None: it did not leave the relay, or Warden refused it unread. */
+  session?: StreamableHTTPClientTransport;
+  /** The client has an answer or an error, or it cancelled the request. This is final: nothing goes to Warden or to the client after it. */
+  done: boolean;
+  /** Closes the POST and its response stream. */
+  stream: AbortController;
+}
+
 /** Warden does not know the session. It refused the message before it read it, so the message can go again. */
 const isUnknownSession = (error: unknown): boolean => error instanceof StreamableHTTPError && error.code === 404;
 
@@ -87,15 +100,35 @@ export async function runStdioRelay({ local, url, token, log, reconnect, restart
   let initialize: JSONRPCMessage | undefined;
   let restarting: Promise<void> | undefined;
   let ended = false;
-  /** The requests that Warden accepted and did not answer yet, with the session that has them. `cancelled`: a late answer does not go to the client. */
-  const open = new Map<RequestId, { session: StreamableHTTPClientTransport; cancelled: boolean }>();
-  /** The requests of the client that the relay still handles. `sent`: it can be at Warden. `cancelled`: it must not go there any more. */
-  const active = new Map<RequestId, { sent: boolean; cancelled: boolean }>();
+  /** The requests of the client that are not done. */
+  const calls = new Map<RequestId, ClientCall>();
+  /**
+   * The open requests of Warden, such as a form, by the ID that the client sees. Each session of Warden counts its IDs from zero,
+   * so an answer to an old form could else answer another form of a new session. An answer goes only to the session that asked.
+   */
+  const asked = new Map<RequestId, { session: StreamableHTTPClientTransport; id: RequestId }>();
   /** The new session of a restart, until it takes the place of the old one. */
   let starting: StreamableHTTPClientTransport | undefined;
 
   const toClient = (message: JSONRPCMessage) => { if (!ended) void local.send(message).catch(() => log("The client does not read any more.")); };
-  const refuse = (id: RequestId, message: string) => { open.delete(id); toClient({ jsonrpc: "2.0", id, error: { code: -32000, message } }); };
+  const newCall = (id: RequestId): ClientCall => {
+    const call: ClientCall = { id, done: false, stream: new AbortController() };
+    calls.set(id, call);
+    return call;
+  };
+  const finish = (call: ClientCall) => { call.done = true; if (calls.get(call.id) === call) calls.delete(call.id); };
+  const refuse = (call: ClientCall, message: string) => {
+    if (call.done) return;
+    finish(call);
+    toClient({ jsonrpc: "2.0", id: call.id, error: { code: -32000, message } });
+  };
+  /** The session is over, so nobody waits for the answers to its requests. The client can close their forms. */
+  const forgetAsked = (session: StreamableHTTPClientTransport) => {
+    for (const [requestId, request] of [...asked]) if (request.session === session) {
+      asked.delete(requestId);
+      toClient({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId, reason: "The session of Warden ended." } });
+    }
+  };
 
   /** The open requests of the relay itself, in all sessions. Their answers do not reach the client. */
   const own = new Map<RequestId, (message: JSONRPCMessage) => void>();
@@ -106,14 +139,16 @@ export async function runStdioRelay({ local, url, token, log, reconnect, restart
    * Warden gives its events no ID, so the SDK cannot continue such a stream.
    */
   const fetchWatched: typeof fetch = async (input, init) => {
-    const response = await fetchNoRedirect(input, init);
-    if (init?.method !== "POST" || typeof init.body !== "string" || !response.body || !response.headers.get("content-type")?.includes("text/event-stream")) return response;
-    const { id } = JSON.parse(init.body) as { id?: RequestId };
-    const request = id === undefined ? undefined : open.get(id);
-    if (id === undefined || !request) return response;
+    // An answer of the client to a request of Warden has an ID too, but no method. It is no call.
+    const { id, method } = init?.method === "POST" && typeof init.body === "string" ? JSON.parse(init.body) as { id?: RequestId; method?: string } : {};
+    const call = id === undefined || method === undefined ? undefined : calls.get(id);
+    if (!call) return fetchNoRedirect(input, init);
+    const response = await fetchNoRedirect(input, { ...init, signal: init?.signal ? AbortSignal.any([init.signal, call.stream.signal]) : call.stream.signal });
+    if (!response.body || !isEventStream(response)) return response;
     const check = () => {
-      if (ended || open.get(id) !== request) return;
-      if (request.cancelled) open.delete(id); else { log("Warden did not answer."); refuse(id, NO_ANSWER); }
+      if (ended || call.done) return;
+      log("Warden did not answer.");
+      refuse(call, NO_ANSWER);
     };
     return new Response(watched(response.body, () => { setTimeout(check, LAST_BYTES_MS).unref(); }), { status: response.status, statusText: response.statusText, headers: response.headers });
   };
@@ -131,11 +166,24 @@ export async function runStdioRelay({ local, url, token, log, reconnect, restart
         const answered = message.id === undefined ? undefined : own.get(message.id);
         if (answered) { own.delete(message.id!); return answered(message); }
         if (message.id !== undefined) {
-          const request = open.get(message.id);
-          open.delete(message.id);
-          // MCP: a cancelled request gets no answer. One that is not open is cancelled, or it has its answer or its error already.
-          if (!request || request.cancelled) return;
+          const call = calls.get(message.id);
+          // MCP: a cancelled request gets no answer. One that is not here is cancelled, or it has its answer or its error already.
+          if (call?.session !== session) return;
+          finish(call);
         }
+      } else if (isJSONRPCRequest(message)) {
+        // A session that ended can still have a message on its way.
+        if (session !== remote && session !== starting) return;
+        const requestId = ownId();
+        asked.set(requestId, { session, id: message.id });
+        return toClient({ ...message, id: requestId });
+      } else if (message.method === "notifications/cancelled") {
+        const id = (message.params as { requestId?: RequestId } | undefined)?.requestId;
+        const requestId = [...asked].find(([, request]) => request.session === session && request.id === id)?.[0];
+        // The client does not have this request, or it answered it.
+        if (requestId === undefined) return;
+        asked.delete(requestId);
+        return toClient({ ...message, params: { ...message.params, requestId } });
       }
       toClient(message);
     };
@@ -165,12 +213,13 @@ export async function runStdioRelay({ local, url, token, log, reconnect, restart
         // The client can close during each step. This session then has no use, and nothing goes to it.
         if (ended) throw new Error("The relay stopped.");
       };
-      try { await Promise.race([start(), late]); } catch (error) { own.delete(id); await endSession(session); throw error; } finally { clearTimeout(timer); starting = undefined; }
+      try { await Promise.race([start(), late]); } catch (error) { own.delete(id); forgetAsked(session); await endSession(session); throw error; } finally { clearTimeout(timer); starting = undefined; }
       remote = session;
+      forgetAsked(old);
       await old.close();
       log("Warden started a new session.");
       // The answers of the old session cannot arrive any more. Warden keeps a request to the owner.
-      for (const [id, { session: owner, cancelled }] of [...open]) if (owner === old) cancelled ? open.delete(id) : refuse(id, NO_ANSWER);
+      for (const call of [...calls.values()]) if (call.session === old) refuse(call, NO_ANSWER);
       toClient(LIST_CHANGED);
     })().finally(() => { restarting = undefined; });
   };
@@ -195,38 +244,41 @@ export async function runStdioRelay({ local, url, token, log, reconnect, restart
     }
   };
 
-  const deliver = async (message: JSONRPCMessage, state = { sent: false, cancelled: false }): Promise<void> => {
-    const id = isJSONRPCRequest(message) ? message.id : undefined;
+  const deliver = async (message: JSONRPCMessage, call?: ClientCall): Promise<void> => {
     try {
-      if (id !== undefined && !isInitializeRequest(message)) await reach();
+      if (call && !isInitializeRequest(message)) await reach();
       const send = async () => {
-        // Each wait before this line can see the end of the client or a cancellation.
-        if (ended || state.cancelled) return;
+        // Each wait before this line can see the end of the client, a cancellation, or the error of the call.
+        if (ended || call?.done) return;
         const session = remote!;
-        if (id !== undefined) open.set(id, { session, cancelled: false });
-        state.sent = true;
+        if (call) call.session = session;
         try { await session.send(message); } catch (error) {
-          if (isUnknownSession(error)) { state.sent = false; if (id !== undefined) open.delete(id); }
+          if (call && isUnknownSession(error)) call.session = undefined;
           throw error;
         }
       };
       const first = remote!;
       try { await send(); } catch (error) {
-        if (isInitializeRequest(message) || !isUnknownSession(error) || state.cancelled) throw error;
+        if (isInitializeRequest(message) || !isUnknownSession(error) || call?.done) throw error;
         await restart(first);
         await send();
       }
     } catch (error) {
-      // MCP: a cancelled request gets no answer.
-      if (state.cancelled && id !== undefined) open.delete(id);
-      if (ended || state.cancelled) return;
+      // MCP: a cancelled request gets no answer. An answer that came before the error stands.
+      if (ended || call?.done) return;
       const refused = error instanceof StreamableHTTPError && error.code === 401;
       log(refused ? "Warden does not accept the token." : "Warden did not answer.");
-      // An answer that came before the error stands.
-      if (id === undefined || state.sent && !open.has(id)) return;
-      refuse(id, refused ? "Warden does not accept the token of this connection. Tell the owner."
-        : `Warden cannot be reached now. ${state.sent ? "The call can have run. Check for a pending request before you send it again." : "The call did not run. Try again later."}`);
+      if (call) refuse(call, refused ? "Warden does not accept the token of this connection. Tell the owner."
+        : `Warden cannot be reached now. ${call.session ? "The call can have run. Check for a pending request before you send it again." : "The call did not run. Try again later."}`);
     }
+  };
+
+  /** Sends an answer of the client to the session that asked, one time. It never goes to another session. */
+  const answer = (message: JSONRPCMessage, id: RequestId | undefined): void => {
+    const request = id === undefined ? undefined : asked.get(id);
+    if (!request) return log("An answer of the client had no open request.");
+    asked.delete(id!);
+    void request.session.send({ ...message, id: request.id } as JSONRPCMessage).catch(() => log("Warden did not take an answer of the client."));
   };
 
   let order: Promise<unknown> = Promise.resolve();
@@ -240,25 +292,24 @@ export async function runStdioRelay({ local, url, token, log, reconnect, restart
   local.onmessage = (message) => {
     if (isInitializeRequest(message)) {
       initialize = message;
-      order = (async () => { const old = remote; remote = await connect(); await old?.close(); await deliver(message); })().catch(() => log("The session did not start."));
+      order = (async () => { const old = remote; remote = await connect(); if (old) { forgetAsked(old); await old.close(); } await deliver(message, isJSONRPCRequest(message) ? newCall(message.id) : undefined); })().catch(() => log("The session did not start."));
       return;
     }
+    if (isJSONRPCResultResponse(message) || isJSONRPCErrorResponse(message)) return answer(message, message.id);
     if (isJSONRPCNotification(message) && message.method === "notifications/cancelled") {
-      const cancelledId = (message.params as { requestId?: RequestId } | undefined)?.requestId ?? "";
-      const request = active.get(cancelledId);
-      if (request) request.cancelled = true;
-      // The POST of a request can be over before its answer, so this mark stays until the answer comes.
-      const waiting = open.get(cancelledId);
-      if (waiting) waiting.cancelled = true;
-      // The request did not leave the relay, and now it never does. Warden has nothing to cancel.
-      if (request && !request.sent) return;
+      const cancelled = calls.get((message.params as { requestId?: RequestId } | undefined)?.requestId ?? "");
+      if (cancelled) {
+        finish(cancelled);
+        // The request did not leave the relay, and now it never does. Warden has nothing to cancel.
+        if (!cancelled.session) return;
+        // Warden sends no answer to a cancelled request and can leave its stream open. So the relay closes it, after Warden got the cancellation.
+        void order.then(() => within(deliver(message), STOP_MS)).finally(() => cancelled.stream.abort());
+        return;
+      }
     }
-    const state = { sent: false, cancelled: false };
-    const id = isJSONRPCRequest(message) ? message.id : undefined;
-    if (id !== undefined) active.set(id, state);
+    const call = isJSONRPCRequest(message) ? newCall(message.id) : undefined;
     // Every message waits for the initialize, and then for no other message: a call can wait for the owner.
-    void order.then(() => ended || state.cancelled ? undefined : remote ? deliver(message, state) : id !== undefined ? refuse(id, "Send initialize first.") : undefined)
-      .finally(() => { if (id !== undefined && active.get(id) === state) active.delete(id); });
+    void order.then(() => ended || call?.done ? undefined : remote ? deliver(message, call) : call && refuse(call, "Send initialize first."));
   };
   await local.start();
   await closed;

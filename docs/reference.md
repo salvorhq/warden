@@ -404,10 +404,11 @@ WARDEN_MCP_TOKEN=<agent-token> warden mcp stdio --url http://<tailscale-ip>:7410
 - The relay reads the token only from `WARDEN_MCP_TOKEN`. It never prints the token, and it opens no port.
 - It accepts HTTPS. It accepts HTTP only for this computer or a Tailscale address.
 - It passes each message on, with `notifications/tools/list_changed` from the standalone GET stream.
+- It gives each request of Warden, such as a form, its own ID. An answer goes only to the session that asked. When that session ends, the relay cancels the form, and a later answer goes nowhere.
 - After a restart of Warden, it opens a new session and sends `notifications/tools/list_changed` to the client.
 - If Warden stops during a call, or the answer of the call is lost, the client gets an error for that call. The call can have run. Check for a pending request before you send a change again.
 - It never sends a call again after such an error. It never follows a redirect.
-- It does not send a call that the client cancelled before the call left the relay. When the client stops, it sends no more calls and ends its session at Warden.
+- It does not send a call that the client cancelled before the call left the relay. For a later cancellation, it tells Warden and closes the response of the call. When the client stops, it sends no more calls and ends its session at Warden.
 
 Run the [Codex setup command](install.md#codex-setup-command) to update `~/.codex/config.toml` safely.
 

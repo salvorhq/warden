@@ -377,13 +377,13 @@ it("a restart that hangs after its session started ends that session at Warden",
 });
 
 /** A server that answers a call in a stream, which the test ends. The GET stream stays open. `head`: false holds the status of the call too. */
-async function streams(head = true) {
+async function streams(head = true, type = "text/event-stream") {
   const calls: Array<{ id: unknown; res: ServerResponse }> = [];
   let standalone: ServerResponse | undefined;
   const warden = await stub((req, body, res) => {
     if (req.method === "GET") { standalone = res; res.writeHead(200, { "content-type": "text/event-stream" }).flushHeaders(); return true; }
     if (body.method !== "tools/call") return false;
-    if (head) res.writeHead(200, { "content-type": "text/event-stream" }).flushHeaders();
+    if (head) res.writeHead(200, { "content-type": type }).flushHeaders();
     calls.push({ id: body.id, res });
     return true;
   });
@@ -393,11 +393,11 @@ async function streams(head = true) {
   await vi.waitFor(() => expect(standalone).toBeDefined());
   const call = async (id: number) => { await a.send({ jsonrpc: "2.0", id, method: "tools/call", params: { name: "x", arguments: {} } }); await vi.waitFor(() => expect(calls.some((c) => c.id === id)).toBe(true)); await settle(); return calls.find((c) => c.id === id)!.res; };
   const event = (message: object) => `event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", ...message })}\n\n`;
-  return { a, got, calls, call, event, push: (message: object) => standalone!.write(event(message)) };
+  return { a, got, calls, call, event, warden, push: (message: object) => standalone!.write(event(message)) };
 }
 
-it.each(["breaks", "ends"])("a response stream that %s with no answer gives the client an error, and the call is not sent again (6-m3)", async (how) => {
-  const { got, calls, call, event, push } = await streams();
+it.each([["breaks", "text/event-stream"], ["ends", "text/event-stream"], ["ends", "Text/Event-Stream; charset=utf-8"]])("a response stream that %s with no answer gives the client an error, and the call is not sent again (6-m3, %s)", async (how, type) => {
+  const { got, calls, call, event, push } = await streams(true, type);
   const first = await call(1);
   if (how === "breaks") first.destroy(); else first.end();
   await vi.waitFor(() => expect(got.find((m) => m.id === 1)).toMatchObject({ error: { message: expect.stringContaining("can have run") } }));
@@ -423,4 +423,134 @@ it("a late answer to a cancelled call whose send failed does not reach the clien
   push({ method: "notifications/tools/list_changed" });
   await vi.waitFor(() => expect(got.some((m) => (m as { method?: string }).method === "notifications/tools/list_changed")).toBe(true));
   expect(got.filter((m) => m.id !== undefined).map((m) => m.id)).toEqual([0]);
+});
+
+const callOf = (id: number) => ({ jsonrpc: "2.0" as const, id, method: "tools/call", params: { name: "x", arguments: {} } });
+type Got = { id?: string | number; method?: string; params?: { requestId?: unknown } };
+
+/** A server with a number for each session. Like Warden after a restart, each session starts its own request IDs again. */
+async function sessions(take: (session: number, body: { id?: unknown; method?: string }, res: ServerResponse) => boolean) {
+  let count = 0;
+  let forget = false;
+  const warden = await stub((req, body, res) => {
+    if (forget && body.method === "ping") { forget = false; res.writeHead(404).end(); return true; }
+    if (body.method !== "initialize") return take(Number(String(req.headers["mcp-session-id"]).slice(1)), body, res);
+    res.writeHead(200, { "content-type": "application/json", "mcp-session-id": `s${++count}` }).end(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { protocolVersion: "2025-06-18", capabilities: {}, serverInfo: { name: "stub", version: "1" } } }));
+    return true;
+  });
+  const relay = warden.start();
+  await relay.a.send(INIT);
+  await vi.waitFor(() => expect(relay.got).toHaveLength(1));
+  return { ...relay, got: relay.got as Got[], warden, forget: () => { forget = true; } };
+}
+/** Each call opens a form with the server ID 0, as the first request of a new Warden session. */
+const forms = () => {
+  const open: ServerResponse[] = [];
+  const write = (res: ServerResponse, message: object) => res.write(`event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", ...message })}\n\n`);
+  return { open, write, take: (_session: number, body: { id?: unknown; method?: string }, res: ServerResponse) => {
+    if (body.method !== "tools/call") return false;
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    write(res, { id: 0, method: "elicitation/create", params: { message: "Fictional", requestedSchema: { type: "object", properties: {} } } });
+    open.push(res);
+    return true;
+  } };
+};
+const formsOf = (got: Got[]) => got.filter((m) => m.method === "elicitation/create");
+
+it("a late answer to a form of the old session never answers a form of the new one (B1)", async () => {
+  const { take } = forms();
+  const { a, got, warden, forget } = await sessions(take);
+  const answers = () => warden.seen.filter((r) => r.method === "POST" && r.rpc === undefined).map((r) => [r.session, r.id]);
+  await a.send(callOf(1));
+  await vi.waitFor(() => expect(formsOf(got)).toHaveLength(1));
+  forget();
+  await a.send(callOf(2));
+  await vi.waitFor(() => expect(formsOf(got)).toHaveLength(2));
+  const [old, now] = formsOf(got).map((m) => m.id!);
+  expect(old).not.toBe(now);
+  // The client learns that the old form has no use any more.
+  expect(got.filter((m) => m.method === "notifications/cancelled").map((m) => m.params?.requestId)).toEqual([old]);
+  const allow = (id: string | number) => a.send({ jsonrpc: "2.0", id, result: { action: "accept", content: {} } });
+  await allow(old!);
+  // The ID of the server itself is no way in either.
+  await allow(0);
+  await settle();
+  expect(answers()).toEqual([]);
+  await allow(now!);
+  await vi.waitFor(() => expect(answers()).toEqual([["s2", 0]]));
+  // One form takes one answer.
+  await allow(now!);
+  await settle();
+  expect(answers()).toHaveLength(1);
+});
+
+it("a form answer that finds the restart itself goes to no new session (B1)", async () => {
+  let gone = false;
+  const { take } = forms();
+  const { a, got, warden } = await sessions((session, body, res) => {
+    if (gone && session === 1) { res.writeHead(404).end(); return true; }
+    return take(session, body, res);
+  });
+  await a.send(callOf(1));
+  await vi.waitFor(() => expect(formsOf(got)).toHaveLength(1));
+  gone = true;
+  await a.send({ jsonrpc: "2.0", id: formsOf(got)[0]!.id!, result: { action: "accept", content: {} } });
+  await vi.waitFor(() => expect(got.some((m) => m.method === "notifications/tools/list_changed")).toBe(true));
+  await settle();
+  expect(warden.seen.filter((r) => r.method === "POST" && r.rpc === undefined).map((r) => r.session)).toEqual(["s1"]);
+});
+
+it("a cancellation of a form by Warden names the form that the client has, and a later answer goes nowhere", async () => {
+  const { take, open, write } = forms();
+  const { a, got, warden } = await sessions(take);
+  await a.send(callOf(1));
+  await vi.waitFor(() => expect(formsOf(got)).toHaveLength(1));
+  const id = formsOf(got)[0]!.id!;
+  write(open[0]!, { method: "notifications/cancelled", params: { requestId: 0, reason: "Fictional" } });
+  await vi.waitFor(() => expect(got.filter((m) => m.method === "notifications/cancelled")).toMatchObject([{ params: { requestId: id, reason: "Fictional" } }]));
+  await a.send({ jsonrpc: "2.0", id, result: { action: "accept", content: {} } });
+  await settle();
+  expect(warden.seen.filter((r) => r.method === "POST" && r.rpc === undefined)).toEqual([]);
+});
+
+it("a call that got its error is never sent again, also when its 404 ends later (M1)", async () => {
+  const held = new Map<unknown, ServerResponse>();
+  const { a, got, warden } = await sessions((session, body, res) => {
+    if (session !== 1 || body.method !== "tools/call") return false;
+    held.set(body.id, res);
+    return true;
+  });
+  for (const id of [1, 2]) {
+    await a.send(callOf(id));
+    await vi.waitFor(() => expect(held.has(id)).toBe(true));
+  }
+  // The status of the second call is there, but its body is not. The first call starts the new session.
+  held.get(2)!.writeHead(404).flushHeaders();
+  await settle();
+  held.get(1)!.writeHead(404).end();
+  await vi.waitFor(() => expect(got.filter((m) => m.id !== undefined)).toHaveLength(3));
+  await settle(); await settle();
+  expect(got.find((m) => m.id === 1)).toMatchObject({ result: {} });
+  expect(got.filter((m) => m.id === 2)).toMatchObject([{ error: { message: expect.stringContaining("can have run") } }]);
+  expect(warden.seen.filter((r) => r.rpc === "tools/call").map((r) => [r.session, r.id])).toEqual([["s1", 1], ["s1", 2], ["s2", 1]]);
+});
+
+it.each([true, false])("a cancellation closes the response of its call, and of no other call (M3, status sent: %s)", async (head) => {
+  const { a, got, calls, event, warden } = await streams(head);
+  for (const id of [1, 2]) await a.send(callOf(id));
+  await vi.waitFor(() => expect(calls).toHaveLength(2));
+  await settle();
+  const closed: unknown[] = [];
+  for (const { id, res } of calls) res.once("close", () => closed.push(id));
+  await a.send({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 1 } });
+  await vi.waitFor(() => expect(closed).toEqual([1]));
+  // Warden heard of the cancellation first.
+  expect(warden.seen.some((r) => r.rpc === "notifications/cancelled")).toBe(true);
+  await settle(); await settle();
+  expect(closed).toEqual([1]);
+  const other = calls.find((c) => c.id === 2)!.res;
+  if (!head) other.writeHead(200, { "content-type": "text/event-stream" });
+  other.end(event({ id: 2, result: { content: [] } }));
+  await vi.waitFor(() => expect(got.some((m) => m.id === 2)).toBe(true));
+  expect(got.map((m) => m.id)).toEqual([0, 2]);
 });

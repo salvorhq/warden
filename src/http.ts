@@ -33,7 +33,7 @@ interface Session {
   getStreams: Set<ServerResponse>;
   /** The standalone GET stream is open now. */
   streamOpened: () => void;
-  /** The open tool calls by their JSON-RPC ID. A signal aborts when the client closed the stream of the call. */
+  /** The open tool calls and pings by their JSON-RPC ID. A signal aborts when the client closed the stream of the call. */
   calls: Map<string | number, AbortSignal>;
 }
 
@@ -99,10 +99,10 @@ function readBody(req: IncomingMessage, hasSession: boolean): Promise<unknown> {
   });
 }
 
-/** The JSON-RPC IDs of the tool calls in one POST body. */
-function toolCallIds(body: unknown): Array<string | number> {
+/** The JSON-RPC IDs of the tool calls and pings in one POST body. Both can carry a change of the tool list. */
+function trackedIds(body: unknown): Array<string | number> {
   return (Array.isArray(body) ? body : [body]).flatMap((message: { method?: unknown; id?: unknown } | null | undefined) =>
-    message?.method === "tools/call" && (typeof message.id === "string" || typeof message.id === "number") ? [message.id] : []);
+    (message?.method === "tools/call" || message?.method === "ping") && (typeof message.id === "string" || typeof message.id === "number") ? [message.id] : []);
 }
 
 export async function startHttp(
@@ -194,7 +194,7 @@ export async function startHttp(
             return written;
           }) as typeof writeHead;
         }
-        const calls = toolCallIds(body);
+        const calls = trackedIds(body);
         if (calls.length) {
           // The answer of a call leaves on this stream only. When the client closes it, the call ends and claims nothing.
           const stream = new AbortController();

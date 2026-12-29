@@ -122,8 +122,8 @@ export class GmailWritePolicy {
     if (unread && this.deniesPeople(i.agent, denies)) return { ...result("deny", "default", "a rule denies some people, and Warden cannot read the people of this email"), unread: true };
 
     if (ALWAYS_ASK.has(i.tool) || !op) return result("ask", "default", "Gmail always asks for this change");
-    // For a new draft, an ask on a person of the original message counts too. No question about that message comes after it.
-    const asked = i.tool === "gmail_create_draft" ? this.levels(i, others([...new Set([...(i.people ?? []), ...(i.originals ?? [])])])) : levels;
+    // For a new draft, an ask on a person of the original message or on an address of the owner counts too. No question comes after it.
+    const asked = i.tool === "gmail_create_draft" ? everyone : levels;
     const ask = matches("ask", asked.filter((level) => level.resource !== resource && level.resource !== ALL_EMAIL), asks);
     if (ask) return result("ask", ask.source, words(ask.row, ask.source));
     // Every deny of reads is found above, so this answer is "allow" or "ask".
@@ -142,7 +142,7 @@ export class GmailWritePolicy {
       return result(row.decision, source, words(row, source));
     }
     if (i.tool !== "gmail_create_draft") return result("ask", "default", "default");
-    // The checks above do not see each ask rule: one on all email, on the account for all agents, or on an address of the owner.
+    // The checks above do not see each ask rule: one on all email, or on the account for all agents.
     const set = matches("ask", everyone, asks);
     if (set) return result("ask", set.source, words(set.row, set.source));
     return applyPurpose({ resource, kind: "allow", ruleSource: "default", reason: NEW_DRAFT_REASON }, i.purposeFit, this.purposeFitMin);

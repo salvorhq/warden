@@ -99,6 +99,27 @@ describe("a new Gmail draft", () => {
     expect((await fresh(thread, { subject: undefined, replyToMessageId: "msg1", to: ["new@third.example"] })).pending).not.toBeNull();
   });
 
+  it.each(["email://addr/alex@salvor.example", "email://domain/salvor.example", "label:mine"])("an Allow for drafts on the account does not pass over an Ask for drafts on an address of the owner: %s", async (scope) => {
+    for (const allowed of ["claude-code", "*"]) for (const asked of ["claude-code", "*"]) {
+      const s = setup();
+      s.app.labels.add("email://addr/alex@salvor.example", "mine");
+      s.rule(ACCOUNT, "allow", "create", allowed);
+      s.rule(scope, "ask", "*", asked);
+      expect(await fresh(s)).toMatchObject({ written: true, pending: null });
+      s.box.calls = [];
+      s.rule(scope, "ask", "create", asked);
+      expect(await fresh(s), `${allowed} ${asked}`).toMatchObject({ written: false, pending: { request_id: expect.any(String) } });
+      expect(s.box.writes).toEqual([]);
+    }
+  });
+
+  it("an Ask on an address of the owner does not change the answer of another tool with an exact Allow", async () => {
+    const s = setup();
+    s.rule(ACCOUNT, "allow", "move");
+    for (const op of ["*", "create", "move"] as const) s.rule("email://addr/alex@salvor.example", "ask", op);
+    expect(await s.gmail.modifyLabels(s.ctx(), { messageId: "msg1", removeLabels: ["INBOX"], ...P })).toMatchObject({ written: true, pending: null });
+  });
+
   it("an Ask for another kind of request, or of another agent, does not count", async () => {
     const s = setup();
     for (const op of ["read", "search", "update", "delete", "move"] as const) s.rule(ACCOUNT, "ask", op);

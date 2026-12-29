@@ -76,7 +76,7 @@ export interface SuperlistOperation {
     call: SuperlistCall;
     /** What the owner sees. For a create: the list, the full title, the due date and the full notes. */
     words: string;
-    /** A create in a list: its name in the approval. */
+    /** A create in a list: its name in the approval. Hosted Warden stores no name from Superlist, so there it is the hash of the ID and the name. */
     list: string | null;
   } | null;
 }

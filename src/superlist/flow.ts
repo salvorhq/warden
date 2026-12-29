@@ -41,7 +41,7 @@ interface Seen {
   item: string;
   words: string;
   places: Place[];
-  /** The name of the list of a new task. */
+  /** The name of the list of a new task, as the request stores it: hosted Warden has its hash only. */
   list: string | null;
   /** The decision and the data by the given rules, for each row no looser than before in this call. The data leaves only when the call may deliver. */
   judge(rules: SuperlistPolicy): { decision: Decision; data: SuperlistData | null };
@@ -88,7 +88,8 @@ function readPayload(version: number, payload: unknown): SuperlistOperation | nu
 /**
  * The Superlist tools: reads, and one write that adds a task. Rules, approvals and the audit log are those of every other source.
  * `createOnly`: hosted Warden, which has its own reads (./hosted/flow.ts). The flow then has only the new task, as a connector of
- * its own, and its texts name no local command.
+ * its own, and its texts name no local command. It stores no name from Superlist: the approval shows the ID of the list, and the
+ * request keeps a hash of the name for the check of a changed name.
  */
 export class SuperlistFlow {
   private readonly limiter: RateLimit;
@@ -327,7 +328,7 @@ export class SuperlistFlow {
     return receipt;
   }
 
-  /** Why the approval does not fit what Warden would do now, or null. `list`: the name of the list of a new task now. */
+  /** Why the approval does not fit what Warden would do now, or null. `list`: the name of the list of a new task now, as Seen.list. */
   private misfit(op: SuperlistOperation, list: string | null): { note: string; what: string } | null {
     if (!this.connected(op)) return { note: "connection_changed", what: "The Superlist connection changed after the request." };
     if (op.write && op.content && op.content.list !== list) return { note: "list_changed", what: "The name of the list changed after the request." };
@@ -464,7 +465,8 @@ export class SuperlistFlow {
           const id = call.list;
           [name, at] = await this.d.source.read(connection, async (read) => [(await read.list(id)).list.title, await place(read, id, needsParents())]);
         }
-        return { item: call.list === null ? INBOX : listUri(call.list), words: createWords(call, name), places: [at], list: name,
+        return { item: call.list === null ? INBOX : listUri(call.list), words: createWords(call, this.d.createOnly ? undefined : name), places: [at],
+          list: this.d.createOnly && name !== null ? sha({ list: call.list, name }) : name,
           judge: (rules) => ({ decision: rules.create(agent, at), data: null }) };
       }
     }

@@ -117,7 +117,7 @@ function purposeCheckFix(reason: PurposeCheckReason): string {
   switch (reason) {
     // The server reads the key only when it starts.
     case "key_expired": case "key_invalid": return `Update OPENROUTER_API_KEY in ${paths.env()}, then run warden service restart.`;
-    case "out_of_credit": return "Add credit or raise the limit of the API key at OpenRouter. The next check that succeeds clears this warning.";
+    case "out_of_credit": return "Add credit or raise the budget limit at OpenRouter, or wait until the limit resets. The next check that succeeds clears this warning.";
     default: return "Wait for the next check. If the warning stays, check the jev settings in config.yaml and the status of OpenRouter.";
   }
 }

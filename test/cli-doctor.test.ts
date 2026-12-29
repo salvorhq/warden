@@ -132,6 +132,7 @@ describe("the purpose check in doctor", () => {
       expect(await rows("service")).toEqual([]);
       record({ ok: false, reason: "out_of_credit" });
       expect((await rows())[0]!.fix).toContain("Add credit");
+      expect((await rows())[0]!.fix).toContain("budget limit");
       record({ ok: true });
       expect(await rows()).toEqual([{ source: "purpose-check", status: "ok", detail: "the last check succeeded (Nov 14, 2026, 8:12 AM)" }]);
       expect(network).not.toHaveBeenCalled();

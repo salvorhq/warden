@@ -130,21 +130,53 @@ describe("the reason of a failed check", () => {
     await expect(resolver(reply(401, ""), boom).checkPurpose(message)).rejects.toThrow("Jev unavailable: HTTP 401");
   });
 
-  it.each(["never ends", "breaks", "is too long"])("uses the status alone when the error body %s", async (kind) => {
+  it.each(["never ends", "breaks later", "is too long"])("uses the status alone when the error body %s", async (kind) => {
     const seen: PurposeCheckResult[] = [];
     let cancelled = false;
+    let pulls = 0;
     const start = Buffer.from(JSON.stringify(problem(401, "API key expired")) + " ".repeat(kind === "is too long" ? 20_000 : 0));
     const body = () => new ReadableStream<Uint8Array>({
-      pull(c) {
-        if (kind === "breaks") c.error(new Error(MARKER));
-        else if (kind === "is too long") c.enqueue(start);
-        else return new Promise(() => undefined);
+      async pull(c) {
+        if (kind === "never ends") return new Promise(() => undefined);
+        if (kind === "breaks later" && ++pulls > 1) {
+          await new Promise((r) => setTimeout(r, 5));
+          c.error(new Error(MARKER));
+        } else c.enqueue(start);
       },
       cancel() { cancelled = true; },
     });
     await expect(resolver(async () => new Response(body(), { status: 401 }), (x) => seen.push(x), 30).checkPurpose(message)).rejects.toThrow("Jev unavailable: HTTP 401");
     expect(seen).toEqual([{ ok: false, reason: "key_invalid" }]);
-    expect(cancelled).toBe(kind !== "breaks");
+    expect(cancelled).toBe(kind !== "breaks later");
+  });
+
+  // Before the record existed, Warden called cancel() on each error body, and the error of cancel() went to the caller.
+  const brokenBodies: [string, (error: Error) => ReadableStream<Uint8Array>][] = [
+    ["has already failed", (error) => new ReadableStream({ start(c) { c.error(error); } })],
+    ["refuses the cancel", (error) => new ReadableStream({
+      start(c) { c.enqueue(Buffer.from("{")); },
+      cancel() { throw error; },
+    })],
+  ];
+  it.each(brokenBodies.flatMap(([kind, body]) => ([[401, "key_invalid"], [429, "rate_limited"], [503, "model_unavailable"]] as const)
+    .map(([status, reason]) => [status, kind, reason, body] as const)))("HTTP %i with a body that %s: records %s, then gives the original error", async (status, _kind, reason, body) => {
+    const error = new Error("fictional stream error");
+    const run = async (onResult?: (r: PurposeCheckResult) => void) => {
+      let calls = 0;
+      const r = resolver(async () => { calls++; return new Response(body(error), { status }); }, onResult, 30);
+      const thrown: unknown[] = [];
+      for (const check of [() => r.score(vault, catalog), () => r.checkPurpose(message)]) await check().catch((e: unknown) => thrown.push(e));
+      return { thrown, calls };
+    };
+    const seen: PurposeCheckResult[] = [];
+    const recorded = await run((x) => seen.push(x));
+    const plain = await run();
+    for (const { thrown, calls } of [recorded, plain]) {
+      expect(calls).toBe(2);
+      expect(thrown).toHaveLength(2);
+      for (const e of thrown) expect(e).toBe(error);
+    }
+    expect(seen).toEqual([{ ok: false, reason }, { ok: false, reason }]);
   });
 });
 
@@ -283,5 +315,23 @@ describe("the decision of a request", () => {
     expect(kept).not.toContain(MARKER);
     expect(kept).not.toContain(KEY);
     expect(existsSync(file)).toBe(true);
+  });
+
+  it.each([401, 429, 503])("stays the same with the record on: HTTP %i with a body that has already failed gives no data and asks nothing", async (status) => {
+    const run = async (onResult?: (r: PurposeCheckResult) => void) => {
+      const broken = async () => new Response(new ReadableStream({ start(c) { c.error(new Error("fictional stream error")); } }), { status });
+      const app = buildApp(testConfig(), tempDb(), resolver(broken, onResult));
+      for (const [key, value] of Object.entries(FICTIONAL)) app.vault.set(key, value);
+      app.rules.setOwnerRule("*", WINES, "allow");
+      const approver = new FakeApprover("elicitation");
+      const outcome = await app.warden.requestData({ agent: app.agents.add("codex", {}).agent, approver }, { resource: WINES, purpose: "Book dinner" })
+        .then((answer) => ({ items: answer.items, status: answer.status }), (error: Error) => ({ error: `${error.name}: ${error.message}` }));
+      app.close();
+      return { outcome, prompts: approver.prompts.length };
+    };
+    const recorded = await run(purposeCheckRecorder(file, () => undefined));
+    expect(recorded).toEqual(await run());
+    expect(recorded.prompts).toBe(0);
+    expect(readPurposeCheck(file)).toMatchObject({ status: "failing" });
   });
 });

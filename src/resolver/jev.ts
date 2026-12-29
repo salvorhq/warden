@@ -88,9 +88,7 @@ export function parsePurposeAnswer(body: unknown): PurposeFit {
 }
 
 /** The error object of a failed response, only to classify it. Undefined when the body is long, slow, broken or not JSON. */
-async function readError(res: Response, ms: number): Promise<unknown> {
-  const reader = res.body?.getReader();
-  if (!reader) return undefined;
+async function readError(reader: ReadableStreamDefaultReader<Uint8Array>, ms: number): Promise<unknown> {
   let timer: NodeJS.Timeout | undefined;
   const late = new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), ms); });
   try {
@@ -105,9 +103,14 @@ async function readError(res: Response, ms: number): Promise<unknown> {
       text += decoder.decode(part.value, { stream: true });
     }
     return (JSON.parse(text) as { error?: unknown } | null)?.error;
-  } catch { return undefined; } finally {
-    clearTimeout(timer);
-    void reader.cancel().catch(() => undefined);
+  } catch { return undefined; } finally { clearTimeout(timer); }
+}
+
+/** Cancels the body after readError(). An error of the cancel goes to the caller. A body that broke during the read does not count. */
+async function cancelRead(reader: ReadableStreamDefaultReader<Uint8Array>): Promise<void> {
+  try { await reader.cancel(); } catch (err) {
+    const broke = await reader.closed.then(() => false, () => true);
+    if (!broke) throw err;
   }
 }
 
@@ -182,13 +185,25 @@ export class JevResolver implements Resolver {
       }
       lastError = `HTTP ${res.status}`;
       if (attempt === 1 && (res.status === 408 || res.status === 429 || res.status >= 500)) {
-        await res.body?.cancel();
+        try { await res.body?.cancel(); } catch (err) {
+          failed(() => classifyStatus(res.status));
+          throw err;
+        }
         await this.wait(res.headers.get("retry-after"));
         continue;
       }
       if (reported && this.opts.onResult) {
-        const error = await readError(res, Math.min(this.opts.timeoutMs, ERROR_BODY_MS));
-        failed(() => classifyStatus(res.status, error));
+        let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+        let error: unknown;
+        try {
+          reader = res.body?.getReader();
+          if (reader) {
+            // A body that has already failed gives its own error here, as cancel() does. The caller must get that error.
+            await Promise.race([reader.closed, Promise.resolve()]);
+            error = await readError(reader, Math.min(this.opts.timeoutMs, ERROR_BODY_MS));
+          }
+        } finally { failed(() => classifyStatus(res.status, error)); }
+        if (reader) await cancelRead(reader);
       } else await res.body?.cancel();
       break;
     }

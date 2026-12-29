@@ -8,7 +8,7 @@
 export const PURPOSE_CHECK_WORDS = Object.freeze({
   key_expired: "the OpenRouter API key expired",
   key_invalid: "the OpenRouter API key is missing or not valid",
-  out_of_credit: "the OpenRouter account or API key is out of credit",
+  out_of_credit: "the OpenRouter account or API key is out of credit or reached a budget limit",
   rate_limited: "OpenRouter limits the number of requests",
   model_unavailable: "the checker model is not available",
   timeout: "the checker did not answer in time",

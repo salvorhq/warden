@@ -4,6 +4,7 @@ import type { AgentIdentity } from "../agent-clients.js";
 import type { OwnerSummary } from "../application/connector.js";
 import type { AuditEntry } from "../audit.js";
 import { activityDecision, activityTag, approvedItem, entryAgents, GIVEN, itemDenial, majorEvent, type WaitLookup } from "./activity.js";
+import { PURPOSE_CHECK_WORDS, type PurposeCheckState } from "../resolver/purpose-check.js";
 import type { AssetUrls } from "./asset-urls.js";
 import { glyph, html, type Raw } from "./html-core.js";
 import { hostedConnect } from "./hosted.js";
@@ -44,6 +45,8 @@ export interface OverviewView {
   hosted?: boolean;
   /** true: the hosted service has the WhatsApp bridge (HostedWebOptions.whatsappBridge). */
   whatsappBridge?: boolean;
+  /** The latest result of the purpose check. A failing one shows a warning. */
+  purposeCheck?: PurposeCheckState | null;
 }
 
 /** WhatsApp needs the desktop app on the owner's Mac, so the hosted service offers it only through the bridge. */
@@ -202,6 +205,7 @@ export function overviewPage(v: OverviewView, now: number, assets: AssetUrls): R
     : v.chain?.complete === false ? "The full audit check is in progress." : "";
   return html`<div class="heading between"><h1>Dashboard</h1><div class="date-line">${glyph("clock")}${fullTime(new Date(now).toISOString())}</div></div>
 ${warning ? html`<p class="flash ${v.chain?.ok ? "warn" : "error"}" role="alert">${warning} <a href="/settings#audit-log">Check integrity</a></p>` : ""}
+${v.purposeCheck?.status === "failing" ? html`<p class="flash warn" role="alert">The purpose check is failing: ${PURPOSE_CHECK_WORDS[v.purposeCheck.reason]}. Failing since ${fullTime(v.purposeCheck.failing_since)}.</p>` : ""}
 ${dashboardPending(v, now, nameOf, healthy)}
 <div class="overview">
 ${v.attention.length ? attentionPanel(v, assets) : ""}

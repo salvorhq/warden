@@ -15,6 +15,7 @@ import { SettingRefusedError, type AdminApi } from "../ports/admin.js";
 import type { AssetManifest } from "../ports/assets.js";
 import type { OwnerAuth, OwnerRequest, OwnerSession } from "../ports/auth.js";
 import { isRuleOf, RuleChangedError, RuleConflictError, type RuleRow } from "../rules.js";
+import type { PurposeCheckState } from "../resolver/purpose-check.js";
 import type { AnyTenantContext } from "../tenant-context.js";
 import type { OriginPolicy } from "../transports/origin.js";
 import { isToolChangeMode, isToolChangeTarget } from "../upstream/trust.js";
@@ -172,6 +173,8 @@ export interface WebFetchOptions {
   hosted?: HostedWebOptions;
   /** The MCP address that the Agents page shows. Absent: the page shows a placeholder. */
   mcpUrl?: string;
+  /** The latest result of the purpose check, for the Dashboard warning. null: none. The hosted pages do not use it. */
+  purposeCheck?: () => PurposeCheckState | null;
 }
 
 /** What a host knows of a request that the Request object does not say. */
@@ -798,6 +801,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
       attention: attentionItems(view, now(), hosted),
       approvals, csrf: c.csrf, hosted, whatsappBridge: bridged,
       audit, active: view.agents, chain: await admin.audit.chain(), agents: view.agents.length, known: await knownAgents(),
+      purposeCheck: hosted ? null : opts.purposeCheck?.() ?? null,
     }, now(), assets), approvalFlash(c.url.searchParams), approvals.length);
   });
   add("approvals.pending", "GET", "/approvals/pending", "owner", async (c) => {

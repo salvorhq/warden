@@ -48,6 +48,9 @@ You can put the source before or after the options.
 The report includes `status` (`ok`, `warn` or `fail`), `counts` and `checks`.
 Each check includes `source`, `status`, `detail` and a `fix` if one exists.
 
+The full report also shows the last recorded result of the [purpose check](#purpose-check-status) as `purpose-check`.
+Before the first check, the text report ends with "no check has run yet", and the JSON report has no `purpose-check` row.
+
 `warden service restart` restarts the server, proxy and funnel, the WhatsApp reader, and the bridge to Hosted Warden if this Mac has one. Add `--no-reader` to leave the reader running.
 Use `warden update` to pull, build and install new commits from `main`, then restart the running services of this install. `warden update --check` shows the new commits and does not install them. For a global install, it builds in a temporary folder and keeps `dist/` and `node_modules/` in the checkout. It stops when it cannot confirm where the data of a Warden service is. See [Upgrade](install.md#upgrade).
 Use `warden setup` to update the build and services after a code change.
@@ -1055,6 +1058,31 @@ A grant takes priority over a deny rule for all agents.
 Use an agent-specific deny rule to override that agent's grant.
 The purpose check can make a decision stricter.
 It cannot relax the rule that applies.
+
+### Purpose check status
+
+When the purpose check gives no usable score, an allow becomes an ask.
+Warden then records why, so that you can fix it.
+
+- The server writes the latest result to `run/purpose-check.json` in the data folder. The file holds the result, one fixed reason and the times. It never holds the API key or text from OpenRouter.
+- The Dashboard shows a warning while the check fails, with the reason and the start time.
+- `warden doctor` shows the same state and the fix. It makes no network call for this.
+- The server log gets one line when the check starts to fail, changes its reason or works again.
+
+The warning goes away after the next check that succeeds.
+A vault check succeeds only when each resource gets a valid relevance score and a valid purpose score.
+
+| Reason | Meaning |
+| --- | --- |
+| `key_expired` | The OpenRouter API key expired. |
+| `key_invalid` | The OpenRouter API key is missing or not valid. |
+| `out_of_credit` | The OpenRouter account or API key is out of credit, or a budget limit is reached. |
+| `rate_limited` | OpenRouter limits the number of requests. |
+| `model_unavailable` | The checker model is not available, or OpenRouter has a server error. |
+| `timeout` | The checker did not answer in time. |
+| `network_error` | Warden could not reach OpenRouter. |
+| `request_refused` | OpenRouter refused the request for another reason. |
+| `bad_response` | The checker gave an answer that Warden cannot use. |
 
 ## Web app
 

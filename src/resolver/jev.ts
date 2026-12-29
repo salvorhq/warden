@@ -1,4 +1,5 @@
 import { ResolverUnavailableError, type PurposeFit, type ResourceMeta, type ResourceScore, type Resolver } from "../types.js";
+import { classifyBody, classifyStatus, classifyThrown, type PurposeCheckReason, type PurposeCheckResult } from "./purpose-check.js";
 
 export interface JevOptions {
   apiKey: string;
@@ -8,7 +9,13 @@ export interface JevOptions {
   subject: { name: string; aliases: string[] };
   fetchImpl?: typeof fetch;
   retryDelayMs?: number;
+  /** Gets the result of each score() and checkPurpose() call, after the retry: ok, or one fixed reason. It cannot change a request. */
+  onResult?: (result: PurposeCheckResult) => void;
 }
+
+/** How much of an error body Warden reads to find the reason, and how long it waits for that. */
+const ERROR_BODY_BYTES = 16 * 1024;
+const ERROR_BODY_MS = 1000;
 
 type Noul = { type: "noul"; instructions: string };
 
@@ -80,16 +87,52 @@ export function parsePurposeAnswer(body: unknown): PurposeFit {
   return { fit: prob(answers["f_messages"]), ...(typeof b?.model === "string" ? { model: b.model } : {}) };
 }
 
+/** The error object of a failed response, only to classify it. Undefined when the body is long, slow, broken or not JSON. */
+async function readError(res: Response, ms: number): Promise<unknown> {
+  const reader = res.body?.getReader();
+  if (!reader) return undefined;
+  let timer: NodeJS.Timeout | undefined;
+  const late = new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), ms); });
+  try {
+    const decoder = new TextDecoder();
+    let text = "";
+    for (let size = 0; ;) {
+      const part = await Promise.race([reader.read(), late]);
+      if (!part) return undefined;
+      if (part.done) break;
+      size += part.value.byteLength;
+      if (size > ERROR_BODY_BYTES) return undefined;
+      text += decoder.decode(part.value, { stream: true });
+    }
+    return (JSON.parse(text) as { error?: unknown } | null)?.error;
+  } catch { return undefined; } finally {
+    clearTimeout(timer);
+    void reader.cancel().catch(() => undefined);
+  }
+}
+
 export class JevResolver implements Resolver {
   constructor(private readonly opts: JevOptions) {}
 
   async score(input: { question: string; purpose: string }, catalog: ResourceMeta[]): Promise<ResourceScore[]> {
     if (catalog.length === 0) return [];
-    return parseJevAnswers(await this.post(JSON.stringify(buildJevRequest(this.opts, input, catalog))), catalog);
+    const body = await this.post(JSON.stringify(buildJevRequest(this.opts, input, catalog)), true);
+    const scores = parseJevAnswers(body, catalog);
+    // Each resource gets two questions. One missing or invalid answer hides a resource or turns an allow into an ask.
+    this.report(() => classifyBody(body, scores.every((s) => s.relevance !== null && s.purposeFit !== null)));
+    return scores;
   }
 
   async checkPurpose(input: { need: string; purpose: string }): Promise<PurposeFit> {
-    return parsePurposeAnswer(await this.post(JSON.stringify(buildPurposeRequest(this.opts, input))));
+    const body = await this.post(JSON.stringify(buildPurposeRequest(this.opts, input)), true);
+    const answer = parsePurposeAnswer(body);
+    this.report(() => classifyBody(body, answer.fit !== null));
+    return answer;
+  }
+
+  private report(result: () => PurposeCheckResult): void {
+    if (!this.opts.onResult) return;
+    try { this.opts.onResult(result()); } catch { /* The record of a check never changes the request. */ }
   }
 
   /** ask Jev a set of nouls about a state. Returns the probability of each question (null when invalid) and the model. */
@@ -106,8 +149,9 @@ export class JevResolver implements Resolver {
     };
   }
 
-  /** One retry on network errors, 408, 429 and 5xx. Every other failure is ResolverUnavailableError. */
-  private async post(body: string): Promise<unknown> {
+  /** One retry on network errors, 408, 429 and 5xx. Every other failure is ResolverUnavailableError. `reported`: the failure goes to onResult. */
+  private async post(body: string, reported = false): Promise<unknown> {
+    const failed = (reason: () => PurposeCheckReason) => { if (reported) this.report(() => ({ ok: false, reason: reason() })); };
     const doFetch = this.opts.fetchImpl ?? fetch;
     let lastError = "unknown";
     for (let attempt = 1; attempt <= 2; attempt++) {
@@ -125,21 +169,27 @@ export class JevResolver implements Resolver {
           await this.wait(null);
           continue;
         }
+        failed(() => classifyThrown(err));
         throw new ResolverUnavailableError(`Jev request failed: ${lastError}`, { cause: err });
       }
       if (res.ok) {
         try {
           return await res.json();
         } catch (err) {
+          failed(() => classifyThrown(err));
           throw new ResolverUnavailableError("Jev returned invalid JSON", { cause: err });
         }
       }
       lastError = `HTTP ${res.status}`;
-      await res.body?.cancel();
       if (attempt === 1 && (res.status === 408 || res.status === 429 || res.status >= 500)) {
+        await res.body?.cancel();
         await this.wait(res.headers.get("retry-after"));
         continue;
       }
+      if (reported && this.opts.onResult) {
+        const error = await readError(res, Math.min(this.opts.timeoutMs, ERROR_BODY_MS));
+        failed(() => classifyStatus(res.status, error));
+      } else await res.body?.cancel();
       break;
     }
     throw new ResolverUnavailableError(`Jev unavailable: ${lastError}`);

@@ -189,7 +189,7 @@ export async function startWeb(app: App, opts: WebOptions): Promise<WebServer> {
   assets.names();
   // config.yaml sits next to the web token in WARDEN_HOME.
   const settings: ConfigProvider = opts.config ?? new LocalConfigProvider(join(dirname(tokenPath), "config.yaml"));
-  const ownAdmin = opts.admin ? null : localAdmin(app, { settings, webTokenPath: tokenPath, now });
+  const ownAdmin = opts.admin ? null : localAdmin(app, { settings, webTokenPath: tokenPath, now, warmWhatsApp: true });
   const admin: AdminApi = opts.admin ?? ownAdmin!.admin;
   const allowedHosts = new Set<string>();
   /** Which Host and Origin headers the web app accepts. The set fills when the listeners are up. */

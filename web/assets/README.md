@@ -12,7 +12,7 @@ The owner web app serves these files at `/static/<name>`. The list of served fil
 | `v3-gmail.svg`, `v3-whatsapp.svg` | Simple Icons 16, with Warden colours | CC0 1.0, `simple-icons-LICENSE.txt` |
 | `v3-claude.svg`, `v3-codex.svg`, `v3-grok.svg` | [Claude](https://thesvg.org/icons/claude/mono.svg), [OpenAI](https://thesvg.org/icons/openai-chatgpt/mono.svg) and [Grok](https://thesvg.org/icons/grok/default.svg) via thesvg.org | Each owner retains the rights to its mark. |
 | `v3-granola.svg` | Symbol from the [Granola wordmark](https://www.granola.ai/) | Granola retains the rights to its mark. |
-| `v3-superlist.svg` | Warden: a plain checklist glyph. Not the Superlist logo. | Warden |
+| `v3-superlist.png` | [Superlist favicon](https://framerusercontent.com/images/bI0E6AOBvqILIpkzDCXQ2HSjAFQ.png), original orange-red gradient (includes `#FC6342`, `#E53F26` and `#D42816`) | Superlist retains the rights to its mark. |
 | `v3-drive.svg`, `v3-github.svg`, `v3-slack.svg` | Warden versions of the Google Drive, GitHub and Slack marks | Each owner retains the rights to its mark. |
 | `unica-one-latin.woff2` | Unica One, latin subset | SIL OFL 1.1, `unicaone-OFL.txt` |
 | `chakra-petch-latin.woff2` | Chakra Petch, latin subset | SIL OFL 1.1, `chakrapetch-OFL.txt` |

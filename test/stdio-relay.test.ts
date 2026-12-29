@@ -324,3 +324,54 @@ it("a stop during a restart that hangs ends soon", async () => {
   await settle();
   expect(calls()).toEqual([]);
 });
+
+it("a late answer to a cancelled call does not reach the client, and other answers do", async () => {
+  const { a, got, warden, go } = await held("tools/call");
+  await a.send({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 1 } });
+  await vi.waitFor(() => expect(warden.seen.some((r) => r.rpc === "notifications/cancelled")).toBe(true));
+  go();
+  await a.send({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "x", arguments: {} } });
+  await vi.waitFor(() => expect(got.some((m) => m.id === 2)).toBe(true));
+  await settle();
+  expect(got.map((m) => m.id)).toEqual([0, 2]);
+});
+
+it("also when the answer comes in a stream, after the POST got its status", async () => {
+  let end = () => {};
+  const warden = await stub((_req, body, res) => {
+    if (body.method !== "tools/call") return false;
+    res.writeHead(200, { "content-type": "text/event-stream" }).flushHeaders();
+    end = () => { res.end(`event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { content: [] } })}\n\n`); };
+    return true;
+  });
+  const { a, got } = warden.start();
+  await a.send(INIT);
+  await a.send({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "x", arguments: {} } });
+  await vi.waitFor(() => expect(warden.seen.some((r) => r.rpc === "tools/call")).toBe(true));
+  await settle();
+  await a.send({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 1 } });
+  await vi.waitFor(() => expect(warden.seen.some((r) => r.rpc === "notifications/cancelled")).toBe(true));
+  end();
+  await settle();
+  expect(got.map((m) => m.id)).toEqual([0]);
+});
+
+it("a restart that hangs after its session started ends that session at Warden", async () => {
+  let forget = false;
+  let sessions = 0;
+  const warden = await stub((_req, body, res) => {
+    if (forget && body.method === "ping") { forget = false; res.writeHead(404).end(); return true; }
+    if (body.method === "initialize") {
+      res.writeHead(200, { "content-type": "application/json", "mcp-session-id": `s${++sessions}` }).end(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { protocolVersion: "2025-06-18", capabilities: {}, serverInfo: { name: "stub", version: "1" } } }));
+      return true;
+    }
+    return body.method === "notifications/initialized" && sessions === 2;
+  });
+  const { a, got } = warden.start(100);
+  await a.send(INIT);
+  await vi.waitFor(() => expect(got).toHaveLength(1));
+  forget = true;
+  await a.send({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "x", arguments: {} } });
+  await vi.waitFor(() => expect(warden.seen.filter((r) => r.method === "DELETE").map((r) => r.session)).toEqual(["s2"]), { timeout: 3_000 });
+  await vi.waitFor(() => expect(got.some((m) => m.id === 1)).toBe(true), { timeout: 3_000 });
+});

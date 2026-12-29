@@ -8,8 +8,8 @@
  */
 import { createHash } from "node:crypto";
 import { GranolaVault } from "../granola/credentials.js";
-import { NotionVault } from "../notion/credentials.js";
-import type { ConnectorCredentials, GranolaCredentialSource, NotionCredentialSource } from "../ports/connector-credentials.js";
+import { NotionVault, type NotionCredentials } from "../notion/credentials.js";
+import type { ConnectorCredentials, GranolaCredentialSource, NotionConnectorView, NotionCredentialSource } from "../ports/connector-credentials.js";
 import type { Logger } from "../ports/logger.js";
 import { FileStamps } from "./file-stamps.js";
 
@@ -42,13 +42,20 @@ export function localConnectorFiles(o: {
     acceptTools: ({ fingerprint }) => granola.acceptTools({ fingerprint }),
     stamp: stamp(granola.folder),
   };
+  const notionView = (c: NotionCredentials): NotionConnectorView => ({ resource: c.resource, fingerprint: c.fingerprint, workspace: c.workspace ?? null, review: c.review ?? null,
+    // A file from before connection_id: each sign-in registers its own client, so the client names the sign-in. Its hash is enough.
+    connection: c.connection_id ?? createHash("sha256").update(c.client.client_id).digest("hex") });
   const notionPort: NotionCredentialSource = {
     dir: notion.folder,
-    load: () => {
-      const c = notion.load();
-      return c && { resource: c.resource, fingerprint: c.fingerprint, workspace: c.workspace ?? null, review: c.review ?? null,
-        // A file from before connection_id: each sign-in registers its own client, so the client names the sign-in. Its hash is enough.
-        connection: c.connection_id ?? createHash("sha256").update(c.client.client_id).digest("hex") };
+    load: () => { const c = notion.load(); return c && notionView(c); },
+    authorization: async () => {
+      // A refresh or a sign-in can replace the file after fresh() read it. The token and the view must come from one file.
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const token = await notion.fresh();
+        const c = notion.load();
+        if (c?.tokens.access_token === token) return { token, view: notionView(c) };
+      }
+      throw new Error("The Notion credentials changed during the request.");
     },
     fresh: () => notion.fresh(),
     invalidate: () => notion.invalidate(),

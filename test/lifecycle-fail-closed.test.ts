@@ -158,6 +158,7 @@ describe("an owner request that no connector can read", () => {
     s.app.db.prepare("INSERT INTO pending_requests (id, agent, approval_mode, native_approval, question, purpose, task_id, created_at, expires_at, operation) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
       .run("req_unreadable", row.agent, row.approval_mode, row.native_approval, row.question, row.purpose, row.task_id, row.created_at, row.expires_at,
         JSON.stringify({ warden_payload: 1, connector: "granola", version: 99, payload: { source: "granola", op: "read" } }));
+    s.app.db.prepare("UPDATE pending_requests SET agent_uid = ? WHERE id = 'req_unreadable'").run(row.agent_uid);
     const item = s.app.db.prepare("INSERT INTO pending_items (request_id, resource, description, reason, state, count) VALUES (?, ?, ?, ?, 'pending', NULL)");
     item.run("req_unreadable", "granola:meeting:x", "d", "r");
     item.run("req_unreadable", "granola:meeting:y", "d", "r");

@@ -3,7 +3,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { UpstreamError } from "../../src/upstream/mcp.js";
+import { UpstreamError, UpstreamMcp } from "../../src/upstream/mcp.js";
+import { NOTION_ALLOWLIST } from "../../src/notion/mapping.js";
 import { REPEAT_WINDOW_MS, WriteKeyStore } from "../../src/write-keys.js";
 import { CALENDAR_EVENTS, CALENDAR_READONLY, DRIVE, DRIVE_READONLY, GMAIL_MODIFY, GMAIL_READONLY } from "../../src/google/oauth.js";
 import { NotionVault, type NotionCredentials } from "../../src/notion/credentials.js";
@@ -13,7 +14,7 @@ import { FakeApprover, makeApp, tempDb } from "../helpers.js";
 import { FakeCalendarApi } from "../helpers/fake-calendar.js";
 import { FakeDriveApi } from "../helpers/fake-drive.js";
 import { FakeMailbox, mail } from "../helpers/fake-gmail-write.js";
-import { MemoryNotionSource, ROADMAP } from "../helpers/fake-notion.js";
+import { MemoryNotionSource, ROADMAP, startFakeNotion, WIKI } from "../helpers/fake-notion.js";
 import { IDS } from "../helpers/fake-google-fetch.js";
 import { hostedApp } from "../helpers/hosted-app.js";
 
@@ -33,7 +34,11 @@ const credentials = (o: { workspace?: NotionCredentials["workspace"]; connection
   fingerprint: null, workspace: o.workspace ?? null, review: null, ...(o.connection ? { connection_id: o.connection } : {}),
 });
 
-function world(db = tempDb()) {
+/** What version 8 added goes away, and the table of version 7 too. `sql`: the rest of the way back. */
+const before8 = (db: { exec(sql: string): unknown }, sql: string) =>
+  db.exec(`DROP TABLE write_keys; DROP INDEX agents_uid; ALTER TABLE agents DROP COLUMN uid; ALTER TABLE pending_requests DROP COLUMN agent_uid; ALTER TABLE pending_requests DROP COLUMN satisfied_by; ${sql}`);
+
+function world(db = tempDb(), over: { config?: string; notionFetch?: typeof fetch } = {}) {
   const home = mkdtempSync(join(tmpdir(), "warden-keys-"));
   cleanup.push(() => rmSync(home, { recursive: true, force: true }));
   const vault = new NotionVault(home);
@@ -41,14 +46,14 @@ function world(db = tempDb()) {
   const clock = { now: new Date("2026-10-15T12:00:00Z") };
   const fakes = { mail: new FakeMailbox(), drive: new FakeDriveApi(), calendar: new FakeCalendarApi(), notion: new MemoryNotionSource() };
   /** A new process of Warden on the same database. */
-  const start = () => makeApp({}, () => clock.now, { calendarApiFor: () => fakes.calendar, driveApiFor: () => fakes.drive, notionSource: fakes.notion, notionHome: home,
-    googleFetch: (input, init) => fakes.mail.fetch(input, init) }, "", db);
+  const start = () => makeApp({}, () => clock.now, { calendarApiFor: () => fakes.calendar, driveApiFor: () => fakes.drive, ...(over.notionFetch ? { notionFetch: over.notionFetch } : { notionSource: fakes.notion }), notionHome: home,
+    googleFetch: (input, init) => fakes.mail.fetch(input, init) }, over.config ?? "", db);
   const w = { ...fakes, db, vault, clock, app: start(), wait: (ms: number) => { clock.now = new Date(clock.now.getTime() + ms); },
     restart: () => { w.app = start(); },
     /** The database as the Warden before version 7 left it, and then the upgrade. */
     upgrade: () => {
       // That Warden stored no workspace and no target of a reply.
-      db.exec("DROP TABLE write_keys; UPDATE schema_version SET version = 6; UPDATE pending_requests SET operation = json_remove(operation, '$.payload.identity', '$.payload.reply')");
+      before8(db, "UPDATE schema_version SET version = 6; UPDATE pending_requests SET operation = json_remove(operation, '$.payload.identity', '$.payload.reply')");
       initSchema(db);
       expect(db.prepare("SELECT version FROM schema_version").get()).toEqual({ version: SCHEMA_VERSION });
       w.app = start();
@@ -65,6 +70,8 @@ function world(db = tempDb()) {
   w.app.googleTokens.save("work", { access_token: "at-x", refresh_token: "rt-x", expires_at: Date.now() + 86_400_000 * 3650,
     scope: [GMAIL_READONLY, GMAIL_MODIFY, CALENDAR_READONLY, CALENDAR_EVENTS, DRIVE_READONLY, DRIVE].join(" ") });
   w.app.agents.add("bot"); w.app.agents.add("other");
+  // Each request is newer than its agent.
+  w.wait(1000);
   w.app.rules.setOwnerRule("*", "gdrive:*", "ask", "*");
   return w;
 }
@@ -261,7 +268,7 @@ it("Notion refuses a write under a rule: the approval stays (M5)", async () => {
 
 it("the hosted profile works on a database from before version 7", async () => {
   const h = hostedApp();
-  h.db.exec("DROP TABLE write_keys; UPDATE schema_version SET version = 6");
+  before8(h.db, "UPDATE schema_version SET version = 6");
   const create = () => h.app.calendar.createEvent({ ...h.ctx(new FakeApprover("none")), changesWait: false }, { calendar: IDS.calendar, title: "Review", start: "2026-12-17T10:00:00Z", end: "2026-12-17T11:00:00Z", purpose: "Book it" });
   const id = idOf(await create());
   // No duplicate check, as before.
@@ -320,27 +327,32 @@ describe("an upgrade with an approval of a change that ran (4-B1)", () => {
   it("a write of another event, or before the request, does not count", () => {
     const w = world();
     const store = new WriteKeyStore(w.db);
-    const at = "2026-10-15T12:00:00.000Z";
+    const at = "2026-10-15T12:00:01.000Z";
     w.app.executions.begin({ commandId: "cmd_x", requestId: null, agent: "old-name", source: "gcal", tool: "gcal_update_event", resource: "gcal:event:cal:one", intentSeq: 1 });
-    const mayHaveRun = (target: string, created_at = at) => store.mayHaveRun({ agent: "bot", created_at }, { tool: "gcal_update_event", target });
+    const mayHaveRun = (target: string, created_at = at) => store.mayHaveRun({ agent_uid: "agt_bot", created_at }, { tool: "gcal_update_event", target });
     expect(mayHaveRun("gcal:event:cal:one")).toBe(true);
     expect(mayHaveRun("gcal:event:other:two")).toBe(false);
-    expect(mayHaveRun("gcal:event:cal:one", "2026-10-15T12:00:01.000Z")).toBe(false);
+    expect(mayHaveRun("gcal:event:cal:one", "2026-10-15T12:00:02.000Z")).toBe(false);
   });
 });
 
 describe("an agent that takes the name of a removed one (4-B2)", () => {
-  const replace = (w: ReturnType<typeof world>) => { w.wait(1000); w.app.agents.remove("bot"); w.app.agents.add("bot"); };
+  const replace = (w: ReturnType<typeof world>, how: string) => {
+    w.wait(1000);
+    // A Warden before version 8 removed the agent only.
+    if (how === "with an upgrade") w.db.exec("DELETE FROM agents WHERE id = 'bot'"); else w.app.agents.remove("bot");
+    w.app.agents.add("bot");
+  };
   it.each(["with an upgrade", "without an upgrade"])("gets neither its request nor its approval, %s", async (how) => {
     const w = world();
     const id = idOf(await w.page(comment));
     w.app.owner.decide(id, "allow_once");
-    replace(w);
+    replace(w, how);
     if (how === "with an upgrade") w.upgrade();
     expect(await w.check(id)).toMatchObject({ status: "not_available", pending: null });
     expect(idOf(await w.page(comment))).not.toBe(id);
     expect(w.notion.writes).toEqual([]);
-    if (how === "with an upgrade") expect(lastNote(w, id)).toBe("unknown_agent");
+    expect(lastNote(w, id)).toBe(how === "with an upgrade" ? "unknown_agent" : "agent_removed");
   });
 
   it("an agent with a new name keeps its approval", async () => {
@@ -394,7 +406,7 @@ describe("an approval of another Notion workspace (4-B3)", () => {
 it("a table of a test build goes away, and the keys come back from the requests (4-M1)", async () => {
   const w = world();
   const id = idOf(await w.draft());
-  w.db.exec(`DROP TABLE write_keys; CREATE TABLE write_keys (id INTEGER PRIMARY KEY, agent TEXT NOT NULL, key TEXT NOT NULL, target TEXT, state TEXT NOT NULL, request_id TEXT UNIQUE, command_id TEXT UNIQUE);
+  before8(w.db, `UPDATE schema_version SET version = 7; CREATE TABLE write_keys (id INTEGER PRIMARY KEY, agent TEXT NOT NULL, key TEXT NOT NULL, target TEXT, state TEXT NOT NULL, request_id TEXT UNIQUE, command_id TEXT UNIQUE);
     INSERT INTO write_keys (agent, key, state, request_id) VALUES ('bot', 'old-key', 'old-state', '${id}')`);
   initSchema(w.db);
   w.restart();
@@ -506,5 +518,274 @@ describe("a later change of other fields (4-M5)", () => {
     expect(await label(["STARRED"])).toMatchObject(DONE);
     await run([], ["STARRED"]);
     expect(await run(["STARRED"])).toMatchObject({ written: true });
+  });
+});
+
+/* ---------- The fifth review ---------- */
+
+describe("a command of an agent that lost its ID before the upgrade (5-B1)", () => {
+  it.each([["a new agent", (w: ReturnType<typeof world>) => { w.app.agents.add("bot"); }], ["an older agent", (w: ReturnType<typeof world>) => { w.app.agents.rename("other", "bot"); }]])("ends the approval when %s has the ID now", async (_name, take) => {
+    const w = world();
+    const id = idOf(await w.page(comment));
+    w.app.owner.decide(id, "allow_once");
+    allowNotion(w);
+    w.db.exec("DELETE FROM write_keys");
+    expect(await w.page(comment)).toMatchObject({ write: { done: true } });
+    w.wait(1000);
+    w.app.agents.rename("bot", "renamed");
+    take(w);
+    w.wait(REPEAT_WINDOW_MS + 1);
+    w.upgrade();
+    expect(await w.app.warden.checkRequest(w.ctx("renamed"), id)).toMatchObject({ write: null, pending: null });
+    expect(lastNote(w, id)).toBe("change_may_be_done");
+    expect(w.notion.writes).toHaveLength(1);
+  });
+
+  it("the approved command of another agent ends nothing", async () => {
+    const w = world();
+    const mine = idOf(await w.page(comment));
+    const theirs = idOf(await w.page(comment, "other"));
+    for (const id of [mine, theirs]) w.app.owner.decide(id, "allow_once");
+    await w.app.warden.checkRequest(w.ctx("other"), theirs);
+    w.upgrade();
+    expect(await w.check(mine)).toMatchObject({ write: { done: true } });
+  });
+});
+
+describe("the identity of an agent (5-B2)", () => {
+  const read: NotionCall = { tool: "notion_fetch", id: ROADMAP };
+  const kinds: Array<[string, NotionCall]> = [["a change", comment], ["a read", read]];
+  it.each(kinds)("a removed agent leaves no open request of %s, and the next one with its ID gets nothing in the same millisecond", async (_name, call) => {
+    const w = world();
+    const [open, approved] = [idOf(await w.page(call)), idOf(await w.page({ tool: "notion_fetch", id: WIKI }))];
+    w.app.owner.decide(approved, "allow_once");
+    w.app.agents.remove("bot");
+    for (const id of [open, approved]) { expect(w.states(id)).toEqual(["expired"]); expect(lastNote(w, id)).toBe("agent_removed"); }
+    w.app.agents.add("bot");
+    for (const id of [open, approved]) expect(await w.check(id)).toMatchObject({ status: "not_available", page: null, write: null, pending: null });
+    expect(w.app.owner.list()).toEqual([]);
+  });
+
+  it.each(kinds)("a request of %s from before the upgrade ends when the agent is not older than it", async (_name, call) => {
+    for (const wait of [0, 5000]) {
+      const w = world();
+      const id = idOf(await w.page(call));
+      w.app.owner.decide(id, "allow_once");
+      w.wait(wait);
+      w.db.exec("DELETE FROM agents WHERE id = 'bot'");
+      w.app.agents.add("bot");
+      w.upgrade();
+      // Before the first call too, the owner cannot answer it for the wrong agent.
+      expect(w.app.lifecycle.ownerApproved()).toEqual([]);
+      expect(await w.check(id)).toMatchObject({ page: null, write: null, pending: null });
+      expect(lastNote(w, id)).toBe("unknown_agent");
+      expect(w.notion.writes).toEqual([]);
+    }
+  });
+
+  it.each(kinds)("a rename keeps the approval of %s, also after the upgrade", async (_name, call) => {
+    const w = world();
+    const id = idOf(await w.page(call));
+    w.app.owner.decide(id, "allow_once");
+    const { uid } = w.app.agents.get("bot")!;
+    w.app.agents.rename("bot", "renamed");
+    expect(w.app.agents.get("renamed")!.uid).toBe(uid);
+    w.app.agents.add("bot");
+    expect(await w.check(id)).toMatchObject({ page: null, write: null });
+    w.upgrade();
+    const got = await w.app.warden.checkRequest(w.ctx("renamed"), id) as unknown as { page: unknown; write: unknown };
+    expect(got.page ?? got.write).toBeTruthy();
+  });
+
+  it("an attachment handle does not stay for the next agent with the ID", () => {
+    const w = world();
+    for (const leave of [() => w.app.agents.remove("bot"), () => w.app.agents.rename("bot", "renamed")]) {
+      w.db.prepare("INSERT INTO attachment_handles (id, agent, request_id, source, operation, via, type, size, locator, created_at, expires_at) VALUES ('att_x', 'bot', NULL, 'email', 'read', 'rule', 'text/plain', 1, '{}', '2026-10-15', '2099-01-01')").run();
+      leave();
+      expect(w.db.prepare("SELECT * FROM attachment_handles").all()).toEqual([]);
+      w.app.agents.add("bot");
+    }
+  });
+});
+
+describe("a Notion retry after a change of the workspace (5-B3)", () => {
+  /** The real source and the real retry code, against a server that takes the tokens of two workspaces with the same tools. */
+  async function live() {
+    const fake = await startFakeNotion();
+    cleanup.push(() => fake.close());
+    for (const token of ["at-one", "at-two"]) fake.accessTokens.add(token);
+    const sent: Array<string | null> = [];
+    const hook = { status: 0, onWrite: () => {} };
+    const notionFetch: typeof fetch = async (input, init) => {
+      const { method, params } = (init?.body ? JSON.parse(String(init.body)) : {}) as { method?: string; params?: { name?: string } };
+      if (method === "tools/call" && params?.name !== "notion-fetch") {
+        sent.push(new Headers(init?.headers).get("authorization"));
+        const status = hook.status;
+        hook.status = 0;
+        hook.onWrite();
+        if (status) return new Response(null, { status, headers: { "retry-after": "0" } });
+      }
+      return fetch(input, init);
+    };
+    const w = world(tempDb(), { config: `notion: { mcp_url: "${fake.mcpUrl}" }\n`, notionFetch });
+    const fingerprint = await new UpstreamMcp({ url: fake.mcpUrl, allowlist: NOTION_ALLOWLIST, textResult: true, bearer: async () => "at-one", refresh: async () => undefined }).fingerprint();
+    const signIn = (n: "one" | "two") => { const c = credentials({ workspace: { id: `ws-${n}`, name: "Team" }, connection: `c-${n}` }); w.vault.save({ ...c, resource: fake.mcpUrl, tokens: { ...c.tokens, access_token: `at-${n}` }, fingerprint }); };
+    signIn("one");
+    return { w, fake, sent, hook, signIn };
+  }
+
+  it.each([429, 401])("stops the second try after HTTP %i, and the approval ends", async (status) => {
+    const { w, fake, sent, hook, signIn } = await live();
+    const id = idOf(await w.page(topPage));
+    w.app.owner.decide(id, "allow_once");
+    hook.status = status;
+    hook.onWrite = () => signIn("two");
+    expect(await w.check(id)).toMatchObject({ write: null, pending: null, message: expect.stringContaining("workspace") });
+    expect(sent).toEqual(["Bearer at-one"]);
+    expect(fake.mcpCalls.filter((c) => c.tool === "notion-create-pages")).toEqual([]);
+    expect(w.states(id)).toEqual(["denied"]);
+    expect(w.app.executions.forRequest(id)).toMatchObject([{ state: "failed_before_send" }]);
+    // Also when the owner goes back to the first workspace.
+    signIn("one");
+    expect(await w.check(id)).toMatchObject({ write: null });
+    expect(sent).toHaveLength(1);
+  });
+
+  it("the second try goes out in the same workspace", async () => {
+    const { w, sent, hook } = await live();
+    const id = idOf(await w.page(topPage));
+    w.app.owner.decide(id, "allow_once");
+    hook.status = 429;
+    expect(await w.check(id)).toMatchObject({ write: { done: true } });
+    expect(sent).toEqual(["Bearer at-one", "Bearer at-one"]);
+  });
+});
+
+it("a second approval of a finished change clears its content and gives the same receipt each time (5-M1)", async () => {
+  const w = world();
+  const [first, second] = await twice(w, () => w.draft());
+  await w.check(first);
+  w.upgrade();
+  for (let n = 0; n < 2; n++) {
+    expect(await w.check(second)).toMatchObject({ written: false, ...DONE });
+    w.app.pending.sweepFinished();
+    const row = w.app.pending.peek(second)!;
+    expect(row).toMatchObject({ purpose: "", payload: { payload: { cleared: true } }, items: [{ state: "delivered" }] });
+    expect(JSON.stringify(row)).not.toContain("kim@partner.example");
+    w.wait(REPEAT_WINDOW_MS + 1);
+  }
+  expect(w.mail.writes).toHaveLength(1);
+});
+
+describe("a reply to an email that the owner sent (5-M2)", () => {
+  const reply = (w: ReturnType<typeof world>, over: object = {}) => w.app.gmail!.sendMessage(w.ctx(), { threadId: "thr1", to: ["kim@partner.example"], body: "Fictional reply", purpose: "Reply", ...over });
+  const approve = async (w: ReturnType<typeof world>, r: { pending: { request_id: string } | null }) => { w.app.owner.decide(idOf(r), "allow_once"); return w.check(idOf(r)); };
+  const owner = (w: ReturnType<typeof world>, id: string) => w.mail.messages.set(id, mail(id, { From: "alex@salvor.example", To: "kim@partner.example", Subject: "Re: Fictional budget",
+    "Message-ID": `<${id}@mail.example>`, "In-Reply-To": "<orig-1@partner.example>", References: "<root-1@partner.example> <orig-1@partner.example>" }, "From the owner", { threadId: "thr1", labelIds: ["SENT"] }));
+
+  it("two named messages are two replies, and each one is sent one time", async () => {
+    const w = world();
+    owner(w, "own1"); owner(w, "own2");
+    for (const replyToMessageId of ["own1", "own2"]) {
+      expect(await approve(w, await reply(w, { replyToMessageId }))).toMatchObject({ written: true });
+      expect(await reply(w, { replyToMessageId })).toMatchObject(DONE);
+    }
+    expect(w.mail.sends).toHaveLength(2);
+  });
+
+  it("the newest message counts when the owner sent it, and a retry finds the reply", async () => {
+    const w = world();
+    expect(await approve(w, await reply(w))).toMatchObject({ written: true });
+    owner(w, "own1");
+    expect(await approve(w, await reply(w))).toMatchObject({ written: true });
+    expect(await reply(w)).toMatchObject(DONE);
+    expect(w.mail.sends).toHaveLength(2);
+  });
+
+  it("finds two sends with a lost answer, also after a change of their labels", async () => {
+    const w = world();
+    for (const over of [{}, { body: "One more thing" }]) { w.mail.nextWrite = ["lost"]; await approve(w, await reply(w, over)); }
+    const sent = [...w.mail.messages.values()].at(-1)!;
+    expect(sent.labelIds).toContain("SENT");
+    await approve(w, await w.app.gmail!.modifyLabels(w.ctx(), { messageId: sent.id, addLabels: ["STARRED"], purpose: "Sort" }));
+    for (const over of [{}, { body: "One more thing" }]) expect(await reply(w, over)).toMatchObject(UNKNOWN);
+    expect(w.mail.sends).toHaveLength(2);
+  });
+
+  it("a draft that went out still answers the first message", async () => {
+    const w = world();
+    const create = () => w.app.gmail!.createDraft(w.ctx(), { threadId: "thr1", body: "Fictional reply", purpose: "Reply" });
+    const { draft_id: draftId } = await approve(w, await create()) as { draft_id: string };
+    expect(await approve(w, await w.app.gmail!.sendDraft(w.ctx(), { draftId, purpose: "Send" }))).toMatchObject({ written: true });
+    // Gmail gives each sent message a Message-ID.
+    [...w.mail.messages.values()].at(-1)!.payload.headers.push({ name: "Message-ID", value: "<sent@mail.example>" });
+    expect(await create()).toMatchObject(DONE);
+  });
+});
+
+describe("one new Drive file through two tools (5-M3)", () => {
+  const input = { name: "note.txt", folder: "gdrive:folder:fldFinance", purpose: "A fictional change" };
+  const create = (w: ReturnType<typeof world>, content_type = "text/plain") => w.app.drive.createFile(w.ctx(), { ...input, type: "file", content: "Text", content_type });
+  const upload = (w: ReturnType<typeof world>) => w.app.drive.uploadFile(w.ctx(), { ...input, mime_type: "text/plain", data_base64: Buffer.from("Text").toString("base64") });
+  it("is one request and one file, and another media type is another file", async () => {
+    const w = world();
+    const id = idOf(await create(w));
+    expect(idOf(await upload(w))).toBe(id);
+    expect(idOf(await create(w, "text/markdown"))).not.toBe(id);
+    w.app.owner.decide(id, "allow_once");
+    expect(await w.check(id)).toMatchObject({ written: true });
+    for (const again of [create, upload]) expect(await again(w)).toMatchObject(DONE);
+    expect(w.drive.created).toHaveLength(1);
+  });
+
+  it("an old write of the other tool ends the approval at the upgrade", async () => {
+    const w = world();
+    const id = idOf(await create(w));
+    w.app.owner.decide(id, "allow_once");
+    w.db.exec("DELETE FROM write_keys");
+    w.app.rules.setOwnerRule("*", "gdrive:folder:fldFinance", "allow", "create");
+    expect(await upload(w)).toMatchObject({ written: true });
+    w.upgrade();
+    expect(await w.check(id)).toMatchObject({ written: false });
+    expect(lastNote(w, id)).toBe("change_may_be_done");
+    expect(w.drive.created).toHaveLength(1);
+  });
+});
+
+describe("the old key of a Drive file (5-M4)", () => {
+  const sha = (value: unknown) => createHash("sha256").update(typeof value === "string" ? value : JSON.stringify(value)).digest("hex");
+  const mimeType = "application/vnd.google-apps.spreadsheet";
+  const sheet = (w: ReturnType<typeof world>) => w.file({ type: "spreadsheet", content: "a,b" });
+  const old = (w: ReturnType<typeof world>) => {
+    const content = sha({ name: "Plan", mimeType, media: sha("a,b") });
+    w.drive.store.set("oldfile", { id: "oldfile", name: "Plan", mimeType, parents: ["fldFinance"], owners: [{ me: true }], createdTime: w.clock.now.toISOString(), version: "1",
+      appProperties: { warden_key: sha({ agent: "bot", account: "work", folder: "fldFinance", content }).slice(0, 40) } });
+    w.app.rules.setOwnerRule("*", "gdrive:folder:fldFinance", "allow", "create");
+  };
+
+  it("does not find a file of an account that the owner replaced", async () => {
+    const w = world();
+    old(w);
+    // The account row can be as old as the file. Warden cannot tell then.
+    for (const at of [w.clock.now, new Date(w.clock.now.getTime() + 5000)]) {
+      w.db.prepare("UPDATE email_accounts SET created_at = ?").run(at.toISOString());
+      const before = w.drive.created.length;
+      expect(await sheet(w)).toMatchObject({ written: true });
+      expect(w.drive.created).toHaveLength(before + 1);
+      w.drive.store.get(w.drive.created.at(-1)!.meta.id!)!.trashed = true;
+    }
+  });
+
+  it("the command, the audit and the receipt name the file that existed", async () => {
+    const w = world();
+    w.db.prepare("UPDATE email_accounts SET created_at = '2026-01-01T00:00:00.000Z'").run();
+    old(w);
+    expect(await sheet(w)).toMatchObject({ written: true, files: [{ id: "oldfile" }] });
+    expect(w.drive.created).toEqual([]);
+    const { entry } = w.app.audit.tail(1)[0]!;
+    expect(entry).toMatchObject({ args: { file: "gdrive:file:oldfile" }, items: [{ resource: "gdrive:file:oldfile", outcome: "written" }] });
+    expect(w.app.executions.get(entry.write!.command_id)).toMatchObject({ state: "succeeded", resource: "gdrive:file:oldfile" });
+    expect(await sheet(w)).toMatchObject(DONE);
+    expect(w.app.audit.tail(1)[0]!.entry.args).toMatchObject({ file: "gdrive:file:oldfile" });
   });
 });

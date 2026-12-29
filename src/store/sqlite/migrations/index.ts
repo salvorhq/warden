@@ -7,8 +7,9 @@ import { addAgentIdentity } from "./004-agent-identity.js";
 import { addOwnerDecisionIndex } from "./005-owner-decision-index.js";
 import { addDriveOptInRules } from "./006-drive-opt-in-rules.js";
 import { addWriteKeys } from "./007-write-keys.js";
+import { addAgentUid } from "./008-agent-uid.js";
 
-export const SCHEMA_VERSION = 7;
+export const SCHEMA_VERSION = 8;
 
 // Both the migration connection and the read-only diagnostic connection can run these queries.
 interface SchemaReader {
@@ -115,9 +116,16 @@ function migrateInTransaction(db: SqlDatabase, rebuild: boolean): void {
       db.exec("UPDATE schema_version SET version = 6");
       current = 6;
     }
-    // Also on version 7: a test build left another table (addWriteKeys). It changes nothing on a current one.
-    addWriteKeys(db);
-    if (current === 6) db.exec("UPDATE schema_version SET version = 7");
+    if (current === 6) {
+      addWriteKeys(db);
+      db.exec("UPDATE schema_version SET version = 7");
+      current = 7;
+    }
+    if (current === 7) {
+      addAgentUid(db);
+      db.exec("UPDATE schema_version SET version = 8");
+      current = 8;
+    }
     // Keep the existing safety repair on every open, including versioned files.
     db.exec("UPDATE memory_forget_gate SET open = 0 WHERE open != 0");
   }).immediate();

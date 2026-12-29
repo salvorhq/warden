@@ -83,7 +83,13 @@ export interface ConnectorCredentialSource<V extends ConnectorView = ConnectorVi
 }
 
 export type GranolaCredentialSource = ConnectorCredentialSource<GranolaConnectorView, ToolAcceptance>;
-export type NotionCredentialSource = ConnectorCredentialSource<NotionConnectorView, NotionToolAcceptance>;
+export interface NotionCredentialSource extends ConnectorCredentialSource<NotionConnectorView, NotionToolAcceptance> {
+  /**
+   * Self-hosted: an access token as fresh() gives it, with the view of the same stored sign-in. So a write knows the workspace of the
+   * token that it sends, also when the owner signs in to another workspace at that moment.
+   */
+  authorization?(): Promise<{ token: string; view: NotionConnectorView }>;
+}
 
 /** The connector credentials of one context. */
 export interface ConnectorCredentials {

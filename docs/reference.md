@@ -395,6 +395,12 @@ url = "http://<tailscale-ip>:7410/mcp"
 http_headers = { Authorization = "Bearer <codex-agent-token>" }
 ```
 
+Run the [Codex setup command](install.md#codex-setup-command) to update `~/.codex/config.toml` safely.
+
+If Warden has no tool timeout, the command sets it to 150 seconds. This permits a resolver retry and the 120-second approval wait of a read. A change does not wait.
+When the timeout of your client is shorter, set `sync_wait_seconds` below it. The client then gets the request ID before it stops.
+See the [official OpenAI documentation](https://learn.chatgpt.com/docs/extend/mcp#streamable-http-servers).
+
 For a client that starts a local stdio server, or that sends only POST requests, use the relay of Warden:
 
 ```sh
@@ -407,12 +413,6 @@ WARDEN_MCP_TOKEN=<agent-token> warden mcp stdio --url http://<tailscale-ip>:7410
 - After a restart of Warden, it opens a new session and sends `notifications/tools/list_changed` to the client.
 - If Warden stops during a call, the client gets an error for that call. Check for a pending request before you send a change again.
 - It sends a tool call one time only. It never follows a redirect.
-
-Run the [Codex setup command](install.md#codex-setup-command) to update `~/.codex/config.toml` safely.
-
-If Warden has no tool timeout, the command sets it to 150 seconds. This permits a resolver retry and the 120-second approval wait of a read. A change does not wait.
-When the timeout of your client is shorter, set `sync_wait_seconds` below it. The client then gets the request ID before it stops.
-See the [official OpenAI documentation](https://learn.chatgpt.com/docs/extend/mcp#streamable-http-servers).
 
 ## Client support
 
@@ -452,9 +452,10 @@ Warden makes a repeated change one time, also when the copy comes from another s
 - When an agent sets a value and then sets another value for the same field, it can set the first value again at once. Examples are a label, a title and a page property. An edit of another field does not count. An edit of another agent does not count, and neither does an edit that did not succeed.
 - A change that adds something, such as a comment, new page text, a copy or a new guest, stays blocked for the 10 minutes. A later edit does not change this.
 - When a rule allows a change that already waits for you, Warden makes it and closes the request. If the provider refuses the change, the request opens again with its earlier state.
-- A reply to an email belongs to the message that it answers. After a new message in the thread, the same reply is a new change.
-- A request belongs to the agent that made it. A new agent with the ID of a removed agent does not get its requests or approvals.
-- A Notion change belongs to the connected workspace. If Notion gives no workspace ID, it belongs to the sign-in. When you connect another workspace, Warden does not use the old approval. It ends the request, and the agent must ask again.
+- A reply to an email belongs to the message that it answers. After a new message in the thread, the same reply is a new change. This also counts for a message that you sent yourself. A reply that names another message is always another change.
+- The same new Drive file is one change, also when one call uses `gdrive_create_file` and the other one uses `gdrive_upload_file`.
+- A request belongs to the agent that made it, for a read and for a change. A rename keeps the requests and approvals. When you remove an agent, Warden ends its open requests. A new agent with the same ID does not get them.
+- A Notion change belongs to the connected workspace. If Notion gives no workspace ID, it belongs to the sign-in. Warden checks the workspace before each try, also after Notion refuses the first one. When you connect another workspace, Warden does not use the old approval. It ends the request, and the agent must ask again.
 
 #### Upgrade from a Warden without this protection
 
@@ -464,8 +465,8 @@ The request then shows as expired, and the agent must ask again. Warden ends the
 
 - a reply to an email;
 - a new Notion page or database at the top level, because the old request does not name the workspace;
-- a request of a removed agent;
-- a request for a change that a command without a request can have made already.
+- a request, also for a read, when the agent with that ID is not older than the request, or when no agent has that ID;
+- a request for a change that a command without a request can have made already. The command can be from any agent, because an old command does not prove which agent made it.
 
 Warden keeps each other request and its approval.
 
@@ -475,7 +476,8 @@ A retry after the upgrade can repeat a change from before it in these cases, bec
 - a finished reply to an email;
 - a finished new Notion page or database at the top level;
 - a finished edit of a calendar event, or a finished trash, restore, copy or share in Drive;
-- a new Google document that a rule allowed, because the old mark of the file does not name the type of its content.
+- a new Google document that a rule allowed, because the old mark of the file does not name the type of its content;
+- another new Drive file that a rule allowed, when the agent or the Google account is not older than the file.
 
 Do these steps when you upgrade:
 
@@ -1259,8 +1261,8 @@ How approval works:
 6. If an agent cannot read a message, it cannot reply to it or forward it.
 
 Only you can approve a Gmail change: in the web app or with `warden approval`. `approve_request` cannot approve it.
-When you allow a request, Warden reads your rules again at the same moment. If a deny rule covers a person or the account of the request, Warden records a denial and closes the request. This is the same in the web app, the command and the form.
-If `check_request` finds such a deny rule while the request waits, Warden closes the request too, also for an agent app without approval forms. A closed request stays closed when you remove the deny rule. The agent must submit a new request.
+When you allow a request, Warden reads your rules again at the same moment. If a deny rule covers a person or the account of the request, Warden records a denial and closes the request. This is the same in the web app and the command.
+If `check_request` finds such a deny rule while the request waits, Warden closes the request too. A closed request stays closed when you remove the deny rule. The agent must submit a new request.
 The approval shows the account, To, Cc, Bcc, the subject and the full body. Warden sends only the stored copy that you approved.
 For a label change, Trash and a draft deletion, it shows the body of that email or draft too. For a draft update, it shows the old To, Cc, Bcc and subject, and the old body below the new one.
 For a draft, Warden gets its Google token first. Then it reads the draft again with that token, right before it sends, changes or deletes the draft.
@@ -1330,14 +1332,14 @@ Warden still refuses to send a draft, or to forward an email, when it cannot rea
 If Gmail limits the number of requests, the agent gets the time to wait, and your approval stays valid. If Gmail refuses a change for good, such as with HTTP 400, 403, 404 or 413, Warden closes the request and tells the agent not to try again. The agent needs a new request and a new approval.
 
 Warden never sends an approved email two times. If the result of a send is unknown, check the Sent folder of Gmail before you ask for a new try.
-The audit stores a hash of the approved content, not addresses, subjects or text. It also does not store the purpose or the task ID of the agent. For a draft send, it is the SHA-256 of the exact raw message. For a new or changed draft, the audit also stores the SHA-256 of the raw draft that Gmail holds (`stored_sha256`) and the time when you added the agent (`agent_added_at`). For a rule on one address, it stores the number of the rule.
+The audit stores a hash of the approved content, not addresses, subjects or text. It also does not store the purpose or the task ID of the agent. For a draft send, it is the SHA-256 of the exact raw message. For a new or changed draft, the audit also stores the SHA-256 of the raw draft that Gmail holds (`stored_sha256`), the time when you added the agent (`agent_added_at`), and the random identity of the agent (`agent_uid`). For a rule on one address, it stores the number of the rule.
 
 #### Drafts that Warden sends
 
 `gmail_send_draft` sends only a draft that Warden saved with `gmail_create_draft` or `gmail_update_draft`, and that nobody changed after that.
 
 1. After each save, Warden reads the raw draft from Gmail. It stores the SHA-256 of the raw draft in the audit.
-2. Before Warden asks you, before it shows the approval form again, and right before each try of the send, the raw draft must have the same SHA-256. This includes the second try after HTTP 401.
+2. Before Warden asks you, and right before each try of the send, the raw draft must have the same SHA-256. This includes the second try after HTTP 401.
 3. Warden refuses every other draft: one that was made outside Warden, one that was edited in Gmail, and one without a stored SHA-256. You can send these drafts directly from Gmail.
 
 Warden also refuses a send when it cannot read an address in the draft or its thread. The answer then says that you can send the draft directly from Gmail. This is also true when you have a deny rule. The deny rule still applies, and Warden closes the request.
@@ -1402,7 +1404,8 @@ Warden keeps the content while the request waits for you, and after your approva
 - you deny the request, or you withdraw your approval;
 - the request expires;
 - Warden closes the request, such as after a deny rule or a change of the draft;
-- the change is done, Gmail refuses it for good, or its result is unknown.
+- the change is done, Gmail refuses it for good, or its result is unknown;
+- another request already made the same change. Each later check gives the answer that the change is done.
 
 After a temporary problem, such as a rate limit, your approval stays valid. So Warden keeps the content until the next try or until the request expires.
 If Warden stops during a change, such as after a crash, the result is not known. Warden then keeps the content for 10 minutes, because the change can still be in progress. After that, the next check clears it. The check runs when the server starts and every 5 minutes, so the content can stay some minutes longer. If the server does not run, the content stays until it starts again. A [reconcile](#changes-to-drive-calendar-and-notion-the-write-protocol) of the change clears the content at once.
@@ -1656,9 +1659,8 @@ If an agent asks for the same event again after you changed it, Warden adds no e
 
 Who can approve a new event (the same paths as Drive changes):
 
-- You, in the web app or with `warden approval list`.
-- You, in an approval form of the agent's own app.
-- Not the agent itself. `approve_request` cannot approve a new event, on the chat path or with a form-capable client. The agent needs your answer in the owner queue, or a rule for the calendar.
+- You, in the web app or with `warden approval list`. The agent's own app shows no approval form for a change.
+- Not the agent itself. `approve_request` cannot approve a new event. The agent needs your answer in the owner queue, or a rule for the calendar.
 
 The audit stores a hash of each new event and of each change, not its title, text, time, place or guests.
 The update adds `'create'` to the rule operations. The first start rebuilds the rules table once and keeps every rule ID.

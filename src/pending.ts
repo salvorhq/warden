@@ -24,6 +24,10 @@ export type UsedItem = Pick<PendingItemRow, "resource" | "state">;
 export interface PendingRequest {
   id: string;
   agent: string;
+  /** The agent that asked (AgentRow.uid). null or absent: not known, or a request of the hosted profile, which does not store it. */
+  agent_uid?: string | null;
+  /** The command of another request that made the same change, so this request was used up (PendingStore.useUp). */
+  satisfied_by?: string | null;
   approval_mode: ApprovalMode;
   question: string | null;
   purpose: string;
@@ -122,12 +126,13 @@ export class PendingStore {
    * and no provider call of it can be in progress. An approved request that did not run yet keeps its payload, and so does one
    * that got its approval back. An intent without a result counts as in progress for 10 minutes, as for the reconcile command.
    * A claimed item with no record of its call, such as one from an older version, keeps its payload until the request expires.
+   * A request that another command satisfied has a known result: useUp() stores only such a command.
    * Every change of a state calls it in the same transaction. Returns true when it changed the row.
    */
   clearFinished(id: string): boolean {
     if (!this.clears.size) return false;
     return this.db.transaction(() => {
-      const row = statement(this.db, "SELECT operation, expires_at FROM pending_requests WHERE id = ?").get(id) as { operation: string | null; expires_at: string } | undefined;
+      const row = statement(this.db, "SELECT * FROM pending_requests WHERE id = ?").get(id) as StoredRequest | undefined;
       const stored = readPayload(row?.operation ?? null);
       if (!row || !stored || isCleared(stored)) return false;
       const found = this.clearRuleOf(stored);
@@ -136,7 +141,7 @@ export class PendingStore {
       if (states.some((state) => (OPEN_STATES as readonly string[]).includes(state))) return false;
       const running = new Date(this.now().getTime() - INTENT_RECONCILE_AGE_MS).toISOString();
       if (statement(this.db, "SELECT 1 FROM write_executions WHERE request_id = ? AND state = 'intent' AND updated_at > ?").get(id, running)) return false;
-      if (states.includes("delivered") && this.now().toISOString() < row.expires_at &&
+      if (states.includes("delivered") && !row.satisfied_by && this.now().toISOString() < row.expires_at &&
         !statement(this.db, "SELECT 1 FROM write_executions WHERE request_id = ? AND state <> 'failed_before_send'").get(id)) return false;
       const { rule } = found;
       const operation = envelopeOf({ connector: found.connector, version: stored.version ?? found.version, payload: rule.clear(stored.payload) });
@@ -171,7 +176,7 @@ export class PendingStore {
 
   create(
     input: {
-      approvalMode?: ApprovalMode; agent: string; question: string | null; purpose: string; taskId: string | null;
+      approvalMode?: ApprovalMode; agent: string; /** The identity of the agent that asks. Absent: the agent that has this ID now. null: do not store one (the hosted profile). */ agentUid?: string | null; question: string | null; purpose: string; taskId: string | null;
       items: ApprovalItem[];
       /** The connector's payload. The store keeps it as JSON and never reads it. A vault request has none. */
       payload?: { connector: string; version: number; payload: unknown } | null;
@@ -188,6 +193,9 @@ export class PendingStore {
         .run(id, input.agent, input.approvalMode ?? "client",
           input.question, input.purpose, input.taskId, created.toISOString(), expires.toISOString(),
           input.payload ? envelopeOf(input.payload) : null);
+      // "*": a database from before version 8 has no uid, and no agent_uid to write.
+      const uid = input.agentUid === undefined ? (statement(this.db, "SELECT * FROM agents WHERE id = ?").get(input.agent) as { uid?: string } | undefined)?.uid : input.agentUid;
+      if (uid) statement(this.db, "UPDATE pending_requests SET agent_uid = ? WHERE id = ?").run(uid, id);
       const stmt = statement(this.db,
         "INSERT INTO pending_items (request_id, resource, description, reason, state, count) VALUES (?, ?, ?, ?, 'pending', ?)",
       );
@@ -276,6 +284,16 @@ export class PendingStore {
     }).immediate();
   }
 
+  /** The requests with an open item that do not belong to the agent that has their ID now: it is another one, there is none, or Warden cannot tell. */
+  strangers(): string[] { return this.openOf("NOT EXISTS (SELECT 1 FROM agents a WHERE a.id = r.agent AND a.uid = r.agent_uid)"); }
+  /** The owner removes an agent. Its open requests end in the same transaction, so no agent with the same ID finds them, and the owner's queue does not keep them. */
+  endAgent(agent: string): void { for (const id of this.openOf("r.agent = ?", agent)) this.end(id, "agent_removed"); }
+  private openOf(where: string, ...params: string[]): string[] {
+    return (statement(this.db, `SELECT r.id FROM pending_requests r WHERE ${where}
+      AND EXISTS (SELECT 1 FROM pending_items i WHERE i.request_id = r.id AND i.state IN ('pending','approved_once','approved_always')) ORDER BY r.created_at, r.id`)
+      .all(...params) as Array<{ id: string }>).map((row) => row.id);
+  }
+
   /**
    * Ends a request that Warden can never run safely (Lifecycle.nameStored). Its open items expire now, with an audit entry that
    * says why. An approval of it is then gone, so the agent must ask again. Returns false when no item was open.
@@ -333,11 +351,16 @@ export class PendingStore {
   /**
    * The same change runs, or ran, without this request. So its open items are used up, and no later approval can run the change
    * again. No approval is recorded. The caller writes the audit entry. Returns the items as they were, for restore().
+   * `satisfiedBy`: the command that made the change, when it is one of another request. Its result is known, so the content goes now.
    */
-  useUp(id: string): UsedItem[] {
+  useUp(id: string, satisfiedBy?: string): UsedItem[] {
     return this.db.transaction(() => {
       const open = statement(this.db, "SELECT resource, state FROM pending_items WHERE request_id = ? AND state IN ('pending','approved_once','approved_always')").all(id) as UsedItem[];
       statement(this.db, "UPDATE pending_items SET state = 'delivered' WHERE request_id = ? AND state IN ('pending','approved_once','approved_always')").run(id);
+      if (satisfiedBy !== undefined) {
+        statement(this.db, "UPDATE pending_requests SET satisfied_by = ? WHERE id = ?").run(satisfiedBy, id);
+        this.clearFinished(id);
+      }
       return open;
     }).immediate();
   }

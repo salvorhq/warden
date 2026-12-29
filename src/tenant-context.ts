@@ -16,7 +16,7 @@ import { DrivePolicy } from "./drive/policy.js";
 import { GMAIL_WRITE_TOOLS, gmailAccess } from "./gmail/accounts.js";
 import { GmailWriteApi } from "./gmail/api.js";
 import { GmailFlow } from "./gmail/flow.js";
-import { currentOrigins, draftOrigins, messageOrigins, ownDraftHash, savedDraftHash } from "./gmail/origins.js";
+import { answeredMessage, currentOrigins, draftOrigins, messageOrigins, ownDraftHash, savedDraftHash } from "./gmail/origins.js";
 import { GmailWritePolicy } from "./gmail/policy.js";
 import { FeedbackStore } from "./feedback.js";
 import { GMAIL_READONLY, grantedScopes } from "./google/oauth.js";
@@ -46,7 +46,7 @@ import { ToolSet, type ToolSource } from "./mcp/tool-set-core.js";
 import { NotionFlow } from "./notion/flow.js";
 import { NOTION_ALLOWLIST, NOTION_TOOLS } from "./notion/mapping.js";
 import { NotionPolicy } from "./notion/policy.js";
-import { NotionMcpSource, type NotionSource } from "./notion/source.js";
+import { NotionMcpSource, notionIdentityOf, type NotionSource } from "./notion/source.js";
 import { notionIdOf, type NotionTool } from "./notion/types.js";
 import { OwnerQueue } from "./owner-queue.js";
 import { WriteExecutionStore } from "./executions.js";
@@ -64,6 +64,7 @@ import { notConnectedCredentials, type ConnectorCredentials, type GranolaCredent
 import type { CredentialStore } from "./ports/credentials.js";
 import { connectionOf, type GoogleTokenSource } from "./ports/google-tokens.js";
 import type { SqlDatabase } from "./ports/sql.js";
+import { statement } from "./store/sqlite/statements.js";
 import { approvalOrigin, noApprovalNotifier, webApprovalNotifier } from "./ports/approval-notify.js";
 import { hostedWording, selfHostedWording } from "./approvals/wording.js";
 import type { SecretStore } from "./ports/secrets.js";
@@ -346,7 +347,12 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
   const vault = new VaultSource(db);
   vault.seed(buildCatalog(config.subject.name));
   // Hosted has no chat approval, so its rows keep their stored flag.
-  const agents = new AgentStore(db, { chatByDefault: can.chatApproval, now });
+  // Self-hosted: nothing of an agent stays for the next one with the same ID. A rename moves the requests, but not the attachment handles.
+  const leaves = (id: string, how: "removed" | "renamed") => {
+    if (how === "removed") pending.endAgent(id);
+    statement(db, "DELETE FROM attachment_handles WHERE agent = ?").run(id);
+  };
+  const agents = new AgentStore(db, { chatByDefault: can.chatApproval, now, ...(profile.hosted ? {} : { leaves }) });
   const rules = new RuleStore(db);
   const policy = new SqlitePolicy(rules, config.defaults, config.thresholds.purpose_fit_min);
   const audit = new SqliteAuditLog(db);
@@ -449,10 +455,7 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
   const notionSource: NotionSource = options.notionSource ?? notionMcp!;
   const notionWorkspace = () => { try { return notionVault.load()?.workspace?.name ?? null; } catch { return null; } };
   // The name of a workspace can change, and two workspaces can have the same name. Some servers give no workspace ID.
-  const notionIdentity = () => { try {
-    const view = notionVault.load();
-    return view?.workspace?.id ? `workspace:${view.workspace.id}` : view?.connection ? `connection:${view.connection}` : null;
-  } catch { return null; } };
+  const notionIdentity = () => { try { return notionIdentityOf(notionVault.load()); } catch { return null; } };
   const notion = new NotionFlow({ source: notionSource, policy: notionPolicy, config, now, lifecycle, workspace: notionWorkspace, ...(profile.hosted ? {} : { identity: notionIdentity }) });
   const notionStatus = (): NotionStatus => readNotionStatus(() => notionVault.load(), () => notionSource.tools().size, !!options.notionSource, notionMcp?.blocked);
   // The WhatsApp reader runs on the owner's Mac. The hosted profile has none, except through the bridge of a paired Mac.
@@ -469,7 +472,7 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
   const gmailWriteFetch = profile.hosted ? undefined : ports.gmailWriteFetch;
   const gmail = !gmailWriteFetch ? null : new GmailFlow({ accounts: emailAccounts, tokens, now, lifecycle, ownerAliases: () => config.email.owner_aliases,
     savedDraftHash: (accountId, draftId) => savedDraftHash(db, accountId, draftId), ownDraftHash: (agent, accountId, draftId) => ownDraftHash(db, agent, accountId, draftId),
-    originsOf: (draftId) => draftOrigins(db, draftId), originsOfMessage: (messageId, threadId) => messageOrigins(db, messageId, threadId), originsNow: (query) => currentOrigins(db, query),
+    originsOf: (draftId) => draftOrigins(db, draftId), originsOfMessage: (messageId, threadId) => messageOrigins(db, messageId, threadId), originsNow: (query) => currentOrigins(db, query), answeredBy: (query) => answeredMessage(db, query),
     policy: new GmailWritePolicy(rules, labels, emailPolicy, config.thresholds.purpose_fit_min),
     apiFor: (a) => new GmailWriteApi({ base: config.email.google.gmail_api, fetchImpl: gmailWriteFetch,
       bearer: () => tokens.fresh(a.id), refresh: () => tokens.invalidate(a.id) }) });

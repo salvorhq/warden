@@ -41,7 +41,7 @@ const within = (work: Promise<unknown>, ms: number): Promise<unknown> => {
   let timer: NodeJS.Timeout | undefined;
   return Promise.race([work.catch(() => undefined), new Promise((resolve) => { timer = setTimeout(resolve, ms); })]).finally(() => clearTimeout(timer));
 };
-/** Ends the session at Warden too, so Warden does not keep it. */
+/** Ends the session at Warden too, when it has an ID, so Warden does not keep it. */
 const endSession = async (session: StreamableHTTPClientTransport): Promise<void> => {
   await within(session.terminateSession(), STOP_MS);
   await session.close();
@@ -69,8 +69,8 @@ export async function runStdioRelay({ local, url, token, log, reconnect, restart
   let initialize: JSONRPCMessage | undefined;
   let restarting: Promise<void> | undefined;
   let ended = false;
-  /** The requests that Warden accepted and did not answer yet, with the session that has them. */
-  const open = new Map<RequestId, StreamableHTTPClientTransport>();
+  /** The requests that Warden accepted and did not answer yet, with the session that has them. `cancelled`: a late answer does not go to the client. */
+  const open = new Map<RequestId, { session: StreamableHTTPClientTransport; cancelled: boolean }>();
   /** The requests of the client that the relay still handles. `sent`: it can be at Warden. `cancelled`: it must not go there any more. */
   const active = new Map<RequestId, { sent: boolean; cancelled: boolean }>();
   /** The new session of a restart, until it takes the place of the old one. */
@@ -94,7 +94,12 @@ export async function runStdioRelay({ local, url, token, log, reconnect, restart
         if (isJSONRPCResultResponse(message) && typeof message.result.protocolVersion === "string") session.setProtocolVersion(message.result.protocolVersion);
         const answered = message.id === undefined ? undefined : own.get(message.id);
         if (answered) { own.delete(message.id!); return answered(message); }
-        if (message.id !== undefined) open.delete(message.id);
+        if (message.id !== undefined) {
+          const request = open.get(message.id);
+          open.delete(message.id);
+          // MCP: a cancelled request gets no answer.
+          if (request?.cancelled) return;
+        }
       }
       toClient(message);
     };
@@ -124,12 +129,12 @@ export async function runStdioRelay({ local, url, token, log, reconnect, restart
         // The client can close during each step. This session then has no use, and nothing goes to it.
         if (ended) throw new Error("The relay stopped.");
       };
-      try { await Promise.race([start(), late]); } catch (error) { own.delete(id); await (ended ? endSession(session) : session.close()); throw error; } finally { clearTimeout(timer); starting = undefined; }
+      try { await Promise.race([start(), late]); } catch (error) { own.delete(id); await endSession(session); throw error; } finally { clearTimeout(timer); starting = undefined; }
       remote = session;
       await old.close();
       log("Warden started a new session.");
       // The answers of the old session cannot arrive any more. Warden keeps a request to the owner.
-      for (const [id, owner] of [...open]) if (owner === old) refuse(id, "The connection to Warden stopped during this call. The call can have run. Check for a pending request before you send it again.");
+      for (const [id, { session: owner, cancelled }] of [...open]) if (owner === old) cancelled ? open.delete(id) : refuse(id, "The connection to Warden stopped during this call. The call can have run. Check for a pending request before you send it again.");
       toClient(LIST_CHANGED);
     })().finally(() => { restarting = undefined; });
   };
@@ -162,7 +167,7 @@ export async function runStdioRelay({ local, url, token, log, reconnect, restart
         // Each wait before this line can see the end of the client or a cancellation.
         if (ended || state.cancelled) return;
         const session = remote!;
-        if (id !== undefined) open.set(id, session);
+        if (id !== undefined) open.set(id, { session, cancelled: false });
         state.sent = true;
         try { await session.send(message); } catch (error) {
           if (isUnknownSession(error)) { state.sent = false; if (id !== undefined) open.delete(id); }
@@ -177,6 +182,7 @@ export async function runStdioRelay({ local, url, token, log, reconnect, restart
       }
     } catch (error) {
       // MCP: a cancelled request gets no answer.
+      if (state.cancelled && id !== undefined) open.delete(id);
       if (ended || state.cancelled) return;
       const refused = error instanceof StreamableHTTPError && error.code === 401;
       log(refused ? "Warden does not accept the token." : "Warden did not answer.");
@@ -202,8 +208,12 @@ export async function runStdioRelay({ local, url, token, log, reconnect, restart
       return;
     }
     if (isJSONRPCNotification(message) && message.method === "notifications/cancelled") {
-      const request = active.get((message.params as { requestId?: RequestId } | undefined)?.requestId ?? "");
+      const cancelledId = (message.params as { requestId?: RequestId } | undefined)?.requestId ?? "";
+      const request = active.get(cancelledId);
       if (request) request.cancelled = true;
+      // The POST of a request can be over before its answer, so this mark stays until the answer comes.
+      const waiting = open.get(cancelledId);
+      if (waiting) waiting.cancelled = true;
       // The request did not leave the relay, and now it never does. Warden has nothing to cancel.
       if (request && !request.sent) return;
     }
@@ -218,7 +228,7 @@ export async function runStdioRelay({ local, url, token, log, reconnect, restart
   await closed;
   // A session that starts now learns that the relay stopped, and it ends itself. One that hangs is closed.
   await within(Promise.all([order, restarting?.catch(() => undefined)]), STOP_MS);
-  await starting?.close();
+  if (starting) await endSession(starting);
   if (remote) await endSession(remote);
   await local.close();
 }

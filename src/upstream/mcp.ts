@@ -80,12 +80,18 @@ interface Held {
   /** A connection was opened before, so the next one is a replacement. */
   opened: boolean;
   ended: boolean;
+  bearer: () => Promise<string>;
 }
 class SessionEndedError extends Error {
   constructor() { super("The upstream session has ended with its operation."); this.name = "SessionEndedError"; }
 }
 /** Carries the error of a StartToolCheck or VerifyTools function past the retry and the error mapping. */
 class ToolsRefused extends Error { constructor(readonly reason: unknown) { super("The tool check refused the call."); } }
+/**
+ * The caller of a session refuses to give a token for a request (UpstreamMcp.session). That request was not sent. The error reaches the
+ * caller unchanged, and no retry follows.
+ */
+export class AuthorizationRefused extends Error {}
 const TERMINATE_TIMEOUT_MS = 2000;
 const sessionChanged = () => new UpstreamError("The upstream server changed the MCP session.");
 
@@ -128,8 +134,9 @@ export class UpstreamMcp {
    * Run one operation on one MCP session. The session opens at the first request and closes when `work` settles.
    * The caller checks the fingerprint before it calls a tool: this class does not hold the pin. When a failure replaces
    * the session, call() starts a new check with the caller's `startCheck`, and lists the tools again before it sends tools/call.
+   * `bearer`: the token of each request of this operation, also after a retry. It can throw AuthorizationRefused. Absent: the one of the options.
    */
-  async session<T>(work: (session: UpstreamSession) => Promise<T>): Promise<T> {
+  async session<T>(work: (session: UpstreamSession) => Promise<T>, bearer?: () => Promise<string>): Promise<T> {
     return this.holding((held) => {
       // One request at a time: a failure closes the connection, and that must not cut off another request.
       let last: Promise<unknown> = Promise.resolve();
@@ -142,11 +149,11 @@ export class UpstreamMcp {
         fingerprint: () => inOrder(async () => fingerprintTools(await this.listOn(held))),
         call: (name, args, startCheck) => inOrder(() => this.callOn(held, name, args, startCheck)),
       });
-    });
+    }, bearer);
   }
 
-  private async holding<T>(work: (held: Held) => Promise<T>): Promise<T> {
-    const held: Held = { open: null, opened: false, ended: false };
+  private async holding<T>(work: (held: Held) => Promise<T>, bearer = this.o.bearer): Promise<T> {
+    const held: Held = { open: null, opened: false, ended: false, bearer };
     try { return await work(held); }
     finally {
       held.ended = true;
@@ -186,7 +193,7 @@ export class UpstreamMcp {
         if (!ending && open.assigned !== undefined && headers.get("mcp-session-id") !== open.assigned) throw sessionChanged();
         // The DELETE ends the session that initialize opened, never one that a later response named.
         if (ending && open.assigned) headers.set("mcp-session-id", open.assigned);
-        headers.set("Authorization", `Bearer ${await this.o.bearer()}`);
+        headers.set("Authorization", `Bearer ${await held.bearer()}`);
         // The SDK aborts its own signal when the handshake fails. The DELETE must still go out then.
         const response = await doFetch(url, { ...init, headers, ...(ending ? { signal: open.ending.signal } : {}) });
         // The first response that is not a redirect answers initialize.
@@ -223,7 +230,7 @@ export class UpstreamMcp {
       try { return await work(); }
       catch (error) {
         if (error instanceof ToolsRefused) throw error.reason;
-        if (error instanceof SessionEndedError) throw error;
+        if (error instanceof SessionEndedError || error instanceof AuthorizationRefused) throw error;
         const status = error instanceof StreamableHTTPError ? error.code : error instanceof UpstreamError ? error.status : undefined;
         if (status === 401 && attempt === 1) { await this.o.refresh(); continue; }
         if (status === 429 && attempt === 1) { await new Promise((resolve) => setTimeout(resolve, error instanceof UpstreamError ? error.retryAfterMs : 1000)); continue; }

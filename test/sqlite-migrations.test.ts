@@ -54,10 +54,12 @@ describe("numbered SQLite migrations", () => {
     for (let pass = 0; pass < 2; pass++) {
       const db = openDb(path);
       try {
-        // Versions 3 and 7 each add one new, empty table, and version 4 two empty columns. Every table of the old file keeps its rows.
+        // Versions 3 and 7 each add one new, empty table, version 4 two empty columns, and version 8 the columns of an identity. Every table of the old file keeps its rows.
         const { write_executions: added, write_keys: keys, ...kept } = snapshot(db);
         expect([added, keys]).toEqual([[], []]);
-        expect(kept).toEqual({ ...before, agents: before.agents!.map((row) => ({ ...row as object, label: null, client: null })) });
+        // The agent is not older than the request (the same time), so Warden cannot tell if it asked.
+        expect(kept).toEqual({ ...before, agents: before.agents!.map((row) => ({ ...row as object, label: null, client: null, uid: expect.stringMatching(/^agt_[0-9a-f]{32}$/) })),
+          pending_requests: before.pending_requests!.map((row) => ({ ...row as object, agent_uid: null, satisfied_by: null })) });
         expect(db.prepare("SELECT version FROM schema_version").get()).toEqual({ version: SCHEMA_VERSION });
         expect(new SqliteAuditLog(db).verify({ batch: 1 })).toEqual({ ok: true, lastVerifiedSeq: 3 });
         expect(new SqliteAuditLog(db).head()).toEqual({ seq: 3, hash: prev });
@@ -110,7 +112,7 @@ describe("numbered SQLite migrations", () => {
       try {
         const { write_executions: added, write_keys: keys, ...kept } = snapshot(db);
         expect([added, keys]).toEqual([[], []]);
-        expect(kept).toEqual(before);
+        expect(kept).toEqual({ ...before, pending_requests: before.pending_requests!.map((row) => ({ ...row as object, agent_uid: null, satisfied_by: null })) });
         expect(db.prepare("SELECT version FROM schema_version").get()).toEqual({ version: SCHEMA_VERSION });
         expect(new SqliteAuditLog(db).head()).toEqual({ seq: 1, hash });
         expect(new SqliteAuditLog(db).verify().ok).toBe(true);

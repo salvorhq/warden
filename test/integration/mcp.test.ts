@@ -120,7 +120,7 @@ describe("chat approval over MCP", () => {
   });
 
   it("cannot approve an old request of the owner mode", async () => {
-    const id = app.pending.create({ agent: "codex", approvalMode: "owner", question: "DOB?", purpose: "Fictional test", taskId: null,
+    const id = app.pending.create({ agent: "codex", agentUid: app.agents.get("codex")!.uid, approvalMode: "owner", question: "DOB?", purpose: "Fictional test", taskId: null,
       items: [{ uri: DOB, description: "Fictional date", reason: "ask" }] }, 24).id;
     const r = await ask(await connect("codex"), { request_id: id, decision: "allow_once" }, "approve_request");
     expect(r.items).toEqual([]);

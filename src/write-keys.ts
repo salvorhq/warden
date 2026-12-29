@@ -13,6 +13,8 @@ export const REPEAT_WINDOW_MS = INTENT_RECONCILE_AGE_MS;
 /** What a connector says about one change, so that a repeated call finds the first one. It must come from the stored payload alone (Connector.change). */
 export interface WriteChange {
   tool: string;
+  /** Every tool that can make this same change. `tool` is then the name for all of them. Absent: only `tool`. */
+  tools?: readonly string[];
   /** The connected account with its created_at. An account that takes the place of another one is not the same account. */
   account: { id: string; created_at: string } | string | null;
   /** The event, file, message, page or folder that the change is about. */
@@ -37,13 +39,13 @@ export interface WriteChange {
  */
 export type StoredChange = WriteChange | "unknown" | null;
 
-/** The hashes of a change. The agent is not in the hash, because a rename of the agent changes its ID. `sets`: JSON, from the hash of a field to the hash of its value. */
+/** The hashes of a change. `agent`: the uid of the agent, which a rename keeps. `sets`: JSON, from the hash of a field to the hash of its value. */
 export interface WriteKey { agent: string; key: string; target: string | null; sets: string | null; adds: 0 | 1; state: string }
 
 const hash = (value: unknown): string => createHash("sha256").update(canonicalJson(value)).digest("hex");
 
-export function writeKeyOf(agent: { id: string; created_at: string }, c: WriteChange): WriteKey {
-  return { agent: agent.id, key: hash(["warden-write-1", agent.created_at, c.tool, c.account, c.target, c.change]),
+export function writeKeyOf(agent: string, c: WriteChange): WriteKey {
+  return { agent, key: hash(["warden-write-2", agent, c.tool, c.account, c.target, c.change]),
     target: c.sets ? hash(["warden-target-2", c.account, c.target]) : null,
     sets: c.sets ? JSON.stringify(Object.fromEntries(Object.entries(c.sets).map(([field, value]) => [hash(field), hash(value ?? null)]))) : null,
     adds: c.adds ? 1 : 0, state: hash(c.state ?? null) };
@@ -105,13 +107,13 @@ export class WriteKeyStore {
   /**
    * True when a command of an older Warden ran after the creation of a request, and it can have made the same change. Warden cannot
    * tell, because the command has no key: a rule allowed it, or its content is cleared.
+   * A command keeps the agent ID of its time. A rename frees that ID, and another agent can have it now, also an older one. So the
+   * ID never proves that another agent ran the command. Only its request does, because a rename moves the request.
    */
-  mayHaveRun(request: { agent: string; created_at: string }, change: Pick<WriteChange, "tool" | "target">): boolean {
-    // A command keeps the agent ID from before a rename, so an ID that no agent has now can be the same agent.
-    const found = statement(this.db, `SELECT e.resource FROM write_executions e WHERE e.tool = ? AND e.updated_at >= ? AND e.state <> 'failed_before_send' AND e.resolution IS NOT 'not_applied'
-      AND (e.agent = ? OR NOT EXISTS (SELECT 1 FROM agents a WHERE a.id = e.agent)) AND NOT EXISTS (SELECT 1 FROM write_keys k WHERE k.command_id = e.command_id)`)
-      .all(change.tool, request.created_at, request.agent) as Array<{ resource: string }>;
-    return found.some(({ resource }) => canBeSame(change.target, resource));
+  mayHaveRun(request: { agent_uid?: string | null; created_at: string }, change: Pick<WriteChange, "tool" | "tools" | "target">): boolean {
+    return (change.tools ?? [change.tool]).some((tool) => (statement(this.db, `SELECT e.resource FROM write_executions e WHERE e.tool = ? AND e.updated_at >= ? AND e.state <> 'failed_before_send' AND e.resolution IS NOT 'not_applied'
+      AND NOT EXISTS (SELECT 1 FROM pending_requests r WHERE r.id = e.request_id AND r.agent_uid <> ?) AND NOT EXISTS (SELECT 1 FROM write_keys k WHERE k.command_id = e.command_id)`)
+      .all(tool, request.created_at, request.agent_uid ?? "") as Array<{ resource: string }>).some(({ resource }) => canBeSame(change.target, resource)));
   }
 
   /** The requests for this change on the same state that did not expire, the oldest first. The caller checks that nobody denied or used them. */

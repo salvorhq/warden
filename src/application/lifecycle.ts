@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { selfHostedWording, type Wording } from "../approvals/wording.js";
 import { noApprovalNotifier, type ApprovalNotifier } from "../ports/approval-notify.js";
-import type { AgentStore } from "../agents.js";
+import type { AgentRow, AgentStore } from "../agents.js";
 import { canonicalJson, type AuditArgs, type AuditEntry, type AuditItem, type AuditLog } from "../audit.js";
 import { commandIdFor, isUnsettled, newCommandId, type WriteExecution, type WriteExecutionStore, type WriteOutcome, type WriteResolution } from "../executions.js";
 import { FinalizationQueues } from "../finalization.js";
@@ -106,6 +106,8 @@ export interface WriteStep {
   /** True from the moment before the request that changes the provider. An error before it proves that the provider made no change. */
   sent: boolean;
   outcome?: WriteOutcome;
+  /** What the provider changed, when a success names another resource than the intent, such as a file that existed already. */
+  resource?: string;
   /** The HTTP status of the provider's answer, when the call failed with one. Only a failed_before_send result entry records it. */
   httpStatus?: number;
 }
@@ -194,6 +196,12 @@ export class Call {
 
   private get deps(): LifecycleDeps { return depsOf(this.life); }
   /** Undefined for the hosted profile: it has no duplicate check, and its database can be from before the write_keys table. */
+  /** Without it, Warden cannot tell whose a request is, so a call that needs it fails. (Self-hosted only.) */
+  private get uid(): string {
+    const { uid } = this.ctx.agent;
+    if (uid === undefined) throw new Error("The agent has no stored identity.");
+    return uid;
+  }
   private get keys(): WriteKeyStore | undefined { return this.deps.hosted ? undefined : this.deps.writeKeys; }
   get agent(): string { return this.ctx.agent.id; }
   /** True when this call has an audit entry, or when the lifecycle closed it without one. */
@@ -244,12 +252,12 @@ export class Call {
   }
 
   /**
-   * A stored request by its ID, for check_request and approve_request. It applies a due expiry. The connector must check the agent.
-   * Undefined also for a change that is older than the agent: a removed agent with the same ID asked for it. (Self-hosted only.)
+   * A stored request by its ID, for check_request and approve_request. It applies a due expiry. The connector must check the agent ID.
+   * Undefined also when another agent had the same ID and asked for it, for a read and for a change (Lifecycle.isOf).
    */
   stored(requestId: string): PendingRequest | undefined {
     const request = this.deps.pending.get(requestId);
-    return request && !this.deps.hosted && request.created_at < this.ctx.agent.created_at && this.life.changeOf(request) !== null ? undefined : request;
+    return request && request.agent === this.agent && !this.life.isOf(request, this.ctx.agent) ? undefined : request;
   }
 
   /** The payload of a stored request, when this call's connector wrote it. Null for a request of another connector. */
@@ -262,7 +270,7 @@ export class Call {
    * This guard fails closed when it did not: the request must belong to the agent of this call and to this connector.
    */
   adopt(request: PendingRequest): void {
-    if (request.agent !== this.agent || this.life.payloadFor(this.connector, request) === null) throw new Error("This call cannot use the request.");
+    if (!this.life.isOf(request, this.ctx.agent) || this.life.payloadFor(this.connector, request) === null) throw new Error("This call cannot use the request.");
     this.bind(request);
   }
 
@@ -276,7 +284,7 @@ export class Call {
   ask(input: { question: string | null; items: ApprovalItem[]; payload: unknown }): PendingRequest {
     if (input.payload !== undefined) this.connector.payload.check?.(input.payload, input.items);
     const request = this.deps.pending.create({
-      agent: this.agent, question: input.question, purpose: this.entry.purpose!, taskId: this.entry.task_id, items: input.items,
+      agent: this.agent, agentUid: this.deps.hosted ? null : this.uid, question: input.question, purpose: this.entry.purpose!, taskId: this.entry.task_id, items: input.items,
       approvalMode: this.ctx.agent.approval_mode,
       payload: input.payload === undefined ? null : { connector: this.connector.id, version: this.connector.payload.version, payload: input.payload },
     }, this.deps.approvalTtlHours);
@@ -291,7 +299,7 @@ export class Call {
    */
   once(change: WriteChange): WriteExecution | undefined {
     if (this.ctx.changesWait !== false || !this.keys) return undefined;
-    this.key = writeKeyOf(this.ctx.agent, change);
+    this.key = writeKeyOf(this.uid, change);
     return this.keys.ran(this.key);
   }
 
@@ -329,7 +337,7 @@ export class Call {
   private openRequest(key: WriteKey): PendingRequest | undefined {
     for (const id of this.keys?.requests(key) ?? []) {
       const request = this.deps.pending.peek(id);
-      if (request?.agent === this.agent && request.items.length && request.items.every((item) => ["pending", "approved_once", "approved_always"].includes(item.state)) &&
+      if (request && this.life.isOf(request, this.ctx.agent) && request.items.length && request.items.every((item) => ["pending", "approved_once", "approved_always"].includes(item.state)) &&
         this.payloadOf(request) !== null) return request;
     }
     return undefined;
@@ -486,7 +494,7 @@ export class Call {
         // Another command can have made the change at any time since this request was stored, also before the repeat window.
         const same = key && keys?.ran(key, this.requestId ? pending.peek(this.requestId)?.created_at : undefined);
         // Without a known result, the request stays open: the provider can still refuse the other command.
-        if (same && this.requestId && !isUnsettled(same)) pending.useUp(this.requestId);
+        if (same && this.requestId && !isUnsettled(same)) pending.useUp(this.requestId, same.command_id);
         return same;
       },
       begin: (input) => {
@@ -534,7 +542,7 @@ export class Call {
         const { seq } = this.deps.audit.append(auditEntry(this.connector, this.entry));
         // The result entry and the stored result commit together. When the command is no longer in the intent state
         // (the owner reconciled it during the call), everything rolls back, also a give-back.
-        if (step && !this.deps.executions.finish(step.commandId, step.outcome!, seq)) throw new Error("The write command is not open.");
+        if (step && !this.deps.executions.finish(step.commandId, step.outcome!, seq, step.outcome === "succeeded" ? step.resource : undefined)) throw new Error("The write command is not open.");
         // The provider call is over, so a request without an open item needs its content no more. A failure must not undo the
         // result of the call: the next sweep clears the row then.
         if (step?.requestId) try { this.deps.pending.clearFinished(step.requestId); } catch { /* PendingStore.sweepFinished tries again. */ }
@@ -593,9 +601,11 @@ export class Call {
     finally { end(); }
   }
 
-  /** A command of this request that already started, for a retry outside a transaction. Read only. */
+  /** A command of this request that already started, or the one of another request that made the same change, for a retry outside a transaction. Read only. */
   started(item: string): WriteExecution | undefined {
-    return this.requestId ? this.deps.executions.get(commandIdFor(this.requestId, item)) : undefined;
+    if (!this.requestId) return undefined;
+    const other = this.deps.pending.peek(this.requestId)?.satisfied_by;
+    return this.deps.executions.get(other ?? commandIdFor(this.requestId, item));
   }
 
   /** Marks this call's entry as the receipt of a write that already started, and says what the first call learned. */
@@ -805,6 +815,19 @@ export class Lifecycle {
   }
 
   /**
+   * True when this agent asked for the request. The ID is not enough: an agent can take the ID of a removed or renamed one. The hosted
+   * profile compares the ID only, as before.
+   */
+  isOf(request: Pick<PendingRequest, "agent" | "agent_uid">, agent: Pick<AgentRow, "id" | "uid">): boolean {
+    return request.agent === agent.id && (this.deps.hosted === true || agent.uid !== undefined && request.agent_uid === agent.uid);
+  }
+  /** The agent that asked for the request still exists. */
+  private hasAgent(request: PendingRequest): boolean {
+    const agent = this.deps.agents.get(request.agent);
+    return agent !== undefined && this.isOf(request, agent);
+  }
+
+  /**
    * Which change a stored request makes. null: a read, a vault request, or a request that no connector can read, which never runs.
    */
   changeOf(request: PendingRequest): StoredChange {
@@ -817,24 +840,25 @@ export class Lifecycle {
    * Adds the key of each stored change that has none, so a retry after an upgrade finds the request or the command from before it. It
    * runs one time for each process, before the first call. The connector names the change from the payload.
    * An open request ends here, also with an approval, when Warden cannot tell one of these:
+   *  - which agent asked for it, for a read too: the agent with this ID is not older than the request, or there is none;
    *  - which change it is, such as a reply of an older Warden or a new Notion page with no workspace;
-   *  - which agent asked for it: the agent with this ID is newer than the request, or there is none;
    *  - if the change ran already: a command with no key can have made it.
    * A command with no key does not stop a new call: docs/reference.md has the steps for that.
    */
   private nameStored(): void {
-    const { hosted, writeKeys, pending, agents, executions, transaction } = this.deps;
+    const { hosted, writeKeys, pending, executions, transaction } = this.deps;
     if (this.named || hosted) return;
-    if (writeKeys.unnamed().length) transaction(() => {
+    if (writeKeys.unnamed().length || pending.strangers().length) transaction(() => {
+      for (const id of pending.strangers()) pending.end(id, "unknown_agent");
       const named: Array<{ request: PendingRequest; change: WriteChange }> = [];
       for (const id of writeKeys.unnamed()) {
         const request = pending.peek(id)!;
         const change = this.changeOf(request);
         if (change === null) continue;
-        const agent = agents.get(request.agent);
         if (change === "unknown") { pending.end(id, "unknown_change"); continue; }
-        if (!agent || agent.created_at > request.created_at) { pending.end(id, "unknown_agent"); continue; }
-        const key = writeKeyOf(agent, change);
+        // An agent that nobody knows gets no key. Its open request ended above.
+        if (!request.agent_uid) continue;
+        const key = writeKeyOf(request.agent_uid, change);
         writeKeys.asked(key, id);
         const command = executions.forRequest(id).at(-1);
         if (command) writeKeys.started(key, command.command_id, id);
@@ -939,7 +963,7 @@ export class Lifecycle {
 
   /** The owner's queue: every waiting request of an agent that still exists, in the words of its connector. */
   ownerList(options?: { readOnly?: boolean }): OwnerSummary[] {
-    return this.deps.pending.listOwner(options).filter((request) => this.deps.agents.get(request.agent)).map((request) => this.ownerSummary(request));
+    return this.deps.pending.listOwner(options).filter((request) => this.hasAgent(request)).map((request) => this.ownerSummary(request));
   }
 
   ownerShow(id: string): OwnerSummary {
@@ -973,7 +997,7 @@ export class Lifecycle {
 
   /** The owner requests with an approval that the owner can still withdraw: approved, not delivered, and no item waits. */
   ownerApproved(): OwnerSummary[] {
-    return this.deps.pending.listOwnerApproved().filter((request) => this.deps.agents.get(request.agent)).map((request) => this.ownerSummary(request));
+    return this.deps.pending.listOwnerApproved().filter((request) => this.hasAgent(request)).map((request) => this.ownerSummary(request));
   }
 
   /**
@@ -1016,7 +1040,7 @@ export class Lifecycle {
       const request = this.ownerRequest(id);
       const found = this.resolve(request);
       const review = found ? ownerRefusal(() => found.connector.owner.review(request, found.op, answer, resource)) : this.unreadableReview(request, answer, resource);
-      if (!this.deps.agents.get(request.agent)) throw new OwnerDecisionError("refused", "The request's agent no longer exists.");
+      if (!this.hasAgent(request)) throw new OwnerDecisionError("refused", "The request's agent no longer exists.");
       if (!review.selected.length) throw new OwnerDecisionError("answered", "No item awaits a decision. The request can be expired or already answered.");
       const answers = review.answers();
       const changed = this.deps.pending.answer(id, answers);

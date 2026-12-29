@@ -16,7 +16,14 @@ The schema version is a row in the `schema_version` table. Warden does not use `
 
 Version 7 adds the table `write_keys`. It changes no existing table or row. Only self-hosted Warden uses it, for the check of repeated changes.
 No call of the hosted profile reads or writes this table, so its calls also work on a version 6 database.
-`AgentStore.rename` changes the agent ID in this table in each profile, when the table exists.
+
+Version 8 adds three columns, and it starts `write_keys` again as an empty table:
+
+- `agents.uid`: a random identity of the agent. A rename keeps it.
+- `pending_requests.agent_uid`: the identity of the agent that asked. The migration fills it only when the agent is older than the request.
+- `pending_requests.satisfied_by`: the command of another request that made the same change.
+
+The hosted profile works with and without these columns. `AgentStore` stores a `uid` when the column exists. No hosted call compares it.
 A hosted caller must still run `initSchema` when it takes a new core, as for each earlier version. Later versions can need the table.
 
 ## The contract

@@ -18,7 +18,7 @@ import { gmailAccess, type GmailAccess } from "./accounts.js";
 import { allPeople, GMAIL_ID, GmailHttpError, headerAddresses, NotSentError, rawView, sameDraft, type GmailWriteApi, type MailView, type RawDraft, type SavedDraft, type ThreadMessage, type WriteReads } from "./api.js";
 import { withoutHidden } from "./characters.js";
 import { bodyContent, checkEmail, emailHash, EmailInputError, exactMessageIds, MAX_BODY, MAX_SUBJECT, rawMessage, recipients, replyToHeader, replyToValue, subjectText, threadSubject, type EmailContent } from "./mime.js";
-import type { DraftAgent, OriginQuery } from "./origins.js";
+import type { AnswerQuery, DraftAgent, OriginQuery } from "./origins.js";
 import type { GmailDecision, GmailTool, GmailWritePolicy } from "./policy.js";
 import { attachmentWords, cardText, emailBody, emailRows, GMAIL_CARD, mailBlocks, mailRows, oldRows, originalText, start, visibleLine, type GmailCard } from "./text.js";
 import type { StoredChange } from "../write-keys.js";
@@ -136,6 +136,8 @@ interface Dependencies {
   originsOfMessage: (messageId: string, threadId: string | null) => string[];
   /** The original messages that the audit log has at this moment, for each check of the gate. */
   originsNow: (query: OriginQuery) => string[];
+  /** The message that a sent email of Warden answers, or the same message when Warden did not send it (answeredMessage). */
+  answeredBy: (query: AnswerQuery) => string;
   now?: () => Date;
   lifecycle: Lifecycle;
 }
@@ -429,7 +431,7 @@ export class GmailFlow {
         card: { headline, rows: [this.accountRow(account), ...emailRows(email), ...rows], blocks: emailBody(email) },
         publicArgs: { account: account.id, ...(threadId ? { thread_id: threadId } : {}), ...(replyTo || !forward && mail ? { reply_to_message_id: mail!.id } : {}), ...(forward ? { forward_message_id: forward.id } : {}), ...this.counts(email), content_sha256: hash },
         need: kind === "send_message" ? "send one email from the owner's Gmail" : "save one draft in the owner's Gmail",
-        ...(mail && !forward ? { reply: { target: this.replyTarget(mail, thread ?? []) } } : {}) });
+        ...(mail && !forward ? { reply: { target: this.replyTarget(account, mail, thread ?? [], replyTo !== null) } } : {}) });
     });
   }
 
@@ -640,19 +642,13 @@ export class GmailFlow {
     return to;
   }
   /**
-   * The message that a reply answers, for the check of a repeated call. After a send, the newest message of the thread is the sent
-   * reply. So an email from the owner's account does not count: the newest message of somebody else that it answers does. Without
-   * one, such as in a thread that the owner started, the thread counts.
+   * The message that a reply answers, for the check of a repeated call. `named`: the call names it, and then it is that one. Else it is
+   * the newest message of the thread. After a send that is the sent reply, so a reply that Warden sent stands for the message that it
+   * answers. An email that the owner sent without Warden is a message of its own.
    */
-  private replyTarget(mail: MailView, thread: ThreadMessage[]): string {
-    const own = (labels: string[]) => labels.includes("SENT") || labels.includes("DRAFT");
-    if (!own(mail.labelIds)) return `message:${mail.id}`;
-    const answered = [...exactMessageIds(mail.references) ?? [], ...exactMessageIds(mail.inReplyTo) ?? []].reverse();
-    for (const id of answered) {
-      const found = thread.find((message) => !own(message.labelIds) && exactMessageIds(message.messageId)?.includes(id));
-      if (found) return `message:${found.id}`;
-    }
-    return `thread:${mail.threadId}`;
+  private replyTarget(account: EmailAccountRow, mail: MailView, thread: ThreadMessage[], named: boolean): string {
+    const isSent = (id: string) => (id === mail.id ? mail : thread.find((message) => message.id === id))?.labelIds.includes("SENT") ?? false;
+    return named ? mail.id : this.deps.answeredBy({ accountId: account.id, threadId: mail.threadId, messageId: mail.id, isSent });
   }
   private oneLine(text: string): string { return withoutHidden(text.replace(/[\p{Cc}\p{Cs}\u2028\u2029]+/gu, " ")).trim(); }
   /** The original subject comes from a third party. It loses the characters that a header cannot hold or that a reader cannot see. A reply never cuts it, because a cut subject can leave the thread. */
@@ -1156,7 +1152,7 @@ export class GmailFlow {
         // gmail_send_draft sends only a draft with this exact raw message (savedDraftHash).
         ...(result.stored ? { stored_sha256: result.stored } : {}),
         // With the agent of the entry, it says which agent owns the draft (ownDraftHash).
-        ...(DRAFT_SAVES.has(op.tool) ? { agent_added_at: frame.ctx.agent.created_at } : {}),
+        ...(DRAFT_SAVES.has(op.tool) ? { agent_added_at: frame.ctx.agent.created_at, ...(frame.ctx.agent.uid === undefined ? {} : { agent_uid: frame.ctx.agent.uid }) } : {}),
         // The thread finds the original messages again after an edit of a draft in Gmail (messageOrigins).
         ...((result.draftId || op.tool === "gmail_send_message") && result.threadId ? { thread_id: result.threadId } : {}) };
       if (note) frame.entry.note = note;

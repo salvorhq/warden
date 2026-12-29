@@ -86,7 +86,7 @@ describe("a change that a rule allows (B1)", () => {
     const w = world(); allowDrafts(w);
     for (const r of [await w.draft(), await w.draft({ body: "Other text" }), await w.draft({}, "other")]) expect(r.written).toBe(true);
     // An agent that takes the name of a removed one starts with nothing.
-    w.app.agents.remove("other"); w.app.db.prepare("INSERT INTO agents (id, token_hash, approval_mode, native_approval, chat_approval, prompt_wait_s, created_at) VALUES ('other', 'x', 'client', 0, 1, NULL, '2026-10-15')").run();
+    w.app.agents.remove("other"); w.app.db.prepare("INSERT INTO agents (id, token_hash, approval_mode, native_approval, chat_approval, prompt_wait_s, created_at, uid) VALUES ('other', 'x', 'client', 0, 1, NULL, '2026-10-15', 'agt_next')").run();
     expect(await w.draft({}, "other")).toMatchObject({ written: true });
     // A rename keeps the agent.
     w.app.agents.rename("bot", "renamed");

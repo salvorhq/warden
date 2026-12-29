@@ -137,11 +137,13 @@ const isText = (mime: string) => mime.startsWith("text/") || TEXT_MIMES.has(mime
 const BASE64 = /^[A-Za-z0-9+/]*={0,2}$/;
 const PAGE_TOKEN = /^[\x21-\x7e]{1,1000}$/;
 
+/** Both make the same file from the same name, bytes and media type, so a file that one of them made is not made again by the other one. */
+const NEW_FILE_TOOLS = ["gdrive_create_file", "gdrive_upload_file"] as const;
 /** What a change does, for Call.once. The media type counts: Google makes another file from the same bytes as text and as HTML. It leaves out the summary and the ID of a new file: a folder can get a new name, and Google gives a new ID for each call. */
 function changeOf({ tool, call, account, publicArgs }: DriveOperation): WriteChange | null {
   const about = { tool, account: { id: account.id, created_at: account.created_at } };
   switch (call.kind) {
-    case "create": return { ...about, target: folderUri(call.folder), change: { content: publicArgs.content_sha256, media: call.media?.mimeType ?? null } };
+    case "create": return { ...about, target: folderUri(call.folder), change: { content: publicArgs.content_sha256, media: call.media?.mimeType ?? null }, tool: NEW_FILE_TOOLS[0], tools: NEW_FILE_TOOLS };
     case "update": return { ...about, target: fileUri(call.file), change: { content: publicArgs.content_sha256, media: call.media?.mimeType ?? null }, state: { parents: [...call.parents].sort(), version: call.version },
       sets: { ...(call.name !== null ? { name: call.name } : {}), ...(call.description !== null ? { description: call.description } : {}), ...(call.media ? { content: [call.media.sha256, call.media.mimeType] } : {}) } };
     case "move": return { ...about, target: fileUri(call.file), change: { to: call.to }, state: { parents: [...call.parents].sort() }, sets: { place: call.to } };
@@ -696,7 +698,7 @@ export class DriveFlow {
     // Google converts the bytes by their media type, so the type is a part of the key. The key of an older Warden did not have it. That
     // key still counts, but not when the same bytes can have more than one type, as for a document. The hosted profile keeps the old key.
     const oldKey = sha256(JSON.stringify({ agent, account: account.id, folder: folder.id, content: contentSha })).slice(0, 40);
-    const key = this.deps.hosted ? oldKey : sha256(JSON.stringify(["warden-file-2", agent, frame.ctx.agent.created_at, account.id, account.created_at, folder.id, contentSha, o.media?.mimeType ?? null])).slice(0, 40);
+    const key = this.deps.hosted ? oldKey : sha256(JSON.stringify(["warden-file-2", frame.ctx.agent.uid, account.id, account.created_at, folder.id, contentSha, o.media?.mimeType ?? null])).slice(0, 40);
     const oneType = !o.media || o.media.mimeType === o.mimeType || Object.values(CREATE_TYPES).find((t) => t.mime === o.mimeType)?.content.length === 1;
     if (!this.deps.hosted && oneType) frame.oldKey = oldKey;
     return this.start(frame, { target, tool: o.tool, op: "create", account, item: DRIVE_REQUEST_ITEM,
@@ -932,6 +934,12 @@ export class DriveFlow {
       const sent = await frame.call.send((sending) => this.call(frame, api, row, file, viaApproval, ancestry, sending), refusedByDrive, statusOfDrive);
       if ("error" in sent) return this.writeFailed(frame, sent.error);
       result = sent.value;
+      // A file with the same key existed already. The command and the audit then name that file, not the ID of this call.
+      const made = op.call.kind === "create" ? result.files[0]?.id : undefined;
+      if (op.call.kind === "create" && made !== undefined && made !== op.call.id) {
+        frame.op = { ...op, call: { ...op.call, id: made }, publicArgs: { ...op.publicArgs, file: fileUri(made) } };
+        frame.call.write!.resource = fileUri(made);
+      }
     } else {
       try {
         result = await this.call(frame, api, row, file, viaApproval, ancestry);
@@ -1035,8 +1043,11 @@ export class DriveFlow {
         if (!viaApproval) {
           const withKey = async (key: string) => (await api.list(`${literal(call.folder)} in parents and appProperties has { key='warden_key' and value=${literal(key)} } and trashed = false`, { limit: 5, pageToken: null })).files;
           let found = await withKey(call.key);
-          // The old key has only the ID of the agent. A file from before this agent is one of a removed agent with the same ID.
-          if (!found.length && frame.oldKey) found = (await withKey(frame.oldKey)).filter((f) => Date.parse(f.createdTime ?? "") >= Date.parse(frame.ctx.agent.created_at));
+          // The old key has only the IDs of the agent and the account. A file that is not newer than both can be one of a removed agent or account with the same ID.
+          if (!found.length && frame.oldKey) {
+            const since = Math.max(Date.parse(frame.ctx.agent.created_at), Date.parse(account.created_at));
+            found = (await withKey(frame.oldKey)).filter((f) => Date.parse(f.createdTime ?? "") > since);
+          }
           // The earlier file is judged as this create call is: a create-only folder rule does not cover a search.
           for (const f of found) if (parentsOf(f).includes(call.folder) && (await decideFor(f, "create")).kind !== "deny") keyed.push(f);
         }

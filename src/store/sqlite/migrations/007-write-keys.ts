@@ -5,12 +5,8 @@ import type { SqlDatabase } from "../../../ports/sql.js";
  * finds the first one by this key. A row holds hashes and IDs only. The table is new: no existing table or row changes.
  * It starts empty. Only a connector can name the change of a stored request, so the first MCP call of the new Warden adds the
  * keys of the requests from before (Lifecycle.nameStored).
- * A test build of this version had a table without the column `sets`, and its keys do not fit. No release had it. That table
- * goes away, and the keys come back from the stored requests in the same way.
  */
 export function addWriteKeys(db: SqlDatabase): void {
-  const columns = db.pragma("table_info(write_keys)") as Array<{ name: string }>;
-  if (columns.length && !columns.some(({ name }) => name === "sets")) db.exec("DROP TABLE write_keys");
   db.exec(`
     CREATE TABLE IF NOT EXISTS write_keys (
       id INTEGER PRIMARY KEY,

@@ -95,7 +95,8 @@ describe("form experiments", () => {
   });
 
   it("sends progress before the form", async () => {
-    const { frames, call } = await fixture();
+    const { client, frames, call } = await fixture();
+    await client.listTools(); // As a real client does. Without it, the first call carries tools/list_changed.
     await call("progress", true);
     const methods = frames.filter(f => "method" in f).map(f => (f as { method: string }).method);
     expect(methods).toEqual(["ping", "notifications/progress", "elicitation/create"]);

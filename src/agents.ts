@@ -22,6 +22,11 @@ export interface AgentRow {
   skips_forms?: true;
   prompt_wait_s: number | null;
   created_at: string;
+  /**
+   * Random, and never used again. A rename keeps it, and an agent that takes the ID of a removed one has another one. So it says whose
+   * a request is. Absent: a hosted database from before version 8.
+   */
+  uid?: string;
 }
 
 interface DbRow {
@@ -34,9 +39,11 @@ interface DbRow {
   created_at: string;
   label: string | null;
   client: string | null;
+  uid?: string | null;
 }
 
-const COLUMNS = "id, approval_mode, native_approval, chat_approval, prompt_wait_s, created_at, label, client";
+/** "*", because a hosted database can be from before version 8 and have no uid. */
+const COLUMNS = "*";
 const ID = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 
 /** The one parser for the local token shape: "wdn_" and 43 base64url characters. */
@@ -73,15 +80,17 @@ export class AgentStore {
    * tell the old default from a choice, so it does not count then. Self-hosted Warden sets it. Without it, chat approval
    * needs its own flag, and the native flag of an old row turns it off.
    * `now`: the clock of the requests, because Warden compares the age of an agent with the age of a request.
+   * `leaves`: runs in the transaction that removes an agent ("removed") or gives it another ID ("renamed"), with the ID that is free then.
    */
-  constructor(private readonly db: SqlDatabase, private readonly options: { chatByDefault?: boolean; now?: () => Date } = {}) {}
+  constructor(private readonly db: SqlDatabase, private readonly options: { chatByDefault?: boolean; now?: () => Date; leaves?: (id: string, how: "removed" | "renamed") => void } = {}) {}
 
-  private row({ native_approval, label, client, ...r }: DbRow): AgentRow {
+  private row({ id, approval_mode, native_approval, chat_approval, prompt_wait_s, created_at, label, client, uid }: DbRow): AgentRow {
     const { chatByDefault } = this.options;
+    const r = { id, approval_mode, chat_approval, prompt_wait_s, created_at };
     return {
       ...r, chat_approval: chatByDefault ? r.approval_mode !== "owner" : r.chat_approval === 1 && native_approval !== 1,
       ...(chatByDefault && native_approval === 1 ? { skips_forms: true as const } : {}),
-      ...(label === null ? {} : { label }), ...(client === null ? {} : { client }),
+      ...(label === null ? {} : { label }), ...(client === null ? {} : { client }), ...(uid == null ? {} : { uid }),
     };
   }
 
@@ -101,10 +110,14 @@ export class AgentStore {
     const { chatByDefault } = this.options;
     const mode = chatByDefault && opts.chatApproval === false ? "owner" : opts.approvalMode ?? "client";
     const chat = opts.chatApproval ?? (chatByDefault === true && mode !== "owner");
-    statement(this.db, "INSERT INTO agents (id, token_hash, approval_mode, chat_approval, prompt_wait_s, created_at, label, client) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
-      .run(id, hashToken(token), mode,
-        chat ? 1 : 0, opts.promptWaitS ?? null, createdAt, opts.label ?? null, opts.client ?? null);
-    return { agent: this.get(id)!, token };
+    return this.db.transaction(() => {
+      statement(this.db, "INSERT INTO agents (id, token_hash, approval_mode, chat_approval, prompt_wait_s, created_at, label, client) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+        .run(id, hashToken(token), mode,
+          chat ? 1 : 0, opts.promptWaitS ?? null, createdAt, opts.label ?? null, opts.client ?? null);
+      const row = statement(this.db, `SELECT ${COLUMNS} FROM agents WHERE id = ?`).get(id) as DbRow;
+      if (Object.hasOwn(row, "uid")) statement(this.db, "UPDATE agents SET uid = ? WHERE id = ?").run(`agt_${randomBytes(16).toString("hex")}`, id);
+      return { agent: this.get(id)!, token };
+    }).immediate();
   }
 
   verify(token: string): AgentRow | undefined {
@@ -150,8 +163,7 @@ export class AgentStore {
         }
       }
       statement(this.db, "UPDATE pending_requests SET agent = ? WHERE agent = ?").run(nextId, id);
-      // A hosted database can be from before version 7. The hosted profile does not use this table.
-      if (statement(this.db, "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'write_keys'").get()) statement(this.db, "UPDATE write_keys SET agent = ? WHERE agent = ?").run(nextId, id);
+      this.options.leaves?.(id, "renamed");
       return this.get(nextId)!;
     }).immediate();
   }
@@ -179,6 +191,10 @@ export class AgentStore {
   }
 
   remove(id: string): boolean {
-    return statement(this.db, "DELETE FROM agents WHERE id = ?").run(id).changes > 0;
+    return this.db.transaction(() => {
+      const removed = statement(this.db, "DELETE FROM agents WHERE id = ?").run(id).changes > 0;
+      if (removed) this.options.leaves?.(id, "removed");
+      return removed;
+    }).immediate();
   }
 }

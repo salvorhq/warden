@@ -117,10 +117,13 @@ export class WriteExecutionStore {
     }).immediate();
   }
 
-  /** Store the result of the provider call, inside the transaction of the caller. Only a command in the intent state changes. Returns false when nothing changed. */
-  finish(commandId: string, outcome: WriteOutcome, resultSeq: number): boolean {
-    return statement(this.db, "UPDATE write_executions SET state = ?, result_seq = ?, updated_at = ? WHERE command_id = ? AND state = 'intent'")
-      .run(outcome, resultSeq, this.now().toISOString(), commandId).changes === 1;
+  /**
+   * Store the result of the provider call, inside the transaction of the caller. Only a command in the intent state changes. Returns false when nothing changed.
+   * `resource`: what the provider changed, when it is not the resource of the intent. Absent: the resource stays.
+   */
+  finish(commandId: string, outcome: WriteOutcome, resultSeq: number, resource?: string): boolean {
+    return statement(this.db, "UPDATE write_executions SET state = ?, result_seq = ?, updated_at = ?, resource = COALESCE(?, resource) WHERE command_id = ? AND state = 'intent'")
+      .run(outcome, resultSeq, this.now().toISOString(), resource ?? null, commandId).changes === 1;
   }
 
   /**

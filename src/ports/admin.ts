@@ -10,7 +10,7 @@
  */
 import type { AgentIdentity } from "../agent-clients.js";
 import type { AgentRow, ApprovalMode } from "../agents.js";
-import type { GranolaStatus, NotionStatus } from "../app.js";
+import type { GranolaStatus, NotionStatus, SuperlistStatus } from "../app.js";
 import type { ChainStatus } from "../application/audit-chain.js";
 import type { OwnerSummary } from "../application/connector.js";
 import type { ApprovedBy } from "../application/lifecycle.js";
@@ -89,6 +89,8 @@ export interface ConnectionsStatus {
   accounts: EmailAccountRow[];
   notion: NotionStatus;
   granola: GranolaStatus;
+  /** Absent: this host has no Superlist connector. */
+  superlist?: SuperlistStatus;
   calendar: CalendarAccess[];
   drive: DriveAccess[];
   /** Self-hosted only. Absent: this Warden only reads Gmail. */
@@ -129,7 +131,7 @@ export interface TrustAdmin {
   /** Which upstreams accept a changed tool on their own, now. A change since the last read is written to the audit log. */
   state(): Promise<TrustState>;
   /** The settings as written in the config: the default, and each connector's own key when it has one. undefined: the config cannot be read. */
-  modes(): Promise<{ auto: boolean; granola?: boolean; notion?: boolean; gmail?: boolean } | undefined>;
+  modes(): Promise<{ auto: boolean; granola?: boolean; notion?: boolean; gmail?: boolean; superlist?: boolean } | undefined>;
   /** Write the setting and record the change in the audit log. Throws SettingRefusedError when the config refuses the value. */
   setMode(target: TrustedUpstream | "all", mode: ToolChangeMode, by: TrustChange["by"]): Promise<TrustState>;
   recentAutoAccepts(limit: number): Promise<Array<{ seq: number; ts: string; change: ToolChange }>>;

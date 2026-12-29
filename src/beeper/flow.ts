@@ -174,7 +174,7 @@ export class BeeperFlow {
         { name: "beeper_send_message", handler: (ctx, input: WriteInput) => this.sendMessage(ctx, input) },
       ],
       available: () => this.available(),
-      payload: { version: 1, adopt: () => null, finished: finishedOf,
+      payload: { version: 1, adopt: () => null, clean: finishedOf,
         check: (op, items) => { assertWholeRequestItem(items, BEEPER_REQUEST_ITEM); if (op.finished || !isStoredBeeper(op)) throw new Error("The Beeper operation is not consistent."); },
         read: (version, payload, request) => version === 1 && isStoredBeeper(payload, request) ? payload : null },
       resume: async (ctx, requestId, answer) => ({ ...(await this.resume(ctx, requestId, answer)), items: [] }),

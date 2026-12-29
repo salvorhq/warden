@@ -3,22 +3,24 @@ import type { OwnerSummary } from "../application/connector.js";
 import type { AuditEntry } from "../audit.js";
 
 /** the connectors that Warden supports, in a fixed order. Only self-hosted Warden has Beeper, so each page checks that before it names it. The ids are also the /rules?connector= values. */
-export const CONNECTOR_IDS = ["gmail", "google-calendar", "google-drive", "notion", "granola", "beeper", "whatsapp"] as const;
+export const CONNECTOR_IDS = ["gmail", "google-calendar", "google-drive", "notion", "granola", "superlist", "beeper", "whatsapp"] as const;
 export type ConnectorId = typeof CONNECTOR_IDS[number];
 export const isConnectorId = (value: string): value is ConnectorId => (CONNECTOR_IDS as readonly string[]).includes(value);
 export const CONNECTOR_NAME: Record<ConnectorId, string> = {
-  gmail: "Gmail", "google-calendar": "Google Calendar", "google-drive": "Google Drive", notion: "Notion", granola: "Granola", whatsapp: "WhatsApp", beeper: "Beeper",
+  gmail: "Gmail", "google-calendar": "Google Calendar", "google-drive": "Google Drive", notion: "Notion", granola: "Granola", superlist: "Superlist", whatsapp: "WhatsApp", beeper: "Beeper",
 };
 
 /** A connector, or a part of Warden itself. */
 export type ServiceId = ConnectorId | "vault" | "label" | "rules" | "warden";
 export const SERVICE_NAME: Record<ServiceId, string> = { ...CONNECTOR_NAME, vault: "Personal Vault", label: "Label", rules: "Rules", warden: "Warden" };
+/** The connectors of the hosted service. Superlist and Beeper are self-hosted only for now. */
+export const HOSTED_CONNECTOR_IDS: readonly ConnectorId[] = CONNECTOR_IDS.filter((id) => id !== "superlist" && id !== "beeper");
 /** The services that the Activity filter offers. */
-export const ACTIVITY_SERVICES: readonly ServiceId[] = [...CONNECTOR_IDS, "vault", "rules", "warden"];
+export const activityServices = (hosted: boolean): readonly ServiceId[] => [...(hosted ? HOSTED_CONNECTOR_IDS : CONNECTOR_IDS), "vault", "rules", "warden"];
 export const isServiceId = (value: string): value is ServiceId => Object.hasOwn(SERVICE_NAME, value);
 
 const SCHEME: Record<string, ServiceId> = {
-  email: "gmail", gmail: "gmail", gcal: "google-calendar", gdrive: "google-drive", notion: "notion", granola: "granola", whatsapp: "whatsapp", label: "label", vault: "vault", beeper: "beeper",
+  email: "gmail", gmail: "gmail", gcal: "google-calendar", gdrive: "google-drive", notion: "notion", granola: "granola", superlist: "superlist", whatsapp: "whatsapp", label: "label", vault: "vault", beeper: "beeper",
 };
 const REQUEST_ITEM: Record<string, ServiceId> = { "warden://request/calendar": "google-calendar", "warden://request/drive": "google-drive", "warden://request/gmail": "gmail", "warden://request/beeper": "beeper" };
 

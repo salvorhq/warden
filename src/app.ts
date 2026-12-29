@@ -10,10 +10,12 @@ import type Database from "better-sqlite3";
 import { pathsFor, type Config } from "./config.js";
 import { localAttachmentText, type LocalTextSlots } from "./extract/local.js";
 import { removeStaleJobs } from "./extract/transcribe.js";
+import { underWriteLock } from "./db.js";
 import { googleClientFrom } from "./google/oauth.js";
 import { TokenStore } from "./google/tokens.js";
 import type { GranolaVault } from "./granola/credentials.js";
 import type { NotionVault } from "./notion/credentials.js";
+import type { SuperlistVault } from "./superlist/credentials.js";
 import { socketTransport, WhatsAppSource } from "./messages/whatsapp.js";
 import { clockFrom } from "./ports/clock.js";
 import { LocalCredentialStore } from "./ports/credentials.js";
@@ -28,16 +30,17 @@ import { createTenantContext, type AppOptions, type TenantContext } from "./tena
 import type { Resolver } from "./types.js";
 
 export { createTenantContext } from "./tenant-context.js";
-export type { AppOptions, GranolaStatus, NotionStatus, TenantContext, TenantCredentialParts, TenantPorts } from "./tenant-context.js";
+export type { AppOptions, GranolaStatus, NotionStatus, SuperlistStatus, TenantContext, TenantCredentialParts, TenantPorts } from "./tenant-context.js";
 
 /**
- * A self-hosted context: the better-sqlite3 Database, the file TokenStore and the local extractor slots. granolaVault
- * and notionVault are the full file vaults (save, remove, pin, exists, version, folder, onChange), as before the
+ * A self-hosted context: the better-sqlite3 Database, the file TokenStore and the local extractor slots. granolaVault,
+ * notionVault and superlistVault are the full file vaults (save, remove, pin, exists, version, folder, onChange), as before the
  * connector port (review R-MAJ-6). The portable TenantContext has only the narrow port there.
  */
 export type App = Omit<TenantContext<Database.Database, TokenStore, LocalTextSlots>, "granolaVault" | "notionVault"> & {
   granolaVault: GranolaVault;
   notionVault: NotionVault;
+  superlistVault: SuperlistVault;
 };
 
 /**
@@ -69,8 +72,11 @@ export function buildApp(config: Config, db: Database.Database, resolver: Resolv
   const clock = clockFrom(now);
   // The Granola and Notion file vaults stay here, so the context root loads without them (review B-MAJ-2).
   const connectors = localConnectorFiles({ granolaDir: options.granolaHome ?? local.paths.upstreamDir("granola"),
-    notionDir: options.notionHome ?? local.paths.upstreamDir("notion"), now: clock.ms, logger: local.logger,
-    granolaFetch: options.granolaFetch, notionFetch: options.notionFetch });
+    notionDir: options.notionHome ?? local.paths.upstreamDir("notion"),
+    superlistDir: options.superlistHome ?? local.paths.upstreamDir("superlist"), now: clock.ms, logger: local.logger,
+    granolaFetch: options.granolaFetch, notionFetch: options.notionFetch, superlistFetch: options.superlistFetch });
+  // A token refresh or a tool pin of Superlist cannot undo a disconnect that another process runs.
+  connectors.vaults.superlist.useLock(underWriteLock(db));
   const context: TenantContext<Database.Database, TokenStore, LocalTextSlots> = createTenantContext({ config, db, resolver, paths: local.paths, secrets, clock, logger: local.logger,
     profile,
     googleTokens,
@@ -87,6 +93,6 @@ export function buildApp(config: Config, db: Database.Database, resolver: Resolv
     credentialStore: (parts) => new LocalCredentialStore({ google: googleTokens, ...connectors.vaults, ...parts,
       ...(profile.hosted ? {} : { change: (ref, value, write) => { if (value === null) disconnectIntegration(app, ref); else replaceCredentials(app, ref, value, write); } }) }) }, { ...options, whatsappEnabled, whatsappSetUp });
   // The same vaults that back the ports of the context, so a write through either one is seen by both.
-  const app: App = { ...context, granolaVault: connectors.vaults.granola, notionVault: connectors.vaults.notion };
+  const app: App = { ...context, granolaVault: connectors.vaults.granola, notionVault: connectors.vaults.notion, superlistVault: connectors.vaults.superlist };
   return app;
 }

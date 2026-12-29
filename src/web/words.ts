@@ -8,6 +8,7 @@ import { html, type Raw } from "./html-core.js";
 import { kindOf, takesOperation, type TargetKind } from "./targets.js";
 import { PEOPLE_ITEM, SEARCH_ITEM, WORKSPACE_ITEM, WRITE_OPS, type NotionOp } from "../notion/types.js";
 import { quoted } from "../notion/summary.js";
+import { LISTS_ITEM, SEARCH_ITEM as SUPERLIST_SEARCH } from "../superlist/types.js";
 import { oneLine } from "../text.js";
 
 /** plain words for the owner. Raw IDs, URIs and ISO times stay out of the visible text. */
@@ -219,6 +220,7 @@ const SOURCE_VERB: Record<VerbSource, Record<string, [string, string]>> = {
     move: ["move files into or out of", "moves files into or out of"],
     delete: ["trash files in", "trashes files in"],
   },
+  superlist: { create: ["add tasks to", "adds tasks to"] },
   gmail: {
     create: ["save new drafts in", "saves new drafts in"],
     update: ["change drafts in", "changes drafts in"],
@@ -228,7 +230,7 @@ const SOURCE_VERB: Record<VerbSource, Record<string, [string, string]>> = {
   label: {},
 };
 /** "label": a rule on a label of self-hosted Warden. Its Deny also stops each change and each send in Gmail (GmailWritePolicy). */
-export type VerbSource = "gcal" | "gdrive" | "gmail" | "label" | "beeper";
+export type VerbSource = "gcal" | "gdrive" | "gmail" | "label" | "superlist" | "beeper";
 const GMAIL_SOURCES: ReadonlySet<VerbSource | null> = new Set<VerbSource | null>(["gmail", "label"]);
 /** A Gmail Deny for all actions also stops each change and each send. An Allow or an Ask for all actions is about reads only. */
 const GMAIL_DENY_ALL = "read, change or send";
@@ -238,7 +240,7 @@ const GMAIL_DENY_READ = "open, read, change or send";
 export const deniesGmailWrites = (rule: Omit<RuleLike, "agent">, hosted = false): boolean =>
   GMAIL_SOURCES.has(verbSourceOf(rule.resource, hosted)) && rule.decision === "deny" && (rule.operation === "*" || rule.operation === "read");
 /** The source whose own verbs a rule on this resource uses, or null. `hosted`: the hosted service only reads Gmail, so it has no Gmail verbs. It has no Beeper rules. */
-export const verbSourceOf = (resource: string, hosted = false): VerbSource | null => isCalendarResource(resource) ? "gcal" : isDriveResource(resource) ? "gdrive" : isBeeperResource(resource) ? "beeper" : hosted ? null : /^email:/.test(resource) ? "gmail" : kindOf(resource) === "label" ? "label" : null;
+export const verbSourceOf = (resource: string, hosted = false): VerbSource | null => isCalendarResource(resource) ? "gcal" : isDriveResource(resource) ? "gdrive" : resource.startsWith("superlist:") ? "superlist" : isBeeperResource(resource) ? "beeper" : hosted ? null : /^email:/.test(resource) ? "gmail" : kindOf(resource) === "label" ? "label" : null;
 
 /** The verb after the agent: "to read" (allow), "read" (deny), "reads" (ask). A vault rule uses "get". */
 export function verbPhrase(decision: Decision, operation: string, vault: boolean, source: VerbSource | null = null): string {
@@ -266,8 +268,8 @@ export function verbTable(hosted = false): Record<string, string> {
   return out;
 }
 
-/** WhatsApp chat URI to the contact or group name. The reader gives it; an empty map means numbers only. calendar URIs to calendar names. Drive folder URIs to folder names. Beeper targets to the words that tell them apart. */
-export type ChatNames = ReadonlyMap<string, { name: string; kind: ChatKind | "notion" | "calendar" | "folder" | "beeper" }>;
+/** WhatsApp chat URI to the contact or group name. The reader gives it; an empty map means numbers only. calendar URIs to calendar names. Drive folder URIs to folder names. Superlist list URIs to list names. Beeper targets to the words that tell them apart. */
+export type ChatNames = ReadonlyMap<string, { name: string; kind: ChatKind | "notion" | "calendar" | "folder" | "superlist" | "beeper" }>;
 const NO_NAMES: ChatNames = new Map();
 
 function chatPhrase(chat: string, names: ChatNames): string {
@@ -295,6 +297,9 @@ export function targetPhrase(resource: string, names: ChatNames = NO_NAMES, exac
   if (resource === SEARCH_ITEM) return "a Notion search";
   if (resource === PEOPLE_ITEM) return "the people in your Notion workspace";
   if (resource === WORKSPACE_ITEM) return "the top level of your Notion workspace";
+  if (resource === LISTS_ITEM) return "the names of your Superlist lists";
+  if (resource === SUPERLIST_SEARCH) return "a Superlist search";
+  if (resource.startsWith("superlist:task:")) return "one Superlist task";
   if (resource === CALENDAR_REQUEST_ITEM) return "your calendar";
   if (resource === ALL_CALENDARS) return "all your Google calendars";
   const calendar = CALENDAR_URI.exec(resource);
@@ -333,6 +338,13 @@ export function targetPhrase(resource: string, names: ChatNames = NO_NAMES, exac
       const name = names.get(resource)?.name;
       return `${name ? `the Notion database ${quoted(name)}` : "a Notion database"}${exact ? "" : " and its pages"}`;
     }
+    case "superlist-all": return "all of Superlist";
+    case "superlist-inbox": return "your Superlist inbox";
+    // a list rule covers the lists inside it, except an allow or an ask for new tasks, which is exact.
+    case "superlist-list": {
+      const name = names.get(resource)?.name;
+      return `${name ? `the Superlist list ${quoted(name)}` : "a Superlist list"}${exact ? "" : " and the lists inside it"}`;
+    }
     case "gcal-all": return "all your Google calendars";
     case "gcal-calendar": return calendarPhrase(resource.slice("gcal:calendar:".length), names);
     case "gdrive-all": return "all your Google Drive";
@@ -354,6 +366,13 @@ export function targetPhrase(resource: string, names: ChatNames = NO_NAMES, exac
 
 export interface RuleLike { agent: string; resource: string; operation: string; decision: Decision }
 
+/**
+ * True when a rule covers only its own target, and not the things inside it: a rule for one kind of change.
+ * A Superlist Deny for new tasks also covers the lists inside (SuperlistPolicy.denied).
+ */
+const coversOnlyTarget = (rule: Pick<RuleLike, "resource" | "operation" | "decision">): boolean =>
+  WRITE_OPS.has(rule.operation as NotionOp) && !(rule.decision === "deny" && rule.resource.startsWith("superlist:"));
+
 /** "Always allow any agent to read emails from x@y.example". No full stop, so it fits in a longer line. `hosted`: Warden there only reads Gmail. */
 export function ruleSentence(rule: RuleLike, names: ChatNames = NO_NAMES, nameOf: AgentNamer = agentName, hosted = false): string {
   const vault = !takesOperation(rule.resource);
@@ -365,7 +384,7 @@ export function ruleSentence(rule: RuleLike, names: ChatNames = NO_NAMES, nameOf
 export function ruleTarget(rule: Omit<RuleLike, "agent">, names: ChatNames = NO_NAMES, hosted = false): string {
   // Such a Deny also stops email to an address, so "emails from" is too narrow. An account keeps its words: "email in your work account".
   const everyWay = deniesGmailWrites(rule, hosted) && kindOf(rule.resource) !== "email-account";
-  return targetPhrase(rule.resource, names, everyWay || WRITE_OPS.has(rule.operation as NotionOp));
+  return targetPhrase(rule.resource, names, everyWay || coversOnlyTarget(rule));
 }
 
 /**
@@ -378,9 +397,18 @@ export function newGmailPhrases(kind: string, hosted: boolean): Record<string, s
   return targets && Object.fromEntries(Object.entries(targets).map(([key, phrase]) => [key, phrase.trim()]));
 }
 
+/** ruleTarget of a resource for each "decision|operation". */
+const targetsOf = (resource: string, names: ChatNames, hosted: boolean): Record<string, string> =>
+  Object.fromEntries((Object.keys(DECISION_PHRASE) as Decision[]).flatMap((decision) => Object.keys(OPERATION_VERB).map((operation) =>
+    [`${decision}|${operation}`, ruleTarget({ resource, decision, operation }, names, hosted)])));
+
 /** The target of an email rule for each "decision|operation", for the form that changes the rule. null: the target has one phrase there. */
 export function gmailTargets(resource: string, hosted: boolean): Record<string, string> | null {
-  if (verbSourceOf(resource, hosted) !== "gmail") return null;
-  return Object.fromEntries((Object.keys(DECISION_PHRASE) as Decision[]).flatMap((decision) => Object.keys(OPERATION_VERB).map((operation) =>
-    [`${decision}|${operation}`, ruleTarget({ resource, decision, operation }, NO_NAMES, hosted)])));
+  return verbSourceOf(resource, hosted) === "gmail" ? targetsOf(resource, NO_NAMES, hosted) : null;
+}
+
+/** The same for each source whose rule can also cover the things inside its target, such as a Notion page or a Superlist list. */
+export function formTargets(resource: string, hosted: boolean, names: ChatNames = NO_NAMES): Record<string, string> | null {
+  if (kindOf(resource).startsWith("email-")) return gmailTargets(resource, hosted);
+  return targetPhrase(resource, names) === targetPhrase(resource, names, true) ? null : targetsOf(resource, names, hosted);
 }

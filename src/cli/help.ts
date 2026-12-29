@@ -24,8 +24,8 @@ export const QUICKSTART: readonly (readonly [string, string])[] = [
 export const HELP_GROUPS: [heading: string, entries: HelpEntry[]][] = [
   ["Setup and help", [
     ["--version", "Show the Warden version"],
-    ["connect", "Choose an integration in a terminal", "[google|granola|notion|beeper|whatsapp] [args...]"],
-    ["doctor", "Check sources. --fix shows steps only", "[service|google|granola|notion|beeper|whatsapp]", "[--fix]", "[--json]"],
+    ["connect", "Choose an integration in a terminal", "[google|granola|notion|superlist|beeper|whatsapp] [args...]"],
+    ["doctor", "Check sources. --fix shows steps only", "[service|google|granola|notion|superlist|beeper|whatsapp]", "[--fix]", "[--json]"],
     ["help", "Show this text"],
     ["setup", "Step by step. --help lists every flag", "[--interactive]", "[--defaults]", "[--home <dir>]", "[--skip <step>]..."],
     ["setup --name <name>", "From flags. Asks only for a missing key", "[--alias <alias>]...", "[--no-tailscale]", "[--port 7410]",
@@ -42,7 +42,7 @@ export const HELP_GROUPS: [heading: string, entries: HelpEntry[]][] = [
     ["google reconsent", "Sign in again and add missing scopes", "[<id>]", "[--paste]"],
     ["google setup", "Check the Google sign-in setup", "[--host <dns-name>]", "[--write-config]"],
   ]],
-  ["Beeper, Granola, Notion and WhatsApp", [
+  ["Beeper, Granola, Notion, Superlist and WhatsApp", [
     ["beeper accounts", "Choose the accounts that agents can use", "[<id>...]", "[--none]"],
     ["beeper connect", "Connect to Beeper. It asks for the token", "[--url <address>]"],
     ["beeper disconnect", "Delete the token and the Allow rules"],
@@ -54,6 +54,9 @@ export const HELP_GROUPS: [heading: string, entries: HelpEntry[]][] = [
     ["notion check", "Compare tools with the pinned list", "[--accept]"],
     ["notion connect", "Sign in to Notion (every change asks you)", "[--paste]"],
     ["notion disconnect", "Delete the sign-in and its allow rules"],
+    ["superlist check", "Compare tools with the pinned list", "[--accept]"],
+    ["superlist connect", "Sign in to Superlist (new tasks ask you)", "[--paste]"],
+    ["superlist disconnect", "Delete its credentials and its allow rules"],
     ["whatsapp check", "Check the reader and its macOS access"],
     ["whatsapp enable", "Set up the reader on macOS"],
   ]],
@@ -84,8 +87,8 @@ export const HELP_GROUPS: [heading: string, entries: HelpEntry[]][] = [
     ["approve", "Inspect and decide requests in a terminal"],
     ["rule list", "Show rules. Change rules in the web app"],
     ["trust log [n]", "Show the tool changes accepted for you"],
-    ["trust revoke", "Stop the automatic accepts of a source", "<granola|notion|google>"],
-    ["trust set", "Choose how tool changes are handled", "<granola|notion|google|all>", "<auto|strict|default>"],
+    ["trust revoke", "Stop the automatic accepts of a source", "<granola|notion|google|superlist>"],
+    ["trust set", "Choose how tool changes are handled", "<granola|notion|google|superlist|all>", "<auto|strict|default>"],
     ["trust show", "Show how each source handles changes"],
   ]],
   ["Your data and labels", [

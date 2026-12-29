@@ -392,6 +392,17 @@ describe("a denied target in a list or a search that needs an approval", () => {
     s.app.owner.decide(id, "deny");
     expect(s.app.pending.get(id)!.payload!.payload).toMatchObject({ finished: true, denied: [] });
   });
+
+  // Superlist clears the purpose with the content (PayloadCodec.finished). Beeper clears only the content (PayloadCodec.clean).
+  it("keeps the purpose in the request and in the audit log after the request is over", async () => {
+    const s = await setup();
+    const id = (await ask(s, "search")).pending!.request_id;
+    s.app.owner.decide(id, "deny");
+    expect(s.app.pending.get(id)).toMatchObject({ purpose: P.purpose, payload: { payload: { finished: true } } });
+    const entries = s.app.audit.page({ limit: 20, filter: { requestId: id } }).map(({ entry }) => entry);
+    expect(entries.map((e) => e.tool)).toContain("owner_decision");
+    for (const entry of entries) expect(entry.purpose).toBe(P.purpose);
+  });
 });
 
 describe("the approval of a list of chats", () => {

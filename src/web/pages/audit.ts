@@ -2,7 +2,7 @@ import type { AgentIdentity } from "../../agent-clients.js";
 import type { AuditEntry } from "../../audit.js";
 import { accessChange, activityDecisions, activityGroups, activityGroupTag, activityTag, APPROVAL_PATH, askedOwner, auditKind, burstSummary, entryAgents, eventTime, groupActivity, groupKey, headline, itemDecisionText, outcomeText, statusText, partlyAllowed, partlyApproved, weakChat, type WaitLookup } from "../activity.js";
 import { glyph, html, raw, type Raw } from "../html-core.js";
-import { ACTIVITY_SERVICES, SERVICE_NAME, serviceOfEntry, type ServiceId } from "../services.js";
+import { activityServices, SERVICE_NAME, serviceOfEntry, type ServiceId } from "../services.js";
 import { agentNames, clockTime, fullTime, ruleSentence, targetPhrase, when, type AgentNamer, type ChatNames } from "../words.js";
 import { agentIcon, detailHeading, facts, pill, plural, selected, serviceIcon } from "./shared.js";
 
@@ -146,7 +146,7 @@ ${chain.ok ? "" : html`<p class="flash error" role="alert">${warning}</p>`}
 <form method="get" action="/audit" class="filters" role="search">
 <input type="search" name="q" value="${filter.search}" placeholder="Search activity" aria-label="Search activity" maxlength="160">
 <select name="agent" aria-label="Agent" data-autosubmit><option value="">All agents</option>${agents.map((a) => html`<option value="${a}"${selected(filter.agent === a)}>${nameOf(a)}</option>`)}</select>
-<select name="integration" aria-label="Integration" data-autosubmit><option value="">All integrations</option>${ACTIVITY_SERVICES.filter((id) => id !== "beeper" || filter.beeper).map((id) => html`<option value="${id}"${selected(filter.integration === id)}>${SERVICE_NAME[id]}</option>`)}</select>
+<select name="integration" aria-label="Integration" data-autosubmit><option value="">All integrations</option>${activityServices(hosted).filter((id) => id !== "beeper" || filter.beeper).map((id) => html`<option value="${id}"${selected(filter.integration === id)}>${SERVICE_NAME[id]}</option>`)}</select>
 <select name="decision" aria-label="Decision or status" data-autosubmit><option value="">All decisions</option>${Object.entries(AUDIT_DECISIONS).map(([d, label]) => html`<option value="${d}"${selected(choice === d)}>${label}</option>`)}</select>
 <select name="sort" aria-label="Sort by" data-autosubmit><option value="newest"${selected(!oldest)}>Newest first</option><option value="oldest"${selected(oldest)}>Oldest first</option></select>
 <details class="more-filters"><summary class="button">${glyph("rules")}More filters${more ? html`<span class="badge">${more}<span class="sr"> on</span></span>` : ""}</summary><div class="menu-panel">

@@ -83,7 +83,7 @@ export function buildPlan(s: System, keepData: boolean, disableLinger: boolean) 
   if (!disableLinger && s.platform === "linux") kept.push("User linger. Use --disable-linger to turn it off.");
   const app = program(s, kept, failures, warnings, canChange);
   if (data.funnel) manual.push(data.funnel);
-  manual.push("Revoke connector access in Google account permissions, Notion connections and Granola.");
+  manual.push("Revoke connector access in Google account permissions, Notion connections, Granola and Superlist.");
   if (bridge.device !== "absent" || bridge.services.length || mayHaveToken(s)) {
     manual.push("Open Integrations in Hosted Warden and revoke this Mac. The uninstall does not revoke its bridge token.");
   }

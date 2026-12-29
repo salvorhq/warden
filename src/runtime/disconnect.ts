@@ -2,7 +2,8 @@
  * The one way to end a connection of self-hosted Warden, and the rule that an "Always allow" rule needs a connected
  * integration. Every change of stored credentials goes through this file: the CLI commands and the CredentialStore port.
  * Beeper keeps its own vault, and src/runtime/beeper.ts gives each start and each end of its connection to startBeeper and endBeeper.
- * A disconnect and a sign-in to another workspace both end a connection, and its allow rules go with it.
+ * A disconnect and a sign-in to another workspace or Superlist account both end a connection, and its allow rules go with it.
+ * For Superlist, its open requests close too, and the content of every request on it goes (PendingStore.closeAll).
  *
  * The credentials are files and the rules are in SQLite, so no transaction covers both. Two orders make a crash safe:
  * - A connection ends in one transaction: the rules go, then the credential file as the last step before the commit. A crash
@@ -22,13 +23,14 @@ import type { App } from "../app.js";
 import { ACCOUNT_SCOPE, EMAIL_MESSAGE_URI, EMAIL_THREAD_URI } from "../messages/email/uri.js";
 import type { CredentialRef } from "../ports/credentials.js";
 import type { TokenSet } from "../google/oauth.js";
+import type { SuperlistCredentials } from "../superlist/credentials.js";
 import { RuleChanges } from "../web/rule-changes.js";
 
-type FilesApp = Pick<App, "emailAccounts" | "googleTokens" | "notionVault" | "granolaVault">;
-type RemovalApp = FilesApp & Pick<App, "db" | "rules" | "audit">;
-type StateApp = FilesApp & Pick<App, "db" | "profile" | "notionStatus" | "granolaStatus" | "whatsappSetUp" | "beeper">;
+type FilesApp = Pick<App, "emailAccounts" | "googleTokens" | "notionVault" | "granolaVault" | "superlistVault">;
+type RemovalApp = FilesApp & Pick<App, "db" | "rules" | "audit" | "pending">;
+type StateApp = FilesApp & Pick<App, "db" | "profile" | "notionStatus" | "granolaStatus" | "superlistStatus" | "whatsappSetUp" | "beeper">;
 
-const NAME = { google: "Google", notion: "Notion", granola: "Granola", whatsapp: "WhatsApp", beeper: "Beeper" } as const;
+const NAME = { google: "Google", notion: "Notion", granola: "Granola", superlist: "Superlist", whatsapp: "WhatsApp", beeper: "Beeper" } as const;
 
 /** The integration of a rule target. undefined: a target of no integration, or of several (a label, a vault item, '*'). */
 function integrationOf(resource: string): keyof typeof NAME | undefined {
@@ -37,6 +39,7 @@ function integrationOf(resource: string): keyof typeof NAME | undefined {
     case "email": case "gcal": case "gdrive": return "google";
     case "notion": return "notion";
     case "granola": return "granola";
+    case "superlist": return "superlist";
     case "whatsapp": return "whatsapp";
     case "beeper": return "beeper";
     default: return undefined;
@@ -47,7 +50,7 @@ function integrationOf(resource: string): keyof typeof NAME | undefined {
 const accountOf = (resource: string): string | undefined =>
   (ACCOUNT_SCOPE.exec(resource) ?? EMAIL_MESSAGE_URI.exec(resource) ?? EMAIL_THREAD_URI.exec(resource))?.[1];
 
-const vaultOf = (app: FilesApp, provider: "notion" | "granola") => provider === "notion" ? app.notionVault : app.granolaVault;
+const vaultOf = (app: FilesApp, provider: "notion" | "granola" | "superlist") => ({ notion: app.notionVault, granola: app.granolaVault, superlist: app.superlistVault })[provider];
 
 /** The credentials file is there. False only when it is confirmed absent. It throws when Warden cannot tell. */
 function stored(app: FilesApp, ref: CredentialRef): boolean {
@@ -72,10 +75,12 @@ function connected(app: FilesApp, ref: CredentialRef): boolean {
  * account ("google:work"). One counter gives all numbers. "google" changes when no other Google account is connected.
  * google_disconnects: a disconnect that started and did not finish. The random ID binds it to one connection, because a later
  * connection can have the same account ID.
+ * superlist_ended: the random ID of each Superlist connection that ended. No later connection can use it (endedConnection).
  */
 function tables(app: Pick<App, "db">): App["db"] {
   return app.db.exec(`CREATE TABLE IF NOT EXISTS integration_changes (integration TEXT PRIMARY KEY, change INTEGER NOT NULL);
-    CREATE TABLE IF NOT EXISTS google_disconnects (account TEXT PRIMARY KEY, id TEXT NOT NULL)`);
+    CREATE TABLE IF NOT EXISTS google_disconnects (account TEXT PRIMARY KEY, id TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS superlist_ended (connection TEXT PRIMARY KEY)`);
 }
 const changeOf = (app: Pick<App, "db">, key: string): number =>
   (tables(app).prepare("SELECT change FROM integration_changes WHERE integration = ?").get(key) as { change: number } | undefined)?.change ?? 0;
@@ -142,9 +147,23 @@ function durably<T>(app: Pick<App, "db">, work: () => T): T {
   }
 }
 
-/** Ends a connection. The caller holds the transaction and does nothing after it: the credential file goes last. */
-function endConnection(app: RemovalApp, ref: CredentialRef, note: string): number {
+/** Gets the number of Superlist requests that an ended connection closed. The transaction can still roll back, so use it only after the call returns. */
+type Closed = (requests: number) => void;
+
+/**
+ * Ends a connection. The caller holds the transaction and does nothing after it: the credential file goes last.
+ * SuperlistFlow checks the sign-in and stores a request in one transaction too. So a request is there before this and closes,
+ * or it finds no sign-in and is not stored.
+ */
+function endConnection(app: RemovalApp, ref: CredentialRef, note: string, closed?: Closed): number {
   const deleted = takeAllows(app, ref, note);
+  if (ref.provider === "superlist") {
+    let old: SuperlistCredentials | null = null;
+    try { old = app.superlistVault.load(); } catch { /* A file that Warden cannot read names no connection, and it can still go. */ }
+    if (old?.connection) tables(app).prepare("INSERT OR IGNORE INTO superlist_ended VALUES (?)").run(old.connection);
+    const requests = app.pending.closeAll("superlist:", "superlist");
+    closed?.(requests);
+  }
   if (ref.provider === "google") {
     app.emailAccounts.remove(ref.account);
     app.googleTokens.remove(ref.account);
@@ -157,10 +176,10 @@ function endConnection(app: RemovalApp, ref: CredentialRef, note: string): numbe
  * rules stay. When the credentials cannot be deleted, nothing changes and the owner can run the disconnect again.
  * Another connected Google account keeps the rules that name no account.
  */
-export function disconnectIntegration(app: RemovalApp, ref: CredentialRef): number {
+export function disconnectIntegration(app: RemovalApp, ref: CredentialRef, closed?: Closed): number {
   return durably(app, () => {
     stored(app, ref);
-    return endConnection(app, ref, `${NAME[ref.provider]} was disconnected`);
+    return endConnection(app, ref, `${NAME[ref.provider]} was disconnected`, closed);
   });
 }
 
@@ -192,8 +211,8 @@ export async function disconnectGoogle(app: RemovalApp, account: string, revoke:
 
 /**
  * Why new credentials do not continue the stored connection, or undefined. It throws when Warden cannot access the files, so
- * a temporary failure is never a removal. It also throws while a Google disconnect is not finished. A command can call it
- * before a sign-in, to fail early.
+ * a temporary failure is never a removal. It also throws while a Google disconnect is not finished, and for Superlist credentials
+ * that have the connection ID of another connection. A command can call it before a sign-in, to fail early.
  */
 export function endedConnection(app: RemovalApp, ref: CredentialRef, value?: unknown): string | undefined {
   const left = `Left from an earlier connection to ${NAME[ref.provider]}`;
@@ -204,6 +223,21 @@ export function endedConnection(app: RemovalApp, ref: CredentialRef, value?: unk
       && startedDisconnect(app, id) !== undefined && connected(app, { provider: "google", account: id }));
     if (open) throw new Error(`The disconnect of the Google account "${open.id}" did not finish. Run warden google disconnect ${open.id} first, then sign in again.`);
     return continues ? undefined : left;
+  }
+  if (ref.provider === "superlist") {
+    let old: ReturnType<App["superlistVault"]["previous"]>;
+    try { old = app.superlistVault.previous(); } catch (error) { throw unreadable(ref, error); }
+    // A sign-in gets the connection ID of the stored one only when Superlist proves the same account (connectSuperlist).
+    const next = value as Partial<SuperlistCredentials> | null | undefined;
+    const reused = old !== null && old !== "damaged" && old.connection && old.connection === next?.connection ? old : undefined;
+    // Without an account, only the same grant (the same refresh token) shows that the account did not change.
+    if (reused && reused.resource === next?.resource && reused.account === next.account
+      && (reused.account || reused.tokens.refresh_token === next.tokens?.refresh_token)) return undefined;
+    // An operation that runs checks only the connection ID (boundTo). With a reused ID it would continue in another account.
+    if (reused || (next?.connection && tables(app).prepare("SELECT 1 FROM superlist_ended WHERE connection = ?").get(next.connection))) {
+      throw new Error("These Superlist credentials have the connection ID of another connection, so Warden did not store them. Nothing was changed. Run warden superlist connect.");
+    }
+    return old === null ? left : "Superlist was connected again, and the account is not confirmed as the same one";
   }
   let old: ReturnType<App["notionVault"]["previous"]> | ReturnType<App["granolaVault"]["previous"]>;
   try { old = vaultOf(app, ref.provider).previous(); } catch (error) { throw unreadable(ref, error); }
@@ -238,11 +272,11 @@ function checkGoogleIdentity(app: RemovalApp, account: string, value: unknown, f
 
 /**
  * Stores new credentials with `save`. When they do not continue the stored connection, that connection and its allow rules go
- * first: after a disconnect, and for another workspace. A repeated sign-in and a token change keep the rules. When the save
+ * first: after a disconnect, and for another workspace or Superlist account. A repeated sign-in and a token change keep the rules. When the save
  * then fails, the integration is not connected. It returns the number of deleted rules. `from`: the connection that a Google
  * reconsent continues.
  */
-export function replaceCredentials(app: RemovalApp, ref: CredentialRef, value: unknown, save: () => void, from?: GoogleConnection): number {
+export function replaceCredentials(app: RemovalApp, ref: CredentialRef, value: unknown, save: () => void, from?: GoogleConnection, closed?: Closed): number {
   const key = ref.provider === "google" ? `google:${ref.account}` : ref.provider;
   let deleted = 0;
   let change = 0;
@@ -254,7 +288,7 @@ export function replaceCredentials(app: RemovalApp, ref: CredentialRef, value: u
       save();
       return undefined;
     }
-    deleted = ref.provider === "google" ? takeAllows(app, ref, ended) : endConnection(app, ref, ended);
+    deleted = ref.provider === "google" ? takeAllows(app, ref, ended) : endConnection(app, ref, ended, closed);
     change = changeOf(app, key);
     return ended;
   });
@@ -328,6 +362,7 @@ export function allowRefusal(app: StateApp, resource: string, opened = ""): stri
     google: () => app.emailAccounts.list().some(({ id }) => (account === undefined || id === account) && connected(app, { provider: "google", account: id })),
     notion: () => app.notionStatus().state !== "not_connected" || connected(app, { provider: "notion" }),
     granola: () => app.granolaStatus().state !== "not_connected" || connected(app, { provider: "granola" }),
+    superlist: () => app.superlistStatus().state !== "not_connected" || connected(app, { provider: "superlist" }),
     whatsapp: () => app.whatsappSetUp(),
     beeper: () => app.beeper !== undefined && app.beeper.status().state !== "not_connected",
   }[integration]();

@@ -52,7 +52,7 @@ export function localAdmin(app: App, options: LocalAdminOptions): LocalAdmin {
   }
 
   const localStatus = async () => ({
-    accounts: app.emailAccounts.list(), notion: app.notionStatus(), granola: app.granolaStatus(),
+    accounts: app.emailAccounts.list(), notion: app.notionStatus(), granola: app.granolaStatus(), superlist: app.superlistStatus(),
     calendar: calendarAccess(app.emailAccounts, app.googleTokens), drive: driveAccess(app.emailAccounts, app.googleTokens),
     ...(hosted ? {} : { gmail: gmailAccess(app.emailAccounts, app.googleTokens) }),
     ...(app.beeper ? { beeper: app.beeper.status() } : {}),
@@ -104,7 +104,7 @@ export function localAdmin(app: App, options: LocalAdminOptions): LocalAdmin {
       modes: async () => {
         try {
           const c = (await options.settings.load()).config;
-          return { auto: c.tool_changes.auto_accept, granola: c.granola.trusted, notion: c.notion.trusted, gmail: c.email.google.trusted };
+          return { auto: c.tool_changes.auto_accept, granola: c.granola.trusted, notion: c.notion.trusted, gmail: c.email.google.trusted, superlist: c.superlist.trusted };
         } catch { return undefined; }
       },
       setMode: async (target, mode, by) => {

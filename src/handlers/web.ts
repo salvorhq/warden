@@ -392,6 +392,14 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
   const names = (list: TargetLister) => targetCache(list, now, undefined, cache);
   // Notion page titles for rule sentences come from Notion with the owner's token. These web name caches write none to storage.
   const notionNames = names(() => app.notionStatus().state === "ok" ? app.notionTargets() : Promise.resolve([]));
+  // Superlist list names come from Superlist with the owner's token, only when a rule names a list.
+  // The check stays outside the cache: an empty answer from before the first list rule must not hide the name of that rule.
+  const superlistLists = names(async () => (await app.superlistLists()).lists.map((l) => ({ ...l, detail: null })));
+  const listsNamed = () => app.superlistStatus().state === "ok" && app.rules.list().some((r) => kindOf(r.resource) === "superlist-list");
+  const superlistNames = Object.assign(async () => listsNamed() ? superlistLists() : [], {
+    forRules: async () => listsNamed() ? superlistLists.forRules() : [],
+    peek: superlistLists.peek,
+  });
   // calendar names come from Google with the owner's token, for rule targets and sentences. These web name caches write none to storage.
   const calendars = names(async () => (await app.calendar.ownerCalendars()).calendars);
   // Drive folder names come from Google with the owner's token, for rule targets and sentences. These web name caches write none to storage.
@@ -410,19 +418,20 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
   };
   const beeperTargets = async (targets: string[]): Promise<TargetOption[]> => (await beeper().names(targets)).map(({ resource, name, lastActivity }) =>
     ({ resource, name: lastActivity ? `${name}, last active ${fullText(Date.parse(lastActivity))}` : name, detail: null }));
-  const mergeNames = (chats: ChatNames = new Map(), pages: TargetOption[] = [], found: TargetOption[] = [], folders: TargetOption[] = [], beeperFound: TargetOption[] = []): ChatNames => {
-    if (!pages.length && !found.length && !folders.length && !beeperFound.length) return chats;
+  const mergeNames = (chats: ChatNames = new Map(), pages: TargetOption[] = [], found: TargetOption[] = [], folders: TargetOption[] = [], lists: TargetOption[] = [], beeperFound: TargetOption[] = []): ChatNames => {
+    if (!pages.length && !found.length && !folders.length && !lists.length && !beeperFound.length) return chats;
     const merged = new Map(chats);
     for (const p of pages) merged.set(p.resource, { name: p.name, kind: "notion" });
     for (const c of found) merged.set(c.resource, { name: c.name, kind: "calendar" });
     for (const f of folders) merged.set(f.resource, { name: f.name, kind: "folder" });
+    for (const l of lists) merged.set(l.resource, { name: l.name, kind: "superlist" });
     for (const b of beeperFound) merged.set(b.resource, { name: b.name, kind: "beeper" });
     return merged;
   };
 
-  const chatNames = async () => mergeNames(...await Promise.all([chatNamesOnly(), notionNames(), calendars(), driveFolders(), beeperNames().then((read) => read())]));
+  const chatNames = async () => mergeNames(...await Promise.all([chatNamesOnly(), notionNames(), calendars(), driveFolders(), superlistNames(), beeperNames().then((read) => read())]));
   // The Rules list and edit pages only inspect completed answers. The confirmation page has no client refresh.
-  const cachedRuleNames = async () => mergeNames(chatNamesOnly.peek(), notionNames.peek(), calendars.peek(), driveFolders.peek(), (await beeperNames()).peek());
+  const cachedRuleNames = async () => mergeNames(chatNamesOnly.peek(), notionNames.peek(), calendars.peek(), driveFolders.peek(), superlistNames.peek(), (await beeperNames()).peek());
 
   function send(res: Reply, status: number, body: string | Uint8Array, type: string, headers: Record<string, string | string[]> = {}): void {
     const out = new Headers();
@@ -1151,6 +1160,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
       const pages = kinds.has("notion-page") || kinds.has("notion-database");
       const events = kinds.has("gcal-calendar");
       const folders = kinds.has("gdrive-folder");
+      const lists = kinds.has("superlist-list");
       const beepers = hasBeeper && (kinds.has("beeper-chat") || kinds.has("beeper-account"));
       const names = mergeNames(...await Promise.all([
         chats ? chatNamesOnly.forRules() : undefined,
@@ -1158,11 +1168,12 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
         events ? calendars.forRules() : undefined,
         // The folder form needs suggestions even before the first rule.
         driveFolders.forRules(),
+        lists ? superlistNames.forRules() : undefined,
         beepers ? beeperNames().then((read) => read.forRules()) : undefined,
       ]));
       const labels = ruleLabels(rules, names, [...await knownAgents(), ...await agentIds()], vaultDefault, hosted);
       // The bounded lookups report outages as empty results. Keep useful partial answers.
-      if ((chats || pages || events || folders || beepers) && !labels.folders.length && !Object.keys(labels.names).length) return unavailable();
+      if ((chats || pages || events || folders || lists || beepers) && !labels.folders.length && !Object.keys(labels.names).length) return unavailable();
       return json(res, 200, labels);
     } catch {
       return unavailable();

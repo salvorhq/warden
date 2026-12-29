@@ -37,11 +37,12 @@ export const paths = {
   /** <home>/<agent>-token: where an old install kept a token. Read only. */
   legacyToken: (id: string): string => at().legacyTokenFile(id),
   googleDir: (): string => at().googleDir,
-  upstreamDir: (connector: "granola" | "notion" | "beeper"): string => at().upstreamDir(connector),
+  upstreamDir: (connector: "granola" | "notion" | "superlist" | "beeper"): string => at().upstreamDir(connector),
   webToken: (): string => at().web.token,
   /** The encrypted connector sign-ins. Their presence means "connected". */
   granolaCredentials: (): string => join(at().upstreamDir("granola"), "credentials.enc"),
   notionCredentials: (): string => join(at().upstreamDir("notion"), "credentials.enc"),
+  superlistCredentials: (): string => join(at().upstreamDir("superlist"), "credentials.enc"),
   reader: (): string => at().readerBinary,
   whatsappSocket: (config: Config): string => localPaths({ readerSocket: whatsappSocketPath(config) }).readerSocket,
   /** The WhatsApp desktop database: a machine path, outside the port. */

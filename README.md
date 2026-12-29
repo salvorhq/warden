@@ -10,7 +10,7 @@ Status: early preview. Expect breaking changes. macOS is tested. Linux support i
 
 - Per-agent bearer tokens. Each agent gets its own token and its own rules.
 - Rules and approvals: allow, deny or ask, per source and per target. You approve in the client, in the owner queue, or in the local web app.
-- Sources: a local vault of facts, Gmail, Google Calendar, Google Drive, Granola, Notion, WhatsApp (macOS desktop app) and voice notes.
+- Sources: a local vault of facts, Gmail, Google Calendar, Google Drive, Granola, Notion, Superlist, WhatsApp (macOS desktop app) and voice notes.
 - An append-only, hash-chained audit log. `warden audit verify` checks it.
 - Binds only to `127.0.0.1` and your Tailscale address. Never to `0.0.0.0`.
 
@@ -66,11 +66,11 @@ The old shared Funnel token is legacy and retired: do not use it for new clients
 
 ## Connect your data
 
-`warden help` lists every command. Setup connects no source by default. Connect one with `warden setup --connect google,notion`, or with `warden google connect`, `warden granola connect`, `warden notion connect` or `warden connect beeper`. Check WhatsApp with `warden whatsapp check`. Run `warden doctor` to see the health of each source and the one command that fixes it. The [reference](docs/reference.md) covers each source: Gmail, Google Calendar and Google Drive (you create your own Google Cloud OAuth client), Granola, Notion, WhatsApp and voice notes. For Telegram, Signal and other chats through Beeper, see [docs/beeper.md](docs/beeper.md).
+`warden help` lists every command. Setup connects no source by default. Connect one with `warden setup --connect google,notion`, or with `warden google connect`, `warden granola connect`, `warden notion connect`, `warden superlist connect` or `warden connect beeper`. Check WhatsApp with `warden whatsapp check`. Run `warden doctor` to see the health of each source and the one command that fixes it. The [reference](docs/reference.md) covers each source: Gmail, Google Calendar and Google Drive (you create your own Google Cloud OAuth client), Granola, Notion, WhatsApp and voice notes. For Telegram, Signal and other chats through Beeper, see [docs/beeper.md](docs/beeper.md).
 
 The owner web app (the dashboard) runs as a service on a new install. It listens on `127.0.0.1` and your Tailscale address, port 7420. Sign in with the token that `warden token show web` shows. For an older config, `warden setup --dashboard` turns the service on, or `warden web serve` runs it in the foreground.
 
-Tool changes are strict by default: when Granola, Notion or Gmail changes a tool, Warden blocks it until you accept the change. You can turn on auto-accept for all connectors or one, on the Connections page or with `warden trust set`. See "Tool changes" in the [reference](docs/reference.md).
+Tool changes are strict by default: when Granola, Notion, Superlist or Gmail changes a tool, Warden blocks it until you accept the change. You can turn on auto-accept for all connectors or one, on the Connections page or with `warden trust set`. See "Tool changes" in the [reference](docs/reference.md).
 
 ## Upgrade and uninstall
 

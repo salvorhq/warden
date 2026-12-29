@@ -412,11 +412,13 @@ details summary { color: var(--soft); font-weight: 630; font-size: 13px }
 .tile[data-service=notion] { background-image: url('/static/v3-notion.svg') }
 .tile[data-service=beeper] { background-image: url('/static/v3-beeper.svg') }
 .tile[data-service=granola] { background-image: url('/static/v3-granola.svg') }
+.tile[data-service=superlist] { background-image: url('/static/v3-superlist.svg') }
 .tile[data-service=vault] { background-image: url('/static/v3-vault.svg') }
 
 /* Dashboard */
 .feature h2,.feature :is(.purpose,.lines) { max-width: 75% }
 .lines { white-space: pre-line; overflow-wrap: anywhere }
+.lines.exact { white-space: pre-wrap }
 .exact { white-space: pre-wrap; overflow-wrap: anywhere }
 .email-header { white-space: pre-wrap; overflow-wrap: anywhere }
 .email-text { white-space: pre-wrap; overflow-wrap: anywhere; font-weight: 400 }

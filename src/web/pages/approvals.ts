@@ -57,11 +57,13 @@ const headline = (request: Pick<OwnerSummary, "question">): [first: string, rest
 /** Everything that the owner approves in a Gmail change: the account, all recipients, the subject and the full texts. Nothing is cut, and repeated spaces stay. */
 const gmailFacts = (card: GmailCard): Raw => facts([...card.rows.map((row): [string, unknown] => [row.label, html`<span class="email-header">${row.value}</span>`]),
   ...card.blocks.map((block): [string, unknown] => [block.label, html`<div class="email-text">${block.value}</div>`])]);
+/** The owner approves the exact text of a Superlist task, so its line breaks and its spaces stay. Other sources keep their own format. */
+const isSuperlist = (request: OwnerSummary): boolean => serviceOfRequest(request) === "superlist";
 const moreLines = (request: OwnerSummary): Raw | "" => {
   const card = request[GMAIL_CARD];
   if (card) return gmailFacts(card);
   const rest = headline(request)[1];
-  return rest ? html`<p class="${request[EDIT_CARD] ? "lines exact" : "lines"}">${rest}</p>` : "";
+  return rest ? html`<p class="${request[EDIT_CARD] || isSuperlist(request) ? "lines exact" : "lines"}">${rest}</p>` : "";
 };
 
 /** No card lists more items than this. The text says how many are missing, and the details page has them all. */
@@ -289,7 +291,7 @@ export function approvalPage(request: OwnerSummary, csrf: string, now: number, d
 ${canWithdraw ? html`<p>${status("allow", `${plural(canWithdraw, "item is", "items are")} approved and not delivered yet.`)}</p>` : ""}
 ${facts([
     ["Agent", nameOf(request.agent)],
-    ["Question", request[EDIT_CARD] ? titleText(request, request[EDIT_CARD].headline) : request[GMAIL_CARD]?.headline ?? request.question],
+    ["Question", request[EDIT_CARD] ? titleText(request, request[EDIT_CARD].headline) : request[GMAIL_CARD]?.headline ?? (request.question && isSuperlist(request) ? html`<p class="lines exact">${request.question}</p>` : request.question)],
     // Hosted only: the names read again from the upstream for this page. They are not stored.
     ["Details", details],
     ["Purpose", request.purpose],

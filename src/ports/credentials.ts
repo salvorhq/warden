@@ -12,7 +12,7 @@ import { PortConflictError } from "./errors.js";
 
 export type CredentialRef =
   | { provider: "google"; account: string }
-  | { provider: "notion" | "granola" };
+  | { provider: "notion" | "granola" | "superlist" };
 
 /** Facts about one credential. No token. */
 export interface CredentialInfo {
@@ -87,6 +87,7 @@ export interface LocalCredentialOptions {
   google: GoogleCredentialFiles;
   notion: UpstreamCredentialFiles;
   granola: UpstreamCredentialFiles;
+  superlist: UpstreamCredentialFiles;
   /**
    * Runs each replace() of a credential. null removes it. `write` changes the files. Self-hosted: src/runtime/disconnect.ts,
    * which also deletes the allow rules of a connection that ends. Absent: only the files change.
@@ -116,14 +117,15 @@ export class LocalCredentialStore implements CredentialStore {
   constructor(private readonly o: LocalCredentialOptions) {
     this.versions = this.read();
     // A write in this process tells the listeners at once. A write in another process comes from the watch or the poll.
-    this.unhook = [o.google.onChange(() => this.check()), o.notion.onChange(() => this.check()), o.granola.onChange(() => this.check())];
+    this.unhook = [o.google.onChange(() => this.check()), o.notion.onChange(() => this.check()), o.granola.onChange(() => this.check()),
+      o.superlist.onChange(() => this.check())];
   }
 
   private googleAccounts(): string[] {
     try { return readdirSync(this.o.google.dir).flatMap((name) => GOOGLE_FILE.exec(name)?.[1] ?? []).sort(); } catch { return []; }
   }
 
-  private upstream(provider: "notion" | "granola"): UpstreamCredentialFiles { return this.o[provider]; }
+  private upstream(provider: "notion" | "granola" | "superlist"): UpstreamCredentialFiles { return this.o[provider]; }
 
   private versionOf(ref: CredentialRef): string | null {
     return ref.provider === "google" ? this.o.google.version(ref.account) : this.upstream(ref.provider).version();
@@ -132,7 +134,7 @@ export class LocalCredentialStore implements CredentialStore {
   /** The version of every credential on disk now. It reads file stamps only, no content. */
   private read(): Map<string, { ref: CredentialRef; version: string }> {
     const found = new Map<string, { ref: CredentialRef; version: string }>();
-    const refs: CredentialRef[] = [...this.googleAccounts().map((account) => ({ provider: "google" as const, account })), { provider: "notion" }, { provider: "granola" }];
+    const refs: CredentialRef[] = [...this.googleAccounts().map((account) => ({ provider: "google" as const, account })), { provider: "notion" }, { provider: "granola" }, { provider: "superlist" }];
     for (const ref of refs) {
       const version = this.versionOf(ref);
       if (version !== null) found.set(keyOf(ref), { ref, version });
@@ -243,7 +245,7 @@ export class LocalCredentialStore implements CredentialStore {
 
   /** Watch each folder that exists. A folder that is absent now gets a watch on a later poll. */
   private attach(): void {
-    for (const dir of new Set([this.o.google.dir, this.o.notion.folder, this.o.granola.folder])) {
+    for (const dir of new Set([this.o.google.dir, this.o.notion.folder, this.o.granola.folder, this.o.superlist.folder])) {
       if (this.watchers.has(dir) || !existsSync(dir)) continue;
       try {
         const watcher = watch(dir, { persistent: false }, () => this.schedule());

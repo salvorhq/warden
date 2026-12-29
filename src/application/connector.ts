@@ -55,9 +55,16 @@ export interface PayloadCodec<Op> {
    * Optional, for a payload that holds content, such as the text of a message: the same payload without the content. The store
    * keeps this form when no item of the request can be used any more: denied, withdrawn, expired or claimed. read() must accept it.
    * The store keeps null instead when read() cannot read the payload.
-   * It goes at the claim, before the provider call. `clear` goes only after the call. A connector uses one of them.
+   * The content goes at the claim, before the provider call, and the purpose and the task ID stay. `finished` and `clear` take the
+   * content only after the call. A connector uses only one of `clean`, `finished` and `clear`.
    */
-  finished?(payload: Op): Op;
+  clean?(payload: Op): Op;
+  /**
+   * The payload that stays when the request is finished: denied, expired, withdrawn, or delivered with a final result. It must
+   * hold no private content, and read() must accept it. The purpose and the task ID go too, as for `clear`.
+   * Without `clean`, `finished` and `clear` the store keeps the full payload, as before.
+   */
+  finished?(payload: Op): unknown;
   /** Reads a payload that this connector wrote in the envelope. Returns null when it cannot read that version: the request then fails closed. */
   read(version: number, payload: unknown, request?: PendingRequest): Op | null;
   /**

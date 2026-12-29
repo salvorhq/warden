@@ -30,6 +30,7 @@ import { notion } from "./cli/notion.js";
 import { rule } from "./cli/rule.js";
 import { service } from "./cli/service.js";
 import { open, UNKNOWN, type Command, type IO } from "./cli/shared.js";
+import { superlist } from "./cli/superlist.js";
 import { token } from "./cli/token.js";
 import { trust } from "./cli/trust.js";
 import { createUi } from "./cli/ui.js";
@@ -47,7 +48,7 @@ export { initHome } from "./setup/init.js";
 
 /** Every noun and its command. doctor takes an optional source instead of an action. */
 const NOUNS: Readonly<Record<string, Command>> = {
-  agent, approval, approve, audit, beeper, bridge, chat, connect, data, doctor, email, feedback, funnel, google, granola, label, notion, rule, service, token,
+  agent, approval, approve, audit, beeper, bridge, chat, connect, data, doctor, email, feedback, funnel, google, granola, label, notion, rule, service, superlist, token,
   trust, vault, web, whatsapp,
 };
 

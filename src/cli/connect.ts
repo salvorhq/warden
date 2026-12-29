@@ -11,6 +11,7 @@ import { fitAgentText, text } from "./list-views.js";
 import { notion } from "./notion.js";
 import { CancelledError, Prompter } from "./prompts.js";
 import { browserOpener, UNKNOWN, type Command, type Ctx, type IO } from "./shared.js";
+import { superlist } from "./superlist.js";
 import { enableWhatsApp, whatsapp } from "./whatsapp.js";
 
 export function chooseSource(prompt: Prompter, macos: boolean) {
@@ -18,6 +19,7 @@ export function chooseSource(prompt: Prompter, macos: boolean) {
     { value: "google", label: "Google", hint: "Gmail, Calendar, Drive" },
     { value: "granola", label: "Granola", hint: "Meeting notes" },
     { value: "notion", label: "Notion", hint: "Pages and databases" },
+    { value: "superlist", label: "Superlist", hint: "Lists and tasks" },
     { value: "beeper", label: "Beeper", hint: "Telegram, Signal, Slack and more" },
     { value: "whatsapp", label: "WhatsApp", hint: macos ? "Chats on this Mac" : "macOS only", disabled: !macos },
   ] });
@@ -36,7 +38,7 @@ async function googleArgs(prompt: Prompter, accounts: { id: string; address: str
   return { action: "connect", args: [address, "--id", id, "--path", "api"] };
 }
 
-const sources = { google, granola, notion };
+const sources = { google, granola, notion, superlist };
 
 // Only fixed local diagnostics may pass through. Provider errors can contain private data.
 function localProblem(error: Error): string | undefined {
@@ -59,7 +61,7 @@ function localProblem(error: Error): string | undefined {
   if (/^Timed out after \d+ minutes? waiting for the pasted redirect URL or code; run the command again\.$/.test(message)) {
     return "The sign-in timed out. Run the command again.";
   }
-  if (/^No sign-in arrived in (?:\d+ minutes|time\. Run warden (?:granola|notion) connect again)\.$/.test(message)) return message;
+  if (/^No sign-in arrived in (?:\d+ minutes|time\. Run warden (?:granola|notion|superlist) connect again)\.$/.test(message)) return message;
   if ([
     "Usage: warden google connect <address> --id <id> [--path api|mcp] [--paste]",
     "Google refused the sign-in.",
@@ -119,7 +121,7 @@ export const connect: Command = async (sub, rest, ctx) => {
   }
   const tty = terminal(io);
   if (!tty) {
-    io.err("Interactive setup requires a terminal. Use warden google connect,\nwarden granola connect, warden notion connect or warden whatsapp enable.");
+    io.err("Interactive setup requires a terminal. Use warden google connect,\nwarden granola connect, warden notion connect, warden superlist connect or warden whatsapp enable.");
     return 1;
   }
   let next = false;

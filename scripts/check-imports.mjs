@@ -37,8 +37,9 @@ const CONNECTORS = {
   notion: ["notion/", "connectors/notion/"],
   granola: ["granola/", "connectors/granola/"],
   beeper: ["beeper/", "connectors/beeper/"],
+  superlist: ["superlist/", "connectors/superlist/"],
 };
-const CONNECTOR_FOLDERS = ["messages/", "calendar/", "drive/", "notion/", "granola/", "beeper/", "google/", "upstream/", "connectors/", "optional/"];
+const CONNECTOR_FOLDERS = ["messages/", "calendar/", "drive/", "notion/", "granola/", "superlist/", "beeper/", "google/", "upstream/", "connectors/", "optional/"];
 const IO_MODULES = /^(node:)?(fs|fs\/promises|http|https|net|child_process|os|path|url|tls|dgram)$|^better-sqlite3$|^@modelcontextprotocol\//;
 
 function files(dir) {
@@ -107,7 +108,7 @@ for (const path of files(src).sort()) {
       if (/\bprocess\.env\b/.test(text)) add("env-outside-edge", file, index + 1, "reads process.env");
       if (/\bwardenHome\s*\(/.test(text)) add("home-outside-edge", file, index + 1, "calls wardenHome()");
       if (/\bhomedir\s*\(/.test(text)) add("home-outside-edge", file, index + 1, "calls os.homedir()");
-      if (/\b(googleHome|notionHome|granolaHome|readerPath|dbPath|whatsappSocketPath)\s*\(/.test(text)) add("home-outside-edge", file, index + 1, `calls ${/\b(googleHome|notionHome|granolaHome|readerPath|dbPath|whatsappSocketPath)\s*\(/.exec(text)[1]}() (reads WARDEN_HOME)`);
+      if (/\b(googleHome|notionHome|granolaHome|superlistHome|readerPath|dbPath|whatsappSocketPath)\s*\(/.test(text)) add("home-outside-edge", file, index + 1, `calls ${/\b(googleHome|notionHome|granolaHome|superlistHome|readerPath|dbPath|whatsappSocketPath)\s*\(/.exec(text)[1]}() (reads WARDEN_HOME)`);
       // Phase 2: a default argument that resolves the home at the call is still an edge read. These stay for the CLI until Phase 6.
       if (/\b(localPaths|pathsFor|loadEnv)\s*\(/.test(text)) add("home-outside-edge", file, index + 1, `calls ${/\b(localPaths|pathsFor|loadEnv)\s*\(/.exec(text)[1]}() (resolves WARDEN_HOME at the call)`);
       if (/\bimport\.meta\.url\b/.test(text) && !/pathToFileURL\(realpathSync\(process\.argv\[1\]\)\)/.test(text)) add("package-path-outside-edge", file, index + 1, "builds a path from import.meta.url");

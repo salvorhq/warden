@@ -233,6 +233,8 @@ describe("Activity page with bursts", () => {
     expect(flat).not.toContain("<details>");
     expect(flat).not.toContain("thread");
     expect(flat.match(/<li class="entry"><a class="event full" href="\/audit\/\d+">/g)).toHaveLength(26);
-    expect(flat.match(/Read a Granola transcript/g)).toHaveLength(24);
+    const transcripts = flat.split("</li>").filter(row => row.includes("Read a Granola transcript"));
+    expect(transcripts).toHaveLength(24);
+    for (const row of transcripts) expect(row).toContain("Grokbot · Granola");
   });
 });

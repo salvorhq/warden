@@ -616,6 +616,7 @@ describe("plain-language pages", () => {
     expect(feed).toContain("Tried to search your WhatsApp and was blocked");
     expect(feed).toContain("You approved a request from Claude Code");
     expect(feed).toMatch(/data-clock[^>]*>[^<]*[AP]M<\/time>/);
+    expect(feed).toContain("Claude Code · Gmail");
     expect(feed).toContain("Claude Code · WhatsApp");
     expect(feed).toContain(`href="/audit/${first.seq}"`);
     expect(feed).not.toMatch(/>[^<]*\d{4}-\d{2}-\d{2}T[^<]*</);
@@ -647,6 +648,7 @@ describe("plain-language pages", () => {
     expect(page).not.toContain("Quiet Agent");
     const denials = (await send("GET", "/audit?kind=denials&agent=busy-bee&limit=50", { cookie })).body;
     expect(denials).toContain("Tried to read your email and was blocked");
+    expect(denials).toContain("Busy Bee · Gmail");
     expect(denials).not.toContain("Claude Code · Gmail");
     expect(denials).toContain('<option value="busy-bee" selected>');
     const limited = (await send("GET", "/audit?limit=50&kind=approvals", { cookie })).body;

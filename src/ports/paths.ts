@@ -12,7 +12,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 /** The connectors that keep an encrypted credentials file in their own folder. */
-export type UpstreamConnector = "notion" | "granola" | "superlist";
+export type UpstreamConnector = "notion" | "granola" | "superlist" | "beeper";
 
 /** Files that ship with the code. They are read-only at run time. */
 export interface PackagePaths {

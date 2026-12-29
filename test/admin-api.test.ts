@@ -27,10 +27,10 @@ const noSettings: ConfigProvider = {
 const entries = (app: { audit: { tail(n: number): Array<{ entry: AuditEntry }> } }) => app.audit.tail(1000).map((row) => row.entry);
 
 describe("the local AdminApi", () => {
-  it("has the eight command groups, and each command is async", async () => {
+  it("has the command groups, and each command is async", async () => {
     const app = makeApp();
     const { admin, close } = localAdmin(app, { settings: noSettings, webTokenPath: join(dir, "web-token") });
-    expect(Object.keys(admin).sort()).toEqual(["agents", "approvals", "audit", "connections", "rules", "trust", "vault", "webToken"]);
+    expect(Object.keys(admin).sort()).toEqual(["agents", "approvals", "audit", "beeper", "connections", "rules", "trust", "vault", "webToken"]);
     expect(admin.agents.list()).toBeInstanceOf(Promise);
     expect(await admin.agents.list()).toEqual([]);
     close();

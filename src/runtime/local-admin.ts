@@ -55,6 +55,7 @@ export function localAdmin(app: App, options: LocalAdminOptions): LocalAdmin {
     accounts: app.emailAccounts.list(), notion: app.notionStatus(), granola: app.granolaStatus(), superlist: app.superlistStatus(),
     calendar: calendarAccess(app.emailAccounts, app.googleTokens), drive: driveAccess(app.emailAccounts, app.googleTokens),
     ...(hosted ? {} : { gmail: gmailAccess(app.emailAccounts, app.googleTokens) }),
+    ...(app.beeper ? { beeper: app.beeper.status() } : {}),
   });
 
   const admin: AdminApi = {
@@ -130,6 +131,7 @@ export function localAdmin(app: App, options: LocalAdminOptions): LocalAdmin {
       ensure: async () => ensureWebToken(tokenPath),
       rotate: async () => rotateWebToken(tokenPath),
     },
+    ...(app.beeper ? { beeper: app.beeper.admin } : {}),
   };
   return { admin, checkChain: () => chain.checkNow(), close: () => chain.close() };
 }

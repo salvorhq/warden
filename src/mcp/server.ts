@@ -81,8 +81,9 @@ function buildTracked(app: App, config: Config, agent: AgentRow, session: McpSes
   const tools = trackTools(server);
   // The key names the parts, so contexts with other parts in this process never share one schema.
   const [edits, driveEdits, gmail] = [app.calendarEdit !== null, app.driveEdit !== null, app.gmail !== null];
-  const resumed = () => shared(`resumeOutput${edits ? "+calendarEdit" : ""}${driveEdits ? "+driveEdit" : ""}${gmail ? "+gmail" : ""}`,
-    () => ({ ...resumeOutput, ...(edits ? editResumeFields : {}), ...(driveEdits ? driveEditResumeFields : {}), ...(gmail ? gmailResumeFields : {}) }));
+  const { beeper } = app;
+  const resumed = () => shared(`resumeOutput${edits ? "+calendarEdit" : ""}${driveEdits ? "+driveEdit" : ""}${gmail ? "+gmail" : ""}${beeper ? "+beeper" : ""}`,
+    () => ({ ...resumeOutput, ...(edits ? editResumeFields : {}), ...(driveEdits ? driveEditResumeFields : {}), ...(gmail ? gmailResumeFields : {}), ...(beeper ? beeper.resumeFields : {}) }));
   const reply = (r: CheckResponse) => toolReply(r, app.emailAccounts);
   // Self-hosted: every part is on. The hosted profile only removes parts.
   const can = capabilitiesOf(app.profile);
@@ -286,6 +287,7 @@ function buildTracked(app: App, config: Config, agent: AgentRow, session: McpSes
     ...(app.gmail ? { [GMAIL_WRITE_TOOLS]: registerGmailTools(server, app.gmail, context) } : {}),
   };
   for (const [tool, registered] of Object.entries(registerNotionTools(server, app, context))) sourceTools[`notion:${tool}`] = [registered];
+  if (app.beeper) sourceTools.beeper = app.beeper.registerTools(server, context);
   const applyToolSet = (snapshot: Readonly<Record<string, boolean>>): string[] => {
     const changed: string[] = [];
     for (const [source, tools] of Object.entries(sourceTools)) {

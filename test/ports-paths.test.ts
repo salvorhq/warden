@@ -95,7 +95,7 @@ describe("openContext, version 2", () => {
       expect((await context.admin.audit.verify()).ok).toBe(true);
       expect(await context.admin.connections.enabled()).toContain("vault");
       expect(context.admin.webToken.path).toBe(join(home, "web-token"));
-      expect(Object.keys(context.admin).sort()).toEqual(["agents", "approvals", "audit", "connections", "rules", "trust", "vault", "webToken"]);
+      expect(Object.keys(context.admin).sort()).toEqual(["agents", "approvals", "audit", "beeper", "connections", "rules", "trust", "vault", "webToken"]);
     } finally {
       context.close();
       context.close();

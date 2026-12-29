@@ -131,7 +131,7 @@ export function agentUsage(rows: AuditRow[], now: number) {
   const usage = new Map<string, Usage>();
   for (const { entry } of rows) {
     if (entry.agent === "owner" || entry.rule || entry.tool_change || entry.trust || entry.withdrawal ||
-      ["owner_decision", "request_expired", "check_request", "approve_request", "write_reconcile"].includes(entry.tool) ||
+      ["owner_decision", "request_expired", "check_request", "approve_request", "write_reconcile", "beeper_draft_ended"].includes(entry.tool) ||
       entry.write?.phase === "intent" || entry.write?.phase === "receipt") continue;
     const time = eventTime(entry);
     const item = usage.get(entry.agent) ?? { last: time, requests: 0 };

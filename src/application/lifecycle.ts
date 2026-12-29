@@ -265,15 +265,17 @@ export class Call {
   }
 
   /** Creates the pending request with the connector's payload. The purpose and the task come from the audit entry of this call. */
-  ask(input: { question: string | null; items: ApprovalItem[]; payload: unknown }): PendingRequest {
+  ask(input: { question: string | null; items: ApprovalItem[]; payload: unknown;
+    /** Hours until an unanswered request expires. Default: approval_ttl_hours. `approvedMinutes`: minutes from the approval to the expiry. */
+    ttlHours?: number | undefined; approvedMinutes?: number | undefined }): PendingRequest {
     if (input.payload !== undefined) this.connector.payload.check?.(input.payload, input.items);
     const request = this.deps.pending.create({
       agent: this.agent, question: input.question, purpose: this.entry.purpose!, taskId: this.entry.task_id, items: input.items,
       approvalMode: this.ctx.agent.approval_mode,
-      payload: input.payload === undefined ? null : { connector: this.connector.id, version: this.connector.payload.version, payload: input.payload,
+      payload: input.payload === undefined ? null : { connector: this.connector.id, version: this.connector.payload.version, payload: input.payload, approvedMinutes: input.approvedMinutes,
         ...(this.connector.payload.finished ? { finished: this.connector.payload.finished(input.payload) } : {}) },
       ...(this.connections !== undefined ? { connections: this.connections } : {}),
-    }, this.deps.approvalTtlHours);
+    }, input.ttlHours ?? this.deps.approvalTtlHours);
     this.bind(request);
     return request;
   }
@@ -669,6 +671,14 @@ export class Lifecycle {
   register<C extends AnyConnector>(connector: C): C {
     if (this.registry.has(connector.id)) throw new Error(`A connector with the id ${connector.id} exists already.`);
     this.registry.set(connector.id, connector as Connector);
+    const { clean } = connector.payload;
+    if (clean) {
+      this.deps.pending.cleanWith(connector.id, (version, payload) => {
+        const op = version === null ? null : connector.payload.read(version, payload);
+        // Nobody can run a request that the connector cannot read, so nothing of it stays.
+        return op === null ? null : clean(op);
+      });
+    }
     if (connector.payload.clear) this.deps.pending.clearWith(connector.id, connector.payload.version, connector.payload.clear);
     return connector;
   }

@@ -24,8 +24,8 @@ export const QUICKSTART: readonly (readonly [string, string])[] = [
 export const HELP_GROUPS: [heading: string, entries: HelpEntry[]][] = [
   ["Setup and help", [
     ["--version", "Show the Warden version"],
-    ["connect", "Choose an integration in a terminal", "[google|granola|notion|superlist|whatsapp] [args...]"],
-    ["doctor", "Check sources. --fix shows steps only", "[service|google|granola|notion|superlist|whatsapp]", "[--fix]", "[--json]"],
+    ["connect", "Choose an integration in a terminal", "[google|granola|notion|superlist|beeper|whatsapp] [args...]"],
+    ["doctor", "Check sources. --fix shows steps only", "[service|google|granola|notion|superlist|beeper|whatsapp]", "[--fix]", "[--json]"],
     ["help", "Show this text"],
     ["setup", "Step by step. --help lists every flag", "[--interactive]", "[--defaults]", "[--home <dir>]", "[--skip <step>]..."],
     ["setup --name <name>", "From flags. Asks only for a missing key", "[--alias <alias>]...", "[--no-tailscale]", "[--port 7410]",
@@ -42,7 +42,12 @@ export const HELP_GROUPS: [heading: string, entries: HelpEntry[]][] = [
     ["google reconsent", "Sign in again and add missing scopes", "[<id>]", "[--paste]"],
     ["google setup", "Check the Google sign-in setup", "[--host <dns-name>]", "[--write-config]"],
   ]],
-  ["Granola, Notion, Superlist and WhatsApp", [
+  ["Beeper, Granola, Notion, Superlist and WhatsApp", [
+    ["beeper accounts", "Choose the accounts that agents can use", "[<id>...]", "[--none]"],
+    ["beeper connect", "Connect to Beeper. It asks for the token", "[--url <address>]"],
+    ["beeper disconnect", "Delete the token and the Allow rules"],
+    ["beeper resolve <command-id>", "Close a send with no known result", "<--sent | --not-sent>"],
+    ["beeper status", "Show the connection and open sends", "[--json]"],
     ["granola check", "Compare tools with the pinned list", "[--accept]"],
     ["granola connect", "Sign in to Granola (read-only notes)", "[--paste]"],
     ["granola disconnect", "Delete the sign-in and its allow rules"],

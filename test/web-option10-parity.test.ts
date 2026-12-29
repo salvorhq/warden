@@ -1063,7 +1063,7 @@ describe("core web UI", () => {
     const table = between(page, '<table class="matrix">', "</table>");
     expect(table.indexOf("Notion")).toBeLessThan(table.indexOf("Gmail"));
     expect(table.match(/class="default-cell"/g)).toHaveLength(2);
-    expect(table.match(/<td colspan="2"><a [^>]+><svg [^>]+><path [^>]+><\/svg>Connect<\/a>/g)).toHaveLength(6);
+    expect(table.match(/<td colspan="2"><a [^>]+><svg [^>]+><path [^>]+><\/svg>Connect<\/a>/g)).toHaveLength(7);
     expect(table).not.toContain("Gmail for Codex");
     expect(page).toContain('<table class="matrix drive-table">');
     for (const id of ["defaults", "custom", "drive", "drive-full"]) {

@@ -45,15 +45,18 @@ describe("calendar tools over MCP", () => {
     const call = async (name: string, args: Record<string, unknown>) => {
       const r = await client.callTool({ name, arguments: args });
       expect(r.isError).not.toBe(true);
-      return r.structuredContent as { status: string; events: Array<{ uri: string; title: string }>; calendars: unknown[]; created: boolean };
+      return r.structuredContent as { status: string; events: Array<{ uri: string; title: string }>; calendars: unknown[]; created: boolean; pending: { request_id: string } | null };
     };
     expect((await call("gcal_list_calendars", { purpose: "Plan the week" })).calendars).toHaveLength(3);
     const events = await call("gcal_list_events", { time_min: "2026-10-15T00:00:00Z", time_max: "2026-10-22T00:00:00Z", purpose: "Plan the week" });
     expect(events.events.map((e) => e.title)).toEqual(["Planning with Sam", "Standup", "Day off"]);
     expect((await call("gcal_get_event", { event: events.events[0]!.uri, purpose: "Plan the week" })).events).toHaveLength(1);
-    const created = await call("gcal_create_event", { calendar: "family123@group.calendar.google.com", title: "Fictional lunch",
+    const asked = await call("gcal_create_event", { calendar: "family123@group.calendar.google.com", title: "Fictional lunch",
       start: "2026-10-20T12:00:00Z", end: "2026-10-20T13:00:00Z", purpose: "Book lunch" });
-    expect(created.created).toBe(true);
+    // A new event waits for the owner, also when the client shows forms.
+    expect(asked).toMatchObject({ created: false, pending: { request_id: expect.any(String) } });
+    app.owner.decide(asked.pending!.request_id, "allow_once");
+    expect((await call("check_request", { request_id: asked.pending!.request_id })).created).toBe(true);
   });
 
   it("owner approval: check_request returns the calendar fields after the owner allows", async () => {

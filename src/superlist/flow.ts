@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { canonicalJson, type AuditArgs, type AuditItem } from "../audit.js";
 import { checkShape, NO_EXACT_RULE, type Connector } from "../application/connector.js";
-import { approvalPath, approved, type CallContext } from "../application/context.js";
+import { approvalPath, approved, changePath, type CallContext } from "../application/context.js";
 import type { Call, Ledger, Lifecycle } from "../application/lifecycle.js";
 import { assertWholeRequestItem, ownerBase, pendingItems } from "../application/owner.js";
 import { RateLimit } from "../application/rate-limit.js";
@@ -349,7 +349,8 @@ export class SuperlistFlow {
   /** The caller is gone. A create that failed after its intent still gets its result entry first. */
   private gone(handle: Call, error: unknown): unknown {
     if (error instanceof WriteFailure) { if (!handle.settled) this.writeFailure(handle, error); }
-    else this.ended(handle);
+    // A create that still waits for the owner gets its entry too.
+    else if (!this.ended(handle) && handle.leftWaiting()) handle.fail(undefined);
     return error;
   }
 
@@ -486,13 +487,14 @@ export class SuperlistFlow {
       // the requests in one transaction too, so no request with its text can appear after that cleanup.
       request = handle.intent(() => {
         if (!this.connected(op)) throw new SuperlistConnectionError();
-        return handle.ask({ question: null, items: [{ uri: item, description: generic[op.tool], reason }], payload: op });
+        return handle.ask({ question: null, items: [{ uri: item, description: generic[op.tool], reason }], payload: op, reuse: op.write });
       });
     }
     // No form opens for a request that the shared check closes below.
     if (request && prompt && decision.kind === "ask" && !this.misfit(op, seen.list) && handle.request()?.items[0]?.state === "pending") {
       // Chat cannot approve a change, so a change waits for the owner's own answer.
-      const path = op.write && approvalPath(ctx) === "chat" ? "owner" : approvalPath(ctx);
+      const asked = op.write ? changePath(ctx) : approvalPath(ctx);
+      const path = op.write && asked === "chat" ? "owner" : asked;
       entry.approval_path = path;
       entry.weak = path === "chat";
       const result = await handle.prompt({ question: content.words, purpose: request.purpose, superlist: { write: op.write },

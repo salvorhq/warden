@@ -234,6 +234,14 @@ export class PendingStore {
       .map((r) => this.readRequest(r, !readOnly)).filter((r) => r.items.some((i) => i.state === "pending"));
   }
 
+  /** The requests of one agent and one connector that nobody answered yet, the oldest first. Read only: it leaves out a due request. */
+  listWaiting(agent: string, connector: string): PendingRequest[] {
+    const rows = statement(this.db, `SELECT * FROM pending_requests WHERE agent = ? AND expires_at > ?
+      AND id IN (SELECT request_id FROM pending_items WHERE state = 'pending') ORDER BY created_at, rowid`).all(agent, this.now().toISOString()) as StoredRequest[];
+    return rows.map((row) => this.readRequest(row, false))
+      .filter((request) => request.payload?.connector === connector && request.items.every((item) => item.state === "pending"));
+  }
+
   /**
    * The requests with an approved item that was not delivered yet, and no item that still waits.
    * The owner can withdraw such an approval. It applies a due expiry, as listOwner does.

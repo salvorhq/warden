@@ -36,7 +36,7 @@ const guests = (what: string) => z.array(z.string().trim().min(3).max(254)).max(
 const annotations = { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true };
 const reply = (r: CalendarEditResponse) => isMissingAccess(r) && r.message ? calendarNotConnectedError(r.message) : toolReply(r);
 
-/** The tools show only while a Google account holds the Calendar write scope, together with gcal_create_event. */
+/** The tools are always listed, together with gcal_create_event. A call without the Calendar write scope returns the reason. */
 export function registerCalendarEditTools(server: McpServer, flow: CalendarEditFlow, context: (extra: { signal: AbortSignal; requestId: string | number }) => CallContext | Promise<CallContext>): RegisteredTool[] {
   const outputSchema = () => shared("calendarEditOutput", () => calendarEditOutput);
   return [

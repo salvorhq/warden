@@ -425,6 +425,47 @@ async function accountB(expired = false) {
   } finally { rmSync(other, { recursive: true, force: true }); }
 }
 
+describe("Superlist: a new task in self-hosted Warden does not wait (HAR-125)", () => {
+  const start = () => {
+    const a = agent();
+    // The approver shows forms, and the call must not use it.
+    const run = (request: SuperlistRequest, more: Partial<CallContext> = {}) => app.superlist.run({ ...a.ctx, changesWait: false, ...more }, { purpose: PURPOSE }, request);
+    return { a, run };
+  };
+
+  it("returns the pending request with no form, and a repeated equal task gets the same request", async () => {
+    const { a, run } = start();
+    const first = await run(CREATE);
+    expect(first).toMatchObject({ status: "ok", superlist: null, pending: { request_id: expect.stringMatching(/^req_/) } });
+    expect(audit().at(-1)).toMatchObject({ approval_path: "owner", items: [{ outcome: "pending" }] });
+    const { request_id } = first.pending!;
+    expect((await run(CREATE)).pending!.request_id).toBe(request_id);
+    expect((await run({ ...CREATE, title: "Another title" } as SuperlistRequest)).pending!.request_id).not.toBe(request_id);
+    expect(a.approver.prompts).toHaveLength(0);
+    app.owner.decide(request_id, "allow_once");
+    expect((await app.superlist.resume({ ...a.ctx, changesWait: false }, request_id)).superlist?.created).toBeTruthy();
+    expect(fake.made).toHaveLength(1);
+  });
+
+  it("two equal reads get two requests", async () => {
+    const { run } = start();
+    const read = async () => (await run({ tool: "superlist_inbox" })).pending!.request_id;
+    expect(await read()).not.toBe(await read());
+  });
+
+  it("a caller that goes away leaves a pending entry, and its repeated call finds the request", async () => {
+    const { run } = start();
+    const gone = new AbortController();
+    const create = app.pending.create.bind(app.pending);
+    vi.spyOn(app.pending, "create").mockImplementationOnce((...args) => { const request = create(...args); gone.abort(); return request; });
+    await run(CREATE, { signal: gone.signal }).catch(() => null);
+    const [request] = app.owner.list();
+    expect(audit().at(-1)).toMatchObject({ tool: "superlist_create_task", status: "ok", note: "caller_gone", request_id: request!.id, items: [{ decision: "ask", outcome: "pending" }] });
+    expect((await run(CREATE)).pending!.request_id).toBe(request!.id);
+    expect(fake.made).toHaveLength(0);
+  });
+});
+
 describe("Superlist: what changes during a call (review 3)", () => {
   const waiting = async (request = CREATE) => { const a = agent("bot", { mode: "owner" }); return { a, id: (await a.run(request)).pending!.request_id }; };
   const state = (id: string) => app.pending.get(id)!.items[0]!.state;

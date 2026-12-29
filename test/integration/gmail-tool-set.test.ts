@@ -4,7 +4,7 @@ import { ToolListChangedNotificationSchema } from "@modelcontextprotocol/sdk/typ
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { GMAIL_MODIFY, GMAIL_READONLY } from "../../src/google/oauth.js";
 import { startHttp } from "../../src/http.js";
 import { makeApp, testConfig } from "../helpers.js";
@@ -48,37 +48,35 @@ async function connect() {
 const names = async (client: Client) => (await client.listTools()).tools.map((t) => t.name);
 const gmailTools = async (client: Client) => (await names(client)).filter((n) => n.startsWith("gmail_")).sort();
 
-describe("the Gmail write tools show only with gmail.modify", () => {
-  it("a read-only sign-in keeps its message tools and gets no write tool", async () => {
+describe("the Gmail write tools are always listed", () => {
+  it("a read-only sign-in keeps its message tools, and a write call names the command for the owner", async () => {
     app.googleTokens.save("work", token(GMAIL_READONLY));
     const { client } = await connect();
-    expect(await gmailTools(client)).toEqual([]);
+    expect(await gmailTools(client)).toEqual(WRITE_TOOLS);
     expect(await names(client)).toEqual(expect.arrayContaining(["search_messages", "get_messages"]));
-    expect(client.getInstructions()).not.toContain("gmail_send");
-    expect((await client.callTool(SEND)).isError).toBe(true);
+    expect(client.getInstructions()).toContain("gmail_send_message");
+    expect((await client.callTool(SEND)).structuredContent).toMatchObject({ status: "not_available", pending: null, message: expect.stringContaining("warden google reconsent work") });
     expect(box.calls).toEqual([]);
   });
 
-  it("the new scope shows the seven tools in an open session, and its loss hides them", async () => {
+  it("a scope change in an open session changes no tool and sends nothing", async () => {
     app.googleTokens.save("work", token(GMAIL_READONLY));
     const { client, changes } = await connect();
-    expect(await gmailTools(client)).toEqual([]);
-    app.googleTokens.save("work", token(`${GMAIL_READONLY} ${GMAIL_MODIFY}`));
-    await vi.waitFor(() => expect(changes.count).toBeGreaterThan(0), { timeout: 3000, interval: 20 });
-    expect(await gmailTools(client)).toEqual(WRITE_TOOLS);
-    const seen = changes.count;
-    app.googleTokens.save("work", token(GMAIL_READONLY));
-    await vi.waitFor(() => expect(changes.count).toBeGreaterThan(seen), { timeout: 3000, interval: 20 });
-    expect(await gmailTools(client)).toEqual([]);
-    expect((await client.callTool(SEND)).isError).toBe(true);
+    for (const scope of [`${GMAIL_READONLY} ${GMAIL_MODIFY}`, GMAIL_READONLY]) {
+      app.googleTokens.save("work", token(scope));
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      expect(await gmailTools(client)).toEqual(WRITE_TOOLS);
+    }
+    expect(changes.count).toBe(0);
   });
 
-  it("the MCP path hides the tools, also with the scope", async () => {
+  it("the MCP path keeps the tools, and a call names the command for the owner", async () => {
     app.googleTokens.save("work", token(GMAIL_MODIFY));
     const { client } = await connect();
-    expect(await gmailTools(client)).toEqual(WRITE_TOOLS);
     app.emailAccounts.setPath("work", "mcp");
-    await vi.waitFor(async () => expect(await gmailTools(client)).toEqual([]), { timeout: 3000, interval: 50 });
+    expect(await gmailTools(client)).toEqual(WRITE_TOOLS);
+    expect((await client.callTool(SEND)).structuredContent).toMatchObject({ status: "not_available", pending: null, message: expect.stringContaining("warden google path work api") });
+    expect(box.calls).toEqual([]);
   });
 
   it("a call goes through the MCP schemas: request, owner approval, check_request, one email", async () => {

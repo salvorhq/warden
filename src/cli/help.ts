@@ -70,6 +70,7 @@ export const HELP_GROUPS: [heading: string, entries: HelpEntry[]][] = [
     ["agent list", "Show agents without tokens"],
     ["agent remove <id>", "Revoke the agent token"],
     ["agent rename <old-id> <new-id>", "Keep the token, rules and requests"],
+    ["mcp stdio --url <address>", "Relay a stdio client to Warden", "(token in WARDEN_MCP_TOKEN)"],
     ["token rotate <agent-id|web|funnel>", "Replace a token. The old one stops"],
     ["token show <agent-id>", "Copy the saved token. --print prints it", "[--print]"],
     ["token show web", "Show the web access token"],

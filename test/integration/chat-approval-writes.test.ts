@@ -1,7 +1,7 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { ElicitRequestSchema, type ElicitResult } from "@modelcontextprotocol/sdk/types.js";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { CALENDAR_EVENTS, CALENDAR_READONLY, DRIVE, DRIVE_READONLY, GMAIL_MODIFY, GMAIL_READONLY } from "../../src/google/oauth.js";
 import { startHttp } from "../../src/http.js";
 import { makeApp, testConfig } from "../helpers.js";
@@ -15,13 +15,13 @@ import { MemoryNotionSource, WIKI } from "../helpers/fake-notion.js";
 /**
  * HAR-116. Chat approval is on by default, and it covers reads only. Each write tool of each connected service must stay off that
  * path, for an agent that had the native mode and for a new agent, over the real MCP transport.
+ * HAR-125. A write does not hold the call: a client with a short timeout would lose the request ID and try again.
  */
-type Reply = { status: string; message: string | null; pending: { message: string } | null };
+type Reply = { status: string; message: string | null; pending: { request_id: string; message: string } | null };
 const CONFIG = "sync_wait_seconds: 20\nprompt_wait_seconds: 20";
 const DECLINE: ElicitResult = { action: "decline" };
 
-/** `ownerOnly`: Warden never sends a form for it. */
-const WRITES: Array<[tool: string, args: Record<string, unknown>, ownerOnly?: true]> = [
+const WRITES: Array<[tool: string, args: Record<string, unknown>]> = [
   ["gcal_create_event", { title: "Fictional call", start: "2026-10-20T12:00:00Z", end: "2026-10-20T12:30:00Z" }],
   ["gcal_update_event", { event: uri("team"), title: "New title" }],
   ["gcal_delete_event", { event: uri("team") }],
@@ -31,7 +31,7 @@ const WRITES: Array<[tool: string, args: Record<string, unknown>, ownerOnly?: tr
   ["gdrive_update_file", { file: "gdrive:file:txtNotes", name: "renamed.txt" }],
   ["gdrive_move_file", { file: "gdrive:file:pdfScan", folder: "gdrive:folder:fldFinance" }],
   ["gdrive_trash_file", { file: file$("budget") }],
-  ["gdrive_trash_file", { file: folder$("finance") }, true],
+  ["gdrive_trash_file", { file: folder$("finance") }],
   ["gdrive_restore_file", { file: file$("old") }],
   ["gdrive_copy_file", { file: file$("budget"), folder: folder$("private"), name: "Budget copy" }],
   ["gdrive_share_file", { file: file$("budget"), email: KIM, role: "reader" }],
@@ -90,45 +90,41 @@ function former(): string {
 }
 const fresh = () => app.agents.add("bot").token;
 const state = (id: string) => app.pending.get(id)!.items[0]!.state;
-const requestId = () => vi.waitFor(() => {
-  const row = app.db.prepare("SELECT id FROM pending_requests").get() as { id: string } | undefined;
-  expect(row).toBeDefined();
-  return row!.id;
-}, { timeout: 5_000 });
 
-describe.each(WRITES)("%s %o", (tool, input, ownerOnly) => {
+describe.each(WRITES)("%s %o", (tool, input) => {
   const args = { ...input, purpose: "A fictional change" };
+
+  /** The call must come back long before the timeout of a client. sync_wait_seconds is 20 here. */
+  const quick = async <T>(work: Promise<T>): Promise<T> => {
+    const started = Date.now();
+    const r = await work;
+    expect(Date.now() - started).toBeLessThan(5_000);
+    return r;
+  };
 
   it.each([
     ["a former native agent, whose client declines forms", former, async () => DECLINE],
     ["a new agent, whose client has no forms", fresh, null],
-  ] as const)("%s: approve_request does not approve it, and the call waits for the owner", async (_name, make, answer) => {
+    ["a new agent, whose client shows forms", fresh, () => new Promise<ElicitResult>(() => undefined)],
+  ] as const)("%s: the call returns the pending request at once, and only the owner approves it, one time", async (_name, make, answer) => {
     const c = await connect(make(), answer);
-    let ended = false;
-    const open = c.call(tool, args).finally(() => { ended = true; });
-    const id = await requestId();
+    const first = await quick(c.call(tool, args));
+    expect(first).toMatchObject({ status: "ok", pending: { request_id: expect.stringMatching(/^req_/), message: expect.stringContaining("check_request") } });
+    const id = first.pending!.request_id;
+    expect(first.pending!.message).toContain(`warden approval show ${id}`);
+    expect(await quick(c.call("check_request", { request_id: id }))).toMatchObject({ status: "ok", pending: { request_id: id } });
+    // The same call again asks the owner nothing new, also with other words for the purpose.
+    expect((await quick(c.call(tool, args))).pending!.request_id).toBe(id);
+    expect((await quick(c.call(tool, { ...args, purpose: "The same change, in other words" }))).pending!.request_id).toBe(id);
+    expect(app.owner.list().map((r) => r.id)).toEqual([id]);
     expect((await c.approve(id)).message).toContain("needs the owner's own answer");
-    // The call did not end early with a question for the chat.
-    expect([state(id), written(), c.forms(), ended]).toEqual(["pending", 0, 0, false]);
+    expect([state(id), written(), c.forms()]).toEqual(["pending", 0, 0]);
+    expect(app.audit.tail(20).map((row) => row.entry.note)).not.toContain("operation_failed");
     app.owner.decide(id, "allow_once");
-    expect(await open).toMatchObject({ status: "ok", pending: null });
+    expect(await c.call("check_request", { request_id: id })).toMatchObject({ status: "ok", pending: null });
     expect([state(id), written()]).toEqual(["delivered", 1]);
+    await c.call("check_request", { request_id: id });
     await c.approve(id);
-    expect(written()).toBe(1);
-  });
-
-  it("a new agent, whose client shows forms: approve_request does not approve it, and a declined form denies it", async () => {
-    let close!: (answer: ElicitResult) => void;
-    const held = new Promise<ElicitResult>((resolve) => { close = resolve; });
-    const c = await connect(fresh(), () => held);
-    const open = c.call(tool, args);
-    const id = await requestId();
-    if (!ownerOnly) await vi.waitFor(() => expect(c.forms()).toBe(1), { timeout: 5_000 });
-    expect((await c.approve(id)).message).toContain("needs the owner's own answer");
-    expect([state(id), written()]).toEqual(["pending", 0]);
-    if (ownerOnly) app.owner.decide(id, "deny"); else close(DECLINE);
-    expect((await open).pending).toBeNull();
-    await c.approve(id);
-    expect([state(id), written(), c.forms()]).toEqual(["denied", 0, ownerOnly ? 0 : 1]);
+    expect([written(), c.forms()]).toEqual([1, 0]);
   });
 });

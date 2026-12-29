@@ -114,28 +114,16 @@ it("a former native agent cannot approve a write: the change waits for the owner
   expect(api.inserted).toEqual([]);
 });
 
-it("a new agent cannot approve a write: a declined form of a change is a denial, as before", async () => {
+it("a new agent cannot approve a write, and the write opens no form", async () => {
   const c = await connect(fresh("bot"));
-  const open = c.create();
-  const id = (await vi.waitFor(() => { const row = app.db.prepare("SELECT id FROM pending_requests").get() as { id: string } | undefined; expect(row).toBeDefined(); return row!; })).id;
-  await open;
-  expect([state(id), c.forms()]).toEqual(["denied", 1]);
-  await c.call("approve_request", { request_id: id, decision: "allow_once" });
-  expect([state(id), api.inserted]).toEqual(["denied", []]);
-});
-
-it("a new agent cannot approve a write while its form is open", async () => {
-  let close!: (answer: ElicitResult) => void;
-  const held = new Promise<ElicitResult>((resolve) => { close = resolve; });
-  const c = await connect(fresh("bot"), () => held);
-  const open = c.create();
+  await c.create();
   const id = await waitingId();
-  await vi.waitFor(() => expect(c.forms()).toBe(1), { timeout: 5_000 });
+  expect([state(id), c.forms()]).toEqual(["pending", 0]);
   const r = await c.call("approve_request", { request_id: id, decision: "allow_once" });
   expect(r).toMatchObject({ created: false, message: expect.stringContaining("needs the owner's own answer") });
-  expect([state(id), api.inserted]).toEqual(["pending", []]);
-  close(DECLINE);
-  await open;
+  expect([state(id), api.inserted, c.forms()]).toEqual(["pending", [], 0]);
+  app.owner.decide(id, "deny");
+  await c.call("check_request", { request_id: id });
   expect([state(id), api.inserted]).toEqual(["denied", []]);
 });
 

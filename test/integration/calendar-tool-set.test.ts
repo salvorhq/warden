@@ -16,8 +16,6 @@ import { FakeCalendarApi } from "../helpers/fake-calendar.js";
 import { MemorySource } from "../helpers/fake-granola.js";
 
 const GCAL = ["gcal_create_event", "gcal_delete_event", "gcal_get_event", "gcal_list_calendars", "gcal_list_events", "gcal_respond_event", "gcal_update_event"];
-/** the read tools are always listed. the tools that add, change, delete or answer an event need the Calendar write scope. */
-const GCAL_READ = ["gcal_get_event", "gcal_list_calendars", "gcal_list_events"];
 const GRANOLA = ["granola_ask", "granola_get_meeting", "granola_get_transcript", "granola_list_folders", "granola_list_meetings"];
 /** A distinct, fictional account ID, so that a test can prove that no error message names it. */
 const ACCOUNT = "acct-fictional7";
@@ -78,12 +76,12 @@ const READ_CALLS = [["gcal_list_calendars", P], ["gcal_list_events", P], ["gcal_
 const CALLS = [...READ_CALLS, ["gcal_create_event", NEW_EVENT]] as const;
 const errorText = (r: Awaited<ReturnType<Client["callTool"]>>) => (r.content as Array<{ type: string; text: string }>)[0]!.text;
 
-describe("Calendar read tools are always visible", () => {
-  it("lists the gcal_* read tools with no Google account, and each call returns the not-connected error", async () => {
+describe("Calendar tools are always visible", () => {
+  it("lists the gcal_* tools with no Google account, and each call returns the not-connected error", async () => {
     app.emailAccounts.remove(ACCOUNT);
     const { client } = await connect();
-    expect(await toolsWith(client, "gcal_")).toEqual(GCAL_READ);
-    for (const [name, args] of READ_CALLS) {
+    expect(await toolsWith(client, "gcal_")).toEqual(GCAL);
+    for (const [name, args] of CALLS) {
       const r = await client.callTool({ name, arguments: args });
       expect(r.isError).toBe(true);
       expect(errorText(r)).toContain("Google Calendar access is not connected");
@@ -91,27 +89,24 @@ describe("Calendar read tools are always visible", () => {
       expect(errorText(r)).toContain("warden google connect");
       expect(errorText(r)).not.toMatch(/disabled|not found/);
     }
-    // the hidden write tool is refused by the SDK, before the flow and Google.
-    expect((await client.callTool({ name: "gcal_create_event", arguments: NEW_EVENT })).isError).toBe(true);
     expect(api.calls).toEqual([]);
   });
 
-  it("lists the gcal_* read tools with a Gmail-only token, and each call returns the not-connected error", async () => {
+  it("lists the gcal_* tools with a Gmail-only token, and each call returns the not-connected error", async () => {
     app.googleTokens.save(ACCOUNT, token(GMAIL_READONLY));
     const { client } = await connect();
-    expect(await toolsWith(client, "gcal_")).toEqual(GCAL_READ);
-    for (const [name, args] of READ_CALLS) {
+    expect(await toolsWith(client, "gcal_")).toEqual(GCAL);
+    for (const [name, args] of CALLS) {
       const r = await client.callTool({ name, arguments: args });
       expect(r.isError).toBe(true);
       expect(errorText(r)).toContain("Google Calendar access is not connected");
       expect(errorText(r)).toContain(SERVICES);
       expect(errorText(r)).not.toMatch(/disabled|not found/);
     }
-    expect((await client.callTool({ name: "gcal_create_event", arguments: NEW_EVENT })).isError).toBe(true);
     expect(api.calls).toEqual([]);
   });
 
-  it("after a disconnect, the read tools stay and a call returns the not-connected error", async () => {
+  it("after a disconnect, the tools stay and a call returns the not-connected error", async () => {
     app.googleTokens.save(ACCOUNT, token(ALL_SCOPES));
     const { client } = await connect();
     expect(await toolsWith(client, "gcal_")).toEqual(GCAL);
@@ -120,7 +115,8 @@ describe("Calendar read tools are always visible", () => {
     const r = await client.callTool({ name: "gcal_list_events", arguments: P });
     expect(r.isError).toBe(true);
     expect(errorText(r)).toContain(SERVICES);
-    await waitFor(async () => JSON.stringify(await toolsWith(client, "gcal_")) === JSON.stringify(GCAL_READ));
+    await settle();
+    expect(await toolsWith(client, "gcal_")).toEqual(GCAL);
   });
 
   it("Google's scope refusal at call time returns the not-connected error", async () => {
@@ -193,9 +189,9 @@ describe("No error message names the Google account ID", () => {
 });
 
 describe("Calendar and tools/list_changed", () => {
-  it("a read-only Calendar connect or disconnect sends no tools/list_changed and keeps the read tools", async () => {
+  it("a read-only Calendar connect or disconnect sends no tools/list_changed and keeps the tools", async () => {
     const { client, changes } = await connect();
-    expect(await toolsWith(client, "gcal_")).toEqual(GCAL_READ);
+    expect(await toolsWith(client, "gcal_")).toEqual(GCAL);
     app.googleTokens.save(ACCOUNT, token(READ_SCOPES));
     await settle();
     app.emailAccounts.setStatus(ACCOUNT, "needs_reconnect");
@@ -203,19 +199,18 @@ describe("Calendar and tools/list_changed", () => {
     app.googleTokens.remove(ACCOUNT);
     await settle();
     expect(changes.count).toBe(0);
-    expect(await toolsWith(client, "gcal_")).toEqual(GCAL_READ);
+    expect(await toolsWith(client, "gcal_")).toEqual(GCAL);
   });
 
-  it("the Calendar write scope shows gcal_create_event, and losing it hides the tool again", async () => {
+  it("a new or a lost Calendar write scope sends no tools/list_changed and keeps the tools", async () => {
     app.googleTokens.save(ACCOUNT, token(READ_SCOPES));
     const { client, changes } = await connect();
-    expect(await toolsWith(client, "gcal_")).toEqual(GCAL_READ);
-    app.googleTokens.save(ACCOUNT, token(ALL_SCOPES));
-    await waitFor(() => changes.count === 1);
-    expect(await toolsWith(client, "gcal_")).toEqual(GCAL);
-    app.googleTokens.save(ACCOUNT, token(READ_SCOPES));
-    await waitFor(() => changes.count === 2);
-    expect(await toolsWith(client, "gcal_")).toEqual(GCAL_READ);
+    for (const scope of [ALL_SCOPES, READ_SCOPES]) {
+      app.googleTokens.save(ACCOUNT, token(scope));
+      await settle();
+      expect(await toolsWith(client, "gcal_")).toEqual(GCAL);
+    }
+    expect(changes.count).toBe(0);
   });
 
   it("a Calendar connect and disconnect does not break tools/list_changed for Granola", async () => {
@@ -229,22 +224,23 @@ describe("Calendar and tools/list_changed", () => {
     new GranolaVault(granolaDir).remove();
     await waitFor(() => changes.count === 2);
     expect(await toolsWith(client, "granola_")).toEqual([]);
-    expect(await toolsWith(client, "gcal_")).toEqual(GCAL_READ);
+    expect(await toolsWith(client, "gcal_")).toEqual(GCAL);
     await settle();
     expect(changes.count).toBe(2);
   });
 });
 
-describe("A read-only Calendar account gets the read tools only", () => {
-  it("lists the read tools, the reads reach Google, and the session instructions name only the read tools", async () => {
+describe("A read-only Calendar account", () => {
+  it("lists every tool, the reads reach Google, and the session instructions name the write tools", async () => {
     app.googleTokens.save(ACCOUNT, token(READ_SCOPES));
     app.rules.setOwnerRule("client-bot", "gcal:*", "allow", "*");
     const { client } = await connect();
-    expect(await toolsWith(client, "gcal_")).toEqual(GCAL_READ);
+    expect(await toolsWith(client, "gcal_")).toEqual(GCAL);
     const instructions = client.getInstructions() ?? "";
     expect(instructions).toContain("Google Calendar events");
     expect(instructions).toContain("gcal_list_events");
-    expect(instructions).not.toContain("gcal_create_event");
+    expect(instructions).toContain("gcal_create_event");
+    expect(instructions).not.toContain("cannot add events");
     const r = await client.callTool({ name: "gcal_list_calendars", arguments: P });
     expect(r.isError).toBeFalsy();
     expect(r.structuredContent).toMatchObject({ status: "ok" });
@@ -252,17 +248,17 @@ describe("A read-only Calendar account gets the read tools only", () => {
     expect(api.calls).toContain("calendars");
   });
 
-  it("refuses a call to the hidden gcal_create_event, and nothing reaches Google", async () => {
+  it("refuses gcal_create_event with the read-only tool error, and nothing reaches Google", async () => {
     app.googleTokens.save(ACCOUNT, token(READ_SCOPES));
     const { client } = await connect();
     const r = await client.callTool({ name: "gcal_create_event", arguments: NEW_EVENT });
     expect(r.isError).toBe(true);
-    expect(errorText(r)).toContain("gcal_create_event");
+    expect(errorText(r)).toContain("Google Calendar is read only for this Google account");
     expect(api.calls).toEqual([]);
     expect(api.inserted).toEqual([]);
   });
 
-  it("with a full account too: gcal_create_event shows, and a new event on the read-only account gets the read-only tool error", async () => {
+  it("with a full account too: a new event on the read-only account gets the read-only tool error", async () => {
     app.googleTokens.save(ACCOUNT, token(READ_SCOPES));
     app.emailAccounts.add("work", "alex@work.example", "api");
     app.emailAccounts.setStatus("work", "ok");

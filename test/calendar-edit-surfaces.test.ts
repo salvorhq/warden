@@ -37,13 +37,13 @@ async function connect(app: AnyTenantContext, id = "claude-code") {
 type Result = { isError?: boolean; structuredContent?: Record<string, unknown>; content: Array<{ text: string }> };
 
 describe("the MCP tools", () => {
-  it("show with the Calendar write scope only", async () => {
+  it("show with and without the Calendar write scope", async () => {
     for (const scope of [undefined, READ]) {
       const s = setup(scope ? { scope } : {});
       const { client, close } = await connect(s.app);
       const names = (await client.listTools()).tools.map((t) => t.name);
-      for (const tool of [...TOOLS, "gcal_create_event"]) expect(names.includes(tool), tool).toBe(!scope);
-      for (const tool of TOOLS) expect((client.getInstructions() ?? "").includes(tool)).toBe(!scope);
+      for (const tool of [...TOOLS, "gcal_create_event"]) expect(names, tool).toContain(tool);
+      for (const tool of TOOLS) expect(client.getInstructions()).toContain(tool);
       await close();
     }
   });

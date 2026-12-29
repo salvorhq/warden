@@ -23,6 +23,7 @@ const NEW_SYNTAX = `
   audit tail [n] [--utc] [-f | --follow] [--json] | verify
   bridge disconnect [--local-only] | pause | resume | start | status [--json]
   bridge pair [--url <origin>] [--label <name>]
+  mcp stdio --url <address>
   chat label <chat> <label> | unlabel <chat> <label>
   chat list [--recent] [--label <name>] [--archived]
   label list
@@ -179,7 +180,7 @@ describe("usage text", () => {
 
   it("puts every command under a noun, except the top-level commands", async () => {
     const nouns = new Set(["agent", "approval", "audit", "bridge", "chat", "label", "data", "email", "feedback", "funnel", "google", "granola",
-      "notion", "rule", "service", "superlist", "token", "trust", "vault", "web", "whatsapp"]);
+      "mcp", "notion", "rule", "service", "superlist", "token", "trust", "vault", "web", "whatsapp"]);
     for (const line of NEW_SYNTAX.trim().split("\n")) {
       const [first, second] = line.trim().split(" ");
       if (line.trim() === "approval" || ["approve", "connect", "setup", "uninstall", "update", "doctor", "help", "--version"].includes(first!)) continue;

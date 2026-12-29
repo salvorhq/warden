@@ -10,11 +10,17 @@ import { renderApprovalDetail } from "../src/cli/detail-views.js";
 import { renderApprovals } from "../src/cli/list-views.js";
 import { sweepFinished } from "../src/cli/service.js";
 import { plainUi } from "../src/cli/ui.js";
+import { createWebFetchHandler } from "../src/handlers/web.js";
+import { LOCAL_TENANT } from "../src/ports/auth.js";
+import { LocalConfigProvider } from "../src/ports/config.js";
+import { localAdmin } from "../src/runtime/local-admin.js";
 import { connectSuperlist } from "../src/superlist/connect.js";
 import { SuperlistVault } from "../src/superlist/credentials.js";
 import type { SuperlistRequest } from "../src/superlist/flow.js";
 import { SuperlistSource } from "../src/superlist/source.js";
+import { WebOriginPolicy } from "../src/transports/origin.js";
 import type { ApprovalPrompt, ApprovalResult } from "../src/types.js";
+import { DiskAssetManifest } from "../src/web/assets.js";
 import { approvalPage, approvalsPage, heroCard, queuePreview, withdrawQuestion } from "../src/web/pages/approvals.js";
 import { FakeApprover, makeApp } from "./helpers.js";
 import { ACME, CLIENTS, HOME, NEW_TASK, ORPHAN, startFakeSuperlist, T_BRIEF, T_BULB, T_INBOX } from "./helpers/fake-superlist.js";
@@ -270,6 +276,88 @@ describe("Superlist list names on approvals", () => {
     const page = approvalPage(app.owner.show(r.pending!.request_id), "csrf", clock).html;
     expect(page).toContain("&#60;b&#62;");
     expect(page).not.toContain("<b>");
+  });
+});
+
+describe("Superlist lists in the approval queue", () => {
+  const READ = { tool: "superlist_get_list", list_uuid: ACME } as const;
+  const SCOPE = "Its tasks, due dates and the names of the lists in it";
+  /** The queue row of one request, below a newer request that takes the large card. */
+  const rowOf = (id: string) => {
+    const request = app.owner.show(id);
+    const newer = { ...request, id: "newer", created_at: new Date(clock + 1000).toISOString() };
+    return approvalsPage([newer, request], clock, [], "csrf", 10).html.split("<tbody>")[1]!.split("</tbody>")[0]!;
+  };
+  /** Sends the bulk form of the owner with "Allow once". */
+  const bulkAllow = async (id: string) => {
+    const own = localAdmin(app, { settings: new LocalConfigProvider(join(home, "config.yaml")), webTokenPath: join(home, "web-token"), chain: {} });
+    const host = "owner.warden.example";
+    const csrf = "c".repeat(43);
+    try {
+      const handler = createWebFetchHandler(app, { tenant: LOCAL_TENANT, ownerAuth: { authenticate: async () => ({ tenant: LOCAL_TENANT, user: "sam", csrf }) },
+        admin: own.admin, assets: new DiskAssetManifest(), originPolicy: new WebOriginPolicy(new Set([host])) });
+      return await handler(new Request(`https://${host}/approvals/bulk`, { method: "POST",
+        headers: { host, origin: `https://${host}`, "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ csrf, decision: "allow_once", request: id }).toString() }));
+    } finally { own.close(); }
+  };
+  const expectInline = async (id: string) => {
+    const row = rowOf(id);
+    expect(row).toContain('value="allow_once"');
+    expect(row).not.toContain("data-deny-only");
+    // Without this class, no style cuts the texts of the row.
+    expect(row).not.toContain("review-required");
+    expect(row.split("</div></div></td>")[0]).not.toContain("…");
+    expect((await bulkAllow(id)).headers.get("location")).toBe("/approvals?ok=bulk-decided");
+    expect(app.owner.show(id).items[0]!.state).toBe("approved_once");
+  };
+  const expectDetails = async (id: string) => {
+    const row = rowOf(id);
+    expect(row).not.toContain('value="allow_once"');
+    expect(row).toContain("data-deny-only");
+    expect(row).toContain('class="request list-row review-required"');
+    const answer = await bulkAllow(id);
+    expect(answer.status).toBe(409);
+    expect(await answer.text()).toContain("Open Details");
+    expect(app.owner.show(id).items[0]!.state).toBe("pending");
+  };
+
+  it.each([["Acme launch", "Read “Acme launch”"], [" ", "Read a Superlist list"], ["N".repeat(93), `Read “${"N".repeat(93)}”`]])(
+    "a read of the list %j shows everything in its row, and allows it there and in bulk", async (name, title) => {
+      fake.state.titles[ACME] = name;
+      const id = (await agent("bot", { mode: "owner" }).run(READ)).pending!.request_id;
+      const row = rowOf(id);
+      for (const text of [`>${title}</a>`, `<bdi class="list-id">${ACME}</bdi>`, `<p class="lines">${SCOPE}</p>`, PURPOSE]) expect(row).toContain(text);
+      await expectInline(id);
+    });
+
+  it("a read requires Details when its row cannot show the full name or the full purpose", async () => {
+    const a = agent("bot", { mode: "owner" });
+    fake.state.titles[ACME] = "N".repeat(94);
+    await expectDetails((await a.run(READ)).pending!.request_id);
+    fake.state.titles[ACME] = "Acme launch";
+    await expectDetails((await app.superlist.run(a.ctx, { purpose: "p".repeat(161) }, READ)).pending!.request_id);
+  });
+
+  it("a read requires Details when its question does not say what it covers", async () => {
+    const id = (await agent("bot", { mode: "owner" }).run(READ)).pending!.request_id;
+    makeOlder(id, "Read the Superlist list “Acme launch”: other words");
+    await expectDetails(id);
+  });
+
+  it("a new task requires Details, and its row shows the purpose also after long notes", async () => {
+    const a = agent("bot", { mode: "owner" });
+    for (const notes of [null, "n".repeat(500)]) {
+      const id = (await a.run({ ...CREATE, notes })).pending!.request_id;
+      expect(rowOf(id)).toContain(`<p class="lines">${PURPOSE}</p>`);
+      await expectDetails(id);
+    }
+  });
+
+  it("the style sheet cuts the texts of a list row only when the owner must open Details", () => {
+    const css = readFileSync(new URL("../web/assets/app.css", import.meta.url), "utf8");
+    expect(css).toMatch(/^\.request\.review-required :is\(\.request-title,\.lines\) \{[^}]*text-overflow: ellipsis/m);
+    expect(css).not.toMatch(/\.list-row[^{]*\{[^}]*(nowrap|hidden|ellipsis|line-clamp)/);
   });
 });
 

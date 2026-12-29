@@ -67,6 +67,7 @@ function untab(line: string): string {
 export const CREATE_HEADLINE = "Create a Superlist task";
 const CREATE_LIST = `${CREATE_HEADLINE}\nList: `;
 const READ_LIST = "Read the Superlist list ";
+const LIST_SCOPE = "its tasks, due dates and the names of the lists in it";
 
 /**
  * The whole task, for the owner. Each field starts on its own line. Each line of the notes starts with "| ", so a note
@@ -86,7 +87,7 @@ export function createWords(call: CreateCall, listName: string | null): string {
 
 export const readWords = {
   lists: "List your Superlist lists: names and dates only, no tasks",
-  list: (name: string, id: string) => `${READ_LIST}${listLabel(name, id)}: its tasks, due dates and the names of the lists in it`,
+  list: (name: string, id: string) => `${READ_LIST}${listLabel(name, id)}: ${LIST_SCOPE}`,
   inbox: "Read your Superlist inbox: its tasks and due dates",
   task: (name: string) => `Read the Superlist task ${quoted(name)} and its notes`,
   search: (query: string) => `Search Superlist for ${quoted(query)}: names of tasks and lists only`,
@@ -117,6 +118,11 @@ export function approvalList(resource: string | undefined, question: string | nu
   if (!id) return null;
   const name = listField(question ?? "")?.label;
   return { id, name, label: name ? `${name} (${id})` : id };
+}
+
+/** What a read of a list covers, from the end of its question. Null when the question does not say it. */
+export function listReadScope(question: string | null): string | null {
+  return question?.startsWith(READ_LIST) && question.endsWith(`: ${LIST_SCOPE}`) ? LIST_SCOPE : null;
 }
 
 export function approvalResource(resource: string, question: string | null): string {

@@ -8,7 +8,7 @@ import { EDIT_CARD, NO_EXACT_RULE, type OwnerSummary } from "../../application/c
 import { GMAIL_CARD, type GmailCard } from "../../gmail/text.js";
 import { BEEPER_REQUEST_ITEM } from "../../beeper/uri.js";
 import { EVENT_URI } from "../../calendar/uri.js";
-import { approvalList, previewQuestion } from "../../superlist/summary.js";
+import { approvalList, listReadScope, previewQuestion } from "../../superlist/summary.js";
 import { CALENDAR_REQUEST_ITEM } from "../../messages/types.js";
 import { fullLine, oneLine } from "../../text.js";
 import { checkRuleInput, isWriteOperation, RuleInputError } from "../rule-changes.js";
@@ -221,6 +221,19 @@ function exactLine(value: string, limit: number) {
   return { text: `${text}…`, cut: true };
 }
 
+/** The texts in the row of a request for one Superlist list. `complete`: the title is short, and the row says what a read covers. */
+function listPreview(r: OwnerSummary, resource: string | undefined, summary: string) {
+  const list = r.unreadable ? null : approvalList(resource, r.question);
+  if (!list) return null;
+  const create = r.operation?.op === "create";
+  const title = `${create ? "Create task in" : "Read"} ${list.name ?? "a Superlist list"}`;
+  const scope = listReadScope(r.question);
+  // The first two lines of a create question already appear above the task details. The purpose has its own line, so long notes cannot hide it.
+  const lines = create ? [queueLine(r.question?.split("\n").slice(2).join(" · ") ?? "", 160).text, queueLine(r.purpose ?? "", 160).text]
+    : [scope ? sentenceCase(scope) : "", summary];
+  return { id: list.id, title, lines: lines.filter(Boolean), complete: title.length <= 100 && (create || scope !== null) };
+}
+
 /** The queue and the bulk handler must agree on what the owner can see before allowing a request. */
 export function queuePreview(r: OwnerSummary, nameOf: AgentNamer = agentName) {
   const first = r.items.find((item) => item.state === "pending");
@@ -229,36 +242,33 @@ export function queuePreview(r: OwnerSummary, nameOf: AgentNamer = agentName) {
   const line = r[EDIT_CARD] ? exactLine : queueLine;
   const title = line(questionTitle(shown, nameOf), 100);
   const summary = line([r[EDIT_CARD] ? details.replaceAll("\n", " · ") : details, first?.description || first?.resource, r.purpose].filter(Boolean).join(" · "), 160);
-  const review = isWriteOperation(r.operation?.op) || r.operation?.op === "send" || r[GMAIL_CARD] !== undefined || r.items.length > 1 || title.cut || summary.cut;
+  const list = listPreview(r, first?.resource, summary.text);
+  // The row of a list does not show the title above. It shows its own title, the ID and the scope.
+  const review = isWriteOperation(r.operation?.op) || r.operation?.op === "send" || r[GMAIL_CARD] !== undefined || r.items.length > 1 || (list ? !list.complete : title.cut) || summary.cut;
   const label = question || r.operation ? `${title.text.replace(/\.$/, "")} from ${nameOf(r.agent)}` : title.text;
-  return { title: title.text, summary: summary.text, review, label };
+  return { title: title.text, summary: summary.text, review, label, list };
 }
 
-/** The ID has its own grid row. Only the name and the context can end in an ellipsis. */
-function listRow(r: OwnerSummary, sort: ApprovalSort, list: NonNullable<ReturnType<typeof approvalList>>, summary: string): Raw {
-  const create = r.operation?.op === "create";
-  const title = `${create ? "Create task in" : "Read"} ${list.name ?? "a Superlist list"}`;
-  // The first two lines of a create question already appear above the task details.
-  const context = create ? queueLine(r.question?.split("\n").slice(2).join(" · ") ?? "", 160).text : summary;
-  return html`<div class="request list-row">${serviceIcon("superlist")}<div>
-<span class="request-title"><span class="sr">Superlist </span><a class="subject" href="/approvals/${r.id}${sortQuery(sort)}">${title}</a></span>
+/** The ID has its own grid row and is never cut. The other texts wrap too, but a row that needs Details can end them in an ellipsis. */
+function listRow(r: OwnerSummary, sort: ApprovalSort, { list, review }: { list: NonNullable<ReturnType<typeof listPreview>>; review: boolean }): Raw {
+  return html`<div class="request list-row${review ? " review-required" : ""}">${serviceIcon("superlist")}<div>
+<span class="request-title"><span class="sr">Superlist </span><a class="subject" href="/approvals/${r.id}${sortQuery(sort)}">${list.title}</a></span>
 <bdi class="list-id">${list.id}</bdi>
-<p class="lines">${context}</p></div></div>`;
+${list.lines.map((line) => html`<p class="lines">${line}</p>`)}</div></div>`;
 }
 
 function requestRow(r: OwnerSummary, now: number, csrf: string, sort: ApprovalSort, nameOf: AgentNamer, hosted: boolean): Raw {
   const service = serviceOfRequest(r);
   const pending = r.items.filter((item) => item.state === "pending");
-  const { title, summary, review, label } = queuePreview(r, nameOf);
+  const { title, summary, review, label, list } = queuePreview(r, nameOf);
   const calendar = hosted ? null : calendarView(r);
   const chat = chatView(r);
-  const list = !r.unreadable && approvalList(pending[0]?.resource, r.question);
   const heading = calendar?.heading ?? chat?.title;
   const actions = answers(r, csrf, sort, { label: heading !== undefined ? `${heading} from ${nameOf(r.agent)}` : label, review }, undefined, hosted);
   const count = r.unreadable ? "Deny only" : pending.length > 1 ? plural(pending.length, "item", "items") : "";
   return html`<tr data-request>
 <td>${pickBox(r, review, hosted, calendar?.heading)}</td>
-<td>${list ? listRow(r, sort, list, summary) : calendar ? html`<div class="request calendar-row">${serviceIcon(service)}<div>
+<td>${list ? listRow(r, sort, { list, review }) : calendar ? html`<div class="request calendar-row">${serviceIcon(service)}<div>
 <span class="request-title"><span class="sr">Google Calendar </span><a class="subject exact" href="/approvals/${r.id}${sortQuery(sort)}">${calendar.heading}</a></span>
 <p class="lines">${calendar.summary}</p></div></div>` : html`<div class="request${review ? " review-required" : ""}${chat ? " chat-row" : ""}">${serviceIcon(service)}<div><span class="request-title">${chat ? html`<span class="sr">${SERVICE_NAME[service]} </span>` : `${SERVICE_NAME[service]} · `}<a class="subject" href="/approvals/${r.id}${sortQuery(sort)}">${chat?.title ?? titleText(r, title)}</a></span>
 ${count ? html`<span class="count">${count}</span>` : ""}${chat && !review ? chat.about() : ""}${chat?.line ?? html`<p class="${r[EDIT_CARD] ? "lines exact" : "lines"}">${summary}</p>`}</div></div>`}</td>

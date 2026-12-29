@@ -34,18 +34,20 @@ const SELF_HOSTED_LABEL: Partial<Record<string, string>> = {
   move: "Moving (Notion or Drive files), or changing Gmail labels",
   delete: "Deleting (Notion, calendar events and Gmail with Deny or Ask only, or moving Drive files to the trash with Deny only)",
 };
+/** The label of a hosted service that offers Superlist. */
+const HOSTED_CREATE_LABEL = "Adding (Notion pages, calendar events, Drive files or Superlist tasks)";
 /** A change. Only a rule for that exact change can allow it. */
 const isChange = (op: string): boolean => WRITE_OPS.has(op as NotionOp) || op === "copy" || op === "restore";
 /**
  * The choices for a rule on `resource`. Without it: the add form, for every source. The hosted service has no opt-in for Drive.
  * It only reads Gmail, so no change of it is a choice there. A saved value stays.
- * It only reads Superlist too, and a rule on another kind of request has no effect there. So the edit form has only the kinds
+ * In Superlist, an agent can only search, read and add a task. A rule on another kind has no effect. So the edit form has only the kinds
  * that exist, and the add form marks the others (`mark`): its script takes them away for Superlist (app.js). The server checks it again.
  */
 const operationOptions = (value: string, hosted: boolean, resource?: string, mark = false) => {
   const id = hosted && resource !== undefined ? connectorOf(resource) : null;
   return OPERATIONS.filter(([o]) => !(hosted && isOptIn(o)) && (id !== "gmail" || o === value || !isChange(o)) && (id !== "superlist" || SUPERLIST_RULE_OPERATIONS.includes(o)))
-    .map(([o, label]) => html`<option value="${o}"${mark && !SUPERLIST_RULE_OPERATIONS.includes(o) ? raw(" data-not-superlist") : ""}${selected(value === o)}>${(hosted ? undefined : SELF_HOSTED_LABEL[o]) ?? label}</option>`);
+    .map(([o, label]) => html`<option value="${o}"${mark && !SUPERLIST_RULE_OPERATIONS.includes(o) ? raw(" data-not-superlist") : ""}${selected(value === o)}>${(!hosted ? SELF_HOSTED_LABEL[o] : o !== "create" ? undefined : id === "superlist" ? "Adding tasks" : mark ? HOSTED_CREATE_LABEL : undefined) ?? label}</option>`);
 };
 /** The words for a saved rule on a calendar, on Google Drive or on Gmail that names a change. */
 const CALENDAR_LABEL: Partial<Record<string, string>> = { update: "Changing calendar events", delete: "Deleting calendar events" };

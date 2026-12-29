@@ -12,6 +12,7 @@ import { ensureWebToken } from "../src/web/auth.js";
 import { connectionsPage, needAttention, type ConnectionsView } from "../src/web/pages.js";
 import { editRulePage, rulesPage, ruleRemoval } from "../src/web/pages/rules.js";
 import { startWeb } from "../src/web/server.js";
+import { RuleChanges, SELF_HOSTED_WRITES, SOURCE_WRITES } from "../src/web/rule-changes.js";
 import { headline } from "../src/web/activity.js";
 import { TARGET_FORM } from "../src/web/targets.js";
 import { gmailTargets, newGmailPhrases, ruleSentence, verbTable } from "../src/web/words.js";
@@ -121,19 +122,24 @@ describe("words", () => {
   });
 });
 
-it("the rule editor, the question and the help say that an Ask for all email also asks before a new draft", () => {
-  for (const hosted of [true, false]) {
+it("the owner can save an Ask and a Deny for new drafts, and the pages name it", () => {
+  for (const [hosted, sources] of [[false, SELF_HOSTED_WRITES], [true, SOURCE_WRITES]] as const) {
     const { app } = appWith(GMAIL_MODIFY);
-    app.rules.setOwnerRule("*", "email:*", "ask", "*");
-    const rule = app.rules.list()[0]!;
-    const sentence = "Always ask before any agent reads or saves a new draft in all your email";
-    const edit = editRulePage(rule, [], "csrf", undefined, undefined, [rule], undefined, [], undefined, hosted).html;
-    expect(edit).toContain(`Now: ${sentence}.`);
-    expect(/<span class="glue" id="verb"[^>]*>([^<]*)<\/span>/.exec(edit)![1]).toBe("reads or saves a new draft in");
-    expect(ruleRemoval(rule, [rule], undefined, undefined, [], hosted).question).toContain(sentence);
-    const help = rulesPage([rule], [], "csrf", NOW, undefined, undefined, undefined, undefined, undefined, hosted).html;
-    expect(help).toContain("With “No default”, Warden asks you, except for a new Gmail draft.");
-    expect(help).toContain("With “Ask me”, Warden also asks before each new draft.");
+    const changes = new RuleChanges(app.db, app.rules, app.audit, undefined, undefined, sources);
+    for (const resource of ["email:*", "email:work:*", "email://addr/x@y.example", "email://domain/y.example"]) for (const decision of ["ask", "deny"]) {
+      const saved = changes.create(resource, { agent: "*", decision, operation: "create", note: "" });
+      expect(saved, resource).toMatchObject({ resource, decision, operation: "create" });
+      const edit = editRulePage(saved, [], "csrf", undefined, undefined, [saved], undefined, [], undefined, hosted).html;
+      expect(edit).toContain(`Now: ${ruleSentence(saved, undefined, undefined, hosted)}.`);
+      expect(edit).toMatch(/<option value="create"[^>]* selected/);
+      app.rules.remove(saved.id);
+    }
+    const page = rulesPage([], [], "csrf", NOW, undefined, undefined, undefined, undefined, undefined, hosted).html;
+    expect(page).toMatch(/<option value="create"[^>]*>Adding \([^<]*Gmail drafts/);
+    expect(page).toContain("“Ask me” here does not ask before a new draft. A Deny rule still blocks it.");
+    expect(page).not.toMatch(/also asks before each new draft|unless you choose “Ask me”/);
+    // The hosted service has no other rule for a change of Gmail, and no Allow for a draft that passes without one.
+    if (hosted) for (const [decision, operation] of [["allow", "create"], ["ask", "update"], ["deny", "delete"]] as const) expect(() => changes.create("email:work:*", { agent: "*", decision, operation, note: "" })).toThrow();
     app.close();
   }
 });
@@ -147,8 +153,13 @@ it("the rule editor and the saved rule name the same target", () => {
     }
   }
   expect(targets("email://addr/x@y.example")).toMatchObject({ "deny|*": "email with x@y.example", "allow|*": "emails from x@y.example" });
-  // The hosted service and the other integrations keep their one phrase.
-  expect(targets("email://addr/x@y.example", true)).toBeNull();
+  // In the hosted service, a Deny for all actions and each rule for new drafts also cover a draft to the address.
+  for (const [key, target] of Object.entries(targets("email://addr/x@y.example", true)!)) {
+    const [decision, operation] = key.split("|") as ["allow" | "ask" | "deny", string];
+    expect(ruleSentence({ agent: "codex", resource: "email://addr/x@y.example", operation, decision }, undefined, undefined, true).endsWith(` ${target}`), key).toBe(true);
+  }
+  expect(targets("email://addr/x@y.example", true)).toMatchObject({ "deny|*": "email with x@y.example", "deny|create": "email with x@y.example", "ask|create": "email with x@y.example", "ask|*": "emails from x@y.example", "allow|*": "emails from x@y.example" });
+  // The other integrations keep their one phrase.
   expect(targets("notion:*")).toBeNull();
 });
 
@@ -275,9 +286,11 @@ describe("the web app", () => {
       expect(shown.endsWith(` · ${gmailTargets(resource, false)![`${decision}|${operation}`]}`), shown).toBe(true);
       return { shown, hosted };
     };
-    expect(await scope("email://addr/x@y.example", "deny", "*")).toEqual({ shown: "Any kind of request · email with x@y.example", hosted: "Any kind of request · emails from x@y.example" });
-    expect(await scope("email://domain/y.example", "deny", "*")).toEqual({ shown: "Any kind of request · email with anyone at y.example", hosted: "Any kind of request · emails from anyone at y.example" });
+    expect(await scope("email://addr/x@y.example", "deny", "*")).toEqual({ shown: "Any kind of request · email with x@y.example", hosted: "Any kind of request · email with x@y.example" });
+    expect(await scope("email://domain/y.example", "deny", "*")).toEqual({ shown: "Any kind of request · email with anyone at y.example", hosted: "Any kind of request · email with anyone at y.example" });
     expect(await scope("email://addr/x@y.example", "deny", "read")).toEqual({ shown: "Opening, reading, changing and sending · email with x@y.example", hosted: "Opening and reading · emails from x@y.example" });
+    expect(await scope("email://addr/x@y.example", "ask", "create")).toEqual({ shown: "Saving new drafts · email with x@y.example", hosted: "Saving new drafts · email with x@y.example" });
+    expect(await scope("email://domain/y.example", "ask", "*")).toEqual({ shown: "Any kind of request · emails from anyone at y.example", hosted: "Any kind of request · emails from anyone at y.example" });
     expect((await scope("email://addr/x@y.example", "allow", "read")).shown).toBe("Opening and reading · emails from x@y.example");
     expect((await scope("email://addr/x@y.example", "allow", "*")).shown).toBe("Any kind of request · emails from x@y.example");
     app.close();
@@ -303,11 +316,7 @@ describe("the web app", () => {
     expect(show("deny", "read", true)).toEqual(["Never let Claude Code open and read anything labelled partner", "Opening and reading · anything labelled partner"]);
     expect(show("deny", "*", true)).toEqual(["Never let Claude Code read anything labelled partner", "Any kind of request · anything labelled partner"]);
     // Every other rule on a label stops no Gmail change, so its words are the same in both.
-    for (const [decision, operation] of [["deny", "search"], ["ask", "read"], ["allow", "read"], ["allow", "*"]] as const) expect(show(decision, operation, false)).toEqual(show(decision, operation, true));
-    // An Ask for all actions also asks before a new draft.
-    const asks = (words: string) => [`Always ask before Claude Code ${words} anything labelled partner`, "Any kind of request · anything labelled partner"];
-    expect(show("ask", "*", false)).toEqual(asks("reads or saves a new draft in"));
-    expect(show("ask", "*", true)).toEqual(asks("reads or saves a new draft in"));
+    for (const [decision, operation] of [["deny", "search"], ["ask", "read"], ["ask", "*"], ["allow", "read"], ["allow", "*"]] as const) expect(show(decision, operation, false)).toEqual(show(decision, operation, true));
     expect(Object.keys(verbTable(true)).filter((key) => key.endsWith("|label"))).toEqual([]);
     expect(verbTable()).toMatchObject({ "deny|read|0|label": "open, read, change or send", "deny|*|0|label": "read, change or send" });
     app.close();
@@ -348,13 +357,17 @@ describe("the web app", () => {
       for (const kind of ["email-address", "email-domain"]) expect(option(html, kind).text).toBe(newGmailPhrases(kind, false)![key]);
       expect(option(html, "email-domain").ask).toBe("Email domain");
     });
-    it("no other target and nothing in the hosted service changes", () => {
+    it("no other target changes, and the hosted service has the words of its own rules", () => {
       const [local, hosted] = [form(false), form(true)];
       expect([...local.matchAll(/data-phrases=/g)]).toHaveLength(2);
-      expect(hosted).not.toContain("data-phrases");
-      for (const kind of ["email-address", "email-domain"] as const) expect(option(hosted, kind)).toEqual({ text: TARGET_FORM[kind].phrase, ask: TARGET_FORM[kind].ask, phrases: null });
+      expect([...hosted.matchAll(/data-phrases=/g)]).toHaveLength(2);
+      for (const kind of ["email-address", "email-domain"] as const) {
+        const shown = option(hosted, kind);
+        expect(shown).toMatchObject({ text: TARGET_FORM[kind].phrase, ask: option(local, kind).ask });
+        expect(JSON.parse(shown.phrases!)).toEqual(newGmailPhrases(kind, true));
+      }
       expect(newGmailPhrases("email-account", false)).toBeNull();
-      expect(newGmailPhrases("email-address", true)).toBeNull();
+      expect(newGmailPhrases("email-address", true)).toMatchObject({ "deny|*": "email with", "ask|create": "email with", "ask|*": "emails from", "deny|read": "emails from" });
     });
     it("the page changes the words with the decision and the action", () => {
       const phrases = newGmailPhrases("email-domain", false)!;

@@ -36,7 +36,7 @@ export interface SourceWrites {
 /**
  * Shared connector prep: one map from source to its write operations. A source is the part of the resource before the
  * first ':' (notion:page:<id> is "notion"). A source that is not in the map has no write operations.
- * Notion, Google Calendar, Google Drive and Superlist each keep their own limits here, never a text union.
+ * Notion, Google Calendar, Google Drive, Gmail and Superlist each keep their own limits here, never a text union.
  */
 export const SOURCE_WRITES: Readonly<Record<string, SourceWrites>> = Object.freeze({
   notion: {
@@ -60,6 +60,12 @@ export const SOURCE_WRITES: Readonly<Record<string, SourceWrites>> = Object.free
     label: "Superlist", writes: new Set<WriteRuleOperation>(), writeAllowOn: () => false,
     writeAllowError: "Warden only reads Superlist.", digest: false, only: SUPERLIST_RULE_OPERATIONS,
   },
+  // A new draft needs no approval by default, so no rule has to allow it. An Ask rule for drafts makes Warden ask before each one, and
+  // a Deny blocks it (GmailWritePolicy). Hosted Warden asks for each other change of Gmail, so no rule there can name one.
+  email: {
+    label: "Gmail", writes: new Set<WriteRuleOperation>(["create"]), writeAllowOn: () => false,
+    writeAllowError: "A new Gmail draft needs no Allow rule. Choose Deny or Ask.", digest: true,
+  },
 });
 
 /**
@@ -70,9 +76,9 @@ export const SOURCE_WRITES: Readonly<Record<string, SourceWrites>> = Object.free
  * Drive: it can also move a file to the trash, restore it and copy it (DriveEditPolicy). "delete" is the move to the trash. An Ask
  * there would close the folder for each other kind of request (DrivePolicy) and change nothing for the trash, so only a Deny can
  * name it. "copy" and "restore" are opt-ins: without an Allow for them on the exact folder, Warden asks.
- * Gmail: the hosted service only reads it, so SOURCE_WRITES holds no Gmail entry. In email rules, create and update act on drafts,
+ * Gmail: a rule can also name each other change of drafts, labels and Trash. In email rules, create and update act on drafts,
  * move acts on labels, and delete covers Trash and the deletion of a draft. No operation names a send. Only a rule on one exact
- * account can allow a write. A new draft needs no rule, but an Ask or a Deny still counts for it (GmailWritePolicy).
+ * account can allow a write. A new draft needs no rule. Only an Ask for "create" asks before one, and a Deny blocks it (GmailWritePolicy).
  */
 export const SELF_HOSTED_WRITES: Readonly<Record<string, SourceWrites>> = Object.freeze({
   ...SOURCE_WRITES,

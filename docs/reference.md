@@ -1260,25 +1260,26 @@ To send the draft, an agent needs `gmail_send_draft`, and that always asks you.
 
 Warden still asks you before a new draft in these cases:
 
-- You have an Ask rule that covers the draft. The rule is for "Adding" or for any kind of request. It is on the account, all email, an address, a domain or a label, for this agent or for any agent. The addresses are the account address, the recipients and the people of the thread or the original message. An "Ask me" default for Gmail counts too.
-- The draft would show the agent a message that it cannot read without your approval. The people of a draft decide who can read it. Example: reads of Kim ask, and reads of Sam are allowed. The agent forwards an email of Kim to Sam. Without this question, the agent could then read the email of Kim in the draft. Warden uses the same checks as for a real read, search or digest. In Warden Cloud each read asks you, so there this is no reason to ask.
+- You have an Ask rule for new drafts that covers the draft. Its action is "Adding". It is on the account, all email, an address or a domain, for this agent or for any agent. The addresses are the account address, the recipients and the people of the thread or the original message.
 - The purpose check says that the draft does not fit the task of the agent, or the check is not available. Warden Cloud has no purpose check, so there this is no reason to ask.
 
+An Ask rule for any kind of request does not ask before a new draft. The "Ask me" default for Gmail is such a rule.
 A reply or a forward does not ask only because a read of the original message would ask. The agent gets only the IDs of the draft. It does not get the text, the subject or the people of that message.
 
 **Later reads of a reply or forward draft.** The draft has text or the subject of its original message. So each read, search and digest also applies the rules of that moment to the people of the original message.
 
 - If the original message needs your approval, the draft needs it too. If a Deny rule covers a person of the original message, the agent never gets the draft.
 - This stays after an edit in Gmail and after an update through Warden.
-- The result of a save can be lost. Warden then looks for the draft in Gmail by its exact content, right after the save and at each read, and records its IDs in the audit log. Until Warden finds the draft of a forward, it applies the rules of the original message to each newer draft. The search ends 10 minutes after the save or later. When the exact draft is not there, only the drafts that can hold copied text keep these rules. A later draft is not affected.
+- The result of a save can be lost. Warden then looks for the draft in Gmail by its exact content, right after the save and at each read, and records its IDs in the audit log. Until Warden finds the draft of a forward, it applies the rules of the original message to each newer draft. The search ends 10 minutes after the save or later. When the exact draft is not there, each draft from the time between the save and the end of the search keeps these rules, because it can be the lost draft after an edit. This does not apply to a draft that Warden saved with a known result. A draft that comes after the search is not affected.
 - If Gmail fails when Warden reads the original message, the agent does not get this draft. It still gets the other messages. An approved read gives nothing then and keeps its approval, so the agent can try again.
 - Warden reads the original message only for a draft that has a place in the answer. The number of messages in an answer does not count a draft that Warden did not check.
 - If Warden cannot find the original message, the agent gets the draft only after you approve the read. If you also have a Deny rule for an address, a domain or a label, the agent does not get it.
 - A sent email is not a draft. Its own people decide, as before.
+- **Reply-To.** A reply draft without `to` goes to the sender of the original message. If its `Reply-To` has an address that is not in From, To or Cc, Warden uses From. A read does not show such an address, so the draft must not show it. To use another address, the agent gives `to`. A reply that goes out at once (`gmail_send_message`) uses `Reply-To`, because you see the address before you approve it.
 
 When the original text of a forward is too long, Warden cuts it and saves the draft without a question. The last line of the draft says that the text is cut. The draft does not have the attachments of the original message.
 
-In Warden Cloud, a draft that an exact "Adding" Allow rule covers does not ask. Each other Allow rule for Google still asks there.
+In Warden Cloud, you can add an Ask rule or a Deny rule for new drafts. An Allow rule is not necessary there, so Warden refuses it. An Allow rule for Google still asks there.
 An exact "Adding" Allow rule on the account comes before an Ask rule on the same account, on all email or on your own address, as before. It does not come before an Ask rule on another person of the draft or of the original message. An Ask rule of one agent comes before an Allow rule for any agent.
 An Ask rule only for another kind of request, such as "Opening and reading" or "Changing", does not cover a new draft.
 A Deny rule stops the draft, also a Deny of reads and a Deny that comes while the call runs.

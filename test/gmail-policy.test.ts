@@ -51,10 +51,10 @@ describe("rules", () => {
     }
   });
 
-  it("an ask rule on a person asks, also with the exact allow; a low purpose fit asks", async () => {
+  it("an ask rule for drafts on a person asks, also with the exact allow; a low purpose fit asks", async () => {
     const s = setup();
     s.rule("email:work:*", "allow", "create");
-    s.rule("email://domain/partner.example", "ask");
+    s.rule("email://domain/partner.example", "ask", "create");
     expect((await CALLS.gmail_create_draft(s)).pending).not.toBeNull();
     const low = setup();
     low.rule("email:work:*", "allow", "create");

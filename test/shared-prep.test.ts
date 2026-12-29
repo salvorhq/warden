@@ -55,7 +55,8 @@ describe("rule changes: one map from source to write operations", () => {
     expect([...writeOperationsOf("notion:page:abc")].sort()).toEqual(["comment", "create", "delete", "move", "update"]);
     expect([...writeOperationsOf("gcal:calendar:team@example.com")]).toEqual(["create"]);
     expect([...writeOperationsOf("gdrive:folder:F1")].sort()).toEqual(["create", "move", "update"]);
-    for (const r of ["email:*", "whatsapp://chat/1", "granola:*", "label:legal", "person_dob", "dropbox:folder:x", "constructor:x", "__proto__:x"]) {
+    expect([...writeOperationsOf("email:*")]).toEqual(["create"]);
+    for (const r of ["whatsapp://chat/1", "granola:*", "label:legal", "person_dob", "dropbox:folder:x", "constructor:x", "__proto__:x"]) {
       expect(writeOperationsOf(r).size).toBe(0);
       expect(sourceWritesOf(r)).toBeNull();
     }
@@ -65,7 +66,7 @@ describe("rule changes: one map from source to write operations", () => {
   it("refuses a write that the source does not have, and names the sources that have it", () => {
     expect(() => checkWriteRule("gdrive:folder:F1", "comment", "deny")).toThrow("Only Notion rules can limit changes of this kind.");
     expect(() => checkWriteRule("gcal:calendar:c1", "move", "deny")).toThrow("Only Notion and Google Drive rules can limit changes of this kind.");
-    expect(() => checkWriteRule("email:*", "create", "ask")).toThrow("Only Notion, Google Calendar and Google Drive rules can limit changes of this kind.");
+    expect(() => checkWriteRule("whatsapp:*", "create", "ask")).toThrow("Only Notion, Google Calendar, Google Drive and Gmail rules can limit changes of this kind.");
     // Only self-hosted Warden can add a Superlist task.
     expect(() => checkWriteRule("whatsapp:*", "create", "ask", SELF_HOSTED_WRITES)).toThrow(/^Only Notion, Google Calendar, Google Drive, Superlist and .* rules can limit/);
     expect(() => checkWriteRule("dropbox:folder:x", "update", "deny")).toThrow(RuleInputError);

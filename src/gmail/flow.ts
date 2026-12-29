@@ -139,6 +139,8 @@ interface Dependencies {
   originsOfMessage: (messageId: string, threadId: string | null) => string[];
   /** The original messages that the audit log has at this moment, for each check of the gate. */
   originsNow: (query: OriginQuery) => string[];
+  /** Looks for the draft of each forward whose save has no known result (LostDrafts.find). It never throws. */
+  findLostDrafts: (accountId: string) => Promise<void>;
   now?: () => Date;
   lifecycle: Lifecycle;
 }
@@ -1009,7 +1011,12 @@ export class GmailFlow {
     const record = (work: () => GmailResponse) => frame.call.result(work, () => ({ ...EMPTY(), message: WRITE_UNRECORDED_MESSAGE }));
     if ("error" in sent) {
       // Only proof that Gmail made no change gives the approval back.
-      if (frame.call.write!.outcome !== "failed_before_send") return record(() => this.finish(frame, WRITE_UNKNOWN_NOTE, this.unknownMessage(op.tool)));
+      if (frame.call.write!.outcome !== "failed_before_send") {
+        const response = record(() => this.finish(frame, WRITE_UNKNOWN_NOTE, this.unknownMessage(op.tool)));
+        // Gmail can have the draft. Right after the save, nobody changed it yet, so Warden can still find it by its exact content.
+        if (op.tool === "gmail_create_draft") await this.deps.findLostDrafts(op.account.id);
+        return response;
+      }
       let refusal: Refusal;
       try { refusal = this.sourceRefusal(sent.error); } catch { refusal = new Refusal("not_available", "operation_failed", null); }
       frame.retry = refusal.retry;

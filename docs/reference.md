@@ -1336,7 +1336,10 @@ A Deny rule blocks a new draft as before. It counts for each person of the draft
 **Later reads of a reply or forward draft.** The draft has text or the subject of its original message. So each read, search and digest also applies the rules of that moment to the people of the original message.
 
 - If the original message needs your approval, the draft needs it too. If a Deny rule covers a person of the original message, the agent never gets the draft.
-- This stays after an edit in Gmail and after an update through Warden. It also covers a draft whose save has no known result.
+- This stays after an edit in Gmail and after an update through Warden.
+- The result of a save can be lost. Warden then looks for the draft in Gmail by its exact content, right after the save and at each read, and records its IDs in the audit log. Until Warden finds the draft of a forward, it applies the rules of the original message to each newer draft. The search ends 10 minutes after the save or later. When the exact draft is not there, only the drafts that can hold copied text keep these rules. A later draft is not affected.
+- If Gmail fails when Warden reads the original message, the agent does not get this draft. It still gets the other messages. An approved read gives nothing then and keeps its approval, so the agent can try again.
+- Warden reads the original message only for a draft that has a place in the answer. The number of messages in an answer does not count a draft that Warden did not check.
 - If Warden cannot find the original message, the agent gets the draft only after you approve the read. If you also have a Deny rule for an address, a domain or a label, the agent does not get it.
 - A sent email is not a draft. Its own people decide, as before.
 

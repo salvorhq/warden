@@ -138,7 +138,7 @@ describe("Connections page connectors", () => {
     for (const id of ["gmail", "google-calendar", "google-drive"]) expect(rowOf(page, id)).not.toContain(".example");
     expect(page).toContain('<p class="account-name">sam@home.example</p>\n<ul class="chips" aria-label="On for this account"><li>Gmail</li><li>Calendar</li><li>Drive</li></ul>');
     expect(page).toContain('<p class="account-name">sam@mail.example</p>\n<ul class="chips" aria-label="On for this account"><li>Gmail</li></ul>');
-    expect(page).toContain('<summary class="button small" aria-label="Add a Google account">Add account</summary>');
+    expect(page).toContain('<summary class="button small ghost" aria-label="Add a Google account">Add account</summary>');
     expect(page).not.toContain("secret-fictional");
   });
 
@@ -206,7 +206,7 @@ describe("Connections page connectors", () => {
     const row = rowOf(before, "whatsapp");
     expect(row).toContain("<p>Messages and attachments</p>");
     expect(row).toContain("<td>Local bridge</td>");
-    expect(row).toContain('<a class="button connect-button" href="/connections#whatsapp" aria-label="Connect WhatsApp">Connect</a>');
+    expect(row).toContain('<a class="button ghost connect-button" href="/connections#whatsapp" aria-label="Connect WhatsApp">Connect</a>');
     expect(row).toContain("The bridge reads WhatsApp messages and attachments from your Mac. Your Mac opens the connection. You can pause or revoke access at any time.");
     expect(row).not.toMatch(/Not connected|gold|class="pill/);
     expect(before).toContain('<span class="total">0 connected</span>');
@@ -262,7 +262,7 @@ describe("Connections page connectors", () => {
       expect(modal).toContain("Disconnect Google?</h2>");
       expect(modal).toContain("<p>Gmail, Google Calendar and Google Drive share one sign-in. Your agents lose access to all three at once.</p>");
     }
-    expect(hosted).toContain('<button type="button" data-dismiss>Cancel</button><button class="danger">Disconnect</button>');
+    expect(hosted).toContain('<button type="button" class="ghost" data-dismiss>Cancel</button><button class="danger">Disconnect</button>');
     expect(local).toContain("<p>Run this on the server:</p><p><code>warden google disconnect home</code></p>");
     app.close();
   });
@@ -302,7 +302,7 @@ describe("Connections page connectors", () => {
     expect(rowOf(page, "gmail")).toContain("<p>sam@home.example</p>");
     const problems = page.slice(page.indexOf('<ul class="problems">'), page.indexOf('<ul class="accounts"'));
     expect(problems).toContain('<span class="problem-name">sam@old.example</span>');
-    expect(problems).toContain('<summary class="button small">Reauthenticate</summary>');
+    expect(problems).toContain('<summary class="button small ghost">Reauthenticate</summary>');
     expect(problems).toContain("warden google reconsent old");
     expect(needAttention(view, NOW)).toBe(1);
     app.close();

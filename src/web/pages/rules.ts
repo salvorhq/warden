@@ -1062,7 +1062,7 @@ ${agentSelect(state.agent, agents, drive.nameOf)}
 <label class="word grow"><span class="sr">Folder name or link</span><input name="folder" value="${state.folder}" placeholder="Folder name or link, such as Finance" list="drive-folders" autocomplete="off"></label>
 <datalist id="drive-folders">${known.map((n) => html`<option value="${n}">`)}</datalist>
 </div>
-<div class="form-actions"><button>Allow this folder</button></div>
+<div class="form-actions"><button class="ghost">Allow this folder</button></div>
 </form>`}
 ${folders.length ? accessTable("Folder access", folders.map(folderItem)) : html`<p class="muted empty">${noFolder}</p>`}
 <section id="drive-full">
@@ -1181,7 +1181,7 @@ ${info("defaults-info", "Default rules", html`<p>Choose the default access for e
 ${connected === null ? notice("Warden cannot check your integrations now.", [{ href: retry, label: "Retry" }]) : html`${warnings.length ? html`<noscript><div class="card"><h3>Before you save a default rule</h3>${warnings}</div></noscript>` : ""}<div class="scroll-x scroll" tabindex="0" role="group" aria-label="Default rules table"><table class="matrix"><thead><tr><th>Integration</th>${columns.map((a) => html`<th>${who(a, index.nameOf)}</th>`)}</tr></thead>
 <tbody>${rows.map(({ id, cells }) => html`<tr><th scope="row">${serviceChip(id)}</th>${cells.map((c) => c.cell)}</tr>`)}
 ${ids.filter((id) => !connected.has(id)).map((id) => html`<tr><th scope="row">${serviceChip(id)}</th>
-<td colspan="${columns.length}"><a class="button connect-button" aria-label="Connect ${CONNECTOR_NAME[id]}" href="/connections#${id}">${glyph("plus")}Connect</a>${connectInfo(id, hosted)}</td></tr>`)}
+<td colspan="${columns.length}"><a class="button ghost connect-button" aria-label="Connect ${CONNECTOR_NAME[id]}" href="/connections#${id}">${glyph("plus")}Connect</a>${connectInfo(id, hosted)}</td></tr>`)}
 ${unavailable.map((id) => html`<tr class="unavailable" aria-disabled="true"><th scope="row">${serviceChip(id)}</th>
 <td colspan="${columns.length}">${pill("", "Self-hosted macOS only")}</td></tr>`)}</tbody></table></div>`}${saved}</section>`;
 }
@@ -1374,7 +1374,7 @@ function addRuleForm(f: RuleFormValues & { kind: string; target: string }, agent
 </div>
 <label><span>Note <span class="optional">(optional)</span></span><input name="note" value="${f.note}" maxlength="200" placeholder="A reminder for yourself, such as Bank"></label>
 ${hint ? html`<p class="hint" id="add-warning" role="status">${hint}</p>` : ""}
-<div class="actions"><button type="button" data-dismiss>Cancel</button><button class="gold">Save rule</button></div>
+<div class="actions"><button type="button" class="ghost" data-dismiss>Cancel</button><button class="gold">Save rule</button></div>
 </form>`;
 }
 
@@ -1461,6 +1461,6 @@ ${verbGlue(v.decision, v.operation, !withOperation, verbSourceOf(rule.resource, 
 ${extraFields(v, withOperation, hosted, hosted && connectorOf(rule.resource) === "gmail", connectorOf(rule.resource) === "beeper")}
 ${own ? html`<p class="hint">If you change ${isVault(rule) ? "the agent" : "the decision, the agent or the kind of request"}: ${own}</p>` : ""}${others ? html`<p class="hint">If you choose another agent, the Allow rules of that agent can take effect without your approval.</p>` : ""}
 <p class="hint">To cover something else, add a new rule and delete this one.</p>
-<div class="form-actions"><button>Save</button> <a class="button quiet" href="${ruleReturn(source)}">Cancel</a></div>
+<div class="form-actions"><button class="secondary">Save</button> <a class="button ghost" href="${ruleReturn(source)}">Cancel</a></div>
 </form>`;
 }

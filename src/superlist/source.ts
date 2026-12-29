@@ -1,6 +1,6 @@
 import type { AuditLog } from "../audit.js";
 import type { SuperlistCredentialSource } from "../ports/connector-credentials.js";
-import { compareFingerprint, sameFingerprint, UpstreamError, type Fingerprint, type UpstreamMcp, type UpstreamOptions, type UpstreamSession } from "../upstream/mcp.js";
+import { compareFingerprint, NotSentError, sameFingerprint, UpstreamError, type Fingerprint, type UpstreamMcp, type UpstreamOptions, type UpstreamSession } from "../upstream/mcp.js";
 import { autoAcceptable, toolChangeEntry } from "../upstream/trust.js";
 import { SUPERLIST_ALLOWLIST, SUPERLIST_TOOLS, upstreamArgs } from "./mapping.js";
 import { parseCreated, parseInbox, parseList, parseLists, parseSearch, parseTask, SuperlistFormatError, SuperlistRefusedError, type ListDetail } from "./parse.js";
@@ -22,11 +22,12 @@ const tokenError = (error: unknown): SuperlistTokenError | null =>
 export const reasonOf = (error: unknown): unknown =>
   error instanceof SuperlistToolCheckError ? reasonOf(error.cause) : tokenError(error)?.cause ?? error;
 /**
- * Proof that Superlist made no task: a 429, a failed tool check before the send, no access token for the send, or a clear refusal.
+ * Proof that Superlist made no task: a 429, a failed tool check before the send, no access token for the send, a transport that
+ * did not send it, or a clear refusal.
  * A send happens again only after a 401 or a 429, so a missing token for the second send is proof too.
  */
 export const refusedCreate = (error: unknown): boolean =>
-  (error instanceof UpstreamError && error.status === 429) || error instanceof SuperlistToolCheckError || error instanceof SuperlistRefusedError || tokenError(error) !== null;
+  (error instanceof UpstreamError && error.status === 429) || error instanceof SuperlistToolCheckError || error instanceof SuperlistRefusedError || error instanceof NotSentError || tokenError(error) !== null;
 
 /** The lists above a list are at most this deep. A deeper chain, or a loop, counts as unknown. */
 const MAX_DEPTH = 20;
@@ -57,6 +58,8 @@ export class SuperlistSource {
     trusted?: () => boolean; audit?: Pick<AuditLog, "append">;
     /** The publisher origin. Default: PUBLISHER_ORIGINS.superlist. */
     publisher?: string;
+    /** A tool check found a changed tool that Warden does not accept, and blocked the call. The hosted caller records it for the owner. */
+    onToolChange?: () => void;
   }) {}
 
   /** The ID of the connection now, or null when Superlist is not connected. */
@@ -81,7 +84,10 @@ export class SuperlistSource {
     const change = this.o.audit && this.o.trusted?.()
       ? autoAcceptable("superlist", stored, current, SUPERLIST_ALLOWLIST, this.o.url, this.o.publisher) : null;
     this.blocked = true;
-    if (!change) throw new SuperlistBlockedError("A Superlist tool changed. Run warden superlist check, then --accept.");
+    if (!change) {
+      this.o.onToolChange?.();
+      throw new SuperlistBlockedError("A Superlist tool changed. Run warden superlist check, then --accept.");
+    }
     // Audit first, then the pin. A pin is never saved without its accept entry.
     this.o.audit!.append(toolChangeEntry(change, new Date((this.o.now ?? Date.now)()).toISOString()));
     await this.o.vault.acceptTools({ fingerprint: current }, { fingerprint: stored, connection });

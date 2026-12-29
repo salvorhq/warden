@@ -50,8 +50,8 @@ export { notConnectedCredentials, type ConnectorCredentials, type ConnectorCrede
 // Review R-MAJ-3: the read-only view and the narrow writes that a broker adapter implements.
 export type { ConnectorView, ExpectedCredential, GranolaConnectorView, NotionConnectorView, NotionToolAcceptance, ToolAcceptance } from "./ports/connector-credentials.js";
 
-// Superlist, read only (options.superlistFetch turns it on). The adapter throws SuperlistConnectionError for another
-// connection. The allowlist is what the hosted caller pins at the connection.
+// Superlist (options.superlistFetch turns it on, and options.superlistWrites adds the new task). The adapter throws SuperlistConnectionError for another
+// connection. The allowlist has the reads. The pin of the hosted caller holds each tool of Superlist, also add_task.
 export type { SuperlistConnectorView, SuperlistCredentialSource } from "./ports/connector-credentials.js";
 export { SuperlistConnectionError } from "./superlist/provider.js";
 export { SUPERLIST_ALLOWLIST } from "./superlist/hosted/mapping.js";

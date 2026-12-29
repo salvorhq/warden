@@ -62,9 +62,19 @@ const DONE = "done";
 const HELD = `{"${ENVELOPE}":1,"${DONE}":`;
 const HOLDS_CONTENT = `${HELD}%`;
 
+/**
+ * What a row says when its JSON is broken. No connector has this ID, so nothing can deliver the request. The owner can deny it, it can
+ * expire, and the removal of its agent ends it. One such row must not stop another request.
+ */
+const UNREADABLE: PendingPayload = Object.freeze({ connector: "unreadable", version: null, payload: null });
+function parsed(json: string): Record<string, unknown> | null | undefined {
+  try { return JSON.parse(json) as Record<string, unknown> | null; } catch { return undefined; }
+}
+
 function readPayload(json: string | null): PendingPayload | null {
   if (!json) return null;
-  const value = JSON.parse(json) as Record<string, unknown> | null;
+  const value = parsed(json);
+  if (value === undefined) return UNREADABLE;
   if (value && typeof value === "object" && value[ENVELOPE] === 1 && typeof value.connector === "string") {
     return { connector: value.connector, version: typeof value.version === "number" ? value.version : null, payload: value.payload ?? null };
   }
@@ -95,7 +105,7 @@ const isCleared = (stored: PendingPayload | null): boolean => (stored?.payload a
 
 /** The counter sits next to the payload in the envelope, so the connector never sees it. */
 function readConnections(json: string | null): string | undefined {
-  const value = json ? JSON.parse(json) as Record<string, unknown> | null : null;
+  const value = json ? parsed(json) : null;
   return value?.[ENVELOPE] === 1 && typeof value.connections === "string" ? value.connections : undefined;
 }
 
@@ -104,6 +114,9 @@ type StoredRequest = Omit<PendingRequest, "items" | "payload" | "connections"> &
 
 /** what a request is now, for the web pages. Read only: it never applies expiry. */
 export type RequestWaitState = "waiting" | "expired" | "settled";
+
+/** The agent that has the ID of the request now is not the one that asked, or nobody has it, or Warden cannot tell. */
+const STRANGER = "NOT EXISTS (SELECT 1 FROM agents a WHERE a.id = r.agent AND a.uid = r.agent_uid)";
 
 const OPEN_STATES = ["pending", "approved_once", "approved_always"] as const;
 
@@ -148,6 +161,7 @@ export class PendingStore {
    * as in progress for 10 minutes, as for the reconcile command.
    * With PayloadCodec.clear, a claimed item with no record of its call, such as one from an older version, keeps its payload until
    * the request expires. With PayloadCodec.finished it does not: a read has no such record, and its content goes with the delivery.
+   * A row with broken JSON does not say which rule it has, so its content goes too.
    * A request that another command satisfied has a known result: useUp() stores only such a command.
    * Every change of a state calls it in the same transaction. Returns true when it changed the row.
    */
@@ -156,7 +170,7 @@ export class PendingStore {
       const row = statement(this.db, "SELECT * FROM pending_requests WHERE id = ?").get(id) as StoredRequest | undefined;
       const stored = readPayload(row?.operation ?? null);
       if (!row || !stored || isCleared(stored)) return false;
-      const held = row.operation!.startsWith(HELD);
+      const held = stored === UNREADABLE || row.operation!.startsWith(HELD);
       const found = held ? undefined : this.clearRuleOf(stored);
       if (!held && !found) return false;
       const states = (statement(this.db, "SELECT state FROM pending_items WHERE request_id = ?").all(id) as Array<{ state: ItemState }>).map((item) => item.state);
@@ -297,7 +311,8 @@ export class PendingStore {
         .all(req.id, ...OPEN_STATES) as Array<{ resource: string }>;
       if (!open.length) return false;
       statement(this.db, "UPDATE pending_items SET state = 'expired' WHERE request_id = ? AND state IN ('pending','approved_once','approved_always')").run(req.id);
-      const cleared = req.operation?.startsWith(HELD) || this.clearRuleOf(readPayload(req.operation))?.rule.agentText === "clear";
+      const stored = readPayload(req.operation);
+      const cleared = stored === UNREADABLE || req.operation?.startsWith(HELD) || this.clearRuleOf(stored)?.rule.agentText === "clear";
       this.audit?.append({
         ts: this.now().toISOString(), agent: req.agent, tool: "request_expired", question: null, purpose: cleared ? null : req.purpose, task_id: cleared ? null : req.task_id,
         jev: null, approval_path: "none", weak: false, status: "expired", request_id: req.id, expired_at: req.expires_at,
@@ -310,7 +325,9 @@ export class PendingStore {
   }
 
   /** The requests with an open item that do not belong to the agent that has their ID now: it is another one, there is none, or Warden cannot tell. */
-  strangers(): string[] { return this.openOf("NOT EXISTS (SELECT 1 FROM agents a WHERE a.id = r.agent AND a.uid = r.agent_uid)"); }
+  strangers(): string[] { return this.openOf(STRANGER); }
+  /** Ends this request when it is one of them. For a give-back: the owner can remove the agent during the provider call. */
+  endStranger(id: string): void { for (const each of this.openOf(`r.id = ? AND ${STRANGER}`, id)) this.end(each, "agent_removed"); }
   /** The owner removes an agent. Its open requests end in the same transaction, so no agent with the same ID finds them, and the owner's queue does not keep them. */
   endAgent(agent: string): void { for (const id of this.openOf("r.agent = ?", agent)) this.end(id, "agent_removed"); }
   private openOf(where: string, ...params: string[]): string[] {
@@ -330,9 +347,10 @@ export class PendingStore {
 
   /** Replaces the content of a request with its metadata (PayloadCodec.finished), whatever its state. The items and the write commands do not change. */
   private clearContent(id: string): boolean {
-    const row = statement(this.db, "SELECT operation FROM pending_requests WHERE id = ? AND operation LIKE ?").get(id, HOLDS_CONTENT) as { operation: string } | undefined;
-    if (!row) return false;
-    const { [DONE]: done, ...envelope } = JSON.parse(row.operation) as Record<string, unknown>;
+    const row = statement(this.db, "SELECT operation FROM pending_requests WHERE id = ?").get(id) as { operation: string | null } | undefined;
+    const value = row?.operation ? parsed(row.operation) : null;
+    if (value !== undefined && !row?.operation?.startsWith(HELD)) return false;
+    const { [DONE]: done, ...envelope } = value ?? { [ENVELOPE]: 1, [DONE]: null, connector: UNREADABLE.connector, version: null };
     // The agent writes the purpose and the task ID, so they can repeat the content and go with it.
     return statement(this.db, "UPDATE pending_requests SET operation = ?, purpose = '', task_id = NULL WHERE id = ?").run(JSON.stringify({ ...envelope, payload: done }), id).changes === 1;
   }

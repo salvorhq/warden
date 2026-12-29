@@ -54,7 +54,7 @@ describe("numbered SQLite migrations", () => {
     for (let pass = 0; pass < 2; pass++) {
       const db = openDb(path);
       try {
-        // Versions 3 and 7 each add one new, empty table, version 4 two empty columns, and version 8 the columns of an identity. Every table of the old file keeps its rows.
+        // Versions 3 and 7 each add one new, empty table, version 4 two empty columns, and versions 8 and 9 the columns of an identity. Every table of the old file keeps its rows.
         const { write_executions: added, write_keys: keys, ...kept } = snapshot(db);
         expect([added, keys]).toEqual([[], []]);
         // The agent is not older than the request (the same time), so Warden cannot tell if it asked.

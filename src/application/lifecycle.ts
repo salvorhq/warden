@@ -128,8 +128,13 @@ export interface WriteReceipt {
 export interface Ledger {
   /** The stored request of this call, read now. It applies a due expiry. */
   request(): PendingRequest | undefined;
-  /** A current deny rule defeats pending and approved items. Returns the items that changed. */
+  /**
+   * A current deny rule defeats pending and approved items. Returns the items that changed. After a write under a rule that the
+   * provider refused, it ends the request that the write used up (WriteStep.usedUp), because this call has none of its own.
+   */
   deny(items: string[]): string[];
+  /** Ends the request of deny() with all its open items, such as after a refusal that no retry can change. */
+  end(): string[];
   /** First answer wins: only items that still wait change. Returns the items that changed. */
   answer(answers: Record<string, ItemAnswer>): string[];
   /** The single-use claim: a guarded update. A second caller changes no row. Returns the items that this call claimed. */
@@ -206,13 +211,13 @@ export class Call {
   }
 
   private get deps(): LifecycleDeps { return depsOf(this.life); }
-  /** Undefined for the hosted profile: it has no duplicate check, and its database can be from before the write_keys table. */
   /** Without it, Warden cannot tell whose a request is, so a call that needs it fails. (Self-hosted only.) */
   private get uid(): string {
     const { uid } = this.ctx.agent;
     if (uid === undefined) throw new Error("The agent has no stored identity.");
     return uid;
   }
+  /** Undefined for the hosted profile: it has no duplicate check, and its database can be from before the write_keys table. */
   private get keys(): WriteKeyStore | undefined { return this.deps.hosted ? undefined : this.deps.writeKeys; }
   get agent(): string { return this.ctx.agent.id; }
   /** True when this call has an audit entry, or when the lifecycle closed it without one. */
@@ -494,9 +499,15 @@ export class Call {
     const { pending, executions, audit } = this.deps;
     const { keys } = this;
     const now = () => (this.deps.now ?? (() => new Date()))();
+    const deny = (items?: string[]): string[] => {
+      const usedUp = this.requestId ? undefined : this.write?.usedUp;
+      const id = this.requestId ?? usedUp?.id;
+      return id ? pending.deny(id, (usedUp ? undefined : items) ?? pending.peek(id)?.items.map((item) => item.resource) ?? []) : [];
+    };
     const ledger: IntentLedger = {
       request: () => { use(); return this.request(); },
-      deny: (items) => { use(); return this.requestId ? pending.deny(this.requestId, items) : []; },
+      deny: (items) => { use(); return deny(items); },
+      end: () => { use(); return deny(); },
       answer: (answers) => { use(); return this.requestId ? this.record(pending.answer(this.requestId, answers)) : []; },
       claim: (items) => { use(); return this.requestId ? pending.claimDelivery(this.requestId, items) : []; },
       started: (item) => {
@@ -547,6 +558,8 @@ export class Call {
         // The only give-back (plan decision 6): proof that the provider made no change. An unknown result keeps the claim.
         if (step?.outcome === "failed_before_send" && step.claimed.length && step.requestId) this.deps.pending.cancelIfUnsent(step.requestId, step.claimed, step.byRule);
         if (step?.outcome === "failed_before_send" && step.usedUp) this.deps.pending.restore(step.usedUp.id, step.usedUp.items);
+        // The owner can remove the agent during the provider call. Its approval then does not come back.
+        if (step?.outcome === "failed_before_send" && step.requestId && !this.deps.hosted) this.deps.pending.endStranger(step.requestId);
         const result = record(ledger, decide());
         this.stampPath();
         this.entry.ts = now().toISOString();
@@ -800,12 +813,15 @@ export class Lifecycle {
     const stored = request.payload;
     if (stored?.connector) {
       const connector = this.registry.get(stored.connector);
-      const op = connector && stored.version !== null ? connector.payload.read(stored.version, stored.payload, request) : null;
+      let op: unknown = null;
+      // A payload that breaks its connector is one that no connector can read. It must not stop the other requests.
+      try { if (connector && stored.version !== null) op = connector.payload.read(stored.version, stored.payload, request); } catch { /* unreadable */ }
       return connector && op !== null ? { connector, op } : undefined;
     }
     // A row from before the envelope: the first connector that knows the old shape takes it.
     for (const connector of this.registry.values()) {
-      const op = connector.payload.adopt(stored ? stored.payload : null, request);
+      let op: unknown = null;
+      try { op = connector.payload.adopt(stored ? stored.payload : null, request); } catch { /* This connector cannot read it. */ }
       if (op !== null) return { connector, op };
     }
     return undefined;
@@ -856,7 +872,8 @@ export class Lifecycle {
    * runs one time for each process, before the first call. The connector names the change from the payload.
    * An open request ends here, also with an approval, when Warden cannot tell one of these:
    *  - which agent asked for it, for a read too: the agent with this ID is not older than the request, or there is none;
-   *  - which change it is, such as a reply of an older Warden or a new Notion page with no workspace;
+   *  - which change it is, such as a reply of an older Warden or a new Notion page with no workspace, and for a read of a whole
+   *    Notion workspace which one;
    *  - if the change ran already: a command with no key can have made it.
    * A command with no key does not stop a new call: docs/reference.md has the steps for that.
    */
@@ -873,7 +890,9 @@ export class Lifecycle {
         if (change === "unknown") { pending.end(id, "unknown_change"); continue; }
         // An agent that nobody knows gets no key. Its open request ended above.
         if (!request.agent_uid) continue;
-        const key = writeKeyOf(request.agent_uid, change);
+        let key: WriteKey;
+        // Values that no hash can hold come from a damaged row. It must not stop the scan.
+        try { key = writeKeyOf(request.agent_uid, change); } catch { pending.end(id, "unknown_change"); continue; }
         writeKeys.asked(key, id);
         const command = executions.forRequest(id).at(-1);
         if (command) writeKeys.started(key, command.command_id, id);

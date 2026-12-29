@@ -677,7 +677,7 @@ export class MessageFlow {
       if (!type) return [];
       const listed = { name: safeWhatsAppName(a.name), type, size: a.size };
       if (!this.deps.attachments || !frame.op) return [listed];
-      const id = this.deps.attachments.mint({ agent: frame.ctx.agent.id, requestId: approved ? frame.call.requestId ?? null : null, source: "whatsapp",
+      const id = this.deps.attachments.mint({ agent: frame.ctx.agent.id, ...(this.deps.hosted ? {} : { agentUid: frame.ctx.agent.uid }), requestId: approved ? frame.call.requestId ?? null : null, source: "whatsapp",
         operation: frame.op.op, via: approved ? "approval" : "rule", ...(this.deps.bridge
           ? { type: HOSTED_WHATSAPP_TYPE, size: null, locator: { device: this.deps.bridge.deviceId, chat, message: message.uri, item: a.item, purposeFit: frame.purposeFit ?? null } satisfies HostedWhatsAppLocator as unknown as Record<string, unknown> }
           : { type, size: a.size, locator: { chat, message: message.uri, item: a.item, purposeFit: frame.purposeFit ?? null } }) });

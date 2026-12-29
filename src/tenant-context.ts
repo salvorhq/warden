@@ -397,7 +397,7 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
   const givenSource = profile.hosted ? bridge?.source : ports.whatsapp ?? options.messageSource;
   const messageSource = givenSource ?? unavailableMessageSource();
   const messagePolicy = new MessagePolicy(rules, labels, config.thresholds.purpose_fit_min);
-  const attachmentStore = ports.attachments ?? new AttachmentStore(db, now, config.attachments.handle_ttl_minutes);
+  const attachmentStore = ports.attachments ?? new AttachmentStore(db, now, config.attachments.handle_ttl_minutes, { byUid: !profile.hosted });
   const replyBytes: ReplyBytes = (response) => messageReplyBytes(response as MessageResponse, emailAccounts);
   const whatsappMessages = new MessageFlow({ source: messageSource, policy: messagePolicy, config, now, lifecycle, attachments: attachmentStore, hosted: profile.hosted,
     ...(bridge ? { bridge, replyBytes } : {}) });

@@ -138,6 +138,10 @@ function changeOf({ call, args, identity = null }: NotionOperation, item: string
 }
 /** A new object at the top level names no page, so only the workspace says where it goes. */
 const atTop = ({ call }: NotionOperation): boolean => (call.tool === "notion_create_pages" || call.tool === "notion_create_database") && call.parent === null;
+/** A read of the whole workspace: its people, its teams or a search. It names no page, so only the workspace says whose data it gives. */
+const ofWorkspace = ({ tool }: NotionOperation): boolean => tool === "notion_get_users" || tool === "notion_get_teams" || tool === "notion_search";
+/** A request from before NotionOperation.identity that does not say its workspace. It never runs. The ID of a page is unique, so one that names a page can run. */
+const nowhere = (op: NotionOperation): boolean => op.identity === undefined && (atTop(op) || ofWorkspace(op));
 const WORKSPACE_CHANGED = "The connected Notion workspace is not the one of this request, or Warden cannot tell. Warden made no change, and an approval does not count any more. Submit a new request.";
 
 /** the Notion tools. Reads and writes go through rules, approvals and the audit log like every other source. */
@@ -166,8 +170,10 @@ export class NotionFlow {
       available: () => d.source.tools().size > 0,
       change: (op, request) => {
         const item = request.items[0]?.resource;
+        // Only the self-hosted lifecycle asks. "unknown" also ends a read that does not name its workspace.
+        if (nowhere(op)) return "unknown";
         if (!op.write) return null;
-        return item === undefined || atTop(op) && op.identity === undefined ? "unknown" : changeOf(op, item, op.chains[item] ?? []);
+        return item === undefined ? "unknown" : changeOf(op, item, op.chains[item] ?? []);
       },
       payload: { version: PAYLOAD_VERSION, adopt: readOld,
         read: (version, payload) => version === PAYLOAD_VERSION && isStored(payload) ? payload : version === 1 ? readOld(payload) : null },
@@ -219,7 +225,7 @@ export class NotionFlow {
       const limited = this.limited(handle);
       if (limited) return limited;
       const op: NotionOperation = { version: PAYLOAD_VERSION, source: "notion", tool: call.tool, op: row.op, write: row.write, args: entry.args ?? {}, call, chains: {},
-        ...(row.write && this.d.identity ? { identity: this.d.identity() } : {}) };
+        ...(this.d.identity ? { identity: this.d.identity() } : {}) };
       return this.commit(handle, await this.settle(handle, op, undefined, {}, input.purpose));
     }, failure: (handle, error) => {
       // A caller that is gone gets the error. No answer goes to it.
@@ -344,17 +350,17 @@ export class NotionFlow {
   }
 
   /**
-   * True when a change must not run in the workspace that is connected now. A change from before NotionOperation.identity runs when it
-   * names a page, because the ID of a page is unique.
+   * True when a request must not run in the workspace that is connected now, for a read too: an approval to read one workspace says
+   * nothing about another one.
    */
   private elsewhere(op: NotionOperation): boolean {
-    if (!op.write || !this.d.identity) return false;
-    return op.identity === undefined ? atTop(op) : op.identity !== this.d.identity();
+    if (!this.d.identity) return false;
+    return op.identity === undefined ? nowhere(op) : op.identity !== this.d.identity();
   }
   private endRequest(handle: Call, ledger: Ledger): void {
-    for (const item of ledger.deny(handle.request()?.items.map((i) => i.resource) ?? [])) handle.entry.items.push({ resource: item, rule: "approval", decision: "deny", outcome: "denied" });
+    for (const item of ledger.end()) handle.entry.items.push({ resource: item, rule: "approval", decision: "deny", outcome: "denied" });
   }
-  /** Ends the request of the call. The owner approved a change of another workspace. */
+  /** Ends the request of the call. The owner approved it for another workspace. */
   private refuseElsewhere(handle: Call): NotionResponse {
     const { entry } = handle;
     return handle.commit(() => undefined, (ledger) => {
@@ -396,6 +402,8 @@ export class NotionFlow {
       return this.reply({ status: "rate_limited", retry_after_s: Math.max(1, Math.ceil(error.retryAfterMs / 1000)), message: "Notion is busy. Try again after the wait." });
     }
     if (error instanceof NotionWorkspaceError) {
+      // A read did not use its approval, so the approval ends here. A write has its own result transaction (writeFailure).
+      if (!handle.write && !handle.settled) try { return this.refuseElsewhere(handle); } catch { /* No audit entry, so no change. The entry of the failure comes below. */ }
       entry.note = "workspace_changed";
       return this.reply({ message: WORKSPACE_CHANGED });
     }
@@ -599,7 +607,7 @@ export class NotionFlow {
       }
       case "notion_get_users":
       case "notion_get_teams": {
-        const people = await this.d.source.people(call.tool === "notion_get_teams", call.query);
+        const people = await this.d.source.people(call.tool === "notion_get_teams", call.query, identity);
         hashes.set(PEOPLE_ITEM, sha(people));
         return { people, hashes };
       }
@@ -732,7 +740,7 @@ export class NotionFlow {
           throw new WriteFailure(sent.error);
         }
         body = sent.value;
-      } else body = await this.content(op, deliver);
+      } else body = await this.content(op, deliver, stored.identity);
       // A write that Notion made is recorded as made, also when the caller is gone. No data goes to that caller.
       const gone = !handle.authorized;
       if (gone && !step) handle.assertAuthorized();

@@ -834,7 +834,7 @@ export class CalendarFlow {
     return frame.call.commit(() => about && !decision ? this.deps.policy.calendar({ agent: frame.ctx.agent.id, operation: about.op, calendar: about.calendar, purposeFit: about.purposeFit }) : undefined,
     (ledger, fresh): CalendarResponse => {
       // An event ID that is taken uses up the approval: a retry cannot work. The give-back came first.
-      if (step?.outcome === "failed_before_send" && step.claimed.length && frame.call.requestId && ID_TAKEN.includes(outcome)) ledger.deny([CALENDAR_REQUEST_ITEM]);
+      if (step?.outcome === "failed_before_send" && ID_TAKEN.includes(outcome)) ledger.deny([CALENDAR_REQUEST_ITEM]);
       if (result && op && fresh && !step) {
         if (fresh.kind === "deny") {
           ledger.deny([CALENDAR_REQUEST_ITEM]);

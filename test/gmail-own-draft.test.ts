@@ -140,6 +140,17 @@ describe("an allow rule and gmail_update_draft", () => {
     s.app.agents.add("claude-code", { approvalMode: "owner" });
     await asks(s, id);
   });
+  it("asks when a save in the history does not say which agent made it, also with the same ID and time", async () => {
+    const s = world();
+    const id = await create(s);
+    await allowed(s, id);
+    const last = s.app.db.prepare("SELECT MAX(seq) AS seq FROM audit WHERE json_extract(entry, '$.args.agent_uid') IS NOT NULL").get() as { seq: number };
+    s.app.db.prepare("UPDATE audit SET entry = json_remove(entry, '$.args.agent_uid') WHERE seq < ?").run(last.seq);
+    await asks(s, id);
+    // Another agent takes the ID in the same millisecond. No save has an identity, as before version 8.
+    s.app.db.exec("UPDATE audit SET entry = json_remove(entry, '$.args.agent_uid'); UPDATE agents SET uid = 'agt_another' WHERE id = 'claude-code'");
+    await asks(s, id);
+  });
   it("a deny and an ask rule keep their effect on an own draft", async () => {
     const s = world();
     const id = await create(s);

@@ -222,7 +222,7 @@ describe("hosted: a Gmail attachment handle stores identifiers only (review B2, 
   it("the complete handle row holds IDs and fixed values only, and the agent gets the file after the approval", async () => {
     const h = await delivered();
     const rows = h.db.prepare("SELECT * FROM attachment_handles").all();
-    expect(rows).toEqual([{ id: h.handle, agent: h.ctx().agent.id, request_id: h.requestId, source: "email", operation: "search", via: "approval",
+    expect(rows).toEqual([{ id: h.handle, agent: h.ctx().agent.id, agent_uid: null, request_id: h.requestId, source: "email", operation: "search", via: "approval",
       type: expect.stringMatching(handleType()), size: null, locator: JSON.stringify({ account: "work", message: IDS.message, part: IDS.part, nth: 0 }),
       created_at: NOW.toISOString(), expires_at: new Date(NOW.getTime() + h.app.attachments.limits.ttlMinutes * 60_000).toISOString() }]);
     expect(Object.keys(JSON.parse((rows[0] as { locator: string }).locator))).toEqual([...HOSTED_EMAIL_LOCATOR_KEYS]);

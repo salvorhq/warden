@@ -17,7 +17,7 @@ export class NotionToolCheckError extends Error {
   constructor(cause: unknown) { super("The Notion tool check failed before the write was sent.", { cause }); this.name = "NotionToolCheckError"; }
 }
 
-/** The connected workspace is not the one of the change, or Warden cannot tell. The request with the change was not sent. */
+/** The connected workspace is not the one of the call, or Warden cannot tell. The request with the call was not sent. */
 export class NotionWorkspaceError extends AuthorizationRefused { constructor() { super("The Notion workspace changed."); this.name = "NotionWorkspaceError"; } }
 
 /** The ID of the connected workspace, or of the sign-in when Notion gave no workspace ID. null: not known. */
@@ -39,7 +39,8 @@ export interface NotionSource {
   metadata(id: string, fresh?: boolean): Promise<NotionMeta>;
   fetch(id: string): Promise<{ meta: NotionMeta; content: string }>;
   comments(id: string): Promise<string>;
-  people(teams: boolean, query: string | null): Promise<Person[]>;
+  /** `identity`: the workspace of the read, as for write(). It also keeps the people of two workspaces apart in the cache. */
+  people(teams: boolean, query: string | null, identity?: string | null): Promise<Person[]>;
   /** Check the tool pin and the tool, without a call that changes anything. A write runs this before it uses up its approval. */
   prepare(tool: NotionTool): Promise<void>;
   /**
@@ -228,11 +229,11 @@ export class NotionMcpSource implements NotionSource {
   }
 
   /** The tool check, then the call, on one MCP session. */
-  private async call(call: NotionCall): Promise<Record<string, unknown>> {
+  private async call(call: NotionCall, identity?: string | null): Promise<Record<string, unknown>> {
     return this.o.upstream.session(async (session) => {
       const name = await this.upstreamName(call.tool, session);
       return this.send(session, name, call);
-    });
+    }, identity === undefined ? undefined : () => this.tokenFor(identity));
   }
 
   async search(query: string): Promise<SearchHit[]> {
@@ -254,15 +255,20 @@ export class NotionMcpSource implements NotionSource {
     return parseComments(await this.call({ tool: "notion_get_comments", id }));
   }
 
-  async people(teams: boolean, query: string | null): Promise<Person[]> {
-    return this.cached(`people:${teams}:${query}`, async () =>
-      parsePeople(await this.call(teams ? { tool: "notion_get_teams", query } : { tool: "notion_get_users", query }), teams));
+  async people(teams: boolean, query: string | null, identity?: string | null): Promise<Person[]> {
+    // The cache answers with no request, so the check of the workspace comes before it.
+    if (identity !== undefined) { this.pinned(); this.belongs(identity); }
+    return this.cached(`people:${JSON.stringify([identity ?? null, teams, query])}`, async () =>
+      parsePeople(await this.call(teams ? { tool: "notion_get_teams", query } : { tool: "notion_get_users", query }, identity), teams));
   }
 
-  /** The token of one request, only when it belongs to the workspace of the change. */
+  private belongs(identity: string | null): void {
+    if (identity === null || notionIdentityOf(this.o.vault.load()) !== identity) throw new NotionWorkspaceError();
+  }
+  /** The token of one request, only when it belongs to the workspace of the call. */
   private async tokenFor(identity: string | null): Promise<string> {
     // First with no request: a refresh of the token of another workspace has no use here.
-    if (identity === null || notionIdentityOf(this.o.vault.load()) !== identity) throw new NotionWorkspaceError();
+    this.belongs(identity);
     const found = await this.o.vault.authorization?.();
     if (!found || notionIdentityOf(found.view) !== identity) throw new NotionWorkspaceError();
     return found.token;

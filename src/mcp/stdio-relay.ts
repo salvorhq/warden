@@ -37,6 +37,24 @@ const RESTART_MS = 10_000;
 const RETRY_MS = [50, 250, 1000];
 /** The most time that the end of the relay waits for a session that starts, and for the end of a session. */
 const STOP_MS = 1000;
+/** The time from the end of a response stream to the check that its answer came. The SDK can still parse the last bytes then. */
+const LAST_BYTES_MS = 100;
+const NO_ANSWER = "The connection to Warden stopped during this call. The call can have run. Check for a pending request before you send it again.";
+/** Tells when a body ends, breaks or is not read any more. It changes no byte. */
+function watched(body: ReadableStream<Uint8Array>, over: () => void): ReadableStream<Uint8Array> {
+  const reader = body.getReader();
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        const { done, value } = await reader.read();
+        if (!done) return controller.enqueue(value);
+        controller.close();
+      } catch (error) { controller.error(error); }
+      over();
+    },
+    cancel: (reason) => { over(); return reader.cancel(reason); },
+  });
+}
 const within = (work: Promise<unknown>, ms: number): Promise<unknown> => {
   let timer: NodeJS.Timeout | undefined;
   return Promise.race([work.catch(() => undefined), new Promise((resolve) => { timer = setTimeout(resolve, ms); })]).finally(() => clearTimeout(timer));
@@ -82,9 +100,27 @@ export async function runStdioRelay({ local, url, token, log, reconnect, restart
   /** The open requests of the relay itself, in all sessions. Their answers do not reach the client. */
   const own = new Map<RequestId, (message: JSONRPCMessage) => void>();
 
+  /**
+   * The SDK gives a request back when its response stream starts, and it does not say which request a broken stream had. So the relay
+   * watches each stream. When one ends with no answer, the client gets an error. The call is never sent again, because it can have run.
+   * Warden gives its events no ID, so the SDK cannot continue such a stream.
+   */
+  const fetchWatched: typeof fetch = async (input, init) => {
+    const response = await fetchNoRedirect(input, init);
+    if (init?.method !== "POST" || typeof init.body !== "string" || !response.body || !response.headers.get("content-type")?.includes("text/event-stream")) return response;
+    const { id } = JSON.parse(init.body) as { id?: RequestId };
+    const request = id === undefined ? undefined : open.get(id);
+    if (id === undefined || !request) return response;
+    const check = () => {
+      if (ended || open.get(id) !== request) return;
+      if (request.cancelled) open.delete(id); else { log("Warden did not answer."); refuse(id, NO_ANSWER); }
+    };
+    return new Response(watched(response.body, () => { setTimeout(check, LAST_BYTES_MS).unref(); }), { status: response.status, statusText: response.statusText, headers: response.headers });
+  };
+
   const connect = async (): Promise<StreamableHTTPClientTransport> => {
     const session = new StreamableHTTPClientTransport(url, {
-      fetch: fetchNoRedirect,
+      fetch: fetchWatched,
       requestInit: { headers: { Authorization: `Bearer ${token}` } },
       // The GET stream comes back after a restart of Warden, however long it takes.
       reconnectionOptions: { initialReconnectionDelay: reconnect?.initialMs ?? 1000, maxReconnectionDelay: reconnect?.maxMs ?? 30_000, reconnectionDelayGrowFactor: 1.5, maxRetries: Number.MAX_SAFE_INTEGER },
@@ -97,8 +133,8 @@ export async function runStdioRelay({ local, url, token, log, reconnect, restart
         if (message.id !== undefined) {
           const request = open.get(message.id);
           open.delete(message.id);
-          // MCP: a cancelled request gets no answer.
-          if (request?.cancelled) return;
+          // MCP: a cancelled request gets no answer. One that is not open is cancelled, or it has its answer or its error already.
+          if (!request || request.cancelled) return;
         }
       }
       toClient(message);
@@ -134,7 +170,7 @@ export async function runStdioRelay({ local, url, token, log, reconnect, restart
       await old.close();
       log("Warden started a new session.");
       // The answers of the old session cannot arrive any more. Warden keeps a request to the owner.
-      for (const [id, { session: owner, cancelled }] of [...open]) if (owner === old) cancelled ? open.delete(id) : refuse(id, "The connection to Warden stopped during this call. The call can have run. Check for a pending request before you send it again.");
+      for (const [id, { session: owner, cancelled }] of [...open]) if (owner === old) cancelled ? open.delete(id) : refuse(id, NO_ANSWER);
       toClient(LIST_CHANGED);
     })().finally(() => { restarting = undefined; });
   };

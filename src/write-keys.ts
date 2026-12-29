@@ -34,8 +34,8 @@ export interface WriteChange {
 }
 
 /**
- * What a stored payload says about its change. null: it is a read. "unknown": it is a change from an older Warden, and the payload
- * does not say which one, or in which workspace. Such a request never runs and never stands for another call (Lifecycle.nameStored).
+ * What a stored payload says about its change. null: it is a read. "unknown": it is from an older Warden, and the payload does not
+ * say which change it is, or in which workspace the change or the read runs. Such a request never runs and never stands for another call (Lifecycle.nameStored).
  */
 export type StoredChange = WriteChange | "unknown" | null;
 

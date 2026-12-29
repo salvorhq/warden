@@ -375,3 +375,52 @@ it("a restart that hangs after its session started ends that session at Warden",
   await vi.waitFor(() => expect(warden.seen.filter((r) => r.method === "DELETE").map((r) => r.session)).toEqual(["s2"]), { timeout: 3_000 });
   await vi.waitFor(() => expect(got.some((m) => m.id === 1)).toBe(true), { timeout: 3_000 });
 });
+
+/** A server that answers a call in a stream, which the test ends. The GET stream stays open. `head`: false holds the status of the call too. */
+async function streams(head = true) {
+  const calls: Array<{ id: unknown; res: ServerResponse }> = [];
+  let standalone: ServerResponse | undefined;
+  const warden = await stub((req, body, res) => {
+    if (req.method === "GET") { standalone = res; res.writeHead(200, { "content-type": "text/event-stream" }).flushHeaders(); return true; }
+    if (body.method !== "tools/call") return false;
+    if (head) res.writeHead(200, { "content-type": "text/event-stream" }).flushHeaders();
+    calls.push({ id: body.id, res });
+    return true;
+  });
+  const { a, got } = warden.start();
+  await a.send(INIT);
+  await a.send({ jsonrpc: "2.0", method: "notifications/initialized" });
+  await vi.waitFor(() => expect(standalone).toBeDefined());
+  const call = async (id: number) => { await a.send({ jsonrpc: "2.0", id, method: "tools/call", params: { name: "x", arguments: {} } }); await vi.waitFor(() => expect(calls.some((c) => c.id === id)).toBe(true)); await settle(); return calls.find((c) => c.id === id)!.res; };
+  const event = (message: object) => `event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", ...message })}\n\n`;
+  return { a, got, calls, call, event, push: (message: object) => standalone!.write(event(message)) };
+}
+
+it.each(["breaks", "ends"])("a response stream that %s with no answer gives the client an error, and the call is not sent again (6-m3)", async (how) => {
+  const { got, calls, call, event, push } = await streams();
+  const first = await call(1);
+  if (how === "breaks") first.destroy(); else first.end();
+  await vi.waitFor(() => expect(got.find((m) => m.id === 1)).toMatchObject({ error: { message: expect.stringContaining("can have run") } }));
+  // The session still works, and a late answer to the first call does not come after its error.
+  push({ id: 1, result: { content: [] } });
+  (await call(2)).end(event({ id: 2, result: { content: [] } }));
+  await vi.waitFor(() => expect(got.find((m) => m.id === 2)).toMatchObject({ result: {} }));
+  await settle(); await settle();
+  expect(got.map((m) => m.id)).toEqual([0, 1, 2]);
+  expect(calls.map((c) => c.id)).toEqual([1, 2]);
+});
+
+it("a late answer to a cancelled call whose send failed does not reach the client, and notifications do (6-m1)", async () => {
+  const { a, got, calls, push } = await streams(false);
+  await a.send({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "x", arguments: {} } });
+  await vi.waitFor(() => expect(calls).toHaveLength(1));
+  await a.send({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 1 } });
+  await settle();
+  // The POST fails before its status.
+  calls[0]!.res.destroy();
+  await settle();
+  push({ id: 1, result: { content: [] } });
+  push({ method: "notifications/tools/list_changed" });
+  await vi.waitFor(() => expect(got.some((m) => (m as { method?: string }).method === "notifications/tools/list_changed")).toBe(true));
+  expect(got.filter((m) => m.id !== undefined).map((m) => m.id)).toEqual([0]);
+});

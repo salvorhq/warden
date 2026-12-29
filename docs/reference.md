@@ -411,7 +411,7 @@ WARDEN_MCP_TOKEN=<agent-token> warden mcp stdio --url http://<tailscale-ip>:7410
 - It accepts HTTPS. It accepts HTTP only for this computer or a Tailscale address.
 - It passes each message on, with `notifications/tools/list_changed` from the standalone GET stream.
 - After a restart of Warden, it opens a new session and sends `notifications/tools/list_changed` to the client.
-- If Warden stops during a call, the client gets an error for that call. Check for a pending request before you send a change again.
+- If Warden stops during a call, or the answer of the call is lost, the client gets an error for that call. Check for a pending request before you send a change again.
 - It sends a tool call one time only. It never follows a redirect.
 
 ## Client support
@@ -451,11 +451,11 @@ Warden makes a repeated change one time, also when the copy comes from another s
 - A denied or expired request never counts. Another agent, another account and other content are always another change.
 - When an agent sets a value and then sets another value for the same field, it can set the first value again at once. Examples are a label, a title and a page property. An edit of another field does not count. An edit of another agent does not count, and neither does an edit that did not succeed.
 - A change that adds something, such as a comment, new page text, a copy or a new guest, stays blocked for the 10 minutes. A later edit does not change this.
-- When a rule allows a change that already waits for you, Warden makes it and closes the request. If the provider refuses the change, the request opens again with its earlier state.
-- A reply to an email belongs to the message that it answers. After a new message in the thread, the same reply is a new change. This also counts for a message that you sent yourself. A reply that names another message is always another change.
+- When a rule allows a change that already waits for you, Warden makes it and closes the request. If the provider refuses the change for now, such as with HTTP 429, the request opens again with its earlier state. If the refusal is final, or you removed the agent, the request ends.
+- A reply to an email belongs to the message that it answers. After a new message in the thread, the same reply is a new change. This also counts for a message that you sent yourself. A reply that names another message is always another change. When Warden lost the answer of an earlier send in the thread, it cannot tell if the newest message is that send. The same text without `replyToMessageId` then sends nothing, and the agent must name the message.
 - The same new Drive file is one change, also when one call uses `gdrive_create_file` and the other one uses `gdrive_upload_file`.
 - A request belongs to the agent that made it, for a read and for a change. A rename keeps the requests and approvals. When you remove an agent, Warden ends its open requests. A new agent with the same ID does not get them.
-- A Notion change belongs to the connected workspace. If Notion gives no workspace ID, it belongs to the sign-in. Warden checks the workspace before each try, also after Notion refuses the first one. When you connect another workspace, Warden does not use the old approval. It ends the request, and the agent must ask again.
+- A Notion request belongs to the connected workspace, for a read and for a change. If Notion gives no workspace ID, it belongs to the sign-in. Warden checks the workspace before each try, also after Notion refuses the first one. When you connect another workspace, Warden does not use the old approval. It ends the request, and the agent must ask again.
 
 #### Upgrade from a Warden without this protection
 
@@ -464,11 +464,12 @@ Warden ends an old request when it cannot be sure that the change is safe. This 
 The request then shows as expired, and the agent must ask again. Warden ends these requests:
 
 - a reply to an email;
-- a new Notion page or database at the top level, because the old request does not name the workspace;
+- a new Notion page or database at the top level, a Notion search, and a read of the people or teams, because the old request does not name the workspace;
 - a request, also for a read, when the agent with that ID is not older than the request, or when no agent has that ID;
 - a request for a change that a command without a request can have made already. The command can be from any agent, because an old command does not prove which agent made it.
 
 Warden keeps each other request and its approval.
+An `id` of an attachment from before the upgrade does not work any more, because it does not say which agent got it. The agent must ask for the message again.
 
 A retry after the upgrade can repeat a change from before it in these cases, because Warden did not store enough:
 
@@ -1346,7 +1347,8 @@ Warden asks you for every other draft, also when a rule allows changes:
 - a draft that another agent created or updated;
 - a draft that somebody edited in Gmail;
 - a draft without a stored SHA-256;
-- a draft of an agent that you removed and added again with the same name.
+- a draft of an agent that you removed and added again with the same name;
+- a draft with a save from before the upgrade to database version 8, because that save does not say which agent made it.
 
 Warden checks this before it decides, and again right before each try of the update. This includes the second try after HTTP 401. If the draft is no longer covered at that time, Warden changes nothing, and the agent must make a new request.
 
@@ -1960,7 +1962,8 @@ How access works:
 For example: "Always allow Claude Code to add to the Drive folder “Finance”".
 
 Each approval covers one call. A read of one file asks about that file. A search approval never gives file content.
-A repeat of the same new file finds the first file. Warden never makes it twice.
+For 10 minutes, a repeat of the same new file gets the answer that the file is done. After that, it is a new request, and your approval makes a second file.
+When a rule allows the new file, Warden also looks in the folder for the file that this agent made before, with no time limit. It then gives that file and makes no second one.
 After a time-out, Warden does not retry the change. See "Changes to Drive, Calendar and Notion".
 The audit stores hashes and sizes, not file names or content.
 

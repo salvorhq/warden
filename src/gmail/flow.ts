@@ -5,7 +5,7 @@ import { approved, changePath, textWithin, type CallContext } from "../applicati
 import type { Call, CallOpening, Lifecycle } from "../application/lifecycle.js";
 import { GOOGLE_CONNECT } from "../google/account-id.js";
 import { assertWholeRequestItem, ownerBase, wholeRequestReview } from "../application/owner.js";
-import { WRITE_DONE_MESSAGE, WRITE_UNKNOWN_NOTE, WRITE_UNRECORDED_MESSAGE, writeUnknownMessage, type WriteExecution } from "../executions.js";
+import { isUnsettled, WRITE_DONE_MESSAGE, WRITE_UNKNOWN_NOTE, WRITE_UNRECORDED_MESSAGE, writeUnknownMessage, type WriteExecution } from "../executions.js";
 import { reconsentCommand } from "../drive/accounts.js";
 import { NeedsReconnectError } from "../google/oauth.js";
 import type { EmailAccountRow, EmailAccountStore } from "../messages/email/accounts.js";
@@ -137,7 +137,7 @@ interface Dependencies {
   /** The original messages that the audit log has at this moment, for each check of the gate. */
   originsNow: (query: OriginQuery) => string[];
   /** The message that a sent email of Warden answers, or the same message when Warden did not send it (answeredMessage). */
-  answeredBy: (query: AnswerQuery) => string;
+  answeredBy: (query: AnswerQuery) => { id: string; unsure: boolean };
   now?: () => Date;
   lifecycle: Lifecycle;
 }
@@ -152,6 +152,8 @@ interface Frame {
   rechecks?: boolean;
   /** Gmail refused the change for good. The request then ends (GmailFlow.finish). */
   ends?: boolean;
+  /** Warden only guesses which message the reply answers (answeredMessage). A finished earlier reply then proves nothing about this one. */
+  unsure?: boolean;
 }
 /** What the gate and the rules read of an operation. */
 type Judged = Pick<GmailOperation, "tool" | "account" | "scope" | "originals" | "partial" | "plain"> & { purposeFit?: number | null };
@@ -176,6 +178,9 @@ const SELF_WRITE = "A change to Gmail needs the owner's own answer. approve_requ
   "The request stays open: ask the owner to answer it in Warden, then call check_request.";
 const SEND_UNKNOWN = "Warden does not know if Gmail sent this email. It can be in progress, or its result was lost. " +
   "Warden will not send it again. Do not submit it again. Tell the owner to check the Sent folder before a new try.";
+const NAME_TARGET = "Warden cannot tell which message this reply answers. The newest message of the thread can be an earlier reply of Warden with this same text, or an email that the owner sent. " +
+  "Warden sent and saved nothing. If you repeat the earlier reply, stop: it is already done. If this is a new reply, give replyToMessageId.";
+const UNSURE_UNKNOWN = "If this is a reply to another message of the thread, give replyToMessageId.";
 const THREAD_CHANGED = "Warden cannot find the original message or the whole thread of this email now. Warden made no change and sent nothing. Submit a new request.";
 const SEND_DIRECT = "The owner can send this draft directly from Gmail.";
 const ORIGINAL_GONE = "Warden cannot find the original message or the whole thread of this email, so it cannot check the people in it.";
@@ -426,12 +431,14 @@ export class GmailFlow {
       }
       const email = checkEmail({ from: account.address, to, cc: given.cc, bcc: given.bcc, subject: subject ?? "", body, threadId, inReplyTo, references }, kind === "send_message");
       const hash = emailHash(email);
+      const answers = mail && !forward ? this.replyTarget(account, mail, thread ?? [], replyTo !== null) : null;
+      if (answers?.unsure) frame.unsure = true;
       return this.start(frame, account, { tool, call: { kind, email, hash }, scope: { people: allPeople([[email.from], email.to, email.cc, email.bcc]), threadId, self: null, answers: inReplyTo, origins, known: mail ? knownPeople(mail) : {}, saved: false },
         ...(partial ? { partial } : {}),
         card: { headline, rows: [this.accountRow(account), ...emailRows(email), ...rows], blocks: emailBody(email) },
         publicArgs: { account: account.id, ...(threadId ? { thread_id: threadId } : {}), ...(replyTo || !forward && mail ? { reply_to_message_id: mail!.id } : {}), ...(forward ? { forward_message_id: forward.id } : {}), ...this.counts(email), content_sha256: hash },
         need: kind === "send_message" ? "send one email from the owner's Gmail" : "save one draft in the owner's Gmail",
-        ...(mail && !forward ? { reply: { target: this.replyTarget(account, mail, thread ?? [], replyTo !== null) } } : {}) });
+        ...(answers ? { reply: { target: answers.id } } : {}) });
     });
   }
 
@@ -644,11 +651,11 @@ export class GmailFlow {
   /**
    * The message that a reply answers, for the check of a repeated call. `named`: the call names it, and then it is that one. Else it is
    * the newest message of the thread. After a send that is the sent reply, so a reply that Warden sent stands for the message that it
-   * answers. An email that the owner sent without Warden is a message of its own.
+   * answers. An email that the owner sent without Warden is a message of its own. `unsure`: Warden cannot tell the two apart.
    */
-  private replyTarget(account: EmailAccountRow, mail: MailView, thread: ThreadMessage[], named: boolean): string {
+  private replyTarget(account: EmailAccountRow, mail: MailView, thread: ThreadMessage[], named: boolean): { id: string; unsure: boolean } {
     const isSent = (id: string) => (id === mail.id ? mail : thread.find((message) => message.id === id))?.labelIds.includes("SENT") ?? false;
-    return named ? mail.id : this.deps.answeredBy({ accountId: account.id, threadId: mail.threadId, messageId: mail.id, isSent });
+    return named ? { id: mail.id, unsure: false } : this.deps.answeredBy({ accountId: account.id, threadId: mail.threadId, messageId: mail.id, isSent });
   }
   private oneLine(text: string): string { return withoutHidden(text.replace(/[\p{Cc}\p{Cs}\u2028\u2029]+/gu, " ")).trim(); }
   /** The original subject comes from a third party. It loses the characters that a header cannot hold or that a reader cannot see. A reply never cuts it, because a cut subject can leave the thread. */
@@ -855,7 +862,12 @@ export class GmailFlow {
     await this.read(gate);
     const change = changeOf(op);
     const ran = change === "unknown" ? undefined : frame.call.once(change);
-    if (ran) return this.receipt(frame, ran);
+    if (ran) {
+      if (!frame.unsure) return this.receipt(frame, ran);
+      // The same text to the same people: a repeat of that reply, or a new reply to an email that the owner sent after it.
+      if (isUnsettled(ran)) return this.receipt(frame, ran, UNSURE_UNKNOWN);
+      throw this.bad(NAME_TARGET);
+    }
     op.purposeFit = await frame.call.purpose(op.need);
     // A deny rule can come during the purpose check. It makes no request.
     if (this.notDenied(frame, op).kind === "allow") return frame.call.byRule(() => this.execute(frame, false), (first) => this.receipt(frame, first));
@@ -965,9 +977,9 @@ export class GmailFlow {
   /* ---------- The write ---------- */
 
   private unknownMessage(tool: GmailTool): string { return SENDS.has(tool) ? SEND_UNKNOWN : writeUnknownMessage(PROVIDER); }
-  private receipt(frame: Frame, execution: WriteExecution): GmailResponse {
+  private receipt(frame: Frame, execution: WriteExecution, more?: string): GmailResponse {
     const receipt = frame.call.receipt(execution);
-    if (receipt.unknown) return this.finish(frame, WRITE_UNKNOWN_NOTE, this.unknownMessage(frame.op!.tool));
+    if (receipt.unknown) return this.finish(frame, WRITE_UNKNOWN_NOTE, [this.unknownMessage(frame.op!.tool), ...(more ? [more] : [])].join(" "));
     return this.finish(frame, "already_delivered", receipt.done ? WRITE_DONE_MESSAGE : null);
   }
   /**

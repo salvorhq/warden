@@ -312,9 +312,11 @@ function buildTracked(app: App, config: Config, agent: AgentRow, session: McpSes
   const googleTools: Record<string, RegisteredTool[]> = {
     gdrive: [...registerDriveTools(server, app, context), ...(app.driveEdit?.registerTools(server, context) ?? [])],
     [CALENDAR_WRITE_TOOLS]: [...calendarTools.write, ...(app.calendarEdit?.registerTools(server, context) ?? [])],
-    ...(app.gmail ? { [GMAIL_WRITE_TOOLS]: registerGmailTools(server, app.gmail, context) } : {}),
   };
-  const sourceTools: Record<string, RegisteredTool[]> = { granola: granolaTools, superlist: registerSuperlistTools(server, app, context), ...(googleListed ? {} : googleTools) };
+  // It follows its connection, for each profile. It is registered here, because the tool list keeps the order of the registration.
+  const superlistTools = registerSuperlistTools(server, app, context);
+  if (app.gmail) googleTools[GMAIL_WRITE_TOOLS] = registerGmailTools(server, app.gmail, context);
+  const sourceTools: Record<string, RegisteredTool[]> = { granola: granolaTools, superlist: superlistTools, ...(googleListed ? {} : googleTools) };
   for (const [tool, registered] of Object.entries(registerNotionTools(server, app, context))) sourceTools[`notion:${tool}`] = [registered];
   const applyToolSet = (snapshot: Readonly<Record<string, boolean>>): string[] => {
     const changed: string[] = [];

@@ -288,7 +288,8 @@ describe("the web app", () => {
     };
     expect(await scope("email://addr/x@y.example", "deny", "*")).toEqual({ shown: "Any kind of request · email with x@y.example", hosted: "Any kind of request · email with x@y.example" });
     expect(await scope("email://domain/y.example", "deny", "*")).toEqual({ shown: "Any kind of request · email with anyone at y.example", hosted: "Any kind of request · email with anyone at y.example" });
-    expect(await scope("email://addr/x@y.example", "deny", "read")).toEqual({ shown: "Opening, reading, changing and sending · email with x@y.example", hosted: "Opening and reading · emails from x@y.example" });
+    expect(await scope("email://addr/x@y.example", "deny", "read")).toEqual({ shown: "Opening, reading, changing and sending · email with x@y.example", hosted: "Opening, reading, changing and sending · email with x@y.example" });
+    expect((await scope("email:work:*", "deny", "read")).hosted).toBe("Opening, reading, changing and sending · email in your work account");
     expect(await scope("email://addr/x@y.example", "ask", "create")).toEqual({ shown: "Saving new drafts · email with x@y.example", hosted: "Saving new drafts · email with x@y.example" });
     expect(await scope("email://domain/y.example", "ask", "*")).toEqual({ shown: "Any kind of request · emails from anyone at y.example", hosted: "Any kind of request · emails from anyone at y.example" });
     expect((await scope("email://addr/x@y.example", "allow", "read")).shown).toBe("Opening and reading · emails from x@y.example");
@@ -367,7 +368,7 @@ describe("the web app", () => {
         expect(JSON.parse(shown.phrases!)).toEqual(newGmailPhrases(kind, true));
       }
       expect(newGmailPhrases("email-account", false)).toBeNull();
-      expect(newGmailPhrases("email-address", true)).toMatchObject({ "deny|*": "email with", "ask|create": "email with", "ask|*": "emails from", "deny|read": "emails from" });
+      expect(newGmailPhrases("email-address", true)).toMatchObject({ "deny|*": "email with", "ask|create": "email with", "ask|*": "emails from", "deny|read": "email with", "ask|read": "emails from" });
     });
     it("the page changes the words with the decision and the action", () => {
       const phrases = newGmailPhrases("email-domain", false)!;

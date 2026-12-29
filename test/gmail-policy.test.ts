@@ -42,7 +42,8 @@ describe("rules", () => {
 
     for (const who of ["claude-code", "*"]) {
       const exact = setup();
-      if (tool === "gmail_create_draft") askDrafts(exact);
+      // The Ask on all email needs the exact allow to pass. An Ask on a person or on an address of the owner stays (gmail-new-draft.test.ts).
+      if (tool === "gmail_create_draft") exact.rule("email:*", "ask", "create", "*");
       // A rule covers only a draft that the same agent created.
       if (tool === "gmail_update_draft") await savedByWarden(exact);
       exact.rule("email:work:*", "allow", op, who);

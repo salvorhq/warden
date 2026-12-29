@@ -54,7 +54,7 @@ export async function savedByWarden(s: Setup, draftId = "dr1"): Promise<void> {
     if (r.pending) await s.approve(r);
   } finally { Object.assign(s.box, { calls, nextRead, nextWrite, before, storeAs: undefined }); }
 }
-/** A new draft needs no approval by default. This Ask on the sender makes it ask. An exact allow rule on the account still comes first. */
+/** A new draft needs no approval by default. This Ask on the sender makes it ask, also next to an exact allow rule on the account. */
 export const askDrafts = (s: Setup) => s.rule("email://addr/alex@salvor.example", "ask", "create", "*");
 /** The whole text that the owner sees for the request. */
 export const question = (s: Setup, r: GmailResponse) => s.app.owner.show(r.pending!.request_id)!.question;

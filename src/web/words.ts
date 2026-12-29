@@ -219,9 +219,9 @@ const SOURCE_VERB: Record<VerbSource, Record<string, [string, string]>> = {
   mail: { create: ["save new drafts in", "saves new drafts in"] },
 };
 /** "label": a rule on a label of self-hosted Warden. Its Deny also stops each change and each send in Gmail (GmailWritePolicy). */
-/** "mail": an email rule of the hosted service. The only Gmail change that a rule there can name is a new draft. */
+/** "mail": an email rule of the hosted service. The only Gmail change that a rule there can name is a new draft. A Deny there also stops each change and each send. */
 export type VerbSource = "gcal" | "gdrive" | "gmail" | "label" | "mail" | "superlist";
-const GMAIL_SOURCES: ReadonlySet<VerbSource | null> = new Set<VerbSource | null>(["gmail", "label"]);
+const GMAIL_SOURCES: ReadonlySet<VerbSource | null> = new Set<VerbSource | null>(["gmail", "label", "mail"]);
 /** A Gmail Deny for all actions also stops each change and each send. An Allow or an Ask for all actions is about reads only. */
 const GMAIL_DENY_ALL = "read, change or send";
 /** A Gmail Deny for reads stops the same changes and sends (GmailWritePolicy). Its words differ, because searches stay open. */
@@ -250,7 +250,8 @@ export function verbTable(hosted = false): Record<string, string> {
       if (source === (hosted ? "gmail" : "mail")) continue;
       for (const op of Object.keys(SOURCE_VERB[source])) if (!(hosted && (source === "gcal" ? op !== "create" : op === "delete"))) out[`${d}|${op}|0|${source}`] = verbPhrase(d, op, false, source);
     }
-    if (!hosted) for (const op of ["*", "read"]) out[`${d}|${op}|0|gmail`] = verbPhrase(d, op, false, "gmail");
+    const mail = hosted ? "mail" : "gmail";
+    for (const op of ["*", "read"]) out[`${d}|${op}|0|${mail}`] = verbPhrase(d, op, false, mail);
     // Only the Deny of a label has its own words. The form uses the usual ones for each other choice.
     if (!hosted && d === "deny") for (const op of ["*", "read"]) out[`${d}|${op}|0|label`] = verbPhrase(d, op, false, "label");
     out[`${d}|*|1`] = verbPhrase(d, "*", true);
@@ -364,8 +365,7 @@ export function ruleSentence(rule: RuleLike, names: ChatNames = NO_NAMES, nameOf
 /** The target in the sentence of a rule, and in the Scope column of the Rules page. */
 export function ruleTarget(rule: Omit<RuleLike, "agent">, names: ChatNames = NO_NAMES, hosted = false): string {
   // Such a Deny also stops email to an address, so "emails from" is too narrow. An account keeps its words: "email in your work account".
-  const deniesAll = deniesGmailWrites(rule, hosted) || verbSourceOf(rule.resource, hosted) === "mail" && rule.decision === "deny" && rule.operation === "*";
-  const everyWay = deniesAll && kindOf(rule.resource) !== "email-account";
+  const everyWay = deniesGmailWrites(rule, hosted) && kindOf(rule.resource) !== "email-account";
   return targetPhrase(rule.resource, names, everyWay || coversOnlyTarget(rule));
 }
 

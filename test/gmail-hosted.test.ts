@@ -82,9 +82,10 @@ describe("a hosted context without the port has no Gmail write path", () => {
         const edit = await get(`/rules/${id}/edit`);
         const pages = [edit, await get(`/rules/${notion.id}/edit`), await get("/rules"), await get("/audit")];
         const all = pages.join("\n");
-        const words = ['data-source="gmail"', "|gmail", "change drafts in", "change labels in", "delete drafts or trash messages in", "Gmail labels", "read, change or send"];
+        const words = ['data-source="gmail"', "|gmail", "change drafts in", "change labels in", "delete drafts or trash messages in", "Gmail labels"];
         // The owner can set an ask or a deny for new drafts in both products (HAR-130).
-        for (const word of ["save new drafts in", "saves new drafts in", "Gmail drafts"]) expect(all, word).toContain(word);
+        // A Deny on email stops each change and each send in both too.
+        for (const word of ["save new drafts in", "saves new drafts in", "Gmail drafts", "read, change or send"]) expect(all, word).toContain(word);
         for (const word of words) {
           if (hosted) expect(all, word).not.toContain(word);
           else expect(all.replaceAll("&quot;", '"').replaceAll("&#34;", '"'), word).toContain(word);
@@ -95,7 +96,7 @@ describe("a hosted context without the port has no Gmail write path", () => {
           expect(pages[1]).toContain(`<option value="${operation}"`);
         }
         expect(edit).toContain('<option value="search"');
-        expect(edit).toContain(hosted ? "Now: Never let Codex read email in your work account." : "Now: Never let Codex read, change or send email in your work account.");
+        expect(edit).toContain("Now: Never let Codex read, change or send email in your work account.");
       } finally { close(); app.close(); }
     }
   });

@@ -45,9 +45,8 @@ describe("rule sentences", () => {
           expect(s(resource, decision)).toBe(`${LEAD[decision]("any agent")} ${phrase}`);
           expect(s(resource, decision, "claude-code")).toBe(`${LEAD[decision]("Claude Code")} ${phrase}`);
         }
-        // The hosted service keeps the verb. Such a Deny also stops a draft to the address or the domain, so the target is not "emails from".
-        const target = decision === "deny" ? phrase.replace(/^emails from/, "email with") : phrase;
-        expect(ruleSentence({ agent: "*", resource, operation: "*", decision }, NAMES, undefined, true)).toBe(`${LEAD[decision]("any agent")} ${target}`);
+        // In the hosted service, only the Deny of a label keeps the usual words.
+        if (decision !== "deny" || !kind.startsWith("email-")) expect(ruleSentence({ agent: "*", resource, operation: "*", decision }, NAMES, undefined, true)).toBe(`${LEAD[decision]("any agent")} ${phrase}`);
       });
     }
   }
@@ -58,15 +57,17 @@ describe("rule sentences", () => {
   ])("a Gmail Deny for all actions on %s names reads, changes and sends", (resource, phrase) => {
     expect(s(resource, "deny")).toBe(`Never let any agent read, change or send ${phrase}`);
     expect(s(resource, "deny", "claude-code")).toBe(`Never let Claude Code read, change or send ${phrase}`);
+    if (!resource.startsWith("label:")) expect(ruleSentence({ agent: "*", resource, operation: "*", decision: "deny" }, NAMES, undefined, true)).toBe(`Never let any agent read, change or send ${phrase}`);
   });
 
   it.each([
-    ["email:*", "all your email", "all your email"], ["email:work:*", "email in your work account", "email in your work account"],
-    ["email://addr/x@y.example", "email with x@y.example", "emails from x@y.example"], ["email://domain/bank.example", "email with anyone at bank.example", "emails from anyone at bank.example"],
-  ])("a Gmail Deny for reads on %s names changes and sends too, and not in the hosted service", (resource, phrase, hosted) => {
+    ["email:*", "all your email"], ["email:work:*", "email in your work account"],
+    ["email://addr/x@y.example", "email with x@y.example"], ["email://domain/bank.example", "email with anyone at bank.example"],
+  ])("a Gmail Deny for reads on %s names changes and sends too, also in the hosted service", (resource, phrase) => {
     expect(s(resource, "deny", "*", "read")).toBe(`Never let any agent open, read, change or send ${phrase}`);
-    expect(ruleSentence({ agent: "*", resource, operation: "read", decision: "deny" }, NAMES, undefined, true)).toBe(`Never let any agent open and read ${hosted}`);
+    expect(ruleSentence({ agent: "*", resource, operation: "read", decision: "deny" }, NAMES, undefined, true)).toBe(`Never let any agent open, read, change or send ${phrase}`);
     expect(verbTable()["deny|read|0|gmail"]).toBe("open, read, change or send");
+    expect(verbTable(true)).toMatchObject({ "deny|read|0|mail": "open, read, change or send", "deny|*|0|mail": "read, change or send", "ask|read|0|mail": "opens and reads" });
     expect(verbTable(true)).not.toHaveProperty("deny|read|0|gmail");
   });
 

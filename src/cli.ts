@@ -26,6 +26,7 @@ import { granola } from "./cli/granola.js";
 import { usageText } from "./cli/help.js";
 import { terminal } from "./cli/interactive.js";
 import { fitAgentText } from "./cli/list-views.js";
+import { mcp } from "./cli/mcp.js";
 import { notion } from "./cli/notion.js";
 import { rule } from "./cli/rule.js";
 import { service } from "./cli/service.js";
@@ -48,7 +49,7 @@ export { initHome } from "./setup/init.js";
 
 /** Every noun and its command. doctor takes an optional source instead of an action. */
 const NOUNS: Readonly<Record<string, Command>> = {
-  agent, approval, approve, audit, beeper, bridge, chat, connect, data, doctor, email, feedback, funnel, google, granola, label, notion, rule, service, superlist, token,
+  agent, approval, approve, audit, beeper, bridge, chat, connect, data, doctor, email, feedback, funnel, google, granola, label, mcp, notion, rule, service, superlist, token,
   trust, vault, web, whatsapp,
 };
 
@@ -56,6 +57,7 @@ const NOUNS: Readonly<Record<string, Command>> = {
 function shownWords(argv: string[]): string {
   // A pasted token can stand at any place after the noun.
   if (argv[0] === "bridge") return ["warden", "bridge", ...argv.slice(1, 2).filter((word) => BRIDGE_ACTIONS.includes(word))].join(" ");
+  if (argv[0] === "mcp") return "warden mcp";
   if (argv[0] === "beeper") return ["warden", "beeper", ...argv.slice(1, 2).filter((word) => BEEPER_ACTIONS.includes(word))].join(" ");
   const words = ["vault", "connect", "approve"].includes(argv[0]!) ? argv.slice(0, 2) : argv;
   return ["warden", ...words].join(" ").replace(/[^\x20-\x7e]/g, "?");

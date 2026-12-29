@@ -1,9 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
+import type { CallContext } from "../src/application/context.js";
 import { beeperAccountUri, ALL_BEEPER, BEEPER_REQUEST_ITEM } from "../src/beeper/uri.js";
 import { sha256 } from "../src/beeper/text.js";
 import { checkRuleInput } from "../src/web/rule-changes.js";
 import { ChatApprover } from "../src/approvals/chat.js";
-import { FakeApprover } from "./helpers.js";
+import { FakeApprover, type makeApp } from "./helpers.js";
 import { fakeChat, IN_MERGE, MERGED, P, people, SAM, SECRET, setup, TEAM, TOKEN } from "./helpers/fake-beeper.js";
 
 const TEXT = "Lunch at 1 PM?\n\n  Bring the  plan & <notes>.";
@@ -708,5 +709,125 @@ describe("a Deny rule at the time of the approval", () => {
     clear(s);
     expect(await s.app.warden.checkRequest(s.ctx(), id)).toMatchObject({ status: "not_available", pending: null });
     expect(s.beeper.writes()).toEqual([]);
+  });
+});
+
+describe("a write in self-hosted Warden does not wait (HAR-125)", () => {
+  /** The approver shows forms and would allow the write, so a form that opens is a failure. */
+  const start = async (o: Parameters<typeof setup>[0] = {}) => {
+    const s = await setup(o);
+    const approver = s.allow();
+    const ctx = (more: Partial<CallContext> = {}): CallContext => ({ ...s.ctx(approver), changesWait: false, ...more });
+    const send = (text = TEXT, more: Partial<CallContext> = {}, input: object = {}) => s.flow.sendMessage(ctx(more), { chat: SAM, text, ...P, ...input });
+    const create = (text = TEXT, more: Partial<CallContext> = {}) => s.flow.createDraft(ctx(more), { chat: SAM, text, ...P });
+    const check = (id: string) => s.app.warden.checkRequest(ctx(), id);
+    return { ...s, approver, call: ctx, send, create, check };
+  };
+  const id = async (r: Promise<{ pending: { request_id: string } | null }>) => (await r).pending!.request_id;
+
+  it.each(["send", "create"] as const)("%s: returns the pending request with no form, and an equal call gets the same request", async (kind) => {
+    const s = await start();
+    const first = await s[kind]();
+    expect(first).toMatchObject({ status: "ok", beeper: { sent: false, draft: null }, pending: { request_id: expect.stringMatching(/^req_/) } });
+    expect(s.audits().at(-1)).toMatchObject({ approval_path: "owner", weak: false, status: "ok", request_id: first.pending!.request_id });
+    expect(await id(s[kind]())).toBe(first.pending!.request_id);
+    expect(await id(s[kind]("Other text"))).not.toBe(first.pending!.request_id);
+    // A check while the request waits opens no form either.
+    expect((await s.check(first.pending!.request_id)).pending).toMatchObject({ request_id: first.pending!.request_id });
+    expect(s.approver.prompts).toEqual([]);
+    expect(s.beeper.writes()).toEqual([]);
+    s.app.owner.decide(first.pending!.request_id, "allow_once");
+    await s.check(first.pending!.request_id);
+    await s.check(first.pending!.request_id);
+    expect(s.beeper.writes()).toHaveLength(1);
+  });
+
+  it("a sent draft gets the same request too, and it is not the request of a message with the same text", async () => {
+    const s = await start();
+    const draftId = (await draft(s)).response.beeper.draft!.draft_id;
+    const sendDraft = () => id(s.flow.sendDraft(s.call(), { draft_id: draftId, ...P }));
+    const first = await sendDraft();
+    expect(await sendDraft()).toBe(first);
+    expect(await id(s.send())).not.toBe(first);
+    expect(s.approver.prompts).toEqual([]);
+  });
+
+  it("the purpose, its score and the activity of the chat do not make a new request", async () => {
+    const s = await start();
+    const { resolver } = s.app as ReturnType<typeof makeApp>;
+    resolver.purposeFit = 0.9;
+    const [sent, drafted] = [await id(s.send()), await id(s.create())];
+    resolver.purposeFit = 0.1;
+    s.beeper.chat("!sam:local").lastActivity = "2026-10-15T11:59:00Z";
+    expect(await id(s.send(TEXT, {}, { purpose: "Other words", task_id: "t2" }))).toBe(sent);
+    expect(await id(s.create())).toBe(drafted);
+    s.app.owner.decide(drafted, "allow_once");
+    expect(await s.check(drafted)).toMatchObject({ beeper: { draft: { chat: SAM } } });
+  });
+
+  it("makes a new request for other people, another agent, a new connection, and after an answer", async () => {
+    const s = await start();
+    const other = s.app.agents.add("other").agent;
+    const ids = [await id(s.send()), await id(s.send(TEXT, { agent: other }))];
+    s.beeper.chat("!sam:local").participants = people("Sam", "Eve");
+    ids.push(await id(s.send()));
+    s.app.owner.decide(ids[2]!, "deny");
+    ids.push(await id(s.send()));
+    s.app.owner.decide(ids[3]!, "allow_once");
+    ids.push(await id(s.send()));
+    await s.app.beeper!.admin.disconnect();
+    await s.app.beeper!.admin.connect({ url: s.beeper.url, token: TOKEN });
+    await s.app.beeper!.admin.select(["telegram", "signal"]);
+    ids.push(await id(s.send()));
+    expect(new Set(ids).size).toBe(6);
+  });
+
+  it("a repeated send keeps the expiry of the first call, and the approval still ends after 15 minutes", async () => {
+    const s = await start();
+    const first = await s.send();
+    expect(first.pending!.expires_at).toBe("2026-10-15T13:00:00.000Z");
+    s.pass(50);
+    expect((await s.send()).pending).toMatchObject({ request_id: first.pending!.request_id, expires_at: "2026-10-15T13:00:00.000Z" });
+    s.pass(11);
+    const second = await s.send();
+    expect(second.pending!.request_id).not.toBe(first.pending!.request_id);
+    s.app.owner.decide(second.pending!.request_id, "allow_once");
+    expect(s.app.pending.get(second.pending!.request_id)!.expires_at).toBe("2026-10-15T13:16:00.000Z");
+    s.pass(16);
+    await s.check(second.pending!.request_id);
+    expect(s.beeper.sent).toEqual([]);
+  });
+
+  it("never repeats a send with an unknown result, also when the agent sends the same call again", async () => {
+    const s = await start();
+    const first = await id(s.send());
+    s.app.owner.decide(first, "allow_once");
+    s.beeper.sendFault = "drop";
+    await s.check(first);
+    s.beeper.sendFault = undefined;
+    await s.check(first);
+    expect(await s.send()).toMatchObject({ pending: null, message: expect.stringContaining("earlier send") });
+    expect(s.beeper.writes()).toHaveLength(1);
+  });
+
+  it("a caller that goes away leaves a pending entry, and its repeated call finds the request", async () => {
+    const s = await start();
+    const gone = new AbortController();
+    const make = s.app.pending.create.bind(s.app.pending);
+    vi.spyOn(s.app.pending, "create").mockImplementationOnce((...args) => { const request = make(...args); gone.abort(); return request; });
+    expect((await s.send(TEXT, { signal: gone.signal }).catch(() => null))?.pending ?? null).toBeNull();
+    const [request] = s.app.owner.list();
+    expect(s.audits().at(-1)).toMatchObject({ tool: "beeper_send_message", status: "ok", note: "caller_gone", request_id: request!.id, items: [{ decision: "ask", outcome: "pending" }] });
+    expect(await id(s.send())).toBe(request!.id);
+    expect(s.beeper.writes()).toEqual([]);
+  });
+
+  it("two equal reads get two requests, and a read still shows its form", async () => {
+    const s = await start();
+    const ctx = () => s.call({ approver: new FakeApprover("elicitation") });
+    const read = (c = ctx()) => s.flow.read(c, { chat: SAM, ...P });
+    expect(await id(read())).not.toBe(await id(read()));
+    expect((await read(s.call())).beeper.messages).toHaveLength(1);
+    expect(s.approver.prompts).toHaveLength(1);
   });
 });

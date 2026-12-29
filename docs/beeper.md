@@ -122,10 +122,12 @@ You can also copy the chat target: open a request for the chat in **Activity**, 
 
 ## Sends
 
-- Only you can approve a send: in the web app, with `warden approval`, or in an approval form of the agent's own app. Gmail sends work the same way.
+- Only you can approve a send: in the web app or with `warden approval`. Gmail sends work the same way.
+- A draft or a send does not wait for your answer, and the agent's own app shows no approval form for it. See [Approve a request](reference.md#approve-a-request).
+- If the agent repeats the same draft or send while its request still waits, it gets the same request. The request still ends at its first time.
 - An agent with chat approval cannot approve a send or a draft with `approve_request`. It can only pass on a denial.
 - The approval shows the account, the chat, all its participants and the exact text. The web app also shows the chat type and the last activity.
-- The name is sometimes not enough: another chat of the account has the same name, the chat has no name, or Beeper cannot tell. Then the web app tells you to check the details, and it tells you when another chat can have the same details. The command line and the approval form of the agent's app show the chat ID.
+- The name is sometimes not enough: another chat of the account has the same name, the chat has no name, or Beeper cannot tell. Then the web app tells you to check the details, and it tells you when another chat can have the same details. The command line shows the chat ID, and so does the approval form of the agent's app for a read.
 - If Beeper does not give the full list of participants, Warden sends nothing.
 - Warden sends the text that you approved. It never sends the text that is in the text box of Beeper at that moment.
 - A request ends after 1 hour without an answer. An approval ends after 15 minutes if the agent does not use it.

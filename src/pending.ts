@@ -204,14 +204,17 @@ export class PendingStore {
       /** The connector's payload. The store keeps it as JSON and never reads it. A vault request has none. */
       payload?: { connector: string; version: number; payload: unknown; finished?: unknown; approvedMinutes?: number | undefined } | null;
       connections?: string;
+      /** The request is not older than this time, also when the clock is behind it. The expiry still counts from the clock. */
+      notBefore?: string;
     },
     ttlHours: number,
   ): PendingRequest {
     if (!Number.isFinite(ttlHours) || ttlHours <= 0) throw new Error("The approval TTL must be positive");
     if (input.approvalMode && !["client", "owner"].includes(input.approvalMode)) throw new Error("Invalid approval mode");
     const id = `req_${randomBytes(9).toString("base64url")}`;
-    const created = this.now();
-    const expires = new Date(created.getTime() + ttlHours * 3_600_000);
+    const now = this.now();
+    const created = new Date(Math.max(now.getTime(), input.notBefore === undefined ? 0 : Date.parse(input.notBefore) || 0));
+    const expires = new Date(now.getTime() + ttlHours * 3_600_000);
     this.db.transaction(() => {
       statement(this.db, "INSERT INTO pending_requests (id, agent, approval_mode, question, purpose, task_id, created_at, expires_at, operation) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
         .run(id, input.agent, input.approvalMode ?? "client",
@@ -271,6 +274,14 @@ export class PendingStore {
     const now = readOnly ? this.now().toISOString() : null;
     return rows.filter((r) => !now || r.expires_at > now)
       .map((r) => this.readRequest(r, !readOnly)).filter((r) => r.items.some((i) => i.state === "pending"));
+  }
+
+  /** The requests of one agent and one connector that nobody answered yet, the oldest first. Read only: it leaves out a due request. */
+  listWaiting(agent: string, connector: string): PendingRequest[] {
+    const rows = statement(this.db, `SELECT * FROM pending_requests WHERE agent = ? AND expires_at > ?
+      AND id IN (SELECT request_id FROM pending_items WHERE state = 'pending') ORDER BY created_at, rowid`).all(agent, this.now().toISOString()) as StoredRequest[];
+    return rows.map((row) => this.readRequest(row, false))
+      .filter((request) => request.payload?.connector === connector && request.items.every((item) => item.state === "pending"));
   }
 
   /**

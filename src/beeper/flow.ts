@@ -5,7 +5,7 @@
  */
 import type { AuditItem } from "../audit.js";
 import { CHAT_REQUEST, type Connector } from "../application/connector.js";
-import { approvalPath, approved, intWithin, textWithin, type CallContext } from "../application/context.js";
+import { approvalPath, approved, changePath, intWithin, textWithin, type CallContext } from "../application/context.js";
 import type { Call, CallOpening, Lifecycle } from "../application/lifecycle.js";
 import { assertWholeRequestItem, ownerBase, wholeRequestReview } from "../application/owner.js";
 import { chatApprovalText } from "../approvals/wording.js";
@@ -136,6 +136,11 @@ const SEND_REFUSED = refusedBy([401, 403, 404, 405, 429]);
  */
 const peopleSha = ({ participants: { total, people } }: BeeperChat): string =>
   sha256(JSON.stringify([total, people.map((p) => p.id).sort(), people.filter((p) => p.self).map((p) => p.id).sort()]));
+/**
+ * What a write does: the tool, the connection, the chat with its people, the exact text and the draft. The facts are only words for the owner,
+ * and some of them change all the time, such as the last activity. Warden checks the people again before the write.
+ */
+const changeOf = (payload: unknown): unknown => ({ ...payload as BeeperOperation, facts: null, purposeFit: null });
 /** What happened to a draft of Warden with this hash. null: it is unchanged. */
 const draftChange = (chat: BeeperChat, sha: string): DraftChange | null =>
   !chat.draft ? "draft_removed" : chat.draft.attachments || sha256(chat.draft.text) !== sha ? "draft_changed" : null;
@@ -511,8 +516,10 @@ export class BeeperFlow {
     // The connection can end while Beeper or the purpose check answers. A request for it would keep its content for nobody.
     if (!this.bound(op)) return this.finish(frame, "stale_beeper_request", { message: CHANGED });
     const send = op.op === "send";
-    const request = frame.call.ask({ question: genericWords(tool), items: [requestItem()], payload: op,
+    const request = frame.call.ask({ question: genericWords(tool), items: [requestItem()], payload: op, reuse: isWrite(op) && changeOf,
       ...(send ? { ttlHours: SEND_TTL_HOURS, approvedMinutes: SEND_APPROVED_MINUTES } : {}) });
+    // A waiting request of the same write keeps its own facts and purpose fit.
+    frame.op = frame.call.payloadOf<BeeperOperation>(request) ?? op;
     this.deps.onAsk?.();
     await this.prompt(frame, request);
     return this.complete(frame);
@@ -552,10 +559,11 @@ export class BeeperFlow {
     return chat === null ? this.deps.policy.wideNeedsApproval(frame.ctx.agent.id, op.op, accounts, op.purposeFit) : this.current(frame).kind !== "allow";
   }
 
-  /** Chat approval lets the agent pass the answer itself. So it covers reads only. */
+  /** Chat approval lets the agent pass the answer itself. So it covers reads only. A write that does not wait shows no form (changePath). */
   private path(frame: Frame): ReturnType<typeof approvalPath> {
-    const path = approvalPath(frame.ctx);
-    return path === "chat" && isWrite(frame.op!) ? "owner" : path;
+    const write = isWrite(frame.op!);
+    const path = write ? changePath(frame.ctx) : approvalPath(frame.ctx);
+    return path === "chat" && write ? "owner" : path;
   }
   private request(frame: Frame): PendingRequest | undefined {
     frame.call.assertAuthorized();
@@ -870,7 +878,7 @@ export class BeeperFlow {
     if (state !== "pending" && !(state && approved(state))) return null;
     const action = approved(state) ? "Call check_request to retry this approved request."
       : this.path(frame) === "chat" ? chatApprovalText() : this.deps.lifecycle.ownerText("ownerRun", request);
-    const send = frame.op!.op === "send" ? state === "pending" ? "The owner must approve every send within 1 hour." : "Call it soon: the approval of a send ends after 15 minutes." : "";
+    const send = frame.op!.op === "send" ? state === "pending" ? "The owner must approve every send within 1 hour of its request." : "Call it soon: the approval of a send ends after 15 minutes." : "";
     // In a chat approval the agent names only the items to the owner, so the item of a list says what the agent gets.
     const list = frame.op!.tool === "beeper_list_chats" ? `${genericWords(frame.op!.tool)} ${LIST_GIVES}` : null;
     return { request_id: request.id, expires_at: request.expires_at, items: [list ?? "Beeper request"],

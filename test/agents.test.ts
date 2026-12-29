@@ -3,6 +3,7 @@ import { AgentStore, hashToken } from "../src/agents.js";
 import { tempDb } from "./helpers.js";
 import { RuleStore } from "../src/rules.js";
 import { PendingStore } from "../src/pending.js";
+import { SqliteAuditLog } from "../src/audit.js";
 
 describe("AgentStore", () => {
   it("creates an agent and verifies its token", () => {
@@ -109,5 +110,35 @@ describe("AgentStore", () => {
   it.each([0, -1, NaN, Infinity])("rejects an invalid prompt wait %s", (promptWaitS) => {
     const store = new AgentStore(tempDb());
     expect(() => store.add("agent", { promptWaitS })).toThrow(/positive/);
+  });
+
+  describe("with a clock that stands still", () => {
+    const NOW = "2026-10-15T12:00:00.000Z";
+    const world = () => {
+      const db = tempDb();
+      const now = () => new Date(NOW);
+      return { db, store: new AgentStore(db, { now }), pending: new PendingStore(db, now), audit: new SqliteAuditLog(db) };
+    };
+
+    it("gives the clock time to the first agent, and another time to each other agent", () => {
+      const { store } = world();
+      const times = ["a", "b", "c"].map((id) => store.add(id).agent.created_at);
+      expect(times[0]).toBe(NOW);
+      expect(new Set(times).size).toBe(3);
+    });
+    it("never gives a replacement the time of a removed agent that the audit log names", () => {
+      const { store, audit } = world();
+      const old = store.add("bot").agent;
+      audit.append({ ts: NOW, agent: "bot", tool: "gmail_create_draft", question: null, purpose: null, task_id: null, items: [], jev: null, approval_path: "none", weak: false, status: "ok", request_id: null, source: "gmail", args: { agent_added_at: old.created_at } });
+      store.remove("bot");
+      expect(store.add("bot").agent.created_at).not.toBe(old.created_at);
+    });
+    it("makes a replacement later than each request of the removed agent", () => {
+      const { store, pending } = world();
+      store.add("bot");
+      const request = pending.create({ agent: "bot", question: "DOB?", purpose: "Test the age", taskId: null, items: [{ uri: "vault://person/dob", description: "A fictional date", reason: "ask" }] }, 24);
+      store.remove("bot");
+      expect(store.add("bot").agent.created_at > request.created_at).toBe(true);
+    });
   });
 });

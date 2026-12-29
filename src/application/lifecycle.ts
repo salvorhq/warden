@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { selfHostedWording, type Wording } from "../approvals/wording.js";
 import { noApprovalNotifier, type ApprovalNotifier } from "../ports/approval-notify.js";
 import type { AgentStore } from "../agents.js";
-import type { AuditArgs, AuditEntry, AuditItem, AuditLog } from "../audit.js";
+import { canonicalJson, type AuditArgs, type AuditEntry, type AuditItem, type AuditLog } from "../audit.js";
 import { commandIdFor, isUnsettled, newCommandId, type WriteExecution, type WriteExecutionStore, type WriteOutcome, type WriteResolution } from "../executions.js";
 import { FinalizationQueues } from "../finalization.js";
 import type { PendingRequest, PendingStore } from "../pending.js";
@@ -178,6 +178,8 @@ export class Call {
   private boundSeq?: number;
   /** The connection counter at the start of this call. */
   private readonly connections?: string;
+  /** This call asked the owner about a change, and it did not wait (CallContext.changesWait). */
+  private asked = false;
   /**
    * open: no entry yet. audited: the entry of this call is committed.
    * closed: the entry could not be written, and the call ends with the fixed answer of result() or close() (it holds no data).
@@ -264,20 +266,45 @@ export class Call {
     this.boundSeq = this.deps.audit.head().seq;
   }
 
-  /** Creates the pending request with the connector's payload. The purpose and the task come from the audit entry of this call. */
-  ask(input: { question: string | null; items: ApprovalItem[]; payload: unknown;
+  /**
+   * Creates the pending request with the connector's payload. The purpose and the task come from the audit entry of this call.
+   * `reuse`: the payload is a change. An equal change of the same agent that already waits for the owner then keeps its request, with
+   * its own purpose, payload and expiry, so a repeated call does not ask the owner again. The caller must read the payload from the answer
+   * (payloadOf), because its purpose fit can differ. A function gives the part of a payload that names the change.
+   * A call that can wait (CallContext.changesWait) always makes a new request.
+   */
+  ask(input: { question: string | null; items: ApprovalItem[]; payload: unknown; reuse?: boolean | ((payload: unknown) => unknown);
     /** Hours until an unanswered request expires. Default: approval_ttl_hours. `approvedMinutes`: minutes from the approval to the expiry. */
     ttlHours?: number | undefined; approvedMinutes?: number | undefined }): PendingRequest {
     if (input.payload !== undefined) this.connector.payload.check?.(input.payload, input.items);
-    const request = this.deps.pending.create({
+    const { reuse } = input;
+    const create = () => this.deps.pending.create({
       agent: this.agent, question: input.question, purpose: this.entry.purpose!, taskId: this.entry.task_id, items: input.items,
       approvalMode: this.ctx.agent.approval_mode,
       payload: input.payload === undefined ? null : { connector: this.connector.id, version: this.connector.payload.version, payload: input.payload, approvedMinutes: input.approvedMinutes,
         ...(this.connector.payload.finished ? { finished: this.connector.payload.finished(input.payload) } : {}) },
       ...(this.connections !== undefined ? { connections: this.connections } : {}),
+      // The creation time of an agent can be ahead of the clock (AgentStore.add). Its own request must not look older than the agent.
+      ...(reuse ? { notBefore: this.ctx.agent.created_at } : {}),
     }, input.ttlHours ?? this.deps.approvalTtlHours);
+    // One transaction finds or stores the request, so two processes that share the database cannot both store it.
+    const request = reuse && this.ctx.changesWait === false
+      ? this.deps.transaction(() => this.waitingFor(input.payload, reuse === true ? undefined : reuse) ?? create()) : create();
     this.bind(request);
     return request;
+  }
+
+  /**
+   * The oldest request of this agent that waits for the owner and holds an equal change. The purpose fit is no part of a change.
+   * A request that is older than the agent belongs to a removed agent with the same ID.
+   */
+  private waitingFor(payload: unknown, part: (payload: unknown) => unknown = (value) => ({ ...value as object, purposeFit: null })): PendingRequest | undefined {
+    const changeOf = (value: unknown) => canonicalJson(part(value));
+    const wanted = changeOf(payload);
+    return this.deps.pending.listWaiting(this.agent, this.connector.id).find((request) => {
+      const op = request.approval_mode === this.ctx.agent.approval_mode && request.created_at >= this.ctx.agent.created_at ? this.payloadOf(request) : null;
+      return op !== null && changeOf(op) === wanted;
+    });
   }
 
   /**
@@ -304,6 +331,8 @@ export class Call {
     const asked = new Set(prompt.items.map((item) => item.uri));
     const start = request.items.filter((item) => item.state === "pending" || asked.has(item.resource)).map((item) => item.resource);
     if (!request.items.some((item) => item.state === "pending")) return pending;
+    // The request is stored, and the owner can answer it now. The agent gets its ID at once and calls check_request later.
+    if (this.ctx.changesWait === false && changes(prompt)) { this.asked = true; return pending; }
     const path = ownerOnly ? "owner" : this.path();
     // The agent asks in its chat, so it needs the pending answer now. Chat cannot approve a change, so a change waits as usual.
     if (path === "chat" && !changes(prompt)) return pending;
@@ -359,7 +388,8 @@ export class Call {
     if (!request?.items.some((item) => item.state !== "pending")) return;
     const other = this.otherAnswer(request.id);
     if (other) { entry.approval_path = other.approval_path; entry.weak = other.weak; return; }
-    if (this.deps.audit.ownerDecided?.(request.id, request.created_at)) { entry.approval_path = "owner"; entry.weak = false; }
+    // No time bound: the creation time of a change can be ahead of the clock, and the ID alone names the request.
+    if (this.deps.audit.ownerDecided?.(request.id, "")) { entry.approval_path = "owner"; entry.weak = false; }
   }
 
   /**
@@ -584,9 +614,35 @@ export class Call {
    */
   fail<R>(response: R): R {
     if (this.state !== "open") return response;
+    this.leftWaiting();
     try { this.deps.transaction(() => this.deps.audit.append(auditEntry(this.connector, this.entry))); this.state = "audited"; }
     catch { this.state = "dropped"; /* Never return private data without an audit. */ }
     return response;
+  }
+
+  /**
+   * The caller of a change went away, but its request still waits for the owner. The entry then says "pending", because nothing
+   * failed. A caller that lost its authority keeps the failure entry. The answer of the call stays empty in both cases.
+   */
+  leftWaiting(): boolean {
+    if (!this.asked || this.write || !this.ctx.signal?.aborted || this.ctx.isAuthorized?.() === false) return false;
+    let request: PendingRequest | undefined;
+    try { request = this.request(); } catch { return false; }
+    if (!request?.items.length || request.items.some((item) => item.state !== "pending")) return false;
+    Object.assign(this.entry, { status: "ok", note: "caller_gone",
+      items: request.items.map((item) => ({ resource: item.resource, rule: "query approval", decision: "ask" as const, outcome: "pending", delivered_count: 0 })) });
+    return true;
+  }
+
+  /**
+   * The entry of a call whose caller went away, for a connector that then throws the error. A caller that lost its authority
+   * gets the failure entry. Else only a change that still waits gets one (see leftWaiting). A call with an entry keeps it.
+   */
+  callerGone(): void {
+    if (this.state !== "open") return;
+    if (this.ctx.isAuthorized?.() === false) Object.assign(this.entry, { status: "not_available", note: "operation_failed", items: [] });
+    else if (!this.leftWaiting()) return;
+    this.fail(undefined);
   }
 
   /** Ends the call with no entry. The lifecycle returns the connector's empty answer, whatever the handler returns. */

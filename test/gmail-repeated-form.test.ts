@@ -2,12 +2,9 @@
  * Warden shows no approval form for a change that a rule denies now, or for a draft that changed. The first form comes after the
  * purpose check, and check_request can show the form again (GmailFlow.start and GmailFlow.resume). All data is synthetic.
  */
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { ElicitRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { GmailResponse } from "../src/gmail/flow.js";
-import { buildMcpServer } from "../src/mcp/server.js";
+import { ElicitationApprover } from "../src/approvals/elicitation.js";
 import { FakeApprover, testConfig } from "./helpers.js";
 import { mail } from "./helpers/fake-gmail-write.js";
 import { CALLS, OPTIONAL, P, savedByWarden, setup, type Setup, TOOLS } from "./helpers/gmail-setup.js";
@@ -144,25 +141,23 @@ describe("the thread and the draft are read again after the purpose check (M62)"
   });
 });
 
-describe("check_request over MCP shows the form again only for a change that can still run", () => {
-  const open: Array<{ close: () => Promise<void> }> = [];
-  afterEach(async () => { for (const each of open.splice(0)) await each.close().catch(() => {}); });
-
-  /** The real MCP server, and a client with approval forms. It leaves each form open until `answer` is set. */
+describe("check_request shows the form again only for a change that can still run", () => {
+  /**
+   * The real form approver on the calls of the connector. It leaves each form open until `answer` is set. An MCP session of
+   * self-hosted Warden shows no form for a change (CallContext.changesWait), so these calls come without one.
+   */
   async function connect(s: Setup) {
     const forms: string[] = [];
     const state: { answer?: "allow_once" | "deny" } = {};
-    const server = buildMcpServer(s.app, testConfig(), s.app.agents.get("claude-code")!);
-    const client = new Client({ name: "t", version: "1" }, { capabilities: { elicitation: { form: {} } } });
-    client.setRequestHandler(ElicitRequestSchema, async ({ params }) => {
-      forms.push(params.message);
-      if (!state.answer || params.mode === "url") throw new Error("No answer yet");
-      return { action: "accept", content: Object.fromEntries(Object.keys(params.requestedSchema.properties).map((key) => [key, state.answer!])) };
-    });
-    const [a, b] = InMemoryTransport.createLinkedPair();
-    await Promise.all([server.connect(b), client.connect(a)]);
-    open.push(client, server);
-    const call = async (name: string, args: Record<string, unknown>) => (await client.callTool({ name, arguments: args })).structuredContent as unknown as Answer;
+    const approver = new ElicitationApprover(async (params) => {
+      const form = params as { message: string; requestedSchema: { properties: object } };
+      forms.push(form.message);
+      if (!state.answer) throw new Error("No answer yet");
+      return { action: "accept", content: Object.fromEntries(Object.keys(form.requestedSchema.properties).map((key) => [key, state.answer!])) };
+    }, 5_000, () => "item");
+    const ctx = () => ({ agent: s.app.agents.get("claude-code")!, approver });
+    const call = async (name: string, args: Record<string, unknown>) => (name === "check_request"
+      ? await s.app.warden.checkRequest(ctx(), args.request_id as string) : await s.app.lifecycle.call(ctx(), "gmail", name, args)) as unknown as Answer;
     return { forms, state, call };
   }
   const itemState = (s: Setup, id: string) => s.app.pending.get(id)!.items[0]!.state;

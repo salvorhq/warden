@@ -6,7 +6,7 @@ import { UpstreamError } from "../src/upstream/mcp.js";
 import type { NotionCall } from "../src/notion/types.js";
 import type { ApprovalPrompt, ApprovalResult } from "../src/types.js";
 import { countReads, FakeApprover, StubResolver, tempDb, testConfig } from "./helpers.js";
-import { DIARY, FILE_URL, MemoryNotionSource, ORPHAN, Q4, ROADMAP, SNEAKY, TASK, TASKS, WIKI } from "./helpers/fake-notion.js";
+import { DIARY, FILE_URL, NODES, MemoryNotionSource, ORPHAN, Q4, ROADMAP, SNEAKY, TASK, TASKS, WIKI } from "./helpers/fake-notion.js";
 
 const PURPOSE = "Prepare a fictional project update";
 const page = (id: string) => `notion:page:${id}`;
@@ -320,7 +320,9 @@ describe("writes", () => {
     expect(r.pending?.message).toContain("check_request");
     expect(r.pending?.message).not.toContain("approve_request");
     const answer = await app.notion.resume(ctx, r.pending!.request_id, "allow_once");
-    expect(answer.message).toContain("needs the owner's own answer");
+    expect(answer.message).toContain("needs the owner's own answer in Warden or in a form, or an exact rule");
+    // Without a wait, a change shows no form.
+    expect((await app.notion.resume({ ...ctx, changesWait: false }, r.pending!.request_id, "allow_once")).message).toContain("needs the owner's own answer in Warden, or an exact rule");
     expect(source.writes).toHaveLength(0);
     // A read still uses the chat path.
     const read = await run(ctx, fetchCall(ROADMAP));
@@ -566,6 +568,64 @@ describe("review fixes", () => {
     app.rules.list().forEach((rule) => app.rules.remove(rule.id));
     await app.notion.resume(ctx, r.pending!.request_id);
     expect(source.writes).toHaveLength(1);
+  });
+
+  it.each(["allow", "deny", "none"] as const)("a pending write without a wait follows the rules of now at check_request: %s", async (rule) => {
+    const { app, source, ctxFor, run } = setup();
+    const approver = new FakeApprover("elicitation", allow);
+    const ctx = { ...ctxFor("bot", "client", approver), changesWait: false };
+    const r = await run(ctx, { tool: "notion_create_comment", id: ROADMAP, text: "Hi" });
+    const id = r.pending!.request_id;
+    if (rule !== "none") app.rules.setOwnerRule("bot", page(ROADMAP), rule, "comment");
+    const next = await app.notion.resume(ctx, id);
+    const state = app.pending.get(id)!.items[0]!.state;
+    if (rule === "allow") expect([next, state]).toMatchObject([{ write: { done: true }, pending: null }, "delivered"]);
+    else if (rule === "deny") expect([next, state]).toMatchObject([{ status: "not_available", write: null, pending: null }, "denied"]);
+    else {
+      expect([next, state]).toMatchObject([{ status: "ok", write: null, pending: { request_id: id } }, "pending"]);
+      expect(lastAudit(app)).toMatchObject({ approval_path: "owner", items: [{ outcome: "pending" }] });
+    }
+    await app.notion.resume(ctx, id);
+    expect(source.writes).toHaveLength(rule === "allow" ? 1 : 0);
+    // No form in any case.
+    expect(approver.prompts).toHaveLength(0);
+  });
+
+  it.each(["a comment", "a copy"] as const)("without a wait, a page that moved follows the rules of its new place at check_request: %s", async (what) => {
+    const { app, source, ctxFor, run } = setup();
+    const ctx = { ...ctxFor("bot"), changesWait: false };
+    const node = NODES.find((n) => n.id === ROADMAP)!;
+    const id = (await run(ctx, what === "a copy" ? { tool: "notion_duplicate_page", id: ROADMAP } : { tool: "notion_create_comment", id: ROADMAP, text: "Hi" })).pending!.request_id;
+    try {
+      node.parent = DIARY;
+      // The new parent denies the comment. For the copy, it has the exact allow that the old parent did not have.
+      app.rules.setOwnerRule("bot", page(DIARY), what === "a copy" ? "allow" : "deny", ...(what === "a copy" ? ["create" as const] : []));
+      const next = await app.notion.resume(ctx, id);
+      const state = app.pending.get(id)!.items[0]!.state;
+      if (what === "a copy") expect([next, state]).toMatchObject([{ write: { done: true }, pending: null }, "delivered"]);
+      else expect([next, state]).toMatchObject([{ status: "not_available", write: null, pending: null }, "denied"]);
+      expect(source.writes).toHaveLength(what === "a copy" ? 1 : 0);
+    } finally { node.parent = WIKI; }
+  });
+
+  it("without a wait, the exact rules of a copy and a move count at check_request too", async () => {
+    const { app, source, ctxFor, run } = setup();
+    const ctx = { ...ctxFor("bot"), changesWait: false };
+    const check = async (call: NotionCall, ...rules: Array<[string, "create" | "move"]>) => {
+      const id = (await run(ctx, call)).pending!.request_id;
+      for (const [resource, op] of rules) {
+        // Each rule before the last one is not enough.
+        expect((await app.notion.resume(ctx, id)).pending?.request_id).toBe(id);
+        app.rules.setOwnerRule("bot", page(resource), "allow", op);
+      }
+      return app.notion.resume(ctx, id);
+    };
+    // A rule on the page itself does not allow a copy next to it. The rule on its parent does.
+    expect(await check({ tool: "notion_duplicate_page", id: ROADMAP }, [ROADMAP, "create"], [WIKI, "create"])).toMatchObject({ write: { done: true }, pending: null });
+    expect(await check({ tool: "notion_move_page", id: Q4, to: { kind: "page", id: WIKI } }, [Q4, "move"], [WIKI, "move"])).toMatchObject({ write: { done: true }, pending: null });
+    // A move to the top level always asks.
+    expect(await check({ tool: "notion_move_page", id: Q4, to: null })).toMatchObject({ write: null, pending: {} });
+    expect(source.writes).toHaveLength(2);
   });
 
   it("keeps the write approval after a 429 or a blocked tool", async () => {

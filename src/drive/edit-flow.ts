@@ -1,6 +1,6 @@
 import type { Call, CallOpening, Lifecycle } from "../application/lifecycle.js";
 import { EDIT_CARD, type Connector } from "../application/connector.js";
-import { approvalPath, approved, textWithin, type CallContext } from "../application/context.js";
+import { approved, changePath, textWithin, type CallContext } from "../application/context.js";
 import { assertWholeRequestItem, ownerBase, wholeRequestReview } from "../application/owner.js";
 import { canonicalJson, type AuditEntry, type AuditItem } from "../audit.js";
 import { cardText } from "../calendar/edit-card.js";
@@ -220,7 +220,8 @@ export class DriveEditFlow {
     if (decision.kind === "allow") return this.execute(frame, false);
     // The file can change during the purpose check too. The owner gets no request for a state that is not the shown one.
     await this.reread(frame);
-    const request = frame.call.ask({ question: driveEditCard(op).headline, items: [requestItem()], payload: op });
+    const request = frame.call.ask({ question: driveEditCard(op).headline, items: [requestItem()], payload: op, reuse: true });
+    frame.op = frame.call.payloadOf<DriveEditOperation>(request) ?? op;
     await this.prompt(frame, request);
     return this.complete(frame);
   }
@@ -241,7 +242,7 @@ export class DriveEditFlow {
    * when it has no such item: a form for some folders only would tell the agent which ones have them.
    */
   private path(frame: Frame): "elicitation" | "owner" {
-    return approvalPath(frame.ctx) === "elicitation" && !frame.op?.places.file.folder ? "elicitation" : "owner";
+    return changePath(frame.ctx) === "elicitation" && !frame.op?.places.file.folder ? "elicitation" : "owner";
   }
   private async prompt(frame: Frame, request: PendingRequest): Promise<void> {
     const path = this.path(frame);

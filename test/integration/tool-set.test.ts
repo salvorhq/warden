@@ -1,5 +1,6 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { LATEST_PROTOCOL_VERSION, ToolListChangedNotificationSchema } from "@modelcontextprotocol/sdk/types.js";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -164,19 +165,93 @@ describe("a client without a standalone GET stream", () => {
   const call = (sid: string, id: number) => post({ jsonrpc: "2.0", id, method: "tools/call", params: { name: "check_request", arguments: { request_id: "req_none" } } }, sid)
     .then((r) => r.text());
 
-  it("gets the notification on the stream of its next tool call", async () => {
+  const start = async () => {
     const init = await post({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: LATEST_PROTOCOL_VERSION, capabilities: {}, clientInfo: { name: "raw", version: "1" } } });
     const sid = init.headers.get("mcp-session-id")!;
     expect(await init.text()).toContain('"listChanged":true');
     await post({ jsonrpc: "2.0", method: "notifications/initialized" }, sid);
+    return sid;
+  };
+  const list = (sid: string, id: number) => post({ jsonrpc: "2.0", id, method: "tools/list" }, sid).then((r) => r.text());
+  const ping = (sid: string, id: number) => post({ jsonrpc: "2.0", id, method: "ping" }, sid).then((r) => r.text());
+  const CHANGED = "notifications/tools/list_changed";
+  const change = () => { cli.save(creds()); expect(app.toolSet.check()).toBe(true); };
 
-    expect(await call(sid, 2)).not.toContain("notifications/tools/list_changed");
-    cli.save(creds());
-    expect(app.toolSet.check()).toBe(true);
+  it("gets the notification on the stream of its next tool call", async () => {
+    const sid = await start();
+    await list(sid, 10);
+    expect(await call(sid, 2)).not.toContain(CHANGED);
+    change();
     const next = await call(sid, 3);
-    expect(next).toContain("notifications/tools/list_changed");
-    expect(next.indexOf("notifications/tools/list_changed")).toBeLessThan(next.indexOf('"id":3'));
-    expect(await call(sid, 4)).not.toContain("notifications/tools/list_changed");
+    expect(next).toContain(CHANGED);
+    expect(next.indexOf(CHANGED)).toBeLessThan(next.indexOf('"id":3'));
+    expect(await call(sid, 4)).not.toContain(CHANGED);
+  });
+
+  it("gets it with a ping, and with a call of a tool that is gone", async () => {
+    const sid = await start();
+    await list(sid, 2);
+    change();
+    expect(await ping(sid, 3)).toContain(CHANGED);
+    expect(await ping(sid, 4)).not.toContain(CHANGED);
+    cli.remove();
+    expect(app.toolSet.check()).toBe(true);
+    const gone = await post({ jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "granola_list_folders", arguments: { purpose: "A fictional test" } } }, sid).then((r) => r.text());
+    expect(gone).toContain(CHANGED);
+    expect(gone).toContain('"isError":true');
+  });
+
+  it("gets it again when the stream of the ping closed before its end", async () => {
+    const sid = await start();
+    await list(sid, 2);
+    change();
+    // The answer of the ping waits until the client is gone.
+    let go = () => {};
+    const gone = new Promise<void>((resolve) => { go = resolve; });
+    const send = StreamableHTTPServerTransport.prototype.send;
+    const spy = vi.spyOn(StreamableHTTPServerTransport.prototype, "send").mockImplementation(async function (this: StreamableHTTPServerTransport, message, options) {
+      if ("result" in message && message.id === 3) await gone;
+      return send.call(this, message, options);
+    });
+    try {
+      const stop = new AbortController();
+      const response = await fetch(http.urls[0]!, { method: "POST", signal: stop.signal, body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "ping" }),
+        headers: { Authorization: `Bearer ${tokens.client}`, Accept: "application/json, text/event-stream", "Content-Type": "application/json", "mcp-session-id": sid, "mcp-protocol-version": LATEST_PROTOCOL_VERSION } });
+      expect(response.status).toBe(200);
+      stop.abort();
+      await settle();
+    } finally { go(); spy.mockRestore(); }
+    expect(await call(sid, 4)).toContain(CHANGED);
+    expect(await call(sid, 5)).not.toContain(CHANGED);
+  });
+
+  it("gets no notification after it read the changed list itself", async () => {
+    const sid = await start();
+    await list(sid, 2);
+    change();
+    expect(await list(sid, 3)).toContain("granola_ask");
+    expect(await call(sid, 4)).not.toContain(CHANGED);
+  });
+
+  it("a new session whose client never asks for the list gets it with the first answer, and only then", async () => {
+    // A relay started the session again after a restart. Its client still uses the list of the old session.
+    const sid = await start();
+    const first = await call(sid, 2);
+    expect(first).toContain(CHANGED);
+    expect(first.indexOf(CHANGED)).toBeLessThan(first.indexOf('"id":2'));
+    expect(await call(sid, 3)).not.toContain(CHANGED);
+  });
+
+  it("gets a waiting notification on the GET stream when it opens one later", async () => {
+    const sid = await start();
+    await list(sid, 2);
+    change();
+    const stop = new AbortController();
+    const stream = await fetch(http.urls[0]!, { signal: stop.signal, headers: { Authorization: `Bearer ${tokens.client}`, Accept: "text/event-stream", "mcp-session-id": sid, "mcp-protocol-version": LATEST_PROTOCOL_VERSION } });
+    const { value } = await stream.body!.getReader().read();
+    expect(new TextDecoder().decode(value)).toContain(CHANGED);
+    stop.abort();
+    expect(await call(sid, 3)).not.toContain(CHANGED);
   });
 });
 

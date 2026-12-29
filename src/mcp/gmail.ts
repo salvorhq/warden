@@ -58,7 +58,7 @@ const composeInput = {
   purpose, task_id: taskId,
 };
 
-/** Every tool here shows only while a Gmail API account holds gmail.modify. There is no tool that deletes an email for good. */
+/** Every tool here is always listed. A call without a Gmail API account that holds gmail.modify returns the reason. There is no tool that deletes an email for good. */
 export function registerGmailTools(server: McpServer, gmail: GmailFlow, context: (extra: { signal: AbortSignal; requestId: string | number }) => CallContext | Promise<CallContext>): RegisteredTool[] {
   const tools: RegisteredTool[] = [];
   const add: McpServer["registerTool"] = (name, config, handler) => {

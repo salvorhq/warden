@@ -370,7 +370,7 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
   const vault = new VaultSource(db);
   vault.seed(buildCatalog(config.subject.name));
   // Hosted has no chat approval, so its rows keep their stored flag.
-  const agents = new AgentStore(db, { chatByDefault: can.chatApproval });
+  const agents = new AgentStore(db, { chatByDefault: can.chatApproval, now });
   const rules = new RuleStore(db);
   const policy = new SqlitePolicy(rules, config.defaults, config.thresholds.purpose_fit_min);
   const audit = new SqliteAuditLog(db);
@@ -519,8 +519,8 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
     if (!notionMark || Date.now() - notionMark.at > 20) notionMark = { at: Date.now(), stamp: notionVault.stamp() };
     return notionMark.stamp;
   };
-  // the Drive tools show while a Google account holds a Drive scope. The CLI changes the token files in another process.
-  // gcal_create_event uses the same stamp. It shows while a Google account holds the Calendar write scope.
+  // the Google sources say what an account can do now. The CLI changes the token files in another process.
+  // Only the hosted profile hides tools with them. Self-hosted Warden always lists its Google tools (src/mcp/server.ts).
   const googleStamp = () => `${tokens.stamp()}#${JSON.stringify(emailAccounts.list().map((a) => [a.id, a.status, a.path]))}`;
   const toolSet = new ToolSet([{
     id: "granola", dir: granolaVault.dir,

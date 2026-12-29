@@ -466,6 +466,25 @@ describe("Superlist: a new task in self-hosted Warden does not wait (HAR-125)", 
     expect((await run(CREATE)).pending!.request_id).toBe(request!.id);
     expect(fake.made).toHaveLength(0);
   });
+
+  it("a caller that lost its authority keeps the failure entry", async () => {
+    const { a, run } = start();
+    const gone = new AbortController();
+    let authorized = true;
+    const lost = { signal: gone.signal, isAuthorized: () => authorized };
+    const create = app.pending.create.bind(app.pending);
+    vi.spyOn(app.pending, "create").mockImplementationOnce((...args) => { const request = create(...args); authorized = false; gone.abort(); return request; });
+    const before = audit().length;
+    await expect(run(CREATE, lost)).rejects.toThrow();
+    const [request] = app.owner.list();
+    const failed = { status: "not_available", note: "operation_failed", items: [] };
+    expect(audit()).toHaveLength(before + 1);
+    expect(audit().at(-1)).toMatchObject({ tool: "superlist_create_task", request_id: request!.id, ...failed });
+    await expect(app.superlist.resume({ ...a.ctx, changesWait: false, ...lost }, request!.id)).rejects.toThrow();
+    expect(audit()).toHaveLength(before + 2);
+    expect(audit().at(-1)).toMatchObject({ tool: "check_request", ...failed });
+    expect(fake.made).toHaveLength(0);
+  });
 });
 
 describe("Superlist: what changes during a call (review 3)", () => {

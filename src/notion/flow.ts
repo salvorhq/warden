@@ -312,11 +312,11 @@ export class NotionFlow {
    * The caller is gone. It gets the error and no answer. A write that failed after its intent still gets its result entry first:
    * the lifecycle set the outcome, and an aborted call is outcome_unknown (the claim stays, and a retry is refused until the
    * owner reconciles it). When that entry cannot be written, the claim and the open command stay: still no success, and no retry.
-   * A change that still waits for the owner gets its entry too.
+   * A change that still waits for the owner gets its entry too, and so does a caller that lost its authority.
    */
   private gone(handle: Call, error: unknown): unknown {
     if (error instanceof WriteFailure && !handle.settled) this.writeFailure(handle, error);
-    else if (handle.leftWaiting()) handle.fail(undefined);
+    else handle.callerGone();
     return error;
   }
 

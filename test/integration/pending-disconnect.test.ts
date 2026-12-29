@@ -60,6 +60,23 @@ describe("a caller that goes away while its change waits", () => {
     expect(await s.app.calendar.createEvent(s.ctx({ signal: gone.signal, isAuthorized: () => authorized }), EVENT)).toMatchObject({ status: "not_available", pending: null });
     expect(s.last()).toMatchObject({ status: "not_available", note: "operation_failed", items: [] });
   });
+
+  it("Notion: a caller that lost its authority keeps the failure entry", async () => {
+    const s = setup();
+    const gone = new AbortController();
+    let authorized = true;
+    s.leaveAfterAsk(() => { authorized = false; gone.abort(); });
+    const ctx = s.ctx({ signal: gone.signal, isAuthorized: () => authorized });
+    await expect(s.app.notion.run(ctx, { purpose: EVENT.purpose }, COMMENT)).rejects.toThrow();
+    const [request] = s.app.owner.list();
+    const failed = { status: "not_available", note: "operation_failed", items: [] };
+    expect(s.app.audit.tail(10)).toHaveLength(1);
+    expect(s.last()).toMatchObject({ tool: "notion_create_comment", request_id: request!.id, ...failed });
+    await expect(s.app.notion.resume(ctx, request!.id)).rejects.toThrow();
+    expect(s.app.audit.tail(10)).toHaveLength(2);
+    expect(s.last()).toMatchObject({ tool: "check_request", ...failed });
+    expect(s.notion.writes).toHaveLength(0);
+  });
 });
 
 describe("a repeated change", () => {

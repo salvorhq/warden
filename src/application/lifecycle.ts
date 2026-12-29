@@ -634,6 +634,17 @@ export class Call {
     return true;
   }
 
+  /**
+   * The entry of a call whose caller went away, for a connector that then throws the error. A caller that lost its authority
+   * gets the failure entry. Else only a change that still waits gets one (see leftWaiting). A call with an entry keeps it.
+   */
+  callerGone(): void {
+    if (this.state !== "open") return;
+    if (this.ctx.isAuthorized?.() === false) Object.assign(this.entry, { status: "not_available", note: "operation_failed", items: [] });
+    else if (!this.leftWaiting()) return;
+    this.fail(undefined);
+  }
+
   /** Ends the call with no entry. The lifecycle returns the connector's empty answer, whatever the handler returns. */
   abandon(): void { if (this.state === "open") this.state = "dropped"; }
 }

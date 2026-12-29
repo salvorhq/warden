@@ -349,8 +349,8 @@ export class SuperlistFlow {
   /** The caller is gone. A create that failed after its intent still gets its result entry first. */
   private gone(handle: Call, error: unknown): unknown {
     if (error instanceof WriteFailure) { if (!handle.settled) this.writeFailure(handle, error); }
-    // A create that still waits for the owner gets its entry too.
-    else if (!this.ended(handle) && handle.leftWaiting()) handle.fail(undefined);
+    // A create that still waits for the owner gets its entry too, and so does a caller that lost its authority.
+    else if (!this.ended(handle)) handle.callerGone();
     return error;
   }
 

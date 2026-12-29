@@ -53,7 +53,7 @@ Use `warden update` to pull, build and install new commits from `main`, then res
 Use `warden setup` to update the build and services after a code change.
 Use `--no-service` to omit launchd.
 Use `--agent <id>` to create another agent during setup.
-Add `--owner-approval` to turn chat approval off for that agent, new or existing. It works in both setups. Each request still shows in the owner queue, and a client that supports forms also shows a form.
+Add `--owner-approval` to turn chat approval off for that agent, new or existing. It works in both setups. Each request still shows in the owner queue, and a client that supports forms also shows a form for a read.
 Use `--api-key-file <file> --name <name> --no-prompt` for setup without prompts.
 Use `--home <dir>`, or set `WARDEN_HOME` before setup, to choose a different runtime directory.
 

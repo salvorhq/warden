@@ -86,6 +86,11 @@ interface Dependencies {
    * gives none, so the account's created_at binds alone. undefined: unreadable, so nothing binds. Absent: always null.
    */
   connection?: (accountId: string) => string | null | undefined;
+  /**
+   * The original messages of each message that is a reply or forward draft of Warden (readOrigins), as the audit log has them now.
+   * Absent: this Warden saves no drafts.
+   */
+  originsOf?: (accountId: string, messages: readonly MessageMeta[]) => Map<string, string[]>;
   /** without a store the flow lists attachments but issues no handles. */
   attachments?: AttachmentHandleStore;
   now?: () => Date;
@@ -111,6 +116,10 @@ interface Frame {
   answers: Record<string, ItemAnswer>;
   preparedApproval: boolean; started: boolean; checkedAccounts: string[]; accounts: Map<string, EmailAccountRow>;
   metadataSuccess: Set<string>; lookupSuccess: Set<string>; unreadFailures: Set<string>; failed: Map<string, Set<string>>;
+  /** The original messages of a draft of Warden, by account and message ID. No entry: this call did not look for them. */
+  origins: Map<string, string[]>;
+  /** The people of each original message, by account and message ID. null: it is gone, or Warden cannot read its people. */
+  originals: Map<string, MessageMeta | null>;
   prepared: PreparedEmail[]; candidates: CandidateEvidence[]; nameResult: "none" | "empty" | "clarify" | "resolved";
   aroundTarget?: { accountId: string; meta: MessageMeta };
   resolvedAddress?: string; queries: Record<string, string[]>;
@@ -131,6 +140,7 @@ function hostedResource(resource: string): string {
   if (resource.startsWith("email://addr/")) return HOSTED_PARTICIPANT;
   return resource.startsWith("label:") ? HOSTED_LABEL : HOSTED_OTHER;
 }
+const messageKey = (account: string, id: string): string => `${account}:${id}`;
 const categoryOf = (meta: MessageMeta): Category => {
   for (const [label, category] of [["CATEGORY_PROMOTIONS", "promotions"], ["CATEGORY_SOCIAL", "social"],
     ["CATEGORY_UPDATES", "updates"], ["CATEGORY_FORUMS", "forums"]] as const) if (meta.labelIds.includes(label)) return category;
@@ -179,7 +189,7 @@ export class EmailFlow {
     let frame: Frame | undefined;
     const of = (call: Call): Frame => frame ??= { call, ctx: call.ctx, entry: call.entry, purposeFit: null, direct: false, preparedApproval: false, started: false,
       checkedAccounts: [], answers: Object.create(null), accounts: new Map(), metadataSuccess: new Set(), lookupSuccess: new Set(), unreadFailures: new Set(),
-      failed: new Map(), prepared: [], candidates: [], nameResult: "none", queries: {} };
+      failed: new Map(), origins: new Map(), originals: new Map(), prepared: [], candidates: [], nameResult: "none", queries: {} };
     return this.deps.lifecycle.run(ctx, this.connector, opening, { work: (call) => work(of(call)), failure: (call) => this.failed(of(call)), unavailable: () => this.empty() });
   }
 
@@ -387,8 +397,50 @@ export class EmailFlow {
         ![...this.deps.source.owners()].some((owner) => target.includes("@") ? owner === target : domainOf(owner) === target)), maxExcludes: this.deps.config.email.max_query_excludes });
     (frame.queries[account] ??= []).push(wrapped.q); return wrapped.q;
   }
-  private messageDecision(frame: Frame, account: string, meta: MessageMeta) {
+  /**
+   * The rules for one message. A reply or forward draft of Warden has content of its original messages, and Warden saves it
+   * without a question. So the rules of now for the people of each original message count too, and the strictest answer wins.
+   */
+  private messageDecision(frame: Frame, account: string, meta: MessageMeta): ReturnType<EmailPolicy["message"]> {
+    const own = this.peopleDecision(frame, account, meta);
+    if (!this.deps.originsOf) return own;
+    const origins = frame.origins.get(messageKey(account, meta.id));
+    if (!origins) return own.verdict === "deny" ? own : { ...own, verdict: "ask" };
+    const all = [own, ...origins.map((id) => {
+      const original = frame.originals.get(messageKey(account, id));
+      if (original) return this.peopleDecision(frame, account, original);
+      // Nobody knows who is in it. Only an approved query gives the draft, and only when no rule denies a person.
+      const open = frame.preparedApproval && !this.deps.policy.deniesPeople(frame.ctx.agent.id, frame.op!.op);
+      return { verdict: open ? "deliver" as const : "ask" as const, decisions: [] };
+    })];
+    const verdict = (["deny", "ask"] as const).find((each) => all.some((one) => one.verdict === each)) ?? "deliver";
+    return { verdict, decisions: all.flatMap((one) => one.decisions) };
+  }
+  private peopleDecision(frame: Frame, account: string, meta: MessageMeta) {
     return this.deps.policy.message({ ...this.input(frame, account), participants: this.deps.source.participants(meta), approved: frame.preparedApproval });
+  }
+  /** Reads the audit log only, so the delivery can do it again in its transaction. */
+  private findOrigins(frame: Frame, account: string, messages: readonly MessageMeta[]): void {
+    if (!this.deps.originsOf || !messages.length) return;
+    const found = this.deps.originsOf(account, messages);
+    for (const meta of messages) frame.origins.set(messageKey(account, meta.id), found.get(meta.id) ?? []);
+  }
+  /** Finds the original messages of these messages, and reads their people from Gmail. Nothing of them reaches the agent. */
+  private async loadOrigins(frame: Frame, account: EmailAccountRow, messages: readonly MessageMeta[]): Promise<void> {
+    this.findOrigins(frame, account.id, messages);
+    const wanted = messages.filter((meta) => meta.participantsValid && this.peopleDecision(frame, account.id, meta).verdict === "deliver")
+      .flatMap((meta) => frame.origins.get(messageKey(account.id, meta.id)) ?? []);
+    for (const id of new Set(wanted)) {
+      const key = messageKey(account.id, id);
+      if (frame.originals.has(key)) continue;
+      let original = messages.find((meta) => meta.id === id);
+      if (!original) {
+        if (!this.currentAccounts(frame).some((a) => a.id === account.id)) return;
+        const thread = await this.deps.source.threadOf(account, id);
+        original = thread === null ? undefined : (await this.deps.source.thread(account, thread)).find((meta) => meta.id === id);
+      }
+      frame.originals.set(key, original?.participantsValid ? original : null);
+    }
   }
   /** The requested target stays outside date/category/result filters. */
   private aroundPermitted(frame: Frame, accounts: Set<string>): boolean {
@@ -445,6 +497,7 @@ export class EmailFlow {
         const foundCandidates: CandidateEvidence[] = [];
         try {
           const found = await this.deps.source.collect(account, this.query(frame, account.id, selector.name), { withSpam: false });
+          await this.loadOrigins(frame, account, found.messages);
           frame.lookupSuccess.add(account.id);
           for (const meta of found.messages) {
             if (!meta.participantsValid || this.messageDecision(frame, account.id, meta).verdict !== "deliver") continue;
@@ -474,6 +527,8 @@ export class EmailFlow {
           account = this.currentAccounts(frame).find((a) => a.id === original.id); if (!account) return [];
           messages = thread ? await this.deps.source.thread(account, thread) : [];
           account = this.currentAccounts(frame).find((a) => a.id === original.id); if (!account) return [];
+          await this.loadOrigins(frame, account, messages);
+          account = this.currentAccounts(frame).find((a) => a.id === original.id); if (!account) return [];
           const target = messages.find((m) => m.id === around.id);
           if (target) frame.aroundTarget = { accountId: account.id, meta: target };
           // A resolved but denied target is a valid one-use denial, never a source failure.
@@ -485,6 +540,7 @@ export class EmailFlow {
         } else {
           const found = await this.deps.source.collect(account, this.query(frame, account.id), { withSpam: true });
           messages = found.messages; spam = found.spam;
+          await this.loadOrigins(frame, account, messages);
         }
         frame.metadataSuccess.add(account.id);
         return messages.filter((meta) => this.matches(frame, meta)).map((meta): PreparedEmail => ({ accountId: account!.id, meta,
@@ -767,6 +823,9 @@ export class EmailFlow {
       request = this.request(frame);
       const accounts = op ? this.currentAccounts(frame) : []; const current = new Set(accounts.map((a) => a.id));
       const authorized = new Set(op ? this.authorizedAccounts(frame).map((a) => a.id) : []);
+      // Another call can record an original message while this one reads. One that this call did not read counts as unknown.
+      const seen = [...frame.prepared, ...frame.candidates, ...(frame.aroundTarget ? [frame.aroundTarget] : [])];
+      for (const id of new Set(seen.map((e) => e.accountId))) this.findOrigins(frame, id, seen.filter((e) => e.accountId === id).map((e) => e.meta));
       const targetPermitted = this.aroundPermitted(frame, current);
       const targetDenied = this.aroundDenied(frame);
       const evidence = (targetPermitted ? frame.prepared : []).filter((e) => authorized.has(e.accountId) && this.matches(frame, e.meta) &&

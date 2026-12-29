@@ -160,7 +160,7 @@ describe("a new Gmail draft", () => {
 
   it.each(SOURCES)("asks when the agent could read the original in the draft, but not in the mailbox: %j", async (source) => {
     // The people of the draft decide who can read it. This person is open for reads, and the people of the original are not.
-    for (const op of ["read", "search", "digest"] as const) for (const allowed of [false, true]) {
+    for (const op of ["read", "search"] as const) for (const allowed of [false, true]) {
       const s = setup();
       s.rule("email://addr/new@third.example", "allow", op);
       if (allowed) s.rule(ACCOUNT, "allow", "create");
@@ -173,6 +173,47 @@ describe("a new Gmail draft", () => {
       expect(await fresh(s, { ...open, cc: ["else@fourth.example"] })).toMatchObject({ written: true, pending: null });
       // A new email takes nothing from another message.
       expect(await fresh(s, { to: ["new@third.example"] })).toMatchObject({ written: true, pending: null });
+    }
+  });
+
+  it("counts a digest as a digest does: only with a permission for the account, and only when no Ask rule makes each digest ask", async () => {
+    const input = { subject: undefined, forwardMessageId: "msg1", to: ["new@third.example"] };
+    // A rule for one person never lets a digest run without a question, so the agent cannot read the draft.
+    const person = setup();
+    person.rule("email://addr/new@third.example", "allow", "digest");
+    expect(await fresh(person, input)).toMatchObject({ written: true, pending: null });
+    const account = setup();
+    account.rule(ACCOUNT, "allow", "digest");
+    account.rule("email://addr/kim@partner.example", "deny", "digest");
+    expect((await fresh(account, input)).pending).not.toBeNull();
+    expect(account.box.writes).toEqual([]);
+    // Now each digest asks first, for the draft too.
+    account.rule("email://addr/else@fourth.example", "ask", "digest");
+    expect(await fresh(account, input)).toMatchObject({ written: true, pending: null });
+  });
+
+  it("looks at From, To and Cc of the original, as a read does. The other people of it count for a Deny or an Ask for drafts", async () => {
+    const headers = { From: "kim@partner.example", To: "alex@salvor.example", Bcc: "bcc@fourth.example", "Reply-To": "reply@fourth.example", Sender: "sender@fourth.example", "Delivered-To": "delivered@fourth.example", Subject: "More", "Message-ID": "<more@partner.example>" };
+    const start = () => {
+      const s = setup();
+      s.box.messages.set("more", mail("more", headers, "Text", { threadId: "thr-more" }));
+      s.rule("email://addr/new@third.example", "allow", "read");
+      return s;
+    };
+    for (const source of [{ replyToMessageId: "more" }, { forwardMessageId: "more" }]) {
+      const input = { subject: undefined, to: ["new@third.example"], ...source };
+      const open = start();
+      open.rule("email://addr/kim@partner.example", "allow", "read");
+      expect(await fresh(open, input)).toMatchObject({ written: true, pending: null });
+      expect((await fresh(start(), input)).pending).not.toBeNull();
+      for (const person of ["bcc", "reply", "sender", "delivered"]) for (const decision of ["deny", "ask"] as const) {
+        const s = start();
+        s.rule("email://addr/kim@partner.example", "allow", "read");
+        s.rule(`email://addr/${person}@fourth.example`, decision, "create");
+        const r = await fresh(s, input);
+        expect(r, `${person} ${decision}`).toMatchObject({ status: decision === "deny" ? "not_available" : "ok", written: false });
+        expect(r.pending === null).toBe(decision === "deny");
+      }
     }
   });
 

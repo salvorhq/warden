@@ -109,3 +109,49 @@ export function currentOrigins(db: SqlDatabase, { draftId, threadId, messageIds 
   const find: Find = () => entries;
   return chain(find, [...(draftId === null ? [] : recorded(find, draftId)), ...(threadId === null ? [] : recordedIn(find, threadId)), ...messageIds.flatMap((id) => recordedFor(find, id))]);
 }
+
+/** A message as an email read finds it. A draft of the Gmail MCP path has the ID "d-" and its draft ID. */
+export interface FoundMessage { id: string; threadId: string; labelIds: string[]; at: string }
+/** The clock of Gmail and the clock of Warden can differ by this much. */
+const CLOCK_SKEW_MS = 300_000;
+interface Save { tool: string; open: boolean; started: number; args: Args }
+
+/**
+ * The original messages of each of these messages that is a draft of Warden, by message ID. The text or the subject of an original
+ * message is in the draft, so a read of the draft needs the rules for both. A message that is not in the answer has none.
+ * - A draft that Warden saved: its recorded original messages, and the ones that these come from.
+ * - Another draft in the thread of such a draft: the same ones, because an edit in Gmail gives a draft a new message ID.
+ * - Another draft that can be a save with no known result, such as a lost answer or a call that still runs: the original messages
+ *   of that save.
+ * A sent email has none here: the owner approved its whole text, or sent it.
+ */
+export function readOrigins(db: SqlDatabase, accountId: string, messages: readonly FoundMessage[]): Map<string, string[]> {
+  const found = new Map<string, string[]>();
+  const candidates = messages.filter(({ labelIds }) => labelIds.includes("DRAFT") || !labelIds.includes("SENT"));
+  if (!candidates.length) return found;
+  // Each Gmail change has one row here, so this reads only their audit entries.
+  const rows = statement(db, "SELECT a.entry, w.tool, w.state, w.resolution, w.created_at FROM write_executions w JOIN audit a ON a.seq = COALESCE(w.result_seq, w.intent_seq) WHERE w.source = 'gmail'")
+    .all() as Array<{ entry: string; tool: string; state: string; resolution: string | null; created_at: string }>;
+  const saves = rows.flatMap((row): Save[] => argsOf([row]).map((args) => ({ tool: row.tool, args, started: Date.parse(row.created_at),
+    open: row.state === "intent" || row.state === "outcome_unknown" || row.state === "reconciled" && row.resolution !== "not_applied" })));
+  const find: Find = () => saves.map((save) => save.args);
+  const drafts = saves.filter(({ tool, args }) => (tool === "gmail_create_draft" || tool === "gmail_update_draft") && args.account === accountId);
+  for (const message of candidates) {
+    const isDraft = message.labelIds.includes("DRAFT");
+    const known = message.id.startsWith("d-") ? message.id.slice(2) : undefined;
+    const own = drafts.find(({ args }) => args.written === true && typeof args.draft_id === "string" && (known === undefined ? args.message_id === message.id : args.draft_id === known));
+    let first: string[] = [];
+    if (own) first = recorded(find, own.args.draft_id as string);
+    else if (isDraft) {
+      const at = Date.parse(message.at);
+      first = drafts.filter(({ tool, open, started, args }) => {
+        if (args.thread_id === message.threadId) return open || args.written === true;
+        // The thread of a new forward is not known before its result. An older draft is not that forward. Gmail gave no time: 0.
+        return open && tool === "gmail_create_draft" && args.thread_id === undefined && !(at > 0 && at < started - CLOCK_SKEW_MS);
+      }).flatMap(({ args }) => originalsOf(args));
+    }
+    const origins = chain(find, first).filter((id) => id !== message.id);
+    if (origins.length) found.set(message.id, origins);
+  }
+  return found;
+}

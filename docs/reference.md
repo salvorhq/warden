@@ -1328,10 +1328,17 @@ All the checks of a Gmail change still apply, also right before the save. The au
 Warden still asks you before it saves a new draft in these cases:
 
 1. **An Ask rule covers it.** The rule is on the email account, all email, an address, a domain or a label, for the agent or for any agent. It is for any kind of request or for "Adding". The **Ask me** choice for Gmail under **Default rules** is such a rule. The rule counts for each person of the draft, its thread and its original message, and also for your own addresses. An "Adding" Allow rule on the account can come before an Ask rule on the account or on all email. It never comes before an Ask rule on another recipient or on another person of the original message. An Ask rule for reads only does not count.
-2. **The draft would show the agent a message that it cannot read without a question.** The people of a draft decide who can read it. Example: reads of Kim ask, and reads of Sam are allowed. The agent forwards an email of Kim to Sam. Without this question, the agent could then read the email of Kim in the draft.
+2. **The draft would show the agent a message that it cannot read without a question.** The people of a draft decide who can read it. Example: reads of Kim ask, and reads of Sam are allowed. The agent forwards an email of Kim to Sam. Without this question, the agent could then read the email of Kim in the draft. Warden uses the same checks as for a real read, search or digest.
 3. **The purpose of the agent does not fit**, or Warden cannot check it.
 
 A Deny rule blocks a new draft as before. It counts for each person of the draft, its thread and its original message. A Deny rule for reads counts too. Warden still refuses a reply or a forward when it cannot read those people.
+
+**Later reads of a reply or forward draft.** The draft has text or the subject of its original message. So each read, search and digest also applies the rules of that moment to the people of the original message.
+
+- If the original message needs your approval, the draft needs it too. If a Deny rule covers a person of the original message, the agent never gets the draft.
+- This stays after an edit in Gmail and after an update through Warden. It also covers a draft whose save has no known result.
+- If Warden cannot find the original message, the agent gets the draft only after you approve the read. If you also have a Deny rule for an address, a domain or a label, the agent does not get it.
+- A sent email is not a draft. Its own people decide, as before.
 
 When the original text of a forward is too long, Warden cuts it and saves the draft without a question. The last line of the draft says that the text is cut. The draft does not have the attachments of the original message.
 

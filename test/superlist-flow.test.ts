@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { App } from "../src/app.js";
 import { ElicitationApprover, superlistPromptText } from "../src/approvals/elicitation.js";
 import type { CallContext } from "../src/core.js";
+import { approvalFrame } from "../src/cli/approve-interactive.js";
 import { renderApprovalDetail } from "../src/cli/detail-views.js";
 import { renderApprovals } from "../src/cli/list-views.js";
 import { sweepFinished } from "../src/cli/service.js";
@@ -14,7 +15,7 @@ import { SuperlistVault } from "../src/superlist/credentials.js";
 import type { SuperlistRequest } from "../src/superlist/flow.js";
 import { SuperlistSource } from "../src/superlist/source.js";
 import type { ApprovalPrompt, ApprovalResult } from "../src/types.js";
-import { approvalPage, heroCard, queuePreview } from "../src/web/pages/approvals.js";
+import { approvalPage, approvalsPage, heroCard, queuePreview, withdrawQuestion } from "../src/web/pages/approvals.js";
 import { FakeApprover, makeApp } from "./helpers.js";
 import { ACME, CLIENTS, HOME, NEW_TASK, ORPHAN, startFakeSuperlist, T_BRIEF, T_BULB, T_INBOX } from "./helpers/fake-superlist.js";
 
@@ -133,9 +134,31 @@ describe("Superlist list names on approvals", () => {
     });
 
     it(`${call.tool} shows the ID after a long list name`, async () => {
-      fake.state.titles[ACME] = "Acme ".repeat(60).trim();
+      fake.state.titles[ACME] = "Acme · " + "Launch".repeat(75);
       const id = (await agent("bot", { mode: "owner" }).run(call)).pending!.request_id;
       for (const text of views(id)) expect(text.replaceAll(" ", "")).toContain(`(${ACME})`);
+      const request = app.owner.show(id);
+      const first = { ...request, id: "first", created_at: new Date(clock + 1000).toISOString() };
+      const queue = approvalsPage([first, request], clock, [], "csrf", 10).html;
+      const row = queue.split("<tbody>")[1]!.split("</tbody>")[0]!;
+      expect(row).toContain(call.tool === "superlist_get_list" ? "Read “Acme" : "Create task in “Acme");
+      // The ID must be outside both elements that can end in an ellipsis.
+      expect(row).toContain(`</a></span>\n<bdi class="list-id">${ACME}</bdi>\n<p class="lines">`);
+      if (call.tool === "superlist_create_task") expect(row).toContain(`Title: ${TITLE}`);
+      const css = readFileSync(new URL("../web/assets/app.css", import.meta.url), "utf8");
+      expect(css).toMatch(/^\.list-id \{[^}]*white-space: normal;[^}]*overflow-wrap: anywhere/m);
+      for (const page of [heroCard(request, "csrf", clock), approvalPage(request, "csrf", clock)]) {
+        expect(page.html).toContain(`</strong> <bdi class="list-id">(${ACME})</bdi>`);
+      }
+      expect(withdrawQuestion(request)).toContain(`(${ACME})`);
+      const others = Array.from({ length: 10 }, (_, n) => ({ ...request, id: `other-${n}`,
+        items: [{ ...request.items[0]!, resource: list(HOME) }] }));
+      for (const width of [32, 48, 80, 96]) {
+        const ui = { ...plainUi(), width, rows: 14 };
+        const frame = approvalFrame(ui, [...others, request, ...others], others.length);
+        expect(frame.length).toBeLessThanOrEqual(ui.rows);
+        expect(frame.join("").replaceAll(" ", "")).toContain(ACME);
+      }
     });
 
     it(`${call.tool} works when Superlist does not offer get_lists`, async () => {
@@ -484,7 +507,7 @@ describe("Superlist: a new task", () => {
     const lines = ["| - [ ] Outer", "|     - [ ] Four  spaces   in", "|     - [ ] One tab in", "|     code    x"];
     expect(request.question!.split("\n").slice(-4)).toEqual(lines);
     const page = approvalPage(request, "csrf", clock).html;
-    for (const html of [page, heroCard(request, "csrf", clock).html]) expect(/<p class="lines exact">([^<]*)<\/p>/.exec(html)![1]).toContain(lines.join("\n"));
+    for (const html of [page, heroCard(request, "csrf", clock).html]) expect(/<p class="lines exact">([\s\S]*?)<\/p>/.exec(html)![1]).toContain(lines.join("\n"));
     // The browser must not join the spaces of a Superlist request. The other sources keep their own format.
     const css = readFileSync(new URL("../web/assets/app.css", import.meta.url), "utf8");
     expect(css).toMatch(/^\.lines\.exact \{ white-space: pre-wrap \}/m);

@@ -111,12 +111,16 @@ export function withListId(words: string, id: string, name: string | null): stri
   return `${field.prefix}${!hasName(name) && field.label === quoted("") ? id : field.label + suffix}${rest}`;
 }
 
-/** The name and the ID of the list of an approval item. The question already has the quoted, single-line name. */
+/** Only the list field supplies a name. The resource always supplies the ID. */
+export function approvalList(resource: string | undefined, question: string | null) {
+  const id = resource && listIdOf(resource);
+  if (!id) return null;
+  const name = listField(question ?? "")?.label;
+  return { id, name, label: name ? `${name} (${id})` : id };
+}
+
 export function approvalResource(resource: string, question: string | null): string {
-  const id = listIdOf(resource);
-  if (!id) return resource;
-  const label = listField(question ?? "")?.label;
-  return label ? `${label} (${id})` : id;
+  return approvalList(resource, question)?.label ?? resource;
 }
 
 /** The question for a short preview. A long list name is cut here, so the preview does not cut the ID after it. */

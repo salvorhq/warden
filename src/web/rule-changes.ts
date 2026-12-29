@@ -56,7 +56,7 @@ export const SOURCE_WRITES: Readonly<Record<string, SourceWrites>> = Object.free
   beeper: {
     label: "Beeper", writes: new Set<WriteRuleOperation>(["create"]),
     writeAllowOn: (resource: string) => parseBeeperChat(resource) !== null,
-    writeAllowError: "An Allow rule for drafts needs one Beeper chat. A new draft needs no approval, unless an Ask rule covers it.", digest: false,
+    writeAllowError: "An Allow rule for drafts needs one Beeper chat. A new draft needs no approval, unless an Ask rule for drafts covers it.", digest: false,
   },
   superlist: {
     label: "Superlist", writes: new Set<WriteRuleOperation>(["create"]),

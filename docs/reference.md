@@ -554,7 +554,7 @@ Warden still sends no form to such an agent, also when you turn chat approval of
 | `beeper_list_chats` | `purpose` | List Beeper chats and their participants. No messages. |
 | `beeper_search_messages` | `query`, `purpose` | Search Beeper messages. |
 | `beeper_read_messages` | `chat`, `purpose` | Read one page of one Beeper chat. |
-| `beeper_create_draft` | `chat`, `text`, `purpose` | Write a new text draft in one Beeper chat. It needs no approval, unless an Ask rule covers it. It never overwrites a draft. |
+| `beeper_create_draft` | `chat`, `text`, `purpose` | Write a new text draft in one Beeper chat. It needs no approval, unless an Ask rule for drafts covers it. It never overwrites a draft. |
 | `beeper_send_draft` | `draft_id`, `purpose` | Send a draft that Warden wrote. The owner approves every send. |
 | `beeper_send_message` | `chat`, `text`, `purpose` | Send a text message in one Beeper chat. The owner approves every send. |
 
@@ -1281,7 +1281,7 @@ Warden always lists the tools below. See [Google tools in the tool list](#google
 
 | Tool | Result | Can a rule allow it? |
 |---|---|---|
-| `gmail_create_draft` | One new draft: a new email, a reply or a forward. | [Needs no approval by default](#new-drafts). If an Ask rule covers it: yes, "Adding" |
+| `gmail_create_draft` | One new draft: a new email, a reply or a forward. | [Needs no approval by default](#new-drafts). If an Ask rule for drafts covers it: yes, "Adding" |
 | `gmail_update_draft` | A new version of one draft. It replaces the whole draft. | Yes, "Changing", but only for [an own draft of the agent](#drafts-that-a-rule-can-change) |
 | `gmail_modify_labels` | Labels added to or removed from one email. | Yes, "Moving" |
 | `gmail_delete_draft` | One draft deleted. Gmail keeps no copy. | No |
@@ -1327,9 +1327,10 @@ All the checks of a Gmail change still apply, also right before the save. The au
 
 Warden still asks you before it saves a new draft in these cases:
 
-1. **An Ask rule covers it.** The rule is on the email account, all email, an address, a domain or a label, for the agent or for any agent. It is for any kind of request or for "Adding". The **Ask me** choice for Gmail under **Default rules** is such a rule. The rule counts for each person of the draft, its thread and its original message, and also for your own addresses. An "Adding" Allow rule on the account can come before an Ask rule on the account or on all email. It never comes before an Ask rule on another recipient or on another person of the original message. An Ask rule for reads only does not count.
-2. **The draft would show the agent a message that it cannot read without a question.** The people of a draft decide who can read it. Example: reads of Kim ask, and reads of Sam are allowed. The agent forwards an email of Kim to Sam. Without this question, the agent could then read the email of Kim in the draft. Warden uses the same checks as for a real read, search or digest.
-3. **The purpose of the agent does not fit**, or Warden cannot check it.
+1. **An Ask rule for new drafts covers it.** Its action is "Adding". It is on the email account, all email, an address or a domain, for the agent or for any agent. The rule counts for each person of the draft, its thread and its original message, and also for your own addresses. An "Adding" Allow rule on the account can come before an Ask rule on the account or on all email. It never comes before an Ask rule on another recipient or on another person of the original message.
+2. **The purpose of the agent does not fit**, or Warden cannot check it.
+
+An Ask rule for any kind of request does not ask before a new draft. The **Ask me** choice for Gmail under **Default rules** is such a rule. An Ask rule for another action, such as "Opening and reading", does not count either.
 
 A Deny rule blocks a new draft as before. It counts for each person of the draft, its thread and its original message. A Deny rule for reads counts too. Warden still refuses a reply or a forward when it cannot read those people.
 
@@ -1337,11 +1338,12 @@ A Deny rule blocks a new draft as before. It counts for each person of the draft
 
 - If the original message needs your approval, the draft needs it too. If a Deny rule covers a person of the original message, the agent never gets the draft.
 - This stays after an edit in Gmail and after an update through Warden.
-- The result of a save can be lost. Warden then looks for the draft in Gmail by its exact content, right after the save and at each read, and records its IDs in the audit log. Until Warden finds the draft of a forward, it applies the rules of the original message to each newer draft. The search ends 10 minutes after the save or later. When the exact draft is not there, only the drafts that can hold copied text keep these rules. A later draft is not affected.
+- The result of a save can be lost. Warden then looks for the draft in Gmail by its exact content, right after the save and at each read, and records its IDs in the audit log. Until Warden finds the draft of a forward, it applies the rules of the original message to each newer draft. The search ends 10 minutes after the save or later. When the exact draft is not there, each draft from the time between the save and the end of the search keeps these rules, because it can be the lost draft after an edit. This does not apply to a draft that Warden saved with a known result. A draft that comes after the search is not affected.
 - If Gmail fails when Warden reads the original message, the agent does not get this draft. It still gets the other messages. An approved read gives nothing then and keeps its approval, so the agent can try again.
 - Warden reads the original message only for a draft that has a place in the answer. The number of messages in an answer does not count a draft that Warden did not check.
 - If Warden cannot find the original message, the agent gets the draft only after you approve the read. If you also have a Deny rule for an address, a domain or a label, the agent does not get it.
 - A sent email is not a draft. Its own people decide, as before.
+- **Reply-To.** A reply draft without `to` goes to the sender of the original message. If its `Reply-To` has an address that is not in From, To or Cc, Warden uses From. A read does not show such an address, so the draft must not show it. To use another address, the agent gives `to`. A reply that goes out at once (`gmail_send_message`) uses `Reply-To`, because you see the address before you approve it.
 
 When the original text of a forward is too long, Warden cuts it and saves the draft without a question. The last line of the draft says that the text is cut. The draft does not have the attachments of the original message.
 

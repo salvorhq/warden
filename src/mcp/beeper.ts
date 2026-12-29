@@ -68,7 +68,7 @@ export function registerBeeperTools(server: McpServer, flow: BeeperFlow,
   }, run(flow.read)));
 
   tools.push(server.registerTool("beeper_create_draft", {
-    description: "Write a new text draft in an existing Beeper chat. It is not sent. It needs no approval by default. The owner approves it first when a rule of the owner asks, or when the purpose does not fit. " +
+    description: "Write a new text draft in an existing Beeper chat. It is not sent. It needs no approval by default. The owner approves it first only when an Ask rule for drafts covers it, or when the purpose does not fit. A Deny rule blocks it. " +
       `Warden never overwrites a draft. The answer has a draft_id for beeper_send_draft. ${PENDING}`,
     inputSchema: shared("beeper_create_draft.in", () => ({ chat, text, purpose, task_id: taskId })),
     outputSchema: shared("beeperOutput", () => output), annotations: WRITE,

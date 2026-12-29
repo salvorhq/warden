@@ -73,7 +73,7 @@ A chat that is part of a merged chat can be read, but Warden refuses drafts and 
 | `beeper_list_chats` | Lists chats, with their participants and the time of the last activity. | Your read rules |
 | `beeper_search_messages` | Finds words in messages. | Your read rules |
 | `beeper_read_messages` | Reads one page of one chat. | Your read rules |
-| `beeper_create_draft` | Writes a new text draft in one chat. | Does not ask, unless you have [an Ask rule](#drafts) for it |
+| `beeper_create_draft` | Writes a new text draft in one chat. | Does not ask, unless you have [an Ask rule for drafts](#drafts) |
 | `beeper_send_draft` | Sends a draft that Warden wrote. | Always asks you |
 | `beeper_send_message` | Sends a text message in one chat. | Always asks you |
 
@@ -107,15 +107,16 @@ You can also copy the chat target: open a request for the chat in **Activity**, 
 - If you add a Deny rule for one chat or account while a search or a list waits, and then approve it, the request is denied too. The agent can ask again. The new request leaves out that chat or account.
 - A search or a list does not count results from a denied chat, and it does not tell the agent about them.
 - If you delete a Deny rule for reads, the page warns you about the Allow rules for drafts that start to work again.
-- An Allow rule for drafts works only on one exact chat, with the action **Adding**. The Rules page then shows it as **Writing drafts**. You need one only when an Ask rule for the account or for all of Beeper also covers the chat.
+- An Allow rule for drafts works only on one exact chat, with the action **Adding**. The Rules page then shows it as **Writing drafts**. You need one only when an Ask rule for drafts on the account or on all of Beeper also covers the chat.
 - No rule can allow a send. Warden refuses such a rule.
 
 ## Drafts
 
 - A new draft needs no approval. Warden sends nothing, and only you see the draft. The audit log records it.
 - Warden asks you before a new draft in these cases:
-  - An Ask rule covers the chat: on the chat, its account or all of Beeper, for the agent or for any agent. The rule must be for any kind of request or for **Adding**. The **Ask me** choice under **Default rules** is such a rule.
+  - An Ask rule for drafts covers the chat. Its action is **Adding**. It is on the chat, its account or all of Beeper, for the agent or for any agent.
   - The purpose of the agent does not fit, or Warden cannot check it.
+- An Ask rule for any kind of request does not ask before a new draft. The **Ask me** choice under **Default rules** is such a rule.
 - A Deny rule for drafts, for reads or for any kind of request blocks the draft.
 - Warden writes a draft only when the chat has no draft. It never overwrites one.
 - Warden changes only the draft. It never changes another setting of the chat.

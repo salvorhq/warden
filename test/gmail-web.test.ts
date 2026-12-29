@@ -12,6 +12,7 @@ import { ensureWebToken } from "../src/web/auth.js";
 import { connectionsPage, needAttention, type ConnectionsView } from "../src/web/pages.js";
 import { editRulePage, rulesPage, ruleRemoval } from "../src/web/pages/rules.js";
 import { startWeb } from "../src/web/server.js";
+import { RuleChanges, SELF_HOSTED_WRITES } from "../src/web/rule-changes.js";
 import { headline } from "../src/web/activity.js";
 import { TARGET_FORM } from "../src/web/targets.js";
 import { gmailTargets, newGmailPhrases, ruleSentence, verbTable } from "../src/web/words.js";
@@ -121,19 +122,22 @@ describe("words", () => {
   });
 });
 
-it("the rule editor, the question and the help say that an Ask for all email also asks before a new draft", () => {
-  for (const hosted of [false]) {
+it("the owner can save an Ask and a Deny for new drafts, and the pages name it", () => {
+  for (const [hosted, sources] of [[false, SELF_HOSTED_WRITES]] as const) {
     const { app } = appWith(GMAIL_MODIFY);
-    app.rules.setOwnerRule("*", "email:*", "ask", "*");
-    const rule = app.rules.list()[0]!;
-    const sentence = "Always ask before any agent reads or saves a new draft in all your email";
-    const edit = editRulePage(rule, [], "csrf", undefined, undefined, [rule], undefined, [], undefined, hosted).html;
-    expect(edit).toContain(`Now: ${sentence}.`);
-    expect(/<span class="glue" id="verb"[^>]*>([^<]*)<\/span>/.exec(edit)![1]).toBe("reads or saves a new draft in");
-    expect(ruleRemoval(rule, [rule], undefined, undefined, [], hosted).question).toContain(sentence);
-    const help = rulesPage([rule], [], "csrf", NOW, undefined, undefined, undefined, undefined, undefined, hosted).html;
-    expect(help).toContain("With “No default”, Warden asks you, except for a new draft in Gmail or Beeper.");
-    expect(help).toContain("With “Ask me”, Warden also asks before each new draft.");
+    const changes = new RuleChanges(app.db, app.rules, app.audit, undefined, undefined, sources);
+    for (const resource of ["email:*", "email:work:*", "email://addr/x@y.example", "email://domain/y.example", "beeper:*", "beeper:account:telegram"]) for (const decision of ["ask", "deny"]) {
+      const saved = changes.create(resource, { agent: "*", decision, operation: "create", note: "" });
+      expect(saved, resource).toMatchObject({ resource, decision, operation: "create" });
+      const edit = editRulePage(saved, [], "csrf", undefined, undefined, [saved], undefined, [], undefined, hosted).html;
+      expect(edit).toContain(`Now: ${ruleSentence(saved, undefined, undefined, hosted)}.`);
+      expect(edit).toMatch(/<option value="create"[^>]* selected/);
+      app.rules.remove(saved.id);
+    }
+    const page = rulesPage([], [], "csrf", NOW, undefined, undefined, undefined, undefined, undefined, hosted).html;
+    expect(page).toMatch(/<option value="create"[^>]*>Adding \([^<]*Gmail drafts/);
+    expect(page).toContain("“Ask me” here does not ask before a new draft. A Deny rule still blocks it.");
+    expect(page).not.toMatch(/also asks before each new draft|unless you choose “Ask me”/);
     app.close();
   }
 });
@@ -303,11 +307,7 @@ describe("the web app", () => {
     expect(show("deny", "read", true)).toEqual(["Never let Claude Code open and read anything labelled partner", "Opening and reading · anything labelled partner"]);
     expect(show("deny", "*", true)).toEqual(["Never let Claude Code read anything labelled partner", "Any kind of request · anything labelled partner"]);
     // Every other rule on a label stops no Gmail change, so its words are the same in both.
-    for (const [decision, operation] of [["deny", "search"], ["ask", "read"], ["allow", "read"], ["allow", "*"]] as const) expect(show(decision, operation, false)).toEqual(show(decision, operation, true));
-    // An Ask for all actions also asks before a new draft.
-    const asks = (words: string) => [`Always ask before Claude Code ${words} anything labelled partner`, "Any kind of request · anything labelled partner"];
-    expect(show("ask", "*", false)).toEqual(asks("reads or saves a new draft in"));
-    expect(show("ask", "*", true)).toEqual(asks("reads"));
+    for (const [decision, operation] of [["deny", "search"], ["ask", "read"], ["ask", "*"], ["allow", "read"], ["allow", "*"]] as const) expect(show(decision, operation, false)).toEqual(show(decision, operation, true));
     expect(Object.keys(verbTable(true)).filter((key) => key.endsWith("|label"))).toEqual([]);
     expect(verbTable()).toMatchObject({ "deny|read|0|label": "open, read, change or send", "deny|*|0|label": "read, change or send" });
     app.close();

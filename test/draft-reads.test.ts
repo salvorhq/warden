@@ -1,9 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { mayHoldCopy } from "../src/gmail/lost-drafts.js";
-import type { MailView } from "../src/gmail/api.js";
 import { MESSAGE_QUERY_ITEM } from "../src/messages/types.js";
 import { FakeApprover } from "./helpers.js";
-import { mail } from "./helpers/fake-gmail-write.js";
+import { mail, parseRaw } from "./helpers/fake-gmail-write.js";
 import { P, setup as withAsk, type Setup } from "./helpers/gmail-setup.js";
 
 /**
@@ -271,7 +269,7 @@ describe("a forward whose save has no known result", () => {
     });
   }
 
-  it("Gmail never made the draft: later drafts are free, and nothing is recorded while the save can still arrive", async () => {
+  it("Gmail never made the draft: nothing is recorded while the save can still arrive, and a draft that comes after the search is free", async () => {
     const s = setup();
     await lose(s, { kept: false });
     ownDraft(s, "soon", NOW + 60_000);
@@ -279,27 +277,35 @@ describe("a forward whose save has no known result", () => {
     s.clock.now = new Date(NOW + 2 * 60_000);
     expect(shown(await read(s))).toEqual([]);
     expect(found(s)).toEqual([]);
-    s.clock.now = new Date(NOW + 10 * DAY);
-    ownDraft(s, "later", NOW + 10 * DAY, "See you there", "Dinner");
-    expect(subjects(await read(s))).toEqual(["Dinner", "Lunch"]);
-    ownDraft(s, "last", NOW + 11 * DAY, "Fictional budget: Can you send the fictional numbers?", "My own copy");
-    // The search ended, so a draft that comes after it is not the lost one.
-    expect(subjects(await read(s))).toEqual(["Dinner", "Lunch", "My own copy"]);
+    s.clock.now = new Date(NOW + 11 * 60_000);
+    // The draft of that time can be the lost one after an edit, so it keeps the rules of the original.
+    expect(shown(await read(s))).toEqual([]);
+    expect(found(s).map((entry) => entry.args)).toEqual([{ account: "work", forward_message_id: "msg1", possible: JSON.stringify(["t-soon", "d-soon"]) }]);
+    ownDraft(s, "later", NOW + 12 * 60_000, "See you there", "Dinner");
+    ownDraft(s, "last", NOW + DAY, "Fictional budget: Can you send the fictional numbers?", "My own copy");
+    expect(subjects(await read(s))).toEqual(["Dinner", "My own copy"]);
+    expect(found(s)).toHaveLength(1);
   });
 
-  it("an edit before Warden finds the draft keeps the rules of the original, and an unrelated draft is free", async () => {
-    const s = setup();
-    await lose(s, { lookup: false });
-    const [draftId, draft] = [...s.box.drafts][0]!;
-    s.box.drafts.set(draftId, mail("edited1", { From: "alex@salvor.example", To: NEW, Subject: "Numbers" }, "Hi,\nthey wrote: can you SEND\nthe fictional numbers", { threadId: draft.threadId, labelIds: ["DRAFT"], internalDate: String(NOW + 2 * DAY) }));
-    s.clock.now = new Date(NOW + 10 * DAY);
-    ownDraft(s, "later", NOW + 10 * DAY);
-    s.rule(PARTNER, "ask", "*");
-    expect(subjects(await read(s))).toEqual(["Lunch"]);
-    expect(found(s)[0]!.args).toEqual({ account: "work", forward_message_id: "msg1", possible: JSON.stringify([draft.threadId, `d-${draftId}`]) });
-    // Also after another edit that leaves nothing to compare.
-    s.box.drafts.get(draftId)!.id = "edited2";
-    expect(subjects(await read(s))).toEqual(["Lunch"]);
+  it.each(["ask", "deny"] as const)("an edit before Warden finds the draft keeps a new %s rule for the original, whatever text is left", async (decision) => {
+    for (const text of ["Can you send the fictional numbers?", "Kim", "Nothing of it"]) {
+      const s = setup();
+      await lose(s, { lookup: false });
+      const [draftId, draft] = [...s.box.drafts][0]!;
+      s.box.drafts.set(draftId, mail("edited1", { From: "alex@salvor.example", To: NEW, Subject: "Other" }, text, { threadId: draft.threadId, labelIds: ["DRAFT"], internalDate: String(NOW + 2 * DAY) }));
+      s.clock.now = new Date(NOW + 10 * DAY);
+      s.rule(PARTNER, decision, "*");
+      expect(shown(await read(s)), text).toEqual([]);
+      expect(found(s)[0]!.args).toEqual({ account: "work", forward_message_id: "msg1", possible: JSON.stringify([draft.threadId, `d-${draftId}`]) });
+      // The search ended. Another edit changes nothing, and an unrelated draft that comes later is free.
+      s.box.drafts.get(draftId)!.id = "edited2";
+      ownDraft(s, "later", NOW + 11 * DAY);
+      expect(subjects(await read(s)), text).toEqual(["Lunch"]);
+      if (decision === "deny") {
+        s.rule(`email://addr/${NEW}`, "ask", "*");
+        expect(subjects(await read(s, yes())), text).toEqual(["Lunch"]);
+      }
+    }
   });
 
   it("the drafts stay held back while Gmail cannot list them", async () => {
@@ -325,16 +331,64 @@ describe("a forward whose save has no known result", () => {
     expect(shown(await read(s))).toEqual([]);
   });
 
-  it("mayHoldCopy: each part of the original counts, and so does each doubt", () => {
-    const view = (over: Partial<MailView>, text = "") => ({ subject: "", from: "", to: "", cc: "", complete: true, unreadable: false, body: { kind: "text", value: text }, ...over }) as MailView;
-    const original = view({ subject: "Re: Fictional budget", from: "Kim <kim@partner.example>", to: "alex@salvor.example" }, "Please pay invoice 48213 before the end of the month");
-    const holds = (draft: MailView | null, from: MailView | null = original) => mayHoldCopy(draft, from, "alex@salvor.example");
-    expect(holds(view({ subject: "Lunch" }, "See you on Friday. alex@salvor.example"))).toBe(false);
-    for (const text of ["the fictional\nBUDGET", "48213", "BEFORE the  end, really", "ask kim@partner.example", "- Forwarded message -"]) expect(holds(view({}, text)), text).toBe(true);
-    expect(holds(view({ body: { kind: "alternatives", parts: [{ kind: "text", value: "x" }, { kind: "html", value: "<p>pay <b>invoice</b> 48213</p>" }] } }))).toBe(true);
-    for (const doubt of [null, view({ complete: false }), view({ unreadable: true })]) { expect(holds(doubt)).toBe(true); expect(holds(view({}, "x"), doubt)).toBe(true); }
-    expect(holds(view({}, "Yes"), view({}, "yes!"))).toBe(true);
-    expect(holds(view({}, "我们明天见"), view({}, "请付款，我们明天再说"))).toBe(true);
+  it("a draft of that time that Warden saved with a known result is free", async () => {
+    const s = setup();
+    await lose(s, { kept: false });
+    await save(s, { to: [NEW], subject: "Fresh" });
+    s.clock.now = new Date(NOW + 10 * DAY);
+    s.rule(PARTNER, "ask", "*");
+    expect(subjects(await read(s))).toEqual(["Fresh"]);
+    expect(found(s)[0]!.args).toMatchObject({ possible: "[]" });
+  });
+});
+
+describe("a Reply-To that a read of the original does not show", () => {
+  const HIDDEN = "hidden@fourth.example";
+  const start = (headers: Record<string, string>) => {
+    const s = setup();
+    s.box.messages.set("re", mail("re", { From: "Kim Sample <kim@partner.example>", To: "alex@salvor.example", Subject: "Plan", "Message-ID": "<re@partner.example>", ...headers }, "Text", { threadId: "thr-re" }));
+    return s;
+  };
+  const to = (s: Setup) => parseRaw((s.box.writes.at(-1)!.body as { message: { raw: string } }).message.raw).headers.To;
+
+  it("is not in a reply draft, and no later read gives it", async () => {
+    for (const replyTo of [HIDDEN, `kim@partner.example, ${HIDDEN}`]) for (const source of [{ replyToMessageId: "re" }, { threadId: "thr-re" }]) {
+      const s = start({ "Reply-To": replyTo });
+      const r = await save(s, source);
+      expect(to(s)).toBe("kim@partner.example");
+      const back = await s.app.emailMessages.read(s.ctx(), { chat: "kim@partner.example", ...P });
+      expect(shown(back)).toHaveLength(1);
+      expect(JSON.stringify([r, back])).not.toContain(HIDDEN);
+    }
+  });
+
+  it("still counts when From, To or Cc shows it, and the agent can always name the recipient", async () => {
+    const shownInCc = start({ "Reply-To": "Team <TEAM@partner.example>", Cc: "team@partner.example" });
+    await save(shownInCc, { replyToMessageId: "re" });
+    expect(to(shownInCc)).toBe("team@partner.example");
+    const named = start({ "Reply-To": HIDDEN });
+    await save(named, { replyToMessageId: "re", to: [NEW] });
+    expect(to(named)).toBe(NEW);
+  });
+
+  it("in a message of the owner, the reply draft goes to the people of that message", async () => {
+    const s = start({ From: "alex@salvor.example", To: "sam@partner.example", "Reply-To": HIDDEN });
+    await save(s, { replyToMessageId: "re" });
+    expect(to(s)).toBe("sam@partner.example");
+  });
+
+  it("is the recipient of a reply that goes out, because the owner sees it before the approval", async () => {
+    const s = start({ "Reply-To": HIDDEN });
+    const r = await s.gmail.sendMessage(s.ctx(), { replyToMessageId: "re", body: "x", ...P });
+    expect(s.box.sends).toEqual([]);
+    expect(s.app.owner.show(r.pending!.request_id)!.question).toContain(`To: ${HIDDEN}`);
+  });
+
+  it("a Deny rule on it still blocks the draft", async () => {
+    const s = start({ "Reply-To": HIDDEN });
+    s.rule(`email://addr/${HIDDEN}`, "deny", "create");
+    expect(await s.gmail.createDraft(s.ctx(), { replyToMessageId: "re", body: "x", ...P })).toMatchObject({ status: "not_available", written: false, pending: null });
+    expect(s.box.writes).toEqual([]);
   });
 });
 

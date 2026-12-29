@@ -58,15 +58,20 @@ describe("a new Gmail draft", () => {
     }
   });
 
-  it.each(["email://addr/kim@partner.example", "email://domain/partner.example", "label:partners", "email:*", ACCOUNT])("an Ask or a Deny on %s keeps its effect", async (scope) => {
+  it.each(["email://addr/kim@partner.example", "email://domain/partner.example", "label:partners", "email:*", ACCOUNT])("on %s, only an Ask for drafts asks, and each Deny blocks", async (scope) => {
     const asks = setup();
     asks.app.labels.add("email://domain/partner.example", "partners");
-    for (const who of ["claude-code", "*"]) for (const op of ["*", "create"] as const) {
+    for (const who of ["claude-code", "*"]) {
       clearRules(asks);
       asks.box.calls = [];
-      asks.rule(scope, "ask", op, who);
+      // "Ask me" under Default rules is an Ask for any kind of request on email:*.
+      asks.rule(scope, "ask", "*", who);
+      expect(await fresh(asks), `ask ${who} *`).toMatchObject({ written: true, pending: null });
+      expect(asks.audits().at(-1)!.items[0]).toMatchObject({ decision: "allow", rule_source: "default" });
+      asks.box.calls = [];
+      asks.rule(scope, "ask", "create", who);
       const r = await fresh(asks);
-      expect(r, `ask ${who} ${op}`).toMatchObject({ written: false, pending: { request_id: expect.any(String) } });
+      expect(r, `ask ${who} create`).toMatchObject({ written: false, pending: { request_id: expect.any(String) } });
       expect(asks.box.writes).toEqual([]);
       expect(asks.audits().at(-1)!.items[0]).toMatchObject({ decision: "ask", rule: expect.stringContaining("rule: ask (owner-") });
       expect(asks.audits().at(-1)!.items[0]!.rule_source).not.toBe("default");
@@ -82,9 +87,11 @@ describe("a new Gmail draft", () => {
     }
   });
 
-  it("an Ask on an address of the owner, or on another person of the thread, still asks", async () => {
+  it("an Ask for drafts on an address of the owner, or on another person of the thread, still asks", async () => {
     const own = setup();
     own.rule("email://addr/alex@salvor.example", "ask");
+    expect(await fresh(own)).toMatchObject({ written: true, pending: null });
+    own.rule("email://addr/alex@salvor.example", "ask", "create");
     expect((await fresh(own)).pending).not.toBeNull();
     const thread = setup();
     thread.rule(ACCOUNT, "allow", "read");
@@ -97,6 +104,17 @@ describe("a new Gmail draft", () => {
     for (const op of ["read", "search", "update", "delete", "move"] as const) s.rule(ACCOUNT, "ask", op);
     s.rule(ACCOUNT, "ask", "*", "other-bot");
     expect(await fresh(s)).toMatchObject({ written: true, pending: null });
+  });
+
+  it("an exact Allow for any agent passes next to an Ask for any kind of request, but not next to an Ask for drafts", async () => {
+    for (const scope of [ACCOUNT, "email:*"]) {
+      const s = setup();
+      s.rule(ACCOUNT, "allow", "create", "*");
+      s.rule(scope, "ask", "*");
+      expect(await fresh(s)).toMatchObject({ written: true, pending: null });
+      s.rule(scope, "ask", "create");
+      expect((await fresh(s)).pending).not.toBeNull();
+    }
   });
 
   it("asks when the purpose does not fit or the check is unavailable", async () => {
@@ -144,8 +162,10 @@ describe("a new Gmail draft", () => {
       s.rule(ACCOUNT, "allow", "read");
       if (allowed) s.rule(ACCOUNT, "allow", "create");
       s.rule("email://addr/sam@partner.example", "ask", op);
-      expect((await fresh(s, { ...from(source), to: ["new@third.example"] })).pending, `${allowed} ${op}`).not.toBeNull();
-      expect(s.box.writes).toEqual([]);
+      const r = await fresh(s, { ...from(source), to: ["new@third.example"] });
+      // An Ask for any kind of request does not ask before a new draft.
+      expect(r.pending === null, `${allowed} ${op}`).toBe(op === "*");
+      expect(s.box.writes).toHaveLength(op === "*" ? 1 : 0);
     }
   });
 
@@ -158,41 +178,20 @@ describe("a new Gmail draft", () => {
     expect(s.box.writes).toEqual([]);
   });
 
-  it.each(SOURCES)("asks when the agent could read the original in the draft, but not in the mailbox: %j", async (source) => {
+  it.each(SOURCES)("is saved also when the agent could read the draft but not the original, and no later read gives the copied text: %j", async (source) => {
     // The people of the draft decide who can read it. This person is open for reads, and the people of the original are not.
-    for (const op of ["read", "search"] as const) for (const allowed of [false, true]) {
+    for (const op of ["read", "search", "digest", "*"] as const) for (const allowed of [false, true]) {
       const s = setup();
       s.rule("email://addr/new@third.example", "allow", op);
-      if (allowed) s.rule(ACCOUNT, "allow", "create");
-      const open = { ...from(source), to: ["new@third.example"] };
-      expect((await fresh(s, open)).pending, `${op} ${allowed}`).not.toBeNull();
-      expect(s.audits().at(-1)!.items[0]!.rule).toContain("the agent could read the original message in the draft");
-      // With a person who is not open in the draft too, a read of the draft asks. A Bcc does not count, because a read does not see it.
-      expect((await fresh(s, { ...open, bcc: ["else@fourth.example"] })).pending).not.toBeNull();
-      expect(s.box.writes).toEqual([]);
-      expect(await fresh(s, { ...open, cc: ["else@fourth.example"] })).toMatchObject({ written: true, pending: null });
-      // A new email takes nothing from another message.
-      expect(await fresh(s, { to: ["new@third.example"] })).toMatchObject({ written: true, pending: null });
+      if (allowed) { s.rule("email:work:*", "allow", op); s.rule("email://domain/partner.example", "ask", op); }
+      expect(await fresh(s, { ...from(source), to: ["new@third.example"] }), `${op} ${allowed}`).toMatchObject({ written: true, pending: null });
+      const mail = s.app.emailMessages;
+      const back = [await mail.read(s.ctx(), { chat: "new@third.example", ...P }), await mail.search(s.ctx(), { query: "numbers", chat: "new@third.example", ...P }), await mail.digest(s.ctx(), { window: "7d", ...P })];
+      expect(JSON.stringify(back), `${op} ${allowed}`).not.toMatch(/fictional numbers|Fictional budget/);
     }
   });
 
-  it("counts a digest as a digest does: only with a permission for the account, and only when no Ask rule makes each digest ask", async () => {
-    const input = { subject: undefined, forwardMessageId: "msg1", to: ["new@third.example"] };
-    // A rule for one person never lets a digest run without a question, so the agent cannot read the draft.
-    const person = setup();
-    person.rule("email://addr/new@third.example", "allow", "digest");
-    expect(await fresh(person, input)).toMatchObject({ written: true, pending: null });
-    const account = setup();
-    account.rule(ACCOUNT, "allow", "digest");
-    account.rule("email://addr/kim@partner.example", "deny", "digest");
-    expect((await fresh(account, input)).pending).not.toBeNull();
-    expect(account.box.writes).toEqual([]);
-    // Now each digest asks first, for the draft too.
-    account.rule("email://addr/else@fourth.example", "ask", "digest");
-    expect(await fresh(account, input)).toMatchObject({ written: true, pending: null });
-  });
-
-  it("looks at From, To and Cc of the original, as a read does. The other people of it count for a Deny or an Ask for drafts", async () => {
+  it("each person of the original counts for a Deny or an Ask for drafts, also one that a read does not show", async () => {
     const headers = { From: "kim@partner.example", To: "alex@salvor.example", Bcc: "bcc@fourth.example", "Reply-To": "reply@fourth.example", Sender: "sender@fourth.example", "Delivered-To": "delivered@fourth.example", Subject: "More", "Message-ID": "<more@partner.example>" };
     const start = () => {
       const s = setup();
@@ -205,7 +204,6 @@ describe("a new Gmail draft", () => {
       const open = start();
       open.rule("email://addr/kim@partner.example", "allow", "read");
       expect(await fresh(open, input)).toMatchObject({ written: true, pending: null });
-      expect((await fresh(start(), input)).pending).not.toBeNull();
       for (const person of ["bcc", "reply", "sender", "delivered"]) for (const decision of ["deny", "ask"] as const) {
         const s = start();
         s.rule("email://addr/kim@partner.example", "allow", "read");
@@ -214,17 +212,6 @@ describe("a new Gmail draft", () => {
         expect(r, `${person} ${decision}`).toMatchObject({ status: decision === "deny" ? "not_available" : "ok", written: false });
         expect(r.pending === null).toBe(decision === "deny");
       }
-    }
-  });
-
-  it("a forward to nobody or to another account of the owner asks too, when only the account is open for reads", async () => {
-    // Only addresses of the owner, also of another account: the rule on the account decides about a read of the draft.
-    for (const to of [[], ["alex@home.example"]]) {
-      const s = setup();
-      s.app.emailAccounts.add("home", "alex@home.example", "api");
-      s.rule(ACCOUNT, "allow", "read");
-      s.rule("email://domain/partner.example", "ask", "read");
-      expect((await fresh(s, { account: "work", subject: undefined, forwardMessageId: "msg1", to })).pending).not.toBeNull();
     }
   });
 
@@ -273,7 +260,7 @@ describe("a new Gmail draft", () => {
   it("a request from before this change waits for the owner, and runs one time", async () => {
     const waiting = async () => {
       const s = setup({ chat: true });
-      s.rule(ACCOUNT, "ask");
+      s.rule(ACCOUNT, "ask", "create");
       const r = await fresh(s);
       // Without the rule, the request is like one that the old default made.
       clearRules(s);
@@ -316,21 +303,29 @@ describe("a new Beeper draft", () => {
     expect(s.beeper.sent).toEqual([]);
   });
 
-  it("an Ask on the chat, the account or all of Beeper keeps its effect", async () => {
+  it("on the chat, the account or all of Beeper, only an Ask for drafts asks", async () => {
     const s = await chats.setup();
-    for (const scope of [SAM, beeperAccountUri("telegram"), ALL_BEEPER]) for (const who of ["claude-code", "*"]) for (const op of ["*", "create"] as const) {
+    for (const scope of [SAM, beeperAccountUri("telegram"), ALL_BEEPER]) for (const who of ["claude-code", "*"]) {
       clearRules(s);
-      s.app.rules.setOwnerRule(who, scope, "ask", op);
-      expect((await write(s)).pending, `${scope} ${who} ${op}`).not.toBeNull();
+      s.beeper.calls.length = 0;
+      s.beeper.chat("!sam:local").draft = null;
+      // "Ask me" under Default rules is an Ask for any kind of request on all of Beeper.
+      s.app.rules.setOwnerRule(who, scope, "ask", "*");
+      expect(await write(s), `${scope} ${who} *`).toMatchObject({ status: "ok", pending: null });
+      expect(s.audits().at(-1)!.items[0]).toMatchObject({ decision: "allow", rule_source: "default" });
+      s.beeper.calls.length = 0;
+      s.beeper.chat("!sam:local").draft = null;
+      s.app.rules.setOwnerRule(who, scope, "ask", "create");
+      expect((await write(s)).pending, `${scope} ${who} create`).not.toBeNull();
       expect(s.beeper.writes()).toEqual([]);
       expect(s.audits().at(-1)!.items[0]).toMatchObject({ decision: "ask", rule: expect.stringContaining("rule: ask (owner-") });
     }
   });
 
-  it("an Ask counts next to an Allow that is too wide for a draft", async () => {
+  it("an Ask for drafts counts next to an Allow that is too wide for a draft", async () => {
     const s = await chats.setup();
     s.rule(beeperAccountUri("telegram"), "allow", "create");
-    s.rule(beeperAccountUri("telegram"), "ask");
+    s.rule(ALL_BEEPER, "ask", "create");
     expect((await write(s)).pending).not.toBeNull();
     // Only an exact Allow on the chat comes before it.
     s.rule(SAM, "allow", "create");
@@ -389,7 +384,7 @@ describe("a new Beeper draft", () => {
     for (const decision of ["deny", "ask"] as const) {
       const s = await chats.setup();
       let looks = 0;
-      s.beeper.before = (c) => { if (c.path.startsWith("/v1/chats/!") && ++looks === 3) s.rule(SAM, decision); };
+      s.beeper.before = (c) => { if (c.path.startsWith("/v1/chats/!") && ++looks === 3) s.rule(SAM, decision, "create"); };
       expect(await write(s)).toMatchObject({ status: "not_available", pending: null });
       expect(looks).toBe(3);
       expect(s.beeper.writes()).toEqual([]);
@@ -399,7 +394,7 @@ describe("a new Beeper draft", () => {
 
   it("a request from before this change waits for the owner, and does not overwrite a newer draft", async () => {
     const s = await chats.setup();
-    s.rule(ALL_BEEPER, "ask");
+    s.rule(ALL_BEEPER, "ask", "create");
     const id = (await write(s, "Old")).pending!.request_id;
     clearRules(s);
     expect((await s.app.warden.checkRequest(s.ctx(), id)).pending).toMatchObject({ request_id: id });

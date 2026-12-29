@@ -338,7 +338,7 @@ function googleServices(list: GoogleAccount[], now: number, gmailWrites: boolean
   };
   return [
     row("gmail", gmailWrites ? "Search and read email. Each send asks you." : "Search and read email. Warden never sends email.", (a) => a.gmail,
-      "Read email. A new draft needs no approval, unless a rule or a check asks. Each send, each move to Trash and each deleted draft asks you. Other changes ask you, unless a custom rule allows them.", gmailWrites ? "Read email only" : "Read only"),
+      "Read email. A new draft needs no approval, unless an Ask rule for drafts covers it or the purpose does not fit. Each send, each move to Trash and each deleted draft asks you. Other changes ask you, unless a custom rule allows them.", gmailWrites ? "Read email only" : "Read only"),
     row("google-calendar", hosted ? "See events. Each new event asks you, unless a custom rule allows it." : "See events. Each new event and each change asks you, unless a custom rule allows it.", (a) => a.calendar,
       `Read events, ${hosted ? "add" : "add or change"} with approval unless a custom rule allows it`, "Read events only"),
     row("google-drive", "Read files. Each change asks you, unless a folder rule allows it.", (a) => a.drive, "Read files, change with approval unless a custom rule allows it", "Read files only"),
@@ -437,7 +437,7 @@ function whatsappService(wa: ConnectionsView["whatsapp"], now: number, bridge?: 
 function beeperService(b: BeeperStatus, now: number): ServiceRow {
   const chosen = b.accounts.map(withoutUserId);
   const base = { id: "beeper" as const, iconFile: CONNECTOR_ICON.beeper, about: "Read chats, write drafts and send messages. Every send asks you.", write: true,
-    access: b.drafts ? "Read chats with approval, unless a rule allows it. A new draft needs no approval, unless a rule asks. Each send always asks you."
+    access: b.drafts ? "Read chats with approval, unless a rule allows it. A new draft needs no approval, unless an Ask rule for drafts covers it or the purpose does not fit. Each send always asks you."
       : "Read chats with approval, unless a rule allows it. Each send always asks you. This version of Beeper has no drafts for Warden.",
     account: chosen.length === 1 ? `${chosen[0]!.network}${chosen[0]!.user ? ` (${chosen[0]!.user})` : ""}` : null, count: chosen.length > 1 ? plural(chosen.length, "account", "accounts") : null };
   if (b.state === "not_connected") return { ...base, state: "new", problems: [] };

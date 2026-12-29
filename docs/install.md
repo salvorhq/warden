@@ -72,7 +72,7 @@ These have a default:
 | Install folder | the npm global folder. When npm cannot write it without sudo (for example `/usr` on Linux), `~/.local`. | `--prefix DIR` |
 | PATH | when the `warden` folder is not on your PATH, setup adds one line to your shell profile and tells you | `--no-path-edit` |
 | Linux: keep running after you log out | on (linger) | `--no-linger` |
-| Connect sources (Google, Granola, Notion, WhatsApp) | none | `--connect LIST` |
+| Connect sources (Google, Granola, Notion, Superlist, WhatsApp) | none | `--connect LIST` |
 | First agent | `claude-code` | `--agent ID`. `web`, `funnel` and `funnel-upstream` are reserved |
 | Dashboard service | on for a new config | `--no-dashboard` |
 | Background services | installed | `--skip services`, or `--no-service` |
@@ -165,7 +165,7 @@ The folder has mode 0700: only your user can open it. Each file that holds a sec
 | `tokens/` | One file per agent, such as `tokens/claude-code`, with the agent token. Mode 0600. |
 | `web-token` | The token for the dashboard sign-in. |
 | `logs/` | One log per service, such as `logs/dev.warden.server.log`. Tokens never appear in the logs. |
-| `google/`, `granola/`, `notion/` | The sign-ins of connected sources, when you connect them. |
+| `google/`, `granola/`, `notion/`, `superlist/` | The sign-ins of connected sources, when you connect them. |
 | `bin/`, `run/` | macOS: the WhatsApp reader and its socket, when you build it. |
 
 Set `WARDEN_HOME` or give `--home DIR` to use another folder. Then setup shows the `export WARDEN_HOME="..."` line for your shell profile, and the commands that it prints for you to copy start with `WARDEN_HOME='...'`. Nothing in this folder belongs in git.
@@ -582,7 +582,7 @@ warden setup --connect google --google-address you@example.com
 warden setup --connect granola,notion
 ```
 
-Or use the commands: `warden google connect`, `warden granola connect`, `warden notion connect`, and `warden whatsapp check` on macOS. The [reference](reference.md) covers each source.
+Or use the commands: `warden google connect`, `warden granola connect`, `warden notion connect`, `warden superlist connect`, and `warden whatsapp check` on macOS. The [reference](reference.md) covers each source.
 
 ## Upgrade
 
@@ -791,7 +791,7 @@ Warden checks the folder again after the prompt. If the folder becomes shared, i
 Warden recognizes these entries.
 
 - `config.yaml`, `.env`, `warden.db`, `warden.db-wal`, `warden.db-shm` and `warden.db-journal`
-- The folders `tokens/`, `google/`, `granola/`, `notion/`, `bin/`, `build/`, `logs/`, `tmp/` and `run/`, with their contents
+- The folders `tokens/`, `google/`, `granola/`, `notion/`, `superlist/`, `bin/`, `build/`, `logs/`, `tmp/` and `run/`, with their contents
 - On macOS, the folder `bridge/`, only if each entry in it is a file that Warden knows. See [Files](bridge.md#files). One other entry makes the data folder shared.
 - `web-token`, `web-session-key` and `web-sessions.json`
 - `funnel.json`, `funnel-token`, `funnel-upstream-token` and `funnel-watchdog.json`
@@ -823,7 +823,7 @@ Warden reports MCP entries and leaves them in place. It keeps databases that you
 For a relative path, check the program folder and the folder where you ran the command.
 Warden treats `~/` in `db_path` as literal text. The plan also shows the path under your home folder.
 It leaves the WhatsApp database alone. Remove the MCP entries and turn off Funnel by hand.
-Revoke access in Google account permissions, Notion connections and Granola.
+Revoke access in Google account permissions, Notion connections, Granola and Superlist.
 If this Mac has a bridge to Hosted Warden, open **Integrations** in Hosted Warden and revoke this Mac. The uninstall does not revoke its token.
 
 ### By hand (when the warden command is gone)
@@ -919,7 +919,7 @@ rm -rf ~/.config/warden
 | `--use-shell-key` | Save `OPENROUTER_API_KEY` from the shell without the question. |
 | `--api-key-from-env` | The same as `--use-shell-key`. The scripted setup needs it to save a key from the shell. |
 | `--agent ID` | The first agent (default `claude-code`). |
-| `--connect LIST` | Connect these sources: `google`, `granola`, `notion`, `whatsapp` (macOS). Use commas, or repeat the flag. |
+| `--connect LIST` | Connect these sources: `google`, `granola`, `notion`, `superlist`, `whatsapp` (macOS). Use commas, or repeat the flag. |
 | `--google-address ADDRESS` | The Google address for `--connect google`. |
 | `--linger`, `--no-linger` | Linux: linger on, or off. Default: on. Setup tries `loginctl` without `sudo`, then with `sudo`. |
 | `--no-path-edit` | Do not change your shell profile. Print the PATH line. |

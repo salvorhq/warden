@@ -4,6 +4,7 @@ import type { DriveOptIn, RuleOperation, WriteRuleOperation } from "../messages/
 import type { RuleRow, RuleStore } from "../rules.js";
 import type { RuleDecision } from "../types.js";
 import { ACCOUNT_SCOPE } from "../messages/email/uri.js";
+import { INBOX, listIdOf } from "../superlist/types.js";
 import { ruleAgent, takesOperation } from "./targets.js";
 import { RULE_OPERATIONS, RuleChangedError } from "../rules.js";
 import { removalVersions, type VaultDefaultOf } from "./pages/rules.js";
@@ -32,7 +33,7 @@ export interface SourceWrites {
 /**
  * Shared connector prep: one map from source to its write operations. A source is the part of the resource before the
  * first ':' (notion:page:<id> is "notion"). A source that is not in the map has no write operations.
- * Notion, Google Calendar and Google Drive each keep their own limits here, never a text union.
+ * Notion, Google Calendar, Google Drive and Superlist each keep their own limits here, never a text union.
  */
 export const SOURCE_WRITES: Readonly<Record<string, SourceWrites>> = Object.freeze({
   notion: {
@@ -49,6 +50,11 @@ export const SOURCE_WRITES: Readonly<Record<string, SourceWrites>> = Object.free
     label: "Google Drive", writes: new Set<WriteRuleOperation>(["create", "update", "move"]),
     writeAllowOn: (resource: string) => /^gdrive:folder:[A-Za-z0-9_-]{1,200}$/.test(resource),
     writeAllowError: "To let an agent change files without asking you, choose one Drive folder.", digest: false,
+  },
+  superlist: {
+    label: "Superlist", writes: new Set<WriteRuleOperation>(["create"]),
+    writeAllowOn: (resource: string) => resource === INBOX || listIdOf(resource) !== null,
+    writeAllowError: "To let an agent add tasks without asking you, choose one Superlist list or the inbox.", digest: false,
   },
 });
 
@@ -119,6 +125,11 @@ export interface RuleInput {
   note: string;
   /** The owner answered the question about full Drive access. Only RuleChanges.update reads it. */
   confirmedDrive?: boolean;
+  /**
+   * The connection counter that the page of this form took, or the approval request of its link. Self-hosted: an allow rule must
+   * not come from before the last start or end of its connection (src/runtime/disconnect.ts). Hosted: absent.
+   */
+  opened?: string;
 }
 
 export class RuleInputError extends Error {
@@ -146,7 +157,7 @@ export function checkRuleInput(resource: string, input: RuleInput, sources = SOU
   if (!DECISIONS.has(input.decision)) throw new RuleInputError("Choose what Warden does: allow, deny or ask.");
   const operation = input.operation || "*";
   if (!OPERATIONS.has(operation)) throw new RuleInputError("Choose one kind of request, or any.");
-  if (operation !== "*" && !takesOperation(resource)) throw new RuleInputError("Only email, WhatsApp, Granola, Notion, calendar and Google Drive rules can limit the kind of request.");
+  if (operation !== "*" && !takesOperation(resource)) throw new RuleInputError("Only email, WhatsApp, Granola, Notion, Superlist, calendar and Google Drive rules can limit the kind of request.");
   // Warden never stores 'primary' as a calendar ID. Agent calls use the real ID, so such a rule would never match.
   if (/^gcal:(?:calendar|event):primary(?::|$)/i.test(resource)) throw new RuleInputError("Choose the calendar by its name or ID, not 'primary'.");
   checkWriteRule(resource, operation, input.decision, sources);
@@ -176,11 +187,20 @@ export class RuleChanges {
   constructor(private readonly db: SqlDatabase, private readonly rules: RuleStore, private readonly audit: AuditLog,
     private readonly now: () => Date = () => new Date(), private readonly vaultDefault?: VaultDefaultOf,
     /** The writes that rules can name. Self-hosted: SELF_HOSTED_WRITES. */
-    private readonly sources = SOURCE_WRITES) {}
+    private readonly sources = SOURCE_WRITES,
+    /** Why an allow rule on this target cannot be saved now, such as a disconnected integration. undefined: it can. Absent: no such check. */
+    private readonly allowRefusal?: (resource: string, opened?: string) => string | undefined) {}
+
+  /** Runs inside the transaction of the change, so a disconnect of another process is before it or after it, never between. */
+  private checkAllow(resource: string, decision: RuleDecision, opened?: string): void {
+    const refusal = decision === "allow" ? this.allowRefusal?.(resource, opened) : undefined;
+    if (refusal !== undefined) throw new RuleInputError(refusal);
+  }
 
   create(resource: string, input: RuleInput): RuleRow {
     const value = checkRuleInput(resource, input, this.sources);
     return this.db.transaction(() => {
+      this.checkAllow(resource, value.decision, input.opened);
       const row = this.rules.createOwnerRule(value.agent, resource, value.decision, value.operation, value.note);
       this.log("create", row.id, undefined, row);
       return row;
@@ -196,7 +216,9 @@ export class RuleChanges {
       const before = this.rules.get(id);
       if (!before || before.source !== "owner") return undefined;
       if (input.confirmedDrive !== true && newFullDriveAgent(before.resource, input, before) !== undefined) throw new FullDriveUnconfirmedError();
-      const row = this.rules.updateOwnerRule(id, checkRuleInput(before.resource, input, this.sources));
+      const value = checkRuleInput(before.resource, input, this.sources);
+      this.checkAllow(before.resource, value.decision, input.opened);
+      const row = this.rules.updateOwnerRule(id, value);
       if (row) this.log("update", id, before, row);
       return row;
     }).immediate();
@@ -213,11 +235,27 @@ export class RuleChanges {
     }).immediate();
   }
 
-  private log(action: "create" | "update" | "delete", id: number, before: RuleRow | undefined, after: RuleRow | undefined): void {
+  /**
+   * Deletes every allow rule whose target matches: owner rules and old grants, for each agent and operation. Deny and ask rules
+   * stay. Each deleted rule has its own audit entry with `note`. It returns the number of deleted rules.
+   */
+  removeAllows(matches: (resource: string) => boolean, note: string): number {
+    return this.db.transaction(() => {
+      const rows = this.rules.list().filter((row) => row.decision === "allow" && matches(row.resource));
+      for (const row of rows) {
+        if (!this.rules.remove(row.id)) throw new Error("A rule could not be removed.");
+        this.log("delete", row.id, row, undefined, note);
+      }
+      return rows.length;
+    }).immediate();
+  }
+
+  private log(action: "create" | "update" | "delete", id: number, before: RuleRow | undefined, after: RuleRow | undefined, note?: string): void {
     this.audit.append({
       ts: this.now().toISOString(), agent: "owner", tool: "rule_change", question: null, purpose: null, task_id: null, jev: null,
       items: [], approval_path: "owner", weak: false, status: `rule_${action}d`, request_id: null,
       rule: { action, id, ...(before ? { before: snapshot(before) } : {}), ...(after ? { after: snapshot(after) } : {}) },
+      ...(note !== undefined ? { note } : {}),
     });
   }
 }

@@ -12,7 +12,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 /** The connectors that keep an encrypted credentials file in their own folder. */
-export type UpstreamConnector = "notion" | "granola";
+export type UpstreamConnector = "notion" | "granola" | "superlist";
 
 /** Files that ship with the code. They are read-only at run time. */
 export interface PackagePaths {
@@ -64,7 +64,7 @@ export interface Paths {
   legacyTokenFile(agent: string): string;
   /** <home>/google. One <account>.json per Google account. */
   readonly googleDir: string;
-  /** <home>/notion or <home>/granola. Holds credentials.enc and key. */
+  /** <home>/notion, <home>/granola or <home>/superlist. Holds credentials.enc and key. */
   upstreamDir(connector: UpstreamConnector): string;
   /** <home>/web-token, <home>/web-session-key, <home>/web-sessions.json */
   readonly web: { readonly token: string; readonly sessionKey: string; readonly sessions: string };

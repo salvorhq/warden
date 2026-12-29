@@ -224,6 +224,18 @@ async function launchd(cmd: ServiceAction, rest: string[], { io }: Ctx): Promise
   return failed ? 1 : 0;
 }
 
+/**
+ * A request that finishes with no later call, such as an expired one, still loses its stored content. Only the service
+ * runs this, now and each minute, so a short command creates no timer and changes no request. Returns the stop.
+ */
+export function sweepFinished(pending: { sweep(): void }): () => void {
+  const sweep = () => { try { pending.sweep(); } catch { /* The next run tries again. */ } };
+  sweep();
+  const timer = setInterval(sweep, 60_000);
+  timer.unref();
+  return () => clearInterval(timer);
+}
+
 /** The MCP server in the foreground. The server service runs this. */
 async function serve({ io, apps }: Ctx): Promise<number> {
   loadEnv();
@@ -258,6 +270,7 @@ async function serve({ io, apps }: Ctx): Promise<number> {
   };
   await recheck();
   const http = await startHttp(app, config);
+  const stopSweep = sweepFinished(app.pending);
   const hourly = setInterval(() => { void recheck().catch(() => io.err("The email check failed.")); }, 3_600_000);
   hourly.unref();
   for (const u of http.urls) io.out(`Warden listens on ${u}`);
@@ -271,6 +284,6 @@ async function serve({ io, apps }: Ctx): Promise<number> {
       process.once("SIGINT", stop);
       process.once("SIGTERM", stop);
     });
-  } finally { clearInterval(hourly); await http.close(); }
+  } finally { stopSweep(); clearInterval(hourly); await http.close(); }
   return 0;
 }

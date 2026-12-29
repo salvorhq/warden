@@ -22,6 +22,7 @@ import { gmailResumeFields, registerGmailTools } from "./gmail.js";
 import { messageResumeFields, registerMessageTools } from "./messages.js";
 import { granolaResumeFields, registerGranolaTools } from "./granola.js";
 import { notionResumeFields, registerNotionTools } from "./notion.js";
+import { registerSuperlistTools, superlistResumeFields } from "./superlist.js";
 import { registerFormProbe } from "./form-probe.js";
 import { buildInstructions } from "./instructions.js";
 import { registerFormExperiments, type ProbeTransportInfo } from "./form-experiments.js";
@@ -43,7 +44,7 @@ const output = {
   message: z.string().nullable(),
 };
 
-const resumeOutput = { ...output, ...messageResumeFields, ...granolaResumeFields, ...notionResumeFields, ...calendarResumeFields, ...driveResumeFields };
+const resumeOutput = { ...output, ...messageResumeFields, ...granolaResumeFields, ...notionResumeFields, ...calendarResumeFields, ...driveResumeFields, ...superlistResumeFields };
 /** Self-hosted only: hosted Warden cannot change an event, cannot trash, restore, copy or share a file, and has no Gmail writes, so its answer stays as it was. */
 const editResumeFields = { event_uri: z.string().nullable().optional(), changed: z.boolean().optional() };
 const driveEditResumeFields = { file_uri: z.string().nullable().optional(), new_file_uri: z.string().nullable().optional(), changed: z.boolean().optional() };
@@ -313,7 +314,7 @@ function buildTracked(app: App, config: Config, agent: AgentRow, session: McpSes
     [CALENDAR_WRITE_TOOLS]: [...calendarTools.write, ...(app.calendarEdit?.registerTools(server, context) ?? [])],
     ...(app.gmail ? { [GMAIL_WRITE_TOOLS]: registerGmailTools(server, app.gmail, context) } : {}),
   };
-  const sourceTools: Record<string, RegisteredTool[]> = { granola: granolaTools, ...(googleListed ? {} : googleTools) };
+  const sourceTools: Record<string, RegisteredTool[]> = { granola: granolaTools, superlist: registerSuperlistTools(server, app, context), ...(googleListed ? {} : googleTools) };
   for (const [tool, registered] of Object.entries(registerNotionTools(server, app, context))) sourceTools[`notion:${tool}`] = [registered];
   const applyToolSet = (snapshot: Readonly<Record<string, boolean>>): string[] => {
     const changed: string[] = [];

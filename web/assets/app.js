@@ -252,7 +252,7 @@ if (kind) {
     const target = document.getElementById("target-field");
     const op = document.getElementById("op-field");
     if (target) {
-      target.hidden = k === "email-all" || k === "whatsapp-all" || k === "granola-all" || k === "notion-all" || k === "gcal-all" || k === "gdrive-all";
+      target.hidden = k === "email-all" || k === "whatsapp-all" || k === "granola-all" || k === "notion-all" || k === "gcal-all" || k === "gdrive-all" || k === "superlist-all" || k === "superlist-inbox";
       const option = kind.selectedOptions[0];
       const input = target.querySelector("input");
       if (input && option) input.placeholder = option.getAttribute("data-placeholder") || "";
@@ -294,9 +294,8 @@ if (verb) {
   let verbs = {};
   try { verbs = JSON.parse(verb.getAttribute("data-verbs") || "{}"); } catch { /* keep the server text */ }
   const form = verb.closest("form");
-  // An email rule has another target phrase when it also covers changes.
-  const phrase = document.querySelector(".sentence .phrase[data-targets]");
-  const targets = phrase ? JSON.parse(phrase.getAttribute("data-targets")) : {};
+  // An email rule has another target phrase when it also covers changes. A rule for a page or a list has another one when it
+  // also covers the things inside.
   const update = () => {
     const kindField = form.elements.namedItem("kind");
     const vault = kindField ? kindField.value === "vault" : verb.hasAttribute("data-vault");
@@ -304,10 +303,12 @@ if (verb) {
     const operation = vault ? "*" : (form.elements.namedItem("operation")?.value || "*");
     // a calendar or Drive target uses its own verbs for the writes.
     const kind = kindField ? kindField.value : "";
-    const source = kindField ? (kind.startsWith("gcal-") ? "gcal" : kind.startsWith("gdrive-") ? "gdrive" : kind.startsWith("email-") ? "gmail" : kind === "label" ? "label" : "") : verb.getAttribute("data-source") || "";
+    const source = kindField ? (kind.startsWith("gcal-") ? "gcal" : kind.startsWith("gdrive-") ? "gdrive" : kind.startsWith("superlist-") ? "superlist" : kind.startsWith("email-") ? "gmail" : kind === "label" ? "label" : "") : verb.getAttribute("data-source") || "";
     const text = (source && !vault && verbs[`${decision}|${operation}|0|${source}`]) || verbs[`${decision}|${operation}|${vault ? 1 : 0}`];
     if (text) verb.textContent = text;
-    const target = targets[`${decision}|${operation}`];
+    // Read the phrases each time: loadRuleNames can replace them with the names from the service.
+    const phrase = document.querySelector(".sentence .phrase[data-targets]");
+    const target = phrase && JSON.parse(phrase.getAttribute("data-targets"))[`${decision}|${operation}`];
     if (target) phrase.textContent = target;
   };
   form.addEventListener("change", update);
@@ -392,7 +393,7 @@ if (kind) {
   const services = {
     email: ["gmail", "Gmail"], gcal: ["google-calendar", "Google Calendar"],
     gdrive: ["google-drive", "Google Drive"], whatsapp: ["whatsapp", "WhatsApp"],
-    notion: ["notion", "Notion"], granola: ["granola", "Granola"], label: ["vault", "Label"],
+    notion: ["notion", "Notion"], granola: ["granola", "Granola"], superlist: ["superlist", "Superlist"], label: ["vault", "Label"],
   };
   const preview = () => {
     const key = agent.value === "*" ? "*" : own(clients, agent.value);
@@ -746,8 +747,13 @@ async function loadRuleNames() {
     if (form) form.dataset.confirm = label.question;
     if (row.matches(".lead")) {
       row.textContent = `Now: ${label.sentence}.`;
-      const phrase = document.querySelector(".sentence .phrase:not([data-targets])");
+      const phrase = document.querySelector(".sentence .phrase");
       if (phrase) phrase.textContent = label.target;
+      if (phrase && label.targets) {
+        phrase.dataset.targets = JSON.stringify(label.targets);
+        // The owner can have changed the form since the page opened.
+        phrase.closest("form").dispatchEvent(new Event("change"));
+      }
     } else if (row.matches(".rule-row")) {
       const scope = row.querySelector(".rule-scope");
       if (scope) scope.textContent = label.scope;

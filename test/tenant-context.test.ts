@@ -101,7 +101,7 @@ const memoryConnectors = (f: { granolaCredentials: GranolaCredentials; notionCre
 
 /** The local connector credentials of a direct self-hosted createTenantContext call (review R-MAJ-6). */
 const localConnectors = (home: string) =>
-  localConnectorFiles({ granolaDir: join(home, "g"), notionDir: join(home, "n"), now: Date.now, logger: silentLogger }).credentials;
+  localConnectorFiles({ granolaDir: join(home, "g"), notionDir: join(home, "n"), superlistDir: join(home, "s"), now: Date.now, logger: silentLogger }).credentials;
 
 /** The hosted profile needs a Google transport (review M11). These tests make no Google call, so it refuses each one. */
 const noGoogleFetch: typeof fetch = async () => { throw new Error("no Google call in this test"); };
@@ -232,7 +232,7 @@ describe("createTenantContext needs a profile (review item 1)", () => {
     const spies = timerSpy();
     const tokens = new TokenStore(googleDir, () => { throw new Error("No client in this test."); });
     // The caller makes the file vaults (review B-MAJ-2): the context never makes one itself.
-    const files = localConnectorFiles({ granolaDir, notionDir, now: Date.now, logger: silentLogger });
+    const files = localConnectorFiles({ granolaDir, notionDir, superlistDir: join(home, "superlist"), now: Date.now, logger: silentLogger });
     let store: LocalCredentialStore | undefined;
     const app = createTenantContext({ ...portsWithoutProfile(home), profile: HOSTED, googleTokens: tokens, connectors: files.credentials,
       credentialStore: (parts) => (store = new LocalCredentialStore({ google: tokens, ...files.vaults, ...parts })) }, { watch: true, googleFetch: noGoogleFetch });
@@ -391,6 +391,19 @@ describe("hosted connector credentials and caches (review B-MAJ-1, B-MAJ-2)", ()
       }
       expect(granola.freshCalls).toBeGreaterThanOrEqual(3);
       expect(notion.freshCalls).toBeGreaterThanOrEqual(3);
+    } finally { app.close(); await f.close(); }
+  });
+
+  it("hosted: Superlist stays off, also when the host gives a sign-in for it", async () => {
+    const f = await fakes();
+    const superlist = new MemoryConnector({ resource: "https://app.superlist.com/mcp", fingerprint: { reviewed_at: 0, tools: {} } } as never, "fictional-superlist");
+    const { app } = hostedContext({ config: f.config, connectors: { ...memoryConnectors(f), superlist: superlist as never } });
+    try {
+      expect(app.superlistStatus()).toEqual({ state: "not_connected" });
+      expect(app.enabledSources()).not.toContain("superlist");
+      expect(app.toolSet.available("superlist")).toBe(false);
+      await expect(app.superlistLists()).rejects.toThrow();
+      expect(superlist.freshCalls).toBe(0);
     } finally { app.close(); await f.close(); }
   });
 

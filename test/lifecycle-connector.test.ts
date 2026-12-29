@@ -220,13 +220,13 @@ describe("the center names no connector", () => {
     ...readdirSync(join(src, "application")).map((name) => join("application", name))];
   it.each(center)("%s imports no connector module", (file) => {
     const text = readFileSync(join(src, file), "utf8");
-    expect(text).not.toMatch(/from "(\.\.?\/)+(messages|calendar|drive|notion|granola|google|upstream|memory)\//);
+    expect(text).not.toMatch(/from "(\.\.?\/)+(messages|calendar|drive|notion|granola|superlist|google|upstream|memory)\//);
     expect(text).not.toMatch(/from "(\.\.?\/)+(vault-flow|vault)\.js"/);
   });
 
   it("has every built-in connector in the registry, by id", () => {
     const { app } = setup();
     expect(app.lifecycle.connectors().map((connector) => connector.id).sort())
-      .toEqual(["email", "gcal", "gcal_edit", "gdrive", "gdrive_edit", "gmail", "granola", "notes", "notion", "vault", "whatsapp"]);
+      .toEqual(["email", "gcal", "gcal_edit", "gdrive", "gdrive_edit", "gmail", "granola", "notes", "notion", "superlist", "vault", "whatsapp"]);
   });
 });

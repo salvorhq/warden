@@ -55,6 +55,13 @@ describe("revocation failures", () => {
     expect(inspect(error)).not.toContain(secret);
   });
 
+  it("counts a token that Google already ended as revoked, and no other refusal", async () => {
+    const revoke = (error: string) => revokeToken({ clientId: "id", clientSecret: "secret", authUrl: "", tokenUrl: "", revokeUrl: "https://example.invalid/revoke",
+      fetchImpl: async () => new Response(JSON.stringify({ error }), { status: 400 }) }, "rt-1");
+    await expect(revoke("invalid_token")).resolves.toBeUndefined();
+    await expect(revoke("invalid_request")).rejects.toThrow("HTTP 400");
+  });
+
   it.each(["exchange", "refresh"])("retains the %s refusal when revocation fails", async (operation) => {
     fake = await startFakeOAuth({ scope: `${GMAIL_READONLY} profile`, refreshScope: `${GMAIL_READONLY} profile` });
     const client = { ...fake.client, fetchImpl: (async (input: string | URL | Request, init?: RequestInit) => {

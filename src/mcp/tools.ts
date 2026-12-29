@@ -10,7 +10,7 @@ import type { McpServer, RegisteredTool } from "@modelcontextprotocol/sdk/server
 import { normalizeObjectSchema, objectFromShape } from "@modelcontextprotocol/sdk/server/zod-compat.js";
 import { toJsonSchemaCompat } from "@modelcontextprotocol/sdk/server/zod-json-schema-compat.js";
 import { ListToolsRequestSchema, type Tool } from "@modelcontextprotocol/sdk/types.js";
-import type { z } from "zod";
+import { z } from "zod";
 
 // Shared by every context in one isolate (hosted plan v3, section 6.1). It is safe because each entry is built from code
 // only: the key is a fixed tool name, and no build function reads a context, an agent, a rule or the config.
@@ -32,6 +32,16 @@ export function shared<S extends z.ZodRawShape>(key: string, build: () => S): z.
     built += 1;
     // The SDK calls this same function for a raw shape. The cast only keeps the field types for the tool handler.
     schemas.set(key, schema = objectFromShape(build() as never));
+  }
+  return schema as z.ZodObject<S>;
+}
+
+/** The same, for a tool that refuses a field that it does not know. */
+export function sharedStrict<S extends z.ZodRawShape>(key: string, build: () => S): z.ZodObject<S> {
+  let schema = schemas.get(key);
+  if (!schema) {
+    built += 1;
+    schemas.set(key, schema = z.strictObject(build()));
   }
   return schema as z.ZodObject<S>;
 }

@@ -8,12 +8,13 @@ import { calendarAccessOf, driveAccessOf, gmailAccessOf, googleClient, type Toke
 import { staleCallbackUrl } from "../google/redirect.js";
 import { TokenStore } from "../google/tokens.js";
 import { GranolaVault } from "../granola/credentials.js";
+import { SuperlistVault } from "../superlist/credentials.js";
 import { LIST_EMAIL_ACCOUNTS, type EmailAccountRow } from "../messages/email/accounts.js";
 import { WhatsAppSource, socketTransport } from "../messages/whatsapp.js";
 import { NotionVault } from "../notion/credentials.js";
 import { paths } from "../setup/paths.js";
 import { lingerEnabled, systemdActivity, systemdOwnership } from "../setup/services.js";
-import { readGranolaStatus, readNotionStatus, type GranolaStatus, type NotionStatus } from "../tenant-context.js";
+import { readGranolaStatus, readNotionStatus, type GranolaStatus, type NotionStatus, type SuperlistStatus } from "../tenant-context.js";
 import { WARDEN_VERSION } from "../version.js";
 import { countHealth, renderFixGuide, renderHealth, worst } from "./health-view.js";
 import { UNKNOWN, type Command } from "./shared.js";
@@ -24,7 +25,7 @@ export const doctor: Command = async (first, more, { io, openManaged }) => {
   const json = words.includes("--json");
   const fix = words.includes("--fix");
   const [sub, ...rest] = words.filter((w) => w !== "--json" && w !== "--fix");
-  if (sub && !["service", "google", "granola", "notion", "whatsapp"].includes(sub) || rest.length) return UNKNOWN;
+  if (sub && !["service", "google", "granola", "notion", "superlist", "whatsapp"].includes(sub) || rest.length) return UNKNOWN;
   loadEnv();
   const ui = io.ui?.tty ? io.ui : createUi({ stream: { write() {} }, env: { ...process.env, NO_COLOR: "1" } });
   const busy = json ? undefined : spinner(ui, "Checking Warden...");
@@ -45,6 +46,7 @@ interface Checks {
   emailAccounts: { list(): EmailAccountRow[] | Promise<EmailAccountRow[]> };
   granolaStatus(): GranolaStatus;
   notionStatus(): NotionStatus;
+  superlistStatus(): SuperlistStatus;
 }
 
 // Normal app startup can migrate the database, seed the catalog and remove stale jobs.
@@ -59,6 +61,7 @@ function readOnlyChecks(config: Config): Checks {
     },
     granolaStatus: () => readGranolaStatus(() => new GranolaVault(paths.upstreamDir("granola")).load({ readOnly: true })),
     notionStatus: () => readNotionStatus(() => new NotionVault(paths.upstreamDir("notion")).load({ readOnly: true }), () => 0),
+    superlistStatus: () => readGranolaStatus(() => new SuperlistVault(paths.upstreamDir("superlist")).load({ readOnly: true })),
   };
 }
 
@@ -102,7 +105,7 @@ export async function doctorRows(only: string | undefined, config: Config, openA
     rows.push(serverHealth());
     if (platform() === "linux") rows.push(lingerHealth());
   }
-  if (want("google") || want("granola") || want("notion")) {
+  if (want("google") || want("granola") || want("notion") || want("superlist")) {
     const { app } = openApp();
     if (want("google")) {
       let accounts: EmailAccountRow[] | undefined;
@@ -152,6 +155,14 @@ export async function doctorRows(only: string | undefined, config: Config, openA
         : n === "not_checked" ? { source: "notion", status: "warn", detail: "connected, tools not checked", fix: "warden notion check" }
         : n === "not_connected" ? { source: "notion", status: "warn", detail: "not connected", fix: "warden notion connect", unset: true }
         : { source: "notion", status: "fail", detail: "the stored sign-in cannot be read", fix: "warden notion connect" });
+    }
+    if (want("superlist")) {
+      const s = app.superlistStatus().state;
+      rows.push(s === "ok" ? { source: "superlist", status: "ok", detail: "connected" }
+        : s === "blocked" ? { source: "superlist", status: "fail", detail: "a Superlist tool changed", fix: "warden superlist check" }
+        : s === "not_checked" ? { source: "superlist", status: "warn", detail: "connected, tools not checked", fix: "warden superlist check" }
+        : s === "not_connected" ? { source: "superlist", status: "warn", detail: "not connected", fix: "warden superlist connect", unset: true }
+        : { source: "superlist", status: "fail", detail: "the stored sign-in cannot be read", fix: "warden superlist connect" });
     }
   }
   if (want("whatsapp") && platform() === "linux") {

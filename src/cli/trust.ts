@@ -19,6 +19,7 @@ export function trustLines(config: Config): string[] {
     line("granola", t.granola, "warden granola check"),
     line("notion", t.notion, "warden notion check"),
     line("google (Gmail MCP path)", t.gmail, "warden google check"),
+    line("superlist", t.superlist, "warden superlist check"),
   ];
 }
 
@@ -32,7 +33,7 @@ export const trust: Command = async (sub, rest, { io, openManaged }) => {
       return 0;
     }
     for (const line of trustLines(config)) io.out(line);
-    io.out("Tool changes are strict by default: a changed tool blocks until check --accept. Use warden trust set <granola|notion|google|all> <auto|strict|default>, the Connections page of the web app, or tool_changes.auto_accept and <connector>.trusted in config.yaml. Strict works at once. Auto-accept works after warden service restart.");
+    io.out("Tool changes are strict by default: a changed tool blocks until check --accept. Use warden trust set <granola|notion|google|superlist|all> <auto|strict|default>, the Connections page of the web app, or tool_changes.auto_accept and <connector>.trusted in config.yaml. Strict works at once. Auto-accept works after warden service restart.");
     return 0;
   }
   if (sub === "log") {
@@ -54,7 +55,7 @@ export const trust: Command = async (sub, rest, { io, openManaged }) => {
     const [word, mode] = rest;
     const target = upstreamOf(word);
     if (rest.length !== 2 || !target || !mode || !isToolChangeTarget(target) || !isToolChangeMode(mode)) {
-      throw new Error("Usage: warden trust set <granola|notion|google|all> <auto|strict|default>");
+      throw new Error("Usage: warden trust set <granola|notion|google|superlist|all> <auto|strict|default>");
     }
     const { app } = openManaged();
     app.trust.state();
@@ -67,7 +68,7 @@ export const trust: Command = async (sub, rest, { io, openManaged }) => {
   if (sub === "revoke") {
     // revoke only. A grant stays a deliberate edit of config.yaml.
     const upstream = upstreamOf(rest[0]) as TrustedUpstream | undefined;
-    if (rest.length !== 1 || !upstream || !TRUSTED_UPSTREAMS.includes(upstream)) throw new Error("Usage: warden trust revoke <granola|notion|google>");
+    if (rest.length !== 1 || !upstream || !TRUSTED_UPSTREAMS.includes(upstream)) throw new Error("Usage: warden trust revoke <granola|notion|google|superlist>");
     const { app } = openManaged();
     // Audit the current state first, so the log shows the grant that this revoke ends.
     app.trust.state();

@@ -123,8 +123,8 @@ Flags that answer the questions, or change a default:
   --use-shell-key      Save OPENROUTER_API_KEY from the shell without the question
   --api-key-from-env   The same as --use-shell-key
   --agent ID           First agent (default claude-code)
-  --connect LIST       Connect these sources: google, granola, notion, whatsapp (macOS). Setup then does not
-                       ask which ones. Separate them with commas. Repeat for more.
+  --connect LIST       Connect these sources: google, granola, notion, superlist, whatsapp (macOS). Setup
+                       then does not ask which ones. Separate them with commas. Repeat for more.
   --google-address A   The Google address for --connect google
   --linger, --no-linger  Linux: keep Warden running after you log out, or not (default: on). Linger
                        tries loginctl, then sudo. sudo may ask for your password

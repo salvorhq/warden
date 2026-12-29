@@ -72,7 +72,7 @@ export const SOURCE_WRITES: Readonly<Record<string, SourceWrites>> = Object.free
  * name it. "copy" and "restore" are opt-ins: without an Allow for them on the exact folder, Warden asks.
  * Gmail: the hosted service only reads it, so SOURCE_WRITES holds no Gmail entry. In email rules, create and update act on drafts,
  * move acts on labels, and delete covers Trash and the deletion of a draft. No operation names a send. Only a rule on one exact
- * account can allow a write (GmailWritePolicy).
+ * account can allow a write. A new draft needs no rule, but an Ask or a Deny still counts for it (GmailWritePolicy).
  */
 export const SELF_HOSTED_WRITES: Readonly<Record<string, SourceWrites>> = Object.freeze({
   ...SOURCE_WRITES,

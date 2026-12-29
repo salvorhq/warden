@@ -38,7 +38,7 @@ export const textPayload = (headers: StoredMail["payload"]["headers"], contentTy
     body: { size: bytes.length, data: Buffer.from(bytes).toString("base64url") } });
 export type Setup = ReturnType<typeof setup>;
 /**
- * Warden saves a draft with gmail_create_draft, the owner approves it, and Gmail stores the bytes of `draftId`. So the audit log has
+ * Warden saves a draft with gmail_create_draft, after an approval when a rule asks for one, and Gmail stores the bytes of `draftId`. So the audit log has
  * the hash of these bytes, and gmail_send_draft accepts the draft. The requests of this save do not count in the mailbox. A rule
  * that denies the account stops the save, and then it stops the send too.
  */
@@ -51,6 +51,8 @@ export async function savedByWarden(s: Setup, draftId = "dr1"): Promise<void> {
     if (r.pending) await s.approve(r);
   } finally { Object.assign(s.box, { calls, nextRead, nextWrite, before, storeAs: undefined }); }
 }
+/** A new draft needs no approval by default. This Ask on the sender makes it ask. An exact allow rule on the account still comes first. */
+export const askDrafts = (s: Setup) => s.rule("email://addr/alex@salvor.example", "ask", "create", "*");
 /** The whole text that the owner sees for the request. */
 export const question = (s: Setup, r: GmailResponse) => s.app.owner.show(r.pending!.request_id)!.question;
 

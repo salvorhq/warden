@@ -6,7 +6,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { GmailResponse } from "../src/gmail/flow.js";
 import { FakeApprover } from "./helpers.js";
 import { mail } from "./helpers/fake-gmail-write.js";
-import { P, setup, type Setup } from "./helpers/gmail-setup.js";
+import { askDrafts, P, setup, type Setup } from "./helpers/gmail-setup.js";
 
 const RULE = "email:work:*";
 const BOT = "other-bot";
@@ -63,6 +63,7 @@ describe("an allow rule and gmail_update_draft", () => {
   });
   it("covers a draft that the owner approved at its creation, and one with an approved own change", async () => {
     const s = setup();
+    askDrafts(s);
     const r = await s.gmail.createDraft(s.ctx(), { to: TO, subject: "Plan", body: "First", ...P });
     const made = await s.approve(r);
     await approve(s, await asks(s, made.draft_id!));

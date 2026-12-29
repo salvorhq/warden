@@ -6,7 +6,7 @@ import type { GmailResponse } from "../src/gmail/flow.js";
 import { type ApprovalPrompt } from "../src/types.js";
 import { FakeApprover } from "./helpers.js";
 import { mail, parseRaw, type StoredMail } from "./helpers/fake-gmail-write.js";
-import { P, CALLS, question, savedByWarden, setup, type Setup, textPayload, TOOLS } from "./helpers/gmail-setup.js";
+import { askDrafts, P, CALLS, question, savedByWarden, setup, type Setup, textPayload, TOOLS } from "./helpers/gmail-setup.js";
 
 const HTML_DRAFT = "The owner can send it from Gmail.";
 /** The owner must answer, also with an exact allow rule, and the approval says why. Then the change works. */
@@ -19,7 +19,8 @@ const asksPartial = async (s: Setup, r: GmailResponse, why: string) => {
 };
 
 describe("each tool asks, then does the approved change one time", () => {
-  it.each(TOOLS)("%s asks by default and changes nothing before the approval", async (tool) => {
+  // A new draft sends nothing, so it is the exception (gmail-new-draft.test.ts).
+  it.each(TOOLS.filter((tool) => tool !== "gmail_create_draft"))("%s asks by default and changes nothing before the approval", async (tool) => {
     const s = setup();
     const r = await CALLS[tool](s);
     expect(r).toMatchObject({ status: "ok", source: "gmail", account: "work", written: false, draft_id: null, message_id: null });
@@ -32,6 +33,7 @@ describe("each tool asks, then does the approved change one time", () => {
 
   it("creates a draft from the stored content", async () => {
     const s = setup();
+    askDrafts(s);
     const r = await s.gmail.createDraft(s.ctx(), { to: ["Kim <kim@partner.example>"], cc: ["cc@third.example"], bcc: ["bcc@third.example"], subject: "Olá", body: "One\nTwo", ...P });
     const done = await s.approve(r);
     expect(done).toMatchObject({ status: "ok", written: true, draft_id: expect.any(String), message_id: "new1" });
@@ -105,6 +107,7 @@ describe("reply and forward", () => {
     const headers = { inReplyTo: "<orig-1@partner.example>", references: ["<root-1@partner.example>", "<orig-1@partner.example>"] };
     for (const tool of ["sendMessage", "createDraft"] as const) {
       const s = setup();
+      askDrafts(s);
       const r = await s.gmail[tool](s.ctx(), { to: ["sam@partner.example"], subject: "Fictional budget", body: "ok", ...headers, ...P });
       expect(question(s, r)).toContain(tool === "sendMessage" ? "Send a new email." : "Save a new draft.");
       expect(question(s, r)).not.toContain("Reply to message");

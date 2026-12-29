@@ -177,6 +177,9 @@ const NO_ORIGINAL = `${ORIGINAL_GONE} The owner can make this change in Gmail.`;
 const PEOPLE_UNREAD = "Warden cannot read every address in the headers of this email, its thread or its original message, so it cannot check the people in it.";
 const UNREAD_SEND = `${PEOPLE_UNREAD} ${SEND_DIRECT}`;
 const NO_RULE_NOW = "No rule allows this change of the draft now. Warden made no change. Submit a new request, so that the owner can answer it.";
+const NEEDS_OWNER_NOW = "This new draft needs the approval of the owner now. Warden made no change. Submit a new request, so that the owner can answer it.";
+/** The answer when a change without an approval needs one at the last check. */
+const rulesChanged = (tool: GmailTool): string | null => tool === "gmail_update_draft" ? NO_RULE_NOW : tool === "gmail_create_draft" ? NEEDS_OWNER_NOW : null;
 const CLEARED: GmailCard["rows"] = [{ label: "Content", value: "Cleared, because this request is finished." }];
 const UNREAD_PEOPLE = `${PEOPLE_UNREAD} The owner can make this change in Gmail.`;
 const NO_RECIPIENT = "The draft has no recipient.";
@@ -269,6 +272,7 @@ const intact = (call: GmailCall): boolean => {
 
 /**
  * Gmail writes for agents. The owner approves the exact email, and Warden sends only the stored copy of it.
+ * A new draft sends nothing, so it needs an approval only when a rule or a check asks for one (GmailWritePolicy).
  * No rule allows a send, a trash or the deletion of a draft. The agent's own chat never approves any Gmail write.
  * Before the approval, Warden reads the message or draft that the prompt shows. That text goes to the owner, never to the agent.
  */
@@ -802,7 +806,7 @@ export class GmailFlow {
     if (gone && !write && op.tool === "gmail_send_draft" && self !== null && !op.scope.known[self]?.length) throw new Refusal("not_available", "no_recipient", NO_RECIPIENT);
     if (unread && op.tool === "gmail_send_draft") throw new Refusal("not_available", "stale_gmail_request", UNREAD_SEND);
     if (gone || unread) throw write ? new Refusal("not_available", "stale_gmail_request", THREAD_CHANGED) : new Refusal("not_available", "unknown_original", op.tool === "gmail_send_draft" ? `${ORIGINAL_GONE} ${SEND_DIRECT}` : NO_ORIGINAL);
-    if (write && !write.viaApproval && decision.kind !== "allow") throw new Stopped("rules_changed", decision, op.tool === "gmail_update_draft" ? NO_RULE_NOW : null);
+    if (write && !write.viaApproval && decision.kind !== "allow") throw new Stopped("rules_changed", decision, rulesChanged(op.tool));
     return { thread, ...(originals === undefined ? {} : { originals }) };
   }
   private async start(frame: Frame, account: EmailAccountRow, input: Omit<GmailOperation, "version" | "source" | "purposeFit" | "account" | "originals">): Promise<GmailResponse> {
@@ -940,7 +944,7 @@ export class GmailFlow {
         ledger.deny([GMAIL_REQUEST_ITEM]);
         return { response: this.finish(frame, "denied", this.deniedMessage(op.tool, decision)) };
       }
-      if (!viaApproval && decision.kind !== "allow") return { response: this.finish(frame, "rules_changed", op.tool === "gmail_update_draft" ? NO_RULE_NOW : null) };
+      if (!viaApproval && decision.kind !== "allow") return { response: this.finish(frame, "rules_changed", rulesChanged(op.tool)) };
       let account: EmailAccountRow;
       try { account = this.usable(op.account); } catch (error) {
         if (error instanceof Refusal) return { response: this.finish(frame, error.note, error.agentMessage) };

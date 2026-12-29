@@ -16,7 +16,7 @@ import { approvalPage, approvalsPage } from "../src/web/pages/approvals.js";
 import { auditEntryPage, auditPage } from "../src/web/pages/audit.js";
 import { testConfig } from "./helpers.js";
 import { mail } from "./helpers/fake-gmail-write.js";
-import { question, savedByWarden, setup, TOOLS, type Setup } from "./helpers/gmail-setup.js";
+import { askDrafts, question, savedByWarden, setup, TOOLS, type Setup } from "./helpers/gmail-setup.js";
 import type { GmailTool } from "../src/gmail/policy.js";
 
 const MARK = "Zanzibar-7731";
@@ -90,6 +90,7 @@ async function cleared(s: Setup, r: GmailResponse, state: string): Promise<void>
 describe.each(TOOLS)("%s", (tool) => {
   it("keeps its content while it waits and after the approval, and clears it after the change", async () => {
     const s = make();
+    if (tool === "gmail_create_draft") askDrafts(s);
     const r = await CALL[tool](s);
     held(s, r);
     s.app.owner.decide(idOf(r), "allow_once");
@@ -103,6 +104,7 @@ describe.each(TOOLS)("%s", (tool) => {
   });
   it("clears its content when the owner denies it", async () => {
     const s = make();
+    if (tool === "gmail_create_draft") askDrafts(s);
     const r = await CALL[tool](s);
     s.app.owner.decide(idOf(r), "deny");
     await cleared(s, r, "denied");

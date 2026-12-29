@@ -8,7 +8,7 @@ import type { GmailTool } from "../src/gmail/policy.js";
 import type { RuleOperation } from "../src/messages/types.js";
 import { FakeApprover } from "./helpers.js";
 import { mail, rawOf } from "./helpers/fake-gmail-write.js";
-import { P, savedByWarden, setup, type Setup, TOOLS } from "./helpers/gmail-setup.js";
+import { askDrafts, P, savedByWarden, setup, type Setup, TOOLS } from "./helpers/gmail-setup.js";
 
 const OWNER = "alex@salvor.example"; const ALIAS = "alias@salvor.example";
 const SENDER = "first@origin.example"; const TARGET = "kim@partner.example"; const LATE = "late@bad.example";
@@ -474,6 +474,7 @@ describe("the sender of a new email is a person of the change (M48)", () => {
     }
     for (const [name, moment, writes] of [["before check_request", (_s: Setup, change: () => void) => change(), 0], ...MOMENTS] as const) {
       const s = make();
+      if (tool === "gmail_create_draft") askDrafts(s);
       const r = await call(s, tool);
       s.app.owner.decide(r.pending!.request_id, "allow_once");
       moment(s, () => { allowAccount(s); s.rule(`email://addr/${OWNER}`, "deny", op); });

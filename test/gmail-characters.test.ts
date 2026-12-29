@@ -103,7 +103,7 @@ describe("emoji and no-break spaces", () => {
 
   it("a draft of Warden with such a text can be updated and sent, and the approval shows its exact bytes", async () => {
     const s = setup();
-    const made = await s.approve(await s.gmail.createDraft(s.ctx(), { to: ["kim@partner.example"], subject: RICH, body: RICH, ...P }));
+    const made = await s.gmail.createDraft(s.ctx(), { to: ["kim@partner.example"], subject: RICH, body: RICH, ...P });
     expect(made).toMatchObject({ written: true });
     const next = `${RICH} 2`;
     expect(await s.approve(await s.gmail.updateDraft(s.ctx(), { draftId: made.draft_id!, to: ["kim@partner.example"], subject: next, body: next, ...P }))).toMatchObject({ written: true });

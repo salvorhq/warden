@@ -60,9 +60,12 @@ export type GmailDecision = ResourceDecision & { unread?: true };
  * 2. The four tools of the floor always ask.
  * 3. Only a rule that names the exact operation on this one account can allow. A '*' rule, a read rule, and an allow on an
  *    address, a domain, a label or all email never allow a write.
- * 4. An ask rule on an address, a domain or a label still asks. No rule means "ask".
+ * 4. An ask rule on an address, a domain or a label still asks. No rule means "ask", but not for a new draft (7).
  * 5. No rule allows a change when Warden cannot show the whole text that the change is about.
  * 6. A rule allows gmail_update_draft only for a draft of the same agent (GmailDecisionInput.ownDraft). Each other draft asks.
+ * 7. gmail_create_draft sends nothing, so without a rule it goes ahead: ruleSource "default", kind "allow". Each step above comes first.
+ *    An explicit ask is a stored owner rule with the decision "ask" for "create" or '*', for the agent or for all agents. It is found
+ *    at every level and for every person, as a deny is, and it still asks. The purpose check can still turn the allow into an ask.
  */
 export class GmailWritePolicy {
   constructor(
@@ -106,7 +109,8 @@ export class GmailWritePolicy {
     const words = (row: RuleRow, source: RuleSource) => `${source} ${target(row)}${row.operation === "*" ? "" : ` ${row.operation}`}`;
 
     const denies: RuleOperation[] = [...names, "read"];
-    const deny = matches("deny", this.levels(i, [...new Set([...(i.people ?? []), ...(i.originals ?? [])])]), denies);
+    const everyone = this.levels(i, [...new Set([...(i.people ?? []), ...(i.originals ?? [])])]);
+    const deny = matches("deny", everyone, denies);
     if (deny) return result("deny", deny.source, words(deny.row, deny.source));
     // People that Warden cannot read can hide an address that a rule denies.
     const unread = i.people === null || i.originals === null;
@@ -128,6 +132,10 @@ export class GmailWritePolicy {
       if (own && own.row.agent === i.agent) return result("ask", own.source, words(own.row, own.source));
       if (row.decision === "allow" && i.tool === "gmail_update_draft" && !i.ownDraft) return result("ask", "default", "a rule covers only an unchanged plain-text draft that the same agent created");
       return result(row.decision, source, words(row, source));
+    }
+    if (i.tool === "gmail_create_draft") {
+      const set = matches("ask", everyone);
+      return set ? result("ask", set.source, words(set.row, set.source)) : result("allow", "default", "no rule asks, and a new draft sends nothing");
     }
     return result("ask", "default", "default");
   }

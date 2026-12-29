@@ -1215,7 +1215,7 @@ The tools below show in connected agent sessions only while one account can writ
 
 | Tool | Result | Can a rule allow it? |
 |---|---|---|
-| `gmail_create_draft` | One new draft: a new email, a reply or a forward. | Yes, "Adding" |
+| `gmail_create_draft` | One new draft: a new email, a reply or a forward. It sends nothing. | It needs no rule. See [New drafts](#new-drafts) |
 | `gmail_update_draft` | A new version of one draft. It replaces the whole draft. | Yes, "Changing", but only for [an own draft of the agent](#drafts-that-a-rule-can-change) |
 | `gmail_modify_labels` | Labels added to or removed from one email. | Yes, "Moving" |
 | `gmail_delete_draft` | One draft deleted. Gmail keeps no copy. | No |
@@ -1234,9 +1234,9 @@ An email body is plain text. A forward has the text of the original message, wit
 
 How approval works:
 
-1. Without a rule, Warden asks you before each change.
+1. Without a rule, Warden asks you before each change, but not before a [new draft](#new-drafts).
 2. Four tools always ask you: both sends, the draft deletion and Trash. No rule can allow them.
-3. A rule can allow one of the other three tools, when Warden can show the whole text. It must name that exact change on one email account. A rule for all actions, a read rule, or a rule on an address, a domain, a label or all email never allows a Gmail change. For a draft update, the rule covers only [an own draft of the agent](#drafts-that-a-rule-can-change).
+3. A rule can allow a draft update or a label change, and it can name a new draft too, when Warden can show the whole text. It must name that exact change on one email account. A rule for all actions, a read rule, or a rule on an address, a domain, a label or all email never allows a Gmail change. For a draft update, the rule covers only [an own draft of the agent](#drafts-that-a-rule-can-change).
 4. A deny rule always wins, on the account, all email, an address, a domain or a label. No allow rule comes before it. A deny of reads counts too, and so does a deny for all agents. The seven tools use one check, [the same for each](#the-check-before-each-gmail-change).
 5. A rule for one change, such as "Adding", cannot deny a send. To stop sends, deny reads or all actions. When you remove such a deny, Warden names the changes that a rule can then allow without your approval.
 6. If an agent cannot read a message, it cannot reply to it or forward it.
@@ -1252,6 +1252,27 @@ To send a draft, Warden gives Gmail the exact message that you approved. The app
 Warden also compares the draft with [the version that it saved](#drafts-that-warden-sends), before it asks you and again right before each try of the send.
 The Gmail API cannot make a draft send, change or deletion depend on the version of the draft (`drafts.send` has no `ETag` or `If-Match` check).
 If you edit the draft in the short time after the last check, while the request is on its way to Gmail, that edit can be lost. For a send, Gmail sends the approved message and deletes the draft with your edit.
+
+#### New drafts
+
+`gmail_create_draft` saves a new draft and sends nothing. The recipients cannot see it. So Warden saves it without a question when no rule and no check asks for your approval.
+To send the draft, an agent needs `gmail_send_draft`, and that always asks you.
+
+Warden still asks you before a new draft in these cases:
+
+- You have an Ask rule that covers the draft. The rule is for "Adding" or for any kind of request. It is on the account, all email, an address, a domain or a label, for this agent or for any agent. The addresses are the account address, the recipients and the people of the thread or the original message. An "Ask me" default for Gmail counts too.
+- The draft is a reply or a forward, and the agent has no permission to read the original message without your approval.
+- The purpose check says that the draft does not fit the task of the agent, or the check is not available.
+- Warden cut the text of a forward.
+
+An exact "Adding" Allow rule on the account comes before an Ask rule on the same account, on all email or on your own address, as before. An Ask rule of one agent comes before an Allow rule for any agent.
+An Ask rule for another kind of request, such as "Opening and reading" or "Changing", does not cover a new draft.
+A Deny rule stops the draft, also a Deny of reads and a Deny that comes while the call runs.
+If an Ask rule comes while the call runs, Warden saves nothing, and the agent must make a new request.
+
+The audit log has an entry for each new draft. Without your approval, the entry has the decision `allow` and the rule source `default`.
+Each call saves one more draft. Warden does not compare a new draft with an earlier one.
+A request for a new draft from an earlier version of Warden stays open until you answer it or it expires.
 
 #### Drafts that a rule can change
 
@@ -1378,7 +1399,7 @@ Each request for your approval is one row in the Warden database on your server.
 
 Warden needs this copy for two reasons. It shows you the exact change, and it sends exactly the content that you approved.
 
-A change that a rule allows makes no request, so Warden stores no copy of its content.
+A change that needs no approval, such as most new drafts, makes no request. So Warden stores no copy of its content.
 
 Warden keeps the content while the request waits for you, and after your approval until the change is done. It clears the content when the request is finished:
 

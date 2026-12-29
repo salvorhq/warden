@@ -220,7 +220,7 @@ const SOURCE_VERB: Record<VerbSource, Record<string, [string, string]>> = {
 /** "label": a rule on a label of self-hosted Warden. Its Deny also stops each change and each send in Gmail (GmailWritePolicy). */
 export type VerbSource = "gcal" | "gdrive" | "gmail" | "label" | "superlist";
 const GMAIL_SOURCES: ReadonlySet<VerbSource | null> = new Set<VerbSource | null>(["gmail", "label"]);
-/** A Gmail Deny for all actions also stops each change and each send. An Allow or an Ask for all actions is about reads only. */
+/** A Gmail Deny for all actions also stops each change and each send. An Allow for all actions is about reads only. An Ask for all actions also asks before a new draft (GmailWritePolicy). */
 const GMAIL_DENY_ALL = "read, change or send";
 /** A Gmail Deny for reads stops the same changes and sends (GmailWritePolicy). Its words differ, because searches stay open. */
 const GMAIL_DENY_READ = "open, read, change or send";

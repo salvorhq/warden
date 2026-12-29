@@ -154,6 +154,26 @@ describe("only an Ask rule for new drafts asks", () => {
     asks(s, await draft(s));
   });
 
+  it.each([`email://addr/${OWNER}`, "email://domain/salvor.example", "label:mine"])("on the sender next to an exact Allow on the account: %s", async (scope) => {
+    for (const allowed of WHO) for (const asked of WHO) {
+      const s = make();
+      s.app.labels.add(`email://addr/${OWNER}`, "mine");
+      s.rule("email:work:*", "allow", "create", allowed);
+      s.rule(scope, "ask", "*", asked);
+      saves(s, await draft(s));
+      s.box.calls = [];
+      s.rule(scope, "ask", "create", asked);
+      asks(s, await draft(s));
+    }
+  });
+
+  it("on the sender, and it does not change the answer of another tool with an exact Allow", async () => {
+    const s = make();
+    s.rule("email:work:*", "allow", "move");
+    for (const op of ["*", "create", "move"] as const) s.rule(`email://addr/${OWNER}`, "ask", op);
+    expect(await s.gmail.modifyLabels(s.ctx(), { messageId: "msg1", removeLabels: ["INBOX"], ...P })).toMatchObject({ written: true, pending: null });
+  });
+
   it("on a person of the thread who gets no copy", async () => {
     const s = make();
     s.rule("email:work:*", "allow", "read");

@@ -215,8 +215,11 @@ export class Call {
   async purpose(need: string): Promise<number | null> {
     if (!this.connector.needsPurpose) throw new Error(`The ${this.connector.id} connector has no purpose check.`);
     let value: number | null = null;
+    this.absent = false;
     try {
       const fit = await this.deps.resolver.checkPurpose({ need, purpose: this.entry.purpose! });
+      // An error, a score and an answer that is not valid never count as "no check".
+      this.absent = this.deps.resolver.noPurposeCheck === true && fit.fit === null;
       value = typeof fit.fit === "number" && Number.isFinite(fit.fit) && fit.fit >= 0 && fit.fit <= 1 ? fit.fit : null;
       this.entry.jev = { model: fit.model ?? null, need, purpose_fit: value };
     } catch (error) {
@@ -226,6 +229,10 @@ export class Call {
     assertAuthorized(this.ctx);
     return value;
   }
+
+  private absent = false;
+  /** True when the last purpose() gave null because this product has no purpose check (Resolver.noPurposeCheck), not because the check is unavailable. */
+  get noPurposeCheck(): boolean { return this.absent; }
 
   /** The vault's form of the purpose check: a relevance and a purpose fit for each catalog entry. Throws ResolverUnavailableError. */
   async score(input: { question: string; purpose: string }, catalog: ResourceMeta[]): Promise<ResourceScore[]> {

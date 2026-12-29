@@ -763,10 +763,12 @@ describe("the owner sees all of it", () => {
       expect(shown).toContain("| Plain one");
       expect(shown).not.toContain("Rendered from HTML");
     });
-    it.each(["text/html", "text/plain"])("a forward of a very long %s is cut, says so, and is never allowed by a rule", async (type) => {
+    it.each(["text/html", "text/plain"])("a forward of a very long %s is cut, and the approval and the draft say so", async (type) => {
       // The emoji would be cut in two at one of the two lengths.
       for (const lead of ["", "x"]) {
         const s = withBody([leaf(type, `${lead}${"\u{1f600}".repeat(150_000)}`)], "read", "create");
+        // A cut forward is no reason to ask for a new draft (HAR-130), so this Ask makes the approval.
+        s.rule("email://addr/new@third.example", "ask", "create");
         const r = await s.gmail.createDraft(s.ctx(), { forwardMessageId: "msg1", to: ["new@third.example"], body: "See below.", ...P });
         expect(r).toMatchObject({ written: false, pending: expect.anything() });
         const shown = question(s, r)!;
@@ -778,7 +780,7 @@ describe("the owner sees all of it", () => {
         expect(body.endsWith("\n\n[The original message is longer. The rest of it is not in this forward.]")).toBe(true);
         expect(shown.split("\nBody:\n")[1]).toBe(body.split("\n").map((line) => `| ${line}`).join("\n"));
       }
-      // With the same rules, a short HTML forward needs no question.
+      // Without the Ask, a forward needs no question.
       const short = withBody([leaf("text/html", SPACED)], "read", "create");
       expect(await short.gmail.createDraft(short.ctx(), { forwardMessageId: "msg1", to: ["new@third.example"], ...P })).toMatchObject({ written: true });
     });

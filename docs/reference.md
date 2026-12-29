@@ -1239,7 +1239,7 @@ How approval works:
 3. A rule can allow a draft update or a label change, and it can name a new draft too, when Warden can show the whole text. It must name that exact change on one email account. A rule for all actions, a read rule, or a rule on an address, a domain, a label or all email never allows a Gmail change. For a draft update, the rule covers only [an own draft of the agent](#drafts-that-a-rule-can-change).
 4. A deny rule always wins, on the account, all email, an address, a domain or a label. No allow rule comes before it. A deny of reads counts too, and so does a deny for all agents. The seven tools use one check, [the same for each](#the-check-before-each-gmail-change).
 5. A rule for one change, such as "Adding", cannot deny a send. To stop sends, deny reads or all actions. When you remove such a deny, Warden names the changes that a rule can then allow without your approval.
-6. If an agent cannot read a message, it cannot reply to it or forward it.
+6. If a deny rule covers a person of a message, an agent cannot reply to it or forward it.
 
 Only you can approve a Gmail change: in the web app, with `warden approval`, or in an approval form of the agent's own app. `approve_request` cannot approve it.
 When you allow a request, Warden reads your rules again at the same moment. If a deny rule covers a person or the account of the request, Warden records a denial and closes the request. This is the same in the web app, the command and the form.
@@ -1261,12 +1261,15 @@ To send the draft, an agent needs `gmail_send_draft`, and that always asks you.
 Warden still asks you before a new draft in these cases:
 
 - You have an Ask rule that covers the draft. The rule is for "Adding" or for any kind of request. It is on the account, all email, an address, a domain or a label, for this agent or for any agent. The addresses are the account address, the recipients and the people of the thread or the original message. An "Ask me" default for Gmail counts too.
-- The draft is a reply or a forward, and the agent has no permission to read the original message without your approval.
-- The purpose check says that the draft does not fit the task of the agent, or the check is not available.
-- Warden cut the text of a forward.
+- The draft would show the agent a message that it cannot read without your approval. The people of a draft decide who can read it. Example: reads of Kim ask, and reads of Sam are allowed. The agent forwards an email of Kim to Sam. Without this question, the agent could then read the email of Kim in the draft.
+- The purpose check says that the draft does not fit the task of the agent, or the check is not available. Warden Cloud has no purpose check, so there this is no reason to ask.
 
-An exact "Adding" Allow rule on the account comes before an Ask rule on the same account, on all email or on your own address, as before. An Ask rule of one agent comes before an Allow rule for any agent.
-An Ask rule for another kind of request, such as "Opening and reading" or "Changing", does not cover a new draft.
+A reply or a forward does not ask only because a read of the original message would ask. The agent gets only the IDs of the draft. It does not get the text, the subject or the people of that message.
+When the original text of a forward is too long, Warden cuts it and saves the draft without a question. The last line of the draft says that the text is cut. The draft does not have the attachments of the original message.
+
+In Warden Cloud, a draft that an exact "Adding" Allow rule covers still asks, as each Allow rule for Google does there. Without the rule, the draft does not ask.
+An exact "Adding" Allow rule on the account comes before an Ask rule on the same account, on all email or on your own address, as before. It does not come before an Ask rule on another person of the draft or of the original message. An Ask rule of one agent comes before an Allow rule for any agent.
+An Ask rule only for another kind of request, such as "Opening and reading" or "Changing", does not cover a new draft.
 A Deny rule stops the draft, also a Deny of reads and a Deny that comes while the call runs.
 If an Ask rule comes while the call runs, Warden saves nothing, and the agent must make a new request.
 
@@ -1328,7 +1331,7 @@ The approval has a "Not complete" line when it does not show the whole text. The
 - Warden cannot read the character set.
 - A part is missing, or Warden cannot show its type, such as a calendar text. A text with a file name is part of the body, unless the email marks it as an attachment.
 
-If Warden cannot show the whole text, no rule allows the change. Warden asks you, also when an exact allow rule exists. The same is true for a draft of a forward that Warden cut.
+If Warden cannot show the whole text, no rule allows the change. Warden asks you, also when an exact allow rule exists. This is not for a [new draft](#new-drafts), because the draft has all the text that Warden saves.
 Warden still refuses to send a draft, or to forward an email, when it cannot read all of the text. For a draft, this includes a text of more than 200,000 characters. It also refuses each change when Gmail gives no content for the email.
 
 If Gmail limits the number of requests, the agent gets the time to wait, and your approval stays valid. If Gmail refuses a change for good, such as with HTTP 400, 403, 404 or 413, Warden closes the request and tells the agent not to try again. The agent needs a new request and a new approval.

@@ -300,7 +300,7 @@ function googleServices(list: GoogleAccount[], now: number, gmailWrites: boolean
   };
   return [
     row("gmail", gmailWrites ? "Search and read email. Each send asks you." : "Search and read email. Warden never sends email.", (a) => a.gmail,
-      `Read email. Each send, each move to Trash and each deleted draft asks you. ${hosted ? "" : "A new draft does not ask you, unless a rule or a check needs your approval. "}Other changes ask you, unless a custom rule allows them.`, gmailWrites ? "Read email only" : "Read only"),
+      "Read email. Each send, each move to Trash and each deleted draft asks you. A new draft does not ask you, unless a rule or a check needs your approval. Other changes ask you, unless a custom rule allows them.", gmailWrites ? "Read email only" : "Read only"),
     row("google-calendar", hosted ? "See events. Each new event asks you, unless a custom rule allows it." : "See events. Each new event and each change asks you, unless a custom rule allows it.", (a) => a.calendar,
       `Read events, ${hosted ? "add" : "add or change"} with approval unless a custom rule allows it`, "Read events only"),
     row("google-drive", "Read files. Each change asks you, unless a folder rule allows it.", (a) => a.drive, "Read files, change with approval unless a custom rule allows it", "Read files only"),

@@ -8,7 +8,7 @@ const ONLY_SAVED = "Warden sends only a draft that Warden created or updated, an
 const TO = ["kim@partner.example"];
 const sha = (raw: string) => createHash("sha256").update(Buffer.from(raw, "base64url")).digest("hex");
 const stored = (s: Setup, id: string) => sha(s.box.rawDrafts.get(id) ?? rawOf(s.box.drafts.get(id)!));
-const create = (s: Setup, body = "First text") => s.gmail.createDraft(s.ctx(), { to: TO, subject: "New", body, ...P });
+const create = async (s: Setup, body = "First text") => s.approve(await s.gmail.createDraft(s.ctx(), { to: TO, subject: "New", body, ...P }));
 const update = async (s: Setup, draftId: string, body = "Second text") => s.approve(await s.gmail.updateDraft(s.ctx(), { draftId, to: TO, subject: "New", body, ...P }));
 const send = (s: Setup, draftId: string, account?: string) => s.gmail.sendDraft(s.ctx(), { draftId, ...(account ? { account } : {}), ...P });
 /** No request for the owner, no send, and the answer that says why. */
@@ -118,7 +118,7 @@ describe("gmail_send_draft sends only the drafts that Warden saved", () => {
     s.app.emailAccounts.add("home", "alex@home.example", "api");
     s.app.emailAccounts.setStatus("home", "ok");
     s.app.googleTokens.save("home", { access_token: "at-home", refresh_token: "rt-home", expires_at: Date.now() + 86_400_000, scope: `${GMAIL_READONLY} ${GMAIL_MODIFY}` });
-    const id = (await s.gmail.createDraft(s.ctx(), { account: "work", to: TO, subject: "New", body: "x", ...P })).draft_id!;
+    const id = (await s.approve(await s.gmail.createDraft(s.ctx(), { account: "work", to: TO, subject: "New", body: "x", ...P }))).draft_id!;
     await refused(s, id, "home");
     expect((await send(s, id, "work")).pending).not.toBeNull();
   });

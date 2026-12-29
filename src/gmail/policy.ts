@@ -1,7 +1,7 @@
 import type { EmailPolicy } from "../messages/email/policy.js";
 import { accountScope, addrUri, ALL_EMAIL, domainOf, domainUri } from "../messages/email/uri.js";
 import type { LabelStore } from "../messages/labels.js";
-import type { RuleOperation } from "../messages/types.js";
+import type { Operation, RuleOperation } from "../messages/types.js";
 import { applyPurpose } from "../policy.js";
 import type { RuleRow, RuleStore } from "../rules.js";
 import type { ResourceDecision, RuleSource } from "../types.js";
@@ -24,6 +24,9 @@ export const GMAIL_OPERATION: Readonly<Record<GmailTool, GmailWriteOperation | n
 /** The floor: no rule can allow these tools. The owner answers each call. */
 export const ALWAYS_ASK: ReadonlySet<GmailTool> = new Set<GmailTool>(["gmail_send_message", "gmail_send_draft", "gmail_trash_message", "gmail_delete_draft"]);
 
+/** Each kind of read gives the text of a message. */
+const READS: readonly Operation[] = ["read", "search", "digest"];
+
 /** The start of a rule resource that names one address (addrUri). */
 const ADDRESS_RULE = addrUri("");
 
@@ -42,11 +45,18 @@ export interface GmailDecisionInput {
   saved?: boolean;
   /** The addresses of the owner. A rule that asks about people does not ask about them, as for reads. A deny rule still counts. */
   own: ReadonlySet<string>;
+  /**
+   * gmail_create_draft only, for a reply or a forward: who decides about a read of the saved draft, and about a read of the message
+   * that its subject or its text comes from. Both lists are as EmailPolicy.message needs them, so without the addresses of the owner.
+   */
+  copy?: { readers: string[]; source: string[] };
   /** true: the approval cannot show the whole text of the email or draft. */
   partial?: boolean;
   /** gmail_update_draft only. true: the draft is a plain text without attachments, this agent created it through Warden, and only this agent changed it. */
   ownDraft?: boolean;
   purposeFit: number | null;
+  /** true: `purposeFit` is null because this product has no purpose check (Resolver.noPurposeCheck). Only step 7 of the policy reads it. */
+  noPurposeCheck?: boolean;
 }
 
 /** `unread`: no rule names a person of the email. Warden refuses it only because it cannot read an address. */
@@ -61,11 +71,16 @@ export type GmailDecision = ResourceDecision & { unread?: true };
  * 3. Only a rule that names the exact operation on this one account can allow. A '*' rule, a read rule, and an allow on an
  *    address, a domain, a label or all email never allow a write.
  * 4. An ask rule on an address, a domain or a label still asks. No rule means "ask", but not for a new draft (7).
- * 5. No rule allows a change when Warden cannot show the whole text that the change is about.
+ * 5. No rule allows a change when Warden cannot show the whole text that the change is about. This is not for a new draft: a cut
+ *    forward has all that Warden saves, its last line says that it is cut, and a deny looks at the people, who are never cut.
  * 6. A rule allows gmail_update_draft only for a draft of the same agent (GmailDecisionInput.ownDraft). Each other draft asks.
- * 7. gmail_create_draft sends nothing, so without a rule it goes ahead: ruleSource "default", kind "allow". Each step above comes first.
- *    An explicit ask is a stored owner rule with the decision "ask" for "create" or '*', for the agent or for all agents. It is found
- *    at every level and for every person, as a deny is, and it still asks. The purpose check can still turn the allow into an ask.
+ * 7. gmail_create_draft sends nothing, so it passes when only the default would ask: ruleSource "default", kind "allow". The agent
+ *    gets only IDs, so an original message that it cannot read without a question is no reason to ask. Each ask rule of the owner for
+ *    'create' or '*' still asks: on the account, all email, or an address, a domain or a label of any person that a deny counts, also
+ *    of the owner. The purpose check can still ask too: a low score, and a check that
+ *    is unavailable. A product without a purpose check has nothing to wait for, so there this default passes. No other step does that.
+ * 8. A reply or a forward copies text of the original message into the draft, and the people of the draft decide who reads it. So a
+ *    new draft asks when this agent could read the draft without a question, but not the original message (GmailDecisionInput.copy).
  */
 export class GmailWritePolicy {
   constructor(
@@ -117,12 +132,18 @@ export class GmailWritePolicy {
     if (unread && this.deniesPeople(i.agent, denies)) return { ...result("deny", "default", "a rule denies some people, and Warden cannot read the people of this email"), unread: true };
 
     if (ALWAYS_ASK.has(i.tool) || !op) return result("ask", "default", "Gmail always asks for this change");
-    const ask = matches("ask", levels.filter((level) => level.resource !== resource && level.resource !== ALL_EMAIL));
+    // For a new draft, an ask on a person of the original message counts too. No question about that message comes after it.
+    const asked = i.tool === "gmail_create_draft" ? this.levels(i, others([...new Set([...(i.people ?? []), ...(i.originals ?? [])])])) : levels;
+    const ask = matches("ask", asked.filter((level) => level.resource !== resource && level.resource !== ALL_EMAIL));
     if (ask) return result("ask", ask.source, words(ask.row, ask.source));
     // Every deny of reads is found above, so this answer is "allow" or "ask".
-    const unasked = i.originals && !i.saved && this.reads.message({ agent: i.agent, operation: "read", account: i.account, purposeFit: 1, participants: others(i.originals), approved: false }).verdict !== "deliver";
+    const reads = (operation: Operation, participants: string[]) =>
+      this.reads.message({ agent: i.agent, operation, account: i.account, purposeFit: 1, participants, approved: false }).verdict === "deliver";
+    const unasked = i.tool !== "gmail_create_draft" && i.originals && !i.saved && !reads("read", others(i.originals));
     if (unread || unasked) return result("ask", "default", "the original message needs approval");
-    if (i.partial) return result("ask", "default", "Warden cannot show the whole text");
+    const { copy } = i;
+    if (copy && READS.some((op) => reads(op, copy.readers)) && !READS.some((op) => reads(op, copy.source))) return result("ask", "default", "the agent could read the original message in the draft");
+    if (i.partial && i.tool !== "gmail_create_draft") return result("ask", "default", "Warden cannot show the whole text");
     // Only the exact operation on this exact account. The rule of the agent wins over the rule for all agents.
     for (const [who, source] of [[i.agent, "owner-agent-account"], ["*", "owner-all-account"]] as const) {
       const row = this.rules.find(who, resource, "owner", op);
@@ -135,7 +156,10 @@ export class GmailWritePolicy {
     }
     if (i.tool === "gmail_create_draft") {
       const set = matches("ask", everyone);
-      return set ? result("ask", set.source, words(set.row, set.source)) : result("allow", "default", "no rule asks, and a new draft sends nothing");
+      if (set) return result("ask", set.source, words(set.row, set.source));
+      const why = "no rule asks, and a new draft sends nothing";
+      if (i.noPurposeCheck === true && i.purposeFit === null) return { resource, kind: "allow", ruleSource: "default", reason: `rule: allow (${why}); this Warden has no purpose check` };
+      return result("allow", "default", why);
     }
     return result("ask", "default", "default");
   }

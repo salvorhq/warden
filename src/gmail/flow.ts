@@ -18,7 +18,7 @@ import { allPeople, GMAIL_ID, GmailHttpError, headerAddresses, NotSentError, raw
 import { withoutHidden } from "./characters.js";
 import { bodyContent, checkEmail, emailHash, EmailInputError, exactMessageIds, MAX_BODY, MAX_SUBJECT, rawMessage, recipients, replyToHeader, replyToValue, subjectText, threadSubject, type EmailContent } from "./mime.js";
 import type { DraftAgent, OriginQuery } from "./origins.js";
-import type { GmailDecision, GmailTool, GmailWritePolicy } from "./policy.js";
+import type { GmailDecision, GmailDecisionInput, GmailTool, GmailWritePolicy } from "./policy.js";
 import { attachmentWords, cardText, emailBody, emailRows, GMAIL_CARD, mailBlocks, mailRows, oldRows, originalText, start, visibleLine, type GmailCard } from "./text.js";
 
 declare module "../types.js" {
@@ -89,7 +89,7 @@ export interface GmailOperation {
   scope: GmailScope;
   /** The people of the thread and of the original messages, as the gate found them before the approval. */
   originals?: string[] | null;
-  /** The card does not show the whole text of the email or draft, so no rule can allow the change. */
+  /** The card does not show the whole text of the email or draft, so no rule can allow the change. A new draft still passes. */
   partial?: boolean;
   /**
    * gmail_update_draft only: the SHA-256 of the raw draft, when it is one plain text without attachments and this agent owns it
@@ -100,6 +100,8 @@ export interface GmailOperation {
   publicArgs: AuditArgs;
   /** What the purpose check compares with the purpose. It names no address and no text. */
   need: string; purposeFit: number | null;
+  /** The fit is null because this product has no purpose check (GmailDecisionInput). Absent: there is a check. */
+  noPurposeCheck?: true;
 }
 
 /**
@@ -148,7 +150,7 @@ interface Frame {
   ends?: boolean;
 }
 /** What the gate and the rules read of an operation. */
-type Judged = Pick<GmailOperation, "tool" | "account" | "scope" | "originals" | "partial" | "plain"> & { purposeFit?: number | null };
+type Judged = Pick<GmailOperation, "tool" | "account" | "scope" | "originals" | "partial" | "plain" | "noPurposeCheck"> & { purposeFit?: number | null; call?: GmailCall };
 /** The gate before the approval, for the account of the call. It adds the recipients of the call. It gives the thread that it read. */
 type OpenGate = (found: Partial<GmailScope>) => Promise<ThreadMessage[] | null>;
 /** The gate right before a write. `draft`: the draft of the change, as this try read it. */
@@ -741,7 +743,16 @@ export class GmailFlow {
     const { people, saved, draftId } = op.scope;
     // A local read of the audit log, so each decision has the owner of the draft at this moment.
     const ownDraft = op.tool === "gmail_update_draft" && op.plain !== undefined && draftId !== undefined && this.deps.ownDraftHash(agent, op.account.id, draftId) === op.plain;
-    return this.deps.policy.decide({ agent: agent.id, ownDraft, tool: op.tool, account: op.account.id, people, saved, own: this.own(op.account.address), ...(op.originals === undefined ? {} : { originals: op.originals }), ...(op.partial ? { partial: true } : {}), purposeFit });
+    return this.deps.policy.decide({ agent: agent.id, ownDraft, tool: op.tool, account: op.account.id, people, saved, own: this.own(op.account.address), ...this.copyOf(op), ...(op.originals === undefined ? {} : { originals: op.originals }), ...(op.partial ? { partial: true } : {}), ...(op.noPurposeCheck ? { noPurposeCheck: true } : {}), purposeFit });
+  }
+  /** GmailDecisionInput.copy. A read of a message looks at From, To and Cc, and no address of the owner in any account counts (EmailSource.participants). */
+  private copyOf({ call, scope, account, originals }: Judged): Pick<GmailDecisionInput, "copy"> {
+    const known = Object.values(scope.known).flat();
+    if (call?.kind !== "create_draft" || !known.length) return {};
+    const own = new Set([...this.own(account.address), ...this.deps.accounts.addresses().map((each) => each.toLowerCase())]);
+    const others = (people: string[]) => [...new Set(people)].filter((address) => !own.has(address));
+    // A forward has a thread of its own, so its originals are only the messages that its text comes from. A reply takes the subject of one message.
+    return { copy: { readers: others([...call.email.to, ...call.email.cc]), source: others([...known, ...(scope.threadId === null ? originals ?? [] : [])]) } };
   }
   /** True when a deny rule covers the stored people of the change at this moment. Local facts only, so an owner answer can use it in its transaction. */
   private deniedNow(op: StoredOperation, agent: DraftAgent): boolean { return !isCleared(op) && this.decide(op, agent).kind === "deny"; }
@@ -819,6 +830,7 @@ export class GmailFlow {
     };
     await this.read(gate);
     op.purposeFit = await frame.call.purpose(op.need);
+    if (frame.call.noPurposeCheck) op.noPurposeCheck = true;
     // A deny rule can come during the purpose check. It makes no request.
     if (this.notDenied(frame, op).kind === "allow") return this.execute(frame, false);
     // The thread or the draft can change during the purpose check too. The owner then gets no request and no form.

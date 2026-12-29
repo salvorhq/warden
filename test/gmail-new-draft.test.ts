@@ -7,9 +7,11 @@ import type { RuleOperation } from "../src/messages/types.js";
 import { connectors } from "../src/web/pages/connections-core.js";
 import { rulesPage } from "../src/web/pages/rules.js";
 import { mail } from "./helpers/fake-gmail-write.js";
-import { CALLS, P, setup, TOOLS, type Setup } from "./helpers/gmail-setup.js";
+import { CALLS, P, setup as withAsk, TOOLS, type Setup } from "./helpers/gmail-setup.js";
 
 /** HAR-130. A new draft sends nothing, so it needs no approval by default. Every other change keeps its approval. */
+/** No rule at all, as in a new Warden. */
+const setup = (o: Parameters<typeof withAsk>[0] = {}) => withAsk({ ...o, draftsAsk: false });
 const SCOPES = ["email:work:*", "email:*", "email://addr/kim@partner.example", "email://domain/partner.example", "label:partners"];
 const WHO = ["claude-code", "*"];
 const OWNER = "alex@salvor.example";
@@ -186,33 +188,190 @@ describe("an explicit Ask rule still asks", () => {
 });
 
 describe("the other reasons to ask stay", () => {
-  it("a purpose that does not fit, no score (as in Warden Cloud), and a resolver that is down", async () => {
+  it("a purpose that does not fit, no score, and a resolver that is down", async () => {
     for (const change of [(s: Setup) => { s.app.resolver.purposeFit = 0.1; }, (s: Setup) => { s.app.resolver.purposeFit = null; }, (s: Setup) => { s.app.resolver.fail = true; }]) {
       const s = make();
       change(s);
       asks(s, await draft(s));
     }
   });
+});
 
+describe("a reply draft and a forward draft", () => {
   const SOURCES = [{ replyToMessageId: "msg1" }, { threadId: "thr1" }, { forwardMessageId: "msg1", to: ["new@third.example"] }];
-  it.each(SOURCES)("%j asks until the agent can read the original message", async (source) => {
-    const input = { to: undefined, subject: undefined, ...source };
-    const closed = make();
-    asks(closed, await draft(closed, input));
-    const open = make();
-    open.rule("email:work:*", "allow", "read");
-    saves(open, await draft(open, input));
-    const person = make();
-    person.rule("email:work:*", "allow", "read");
-    person.rule("email://addr/sam@partner.example", "ask", "read");
-    asks(person, await draft(person, input));
+  /** As the agent calls it: a reply takes its recipients and its subject from the original message. */
+  const from = (source: object) => ({ to: undefined, subject: undefined, ...source });
+
+  it.each(SOURCES)("%j is saved without a request, also when a read of the original would ask, and gives the agent only ids", async (source) => {
+    for (const readsAsk of [false, true]) {
+      const s = make();
+      if (readsAsk) s.rule("email:work:*", "ask", "read");
+      const r = await draft(s, from(source));
+      expect(r).toMatchObject({ status: "ok", written: true, pending: null });
+      expect(s.box.writes.map((c) => [c.method, c.path])).toEqual([["POST", "/drafts"]]);
+      expect(s.box.sends).toEqual([]);
+      expect(s.app.owner.list()).toEqual([]);
+      expect(s.audits().at(-1)!.items[0]).toMatchObject({ decision: "allow", rule_source: "default" });
+      expect(r).toEqual({ status: "ok", source: "gmail", account: "work", draft_id: expect.any(String), message_id: expect.any(String), thread_id: expect.any(String), label_ids: null, written: true, pending: null, message: null });
+      // Neither the answer nor the audit log holds a person, the subject or the text of the original message.
+      expect(JSON.stringify([r, s.audits()])).not.toMatch(/partner\.example|Fictional budget|fictional numbers/);
+    }
   });
 
-  it("a forward that Warden cut", async () => {
+  it.each(SOURCES)("a Deny on a person of the original blocks %j", async (source) => {
+    for (const person of ["kim", "sam"]) for (const op of ["*", "create", "read"] as const) {
+      const s = make();
+      s.rule(`email://addr/${person}@partner.example`, "deny", op);
+      expect(await draft(s, { ...from(source), to: ["new@third.example"] }), `${person} ${op}`).toMatchObject({ status: "not_available", written: false, pending: null });
+      expect(s.box.writes).toEqual([]);
+      expect(s.audits().at(-1)).toMatchObject({ note: "denied" });
+    }
+  });
+
+  it.each(SOURCES)("an Ask for drafts on a person of the original still asks for %j, also next to an Allow on the account", async (source) => {
+    for (const allowed of [false, true]) for (const op of ["*", "create"] as const) {
+      const s = make();
+      s.rule("email:work:*", "allow", "read");
+      if (allowed) s.rule("email:work:*", "allow", "create");
+      s.rule("email://addr/sam@partner.example", "ask", op);
+      expect((await draft(s, { ...from(source), to: ["new@third.example"] })).pending, `${allowed} ${op}`).not.toBeNull();
+      expect(s.box.writes).toEqual([]);
+    }
+  });
+
+  it("people that Warden cannot read stay refused", async () => {
     const s = make();
-    s.rule("email:work:*", "allow", "read");
-    s.box.messages.set("long", mail("long", { From: "kim@partner.example", To: OWNER, Subject: "Long", "Message-ID": "<long@partner.example>" }, "x".repeat(100_001), { threadId: "thrL" }));
-    asks(s, await draft(s, { forwardMessageId: "long", subject: undefined }));
+    s.box.messages.set("bad", mail("bad", { From: "kim@partner.example", To: "alex@salvor.example", Cc: "broken <", Subject: "Bad", "Message-ID": "<bad@partner.example>" }, "Text", { threadId: "thr-bad" }));
+    for (const source of [{ replyToMessageId: "bad" }, { forwardMessageId: "bad" }]) {
+      expect(await draft(s, { subject: undefined, ...source })).toMatchObject({ status: "not_available", written: false, pending: null });
+    }
+    expect(s.box.writes).toEqual([]);
+  });
+
+  it.each(SOURCES)("asks when the agent could read the original in the draft, but not in the mailbox: %j", async (source) => {
+    // The people of the draft decide who can read it. This person is open for reads, and the people of the original are not.
+    for (const op of ["read", "search", "digest"] as const) for (const allowed of [false, true]) {
+      const s = make();
+      s.rule("email://addr/new@third.example", "allow", op);
+      if (allowed) s.rule("email:work:*", "allow", "create");
+      const open = { ...from(source), to: ["new@third.example"] };
+      expect((await draft(s, open)).pending, `${op} ${allowed}`).not.toBeNull();
+      expect(s.audits().at(-1)!.items[0]!.rule).toContain("the agent could read the original message in the draft");
+      // With a person who is not open in the draft too, a read of the draft asks. A Bcc does not count, because a read does not see it.
+      expect((await draft(s, { ...open, bcc: ["else@fourth.example"] })).pending).not.toBeNull();
+      expect(s.box.writes).toEqual([]);
+      expect(await draft(s, { ...open, cc: ["else@fourth.example"] })).toMatchObject({ written: true, pending: null });
+      // A new email takes nothing from another message.
+      expect(await draft(s, { to: ["new@third.example"] })).toMatchObject({ written: true, pending: null });
+    }
+  });
+
+  it("a forward to nobody or to another account of the owner asks too, when only the account is open for reads", async () => {
+    // Only addresses of the owner, also of another account: the rule on the account decides about a read of the draft.
+    for (const to of [[], ["alex@home.example"]]) {
+      const s = make();
+      s.app.emailAccounts.add("home", "alex@home.example", "api");
+      s.rule("email:work:*", "allow", "read");
+      s.rule("email://domain/partner.example", "ask", "read");
+      expect((await draft(s, { account: "work", subject: undefined, forwardMessageId: "msg1", to })).pending).not.toBeNull();
+    }
+  });
+
+  it("a forward that Warden cut is saved, and the draft says so. A send of it still asks", async () => {
+    const s = make();
+    s.box.messages.set("long", mail("long", { From: "kim@partner.example", To: "alex@salvor.example", Subject: "Long", "Message-ID": "<long@partner.example>" }, "x".repeat(150_000), { threadId: "thr-long" }));
+    const input = { subject: undefined, forwardMessageId: "long", to: ["new@third.example"] };
+    expect(await draft(s, input)).toMatchObject({ written: true, pending: null });
+    expect(Buffer.from([...s.box.drafts.values()].at(-1)!.payload.body.data!, "base64url").toString("utf8")).toContain("[The original message is longer. The rest of it is not in this forward.]");
+    expect((await s.gmail.sendMessage(s.ctx(), { ...input, ...P })).pending).not.toBeNull();
+    // The people of the cut message still count.
+    s.rule("email://addr/kim@partner.example", "deny", "read");
+    expect(await draft(s, input)).toMatchObject({ status: "not_available", written: false, pending: null });
+  });
+
+  it("a change of a reply draft, and a reply or a forward that goes out, still ask", async () => {
+    const s = make();
+    const { draft_id } = await draft(s, from({ replyToMessageId: "msg1" }));
+    s.rule("email:work:*", "allow", "*");
+    expect((await s.gmail.updateDraft(s.ctx(), { draftId: draft_id!, to: ["kim@partner.example"], subject: "Re: Fictional budget", body: "New", ...P })).pending).not.toBeNull();
+    for (const source of SOURCES) expect((await s.gmail.sendMessage(s.ctx(), { body: "Body", ...from(source), ...P })).pending).not.toBeNull();
+    expect(s.box.sends).toEqual([]);
+  });
+});
+
+describe("a Warden without a purpose check, as Warden Cloud", () => {
+  /** The resolver says that this product has no purpose check, and it gives no score. */
+  const cloud = () => { const s = make(); Object.assign(s.app.resolver, { noPurposeCheck: true, purposeFit: null }); return s; };
+
+  it("saves a new draft, a reply and a forward without a request", async () => {
+    for (const source of [{}, { replyToMessageId: "msg1", to: undefined, subject: undefined }, { forwardMessageId: "msg1", subject: undefined }]) {
+      const s = cloud();
+      saves(s, await draft(s, source));
+      expect(s.box.sends).toEqual([]);
+      const done = s.audits().at(-1)!;
+      expect(done.items[0]).toMatchObject({ decision: "allow", rule_source: "default", rule: expect.stringContaining("this Warden has no purpose check") });
+      expect(done.jev).toMatchObject({ purpose_fit: null });
+    }
+  });
+
+  it("still asks when the check is down, gives no score without the statement, or gives a score that does not fit or is not valid", async () => {
+    const cases: Array<[string, (s: Setup) => void]> = [
+      ["down, with the statement", (s) => { Object.assign(s.app.resolver, { noPurposeCheck: true }); s.app.resolver.fail = true; }],
+      ["down", (s) => { s.app.resolver.fail = true; }],
+      ["no score, without the statement", (s) => { s.app.resolver.purposeFit = null; }],
+      ["the statement is false", (s) => { Object.assign(s.app.resolver, { noPurposeCheck: false, purposeFit: null }); }],
+      ...[0.1, Number.NaN, 7, undefined as unknown as number].map((fit): [string, (s: Setup) => void] => [`${fit}, with the statement`, (s) => {
+        Object.assign(s.app.resolver, { noPurposeCheck: true, checkPurpose: async () => ({ fit }) });
+      }]),
+    ];
+    for (const [name, change] of cases) {
+      const s = make();
+      change(s);
+      const r = await draft(s);
+      expect(r, name).toMatchObject({ status: "ok", written: false, pending: expect.anything() });
+      expect(s.box.writes, name).toEqual([]);
+    }
+  });
+
+  it("an Allow rule still asks, for a new draft and for each other change", async () => {
+    const s = cloud();
+    for (const op of ["*", "create", "update", "move", "delete"] as const) for (const who of WHO) s.rule("email:work:*", "allow", op, who);
+    for (const tool of TOOLS) {
+      const before = s.box.writes.length;
+      const r = await CALLS[tool](s);
+      expect(r, tool).toMatchObject({ status: "ok", written: false, pending: expect.anything() });
+      if (tool !== "gmail_send_draft") expect(s.box.writes.length, tool).toBe(before);
+      expect(s.box.sends, tool).toEqual([]);
+    }
+  });
+
+  it("a read still asks, also with an Allow rule", async () => {
+    const s = cloud();
+    s.rule("email:*", "allow", "*", "*");
+    const r = await s.app.emailMessages.search(s.ctx(), { query: "budget", ...P });
+    expect(r).toMatchObject({ pending: expect.anything() });
+    expect(s.box.calls).toEqual([]);
+  });
+
+  it.each(SCOPES)("a Deny blocks and an Ask asks on %s", async (scope) => {
+    for (const op of ["create", "*"] as const) {
+      const denied = cloud();
+      denied.rule(scope, "deny", op);
+      expect(await draft(denied)).toMatchObject({ status: "not_available", written: false, pending: null });
+      expect(denied.box.writes).toEqual([]);
+      const asked = cloud();
+      asked.rule(scope, "ask", op);
+      asks(asked, await draft(asked));
+    }
+  });
+
+  it("a Deny or an Ask that comes late stops the draft", async () => {
+    for (const decision of ["deny", "ask"] as const) {
+      const late = cloud();
+      duringToken(late, () => late.rule("email:*", decision, "create"));
+      expect(await draft(late)).toMatchObject({ status: "not_available", written: false, pending: null });
+      expect(late.box.writes).toEqual([]);
+    }
   });
 });
 
@@ -262,7 +421,7 @@ describe("the texts", () => {
     expect(agent).toContain("The owner always approves each send, each move to Trash and each deleted draft. A new draft needs no approval, unless a rule of the owner or a check of Warden asks for it. Other changes need the approval unless");
   });
 
-  it("the owner pages say it in self-hosted Warden only: the hosted purpose check gives no score, so a new draft asks there", () => {
+  it("the owner pages say it in self-hosted Warden and in Warden Cloud", () => {
     const { app } = setup();
     const accounts = app.emailAccounts.list();
     const view = { whatsapp: { ok: false, cause: "not_configured", detail: "x" }, accounts, calendar: calendarAccess(app.emailAccounts, app.googleTokens), drive: driveAccess(app.emailAccounts, app.googleTokens),
@@ -272,10 +431,10 @@ describe("the texts", () => {
       const access = connectors(view, now, hosted).find((row) => row.id === "gmail")!.access!;
       expect(access).toContain("Each send, each move to Trash and each deleted draft asks you.");
       expect(access).toContain("Other changes ask you, unless a custom rule allows them.");
-      expect(access.includes("A new draft does not ask you"), String(hosted)).toBe(!hosted);
+      expect(access, String(hosted)).toContain("A new draft does not ask you, unless a rule or a check needs your approval.");
       const page = rulesPage([], [], "csrf", now, undefined, undefined, undefined, undefined, undefined, hosted).html;
       expect(page).toContain("A change to your data still asks you, unless a custom rule allows that exact change.");
-      expect(page.includes("A new Gmail draft sends nothing"), String(hosted)).toBe(!hosted);
+      expect(page, String(hosted)).toContain("A new Gmail draft sends nothing, so it does not ask you");
     }
   });
 });

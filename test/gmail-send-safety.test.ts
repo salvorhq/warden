@@ -785,9 +785,7 @@ describe("audit", () => {
 
   it.each(TOOLS)("%s has the exact hash of the approved content in the intent and in the result, and no content", async (tool) => {
     const s = setup();
-    const r = await CALLS[tool](s);
-    // A new draft needs no approval, and it has the same entries.
-    expect(tool === "gmail_create_draft" ? r : await s.approve(r)).toMatchObject({ written: true });
+    expect(await s.approve(await CALLS[tool](s))).toMatchObject({ written: true });
     // Warden saved the draft of gmail_send_draft first, so its entries come before the ones of the send.
     const all = s.audits();
     const entries = all.slice(tool === "gmail_send_draft" ? all.findIndex((e) => e.args?.stored_sha256) + 1 : 0).filter((e) => e.source === "gmail");

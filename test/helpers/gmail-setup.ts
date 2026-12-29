@@ -11,7 +11,9 @@ const NOW = new Date("2026-10-15T12:00:00Z");
 export const P = { purpose: "Answer the fictional budget question" };
 export const OWNER_ONLY = "needs the owner's own answer";
 
-export function setup(opts: { scope?: string; chat?: boolean; approvalMode?: "owner" | "client"; path?: "api" | "mcp"; db?: Database.Database; /** The database has the account and the agent of an earlier app. */ restart?: boolean; config?: string } = {}) {
+export function setup(opts: { scope?: string; chat?: boolean; approvalMode?: "owner" | "client"; path?: "api" | "mcp"; db?: Database.Database; /** The database has the account and the agent of an earlier app. */ restart?: boolean; config?: string;
+  /** A new draft needs no approval by default (test/gmail-new-draft.test.ts). Most tests cover the approved path of each tool, so here the owner has an Ask rule for new drafts. false: no rule. */
+  draftsAsk?: boolean } = {}) {
   const box = new FakeMailbox();
   const clock = { now: NOW };
   const app = makeApp({}, () => clock.now, { googleFetch: box.fetch }, opts.config ?? "", opts.db);
@@ -25,6 +27,7 @@ export function setup(opts: { scope?: string; chat?: boolean; approvalMode?: "ow
   const ctx = (approver: FakeApprover | ChatApprover = new FakeApprover("elicitation")) => ({ agent: app.agents.get(agent.id)!, approver });
   const gmail = app.gmail!;
   const rule = (resource: string, decision: "allow" | "ask" | "deny", op: RuleOperation = "*", who = "claude-code") => app.rules.setOwnerRule(who, resource, decision, op);
+  if (opts.draftsAsk !== false && !opts.restart) rule("email:work:*", "ask", "create", "*");
   const audits = () => app.audit.tail(200).map((row) => row.entry);
   const check = (id: string) => app.warden.checkRequest(ctx(), id);
   /** The owner approves in Warden, then the agent calls check_request. */

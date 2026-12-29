@@ -12,9 +12,12 @@ const listLabel = (name: string | null, id: string, shared = false) => {
   const clean = cleanName(name ?? "");
   return clean ? `“${clean}”${shared ? ` (${id})` : ""}` : id;
 };
+/** False: the approval shows only the ID of the list. */
+export const hasName = (name: string): boolean => cleanName(name) !== "";
 /** True when the owner cannot tell this list from another one by its name. A cut list of names is no proof that the name is unique. */
 export function sharesName(id: string, name: string, all: { lists: Array<{ uuid: string; title: string }>; truncated: boolean }): boolean {
-  const key = (value: string) => cleanName(value).toLowerCase();
+  // Two Unicode forms of one name look equal. The second NFC is for a lowercase letter that has a form of its own.
+  const key = (value: string) => cleanName(value.normalize("NFC")).toLowerCase().normalize("NFC");
   return all.truncated || all.lists.some((list) => list.uuid !== id && key(list.title) === key(name));
 }
 
@@ -99,18 +102,21 @@ export const readWords = {
   search: (query: string) => `Search Superlist for ${quoted(query)}: names of tasks and lists only`,
 };
 
-/** Older requests to read a list stored no name apart from the words, and "Untitled" for a list with no name. The ID replaces that word. */
-const UNNAMED_READ = `${READ_LIST}${quoted("")}:`;
-export function approvalReadWords(words: string, id: string, name: string | null): string {
-  return name === null && words.startsWith(UNNAMED_READ) ? `${READ_LIST}${id}:${words.slice(UNNAMED_READ.length)}` : words;
+/**
+ * The words of a request to read a list. Without proof that the name is unique (`unique`), the ID follows the name.
+ * Older requests stored no name apart from the words, and "Untitled" for a list with no name. The ID replaces that word.
+ */
+export function approvalReadWords(words: string, id: string, name: string | null, unique: boolean): string {
+  if (unique || !words.startsWith(READ_LIST)) return words;
+  const label = words.slice(READ_LIST.length).match(/^“[^”\n]+”(?=:)/u)?.[0];
+  if (!label) return words;
+  return `${READ_LIST}${name === null && label === quoted("") ? id : `${label} (${id})`}${words.slice(READ_LIST.length + label.length)}`;
 }
 
-/** Older requests included the ID on the list line. Keep every byte after that line. `shared`: the ID is there on purpose. */
-export function approvalWords(words: string, call: CreateCall, name: string | null, shared = false): string {
-  if (shared || !call.list || !words.startsWith(CREATE_LIST)) return words;
-  const end = words.indexOf("\n", CREATE_LIST.length);
-  if (end < 0 || !words.slice(0, end).endsWith(` (${call.list})`)) return words;
-  return CREATE_LIST + listLabel(name, call.list) + words.slice(end);
+/** Older requests have the ID on the list line, and it stays. For a list with no name they also have "Untitled", which goes. */
+export function approvalWords(words: string, call: CreateCall, name: string | null): string {
+  const unnamed = `${CREATE_LIST}${quoted("")} (${call.list})\n`;
+  return call.list !== null && !hasName(name ?? "") && words.startsWith(unnamed) ? `${CREATE_LIST}${call.list}\n${words.slice(unnamed.length)}` : words;
 }
 
 /** The stored question already has the quoted, single-line name. Only read the list field, never the task text. */

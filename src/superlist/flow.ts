@@ -18,7 +18,7 @@ import { SuperlistFormatError, SuperlistRefusedError } from "./parse.js";
 import type { SuperlistPolicy } from "./policy.js";
 import { SuperlistConnectionError, SuperlistNeedsReconnectError } from "./provider.js";
 import { reasonOf, refusedCreate, SuperlistBlockedError, type SuperlistReader, type SuperlistSource } from "./source.js";
-import { approvalReadWords, approvalWords, CREATE_HEADLINE, createWords, MAX_QUERY, normalizeCreate, readWords, sharesName, type CreateInput } from "./summary.js";
+import { approvalReadWords, approvalWords, CREATE_HEADLINE, createWords, hasName, MAX_QUERY, normalizeCreate, readWords, sharesName, type CreateInput } from "./summary.js";
 import {
   INBOX, INBOX_PLACE, LISTS_ITEM, listUri, normalizeUuid, SEARCH_ITEM, taskUri, UNKNOWN_PLACE,
   type CreateCall, type Place, type SuperlistCall, type SuperlistData, type SuperlistOperation, type SuperlistResponse, type SuperlistTool,
@@ -39,10 +39,11 @@ const sha = (value: unknown) => createHash("sha256").update(typeof value === "st
 /**
  * What a new task does: the exact call, the connection and the name of its list. The words come from these, only for the owner, and
  * another version of Warden can write them in another way. So an open request from before an update still matches a repeated call.
+ * `shared` only decides if the words have the ID, so it is no part of the change either.
  */
 const changeOf = (payload: unknown): unknown => {
   const op = payload as SuperlistOperation;
-  return { ...op, content: op.content && { ...op.content, words: null } };
+  return { ...op, content: op.content && { ...op.content, words: null, shared: null } };
 };
 
 /** What one call found. It stays in memory for this call only. */
@@ -150,25 +151,28 @@ export class SuperlistFlow {
   private ownerWords(op: SuperlistOperation): string {
     if (!op.content) return `${op.write ? CREATE_HEADLINE : generic[op.tool]}${FINISHED}`;
     const { call, list, words, shared } = op.content;
-    if (call.tool === "superlist_get_list") return approvalReadWords(words, call.list, list);
-    return call.tool === "superlist_create_task" ? approvalWords(words, call, list, shared) : words;
+    if (call.tool === "superlist_get_list") return approvalReadWords(words, call.list, list, shared === false);
+    return call.tool === "superlist_create_task" ? approvalWords(words, call, list) : words;
   }
 
   /**
    * Before Warden stores a request: looks for another list with the same name, and then adds the ID to the words.
-   * No later view or answer needs this lookup.
+   * No later view or answer needs this lookup. Without an answer that Warden can read, the ID shows. A lost sign-in, another
+   * connection or a changed tool still stops the call.
    */
   private async markShared({ connection, content }: SuperlistOperation): Promise<void> {
     const { call, list: name } = content!;
-    if ((call.tool !== "superlist_get_list" && call.tool !== "superlist_create_task") || call.list === null || name === null) return;
+    if ((call.tool !== "superlist_get_list" && call.tool !== "superlist_create_task") || call.list === null || name === null || !hasName(name)) return;
     const id = call.list;
-    const shared = await this.d.source.read(connection, async (read) => {
-      try { return sharesName(id, name, await read.lists()); }
-      // An answer that Warden cannot read is no proof that the name is unique.
-      catch (error) { if (error instanceof SuperlistFormatError) return true; throw error; }
-    });
+    let shared = true;
+    try { shared = sharesName(id, name, await this.d.source.read(connection, (read) => read.lists())); }
+    catch (error) {
+      // reasonOf() gives another error when Warden has no access token.
+      const failed = error instanceof UpstreamError && reasonOf(error) === error && error.status !== 401 && error.status !== 403;
+      if (!failed && !(error instanceof SuperlistFormatError)) throw error;
+    }
+    content!.shared = shared;
     if (!shared) return;
-    content!.shared = true;
     content!.words = call.tool === "superlist_create_task" ? createWords(call, name, true) : readWords.list(name, id, true);
   }
 
@@ -514,8 +518,8 @@ export class SuperlistFlow {
     if (!request && decision.kind === "ask") {
       await this.markShared(op);
       handle.assertAuthorized();
-      // A rule can change during the lookup.
-      ({ decision } = seen.judge(this.d.policy.snapshot()));
+      // A rule can change during the lookup, and the list can move. So the rules can only tighten here: an allow needs a new read.
+      decision = tightenOnly(decision, seen.judge(this.d.policy.snapshot()).decision).decision;
     }
     if (!request && decision.kind === "ask") {
       const { reason } = decision;
@@ -643,9 +647,14 @@ export class SuperlistFlow {
     return response;
   }
 
-  /** The agent gets the names only when it must show the request to the owner itself: a read on the chat path. */
+  /**
+   * The agent gets the names only when it must show the request to the owner itself: a read on the chat path. The ID of the list
+   * is then always there. Without it, the agent could learn that a list that it must not see has the same name.
+   */
   private agentWords(ctx: CallContext, op: SuperlistOperation): string {
-    return approvalPath(ctx) === "chat" && !op.write ? this.ownerWords(op) : generic[op.tool];
+    if (approvalPath(ctx) !== "chat" || op.write) return generic[op.tool];
+    const words = this.ownerWords(op);
+    return op.content?.call.tool === "superlist_get_list" ? approvalReadWords(words, op.content.call.list, op.content.list, false) : words;
   }
 
   private pendingText(ctx: CallContext, request: PendingRequest, op: SuperlistOperation): string {

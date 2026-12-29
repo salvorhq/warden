@@ -618,6 +618,43 @@ body:not(.signed-in) main { min-height: 100dvh; display: grid; align-content: ce
 .svc-name .tile { width: 40px; border-radius: 11px }
 .svc-name h3 { font-size: 14.5px }
 .svc-name p { margin-top: 1px }
+button.svc-open {
+  display: inline;
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  box-shadow: none;
+  font: inherit;
+  color: inherit;
+  text-align: left;
+  white-space: inherit;
+  max-width: 100%;
+}
+button.svc-open:hover {
+  background: transparent;
+  border-color: transparent;
+  color: var(--light);
+}
+button.svc-open:active { transform: none }
+button.svc-open:focus-visible {
+  outline: 2px solid var(--light);
+  outline-offset: 2px;
+  color: var(--light);
+}
+tr.svc:has(.svc-open) { cursor: pointer }
+tr.svc:has(.svc-open) .info-panel { cursor: auto }
+tr.svc:has(.svc-open):hover:not(:has(.svc-menu:hover, .info-wrap:hover)) {
+  background-color: #ffffff06;
+}
+tr.svc:has(.svc-open):hover:not(:has(.svc-menu:hover, .info-wrap:hover)) .svc-open {
+  color: var(--light);
+}
+tr.svc:has(.svc-open:focus-visible) {
+  background-color: #ffffff05;
+  box-shadow: inset 0 0 0 2px var(--light);
+}
 button.svc-close { width: 32px; height: 32px; min-width: 32px; min-height: 32px; padding: 0; flex-shrink: 0 }
 .svc-dialog { width: min(500px,94vw) }
 .svc-dialog code { color: var(--light) }
@@ -802,6 +839,7 @@ main .view-switch [aria-current] { color: var(--light); background: #c9a96e1a; b
 
 @media (scripting: none) {
   #menu,#close-rail,[data-options],button[data-open],.info-button,[data-dismiss],[data-dismiss-onboarding],[data-copy],#preview,.rule-preview,.needs-script,#shortcuts,#all,input[type=checkbox][form=selection] { display: none }
+  tr.svc:has(.svc-open), button.svc-open { cursor: default }
   @media (min-width: 900px) {
     form.filters { grid-template-columns: repeat(5,minmax(0,1fr)) auto auto }
   }

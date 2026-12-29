@@ -2,7 +2,8 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { runInNewContext } from "node:vm";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CALENDAR_WRITE_TOOLS, calendarAccess } from "../src/calendar/accounts.js";
 import { driveAccess } from "../src/drive/accounts.js";
 import { CALENDAR_EVENTS, CALENDAR_READONLY, DRIVE, DRIVE_READONLY, GMAIL_READONLY } from "../src/google/oauth.js";
@@ -99,7 +100,7 @@ describe("Connections page connectors", () => {
       expect(countOf(page, id), id).toBe("2 accounts");
     }
     expect(countOf(page, "gmail")).toBe("3 accounts");
-    expect(rowOf(page, "gmail")).toContain('<h3>Gmail</h3><p><span class="count">3 accounts</span></p>');
+    expect(rowOf(page, "gmail")).toContain('<h3><button type="button" class="svc-open" data-row-open="google-details" aria-haspopup="dialog" aria-label="Gmail details">Gmail</button></h3><p><span class="count">3 accounts</span></p>');
     expect(page).toContain('<li>Calendar <span class="note">read only</span></li><li>Drive <span class="note">read only</span></li>');
     expect(page).not.toMatch(/Partly on|Needs attention|need attention/);
     expect(activeCount(page)).toBe(3);
@@ -164,7 +165,7 @@ describe("Connections page connectors", () => {
     expect([...page.matchAll(/<tr class="svc" id="([^"]+)"/g)].map((m) => m[1]))
       .toEqual(["notion", "granola", "gmail", "google-calendar", "google-drive", "superlist", "beeper", "whatsapp"]);
     const row = rowOf(page, "notion");
-    expect(row).toContain('<h3>Notion</h3><p>Example Co · <span class="count">12 tools</span></p>');
+    expect(row).toContain('<h3><button type="button" class="svc-open" data-row-open="notion-details" aria-haspopup="dialog" aria-label="Notion details">Notion</button></h3><p>Example Co · <span class="count">12 tools</span></p>');
     expect(row).toContain('aria-label="Actions for Notion"');
     expect(row).toContain('data-open="notion-details"');
     expect(row).toContain('data-open="disconnect-notion"');
@@ -334,6 +335,412 @@ describe("Connections page connectors", () => {
     expect(page).not.toContain("busy-bee");
     const outside = page.replace(/<details[\s\S]*?<\/details>|<dialog[\s\S]*?<\/dialog>/g, "");
     for (const raw of ["studio<", "reconsent studio", "busy-bee"]) expect(outside, raw).not.toContain(raw);
+  });
+});
+
+describe("Integrations row click opens Details", () => {
+  const rowMarkup = (page: string, id: string) => {
+    const match = new RegExp(`<tr class="svc[^"]*" id="${id}"[^>]*>[\\s\\S]*?</tr>`).exec(page);
+    expect(match, id).not.toBeNull();
+    return match![0];
+  };
+
+  it("renders a native Details button inside h3 for connected and repairable rows only, without nested interactive elements", () => {
+    const app = googleApp([{ id: "home", scope: ALL }]);
+    const page = connectionsPage(viewOf(app, {
+      notion: { state: "ok", workspace: "Example Co", tools: 12, hidden: [], changed: [], reviewedAt: null },
+      granola: { state: "ok" },
+      superlist: { state: "ok" },
+      beeper: { ...NO_BEEPER, state: "ok", accounts: [{ id: "telegram", network: "Telegram", user: "Alex Example" }], app: "Beeper Desktop", url: "http://127.0.0.1:23373", drafts: true },
+      whatsapp: { ok: true, chats: 7, textMessages: 0, lastMessageAt: null },
+    }), NOW, "csrf").html;
+    const expected: Array<[string, string, string]> = [
+      ["gmail", "google-details", "Gmail details"],
+      ["google-calendar", "google-details", "Google Calendar details"],
+      ["google-drive", "google-details", "Google Drive details"],
+      ["notion", "notion-details", "Notion details"],
+      ["granola", "granola-details", "Granola details"],
+      ["superlist", "superlist-details", "Superlist details"],
+      ["beeper", "beeper-details", "Beeper details"],
+      ["whatsapp", "whatsapp-details", "WhatsApp details"],
+    ];
+    for (const [id, panel, label] of expected) {
+      const row = rowMarkup(page, id);
+      expect(row, id).toContain(`<h3><button type="button" class="svc-open" data-row-open="${panel}" aria-haspopup="dialog" aria-label="${label}">`);
+      expect(row, id).not.toMatch(/<tr[^>]*\b(?:role="button"|tabindex=)/);
+    }
+    expect(page).not.toMatch(/\sstyle=|<style|\son[a-z]+=/i);
+    expect(page).not.toMatch(/[\u2013\u2014]/);
+    app.close();
+
+    // Repairable rows (both single-service error and Google partial account problem) use Repair aria-label.
+    const brokenGoogle = googleApp([{ id: "home", scope: ALL }, { id: "old", scope: ALL, status: "needs_reconnect" }]);
+    const repairPage = connectionsPage(viewOf(brokenGoogle, { granola: { state: "unreadable" } }), NOW, "csrf").html;
+    expect(rowMarkup(repairPage, "gmail")).toContain('aria-label="Repair Gmail">Gmail</button>');
+    expect(rowMarkup(repairPage, "google-calendar")).toContain('aria-label="Repair Google Calendar">Google Calendar</button>');
+    expect(rowMarkup(repairPage, "granola")).toContain('aria-label="Repair Granola">Granola</button>');
+    brokenGoogle.close();
+
+    // Hosted paired WhatsApp bridge opens whatsapp-details; unconnected and unavailable rows have no svc-open button.
+    const pairedHosted = connectionsPage({ ...EMPTY, whatsappBridge: { paired: true } }, NOW, "csrf", undefined, true).html;
+    expect(rowMarkup(pairedHosted, "whatsapp")).toContain('data-row-open="whatsapp-details" aria-haspopup="dialog" aria-label="WhatsApp details">WhatsApp</button>');
+
+    const mailOnly = googleApp([{ id: "mail", scope: GMAIL_READONLY }]);
+    const mixed = connectionsPage(viewOf(mailOnly, { whatsappAvailable: false }), NOW, "csrf").html;
+    expect(rowMarkup(mixed, "gmail")).toContain('class="svc-open"');
+    for (const idleId of ["google-calendar", "google-drive", "notion", "granola", "superlist", "beeper"]) {
+      const row = rowMarkup(mixed, idleId);
+      expect(row, idleId).not.toContain("svc-open");
+      expect(row, idleId).not.toContain("data-row-open");
+      expect(row, idleId).toContain("connect-button");
+    }
+    const unavailable = rowMarkup(mixed, "whatsapp");
+    expect(unavailable).toContain('aria-disabled="true"');
+    expect(unavailable).not.toContain("svc-open");
+    expect(unavailable).not.toMatch(/<button|<a |<form/);
+    mailOnly.close();
+
+    const hostedUnavailable = connectionsPage(EMPTY, NOW, "csrf", undefined, true).html;
+    expect(rowMarkup(hostedUnavailable, "whatsapp")).not.toMatch(/svc-open|<button|<a |<form/);
+  });
+
+  it("wires row clicks, keyboard trigger activation, and interactive control exclusions in app.js", () => {
+    const script = readFileSync(new URL("../web/assets/app.js", import.meta.url), "utf8");
+
+    interface MockEvent {
+      type: string;
+      target: MockNode;
+      defaultPrevented: boolean;
+      metaKey?: boolean;
+      ctrlKey?: boolean;
+      shiftKey?: boolean;
+      altKey?: boolean;
+      button?: number;
+      key?: string;
+      clientX?: number;
+      clientY?: number;
+      preventDefault(): void;
+    }
+
+    class MockNode {
+      tag: string;
+      classes: Set<string>;
+      attrs: Record<string, string>;
+      dataset: Record<string, string>;
+      parent: MockNode | null = null;
+      children: MockNode[] = [];
+      hidden = false;
+      open = false;
+      id: string;
+      private listeners = new Map<string, Array<{ fn: (e: MockEvent) => void; once: boolean }>>();
+      focus = vi.fn();
+      classList = {
+        remove: vi.fn((name: string) => { this.classes.delete(name); }),
+        toggle: vi.fn((name: string, force?: boolean) => {
+          if (force === undefined ? !this.classes.has(name) : force) this.classes.add(name);
+          else this.classes.delete(name);
+        }),
+        add: vi.fn((name: string) => { this.classes.add(name); }),
+      };
+
+      constructor(tag: string, opts: { id?: string; classes?: string[]; attrs?: Record<string, string>; dataset?: Record<string, string> } = {}) {
+        this.tag = tag.toLowerCase();
+        this.id = opts.id ?? "";
+        this.classes = new Set(opts.classes ?? []);
+        this.attrs = { ...(opts.attrs ?? {}) };
+        this.dataset = { ...(opts.dataset ?? {}) };
+      }
+
+      append(...nodes: MockNode[]): this {
+        for (const node of nodes) {
+          node.parent = this;
+          this.children.push(node);
+        }
+        return this;
+      }
+
+      addEventListener(type: string, fn: (e: MockEvent) => void, opts?: { once?: boolean } | boolean): void {
+        const once = typeof opts === "object" && Boolean(opts?.once);
+        const list = this.listeners.get(type) ?? [];
+        list.push({ fn, once });
+        this.listeners.set(type, list);
+      }
+
+      removeEventListener(type: string, fn: (e: MockEvent) => void): void {
+        const list = this.listeners.get(type);
+        if (list) this.listeners.set(type, list.filter((item) => item.fn !== fn));
+      }
+
+      emit(type: string, event: MockEvent): void {
+        const list = [...(this.listeners.get(type) ?? [])];
+        for (const entry of list) {
+          if (entry.once) this.removeEventListener(type, entry.fn);
+          entry.fn(event);
+        }
+      }
+
+      getAttribute(name: string): string | null { return this.attrs[name] ?? null; }
+      setAttribute(name: string, value: string): void { this.attrs[name] = value; }
+      hasAttribute(name: string): boolean { return name in this.attrs; }
+      getBoundingClientRect() { return { left: 20, right: 200, top: 100, bottom: 200, width: 180, height: 100 }; }
+
+      contains(other: MockNode | null): boolean {
+        for (let cur: MockNode | null = other; cur; cur = cur.parent) if (cur === this) return true;
+        return false;
+      }
+
+      matches(selector: string): boolean {
+        return selector.split(",").some((part) => this.matchesSingle(part.trim()));
+      }
+
+      private matchesSingle(selector: string): boolean {
+        const tokens = selector.match(/[a-z][a-z0-9-]*|\.[a-z0-9_-]+|\[[^\]]+\]/gi);
+        if (!tokens || tokens.join("") !== selector) return false;
+        for (const token of tokens) {
+          if (token.startsWith(".")) {
+            if (!this.classes.has(token.slice(1))) return false;
+          } else if (token.startsWith("[")) {
+            const inner = token.slice(1, -1);
+            const eq = inner.indexOf("=");
+            if (eq === -1) {
+              if (!this.hasAttribute(inner)) return false;
+            } else {
+              const key = inner.slice(0, eq);
+              const val = inner.slice(eq + 1).replace(/^["']|["']$/g, "");
+              if (this.getAttribute(key) !== val) return false;
+            }
+          } else if (this.tag !== token.toLowerCase()) {
+            return false;
+          }
+        }
+        return true;
+      }
+
+      closest(selector: string): MockNode | null {
+        for (let cur: MockNode | null = this; cur; cur = cur.parent) {
+          if (cur.matches(selector)) return cur;
+        }
+        return null;
+      }
+
+      querySelectorAll(selector: string): MockNode[] {
+        const found: MockNode[] = [];
+        const walk = (node: MockNode) => {
+          for (const child of node.children) {
+            if (child.matches(selector)) found.push(child);
+            walk(child);
+          }
+        };
+        walk(this);
+        return found;
+      }
+
+      querySelector(selector: string): MockNode | null {
+        return this.querySelectorAll(selector)[0] ?? null;
+      }
+    }
+
+    class MockDialog extends MockNode {
+      showModal = vi.fn(() => { this.open = true; });
+      close = vi.fn(() => {
+        if (!this.open) return;
+        this.open = false;
+        this.emit("close", { type: "close", target: this, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } });
+      });
+      constructor(id: string) { super("dialog", { id }); }
+    }
+
+    const root = new MockNode("document");
+    const byId = new Map<string, MockNode>();
+    const register = <T extends MockNode>(node: T): T => {
+      if (node.id) byId.set(node.id, node);
+      return node;
+    };
+
+    const googleDetails = register(new MockDialog("google-details"));
+    const granolaDetails = register(new MockDialog("granola-details"));
+    const granolaDismiss = new MockNode("button", { attrs: { "data-dismiss": "" } });
+    granolaDetails.append(granolaDismiss);
+    const connectNotion = register(new MockDialog("connect-notion"));
+    root.append(googleDetails, granolaDetails, connectNotion);
+
+    // Connected Gmail row with [i] info button/panel and ... menu.
+    const gmailRow = register(new MockNode("tr", { id: "gmail", classes: ["svc"] }));
+    const gmailTrigger = new MockNode("button", { classes: ["svc-open"], attrs: { type: "button", "data-row-open": "google-details" }, dataset: { rowOpen: "google-details" } });
+    const gmailCell = new MockNode("td");
+    const gmailInfoButton = new MockNode("button", { classes: ["info-button"], attrs: { "aria-controls": "access-gmail", "aria-expanded": "false" } });
+    const gmailInfoPanel = register(new MockNode("div", { id: "access-gmail", classes: ["info-panel"] }));
+    gmailInfoPanel.hidden = true;
+    const gmailInfoWrap = new MockNode("span", { classes: ["info-wrap"] }).append(gmailInfoButton, gmailInfoPanel);
+    gmailRow.append(new MockNode("td").append(new MockNode("h3").append(gmailTrigger)), gmailCell, new MockNode("td").append(gmailInfoWrap));
+
+    // Connected Calendar and Drive rows sharing #google-details.
+    const calendarRow = register(new MockNode("tr", { id: "google-calendar", classes: ["svc"] }));
+    const calendarTrigger = new MockNode("button", { classes: ["svc-open"], attrs: { type: "button", "data-row-open": "google-details" }, dataset: { rowOpen: "google-details" } });
+    const calendarCell = new MockNode("td");
+    calendarRow.append(new MockNode("td").append(new MockNode("h3").append(calendarTrigger)), calendarCell);
+
+    const driveRow = register(new MockNode("tr", { id: "google-drive", classes: ["svc"] }));
+    const driveTrigger = new MockNode("button", { classes: ["svc-open"], attrs: { type: "button", "data-row-open": "google-details" }, dataset: { rowOpen: "google-details" } });
+    const driveCell = new MockNode("td");
+    driveRow.append(new MockNode("td").append(new MockNode("h3").append(driveTrigger)), driveCell);
+
+    // Connected Granola row with ... menu.
+    const granolaRow = register(new MockNode("tr", { id: "granola", classes: ["svc"] }));
+    const granolaTrigger = new MockNode("button", { classes: ["svc-open"], attrs: { type: "button", "data-row-open": "granola-details" }, dataset: { rowOpen: "granola-details" } });
+    const granolaCell = new MockNode("td");
+    const granolaMenu = new MockNode("details", { classes: ["svc-menu"] });
+    const granolaMenuSummary = new MockNode("summary", { classes: ["button"] });
+    const granolaMenuDetails = new MockNode("a", { attrs: { "data-open": "granola-details" }, dataset: { open: "granola-details" } });
+    granolaMenu.append(granolaMenuSummary, new MockNode("div", { classes: ["svc-options"] }).append(granolaMenuDetails));
+    granolaRow.append(new MockNode("td").append(new MockNode("h3").append(granolaTrigger)), granolaCell, new MockNode("td").append(granolaMenu));
+
+    // Connected Beeper row whose dialog is absent (e.g. rendered without CSRF): fails closed cleanly.
+    const beeperRow = register(new MockNode("tr", { id: "beeper", classes: ["svc"] }));
+    const beeperTrigger = new MockNode("button", { classes: ["svc-open"], attrs: { type: "button", "data-row-open": "beeper-details" }, dataset: { rowOpen: "beeper-details" } });
+    const beeperCell = new MockNode("td");
+    beeperRow.append(new MockNode("td").append(new MockNode("h3").append(beeperTrigger)), beeperCell);
+
+    // Unconnected Notion row with Connect button.
+    const notionRow = register(new MockNode("tr", { id: "notion", classes: ["svc"] }));
+    const notionCell = new MockNode("td");
+    const notionConnect = new MockNode("a", { classes: ["button", "connect-button"], attrs: { "data-open": "connect-notion" }, dataset: { open: "connect-notion" } });
+    notionRow.append(new MockNode("td").append(new MockNode("h3")), notionCell, new MockNode("td").append(notionConnect));
+
+    // Unavailable WhatsApp row.
+    const whatsappRow = register(new MockNode("tr", { id: "whatsapp", classes: ["svc", "unavailable"], attrs: { "aria-disabled": "true" } }));
+    const whatsappCell = new MockNode("td");
+    whatsappRow.append(new MockNode("td").append(new MockNode("h3")), whatsappCell);
+
+    root.append(gmailRow, calendarRow, driveRow, granolaRow, beeperRow, notionRow, whatsappRow);
+
+    let selection = { isCollapsed: true, toString: () => "" };
+    const document = {
+      addEventListener: root.addEventListener.bind(root),
+      removeEventListener: root.removeEventListener.bind(root),
+      getElementById: (id: string) => byId.get(id) ?? null,
+      querySelectorAll: (selector: string) => root.querySelectorAll(selector),
+      querySelector: (selector: string) => root.querySelector(selector),
+    };
+    const window = { addEventListener: vi.fn(), removeEventListener: vi.fn(), getSelection: () => selection };
+    const location = new URL("/connections", "https://box.example");
+    const history = { state: null, replaceState: vi.fn() };
+    runInNewContext(script, { document, window, innerHeight: 900, location, history, URL, URLSearchParams });
+
+    const click = (target: MockNode, over: Partial<MockEvent> = {}) => {
+      const event: MockEvent = {
+        type: "click",
+        target,
+        button: 0,
+        defaultPrevented: false,
+        preventDefault() { this.defaultPrevented = true; },
+        ...over,
+      };
+      for (let cur: MockNode | null = target; cur; cur = cur.parent) cur.emit("click", event);
+      return event;
+    };
+
+    // Clicking a non-interactive cell on Granola opens #granola-details; dismiss closes it.
+    click(granolaCell);
+    expect(granolaDetails.showModal).toHaveBeenCalledTimes(1);
+    expect(granolaDetails.open).toBe(true);
+    click(granolaDismiss);
+    expect(granolaDetails.open).toBe(false);
+
+    // Clicking any connected Google row opens #google-details.
+    for (const cell of [gmailCell, calendarCell, driveCell]) {
+      googleDetails.showModal.mockClear();
+      googleDetails.open = false;
+      click(cell);
+      expect(googleDetails.showModal).toHaveBeenCalledTimes(1);
+      expect(googleDetails.open).toBe(true);
+    }
+    googleDetails.close();
+
+    // Clicking or keyboard-activating button.svc-open (native button dispatches click for Enter/Space) opens Details once.
+    granolaDetails.showModal.mockClear();
+    click(granolaTrigger);
+    expect(granolaDetails.showModal).toHaveBeenCalledTimes(1);
+    click(granolaTrigger);
+    expect(granolaDetails.showModal).toHaveBeenCalledTimes(1);
+    granolaDetails.close();
+
+    googleDetails.showModal.mockClear();
+    click(gmailTrigger);
+    expect(googleDetails.showModal).toHaveBeenCalledTimes(1);
+    googleDetails.close();
+
+    // Clicking [i] opens its popover without opening Details; clicking inside .info-panel keeps popover open and does not open Details.
+    googleDetails.showModal.mockClear();
+    click(gmailInfoButton);
+    expect(gmailInfoPanel.hidden).toBe(false);
+    expect(gmailInfoButton.getAttribute("aria-expanded")).toBe("true");
+    expect(googleDetails.showModal).not.toHaveBeenCalled();
+    click(gmailInfoPanel);
+    expect(gmailInfoPanel.hidden).toBe(false);
+    expect(googleDetails.showModal).not.toHaveBeenCalled();
+
+    // Clicking another row closes the open [i] popover without stealing focus back to [i].
+    granolaDetails.showModal.mockClear();
+    click(granolaCell);
+    expect(granolaDetails.showModal).toHaveBeenCalledTimes(1);
+    expect(gmailInfoPanel.hidden).toBe(true);
+    expect(gmailInfoButton.focus).not.toHaveBeenCalled();
+    granolaDetails.close();
+
+    // Clicking ... summary does not open Details; clicking Details inside .svc-options opens Details independently.
+    granolaDetails.showModal.mockClear();
+    granolaMenu.open = true;
+    click(granolaMenuSummary);
+    expect(granolaDetails.showModal).not.toHaveBeenCalled();
+    click(granolaMenuDetails);
+    expect(granolaDetails.showModal).toHaveBeenCalledTimes(1);
+    expect(granolaMenu.open).toBe(false);
+    granolaDetails.close();
+    expect(granolaMenuSummary.focus).toHaveBeenCalledTimes(1);
+
+    // Connect button opens its own dialog; clicking the rest of an unconnected row does nothing.
+    click(notionCell);
+    expect(connectNotion.showModal).not.toHaveBeenCalled();
+    click(notionConnect);
+    expect(connectNotion.showModal).toHaveBeenCalledTimes(1);
+    connectNotion.close();
+
+    // Clicking an unavailable row or a row with no dialog does nothing.
+    click(whatsappCell);
+    click(beeperCell);
+    click(beeperTrigger);
+    expect(googleDetails.open).toBe(false);
+    expect(granolaDetails.open).toBe(false);
+    expect(connectNotion.open).toBe(false);
+
+    // Modifier clicks, non-primary mouse buttons, defaultPrevented events, and text selections do not open Details.
+    granolaDetails.showModal.mockClear();
+    for (const mod of [{ metaKey: true }, { ctrlKey: true }, { shiftKey: true }, { altKey: true }, { button: 1 }, { button: 2 }] as Array<Partial<MockEvent>>) {
+      click(granolaCell, mod);
+      click(granolaTrigger, mod);
+    }
+    click(granolaCell, { defaultPrevented: true });
+    selection = { isCollapsed: false, toString: () => "Granola" };
+    click(granolaCell);
+    expect(granolaDetails.showModal).not.toHaveBeenCalled();
+    selection = { isCollapsed: true, toString: () => "" };
+    click(granolaCell);
+    expect(granolaDetails.showModal).toHaveBeenCalledTimes(1);
+  });
+
+  it("resets button.svc-open dimensions to preserve row height and styles focus-visible states in app.css", () => {
+    const css = readFileSync(new URL("../web/assets/app.css", import.meta.url), "utf8");
+    const buttonRule = /button\.svc-open\s*\{([^}]*)\}/.exec(css)?.[1];
+    expect(buttonRule).toMatch(/min-height:\s*0\b/);
+    expect(buttonRule).toMatch(/padding:\s*0\b/);
+    expect(buttonRule).toMatch(/border:\s*0\b/);
+    expect(buttonRule).toMatch(/background:\s*transparent\b/);
+    expect(css).toContain("tr.svc:has(.svc-open:focus-visible)");
+    expect(css).toContain("button.svc-open:focus-visible");
+    const noScript = /@media \(scripting: none\)\s*\{([\s\S]*?)\n\}/.exec(css)?.[1];
+    expect(noScript).not.toContain("data-row-open");
+    expect(noScript).toContain("tr.svc:has(.svc-open), button.svc-open { cursor: default }");
   });
 });
 

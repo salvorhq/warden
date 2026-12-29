@@ -129,7 +129,7 @@ describe("connections page", () => {
     const view = { whatsapp: { ok: false as const, cause: "not_configured" as const, detail: "x" }, accounts: app.emailAccounts.list(),
       drive: driveAccess(app.emailAccounts, app.googleTokens), calendar: [], notion: NO_NOTION, agents: [] };
     const page = connectionsPage(view, Date.now()).html;
-    expect(page).toContain("<h3>Google Drive</h3>");
+    expect(page).toContain('<h3><button type="button" class="svc-open" data-row-open="google-details" aria-haspopup="dialog" aria-label="Google Drive details">Google Drive</button></h3>');
     expect(page).toMatch(/id="google-drive">[\s\S]*?<span class="count">2 accounts<\/span>[\s\S]*?<span class="pill allow">Healthy<\/span>/);
     expect(page).toContain('<li>Drive <span class="note">read only</span></li>');
     expect(page).toContain("file changes");

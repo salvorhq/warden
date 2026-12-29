@@ -804,7 +804,8 @@ describe("audit", () => {
     for (const [scope, words] of [["email://addr/kim@partner.example", "on one email address"], ["email://domain/partner.example", "email://domain/partner.example"]] as const) {
       for (const tool of ["gmail_create_draft", "gmail_update_draft", "gmail_modify_labels"] as const) {
         const s = setup();
-        s.rule(scope, "ask");
+        // Only an ask rule for drafts asks before a new one (HAR-130).
+        s.rule(scope, "ask", tool === "gmail_create_draft" ? "create" : "*");
         expect(await s.approve(await CALLS[tool](s)), tool).toMatchObject({ written: true });
         const entries = s.audits().filter((e) => e.source === "gmail" || e.tool === "owner_decision");
         // The request, the intent and the result.

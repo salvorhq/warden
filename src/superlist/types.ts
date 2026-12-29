@@ -76,7 +76,7 @@ export interface SuperlistOperation {
     call: SuperlistCall;
     /** What the owner sees. For a create: the list, the full title, the due date and the full notes. */
     words: string;
-    /** A create in a list, or a read of one: its name in the approval. An older request to read a list has null. */
+    /** A create in a list, or a read of one: its name in the approval. An older request to read a list has null. A hosted create has the hash of the ID and the name. */
     list: string | null;
   } | null;
 }

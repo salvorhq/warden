@@ -34,8 +34,9 @@ function setup(o: { writes?: boolean; approvalMode?: "owner" | "client"; chat?: 
   const state = { on: o.writes ?? true };
   const vault = new MemorySuperlist({ resource: fake.mcpUrl, fingerprint: pin, connection: "g1" });
   const changed = vi.fn();
+  const createChanged = vi.fn();
   const h = hostedApp({ approvalMode: o.approvalMode, chat: o.chat, now: o.now, config: (c) => { c.superlist.mcp_url = fake.mcpUrl; }, connectors: { ...notConnectedCredentials(), superlist: vault },
-    superlist: { superlistFetch: o.fetch ?? fake.fetch, onSuperlistToolChange: changed, superlistWrites: () => state.on } });
+    superlist: { superlistFetch: o.fetch ?? fake.fetch, onSuperlistToolChange: changed, onSuperlistCreateToolChange: createChanged, superlistWrites: () => state.on } });
   const { app } = h;
   const ctx = (approver = new FakeApprover("elicitation")) => ({ ...h.ctx(approver), isAuthorized: () => app.agents.get("agent-one") !== undefined }) as unknown as CallContext;
   const run = (request: SuperlistRequest = CREATE, approver?: FakeApprover) => app.superlistCreate!.run(ctx(approver), { purpose: PURPOSE }, request);
@@ -45,7 +46,7 @@ function setup(o: { writes?: boolean; approvalMode?: "owner" | "client"; chat?: 
   const last = () => app.audit.tail(1)[0]!.entry;
   const stateOf = (id: string) => app.pending.get(id)!.items[0]!.state;
   const holds = () => [TITLE, "Attach the PDF", "Acme launch"].filter((s) => JSON.stringify(dumpAll(h.db)).includes(s));
-  return { ...h, state, vault, changed, ctx, run, ask, resume, exact, last, stateOf, holds };
+  return { ...h, state, vault, changed, createChanged, ctx, run, ask, resume, exact, last, stateOf, holds };
 }
 async function client(app: ReturnType<typeof setup>["app"]) {
   const server = buildMcpServer(app, hostedPorts().config, app.agents.get("agent-one")!);
@@ -79,7 +80,9 @@ describe("a new task in hosted Superlist", () => {
     expect(first).toMatchObject({ status: "ok", superlist: null });
     const id = first.pending!.request_id;
     expect(JSON.stringify(first)).not.toMatch(/Acme launch|Attach the PDF/);
-    expect(h.app.owner.show(id)!.question).toBe(`Create a Superlist task\nList: “Acme launch” (${ACME})\nTitle: ${TITLE}\nDue: Friday, January 8, 2027\nNotes (1 checklist line becomes a subtask):\n| Agreed in the weekly call.\n| - [ ] Attach the PDF`);
+    expect(h.app.owner.show(id)!.question).toBe(`Create a Superlist task\nList: ${ACME}\nTitle: ${TITLE}\nDue: Friday, January 8, 2027\nNotes (1 checklist line becomes a subtask):\n| Agreed in the weekly call.\n| - [ ] Attach the PDF`);
+    // The name of the list comes from Superlist, so no table has it, also while the request is open.
+    expect(h.holds()).toEqual([TITLE, "Attach the PDF"]);
     expect(fake.made).toEqual([]);
     h.app.owner.decide(id, "allow_once");
     expect(await h.resume(id)).toMatchObject({ status: "ok", superlist: { created: { task_uuid: NEW_TASK } } });
@@ -87,6 +90,19 @@ describe("a new task in hosted Superlist", () => {
     expect(h.holds()).toEqual([]);
     expect(await h.resume(id)).toMatchObject({ superlist: null });
     expect(sent()).toBe(1);
+  });
+
+  it("a list with a new name after the approval closes the request, and no table has either name", async () => {
+    const h = setup();
+    const id = await h.ask();
+    h.app.owner.decide(id, "allow_once");
+    fake.state.titles[ACME] = "Acme archive";
+    expect(await h.resume(id)).toMatchObject({ status: "not_available", superlist: null, message: expect.stringContaining("The name of the list changed after the request.") });
+    expect(h.last().note).toBe("list_changed");
+    expect(h.stateOf(id)).toBe("denied");
+    expect(h.holds()).toEqual([]);
+    expect(JSON.stringify(dumpAll(h.db))).not.toContain("Acme archive");
+    expect(sent()).toBe(0);
   });
 
   it("only an exact rule for new tasks skips the question, and a deny wins", async () => {
@@ -194,9 +210,21 @@ describe("a changed tool", () => {
     const r = await h.run();
     expect(r).toMatchObject({ status: "not_available", superlist: null, pending: null });
     expect(r.message).toBe("Superlist is not ready. Tell the owner to check Superlist in Warden.");
-    expect(h.changed).toHaveBeenCalledTimes(1);
+    expect(h.createChanged).toHaveBeenCalledTimes(1);
+    expect(h.changed).not.toHaveBeenCalled();
     expect(sent()).toBe(0);
     expect((await h.app.hostedSuperlist!.run(h.ctx(), { purpose: PURPOSE }, { tool: "superlist_inbox" })).superlist?.tasks).toHaveLength(1);
+  });
+});
+
+describe("a changed read tool", () => {
+  it("found by a new task: the host gets a change of the reads, not of add_task", async () => {
+    const h = setup();
+    fake.state.schema = "v2";
+    expect(await h.run()).toMatchObject({ status: "not_available", pending: null });
+    expect(h.changed).toHaveBeenCalledTimes(1);
+    expect(h.createChanged).not.toHaveBeenCalled();
+    expect(sent()).toBe(0);
   });
 });
 

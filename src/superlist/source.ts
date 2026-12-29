@@ -58,8 +58,8 @@ export class SuperlistSource {
     trusted?: () => boolean; audit?: Pick<AuditLog, "append">;
     /** The publisher origin. Default: PUBLISHER_ORIGINS.superlist. */
     publisher?: string;
-    /** A tool check found a changed tool that Warden does not accept, and blocked the call. The hosted caller records it for the owner. */
-    onToolChange?: () => void;
+    /** A tool check found changed tools that Warden does not accept, and blocked the call. The hosted caller records it for the owner. `tools`: their upstream names. */
+    onToolChange?: (tools: readonly string[]) => void;
   }) {}
 
   /** The ID of the connection now, or null when Superlist is not connected. */
@@ -85,7 +85,7 @@ export class SuperlistSource {
       ? autoAcceptable("superlist", stored, current, SUPERLIST_ALLOWLIST, this.o.url, this.o.publisher) : null;
     this.blocked = true;
     if (!change) {
-      this.o.onToolChange?.();
+      this.o.onToolChange?.(blocked);
       throw new SuperlistBlockedError("A Superlist tool changed. Run warden superlist check, then --accept.");
     }
     // Audit first, then the pin. A pin is never saved without its accept entry.

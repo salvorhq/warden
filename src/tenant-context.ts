@@ -52,7 +52,7 @@ import { SuperlistFlow } from "./superlist/flow.js";
 import { SuperlistFlow as HostedSuperlistFlow } from "./superlist/hosted/flow.js";
 import { SUPERLIST_ALLOWLIST as HOSTED_SUPERLIST_ALLOWLIST } from "./superlist/hosted/mapping.js";
 import { SuperlistSource as HostedSuperlistSource } from "./superlist/hosted/source.js";
-import { SUPERLIST_ALLOWLIST } from "./superlist/mapping.js";
+import { SUPERLIST_ALLOWLIST, SUPERLIST_TOOLS } from "./superlist/mapping.js";
 import { SuperlistPolicy } from "./superlist/policy.js";
 import { SuperlistSource } from "./superlist/source.js";
 import { OwnerQueue } from "./owner-queue.js";
@@ -247,6 +247,11 @@ export interface AppOptions {
   superlistWrites?: () => boolean;
   /** Hosted only: a tool check found a changed Superlist tool and blocked the call. The caller can record it for the owner. No content. */
   onSuperlistToolChange?: () => void;
+  /**
+   * Hosted only: the same for the tool of a new task (add_task). The reads do not use that tool, so the caller must record it
+   * apart from onSuperlistToolChange and keep the reads.
+   */
+  onSuperlistCreateToolChange?: () => void;
   /**
    * buildApp: tests point the Notion credentials at a temporary folder. Then the files decide which tools show.
    * createTenantContext reads no folder: it reads only whether this option is set.
@@ -520,7 +525,11 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
   // A connector of its own, so a changed add_task never stops a read.
   const superlistCreate = !superlistWrites ? null : new SuperlistFlow({ ...superlistParts, createOnly: true, source: new SuperlistSource({
     url: config.superlist.mcp_url, upstream: superlistUpstream(SUPERLIST_ALLOWLIST, hostedSuperlistFetch),
-    vault: superlistVault, now: ms, onToolChange: options.onSuperlistToolChange,
+    vault: superlistVault, now: ms, onToolChange: (tools) => {
+      const write = SUPERLIST_TOOLS.superlist_create_task.upstream;
+      if (tools.includes(write)) options.onSuperlistCreateToolChange?.();
+      if (tools.some((tool) => tool !== write)) options.onSuperlistToolChange?.();
+    },
   }) });
   const superlistStatus = (): SuperlistStatus => {
     const { state } = readGranolaStatus(() => superlistVault.load());

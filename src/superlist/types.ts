@@ -50,7 +50,7 @@ export interface Place {
 export const INBOX_PLACE: Place = { own: "inbox", above: [] };
 export const UNKNOWN_PLACE: Place = { own: null, above: null };
 
-/** The request that a pending row stores. It holds no content of Superlist (docs/hosted-handlers.md). */
+/** The request that a pending row stores. Only the requested list name can come from Superlist. */
 export interface SuperlistOperation {
   source: "superlist";
   tool: SuperlistTool;
@@ -61,6 +61,8 @@ export interface SuperlistOperation {
   args: AuditArgs;
   /** The connection of the request. An answer for one account never applies to another one. */
   connection: string;
+  /** For the owner only, until the request closes. Older requests have no name. */
+  listName?: string;
   /** Where the request reads, for the owner's deny rules: list IDs only. */
   places: Place[];
   /** null: the request is finished, and Warden removed what the agent asked for. Such a request can never run. */

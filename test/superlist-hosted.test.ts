@@ -1,4 +1,4 @@
-/** Superlist of a hosted context: read only, opt-in, and no content of Superlist in the storage. All data is fictional. */
+/** Superlist of a hosted context: read only, opt-in, and temporary list names for the owner. All data is fictional. */
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
@@ -228,7 +228,7 @@ describe("hosted Superlist: one connection", () => {
 });
 
 describe("hosted Superlist: what Warden stores", () => {
-  it("no name, no note and no token goes to a table, the audit log or the console", async () => {
+  it("no name, note or token remains after delivery or enters the audit log or the console", async () => {
     const logs = [vi.spyOn(console, "log"), vi.spyOn(console, "error"), vi.spyOn(console, "warn")];
     const h = setup();
     const calls: SuperlistRequest[] = [{ tool: "superlist_list_lists" }, { tool: "superlist_get_list", list_uuid: CLIENTS }, { tool: "superlist_inbox" },
@@ -270,11 +270,82 @@ describe("hosted Superlist: what Warden stores", () => {
   it("the owner sees what the request reads, in plain words", async () => {
     const h = setup();
     const id = await h.ask({ tool: "superlist_get_list", list_uuid: HOME });
-    expect(h.app.owner.show(id)!.question).toBe(`Read the Superlist list ${HOME}: its tasks, due dates and the names of the lists in it`);
+    expect(h.app.owner.show(id)!.question).toBe("Read the Superlist list “Home”: its tasks, due dates and the names of the lists in it");
     const g = setup({ approvalMode: "client" });
     const approver = new FakeApprover("elicitation", allow);
     expect((await g.run({ tool: "superlist_search", query: "logo" }, approver)).superlist).not.toBeNull();
     expect(superlistPromptText(approver.prompts[0]!)).toContain("search Superlist for “logo”");
+  });
+});
+
+describe("Superlist list names on owner approvals", () => {
+  const read = { tool: "superlist_get_list", list_uuid: ACME } as const;
+
+  it("uses only the requested name for the owner and keeps the original ID for the agent and rules", async () => {
+    const h = setup({ approvalMode: "client" });
+    const form = new FakeApprover("elicitation");
+    const result = await h.run(read, form);
+    const id = result.pending!.request_id;
+    expect(fake.calls.map((c) => c.tool)).toEqual(["get_list"]);
+    expect(result.pending!.message).toContain(ACME);
+    expect(superlistPromptText(form.prompts[0]!)).toContain(ACME);
+    expect(JSON.stringify([result, form.prompts, h.audit()])).not.toContain("Acme launch");
+    expect(h.app.pending.peek(id)!.items[0]!.description).toContain(ACME);
+    expect(JSON.stringify(dumpAll(h.db))).not.toMatch(/Send the brief|PRIVATE LIST CONTENT|Client work/);
+    fake.state.titles[ACME] = "New name";
+    const view = h.app.owner.show(id);
+    expect(view.items[0]!.resource).toBe(list(ACME));
+    expect(view.items[0]!.description).toContain("“Acme launch”");
+    expect(await h.app.owner.display(id)).toBeNull();
+    h.app.owner.decide(id, "allow_once", list(ACME));
+    expect(fake.calls).toHaveLength(1);
+    expect((await h.resume(id)).superlist?.list?.title).toBe("New name");
+    expect(JSON.stringify(dumpAll(h.db))).not.toMatch(/Acme launch|New name/);
+  });
+
+  it("escapes quotes and markup and removes invisible characters from the name", async () => {
+    const h = setup();
+    fake.state.titles[ACME] = 'Plan\n“a”\u202e<b>"b"</b>';
+    const id = await h.ask(read);
+    const view = h.app.owner.show(id);
+    expect(view.question).toContain("“Plan 'a' <b>'b'</b>”");
+    const page = approvalPage(view, "csrf", 0).html;
+    expect(page).toContain("&#60;b&#62;");
+    expect(page).not.toContain("<b>");
+  });
+
+  it("uses the ID if the name has no visible text", async () => {
+    const h = setup();
+    fake.state.titles[ACME] = " \n\u200b ";
+    const id = await h.ask(read);
+    expect(h.app.owner.show(id).question).toContain(ACME);
+    expect(h.app.pending.peek(id)!.payload!.payload).not.toHaveProperty("listName");
+  });
+
+  it.each(["deny", "withdraw", "expire", "disconnect"])("clears the name without the connector on %s", async (action) => {
+    let clock = Date.parse("2026-12-15T12:00:00Z");
+    const now = () => new Date(clock);
+    const h = setup({ now });
+    const id = await h.ask(read);
+    const { app } = hostedApp({ db: h.db, setUp: false, now });
+    expect(app.superlist).toBeUndefined();
+    expect(JSON.stringify(dumpAll(h.db))).toContain("Acme launch");
+    if (action === "expire") {
+      clock = Date.parse(h.app.pending.peek(id)!.expires_at);
+      expect(JSON.stringify(h.app.owner.show(id))).not.toContain("Acme launch");
+      expect(JSON.stringify(h.app.pending.peek(id))).toContain("Acme launch");
+      app.pending.sweep();
+    } else if (action === "withdraw") {
+      h.app.owner.decide(id, "allow_once");
+      expect(h.app.owner.show(id).question).toContain("Acme launch");
+      app.owner.withdraw(id);
+    } else if (action === "disconnect") {
+      app.pending.closeAll("superlist:", "superlist");
+    } else {
+      app.owner.decide(id, "deny");
+    }
+    expect(JSON.stringify(dumpAll(h.db))).not.toContain("Acme launch");
+    expect(fake.calls).toHaveLength(1);
   });
 });
 

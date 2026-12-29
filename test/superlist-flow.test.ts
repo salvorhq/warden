@@ -107,6 +107,83 @@ describe("Superlist list names on approvals", () => {
     expect(fake.made[0]).toMatchObject({ title: repeated, content: notes, list_uuid: ACME });
   });
 
+  /** The text that the owner sees in each view of one request: its page, the web queue and the terminal. Line breaks and table borders become spaces. */
+  const views = (id: string): string[] => {
+    const visible = (html: string) => html.replace(/<[^>]*>/g, "");
+    const request = app.owner.show(id);
+    const row = app.owner.list().find((r) => r.id === id)!;
+    const page = visible(approvalPage(request, "csrf", clock).html);
+    const cli = renderApprovalDetail(plainUi(), request).join("\n");
+    return [page, page.split("What it covers")[1]!, visible(heroCard(request, "csrf", clock).html), JSON.stringify(queuePreview(row)),
+      cli, cli.split("Items")[1]!, renderApprovals(plainUi(), [row]).join("\n")].map((text) => text.replace(/[\s│]+/g, " "));
+  };
+
+  for (const call of [read, CREATE]) {
+    it.each(["Acme launch", " acme \u200b LAUNCH "])(`${call.tool} shows the ID of two lists with the same name (%j)`, async (other) => {
+      fake.state.titles[HOME] = other;
+      const a = agent("bot", { mode: "owner" });
+      const first = (await a.run(call)).pending!.request_id;
+      const second = (await a.run({ ...call, list_uuid: HOME })).pending!.request_id;
+      const calls = upstream();
+      for (const [id, own, not] of [[first, ACME, HOME], [second, HOME, ACME]] as const) {
+        for (const text of views(id)) {
+          expect(text).toMatch(new RegExp(`“acme launch” \\(${own}\\)`, "i"));
+          expect(text).not.toContain(not);
+        }
+      }
+      expect(upstream()).toEqual(calls);
+    });
+
+    it(`${call.tool} shows the ID when Superlist does not return all list names`, async () => {
+      fake.state.truncated = true;
+      const id = (await agent("bot", { mode: "owner" }).run(call)).pending!.request_id;
+      for (const text of views(id)) expect(text).toContain(`“Acme launch” (${ACME})`);
+    });
+  }
+
+  it("shows the ID of a shared list name in the form too, and still adds the task", async () => {
+    fake.state.titles[HOME] = "Acme launch";
+    const approver = new FakeApprover("elicitation", allow);
+    const r = await agent("bot", { approver }).run(CREATE);
+    expect(superlistPromptText(approver.prompts[0]!)).toContain(`List: “Acme launch” (${ACME})\n`);
+    expect(r.superlist?.created).toBeTruthy();
+    expect(upstream().filter((tool) => tool === "get_lists")).toHaveLength(1);
+  });
+
+  it("a repeated task gets a new request with the ID when another list has the same name now", async () => {
+    const a = agent("bot", { mode: "owner" });
+    const run = () => app.superlist.run({ ...a.ctx, changesWait: false }, { purpose: PURPOSE }, CREATE);
+    const old = (await run()).pending!.request_id;
+    fake.state.titles[HOME] = "Acme launch";
+    const id = (await run()).pending!.request_id;
+    expect(id).not.toBe(old);
+    expect((await run()).pending!.request_id).toBe(id);
+    for (const text of views(id)) expect(text).toContain(`“Acme launch” (${ACME})`);
+  });
+
+  it("keeps the ID of an older request to read a list with no name", async () => {
+    fake.state.titles[ACME] = " ";
+    const a = agent("bot", { approver: new FakeApprover("chat"), chat: true });
+    const id = (await a.run(read)).pending!.request_id;
+    // Before the list names, the words had "Untitled" and the request had no name.
+    const legacy = app.owner.show(id).question!.replace(ACME, "“Untitled”");
+    expect(legacy).toContain("Read the Superlist list “Untitled”:");
+    app.db.prepare("UPDATE pending_requests SET operation = json_set(operation, '$.payload.content.words', ?, '$.payload.content.list', NULL) WHERE id = ?").run(legacy, id);
+    for (const text of [...views(id), (await app.superlist.resume(a.ctx, id)).pending!.message]) {
+      expect(text).toContain(ACME);
+      expect(text).not.toContain("Untitled");
+    }
+  });
+
+  it("shows only the name of a list that is really called Untitled", async () => {
+    fake.state.titles[ACME] = "Untitled";
+    const id = (await agent("bot", { mode: "owner" }).run(read)).pending!.request_id;
+    for (const text of views(id)) {
+      expect(text).toContain("“Untitled”");
+      expect(text).not.toContain(ACME);
+    }
+  });
+
   it("quotes the list name in a chat read and escapes it on the owner page", async () => {
     fake.state.titles[ACME] = 'Acme “team”\n<b>"launch"</b>';
     const r = await agent("bot", { approver: new FakeApprover("chat"), chat: true }).run(read);

@@ -7,10 +7,16 @@ export const MAX_QUERY = 500;
 
 const cleanName = (value: string) => oneLine(neutralizeQuoteLookalikes(value).replaceAll('"', "'"), 500);
 const quoted = (value: string) => `“${cleanName(value) || "Untitled"}”`;
-const listLabel = (name: string | null, id: string) => {
+/** `shared`: another list can have this name, so the ID follows it. */
+const listLabel = (name: string | null, id: string, shared = false) => {
   const clean = cleanName(name ?? "");
-  return clean ? `“${clean}”` : id;
+  return clean ? `“${clean}”${shared ? ` (${id})` : ""}` : id;
 };
+/** True when the owner cannot tell this list from another one by its name. A cut list of names is no proof that the name is unique. */
+export function sharesName(id: string, name: string, all: { lists: Array<{ uuid: string; title: string }>; truncated: boolean }): boolean {
+  const key = (value: string) => cleanName(value).toLowerCase();
+  return all.truncated || all.lists.some((list) => list.uuid !== id && key(list.title) === key(name));
+}
 
 /**
  * Text that a person cannot see or that changes the order of the words. The approval must show exactly what Warden creates,
@@ -74,10 +80,10 @@ const READ_LIST = "Read the Superlist list ";
  * cannot look like another field. Nothing is cut,
  * and every space stays, because spaces decide the structure of Markdown. Each surface must show them all.
  */
-export function createWords(call: CreateCall, listName: string | null): string {
+export function createWords(call: CreateCall, listName: string | null, shared = false): string {
   const checks = (call.notes?.match(/^[ \t]*(?:[-*+]|\d+[.)])[ \t]+\[[ xX]\][ \t]/gm) ?? []).length;
   return [
-    `${CREATE_LIST}${call.list === null ? "Inbox" : listLabel(listName, call.list)}`,
+    `${CREATE_LIST}${call.list === null ? "Inbox" : listLabel(listName, call.list, shared)}`,
     `Title: ${call.title}`,
     `Due: ${call.due === null ? "none" : dueWords(call.due)}`,
     ...(call.notes === null ? ["Notes: none"]
@@ -87,15 +93,21 @@ export function createWords(call: CreateCall, listName: string | null): string {
 
 export const readWords = {
   lists: "List your Superlist lists: names and dates only, no tasks",
-  list: (name: string, id: string) => `${READ_LIST}${listLabel(name, id)}: its tasks, due dates and the names of the lists in it`,
+  list: (name: string, id: string, shared = false) => `${READ_LIST}${listLabel(name, id, shared)}: its tasks, due dates and the names of the lists in it`,
   inbox: "Read your Superlist inbox: its tasks and due dates",
   task: (name: string) => `Read the Superlist task ${quoted(name)} and its notes`,
   search: (query: string) => `Search Superlist for ${quoted(query)}: names of tasks and lists only`,
 };
 
-/** Older requests included the ID on the list line. Keep every byte after that line. */
-export function approvalWords(words: string, call: CreateCall, name: string | null): string {
-  if (!call.list || !words.startsWith(CREATE_LIST)) return words;
+/** Older requests to read a list stored no name apart from the words, and "Untitled" for a list with no name. The ID replaces that word. */
+const UNNAMED_READ = `${READ_LIST}${quoted("")}:`;
+export function approvalReadWords(words: string, id: string, name: string | null): string {
+  return name === null && words.startsWith(UNNAMED_READ) ? `${READ_LIST}${id}:${words.slice(UNNAMED_READ.length)}` : words;
+}
+
+/** Older requests included the ID on the list line. Keep every byte after that line. `shared`: the ID is there on purpose. */
+export function approvalWords(words: string, call: CreateCall, name: string | null, shared = false): string {
+  if (shared || !call.list || !words.startsWith(CREATE_LIST)) return words;
   const end = words.indexOf("\n", CREATE_LIST.length);
   if (end < 0 || !words.slice(0, end).endsWith(` (${call.list})`)) return words;
   return CREATE_LIST + listLabel(name, call.list) + words.slice(end);
@@ -106,7 +118,12 @@ export function approvalResource(resource: string, question: string | null): str
   const id = listIdOf(resource);
   if (!id) return resource;
   for (const prefix of [CREATE_LIST, READ_LIST]) {
-    if (question?.startsWith(prefix)) return question.slice(prefix.length).match(/^“[^”\n]+”/u)?.[0] ?? id;
+    if (!question?.startsWith(prefix)) continue;
+    const field = question.slice(prefix.length);
+    const name = field.match(/^“[^”\n]+”/u)?.[0];
+    if (!name) return id;
+    const suffix = ` (${id})`;
+    return field.startsWith(suffix, name.length) ? name + suffix : name;
   }
   return id;
 }

@@ -76,8 +76,10 @@ export interface SuperlistOperation {
     call: SuperlistCall;
     /** What the owner sees. For a create: the list, the full title, the due date and the full notes. */
     words: string;
-    /** A create in a list: its name in the approval. */
+    /** A create in a list, or a read of one: its name in the approval. An older request to read a list has null. */
     list: string | null;
+    /** Another list could have the same name when Warden stored the request, so the words have the ID too. */
+    shared?: true;
   } | null;
 }
 

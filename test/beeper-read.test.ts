@@ -394,14 +394,14 @@ describe("a denied target in a list or a search that needs an approval", () => {
   });
 
   // Superlist clears the purpose with the content (PayloadCodec.finished). Beeper clears only the content (PayloadCodec.clean).
-  it("keeps the purpose in the request and in the audit log after the request is over", async () => {
+  it("keeps the purpose and the task ID in the request and in the audit log after the request is over", async () => {
     const s = await setup();
-    const id = (await ask(s, "search")).pending!.request_id;
+    const id = (await s.flow.search(s.ctx(), { query: "lunch", ...P, task_id: "task-7" })).pending!.request_id;
     s.app.owner.decide(id, "deny");
-    expect(s.app.pending.get(id)).toMatchObject({ purpose: P.purpose, payload: { payload: { finished: true } } });
+    expect(s.app.pending.get(id)).toMatchObject({ purpose: P.purpose, task_id: "task-7", payload: { payload: { finished: true } } });
     const entries = s.app.audit.page({ limit: 20, filter: { requestId: id } }).map(({ entry }) => entry);
     expect(entries.map((e) => e.tool)).toContain("owner_decision");
-    for (const entry of entries) expect(entry.purpose).toBe(P.purpose);
+    for (const entry of entries) expect(entry).toMatchObject({ purpose: P.purpose, task_id: "task-7" });
   });
 });
 

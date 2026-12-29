@@ -8,6 +8,7 @@ import { afterEach } from "vitest";
 import type { App } from "../../src/app.js";
 import { ChatApprover } from "../../src/approvals/chat.js";
 import { beeperChatUri, BEEPER_REQUEST_ITEM } from "../../src/beeper/uri.js";
+import { openDb } from "../../src/db.js";
 import { FakeApprover, makeApp } from "../helpers.js";
 
 export const TOKEN = "fictional-beeper-token-0001";
@@ -134,13 +135,13 @@ export function tempDir(): string {
   return dir;
 }
 
-/** An app with a connected fake Beeper. Telegram and Signal are chosen, Slack is not. */
-export async function setup(o: { select?: string[] | null; connect?: boolean; chat?: boolean; owner?: boolean } = {}) {
+/** An app with a connected fake Beeper. Telegram and Signal are chosen, Slack is not. `file`: the database is a file, so another connection can open it. */
+export async function setup(o: { select?: string[] | null; connect?: boolean; chat?: boolean; owner?: boolean; file?: boolean } = {}) {
   const beeper = await new FakeBeeper().start();
   onCleanup(() => beeper.stop());
   const clock = { now: new Date("2026-10-15T12:00:00Z") };
   const home = tempDir();
-  const app: App = makeApp({}, () => clock.now, { beeperHome: home });
+  const app: App = makeApp({}, () => clock.now, { beeperHome: home }, "", o.file ? openDb(join(tempDir(), "warden.db")) : undefined);
   onCleanup(() => app.close());
   if (o.connect !== false) await app.beeper!.admin.connect({ url: beeper.url, token: TOKEN });
   if (o.connect !== false && o.select !== null) await app.beeper!.admin.select(o.select ?? ["telegram", "signal"]);

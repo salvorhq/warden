@@ -150,6 +150,7 @@ While a request is open, Warden stores its text in its database.
 When the request ends, Warden clears the text, the search words and the names.
 If another version of Warden stored a request and this version cannot read it, you can only deny it. When it ends, Warden clears all its stored content.
 The audit log keeps the tool, the account ID, the chat ID, the length and the fingerprint.
+Warden also keeps the purpose and the task ID that the agent gave. They stay in the request and in the audit log after the request ends.
 
 SQLite can keep cleared text in an unused part of the database file for some time. An older backup also keeps what it had.
 

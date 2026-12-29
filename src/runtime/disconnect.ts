@@ -334,12 +334,20 @@ export function endBeeper(app: RulesApp, note: string, finish: () => void): numb
 
 /**
  * Starts a Beeper connection. As in replaceCredentials, the allow rules of an earlier connection go first, in a transaction of
- * their own, and only then the credentials are saved. It returns false, and saves nothing, when another command changed the connection between the two.
+ * their own, and only then the credentials are saved. It returns false, and saves nothing, when Beeper is connected already or when
+ * another command changed the connection between the two. `connected` reads the vault under the write lock, before any rule goes:
+ * a slow command can come here after another command connected, and the rules then belong to that connection.
+ * It throws when Warden cannot tell, and then no rule goes.
  */
-export function startBeeper(app: RulesApp, save: () => void): boolean {
-  const change = durably(app, () => { takeBeeperAllows(app, "Left from an earlier connection to Beeper"); return changeOf(app, "beeper"); });
+export function startBeeper(app: RulesApp, connected: () => boolean, save: () => void): boolean {
+  const change = durably(app, () => {
+    if (connected()) return undefined;
+    takeBeeperAllows(app, "Left from an earlier connection to Beeper");
+    return changeOf(app, "beeper");
+  });
+  if (change === undefined) return false;
   return durably(app, () => {
-    if (changeOf(app, "beeper") !== change) return false;
+    if (connected() || changeOf(app, "beeper") !== change) return false;
     countChange(app, ["beeper"]);
     save();
     return true;

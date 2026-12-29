@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
@@ -9,23 +9,44 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { accountNames } from "../src/beeper/account-names.js";
 import { BeeperClient, loopbackOrigin, supportsDrafts } from "../src/beeper/api.js";
 import { BeeperVault, type BeeperConnection } from "../src/beeper/credentials.js";
+import { BeeperSetupError } from "../src/beeper/errors.js";
 import { beeperAccounts, connectBeeper } from "../src/beeper/manage.js";
 import { openSends } from "../src/beeper/records.js";
 import { ALL_BEEPER, beeperAccountUri } from "../src/beeper/uri.js";
 import { initHome, runCli } from "../src/cli.js";
 import type { InStream } from "../src/cli/prompts.js";
+import { openDb } from "../src/db.js";
 import { startHttp } from "../src/http.js";
 import { localBeeper } from "../src/runtime/beeper.js";
-import { silentLogger } from "../src/ports/logger.js";
+import { memoryLogger, silentLogger } from "../src/ports/logger.js";
 import { createTenantContext } from "../src/hosted-entry.js";
 import { FakeBeeper, KIM, onCleanup, P, SAM, setup, tempDir, TOKEN } from "./helpers/fake-beeper.js";
-import { testConfig } from "./helpers.js";
+import { makeApp, testConfig } from "./helpers.js";
 import { hostedApp, hostedPorts } from "./helpers/hosted-app.js";
+
+/**
+ * close: the next closeSync closes the file and then reports an error, as a disk with a fault can. sync: each fsyncSync fails.
+ * open: openSync of this path fails. chmod: chmodSync of this path fails, as for a file of another user.
+ */
+const fault = vi.hoisted(() => ({ close: false, sync: false, open: "", chmod: "" }));
+vi.mock("node:fs", async (original) => {
+  const fs = await original<typeof import("node:fs")>();
+  const failed = (code: string, call: string) => Object.assign(new Error(`${code}: ${call}`), { code });
+  return { ...fs,
+    closeSync: (fd: number) => {
+      fs.closeSync(fd);
+      if (fault.close) { fault.close = false; throw failed("EIO", "close"); }
+    },
+    fsyncSync: (fd: number) => { if (fault.sync) throw failed("EIO", "fsync"); fs.fsyncSync(fd); },
+    openSync: (...args: Parameters<typeof fs.openSync>) => { if (args[0] === fault.open) throw failed("EMFILE", "open"); return fs.openSync(...args); },
+    chmodSync: (...args: Parameters<typeof fs.chmodSync>) => { if (args[0] === fault.chmod) throw failed("EPERM", "chmod"); fs.chmodSync(...args); },
+  };
+});
 
 const BEEPER_TOOLS = ["beeper_create_draft", "beeper_list_chats", "beeper_read_messages", "beeper_search_messages", "beeper_send_draft", "beeper_send_message"];
 const TEXT = "A text that nobody else may see";
 
-afterEach(() => { vi.unstubAllEnvs(); vi.unstubAllGlobals(); });
+afterEach(() => { Object.assign(fault, { close: false, sync: false, open: "", chmod: "" }); vi.unstubAllEnvs(); vi.unstubAllGlobals(); });
 
 describe("the address", () => {
   it("takes only a loopback address", () => {
@@ -187,6 +208,66 @@ describe("two connections", () => {
   });
 });
 
+/** Another Warden process on the same database and the same files, as the CLI is next to the daemon. It does not wait for a lock. */
+function otherProcess(s: Awaited<ReturnType<typeof setup>>) {
+  const db = openDb(s.app.db.name);
+  db.pragma("busy_timeout = 0");
+  const app = makeApp({}, () => s.clock.now, { beeperHome: s.home }, "", db);
+  onCleanup(() => app.close());
+  return app.beeper!.admin;
+}
+
+describe("two commands at the same time", () => {
+  it("refuses a connect that finishes after a newer connection, and keeps that connection and its rules", async () => {
+    const s = await setup({ connect: false, file: true });
+    // Both commands see no connection. Beeper answers the slow one only after the fast one saved its connection and the owner added a rule.
+    let release!: () => void;
+    const held = new Promise<void>((done) => { release = done; });
+    const slowFetch = (async (...args: Parameters<typeof fetch>) => { await held; return fetch(...args); }) as typeof fetch;
+    const slowApp = makeApp({}, () => s.clock.now, { beeperHome: s.home, beeperFetch: slowFetch }, "", openDb(s.app.db.name));
+    onCleanup(() => slowApp.close());
+    const slow = slowApp.beeper!.admin.connect({ url: s.beeper.url, token: TOKEN });
+    await s.app.beeper!.admin.connect({ url: s.beeper.url, token: TOKEN });
+    await s.app.beeper!.admin.select(["telegram"]);
+    s.rule(SAM, "allow");
+    const before = new BeeperVault(s.home).load()!;
+    const entries = s.audits().length;
+    release();
+    await expect(slow).rejects.toThrow("Another command changed the Beeper connection first");
+    expect(new BeeperVault(s.home).load()).toEqual(before);
+    expect(s.app.rules.list().map((r) => [r.resource, r.decision])).toEqual([[SAM, "allow"]]);
+    expect(s.audits()).toHaveLength(entries);
+  });
+
+  it("does not bring a connection back when another process disconnects during an account selection", async () => {
+    const s = await setup({ select: null, file: true });
+    const other = otherProcess(s);
+    // The other process disconnects at the worst moment: after the last check of the connection, and before the save.
+    const save = BeeperVault.prototype.save;
+    let disconnected: Promise<unknown> | undefined;
+    const spy = vi.spyOn(BeeperVault.prototype, "save").mockImplementation(function (this: BeeperVault, value) {
+      disconnected = other.disconnect().catch((error: unknown) => error);
+      save.call(this, value);
+    });
+    onCleanup(() => spy.mockRestore());
+    expect(await s.app.beeper!.admin.select(["telegram"])).toBe(1);
+    // The lock of the selection stops the disconnect. It runs after the selection, and it removes the connection then.
+    expect(await disconnected).toMatchObject({ code: "SQLITE_BUSY" });
+    expect(await other.disconnect()).toEqual({ rules: 0 });
+    expect(s.app.beeper!.status().state).toBe("not_connected");
+  });
+
+  it("saves no selection when another process disconnected before the last check", async () => {
+    const s = await setup({ select: null, file: true });
+    const other = otherProcess(s);
+    let disconnected: Promise<unknown> | undefined;
+    s.beeper.before = (call) => { if (call.path === "/v1/accounts") disconnected = other.disconnect(); };
+    await expect(s.app.beeper!.admin.select(["telegram"])).rejects.toThrow("Beeper is not connected");
+    expect(await disconnected).toEqual({ rules: 0 });
+    expect(s.app.beeper!.status().state).toBe("not_connected");
+  });
+});
+
 describe("disconnect", () => {
   it("deletes each Allow rule from every source, and keeps Deny and Ask rules", async () => {
     const s = await setup();
@@ -218,6 +299,131 @@ describe("disconnect", () => {
     expect(s.audits()).toHaveLength(before);
     expect(s.app.beeper!.status().state).toBe("ok");
     expect(await s.app.beeper!.admin.disconnect()).toEqual({ rules: 1 });
+  });
+
+  it("finishes when the token file is deleted and the key file is not", async () => {
+    const s = await setup();
+    s.rule(SAM, "allow");
+    const id = (await s.flow.sendMessage(s.ctx(), { chat: SAM, text: TEXT, ...P })).pending!.request_id;
+    // A folder in the place of the key file: the deletion of the token file works, and the deletion of the key file fails.
+    rmSync(join(s.home, "key"));
+    mkdirSync(join(s.home, "key"));
+    expect(await s.app.beeper!.admin.disconnect()).toEqual({ rules: 1 });
+    expect(readdirSync(s.home)).toEqual(["key"]);
+    expect(s.app.beeper!.status().state).toBe("not_connected");
+    expect(s.app.rules.list()).toEqual([]);
+    expect(s.app.pending.get(id)!.items[0]!.state).toBe("denied");
+    expect(s.stored()).not.toContain(TEXT);
+  });
+
+  it("finishes when the token file is deleted and the folder reports an error after it", async () => {
+    const s = await setup();
+    s.rule(SAM, "allow");
+    const id = (await s.flow.sendMessage(s.ctx(), { chat: SAM, text: TEXT, ...P })).pending!.request_id;
+    fault.close = true;
+    expect(await s.app.beeper!.admin.disconnect()).toEqual({ rules: 1 });
+    expect(fault.close).toBe(false);
+    expect(readdirSync(s.home)).toEqual([]);
+    expect(s.app.beeper!.status().state).toBe("not_connected");
+    expect(s.app.rules.list()).toEqual([]);
+    expect(s.app.pending.get(id)!.items[0]!.state).toBe("denied");
+    expect(s.stored()).not.toContain(TEXT);
+  });
+
+  it.each([
+    ["sync the folder", (_home: string) => { fault.sync = true; }, "EIO"],
+    ["open the folder to sync it", (home: string) => { fault.open = home; }, "EMFILE"],
+  ])("finishes and writes a log line when it cannot %s after the token file is deleted", async (_name, breakIt, code) => {
+    const s = await setup();
+    s.rule(SAM, "allow");
+    const lines = vi.spyOn(console, "error").mockImplementation(() => {});
+    onCleanup(() => lines.mockRestore());
+    breakIt(s.home);
+    expect(await s.app.beeper!.admin.disconnect()).toEqual({ rules: 1 });
+    expect(lines.mock.calls.flat().filter((line) => String(line).includes("beeper_"))).toEqual([`[warden] beeper_removal_not_synced code="${code}"`]);
+    expect(readdirSync(s.home)).toEqual([]);
+    expect(s.app.beeper!.status().state).toBe("not_connected");
+    expect(s.app.rules.list()).toEqual([]);
+  });
+
+  it("writes no log line for a disconnect that has no error, or that has no folder", () => {
+    const logger = memoryLogger();
+    const home = tempDir();
+    writeFileSync(join(home, "credentials.enc"), "{}", { mode: 0o600 });
+    new BeeperVault(home, logger).remove();
+    new BeeperVault(join(home, "absent"), logger).remove();
+    expect(readdirSync(home)).toEqual([]);
+    expect(logger.events).toEqual([]);
+  });
+
+  it.skipIf(process.getuid?.() === 0)("a folder that Warden cannot access stops a new connection, and keeps the old one and its rules", async () => {
+    const s = await setup();
+    s.rule(SAM, "allow");
+    const before = new BeeperVault(s.home).load();
+    const entries = s.audits().length;
+    chmodSync(s.home, 0o000);
+    try {
+      await expect(s.app.beeper!.admin.connect({ url: s.beeper.url, token: TOKEN })).rejects.toThrow("Warden cannot access its Beeper files (EACCES). The connection did not change.");
+    } finally { chmodSync(s.home, 0o700); }
+    expect(s.app.rules.list().map((r) => [r.resource, r.decision])).toEqual([[SAM, "allow"]]);
+    expect(s.audits()).toHaveLength(entries);
+    expect(new BeeperVault(s.home).load()).toEqual(before);
+  });
+
+  it.each([
+    ["uses a valid key file", (key: string) => writeFileSync(key, `${"ab".repeat(32)}\n`, { mode: 0o600 }), true],
+    ["replaces a damaged key file", (key: string) => writeFileSync(key, "not a key", { mode: 0o600 }), false],
+    ["replaces a key file that it cannot read", (key: string) => writeFileSync(key, `${"ab".repeat(32)}\n`, { mode: 0o000 }), process.getuid?.() === 0],
+  ])("a new connection %s that an earlier one left", async (_name, leave, kept) => {
+    const s = await setup({ connect: false });
+    const key = join(s.home, "key");
+    leave(key);
+    await s.app.beeper!.admin.connect({ url: s.beeper.url, token: TOKEN });
+    expect(new BeeperVault(s.home).load()!.token).toBe(TOKEN);
+    expect(readFileSync(key, "utf8").trim() === "ab".repeat(32)).toBe(kept);
+    expect(statSync(key).mode & 0o777).toBe(0o600);
+  });
+
+  it("a new connection replaces an old key file that Warden can read but cannot make private", async () => {
+    const s = await setup({ connect: false });
+    const key = join(s.home, "key");
+    writeFileSync(key, `${"ab".repeat(32)}\n`);
+    chmodSync(key, 0o644);
+    fault.chmod = key;
+    await s.app.beeper!.admin.connect({ url: s.beeper.url, token: TOKEN });
+    expect(new BeeperVault(s.home).load()!.token).toBe(TOKEN);
+    expect(readFileSync(key, "utf8").trim()).not.toBe("ab".repeat(32));
+    expect(statSync(key).mode & 0o777).toBe(0o600);
+  });
+
+  it("does not save with, or replace, the key of a stored connection that Warden cannot make private", async () => {
+    const s = await setup();
+    const key = join(s.home, "key");
+    const vault = new BeeperVault(s.home);
+    const before = vault.load()!;
+    const files = () => ["key", "credentials.enc"].map((name) => readFileSync(join(s.home, name), "utf8"));
+    const old = files();
+    chmodSync(key, 0o644);
+    fault.chmod = key;
+    expect(() => vault.save({ ...before, accounts: [] })).toThrow("Warden cannot read its Beeper connection.");
+    expect(files()).toEqual(old);
+    fault.chmod = "";
+    expect(new BeeperVault(s.home).load()).toEqual(before);
+  });
+
+  it("tells the owner how to connect again when the key file that stayed cannot be replaced", async () => {
+    const s = await setup();
+    const key = join(s.home, "key");
+    rmSync(key);
+    mkdirSync(key);
+    await s.app.beeper!.admin.disconnect();
+    const failed = await s.app.beeper!.admin.connect({ url: s.beeper.url, token: TOKEN }).catch((e: Error) => e);
+    expect(failed).toBeInstanceOf(BeeperSetupError);
+    expect((failed as Error).message).toBe(`Warden cannot use or replace its old Beeper key at ${key}. Delete it, then connect Beeper again.`);
+    expect(readdirSync(s.home)).toEqual(["key"]);
+    rmSync(key, { recursive: true });
+    await s.app.beeper!.admin.connect({ url: s.beeper.url, token: TOKEN });
+    expect(s.app.beeper!.status().state).toBe("ok");
   });
 
   it("deletes the Allow rules that an earlier connection left before a new connection starts, and keeps Deny and Ask rules", async () => {

@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { mkdirSync, readFileSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -133,6 +133,15 @@ describe("the Integrations page", () => {
     const wrong = await w.post("/beeper/connect", [["url", w.beeper.url], ["token", `${TOKEN}-wrong`]]);
     expect(wrong.body).toContain("Beeper refused the token.");
     for (const r of [remote, wrong]) expect(r.body).not.toContain(TOKEN);
+  });
+
+  it("shows what to do when an old key stops the connection", async () => {
+    const w = await web({ connect: false });
+    mkdirSync(join(w.home, "key"));
+    const failed = await w.post("/beeper/connect", [["url", w.beeper.url], ["token", TOKEN]]);
+    expect(failed.status).toBe(400);
+    expect(failed.body).toContain("Delete it, then connect Beeper again.");
+    expect(failed.body).not.toContain(TOKEN);
   });
 
   it("does not replace a connection, and refuses a form without the CSRF token", async () => {

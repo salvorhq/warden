@@ -10,8 +10,10 @@ import { sha256 } from "./text.js";
 
 /** Runs the end of a connection (src/runtime/disconnect.ts): it deletes the Allow rules with this audit note, then runs `finish`, in one transaction. It returns the number of deleted rules. */
 export type EndConnection = (note: string, finish: () => void) => number;
-/** Runs the start of a connection (src/runtime/disconnect.ts). false: another command changed the connection, and nothing was saved. */
+/** Runs the start of a connection (src/runtime/disconnect.ts). false: Beeper is connected already, or another command changed the connection, and nothing was saved. */
 export type StartConnection = (save: () => void) => boolean;
+/** Runs work under the write lock that a disconnect holds too (underWriteLock in src/db.ts). */
+export type UnderLock = <T>(work: () => T) => T;
 
 /** What the owner pages show. Local facts only, never the token. */
 export interface BeeperStatus {
@@ -76,9 +78,9 @@ export async function beeperAccounts(vault: BeeperVault, fetchImpl: typeof fetch
 /**
  * Replaces the selection. An ID that Beeper does not have now is refused, and nothing changes. `connection`: the one that gave the
  * list to the owner, with the people in it. A choice for an earlier connection or person never counts for a later one, because both can
- * use the same account ID.
+ * use the same account ID. The last check and the save run under `lock`, so a disconnect in another process cannot come between them.
  */
-export async function selectBeeperAccounts(vault: BeeperVault, ids: readonly string[], fetchImpl: typeof fetch, connection?: string): Promise<number> {
+export async function selectBeeperAccounts(vault: BeeperVault, ids: readonly string[], fetchImpl: typeof fetch, lock: UnderLock, connection?: string): Promise<number> {
   const before = connected(vault);
   const changed = () => new BeeperSetupError("The Beeper connection changed. Choose the accounts again.");
   if (connection !== undefined && connection.split(".")[0] !== before.connection) throw changed();
@@ -89,13 +91,15 @@ export async function selectBeeperAccounts(vault: BeeperVault, ids: readonly str
   if (wanted.size && connection !== undefined && choicesOf(before.connection, listed, [])[0]?.connection !== connection) throw new BeeperSetupError("The accounts in Beeper changed. Choose the accounts again.");
   const found = listed.filter((a) => wanted.has(a.id));
   if (found.length !== wanted.size) throw new BeeperSetupError("Beeper does not have one of these accounts now. Nothing changed.");
-  const current = connected(vault);
-  if (current.connection !== before.connection) throw changed();
   const accounts = found.map(({ id, network, user, named, userId }) => {
     if (userId === null) throw new BeeperSetupError("Beeper does not say who uses one of these accounts. Nothing changed.");
     return { id, network, user, named, userId };
   });
-  vault.save({ ...current, accounts });
+  lock(() => {
+    const current = connected(vault);
+    if (current.connection !== before.connection) throw changed();
+    vault.save({ ...current, accounts });
+  });
   return found.length;
 }
 

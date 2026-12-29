@@ -4,6 +4,7 @@ import { BeeperFlow } from "../beeper/flow.js";
 import { BeeperPolicy } from "../beeper/policy.js";
 import { beeperRecords } from "../beeper/records.js";
 import { BeeperVault } from "../beeper/credentials.js";
+import { underWriteLock } from "../db.js";
 import { beeperResumeFields, registerBeeperTools } from "../mcp/beeper.js";
 import type { BeeperPort } from "../ports/beeper.js";
 import type { Logger } from "../ports/logger.js";
@@ -33,10 +34,10 @@ export function localBeeper(o: { dir: string; db: App["db"]; now: () => Date; lo
         registerTools: (server, context) => registerBeeperTools(server, flow, context, sweep),
         admin: {
           status: async () => status(),
-          connect: (input) => connectBeeper(vault, input, fetchImpl, o.now(), (save) => startBeeper(parts, save)),
+          connect: (input) => connectBeeper(vault, input, fetchImpl, o.now(), (save) => startBeeper(parts, () => vault.present(), save)),
           accounts: () => beeperAccounts(vault, fetchImpl),
           names: (resources) => flow.targetNames(resources),
-          select: (ids, connection) => selectBeeperAccounts(vault, ids, fetchImpl, connection),
+          select: (ids, connection) => selectBeeperAccounts(vault, ids, fetchImpl, underWriteLock(o.db), connection),
           disconnect: async () => disconnectBeeper({ vault, end: (note, finish) => endBeeper(parts, note, finish), audit, pending, now: o.now }),
         },
         close: () => clearInterval(timer),

@@ -632,7 +632,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     // The form can hold an exact Beeper target that no rule has yet. It shows the name, so this one lookup comes before the page.
     const target = form.values?.target ?? (form.query?.get("open") === "add" ? form.query.get("resource") : null) ?? "";
     if (hasBeeper && isBeeperResource(target) && !known.has(target)) {
-      known = mergeNames(known, [], [], [], await listWithin(() => beeperTargets([target])));
+      known = mergeNames(known, [], [], [], [], await listWithin(() => beeperTargets([target])));
       await c.current();
     }
     return c.show(status, status === 404 ? "Not found" : "Rules", "rules",

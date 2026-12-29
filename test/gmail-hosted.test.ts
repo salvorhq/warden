@@ -32,7 +32,7 @@ describe("a hosted context without the port has no Gmail write path", () => {
     await client.close(); await server.close();
   });
 
-  it("localAdmin reports no Gmail write access and refuses each Gmail change rule in the hosted profile only", async () => {
+  it("localAdmin reports no Gmail write access and refuses each Gmail change rule in the hosted profile only, except an ask and a deny for new drafts", async () => {
     for (const hosted of [true, false]) {
       const app = makeApp({}, undefined, { googleFetch: noGoogleFetch, ...(hosted ? { ports: { profile: HOSTED } } : {}) });
       app.emailAccounts.add("work", "alex@salvor.example", "api");
@@ -47,17 +47,22 @@ describe("a hosted context without the port has no Gmail write path", () => {
         }
         const input = (operation: string) => ({ agent: "*", decision: "deny", operation, note: "" }) as never;
         const kept = await admin.rules.create("email:work:*", input("*"));
-        for (const operation of ["create", "update", "move", "delete"]) {
+        const drafts = await admin.rules.create("email:work:*", input("create"));
+        if (hosted) {
+          await expect(admin.rules.update(drafts.id, { ...input("create") as object, decision: "allow" } as never)).rejects.toThrow("A new Gmail draft needs no Allow rule.");
+          expect(await admin.rules.update(drafts.id, { ...input("create") as object, decision: "ask" } as never)).toMatchObject({ decision: "ask", operation: "create" });
+        }
+        for (const operation of ["update", "move", "delete"]) {
           if (!hosted) { await admin.rules.create("email:work:*", input(operation)); continue; }
           await expect(admin.rules.create("email:work:*", input(operation))).rejects.toThrow(/rules can limit changes of this kind/);
           await expect(admin.rules.update(kept.id, input(operation))).rejects.toThrow(/rules can limit changes of this kind/);
         }
-        expect(await admin.rules.list()).toHaveLength(hosted ? 1 : 5);
+        expect(await admin.rules.list()).toHaveLength(hosted ? 2 : 5);
       } finally { close(); app.close(); }
     }
   });
 
-  it("the rule forms have no Gmail write words, and self-hosted Warden has them", async () => {
+  it("the rule forms name new drafts and no other Gmail change, and self-hosted Warden names each one", async () => {
     const HOST = "owner.warden.example";
     for (const hosted of [true, false]) {
       const app = makeApp({}, undefined, { googleFetch: noGoogleFetch, ...(hosted ? { ports: { profile: HOSTED } } : {}) });
@@ -77,14 +82,16 @@ describe("a hosted context without the port has no Gmail write path", () => {
         const edit = await get(`/rules/${id}/edit`);
         const pages = [edit, await get(`/rules/${notion.id}/edit`), await get("/rules"), await get("/audit")];
         const all = pages.join("\n");
-        const words = ['data-source="gmail"', "|gmail", "save new drafts in", "saves new drafts in", "change drafts in", "change labels in", "delete drafts or trash messages in", "Gmail drafts", "Gmail labels", "read, change or send"];
+        const words = ['data-source="gmail"', "|gmail", "change drafts in", "change labels in", "delete drafts or trash messages in", "Gmail labels", "read, change or send"];
+        // The owner can set an ask or a deny for new drafts in both products (HAR-130).
+        for (const word of ["save new drafts in", "saves new drafts in", "Gmail drafts"]) expect(all, word).toContain(word);
         for (const word of words) {
           if (hosted) expect(all, word).not.toContain(word);
           else expect(all.replaceAll("&quot;", '"').replaceAll("&#34;", '"'), word).toContain(word);
         }
-        // The email form of the hosted service offers no change. The form of another integration does.
+        // The email form of the hosted service offers a new draft and no other change. The form of another integration offers each one.
         for (const operation of ["create", "update", "move", "delete"]) {
-          expect(edit.includes(`<option value="${operation}"`), operation).toBe(!hosted);
+          expect(edit.includes(`<option value="${operation}"`), operation).toBe(!hosted || operation === "create");
           expect(pages[1]).toContain(`<option value="${operation}"`);
         }
         expect(edit).toContain('<option value="search"');
@@ -93,10 +100,13 @@ describe("a hosted context without the port has no Gmail write path", () => {
     }
   });
 
-  it("the default rule changes still refuse each Gmail change rule", () => {
+  it("the default rule changes still refuse each Gmail change rule, except an ask and a deny for new drafts", () => {
     const { app, db } = hostedApp();
     const changes = new RuleChanges(db, app.rules, app.audit);
-    for (const operation of ["create", "update", "move", "delete"]) {
+    const draft = (decision: string) => changes.create("email:work:*", { agent: "*", decision, operation: "create", note: "" } as never);
+    expect(() => draft("allow")).toThrow("A new Gmail draft needs no Allow rule. Choose Deny or Ask.");
+    expect(draft("ask")).toMatchObject({ decision: "ask", operation: "create" });
+    for (const operation of ["update", "move", "delete"]) {
       expect(() => changes.create("email:work:*", { agent: "*", decision: "deny", operation, note: "" } as never)).toThrow(/rules can limit changes of this kind/);
     }
   });

@@ -12,11 +12,12 @@ import { initHome, runCli } from "../src/cli.js";
 import {
   approvalDetailParts, auditClock, renderAgentCreated, renderAgentUpdated, renderApprovalDecision, renderApprovalDetail, renderAuditTail, renderAuditVerify,
 } from "../src/cli/detail-views.js";
-import { renderApprovals } from "../src/cli/list-views.js";
+import { fitExactText, renderApprovals } from "../src/cli/list-views.js";
 import { open } from "../src/cli/shared.js";
 import { createUi, plainUi, type Ui } from "../src/cli/ui.js";
 import { BEEPER_REQUEST_ITEM } from "../src/beeper/uri.js";
-import { CALENDAR_REQUEST_ITEM, MESSAGE_QUERY_ITEM } from "../src/messages/types.js";
+import { cardText } from "../src/gmail/text.js";
+import { CALENDAR_REQUEST_ITEM, GMAIL_REQUEST_ITEM, MESSAGE_QUERY_ITEM } from "../src/messages/types.js";
 import { PendingStore } from "../src/pending.js";
 
 const terminal = (columns: number, ascii = false) => createUi({
@@ -646,5 +647,49 @@ describe("detail commands through runCli", () => {
     expect(raw[0]).toMatch(/^Agent "other" created\. Token \(shown once, store it now\):\nwdn_[A-Za-z0-9_-]{43}$/);
     expect(await run("agent approval other owner", pipe)).toEqual(['Agent "other" uses owner approval. Reconnect the client.']);
     expect(await run("agent rename other last", pipe)).toEqual(['Renamed "other" to "last". The token is unchanged. Reconnect the client.']);
+  });
+});
+
+describe("the text of a Gmail change", () => {
+  const gmail = (subject: string, body: string): OwnerSummary => ({ ...request, operation: { op: "gmail_send_message", args: {} }, items: [{ ...item, resource: GMAIL_REQUEST_ITEM }],
+    question: cardText({ headline: "Send a new email.", rows: [{ label: "Subject", value: subject }], blocks: [{ label: "Body", value: body }] }) });
+  const views = (value: OwnerSummary, view: Ui) => {
+    const parts = approvalDetailParts(view, value);
+    return [renderApprovalDetail(view, value), [...parts.fixed, ...parts.body]].map((lines) => lines.map(strip));
+  };
+
+  it("keeps repeated spaces, the indentation, tabs and empty lines exactly", () => {
+    for (const lines of views(gmail("Two  spaces   here", "def f():\n    return  1\n\n\tone\ttwo  \nend"), ui)) {
+      const at = lines.findIndex((line) => line.includes("Send a new email."));
+      expect(lines[at]).toBe("  Question   │ Send a new email.");
+      const quoted = lines.filter((line) => line.startsWith("             │ "));
+      expect(quoted.slice(0, 7)).toEqual(["Subject: Two  spaces   here", "Body:", "| def f():", "|     return  1", "| ", "| \tone\ttwo  ", "| end"].map((line) => `             │ ${line}`));
+    }
+  });
+
+  it("wraps a long line without a lost character", () => {
+    const value = `| ${"word  and\ttab   ".repeat(20)}${"x".repeat(100)}  é日本`;
+    const lines = fitExactText(value, 40, 15, "~~");
+    expect(lines.length).toBeGreaterThan(5);
+    expect(lines.map((line, i) => i ? line.slice(2) : line).join("")).toBe(value);
+    for (const line of lines) {
+      let column = 15;
+      for (const char of line) column += char === "\t" ? 8 - column % 8 : char.codePointAt(0)! > 127 ? 2 : 1;
+      expect(column).toBeLessThanOrEqual(55);
+    }
+  });
+
+  it("removes escape codes and control characters", () => {
+    expect(fitExactText("a\x1b[31m  red\x1b[0m\x07\tb\u202ec\x9b", 80, 0)).toEqual(["a  red \tb c "]);
+    expect(fitExactText("\x1b]0;title\x07x\x1b[2J", 80, 0).join("")).not.toMatch(/[\x00-\x08\x0a-\x1f\x7f-\x9f]/);
+  });
+
+  it("shows a valid draft near the limit with very many line breaks", () => {
+    const body = "a\n".repeat(45_000) + "\n".repeat(90_000);
+    expect(body).toHaveLength(180_000);
+    for (const lines of views(gmail("Long", body), ui)) {
+      expect(lines.filter((line) => line === "             │ | a")).toHaveLength(45_000);
+      expect(lines.filter((line) => line === "             │ | ")).toHaveLength(90_001);
+    }
   });
 });

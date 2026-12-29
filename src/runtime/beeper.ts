@@ -7,12 +7,13 @@ import { BeeperVault } from "../beeper/credentials.js";
 import { beeperResumeFields, registerBeeperTools } from "../mcp/beeper.js";
 import type { BeeperPort } from "../ports/beeper.js";
 import type { Logger } from "../ports/logger.js";
-import type { SqlDatabase } from "../ports/sql.js";
+import type { App } from "../app.js";
+import { endBeeper, startBeeper } from "./disconnect.js";
 
 /** A request that ends clears its text. This timer ends the requests that nobody opens again. It starts with the first open request. */
 const SWEEP_MS = 60_000;
 
-export function localBeeper(o: { dir: string; db: SqlDatabase; now: () => Date; logger: Logger; fetchImpl?: typeof fetch }): BeeperPort {
+export function localBeeper(o: { dir: string; db: App["db"]; now: () => Date; logger: Logger; fetchImpl?: typeof fetch }): BeeperPort {
   const vault = new BeeperVault(o.dir, o.logger);
   const fetchImpl = o.fetchImpl ?? fetch;
   return {
@@ -25,17 +26,18 @@ export function localBeeper(o: { dir: string; db: SqlDatabase; now: () => Date; 
       // A request of an earlier run can still be open.
       if (watch && pending.hasOpen("beeper")) arm();
       const status = () => beeperStatus(vault);
+      const parts = { db: o.db, rules, audit, now: o.now };
       return {
         flow, resumeFields: beeperResumeFields, status,
         tools: { id: "beeper", dir: o.dir, stamp: () => vault.version(), available: () => flow.available() },
         registerTools: (server, context) => registerBeeperTools(server, flow, context, sweep),
         admin: {
           status: async () => status(),
-          connect: (input) => connectBeeper(vault, input, fetchImpl, o.now()),
+          connect: (input) => connectBeeper(vault, input, fetchImpl, o.now(), (save) => startBeeper(parts, save)),
           accounts: () => beeperAccounts(vault, fetchImpl),
           names: (resources) => flow.targetNames(resources),
           select: (ids, connection) => selectBeeperAccounts(vault, ids, fetchImpl, connection),
-          disconnect: async () => disconnectBeeper({ vault, db: o.db, rules, audit, pending, now: o.now }),
+          disconnect: async () => disconnectBeeper({ vault, end: (note, finish) => endBeeper(parts, note, finish), audit, pending, now: o.now }),
         },
         close: () => clearInterval(timer),
       };

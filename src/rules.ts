@@ -54,10 +54,12 @@ export const isRuleOf = (version: string, r: RuleRow): boolean => version.starts
 /**
  * The shared connector prep: the one list of rule operations. The rules table CHECK list and its rebuild in db.ts
  * use it too, so a connector branch never keeps its own list. `transcript` and `private_notes` are Granola's.
- * The writes serve Notion, Google Calendar and Google Drive; src/web/rule-changes.ts limits each write to its sources.
+ * The writes serve Notion, Google Calendar, Google Drive and self-hosted Gmail; src/web/rule-changes.ts limits each write to its sources.
+ * `copy` and `restore` are the opt-ins for Google Drive in self-hosted Warden.
  */
 export const RULE_OPERATIONS: readonly RuleOperation[] = [
   "*", "search", "read", "digest", "transcript", "private_notes", "create", "update", "move", "comment", "delete",
+  "copy", "restore",
 ];
 const OPERATIONS = new Set<string>(RULE_OPERATIONS);
 

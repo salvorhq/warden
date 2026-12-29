@@ -97,7 +97,7 @@ describe("queue first", () => {
     ["the URL mode only", { elicitation: { url: {} } }],
   ] as Array<[string, ClientCapabilities]>)("a client with %s gets no form, and its call waits for the owner", async (_name, capabilities) => {
     const { app, url } = await serve(LONG);
-    const c = await connect(url, app.agents.add("plain").token, capabilities);
+    const c = await connect(url, app.agents.add("plain", { approvalMode: "owner" }).token, capabilities);
     const reply = c.dob();
     const id = await waitingId(app);
     await staysOpen(reply);
@@ -185,9 +185,9 @@ describe("the first answer wins", () => {
     expect(await reply).toMatchObject({ status: "not_available", items: [], pending: null });
   });
 
-  it.each(["decline", "cancel"] as const)("a %s of the form denies the request for the owner too", async (action) => {
+  it.each(["decline", "cancel"] as const)("without chat approval, a %s of the form denies the request for the owner too", async (action) => {
     const { app, url } = await serve(LONG);
-    const c = await connect(url, app.agents.add("forms").token);
+    const c = await connect(url, app.agents.add("forms", { approvalMode: "owner" }).token);
     const reply = c.dob();
     const form = await openForm(c.forms);
     const id = await waitingId(app);
@@ -475,7 +475,7 @@ describe("the call stays open for the owner", () => {
 
   it("the request ends before the wait does: the call ends at the expiry", async () => {
     const { app, url } = await serve(LONG);
-    const c = await connect(url, app.agents.add("plain").token, {});
+    const c = await connect(url, app.agents.add("plain", { approvalMode: "owner" }).token, {});
     const create = app.pending.create.bind(app.pending);
     vi.spyOn(app.pending, "create").mockImplementation((input) => create(input, 0.5 / 3600));
     const started = Date.now();
@@ -485,7 +485,7 @@ describe("the call stays open for the owner", () => {
 
   it.each(["a cancel of the call", "a closed connection"] as const)("%s ends the wait at once, claims nothing and leaves the request open", async (how) => {
     const { app, url } = await serve(LONG);
-    const agent = app.agents.add("plain");
+    const agent = app.agents.add("plain", { approvalMode: "owner" });
     const c = await connect(url, agent.token, {});
     if (how === "a cancel of the call") {
       const abort = new AbortController();
@@ -564,21 +564,21 @@ describe("the call stays open for the owner", () => {
   });
 });
 
-describe("approve_request is an explicit choice of the owner", () => {
+describe("chat approval is on, unless the owner turned it off", () => {
   const tools = async (url: URL, token: string) => (await (await connect(url, token)).client.listTools()).tools.map((tool) => tool.name);
 
-  it("a new agent and a legacy native agent do not get it, and the chat option gives it", async () => {
+  it("a new agent and a legacy native agent get approve_request, and an agent in owner mode does not", async () => {
     const { app, url } = await serve("sync_wait_seconds: 0");
     const fresh = app.agents.add("fresh");
     const legacy = app.agents.add("legacy");
     // The row that an older version wrote for native approval.
     app.db.prepare("UPDATE agents SET native_approval = 1, chat_approval = 1 WHERE id = 'legacy'").run();
-    const chat = app.agents.add("chat", { chatApproval: true });
-    expect(await tools(url, fresh.token)).not.toContain("approve_request");
-    expect(await tools(url, legacy.token)).not.toContain("approve_request");
-    expect(await tools(url, chat.token)).toContain("approve_request");
-    // The legacy agent works like each other agent: the request waits for the owner.
-    const c = await connect(url, legacy.token, {});
+    const off = app.agents.add("off", { approvalMode: "owner" });
+    expect(await tools(url, fresh.token)).toContain("approve_request");
+    expect(await tools(url, legacy.token)).toContain("approve_request");
+    expect(await tools(url, off.token)).not.toContain("approve_request");
+    // Without it, the request waits for the owner.
+    const c = await connect(url, off.token, {});
     const first = await c.dob();
     expect(first.pending!.message).not.toContain("approve_request");
     app.owner.decide(first.pending!.request_id, "allow_once");

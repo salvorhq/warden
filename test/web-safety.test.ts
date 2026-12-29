@@ -11,11 +11,12 @@ import { LocalConfigProvider } from "../src/ports/config.js";
 import { localAdmin } from "../src/runtime/local-admin.js";
 import { WebOriginPolicy } from "../src/transports/origin.js";
 import { DiskAssetManifest } from "../src/web/assets.js";
+import { connectionMark, disconnectIntegration, replaceCredentials } from "../src/runtime/disconnect.js";
 import { ensureWebToken } from "../src/web/auth.js";
 import { LocalOwnerAuth } from "../src/web/owner-auth.js";
 import { removalVersions, vaultDefaultOf } from "../src/web/pages/rules.js";
 import { contextFor, itemStates, openWorld } from "./golden/worlds.js";
-import { FakeApprover, makeApp } from "./helpers.js";
+import { connectGoogle, FakeApprover, makeApp } from "./helpers.js";
 import { confirmationDialog } from "./web-confirmation.js";
 
 /** Stage A of the web audit: hosted rule changes, the confirmation without a script, and the error pages. */
@@ -30,7 +31,7 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-function open(app: App = makeApp(), extra: Partial<WebFetchOptions> = {}) {
+function open(app: App = connectGoogle(makeApp()), extra: Partial<WebFetchOptions> = {}) {
   const dir = mkdtempSync(join(tmpdir(), "warden-web-safety-"));
   cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
   const own = localAdmin(app, { settings: new LocalConfigProvider(join(dir, "config.yaml")), webTokenPath: join(dir, "web-token") });
@@ -147,7 +148,7 @@ describe("a destructive form without the confirmation", () => {
     }
     expect(new Set(asked).size).toBe(rules.length);
     // A target that the sentence names already is not named again.
-    for (const [resource, words] of [["email://domain/bank.example", "emails from anyone at bank.example."], ["email:work2:*", "email in your work2 account."], ["vault://person/home_address", "“person home address”."]] as const) {
+    for (const [resource, words] of [["email://domain/bank.example", "email with anyone at bank.example."], ["email:work2:*", "email in your work2 account."], ["vault://person/home_address", "“person home address”."]] as const) {
       const { id } = await t.admin.rules.create(resource, { agent: "codex", decision: "deny", operation: "*", note: "" });
       const { question } = confirmForm((await t.post(`/rules/${id}/delete`)).body);
       expect(question).toContain(words);
@@ -330,6 +331,7 @@ describe("a destructive form without the confirmation", () => {
       for (let n = 0; n < count; n++) await t.admin.rules.create(resource, { ...rule, agent: `agent-${n}`, decision });
     };
     // More agents than the text names, each with a rule for a digest of all of Granola.
+    vi.spyOn(t.app, "granolaStatus").mockReturnValue({ state: "ok" });
     const meeting = await t.admin.rules.create("granola:meeting:m1", { ...rule, agent: "*" });
     await all("granola:*", "allow", 5);
     expect(await swap(meeting.id, "granola:*", "allow", "agent-4", "agent-x")).toBe(true);
@@ -405,7 +407,6 @@ describe("a destructive form without the confirmation", () => {
   it("full Drive access: the modal and the confirmation page ask the same question for each agent", async () => {
     const t = open();
     for (const id of ["codex", "work-bot"]) t.app.agents.add(id);
-    t.app.emailAccounts.add("work", "alex@work.example", "api");
     t.app.emailAccounts.setStatus("work", "ok");
     t.app.googleTokens.save("work", { access_token: "at", refresh_token: "rt", expires_at: Date.now() + 3_600_000, scope: "https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/drive.readonly" });
     // An agent without a token that still has a rule has the same name, so the pages add the ID.
@@ -677,7 +678,8 @@ describe("hosted rules and Drive access", () => {
     const t = open(makeApp(), extra);
     t.app.agents.add("codex");
     for (const [resource, agent, decision] of [["gdrive:*", "codex", "ask"], ["gdrive:folder:abc123DEF", "codex", "allow"], ["email:*", "*", "deny"], ["email://domain/bank.example", "codex", "allow"]] as const) {
-      await t.admin.rules.create(resource, { agent, decision, operation: "*", note: "" });
+      // Straight into the store: most of these pages show an integration that is not connected.
+      t.app.rules.setOwnerRule(agent, resource, decision);
     }
     return t;
   }
@@ -777,6 +779,7 @@ describe("hosted rules and Drive access", () => {
 
   it.each(modes)("creates, edits and deletes a custom rule, with the question and the version (%s)", async (_, extra) => {
     const t = await filled(extra);
+    connectGoogle(t.app);
     expect((await t.post("/rules", { kind: "email-address", target: "sam@bank.example", agent: "codex", decision: "ask", operation: "read", note: "Bank" })).location).toBe("/rules?ok=created");
     const { id } = (await t.admin.rules.list()).find((r) => r.resource === "email://addr/sam@bank.example")!;
     const edit = await t.get(`/rules/${id}/edit`);
@@ -795,8 +798,141 @@ describe("hosted rules and Drive access", () => {
     expect(await t.admin.rules.get(id)).toBeUndefined();
   });
 
+  it("a rule form that was open before a disconnect saves no Always allow rule, and tells the owner why", async () => {
+    const t = open();
+    expect((await t.get("/rules?open=add&agent=codex&resource=email%3A*")).status).toBe(200);
+    t.app.emailAccounts.remove("work");
+    const saved = await t.post("/rules", { kind: "email-all", target: "", agent: "codex", decision: "allow", operation: "read", note: "" });
+    expect(saved.status).toBe(400);
+    expect(text(saved.body)).toContain("Google is not connected, so Warden did not save this Always allow rule. Connect it first.");
+    const folder = await t.post("/drive/access/full", { agent: "codex", confirmed: "1" });
+    expect(folder.status).toBe(400);
+    expect(t.app.rules.list()).toEqual([]);
+    expect((await t.post("/rules", { kind: "email-all", target: "", agent: "codex", decision: "deny", operation: "read", note: "" })).status).toBe(303);
+  });
+
+  /** The app of a test with its own credential folders, so a disconnect touches no other file. */
+  const homeApp = () => {
+    const dir = mkdtempSync(join(tmpdir(), "warden-web-reconnect-"));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    return connectGoogle(makeApp({}, undefined, { googleHome: join(dir, "google"), notionHome: join(dir, "notion"), granolaHome: join(dir, "granola") }));
+  };
+  const CHANGED = "The connection to Google changed after this page or request was made";
+  const openedIn = (page: string) => [...page.matchAll(/name="opened" value="([^"]*)"/g)].map((m) => m[1]!);
+  /** The number of each kind of form on the Rules page. */
+  const formNumbers = (page: string) => {
+    const of = (form: RegExp) => [...new Set([...page.matchAll(/<form method="post"[\s\S]*?<\/form>/g)].filter((m) => form.test(m[0])).flatMap((m) => openedIn(m[0])))];
+    return { add: of(/^[^>]*action="\/rules" class="builder"/), defaults: of(/^[^>]*class="default-cell"/), drive: of(/^[^>]*action="\/drive\/access\//) };
+  };
+  /** A disconnect, and a new sign-in as warden google connect stores it. */
+  const reconnect = (app: App) => {
+    disconnectIntegration(app, { provider: "google", account: "work" });
+    replaceCredentials(app, { provider: "google", account: "work" }, null, () => connectGoogle(app));
+  };
+
+  it("no form from before a disconnect saves an Always allow rule after a new connection", async () => {
+    const t = open(homeApp());
+    const { id } = await t.admin.rules.create("email:*", { agent: "codex", decision: "ask", operation: "*", note: "" });
+    const rules = (await t.get("/rules")).body;
+    const edit = (await t.get(`/rules/${id}/edit`)).body;
+    // Each form that can save an allow rule has the number: the default rules, the new rule, both Drive forms and the edit page.
+    for (const page of [rules, edit]) {
+      const forms = [...page.matchAll(/<form method="post" action="(\/rules|\/rules\/\d+|\/drive\/access\/(?:folder|full))"[\s\S]*?<\/form>/g)];
+      expect(forms.length).toBeGreaterThan(0);
+      for (const form of forms) expect(form[0], form[1]).toMatch(/name="opened" value="\d+"/);
+    }
+    const opened = openedIn(rules)[0]!;
+    reconnect(t.app);
+    const allow = { agent: "codex", decision: "allow", operation: "*", note: "" };
+    const old: Array<[string, Record<string, string>]> = [
+      ["/rules", { ...allow, kind: "email-all", target: "" }],
+      ["/rules", { ...allow, kind: "gdrive-all", target: "", confirmed_drive: "1" }],
+      [`/rules/${id}`, allow],
+      ["/drive/access/folder", { agent: "codex", folder: "https://drive.google.com/drive/folders/abc123DEF" }],
+      ["/drive/access/full", { agent: "codex", confirmed: "1" }],
+    ];
+    // The number of the old page, and an older page without a number.
+    for (const time of [{ opened }, {}] as Array<Record<string, string>>) for (const [path, fields] of old) {
+      const refused = await t.post(path, { ...fields, ...time });
+      expect(refused.status, path).toBe(400);
+      expect(text(refused.body), path).toContain(CHANGED);
+      // The form that comes back is still the old one, so a second Save cannot pass. The other forms of the page are new.
+      const [was, now] = [[time.opened ?? ""], [connectionMark(t.app.db)]];
+      if (path === "/rules") expect(formNumbers(refused.body)).toEqual({ add: was, defaults: now, drive: now });
+      else if (path.startsWith("/drive/")) expect(formNumbers(refused.body)).toEqual({ add: now, defaults: now, drive: was });
+      else expect(openedIn(refused.body)).toEqual(was);
+    }
+    // The confirmation page without a script keeps the number.
+    const step = confirmForm((await t.post("/drive/access/full", { agent: "codex", opened })).body);
+    expect(step.fields.opened).toBe(opened);
+    expect((await t.post(step.action, { ...step.fields, confirmed: "1" })).status).toBe(400);
+    expect(t.app.rules.list().filter((r) => r.decision === "allow")).toEqual([]);
+    // A deny needs no check, and a new page works.
+    expect((await t.post("/rules", { ...allow, decision: "deny", kind: "email-all", target: "", agent: "grok", opened })).status).toBe(303);
+    expect((await t.post("/rules", { ...allow, kind: "email-all", target: "", agent: "cursor", opened: openedIn((await t.get("/rules")).body)[0]! })).status).toBe(303);
+  });
+
+  it("the Always allow link of an old request keeps the number of the request, also when the page is new", async () => {
+    const t = open(homeApp());
+    const ask = () => t.app.pending.create({ agent: "codex", question: "Read", purpose: "Read the mail", taskId: null, connections: connectionMark(t.app.db),
+      items: [{ uri: "email:*", description: "Mail", reason: "Rule", count: null } as never], payload: { connector: "email", version: 1, payload: {} } }, 1).id;
+    const request = ask();
+    const asked = connectionMark(t.app.db);
+    reconnect(t.app);
+    for (const link of [`&request=${request}`, "&request=req_none", ""]) {
+      const page = (await t.get(`/rules?open=add&agent=codex&resource=email%3A*&operation=read${link}`)).body;
+      const now = [connectionMark(t.app.db)];
+      expect(formNumbers(page)).toEqual({ add: [link.endsWith(request) ? asked : ""], defaults: now, drive: now });
+      const saved = await t.post("/rules", { kind: "email-all", target: "", agent: "codex", decision: "allow", operation: "read", note: "", opened: formNumbers(page).add[0]! });
+      expect(saved.status).toBe(400);
+      expect(text(saved.body)).toContain(CHANGED);
+    }
+    expect(t.app.rules.list()).toEqual([]);
+    // A request to the new connection works.
+    const page = (await t.get(`/rules?open=add&agent=codex&resource=email%3A*&operation=read&request=${ask()}`)).body;
+    expect((await t.post("/rules", { kind: "email-all", target: "", agent: "codex", decision: "allow", operation: "read", note: "", opened: formNumbers(page).add[0]! })).status).toBe(303);
+  });
+
+  it("the other forms on the page of an old Always allow link still save", async () => {
+    const t = open(homeApp());
+    const request = t.app.pending.create({ agent: "codex", question: "Read", purpose: "Read the mail", taskId: null, connections: connectionMark(t.app.db),
+      items: [{ uri: "email:*", description: "Mail", reason: "Rule", count: null } as never], payload: { connector: "email", version: 1, payload: {} } }, 1).id;
+    reconnect(t.app);
+    const link = (await t.get(`/rules?open=add&agent=codex&resource=email%3A*&operation=read&request=${request}`)).body;
+    const refused = (await t.post("/rules", { kind: "email-all", target: "", agent: "codex", decision: "allow", operation: "read", note: "", opened: formNumbers(link).add[0]! })).body;
+    // The page of the link, and the page after its Add rule form was refused.
+    for (const [agent, page] of [["codex", link], ["cursor", refused]] as const) {
+      const { defaults, drive } = formNumbers(page);
+      expect((await t.post("/rules", { kind: "email-all", agent, decision: "allow", operation: "*", note: "", opened: defaults[0]! })).status).toBe(303);
+      expect((await t.post("/drive/access/folder", { agent, folder: "https://drive.google.com/drive/folders/abc123DEF", opened: drive[0]! })).status).toBe(303);
+    }
+  });
+
+  it("a page takes its number before it reads the connections", async () => {
+    const t = open(homeApp());
+    const { id } = await t.admin.rules.create("email:*", { agent: "codex", decision: "ask", operation: "*", note: "" });
+    const list = t.app.rules.list.bind(t.app.rules);
+    for (const path of ["/rules", `/rules/${id}/edit`]) {
+      const before = connectionMark(t.app.db);
+      // The account changes while Warden makes the page.
+      vi.spyOn(t.app.rules, "list").mockImplementationOnce(() => { const rows = list(); reconnect(t.app); return rows; });
+      const page = (await t.get(path)).body;
+      expect(new Set(openedIn(page)), path).toEqual(new Set([before]));
+      expect(connectionMark(t.app.db)).not.toBe(before);
+    }
+  });
+
+  it("the hosted forms and commands have no page number, because the host owns the connections", async () => {
+    const t = await filled();
+    const create = vi.spyOn(t.admin.rules, "create");
+    expect((await t.get("/rules")).body).not.toContain('name="opened"');
+    await t.post("/rules", { kind: "email-all", target: "", agent: "codex", decision: "ask", operation: "read", note: "", opened: "x" });
+    expect(create.mock.calls.at(-1)![1]).not.toHaveProperty("opened");
+  });
+
   it.each(modes)("opens a Drive folder and, after the question, all of Drive (%s)", async (_, extra) => {
     const t = await filled(extra);
+    connectGoogle(t.app);
     t.app.agents.add("claude-code");
     vi.spyOn(t.app.drive, "ownerFolders").mockResolvedValue({ folders: [], failed: [], truncated: [], accounts: [] } as never);
     expect((await t.post("/drive/access/folder", { agent: "claude-code", folder: "https://drive.google.com/drive/folders/fld456GHI" })).location).toBe("/rules?ok=drive-folder");
@@ -832,6 +968,7 @@ describe("hosted rules and Drive access", () => {
 
   it.each(modes)("without a script, a change of a Drive default to Allow asks the same question (%s)", async (_, extra) => {
     const t = await filled(extra);
+    connectGoogle(t.app);
     const step = await t.post("/rules/1", { agent: "codex", decision: "allow", operation: "*", note: "Trial" });
     const ask = confirmForm(step.body);
     expect([step.status, ask.action, ask.question]).toEqual([200, "/rules/1", "Give Codex access to all of your Google Drive?"]);
@@ -846,6 +983,7 @@ describe("hosted rules and Drive access", () => {
 
   it.each(modes)("asks about full Drive access for an empty kind of request, and for no narrower or closed Drive rule (%s)", async (_, extra) => {
     const t = await filled(extra);
+    connectGoogle(t.app);
     // An empty kind of request also means any kind.
     for (const path of ["/rules", "/rules/1"]) {
       const step = await t.post(path, { kind: "gdrive-all", agent: " codex ", decision: "allow", operation: "", note: "" });
@@ -862,6 +1000,7 @@ describe("hosted rules and Drive access", () => {
 
   it.each(modes)("confirmed=1 alone does not turn on full Drive access through a rule form, but confirmed_drive=1 does (%s)", async (_, extra) => {
     const t = await filled(extra);
+    connectGoogle(t.app);
     const add = { kind: "gdrive-all", agent: "claude-code", decision: "allow", operation: "*", note: "" };
     const change = { agent: "codex", decision: "allow", operation: "*", note: "" };
     for (const [path, fields, agent, before] of [["/rules", add, "claude-code", []], ["/rules/1", change, "codex", [["ask", "*"]]]] as const) {
@@ -894,6 +1033,7 @@ describe("hosted rules and Drive access", () => {
       // `confirmed` alone is the answer to another question.
       for (const confirmed of [{}, { confirmed: "1" }] as Array<Record<string, string>>) {
         const t = await filled(extra);
+        connectGoogle(t.app);
         t.app.agents.add("claude-code");
         expect((await t.post("/rules/1", { ...full, confirmed_drive: "1" })).location).toBe("/rules?ok=updated");
         raceBeforeSave(t, async () => expect((await t.post("/rules/1", other)).location).toBe("/rules?ok=updated"));
@@ -916,6 +1056,7 @@ describe("hosted rules and Drive access", () => {
     const add = { kind: "gdrive-all", agent: "codex", decision: "allow", operation: "*", note: "" };
     for (const [path, fields, done] of [["/rules", add, { confirmed_drive: "1" }], ["/drive/access/full", { agent: "codex" }, { confirmed: "1" }]] as const) {
       const t = await filled(extra);
+      connectGoogle(t.app);
       expect((await t.post("/rules/1", { ...add, confirmed_drive: "1" })).status).toBe(303);
       // The access is on, and the request still gets the question.
       expect((await t.post(path, fields)).status, path).toBe(200);
@@ -975,6 +1116,7 @@ describe("hosted rules and Drive access", () => {
 
   it.each(modes)("with a script, the Add and Edit forms ask about full Drive access before their other warning, one time (%s)", async (_, extra) => {
     const t = await filled(extra);
+    connectGoogle(t.app);
     t.app.agents.add("claude-code");
     await t.admin.rules.create("gdrive:file:file123ABC", { agent: "claude-code", decision: "allow", operation: "*", note: "" });
     await t.admin.rules.create("gdrive:*", { agent: "claude-code", decision: "deny", operation: "*", note: "" });
@@ -1063,6 +1205,7 @@ describe("hosted rules and Drive access", () => {
   const withFileRule = async (extra: Partial<WebFetchOptions>) => {
     const t = await filled(extra);
     t.app.agents.add("claude-code");
+    connectGoogle(t.app);
     await t.admin.rules.create("gdrive:file:file123ABC", { agent: "claude-code", decision: "allow", operation: "*", note: "" });
     return t;
   };

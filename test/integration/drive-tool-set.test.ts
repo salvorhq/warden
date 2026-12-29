@@ -8,7 +8,7 @@ import { makeApp, testConfig } from "../helpers.js";
 import { FakeDriveApi } from "../helpers/fake-drive.js";
 
 /** the Drive tools come and go with the Google sign-in. The CLI changes the token files in another process. */
-const DRIVE_TOOLS = ["gdrive_create_file", "gdrive_get_file", "gdrive_list_folder", "gdrive_move_file", "gdrive_read_file", "gdrive_search", "gdrive_update_file", "gdrive_upload_file"];
+const DRIVE_TOOLS = ["gdrive_copy_file", "gdrive_create_file", "gdrive_get_file", "gdrive_list_folder", "gdrive_move_file", "gdrive_read_file", "gdrive_restore_file", "gdrive_search", "gdrive_share_file", "gdrive_trash_file", "gdrive_update_file", "gdrive_upload_file"];
 const token = (scope: string) => ({ access_token: "at-fictional", refresh_token: "rt-fictional", expires_at: Date.now() + 86_400_000, scope });
 
 let app: ReturnType<typeof makeApp>;

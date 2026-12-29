@@ -120,6 +120,15 @@ describe("the bridge connection", () => {
     await expect(done).resolves.toBeUndefined();
   });
 
+  it.each([[4001, "BRIDGE_REVOKED"], [4000, "BRIDGE_REPLACED"]])("a pair fails when the server closes it with %i after the save", async (code, error) => {
+    const t = setup();
+    const save = vi.fn(() => { t.last().crossing = code; });
+    const done = expect(t.client.pair(t.stop.signal, save)).rejects.toThrow(error);
+    t.last().online();
+    await done;
+    expect(save).toHaveBeenCalledOnce();
+  });
+
   it("a pause stops a pair before the connection, before the hello and before the acknowledgment counts", async () => {
     let paused = true;
     const early = setup({ paused: () => paused });
@@ -535,6 +544,43 @@ describe("a pause that is over before the client looks", () => {
     t.last().ack();
     await done;
     expect(t.last().closed).toBe(4003);
+  });
+});
+
+describe("a close code of the server that crosses with an error of this side", () => {
+  const ERRORS = [["PROTOCOL_ERROR", "not JSON", 1002], ["UNSUPPORTED_VERSION", { v: 2, type: "pong" }, 4002]] as const;
+  const ENDS = [[4000, "replaced", "BRIDGE_REPLACED"], [4001, "revoked", "BRIDGE_REVOKED"]] as const;
+
+  it.each(ERRORS.flatMap(([local, message, own]) => ENDS.map(([code, state, error]) => [local, code, message, own, state, error] as const)))("%s and %i: the confirmed end of the server wins", async (_local, code, message, own, state, error) => {
+    const t = setup();
+    const done = t.run();
+    t.last().online();
+    t.last().crossing = code;
+    t.last().message(message);
+    expect(t.last().closed).toBe(own);
+    expect(await done).toEqual({ state, error });
+    expect(t.states.at(-1)).toEqual([state, error]);
+    await t.tick(600_000);
+    expect(t.sockets).toHaveLength(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each([["PROTOCOL_ERROR", "not JSON", 4002], ["UNSUPPORTED_VERSION", { v: 2, type: "pong" }, 1002]] as const)("%s stays when the close code confirms no end of this device", async (error, message, code) => {
+    const t = setup();
+    const done = t.run();
+    t.last().online();
+    t.last().crossing = code;
+    t.last().message(message);
+    expect(await done).toEqual({ state: "offline", error });
+  });
+
+  it("4000 never hides a revocation that the server confirmed before", async () => {
+    const t = setup();
+    const done = t.run();
+    const socket = t.last();
+    socket.terminate = () => socket.end(4000);
+    socket.status(401);
+    expect(await done).toEqual({ state: "revoked", error: "BRIDGE_REVOKED" });
   });
 });
 

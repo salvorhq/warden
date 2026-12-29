@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { inspect } from "node:util";
 import {
-  authorizationUrl, checkScopes, exchangeCode, GMAIL_READONLY, NeedsReconnectError, pkcePair, refreshAccess, revokeToken, ScopeError,
+  authorizationUrl, checkScopes, exchangeCode, GMAIL_MODIFY, GMAIL_READONLY, gmailAccessOf, NeedsReconnectError, pkcePair, refreshAccess, revokeToken, ScopeError,
 } from "../src/google/oauth.js";
 import { TokenStore } from "../src/google/tokens.js";
 import { startFakeOAuth } from "./helpers/fake-google.js";
@@ -13,11 +13,11 @@ let fake: Awaited<ReturnType<typeof startFakeOAuth>> | undefined;
 afterEach(async () => { await fake?.close(); fake = undefined; });
 
 describe("authorization URL", () => {
-  it("asks for gmail.readonly, the two calendar scopes and the two Drive scopes, offline, with PKCE and a login hint", () => {
+  it("asks for the two Gmail scopes, the two calendar scopes and the two Drive scopes, offline, with PKCE and a login hint", () => {
     const { challenge } = pkcePair();
     const url = new URL(authorizationUrl({ clientId: "cid", clientSecret: "s", authUrl: "https://auth.example/auth", tokenUrl: "", revokeUrl: "" },
       { redirectUri: "https://host.example.ts.net:8443/oauth/google/callback", state: "st", challenge, loginHint: "alex@salvor.example" }));
-    expect(url.searchParams.get("scope")).toBe(`${GMAIL_READONLY} https://www.googleapis.com/auth/calendar.readonly https://www.googleapis.com/auth/calendar.events https://www.googleapis.com/auth/drive.readonly https://www.googleapis.com/auth/drive`);
+    expect(url.searchParams.get("scope")).toBe(`${GMAIL_READONLY} https://www.googleapis.com/auth/gmail.modify https://www.googleapis.com/auth/calendar.readonly https://www.googleapis.com/auth/calendar.events https://www.googleapis.com/auth/drive.readonly https://www.googleapis.com/auth/drive`);
     expect(url.searchParams.get("include_granted_scopes")).toBeNull();
     expect(url.searchParams.get("access_type")).toBe("offline");
     expect(url.searchParams.get("prompt")).toBe("consent");
@@ -53,6 +53,13 @@ describe("revocation failures", () => {
     expect(error).toBeInstanceOf(Error);
     expect(inspect(error)).toMatch(/revocation failed/i);
     expect(inspect(error)).not.toContain(secret);
+  });
+
+  it("counts a token that Google already ended as revoked, and no other refusal", async () => {
+    const revoke = (error: string) => revokeToken({ clientId: "id", clientSecret: "secret", authUrl: "", tokenUrl: "", revokeUrl: "https://example.invalid/revoke",
+      fetchImpl: async () => new Response(JSON.stringify({ error }), { status: 400 }) }, "rt-1");
+    await expect(revoke("invalid_token")).resolves.toBeUndefined();
+    await expect(revoke("invalid_request")).rejects.toThrow("HTTP 400");
   });
 
   it.each(["exchange", "refresh"])("retains the %s refusal when revocation fails", async (operation) => {
@@ -186,4 +193,11 @@ describe("TokenStore", () => {
     await expect(pending).rejects.toBeInstanceOf(NeedsReconnectError);
     expect(existsSync(join(dir, "salvor.json"))).toBe(false);
   });
+});
+
+describe("the Gmail access of a token", () => {
+  it.each([
+    [GMAIL_MODIFY, { read: true, write: true, missing: [] }], [`${GMAIL_READONLY} ${GMAIL_MODIFY}`, { read: true, write: true, missing: [] }],
+    [GMAIL_READONLY, { read: true, write: false, missing: [GMAIL_MODIFY] }], ["openid", { read: false, write: false, missing: [GMAIL_READONLY, GMAIL_MODIFY] }],
+  ])("of %s", (scope, access) => { expect(gmailAccessOf(scope)).toEqual(access); });
 });

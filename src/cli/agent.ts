@@ -34,7 +34,7 @@ export async function agentQuestions(prompt: Prompter, taken: Set<string>, hasTo
   }
   const pick: AgentPick = preset === "custom" ? agentPick(id) : { ...agentPick(preset), id };
   const mode = await prompt.select({ message: "Choose the approval mode", options: [
-    { value: "client", label: "Client", hint: "Answer in the client with MCP elicitation" },
+    { value: "client", label: "Client", hint: "Answer in the client: a form or its chat" },
     { value: "owner", label: "Owner only", hint: "Use warden approve or the dashboard" },
   ] });
   const save = !showOnly && await prompt.confirm({ message: "Save the token to a private file?", initial: true,
@@ -58,10 +58,10 @@ export const agent: Command = async (sub, rest, { io, openManaged }) => {
     }
     const wait = values["prompt-wait"] ? Number(values["prompt-wait"]) : undefined;
     if (wait !== undefined && (!Number.isFinite(wait) || wait <= 0)) throw new Error("--prompt-wait must be a positive number");
-    const { token } = app.db.transaction(() => {
+    const { agent: added, token } = app.db.transaction(() => {
       if (values["save-token"] && existsSync(paths.agentToken(id))) throw new Error("The saved token file already exists.");
       const created = app.agents.add(id, {
-        chatApproval: values["chat-approval"] ?? false, promptWaitS: wait,
+        chatApproval: values["chat-approval"], promptWaitS: wait,
         approvalMode: values["owner-approval"] ? "owner" : "client",
       });
       if (values["save-token"]) privateWrite(paths.agentToken(id), created.token + "\n");
@@ -70,7 +70,7 @@ export const agent: Command = async (sub, rest, { io, openManaged }) => {
     if (io.ui?.tty) {
       for (const line of renderAgentCreated(io.ui, {
         id, approvalMode: values["owner-approval"] ? "owner" : "client",
-        chatApproval: values["chat-approval"] ?? false, promptWaitS: wait,
+        chatApproval: added.chat_approval, promptWaitS: wait,
         ...(values["save-token"] ? { savedPath: paths.agentToken(id) } : { token }),
       })) io.out(line);
     } else {

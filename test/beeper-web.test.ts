@@ -57,6 +57,8 @@ const seen = (page: string) => page.slice(page.indexOf("<main")).replace(/<[^>]*
 const row = (page: string) => between(page, '<tr class="svc" id="beeper">', "</tr>");
 const dialogOf = (page: string, id: string) => between(page, `<dialog id="${id}"`, "</dialog>");
 
+/** The connection counter in the Add rule form. */
+const openedIn = (page: string): [string, string] => ["opened", /name="opened" value="([^"]*)"/.exec(between(page, '<dialog id="add-rule"', "</dialog>"))![1]!];
 const connectionOf = (page: string): [string, string] => ["connection", /name="connection" value="([^"]+)"/.exec(dialogOf(page, "beeper-accounts"))![1]!];
 
 describe("the Integrations page", () => {
@@ -632,15 +634,42 @@ describe("the names on the rules", () => {
   it("show the name of the chat in the form from Always allow, and save the exact target", async () => {
     const w = await web();
     const query = new URLSearchParams({ open: "add", agent: "claude-code", resource: SAM, operation: "create" });
+    // The link of a request names the request, so the form gets its connection counter.
+    query.set("request", (await w.flow.createDraft(w.ctx(), { chat: SAM, text: TEXT, ...P })).pending!.request_id);
     const page = await w.get(`/rules?${query}`);
     const field = between(page, '<label id="target-field">', "</label>");
     expect(field).toContain(`type="hidden" data-chosen name="target" value="${SAM}"`);
     expect(field).toContain("<output>the Beeper chat “Sam”, in Telegram (Alex Example)</output>");
     expect(seen(page)).not.toContain("!sam");
-    expect((await w.post("/rules", [["kind", "beeper-chat"], ["target", SAM], ["agent", "claude-code"], ["decision", "allow"], ["operation", "create"]])).status).toBe(303);
+    expect((await w.post("/rules", [["kind", "beeper-chat"], ["target", SAM], ["agent", "claude-code"], ["decision", "allow"], ["operation", "create"], openedIn(page)])).status).toBe(303);
     expect(w.app.rules.list()).toMatchObject([{ resource: SAM, operation: "create", decision: "allow" }]);
     // Without a target, the owner still gives one.
     expect(between(await w.get("/rules?connector=beeper"), '<label id="target-field">', "</label>")).toMatch(/<input name="target" value="" placeholder="beeper:chat:/);
+  });
+
+  it("save no Allow rule from a page or a request of an earlier connection, or while Beeper is not connected", async () => {
+    const w = await web();
+    const allow = (page: string) => w.post("/rules", [["kind", "beeper-chat"], ["target", SAM], ["agent", "claude-code"], ["decision", "allow"], ["operation", "read"], openedIn(page)]);
+    const id = (await w.flow.read(w.ctx(), { chat: SAM, ...P })).pending!.request_id;
+    const link = /href="(\/rules\?[^"]+)"/.exec(await w.get(`/approvals/${id}`))![1]!.replaceAll("&#38;", "&");
+    expect(new URLSearchParams(link.slice("/rules?".length)).get("request")).toBe(id);
+    const old = await w.get("/rules");
+    await w.app.beeper!.admin.disconnect();
+    const off = await allow(await w.get("/rules"));
+    expect(off.status).toBe(400);
+    expect(off.body).toContain("Beeper is not connected, so Warden did not save this Always allow rule.");
+    await w.app.beeper!.admin.connect({ url: w.beeper.url, token: TOKEN });
+    await w.app.beeper!.admin.select(["telegram"]);
+    // The ended request has no text any more, but it keeps the number of its connection.
+    for (const page of [old, await w.get(link)]) {
+      const r = await allow(page);
+      expect(r.status).toBe(400);
+      expect(r.body).toContain("The connection to Beeper changed after this page or request was made");
+    }
+    expect(w.app.rules.list()).toEqual([]);
+    // A Deny rule needs no connection and no current page.
+    expect((await w.post("/rules", [["kind", "beeper-chat"], ["target", SAM], ["agent", "claude-code"], ["decision", "deny"], ["operation", "*"], openedIn(old)])).status).toBe(303);
+    expect((await allow(await w.get("/rules"))).status).toBe(303);
   });
 
   it("tell the agent no name", async () => {

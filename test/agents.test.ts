@@ -37,6 +37,24 @@ describe("AgentStore", () => {
     expect(store.verify(token)?.id).toBe("codex");
   });
 
+  it("chatByDefault: chat approval is on for new and old rows, and only the owner mode turns it off", () => {
+    const db = tempDb();
+    const old = new AgentStore(db);
+    old.add("old-default");
+    old.add("old-off", { approvalMode: "owner" });
+    old.add("old-native");
+    db.prepare("UPDATE agents SET native_approval = 1, chat_approval = 1 WHERE id = 'old-native'").run();
+    const store = new AgentStore(db, { chatByDefault: true });
+    expect(store.list().map((a) => [a.id, a.chat_approval, a.skips_forms])).toEqual([
+      ["old-default", true, undefined], ["old-native", true, true], ["old-off", false, undefined]]);
+    expect(store.add("fresh").agent).toMatchObject({ approval_mode: "client", chat_approval: true });
+    expect(store.add("fresh-off", { chatApproval: false }).agent).toMatchObject({ approval_mode: "owner", chat_approval: false });
+    // An explicit off stays after a new start, and the native agent still skips forms.
+    expect(store.setApprovalMode("old-native", "owner")).toMatchObject({ chat_approval: false, skips_forms: true });
+    expect(new AgentStore(db, { chatByDefault: true }).get("old-native")).toMatchObject({ approval_mode: "owner", chat_approval: false, skips_forms: true });
+    expect(store.setApprovalMode("old-native", "client")).toMatchObject({ chat_approval: true, skips_forms: true });
+  });
+
   it("refuses the removed native mode", () => {
     const store = new AgentStore(tempDb());
     expect(() => store.add("codex", { approvalMode: "native" as never })).toThrow(/approval mode/i);

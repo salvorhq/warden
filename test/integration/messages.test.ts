@@ -103,7 +103,8 @@ describe("message tools over MCP", () => {
     expect((await call(client, "check_request", { request_id: id })).chats).toEqual([]);
   });
 
-  it("denies the whole query on decline or an unsupported permanent answer", async () => {
+  it("without chat approval, denies the whole query on decline or an unsupported permanent answer", async () => {
+    app.agents.setApprovalMode("claude-code", "owner");
     for (const answer of [{ action: "decline" }, { action: "accept", content: { query: "always_allow" } }] as Answer[]) {
       const client = await connect("claude-code", async () => answer);
       expect(await call(client, "message_digest", { window: "1h", purpose })).toMatchObject({ status: "not_available", chats: [], pending: null });

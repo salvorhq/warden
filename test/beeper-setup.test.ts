@@ -205,6 +205,35 @@ describe("disconnect", () => {
     expect(s.app.toolSet.available("beeper")).toBe(false);
   });
 
+  it("changes nothing when the token file cannot be deleted, so the owner can try again", async () => {
+    const s = await setup();
+    s.rule(SAM, "allow");
+    const id = (await s.flow.sendMessage(s.ctx(), { chat: SAM, text: TEXT, ...P })).pending!.request_id;
+    const before = s.audits().length;
+    const remove = vi.spyOn(BeeperVault.prototype, "remove").mockImplementation(() => { throw new Error("no access"); });
+    await expect(s.app.beeper!.admin.disconnect()).rejects.toThrow("no access");
+    remove.mockRestore();
+    expect(s.app.rules.list()).toHaveLength(1);
+    expect(s.app.pending.get(id)!.items[0]!.state).toBe("pending");
+    expect(s.audits()).toHaveLength(before);
+    expect(s.app.beeper!.status().state).toBe("ok");
+    expect(await s.app.beeper!.admin.disconnect()).toEqual({ rules: 1 });
+  });
+
+  it("deletes the Allow rules that an earlier connection left before a new connection starts, and keeps Deny and Ask rules", async () => {
+    const s = await setup({ connect: false });
+    s.rule(SAM, "allow");
+    s.rule(KIM, "ask");
+    s.rule(ALL_BEEPER, "deny", "read");
+    s.app.rules.setOwnerRule("claude-code", "whatsapp://chat/1", "allow");
+    // A connection that does not start deletes nothing.
+    await expect(s.app.beeper!.admin.connect({ url: s.beeper.url, token: "wrong-token-123" })).rejects.toThrow("refused the token");
+    expect(s.app.rules.list()).toHaveLength(4);
+    await s.app.beeper!.admin.connect({ url: s.beeper.url, token: TOKEN });
+    expect(s.app.rules.list().map((r) => [r.resource, r.decision]).sort()).toEqual([[ALL_BEEPER, "deny"], [KIM, "ask"], ["whatsapp://chat/1", "allow"]].sort());
+    expect(s.audits().filter((e) => e.status === "rule_deleted").map((e) => e.note)).toEqual(["Left from an earlier connection to Beeper"]);
+  });
+
   it("ends each open request, clears its content, and leaves no form for it", async () => {
     const s = await setup();
     const ask = async (text: string) => (await s.flow.sendMessage(s.ctx(), { chat: SAM, text, ...P })).pending!.request_id;

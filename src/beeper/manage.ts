@@ -3,12 +3,15 @@ import { randomBytes } from "node:crypto";
 import type { AuditLog } from "../audit.js";
 import type { PendingStore } from "../pending.js";
 import type { BeeperAccountChoice } from "../ports/beeper.js";
-import type { SqlDatabase } from "../ports/sql.js";
-import type { RuleStore } from "../rules.js";
 import { BeeperClient, BeeperError, loopbackOrigin, supportsDrafts, type BeeperAccount, type BeeperApi } from "./api.js";
 import type { BeeperConnection, BeeperVault, SelectedAccount } from "./credentials.js";
 import { BeeperSetupError } from "./errors.js";
 import { sha256 } from "./text.js";
+
+/** Runs the end of a connection (src/runtime/disconnect.ts): it deletes the Allow rules with this audit note, then runs `finish`, in one transaction. It returns the number of deleted rules. */
+export type EndConnection = (note: string, finish: () => void) => number;
+/** Runs the start of a connection (src/runtime/disconnect.ts). false: another command changed the connection, and nothing was saved. */
+export type StartConnection = (save: () => void) => boolean;
 
 /** What the owner pages show. Local facts only, never the token. */
 export interface BeeperStatus {
@@ -38,8 +41,9 @@ const choicesOf = (connection: string, accounts: readonly BeeperAccount[], chose
   return accounts.map(({ id, network, user, named, userId }) => ({ id, network, user, named, selected: chosen.some((a) => a.id === id && a.userId === userId), connection: list }));
 };
 
-/** Checks the address and the token, and saves them. Every account starts not selected. */
-export async function connectBeeper(vault: BeeperVault, input: { url: string; token: string }, fetchImpl: typeof fetch, now: Date): Promise<BeeperAccountChoice[]> {
+/** Checks the address and the token, and saves them. Every account starts not selected. `start` deletes the Allow rules that an earlier connection left. */
+export async function connectBeeper(vault: BeeperVault, input: { url: string; token: string }, fetchImpl: typeof fetch, now: Date,
+  start: StartConnection = (save) => { save(); return true; }): Promise<BeeperAccountChoice[]> {
   const url = loopbackOrigin(input.url);
   const token = input.token.trim();
   if (!TOKEN.test(token)) throw new BeeperSetupError("This is not a Beeper token. Copy the token from Beeper and try again.");
@@ -48,7 +52,8 @@ export async function connectBeeper(vault: BeeperVault, input: { url: string; to
     const info = await client.info();
     const accounts = await client.accounts();
     const connection = randomBytes(16).toString("hex");
-    vault.save({ connection, url, token, accounts: [], app: info.app.slice(0, 100), version: info.version?.slice(0, 50) ?? null, connected_at: now.toISOString() });
+    const saved = start(() => vault.save({ connection, url, token, accounts: [], app: info.app.slice(0, 100), version: info.version?.slice(0, 50) ?? null, connected_at: now.toISOString() }));
+    if (!saved) throw new BeeperSetupError("Another command changed the Beeper connection first, so Warden did not store this one. Connect again.");
     return choicesOf(connection, accounts, []);
   } catch (error) { throw ownerWords(error); }
 }
@@ -97,17 +102,10 @@ export async function selectBeeperAccounts(vault: BeeperVault, ids: readonly str
 /**
  * Removes the connection and every Allow rule for Beeper, wherever it was made. Deny and Ask rules stay.
  * It also ends every open request for Beeper, which clears the stored content. All of them belong to this connection or an earlier one.
- * The rules and the requests go first, each with an audit entry, in one transaction. When it fails, the connection stays too.
+ * The rules and the requests go first, each with an audit entry, and the credential file goes last, in one transaction. When it fails, the connection stays too.
  */
-export function disconnectBeeper(o: { vault: BeeperVault; db: SqlDatabase; rules: RuleStore; pending: Pick<PendingStore, "listOpen" | "deny">; audit: Pick<AuditLog, "append">; now: () => Date }): { rules: number } {
-  const removed = o.db.transaction(() => {
-    const rows = o.rules.findByResourcePrefix("beeper:", { decision: "allow" });
-    for (const row of rows) {
-      if (!o.rules.remove(row.id)) continue;
-      o.audit.append({ ts: o.now().toISOString(), agent: "owner", tool: "rule_change", question: null, purpose: null, task_id: null, jev: null, items: [], approval_path: "owner", weak: false,
-        status: "rule_deleted", request_id: null, note: "beeper_disconnected",
-        rule: { action: "delete", id: row.id, before: { agent: row.agent, resource: row.resource, operation: row.operation, decision: row.decision, source: row.source, note: row.note } } });
-    }
+export function disconnectBeeper(o: { vault: BeeperVault; end: EndConnection; pending: Pick<PendingStore, "listOpen" | "deny">; audit: Pick<AuditLog, "append">; now: () => Date }): { rules: number } {
+  const rules = o.end("beeper_disconnected", () => {
     for (const request of o.pending.listOpen("beeper")) {
       const denied = o.pending.deny(request.id, request.items.map((item) => item.resource));
       if (!denied.length) continue;
@@ -115,8 +113,7 @@ export function disconnectBeeper(o: { vault: BeeperVault; db: SqlDatabase; rules
         items: denied.map((resource) => ({ resource, rule: "beeper disconnected", decision: "deny" as const, approval: "deny" as const, outcome: "denied", delivered_count: 0 })),
         approval_path: "owner", weak: false, status: "decision_recorded", request_id: request.id, source: "beeper", note: "beeper_disconnected" });
     }
-    return rows.length;
-  }).immediate();
-  o.vault.remove();
-  return { rules: removed };
+    o.vault.remove();
+  });
+  return { rules };
 }

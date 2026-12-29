@@ -3,6 +3,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { AgentStore } from "../src/agents.js";
+import { openDb } from "../src/db.js";
 import { skipNumberNote } from "../src/setup/plan.js";
 
 // The scripted setup (scripts/setup.mjs) in a temp data folder. --no-service keeps launchd and systemd untouched.
@@ -76,6 +78,34 @@ describe("explicit flags in combination", () => {
     expect(r.out).toContain('The agent ID "web" is reserved');
     expect(existsSync(join(home, "data"))).toBe(false);
   });
+});
+
+describe("--owner-approval", () => {
+  function withStore<T>(work: (store: AgentStore, db: ReturnType<typeof openDb>) => T): T {
+    const db = openDb(join(home, "warden.db"));
+    try { return work(new AgentStore(db, { chatByDefault: true }), db); } finally { db.close(); }
+  }
+  it("--defaults passes it to the interactive setup", () => {
+    const env: NodeJS.ProcessEnv = { ...process.env, HOME: home, WARDEN_HOME: home, WARDEN_SERVICE_PREFIX: "test.warden-scripted" };
+    delete env.OPENROUTER_API_KEY;
+    const r = spawnSync(process.execPath, ["scripts/setup.mjs", "--defaults", "--no-service", "--no-install", "--no-tailscale", "--no-path-edit",
+      "--bin-dir", join(home, "bin"), "--agent", "example", "--owner-approval"], { cwd: process.cwd(), env, encoding: "utf8", input: "" });
+    expect(r.status, r.stdout + r.stderr).toBe(0);
+    expect(withStore((store) => store.get("example"))).toMatchObject({ approval_mode: "owner", chat_approval: false });
+  });
+  it("keeps the native flag of an existing agent, so the agent gets no form with chat approval off or on again", () => {
+    const key = join(home, "key");
+    writeFileSync(key, "sk-test-not-real\n");
+    const args = ["--agent", "bot", "--api-key-file", key, "--bin-dir", join(home, "bin")];
+    const first = run(args);
+    expect(first.status, first.out).toBe(0);
+    withStore((_store, db) => db.prepare("UPDATE agents SET native_approval = 1, chat_approval = 1 WHERE id = 'bot'").run());
+    const second = run([...args, "--owner-approval"]);
+    expect(second.status, second.out).toBe(0);
+    expect(withStore((store) => store.get("bot"))).toMatchObject({ approval_mode: "owner", chat_approval: false, skips_forms: true });
+    expect(withStore((store) => store.setApprovalMode("bot", "client"))).toMatchObject({ chat_approval: true, skips_forms: true });
+  // Two setup runs, and each one builds dist/. One run takes up to 14 s on CI, so the default limit is too short.
+  }, 60_000);
 });
 
 describe("--skip numbers", () => {

@@ -85,6 +85,8 @@ export class WriteExecutionStore {
     private readonly db: SqlDatabase,
     private readonly now: () => Date = () => new Date(),
     private readonly audit: Pick<AuditLog, "append"> | null = null,
+    /** Runs in the transaction that reconciles a command of a request. The request is then finished (PendingStore.clearFinished). */
+    private readonly reconciled: (requestId: string) => void = () => undefined,
   ) {}
 
   get(commandId: string): WriteExecution | undefined {
@@ -126,7 +128,7 @@ export class WriteExecutionStore {
     }).immediate();
   }
 
-  /** Store the result of the provider call. Only a command in the intent state changes. Returns false when nothing changed. */
+  /** Store the result of the provider call, inside the transaction of the caller. Only a command in the intent state changes. Returns false when nothing changed. */
   finish(commandId: string, outcome: WriteOutcome, resultSeq: number): boolean {
     return statement(this.db, "UPDATE write_executions SET state = ?, result_seq = ?, updated_at = ? WHERE command_id = ? AND state = 'intent'")
       .run(outcome, resultSeq, this.now().toISOString(), commandId).changes === 1;
@@ -166,6 +168,7 @@ export class WriteExecutionStore {
         items: [{ resource: execution.resource, rule: "owner reconcile", decision: "ask", outcome: resolution }],
         note: `${execution.tool}: ${execution.state}`,
       });
+      if (execution.request_id !== null) this.reconciled(execution.request_id);
       return true;
     }).immediate();
   }

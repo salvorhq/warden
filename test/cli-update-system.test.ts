@@ -6,6 +6,8 @@ import { usesFolder } from "../src/cli/update-command.js";
 import { runProcess, serviceControl } from "../src/cli/update-system.js";
 import { runUpdate } from "../src/cli/update.js";
 import { launchdPlist, launchdPlistPath, systemdUnit, systemdUnitPath } from "../src/setup/services.js";
+import { bridgeFiles, saveServiceRecord } from "../src/bridge/local/device.js";
+import { takeServiceLock } from "../src/setup/bridge-service.js";
 
 // launchctl and systemctl never run: every spawnSync and execFileSync is a fake.
 const fake = vi.hoisted(() => ({ platform: "darwin", spawn: vi.fn(), exec: vi.fn() }));
@@ -45,9 +47,12 @@ const servicePath = (name: string, prefix = "dev.warden") => fake.platform === "
 const shellQuote = (word: string) => /^[\w@%+=:,./-]+$/.test(word) ? word : `"${word.replace(/["\\$`]/g, "\\$&")}"`;
 
 function install(name: string, { owner = data, program = root, runAtLoad = true, prefix = "dev.warden" } = {}) {
-  const args = ["/opt/node/bin/node", join(program, "dist", name === "proxy" ? "funnel-proxy.js" : "cli.js"), "serve"];
-  const spec = { label: `${prefix}.${name}`, args, home: owner, prefix: "", cwd: program, keepAlive: true, runAtLoad };
+  const args = ["/opt/node/bin/node", join(program, "dist", name === "proxy" ? "funnel-proxy.js" : "cli.js"), ...(name === "bridge" ? ["bridge", "start"] : ["serve"])];
+  const spec = { label: `${prefix}.${name}`, args, home: owner, prefix: "", cwd: program, keepAlive: true, runAtLoad,
+    ...(name === "bridge" ? { env: { WARDEN_BRIDGE_SERVICE: "1", WARDEN_SERVICE_GENERATION: "first" } } : {}) };
   files[name] = { args, home: owner };
+  // The pair records the program that it installs.
+  if (name === "bridge") saveServiceRecord(bridgeFiles(process.env.WARDEN_HOME!), { label: spec.label, generation: "first", state: "installed", programs: [{ node: args[0]!, cli: args[1]! }] });
   // A service counts as Warden only when its program is a file of a Warden package.
   if (program.startsWith(home)) wardenPackage(program);
   mkdirSync(dirname(servicePath(name, prefix)), { recursive: true });
@@ -125,7 +130,8 @@ beforeEach(() => {
   files = {};
   listed = [];
   listAnswer = undefined;
-  fake.exec.mockReset();
+  // Only the lock of a service asks for the start time of a process.
+  fake.exec.mockReset().mockReturnValue("Sun Dec 27 10:00:00 2026\n");
   fake.spawn.mockReset().mockImplementation((cmd: string, args: string[]) => {
     if (args.includes("list-units")) {
       return listAnswer ?? { status: 0, stderr: "", stdout: listed.map(s => `${s.label}.service ${s.load ?? "loaded"} ${s.active ?? "active"} running A description\n`).join("") };
@@ -140,8 +146,10 @@ beforeEach(() => {
     if (cmd === "launchctl" && args[0] === "print") {
       if (states[name] === "broken") return { status: 125, stdout: "", stderr: "Domain does not support specified action" };
       const block = (title: string, lines: string[] | null | undefined) => lines ? `\t${title} = {\n${lines.map(l => `\t\t${l}\n`).join("")}\t}\n` : "";
-      const text = `\tstate = ${states[name]}\n${loaded[name]?.program ? `\tprogram = ${loaded[name].program}\n` : ""}${block("arguments", now.args)}\tworking directory = ${loaded[name]?.folder ?? "/work"}\n${block("inherited environment", ["WARDEN_HOME => /inherited", ...(loaded[name]?.inherited ? [loaded[name].inherited] : [])])}${block("environment", now.home ? ["PATH => /bin", `WARDEN_HOME => ${now.home}`, ...env] : ["PATH => /bin", ...env])}`;
-      return states[name] ? { status: 0, stdout: `gui/501/x = {\n${text}}\n`, stderr: "" } : { status: 113, stdout: "", stderr: "" };
+      const program = loaded[name]?.program ?? (name === "bridge" ? now.args?.[0] : undefined);
+      if (name === "bridge") env.push("WARDEN_BRIDGE_SERVICE => 1", "WARDEN_SERVICE_GENERATION => first");
+      const text = `\tstate = ${states[name]}\n${program ? `\tprogram = ${program}\n` : ""}${block("arguments", now.args)}\tworking directory = ${loaded[name]?.folder ?? "/work"}\n${block("inherited environment", ["WARDEN_HOME => /inherited", ...(loaded[name]?.inherited ? [loaded[name].inherited] : [])])}${block("environment", now.home ? ["PATH => /bin", `WARDEN_HOME => ${now.home}`, ...env] : ["PATH => /bin", ...env])}`;
+      return states[name] ? { status: 0, stdout: `${args[1]} = {\n${text}}\n`, stderr: "" } : { status: 113, stdout: "", stderr: "" };
     }
     if (args.includes("show")) {
       if (states[name] === "broken") return { status: 1, stdout: "", stderr: "Failed to connect to bus" };
@@ -481,7 +489,7 @@ describe.each(["darwin", "linux"])("the services on %s", platform => {
   it("lets the services pass that setup writes, for a global install and for the checkout", async () => {
     const checkout = await repository(join(realpathSync(home), "dev/warden"));
     const installed = globalInstall(join(home, ".local"));
-    const names = platform === "darwin" ? ["server", "web", "proxy"] : ["server", "web"];
+    const names = platform === "darwin" ? ["server", "web", "proxy", "bridge"] : ["server", "web"];
     vi.stubEnv("WARDEN_HOME", join(home, "data"));
     for (const extra of [undefined, "raw"]) for (const program of [installed, checkout]) {
       for (const name of names) {
@@ -1215,10 +1223,84 @@ describe("macOS", () => {
     listed = [{ label: "com.example.warden" }];
     expect(service().known()).toEqual([]);
   });
-  it("restarts a running dashboard and proxy, but not the funnel or the reader", async () => {
-    for (const name of ["server", "web", "proxy", "funnel", "whatsapp"]) { install(name); states[name] = "running"; }
+  it("restarts a running dashboard, proxy and bridge, but not the funnel or the reader", async () => {
+    for (const name of ["server", "web", "proxy", "bridge", "funnel", "whatsapp"]) { install(name); states[name] = "running"; }
     expect(await restart()).toEqual([]);
-    expect(changes()).toEqual(["server", "web", "proxy"].map(name => `launchctl kickstart -k ${domain}/dev.warden.${name}`));
+    expect(changes()).toEqual(["server", "web", "proxy", "bridge"].map(name => `launchctl kickstart -k ${domain}/dev.warden.${name}`));
+  });
+  it("holds the lock of the bridge from the check to the restart, so another install cannot replace it in between", async () => {
+    install("bridge");
+    states.bridge = "running";
+    const normal = fake.spawn.getMockImplementation()!;
+    const held: boolean[] = [];
+    const lock = join(dirname(servicePath("bridge")), ".dev.warden.bridge.lock");
+    fake.spawn.mockImplementation((cmd: string, args: string[]) => {
+      if (args[0] === "kickstart" || (args[0] === "print" && existsSync(lock))) held.push(existsSync(lock));
+      return normal(cmd, args);
+    });
+    expect(await restart()).toEqual([]);
+    // One query for all checks, and the restart.
+    expect(held).toEqual([true, true]);
+    expect(existsSync(lock)).toBe(false);
+  });
+  it("does not restart a bridge that another install replaced after the inspection", async () => {
+    install("bridge");
+    states.bridge = "running";
+    const wanted = service().inspect(root).filter(s => s.name === "bridge");
+    // The other install works now, so it has the lock.
+    const other = takeServiceLock("dev.warden.bridge");
+    const done = service().restart(wanted, root);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(changes()).toEqual([]);
+    install("bridge", { owner: "/another/home" });
+    other.release();
+    expect(await done).toMatchObject([{ title: "bridge", problem: expect.stringContaining("\"other\"") }]);
+    expect(changes()).toEqual([]);
+  });
+  it.each(["the link", "the target"])("restarts a bridge that was paired through %s of the Warden folder", async paired => {
+    mkdirSync(data, { recursive: true });
+    const alias = join(home, "warden-link");
+    symlinkSync(data, alias);
+    install("bridge", { owner: paired === "the link" ? alias : data });
+    states.bridge = "running";
+    vi.stubEnv("WARDEN_HOME", paired === "the link" ? data : alias);
+    expect(await restart()).toEqual([]);
+    expect(changes()).toEqual([`launchctl kickstart -k ${domain}/dev.warden.bridge`]);
+  });
+  it.each([["executable", 0], ["script", 1]])("does not restart a bridge whose loaded job has another %s", async (_name, index) => {
+    install("bridge");
+    states.bridge = "running";
+    loaded.bridge = { args: files.bridge!.args.with(index, "/other/tool.js") };
+    expect(inspect().bridge).toBe("unverified");
+    expect(await restart()).toEqual([]);
+    expect(changes()).toEqual([]);
+  });
+  it("does not restart a bridge when the first query fails and the next one shows another executable", async () => {
+    install("bridge");
+    states.bridge = "running";
+    const wanted = service().inspect(root).filter(s => s.name === "bridge");
+    expect(wanted).toMatchObject([{ state: "running" }]);
+    loaded.bridge = { args: files.bridge!.args.with(0, "/other/tool") };
+    const normal = fake.spawn.getMockImplementation()!;
+    let queries = 0;
+    fake.spawn.mockImplementation((cmd: string, args: string[]) =>
+      args[0] === "print" && args[1]!.endsWith(".bridge") && ++queries === 1 ? { status: 5, stdout: "", stderr: "" } : normal(cmd, args));
+    expect(await service().restart(wanted, root)).toMatchObject([{ title: "bridge", problem: expect.stringContaining("\"unknown\"") }]);
+    expect([changes(), queries]).toEqual([[], 1]);
+    // Also a complete answer about that job permits no restart.
+    expect(await service().restart(wanted, root)).toMatchObject([{ title: "bridge", problem: expect.stringContaining("\"unverified\"") }]);
+    expect(changes()).toEqual([]);
+  });
+  it("does not start a stopped bridge, and leaves the bridge of another install alone", async () => {
+    expect(inspect().bridge).toBe("missing");
+    install("bridge");
+    states.bridge = "not running";
+    expect(inspect().bridge).toBe("stopped");
+    install("bridge", { owner: "/another/home" });
+    states.bridge = "running";
+    expect(inspect().bridge).toBe("other");
+    expect(await restart()).toEqual([]);
+    expect(changes()).toEqual([]);
   });
   it("uses the arguments that launchd loaded, not only the file", () => {
     install("server");

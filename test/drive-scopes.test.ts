@@ -33,7 +33,7 @@ describe("Drive scopes", () => {
 
   it("re-consent asks for the union and keeps earlier grants", () => {
     const url = new URL(authorizationUrl(client({}), { redirectUri: "https://x.example.ts.net:8443/cb", state: "st", challenge: "c", loginHint: "alex@salvor.example", reconsent: true }));
-    expect(url.searchParams.get("scope")).toBe(`${GMAIL_READONLY} ${CALENDAR_READONLY} ${CALENDAR_EVENTS} ${DRIVE_READONLY} ${DRIVE}`);
+    expect(url.searchParams.get("scope")).toBe(`${GMAIL_READONLY} https://www.googleapis.com/auth/gmail.modify ${CALENDAR_READONLY} ${CALENDAR_EVENTS} ${DRIVE_READONLY} ${DRIVE}`);
     expect(url.searchParams.get("include_granted_scopes")).toBe("true");
   });
 

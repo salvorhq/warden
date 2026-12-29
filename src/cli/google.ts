@@ -6,11 +6,13 @@ import { loadEnv, type Config } from "../config.js";
 import { SESSION_MS, type EmailAccountRow } from "../messages/email/accounts.js";
 import { checkAccount } from "../messages/email/check.js";
 import { normalizeAddress } from "../messages/email/uri.js";
-import { authorizationUrl, exchangeCode, fetchProfileAddress, calendarAccessOf, driveAccessOf, googleClient, newState, pkcePair, revokeToken, TokenRefusalError,
+import { authorizationUrl, exchangeCode, fetchProfileAddress, calendarAccessOf, driveAccessOf, gmailAccessOf, googleClient, newState, pkcePair, revokeToken, TokenRefusalError,
   type GoogleClient, type TokenSet } from "../google/oauth.js";
 import { TokenStore } from "../google/tokens.js";
+import { gmailAccess } from "../gmail/accounts.js";
 import { CALLBACK_PATH, TAILNET_CALLBACK_PORT, listenLoopback, loopbackCallbackUrl, redirectRegistered, staleCallbackUrl, tailnetCallbackUrl } from "../google/redirect.js";
-import { askOf, serveRoute, sleep, tailscaleDnsName, tailscaleServeStatus, UNKNOWN, validCallbackHost, writeConfigValue, type Command, type IO } from "./shared.js";
+import { disconnectGoogle, endedConnection, googleConnection, replaceCredentials } from "../runtime/disconnect.js";
+import { askOf, deletedRules, removedRules, serveRoute, sleep, tailscaleDnsName, tailscaleServeStatus, UNKNOWN, validCallbackHost, writeConfigValue, type Command, type IO } from "./shared.js";
 import { paths } from "../setup/paths.js";
 
 /**
@@ -150,15 +152,18 @@ export const google: Command = async (sub, rest, { io, openManaged }) => {
     return r.status === "ok" ? 0 : 1;
   };
   const tokens = new TokenStore(paths.googleDir(), () => googleClient(config, loadEnv()));
-  const scopeReport = (id: string, scope: string) => {
+  const scopeReport = (id: string, scope: string, path: EmailAccountRow["path"]) => {
     // One line of the scopes that the account has, then one line for each connector that is off or partly off.
     const calendar = calendarAccessOf(scope);
     const drive = driveAccessOf(scope);
-    const have = ["Gmail read", ...(calendar.write ? ["Google Calendar read", "Google Calendar events"] : calendar.read ? ["Google Calendar read"] : []),
+    const gmail = gmailAccessOf(scope);
+    const have = [gmail.write ? "Gmail read and write" : "Gmail read", ...(calendar.write ? ["Google Calendar read", "Google Calendar events"] : calendar.read ? ["Google Calendar read"] : []),
       ...(drive.write ? ["Google Drive read and write"] : drive.read ? ["Google Drive read"] : [])];
     io.out(`Scopes: ${have.join(", ")}.`);
+    if (!gmail.write) io.err(`Changes to Gmail are off. To turn them on, run warden google reconsent ${id} and tick the Gmail boxes.`);
+    else if (path !== "api") io.err(`Changes to Gmail need the Gmail API path. To turn them on, run warden google path ${id} api.`);
     // the same read-only rule as the MCP tools and the Connections page.
-    if (calendar.read && !calendar.write) io.err(`New Google Calendar events are off. To turn them on, run warden google reconsent ${id} and tick the calendar boxes.`);
+    if (calendar.read && !calendar.write) io.err(`New Google Calendar events are off, and so are changes of events. To turn them on, run warden google reconsent ${id} and tick the calendar boxes.`);
     else if (!calendar.read) io.err(`Google Calendar is off (missing ${calendar.missing.map((m) => m.replace(/^.*\//, "")).join(", ")}). To turn it on, run warden google reconsent ${id} and tick the calendar boxes.`);
     if (drive.read && !drive.write) io.err(`Changes to Drive files are off. To turn them on, run warden google reconsent ${id} and tick the Drive boxes.`);
     else if (!drive.read) io.err(`Google Drive is off. To turn it on, run warden google reconsent ${id} and tick the Drive boxes.`);
@@ -194,27 +199,31 @@ export const google: Command = async (sub, rest, { io, openManaged }) => {
     if (!address || !values.id || positionals.length !== 1) throw new Error("Usage: warden google connect <address> --id <id> [--path api|mcp] [--paste]");
     if (!["mcp", "api"].includes(path)) throw new Error("--path must be mcp or api.");
     if (accounts.get(values.id)) throw new Error(`Account "${values.id}" exists. Run warden google disconnect ${values.id} first.`);
+    // An unfinished disconnect, or files that Warden cannot access, stop the command here, before the owner signs in.
+    endedConnection(app, { provider: "google", account: values.id });
     const { client, set } = await googleSignIn(io, config, accounts, { accountId: values.id, address, path, paste: values.paste ?? false, reconsent: false });
     let signedIn: string;
+    let leftover = 0;
     try {
       signedIn = await fetchProfileAddress(config.email.google.gmail_api, set.access_token);
       if (signedIn !== address) throw new Error(`You signed in as ${signedIn}, not ${address}. Nothing was stored.`);
-      app.db.transaction(() => {
+      leftover = replaceCredentials(app, { provider: "google", account: values.id }, set, () => {
         accounts.add(values.id!, signedIn, path);
         accounts.setStatus(values.id!, "unavailable", "check_required");
         tokens.save(values.id!, set);
-      }).immediate();
+      });
     } catch (refusal) {
       try { await revokeToken(client, set.refresh_token); }
       catch (revocation) { throw new TokenRefusalError(refusal, revocation as import("../google/oauth.js").RevocationError); }
       throw refusal;
     }
     io.out(`Connected ${signedIn} as "${values.id}" (path ${path}).`);
-    scopeReport(values.id, set.scope);
+    if (leftover) io.out(`${deletedRules(leftover, "Google")} from an earlier connection.`);
+    scopeReport(values.id, set.scope, path);
     return await checkSelected(accounts.get(values.id)!);
   }
   if (sub === "reconsent") {
-    // sign in again for the union of scopes (Gmail read, Calendar read, Calendar events, Drive read, Drive). Gmail keeps working meanwhile.
+    // sign in again for the union of scopes (Gmail read, Gmail changes, Calendar read, Calendar events, Drive read, Drive). Gmail keeps working meanwhile.
     // It also renews a sign-in that Google ended. The account is optional when there is only one.
     const { values, positionals } = parseArgs({ args: rest, allowPositionals: true, options: { paste: { type: "boolean" } } });
     if (positionals.length > 1) throw new Error("Usage: warden google reconsent [<id>] [--paste]");
@@ -225,6 +234,9 @@ export const google: Command = async (sub, rest, { io, openManaged }) => {
     if (!matches.length) throw new Error(`No Google account "${wanted}". Accounts: ${list.map((a) => a.id).join(", ")}.`);
     if (matches.length > 1) throw new Error(`Several Google accounts. Give one: ${list.map((a) => a.id).join(", ")}.`);
     const account = matches[0]!;
+    // An unfinished disconnect, or files that Warden cannot access, stop the command here, before the owner signs in.
+    endedConnection(app, { provider: "google", account: account.id });
+    const from = googleConnection(app, account);
     const { client, set } = await googleSignIn(io, config, accounts, { accountId: account.id, address: account.address, path: account.path,
       paste: values.paste ?? false, reconsent: true });
     let signedIn: string;
@@ -239,19 +251,37 @@ export const google: Command = async (sub, rest, { io, openManaged }) => {
       catch (revocation) { throw new TokenRefusalError(new Error(`You signed in as ${signedIn}, not ${account.address}. Nothing was changed.`), revocation as import("../google/oauth.js").RevocationError); }
       throw new Error(`You signed in as ${signedIn}, not ${account.address}. Nothing was changed.`);
     }
-    app.db.transaction(() => {
-      tokens.save(account.id, set);
-      accounts.setStatus(account.id, "unavailable", "check_required");
-    }).immediate();
+    // An account without its token is a removal that did not finish, so its old allow rules go.
+    let leftover: number;
+    try {
+      leftover = replaceCredentials(app, { provider: "google", account: account.id }, set, () => {
+        tokens.save(account.id, set);
+        accounts.setStatus(account.id, "unavailable", "check_required");
+      }, from);
+    } catch (refusal) {
+      // The account is gone, so nothing uses the new grant. While an account has this address, a revocation would end its access too.
+      if (!accounts.byAddress(signedIn)) {
+        try { await revokeToken(client, set.refresh_token); }
+        catch (revocation) { throw new TokenRefusalError(refusal, revocation as import("../google/oauth.js").RevocationError); }
+      }
+      throw refusal;
+    }
     io.out(`Signed in again as ${signedIn} for "${account.id}".`);
-    scopeReport(account.id, set.scope);
+    if (leftover) io.out(`${deletedRules(leftover, "Google")} from an earlier connection.`);
+    scopeReport(account.id, set.scope, account.path);
     return await checkSelected(accounts.get(account.id)!);
   }
-  if (sub === "list" && !rest.length) {
+  if (sub === "list") {
+    // The plain record keeps its 7 fields, because scripts read it. --extended adds the Gmail field at the end.
+    const { values, positionals } = parseArgs({ args: rest, allowPositionals: true, options: { extended: { type: "boolean" } } });
+    if (positionals.length) return UNKNOWN;
+    const access = new Map(gmailAccess(accounts, tokens).map((g) => [g.account.id, g]));
     const rows: GoogleRow[] = [];
     for (const a of accounts.list()) {
       let calendar: GoogleRow["calendar"] = "off";
       let drive: GoogleRow["drive"] = "off";
+      const mail = access.get(a.id);
+      const gmail: GoogleRow["gmail"] = mail?.write ? "on" : mail?.read ? "read" : "off";
       try {
         const saved = tokens.load(a.id);
         const calendarScopes = saved ? calendarAccessOf(saved.scope) : null;
@@ -259,8 +289,8 @@ export const google: Command = async (sub, rest, { io, openManaged }) => {
         const access = saved ? driveAccessOf(saved.scope) : null;
         if (access?.read) drive = access.write ? "on" : "read";
       } catch { /* the status shows it */ }
-      if (io.ui?.tty) rows.push({ ...a, calendar, drive });
-      else io.out(`${a.id}\t${a.address}\t${a.path}\t${a.status}${a.status_detail ? ` (${a.status_detail})` : ""}\t${a.checked_at ?? "-"}\tcalendar:${calendar}\tdrive:${drive}`);
+      if (io.ui?.tty) rows.push({ ...a, calendar, drive, gmail });
+      else io.out(`${a.id}\t${a.address}\t${a.path}\t${a.status}${a.status_detail ? ` (${a.status_detail})` : ""}\t${a.checked_at ?? "-"}\tcalendar:${calendar}\tdrive:${drive}${values.extended ? `\tgmail:${gmail}` : ""}`);
     }
     if (io.ui?.tty) for (const line of renderGoogle(io.ui, rows)) io.out(line);
     return 0;
@@ -277,11 +307,12 @@ export const google: Command = async (sub, rest, { io, openManaged }) => {
   if (sub === "disconnect") {
     const id = rest[0];
     if (rest.length !== 1 || !id || !accounts.get(id)) throw new Error("Usage: warden google disconnect <id>");
-    const set = tokens.load(id);
-    if (set) await revokeToken(googleClient(config, loadEnv()), set.refresh_token);
-    tokens.remove(id);
-    accounts.remove(id);
-    io.out(`Disconnected "${id}". Google access is revoked.`);
+    const { deleted, damaged } = await disconnectGoogle(app, id, async (set) => { if (set) await revokeToken(googleClient(config, loadEnv()), set.refresh_token); });
+    io.out(damaged ? `Disconnected "${id}".` : `Disconnected "${id}". Google access is revoked.`);
+    if (damaged) io.err("The token file was damaged, so Warden could not revoke its access at Google. Remove Warden's access in your Google account: https://myaccount.google.com/connections");
+    const last = !accounts.list().length;
+    io.out(removedRules(deleted, last ? "Gmail, Google Calendar and Google Drive" : `the Google account "${id}"`));
+    if (!last) io.out("Always allow rules that name no account stay, because another Google account is connected.");
     return 0;
   }
   if (sub === "check") {

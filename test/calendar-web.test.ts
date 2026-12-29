@@ -283,12 +283,12 @@ describe("web app with calendar rules", () => {
     const page = await send("GET", "/rules", { cookie });
     expect(page.body).toContain("Always allow Claude Code to add events to your calendar “Family”.");
     expect(page.body).toContain('value="gcal-calendar"');
-    expect(page.body).toContain("Adding (Notion pages, calendar events, Drive files or Beeper drafts)");
+    expect(page.body).toContain("Adding (Notion pages, calendar events, Drive files, Gmail drafts or Beeper drafts)");
 
     const bad = await create({ kind: "gcal-all", target: "", decision: "allow", operation: "create" });
     expect(bad.status).toBe(400);
     expect(bad.body).toContain("choose one calendar");
-    expect((await create({ kind: "email-all", target: "", decision: "allow", operation: "create" })).body).toContain("Only Notion, Google Calendar and Google Drive rules can limit changes of this kind.");
+    expect((await create({ kind: "email-all", target: "", decision: "allow", operation: "create" })).body).toContain("choose one email account");
     expect((await create({ kind: "gcal-all", target: "", decision: "ask", operation: "digest" })).body).toContain("Google Calendar has no digest.");
     expect((await create({ kind: "gcal-all", target: "", decision: "ask", operation: "create" })).status).toBe(303);
 

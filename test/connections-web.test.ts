@@ -267,6 +267,22 @@ describe("Connections page connectors", () => {
     app.close();
   });
 
+  it("says in each local disconnect dialog which rules go, and says nothing about them on the hosted page", () => {
+    const one = googleApp([{ id: "home", scope: ALL }]);
+    expect(dialogOf(connectionsPage(viewOf(one), NOW).html, "disconnect-google"))
+      .toContain("This also deletes all Always allow rules for Gmail, Google Calendar and Google Drive. Deny and ask rules stay.");
+    const hosted = connectionsPageWith(viewOf(one), NOW, "csrf", packageAssetUrls, undefined, true, "/connect/google/disconnect").html;
+    expect(dialogOf(hosted, "disconnect-google")).not.toContain("Always allow rules");
+    one.close();
+    const two = googleApp([{ id: "home", scope: ALL }, { id: "work", scope: ALL }]);
+    const page = connectionsPage(viewOf(two, { notion: { ...NO_NOTION, state: "ok" }, granola: { state: "ok" } }), NOW).html;
+    expect(dialogOf(page, "disconnect-google")).toContain("This also deletes the Always allow rules for that account. With the last account, it deletes all Always allow rules for Gmail, Google Calendar and Google Drive.");
+    for (const [id, name] of [["notion", "Notion"], ["granola", "Granola"]]) {
+      expect(dialogOf(page, `disconnect-${id}`)).toContain(`This deletes the sign-in that Warden stored and all Always allow rules for ${name}. Deny and ask rules stay.`);
+    }
+    two.close();
+  });
+
   it("offers Add account in the hosted Google dialog when all three services are on", () => {
     const app = googleApp([{ id: "home", scope: ALL }]);
     const page = connectionsPage(viewOf(app), NOW, "csrf", undefined, true).html;

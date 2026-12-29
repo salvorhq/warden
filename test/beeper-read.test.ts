@@ -132,6 +132,19 @@ describe("read approvals and rules", () => {
     expect(r.beeper.messages).toHaveLength(1);
   });
 
+  it("leaves a read for the chat when the client declines its form, and denies a send", async () => {
+    const s = await setup({ chat: true });
+    const declines = () => new ElicitationApprover(async () => ({ action: "decline" }), 1000, () => "item", true);
+    const first = await s.flow.read({ ...s.ctx(), approver: declines() }, { chat: SAM, ...P });
+    expect(first.pending!.message).toContain("Ask the owner in chat");
+    const done = await s.app.warden.approveRequest(s.ctx(new ChatApprover()), first.pending!.request_id, "allow_once") as { beeper?: { messages: unknown[] } };
+    expect(done.beeper!.messages).toHaveLength(1);
+    const send = await s.flow.sendMessage({ ...s.ctx(), approver: declines() }, { chat: SAM, text: "Hi", ...P });
+    expect(send).toMatchObject({ status: "not_available", pending: null });
+    expect(s.app.owner.list()).toEqual([]);
+    expect(s.beeper.sent).toEqual([]);
+  });
+
   it("keeps an approved read for a retry when Beeper is off", async () => {
     const s = await setup();
     const asked = await s.flow.read(s.ctx(), { chat: SAM, ...P });

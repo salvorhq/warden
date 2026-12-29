@@ -3,7 +3,7 @@ import { compareFingerprint, sameFingerprint, UpstreamError, UpstreamMcp, type F
 import { autoAcceptable, toolChangeEntry } from "../upstream/trust.js";
 import type { GranolaCredentialSource } from "../ports/connector-credentials.js";
 import { mergeDuplicates, mergeFolders } from "./duplicates.js";
-import { GranolaFormatError, GranolaPageError, parseAnswer, parseFolderPage, parseMeetingPage, parseTranscriptPage } from "./parse.js";
+import { GranolaFormatError, GranolaPageError, parseAnswer, parseFolderPage, parseMeetingPage, parseTranscriptPage, refusePrivateNotes } from "./parse.js";
 import { GRANOLA_ALLOWLIST, type FolderInfo, type MeetingDetail, type MeetingMeta } from "./types.js";
 
 export class GranolaBlockedError extends Error { constructor(m: string) { super(m); this.name = "GranolaBlockedError"; } }
@@ -30,7 +30,7 @@ const day = (iso: string | null) => (iso ? iso.slice(0, 10) : null);
 interface Operation { session: UpstreamSession; present: Set<string> | null }
 type Call = (tool: string, args: Record<string, unknown>) => Promise<Record<string, unknown>>;
 
-/** caches the list calls for a few minutes. The cache holds metadata only and never skips a policy check. */
+/** caches the folder list for a few minutes. Meetings are never cached: their folders decide what may leave, so each check reads them again. */
 export class GranolaMcpSource implements GranolaSource {
   private readonly cache = new Map<string, { at: number; value: unknown }>();
   private checkedAt: number | null = null;
@@ -208,13 +208,13 @@ export class GranolaMcpSource implements GranolaSource {
   }
 
   async listMeetings(range: { since: string | null; until: string | null }): Promise<MeetingMeta[]> {
-    return this.cached(`list:${range.since}:${range.until}`, () => this.operation(async (call) => {
+    return this.operation(async (call) => {
       // search_meetings replaces list_meetings. No range means the last 30 days, as before.
       const args: Record<string, unknown> = range.since || range.until
         ? { from_date: day(range.since) ?? "2000-01-01", to_date: day(range.until) ?? day(new Date(this.now()).toISOString()) }
         : { from_date: day(new Date(this.now() - 30 * 86_400_000).toISOString()) };
       return mergeDuplicates(await this.allPages(call, "search_meetings", { ...args, limit: 100 })).map(meta);
-    }));
+    });
   }
 
   async getMeetings(ids: string[]): Promise<MeetingDetail[]> {
@@ -237,17 +237,20 @@ export class GranolaMcpSource implements GranolaSource {
    * Granola pages a transcript: about 40,000 characters per call by default (max_chars up to 80,000),
    * with truncated and next_offset on the result. Follow every page so a long meeting is never cut short.
    * A transcript that Warden cannot read to its end is an error, so the approval stays usable.
+   * A page that names another meeting is an error too, so its text never comes back under this approval.
    */
   async transcript(id: string): Promise<string> {
     return this.operation(async (call) => {
       let transcript = "";
       const totals: number[] = [];
       for (let offset: number | null = null, page = 0; page < TRANSCRIPT_MAX_PAGES; page++) {
-        const read = parseTranscriptPage(await call("get_meeting_transcript", { meeting_id: id, max_chars: TRANSCRIPT_PAGE_CHARS, ...(offset !== null ? { offset } : {}) }));
+        const read = parseTranscriptPage(await call("get_meeting_transcript", { meeting_id: id, max_chars: TRANSCRIPT_PAGE_CHARS, ...(offset !== null ? { offset } : {}) }), id);
         // A text page can end inside a word. A list page holds whole lines.
         transcript += read.lines && transcript && read.text ? `\n${read.text}` : read.text;
         if (read.total !== null) totals.push(read.total);
         if (read.offset === null) {
+          // Two pages can split a tag, so no page alone shows it.
+          refusePrivateNotes(transcript);
           // Granola does not say if it counts code points or UTF-16 units.
           if (totals.some((total) => total !== transcript.length && total !== [...transcript].length)) throw new GranolaPageError("Granola did not give the whole transcript.");
           return transcript;

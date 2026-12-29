@@ -3,7 +3,7 @@ import { ACCOUNT_SCOPE, EMAIL_MESSAGE_URI, EMAIL_THREAD_URI } from "../messages/
 import { ALL_CALENDARS, CALENDAR_URI, EVENT_URI, isCalendarResource } from "../calendar/uri.js";
 import { BEEPER_REQUEST_ITEM, isBeeperResource } from "../beeper/uri.js";
 import { ALL_DRIVE, FILE_URI, FOLDER_URI, isDriveResource } from "../drive/uri.js";
-import { CALENDAR_REQUEST_ITEM, DRIVE_REQUEST_ITEM, MESSAGE_QUERY_ITEM, MESSAGE_URI, type ChatKind } from "../messages/types.js";
+import { CALENDAR_REQUEST_ITEM, DRIVE_REQUEST_ITEM, GMAIL_REQUEST_ITEM, MESSAGE_QUERY_ITEM, MESSAGE_URI, type ChatKind } from "../messages/types.js";
 import { html, type Raw } from "./html-core.js";
 import { kindOf, takesOperation, type TargetKind } from "./targets.js";
 import { PEOPLE_ITEM, SEARCH_ITEM, WORKSPACE_ITEM, WRITE_OPS, type NotionOp } from "../notion/types.js";
@@ -204,36 +204,63 @@ const OPERATION_VERB: Record<string, [string, string]> = {
   move: ["move", "moves"],
   comment: ["comment on", "comments on"],
   delete: ["delete", "deletes"],
+  // Only Google Drive in self-hosted Warden.
+  copy: ["copy files into", "copies files into"],
+  restore: ["restore files from the trash in", "restores files from the trash in"],
 };
 const VAULT_VERB: [string, string] = ["get", "gets"];
 /** Source verbs that differ from the Notion words. on a calendar, "create" adds events. on Drive, the writes act on files. */
 const SOURCE_VERB: Record<VerbSource, Record<string, [string, string]>> = {
-  gcal: { create: ["add events to", "adds events to"] },
+  gcal: { create: ["add events to", "adds events to"], update: ["change events in", "changes events in"], delete: ["delete events from", "deletes events from"] },
   beeper: { create: ["write drafts in", "writes drafts in"] },
   gdrive: {
     create: ["add to", "adds to"],
     update: ["change files in", "changes files in"],
     move: ["move files into or out of", "moves files into or out of"],
+    delete: ["trash files in", "trashes files in"],
   },
+  gmail: {
+    create: ["save new drafts in", "saves new drafts in"],
+    update: ["change drafts in", "changes drafts in"],
+    move: ["change labels in", "changes labels in"],
+    delete: ["delete drafts or trash messages in", "deletes drafts or trashes messages in"],
+  },
+  label: {},
 };
-export type VerbSource = "gcal" | "gdrive" | "beeper";
-/** The source whose own verbs a rule on this resource uses, or null. */
-export const verbSourceOf = (resource: string): VerbSource | null => isCalendarResource(resource) ? "gcal" : isDriveResource(resource) ? "gdrive" : isBeeperResource(resource) ? "beeper" : null;
+/** "label": a rule on a label of self-hosted Warden. Its Deny also stops each change and each send in Gmail (GmailWritePolicy). */
+export type VerbSource = "gcal" | "gdrive" | "gmail" | "label" | "beeper";
+const GMAIL_SOURCES: ReadonlySet<VerbSource | null> = new Set<VerbSource | null>(["gmail", "label"]);
+/** A Gmail Deny for all actions also stops each change and each send. An Allow or an Ask for all actions is about reads only. */
+const GMAIL_DENY_ALL = "read, change or send";
+/** A Gmail Deny for reads stops the same changes and sends (GmailWritePolicy). Its words differ, because searches stay open. */
+const GMAIL_DENY_READ = "open, read, change or send";
+/** A Deny on Gmail or on a label that also stops each change and each send. */
+export const deniesGmailWrites = (rule: Omit<RuleLike, "agent">, hosted = false): boolean =>
+  GMAIL_SOURCES.has(verbSourceOf(rule.resource, hosted)) && rule.decision === "deny" && (rule.operation === "*" || rule.operation === "read");
+/** The source whose own verbs a rule on this resource uses, or null. `hosted`: the hosted service only reads Gmail, so it has no Gmail verbs. It has no Beeper rules. */
+export const verbSourceOf = (resource: string, hosted = false): VerbSource | null => isCalendarResource(resource) ? "gcal" : isDriveResource(resource) ? "gdrive" : isBeeperResource(resource) ? "beeper" : hosted ? null : /^email:/.test(resource) ? "gmail" : kindOf(resource) === "label" ? "label" : null;
 
 /** The verb after the agent: "to read" (allow), "read" (deny), "reads" (ask). A vault rule uses "get". */
 export function verbPhrase(decision: Decision, operation: string, vault: boolean, source: VerbSource | null = null): string {
+  if (!vault && source === "gcal" && decision === "allow" && operation === "update") return "to change events without guests in";
+  if (!vault && GMAIL_SOURCES.has(source) && decision === "deny" && operation === "*") return GMAIL_DENY_ALL;
+  if (!vault && GMAIL_SOURCES.has(source) && decision === "deny" && operation === "read") return GMAIL_DENY_READ;
   const [base, third] = vault ? VAULT_VERB : (source ? SOURCE_VERB[source][operation] : undefined) ?? OPERATION_VERB[operation] ?? OPERATION_VERB["*"]!;
   return decision === "allow" ? `to ${base}` : decision === "deny" ? base : third;
 }
 
-/** Every verb phrase, for the rule form script. Keys are "decision|operation|vault". */
-export function verbTable(): Record<string, string> {
+/** Every verb phrase, for the rule form script. Keys are "decision|operation|vault". `hosted`: without the Gmail and Beeper verbs, without a change or a deletion of an event, and without a trash, a restore or a copy of a Drive file. */
+export function verbTable(hosted = false): Record<string, string> {
   const out: Record<string, string> = {};
   for (const d of Object.keys(DECISION_PHRASE) as Decision[]) {
-    for (const op of Object.keys(OPERATION_VERB)) out[`${d}|${op}|0`] = verbPhrase(d, op, false);
+    for (const op of Object.keys(OPERATION_VERB)) if (!(hosted && (op === "copy" || op === "restore"))) out[`${d}|${op}|0`] = verbPhrase(d, op, false);
     for (const source of Object.keys(SOURCE_VERB) as VerbSource[]) {
-      for (const op of Object.keys(SOURCE_VERB[source])) out[`${d}|${op}|0|${source}`] = verbPhrase(d, op, false, source);
+      if (hosted && (source === "gmail" || source === "beeper")) continue;
+      for (const op of Object.keys(SOURCE_VERB[source])) if (!(hosted && (source === "gcal" ? op !== "create" : op === "delete"))) out[`${d}|${op}|0|${source}`] = verbPhrase(d, op, false, source);
     }
+    if (!hosted) for (const op of ["*", "read"]) out[`${d}|${op}|0|gmail`] = verbPhrase(d, op, false, "gmail");
+    // Only the Deny of a label has its own words. The form uses the usual ones for each other choice.
+    if (!hosted && d === "deny") for (const op of ["*", "read"]) out[`${d}|${op}|0|label`] = verbPhrase(d, op, false, "label");
     out[`${d}|*|1`] = verbPhrase(d, "*", true);
   }
   return out;
@@ -274,6 +301,7 @@ export function targetPhrase(resource: string, names: ChatNames = NO_NAMES, exac
   if (calendar) return calendarPhrase(calendar[1]!, names);
   const event = EVENT_URI.exec(resource);
   if (event) return `an event in ${calendarPhrase(event[1]!, names)}`;
+  if (resource === GMAIL_REQUEST_ITEM) return "your Gmail";
   if (resource === BEEPER_REQUEST_ITEM) return "this Beeper request";
   if (resource === DRIVE_REQUEST_ITEM) return "your Google Drive";
   if (resource === ALL_DRIVE) return "all your Google Drive";
@@ -289,9 +317,9 @@ export function targetPhrase(resource: string, names: ChatNames = NO_NAMES, exac
   switch (kind) {
     case "email-all": return "all your email";
     case "whatsapp-all": return "all your WhatsApp chats";
-    case "email-address": return `emails from ${resource.slice("email://addr/".length)}`;
-    case "email-domain": return `emails from anyone at ${resource.slice("email://domain/".length)}`;
-    case "email-account": return `email in your ${ACCOUNT_SCOPE.exec(resource)?.[1] ?? "?"} account`;
+    case "email-address": return exact ? `email with ${resource.slice("email://addr/".length)}` : `emails from ${resource.slice("email://addr/".length)}`;
+    case "email-domain": return exact ? `email with anyone at ${resource.slice("email://domain/".length)}` : `emails from anyone at ${resource.slice("email://domain/".length)}`;
+    case "email-account": return exact ? `your ${ACCOUNT_SCOPE.exec(resource)?.[1] ?? "?"} email account` : `email in your ${ACCOUNT_SCOPE.exec(resource)?.[1] ?? "?"} account`;
     case "granola-all": return "all your Granola meetings";
     case "granola-folder": return "meetings in a Granola folder";
     case "granola-meeting": return "one Granola meeting";
@@ -326,9 +354,33 @@ export function targetPhrase(resource: string, names: ChatNames = NO_NAMES, exac
 
 export interface RuleLike { agent: string; resource: string; operation: string; decision: Decision }
 
-/** "Always allow any agent to read emails from x@y.example". No full stop, so it fits in a longer line. */
-export function ruleSentence(rule: RuleLike, names: ChatNames = NO_NAMES, nameOf: AgentNamer = agentName): string {
+/** "Always allow any agent to read emails from x@y.example". No full stop, so it fits in a longer line. `hosted`: Warden there only reads Gmail. */
+export function ruleSentence(rule: RuleLike, names: ChatNames = NO_NAMES, nameOf: AgentNamer = agentName, hosted = false): string {
   const vault = !takesOperation(rule.resource);
-  const exact = WRITE_OPS.has(rule.operation as NotionOp);
-  return `${DECISION_PHRASE[rule.decision]} ${nameOf(rule.agent)} ${verbPhrase(rule.decision, vault ? "*" : rule.operation, vault, verbSourceOf(rule.resource))} ${targetPhrase(rule.resource, names, exact)}`;
+  const source = verbSourceOf(rule.resource, hosted);
+  return `${DECISION_PHRASE[rule.decision]} ${nameOf(rule.agent)} ${verbPhrase(rule.decision, vault ? "*" : rule.operation, vault, source)} ${ruleTarget(rule, names, hosted)}`;
+}
+
+/** The target in the sentence of a rule, and in the Scope column of the Rules page. */
+export function ruleTarget(rule: Omit<RuleLike, "agent">, names: ChatNames = NO_NAMES, hosted = false): string {
+  // Such a Deny also stops email to an address, so "emails from" is too narrow. An account keeps its words: "email in your work account".
+  const everyWay = deniesGmailWrites(rule, hosted) && kindOf(rule.resource) !== "email-account";
+  return targetPhrase(rule.resource, names, everyWay || WRITE_OPS.has(rule.operation as NotionOp));
+}
+
+/**
+ * The words before the address or the domain in the form for a new email rule, for each "decision|operation". They are the words of
+ * the saved rule without its value (gmailTargets). null: the target has one phrase there, and so has each target of the hosted service.
+ */
+export function newGmailPhrases(kind: string, hosted: boolean): Record<string, string> | null {
+  const start = kind === "email-address" ? "email://addr/" : kind === "email-domain" ? "email://domain/" : null;
+  const targets = start === null ? null : gmailTargets(start, hosted);
+  return targets && Object.fromEntries(Object.entries(targets).map(([key, phrase]) => [key, phrase.trim()]));
+}
+
+/** The target of an email rule for each "decision|operation", for the form that changes the rule. null: the target has one phrase there. */
+export function gmailTargets(resource: string, hosted: boolean): Record<string, string> | null {
+  if (verbSourceOf(resource, hosted) !== "gmail") return null;
+  return Object.fromEntries((Object.keys(DECISION_PHRASE) as Decision[]).flatMap((decision) => Object.keys(OPERATION_VERB).map((operation) =>
+    [`${decision}|${operation}`, ruleTarget({ resource, decision, operation }, NO_NAMES, hosted)])));
 }

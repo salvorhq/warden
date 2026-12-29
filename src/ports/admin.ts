@@ -17,6 +17,7 @@ import type { ApprovedBy } from "../application/lifecycle.js";
 import type { AuditPageOptions, AuditRow, AuditVerification, AuditVerifyOptions, ToolChange, TrustChange } from "../audit.js";
 import type { BeeperStatus } from "../beeper/manage.js";
 import type { CalendarAccess } from "../calendar/accounts.js";
+import type { GmailAccess } from "../gmail/accounts.js";
 import type { DriveAccess } from "../drive/accounts.js";
 import type { EmailAccountRow } from "../messages/email/accounts.js";
 import type { CheckResult } from "../messages/types.js";
@@ -40,8 +41,8 @@ export interface AgentsAdmin {
   remove(id: string): Promise<boolean>;
 }
 
-/** The fields of a rule form, as text. The command validates them. `confirmedDrive`: the owner answered the question about full Drive access. */
-export interface RuleInput { agent: string; decision: string; operation: string; note: string; confirmedDrive?: boolean }
+/** The fields of a rule form, as text. The command validates them. `confirmedDrive`: the owner answered the question about full Drive access. `opened`: the connection counter of the page or the approval request of the form (self-hosted only). */
+export interface RuleInput { agent: string; decision: string; operation: string; note: string; confirmedDrive?: boolean; opened?: string }
 
 export interface RulesAdmin {
   list(): Promise<RuleRow[]>;
@@ -90,6 +91,8 @@ export interface ConnectionsStatus {
   granola: GranolaStatus;
   calendar: CalendarAccess[];
   drive: DriveAccess[];
+  /** Self-hosted only. Absent: this Warden only reads Gmail. */
+  gmail?: GmailAccess[];
   /** Only self-hosted Warden has it. */
   beeper?: BeeperStatus;
 }
@@ -99,6 +102,8 @@ export interface ConnectionsAdmin {
   enabled(): Promise<string[]>;
   /** Hosts with a live WhatsApp reader supply this local alternative to status(). */
   localStatus?(): Promise<Omit<ConnectionsStatus, "whatsapp">>;
+  /** Self-hosted: the connection counter for RuleInput.opened. A page takes it before it reads the connections. */
+  mark?(): Promise<string>;
   status(): Promise<ConnectionsStatus>;
 }
 

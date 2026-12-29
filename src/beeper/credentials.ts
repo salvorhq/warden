@@ -9,7 +9,7 @@ import { chmodSync, existsSync, readFileSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { silentLogger, type Logger } from "../ports/logger.js";
 import { checkSecretFile, statStamp } from "../ports/secret-files.js";
-import { privateWrite } from "../token-files.js";
+import { privateWrite, removeDurably } from "../token-files.js";
 import { loopbackOrigin } from "./api.js";
 import { sha256 } from "./text.js";
 import { isBeeperId } from "./uri.js";
@@ -94,7 +94,7 @@ export class BeeperVault {
   }
 
   remove(): void {
-    rmSync(this.file, { force: true });
+    removeDurably(this.file);
     rmSync(this.keyFile, { force: true });
     this.cache = null;
   }

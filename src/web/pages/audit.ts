@@ -41,7 +41,7 @@ export type AuditRow = { seq: number; entry: AuditEntry };
 /** A request belongs to one agent. Do not combine independent calls with a shared task ID. */
 export const requestKey = (entry: AuditEntry) => entry.request_id ? JSON.stringify([entry.agent, entry.request_id]) : null;
 
-function actionText(entry: AuditEntry, nameOf: AgentNamer, names?: ChatNames, summary = accessChange(entry) ?? headline(entry, names, nameOf)) {
+function actionText(entry: AuditEntry, nameOf: AgentNamer, names?: ChatNames, hosted = false, summary = accessChange(entry) ?? headline(entry, names, nameOf, hosted)) {
   const prefix = nameOf(entry.agent) + " ";
   if (!summary.startsWith(prefix)) return summary;
   const action = summary.slice(prefix.length).replace(/^wants to /, "asked to ").replace(/^wants /, "asked for ");
@@ -55,25 +55,25 @@ function eventCopy(entry: AuditEntry, nameOf: AgentNamer, label: string, detail?
 }
 
 export function eventRow(query: string, { seq, entry }: AuditRow, now: number, nameOf: AgentNamer, names?: ChatNames, wait?: WaitLookup,
-  kind: "full" | "recent" | "request" = "full"): Raw {
-  const label = kind === "request" && entry.question ? entry.question : actionText(entry, nameOf, names);
+  kind: "full" | "recent" | "request" = "full", hosted = false): Raw {
+  const label = kind === "request" && entry.question ? entry.question : actionText(entry, nameOf, names, hosted);
   return html`<li class="entry"><a class="event ${kind}" href="/audit/${seq}${query}">
 ${eventCopy(entry, nameOf, label, kind === "full" ? entry.purpose || statusText(entry.status) : undefined)}
 ${tagOf(entry, wait) || pill("", statusText(entry.status))}${clockTime(eventTime(entry), now)}${glyph("right")}</a></li>`;
 }
 
 /** Keep the outcome of the whole request even when a filter hides the answer. */
-function groupRow(query: string, rows: AuditRow[], now: number, nameOf: AgentNamer, names?: ChatNames, wait?: WaitLookup, all = rows, burst = false): Raw {
-  if (rows.length === 1) return eventRow(query, rows[0]!, now, nameOf, names, wait);
+function groupRow(query: string, rows: AuditRow[], now: number, nameOf: AgentNamer, names?: ChatNames, wait?: WaitLookup, all = rows, burst = false, hosted = false): Raw {
+  if (rows.length === 1) return eventRow(query, rows[0]!, now, nameOf, names, wait, undefined, hosted);
   const newest = rows[0]!.entry;
   const oldest = rows.at(-1)!.entry;
   const tag = activityGroupTag(all.map(r => r.entry), wait);
-  const label = actionText(oldest, nameOf, names, burst ? burstSummary(rows.map(r => r.entry), nameOf) : undefined);
+  const label = actionText(oldest, nameOf, names, hosted, burst ? burstSummary(rows.map(r => r.entry), nameOf) : undefined);
   return html`<li class="entry thread${burst ? " burst" : ""}"><details><summary class="event full">
 ${eventCopy(oldest, nameOf, label, html`<span class="count">${rows.length} entries</span>`)}
 ${tag ? pill(tag.tone, tag.text) : pill("", statusText(newest.status))}${clockTime(eventTime(newest), now)}${glyph("right")}
 </summary>
-<ol class="feed">${rows.map((r) => eventRow(query, r, now, nameOf, names, wait))}</ol>
+<ol class="feed">${rows.map((r) => eventRow(query, r, now, nameOf, names, wait, undefined, hosted))}</ol>
 </details></li>`;
 }
 
@@ -111,14 +111,14 @@ function viewLink(filter: AuditFilter, view: AuditView, label: string): Raw {
 }
 
 export function auditPage(rows: Array<{ seq: number; entry: AuditEntry }>, filter: AuditFilter,
-  agents: string[], chain: { ok: boolean; brokenAt?: number; complete?: boolean; lastCheck?: { at: number; ok: boolean } }, now: number, names?: ChatNames, wait?: WaitLookup, older?: string, scan = rows, known: readonly (string | AgentIdentity)[] = []): Raw {
+  agents: string[], chain: { ok: boolean; brokenAt?: number; complete?: boolean; lastCheck?: { at: number; ok: boolean } }, now: number, names?: ChatNames, wait?: WaitLookup, older?: string, scan = rows, known: readonly (string | AgentIdentity)[] = [], hosted = false): Raw {
   const nameOf = agentNames([...known, ...agents, ...scan.flatMap(({ entry }) => entryAgents(entry))]);
   const warning = chain.brokenAt === undefined ? "Warning: the log was changed." : `Warning: the log was changed near entry ${chain.brokenAt}.`;
   const flat = filter.view === "flat";
   const oldest = filter.sort === "oldest";
   const choice = filter.decision && isAuditDecision(filter.decision) ? filter.decision : "";
   const search = filter.search?.trim().toLowerCase();
-  const found = (entry: AuditEntry) => !search || [actionText(entry, nameOf, names), headline(entry, names, nameOf), nameOf(entry.agent), SERVICE_NAME[serviceOfEntry(entry)],
+  const found = (entry: AuditEntry) => !search || [actionText(entry, nameOf, names, hosted), headline(entry, names, nameOf, hosted), nameOf(entry.agent), SERVICE_NAME[serviceOfEntry(entry)],
     entry.question, entry.purpose, entry.tool, statusText(entry.status), activityTag(entry, wait)?.text].join(" ").toLowerCase().includes(search);
   const matches = rows.filter(({ entry }) => found(entry) && (!choice || matchesDecision(entry, choice, wait)) && (!filter.integration || serviceOfEntry(entry) === filter.integration));
   const visible = matches.slice(0, filter.limit);
@@ -130,14 +130,14 @@ export function auditPage(rows: Array<{ seq: number; entry: AuditEntry }>, filte
   const sections = Map.groupBy(visible, ({ entry }) => flat ? "Every entry" : SERVICE_NAME[serviceOfEntry(entry)]);
   const whole = new Map(flat ? [] : groupActivity([...scan].sort((a, b) => b.seq - a.seq)).map(group => [groupKey(group[0]!.entry), group]));
   function render(entries: AuditRow[]) {
-    if (flat) return entries.map(row => eventRow(query, row, now, nameOf, names, wait));
+    if (flat) return entries.map(row => eventRow(query, row, now, nameOf, names, wait, undefined, hosted));
     const groups = activityGroups(oldest ? entries.toReversed() : entries);
     if (oldest) groups.reverse();
     return groups.map(({ kind, rows }) => {
       const first = rows[0]!.entry;
       const all = kind === "id" ? whole.get(groupKey(first)) : undefined;
       const related = first.request_id ? all : all?.filter(row => serviceOfEntry(row.entry) === serviceOfEntry(first));
-      return groupRow(query, rows, now, nameOf, names, wait, related, kind === "burst");
+      return groupRow(query, rows, now, nameOf, names, wait, related, kind === "burst", hosted);
     });
   }
   return html`<div class="heading between"><h1>Activity</h1>
@@ -160,8 +160,8 @@ ${sections.size ? [...sections].map(([title, section]) => html`<section class="p
 ${next ? html`<p class="hint"><a href="${next}">${oldest ? "Newer" : "Older"} entries</a></p>` : ""}`;
 }
 
-function snapshotLine(label: string, s: { agent: string; resource: string; operation: string; decision: "allow" | "ask" | "deny"; note: string | null }, nameOf: AgentNamer, names?: ChatNames): Raw {
-  return html`<dt>${label}</dt><dd>${ruleSentence(s, names, nameOf)}.${s.note ? html`<br><span class="muted">Note: ${s.note}</span>` : ""}</dd>`;
+function snapshotLine(label: string, s: { agent: string; resource: string; operation: string; decision: "allow" | "ask" | "deny"; note: string | null }, nameOf: AgentNamer, names?: ChatNames, hosted = false): Raw {
+  return html`<dt>${label}</dt><dd>${ruleSentence(s, names, nameOf, hosted)}.${s.note ? html`<br><span class="muted">Note: ${s.note}</span>` : ""}</dd>`;
 }
 
 /**
@@ -180,20 +180,20 @@ function entryNote(entry: AuditEntry): Raw | string {
   return html`<p class="muted">${entry.note}</p>`;
 }
 
-export function auditEntryPage(seq: number, entry: AuditEntry, now: number, names?: ChatNames, wait?: WaitLookup, known: readonly (string | AgentIdentity)[] = [], query = ""): Raw {
+export function auditEntryPage(seq: number, entry: AuditEntry, now: number, names?: ChatNames, wait?: WaitLookup, known: readonly (string | AgentIdentity)[] = [], query = "", hosted = false): Raw {
   const nameOf = agentNames([...known, ...entryAgents(entry)]);
   const r = entry.rule;
   const args = entry.args ?? {};
   const search = typeof args.query === "string" && args.query ? args.query : null;
   const from = typeof args.from === "string" && args.from ? args.from : null;
-  return html`${detailHeading(headline(entry, names, nameOf), `/audit${query}`, "Back to activity")}
+  return html`${detailHeading(headline(entry, names, nameOf, hosted), `/audit${query}`, "Back to activity")}
 <p class="meta-line">${when(eventTime(entry), now)}${tagOf(entry, wait)}</p>
 <section class="card">
 <dl class="facts wide">
 <dt>Who</dt><dd>${nameOf(entry.agent)}</dd>
 ${eventTime(entry) !== entry.ts ? html`<dt>Expired</dt><dd>${fullTime(eventTime(entry))}</dd>
 <dt>Recorded</dt><dd>${fullTime(entry.ts)}</dd>` : html`<dt>When</dt><dd>${fullTime(entry.ts)}</dd>`}
-${r ? html`${r.before ? snapshotLine("Before", r.before, nameOf, names) : ""}${r.after ? snapshotLine("Now", r.after, nameOf, names) : ""}` : html`
+${r ? html`${r.before ? snapshotLine("Before", r.before, nameOf, names, hosted) : ""}${r.after ? snapshotLine("Now", r.after, nameOf, names, hosted) : ""}` : html`
 ${entry.question ? html`<dt>It asked</dt><dd>${entry.question}</dd>` : ""}
 ${search ? html`<dt>Search words</dt><dd>${search}</dd>` : ""}
 ${from ? html`<dt>From</dt><dd>${from}</dd>` : ""}
@@ -203,7 +203,7 @@ ${entry.approval_path !== "none" ? html`<dt>Approval</dt><dd>${APPROVAL_PATH[ent
 </dl>
 ${entry.items.length ? html`<h2>What it covers</h2>
 <ul class="parts">${entry.items.map((i) => html`<li><strong>${targetPhrase(i.resource, names)}</strong>
-<span class="muted">${itemDecisionText(i, weakChat(entry))}. ${outcomeText(i.outcome, weakChat(entry))}.</span></li>`)}</ul>` : ""}
+<span class="muted">${itemDecisionText(i, weakChat(entry))}. ${outcomeText(i.outcome, weakChat(entry), entry.source)}.</span></li>`)}</ul>` : ""}
 ${entryNote(entry)}
 <details class="more"><summary>Details</summary>
 ${facts([["Entry", seq], ["Tool", entry.tool], ["Status code", entry.status], ["Request", entry.request_id], ["Task", entry.task_id], ["Agent ID", entry.agent],

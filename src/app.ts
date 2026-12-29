@@ -20,7 +20,10 @@ import { LocalCredentialStore } from "./ports/credentials.js";
 import { localPorts } from "./ports/local.js";
 import { capabilitiesOf } from "./ports/profile.js";
 import { localBeeper } from "./runtime/beeper.js";
+import { localCalendarEdit } from "./runtime/calendar-edit.js";
+import { localDriveEdit } from "./runtime/drive-edit.js";
 import { localConnectorFiles } from "./runtime/connector-files.js";
+import { connectionMark, disconnectIntegration, replaceCredentials } from "./runtime/disconnect.js";
 import { createTenantContext, type AppOptions, type TenantContext } from "./tenant-context.js";
 import type { Resolver } from "./types.js";
 
@@ -68,14 +71,22 @@ export function buildApp(config: Config, db: Database.Database, resolver: Resolv
   const connectors = localConnectorFiles({ granolaDir: options.granolaHome ?? local.paths.upstreamDir("granola"),
     notionDir: options.notionHome ?? local.paths.upstreamDir("notion"), now: clock.ms, logger: local.logger,
     granolaFetch: options.granolaFetch, notionFetch: options.notionFetch });
-  const context = createTenantContext({ config, db, resolver, paths: local.paths, secrets, clock, logger: local.logger,
+  const context: TenantContext<Database.Database, TokenStore, LocalTextSlots> = createTenantContext({ config, db, resolver, paths: local.paths, secrets, clock, logger: local.logger,
     profile,
     googleTokens,
     attachmentText: localAttachmentText(),
     whatsapp: options.messageSource ?? new WhatsAppSource(socketTransport(local.paths.readerSocket)),
+    // The tools that change an existing calendar event, and the ones that trash, restore, copy and share a Drive file, exist only here.
+    // The hosted root never gives these ports.
+    ...(profile.hosted ? {} : { calendarEdit: localCalendarEdit(googleFetch ?? ((input, init) => fetch(input, init))), driveEdit: localDriveEdit(googleFetch ?? ((input, init) => fetch(input, init))) }),
+    // The Gmail write tools exist only here. The hosted root never gives this port.
+    ...(profile.hosted ? {} : { gmailWriteFetch: googleFetch ?? ((input, init) => fetch(input, init)) }),
     connectors: connectors.credentials,
     ...(profile.hosted ? {} : { beeper: localBeeper({ dir: options.beeperHome ?? local.paths.upstreamDir("beeper"), db, now: clock.now, logger: local.logger, fetchImpl: options.beeperFetch }) }),
-    credentialStore: (parts) => new LocalCredentialStore({ google: googleTokens, ...connectors.vaults, ...parts }) }, { ...options, whatsappEnabled, whatsappSetUp });
+    ...(profile.hosted ? {} : { connectionMark: () => connectionMark(db) }),
+    credentialStore: (parts) => new LocalCredentialStore({ google: googleTokens, ...connectors.vaults, ...parts,
+      ...(profile.hosted ? {} : { change: (ref, value, write) => { if (value === null) disconnectIntegration(app, ref); else replaceCredentials(app, ref, value, write); } }) }) }, { ...options, whatsappEnabled, whatsappSetUp });
   // The same vaults that back the ports of the context, so a write through either one is seen by both.
-  return { ...context, granolaVault: connectors.vaults.granola, notionVault: connectors.vaults.notion };
+  const app: App = { ...context, granolaVault: connectors.vaults.granola, notionVault: connectors.vaults.notion };
+  return app;
 }

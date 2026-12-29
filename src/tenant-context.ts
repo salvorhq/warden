@@ -13,6 +13,11 @@ import { CALENDAR_WRITE_TOOLS, calendarAccess } from "./calendar/accounts.js";
 import { driveAccess } from "./drive/accounts.js";
 import { DriveFlow } from "./drive/flow.js";
 import { DrivePolicy } from "./drive/policy.js";
+import { GMAIL_WRITE_TOOLS, gmailAccess } from "./gmail/accounts.js";
+import { GmailWriteApi } from "./gmail/api.js";
+import { GmailFlow } from "./gmail/flow.js";
+import { currentOrigins, draftOrigins, messageOrigins, ownDraftHash, savedDraftHash } from "./gmail/origins.js";
+import { GmailWritePolicy } from "./gmail/policy.js";
 import { FeedbackStore } from "./feedback.js";
 import { GMAIL_READONLY, grantedScopes } from "./google/oauth.js";
 import type { ReadOptions } from "./google/wait.js";
@@ -47,6 +52,8 @@ import { OwnerQueue } from "./owner-queue.js";
 import { WriteExecutionStore } from "./executions.js";
 import { PendingStore } from "./pending.js";
 import { SqlitePolicy } from "./policy.js";
+import type { CalendarEdit, CalendarEditPort } from "./ports/calendar-edit.js";
+import type { DriveEdit, DriveEditPort } from "./ports/drive-edit.js";
 import type { Logger } from "./ports/logger.js";
 import type { Paths } from "./ports/paths.js";
 import { capabilitiesOf, type RuntimeProfile } from "./ports/profile.js";
@@ -139,8 +146,14 @@ export interface TenantContext<D extends SqlDatabase = SqlDatabase, G extends Go
   googleTokens: G;
   calendarPolicy: CalendarPolicy;
   calendar: CalendarFlow;
+  /** The tools that change an existing event. null without ports.calendarEdit, and always in the hosted profile. */
+  calendarEdit: CalendarEdit | null;
   drivePolicy: DrivePolicy;
   drive: DriveFlow;
+  /** The tools that trash, restore, copy and share a file. null without ports.driveEdit, and always in the hosted profile. */
+  driveEdit: DriveEdit | null;
+  /** The Gmail write tools. null without ports.gmailWriteFetch, and always in the hosted profile, which only reads Gmail. */
+  gmail: GmailFlow | null;
   /** Beeper. Only self-hosted Warden has it. */
   beeper?: BeeperPart;
   /** which upstreams accept a changed tool on their own. Read from config.yaml at each decision; never written here. */
@@ -289,6 +302,23 @@ export interface TenantPorts<D extends SqlDatabase = SqlDatabase, G extends Goog
    * whatsappBridge, the store must have sourceOf(), or this context throws.
    */
   attachments?: AttachmentHandleStore;
+  /**
+   * The code of gcal_update_event, gcal_delete_event and gcal_respond_event. Only buildApp of self-hosted Warden gives
+   * it. Absent, or with the hosted profile: this context has none of these tools and no connector for them.
+   */
+  calendarEdit?: CalendarEditPort;
+  /**
+   * The code of gdrive_trash_file, gdrive_restore_file, gdrive_copy_file and gdrive_share_file. Only buildApp of self-hosted
+   * Warden gives it. Absent, or with the hosted profile: this context has none of these tools and no connector for them.
+   */
+  driveEdit?: DriveEditPort;
+  /**
+   * The transport of the Gmail write tools. Only buildApp of self-hosted Warden gives it. Absent, or with the hosted
+   * profile: this context has no Gmail write tool, no Gmail write connector and no Gmail write rule.
+   */
+  gmailWriteFetch?: typeof fetch;
+  /** The connection counter for approval requests (LifecycleDeps.connectionMark). Hosted: absent, because the host owns the connections. */
+  connectionMark?: () => string;
   /** Makes the CredentialStore of this context. close() stops it. Self-hosted: the local file store. */
   credentialStore(parts: TenantCredentialParts): CredentialStore & { close(): void };
 }
@@ -325,17 +355,19 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
   const retainToolCheck = !profile.hosted;
   const vault = new VaultSource(db);
   vault.seed(buildCatalog(config.subject.name));
-  const agents = new AgentStore(db);
+  // Hosted has no chat approval, so its rows keep their stored flag.
+  const agents = new AgentStore(db, { chatByDefault: can.chatApproval });
   const rules = new RuleStore(db);
   const policy = new SqlitePolicy(rules, config.defaults, config.thresholds.purpose_fit_min);
   const audit = new SqliteAuditLog(db);
   const trust = new TrustGate({ read: options.readTrust ?? (() => trustOf(config)), ceiling: trustOf(config), audit, now, publishers: options.trustPublishers });
   const pending = new PendingStore(db, now, audit);
-  const executions = new WriteExecutionStore(db, now, audit);
+  const executions = new WriteExecutionStore(db, now, audit, (requestId) => { pending.clearFinished(requestId); });
   const transaction = <T>(run: () => T): T => db.transaction(run).immediate();
   const origin = approvalOrigin(config.web);
   // One lifecycle for every connector: approvals, the purpose check, the audit log and the write protocol.
   const lifecycle = new Lifecycle({ pending, executions, audit, resolver, agents, approvalTtlHours: config.approval_ttl_hours, now, transaction, hosted: profile.hosted,
+    ...(ports.connectionMark ? { connectionMark: ports.connectionMark } : {}),
     // Hosted: the host of the context holds the stream, so this context has no timer.
     syncWaitMs: profile.hosted ? 0 : config.sync_wait_seconds * 1000,
     // The self-hosted text names the local command. Its link is a path when no public address is configured.
@@ -438,6 +470,14 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
   const drive = new DriveFlow({ accounts: emailAccounts, tokens, policy: drivePolicy, config, now, lifecycle, hosted: profile.hosted,
     apiFor: options.driveApiFor ?? ((a) => new GoogleDriveApi({ base: config.email.google.drive_api, upload: config.email.google.drive_upload, account: a.id,
       fetchImpl: googleFetch, bearer: googleBearer(a.id), refresh: () => tokens.invalidate(a.id) })) });
+  // Self-hosted only. A hosted context registers no Gmail connector, so it has no Gmail write path at all.
+  const gmailWriteFetch = profile.hosted ? undefined : ports.gmailWriteFetch;
+  const gmail = !gmailWriteFetch ? null : new GmailFlow({ accounts: emailAccounts, tokens, now, lifecycle, ownerAliases: () => config.email.owner_aliases,
+    savedDraftHash: (accountId, draftId) => savedDraftHash(db, accountId, draftId), ownDraftHash: (agent, accountId, draftId) => ownDraftHash(db, agent, accountId, draftId),
+    originsOf: (draftId) => draftOrigins(db, draftId), originsOfMessage: (messageId, threadId) => messageOrigins(db, messageId, threadId), originsNow: (query) => currentOrigins(db, query),
+    policy: new GmailWritePolicy(rules, labels, emailPolicy, config.thresholds.purpose_fit_min),
+    apiFor: (a) => new GmailWriteApi({ base: config.email.google.gmail_api, fetchImpl: gmailWriteFetch,
+      bearer: () => tokens.fresh(a.id), refresh: () => tokens.invalidate(a.id) }) });
   // Beeper runs next to a self-hosted Warden. A hosted context never opens it, whatever the caller passes.
   const beeper = profile.hosted ? undefined : ports.beeper?.open({ lifecycle, rules, executions, audit, pending, purposeFitMin: config.thresholds.purpose_fit_min, watch });
   // A fixture source without a test folder is always on, as before this fix.
@@ -453,7 +493,7 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
   };
   // the Drive tools show while a Google account holds a Drive scope. The CLI changes the token files in another process.
   // gcal_create_event uses the same stamp. It shows while a Google account holds the Calendar write scope.
-  const googleStamp = () => `${tokens.stamp()}#${JSON.stringify(emailAccounts.list().map((a) => [a.id, a.status]))}`;
+  const googleStamp = () => `${tokens.stamp()}#${JSON.stringify(emailAccounts.list().map((a) => [a.id, a.status, a.path]))}`;
   const toolSet = new ToolSet([{
     id: "granola", dir: granolaVault.dir,
     stamp: () => fixtureOnly ? "fixture" : granolaVault.stamp(),
@@ -468,7 +508,10 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
   }, {
     id: CALENDAR_WRITE_TOOLS, dir: tokens.dir, stamp: googleStamp,
     available: () => calendarAccess(emailAccounts, tokens).some((a) => a.write),
-  }, ...(beeper ? [beeper.tools] : [])], { pollMs: options.toolSetPollMs, watch });
+  }, ...(gmail ? [{
+    id: GMAIL_WRITE_TOOLS, dir: tokens.dir, stamp: googleStamp,
+    available: () => gmailAccess(emailAccounts, tokens).some((a) => a.write),
+  }] : []), ...(beeper ? [beeper.tools] : [])], { pollMs: options.toolSetPollMs, watch });
   const enabledSources = (): SourceId[] => {
     const on = (check: () => boolean) => { try { return check(); } catch { return false; } };
     const signals: Record<SourceId, () => boolean> = {
@@ -488,6 +531,9 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
   const calendar = new CalendarFlow({ accounts: emailAccounts, tokens, policy: calendarPolicy, config, now, lifecycle, hosted: profile.hosted,
     apiFor: options.calendarApiFor ?? ((a) => new GoogleCalendarApi({ base: config.email.google.calendar_api, account: a.id,
       fetchImpl: googleFetch, bearer: googleBearer(a.id), refresh: () => tokens.invalidate(a.id) })) });
+  // Self-hosted only. A hosted context registers no connector for these tools, so it has no path to change an event.
+  const calendarEdit = profile.hosted ? null : ports.calendarEdit?.({ accounts: emailAccounts, tokens, rules, labels, config, lifecycle, calendar }) ?? null;
+  const driveEdit = profile.hosted ? null : ports.driveEdit?.({ accounts: emailAccounts, tokens, rules, labels, config, lifecycle, drive, drivePolicy }) ?? null;
   // Calendar and Drive requests resume through the lifecycle. Their status words (such as clarify) and fields pass through unchanged.
   const vaultFlow = new VaultFlow({ source: vault, policy, config, now, lifecycle });
   const warden = new Warden({ vault: vaultFlow, lifecycle });
@@ -500,7 +546,7 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
     notion, notionPolicy, notionVault, notionStatus,
     notionTools: () => notionSource.tools(),
     notionTargets: () => notionTargets(rules, notionSource),
-    googleTokens: tokens, calendarPolicy, calendar, drivePolicy, drive, ...(beeper ? { beeper } : {}),
+    googleTokens: tokens, calendarPolicy, calendar, calendarEdit, drivePolicy, drive, driveEdit, gmail, ...(beeper ? { beeper } : {}),
     trust, paths, credentials, extract, profile,
     close: () => { beeper?.close(); toolSet.close(); credentials.close(); if (db.open) db.close(); },
   };

@@ -1,6 +1,6 @@
 import { clientArgument } from "../messages/operation.js";
 import { fullLine, neutralizeQuoteLookalikes, oneLine } from "../text.js";
-import type { ApprovalPrompt, ApprovalResult, Approver, ItemAnswer } from "../types.js";
+import { changes, type ApprovalPrompt, type ApprovalResult, type Approver, type ItemAnswer } from "../types.js";
 
 export type ElicitFn = (
   params: { message: string; requestedSchema: { type: "object"; properties: Record<string, object>; required: string[] } },
@@ -216,6 +216,8 @@ export function notionPromptText(p: ApprovalPrompt): string {
 
 export function calendarPromptText(p: ApprovalPrompt): string {
   const summary = p.question ?? "";
+  // A change of an existing event: one line for each field, with the text before and after. editCard makes each value one line.
+  if (p.calendar?.edit) return `${card(p, "change your Google Calendar")}\n\n${summary}`;
   const calendar = (text: string) => fullLine(text).replace(/^(your|the) calendar\b/, "$1 Google Calendar");
   if (summary === "List your Google calendars (names only).") return card(p, "list the names of your Google calendars");
   if (summary.startsWith("List the events in ")) return card(p, `read the events and their files in ${calendar(summary.slice("List the events in ".length))}`);
@@ -239,6 +241,8 @@ export function calendarPromptText(p: ApprovalPrompt): string {
 }
 
 export function drivePromptText(p: ApprovalPrompt): string {
+  // Trash, restore, copy and share: one line for each fact. The card makes each value one line.
+  if (p.drive?.edit) return `${card(p, "change your Google Drive")}\n\n${p.question ?? ""}`;
   const summary = (p.question ?? "").split("\n").map((line) => fullLine(line)).filter(Boolean)
     .map((line) => /[.!?]$/.test(line) ? line : line + ".").join(" ");
   if (!summary) return card(p, `${p.drive?.write ? "change" : "read"} your Google Drive`);
@@ -268,22 +272,40 @@ export function beeperPromptText(p: ApprovalPrompt): string {
 }
 
 /**
+ * The question is the full text of the change. Each value of it is on its own line, and each line of a body starts with "| "
+ * (cardText), so no text of the email can look like a line of Warden. Nothing of it is cut.
+ */
+export function gmailPromptText(p: ApprovalPrompt): string {
+  return `${card(p, "change your Gmail")}\n\n${p.question ?? ""}`;
+}
+
+/**
  * Spec §9.3. One field per item. Timeout or disconnect → pending; decline/cancel → deny all.
+ * `chatFallback`: the agent has chat approval, and some clients decline each form without showing it. A decline or a cancel of a
+ * read then leaves the request pending, and `path` becomes "chat", so the agent asks in its chat. A change is still denied.
  * `signal`: another surface answered. The form is then cancelled, and the result is pending, never a denial.
  * `timeoutMs`: the time that the call has left. It can only shorten the time of the form.
  */
 export class ElicitationApprover implements Approver {
-  readonly path = "elicitation" as const;
+  path: "elicitation" | "chat" = "elicitation";
 
   constructor(
     private readonly elicit: ElicitFn,
     private readonly waitMs: number,
     private readonly keyOf: (uri: string) => string,
+    private readonly chatFallback = false,
   ) {}
+
+  /** The result of a declined or cancelled form. */
+  private declined(prompt: ApprovalPrompt, denied: ApprovalResult): ApprovalResult {
+    if (!this.chatFallback || changes(prompt)) return denied;
+    this.path = "chat";
+    return { kind: "pending" };
+  }
 
   async request(prompt: ApprovalPrompt, { signal, timeoutMs = this.waitMs }: { signal?: AbortSignal; timeoutMs?: number } = {}): Promise<ApprovalResult> {
     const timeout = Math.min(this.waitMs, timeoutMs);
-    if (prompt.messages || prompt.calendar || prompt.drive || prompt.beeper) return this.requestQuery(prompt, timeout, signal);
+    if (prompt.messages || prompt.calendar || prompt.drive || prompt.gmail || prompt.beeper) return this.requestQuery(prompt, timeout, signal);
     const properties: Record<string, object> = {};
     const uriOf: Record<string, string> = {};
     for (const [index, item] of prompt.items.entries()) {
@@ -308,7 +330,7 @@ export class ElicitationApprover implements Approver {
     } catch {
       return { kind: "pending" };
     }
-    if (result.action !== "accept") return denyAll();
+    if (result.action !== "accept") return this.declined(prompt, denyAll());
 
     const answers: Record<string, ItemAnswer> = {};
     for (const [key, uri] of Object.entries(uriOf)) {
@@ -327,13 +349,13 @@ export class ElicitationApprover implements Approver {
     let result;
     try {
       result = await this.elicit(
-        { message: prompt.calendar ? calendarPromptText(prompt) : prompt.drive ? drivePromptText(prompt) : prompt.beeper ? beeperPromptText(prompt) : chatPromptText(prompt), requestedSchema: { type: "object", properties, required: ["query"] } },
+        { message: prompt.calendar ? calendarPromptText(prompt) : prompt.drive ? drivePromptText(prompt) : prompt.gmail ? gmailPromptText(prompt) : prompt.beeper ? beeperPromptText(prompt) : chatPromptText(prompt), requestedSchema: { type: "object", properties, required: ["query"] } },
         { timeout, ...(signal ? { signal } : {}) },
       );
     } catch {
       return { kind: "pending" };
     }
-    if (result.action !== "accept") return every("deny");
+    if (result.action !== "accept") return this.declined(prompt, every("deny"));
     return every(result.content?.["query"] === "allow_once" ? "allow_once" : "deny");
   }
 }

@@ -10,7 +10,7 @@ import { ensureWebToken, LoginLimiter, rotateWebToken } from "../src/web/auth.js
 import { startWeb, validatePublicOrigins, validateWebHostNames, validateWebHosts } from "../src/web/server.js";
 import { removalVersions } from "../src/web/pages/rules.js";
 import { CHATS } from "./fixtures/whatsapp.js";
-import { FakeApprover, makeApp, makeMessagesApp } from "./helpers.js";
+import { connectGoogle, FakeApprover, makeApp, makeMessagesApp } from "./helpers.js";
 
 type Reply = { status: number; headers: Record<string, string | string[] | undefined>; body: string };
 
@@ -408,7 +408,7 @@ describe("CSRF", () => {
 describe("rule management", () => {
   let app: ReturnType<typeof makeApp>;
   beforeEach(async () => {
-    app = makeApp();
+    app = connectGoogle(makeApp({}, undefined, { whatsappSetUp: () => true }));
     app.agents.add("claude-code");
     await serve(app);
   });
@@ -429,7 +429,7 @@ describe("rule management", () => {
     ]);
 
     const page = await send("GET", "/rules", { cookie });
-    expect(page.body).toContain("Never let any agent read emails from anyone at bank.example.");
+    expect(page.body).toContain("Never let any agent read, change or send email with anyone at bank.example.");
     expect(page.body).toContain("Always allow Claude Code to open and read the WhatsApp chat with +447700900001.");
     expect(page.body).not.toContain("email://domain/bank.example");
 
@@ -456,7 +456,7 @@ describe("rule management", () => {
 
     const audit = await send("GET", "/audit?kind=rules", { cookie });
     expect(audit.body).toContain("Rule removed: Always ask before Claude Code searches emails from anyone at bank.example");
-    expect(audit.body).toContain("Rule added: Never let any agent read emails from anyone at bank.example");
+    expect(audit.body).toContain("Rule added: Never let any agent read, change or send email with anyone at bank.example");
     expect((await send("GET", "/audit?kind=denials", { cookie })).body).not.toContain("Rule removed");
   });
 
@@ -538,7 +538,7 @@ describe("rules from the web app apply to approval flows", () => {
   });
 
   it("an email domain deny and an address allow decide each correspondent", async () => {
-    const app = makeApp();
+    const app = connectGoogle(makeApp());
     await serve(app);
     const { cookie, csrf } = await login();
     const base = { csrf, agent: "*", operation: "*", note: "" };
@@ -776,13 +776,15 @@ describe("plain-language pages", () => {
     await send("POST", "/rules", { cookie, form: { csrf, kind: "email-address", target: "x@y.example", agent: "*", decision: "deny", operation: "*", note: "Spam" } });
     const list = (await send("GET", "/rules?ok=created", { cookie })).body;
     expect(list).toContain("The rule is saved.");
-    expect(list).toContain("Never let any agent read emails from x@y.example.");
+    expect(list).toContain("Never let any agent read, change or send email with x@y.example.");
     expect(list).toMatch(/<details class="overflow">[^]*?<a href="\/rules\/\d+\/edit">Edit<\/a>/);
-    expect(list).toMatch(/<button class="danger" aria-label="Delete rule: Never let any agent read emails from x@y\.example">Delete<\/button>/);
+    expect(list).toMatch(/<button class="danger" aria-label="Delete rule: Never let any agent read, change or send email with x@y\.example">Delete<\/button>/);
     const id = app.rules.list()[0]!.id;
     const edit = (await send("GET", `/rules/${id}/edit`, { cookie })).body;
-    expect(edit).toContain("Now: Never let any agent read emails from x@y.example.");
-    expect(edit).toContain(">read</span>\n<span class=\"phrase\">emails from x@y.example</span>");
+    expect(edit).toContain("Now: Never let any agent read, change or send email with x@y.example.");
+    expect(edit).toContain(">read, change or send</span>\n<span class=\"phrase\" data-targets=");
+    expect(edit).toMatch(/<span class="phrase"[^>]*>email with x@y\.example<\/span>/);
+    expect(edit).not.toMatch(/<span class="phrase"[^>]*>emails from/);
     expect(edit).toContain('value="Spam"');
     expect(edit).not.toContain("email://addr/");
   });

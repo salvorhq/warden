@@ -1,11 +1,14 @@
+import { calendarView } from "./calendar-approval.js";
 import { chatHeading, chatView } from "./chat-approval.js";
 import { eventRow, requestKey, type AuditRow } from "./audit.js";
 import { activityDecision, majorEvent } from "../activity.js";
 import type { AgentIdentity } from "../../agent-clients.js";
 import { withdrawalVersion } from "../../application/lifecycle.js";
-import { NO_EXACT_RULE, type OwnerSummary } from "../../application/connector.js";
+import { EDIT_CARD, NO_EXACT_RULE, type OwnerSummary } from "../../application/connector.js";
+import { GMAIL_CARD, type GmailCard } from "../../gmail/text.js";
 import { BEEPER_REQUEST_ITEM } from "../../beeper/uri.js";
 import { EVENT_URI } from "../../calendar/uri.js";
+import { CALENDAR_REQUEST_ITEM } from "../../messages/types.js";
 import { fullLine, oneLine } from "../../text.js";
 import { checkRuleInput, isWriteOperation, RuleInputError } from "../rule-changes.js";
 import { glyph, html, type Raw } from "../html-core.js";
@@ -16,7 +19,7 @@ import { csrfField, detailHeading, facts, flow, overflow, plural, queueState, se
 /* ---------- Approvals ---------- */
 
 const ITEM_STATE: Record<string, string> = {
-  pending: "Waits for you", approved_once: "Approved one time", approved_always: "Always approved", denied: "Denied", expired: "Expired", delivered: "Delivered",
+  pending: "Waits for you", approved_once: "Approved one time", approved_always: "Always approved", denied: "Denied", expired: "Expired", delivered: "Delivered", outcome_unknown: "Outcome unknown",
 };
 const itemState = (state: string) => ITEM_STATE[state] ?? state;
 const isApproved = (item: OwnerSummary["items"][number]) => item.state === "approved_once" || item.state === "approved_always";
@@ -31,7 +34,7 @@ function allowRule(request: OwnerSummary, item: string): string | null {
   // A Beeper request has one generic item. Its call names the exact chat, when it has one.
   const chat = item === BEEPER_REQUEST_ITEM ? callArgs(request).chat : undefined;
   const resource = typeof chat === "string" ? chat : item;
-  const params = new URLSearchParams({ open: "add", agent: request.agent, resource });
+  const params = new URLSearchParams({ open: "add", agent: request.agent, resource, request: request.id });
   if (!request.operation) return resource.startsWith("vault://") ? `/rules?${params}` : null;
   const operation = request.operation.op;
   if (!operation || operation === "*" || EVENT_URI.test(resource) || resource === "gdrive:folder:root") return null;
@@ -51,9 +54,14 @@ const headline = (request: Pick<OwnerSummary, "question">): [first: string, rest
   const end = text.indexOf("\n");
   return end < 0 ? [text, ""] : [text.slice(0, end).trim(), text.slice(end + 1).trim()];
 };
+/** Everything that the owner approves in a Gmail change: the account, all recipients, the subject and the full texts. Nothing is cut, and repeated spaces stay. */
+const gmailFacts = (card: GmailCard): Raw => facts([...card.rows.map((row): [string, unknown] => [row.label, html`<span class="email-header">${row.value}</span>`]),
+  ...card.blocks.map((block): [string, unknown] => [block.label, html`<div class="email-text">${block.value}</div>`])]);
 const moreLines = (request: OwnerSummary): Raw | "" => {
+  const card = request[GMAIL_CARD];
+  if (card) return gmailFacts(card);
   const rest = headline(request)[1];
-  return rest ? html`<p class="lines">${rest}</p>` : "";
+  return rest ? html`<p class="${request[EDIT_CARD] ? "lines exact" : "lines"}">${rest}</p>` : "";
 };
 
 /** No card lists more items than this. The text says how many are missing, and the details page has them all. */
@@ -81,6 +89,9 @@ const questionTitle = (request: Pick<OwnerSummary, "question" | "operation" | "a
 /** The title that the owner sees. A Beeper request has a shorter one, with no ID. */
 export const requestTitle = (request: Pick<OwnerSummary, "question" | "operation" | "agent"> & Partial<OwnerSummary>, nameOf: AgentNamer = agentName): string => chatHeading(request) ?? questionTitle(request, nameOf);
 
+/** The title on a page. The title of an event card keeps every space. */
+const titleText = (request: OwnerSummary, title: string): Raw | string => request[EDIT_CARD] ? html`<span class="exact">${title}</span>` : title;
+
 /**
  * The real answer forms: one POST with the CSRF token of the session. "Always allow" is never an answer. It opens the
  * rule form with the agent, the target and the operation filled in. It shows only when a rule can cover the request.
@@ -92,7 +103,8 @@ function answers(request: OwnerSummary, csrf: string, sort: ApprovalSort, row?: 
     const href = allowRule(request, item.resource);
     return href ? [html`<a href="${href}">Always allow${pending.length > 1 ? ` ${row ? oneLine(item.description || item.resource, 80) : item.description || item.resource}` : ""}</a>`] : [];
   });
-  const once = html`<button class="${row ? "small" : chatHeading(request) !== null ? "gold" : "quiet"}" data-choice="once" name="decision" value="allow_once">${glyph("check")}Allow once</button>`;
+  const primary = request[EDIT_CARD]?.display && returnTo === "/approvals" && !hosted;
+  const once = html`<button class="${row ? "small" : primary || chatHeading(request) !== null ? "gold" : "quiet"}" data-choice="once" name="decision" value="allow_once">${glyph("check")}Allow once</button>`;
   const deny = html`<button class="danger" data-choice="deny" name="decision" value="deny">Deny</button>`;
   const options = row ? overflow(row.label, html`${row.review ? "" : detailsLink(request, sort)}${links}${deny}`) : !links.length ? "" : html`
 <button type="button" class="small" data-options aria-controls="options-${request.id}" aria-expanded="false" aria-label="More allow options">${glyph("down")}</button>
@@ -102,8 +114,13 @@ ${csrfField(csrf)}${sortField(sort)}${returnField(returnTo)}
 ${row?.review ? detailsLink(request, sort) : request.unreadable ? "" : once}${options}${row ? "" : deny}</form>`;
 }
 
-const pickBox = (r: OwnerSummary, review: boolean) =>
-  html`<input type="checkbox" name="request" form="selection" value="${r.id}" aria-label="Select ${chatHeading(r) ?? r.id}"${r.unreadable || review ? html` data-deny-only` : ""}>`;
+// Finished edits no longer have an event card. Reads and new events use the same resource.
+const calendarEdit = (r: OwnerSummary, hosted = false) => !hosted && r.items.length === 1 && r.items[0]?.resource === CALENDAR_REQUEST_ITEM &&
+  (r[EDIT_CARD] !== undefined || r.unreadable || r.operation?.op === "update" || r.operation?.op === "delete");
+const pickBox = (r: OwnerSummary, review: boolean, hosted = false, heading?: string) => {
+  const label = heading ?? chatHeading(r) ?? (calendarEdit(r, hosted) ? requestTitle(r) : r.id);
+  return html`<input type="checkbox" name="request" form="selection" value="${r.id}" aria-label="Select ${label}"${r.unreadable || review ? html` data-deny-only` : ""}>`;
+};
 const detailsLink = (r: OwnerSummary, sort: ApprovalSort) => html`<a class="details-link" href="/approvals/${r.id}${sortQuery(sort)}">Details ${glyph("right")}</a>`;
 
 /** Decoration only: gold lines that cross. Static SVG paths, so the CSP needs no change. */
@@ -116,14 +133,18 @@ export function heroCard(request: OwnerSummary, csrf: string, now: number, optio
   const sort = options.sort ?? "newest";
   const items = waits(request);
   const total = options.total ? html`<a class="view-all" href="/approvals">${options.total === 1 ? "View approval" : `View all ${options.total} approvals`} ${glyph("arrow")}</a>` : "";
+  const calendar = options.select && !options.hosted ? calendarView(request) : null;
+  const select = options.select ? pickBox(request, queuePreview(request, options.nameOf).review, options.hosted, calendar?.heading) : null;
   const chat = chatView(request);
-  if (chat) return chat.card({ nameOf: options.nameOf ?? agentName, now, select: options.select ? pickBox(request, queuePreview(request, options.nameOf).review) : "",
+  if (chat) return chat.card({ nameOf: options.nameOf ?? agentName, now, select: select ?? "",
     actions: html`${answers(request, csrf, sort, undefined, options.returnTo, options.hosted)}${detailsLink(request, sort)}${total}` });
+  if (calendar && items) return calendar.body(options.nameOf ?? agentName, now, select,
+    html`${answers(request, csrf, sort, undefined, options.returnTo, options.hosted)}${detailsLink(request, sort)}`);
   return html`<section class="panel feature" data-request aria-label="Pending approval">
 ${waves}
-<div class="hero-top">${options.select ? pickBox(request, queuePreview(request, options.nameOf).review) : ""}${flow(request.agent, serviceOfRequest(request), options.nameOf)}<span class="hero-time">${when(request.created_at, now)}</span></div>
-<h2>${requestTitle(request, options.nameOf)}</h2>
-${moreLines(request)}${pendingItems(request)}
+<div class="hero-top">${select}${flow(request.agent, serviceOfRequest(request), options.nameOf)}<span class="hero-time">${when(request.created_at, now)}</span></div>
+<h2>${titleText(request, requestTitle(request, options.nameOf))}</h2>
+${moreLines(request)}${request[GMAIL_CARD] ? "" : pendingItems(request)}
 ${request.purpose ? html`<p class="purpose">${request.purpose}</p>` : ""}
 ${items > 1 ? html`<p class="purpose">This approval covers ${items} items.</p>` : ""}
 ${request.unreadable ? html`<p class="purpose">This Warden cannot read the request. You can only deny it.</p>` : ""}
@@ -154,7 +175,7 @@ function withdrawEffect(request: OwnerSummary): string {
 /** The question before a withdrawal: which request, and what the withdrawal does. `resource`: the withdrawal is only for this item of the request. */
 export function withdrawQuestion(request: OwnerSummary, nameOf: AgentNamer = agentName, resource?: string): string {
   // Without a question or a call, the title has the name of the agent already.
-  const title = `"${fullLine(requestTitle(request, nameOf), NAME_CHARS)}"${headline(request)[0] || request.operation ? ` from ${nameOf(request.agent)}` : ""}`;
+  const title = `"${request[EDIT_CARD] ? requestTitle(request, nameOf) : fullLine(requestTitle(request, nameOf), NAME_CHARS)}"${headline(request)[0] || request.operation ? ` from ${nameOf(request.agent)}` : ""}`;
   const item = resource ? request.items.find((i) => i.resource === resource) : undefined;
   const what = item ? `${itemName(request, item)} in the request ${title}` : title;
   const effect = !item ? withdrawEffect(request) : `This denies only this item.${request.items.length > 1 ? " The other items in the request do not change." : ""}`;
@@ -163,7 +184,7 @@ export function withdrawQuestion(request: OwnerSummary, nameOf: AgentNamer = age
 const withdraw = (request: OwnerSummary, csrf: string, sort: ApprovalSort, nameOf: AgentNamer) => html`<form method="post" action="/approvals/${request.id}/withdraw" class="inline" data-confirm-style="danger" data-confirm="${withdrawQuestion(request, nameOf)}">
 ${csrfField(csrf)}${sortField(sort)}<input type="hidden" name="version" value="${withdrawalVersion(request.items.filter(isApproved))}"><button class="danger">Withdraw approval</button></form>`;
 
-const subject = (request: OwnerSummary, sort: ApprovalSort, nameOf: AgentNamer) => html`<a class="subject" href="/approvals/${request.id}${sortQuery(sort)}">${requestTitle(request, nameOf)}</a>`;
+const subject = (request: OwnerSummary, sort: ApprovalSort, nameOf: AgentNamer) => html`<a class="subject" href="/approvals/${request.id}${sortQuery(sort)}">${titleText(request, requestTitle(request, nameOf))}</a>`;
 
 /** Count the normalized text so that joining whitespace alone does not require review. */
 function queueLine(value: string, limit: number) {
@@ -172,13 +193,25 @@ function queueLine(value: string, limit: number) {
   return { text: cut ? oneLine(full, limit) : full, cut };
 }
 
+/** The same for an event card: only the end can be missing. Every space and sign before it stays, and no emoji splits. */
+function exactLine(value: string, limit: number) {
+  if (value.length <= limit) return { text: value, cut: false };
+  let text = "";
+  for (const { segment } of new Intl.Segmenter("en", { granularity: "grapheme" }).segment(value)) {
+    if (text.length + segment.length >= limit) break;
+    text += segment;
+  }
+  return { text: `${text}…`, cut: true };
+}
+
 /** The queue and the bulk handler must agree on what the owner can see before allowing a request. */
 export function queuePreview(r: OwnerSummary, nameOf: AgentNamer = agentName) {
   const first = r.items.find((item) => item.state === "pending");
   const [question, details] = headline(r);
-  const title = queueLine(questionTitle(r, nameOf), 100);
-  const summary = queueLine([details, first?.description || first?.resource, r.purpose].filter(Boolean).join(" · "), 160);
-  const review = isWriteOperation(r.operation?.op) || r.operation?.op === "send" || r.items.length > 1 || title.cut || summary.cut;
+  const line = r[EDIT_CARD] ? exactLine : queueLine;
+  const title = line(questionTitle(r, nameOf), 100);
+  const summary = line([r[EDIT_CARD] ? details.replaceAll("\n", " · ") : details, first?.description || first?.resource, r.purpose].filter(Boolean).join(" · "), 160);
+  const review = isWriteOperation(r.operation?.op) || r.operation?.op === "send" || r[GMAIL_CARD] !== undefined || r.items.length > 1 || title.cut || summary.cut;
   const label = question || r.operation ? `${title.text.replace(/\.$/, "")} from ${nameOf(r.agent)}` : title.text;
   return { title: title.text, summary: summary.text, review, label };
 }
@@ -187,13 +220,18 @@ function requestRow(r: OwnerSummary, now: number, csrf: string, sort: ApprovalSo
   const service = serviceOfRequest(r);
   const pending = r.items.filter((item) => item.state === "pending");
   const { title, summary, review, label } = queuePreview(r, nameOf);
+  const calendar = hosted ? null : calendarView(r);
   const chat = chatView(r);
+  const heading = calendar?.heading ?? chat?.title;
+  const actions = answers(r, csrf, sort, { label: heading !== undefined ? `${heading} from ${nameOf(r.agent)}` : label, review }, undefined, hosted);
   const count = r.unreadable ? "Deny only" : pending.length > 1 ? plural(pending.length, "item", "items") : "";
   return html`<tr data-request>
-<td>${pickBox(r, review)}</td>
-<td><div class="request${review ? " review-required" : ""}${chat ? " chat-row" : ""}">${serviceIcon(service)}<div><span class="request-title">${chat ? html`<span class="sr">${SERVICE_NAME[service]} </span>` : `${SERVICE_NAME[service]} · `}<a class="subject" href="/approvals/${r.id}${sortQuery(sort)}">${chat?.title ?? title}</a></span>
-${count ? html`<span class="count">${count}</span>` : ""}${chat && !review ? chat.about() : ""}${chat?.line ?? html`<p class="lines">${summary}</p>`}</div></div></td>
-<td>${who(r.agent, nameOf)}</td><td>${when(r.created_at, now)}</td><td><div class="row-actions">${answers(r, csrf, sort, { label: chat ? `${chat.title} from ${nameOf(r.agent)}` : label, review }, undefined, hosted)}</div></td>
+<td>${pickBox(r, review, hosted, calendar?.heading)}</td>
+<td>${calendar ? html`<div class="request calendar-row">${serviceIcon(service)}<div>
+<span class="request-title"><span class="sr">Google Calendar </span><a class="subject exact" href="/approvals/${r.id}${sortQuery(sort)}">${calendar.heading}</a></span>
+<p class="lines">${calendar.summary}</p></div></div>` : html`<div class="request${review ? " review-required" : ""}${chat ? " chat-row" : ""}">${serviceIcon(service)}<div><span class="request-title">${chat ? html`<span class="sr">${SERVICE_NAME[service]} </span>` : `${SERVICE_NAME[service]} · `}<a class="subject" href="/approvals/${r.id}${sortQuery(sort)}">${chat?.title ?? titleText(r, title)}</a></span>
+${count ? html`<span class="count">${count}</span>` : ""}${chat && !review ? chat.about() : ""}${chat?.line ?? html`<p class="${r[EDIT_CARD] ? "lines exact" : "lines"}">${summary}</p>`}</div></div>`}</td>
+<td>${who(r.agent, nameOf)}</td><td>${when(r.created_at, now)}</td><td><div class="row-actions">${actions}</div></td>
 </tr>`;
 }
 
@@ -220,7 +258,7 @@ ${csrfField(csrf)}${sortField(sort)}<strong id="total" aria-live="polite"></stro
 </form>` : ""}
 ${undelivered.length ? html`<section class="card"><h2>Approved, not delivered yet</h2>
 <p class="hint">You can withdraw an approval until delivery starts.</p>
-<ul class="rules">${undelivered.map((r) => html`<li class="between"><div>${subject(r, sort, nameOf)}${chatView(r)?.line ?? moreLines(r)}<p>${nameOf(r.agent)} · ${when(r.created_at, now)}</p></div>${withdraw(r, csrf, sort, nameOf)}</li>`)}</ul></section>` : ""}
+<ul class="rules">${undelivered.map((r) => html`<li class="between"><div>${subject(r, sort, nameOf)}${chatView(r)?.line ?? (r[GMAIL_CARD] ? "" : moreLines(r))}<p>${nameOf(r.agent)} · ${when(r.created_at, now)}</p></div>${withdraw(r, csrf, sort, nameOf)}</li>`)}</ul></section>` : ""}
 <section class="panel events decisions"><div class="section-head"><h2>Recent decisions</h2><a href="/audit">View activity ${glyph("arrow")}</a></div>
 ${recent.length ? html`<ol>${recent.map(row => eventRow("", row, now, nameOf, undefined, undefined, "request"))}</ol>` : html`<p class="empty">${history ? "No recent decisions." : "Recent decisions are unavailable."}</p>`}</section>`;
 }
@@ -237,6 +275,13 @@ export function approvalPage(request: OwnerSummary, csrf: string, now: number, d
   const chat = chatView(request);
   if (chat) return html`${detailHeading("Approvals", `/approvals${sortQuery(sort)}`, "All approvals")}${chat.detail({ nameOf, now, details, actions: html`${open ? answers(request, csrf, sort, undefined, undefined, hosted)
     : status(canWithdraw ? "allow" : "", canWithdraw ? "Approved, not delivered yet" : itemState(request.items[0]!.state))}${canWithdraw ? withdraw(request, csrf, sort, nameOf) : ""}` })}`;
+  const calendar = hosted ? null : calendarView(request);
+  if (calendar) {
+    const actions = open ? answers(request, csrf, sort, undefined, undefined, hosted)
+      : html`${itemState(request.items[0]!.state)}${canWithdraw ? withdraw(request, csrf, sort, nameOf) : ""}`;
+    return html`${detailHeading("Approvals", `/approvals${sortQuery(sort)}`, "All approvals")}${calendar.body(nameOf, now, null, actions, details)}`;
+  }
+  const calendarFallback = calendarEdit(request, hosted);
   return html`${detailHeading("Approval request", `/approvals${sortQuery(sort)}`, "All approvals")}
 <section class="card" data-request>
 <div class="detail-flow">${flow(request.agent, serviceOfRequest(request), nameOf)}</div>
@@ -244,21 +289,23 @@ export function approvalPage(request: OwnerSummary, csrf: string, now: number, d
 ${canWithdraw ? html`<p>${status("allow", `${plural(canWithdraw, "item is", "items are")} approved and not delivered yet.`)}</p>` : ""}
 ${facts([
     ["Agent", nameOf(request.agent)],
-    ["Question", request.question],
+    ["Question", request[EDIT_CARD] ? titleText(request, request[EDIT_CARD].headline) : request[GMAIL_CARD]?.headline ?? request.question],
     // Hosted only: the names read again from the upstream for this page. They are not stored.
     ["Details", details],
     ["Purpose", request.purpose],
     ["Task", request.task_id],
-    ["Request", request.id],
+    ["Request", calendarFallback ? null : request.id],
     ["Asked", fullTime(request.created_at)],
     ["Expires", fullTime(request.expires_at)],
-    ["Call", request.operation ? request.operation.op : null],
-    ["Arguments", request.operation ? JSON.stringify(request.operation.args) : null],
+    ["Call", !calendarFallback && request.operation ? request.operation.op : null],
+    ["Arguments", !calendarFallback && request.operation?.args ? JSON.stringify(request.operation.args) : null],
   ])}
+${request[EDIT_CARD] ? html`<h2>${request[EDIT_CARD].title ?? "Event"}</h2><div class="exact">${facts(request[EDIT_CARD].rows)}</div>` : ""}
+${request[GMAIL_CARD] ? html`<h2>Email</h2>${gmailFacts(request[GMAIL_CARD])}` : ""}
 ${request.unreadable ? html`<p class="flash error">This Warden cannot read the request. You can only deny it.</p>` : ""}
 <h2>What it covers</h2>
 <ul class="rules">${request.items.map((item) => html`<li><span class="rule-text">${item.description || item.resource}${item.count !== null ? ` (${item.count})` : ""}</span>
-<span class="meta">${item.resource} · ${itemState(item.state)}${item.reason ? ` · ${item.reason}` : ""}</span></li>`)}</ul>
+<span class="meta">${calendarFallback ? "" : `${item.resource} · `}${itemState(item.state)}${item.reason ? ` · ${item.reason}` : ""}</span></li>`)}</ul>
 ${open ? answers(request, csrf, sort, undefined, undefined, hosted) : ""}
 ${canWithdraw ? html`<div class="form-actions">${withdraw(request, csrf, sort, nameOf)}</div>` : ""}
 </section>`;

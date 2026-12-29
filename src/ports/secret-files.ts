@@ -43,6 +43,17 @@ export function checkSecretFile(path: string, rule: SecretFileRule): boolean {
   return false;
 }
 
+/** False only when the file is confirmed absent. It throws when Warden cannot tell, such as for a folder without access. */
+export function filePresent(path: string): boolean {
+  try {
+    statSync(path);
+    return true;
+  } catch (error) {
+    if ((error as { code?: string }).code === "ENOENT") return false;
+    throw error;
+  }
+}
+
 /**
  * A cheap signature of one file from stat only: inode, size, modification time, change time and mode.
  * A write through privateWrite makes a new inode, and a chmod changes the change time, so the stamp changes.

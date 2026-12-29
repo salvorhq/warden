@@ -26,6 +26,8 @@ beforeEach(async () => {
   tokens["claude-fast"] = app.agents.add("claude-fast", { promptWaitS: 0.15 }).token;
   tokens["codex"] = app.agents.add("codex", { chatApproval: true }).token;
   tokens["plain"] = app.agents.add("plain").token;
+  // The owner turned chat approval off for this one.
+  tokens["off"] = app.agents.add("off", { approvalMode: "owner" }).token;
   http = await startHttp(app, testConfig(), { port: 0 });
   url = new URL(http.urls[0]!);
 });
@@ -137,10 +139,10 @@ describe("transport and auth", () => {
     ).toBe(403);
   });
 
-  it("lists approve_request only for chat agents", async () => {
+  it("lists approve_request for each agent, unless the owner turned chat approval off", async () => {
     const names = async (agent: string) => (await (await connect(agent)).listTools()).tools.map((t) => t.name).sort();
     expect(await names("codex")).toEqual(["approve_request", "ask", "check_request", "gcal_get_event", "gcal_list_calendars", "gcal_list_events", "get_attachment", "get_messages", "message_digest", "request_data", "search_messages", "submit_feedback"]);
-    expect(await names("plain")).toEqual(["ask", "check_request", "gcal_get_event", "gcal_list_calendars", "gcal_list_events", "get_attachment", "get_messages", "message_digest", "request_data", "search_messages", "submit_feedback"]);
+    expect(await names("off")).toEqual(["ask", "check_request", "gcal_get_event", "gcal_list_calendars", "gcal_list_events", "get_attachment", "get_messages", "message_digest", "request_data", "search_messages", "submit_feedback"]);
   });
 });
 
@@ -272,8 +274,8 @@ describe("ask over MCP", () => {
     expect(JSON.stringify(schema)).toContain("allow_once");
   });
 
-  it("decline denies the item", async () => {
-    const c = await connect("claude-code", async () => ({ action: "decline" }));
+  it("decline denies the item when chat approval is off", async () => {
+    const c = await connect("off", async () => ({ action: "decline" }));
     const r = await ask(c, { question: "DOB?", purpose: "Tax form" });
     expect(r.items.map((i) => i.resource)).toEqual([winesId]);
     expect(r.pending).toBeNull();
@@ -298,12 +300,12 @@ describe("ask over MCP", () => {
   });
 
   it("no elicitation and no chat approval: the item waits for the owner, then check_request returns it", async () => {
-    const r = await ask(await connect("plain"), { question: "DOB?", purpose: "Tax form" });
+    const r = await ask(await connect("off"), { question: "DOB?", purpose: "Tax form" });
     expect(r.items.map((i) => i.resource)).toEqual([winesId]);
     const id = r.pending!.request_id;
     expect(r.pending).toMatchObject({ approval_url: expect.stringContaining(id), message: expect.stringContaining("check_request") });
     app.owner.decide(id, "allow_once");
-    expect((await ask(await connect("plain"), { request_id: id }, "check_request")).items.map((i) => i.resource)).toEqual([dobId]);
+    expect((await ask(await connect("off"), { request_id: id }, "check_request")).items.map((i) => i.resource)).toEqual([dobId]);
   });
 
   it("resolver_unavailable passes through", async () => {
@@ -321,7 +323,7 @@ const unavailable = { status: "not_available", items: [], pending: null, message
 
 it.each(["decline", "cancel"] as const)("records a %s form response without request details", async (action) => {
   const log = vi.spyOn(console, "error").mockImplementation(() => {});
-  const client = await connect("claude-code", async () => ({ action }));
+  const client = await connect("off", async () => ({ action }));
   const result = await ask(client, { resource: DOB, purpose: "private-purpose-marker" }, "request_data");
   expect(result).toEqual(unavailable);
   const output = log.mock.calls.map((args) => args.join(" ")).join("\n");
@@ -329,12 +331,12 @@ it.each(["decline", "cancel"] as const)("records a %s form response without requ
   expect(output).toContain(`"action":"${action}"`);
   expect(output).not.toContain("private-purpose-marker");
   expect(output).not.toContain(DOB);
-  expect(output).not.toContain(tokens["claude-code"]);
+  expect(output).not.toContain(tokens["off"]);
 });
 
 it("records the form error code without its sensitive message or data", async () => {
   const log = vi.spyOn(console, "error").mockImplementation(() => {});
-  const client = await connect("claude-code", async () => {
+  const client = await connect("off", async () => {
     throw new McpError(-32602, "private-error-marker", { secret: "private-data-marker" });
   });
   expect(await exact(client)).toEqual(unavailable);

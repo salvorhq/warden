@@ -6,7 +6,7 @@ import type { AuditArgs, AuditEntry, AuditItem, AuditLog } from "../audit.js";
 import { commandIdFor, isUnsettled, newCommandId, type WriteExecution, type WriteExecutionStore, type WriteOutcome, type WriteResolution } from "../executions.js";
 import { FinalizationQueues } from "../finalization.js";
 import type { PendingRequest, PendingStore } from "../pending.js";
-import { ResolverUnavailableError, type ApprovalItem, type ApprovalPrompt, type ApprovalResult, type Approver, type ItemAnswer,
+import { changes, ResolverUnavailableError, type ApprovalItem, type ApprovalPrompt, type ApprovalResult, type Approver, type ItemAnswer,
   type Resolver, type ResourceMeta, type ResourceScore, type ToolName, type WardenResponse } from "../types.js";
 import type { AnyConnector, Connector, OwnerReview, OwnerSummary } from "./connector.js";
 import { ownerBase, pendingItems } from "./owner.js";
@@ -48,6 +48,8 @@ export interface LifecycleDeps {
    * Default 0: the call does not wait after the form. The hosted profile never waits here: its host holds the stream.
    */
   syncWaitMs?: number;
+  /** Self-hosted: the connection counter (src/runtime/disconnect.ts). Each call takes it at its start and stores it with its request. */
+  connectionMark?: () => string;
 }
 
 /** How often a waiting call looks for an answer from another process: the web service or the local command. */
@@ -142,6 +144,13 @@ export interface IntentLedger extends Ledger {
 const DEPS = new WeakMap<Lifecycle, LifecycleDeps>(); // module-state-ok: keyed by the Lifecycle instance of one context; no other context holds that key.
 const depsOf = (life: Lifecycle): LifecycleDeps => DEPS.get(life)!;
 
+/**
+ * The audit log is permanent, and the agent writes the purpose and the task ID itself, so they can repeat the content. An entry of
+ * a connector that clears them (ClearRule.agentText) has neither. The pending request keeps both for the owner until it is finished.
+ */
+const auditEntry = (connector: AnyConnector | undefined, entry: AuditEntry): AuditEntry =>
+  connector?.payload.clear?.agentText === "clear" ? { ...entry, purpose: null, task_id: null } : entry;
+
 const WARDEN_UNAVAILABLE = (): WardenResponse => ({ status: "not_available", items: [], pending: null, message: null });
 
 /**
@@ -163,6 +172,8 @@ export class Call {
   private previewing = false;
   /** The last audit entry before this call took its request. A later answer of another surface has a higher sequence. */
   private boundSeq?: number;
+  /** The connection counter at the start of this call. */
+  private readonly connections?: string;
   /**
    * open: no entry yet. audited: the entry of this call is committed.
    * closed: the entry could not be written, and the call ends with the fixed answer of result() or close() (it holds no data).
@@ -170,7 +181,10 @@ export class Call {
    */
   private state: "open" | "audited" | "closed" | "dropped" = "open";
 
-  constructor(private readonly life: Lifecycle, readonly connector: Connector, readonly ctx: CallContext, readonly entry: AuditEntry) {}
+  constructor(private readonly life: Lifecycle, readonly connector: Connector, readonly ctx: CallContext, readonly entry: AuditEntry) {
+    // Before the call reads a provider: a request must not name a connection that started during the call.
+    try { this.connections = this.deps.connectionMark?.(); } catch { /* A request without the counter saves no rule after a change. */ }
+  }
 
   private get deps(): LifecycleDeps { return depsOf(this.life); }
   get agent(): string { return this.ctx.agent.id; }
@@ -255,6 +269,7 @@ export class Call {
       agent: this.agent, question: input.question, purpose: this.entry.purpose!, taskId: this.entry.task_id, items: input.items,
       approvalMode: this.ctx.agent.approval_mode,
       payload: input.payload === undefined ? null : { connector: this.connector.id, version: this.connector.payload.version, payload: input.payload, approvedMinutes: input.approvedMinutes },
+      ...(this.connections !== undefined ? { connections: this.connections } : {}),
     }, input.ttlHours ?? this.deps.approvalTtlHours);
     this.bind(request);
     return request;
@@ -272,8 +287,9 @@ export class Call {
    *  - the request expires first: a form never stays open past the expiry, for each value of syncWaitMs.
    *  - nobody answers: the call stays open until syncWaitMs after the creation of the request, then the result is "pending".
    * It throws when the caller is gone. Nothing is claimed then, and the request stays in the queue.
+   * `ownerOnly`: the client gets no form and no text of the prompt. Only the web page and the local command can answer.
    */
-  async prompt(prompt: Omit<ApprovalPrompt, "requestId" | "agent">): Promise<ApprovalResult> {
+  async prompt(prompt: Omit<ApprovalPrompt, "requestId" | "agent">, { ownerOnly = false }: { ownerOnly?: boolean } = {}): Promise<ApprovalResult> {
     const pending: ApprovalResult = { kind: "pending" };
     const request = this.request();
     if (!request) return pending;
@@ -283,9 +299,9 @@ export class Call {
     const asked = new Set(prompt.items.map((item) => item.uri));
     const start = request.items.filter((item) => item.state === "pending" || asked.has(item.resource)).map((item) => item.resource);
     if (!request.items.some((item) => item.state === "pending")) return pending;
-    const path = this.path();
+    const path = ownerOnly ? "owner" : this.path();
     // The agent asks in its chat, so it needs the pending answer now. Chat cannot approve a change, so a change waits as usual.
-    if (path === "chat" && !(prompt.notion?.write || prompt.calendar?.create || prompt.drive?.write || prompt.beeper?.write)) return pending;
+    if (path === "chat" && !changes(prompt)) return pending;
     const { signal } = this.ctx;
     const { syncWaitMs = 0, hosted } = this.deps;
     const now = () => (this.deps.now ?? (() => new Date()))().getTime();
@@ -308,6 +324,11 @@ export class Call {
           }
           logLateElicitation();
         }
+      }
+      // The client declined the form of a read, and the agent has chat approval. It now asks in its chat, so the call does not wait.
+      if (path === "elicitation" && this.path() === "chat") {
+        assertAuthorized(this.ctx);
+        return pending;
       }
       // Without a signal, nobody can end the wait early, so the call does not wait.
       if (!hosted && syncWaitMs > 0 && signal && this.ctx.hold !== false) {
@@ -403,7 +424,7 @@ export class Call {
         const requestId = this.requestId ?? null;
         this.stampPath();
         const commandId = requestId && input.item !== null ? commandIdFor(requestId, input.item) : newCommandId();
-        const { seq } = audit.append({ ...this.entry, items: input.items, status: "intent", ts: now().toISOString(), write: { command_id: commandId, phase: "intent" } });
+        const { seq } = audit.append(auditEntry(this.connector, { ...this.entry, items: input.items, status: "intent", ts: now().toISOString(), write: { command_id: commandId, phase: "intent" } }));
         executions.begin({ commandId, requestId, agent: this.agent, source: this.connector.source ?? this.connector.id, tool: input.tool, resource: input.resource, intentSeq: seq });
         this.write = { commandId, requestId, claimed: [...input.claimed], intentSeq: seq, sent: false };
         return this.write;
@@ -433,10 +454,13 @@ export class Call {
         this.entry.ts = now().toISOString();
         if (step) this.entry.write = { command_id: step.commandId, phase: "result", outcome: step.outcome, intent_seq: step.intentSeq,
           ...(step.outcome === "failed_before_send" && step.httpStatus !== undefined ? { http_status: step.httpStatus } : {}) };
-        const { seq } = this.deps.audit.append(this.entry);
+        const { seq } = this.deps.audit.append(auditEntry(this.connector, this.entry));
         // The result entry and the stored result commit together. When the command is no longer in the intent state
         // (the owner reconciled it during the call), everything rolls back, also a give-back.
         if (step && !this.deps.executions.finish(step.commandId, step.outcome!, seq)) throw new Error("The write command is not open.");
+        // The provider call is over, so a request without an open item needs its content no more. A failure must not undo the
+        // result of the call: the next sweep clears the row then.
+        if (step?.requestId) try { this.deps.pending.clearFinished(step.requestId); } catch { /* PendingStore.sweepFinished tries again. */ }
         return result;
       });
     } finally { end(); }
@@ -543,7 +567,7 @@ export class Call {
     if (this.state !== "open") return response;
     this.entry.status = response.status;
     this.entry.ts = (this.deps.now ?? (() => new Date()))().toISOString();
-    try { this.deps.transaction(() => { this.stampPath(); this.deps.audit.append(this.entry); }); }
+    try { this.deps.transaction(() => { this.stampPath(); this.deps.audit.append(auditEntry(this.connector, this.entry)); }); }
     catch { this.state = "closed"; return failed(response); }
     this.state = "audited";
     return response;
@@ -555,7 +579,7 @@ export class Call {
    */
   fail<R>(response: R): R {
     if (this.state !== "open") return response;
-    try { this.deps.transaction(() => this.deps.audit.append(this.entry)); this.state = "audited"; }
+    try { this.deps.transaction(() => this.deps.audit.append(auditEntry(this.connector, this.entry))); this.state = "audited"; }
     catch { this.state = "dropped"; /* Never return private data without an audit. */ }
     return response;
   }
@@ -586,7 +610,7 @@ export function withdrawableItems<T extends { resource: string; state: string }>
   if (!items.length) throw new OwnerDecisionError("refused", "The request has no such item.");
   const approved = items.filter((item) => item.state === "approved_once" || item.state === "approved_always");
   if (approved.length) return approved;
-  if (items.some((item) => item.state === "delivered")) throw new OwnerDecisionError("refused", WITHDRAW_TOO_LATE);
+  if (items.some((item) => item.state === "delivered" || item.state === "outcome_unknown")) throw new OwnerDecisionError("refused", WITHDRAW_TOO_LATE);
   if (items.some((item) => item.state === "pending")) throw new OwnerDecisionError("refused", "The request is not approved. Deny it instead.");
   throw new OwnerDecisionError("answered", "No approval remains to withdraw. The request is denied or expired already.");
 }
@@ -650,6 +674,7 @@ export class Lifecycle {
         return op === null ? null : finished(op);
       });
     }
+    if (connector.payload.clear) this.deps.pending.clearWith(connector.id, connector.payload.version, connector.payload.clear);
     return connector;
   }
   connector(id: string): Connector | undefined { return this.registry.get(id); }
@@ -670,6 +695,9 @@ export class Lifecycle {
     }
     return undefined;
   }
+
+  /** The connector that the row names, also when it cannot read the payload. undefined: the row names none, or it is gone. */
+  private storedBy(request: PendingRequest): Connector | undefined { return this.registry.get(request.payload?.connector ?? ""); }
 
   /** The payload of a request, when `connector` wrote it. */
   payloadFor(connector: Connector, request: PendingRequest): unknown {
@@ -708,7 +736,7 @@ export class Lifecycle {
     if (call.settled) return response;
     // Fail closed: no answer leaves a call that has no audit entry.
     Object.assign(call.entry, { status: "not_available", note: "operation_failed", items: [], ts: this.now().toISOString() });
-    try { this.deps.transaction(() => this.deps.audit.append(call.entry)); } catch { /* Never return private data without an audit. */ }
+    try { this.deps.transaction(() => this.deps.audit.append(auditEntry(connector, call.entry))); } catch { /* Never return private data without an audit. */ }
     call.abandon();
     return stages.unavailable();
   }
@@ -716,12 +744,17 @@ export class Lifecycle {
   /**
    * check_request and approve_request. The stored request names its connector, and that connector resumes it.
    * An ID that names no request, or a request that no connector can read, ends here with an audit entry and no data.
+   * A request from the time when chat approval was off needs the owner's own answer, also when chat approval is on now. Its
+   * check_request then runs as for an agent with no chat approval, so the agent does not ask in its chat for nothing.
    */
   async resume(ctx: CallContext, requestId: string, answer?: "allow_once" | "deny"): Promise<unknown> {
     const valid = textWithin(requestId, 100);
     const request = valid ? this.deps.pending.get(requestId) : undefined;
     const found = request ? this.resolve(request) : undefined;
-    if (found) return found.connector.resume(ctx, requestId, answer);
+    if (found) {
+      const ownerOnly = answer === undefined && request!.approval_mode === "owner" && ctx.agent.chat_approval;
+      return found.connector.resume(ownerOnly ? { ...ctx, agent: { ...ctx.agent, chat_approval: false } } : ctx, requestId, answer);
+    }
     return this.unknownRequest(ctx, valid, answer);
   }
 
@@ -759,6 +792,11 @@ export class Lifecycle {
   }
 
   /* ---------- The owner ---------- */
+
+  /** The question of a request for the audit log, after the change. A finished Calendar write has a general one, with no event details. */
+  private questionNow(request: PendingRequest): string | null {
+    return (this.deps.pending.peek(request.id) ?? request).question;
+  }
 
   private ownerRequest(id: string): PendingRequest {
     const request = this.deps.pending.get(id);
@@ -812,7 +850,7 @@ export class Lifecycle {
   private ownerSummary(request: PendingRequest): OwnerSummary {
     const found = this.resolve(request);
     if (!found) return { ...ownerBase(request), ...(this.deps.hosted ? { question: HOSTED_UNREADABLE_QUESTION } : {}), operation: null, items: request.items, unreadable: true };
-    return found.connector.owner.summary(request, found.op);
+    return found.connector.owner.summary(request, found.op, () => this.deps.executions.forRequest(request.id).at(-1)?.state);
   }
 
   /** The owner's answer to a request that no connector can read: only "deny". It needs no rules, because a deny gives nothing. */
@@ -824,7 +862,7 @@ export class Lifecycle {
       answers: () => Object.fromEntries(selected.map((item) => [item.resource, "deny" as const])),
       record: (changed) => ({
         entry: {
-          question: this.deps.hosted ? HOSTED_UNREADABLE_QUESTION : request.question,
+          question: this.deps.hosted ? HOSTED_UNREADABLE_QUESTION : this.questionNow(request),
           items: changed.map((uri) => ({ resource: uri, rule: "unreadable request", decision: "deny" as const, approval: "deny" as const, outcome: "denied", delivered_count: 0 })),
         },
         result: { changed: changed.length, denied: changed.length },
@@ -850,12 +888,12 @@ export class Lifecycle {
       const answers = review.answers();
       const changed = this.deps.pending.answer(id, answers);
       const { entry, result } = review.record(changed, answers);
-      this.deps.audit.append({
+      this.deps.audit.append(auditEntry(this.storedBy(request), {
         ts: this.now().toISOString(), agent: request.agent, tool: "owner_decision", purpose: request.purpose, task_id: request.task_id, jev: null,
         approval_path: "owner", weak: false, status: "decision_recorded", request_id: id, ...entry,
         // Only an answer from the web page names its surface. An answer of the local command has no such field, as before.
         ...(by ? { approved_by: { surface: by.surface, user: by.user } } : {}),
-      });
+      }));
       return result;
     });
     this.waiters.notify(id);
@@ -884,15 +922,15 @@ export class Lifecycle {
       // The rows were read in this transaction, so each one changes. A row that did not change means a delivery won.
       if (changed.length !== approved.length) throw new OwnerDecisionError("refused", WITHDRAW_TOO_LATE);
       const source = this.resolve(request)?.connector.source;
-      this.deps.audit.append({
-        ts: this.now().toISOString(), agent: request.agent, tool: "owner_decision", question: this.deps.hosted ? HOSTED_WITHDRAWN_QUESTION : request.question,
+      this.deps.audit.append(auditEntry(this.storedBy(request), {
+        ts: this.now().toISOString(), agent: request.agent, tool: "owner_decision", question: this.deps.hosted ? HOSTED_WITHDRAWN_QUESTION : this.questionNow(request),
         purpose: request.purpose, task_id: request.task_id, jev: null,
         items: changed.map((uri) => ({ resource: uri, rule: "approval withdrawn", decision: "deny" as const, approval: "deny" as const, outcome: "denied", delivered_count: 0 })),
         approval_path: "owner", weak: false, status: "approval_withdrawn", request_id: id,
         ...(source !== undefined ? { source } : {}),
         ...(by ? { approved_by: { surface: by.surface, user: by.user } } : {}),
         withdrawal: { items: changed.length },
-      });
+      }));
       return { changed: changed.length };
     });
   }

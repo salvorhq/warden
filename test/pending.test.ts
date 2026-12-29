@@ -45,6 +45,26 @@ describe("an approval with a deadline of its own", () => {
   });
 });
 
+describe("the content of a request that ends at its claim", () => {
+  it.each(["claim", "deny", "withdraw", "expiry"] as const)("goes, and the connection counter stays: %s", (end) => {
+    let now = new Date("2026-10-12T12:00:00Z");
+    const store = new PendingStore(tempDb(), () => now);
+    store.cleanWith("beeper", () => ({ finished: true }));
+    // Another connector clears its requests in its own way. Neither one touches the other.
+    store.clearWith("gmail", 1, { clear: () => ({ cleared: true }), agentText: "clear" });
+    const { id } = store.create({ ...input, items: items.slice(0, 1), connections: "7", payload: { connector: "beeper", version: 1, payload: { text: "secret" }, approvedMinutes: 15 } }, 1);
+    const uris = [items[0]!.uri];
+    if (end === "claim" || end === "withdraw") store.answer(id, { [uris[0]!]: "allow_once" });
+    expect(store.peek(id)).toMatchObject({ connections: "7", payload: { payload: { text: "secret" }, approvedMinutes: 15 } });
+    if (end === "claim") store.claimDelivery(id, uris);
+    else if (end === "deny") store.deny(id, uris);
+    else if (end === "withdraw") store.withdraw(id, uris);
+    else { now = new Date("2026-10-12T13:00:00Z"); expect(store.expireDue("beeper")).toBe(1); }
+    expect(store.sweepFinished()).toBe(0);
+    expect(store.peek(id)).toMatchObject({ connections: "7", purpose: "p", payload: { connector: "beeper", version: 1, payload: { finished: true } } });
+  });
+});
+
 describe("PendingStore", () => {
   it("creates a request with all items pending and a TTL", () => {
     const now = new Date("2026-10-12T20:00:00Z");

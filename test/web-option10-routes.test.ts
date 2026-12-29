@@ -105,7 +105,7 @@ describe("POST /approvals/bulk", () => {
     }
     const request = (await t.admin.approvals.list())[0]!;
     const resource = request.items[0]!.resource;
-    const link = "/rules?" + new URLSearchParams({ open: "add", agent: request.agent, resource });
+    const link = "/rules?" + new URLSearchParams({ open: "add", agent: request.agent, resource, request: request.id });
     expect(page).toContain(`href="${link.replaceAll("&", "&#38;")}"`);
     const rules = await (await t.get(link)).text();
     expect(rules).toContain(`<option value="${request.agent}" selected>`);
@@ -246,7 +246,7 @@ describe("the Agents page", () => {
     const body = await r.text();
     expect([r.status, r.headers.get("cache-control"), r.headers.get("location")]).toEqual([200, "no-store", null]);
     const token = TOKEN.exec(body)![0];
-    expect(t.app.agents.verify(token)).toMatchObject({ id: "claude-code", approval_mode: "client", chat_approval: false });
+    expect(t.app.agents.verify(token)).toMatchObject({ id: "claude-code", approval_mode: "client", chat_approval: true });
     expect(JSON.stringify([...r.headers])).not.toMatch(TOKEN);
     expect(body).toContain("<code>.mcp.json</code>");
     // The token is in this one answer only.
@@ -383,7 +383,7 @@ describe("the Agents page", () => {
   it("a sent approval mode has no effect: the agent gets the default of the store", async () => {
     const t = open();
     expect((await t.post("/agents", { id: "codex", approval_mode: "owner", chat_approval: "1" })).status).toBe(200);
-    expect(t.app.agents.get("codex")).toMatchObject({ approval_mode: "client", chat_approval: false });
+    expect(t.app.agents.get("codex")).toMatchObject({ approval_mode: "client", chat_approval: true });
   });
 
   it("a bad ID and a second agent with the same ID get 400 with a message", async () => {
@@ -729,7 +729,7 @@ it("opens the rule form with the exact Notion write and saves a rule that covers
   const t = open(world.app);
   const request = await t.admin.approvals.show(id);
   const resource = request.items[0]!.resource;
-  const link = "/rules?" + new URLSearchParams({ open: "add", agent: request.agent, resource, operation: "update" });
+  const link = "/rules?" + new URLSearchParams({ open: "add", agent: request.agent, resource, request: request.id, operation: "update" });
   for (const path of ["/approvals", `/approvals/${id}`]) {
     expect(await (await t.get(path)).text()).toContain(`href="${link.replaceAll("&", "&#38;")}">Always allow`);
   }

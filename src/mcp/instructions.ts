@@ -74,7 +74,7 @@ export function buildInstructions(enabled: Iterable<SourceId>, options: { google
   );
   if (options.gmailWrite) parts.push(
     "To change the owner's Gmail, use gmail_create_draft, gmail_update_draft, gmail_send_draft, gmail_send_message, gmail_modify_labels, gmail_trash_message and gmail_delete_draft. " +
-    "The owner always approves each send, each move to Trash and each deleted draft. A new draft needs no approval, unless a rule of the owner asks or the draft answers or forwards a message that you cannot read without approval. Other changes need the approval unless the owner made a rule for that exact change. " +
+    "The owner always approves each send, each move to Trash and each deleted draft. A new draft needs no approval, unless a rule of the owner or a check of Warden asks for it. Other changes need the approval unless the owner made a rule for that exact change. " +
     "Never send an email again when Warden does not know if Gmail sent it.",
   );
   if (on.has("granola")) parts.push(

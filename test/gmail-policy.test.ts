@@ -244,10 +244,15 @@ describe("rules", () => {
       await stopped(d.s, await d.s.check(r.pending!.request_id), d.writes);
     });
 
-    it("an allow rule does not cover a thread that got a person who needs a question", async () => {
+    it("an allow rule does not cover a thread that got a person with an Ask for drafts. An Ask for reads only does not count", async () => {
+      const readsOnly = twoSenders();
+      for (const op of ["read", "create"] as const) readsOnly.rule("email:work:*", "allow", op);
+      readsOnly.rule(`email://addr/${LATE}`, "ask", "read");
+      arrives(readsOnly);
+      expect(await readsOnly.gmail.createDraft(readsOnly.ctx(), { threadId: "thr1", body: "ok", ...P })).toMatchObject({ written: true, pending: null });
       const s = twoSenders();
       for (const op of ["read", "create"] as const) s.rule("email:work:*", "allow", op);
-      s.rule(`email://addr/${LATE}`, "ask", "read");
+      s.rule(`email://addr/${LATE}`, "ask", "create");
       let reads = 0;
       s.box.before = (call) => { if (call.path === "/threads/thr1" && ++reads === 3) arrives(s); };
       expect(await s.gmail.createDraft(s.ctx(), { threadId: "thr1", body: "ok", ...P })).toMatchObject({ written: false });

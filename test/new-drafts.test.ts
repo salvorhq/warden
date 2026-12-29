@@ -108,24 +108,104 @@ describe("a new Gmail draft", () => {
     }
   });
 
-  it("a reply or a forward asks, unless the agent can read the original without a question", async () => {
-    for (const input of [{ replyToMessageId: "msg1" }, { threadId: "thr1" }, { forwardMessageId: "msg1" }]) {
+  const SOURCES = [{ replyToMessageId: "msg1" }, { threadId: "thr1" }, { forwardMessageId: "msg1", to: ["new@third.example"] }];
+  /** As the agent calls it: a reply takes its recipients and its subject from the original message. */
+  const from = (source: object) => ({ to: undefined, subject: undefined, ...source });
+
+  it.each(SOURCES)("%j is saved without a request, also when a read of the original would ask, and gives the agent only ids", async (source) => {
+    for (const readsAsk of [false, true]) {
       const s = setup();
-      const r = await fresh(s, { subject: undefined, ...input });
-      expect(r).toMatchObject({ written: false, pending: { request_id: expect.any(String) } });
-      expect(s.audits().at(-1)!.items[0]!.rule).toContain("the original message needs approval");
-      const readable = setup();
-      readable.rule(ACCOUNT, "allow", "read");
-      expect(await fresh(readable, { subject: undefined, ...input })).toMatchObject({ written: true, pending: null });
-      expect(readable.box.sends).toEqual([]);
+      if (readsAsk) s.rule(ACCOUNT, "ask", "read");
+      const r = await fresh(s, from(source));
+      expect(r).toMatchObject({ status: "ok", written: true, pending: null });
+      expect(s.box.writes.map((c) => [c.method, c.path])).toEqual([["POST", "/drafts"]]);
+      expect(s.box.sends).toEqual([]);
+      expect(s.app.owner.list()).toEqual([]);
+      shownAsNoApproval(s.audits().at(-1)!);
+      expect(r).toEqual({ status: "ok", source: "gmail", account: "work", draft_id: expect.any(String), message_id: expect.any(String), thread_id: expect.any(String), label_ids: null, written: true, pending: null, message: null });
+      // Neither the answer nor the audit log holds a person, the subject or the text of the original message.
+      expect(JSON.stringify([r, s.audits()])).not.toMatch(/partner\.example|Fictional budget|fictional numbers/);
     }
   });
 
-  it("a forward that Warden cut still asks", async () => {
+  it.each(SOURCES)("a Deny on a person of the original blocks %j", async (source) => {
+    for (const person of ["kim", "sam"]) for (const op of ["*", "create", "read"] as const) {
+      const s = setup();
+      s.rule(`email://addr/${person}@partner.example`, "deny", op);
+      expect(await fresh(s, { ...from(source), to: ["new@third.example"] }), `${person} ${op}`).toMatchObject({ status: "not_available", written: false, pending: null });
+      expect(s.box.writes).toEqual([]);
+      expect(s.audits().at(-1)).toMatchObject({ note: "denied" });
+    }
+  });
+
+  it.each(SOURCES)("an Ask for drafts on a person of the original still asks for %j, also next to an Allow on the account", async (source) => {
+    for (const allowed of [false, true]) for (const op of ["*", "create"] as const) {
+      const s = setup();
+      s.rule(ACCOUNT, "allow", "read");
+      if (allowed) s.rule(ACCOUNT, "allow", "create");
+      s.rule("email://addr/sam@partner.example", "ask", op);
+      expect((await fresh(s, { ...from(source), to: ["new@third.example"] })).pending, `${allowed} ${op}`).not.toBeNull();
+      expect(s.box.writes).toEqual([]);
+    }
+  });
+
+  it("people that Warden cannot read stay refused", async () => {
     const s = setup();
-    s.rule(ACCOUNT, "allow", "read");
+    s.box.messages.set("bad", mail("bad", { From: "kim@partner.example", To: "alex@salvor.example", Cc: "broken <", Subject: "Bad", "Message-ID": "<bad@partner.example>" }, "Text", { threadId: "thr-bad" }));
+    for (const source of [{ replyToMessageId: "bad" }, { forwardMessageId: "bad" }]) {
+      expect(await fresh(s, { subject: undefined, ...source })).toMatchObject({ status: "not_available", written: false, pending: null });
+    }
+    expect(s.box.writes).toEqual([]);
+  });
+
+  it.each(SOURCES)("asks when the agent could read the original in the draft, but not in the mailbox: %j", async (source) => {
+    // The people of the draft decide who can read it. This person is open for reads, and the people of the original are not.
+    for (const op of ["read", "search", "digest"] as const) for (const allowed of [false, true]) {
+      const s = setup();
+      s.rule("email://addr/new@third.example", "allow", op);
+      if (allowed) s.rule(ACCOUNT, "allow", "create");
+      const open = { ...from(source), to: ["new@third.example"] };
+      expect((await fresh(s, open)).pending, `${op} ${allowed}`).not.toBeNull();
+      expect(s.audits().at(-1)!.items[0]!.rule).toContain("the agent could read the original message in the draft");
+      // With a person who is not open in the draft too, a read of the draft asks. A Bcc does not count, because a read does not see it.
+      expect((await fresh(s, { ...open, bcc: ["else@fourth.example"] })).pending).not.toBeNull();
+      expect(s.box.writes).toEqual([]);
+      expect(await fresh(s, { ...open, cc: ["else@fourth.example"] })).toMatchObject({ written: true, pending: null });
+      // A new email takes nothing from another message.
+      expect(await fresh(s, { to: ["new@third.example"] })).toMatchObject({ written: true, pending: null });
+    }
+  });
+
+  it("a forward to nobody or to another account of the owner asks too, when only the account is open for reads", async () => {
+    // Only addresses of the owner, also of another account: the rule on the account decides about a read of the draft.
+    for (const to of [[], ["alex@home.example"]]) {
+      const s = setup();
+      s.app.emailAccounts.add("home", "alex@home.example", "api");
+      s.rule(ACCOUNT, "allow", "read");
+      s.rule("email://domain/partner.example", "ask", "read");
+      expect((await fresh(s, { account: "work", subject: undefined, forwardMessageId: "msg1", to })).pending).not.toBeNull();
+    }
+  });
+
+  it("a forward that Warden cut is saved, and the draft says so. A send of it still asks", async () => {
+    const s = setup();
     s.box.messages.set("long", mail("long", { From: "kim@partner.example", To: "alex@salvor.example", Subject: "Long", "Message-ID": "<long@partner.example>" }, "x".repeat(150_000), { threadId: "thr-long" }));
-    expect(await fresh(s, { subject: undefined, forwardMessageId: "long" })).toMatchObject({ written: false, pending: { request_id: expect.any(String) } });
+    const input = { subject: undefined, forwardMessageId: "long", to: ["new@third.example"] };
+    expect(await fresh(s, input)).toMatchObject({ written: true, pending: null });
+    expect(Buffer.from([...s.box.drafts.values()].at(-1)!.payload.body.data!, "base64url").toString("utf8")).toContain("[The original message is longer. The rest of it is not in this forward.]");
+    expect((await s.gmail.sendMessage(s.ctx(), { ...input, ...P })).pending).not.toBeNull();
+    // The people of the cut message still count.
+    s.rule("email://addr/kim@partner.example", "deny", "read");
+    expect(await fresh(s, input)).toMatchObject({ status: "not_available", written: false, pending: null });
+  });
+
+  it("a change of a reply draft, and a reply or a forward that goes out, still ask", async () => {
+    const s = setup();
+    const { draft_id } = await fresh(s, from({ replyToMessageId: "msg1" }));
+    s.rule(ACCOUNT, "allow", "*");
+    expect((await s.gmail.updateDraft(s.ctx(), { draftId: draft_id!, to: ["kim@partner.example"], subject: "Re: Fictional budget", body: "New", ...P })).pending).not.toBeNull();
+    for (const source of SOURCES) expect((await s.gmail.sendMessage(s.ctx(), { body: "Body", ...from(source), ...P })).pending).not.toBeNull();
+    expect(s.box.sends).toEqual([]);
   });
 
   it("a Deny or an Ask that arrives while the call runs stops the draft", async () => {

@@ -12,7 +12,7 @@ const PENDING = "If the result has 'pending', follow its message, then call chec
   "If the message says to run warden google reconsent, tell the owner: Gmail needs a new sign-in.";
 const ALWAYS = "The owner approves each call. No rule can allow it, and approve_request cannot approve it.";
 const EXACT = "The owner approves each call, unless the owner made a rule for this exact change in this account. approve_request cannot approve it.";
-const NEW_DRAFT = "A new draft needs no approval by default. The owner approves it first when a rule of the owner asks, when it is a reply or a forward of a message that you cannot read without approval, when Warden cut the forwarded text, or when the purpose does not fit. approve_request cannot approve it.";
+const NEW_DRAFT = "A new draft needs no approval by default. The owner approves it first when a rule of the owner asks, when the draft would let you read a message that you cannot read without approval, or when the purpose does not fit. This is the same for a new email, a reply and a forward. approve_request cannot approve it.";
 const ONCE = "Warden never sends an email twice. If the result says that Warden does not know if Gmail sent it, do not submit it again.";
 const PRIVATE = "Do not put private data in an email that the owner did not ask for.";
 

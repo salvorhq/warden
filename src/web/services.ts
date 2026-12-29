@@ -5,7 +5,9 @@ import type { AuditEntry } from "../audit.js";
 /** the connectors that Warden supports, in a fixed order. The ids are also the /rules?connector= values. */
 export const CONNECTOR_IDS = ["gmail", "google-calendar", "google-drive", "notion", "granola", "superlist", "whatsapp"] as const;
 export type ConnectorId = typeof CONNECTOR_IDS[number];
-export const isConnectorId = (value: string): value is ConnectorId => (CONNECTOR_IDS as readonly string[]).includes(value);
+/** The connectors that this Warden offers, in a fixed order. Without `superlist`: a hosted service that does not offer Superlist. */
+export const connectorIds = (superlist = true): readonly ConnectorId[] => superlist ? CONNECTOR_IDS : CONNECTOR_IDS.filter((id) => id !== "superlist");
+export const isConnectorId = (value: string, superlist = true): value is ConnectorId => (connectorIds(superlist) as readonly string[]).includes(value);
 export const CONNECTOR_NAME: Record<ConnectorId, string> = {
   gmail: "Gmail", "google-calendar": "Google Calendar", "google-drive": "Google Drive", notion: "Notion", granola: "Granola", superlist: "Superlist", whatsapp: "WhatsApp",
 };
@@ -13,10 +15,9 @@ export const CONNECTOR_NAME: Record<ConnectorId, string> = {
 /** A connector, or a part of Warden itself. */
 export type ServiceId = ConnectorId | "vault" | "label" | "rules" | "warden";
 export const SERVICE_NAME: Record<ServiceId, string> = { ...CONNECTOR_NAME, vault: "Personal Vault", label: "Label", rules: "Rules", warden: "Warden" };
-/** The connectors of the hosted service. Superlist is self-hosted only for now. */
-export const HOSTED_CONNECTOR_IDS: readonly ConnectorId[] = CONNECTOR_IDS.filter((id) => id !== "superlist");
 /** The services that the Activity filter offers. */
-export const activityServices = (hosted: boolean): readonly ServiceId[] => [...(hosted ? HOSTED_CONNECTOR_IDS : CONNECTOR_IDS), "vault", "rules", "warden"];
+/** `superlist`: this Warden offers Superlist. The hosted service offers it only with HostedWebOptions.superlist. */
+export const activityServices = (superlist = true): readonly ServiceId[] => [...connectorIds(superlist), "vault", "rules", "warden"];
 export const isServiceId = (value: string): value is ServiceId => Object.hasOwn(SERVICE_NAME, value);
 
 const SCHEME: Record<string, ServiceId> = {

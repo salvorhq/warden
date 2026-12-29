@@ -1183,7 +1183,7 @@ describe("private notes inside a transcript", () => {
     ["an element next to the transcript", [{ text: `<private_notes>${SECRET}</private_notes><transcript>Ana: hi</transcript>` }]],
     ["a later JSON page", [{ transcript: "Ana: hi ", next_offset: 8 }, { transcript: `<private_notes>${SECRET}</private_notes>` }]],
     ["a later XML page", [xml("Ana: hi ", 8), xml(`&lt;private_notes&gt;${SECRET}`)]],
-    ["a later page of lines", [{ transcript: ["Ana: hi"], next_offset: 1 }, { transcript: ["Bo: ok"], next_offset: 2 }, { transcript: [`<private_notes>${SECRET}</private_notes>`] }]],
+    ["a later page of lines", [{ transcript: ["Ana: hi"], next_offset: 7 }, { transcript: ["Bo: ok"], next_offset: 14 }, { transcript: [`<private_notes>${SECRET}</private_notes>`] }]],
     ["a tag that two JSON pages split", [{ transcript: "Ana: hi <priv", next_offset: 13 }, { transcript: `ate_notes>${SECRET}` }]],
     ["a tag that three pages split", [{ transcript: "<", next_offset: 1 }, { transcript: "my_no", next_offset: 6 }, { transcript: `tes>${SECRET}` }]],
     ["an escape that two XML pages split", [xml("Ana: hi &l", 10), xml(`t;private_notes&gt;${SECRET}`)]],
@@ -1203,7 +1203,7 @@ describe("private notes inside a transcript", () => {
     ["JSON pages", [{ transcript: "Ana: 1 < 2, ", next_offset: 12 }, { transcript: "<b>my_notes</b> > 3?" }], "Ana: 1 < 2, <b>my_notes</b> > 3?"],
     ["XML pages", [xml("Ana: Q&amp;A, ", 10), xml("a &lt; b &gt; c.")], "Ana: Q&A, a < b > c."],
     ["a field name that people say", [{ transcript: 'Ana: Rename "private_', next_offset: 21 }, { transcript: 'notes": use "notes" instead.' }], 'Ana: Rename "private_notes": use "notes" instead.'],
-    ["pages of lines", [{ transcript: ["Ana: private notes?"], next_offset: 1 }, { transcript: [{ speaker: "Bo", text: "No." }] }], "Ana: private notes?\nBo: No."],
+    ["pages of lines", [{ transcript: ["Ana: private notes?"], next_offset: 19 }, { transcript: [{ speaker: "Bo", text: "No." }] }], "Ana: private notes?\nBo: No."],
   ])("do not stop an ordinary transcript: %s", async (_name, pages, transcript) => {
     expect((await read(...pages)).reply).toMatchObject({ status: "ok", meetings: [{ id: "m-team-1", transcript }] });
   });

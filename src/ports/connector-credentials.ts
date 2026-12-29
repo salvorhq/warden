@@ -46,7 +46,7 @@ export interface ConnectorView {
 export type GranolaConnectorView = ConnectorView;
 
 export interface SuperlistConnectorView extends ConnectorView {
-  /** The ID of the connection. It changes when the owner connects another account. An approval is valid only for one connection. */
+  /** The ID of the connection. It changes at every new connection, so an approval is valid only for one connection. No secret. */
   connection: string;
 }
 
@@ -102,7 +102,7 @@ export type NotionCredentialSource = ConnectorCredentialSource<NotionConnectorVi
 export interface ConnectorCredentials {
   granola: GranolaCredentialSource;
   notion: NotionCredentialSource;
-  /** Self-hosted only. Absent: Superlist is not connected. The hosted profile ignores it. */
+  /** Absent: Superlist is not connected. The hosted profile uses it only with options.superlistFetch, and only reads. */
   superlist?: SuperlistCredentialSource;
 }
 

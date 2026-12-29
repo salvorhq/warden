@@ -372,6 +372,8 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
   const hosted = opts.hosted?.enabled === true;
   /** The hosted service has the WhatsApp bridge. app.whatsappSetUp() tells if this tenant has a paired Mac. */
   const bridged = hosted && opts.hosted?.whatsappBridge === true;
+  /** This Warden offers Superlist. The hosted service offers it only with its option, read only. */
+  const superlist = !hosted || opts.hosted?.superlist === true;
   // Both forms carry the CSRF token, so a bad address stops the start, also when the hosted pages are off.
   const auditExport = hostedAction("auditExportAction", opts.hosted?.auditExportAction);
   const signOutAction = hostedAction("signOutAction", opts.hosted?.signOutAction);
@@ -388,7 +390,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
   // Superlist list names come from Superlist with the owner's token, only when a rule names a list.
   // The check stays outside the cache: an empty answer from before the first list rule must not hide the name of that rule.
   const superlistLists = names(async () => (await app.superlistLists()).lists.map((l) => ({ ...l, detail: null })));
-  const listsNamed = () => app.superlistStatus().state === "ok" && app.rules.list().some((r) => kindOf(r.resource) === "superlist-list");
+  const listsNamed = () => superlist && app.superlistStatus().state === "ok" && app.rules.list().some((r) => kindOf(r.resource) === "superlist-list");
   const superlistNames = Object.assign(async () => listsNamed() ? superlistLists() : [], {
     forRules: async () => listsNamed() ? superlistLists.forRules() : [],
     peek: superlistLists.peek,
@@ -507,8 +509,9 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
   }
 
   async function connections(): Promise<ConnectionsView> {
-    const status = await admin.connections.status();
-    return { ...status, whatsappAvailable: bridged || (opts.whatsappAvailable ?? true),
+    // Hosted: Superlist shows only where the service offers it, with or without a state from the host.
+    const { superlist: state = hosted ? { state: "not_connected" as const } : undefined, ...status } = await admin.connections.status();
+    return { ...status, ...(superlist && state ? { superlist: state } : {}), whatsappAvailable: bridged || (opts.whatsappAvailable ?? true),
       ...(bridged ? { whatsappBridge: { paired: app.whatsappSetUp() } } : {}), agents: await admin.agents.list() };
   }
 
@@ -559,7 +562,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
       const filter: AuditFilter = { ...list.filter, ...extra };
       const end = list.scan.length === AUDIT_SCAN ? list.scan.at(-1)!.seq : 0;
       const [chain, names, known] = [await admin.audit.chain(), await chatNames(), await knownAgents()];
-      return () => auditPage(list.matches, filter, list.agents, chain, now(), names, waitFor(list.scan), end > 1 ? auditUrl(filter, filter.view, end) : undefined, list.scan, known, hosted);
+      return () => auditPage(list.matches, filter, list.agents, chain, now(), names, waitFor(list.scan), end > 1 ? auditUrl(filter, filter.view, end) : undefined, list.scan, known, hosted, superlist);
     }
     const after = /^[1-9][0-9]{0,15}$/.test(params.get("after") ?? "") ? Number(params.get("after")) : 0;
     const window = new URLSearchParams(params);
@@ -569,7 +572,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     const end = after + AUDIT_SCAN;
     const more = (await admin.audit.head()).seq > end;
     const [chain, names, known] = [await admin.audit.chain(), await chatNames(), await knownAgents()];
-    return () => auditPage([...list.matches].reverse(), filter, list.agents, chain, now(), names, waitFor(list.scan), more ? auditUrl(filter, filter.view, end) : undefined, list.scan, known, hosted);
+    return () => auditPage([...list.matches].reverse(), filter, list.agents, chain, now(), names, waitFor(list.scan), more ? auditUrl(filter, filter.view, end) : undefined, list.scan, known, hosted, superlist);
   }
 
   /** The number in the menu. Read only. A failed read gives no number: it must not lose the page, which can hold a new token. */
@@ -586,7 +589,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     try {
       // Hosts without a reader already have a local status(). Never probe the reader for the default table.
       const status = await (admin.connections.localStatus?.() ?? admin.connections.status());
-      const connected = new Set(cloudConnectors(status, now()).filter((row) => row.state === "ok" || row.state === "error").map((row) => row.id));
+      const connected = new Set(cloudConnectors(status, now(), hosted).filter((row) => row.state === "ok" || row.state === "error").map((row) => row.id));
       if ((!hosted || bridged) && app.whatsappSetUp()) connected.add("whatsapp");
       return connected;
     } catch (error) {
@@ -604,7 +607,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
       drive: form.drive ? await openedOf(c, { retry: true }) : page };
     return c.show(status, status === 404 ? "Not found" : "Rules", "rules",
       rulesPage(await admin.rules.list(), await agentIds(), c.csrf, now(), form.values, cachedRuleNames(), form.drive, form.connector, form.query, hosted, vaultDefault, await knownAgents(),
-        await connectedForRules(), opts.whatsappAvailable, bridged, opened), flash);
+        await connectedForRules(), opts.whatsappAvailable, bridged, opened, superlist), flash);
   };
   /** The 403 page for a command that the AdminApi refused (isRefusal). `what`: the command in one word. */
   const commandRefused = async (c: OwnerContext, nav: Page["nav"], back: NoticeLink, what: "change" | "check" = "change") => {
@@ -760,7 +763,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     const view = await connections();
     const approvals = await admin.approvals.list({ readOnly: true });
     return c.show(200, "Dashboard", "overview", overviewPage({
-      connectors: connectors(view, now()).filter(x => view.whatsappAvailable || x.id !== "whatsapp")
+      connectors: connectors(view, now(), hosted).filter(x => view.whatsappAvailable || x.id !== "whatsapp")
         .map(({ id, state, hasAccountProblem = false }) => ({ id, state, hasAccountProblem })),
       attention: attentionItems(view, now(), hosted),
       approvals, csrf: c.csrf, hosted, whatsappBridge: bridged,
@@ -1077,7 +1080,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
       const pages = kinds.has("notion-page") || kinds.has("notion-database");
       const events = kinds.has("gcal-calendar");
       const folders = kinds.has("gdrive-folder");
-      const lists = kinds.has("superlist-list");
+      const lists = superlist && kinds.has("superlist-list");
       const names = mergeNames(...await Promise.all([
         chats ? chatNamesOnly.forRules() : undefined,
         pages ? notionNames.forRules() : undefined,
@@ -1104,7 +1107,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     const flash = Object.hasOwn(FLASH, ok) ? { kind: "ok" as const, brief: true, text: FLASH[ok]! } : null;
     // ?connector=<id> shows only the rules for one connector. An unknown value shows all rules.
     const connector = c.url.searchParams.get("connector") ?? "";
-    return rulesList(c, 200, flash, { query: c.url.searchParams, connector: isConnectorId(connector) ? connector : undefined });
+    return rulesList(c, 200, flash, { query: c.url.searchParams, connector: isConnectorId(connector, superlist) ? connector : undefined });
   });
   add("rules.create", "POST", "/rules", "owner", async (c) => {
     const form = c.form!;
@@ -1112,7 +1115,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     const connector = sourceConnector(c);
     const values = { kind, target: form.get("target") ?? "", ...ruleInput(form) };
     try {
-      if (!isTargetKind(kind)) throw new TargetError("Choose a target type.");
+      if (!isTargetKind(kind) || (!superlist && kind.startsWith("superlist-"))) throw new TargetError("Choose a target type.");
       // The bridge gives no chat names to a page, so the owner gives the exact chat.
       if (bridged && kind === "whatsapp-chat") values.target = exactChat(values.target);
       // a rule target reads the calendars and folders fresh, with the failed accounts, so a name or 'primary' is never a guess.
@@ -1139,7 +1142,7 @@ export function createWebFetchHandler(app: AnyTenantContext, opts: WebFetchOptio
     const source = originPage(c.input);
     const filter = source.startsWith("/rules?") ? new URLSearchParams(source.slice("/rules".length)).get("connector") : null;
     const id = (c.form ?? c.url.searchParams).get("connector") ?? filter ?? "";
-    return isConnectorId(id) ? id : undefined;
+    return isConnectorId(id, superlist) ? id : undefined;
   };
   // Accept only a known filter or the fixed Integrations page, never a return URL from the form.
   const ruleSource = (c: Context): RuleSource | undefined => {

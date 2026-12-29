@@ -50,7 +50,7 @@ const headline = (request: Pick<OwnerSummary, "question">): [first: string, rest
 /** Everything that the owner approves in a Gmail change: the account, all recipients, the subject and the full texts. Nothing is cut, and repeated spaces stay. */
 const gmailFacts = (card: GmailCard): Raw => facts([...card.rows.map((row): [string, unknown] => [row.label, html`<span class="email-header">${row.value}</span>`]),
   ...card.blocks.map((block): [string, unknown] => [block.label, html`<div class="email-text">${block.value}</div>`])]);
-/** The owner approves the exact text of a Superlist task, so its line breaks and its spaces stay. Other sources keep their own format. */
+/** The owner approves the exact words of a Superlist request, so its line breaks and its spaces stay. Other sources keep their own format. */
 const isSuperlist = (request: OwnerSummary): boolean => serviceOfRequest(request) === "superlist";
 const moreLines = (request: OwnerSummary): Raw | "" => {
   const card = request[GMAIL_CARD];

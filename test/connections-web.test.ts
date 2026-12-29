@@ -743,14 +743,18 @@ describe("Integrations row click opens Details", () => {
     const focusRule = /button\.svc-open:focus-visible\s*\{([^}]*)\}/.exec(css)?.[1];
     expect(focusRule).toMatch(/outline:\s*2px solid transparent\b/);
     expect(focusRule).toMatch(/outline-offset:\s*-2px/);
-    // Below 900px the opaque first cell covers the row ring. While the cell is sticky, it draws the ring itself.
-    const sticky = /@media \(720px < width < 900px\)\s*\{([\s\S]*?)\n\}/.exec(css)?.[1];
-    const cellRing = /tr\.svc:has\(\.svc-open:focus-visible\) > :first-child::after\s*\{([^}]*)\}/.exec(sticky ?? "")?.[1];
-    expect(cellRing).toMatch(/position:\s*absolute\b/);
-    expect(cellRing).toMatch(/box-shadow:\s*inset 0 0 0 2px var\(--light\)/);
-    expect(cellRing).toMatch(/pointer-events:\s*none\b/);
-    // At 720px and below the cell does not stick, so it has no background and the row ring shows through.
-    expect(/\.svcs tr > :first-child\s*\{([^}]*position:\s*static[^}]*)\}/.exec(css)?.[1]).toMatch(/background:\s*none\b/);
+    // Below 900px the opaque first cell covers the row ring, so the cell draws the ring across the scroll area.
+    const flat = css.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\s+/g, " ");
+    const narrow = flat.split("@media").find((block) => /^ \(width ?< ?900px\)/.test(block) && block.includes(".svc-open:focus-visible")) ?? "";
+    const narrowRule = (selector: string) => narrow.split("}").find((rule) => rule.split("{").at(-2)?.trim() === selector)?.split("{").at(-1);
+    const focusedRow = "tr.svc:has(.svc-open:focus-visible)";
+    expect(narrowRule(".scroll:has(.svc-open:focus-visible)")).toMatch(/container-type: ?inline-size/);
+    expect(narrowRule(focusedRow)).toMatch(/box-shadow: ?none/);
+    expect(narrowRule(`${focusedRow} > :first-child`)).toMatch(/position: ?sticky/);
+    const cellRing = narrowRule(`${focusedRow} > :first-child::after`);
+    for (const declaration of [/content: ?""/, /position: ?absolute/, /inset: ?0 auto 0 0/, /width: ?100cqi/, /box-shadow: ?inset 0 0 0 2px var\(--light\)/, /pointer-events: ?none/]) {
+      expect(cellRing).toMatch(declaration);
+    }
     const noScript = /@media \(scripting: none\)\s*\{([\s\S]*?)\n\}/.exec(css)?.[1];
     expect(noScript).not.toContain("data-row-open");
     expect(noScript).toContain("tr.svc:has(.svc-open), button.svc-open { cursor: default }");

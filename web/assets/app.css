@@ -639,8 +639,8 @@ button.svc-open:hover {
 }
 button.svc-open:active { transform: none }
 button.svc-open:focus-visible {
-  outline: 2px solid var(--light);
-  outline-offset: 2px;
+  outline: 2px solid transparent;
+  outline-offset: -2px;
   color: var(--light);
 }
 tr.svc:has(.svc-open) { cursor: pointer }

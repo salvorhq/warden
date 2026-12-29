@@ -737,7 +737,12 @@ describe("Integrations row click opens Details", () => {
     expect(buttonRule).toMatch(/border:\s*0\b/);
     expect(buttonRule).toMatch(/background:\s*transparent\b/);
     expect(css).toContain("tr.svc:has(.svc-open:focus-visible)");
-    expect(css).toContain("button.svc-open:focus-visible");
+    expect(/tr\.svc:has\(\.svc-open:focus-visible\)\s*\{([^}]*)\}/.exec(css)?.[1]).toMatch(/box-shadow:\s*inset 0 0 0 2px var\(--light\)/);
+    // The h3 clips overflow, so a visible outline on the name shows as a stray line. The row ring marks the focus.
+    // The transparent outline stays inside the button and becomes visible in forced-colors mode.
+    const focusRule = /button\.svc-open:focus-visible\s*\{([^}]*)\}/.exec(css)?.[1];
+    expect(focusRule).toMatch(/outline:\s*2px solid transparent\b/);
+    expect(focusRule).toMatch(/outline-offset:\s*-2px/);
     const noScript = /@media \(scripting: none\)\s*\{([\s\S]*?)\n\}/.exec(css)?.[1];
     expect(noScript).not.toContain("data-row-open");
     expect(noScript).toContain("tr.svc:has(.svc-open), button.svc-open { cursor: default }");

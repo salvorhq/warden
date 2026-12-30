@@ -59,7 +59,7 @@ export { SUPERLIST_ALLOWLIST } from "./superlist/mapping.js";
 // Review M11 (CP-3), round 2 finding 9: the Google API factories. The context gives each class options.googleFetch. A
 // hosted caller that builds its own (calendarApiFor, driveApiFor, emailAdapterFor) uses these factories, which refuse
 // to build without fetchImpl. The classes themselves are not exported here, so their global fetch default is not.
-export { hostedCalendarApi, hostedDriveApi, hostedGmailAdapter } from "./google/hosted-apis.js";
+export { hostedCalendarApi, hostedCalendarMcpApi, hostedDriveApi, hostedDriveMcpApi, hostedGmailAdapter } from "./google/hosted-apis.js";
 export type { ApiCalendar, ApiEvent, CalendarApi } from "./calendar/api.js";
 export type { ApiFile, DriveApi } from "./drive/api.js";
 export type { ReadOptions } from "./google/wait.js";

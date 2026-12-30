@@ -7,7 +7,7 @@ import { GoogleDriveApi } from "../src/drive/api.js";
 import { FOLDER_MIME } from "../src/drive/uri.js";
 import { GmailApiAdapter } from "../src/messages/email/gmail-api.js";
 import { SourceUnavailableError } from "../src/messages/types.js";
-import { fakeGoogle, GMAIL, IDS, type FakeGoogle } from "./helpers/fake-google-fetch.js";
+import { fakeGoogle, GMAIL, IDS, isTool, type FakeGoogle } from "./helpers/fake-google-fetch.js";
 import { hostedApp as hosted, type HostedOptions } from "./helpers/hosted-app.js";
 
 afterEach(() => { vi.restoreAllMocks(); vi.useRealTimers(); });
@@ -91,7 +91,7 @@ describe("hosted Drive list: the direct parents of each result are read again af
   const afterList = (google: FakeGoogle, change: () => void) => {
     let listed = false; let done = false;
     google.during.hook = (url) => {
-      if (url.pathname === "/drive/v3/files") { listed = true; return; }
+      if (isTool(url.href, "search_files")) { listed = true; return; }
       if (listed && !done) { done = true; change(); }
     };
   };
@@ -114,8 +114,8 @@ describe("hosted Drive list: the direct parents of each result are read again af
     const r = await h.app.lifecycle.resume(h.ctx(), id) as Listed;
     expect(filesOf(r)).not.toContain(IDS.file);
     // Guard: the file was read again after the list.
-    const list = h.google.calls.findIndex((u) => new URL(u).pathname === "/drive/v3/files");
-    expect(h.google.calls.slice(list + 1).some((u) => new URL(u).pathname === `/drive/v3/files/${IDS.file}`)).toBe(true);
+    const list = h.google.calls.findIndex((u) => isTool(u, "search_files"));
+    expect(h.google.calls.slice(list + 1).some((u) => isTool(u, "get_file_metadata") && new URL(u).searchParams.get("fileId") === IDS.file)).toBe(true);
   });
 
   it("a rule delivery: a file that moves after the list answer is left out, also into a folder that no rule denies", async () => {

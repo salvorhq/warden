@@ -59,6 +59,8 @@ const RATE_REASONS = new Set(["rateLimitExceeded", "userRateLimitExceeded", "RAT
 const SIZE_REASONS = new Set(["exportSizeLimitExceeded"]);
 
 export interface DriveApi {
+  /** Limits of the folder walk that this API needs (Ancestry). Absent: the defaults of Ancestry. */
+  readonly ancestryLimits?: { maxDepth: number };
   /**
    * `signal`: the caller stops the read, the token wait and a retry wait too (the hosted approval display at its
    * deadline). `readOnly`: the token comes from bearer({ readOnly }), and a 401 fails instead of a refresh.

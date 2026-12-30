@@ -10,7 +10,7 @@ import { GoogleCalendarApi } from "../src/calendar/api.js";
 import { GoogleDriveApi } from "../src/drive/api.js";
 import { FOLDER_MIME } from "../src/drive/uri.js";
 import { FakeApprover, makeApp } from "./helpers.js";
-import { canary, fakeGoogle, IDS, type FakeGoogle } from "./helpers/fake-google-fetch.js";
+import { canary, fakeGoogle, IDS, isTool, type FakeGoogle } from "./helpers/fake-google-fetch.js";
 import { ALL_SCOPES, hostedApp as hosted, NOW, ScopeOnlyTokens, upstream, type HostedOptions } from "./helpers/hosted-app.js";
 import { dumpAll, hits } from "./helpers/sqlite-dump.js";
 
@@ -71,7 +71,7 @@ describe("hosted audit: an address outside the URI grammar is never copied (revi
     h.app.owner.decide(id, "allow_once");
     const answer = await h.app.lifecycle.resume(h.ctx(), id) as Delivered;
     // Guard: Gmail answered with the message, and the deny removed it.
-    expect(h.google.calls.some((u) => u.includes(`/threads/${IDS.thread}`))).toBe(true);
+    expect(h.google.calls.some((u) => isTool(u, "search_threads"))).toBe(true);
     expect(answer.chats).toEqual([]);
     expect(h.app.audit.tail(1)[0]!.entry.items.find((i) => i.outcome === "denied")).toMatchObject({ resource: HOSTED_PARTICIPANT, decision: "deny" });
     expect(hits(dumpAll(h.db), { long: long.local })).toEqual(["rules.resource: long"]);
@@ -94,7 +94,7 @@ describe("hosted audit: an address outside the URI grammar is never copied (revi
     const answer = await h.app.lifecycle.resume(h.ctx(), resolved) as Delivered;
     // Guard: the name resolved to the long address, and the second Gmail query used it.
     expect(answer.status).toBe("ok");
-    expect(h.google.calls.some((u) => (new URL(u).searchParams.get("q") ?? "").includes(long.local))).toBe(true);
+    expect(h.google.calls.some((u) => (new URL(u).searchParams.get("query") ?? "").includes(long.local))).toBe(true);
     expect(hits(dumpAll(h.db), { long: long.local })).toEqual([]);
   });
 
@@ -107,7 +107,7 @@ describe("hosted audit: an address outside the URI grammar is never copied (revi
       const id = requestIdOf(await search(h));
       h.app.owner.decide(id, "allow_once");
       const answer = await h.app.lifecycle.resume(h.ctx(), id) as Delivered;
-      expect(h.google.calls.some((u) => u.includes(`/threads/${IDS.thread}`))).toBe(true);
+      expect(h.google.calls.some((u) => isTool(u, "search_threads"))).toBe(true);
       expect(answer.chats).toEqual([]);
       expect(hits(dumpAll(h.db), { local })).toEqual([]);
     }
@@ -176,7 +176,7 @@ describe("hosted: a connection ID is required (review round 2, finding 5)", () =
     expect([direct.status, direct.chats]).toEqual(["not_available", []]);
     expect(h.db.prepare("SELECT (SELECT COUNT(*) FROM pending_requests) AS requests, (SELECT COUNT(*) FROM attachment_handles) AS handles").get()).toEqual({ requests: 0, handles: 0 });
     expect(h.app.audit.tail(4).map((r) => r.entry.note)).toEqual(["no_connection_id", "no_connection_id", "no_connection_id", "no_connection_id"]);
-    expect(h.google.calls.some((u) => u.includes("/gmail/v1/users/me/threads"))).toBe(false);
+    expect(h.google.calls.some((u) => new URL(u).hostname.startsWith("gmail"))).toBe(false);
   });
 
   it("a stored request without a generation, or a current port without one, does not deliver (Calendar, Drive, Gmail)", async () => {
@@ -230,21 +230,21 @@ describe("hosted Drive: the place is read again after the download (review round
     const h = hosted();
     addDenied(h);
     const id = await approvedRead(h);
-    h.google.during.hook = (url) => { if (url.searchParams.get("alt") === "media") h.google.files[IDS.file]!.parents = [denied]; };
+    h.google.during.hook = (url) => { if (isTool(url.href, "download_file_content")) h.google.files[IDS.file]!.parents = [denied]; };
     const r = await h.app.lifecycle.resume(h.ctx(), id) as { status: string; content: unknown };
     expect([r.status, r.content ?? null]).toEqual(["not_available", null]);
     expect(h.app.audit.tail(1)[0]!.entry.note).toBe("file_changed");
     // Guard: the download happened, then the file was read again.
-    const media = h.google.calls.findIndex((u) => new URL(u).searchParams.get("alt") === "media");
+    const media = h.google.calls.findIndex((u) => isTool(u, "download_file_content"));
     expect(media).toBeGreaterThan(-1);
-    expect(h.google.calls.slice(media + 1).some((u) => new URL(u).pathname === `/drive/v3/files/${IDS.file}`)).toBe(true);
+    expect(h.google.calls.slice(media + 1).some((u) => isTool(u, "get_file_metadata") && new URL(u).searchParams.get("fileId") === IDS.file)).toBe(true);
   });
 
   it("a folder above that moves under a denied folder during the download: the current place denies the delivery", async () => {
     const h = hosted();
     addDenied(h);
     const id = await approvedRead(h);
-    h.google.during.hook = (url) => { if (url.searchParams.get("alt") === "media") h.google.files[IDS.folder]!.parents = [denied]; };
+    h.google.during.hook = (url) => { if (isTool(url.href, "download_file_content")) h.google.files[IDS.folder]!.parents = [denied]; };
     const r = await h.app.lifecycle.resume(h.ctx(), id) as { status: string; content: unknown };
     expect([r.status, r.content ?? null]).toEqual(["not_available", null]);
     expect(h.app.audit.tail(1)[0]!.entry.note).toBe("denied");
@@ -255,7 +255,7 @@ describe("hosted Drive: the place is read again after the download (review round
       const h = hosted();
       const id = await approvedRead(h);
       h.google.during.hook = (url) => {
-        if (url.searchParams.get("alt") !== "media") return;
+        if (!isTool(url.href, "download_file_content")) return;
         if (version === undefined) delete h.google.files[IDS.file]!.version; else h.google.files[IDS.file]!.version = version;
       };
       const r = await h.app.lifecycle.resume(h.ctx(), id) as { status: string };
@@ -274,7 +274,7 @@ describe("hosted Drive: the place is read again after the download (review round
     h.app.rules.setOwnerRule("*", `gdrive:folder:${IDS.folder}`, "ask");
     const id = requestIdOf(await h.app.drive.listFolder(h.ctx(), { folder: `gdrive:folder:${IDS.folder}`, purpose: "see the folder" }));
     h.app.owner.decide(id, "allow_once");
-    h.google.during.hook = (url) => { if (url.pathname === "/drive/v3/files") h.google.files[IDS.folder]!.parents = [denied]; };
+    h.google.during.hook = (url) => { if (isTool(url.href, "search_files")) h.google.files[IDS.folder]!.parents = [denied]; };
     const r = await h.app.lifecycle.resume(h.ctx(), id) as { status: string; files: unknown[] };
     expect([r.status, r.files]).toEqual(["not_available", []]);
   });

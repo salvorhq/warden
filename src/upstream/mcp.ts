@@ -1,7 +1,7 @@
 import { WARDEN_VERSION } from "../version.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport, StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { CallToolResultSchema } from "@modelcontextprotocol/sdk/types.js";
+import { CallToolResultSchema, ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import { createHash } from "node:crypto";
 import { canonicalJson } from "../audit.js";
@@ -17,6 +17,33 @@ export class UpstreamToolNotFoundError extends UpstreamError {
     this.name = "UpstreamToolNotFoundError";
   }
 }
+// PENDING JAY'S DECISION (HAR-136 Gap #4: Google MCP form elicitation)
+// Google's Workspace MCP servers can ask for the user's approval in a form before they answer a call. Warden declares no
+// elicitation capability and shows no such form. Until the decision, every sign of such a question ends the call with
+// UpstreamElicitationError: no answer to the question, no other endpoint, no retry and no partial result.
+export type ElicitationSign = "missing_client_capability" | "input_required" | "elicitation_request" | "url_elicitation_required";
+/** The upstream wants an answer from the user before it gives a result. The message holds no upstream text. */
+export class UpstreamElicitationError extends UpstreamError {
+  constructor(readonly sign: ElicitationSign, options?: ErrorOptions) {
+    super("The upstream server asks for an approval that Warden cannot give. The call did not complete.", undefined, options);
+    this.name = "UpstreamElicitationError";
+  }
+}
+/** JSON-RPC error codes: MissingRequiredClientCapability (MCP 2026-07-28) and URLElicitationRequired (MCP 2025-11-25). */
+const ELICITATION_CODES = new Map<unknown, ElicitationSign>([[-32021, "missing_client_capability"], [ErrorCode.UrlElicitationRequired, "url_elicitation_required"]]);
+/** The sign in an error of the SDK: a JSON-RPC error, or an HTTP error whose body is a JSON-RPC error (HTTP 400 in the MCP specification). */
+function elicitationSignOf(error: unknown): ElicitationSign | undefined {
+  if (error instanceof McpError) return ELICITATION_CODES.get(error.code);
+  if (!(error instanceof StreamableHTTPError)) return undefined;
+  const at = error.message.indexOf("{");
+  if (at < 0) return undefined;
+  try { return ELICITATION_CODES.get((JSON.parse(error.message.slice(at)) as { error?: { code?: unknown } }).error?.code); }
+  catch { return undefined; }
+}
+/** An InputRequiredResult: the server gave questions, or a state for a second try, in place of a result. */
+const inputRequired = (result: Record<string, unknown>): boolean =>
+  result.resultType === "input_required" || result.inputRequests !== undefined || result.requestState !== undefined;
+
 const notFoundSchema = z.object({ error: z.object({ code: z.literal(404), status: z.literal("NOT_FOUND"),
   details: z.array(z.record(z.string(), z.unknown())).optional() }) });
 const resourceInfoSchema = z.object({ resourceType: z.string().min(1), resourceName: z.string().min(1) });
@@ -73,6 +100,8 @@ interface Connection {
   assigned: string | null | undefined;
   /** Aborts the DELETE request that ends the remote session. */
   ending: AbortController;
+  /** The server sent an elicitation request on this connection. Warden refused it, so no result of the call counts. */
+  elicited: boolean;
 }
 interface Held {
   /** The open connection. null before the first request and after a failed one. */
@@ -200,7 +229,12 @@ export class UpstreamMcp {
       },
     });
     const client = new Client({ name: "warden", version: WARDEN_VERSION }, { capabilities: {} });
-    const open: Connection = { client, transport, assigned: undefined, ending: new AbortController() };
+    const open: Connection = { client, transport, assigned: undefined, ending: new AbortController(), elicited: false };
+    // The SDK answers a request without a handler with "method not found". This handler does the same and keeps the sign.
+    client.fallbackRequestHandler = async (request) => {
+      if (request.method === "elicitation/create") open.elicited = true;
+      throw new McpError(ErrorCode.MethodNotFound, "Method not found");
+    };
     held.open = open;
     held.opened = true;
     try {
@@ -224,6 +258,8 @@ export class UpstreamMcp {
       catch (error) {
         if (error instanceof ToolsRefused) throw error.reason;
         if (error instanceof SessionEndedError) throw error;
+        const sign = elicitationSignOf(error);
+        if (sign) throw new UpstreamElicitationError(sign, { cause: error });
         const status = error instanceof StreamableHTTPError ? error.code : error instanceof UpstreamError ? error.status : undefined;
         if (status === 401 && attempt === 1) { await this.o.refresh(); continue; }
         if (status === 429 && attempt === 1) { await new Promise((resolve) => setTimeout(resolve, error instanceof UpstreamError ? error.retryAfterMs : 1000)); continue; }
@@ -291,6 +327,8 @@ export class UpstreamMcp {
     // Not client.callTool(): after tools/list on the same client it also checks the output schema and the task support,
     // and it would refuse results that Warden accepts when the call has a session of its own.
     const result = await open.client.request({ method: "tools/call", params: { name, arguments: args } }, CallToolResultSchema, { timeout: this.timeoutMs });
+    if (open.elicited) throw new UpstreamElicitationError("elicitation_request");
+    if (inputRequired(result)) throw new UpstreamElicitationError("input_required");
     const text = Array.isArray(result.content)
       ? result.content.filter((c): c is { type: "text"; text: string } => c?.type === "text").map((c) => c.text).join("\n") : "";
     if (result.isError) {

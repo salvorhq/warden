@@ -23,7 +23,7 @@ type Connector = keyof typeof SCOPE;
 const COMBINATIONS: Connector[][] = [["gmail"], ["calendar"], ["drive"], ["gmail", "calendar"], ["gmail", "drive"], ["calendar", "drive"], ["gmail", "calendar", "drive"]];
 
 const check = (h: ReturnType<typeof hostedApp>) => checkAccount({ ...h.app.emailCheckDependencies, account: h.app.emailAccounts.get("work")!, accept: false });
-const gmailCalls = (h: ReturnType<typeof hostedApp>) => h.google.calls.filter((u) => new URL(u).hostname === "gmail.googleapis.com");
+const gmailCalls = (h: ReturnType<typeof hostedApp>) => h.google.calls.filter((u) => new URL(u).hostname.startsWith("gmail"));
 
 describe("hosted: each connector follows its own scope (review M9)", () => {
   it.each(COMBINATIONS.map((c) => [c.join(" + "), c] as const))("%s", async (_name, on) => {
@@ -139,18 +139,18 @@ describe("hosted: only a confirmed credential failure sets the shared needs_reco
     h.app.rules.setOwnerRule("*", "email:*", "allow");
     expect((await check(h)).status).toBe("ok");
     const before = h.app.emailAccounts.get("work")!;
-    // The token fails only once the Gmail adapter has started the search (the thread list), so the failure is in the
+    // The token fails only once the Gmail adapter has started the search (search_threads), so the failure is in the
     // intended read, after the read gate (review round 2, section 3).
     const reads: string[] = [];
     h.google.during.hook = (url) => {
       reads.push(url.pathname);
-      if (url.pathname === "/gmail/v1/users/me/threads") h.tokens.failure = namedError("GoogleTokenUnavailableError");
+      if (url.pathname === "/mcp/v1/search_threads") h.tokens.failure = namedError("GoogleTokenUnavailableError");
     };
     const r = await h.app.messages.search(h.ctx(), { query: "plan", purpose: "find the plan", source: "email" } as never) as { status: string };
     expect(r.status).toBe("not_available");
-    // Guard: the adapter reached the thread list, and the failure stopped the thread read after it.
-    expect(reads).toContain("/gmail/v1/users/me/threads");
-    expect(reads.some((p) => p.startsWith("/gmail/v1/users/me/threads/"))).toBe(false);
+    // Guard: the adapter reached the thread search, and the failure stopped the draft list after it.
+    expect(reads).toContain("/mcp/v1/search_threads");
+    expect(reads).not.toContain("/mcp/v1/list_drafts");
     expect(h.app.audit.tail(1)[0]!.entry.note).toBe("source_unavailable");
     expect(h.app.emailAccounts.get("work")).toEqual(before);
   });

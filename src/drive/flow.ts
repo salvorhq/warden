@@ -8,6 +8,7 @@ import type { Config } from "../config.js";
 import { WRITE_DONE_MESSAGE, WRITE_UNKNOWN_NOTE, WRITE_UNRECORDED_MESSAGE, writeUnknownMessage, type WriteExecution } from "../executions.js";
 import { hostedConnectionOf, NO_CONNECTION_ID_MESSAGE, sameHostedConnection, type GoogleTokenSource } from "../ports/google-tokens.js";
 import type { ReadOptions } from "../google/wait.js";
+import { UnsupportedWriteError } from "../google/mcp-read.js";
 import type { EmailAccountRow, EmailAccountStore } from "../messages/email/accounts.js";
 import { ACCOUNT_ID } from "../messages/email/uri.js";
 import { DRIVE_REQUEST_ITEM, HOSTED_OPERATION_FORMAT, isDriveOperation, SourceUnavailableError, type DriveCall, type DriveMedia, type DriveOperation,
@@ -140,7 +141,7 @@ const PROVIDER = "Google Drive";
  * A time-out, a lost connection, a server error or an answer that Warden cannot read is NOT proof.
  */
 const refusedByDrive = (error: unknown): boolean =>
-  error instanceof DriveScopeError || error instanceof DriveForbiddenError || error instanceof NeedsReconnectError ||
+  error instanceof DriveScopeError || error instanceof DriveForbiddenError || error instanceof NeedsReconnectError || error instanceof UnsupportedWriteError ||
   (error instanceof SourceUnavailableError && (error.status === 429 || error.status === 401 || error.status === 403));
 /** The HTTP status of Drive's answer, for the result entry of a give-back. The two typed refusals come from an HTTP 403. */
 const statusOfDrive = (error: unknown): number | undefined =>
@@ -547,7 +548,7 @@ export class DriveFlow {
   /** the folders above a file or a folder come from Drive for this call only. Nothing is kept for the next call. */
   private ancestry(account: EmailAccountRow): Ancestry {
     const api = this.deps.apiFor(account);
-    return new Ancestry((id) => api.parents(id));
+    return new Ancestry((id) => api.parents(id), api.ancestryLimits);
   }
   /**
    * A file's place: its direct parents and the folders above them. A folder's place starts with the folder itself. A failure fails closed.

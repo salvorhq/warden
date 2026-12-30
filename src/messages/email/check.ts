@@ -31,7 +31,11 @@ export interface AccountCheckDependencies {
    * Default false: every failure of the token step sets "needs_reconnect", as before.
    */
   classifyTokenFailures?: boolean;
+  /** true (the hosted profile): every account uses the Gmail MCP path, also a row with the path "api". Default false: the path of the row. */
+  mcpOnly?: boolean;
 }
+/** The path that Warden uses for this account. */
+export const usesMcp = (o: { mcpOnly?: boolean }, account: Pick<EmailAccountRow, "path">): boolean => o.mcpOnly === true || account.path === "mcp";
 
 const CREDENTIAL_ERRORS = new Set(["NeedsReconnectError", "ScopeError", "TokenRefusalError"]);
 const AUTHORITY_ERRORS = new Set(["NotCurrentError", "AbortError"]);
@@ -107,7 +111,7 @@ async function runCheck(o: AccountCheckDependencies & { account: EmailAccountRow
     checkScopes(saved.scope);
     tokenPhase = false;
     let labels: number;
-    if (account.path === "mcp") {
+    if (usesMcp(o, account)) {
       const upstream = o.upstreamFor(account);
       const fingerprint = await upstream.fingerprint();
       current();
@@ -138,8 +142,10 @@ async function runCheck(o: AccountCheckDependencies & { account: EmailAccountRow
       // The check uses the raw client. Adapter calls wait for this check and never call it recursively.
       const response = await upstream.call("list_labels", {});
       current();
-      if (!Array.isArray(response.labels)) throw new SourceUnavailableError("Gmail returned an invalid label list.");
-      labels = response.labels.length;
+      // Google's tool gives {} for no labels. Self-hosted keeps its strict check.
+      const list = o.mcpOnly && response.labels === undefined ? [] : response.labels;
+      if (!Array.isArray(list)) throw new SourceUnavailableError("Gmail returned an invalid label list.");
+      labels = list.length;
       if (trusted && !o.accept) {
         // Audit first: if the entry cannot be written, the old pin stays.
         o.audit!.append(toolChangeEntry(trusted, new Date().toISOString()));
@@ -178,9 +184,9 @@ async function runCheck(o: AccountCheckDependencies & { account: EmailAccountRow
     }
     const reconnect = tokenPhase || causes.some((e) => e instanceof NeedsReconnectError || e instanceof ScopeError || e instanceof TokenRefusalError);
     const status = reconnect ? "needs_reconnect" : "unavailable";
-    const refused = account.path === "mcp" && causes.some((e) => e instanceof UpstreamError && e.status === 403);
+    const refused = usesMcp(o, account) && causes.some((e) => e instanceof UpstreamError && e.status === 403);
     const detail = reconnect ? "The token check failed. Run warden google reconsent."
-      : refused ? `Gmail MCP refused the account. Run warden google path ${id} api.` : "The upstream check failed.";
+      : refused ? (o.mcpOnly ? "Gmail MCP refused the account." : `Gmail MCP refused the account. Run warden google path ${id} api.`) : "The upstream check failed.";
     o.accounts.setStatus(id, status, detail);
     const refusal = causes.find((e): e is TokenRefusalError => e instanceof TokenRefusalError);
     if (refusal) lines.push(`${id}: ${refusal.revocationError.message}`);
@@ -209,7 +215,7 @@ export function createReadGate(o: AccountCheckDependencies, onResult?: (result: 
     const load = (): EmailAccountRow => {
       const account = o.accounts.get(requested.id);
       if (!account || account.path !== requested.path || account.address !== requested.address || account.created_at !== requested.created_at
-        || (account.path === "mcp" && account.tool_blocked)) {
+        || (usesMcp(o, account) && account.tool_blocked)) {
         throw new SourceUnavailableError("The email account is not ready.");
       }
       return account;

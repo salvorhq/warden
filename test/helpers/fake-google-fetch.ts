@@ -4,13 +4,23 @@
  * canary string, so a test can look for it in every table of the database.
  */
 import { randomBytes } from "node:crypto";
+import { GMAIL_ALLOWLIST } from "../../src/messages/email/gmail-mcp.js";
+import { CALENDAR_MCP_ALLOWLIST } from "../../src/calendar/mcp-api.js";
+import { DRIVE_MCP_ALLOWLIST } from "../../src/drive/mcp-api.js";
 
 export const canary = (label: string) => `CANARY${label}${randomBytes(4).toString("hex")}`;
 
 export const GMAIL = "https://gmail.googleapis.com/gmail/v1/users/me";
 export const CALENDAR = "https://www.googleapis.com/calendar/v3";
 export const DRIVE = "https://www.googleapis.com/drive/v3";
-export const GOOGLE_HOSTS = new Set(["gmail.googleapis.com", "www.googleapis.com"]);
+/** Google's Workspace MCP servers. The fake records a tool call as `<server>/<tool>?<argument>=<value>`. */
+export const GMAIL_MCP = "https://gmailmcp.googleapis.com/mcp/v1";
+export const CALENDAR_MCP = "https://calendarmcp.googleapis.com/mcp/v1";
+export const DRIVE_MCP = "https://drivemcp.googleapis.com/mcp/v1";
+const MCP_TOOLS: Record<string, readonly string[]> = { [GMAIL_MCP]: GMAIL_ALLOWLIST, [CALENDAR_MCP]: CALENDAR_MCP_ALLOWLIST, [DRIVE_MCP]: DRIVE_MCP_ALLOWLIST };
+/** True for a recorded call of this MCP tool. */
+export const isTool = (url: string, tool: string): boolean => new URL(url).pathname === `/mcp/v1/${tool}`;
+export const GOOGLE_HOSTS = new Set(["gmail.googleapis.com", "www.googleapis.com", "gmailmcp.googleapis.com", "calendarmcp.googleapis.com", "drivemcp.googleapis.com"]);
 
 /** The fixed IDs. They are selectors, not upstream names, so they may be stored. */
 export const IDS = { calendar: "team1@group.calendar.google.com", event: "evt1", file: "file1", folder: "fold1", upper: "upper1", root: "root0", message: "m1", thread: "t1", attachment: "a1", part: "1" };
@@ -66,13 +76,15 @@ export interface FakeMail {
 }
 export interface FakeGoogle {
   fetch: typeof fetch;
-  /** Every URL that reached this fake, in order. */
+  /** Every REST URL and MCP tool call (also tools/list) that reached this fake, in order. The MCP handshake is not in it. */
   calls: string[];
   c: Canaries;
   /** Gmail: the message as Google gives it now. A test can change it between delivery and fetch. */
   mail: FakeMail;
   /** Runs before each answer, with the URL: a test changes a rule or the account during a provider read. */
   during: { hook?: (url: URL) => void | Promise<void> };
+  /** Replaces the result of an MCP tool call. undefined: the normal answer. */
+  tool: { answer?: (tool: string, args: Record<string, unknown>) => Record<string, unknown> | undefined };
   /** Drive: the files and folders by ID, as Google gives them now. A test can move or change one during a read. */
   files: Record<string, Record<string, unknown>>;
 }
@@ -90,6 +102,7 @@ export function fakeGoogle(c: Canaries = canaries(), o: { duplicate?: boolean; m
   const mail: FakeMail = { from: `${c.peerName} <${c.peer}>`, to: [c.owner, `${c.toPeerName} <${c.toPeer}>`], cc: [`${c.ccPeerName} <${c.ccPeer}>`],
     parts, gone: false, otherId: false, internalDate: "1797242400000" };
   const during: FakeGoogle["during"] = {};
+  const tool: FakeGoogle["tool"] = {};
   const headers = () => [
     { name: "From", value: mail.from },
     { name: "To", value: mail.to.join(", ") },
@@ -153,8 +166,73 @@ export function fakeGoogle(c: Canaries = canaries(), o: { duplicate?: boolean; m
     if (file) return json({ error: { code: 404 } }, 404);
     return json({ error: { code: 404, message: "not in the fake" } }, 404);
   };
+  const missing = Symbol("missing");
+  const address = (text: string) => /<([^>]+)>/.exec(text)?.[1] ?? text;
+  const names = (texts: string[]) => texts.flatMap((t) => { const m = /^(.+) <([^>]+)>$/.exec(t); return m ? [{ displayName: m[1], emailAddress: m[2] }] : []; });
+  const mcpMail = (n: number, full: boolean) => ({
+    id: mail.otherId ? "m-other" : `m${n}`, threadId: `t${n}`, labelIds: ["INBOX"], sender: address(mail.from), toRecipients: mail.to.map(address), ccRecipients: mail.cc.map(address),
+    addressDisplayNames: names([mail.from, ...mail.to, ...mail.cc]), date: new Date(Number(mail.internalDate ?? 1797242400000)).toISOString(),
+    ...(full ? { subject: c.subject, plaintextBody: c.mailText, attachmentIds: mail.parts.map((p) => p.attachmentId),
+      attachments: mail.parts.map((p) => ({ id: p.attachmentId, filename: p.filename, mimeType: "application/pdf", ...(p.partId ? { partId: p.partId } : {}) })) } : {}),
+  });
+  type RestFile = { id: string; name?: string; mimeType?: string; size?: string; parents?: string[]; version?: string; trashed?: boolean; driveId?: string; ownedByMe?: boolean;
+    owners?: Array<{ displayName?: string; emailAddress?: string; me?: boolean }> };
+  const mcpFile = (raw: Record<string, unknown>) => {
+    const f = raw as unknown as RestFile;
+    const person = f.owners?.[0];
+    return { id: f.id, title: f.name, mimeType: f.mimeType, fileSize: f.size, parentId: f.parents?.[0], trashed: f.trashed, sharedDriveId: f.driveId, etag: f.version,
+      owner: f.ownedByMe || person?.me ? c.owner : person?.emailAddress, ownerName: person?.displayName };
+  };
+  const mcpEvent = () => ({ ...event, attendees: event.attendees.map((a) => ({ ...a })) });
+  const toolResult = (name: string, args: Record<string, unknown>): unknown => {
+    const text = (key: string) => String(args[key] ?? "");
+    const nth = (id: string, prefix: string) => known(id, prefix) && !mail.gone ? Number(id.slice(1)) : null;
+    switch (name) {
+      case "list_labels": return { labels: [{ labelId: "INBOX", name: "INBOX", labelType: "SYSTEM" }] };
+      case "search_threads": {
+        if (text("query").includes("in:spam")) return {};
+        const start = Number(args.pageToken ?? 0); const end = Math.min(count, start + Number(args.pageSize ?? 20));
+        return { threads: Array.from({ length: end - start }, (_, i) => ({ id: `t${start + i + 1}`, messages: [mcpMail(start + i + 1, false)] })), ...(end < count ? { nextPageToken: String(end) } : {}) };
+      }
+      case "list_drafts": return {};
+      case "get_draft": return missing;
+      case "get_thread": { const n = nth(text("threadId"), "t"); return n ? { id: `t${n}`, messages: [mcpMail(n, false)] } : missing; }
+      case "get_message": { const n = nth(text("messageId"), "m"); return n ? mcpMail(n, args.messageFormat === "FULL_CONTENT") : missing; }
+      case "list_calendars": return { calendars: [{ id: IDS.calendar, summary: c.calendarName, timeZone: c.calendarZone }] };
+      case "list_events": return args.calendarId === IDS.calendar ? { accessRole: "owner", events: [mcpEvent()] } : missing;
+      case "get_event": return args.calendarId === IDS.calendar && args.eventId === IDS.event ? mcpEvent() : missing;
+      case "search_files": return text("query").includes(`parentId = '${IDS.folder}'`) ? { files: [mcpFile(files[IDS.file]!)] } : {};
+      case "get_file_metadata": { const f = files[text("fileId") === "root" ? IDS.root : text("fileId")]; return f ? mcpFile(f) : missing; }
+      case "download_file_content": return args.fileId === IDS.file ? { id: IDS.file, title: c.fileName, mimeType: "text/plain", content: Buffer.from(c.fileText).toString("base64") } : missing;
+      default: return missing;
+    }
+  };
+  /** A stateless MCP server, as Google's: one JSON answer for each POST, no session ID and no event stream. */
+  const mcp = async (server: string, init: RequestInit | undefined): Promise<Response> => {
+    if (init?.method !== "POST") return new Response(null, { status: 405 });
+    const auth = new Headers(init.headers).get("authorization") ?? "";
+    if (!auth.startsWith("Bearer at-fictional")) return json({ error: { code: 401 } }, 401);
+    const m = JSON.parse(String(init.body)) as { id?: number; method: string; params?: { name?: string; arguments?: Record<string, unknown>; protocolVersion?: string } };
+    const reply = (result: unknown) => json({ jsonrpc: "2.0", id: m.id, result });
+    if (m.id === undefined) return new Response(null, { status: 202 });
+    if (m.method === "initialize") return reply({ protocolVersion: m.params!.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: "fake", version: "1" } });
+    const name = m.method === "tools/list" ? "tools/list" : m.params!.name!;
+    const args = m.params?.arguments ?? {};
+    const url = new URL(`${server}/${name}`);
+    for (const [key, value] of Object.entries(args)) url.searchParams.set(key, String(value));
+    calls.push(url.href);
+    await during.hook?.(url);
+    if (name === "tools/list") return reply({ tools: MCP_TOOLS[server]!.map((n) => ({ name: n, inputSchema: { type: "object" } })) });
+    const custom = tool.answer?.(name, args);
+    if (custom) return reply(custom);
+    const found = toolResult(name, args);
+    if (found === missing) return reply({ isError: true, content: [{ type: "text", text: "Resource not found." }], structuredContent: { error: { code: 404, status: "NOT_FOUND" } } });
+    return reply({ content: [{ type: "text", text: JSON.stringify(found) }], structuredContent: found });
+  };
   const fetchImpl: typeof fetch = async (input, init) => {
     const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
+    if (init?.signal?.aborted) throw new DOMException("The read was stopped.", "AbortError");
+    if (MCP_TOOLS[url.href]) return mcp(url.href, init);
     calls.push(url.href);
     if (!GOOGLE_HOSTS.has(url.hostname)) throw new Error(`The fake Google refuses ${url.hostname}.`);
     if (init?.signal?.aborted) throw new DOMException("The read was stopped.", "AbortError");
@@ -163,5 +241,5 @@ export function fakeGoogle(c: Canaries = canaries(), o: { duplicate?: boolean; m
     if (!auth.startsWith("Bearer at-fictional")) return json({ error: { code: 401 } }, 401);
     return route(url);
   };
-  return { fetch: fetchImpl, calls, c, mail, during, files };
+  return { fetch: fetchImpl, calls, c, mail, during, tool, files };
 }

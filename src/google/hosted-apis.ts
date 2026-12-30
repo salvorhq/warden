@@ -5,7 +5,10 @@
  * entry. The context itself passes options.googleFetch, which the hosted profile requires.
  */
 import { GoogleCalendarApi, type CalendarApi } from "../calendar/api.js";
+import { CalendarMcpApi } from "../calendar/mcp-api.js";
 import { GoogleDriveApi, type DriveApi } from "../drive/api.js";
+import { DriveMcpApi } from "../drive/mcp-api.js";
+import type { GoogleMcpOptions } from "./mcp-read.js";
 import type { GmailAdapter } from "../messages/email/adapter.js";
 import { GmailApiAdapter } from "../messages/email/gmail-api.js";
 
@@ -24,4 +27,11 @@ export function hostedDriveApi(o: WithTransport<ConstructorParameters<typeof Goo
 }
 export function hostedGmailAdapter(o: WithTransport<ConstructorParameters<typeof GmailApiAdapter>[0]>): GmailAdapter {
   return new GmailApiAdapter({ ...o, fetchImpl: transportOf(o, "hostedGmailAdapter") });
+}
+/** Warden Cloud reads Google Calendar and Google Drive through these two (Google's Workspace MCP servers). Every write throws. */
+export function hostedCalendarMcpApi(o: GoogleMcpOptions): CalendarApi {
+  return new CalendarMcpApi({ ...o, fetchImpl: transportOf(o, "hostedCalendarMcpApi") });
+}
+export function hostedDriveMcpApi(o: GoogleMcpOptions): DriveApi {
+  return new DriveMcpApi({ ...o, fetchImpl: transportOf(o, "hostedDriveMcpApi") });
 }

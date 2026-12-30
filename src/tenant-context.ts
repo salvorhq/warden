@@ -15,6 +15,7 @@ import { DriveFlow } from "./drive/flow.js";
 import { DrivePolicy } from "./drive/policy.js";
 import { FeedbackStore } from "./feedback.js";
 import { GMAIL_READONLY, grantedScopes } from "./google/oauth.js";
+import { hostedCalendarMcpApi, hostedDriveMcpApi } from "./google/hosted-apis.js";
 import type { ReadOptions } from "./google/wait.js";
 import { EmailAccountStore, type EmailAccountRow } from "./messages/email/accounts.js";
 import type { GmailAdapter } from "./messages/email/adapter.js";
@@ -382,7 +383,7 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
   // Hosted: a missing Gmail scope is a Gmail problem, not a shared reconnect (review M9). The option is set after the
   // test dependencies, so a test cannot turn it off for the hosted profile.
   const emailCheckDependencies: AccountCheckDependencies = { accounts: emailAccounts, trusted: () => trust.trusted("gmail"), publisher: trust.publisher("gmail"), audit,
-    ...(options.emailCheckDependencies ?? defaultChecks), ...(profile.hosted ? { gmailScopeOnly: true, classifyTokenFailures: true } : {}) };
+    ...(options.emailCheckDependencies ?? defaultChecks), ...(profile.hosted ? { gmailScopeOnly: true, classifyTokenFailures: true, mcpOnly: true } : {}) };
   const emailEnsureReady = createReadGate(emailCheckDependencies, (result) => {
     // Hosted: the account ID and the status only. A detail line can carry upstream words (a tool name, an error text).
     try { for (const line of profile.hosted ? [`${result.id}: ${result.status}`] : result.lines) console.error(`[warden] email_check: ${line}`); }
@@ -391,14 +392,16 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
   const apiAdapter = (a: EmailAccountRow) => new GmailApiAdapter({ base: config.email.google.gmail_api, fetchImpl: googleFetch,
     bearer: () => tokens.fresh(a.id), refresh: () => tokens.invalidate(a.id) });
   const adapterFor = options.emailAdapterFor ?? ((a: EmailAccountRow): GmailAdapter =>
-    a.path === "api" ? apiAdapter(a) : new GmailMcpAdapter(upstreamFor(a), () => emailEnsureReady(a)));
-  // the read-only token also works for the Gmail API, so both paths read attachment bytes there.
+    // Hosted: every account reads through Gmail MCP, also a row with the path "api" (HAR-136).
+    a.path === "api" && !profile.hosted ? apiAdapter(a) : new GmailMcpAdapter(upstreamFor(a), () => emailEnsureReady(a), { displayNames: profile.hosted }));
+  // PENDING JAY'S DECISION (HAR-136 Gap #1: Gmail attachment bytes — no Gmail MCP tool)
+  // Until the decision, both paths read attachment bytes from the Gmail API, as before: the read-only token works there too.
   const attachmentAdapterFor = options.emailAdapterFor ?? apiAdapter;
   // Hosted: Gmail needs its own scope in the stored token. Calendar and Drive read only their own scopes (review M9).
   const gmailScope = (id: string) => { try { return grantedScopes(tokens.load(id)?.scope ?? "").includes(GMAIL_READONLY); } catch { return false; } };
   const emailSource = new EmailSource({ accounts: emailAccounts, adapterFor, attachmentAdapterFor, ensureReady: emailEnsureReady,
     ownerAliases: () => config.email.owner_aliases, config: config.email,
-    ...(profile.hosted ? { gmailScope, tokenFailure: (error: unknown) => tokenFailureOf(tokens, error) } : {}) });
+    ...(profile.hosted ? { gmailScope, tokenFailure: (error: unknown) => tokenFailureOf(tokens, error), mcpOnly: true } : {}) });
   const emailPolicy = new EmailPolicy(rules, labels, config.thresholds.purpose_fit_min);
   // Hosted: requests and handles bind the connection ID of the token port (GoogleTokenInfo.generation, review round 1, M5).
   const connection = (id: string) => connectionOf(tokens, id);
@@ -464,9 +467,11 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
   const whatsappSetUp = bridge ? whatsappEnabled : options.whatsappSetUp ?? (() => whatsappEnabled());
   const messages = new MessageRouter({ whatsapp: whatsappMessages, email: emailMessages,
     whatsappEnabled, emailEnabled: () => emailSource.available(), now, ...(bridge ? { whatsappReplyBytes: replyBytes } : {}) });
+  // Hosted: Calendar and Drive read through Google's MCP servers (HAR-136). Self-hosted: the REST APIs, as before.
+  const googleMcp = (a: EmailAccountRow, url: string) => ({ url, account: a.id, address: a.address, fetchImpl: googleFetch!, bearer: googleBearer(a.id), refresh: () => tokens.invalidate(a.id) });
   const drivePolicy = new DrivePolicy(rules, config.thresholds.purpose_fit_min);
   const drive = new DriveFlow({ accounts: emailAccounts, tokens, policy: drivePolicy, config, now, lifecycle, hosted: profile.hosted,
-    apiFor: options.driveApiFor ?? ((a) => new GoogleDriveApi({ base: config.email.google.drive_api, upload: config.email.google.drive_upload, account: a.id,
+    apiFor: options.driveApiFor ?? ((a) => profile.hosted ? hostedDriveMcpApi(googleMcp(a, config.email.google.drive_mcp)) : new GoogleDriveApi({ base: config.email.google.drive_api, upload: config.email.google.drive_upload, account: a.id,
       fetchImpl: googleFetch, bearer: googleBearer(a.id), refresh: () => tokens.invalidate(a.id) })) });
   // A fixture source without a test folder is always on, as before this fix.
   const fixtureOnly = options.granolaSource !== undefined && options.granolaHome === undefined;
@@ -523,7 +528,7 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
   };
   const calendarPolicy = new CalendarPolicy(rules, config.thresholds.purpose_fit_min);
   const calendar = new CalendarFlow({ accounts: emailAccounts, tokens, policy: calendarPolicy, config, now, lifecycle, hosted: profile.hosted,
-    apiFor: options.calendarApiFor ?? ((a) => new GoogleCalendarApi({ base: config.email.google.calendar_api, account: a.id,
+    apiFor: options.calendarApiFor ?? ((a) => profile.hosted ? hostedCalendarMcpApi(googleMcp(a, config.email.google.calendar_mcp)) : new GoogleCalendarApi({ base: config.email.google.calendar_api, account: a.id,
       fetchImpl: googleFetch, bearer: googleBearer(a.id), refresh: () => tokens.invalidate(a.id) })) });
   // Calendar and Drive requests resume through the lifecycle. Their status words (such as clarify) and fields pass through unchanged.
   const vaultFlow = new VaultFlow({ source: vault, policy, config, now, lifecycle });

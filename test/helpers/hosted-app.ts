@@ -115,6 +115,8 @@ export interface HostedOptions {
   connectors?: ConnectorCredentials;
   /** The Superlist options of the context. Default: none, so the context does not offer Superlist. */
   superlist?: Pick<AppOptions, "superlistFetch" | "onSuperlistToolChange">;
+  /** A Calendar client in place of the Calendar MCP client. */
+  calendarApiFor?: AppOptions["calendarApiFor"];
   /** Add the agent and the account (default true). A second context on the same database sets it to false. */
   setUp?: boolean;
 }
@@ -132,7 +134,7 @@ export function hostedApp(o: HostedOptions = {}) {
   const ports = { ...base, ...(o.db ? { db: o.db } : {}), ...(o.now ? { clock: clockFrom(o.now) } : {}), ...(o.attachmentText ? { attachmentText: o.attachmentText } : {}),
     ...(o.whatsappBridge ? { whatsappBridge: o.whatsappBridge } : {}), ...(o.connectors ? { connectors: o.connectors } : {}) };
   const db = ports.db;
-  const app = createTenantContext(ports, { googleFetch: google.fetch, watch: false, ...o.superlist });
+  const app = createTenantContext(ports, { googleFetch: google.fetch, watch: false, ...(o.calendarApiFor ? { calendarApiFor: o.calendarApiFor } : {}), ...o.superlist });
   if (o.setUp !== false) {
     app.emailAccounts.add("work", google.c.owner, "api");
     app.emailAccounts.setStatus("work", "ok");

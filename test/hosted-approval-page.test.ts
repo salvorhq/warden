@@ -15,7 +15,7 @@ import { HOSTED } from "../src/ports/profile.js";
 import { localAdmin } from "../src/runtime/local-admin.js";
 import { WebOriginPolicy } from "../src/transports/origin.js";
 import { FakeApprover, makeApp } from "./helpers.js";
-import { canaries, canary, fakeGoogle, IDS, type Canaries } from "./helpers/fake-google-fetch.js";
+import { canaries, canary, fakeGoogle, IDS, isTool, type Canaries } from "./helpers/fake-google-fetch.js";
 import { ALL_SCOPES, hostedPorts, MemoryTokens, NOW, refuseGlobalFetch, upstream } from "./helpers/hosted-app.js";
 import { clockFrom, createTenantContext } from "../src/hosted-entry.js";
 import type { App } from "../src/app.js";
@@ -172,7 +172,7 @@ describe("hosted approval page: read only and bounded (review round 1, M8)", () 
   it("a changed owner session during the read gives the no-session answer, without the names", async () => {
     const w = web(true);
     const id = (await list(w)).pending!.request_id;
-    w.google.during.hook = (url) => { if (url.pathname.endsWith("/calendarList")) w.session.user = "someone-else@example.com"; };
+    w.google.during.hook = (url) => { if (isTool(url.href, "list_calendars")) w.session.user = "someone-else@example.com"; };
     const r = await w.get(id);
     expect(r.status).not.toBe(200);
     expect(await r.text()).not.toContain(w.google.c.calendarName);

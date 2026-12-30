@@ -18,7 +18,7 @@ import { GMAIL_READONLY } from "../src/google/oauth.js";
 import { HOSTED_PARTICIPANT } from "../src/messages/email/flow.js";
 import { CALENDAR_REQUEST_ITEM } from "../src/messages/types.js";
 import { FakeApprover, makeApp } from "./helpers.js";
-import { fakeGoogle, GOOGLE_HOSTS, IDS, type FakeGoogle } from "./helpers/fake-google-fetch.js";
+import { fakeGoogle, GOOGLE_HOSTS, IDS, isTool, type FakeGoogle } from "./helpers/fake-google-fetch.js";
 import { ALL_SCOPES as ALL, hostedApp as hosted, hostedPorts, NOW, refuseGlobalFetch, upstream, type HostedOptions } from "./helpers/hosted-app.js";
 import { HOSTED } from "../src/ports/profile.js";
 import { dumpAll, hits } from "./helpers/sqlite-dump.js";
@@ -54,7 +54,7 @@ describe("hosted: a Calendar request stores no upstream name (review B1)", () =>
     const pending = await h.app.calendar.listEvents(h.ctx(), { calendar: IDS.calendar, ...RANGE, purpose: "plan the week" });
     // Guard: a real pending request, after the flow read the calendar list from Google.
     const id = requestIdOf(pending);
-    expect(h.google.calls.some((u) => u.includes("/calendarList"))).toBe(true);
+    expect(h.google.calls.some((u) => isTool(u, "list_calendars"))).toBe(true);
     expect((h.db.prepare("SELECT COUNT(*) AS n FROM pending_requests").get() as { n: number }).n).toBe(1);
     expect(hits([{ table: "answer", column: "pending", value: JSON.stringify(pending) }], upstream(h.google.c))).toEqual([]);
     expect(h.store()).toEqual([]);
@@ -84,8 +84,13 @@ describe("hosted: a Calendar request stores no upstream name (review B1)", () =>
     expect(h.global).not.toHaveBeenCalled();
   });
 
+  // Warden Cloud adds no events (HAR-136), so these two tests inject the REST client. They pin the hosted storage format of a create request.
+  const restCalendar = (google: FakeGoogle) => (account: { id: string }) => hostedCalendarApi({ base: "https://www.googleapis.com/calendar/v3", account: account.id,
+    bearer: async () => "at-fictional", refresh: async () => {}, fetchImpl: google.fetch });
+
   it("get event and create event: no calendar name in the pending row or the answer", async () => {
-    const h = hosted();
+    const google = fakeGoogle();
+    const h = hosted({ google, calendarApiFor: restCalendar(google) });
     const get = await h.app.calendar.getEvent(h.ctx(), { event: `gcal:event:${IDS.calendar}:${IDS.event}`, purpose: "read the meeting" });
     requestIdOf(get);
     const create = await h.app.calendar.createEvent(h.ctx(), { calendar: IDS.calendar, title: "Review", start: "2026-12-17T10:00:00Z", end: "2026-12-17T11:00:00Z",
@@ -98,7 +103,8 @@ describe("hosted: a Calendar request stores no upstream name (review B1)", () =>
   });
 
   it("a new event from before the change of the quotation marks stays readable, and another title does not", async () => {
-    const h = hosted();
+    const google = fakeGoogle();
+    const h = hosted({ google, calendarApiFor: restCalendar(google) });
     const create = await h.app.calendar.createEvent(h.ctx(), { calendar: IDS.calendar, title: "Sam’s “big” review", start: "2026-12-17T10:00:00Z", end: "2026-12-17T11:00:00Z", purpose: "book the review" });
     const id = requestIdOf(create);
     const row = JSON.parse((h.db.prepare("SELECT operation FROM pending_requests WHERE id = ?").get(id) as { operation: string }).operation) as { payload: { summary: string } };
@@ -132,7 +138,7 @@ describe("hosted: a Drive request stores no upstream name (review B1)", () => {
     const pending = await h.app.drive.getFile(h.ctx(), { file: FILE, purpose: "read the plan" });
     // Guard: a real pending request, after the flow read the file and its folders from Google.
     const id = requestIdOf(pending);
-    expect(h.google.calls.some((u) => u.includes(`/files/${IDS.file}`))).toBe(true);
+    expect(h.google.calls.some((u) => u.endsWith(`/get_file_metadata?fileId=${IDS.file}&excludeContentSnippets=true&includeRichMetadata=true`))).toBe(true);
     expect(hits([{ table: "answer", column: "pending", value: JSON.stringify(pending) }], upstream(h.google.c))).toEqual([]);
     expect(h.store()).toEqual([]);
     const row = h.db.prepare("SELECT question FROM pending_requests WHERE id = ?").get(id) as { question: string };
@@ -180,7 +186,7 @@ describe("hosted: a Drive request stores no upstream name (review B1)", () => {
     // Guard: the delivery listed the folder, and the policy walked the folders above it (the upper folder too).
     expect(delivered.status).toBe("ok");
     expect(delivered.files.map((f) => f.name)).toEqual([h.google.c.fileName]);
-    expect(h.google.calls.some((u) => u.includes(`/files/${IDS.upper}`))).toBe(true);
+    expect(h.google.calls.some((u) => isTool(u, "get_file_metadata") && new URL(u).searchParams.get("fileId") === IDS.upper)).toBe(true);
     expect(h.store()).toEqual([]);
     expect(h.owner()).toEqual(["email_accounts.address: owner"]);
   });
@@ -268,7 +274,7 @@ describe("hosted: a Gmail attachment handle stores identifiers only (review B2, 
     h.app.owner.decide(id, "allow_once");
     const answer = await h.app.lifecycle.resume(h.ctx(), id) as Delivered;
     // Guard: Gmail answered with the message, and the rules denied it.
-    expect(h.google.calls.some((u) => u.includes(`/threads/${IDS.thread}`))).toBe(true);
+    expect(h.google.calls.some((u) => isTool(u, "search_threads"))).toBe(true);
     expect(answer.chats).toEqual([]);
     const entry = h.app.audit.tail(1)[0]!.entry;
     expect(entry.items.find((i) => i.outcome === "denied")).toMatchObject({ resource: HOSTED_PARTICIPANT, decision: "deny", count: 3, account: "work" });
@@ -296,7 +302,7 @@ describe("hosted: a Gmail attachment handle stores identifiers only (review B2, 
     const answer = await h.app.lifecycle.resume(h.ctx(), id) as Delivered;
     // Guard: the name resolved to one address, and the second Gmail query used it.
     expect(answer.status).toBe("ok");
-    const queries = h.google.calls.map((u) => new URL(u).searchParams.get("q") ?? "");
+    const queries = h.google.calls.map((u) => new URL(u).searchParams.get("query") ?? "");
     expect(queries.some((q) => q.includes(h.google.c.ccPeer))).toBe(true);
     // The name is the agent's own argument, which the request and the audit keep (as the purpose). The address is not.
     const { ccPeerName: _agentArgument, ...rest } = upstream(h.google.c);
@@ -499,14 +505,14 @@ describe("hosted: the final read decision right before delivery (review round 1,
     const h = hosted({ generation: "g1" });
     const id = requestIdOf(await h.app.calendar.listEvents(h.ctx(), { calendar: IDS.calendar, ...RANGE, purpose: "plan" }));
     h.app.owner.decide(id, "allow_once");
-    h.google.during.hook = (url) => { if (url.pathname.endsWith("/events")) h.app.rules.setOwnerRule("*", `gcal:event:${IDS.calendar}:${IDS.event}`, "deny"); };
+    h.google.during.hook = (url) => { if (isTool(url.href, "list_events")) h.app.rules.setOwnerRule("*", `gcal:event:${IDS.calendar}:${IDS.event}`, "deny"); };
     const r = await h.app.lifecycle.resume(h.ctx(), id) as { status: string; events: unknown[] };
     expect([r.status, r.events]).toEqual(["ok", []]);
 
     const h2 = hosted({ generation: "g1" });
     const id2 = requestIdOf(await h2.app.calendar.listEvents(h2.ctx(), { calendar: IDS.calendar, ...RANGE, purpose: "plan" }));
     h2.app.owner.decide(id2, "allow_once");
-    h2.google.during.hook = (url) => { if (url.pathname.endsWith("/events")) h2.tokens.generations.set("work", "g2"); };
+    h2.google.during.hook = (url) => { if (isTool(url.href, "list_events")) h2.tokens.generations.set("work", "g2"); };
     const r2 = await h2.app.lifecycle.resume(h2.ctx(), id2) as { status: string; events: unknown[] };
     expect([r2.status, r2.events]).toEqual(["not_available", []]);
     expect(h2.app.audit.tail(1)[0]!.entry.note).toBe("stale_calendar_request");
@@ -516,14 +522,14 @@ describe("hosted: the final read decision right before delivery (review round 1,
     const h = hosted();
     const id = requestIdOf(await h.app.calendar.getEvent(h.ctx(), { event: `gcal:event:${IDS.calendar}:${IDS.event}`, purpose: "read" }));
     h.app.owner.decide(id, "allow_once");
-    h.google.during.hook = (url) => { if (url.pathname.includes(`/events/${IDS.event}`)) h.app.rules.setOwnerRule("*", `gcal:event:${IDS.calendar}:${IDS.event}`, "deny"); };
+    h.google.during.hook = (url) => { if (isTool(url.href, "get_event")) h.app.rules.setOwnerRule("*", `gcal:event:${IDS.calendar}:${IDS.event}`, "deny"); };
     expect((await h.app.lifecycle.resume(h.ctx(), id) as { status: string }).status).toBe("not_available");
     expect(h.app.audit.tail(1)[0]!.entry.note).toBe("denied");
 
     const h2 = hosted();
     const id2 = requestIdOf(await h2.app.calendar.getEvent(h2.ctx(), { event: `gcal:event:${IDS.calendar}:${IDS.event}`, purpose: "read" }));
     h2.app.owner.decide(id2, "allow_once");
-    h2.google.during.hook = (url) => { if (url.pathname.includes(`/events/${IDS.event}`)) h2.tokens.scopes.set("work", GMAIL_READONLY); };
+    h2.google.during.hook = (url) => { if (isTool(url.href, "get_event")) h2.tokens.scopes.set("work", GMAIL_READONLY); };
     expect((await h2.app.lifecycle.resume(h2.ctx(), id2) as { status: string }).status).toBe("not_available");
   });
 
@@ -534,7 +540,7 @@ describe("hosted: the final read decision right before delivery (review round 1,
       const id = requestIdOf(await h.app.drive.readFile(h.ctx(), { file: FILE, purpose: "read" }));
       h.app.owner.decide(id, "allow_once");
       h.google.during.hook = (url) => {
-        if (url.searchParams.get("alt") !== "media") return;
+        if (!isTool(url.href, "download_file_content")) return;
         if (change === "reconnect") h.tokens.generations.set("work", "g2"); else h.app.rules.setOwnerRule("*", FILE, "deny");
       };
       const r = await h.app.lifecycle.resume(h.ctx(), id) as { status: string; content: unknown };
@@ -649,9 +655,12 @@ describe("hosted: one Google transport (review M11)", () => {
     const paths = h.google.calls.map((u) => new URL(u));
     expect(paths.every((u) => GOOGLE_HOSTS.has(u.hostname))).toBe(true);
     // The Gmail account check (labels), Gmail, Calendar and Drive all reached the fake.
-    for (const part of ["/gmail/v1/users/me/labels", "/gmail/v1/users/me/threads", "/calendar/v3/users/me/calendarList", "/calendar/v3/calendars/", "/drive/v3/files/"]) {
-      expect(paths.some((u) => u.pathname.startsWith(part)), part).toBe(true);
+    for (const tool of ["tools/list", "list_labels", "search_threads", "get_message", "list_calendars", "list_events", "get_file_metadata"]) {
+      expect(h.google.calls.some((u) => isTool(u, tool)), tool).toBe(true);
     }
+    // HAR-136: the only REST requests left read the attachment of the message (Gap #1).
+    const rest = paths.filter((u) => !u.pathname.startsWith("/mcp/")).map((u) => u.pathname);
+    expect(rest).toEqual([`/gmail/v1/users/me/messages/${IDS.message}`, `/gmail/v1/users/me/messages/${IDS.message}/attachments/${IDS.attachment}`]);
   });
 
   it("self-hosted: without googleFetch the connectors use the global fetch, as before", async () => {

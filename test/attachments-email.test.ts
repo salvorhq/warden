@@ -34,8 +34,8 @@ const MAIL: FixtureMessage[] = [
 let fake: Awaited<ReturnType<typeof startFakeGmail>>;
 afterEach(async () => { await fake?.close(); });
 
-async function setup(opts: { maxBytes?: number } = {}) {
-  fake = await startFakeGmail({ mailbox: MAIL });
+async function setup(opts: { maxBytes?: number; mailbox?: FixtureMessage[] } = {}) {
+  fake = await startFakeGmail({ mailbox: opts.mailbox ?? MAIL });
   const db = tempDb();
   const config = testConfig(`attachments: { max_bytes: ${opts.maxBytes ?? 4096} }`);
   const rules = new RuleStore(db);
@@ -103,6 +103,13 @@ describe("attachment types and names", () => {
 });
 
 describe("email attachments", () => {
+  it("the Bcc of an ordinary email without labels does not block its attachment (HAR-130)", async () => {
+    const s = await setup({ mailbox: MAIL.map((m) => m.id === "p9" ? { ...m, labels: [], headers: { Bcc: "quiet@hidden.example" } } : m) });
+    s.rules.setOwnerRule("claude-code", "email://addr/quiet@hidden.example", "deny");
+    const r = await s.flow.read(s.ctx("claude-code", s.allow()), { chat: "rita@agency.example", ...P });
+    expect((await s.service.get(s.ctx(), handle(r, "Lease terms.docx"))).status).toBe("ok");
+  });
+
   it("lists attachments in the approved result and fetches one with no second prompt", async () => {
     const s = await setup();
     const approver = s.allow();

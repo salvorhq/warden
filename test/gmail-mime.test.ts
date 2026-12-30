@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { headerAddresses } from "../src/gmail/api.js";
 import { contentTypeOf } from "../src/gmail/raw.js";
-import { bodyContent, buildMime, checkEmail, emailHash, EmailInputError, exactMessageIds, rawMessage, recipients, replyToHeader, replyToValue, subjectText, type EmailContent } from "../src/gmail/mime.js";
+import { bodyContent, buildMime, checkEmail, emailHash, EmailInputError, exactMessageIds, messageIds, rawMessage, recipients, replyToHeader, replyToValue, subjectText, type EmailContent } from "../src/gmail/mime.js";
 import { withoutHidden } from "../src/gmail/characters.js";
 import { decodeTextPart } from "../src/messages/email/body.js";
 import { visible, visibleLine } from "../src/gmail/text.js";
@@ -176,5 +176,21 @@ describe("input checks", () => {
       expect(() => subjectText(text)).toThrow(name);
     }
     expect(visibleLine("Subject\nTo: x@y.example")).toBe("Subject To: x@y.example");
+  });
+});
+
+describe("messageIds, for a lookup", () => {
+  const a = "<a@b.example>"; const b = "<c@d.example>";
+  it.each([
+    [`${a} (${b})`, [a]], [`(${b}) ${a}`, [a]], [`${a} (x (${b}) ${b})`, [a]],
+    // Not valid: Warden recovers the IDs, but never one of a comment.
+    [`Mail of Monday ${a}`, [a]], [`Mail ${a} (${b})`, [a]], [`Mail (${b}) ${a}`, [a]], [`Mail ${a} (${b}`, [a]], [`Mail (\\) ${b}) ${a}`, [a]], [`Mail (é ${b}) ${a}`, [a]],
+    // A bracket in a quoted text or in an ID starts no comment.
+    [`"a ( b" ${a}`, [a]], [`" ( ${a}`, []], [`Mail <"(x"@b.example> ${a}`, ['<"(x"@b.example>', a]], ["no id", []], ["", []],
+  ])("%s", (header, ids) => { expect(messageIds(header)).toEqual(ids); });
+  it("a long header without a valid form takes little time", () => {
+    const started = Date.now();
+    for (const part of ["<", '"', '\\"', "(", "\\", '<"', "(<"]) messageIds(`x ${part.repeat(200_000)}`);
+    expect(Date.now() - started).toBeLessThan(3000);
   });
 });

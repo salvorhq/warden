@@ -3,7 +3,11 @@ import { retryAfterMillis } from "../../upstream/mcp.js";
 import { z } from "zod";
 import { SourceUnavailableError } from "../types.js";
 import { documentType } from "../../attachments.js";
-import { participantFields, type AttachmentBytes, type AttachmentRef, type GmailAdapter, type MessageBody, type MessageMeta, type MessageSnapshot,
+import { headerPeople, httpError, MAX_MATCHES } from "../../gmail/api.js";
+import { messageIds } from "../../gmail/mime.js";
+import { UNITS, type DraftOriginSource, type Spend } from "./draft-origins.js";
+import { parseAddressList } from "./uri.js";
+import { bccField, mayBeDraft, participantFields, type Addr, type AttachmentBytes, type AttachmentRef, type GmailAdapter, type MessageBody, type MessageMeta, type MessageSnapshot,
   type PartReadOptions, type SnapshotPart, type ThreadMeta } from "./adapter.js";
 import { decodeBase64Url } from "./body.js";
 import { untilAborted, waitFor } from "../../google/wait.js";
@@ -28,13 +32,32 @@ function parse<T>(schema: z.ZodType<T>, data: unknown): T {
 const headersOf = (p: Part | undefined, name: string) => p?.headers?.filter((h) => h.name.toLowerCase() === name.toLowerCase()).map((h) => h.value) ?? [];
 const headerOf = (p: Part | undefined, name: string) => p?.headers?.find((h) => h.name.toLowerCase() === name.toLowerCase())?.value ?? "";
 
+/** The people of an original email. The wider parser of the write path reads an unusual address that the search path refuses. */
+function originalPeople(values: string[]): Addr[] | null {
+  const lists = values.map((value) => parseAddressList(value) ?? headerPeople(value)?.map((address): Addr => ({ address, name: null })) ?? null);
+  const people = lists.flat();
+  return people.length && !people.includes(null) ? people as Addr[] : null;
+}
 export function toMeta(m: ApiMessage): MessageMeta {
+  const labelIds = m.labelIds ?? [];
+  const [from, to, cc] = ["From", "To", "Cc"].map((name) => headersOf(m.payload, name)) as [string[], string[], string[]];
+  const bccRaw = mayBeDraft({ labelIds }) ? headersOf(m.payload, "Bcc") : [];
+  const bcc = bccField(bccRaw);
   return {
-    id: m.id, threadId: m.threadId, labelIds: m.labelIds ?? [],
-    ...participantFields(headersOf(m.payload, "From").join(", "), headersOf(m.payload, "To"), headersOf(m.payload, "Cc")),
+    id: m.id, threadId: m.threadId, labelIds,
+    ...participantFields(from.join(", "), to, cc),
     at: new Date(Number(m.internalDate ?? 0)).toISOString(),
+    ...(bcc !== undefined ? { bcc } : {}),
+    origin: { messageId: headersOf(m.payload, "Message-ID"), inReplyTo: headersOf(m.payload, "In-Reply-To"), references: headersOf(m.payload, "References"),
+      complete: !!m.payload?.headers?.length,
+      people: originalPeople([...from, ...to, ...cc]), draftPeople: originalPeople([...from, ...to, ...cc, ...bccRaw]) },
   };
 }
+/** Headers only: no snippet and no text. */
+const META = { format: "metadata", metadataHeaders: ["From", "To", "Cc", "Bcc", "Date", "Message-ID", "In-Reply-To", "References"] };
+const META_FIELDS = "id,threadId,labelIds,internalDate,payload/headers";
+/** Characters that have a meaning in a Gmail search. A search for an ID with one of them can miss the email. */
+const SEARCH_CHARACTERS = /["(){}]/;
 
 /** The stable key of a file part: the part ID, else the attachment ID. */
 const partKey = (part: Part): string | null => part.partId || part.body?.attachmentId || null;
@@ -113,8 +136,8 @@ export class GmailApiAdapter implements GmailAdapter {
   readonly marksSpam = true;
   constructor(private readonly o: { base: string; bearer: () => Promise<string>; refresh: () => Promise<void>; fetchImpl?: typeof fetch }) {}
 
-  private async get<T>(path: string, params: Record<string, string | string[]> = {}, allowMissing = true): Promise<T | null> {
-    const res = await this.respond(path, params, allowMissing);
+  private async get<T>(path: string, params: Record<string, string | string[]> = {}, allowMissing = true, spend?: () => void): Promise<T | null> {
+    const res = await this.respond(path, params, allowMissing, undefined, spend);
     if (res === null) return null;
     try { return (await res.json()) as T; }
     catch (error) { throw new SourceUnavailableError("Gmail API returned invalid JSON.", { cause: error }); }
@@ -124,12 +147,14 @@ export class GmailApiAdapter implements GmailAdapter {
    * One Gmail answer with an ok status, or null for a 404 when `allowMissing`. No signal: as on main (674cc37), the token
    * first and then the 30 s timeout (review round 5, finding 25). `signal` (the hosted issuance read only): the token
    * wait, the refresh, the request and a retry wait also stop when it aborts (review round 5, minor 28).
+   * `spend` (the lookups of origins() only) runs before each try, also a retry, and an HTTP error then says if a limit caused it.
    */
-  private async respond(path: string, params: Record<string, string | string[]>, allowMissing: boolean, signal?: AbortSignal): Promise<Response | null> {
+  private async respond(path: string, params: Record<string, string | string[]>, allowMissing: boolean, signal?: AbortSignal, spend?: () => void): Promise<Response | null> {
     const url = new URL(`${this.o.base}${path}`);
     for (const [k, v] of Object.entries(params)) for (const value of [v].flat()) url.searchParams.append(k, value);
     for (let attempt = 1; ; attempt++) {
       let res: Response;
+      spend?.();
       if (signal) {
         const token = await untilAborted(this.o.bearer(), signal);
         res = await (this.o.fetchImpl ?? fetch)(url, { headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]) })
@@ -145,6 +170,7 @@ export class GmailApiAdapter implements GmailAdapter {
         else await new Promise((r) => setTimeout(r, retryAfterMillis(res.headers.get("retry-after"))));
         continue;
       }
+      if (!res.ok && spend) throw await httpError(res);
       if (!res.ok) throw new SourceUnavailableError(`Gmail API HTTP ${res.status}`);
       return res;
     }
@@ -164,13 +190,62 @@ export class GmailApiAdapter implements GmailAdapter {
   }
 
   async thread(id: string): Promise<ThreadMeta | null> {
-    const t = await this.get<{ id: string; messages?: ApiMessage[] }>(`/threads/${encodeURIComponent(id)}`,
-      { format: "metadata", metadataHeaders: ["From", "To", "Cc", "Date"],
-        fields: "id,messages(id,threadId,labelIds,internalDate,payload/headers)" });
+    return this.threadMeta(id);
+  }
+  private async threadMeta(id: string, spend?: () => void): Promise<ThreadMeta | null> {
+    const t = await this.get<{ id: string; messages?: ApiMessage[] }>(`/threads/${encodeURIComponent(id)}`, { ...META, fields: `id,messages(${META_FIELDS})` }, true, spend);
     if (t === null) return null;
     const checked = parse(threadSchema, t);
     try { return { id: checked.id, messages: (checked.messages ?? []).map(toMeta) }; }
     catch (error) { throw new SourceUnavailableError("Gmail API returned invalid metadata.", { cause: error }); }
+  }
+
+  /** The lookups for the original email of a draft. Every request goes through `spend`, and all of them only read. */
+  origins(): DraftOriginSource {
+    const metaOf = (value: unknown): MessageMeta => {
+      const message = parse(messageSchema, value);
+      try { return toMeta(message); }
+      catch (error) { throw new SourceUnavailableError("Gmail API returned invalid metadata.", { cause: error }); }
+    };
+    const message = async (id: string, spend: Spend): Promise<MessageMeta | null> => {
+      const answer = await this.get(`/messages/${encodeURIComponent(id)}`, { ...META, fields: META_FIELDS }, true, () => spend(UNITS.message));
+      if (answer === null) return null;
+      const meta = metaOf(answer);
+      if (meta.id !== id) throw new SourceUnavailableError("Gmail API returned another message.");
+      return meta;
+    };
+    return {
+      headers: async (draft, spend) => {
+        if (!draft.id.startsWith("d-")) return message(draft.id, spend);
+        const id = draft.id.slice(2);
+        const answer = await this.get(`/drafts/${encodeURIComponent(id)}`, { ...META, fields: `id,message(${META_FIELDS})` }, true, () => spend(UNITS.message));
+        if (answer === null) return null;
+        const found = parse(z.object({ id: z.string(), message: z.unknown() }), answer);
+        return found.id === id ? metaOf(found.message) : null;
+      },
+      byMessageId: async (messageId, spend) => {
+        const answer = parse(z.object({ messages: z.array(z.object({ id: z.string().min(1) })).optional(), nextPageToken: z.string().optional() }),
+          await this.get("/messages", { q: `rfc822msgid:${messageId.slice(1, -1)}`, includeSpamTrash: "true", maxResults: String(MAX_MATCHES + 1), fields: "messages/id,nextPageToken" },
+            false, () => spend(UNITS.list)));
+        const ids = (answer.messages ?? []).map((m) => m.id);
+        if (answer.nextPageToken || ids.length > MAX_MATCHES || !ids.length && SEARCH_CHARACTERS.test(messageId)) return null;
+        const matches: MessageMeta[] = [];
+        for (const id of ids) {
+          const found = await message(id, spend);
+          // It went away after the search, or Gmail gave no headers. So nobody knows what it is.
+          if (!found?.origin?.complete) return null;
+          if (found.origin.messageId.some((value) => messageIds(value).includes(messageId))) matches.push(found);
+        }
+        return ids.length && !matches.length ? null : matches;
+      },
+      thread: async (threadId, spend) => (await this.threadMeta(threadId, () => spend(UNITS.thread)))?.messages ?? null,
+      drafts: async (pageToken, spend) => {
+        const answer = parse(z.object({ drafts: z.array(z.object({ message: z.object({ id: z.string().min(1), threadId: z.string().min(1) }) })).optional(), nextPageToken: z.string().optional() }),
+          await this.get("/drafts", { maxResults: "500", includeSpamTrash: "true", fields: "drafts/message(id,threadId),nextPageToken", ...(pageToken ? { pageToken } : {}) },
+            false, () => spend(UNITS.list)));
+        return { drafts: (answer.drafts ?? []).map((d) => d.message), next: answer.nextPageToken || null };
+      },
+    };
   }
 
   async threadOf(messageId: string): Promise<string | null> {

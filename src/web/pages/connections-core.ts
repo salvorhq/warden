@@ -290,7 +290,7 @@ function googleState(list: GoogleAccount[], pick: (a: GoogleAccount) => Access):
 
 /** `hosted`: Warden there cannot change or delete an event. */
 const SCOPE_WORDS: Array<[string, (a: GoogleAccount, hosted: boolean) => string | null]> = [
-  ["Gmail", (a) => !a.gmailWrites || a.problem ? null : a.gmail === "full" ? "Read email, and change drafts, labels and email (each send asks you)" : "Read email only"],
+  ["Gmail", (a) => !a.gmailWrites || a.problem ? null : a.gmail === "full" ? "Read email, save new drafts without approval (an Ask rule for drafts, or a purpose check that fails or is not available, can still ask you), and change drafts, labels and email (each send asks you)" : "Read email only"],
   ["Calendar", (a, hosted) => a.calendar === "full" ? `See events, and ${hosted ? "add" : "add or change"} events (each one asks you, unless a custom rule allows it)` : a.calendar === "read" ? "See events only" : "Off"],
   ["Drive", (a) => a.drive === "full" ? "Read files, and change files (each change asks you, unless a custom rule allows it)" : a.drive === "read" ? "Read files only" : "Off"],
 ];
@@ -339,7 +339,7 @@ function googleServices(list: GoogleAccount[], now: number, gmailWrites: boolean
   };
   return [
     row("gmail", gmailWrites ? "Search and read email. Each send asks you." : "Search and read email. Warden never sends email.", (a) => a.gmail,
-      "Read email. Each send, each move to Trash and each deleted draft asks you. Other changes ask you, unless a custom rule allows them.", gmailWrites ? "Read email only" : "Read only"),
+      "Read email. A new draft needs no approval, unless an Ask rule for drafts covers it or the purpose does not fit. Each send, each move to Trash and each deleted draft asks you. Other changes ask you, unless a custom rule allows them.", gmailWrites ? "Read email only" : "Read only"),
     row("google-calendar", hosted ? "See events. Each new event asks you, unless a custom rule allows it." : "See events. Each new event and each change asks you, unless a custom rule allows it.", (a) => a.calendar,
       `Read events, ${hosted ? "add" : "add or change"} with approval unless a custom rule allows it`, "Read events only"),
     row("google-drive", "Read files. Each change asks you, unless a folder rule allows it.", (a) => a.drive, "Read files, change with approval unless a custom rule allows it", "Read files only"),
@@ -438,7 +438,7 @@ function whatsappService(wa: ConnectionsView["whatsapp"], now: number, bridge?: 
 function beeperService(b: BeeperStatus, now: number): ServiceRow {
   const chosen = b.accounts.map(withoutUserId);
   const base = { id: "beeper" as const, iconFile: CONNECTOR_ICON.beeper, about: "Read chats, write drafts and send messages. Every send asks you.", write: true,
-    access: b.drafts ? "Read chats with approval, unless a rule allows it. Each draft asks you, unless a rule allows drafts in that chat. Each send always asks you."
+    access: b.drafts ? "Read chats with approval, unless a rule allows it. A new draft needs no approval, unless an Ask rule for drafts covers it or the purpose does not fit. Each send always asks you."
       : "Read chats with approval, unless a rule allows it. Each send always asks you. This version of Beeper has no drafts for Warden.",
     // The accounts of an unreadable connection are not known.
     count: b.state === "ok" ? accountLabel(chosen.length) : null };

@@ -12,6 +12,7 @@ import { ensureWebToken } from "../src/web/auth.js";
 import { connectionsPage, needAttention, type ConnectionsView } from "../src/web/pages.js";
 import { editRulePage, rulesPage, ruleRemoval } from "../src/web/pages/rules.js";
 import { startWeb } from "../src/web/server.js";
+import { RuleChanges, SELF_HOSTED_WRITES } from "../src/web/rule-changes.js";
 import { headline } from "../src/web/activity.js";
 import { TARGET_FORM } from "../src/web/targets.js";
 import { gmailTargets, newGmailPhrases, ruleSentence, verbTable } from "../src/web/words.js";
@@ -51,6 +52,9 @@ describe("Integrations", () => {
     expect(page).toContain("warden google reconsent work");
   });
 
+  it("the account details say what can still ask before a new draft", () => {
+    expect(show(`${GMAIL_READONLY} ${GMAIL_MODIFY}`).page).toContain("Read email, save new drafts without approval (an Ask rule for drafts, or a purpose check that fails or is not available, can still ask you), and change drafts, labels and email (each send asks you)");
+  });
   it("shows Read and write with gmail.modify", () => {
     for (const scope of [`${GMAIL_READONLY} ${GMAIL_MODIFY}`, GMAIL_MODIFY]) {
       const { row, attention } = show(scope);
@@ -119,6 +123,26 @@ describe("words", () => {
     expect(lines[1]).toMatch(/^Claude Code wants to move .*Trash/);
     expect(lines.join()).not.toMatch(/Secret|kim@/);
   });
+});
+
+it("the owner can save an Ask and a Deny for new drafts, and the pages name it", () => {
+  for (const [hosted, sources] of [[false, SELF_HOSTED_WRITES]] as const) {
+    const { app } = appWith(GMAIL_MODIFY);
+    const changes = new RuleChanges(app.db, app.rules, app.audit, undefined, undefined, sources);
+    for (const resource of ["email:*", "email:work:*", "email://addr/x@y.example", "email://domain/y.example", "beeper:*", "beeper:account:telegram"]) for (const decision of ["ask", "deny"]) {
+      const saved = changes.create(resource, { agent: "*", decision, operation: "create", note: "" });
+      expect(saved, resource).toMatchObject({ resource, decision, operation: "create" });
+      const edit = editRulePage(saved, [], "csrf", undefined, undefined, [saved], undefined, [], undefined, hosted).html;
+      expect(edit).toContain(`Now: ${ruleSentence(saved, undefined, undefined, hosted)}.`);
+      expect(edit).toMatch(/<option value="create"[^>]* selected/);
+      app.rules.remove(saved.id);
+    }
+    const page = rulesPage([], [], "csrf", NOW, undefined, undefined, undefined, undefined, undefined, hosted).html;
+    expect(page).toMatch(/<option value="create"[^>]*>Adding \([^<]*Gmail drafts/);
+    expect(page).toContain("“Ask me” here does not ask before a new draft. A Deny rule still blocks it.");
+    expect(page).not.toMatch(/also asks before each new draft|unless you choose “Ask me”/);
+    app.close();
+  }
 });
 
 it("the rule editor and the saved rule name the same target", () => {

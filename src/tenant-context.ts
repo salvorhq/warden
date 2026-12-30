@@ -16,7 +16,7 @@ import { DrivePolicy } from "./drive/policy.js";
 import { GMAIL_WRITE_TOOLS, gmailAccess } from "./gmail/accounts.js";
 import { GmailWriteApi } from "./gmail/api.js";
 import { GmailFlow } from "./gmail/flow.js";
-import { currentOrigins, draftOrigins, messageOrigins, ownDraftHash, savedDraftHash } from "./gmail/origins.js";
+import { currentOrigins, draftOrigins, isForward, messageOrigins, ownDraftHash, savedDraftHash } from "./gmail/origins.js";
 import { GmailWritePolicy } from "./gmail/policy.js";
 import { FeedbackStore } from "./feedback.js";
 import { GMAIL_READONLY, grantedScopes } from "./google/oauth.js";
@@ -502,7 +502,8 @@ export function createTenantContext<D extends SqlDatabase, G extends GoogleToken
   const gmailWriteFetch = profile.hosted ? undefined : ports.gmailWriteFetch;
   const gmail = !gmailWriteFetch ? null : new GmailFlow({ accounts: emailAccounts, tokens, now, lifecycle, ownerAliases: () => config.email.owner_aliases,
     savedDraftHash: (accountId, draftId) => savedDraftHash(db, accountId, draftId), ownDraftHash: (agent, accountId, draftId) => ownDraftHash(db, agent, accountId, draftId),
-    originsOf: (draftId) => draftOrigins(db, draftId), originsOfMessage: (messageId, threadId) => messageOrigins(db, messageId, threadId), originsNow: (query) => currentOrigins(db, query),
+    originsOf: (draftId) => draftOrigins(db, draftId), isForward: (accountId, draftId) => isForward(db, accountId, draftId),
+    originsOfMessage: (messageId, threadId) => messageOrigins(db, messageId, threadId), originsNow: (query) => currentOrigins(db, query),
     policy: new GmailWritePolicy(rules, labels, emailPolicy, config.thresholds.purpose_fit_min),
     apiFor: (a) => new GmailWriteApi({ base: config.email.google.gmail_api, fetchImpl: gmailWriteFetch,
       bearer: () => tokens.fresh(a.id), refresh: () => tokens.invalidate(a.id) }) });

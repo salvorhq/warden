@@ -48,10 +48,10 @@ describe("rules", () => {
     }
   });
 
-  it("an ask rule on a person asks, also with the exact allow; a low purpose fit asks", async () => {
+  it("an ask rule for drafts on a person asks, also with the exact allow; a low purpose fit asks", async () => {
     const s = setup();
     s.rule("email:work:*", "allow", "create");
-    s.rule("email://domain/partner.example", "ask");
+    s.rule("email://domain/partner.example", "ask", "create");
     expect((await CALLS.gmail_create_draft(s)).pending).not.toBeNull();
     const low = setup();
     low.rule("email:work:*", "allow", "create");
@@ -244,10 +244,15 @@ describe("rules", () => {
       await stopped(d.s, await d.s.check(r.pending!.request_id), d.writes);
     });
 
-    it("an allow rule does not cover a thread that got a person who needs a question", async () => {
+    it("an allow rule does not cover a thread that got a person with an Ask for drafts. An Ask for reads only does not count", async () => {
+      const readsOnly = twoSenders();
+      for (const op of ["read", "create"] as const) readsOnly.rule("email:work:*", "allow", op);
+      readsOnly.rule(`email://addr/${LATE}`, "ask", "read");
+      arrives(readsOnly);
+      expect(await readsOnly.gmail.createDraft(readsOnly.ctx(), { threadId: "thr1", body: "ok", ...P })).toMatchObject({ written: true, pending: null });
       const s = twoSenders();
       for (const op of ["read", "create"] as const) s.rule("email:work:*", "allow", op);
-      s.rule(`email://addr/${LATE}`, "ask", "read");
+      s.rule(`email://addr/${LATE}`, "ask", "create");
       let reads = 0;
       s.box.before = (call) => { if (call.path === "/threads/thr1" && ++reads === 3) arrives(s); };
       expect(await s.gmail.createDraft(s.ctx(), { threadId: "thr1", body: "ok", ...P })).toMatchObject({ written: false });
@@ -282,8 +287,8 @@ describe("rules", () => {
       expect(d.s.box.sends).toEqual([]);
     });
 
-    it("a draft with a reply header of a message that is not in its thread is not sent, changed or deleted", async () => {
-      for (const headers of <Array<Record<string, string>>>[{ "In-Reply-To": "<m1@partner.example>" }, { References: "<m1@partner.example>" }, { "In-Reply-To": "not an id" }]) {
+    it("a draft with a reply header of a message that Gmail does not have is not sent, changed or deleted", async () => {
+      for (const headers of <Array<Record<string, string>>>[{ "In-Reply-To": "<gone@partner.example>" }, { References: "<gone@partner.example>" }, { "In-Reply-To": "not an id" }]) {
         const s = twoSenders();
         s.rule("email:work:*", "allow", "update");
         s.box.drafts.set("dr1", mail("dm1", { From: "alex@salvor.example", To: RECIPIENT, Subject: "Changed", ...headers }, "x", { threadId: "thr9", labelIds: ["DRAFT"] }));

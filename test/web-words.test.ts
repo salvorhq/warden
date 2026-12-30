@@ -96,6 +96,20 @@ describe("rule sentences", () => {
     expect(s("whatsapp:*", "ask", "*", "search")).toBe("Always ask before any agent searches all your WhatsApp chats");
   });
 
+  it("only an Ask for new drafts names them, and an Ask for any kind of request does not", () => {
+    for (const hosted of [false]) {
+      const say = (resource: string, operation: string) => ruleSentence({ agent: "*", resource, operation, decision: "ask" }, NAMES, undefined, hosted);
+      expect(say("email:*", "create")).toBe("Always ask before any agent saves new drafts in all your email");
+      expect(say("email:work:*", "create")).toBe("Always ask before any agent saves new drafts in your work email account");
+      expect(say("email://addr/x@y.example", "create")).toBe("Always ask before any agent saves new drafts in email with x@y.example");
+      expect(say("email://domain/y.example", "create")).toBe("Always ask before any agent saves new drafts in email with anyone at y.example");
+      for (const resource of ["email:*", "email:work:*", "email://addr/x@y.example", "label:legal"]) expect(say(resource, "*")).not.toContain("draft");
+    }
+    expect(verbTable()["ask|create|0|gmail"]).toBe("saves new drafts in");
+    expect(s("beeper:*", "ask", "*", "create")).toBe("Always ask before any agent writes drafts in all your Beeper chats");
+    expect(s("beeper:*", "ask")).toBe("Always ask before any agent reads all your Beeper chats");
+  });
+
   it("gives the form script one verb for each decision and operation", () => {
     expect(verbPhrase("allow", "*", false)).toBe("to read");
     expect(verbPhrase("ask", "digest", false)).toBe("gets a digest of");

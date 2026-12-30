@@ -29,10 +29,13 @@ async function setup(opts: { failAccount?: "salvor" | "personal"; config?: strin
   const accounts = new EmailAccountStore(db);
   accounts.add("salvor", "alex@salvor.example", "mcp");
   accounts.add("personal", "alex@gmail.example", "api");
+  const api = (id: string) => new GmailApiAdapter({ base: fake.restBase, bearer: async () => fake.tokenFor(id as "salvor"), refresh: async () => {} });
   const source = new EmailSource({
+    // As in Warden: both paths read the Gmail API for attachments and for the original email of a draft.
+    attachmentAdapterFor: (a) => api(a.id),
     accounts, ensureReady: async () => {}, ownerAliases: () => [], config: config.email,
     adapterFor: (a) => a.path === "api"
-      ? new GmailApiAdapter({ base: fake.restBase, bearer: async () => fake.tokenFor(a.id as "salvor"), refresh: async () => {} })
+      ? api(a.id)
       : new GmailMcpAdapter(new UpstreamMcp({ url: fake.mcpUrl, allowlist: GMAIL_ALLOWLIST, bearer: async () => fake.tokenFor(a.id as "salvor"), refresh: async () => {} }), async () => {}),
   });
   const resolver = new StubResolver({});
@@ -807,7 +810,7 @@ describe("EmailFlow account concurrency (M2)", () => {
     s.rules.setOwnerRule("claude-code", "email:*", "allow");
     const release = deferred<void>(); const calls: string[] = [];
     vi.spyOn(s.source, "collect").mockImplementation(async (a) => {
-      calls.push(a.id); await release.promise; return { account: a.id, messages: [], spam: new Set() };
+      calls.push(a.id); await release.promise; return { account: a.id, messages: [], spam: new Set(), threads: [] };
     });
     const work = phase === "name" ? s.flow.read(s.ctx(), { chat: "Fictional", ...P }) : s.flow.search(s.ctx(), { query: "Fictional", ...P });
     await vi.waitFor(() => expect(calls).toHaveLength(4));

@@ -27,7 +27,8 @@ export interface DraftOriginSource {
   /**
    * Only the source of Warden Cloud has it (GmailMcpAdapter.origins). Its headers() cannot give the reply headers, and its thread() leaves
    * drafts out, so no message of thread() is a draft. This reads the reply headers of a simple draft. A draft without them, such as one with
-   * an attachment, throws OriginUnresolvedError. When Google gives no RAW at all, that error is a RawUnavailableError.
+   * an attachment, throws OriginUnresolvedError. When Google gives no RAW at all, that error is a RawUnavailableError, and when the answer
+   * lists a file, it is a RawListsFilesError.
    */
   replyHeaders?(draft: MessageMeta, spend: Spend): Promise<ReplyHeaders>;
   /**
@@ -64,6 +65,11 @@ export class RawUnavailableError extends OriginUnresolvedError {
   constructor() { super(); this.name = "RawUnavailableError"; }
 }
 
+/** The answer with the RAW of this draft lists a file, so its RAW is not the whole draft. The audit log does not replace it. */
+export class RawListsFilesError extends OriginUnresolvedError {
+  constructor() { super(); this.name = "RawListsFilesError"; }
+}
+
 /** The quota units for the lookups of one agent call, for all accounts of one path together. After the first request that does not fit, no other one goes out. */
 export class LookupBudget {
   constructor(private left: number) {}
@@ -95,6 +101,11 @@ export interface DraftCheck {
   unknown: boolean;
   /** true: this path gives the addresses of the draft without the names of the people. */
   nameless: boolean;
+  /**
+   * Only in Warden Cloud: this draft, when Google gives no complete RAW of it and the audit log does not prove that it is a new email. So nobody
+   * knows if it is a reply or a forward. The people of its thread are in `originals`. Only an approval that says this releases it (EmailFlow).
+   */
+  unverified: MessageMeta | null;
   stop: CheckStop | null;
   error: unknown;
 }
@@ -115,6 +126,7 @@ function parentsOf(origin: OriginHeaders): { ids: string[]; linked: boolean; mal
   return { ids: [...new Set(ids)].filter((id) => !own.has(id)), linked: replies.length + references.length > 0, malformed: [...replies, ...references].some((value) => exactMessageIds(value) === null) };
 }
 
+const NO_LINKS: Readonly<ReplyHeaders> = Object.freeze({ messageId: [], inReplyTo: [], references: [] });
 const addressesOf = (people: readonly Addr[]): string => JSON.stringify([...new Set(people.map((a) => a.address))].sort());
 /**
  * get_thread can only give the draft itself by mistake. Only the ID of its message proves that. Without that ID, a message with the same date,
@@ -187,7 +199,7 @@ export class DraftOrigins {
 
   /** `thread`: every message of the thread of `meta` that this call already has, also the ones that Warden cannot deliver. */
   async check(account: Owner, meta: MessageMeta, thread: readonly MessageMeta[]): Promise<DraftCheck> {
-    const result: DraftCheck = { draft: true, own: [], originals: [], unknown: false, nameless: false, stop: null, error: undefined };
+    const result: DraftCheck = { draft: true, own: [], originals: [], unknown: false, nameless: false, unverified: null, stop: null, error: undefined };
     const source = this.sourceFor(account.id);
     if (await this.kindOf(account, source, meta, thread) === "normal") return { ...result, draft: false };
     try {
@@ -195,11 +207,12 @@ export class DraftOrigins {
       result.nameless = source.replyHeaders !== undefined;
       const spend = this.spendOf(source);
       let draft = meta;
+      let unverified = false;
       if (!meta.origin) {
         const read = await source.headers(meta, spend);
         if (!read?.origin || !read.participantsValid) throw new OriginUnresolvedError();
-        // No RAW of this draft can release it. So without the proof in the audit log, nothing else needs a request.
-        if (read.listsFiles && !source.createdAlone?.(read)) throw new OriginUnresolvedError();
+        // No RAW of this draft can release it. So without the proof in the audit log, only the owner can.
+        unverified = read.listsFiles === true && !source.createdAlone?.(read);
         draft = read;
         result.own = [draft.from, ...draft.to, ...draft.cc, ...(draft.bcc ?? [])].filter((a): a is Addr => a !== null);
       }
@@ -212,14 +225,25 @@ export class DraftOrigins {
         const others = given.filter((m) => !m.labelIds.includes("DRAFT") && !isItself(m, draft));
         // The reply headers can name an email outside the thread. Without them, the thread alone never releases the draft.
         // Without a RAW, only the audit log can say that the draft has none. Each other email of the thread still counts.
-        const reply = await source.replyHeaders(draft, spend).catch((error: unknown): ReplyHeaders => {
-          if (error instanceof RawUnavailableError && source.createdAlone?.(draft)) return { messageId: [], inReplyTo: [], references: [] };
-          throw error;
+        const reply = unverified ? NO_LINKS : await source.replyHeaders(draft, spend).catch((error: unknown): ReplyHeaders => {
+          if (!(error instanceof RawUnavailableError || error instanceof RawListsFilesError)) throw error;
+          const alone = source.createdAlone?.(draft) === true;
+          if (alone && error instanceof RawListsFilesError) throw error;
+          unverified = !alone;
+          return NO_LINKS;
         });
+        // The owner decides without an original. So the people of each message of the thread must be known, also of another draft.
+        if (unverified) for (const m of given) {
+          if (!m.labelIds.includes("DRAFT") || m.id === draft.draftMessageId) continue;
+          if (!m.origin?.draftPeople) throw new OriginUnresolvedError();
+          result.originals.push(m.origin.draftPeople);
+        }
         if (draft.origin) draft = { ...draft, origin: { ...draft.origin, ...reply } };
         threads.set(draft.threadId, [...others, draft]);
       }
       await this.trace(account, source, draft, threads, result, []);
+      if (unverified && result.unknown) throw new OriginUnresolvedError();
+      if (unverified) result.unverified = draft;
     } catch (error) {
       result.stop = error instanceof OverBudgetError ? "over_budget" : error instanceof OriginUnresolvedError ? "unresolved" : "failed";
       result.error = error;

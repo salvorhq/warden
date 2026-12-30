@@ -1,6 +1,6 @@
 /**
- * HAR-130 in Warden Cloud: Google gives no RAW for a draft with an attachment. Warden then releases the draft only when its own audit
- * log says that Warden created this draft as a new email. Each draft here comes from the real write path. All data is synthetic.
+ * HAR-130 in Warden Cloud: Google gives no RAW for a draft with an attachment. Warden then releases the draft without a question only when its
+ * own audit log says that Warden created this draft as a new email. Each draft here comes from the real write path. All data is synthetic.
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createdAlone } from "../src/gmail/origins.js";
@@ -104,6 +104,15 @@ async function heldBack(t: Tenant) {
     expect(r).toMatchObject({ message: NOTE, pending: null });
   }
 }
+/** The audit log does not release the draft: Warden asks the owner about it, and an approval that did not name it releases nothing. */
+async function asksOwner(t: Tenant) {
+  for (const approve of [false, true]) {
+    t.rule("email:work:*", approve ? "ask" : "allow");
+    const r = await t.read(approve);
+    expect(drafts(r)).toBe(0);
+    expect(r).toMatchObject({ message: null, pending: { message: expect.stringContaining("Warden couldn't verify whether this draft is a reply or a forward.") } });
+  }
+}
 async function world(opts: FakeOptions = {}) { const g = await google(opts); return { ...g, t: tenant(g) }; }
 
 describe("a draft with an attachment that Warden created as a new email", () => {
@@ -170,11 +179,11 @@ describe("the audit log does not release", () => {
     const { t } = await world();
     const r = await t.app.gmail!.updateDraft(t.ctx(), { account: "work", draftId: "dr1", to: [KIM], subject: "Draft", body: "Words", ...P });
     t.show({ draft_id: "dr1" }); t.mcp();
-    await heldBack(t);
+    await asksOwner(t);
     t.app.emailAccounts.setPath("work", "api"); t.app.emailAccounts.setStatus("work", "ok");
     await t.approved(r);
     t.mcp();
-    await heldBack(t);
+    await asksOwner(t);
   });
 
   it.each([["a reply", { replyToMessageId: "msg1" }], ["a draft in a thread", { threadId: "thr1" }], ["a forward", { forwardMessageId: "msg1" }]] as Array<[string, Partial<EmailInput>]>)(
@@ -183,13 +192,13 @@ describe("the audit log does not release", () => {
       t.show(await t.create(input)); t.mcp();
       // The thread of the draft has an email that the rules allow.
       mailbox.push(mail("orig", { threadId: "thr1" }));
-      await heldBack(t);
+      await asksOwner(t);
     });
 
   it("a draft with the same ID in another account", async () => {
     const { t } = await world();
     t.show(await t.create(), { account: "personal", from: "alex@gmail.example" }); t.mcp();
-    await heldBack(t);
+    await asksOwner(t);
   });
 
   it("a draft that another tenant created: each tenant reads only its own audit log", async () => {
@@ -197,19 +206,19 @@ describe("the audit log does not release", () => {
     const [one, two] = [tenant(g), tenant(g)];
     one.show(await one.create()); one.mcp(); two.mcp();
     await released(one);
-    await heldBack(two);
+    await asksOwner(two);
   });
 
   it("another draft with the same message ID and thread ID", async () => {
     const { t } = await world();
     t.show(await t.create(), { draftId: "another" }); t.mcp();
-    await heldBack(t);
+    await asksOwner(t);
   });
 
   it("a draft that is in another thread now", async () => {
     const { t } = await world();
     t.show(await t.create(), { threadId: "t-else" }); t.mcp();
-    await heldBack(t);
+    await asksOwner(t);
   });
 
   it.each([

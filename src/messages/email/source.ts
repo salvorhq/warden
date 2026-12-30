@@ -56,7 +56,7 @@ export class EmailSource {
     mcpOnly?: boolean;
     /**
      * The hosted profile: true when the audit log of this owner proves that Warden created this draft in this account as a new email
-     * (createdAlone in src/gmail/origins.ts). Absent: nothing proves it, so a draft without a RAW stays back.
+     * (createdAlone in src/gmail/origins.ts). Absent: nothing proves it, so a draft without a RAW needs the owner.
      */
     createdAlone?: (account: EmailAccountRow, draftId: string, threadId: string) => boolean;
   }) {}

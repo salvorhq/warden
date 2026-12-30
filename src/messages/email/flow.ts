@@ -1,21 +1,22 @@
+import { createHash } from "node:crypto";
 import { contentDigest, documentType, emailProof, hostedEmailType, hostedEvidenceOf, proofSalt, proofStructureFits, safeName, type AttachmentBackend, type AttachmentHandleStore, type BackendFetch,
   type HandleRow, type HostedEmailLocator } from "../../attachments.js";
 import type { AuditEntry, AuditItem } from "../../audit.js";
 import type { Connector } from "../../application/connector.js";
 import { approvalPath, approved, intWithin, ReplyTooLargeError, textWithin, type CallContext } from "../../application/context.js";
-import type { Call, CallOpening, Lifecycle } from "../../application/lifecycle.js";
+import type { Call, CallOpening, Ledger, Lifecycle } from "../../application/lifecycle.js";
 import { assertWholeRequestItem, ownerBase, wholeRequestReview } from "../../application/owner.js";
 import type { Config } from "../../config.js";
 import type { PendingRequest } from "../../pending.js";
 import { NO_CONNECTION_ID_MESSAGE, sameHostedConnection } from "../../ports/google-tokens.js";
 import type { ApprovalItem, ItemAnswer, PendingInfo, ResourceDecision } from "../../types.js";
-import { auditArgsOf, describeNeed, describeOperation } from "../operation.js";
+import { auditArgsOf, describeNeed, describeOperation, draftWarning, splitDraftWarning } from "../operation.js";
 import { normalize, parseQuery, QueryValidationError } from "../query.js";
 import { compactPending, longestRefusal, namedRefusal, tooLargeRefusal } from "../reply-limit.js";
 import { isStoredEmailOperation } from "../stored-operation.js";
 import { parseTimeArg, parseWindow } from "../time.js";
 import { CATEGORIES, HOSTED_OPERATION_FORMAT, IS_DRAFT, MAX_CANDIDATES, MESSAGE_QUERY_ITEM, type AuditArgs, type Category, type ChatCandidate, type ChatResult,
-  SourceUnavailableError, type EmailOperation, type EmailQuery, type MessageOut, type MessageResponse } from "../types.js";
+  SourceUnavailableError, type EmailOperation, type EmailQuery, type MessageOut, type MessageResponse, type UnverifiedDraft } from "../types.js";
 import type { EmailAccountRow } from "./accounts.js";
 import { folderOf, mayBeDraft, withoutBcc, type Addr, type MessageBody, type MessageMeta, type ReadBudget, type SnapshotPart } from "./adapter.js";
 import { bodyText } from "./body.js";
@@ -26,8 +27,11 @@ import { AccountFailure, type EmailSource } from "./source.js";
 import { ACCOUNT_ID, ACCOUNT_SCOPE, addrUri, ALL_EMAIL, domainOf, normalizeAddress, parseMessageUri, parseSelector, messageUri, threadUri } from "./uri.js";
 import { chatApprovalText } from "../../approvals/wording.js";
 
-/** A new item for each request and each prompt, because tenants share this module and an approver can change the item. */
-const genericItem = (): ApprovalItem => ({ uri: MESSAGE_QUERY_ITEM, description: "Email query", reason: "Approval required." });
+/**
+ * A new item for each request and each prompt, because tenants share this module and an approver can change the item. A place that shows only
+ * the items of a request, such as a later check in Warden Cloud, must show the warning about a draft too.
+ */
+const genericItem = (op: EmailOperation): ApprovalItem => ({ uri: MESSAGE_QUERY_ITEM, description: ["Email query", draftWarning(op)].filter(Boolean).join(". "), reason: "Approval required." });
 /**
  * The hosted audit categories (review round 1, B1, round 2, finding 1): a participant address, a participant domain,
  * a label, and any other resource. A hosted audit item names only these, the query item and account scopes.
@@ -120,11 +124,26 @@ interface Frame {
   origins: DraftOrigins;
   /** The result for each message that is or can be a draft, by account and message ID. No entry: this call did not check it. */
   checks: Map<string, { accountId: string; meta: MessageMeta; result: DraftCheck }>;
+  /** Warden Cloud: each unverified draft (DraftCheck.unverified) that this call read, by account and message ID. */
+  drafts: Map<string, DraftRead>;
+  /** The keys of the ones that have a place in the answer, so Warden asks for them. */
+  asks: Set<string>;
   /** Every message of each thread that this call read, by account and thread ID, also the ones that Warden cannot deliver. */
   threads: Map<string, readonly MessageMeta[]>;
   resolvedAddress?: string; queries: Record<string, string[]>;
   /** Hosted: the bytes that the issuance reads of this call may still read (ISSUANCE_READ_FACTOR). */
   readBudget?: ReadBudget;
+}
+/**
+ * The content of an unverified draft, in memory only. It goes out as it was read here, so the approval is for exactly this content.
+ * `approved`: the approval of this call warned about this draft, and the draft did not change since then.
+ */
+interface DraftRead { accountId: string; body: MessageBody; bound: UnverifiedDraft; approved: boolean }
+/** A salted hash of everything that Google's MCP tools give of a draft. An attachment has only its name and its type there. */
+function draftProof(salt: string, account: string, draft: MessageMeta, body: MessageBody): string {
+  const people = (list: readonly Addr[]) => [...new Set(list.map((a) => a.address))].sort();
+  return `${salt}.${createHash("sha256").update(JSON.stringify([salt, account, draft.id, draft.threadId, draft.draftMessageId ?? null, draft.at, draft.from?.address ?? null,
+    people(draft.to), people(draft.cc), people(draft.bcc ?? []), body.subject, body.text, body.html, body.attachments.map((a) => [a.name, a.type])])).digest("hex")}`;
 }
 const publicArgs = (input: object, keys: string[]): AuditArgs => Object.fromEntries(keys.filter((k) =>
   Object.hasOwn(input, k) && (input as Record<string, unknown>)[k] !== undefined).map((k) => {
@@ -191,7 +210,7 @@ export class EmailFlow {
     let frame: Frame | undefined;
     const of = (call: Call): Frame => frame ??= { call, ctx: call.ctx, entry: call.entry, purposeFit: null, direct: false, preparedApproval: false, started: false,
       checkedAccounts: [], answers: Object.create(null), accounts: new Map(), metadataSuccess: new Set(), lookupSuccess: new Set(), unreadFailures: new Set(),
-      failed: new Map(), prepared: [], candidates: [], nameResult: "none", queries: {}, checks: new Map(), threads: new Map(),
+      failed: new Map(), prepared: [], candidates: [], nameResult: "none", queries: {}, checks: new Map(), drafts: new Map(), asks: new Set(), threads: new Map(),
       origins: new DraftOrigins((id) => { const account = this.deps.source.accountsInScope([id])[0]; return account ? this.deps.source.origins(account) : null; }, () => this.deps.source.owners()) };
     return this.deps.lifecycle.run(ctx, this.connector, opening, { work: (call) => work(of(call)), failure: (call) => this.failed(of(call)), unavailable: () => this.empty() });
   }
@@ -267,7 +286,7 @@ export class EmailFlow {
       // Only an answer that WhatsApp shares has a limit.
       const waiting = this.waiting(frame);
       if (this.overLimit(frame, waiting) || this.overLimit(frame, { ...longestRefusal("email"), pending: compactPending(waiting.pending!) })) return this.refuse(frame);
-      frame.call.ask({ question: describeOperation(op), items: [genericItem()], payload: op });
+      frame.call.ask({ question: describeOperation(op), items: [genericItem(op)], payload: op });
       await this.prompt(frame);
     }
     return this.complete(frame);
@@ -365,7 +384,7 @@ export class EmailFlow {
     frame.entry.approval_path = path; frame.entry.weak = path === "chat";
     if (!request.items.some((i) => i.state === "pending")) return;
     const result = await frame.call.prompt({ question: describeOperation(frame.op!, "client"),
-      purpose: request.purpose, items: [genericItem()], messages: { operation: frame.op!.op, fieldLimit: 1, query: true, label: "Email" } });
+      purpose: request.purpose, items: [genericItem(frame.op!)], messages: { operation: frame.op!.op, fieldLimit: 1, query: true, label: "Email" } });
     if (result.kind === "answered" && result.answers[MESSAGE_QUERY_ITEM] !== undefined) {
       frame.answers = { [MESSAGE_QUERY_ITEM]: result.answers[MESSAGE_QUERY_ITEM] === "allow_once" ? "allow_once" : "deny" };
       // The call takes its place in the request's queue in the continuation that received the answer.
@@ -427,7 +446,9 @@ export class EmailFlow {
     const all = [own, ...[...(check.own.length ? [check.own] : []), ...check.originals].map((people) =>
       this.peopleDecision(frame, account, [...new Set(people.map((a) => a.address))].filter((a) => !owners.has(a))))];
     // Nobody knows who is in the original. Only an approved query gives the draft, and only when no rule can deny a person.
-    const open = !check.stop && (!check.unknown || frame.preparedApproval && !this.deps.policy.deniesPeople(frame.ctx.agent.id, frame.op!.op, account));
+    // Nobody knows if an unverified draft has an original. Only an approval that said so for this draft gives it.
+    const open = !check.stop && (!check.unverified || frame.preparedApproval && frame.drafts.get(messageKey(account, meta.id))?.approved === true)
+      && (!check.unknown || frame.preparedApproval && !this.deps.policy.deniesPeople(frame.ctx.agent.id, frame.op!.op, account));
     return { verdict: all.some((one) => one.verdict === "deny") ? "deny" : !open || all.some((one) => one.verdict === "ask") ? "ask" : "deliver",
       decisions: all.flatMap((one) => one.decisions) };
   }
@@ -452,7 +473,45 @@ export class EmailFlow {
       result.error = new AccountFailure(account.id, "transient", "upstream failure");
     }
     frame.checks.set(messageKey(account.id, meta.id), { accountId: account.id, meta, result });
+    if (result.unverified && !result.stop && this.messageDecision(frame, account.id, meta).verdict !== "deny") await this.readUnverified(frame, account, result, result.unverified);
     return result;
+  }
+  /** Reads the content of an unverified draft, to bind a question to it or to compare it with an approval. No content, no question. */
+  private async readUnverified(frame: Frame, account: EmailAccountRow, check: DraftCheck, draft: MessageMeta): Promise<void> {
+    try {
+      const body = await this.deps.source.body(account, draft.id);
+      if (!body) { check.stop = "unresolved"; return; }
+      const asked = frame.op!.drafts?.find((one) => one.account === account.id && one.draft === draft.id);
+      const approved = asked !== undefined && draftProof(asked.proof.split(".")[0]!, account.id, draft, body) === asked.proof;
+      frame.drafts.set(messageKey(account.id, draft.id), { accountId: account.id, body, approved,
+        bound: { account: account.id, draft: draft.id, proof: draftProof(proofSalt(), account.id, draft, body) } });
+    } catch (error) {
+      if (!(error instanceof AccountFailure)) throw error;
+      check.stop = "failed"; check.error = error;
+    }
+  }
+  /** True for an unverified draft that only the owner can release: no rule denies it, and this call has no approval for it. */
+  private needsOwner(frame: Frame, account: string, meta: MessageMeta): boolean {
+    const check = this.checkOf(frame, account, meta);
+    return !!check?.unverified && !check.stop && this.messageDecision(frame, account, meta).verdict === "ask";
+  }
+  /**
+   * Asks the owner for the unverified drafts of this answer, in the transaction of the answer. The request is for the same query, and it names
+   * the drafts that it covers. The rules of now decide again who needs the owner. null: there is no such draft.
+   */
+  private askForDrafts(frame: Frame, ledger: Ledger, current: ReadonlySet<string>): { request: PendingRequest; op: EmailOperation } | null {
+    const drafts = [...frame.asks].flatMap((key) => {
+      const [check, read] = [frame.checks.get(key), frame.drafts.get(key)];
+      return check && read && current.has(read.accountId) && this.needsOwner(frame, check.accountId, check.meta) ? [read.bound] : [];
+    });
+    if (!drafts.length) return null;
+    const { drafts: _earlier, publicArgs: args, ...rest } = frame.op!;
+    const { query } = rest;
+    // An approval can come many hours after its request. Then "7d" would say another time than the one of the query.
+    const times: AuditArgs = frame.direct ? {} : query.op === "digest" ? { window: query.since }
+      : { ...(query.since !== null ? { since: query.since } : {}), ...(query.until !== null ? { until: query.until } : {}) };
+    const op: EmailOperation = { ...rest, publicArgs: { ...args, ...times }, drafts };
+    return { request: ledger.askMore({ question: describeOperation(op), items: [genericItem(op)], payload: op }), op };
   }
   /**
    * The people that the filters of the query and the search for a name look at. For a draft, Bcc counts too. Before the check, the Bcc of a
@@ -478,9 +537,10 @@ export class EmailFlow {
     const owners = this.deps.source.owners();
     return this.peopleOf(frame, account, meta).filter((a) => !a.name && !owners.has(a.address) && !named.some((one) => one.address === a.address)).map((a) => a.address);
   }
-  /** True when this call could not check a draft that no rule denies. */
-  private leftOut(frame: Frame): boolean {
-    return [...frame.checks.values()].some(({ accountId, meta, result }) => result.stop !== null && this.messageDecision(frame, accountId, meta).verdict !== "deny");
+  /** True when this call could not check a draft that no rule denies. `asked`: the owner gets a question about these drafts. */
+  private leftOut(frame: Frame, asked: readonly UnverifiedDraft[]): boolean {
+    return [...frame.checks.values()].some(({ accountId, meta, result }) => result.stop !== null && this.messageDecision(frame, accountId, meta).verdict !== "deny"
+      || this.needsOwner(frame, accountId, meta) && !asked.some((one) => one.account === accountId && one.draft === meta.id));
   }
   /** The requested target stays outside date/category/result filters. */
   private aroundPermitted(frame: Frame, accounts: Set<string>): boolean {
@@ -541,7 +601,9 @@ export class EmailFlow {
           frame.prepared = frame.prepared.filter((each) => each.accountId !== account.id); frame.metadataSuccess.delete(account.id);
           again = true; break;
         }
-        if (verdict !== "deliver" || !this.matches(frame, e.accountId, e.meta)) continue;
+        if (!this.matches(frame, e.accountId, e.meta)) continue;
+        if (this.needsOwner(frame, e.accountId, e.meta)) frame.asks.add(messageKey(e.accountId, e.meta.id));
+        if (verdict !== "deliver") continue;
         selected.push(e); counts.set(key, count + 1);
       }
       if (!again) return selected;
@@ -572,6 +634,7 @@ export class EmailFlow {
     const wanted = normalize(name.trim());
     const open: Array<Addr[]> = [];
     const nameless = new Set<string>();
+    const asks: string[] = [];
     let unseen = false;
     frame.origins.nameSearch(true);
     for (const answer of found) {
@@ -585,12 +648,15 @@ export class EmailFlow {
         if (!meta.participantsValid || !people(meta).length && !this.namesUnseen(frame, account.id, meta) && !this.nameless(frame, account.id, meta, []).length) continue;
         const check = await this.checkDraft(frame, account, meta);
         const { verdict } = this.messageDecision(frame, account.id, meta);
-        if (check?.stop && verdict !== "deny") {
-          if (check.stop === "failed") failed.push({ people: people(meta), error: check.error });
+        const owner = this.needsOwner(frame, account.id, meta);
+        const held = owner || check?.stop && verdict !== "deny";
+        if (owner && people(meta).length && this.inRange(frame, account.id, meta)) asks.push(messageKey(account.id, meta.id));
+        if (held) {
+          if (check?.stop === "failed") failed.push({ people: people(meta), error: check.error });
           else if (people(meta).length) open.push(people(meta));
           else unseen = true;
         }
-        if (verdict === "deliver" || check?.stop && verdict !== "deny") for (const address of this.nameless(frame, account.id, meta, people(meta))) nameless.add(address);
+        if (verdict === "deliver" || held) for (const address of this.nameless(frame, account.id, meta, people(meta))) nameless.add(address);
         if (verdict !== "deliver") continue;
         for (const addr of people(meta)) candidates.push({ accountId: account.id, meta, address: addr.address,
           candidate: { chat: addrUri(addr.address), name: addr.name ?? addr.address, kind: "email", source: "email" } });
@@ -603,7 +669,15 @@ export class EmailFlow {
     }
     frame.origins.nameSearch(false);
     const other = (address: string) => !frame.candidates.some((one) => one.address === address);
-    return unseen || [...nameless].some(other) || open.some((each) => each.some((addr) => other(addr.address)));
+    const another = unseen || [...nameless].some(other) || open.some((each) => each.some((addr) => other(addr.address)));
+    // When the name finds one person, the read of the answer finds the drafts that need the owner.
+    if (another || !frame.candidates.length) for (const key of asks) frame.asks.add(key);
+    return another;
+  }
+  /** The search for a name has no time range and no filter of the query. The owner gets no question about a draft outside them. */
+  private inRange(frame: Frame, account: string, meta: MessageMeta): boolean {
+    const q = frame.op!.query;
+    return !(q.since && Date.parse(meta.at) < Date.parse(q.since)) && !(q.op !== "digest" && q.until && Date.parse(meta.at) > Date.parse(q.until)) && this.matches(frame, account, meta);
   }
   private async prepare(frame: Frame): Promise<void> {
     if (!frame.op) return;
@@ -654,6 +728,7 @@ export class EmailFlow {
             const check = await this.checkDraft(frame, account, target);
             frame.aroundTarget = { accountId: account.id, meta: target };
             if (check?.stop === "failed" && !this.aroundDenied(frame)) throw check.error;
+            if (this.needsOwner(frame, account.id, target)) frame.asks.add(messageKey(account.id, target.id));
             account = this.currentAccounts(frame).find((a) => a.id === original.id); if (!account) return [];
           }
           // A resolved but denied target is a valid one-use denial, never a source failure.
@@ -684,7 +759,8 @@ export class EmailFlow {
       const batch = selected.slice(offset, offset + BODY_BATCH).filter((e) => current.has(e.accountId) && this.messageDecision(frame, e.accountId, e.meta).verdict === "deliver");
       await Promise.all(batch.map(async (e) => {
         try {
-          const body = await this.deps.source.body(current.get(e.accountId)!, e.meta.id);
+          // An unverified draft goes out with the content that the approval is for.
+          const body = frame.drafts.get(messageKey(e.accountId, e.meta.id))?.body ?? await this.deps.source.body(current.get(e.accountId)!, e.meta.id);
           e.state = body ? "returned" : "missing"; e.body = body ? this.output(frame, e, body) : null; e.parts = body?.parts; e.revisions = body?.revisions;
           if (this.deps.hosted) e.files = body?.files;
         } catch (error) { this.fail(frame, e.accountId, error); e.state = "failed"; }
@@ -861,13 +937,15 @@ export class EmailFlow {
       return bytes && !("tooLarge" in bytes) ? { ...bytes, name: safeName(bytes.name) } : bytes;
     },
   };
-  private pendingInfo(frame: Frame, request?: PendingRequest): PendingInfo | null {
+  /** `op`: the operation of the request, when it is not the one of this call. */
+  private pendingInfo(frame: Frame, request?: PendingRequest, op = frame.op!): PendingInfo | null {
     if (!request || !request.items.some((i) => i.state === "pending" || approved(i.state))) return null;
     // An approved query that failed at the source waits only for a retry.
+    const { warning, query } = splitDraftWarning(describeOperation(op, "client"));
     const action = approved(request.items[0]!.state) ? "Call check_request to retry this approved query." :
-      approvalPath(frame.ctx) === "chat" ? chatApprovalText() : this.deps.lifecycle.ownerText("ownerRun", request);
-    return { request_id: request.id, expires_at: request.expires_at, items: ["Email query"],
-      message: [approved(request.items[0]!.state) ? "This query has approval, but Warden did not deliver it." : "Warden needs the owner's approval for this query.", `Request: ${request.id}`, `Operation: ${describeOperation(frame.op!, "client")}`,
+      approvalPath(frame.ctx) === "chat" ? `${warning ? "Tell the owner first what Warden couldn't verify. " : ""}${chatApprovalText()}` : this.deps.lifecycle.ownerText("ownerRun", request);
+    return { request_id: request.id, expires_at: request.expires_at, items: [genericItem(op).description],
+      message: [approved(request.items[0]!.state) ? "This query has approval, but Warden did not deliver it." : "Warden needs the owner's approval for this query.", ...(warning ? [warning] : []), `Request: ${request.id}`, `Operation: ${query}`,
         `Purpose: ${request.purpose}`, action].join("\n"), ...this.deps.lifecycle.pendingFields(request) };
   }
   /**
@@ -1024,7 +1102,13 @@ export class EmailFlow {
           if (changed.has(MESSAGE_QUERY_ITEM)) item.approval = answer; else item.ignored_answer = answer;
         }
       }
-      const pending = this.pendingInfo(frame, request);
+      const more = canReturn ? this.askForDrafts(frame, ledger, current) : null;
+      if (more) {
+        const item = this.auditItem(frame, { resource: MESSAGE_QUERY_ITEM, kind: "ask", reason: "query approval", ruleSource: "default" }, null, "pending");
+        item.approved_count = null; item.delivered_count = 0;
+      }
+      // An answer that asks for more has no other open request: this call had none, or it used its approval.
+      const pending = more ? this.pendingInfo(frame, more.request, more.op) : this.pendingInfo(frame, request);
       const sourceFailure = frame.started && !reliable && [...frame.failed.keys()].some((id) => {
         const decision = this.scopeDecision(frame, id);
         return decision.kind !== "deny" && (!frame.direct || decision.kind === "allow");
@@ -1039,11 +1123,13 @@ export class EmailFlow {
       const queries: AuditArgs = this.deps.hosted ? { query_counts: JSON.stringify(Object.fromEntries(Object.entries(frame.queries).map(([id, list]) => [id, list.length]))) }
         : { queries: JSON.stringify(frame.queries) };
       if (op) frame.entry.args = { ...auditArgsOf(op), paths: JSON.stringify(Object.fromEntries([...frame.accounts].map(([id, a]) => [id, a.path]))),
-        ...queries, ...(frame.origins.overBudget ? { draft_checks: "budget_reached" } : {}), failed_accounts: JSON.stringify(Object.fromEntries([...frame.failed].map(([id, kinds]) => [id, [...kinds]]))) };
+        ...queries, ...(frame.origins.overBudget ? { draft_checks: "budget_reached" } : {}),
+        // The entry itself names the request whose approval it used.
+        ...(more && request ? { draft_request: more.request.id } : {}), failed_accounts: JSON.stringify(Object.fromEntries([...frame.failed].map(([id, kinds]) => [id, [...kinds]]))) };
       const around = op?.query.op === "read" ? op.query.around : null;
       if (around && chats.some((c) => c.messages.some((m) => m.uri === around))) frame.entry.args!.around = around;
       frame.entry.status = status;
-      const notes = [...(candidates.length ? ["Choose one correspondent and submit a new request."] : []), ...(op && this.leftOut(frame) ? [UNCHECKED_NOTE] : [])];
+      const notes = [...(candidates.length ? ["Choose one correspondent and submit a new request."] : []), ...(op && this.leftOut(frame, more?.op.drafts ?? []) ? [UNCHECKED_NOTE] : [])];
       const response: MessageResponse = { status, source: "email", untrusted: true, chats, ...(candidates.length ? { candidates } : {}), pending,
         message: notes.length ? notes.join(" ") : null };
       if (this.overLimit(frame, response)) throw new ReplyTooLargeError();

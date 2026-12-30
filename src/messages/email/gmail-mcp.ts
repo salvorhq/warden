@@ -3,7 +3,7 @@ import type { CallGuard, UpstreamMcp } from "../../upstream/mcp.js";
 import { UpstreamToolNotFoundError, UpstreamToolRefusedError } from "../../upstream/mcp.js";
 import { SourceUnavailableError } from "../types.js";
 import { messageIds } from "../../gmail/mime.js";
-import { MCP_UNITS, OriginUnresolvedError, OverBudgetError, RawUnavailableError, type DraftOriginSource, type Spend } from "./draft-origins.js";
+import { MCP_UNITS, OriginUnresolvedError, OverBudgetError, RawListsFilesError, RawUnavailableError, type DraftOriginSource, type Spend } from "./draft-origins.js";
 import { MAX_MATCHES } from "../../gmail/api.js";
 import { originalPeople, SEARCH_CHARACTERS } from "./gmail-api.js";
 import { rawReplyHeaders } from "./raw-draft.js";
@@ -33,7 +33,9 @@ const UNREAD_LINK = { messageId: [], inReplyTo: [""], references: [], complete: 
 /** An email of the thread of a draft. No tool of Google documents its Message-ID. An answer that has one lets Warden compare it with the reply headers. */
 function originalMeta(m: McpMessage): MessageMeta {
   const people = m.sender ? originalPeople([m.sender, ...(m.toRecipients ?? []), ...(m.ccRecipients ?? [])]) : null;
-  return { ...toMeta(m), origin: { messageId: messageIds(m.messageId ?? ""), inReplyTo: [], references: [], complete: false, people, draftPeople: people } };
+  // Another draft of the thread: its Bcc counts, and it can have no sender in the answer.
+  const draftPeople = originalPeople([...(m.sender ? [m.sender] : []), ...(m.toRecipients ?? []), ...(m.ccRecipients ?? []), ...(m.bccRecipients ?? [])]);
+  return { ...toMeta(m), origin: { messageId: messageIds(m.messageId ?? ""), inReplyTo: [], references: [], complete: false, people, draftPeople } };
 }
 function parse<T>(schema: z.ZodType<T>, value: unknown): T {
   const result = schema.safeParse(value);
@@ -181,8 +183,10 @@ export class GmailMcpAdapter implements GmailAdapter {
         catch (error) { throw refused(error) ? new RawUnavailableError() : error; }
         const found = rawSchema.safeParse(response);
         if (found.success && found.data.id === draft.id.slice(2) && found.data.raw === undefined) throw new RawUnavailableError();
+        const same = found.success && (found.data.id ?? draft.id.slice(2)) === draft.id.slice(2);
+        if (same && found.data.attachments?.length) throw new RawListsFilesError();
         // Another draft, no raw text, a file or a broken structure: nobody knows if the draft names an email outside its thread.
-        const headers = found.success && found.data.raw && !draft.listsFiles && !found.data.attachments?.length && (found.data.id ?? draft.id.slice(2)) === draft.id.slice(2) ? rawReplyHeaders(found.data.raw) : "malformed";
+        const headers = same && found.data.raw && !draft.listsFiles ? rawReplyHeaders(found.data.raw) : "malformed";
         if (typeof headers === "string") throw new OriginUnresolvedError();
         return headers;
       },

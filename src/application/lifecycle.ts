@@ -128,7 +128,14 @@ export interface Ledger {
   answer(answers: Record<string, ItemAnswer>): string[];
   /** The single-use claim: a guarded update. A second caller changes no row. Returns the items that this call claimed. */
   claim(items: string[]): string[];
+  /**
+   * Makes another request for what this answer leaves out. It commits with the answer. A call without a request names it in its entry. A call
+   * with a request keeps its own one there, so the entry says which approval it used. In a preview, nothing is stored.
+   */
+  askMore(input: AskInput): PendingRequest;
 }
+/** What a connector gives for a new request. */
+export interface AskInput { question: string | null; items: ApprovalItem[]; payload: unknown }
 
 /** The ledger of the intent transaction of a write (plan 3.6, step 2). */
 export interface IntentLedger extends Ledger {
@@ -273,17 +280,28 @@ export class Call {
   }
 
   /** Creates the pending request with the connector's payload. The purpose and the task come from the audit entry of this call. */
-  ask(input: { question: string | null; items: ApprovalItem[]; payload: unknown }): PendingRequest {
+  ask(input: AskInput): PendingRequest {
+    const request = this.create(input);
+    this.bind(request);
+    return request;
+  }
+
+  private create(input: AskInput): PendingRequest {
     if (input.payload !== undefined) this.connector.payload.check?.(input.payload, input.items);
-    const request = this.deps.pending.create({
+    return this.deps.pending.create({
       agent: this.agent, question: input.question, purpose: this.entry.purpose!, taskId: this.entry.task_id, items: input.items,
       approvalMode: this.ctx.agent.approval_mode,
       payload: input.payload === undefined ? null : { connector: this.connector.id, version: this.connector.payload.version, payload: input.payload,
         ...(this.connector.payload.finished ? { finished: this.connector.payload.finished(input.payload) } : {}) },
       ...(this.connections !== undefined ? { connections: this.connections } : {}),
     }, this.deps.approvalTtlHours);
-    this.bind(request);
-    return request;
+  }
+
+  /** The request that askMore() would make, with the same size and no row. */
+  private sketch(input: AskInput): PendingRequest {
+    const at = (this.deps.now ?? (() => new Date()))().toISOString();
+    return { id: `req_${"0".repeat(12)}`, agent: this.agent, approval_mode: this.ctx.agent.approval_mode, question: input.question, purpose: this.entry.purpose!, task_id: this.entry.task_id,
+      created_at: at, expires_at: at, payload: null, items: input.items.map((item) => ({ resource: item.uri, description: item.description, reason: item.reason, state: "pending", count: null })) };
   }
 
   /**
@@ -425,6 +443,12 @@ export class Call {
       deny: (items) => { use(); return this.requestId ? pending.deny(this.requestId, items) : []; },
       answer: (answers) => { use(); return this.requestId ? this.record(pending.answer(this.requestId, answers)) : []; },
       claim: (items) => { use(); return this.requestId ? pending.claimDelivery(this.requestId, items) : []; },
+      askMore: (input) => {
+        use();
+        const request = this.previewing ? this.sketch(input) : this.create(input);
+        if (!this.requestId) this.entry.request_id = request.id;
+        return request;
+      },
       started: (item) => {
         use();
         const earlier = this.requestId ? executions.get(commandIdFor(this.requestId, item)) : undefined;
@@ -455,6 +479,7 @@ export class Call {
     const step = this.write?.outcome ? this.write : undefined;
     const now = this.deps.now ?? (() => new Date());
     const { ledger, end } = this.ledger();
+    const named = this.entry.request_id;
     let response: R;
     try {
       response = this.deps.transaction(() => {
@@ -474,6 +499,10 @@ export class Call {
         if (this.requestId) try { this.deps.pending.clearFinished(this.requestId); } catch { /* PendingStore.sweep and sweepFinished try again. */ }
         return result;
       });
+    } catch (error) {
+      // The rollback removed a request of askMore(), so the next entry of this call must not name it.
+      this.entry.request_id = named;
+      throw error;
     } finally { end(); }
     // Set only after the transaction returned: a rollback leaves the call without an entry, and the failure handler then writes one.
     this.state = "audited";

@@ -100,6 +100,17 @@ async function heldBack(s: Setup) {
   expect(fake.api.calls).toEqual([]);
 }
 
+/** Warden asks the owner about the draft, and an approval that did not name it releases nothing. The Gmail API got nothing. */
+async function asksOwner(s: Setup) {
+  for (const approve of [false, true]) {
+    const r = await s.read(approve);
+    expect(r).toMatchObject({ status: "ok", message: null, pending: { message: expect.stringContaining("Warden couldn't verify whether this draft is a reply or a forward.") } });
+    expect(subjects(r)).toEqual(["Plain"]);
+  }
+  expect(s.accounts.get("salvor")!.status).toBe("ok");
+  expect(fake.api.calls).toEqual([]);
+}
+
 describe("a reply or forward draft: get_thread gives the original", () => {
   it("the rules for the original count, and only MCP gets requests", async () => {
     const s = await setup([message("bank"), draft()]);
@@ -128,10 +139,10 @@ describe("a reply or forward draft: get_thread gives the original", () => {
     expect(fake.api.calls).toEqual([]);
   });
 
-  it("a draft with an attachment stays back, also when its thread has an email that the rules allow", async () => {
+  it("a draft with an attachment needs the owner, also when its thread has an email that the rules allow", async () => {
     const s = await setup([message("bank"), draft({ attachments: FILE })]);
     s.rule("email://domain/bank.example", "allow");
-    await heldBack(s);
+    await asksOwner(s);
     // Google gives no RAW for it, so nothing can look for its Message-ID.
     expect(s.lookups()).toEqual([]);
   });
@@ -421,6 +432,15 @@ describe("an original outside the thread of the draft: a search for its Message-
     ["an attachment", { attachments: FILE }, {}],
     ["a refusal of Google", {}, { raw: "refused" }],
     ["no raw field", {}, { raw: "missing" }],
+  ] as Array<[string, Partial<FixtureMessage>, { raw?: "refused" | "missing" }]>)(
+    "%s: no RAW, so Warden asks the owner, also when the rules allow each email", async (_name, over, opts) => {
+      const s = await setup(elsewhere(undefined, over), opts);
+      allowBoth(s);
+      await asksOwner(s);
+      expect(s.lookups()).toEqual([]);
+    });
+
+  it.each([
     ["an unsupported part", {}, { rawContent: "multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nWords\r\n--b--\r\n" }],
     ["a broken structure", {}, { rawContent: "multipart/alternative; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nWords\r\n" }],
     ["a type without a subtype", {}, { rawContent: "text\r\n\r\nWords\r\n" }],
@@ -475,13 +495,13 @@ describe("RAW of a simple draft", () => {
     ["the metadata lists an attachment", "METADATA_ONLY", LISTED, false], ["the metadata lists an attachment without a name", "METADATA_ONLY", { attachments: [{}] }, false],
     ["the RAW answer lists an attachment", "RAW", LISTED, false],
     ["the metadata has an empty list", "METADATA_ONLY", { attachments: [] }, true], ["the RAW answer has an empty list", "RAW", { attachments: [] }, true],
-  ] as const)("a readable RAW, and %s", async (_name, which, extra, delivered) => {
+  ] as const)("a readable RAW, and %s: a file needs the owner", async (_name, which, extra, delivered) => {
     const s = await setup([alone()]);
     const raw = Buffer.from("From: alex@salvor.example\r\n\r\nWords").toString("base64url");
     s.network.fault = ({ tool, format }) => tool !== "get_draft" || format !== which ? undefined
       : rpc({ content: [], structuredContent: { id: "dr-fwd", ...(which === "RAW" ? { raw } : { sender: "alex@salvor.example", toRecipients: [NEW], date: "2026-10-13T09:00:00Z", labelIds: ["DRAFT"] }), ...extra } });
     if (delivered) expect(subjects(await s.read())).toEqual(["Draft", "Plain"]);
-    else await heldBack(s);
+    else await asksOwner(s);
   });
 
   it("a multipart/alternative draft that is no reply is judged on its own", async () => {
@@ -503,8 +523,11 @@ describe("RAW of a simple draft", () => {
   it.each([["an ID", { "In-Reply-To": "<gone@bank.example>" }], ["an empty In-Reply-To", { "In-Reply-To": " " }], ["an empty References", { References: " " }]] as Array<[string, Record<string, string>]>)(
     "a link with %s and no original holds the draft back", async (_name, headers) => { await heldBack(await setup([alone({ headers })])); });
 
-  it.each([["an attachment", { attachments: FILE }, {}], ["an unsupported part", {}, { rawContent: "multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nWords\r\n--b--\r\n" }], ["a refusal of Google", {}, { raw: "refused" }], ["no raw field", {}, { raw: "missing" }]] as Array<[string, Partial<FixtureMessage>, { raw?: "refused" | "missing"; rawContent?: string }]>)(
-    "%s: without an original in the thread, Warden holds the draft back", async (_name, over, opts) => { await heldBack(await setup([alone(over)], opts)); });
+  it.each([["an attachment", { attachments: FILE }, {}], ["a refusal of Google", {}, { raw: "refused" }], ["no raw field", {}, { raw: "missing" }]] as Array<[string, Partial<FixtureMessage>, { raw?: "refused" | "missing" }]>)(
+    "%s: without another email in the thread, Warden asks the owner too", async (_name, over, opts) => { await asksOwner(await setup([alone(over)], opts)); });
+  it("an unsupported part: without an original in the thread, Warden holds the draft back", async () => {
+    await heldBack(await setup([alone()], { rawContent: "multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nWords\r\n--b--\r\n" }));
+  });
 
   it("an ID that matches the only email of the thread is a complete answer", async () => {
     const s = await setup([message("bank"), draft()], ids);
